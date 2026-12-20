@@ -148,14 +148,16 @@ function turnKeyOf(messages) {
 
 // Key of the advice of a request. Advice is shared only by the requests of one session, one agent and one preset, so two
 // conversations that open with the same text never read each other's advice. A request without a session header has no
-// identity to share by: its key is its whole message history, so nothing is shared. Null without a user turn.
+// identity to share by: it neither reads nor writes shared advice. Null without a session or a user turn.
 function adviceKeyOf({ preset, session, agent, messages }) {
+  if (session === null || session === undefined) return null;
   const turn = turnKeyOf(messages);
   if (turn === null) return null;
-  if (session === null) {
-    return JSON.stringify([preset, null, null, createHash('sha256').update(JSON.stringify(messages)).digest('hex')]);
-  }
   return JSON.stringify([preset, session, agent ?? null, turn]);
+}
+
+function hasUserTurn(messages) {
+  return turnKeyOf(messages) !== null;
 }
 
 const lastUserIsToolResult = (messages) => {
@@ -299,6 +301,7 @@ module.exports = {
   presetOfModel,
   textOf,
   adviceKeyOf,
+  hasUserTurn,
   runsReferences,
   referenceBody,
   aggregatorBody,

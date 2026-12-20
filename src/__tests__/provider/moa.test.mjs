@@ -134,7 +134,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
   // with { status, body, headers } instead.
   function makeFake() {
     const requests = [];
-    const fake = { requests, failing: new Set(), list: [{ id: 'claude-x' }], listFields: {}, listGzip: false, url: '', close: null, override: null };
+    const fake = { requests, failing: new Set(), list: [{ id: 'claude-x' }], listFields: {}, listGzip: false, listConditional: false, url: '', close: null, override: null };
     const server = http.createServer((req, res) => {
       const chunks = [];
       req.on('data', (c) => chunks.push(c));
@@ -148,6 +148,11 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
         };
         if (req.method === 'GET') {
           if (fake.list === 'fail') return reply(500, { type: 'error' });
+          if (fake.listConditional && (req.headers['if-none-match'] || req.headers['if-modified-since'])) {
+            res.writeHead(304, { etag: '"v1"' });
+            res.end();
+            return;
+          }
           const listed = { data: fake.list, ...fake.listFields };
           if (fake.listGzip) {
             res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' });
@@ -341,6 +346,19 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(paged.json.data.map((m) => m.id)).toEqual(['claude-x', 'claude-moa-duo', 'claude-moa-trio']);
     c.fake.listFields = {};
 
+    c.fake.listConditional = true;
+    const conditional = await request(c, {
+      method: 'GET',
+      path: '/v1/models?limit=1000',
+      headers: { 'if-none-match': '"v1"', 'if-modified-since': 'Wed, 21 Oct 2015 07:28:00 GMT' },
+    });
+    expect(conditional.status).toBe(200);
+    expect(conditional.json.data.map((m) => m.id)).toEqual(['claude-x', 'claude-moa-duo', 'claude-moa-trio']);
+    const conditionalUpstream = c.fake.requests.at(-1).headers;
+    expect(conditionalUpstream['if-none-match']).toBeUndefined();
+    expect(conditionalUpstream['if-modified-since']).toBeUndefined();
+    c.fake.listConditional = false;
+
     c.fake.list = Array.from({ length: 1000 }, (_, i) => ({ id: `claude-model-${i}`, display_name: `Model ${i}`, description: 'd'.repeat(1200) }));
     c.fake.listGzip = true;
     const large = await request(c, { method: 'GET', path: '/v1/models?limit=1000' });
@@ -421,6 +439,26 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(cache.get('a')).toEqual({ count: 1 });
     expect(cache.get('c')).toEqual({ count: 3 });
     expect(cache.get('d')).toEqual({ count: 4 });
+  });
+
+  it('(31) sessionless every_n requests do not reuse advice or fanout counters', async () => {
+    const c = await startMoa('m31');
+    let generation = 'first';
+    tagAnswers(c.fake, () => generation);
+    const body = moaBody('claude-moa-trio', [user('same opening')]);
+
+    await request(c, { body });
+    const firstRefs = c.fake.requests.filter(isRef).length;
+    expect(firstRefs).toBeGreaterThan(0);
+    const firstAdvice = c.fake.requests.filter(isAgg).at(-1).json.messages.at(-1).content.at(-1).text;
+    expect(firstAdvice).toContain('first');
+
+    generation = 'second';
+    await request(c, { body });
+    expect(c.fake.requests.filter(isRef).length).toBe(firstRefs * 2);
+    const secondAdvice = c.fake.requests.filter(isAgg).at(-1).json.messages.at(-1).content.at(-1).text;
+    expect(secondAdvice).toContain('second');
+    expect(secondAdvice).not.toContain('first');
   });
 
   it('(7) a model without the claude-moa- prefix is passed through unchanged, one upstream request', async () => {

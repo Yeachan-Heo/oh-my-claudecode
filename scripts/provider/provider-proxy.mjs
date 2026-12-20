@@ -1073,18 +1073,20 @@ function startServer(opts, auth, clientToken, onReady) {
     const malformed = moa.malformedRequest(parsed);
     if (malformed !== null) return { status: 400, message: malformed };
     const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+    const session = accountsLib.sessionName(req.headers['x-claude-code-session-id']);
     const key = moa.adviceKeyOf({
       preset: name,
-      session: accountsLib.sessionName(req.headers['x-claude-code-session-id']),
+      session,
       agent: req.headers['x-claude-code-agent-id'] || null,
       messages,
     });
     const entry = (key === null ? null : advice.get(key)) ?? { count: 0, block: null };
     entry.count++;
-    if (key !== null) {
-      if (moa.runsReferences(preset.fanout, entry.count, messages)) entry.block = await referenceAdvice(req, parsed, preset, signal);
-      advice.set(key, entry);
+    const runReferences = key !== null || (session === null && moa.hasUserTurn(messages));
+    if (runReferences && moa.runsReferences(preset.fanout, entry.count, messages)) {
+      entry.block = await referenceAdvice(req, parsed, preset, signal);
     }
+    if (key !== null) advice.set(key, entry);
     return { body: Buffer.from(JSON.stringify(moa.aggregatorBody(parsed, preset, entry.block))) };
   }
 
@@ -1182,7 +1184,13 @@ function startServer(opts, auth, clientToken, onReady) {
       const session = accountsLib.sessionName(req.headers['x-claude-code-session-id']);
       if (opts.moaEnabled && opts.profile && req.method === 'GET' && requestPath === '/v1/models') {
         const outside = keyOutsidePool(req);
-        const upstream = outside === null ? null : await upstreamModelList(ctx, buildUpstreamHeaders(req.headers, opts.upstream.url.host, outside, 0, req.method), abort.signal);
+        // Rebuilding the list with the presets needs the full document; a conditional request could return 304 and lose
+        // every upstream model. Fetch an unconditional list and return it as 200.
+        const listHeaders = { ...req.headers };
+        for (const name of ['if-match', 'if-none-match', 'if-modified-since', 'if-unmodified-since', 'if-range']) {
+          delete listHeaders[name];
+        }
+        const upstream = outside === null ? null : await upstreamModelList(ctx, buildUpstreamHeaders(listHeaders, opts.upstream.url.host, outside, 0, req.method), abort.signal);
         status = 200;
         const presets = moa.presetModels(opts.profile);
         sendJson(res, 200, upstream === null ? { data: presets } : { ...upstream, data: [...upstream.data, ...presets] });
