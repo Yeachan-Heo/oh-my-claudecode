@@ -24,6 +24,11 @@ describe('isAuthenticationError (fix #1308 - OAuth expiry loop)', () => {
     expect(isAuthenticationError({ endTurnReason: 'token_expired' })).toBe(true);
   });
 
+  it('matches hyphenated and spaced stop reasons', () => {
+    expect(isAuthenticationError({ stop_reason: 'authentication-error' })).toBe(true);
+    expect(isAuthenticationError({ stop_reason: 'Invalid Token' })).toBe(true);
+  });
+
   it('is case insensitive', () => {
     expect(isAuthenticationError({ stop_reason: 'UNAUTHORIZED' })).toBe(true);
     expect(isAuthenticationError({ stopReason: 'AUTHENTICATION_ERROR' })).toBe(true);
