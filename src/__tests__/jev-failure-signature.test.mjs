@@ -210,6 +210,14 @@ describe('errorSeriesKey', () => {
     const doubleQuotedBackslashGlob = String.raw`a=(@("x)  \\")); test -f /__omc_missing__`;
     expect(exit(doubleQuotedBackslashGlob)).not.toBe(exit(doubleQuotedBackslashGlob.replace('x)  ', 'x) ')));
     expect(exit(doubleQuotedBackslashGlob)).toBe(exit(doubleQuotedBackslashGlob.replace('test -f', 'test  -f')));
+    const ansiArrayGlob = String.raw`a=(@($'can\'t)  x')); test -f /__omc_missing__`;
+    expect(exit(ansiArrayGlob)).not.toBe(exit(ansiArrayGlob.replace(')  x', ') x')));
+    expect(exit(ansiArrayGlob)).toBe(exit(ansiArrayGlob.replace('test -f', 'test  -f')));
+    const escapedBackslashArrayGlob = 'a=(\\\\@(a  b)); test -f /__omc_missing__';
+    expect(exit(escapedBackslashArrayGlob)).not.toBe(exit(escapedBackslashArrayGlob.replace('a  b', 'a b')));
+    expect(exit(escapedBackslashArrayGlob)).toBe(exit(escapedBackslashArrayGlob.replace('test -f', 'test  -f')));
+    const escapedAtArrayGlob = 'a=(\\@(a  b)); test -f /__omc_missing__';
+    expect(exit(escapedAtArrayGlob)).toBe(exit(escapedAtArrayGlob.replace('test -f', 'test  -f')));
     // Spaces in Bash regex operands are data.
     const regex = "[[ 'a  b' =~ (a  b) ]] && echo matched || false";
     expect(exit(regex)).not.toBe(exit(regex.replace('(a  b)', '(a b)')));
@@ -252,6 +260,27 @@ describe('errorSeriesKey', () => {
     const functionBodyRegex = "function f { [[ 'a  b' =~ (a  b) ]] && echo matched; }; echo banner; f; false";
     expect(exit(functionBodyRegex)).not.toBe(exit(functionBodyRegex.replace('(a  b)', '(a b)')));
     expect(exit(functionBodyRegex)).toBe(exit(functionBodyRegex.replace(']] && echo', ']]   &&   echo')));
+    // A literal opening bracket inside a regex class does not nest another class.
+    const literalBracketRegex = String.raw`echo banner; [[ '[' =~ [[] ]]; test -f /__omc_missing_one__`;
+    expect(exit(literalBracketRegex)).not.toBe(exit(literalBracketRegex.replace('__omc_missing_one__', '__omc_missing_two__')));
+    expect(exit(literalBracketRegex)).toBe(exit(literalBracketRegex.replace('; test -f', ';   test   -f')));
+    // A continuation inside =~ is the regex operator, and a group closer ends the operand.
+    const joinedRegexOperator = `echo banner; [[ 'a  b' =\\\n~ (a  b) ]] && echo matched; false`;
+    expect(exit(joinedRegexOperator)).not.toBe(exit(joinedRegexOperator.replace('(a  b)', '(a b)')));
+    expect(exit(joinedRegexOperator)).toBe(exit(joinedRegexOperator.replace(']] && echo', ']]   &&   echo')));
+    const groupedRegex = '[[ ( abc =~ a ) && -f /__omc_missing__ ]]';
+    expect(exit(groupedRegex)).toBe(exit(groupedRegex.replace('a )', 'a   )')));
+    const groupedRegexData = "[[ ( 'a  b' =~ (a  b) ) && -f /__omc_missing__ ]]";
+    expect(exit(groupedRegexData)).not.toBe(exit(groupedRegexData.replace('(a  b)', '(a b)')));
+    expect(exit(groupedRegexData)).toBe(exit(groupedRegexData.replace(') && -f', ')   &&   -f')));
+    // A literal dollar before a non-newline escape keeps its context and quoted data.
+    const literalDollarEscape = String.raw`echo $\x'a  b'; test -f /__omc_missing__`;
+    expect(exit(literalDollarEscape)).not.toBe(exit(literalDollarEscape.replace('a  b', 'a b')));
+    expect(exit(literalDollarEscape)).toBe(exit(literalDollarEscape.replace('test -f', 'test  -f')));
+    // Escaped nested backticks inside an outer backtick substitution open a child context.
+    const escapedBacktick = 'x=`printf "%s" "\\`printf "/__omc_missing__a  b"\\`"`; test -f "$x"';
+    expect(exit(escapedBacktick)).not.toBe(exit(escapedBacktick.replace('a  b', 'a b')));
+    expect(exit(escapedBacktick)).toBe(exit(escapedBacktick.replace('; test -f', ';   test   -f')));
   });
 
   it('handles case pattern alternatives and newlines after in', () => {
