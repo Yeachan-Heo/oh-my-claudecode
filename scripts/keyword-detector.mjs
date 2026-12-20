@@ -2204,6 +2204,38 @@ async function attachJevDeliveryGuardMessage(data, omcRoot) {
  */
 let finishPlanAttestationNotice = null;
 
+/**
+ * `omc: off-record` that recorded nothing (OMC_OFF_RECORD unset, or no session id). The notice joins the single JSON this
+ * hook prints, as systemMessage (suppressOutput is dropped so it shows), and is printed on its own when the hook prints
+ * nothing else. It is shown once. Returns the function that prints it when nothing else was printed.
+ */
+const OFF_RECORD_NOT_STARTED = 'omc: off-record did not start: this session still sends as usual. Off-record needs OMC_OFF_RECORD=1 and a session id.';
+let finishOffRecordNotice = null;
+
+function attachOffRecordNotice() {
+  const print = console.log.bind(console);
+  let pending = OFF_RECORD_NOT_STARTED;
+  console.log = (...args) => {
+    if (pending && typeof args[0] === 'string') {
+      let output = null;
+      try { output = JSON.parse(args[0]); } catch { output = null; }
+      if (output && typeof output === 'object' && !Array.isArray(output)) {
+        output.systemMessage = [output.systemMessage, pending].filter(Boolean).join('\n');
+        delete output.suppressOutput;
+        pending = null;
+        args[0] = JSON.stringify(output);
+      }
+    }
+    print(...args);
+  };
+  return () => {
+    if (!pending) return;
+    const text = pending;
+    pending = null;
+    print(JSON.stringify({ continue: true, systemMessage: text }));
+  };
+}
+
 async function attachPlanAttestationNotice(data, omcRoot) {
   if (process.env.OMC_PLAN_ATTEST_GUARD !== '1') return null;
   try {
@@ -2290,11 +2322,14 @@ async function main() {
     // The off-record switch is written before the Jev calls below, so they see it. A failed write never breaks the hook.
     const recordCommand = offRecordCommand(prompt);
     if (recordCommand) {
+      let recorded = false;
       try {
-        setOffRecord({ sessionId, offRecord: recordCommand === 'off' });
+        recorded = setOffRecord({ sessionId, offRecord: recordCommand === 'off' });
       } catch {
         // The switch stays as it was.
       }
+      // An off-record command that recorded nothing is said out loud: the session would otherwise be taken for private.
+      if (recordCommand === 'off' && !recorded) finishOffRecordNotice = attachOffRecordNotice();
     }
 
     // Named profiles are an explicit command surface. Handle them before generic
@@ -2863,4 +2898,7 @@ async function main() {
   }
 }
 
-main().then(() => finishPlanAttestationNotice?.());
+main().then(() => {
+  finishOffRecordNotice?.();
+  finishPlanAttestationNotice?.();
+});

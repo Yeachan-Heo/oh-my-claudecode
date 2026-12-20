@@ -236,6 +236,20 @@ export function readOperationBytesNoFollow(operations: DirectoryOperations, name
   finally { closeSync(fd); }
 }
 
+/**
+ * Writes every byte through the descriptor. A short write (a full disk, an interrupted call) is continued, and a file
+ * that does not end up with the whole payload throws, so a truncated artifact is never published.
+ */
+function writeAllSync(fd: number, bytes: Buffer): void {
+  let offset = 0;
+  while (offset < bytes.length) {
+    const written = writeSync(fd, bytes, offset, bytes.length - offset);
+    if (written <= 0) throw new Error("contained write stored no bytes");
+    offset += written;
+  }
+  if (fstatSync(fd).size !== bytes.length) throw new Error("contained write stored fewer bytes than the payload");
+}
+
 /** True for the temp name `writeOperationFileAtomically` gives a file while it is being written. */
 export function isTemporaryFileName(name: string): boolean {
   return /\.tmp\.[0-9a-f]{12}$/.test(name);
@@ -265,7 +279,7 @@ export function writeOperationFileAtomically(
   );
   try {
     assertPrivateRegularFile(fd, temporary);
-    writeSync(fd, typeof contents === "string" ? Buffer.from(contents, "utf8") : contents);
+    writeAllSync(fd, typeof contents === "string" ? Buffer.from(contents, "utf8") : contents);
     fsyncSync(fd);
   } catch (error) {
     closeSync(fd);
@@ -305,7 +319,7 @@ export function linkOperationFileExclusively(
   );
   try {
     assertPrivateRegularFile(fd, temporary);
-    writeSync(fd, typeof contents === "string" ? Buffer.from(contents, "utf8") : contents);
+    writeAllSync(fd, typeof contents === "string" ? Buffer.from(contents, "utf8") : contents);
     fsyncSync(fd);
   } catch (error) {
     closeSync(fd);

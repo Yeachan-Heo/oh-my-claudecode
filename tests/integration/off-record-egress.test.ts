@@ -253,11 +253,12 @@ describe("off-record egress: the compaction module", () => {
     const compacts: string[] = [];
     const usageReads: string[] = [];
     const writes: string[] = [];
-    // Twelve tool calls, each with a long result: the results are the candidates of the compaction.
+    // Twelve tool calls, each with a long result (about 144 000 characters in all): the results are the candidates of
+    // the compaction, and the threshold asks only when they are worth more than OWN_MIN_GAIN of the window (tooSmall).
     const rows = Array.from({ length: 12 }, (_, i) => [
       { role: "assistant", text: `reading file ${i}`, toolUses: [{ tool_use_id: `t${i}`, tool: "Bash", input: { command: `cat file${i}.txt` } }], toolResults: [] },
       // The user text is a long block of text: the verdicts of Jev on blocks of text are asked for it.
-      { role: "user", text: `next ${i} ${"notes ".repeat(300)}`, toolUses: [], toolResults: [{ tool_use_id: `t${i}`, text: `output ${i} ${"words ".repeat(800)}` }] },
+      { role: "user", text: `next ${i} ${"notes ".repeat(300)}`, toolUses: [], toolResults: [{ tool_use_id: `t${i}`, text: `output ${i} ${"words ".repeat(2000)}` }] },
     ]).flat();
     const api = rows.map((m) => ({
       role: m.role,
