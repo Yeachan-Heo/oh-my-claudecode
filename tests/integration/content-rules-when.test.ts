@@ -253,8 +253,8 @@ describe('content rules, call conditions (when) on tool output', () => {
       tool_response: CLEAN_OUTPUT,
       tool_use_id: `read-${filePath}`,
     }))).hookSpecificOutput?.additionalContext ?? '';
-    expect(await read('src/app.ts')).toContain('Path matched.');
-    expect(await read('docs/app.md')).not.toContain('Path matched.');
+    expect(await read(join(projectDir, 'src', 'app.ts'))).toContain('Path matched.');
+    expect(await read(join(projectDir, 'docs', 'app.md'))).not.toContain('Path matched.');
   });
 
   it('denies a PreToolUse call that matches a when key, and not the others', async () => {

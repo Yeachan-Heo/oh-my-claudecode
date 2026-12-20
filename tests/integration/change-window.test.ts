@@ -53,14 +53,17 @@ function setNow(iso: string): void {
 
 // The global and system git config of the machine is not part of the test: a core.hooksPath or a hook template there would
 // change what the window sees as the previous hook.
-const ISOLATED_GIT_ENV = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+// Read at each call: a test sets OMC_CHANGE_WINDOW_NOW after this module loads, and the hooks it runs must see that clock.
+function isolatedGitEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+}
 
 function git(cwd: string, args: string[]): string {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: ISOLATED_GIT_ENV });
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: isolatedGitEnv() });
 }
 
 function gitResult(cwd: string, args: string[], input?: string) {
-  const result = spawnSync('git', args, { cwd, encoding: 'utf8', input, env: ISOLATED_GIT_ENV });
+  const result = spawnSync('git', args, { cwd, encoding: 'utf8', input, env: isolatedGitEnv() });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
@@ -306,13 +309,14 @@ describe.skipIf(process.platform === 'win32')('change window git hooks', () => {
     stageFile(repo, 'a.txt');
     setNow(AFTER);
     git(repo, ['commit', '-q', '-m', 'first']);
-    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
 
+    // The linked worktree is created before the window: a window-installed repository refuses the ref update that creates it.
     const worktree = join(mkdtempSync(join(tmpdir(), 'omc-change-window-linked-')), 'side');
     dirs.push(join(worktree, '..'));
     git(repo, ['worktree', 'add', '-q', '-b', 'side', worktree]);
     writeFileSync(join(worktree, 'b.txt'), 'b');
     git(worktree, ['add', 'b.txt']);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
 
     setNow(INSIDE);
     const refused = gitResult(worktree, ['commit', '-q', '-m', 'second']);
@@ -327,7 +331,7 @@ describe.skipIf(process.platform === 'win32')('change window git hooks', () => {
     const body = readFileSync(wrapper, 'utf8').replace(/'[^']*change-window-hook\.mjs'/, "'/nonexistent/change-window-hook.mjs'");
     writeFileSync(wrapper, body);
 
-    const run = spawnSync('sh', [wrapper], { cwd: repo, encoding: 'utf8', input: '', env: ISOLATED_GIT_ENV });
+    const run = spawnSync('sh', [wrapper], { cwd: repo, encoding: 'utf8', input: '', env: isolatedGitEnv() });
     expect(run.status).toBe(1);
     expect(run.stderr).toContain('omc change-window uninstall');
   });
