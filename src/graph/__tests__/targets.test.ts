@@ -18,11 +18,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { sealGraphDescriptor } from "../descriptor.js";
 import { AgentNodeExecutor } from "../runtime/executors/agent.js";
-import { CommandNodeExecutor } from "../runtime/executors/command.js";
+import { CommandNodeExecutor, installGraphSignalCleanup } from "../runtime/executors/command.js";
 import { runGraph } from "../runtime/runner.js";
 import {
   addGraphTarget,
@@ -45,17 +45,19 @@ let BIN = "";
 let CALL_LOG = "";
 let STDIN_FILE = "";
 let HANG_FLAG = "";
+let KUBECONFIG_LOG = "";
 let counter = 0;
 const savedPath = process.env.PATH;
 
 /**
  * Fake runtime. Its config comes from files, not environment: the command executor passes only the
  * allowlisted environment to the client it spawns. `run` reads stdin into STDIN_FILE, then hangs
- * while the hang flag exists; every other call only records its argv.
+ * while the hang flag exists; every other call records its argv and the KUBECONFIG it was given.
  */
 function fakeScript(): string {
   return `#!/bin/sh
 { basename "$0"; printf '%s\\n' "$@"; echo '---'; } >> "${CALL_LOG}"
+printf '%s\\n' "$KUBECONFIG" >> "${KUBECONFIG_LOG}"
 case " $* " in
   *" run "*)
     cat > "${STDIN_FILE}"
@@ -64,6 +66,15 @@ case " $* " in
 esac
 exit 0
 `;
+}
+
+/** Polls `condition` every 25 ms for up to 20 s. */
+async function waitFor(condition: () => boolean): Promise<void> {
+  const deadline = Date.now() + 20_000;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error("condition not met in time");
+    await new Promise((done) => setTimeout(done, 25));
+  }
 }
 
 /** Argv of every recorded call to `binary`, without the binary name. */
@@ -174,6 +185,7 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
     CALL_LOG = join(ROOT, "calls.log");
     STDIN_FILE = join(ROOT, "stdin.bin");
     HANG_FLAG = join(ROOT, "hang");
+    KUBECONFIG_LOG = join(ROOT, "kubeconfig.log");
     mkdirSync(BIN, { recursive: true });
     for (const binary of FAKE_BINARIES) {
       writeFileSync(join(BIN, binary), fakeScript());
@@ -189,12 +201,14 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
     process.env.PATH = [BIN, savedPath ?? ""].join(delimiter);
     rmSync(CALL_LOG, { force: true });
     rmSync(STDIN_FILE, { force: true });
+    rmSync(KUBECONFIG_LOG, { force: true });
   });
 
   afterEach(() => {
     process.env.PATH = savedPath;
     rmSync(HANG_FLAG, { force: true });
     delete process.env.GRAPH_TEST_SECRET;
+    delete process.env.KUBECONFIG;
   });
 
   describe("registry", () => {
@@ -274,9 +288,11 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
       expect(existsSync(join(fx.runsRoot, RUN, "workspace"))).toBe(false);
     });
 
-    it("keeps a runs root inside the repo (default .omc/graph-runs) out of the dirty check", async () => {
+    it("keeps the default runs root and registry inside the repo (.omc) out of the dirty check", async () => {
       const fx = fixture();
-      addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
+      const registry = join(fx.repo, ".omc", "graph-targets.json");
+      mkdirSync(join(fx.repo, ".omc"));
+      addGraphTarget(registry, "box", { kind: "docker", image: "img:1" });
       const runsRoot = join(fx.repo, ".omc", "graph-runs");
       const prepareIn = (runId: string): ResolvedGraphTarget | undefined =>
         prepareGraphTarget({
@@ -285,7 +301,7 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
           runsRoot,
           runId,
           repoDir: fx.repo,
-          registryPath: fx.registry,
+          registryPath: registry,
         });
       const runIn = (runId: string, resolved: ResolvedGraphTarget) =>
         runGraph(commandDescriptor(runId, "echo hi"), {
@@ -304,6 +320,28 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
 
       writeFileSync(join(fx.repo, "hello.txt"), "edited\n");
       expect(() => prepareIn("run-third")).toThrow(/uncommitted changes/);
+    });
+
+    it("still refuses an edited tracked file under a runs root inside the repo", () => {
+      const fx = fixture();
+      addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
+      mkdirSync(join(fx.repo, "docs"));
+      writeFileSync(join(fx.repo, "docs", "a.md"), "committed\n");
+      git(fx.repo, ["add", "docs/a.md"]);
+      git(fx.repo, ["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "docs"]);
+      writeFileSync(join(fx.repo, "docs", "a.md"), "edited\n");
+
+      expect(() =>
+        prepareGraphTarget({
+          env: ENABLED,
+          targetName: "box",
+          runsRoot: join(fx.repo, "docs"),
+          runId: RUN,
+          repoDir: fx.repo,
+          registryPath: fx.registry,
+        }),
+      ).toThrow(/uncommitted changes/);
+      expect(callsOf("docker")).toEqual([]);
     });
   });
 
@@ -381,6 +419,48 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
       expect(stdin).toContain("hello.txt");
       expect(stdin).toContain("committed");
       expect(stdin).not.toContain("ignored-content");
+    });
+
+    it("forwards the idempotency key to a kubernetes pod and the client environment to kubectl, never another GRAPH_* value", async () => {
+      process.env.GRAPH_TEST_SECRET = "sekret456";
+      const kubeconfig = join(ROOT, "kubeconfig-test");
+      process.env.KUBECONFIG = kubeconfig;
+      const fx = fixture();
+      addGraphTarget(fx.registry, "pod", {
+        kind: "kubernetes",
+        image: "img:1",
+        namespace: "team",
+        context: "ctx-a",
+      });
+      const resolved = prepareFor(fx, RUN, "pod")!;
+      const sealed = sealGraphDescriptor({
+        descriptor_version: 1,
+        run_id: RUN,
+        revision_id: `rev-${RUN}`,
+        goal: "graph target test",
+        nodes: [
+          {
+            id: "cmd",
+            kind: "command",
+            title: "Command",
+            timeout_ms: 60_000,
+            max_attempts: 1,
+            effect_policy: { policy: "idempotent", idempotency_key_template: "{run_id}-{node_id}" },
+            command: "echo $GRAPH_IDEMPOTENCY_KEY",
+          },
+        ],
+        edges: [],
+        entry_node_ids: ["cmd"],
+        concurrency_limit: 1,
+        terminal_verification_node_id: "cmd",
+      });
+
+      await executeCommand(resolved, sealed);
+
+      const run = callsOf("kubectl").find((argv) => argv.includes("run"))!;
+      expect(run).toContain(`--env=GRAPH_IDEMPOTENCY_KEY=${RUN}-cmd`);
+      expect(run.join(" ")).not.toContain("sekret456");
+      expect(readFileSync(KUBECONFIG_LOG, "utf8")).toContain(kubeconfig);
     });
 
     it("kills a docker node that exceeds its timeout and removes its container by name", async () => {
@@ -532,6 +612,75 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
         prompter: { prompt: async () => "approved" },
       });
       expect(() => prepareFor(fx, targetRun)).toThrow(/was started on graph target "box"/);
+    });
+
+    it("resumes a target run on a dirty working tree, on the extraction it already has", async () => {
+      const fx = fixture();
+      addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
+      const first = prepareFor(fx, RUN, "box")!;
+      const result = await runGraph(commandDescriptor(RUN, "echo hi"), {
+        runsRoot: fx.runsRoot,
+        executors: [new CommandNodeExecutor(first)],
+        prompter: { prompt: async () => "approved" },
+      });
+      expect(result.terminal).toBe("succeeded");
+
+      writeFileSync(join(fx.repo, "hello.txt"), "edited\n");
+
+      const resumed = prepareFor(fx, RUN, "box")!;
+      expect(resumed.workspace).toBe(first.workspace);
+      expect(readFileSync(join(resumed.workspace, "hello.txt"), "utf8")).toBe("committed\n");
+    });
+
+    it("rewrites the missing source archive when a target run resumes, so a kubernetes node gets the revision", async () => {
+      const fx = fixture();
+      addGraphTarget(fx.registry, "pod", {
+        kind: "kubernetes",
+        image: "img:1",
+        namespace: "team",
+        context: "ctx-a",
+      });
+      const first = prepareFor(fx, RUN, "pod")!;
+      rmSync(first.archive);
+
+      const resumed = prepareFor(fx, RUN, "pod")!;
+      expect(existsSync(resumed.archive)).toBe(true);
+      const output = await executeCommand(resumed, commandDescriptor(RUN, "echo hi"));
+
+      expect(output.outcome).toBe("succeeded");
+      expect(readFileSync(STDIN_FILE).toString("latin1")).toContain("committed");
+    });
+  });
+
+  describe("signal cleanup", () => {
+    // Keep this last in the file: an interrupt sets the module's interrupted flag for the rest of the process.
+    it("removes the container of a stopped docker node before the run exits", async () => {
+      const fx = fixture();
+      addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
+      const resolved = prepareFor(fx, RUN, "box")!;
+      writeFileSync(HANG_FLAG, "");
+      process.env.OMC_GRAPH_SIGNAL_CLEANUP = "1";
+      const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+      const listenersBefore = process.listeners("SIGINT");
+      try {
+        installGraphSignalCleanup();
+        // Only the handler this test installed: a real signal would reach every listener of the test worker.
+        const onSigint = process
+          .listeners("SIGINT")
+          .find((listener) => !listenersBefore.includes(listener))!;
+        void executeCommand(resolved, commandDescriptor(RUN, "sleep 5", 60_000));
+        await waitFor(() => callsOf("docker").some((argv) => argv[0] === "run"));
+        const run = callsOf("docker").find((argv) => argv[0] === "run")!;
+
+        onSigint();
+
+        await waitFor(() => exit.mock.calls.length > 0);
+        expect(callsOf("docker")).toContainEqual(["rm", "-f", run[run.indexOf("--name") + 1]!]);
+        expect(exit).toHaveBeenCalledWith(130);
+      } finally {
+        delete process.env.OMC_GRAPH_SIGNAL_CLEANUP;
+        exit.mockRestore();
+      }
     });
   });
 });
