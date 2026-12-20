@@ -175,6 +175,7 @@ describe('processSessionEndCleanupWorker: transcript path from the worker payloa
     tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-session-end-worker-'));
     vi.stubEnv('HOME', tmpRoot);
     vi.stubEnv('USERPROFILE', tmpRoot);
+    vi.mocked(cleanupBridgeSessions).mockClear();
   });
 
   afterEach(() => {

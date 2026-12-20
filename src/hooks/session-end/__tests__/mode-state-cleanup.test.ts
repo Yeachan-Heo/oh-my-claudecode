@@ -248,7 +248,7 @@ describe('processSessionEnd mode state cleanup (issue #1427)', () => {
 
     const updated = JSON.parse(fs.readFileSync(missionStatePath, 'utf-8'));
     expect(updated.missions).toHaveLength(2);
-    expect(updated.missions.some((m: Record<string, unknown>) => m.id === `ultrawork-${otherSessionId}`)).toBe(true);
+    expect(updated.missions.some((m: Record<string, unknown>) => m.id === `session:${otherSessionId}:ultrawork`)).toBe(true);
     expect(updated.missions.some((m: Record<string, unknown>) => m.source === 'team')).toBe(true);
     expect(updated.missions.some((m: Record<string, unknown>) => (m.id as string).includes(endingSessionId))).toBe(false);
   });
