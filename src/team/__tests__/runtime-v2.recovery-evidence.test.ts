@@ -175,4 +175,33 @@ describe('recovery sidecar of an adopted task', () => {
   it('rejects the sidecar when the adoption token does not match', () => {
     expect(isExactRecoverySidecar(sidecar, adoptedTask(), input, active, 1, 'other-token')).toBe(false);
   });
+
+  it('accepts an adopted task that failed after adoption without a claim', () => {
+    const failed = adoptedTask({ status: 'failed', version: 4, claim: undefined, completed_at: timestamp });
+    expect(isExactRecoverySidecar(sidecar, failed, input, active, 1, adoptionToken)).toBe(true);
+  });
+
+  it('rejects an adopted task whose version is below old+2', () => {
+    expect(isExactRecoverySidecar(sidecar, adoptedTask({ version: 2 }), input, active, 1, adoptionToken)).toBe(false);
+  });
+
+  it('rejects an adopted task that another worker owns', () => {
+    const reowned = adoptedTask({
+      owner: 'worker-2',
+      claim: { owner: 'worker-2', token: 'successor-token', leased_until: '2099-01-01T00:00:00.000Z' },
+    });
+    expect(isExactRecoverySidecar(sidecar, reowned, input, active, 1, adoptionToken)).toBe(false);
+  });
+
+  it.each(['completed', 'failed'] as const)('rejects a %s adopted task that still holds a claim', status => {
+    expect(isExactRecoverySidecar(sidecar, adoptedTask({ status, version: 4 }), input, active, 1, adoptionToken)).toBe(false);
+  });
+
+  it.each(['pending', 'blocked'] as const)('rejects an adopted task in %s status', status => {
+    expect(isExactRecoverySidecar(sidecar, adoptedTask({ status, claim: undefined }), input, active, 1, adoptionToken)).toBe(false);
+  });
+
+  it('rejects an in_progress adopted task without a claim', () => {
+    expect(isExactRecoverySidecar(sidecar, adoptedTask({ claim: undefined }), input, active, 1, adoptionToken)).toBe(false);
+  });
 });
