@@ -502,6 +502,37 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('skips parameter expansions before word-ending separators', () => {
+    const input = `curl -U user:\${x:-prefix;${SECRET}}`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('keeps object keys out of serialized login detection', () => {
+    const input = JSON.stringify({ program: 'docker', login: false, command: `command -p redis-cli -a ${SECRET}` });
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('excludes heredoc bodies and comments from main-lexer case recognition', () => {
+    const heredoc = [
+      `curl $(sed -n 1p <<EOF`,
+      'https://example.com/',
+      'case x in',
+      'EOF',
+      `) -U user:${SECRET}`,
+    ].join(String.fromCharCode(10));
+    const comment = [
+      'curl $(# ; case x in',
+      `) -U user:${SECRET}`,
+    ].join(String.fromCharCode(10));
+    expect(asText(heredoc)).not.toContain(SECRET);
+    expect(asText(comment)).not.toContain(SECRET);
+  });
+
+  it('recognizes function declarations when restoring parenthesis state', () => {
+    const input = `bash -c 'command $(f() { case x in x) :;; esac; }; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
   it('keeps literal backslash-n in multiline heredoc delimiters and bodies', () => {
     const slash = String.fromCharCode(92);
     const input = [
