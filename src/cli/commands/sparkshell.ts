@@ -38,9 +38,12 @@ export interface SparkshellResult {
   stderr: string;
 }
 
-type Parsed = { command: string[]; model: string; maxBytes: number } | { usage: string };
+type Parsed = { command: string[]; model: string; maxBytes: number } | { usage: string } | { help: true };
 
-/** Options come before the command; `--` before the command is optional. */
+/**
+ * Options come before the command; `--` before the command is optional. `--help` or `-h` before the command asks for the usage;
+ * after the command they belong to the command.
+ */
 function parseArgs(args: readonly string[]): Parsed {
   let model = DEFAULT_MODEL;
   let maxBytes = DEFAULT_MAX_BYTES;
@@ -51,6 +54,7 @@ function parseArgs(args: readonly string[]): Parsed {
       i++;
       break;
     }
+    if (arg === '--help' || arg === '-h') return { help: true };
     if (arg !== '--model' && arg !== '--max-bytes') {
       if (arg.startsWith('-')) return { usage: `omc sparkshell: unknown option ${arg}` };
       break;
@@ -236,8 +240,9 @@ function failure(code: number, message: string): SparkshellResult {
 }
 
 export async function runSparkshell(args: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<SparkshellResult> {
-  if (env.OMC_SPARKSHELL !== '1') return failure(2, 'omc sparkshell is off: set OMC_SPARKSHELL=1 to run it');
   const parsed = parseArgs(args);
+  if ('help' in parsed) return { code: 0, stdout: `${SPARKSHELL_USAGE}\n`, stderr: '' };
+  if (env.OMC_SPARKSHELL !== '1') return failure(2, 'omc sparkshell is off: set OMC_SPARKSHELL=1 to run it');
   if ('usage' in parsed) return failure(2, `${parsed.usage}\n${SPARKSHELL_USAGE}`);
 
   const outcome = await runCommand(parsed.command, parsed.maxBytes, env);

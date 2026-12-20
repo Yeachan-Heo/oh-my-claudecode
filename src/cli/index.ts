@@ -273,6 +273,7 @@ program
 program
   .command('sparkshell [args...]')
   .description('Run a command and print a short model summary of its output (needs OMC_SPARKSHELL=1)')
+  .helpOption(false)
   .allowUnknownOption()
   .addHelpText('after', `\n${SPARKSHELL_USAGE}`)
   .action(async (args: string[]) => {
