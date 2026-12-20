@@ -552,11 +552,21 @@ export function isActiveModeRunning(directory: string): boolean {
  */
 const REFERENCE_READ_TOOLS = new Set(['Read', 'Grep', 'Glob']);
 
+// A Glob pattern (and a Grep glob filter) is joined to the folder, so an absolute pattern or a `..` segment can reach
+// outside the clone.
+function isContainedPattern(pattern: unknown): boolean {
+  if (pattern === undefined) return true;
+  if (typeof pattern !== 'string') return false;
+  return !path.posix.isAbsolute(pattern) && !path.win32.isAbsolute(pattern) && !pattern.split(/[\\/]+/).includes('..');
+}
+
 // Read, Grep and Glob inside a repository reference clone (OMC_REFERENCES=1) are allowed. The host only sends this
 // request when it would ask, and its deny rules still win; writes are never granted here.
 function referenceReadDecision(toolName: string, input: PermissionRequestInput): HookOutput {
   const target = toolName === 'Read' ? input.tool_input.file_path : input.tool_input.path;
-  if (typeof target === 'string' && isInsideReferenceClone(target, input.cwd)) {
+  const pattern = toolName === 'Glob' ? input.tool_input.pattern : input.tool_input.glob;
+  const patternContained = toolName === 'Glob' ? typeof pattern === 'string' && isContainedPattern(pattern) : isContainedPattern(pattern);
+  if (typeof target === 'string' && patternContained && isInsideReferenceClone(target, input.cwd)) {
     return {
       continue: true,
       hookSpecificOutput: {
