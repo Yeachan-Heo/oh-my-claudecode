@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global process, Buffer, URL, AbortController, setTimeout, clearTimeout, setInterval, clearInterval */
 // Local loopback proxy for an Anthropic-compatible provider, and the command that controls it.
 //
 //   provider-proxy.mjs start  [options]   start the shared background server (idempotent)
@@ -10,7 +11,8 @@
 // with the provider key that only the server holds, retries throttling (429) and 5xx answers
 // before the client sees them, and streams every other answer without buffering. With the account
 // pool enabled in the profile, the key is that of the account chosen for the session, and an
-// exhausted pool answers locally (see "Account pool" in docs/PROVIDER-WORKERS.md).
+// exhausted pool answers locally (see "Account pool" in docs/PROVIDER-WORKERS.md). A profile model whose
+// wireApi is chat-completions or responses gets its requests and answers translated (lib/wire.cjs).
 //
 // Options (command line wins over OMC_PROVIDER_PROXY_<NAME> environment variables, which win
 // over the profile selected with --profile, which wins over the defaults below):
@@ -44,7 +46,7 @@
 // Exit codes: 0 ok; 1 failure (not ready, port in use, not running for status); 2 bad
 // configuration or usage; 3 no usable key, or a start already in progress.
 
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync,
@@ -55,23 +57,33 @@ import https from 'node:https';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { pipeline } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
 const require = createRequire(import.meta.url);
 const { mask } = require('./lib/redact.cjs');
-const { ProfileError, accountsOf, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
+const { ProfileError, accountsOf, isKeyless, isPrivateNetworkHost, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
 const proxyState = require('./lib/proxy-state.cjs');
+const vision = require('./lib/vision.cjs');
+const clawrouter = require('./lib/clawrouter.cjs');
 const accountsLib = require('./lib/accounts.cjs');
+const { obtainKey, keySourcesOf } = require('./lib/key-source.cjs');
 const { responseClass } = require('./lib/failure-class.cjs');
 const { FAILURE_CLASSES, ACCOUNT_REASONS } = require('./lib/vocab.cjs');
+const wire = require('./lib/wire.cjs');
+const routerLib = require('./lib/router.cjs');
 const { hasThinkingBlock, mapModel, parseBody, replaceModel } = require('./lib/fallback-route.cjs');
+const { SETTINGS_FILE, parseTimeoutMs, readVisionSettings } = vision;
 
 const SELF = fileURLToPath(import.meta.url);
 
 // Fixed unprivileged port: long-lived clients cache the proxy URL, so it must survive restarts.
 const DEFAULT_PORT = 33177;
 const MIB = 1024 * 1024;
+// Ping interval of a translated stream, and the number of client sessions whose tool id tables are kept.
+const PING_INTERVAL_MS = 1000;
+const MAX_TOOL_SESSIONS = 256;
 
 // name: [flag, environment suffix, minimum, maximum]; defaults in DEFAULTS.
 const INT_OPTIONS = {
@@ -89,6 +101,7 @@ const INT_OPTIONS = {
   responseHeaderTimeoutMs: ['--response-header-timeout-ms', 'RESPONSE_HEADER_TIMEOUT_MS', 1, 2 ** 31],
   stopGraceMs: ['--stop-grace-ms', 'STOP_GRACE_MS', 0, 2 ** 31],
   logMaxBytes: ['--log-max-bytes', 'LOG_MAX_BYTES', 1, 2 ** 40],
+  visionTimeoutMs: ['--vision-timeout', 'VISION_TIMEOUT', 1, 2 ** 31],
 };
 
 const DEFAULTS = Object.freeze({
@@ -106,6 +119,7 @@ const DEFAULTS = Object.freeze({
   responseHeaderTimeoutMs: 300000,
   stopGraceMs: 2000,
   logMaxBytes: 8 * MIB,
+  visionTimeoutMs: 30000,
 });
 
 const STRING_FLAGS = {
@@ -119,11 +133,12 @@ const STRING_FLAGS = {
   '--client-token-file': 'clientTokenFile',
   '--profiles-file': 'profilesFile',
   '--record-headers-file': 'recordHeadersFile',
+  '--timeout': 'timeout',
+  '--model': 'model',
 };
 const BOOLEAN_FLAGS = { '--no-host-check': 'noHostCheck', '--json': 'json' };
 const ENV_PREFIX = 'OMC_PROVIDER_PROXY_';
 
-const KEY_COMMAND_TIMEOUT_MS = 10000;
 const START_WAIT_MS = 15000;
 const START_POLL_MS = 200;
 const LOCK_WAIT_MS = 5000;
@@ -158,7 +173,7 @@ function connectionTokens(value) {
 }
 
 // Headers for the upstream request: client headers minus the dropped ones, the upstream Host,
-// the real key as Authorization (and as x-api-key only when the client used that header).
+// the real key as Authorization (and as x-api-key only when the client used that header). Without a key (apiKey none) no credential is sent.
 export function buildUpstreamHeaders(clientHeaders, upstreamHost, key, bodyLength, method) {
   const named = new Set(connectionTokens(clientHeaders.connection));
   const out = {};
@@ -168,8 +183,10 @@ export function buildUpstreamHeaders(clientHeaders, upstreamHost, key, bodyLengt
     out[lower] = value;
   }
   out.host = upstreamHost;
-  out.authorization = `Bearer ${key}`;
-  if (Object.keys(clientHeaders).some((name) => name.toLowerCase() === 'x-api-key')) out['x-api-key'] = key;
+  if (key) {
+    out.authorization = `Bearer ${key}`;
+    if (Object.keys(clientHeaders).some((name) => name.toLowerCase() === 'x-api-key')) out['x-api-key'] = key;
+  }
   if (bodyLength > 0 || ['POST', 'PUT', 'PATCH'].includes(method)) out['content-length'] = String(bodyLength);
   return out;
 }
@@ -183,6 +200,26 @@ function keptHeaders(rawHeaders) {
     if (!['content-encoding', 'content-length'].includes(flat[i].toLowerCase())) out.push(flat[i], flat[i + 1]);
   }
   return out;
+}
+
+// Value of the session affinity header: the first 16 hex characters of sha256 of the Claude Code session id, so the provider's router
+// keeps one session on one backend without seeing the id. The idea comes from crush (BSL); this code is our own.
+function sessionAffinityValue(sessionId) {
+  return createHash('sha256').update(sessionId).digest('hex').slice(0, 16);
+}
+
+// The profile's extraBody merged into a /v1/messages request body. Other requests, and bodies that are not a JSON object, pass unchanged.
+function withExtraBody(method, pathOnly, payload, extra) {
+  if (method !== 'POST' || pathOnly !== '/v1/messages' || Object.keys(extra).length === 0) return payload;
+  let parsed;
+  try {
+    parsed = JSON.parse(payload.toString('utf8'));
+  } catch {
+    return payload;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return payload;
+  return Buffer.from(JSON.stringify({ ...parsed, ...extra }));
+
 }
 
 // Flat [name, value, ...] list of provider response headers without hop-by-hop headers.
@@ -282,9 +319,9 @@ export function redactText(text, secrets = []) {
 
 const isLoopbackHostname = (hostname) => LOOPBACK_HOSTS.includes(hostname) || hostname === '::1';
 
-// Parsed upstream URL. https is required, except http on a loopback host. A URL from the
-// environment must be loopback so a stray exported variable cannot redirect the real key.
-export function parseUpstream(value, { fromEnv = false } = {}) {
+// Parsed upstream URL. https is required, except http on a loopback host, or on a private network host when no key is sent (noKey).
+// A URL from the environment must be loopback so a stray exported variable cannot redirect the real key.
+export function parseUpstream(value, { fromEnv = false, noKey = false } = {}) {
   let url;
   try {
     url = new URL(String(value).trim());
@@ -294,8 +331,9 @@ export function parseUpstream(value, { fromEnv = false } = {}) {
   if (url.username || url.password) throw new OptionError('upstream must not contain credentials');
   if (url.search || url.hash) throw new OptionError('upstream must not contain a query or a fragment');
   const loopback = isLoopbackHostname(url.hostname);
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) {
-    throw new OptionError('upstream must use https (http is allowed only for a loopback host)');
+  const plainOk = loopback || (noKey && isPrivateNetworkHost(url.hostname));
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && plainOk)) {
+    throw new OptionError('upstream must use https (http is allowed only for a loopback host, or for a private network host without a key)');
   }
   if (fromEnv && !loopback) throw new OptionError('an upstream given through the environment must be a loopback address');
   const basePath = url.pathname.replace(/\/+$/, '');
@@ -375,6 +413,7 @@ function resolveOptions(parsed, env) {
     responseHeaderTimeoutMs: profileProxy.responseHeaderTimeoutMs,
     stopGraceMs: profileProxy.stopGraceMs,
     logMaxBytes: profileProxy.logMaxBytes,
+    visionTimeoutMs: profile ? profile.vision.timeoutMs : undefined,
   };
   for (const [name, [flag, suffix, min, max]] of Object.entries(INT_OPTIONS)) {
     const raw = parsed.flags[name] ?? nonEmpty(env[ENV_PREFIX + suffix]);
@@ -383,14 +422,18 @@ function resolveOptions(parsed, env) {
   }
   if (opts.retryMaxDelayMs < opts.retryBaseDelayMs) opts.retryMaxDelayMs = opts.retryBaseDelayMs;
 
+  // No key is sent when the profile is keyless (apiKey none) and no key source is given on the command line or in the environment.
+  const keyOverride = [parsed.flags.apiKeyCommand, parsed.flags.apiKeyFile, parsed.flags.apiKeyEnv, env[`${ENV_PREFIX}API_KEY_COMMAND`], env[`${ENV_PREFIX}API_KEY_FILE`], env[`${ENV_PREFIX}API_KEY_ENV`]].some(nonEmpty);
+  const noKey = Boolean(profile) && isKeyless(profile) && !keyOverride;
+
   // Upstream: command line, then the environment (loopback only), then the profile.
   const testUpstream = nonEmpty(env[`${ENV_PREFIX}TEST_UPSTREAM`]);
   const envUpstream = nonEmpty(env[`${ENV_PREFIX}UPSTREAM`]);
   let upstream;
-  if (nonEmpty(parsed.flags.upstream)) upstream = parseUpstream(parsed.flags.upstream);
+  if (nonEmpty(parsed.flags.upstream)) upstream = parseUpstream(parsed.flags.upstream, { noKey });
   else if (testUpstream) upstream = parseUpstream(testUpstream, { fromEnv: true });
   else if (envUpstream) upstream = parseUpstream(envUpstream, { fromEnv: true });
-  else if (profile) upstream = parseUpstream(profile.baseUrl);
+  else if (profile) upstream = parseUpstream(profile.baseUrl, { noKey });
   else throw new OptionError('no upstream: use --upstream, OMC_PROVIDER_PROXY_UPSTREAM or --profile');
   opts.upstream = upstream;
 
@@ -401,6 +444,7 @@ function resolveOptions(parsed, env) {
     command: nonEmpty(parsed.flags.apiKeyCommand) ?? nonEmpty(env[`${ENV_PREFIX}API_KEY_COMMAND`]) ?? fromProfile.command ?? null,
     file: nonEmpty(parsed.flags.apiKeyFile) ?? nonEmpty(env[`${ENV_PREFIX}API_KEY_FILE`]) ?? fromProfile.file ?? null,
     env: nonEmpty(parsed.flags.apiKeyEnv) ?? nonEmpty(env[`${ENV_PREFIX}API_KEY_ENV`]) ?? fromProfile.env ?? null,
+    none: noKey,
   };
 
   let patterns = parsed.patterns;
@@ -430,57 +474,10 @@ function resolveOptions(parsed, env) {
   opts.clientTokenFile = nonEmpty(parsed.flags.clientTokenFile);
   const recordHeaders = nonEmpty(parsed.flags.recordHeadersFile) ?? nonEmpty(env[`${ENV_PREFIX}RECORD_HEADERS_FILE`]);
   opts.recordHeadersFile = recordHeaders ? resolve(expandHome(recordHeaders)) : null;
-  if (opts.pool && profile.accountPool.fallbackProfile) checkFallbackStateDir(profile, env);
+  if (opts.pool && profile.accountPool.fallbackProfile) opts.fallbackProfile = checkFallbackStateDir(profile, env);
   return opts;
 }
 
-// --- key sources -------------------------------------------------------------------------------
-
-function cleanKey(text) {
-  const key = String(text ?? '').trim();
-  if (!key) return { error: 'is empty' };
-  if (/[\s\u0000-\u001f\u007f]/.test(key)) return { error: 'contains whitespace or control characters' };
-  return { key };
-}
-
-// First source that yields a non-empty key wins. Failure messages name the source, never the key or its path.
-function obtainKey(sources, env) {
-  const failures = [];
-  if (sources.command) {
-    const run = spawnSync(expandHome(sources.command), [], {
-      stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', timeout: KEY_COMMAND_TIMEOUT_MS, env,
-    });
-    if (run.error || run.status !== 0) {
-      failures.push(`key command ${run.error && run.error.code === 'ETIMEDOUT' ? 'timed out' : 'failed'}`);
-    } else {
-      const result = cleanKey(run.stdout);
-      if (result.key) return { key: result.key };
-      failures.push(`key command output ${result.error}`);
-    }
-  }
-  if (sources.file) {
-    let content = null;
-    try {
-      content = readFileSync(expandHome(sources.file), 'utf8');
-    } catch {
-      failures.push('key file cannot be read');
-    }
-    if (content !== null) {
-      const result = cleanKey(content);
-      if (result.key) return { key: result.key };
-      failures.push(`key file ${result.error}`);
-    }
-  }
-  if (sources.env) {
-    const result = cleanKey(env[sources.env]);
-    if (result.key) return { key: result.key };
-    failures.push(`key variable ${result.error === 'is empty' ? 'is not set or empty' : result.error}`);
-  }
-  if (failures.length === 0) failures.push('no key source is configured');
-  return { error: `no usable API key: ${failures.join('; ')}` };
-}
-
-const keySourcesOf = (key) => ({ command: key.command ?? null, file: key.file ?? null, env: key.env ?? null });
 
 // Keys of the accounts, read once from each account's source: { keys: Map(id -> key), failed: [{ id }] }.
 function readAccountKeys(accounts, env) {
@@ -730,6 +727,143 @@ function sendJson(res, status, body, headers = {}) {
 }
 
 const errorBody = (message) => ({ type: 'error', error: { type: 'proxy_error', message } });
+const wireErrorBody = (status, message) => ({ type: 'error', error: { type: status >= 500 ? 'api_error' : 'invalid_request_error', message } });
+
+// wire translation (profile models with wireApi other than anthropic) ------------------------------
+
+// The model entries of a profile as the wire translation reads them: the tiers and the extra models (lib/wire.cjs entriesOf).
+const routeModels = (profile) => ({ ...profile.models, extra: profile.extraModels });
+
+// The translation of one client request, or null when the request goes to the provider unchanged.
+function wireRoute(models, method, pathOnly, body, ids) {
+  if (method !== 'POST' || pathOnly !== '/v1/messages' || !wire.usesTranslation(models)) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(body.toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const wireApi = wire.wireApiFor(models, parsed.model);
+  if (wireApi === 'anthropic') return null;
+  const prepared = wire.prepareRequest(wireApi, parsed, ids);
+  return {
+    wireApi, path: prepared.path, body: Buffer.from(JSON.stringify(prepared.body)), model: parsed.model, stream: prepared.body.stream === true, ids,
+  };
+}
+
+// Whole body of a provider answer, or null when it is larger than limit or breaks off before its end.
+function collectBody(stream, limit) {
+  return new Promise((done) => {
+    const chunks = [];
+    let size = 0;
+    stream.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        stream.destroy();
+        done(null);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    stream.once('end', () => done(Buffer.concat(chunks)));
+    stream.once('error', () => done(null));
+    stream.once('close', () => {
+      if (!stream.complete) done(null);
+    });
+  });
+}
+
+// Sends a provider error answer in the Anthropic error envelope. The status and retry-after pass through; the text is decoded and redacted.
+function sendTranslatedError(res, upstreamRes, buffer, secrets) {
+  const text = decodeBody(buffer ?? Buffer.alloc(0), upstreamRes.headers['content-encoding']) ?? '';
+  const failure = wire.classifyUpstreamError(upstreamRes.statusCode, text);
+  failure.error.message = redactText(failure.error.message, secrets);
+  const retryAfter = upstreamRes.headers['retry-after'];
+  upstreamRes.destroy();
+  sendJson(res, failure.status, { type: 'error', error: failure.error }, retryAfter ? { 'retry-after': retryAfter } : {});
+}
+
+// Streams a translated answer event by event. A ping goes out after a second without output, and a full client
+// socket pauses the provider read until it drains.
+function streamTranslated(res, upstreamRes, translator) {
+  return new Promise((done) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+    let closed = false;
+    // The ping timer is armed on every write, so a ping is due PING_INTERVAL_MS after the last output (a fixed interval
+    // would fire before that whenever the first output comes late in its period).
+    let pingTimer = null;
+    const armPing = () => {
+      clearTimeout(pingTimer);
+      pingTimer = setTimeout(() => write(wire.PING_FRAME), PING_INTERVAL_MS);
+    };
+    const write = (text) => {
+      if (!text || closed) return;
+      armPing();
+      if (!res.write(text)) {
+        upstreamRes.pause();
+        res.once('drain', () => upstreamRes.resume());
+      }
+    };
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      clearTimeout(pingTimer);
+      res.end();
+      done();
+    };
+    const decoder = new StringDecoder('utf8');
+    write(translator.start());
+    upstreamRes.on('data', (chunk) => write(translator.push(decoder.write(chunk))));
+    upstreamRes.once('end', () => {
+      write(translator.end(decoder.end()));
+      close();
+    });
+    upstreamRes.once('error', () => {
+      write(translator.fail('upstream stream failed'));
+      close();
+    });
+    upstreamRes.once('close', () => {
+      if (!upstreamRes.complete) {
+        write(translator.fail('upstream stream ended early'));
+        close();
+      }
+    });
+    res.once('close', () => {
+      upstreamRes.destroy();
+      close();
+    });
+  });
+}
+
+// Answers a provider response to a translated request that is not retried.
+async function answerTranslated(res, upstreamRes, route, opts, secrets) {
+  const code = upstreamRes.statusCode;
+  if (code < 200 || code > 299) {
+    sendTranslatedError(res, upstreamRes, await collectBody(upstreamRes, opts.maxBufferedBodyBytes), secrets);
+    return;
+  }
+  // A translated request asks for an unencoded answer. A stream is read as text, so an encoded one is refused.
+  if (route.stream) {
+    if (connectionTokens(upstreamRes.headers['content-encoding']).some((token) => token !== 'identity')) {
+      upstreamRes.destroy();
+      sendJson(res, 502, wireErrorBody(502, 'upstream stream is encoded'));
+      return;
+    }
+    await streamTranslated(res, upstreamRes, wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids }));
+    return;
+  }
+  const buffer = await collectBody(upstreamRes, opts.maxBufferedBodyBytes);
+  try {
+    if (buffer === null) throw new wire.WireError('upstream answer is too large or broke off', 502);
+    const text = decodeBody(buffer, upstreamRes.headers['content-encoding']);
+    if (text === null) throw new wire.WireError('upstream answer could not be decoded', 502);
+    sendJson(res, 200, wire.toAnthropicResponse(route.wireApi, JSON.parse(text), route.model, route.ids));
+  } catch (error) {
+    const message = error instanceof wire.WireError ? error.message : 'upstream answer could not be translated';
+    sendJson(res, 502, wireErrorBody(502, message));
+  }
+}
 
 function sameToken(given, expected) {
   const a = createHash('sha256').update(String(given)).digest();
@@ -781,6 +915,8 @@ function attemptOnce(ctx, headers, body, signal) {
     signal.addEventListener('abort', onAbort, { once: true });
     const tls = upstream.url.protocol === 'https:';
     const transport = tls ? https : http;
+    // The affinity header is set per attempt; its value is derived from the session id only.
+    const sent = ctx.sessionAffinityHeader && ctx.sessionId ? { ...headers, [ctx.sessionAffinityHeader]: sessionAffinityValue(ctx.sessionId) } : headers;
     try {
       req = transport.request({
         protocol: upstream.url.protocol,
@@ -788,7 +924,7 @@ function attemptOnce(ctx, headers, body, signal) {
         port: upstream.url.port || (tls ? 443 : 80),
         path: ctx.path,
         method: ctx.method,
-        headers,
+        headers: sent,
         agent: false,
       }, (res) => {
         clear();
@@ -867,6 +1003,39 @@ function forward(res, upstreamRes, heldChunks, complete) {
   });
 }
 
+// Answers a success of a routed request. The model the provider named is replaced by the virtual id the client asked for
+// (see lib/router.cjs). An uncompressed event stream is rewritten as it passes; other answers are read whole, decoded and sent
+// again, and an answer whose text cannot be rewritten is sent as it came.
+function forwardRouted(res, upstreamRes, virtualModel, maxBytes) {
+  const statusCode = upstreamRes.statusCode;
+  if (String(upstreamRes.headers['content-type'] ?? '').startsWith('text/event-stream') && !upstreamRes.headers['content-encoding']) {
+    return new Promise((done) => {
+      res.writeHead(statusCode, upstreamRes.statusMessage, filterResponseHeaders(upstreamRes.rawHeaders));
+      res.flushHeaders();
+      pipeline(upstreamRes, new routerLib.FirstEventRewriter(virtualModel), res, () => done());
+    });
+  }
+  return collectBody(upstreamRes, maxBytes).then((buffer) => {
+    if (buffer === null) {
+      sendJson(res, 502, errorBody('upstream answer is too large or broke off'));
+      return;
+    }
+    const decoded = decodeBody(buffer, upstreamRes.headers['content-encoding']);
+    const isStream = String(upstreamRes.headers['content-type'] ?? '').startsWith('text/event-stream');
+    const rewritten = decoded === null ? null : (isStream
+      ? routerLib.rewriteFirstEvent(decoded, virtualModel)
+      : routerLib.rewriteJsonModel(decoded, virtualModel));
+    if (rewritten === null) {
+      res.writeHead(statusCode, upstreamRes.statusMessage, filterResponseHeaders(upstreamRes.rawHeaders));
+      res.end(buffer);
+      return;
+    }
+    const out = Buffer.from(rewritten, 'utf8');
+    res.writeHead(statusCode, upstreamRes.statusMessage, [...keptHeaders(upstreamRes.rawHeaders), 'content-length', String(out.length)]);
+    res.end(out);
+  });
+}
+
 // auth: { key } for a single key source, or { pool, env } for the account pool (opts.pool).
 function startServer(opts, auth, clientToken, onReady) {
   const { stateDir } = opts;
@@ -876,6 +1045,11 @@ function startServer(opts, auth, clientToken, onReady) {
   // Every text the log may print is redacted against the keys of the pools in use and the client token.
   const secretsOf = () => (pool ? [...pool.secrets, ...(fallback ? fallback.pool.secrets : [])] : [key, clientToken]);
   const logger = createLogger(stateDir, opts.logMaxBytes, secretsOf);
+  // The router of the profile (router.enabled): answers the model of a virtual model request, see lib/router.cjs.
+  const router = opts.routerModule ? routerLib.createRouter({
+    stateDir, mod: opts.routerModule, virtualModels: opts.profile.router.virtualModels, timeoutMs: opts.profile.router.timeoutMs,
+    models: opts.profile.models, logger,
+  }) : null;
   // Pool: all accounts share one global limit (per-account limit times the accounts) and each account has its own limit.
   const gate = createGate(pool ? () => perAccount * Math.max(1, pool.accountCount()) : opts.maxConcurrency);
   // One gate per account of a pool, `limitPerAccount` requests at a time.
@@ -891,18 +1065,23 @@ function startServer(opts, auth, clientToken, onReady) {
     };
   };
   // The routes a pool request can take: the profile's own pool and, when set, the fallback profile's pool with its upstream.
-  const mainRoute = pool ? { pool, gateOf: accountGateOf(perAccount), upstream: opts.upstream, env } : null;
+  const mainRoute = pool ? { pool, gateOf: accountGateOf(perAccount), upstream: opts.upstream, env, models: routeModels(opts.profile) } : null;
   const fallbackRoute = fallback ? {
     pool: fallback.pool,
     gateOf: accountGateOf(fallback.profile.accountPool.maxConcurrencyPerAccount),
     upstream: fallback.upstream,
     env: fallback.env,
+    models: routeModels(fallback.profile),
     name: fallback.profile.name,
+    models: fallback.profile.models,
+    extraHeaders: fallback.profile.extraHeaders,
+    extraBody: fallback.profile.extraBody,
+    sessionAffinityHeader: fallback.profile.sessionAffinityHeader,
   } : null;
   // Sessions whose requests currently go to the fallback profile: the journal gets one row when a session starts going there.
   const onFallback = new Set();
   if (pool) pool.setLog((line) => logger.line(line));
-  const counters = { total_requests: 0, retry_attempts: 0, retry_successes: 0, rate_limit_429: 0, rotations: 0 };
+  const counters = { total_requests: 0, retry_attempts: 0, retry_successes: 0, rate_limit_429: 0, rotations: 0, routes: 0 };
   const startedAt = new Date();
   let port = 0;
   let inflight = 0;
@@ -920,6 +1099,7 @@ function startServer(opts, auth, clientToken, onReady) {
     retry_successes: counters.retry_successes,
     rate_limit_429: counters.rate_limit_429,
     rotations: counters.rotations,
+    routes: counters.routes,
   });
   const writeCounters = () => {
     try {
@@ -932,6 +1112,8 @@ function startServer(opts, auth, clientToken, onReady) {
     status: 'ok',
     port,
     upstream: opts.upstream.target,
+    translation: translationOf(opts),
+    values: valuesOf(opts),
     limit,
     active: gate.active,
     queued: gate.queued,
@@ -941,6 +1123,7 @@ function startServer(opts, auth, clientToken, onReady) {
     retry_successes: counters.retry_successes,
     rate_limit_429: counters.rate_limit_429,
     rotations: counters.rotations,
+    routes: counters.routes,
   });
 
   function clearIdle() {
@@ -955,6 +1138,24 @@ function startServer(opts, auth, clientToken, onReady) {
       else armIdle();
     }, opts.idleTimeoutSeconds * 1000);
   }
+
+  // Tool id tables, one per Claude Code session (header x-claude-code-session-id), kept for MAX_TOOL_SESSIONS sessions.
+  const toolSessions = new Map();
+  const toolIdsFor = (headers) => {
+    const session = String(headers['x-claude-code-session-id'] ?? '');
+    let ids = toolSessions.get(session);
+    if (ids === undefined) {
+      if (toolSessions.size >= MAX_TOOL_SESSIONS) toolSessions.delete(toolSessions.keys().next().value);
+      ids = new wire.ToolIds();
+      toolSessions.set(session, ids);
+    }
+    return ids;
+  };
+  const models = opts.profile ? routeModels(opts.profile) : null;
+  const extraBody = opts.profile ? opts.profile.extraBody : {};
+  const extraHeaders = opts.profile ? opts.profile.extraHeaders : {};
+  // ClawRouter identity headers from the client's agent and session ids; only with quota.adapter clawrouter-usage.
+  const routerHeaders = (clientHeaders) => (opts.profile && opts.profile.quota.adapter === 'clawrouter-usage' ? clawrouter.identityHeaders(clientHeaders) : {});
 
   const allowedHosts = () => new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
 
@@ -1021,23 +1222,84 @@ function startServer(opts, auth, clientToken, onReady) {
       })();
       // Per-request context: the path and method must travel with this request alone, because a
       // retry resumes after a sleep while other requests run through the same handler.
-      const ctx = { upstream: opts.upstream, opts, path: opts.upstream.basePath + target, method: req.method, target };
+      const pathOnly = target.split('?')[0];
+      if (pathOnly === '/v1/messages/count_tokens' && wire.usesTranslation(models)) {
+        status = 404;
+        sendJson(res, 404, { type: 'error', error: { type: 'not_found_error', message: 'count_tokens is not available through this provider' } });
+        return;
+      }
+      // The router goes first: the model it names decides the account route and the wire translation below.
+      let clientBody = body.body;
+      let virtualModel = null;
+      if (router) {
+        let routed = null;
+        try {
+          routed = await router.route(body.body, {
+            method: req.method, pathOnly, session: req.headers['x-claude-code-session-id'], agentId: req.headers['x-claude-code-agent-id'],
+          });
+        } catch (error) {
+          logger.line(`route refused: ${error.code ?? 'error'}`);
+          status = 502;
+          sendJson(res, 502, wireErrorBody(502, 'the request could not be routed'));
+          return;
+        }
+        if (routed) {
+          clientBody = routed.body;
+          virtualModel = routed.from;
+          counters.routes++;
+        }
+      }
+      // Image turns (router.visionModel or OMC_PROVIDER_VISION=1): the turn goes to the vision model, see lib/vision.cjs.
+      if (opts.profile && opts.profile.router.visionModel) {
+        let turn = null;
+        try {
+          turn = await vision.prepareTurn(clientBody, opts.profile, { env, stateDir: opts.stateDir, fallbackTimeoutMs: opts.visionTimeoutMs });
+        } catch (error) {
+          if (!(error instanceof vision.VisionError)) throw error;
+          logger.line(`vision refused: status=${error.status}`);
+          status = error.status;
+          sendJson(res, error.status, wireErrorBody(error.status, error.message));
+          return;
+        }
+        if (turn !== null) {
+          clientBody = turn.body;
+          if (virtualModel === null) virtualModel = turn.virtualModel;
+        }
+      }
+      let route = null;
+      try {
+        route = wireRoute(models, req.method, pathOnly, clientBody, toolIdsFor(req.headers));
+      } catch (error) {
+        if (!(error instanceof wire.WireError)) throw error;
+        status = error.status;
+        sendJson(res, error.status, wireErrorBody(error.status, error.message));
+        return;
+      }
+      if (route && virtualModel !== null) route.model = virtualModel;
+      const payload = withExtraBody(req.method, pathOnly, route ? route.body : clientBody, extraBody);
+      const sessionId = String(req.headers['x-claude-code-session-id'] ?? '');
+      const ctx = {
+        upstream: opts.upstream, opts, path: opts.upstream.basePath + (route ? route.path : target), method: req.method, target,
+        sessionAffinityHeader: opts.profile ? opts.profile.sessionAffinityHeader : null, sessionId, extraHeaders,
+      };
       if (pool) {
         const outcome = await poolRequest({
-          req, res, body: body.body, ctx, abort, session: accountsLib.sessionName(req.headers['x-claude-code-session-id']), route: mainRoute,
-          agent: req.headers['x-claude-code-agent-id'],
+          req, res, body: payload, source: clientBody, xlate: route, route: mainRoute, ctx, abort, session: accountsLib.sessionName(req.headers['x-claude-code-session-id']),
+          agent: req.headers['x-claude-code-agent-id'], virtualModel,
         });
         status = outcome.status;
         attempts = outcome.attempts;
         return;
       }
-      const headers = buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, body.body.length, req.method);
+      const headers = { ...buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, payload.length, req.method), ...extraHeaders, ...routerHeaders(req.headers) };
+      // A translated or routed answer is read and rewritten here, so the provider is asked for an uncompressed answer.
+      if (route || virtualModel !== null) headers['accept-encoding'] = 'identity';
 
       let retries = 0;
       let wasRetried = false;
       for (;;) {
         attempts++;
-        const result = await attemptOnce(ctx, headers, body.body, abort.signal);
+        const result = await attemptOnce(ctx, headers, payload, abort.signal);
         if (result.aborted) return;
 
         let held = null;
@@ -1052,11 +1314,13 @@ function startServer(opts, auth, clientToken, onReady) {
           if (code !== 429 && !(code >= 500 && code <= 599)) {
             status = code;
             if (wasRetried) counters.retry_successes++;
-            await forward(res, upstreamRes, [], false);
+            if (route) await answerTranslated(res, upstreamRes, route, opts, secretsOf());
+            else if (virtualModel !== null) await forwardRouted(res, upstreamRes, virtualModel, opts.maxBufferedBodyBytes);
+            else await forward(res, upstreamRes, [], false);
             return;
           }
           heldStatus = code;
-          const read = await readHeld(upstreamRes, opts.heldBodyCapBytes, opts.responseHeaderTimeoutMs);
+          const read = await readHeld(upstreamRes, route ? opts.maxBufferedBodyBytes : opts.heldBodyCapBytes, opts.responseHeaderTimeoutMs);
           if (abort.signal.aborted) {
             upstreamRes.destroy();
             return;
@@ -1087,7 +1351,8 @@ function startServer(opts, auth, clientToken, onReady) {
         const exhausted = opts.retryMaxAttempts !== 0 && retries >= opts.retryMaxAttempts;
         if (permanent || exhausted) {
           status = heldStatus;
-          if (held) await forward(res, held.upstreamRes, held.chunks, held.complete);
+          if (held && route) sendTranslatedError(res, held.upstreamRes, heldBuffer, secretsOf());
+          else if (held) await forward(res, held.upstreamRes, held.chunks, held.complete);
           else sendJson(res, heldStatus, errorBody(timedOut ? 'upstream timed out' : 'upstream unavailable'));
           return;
         }
@@ -1127,9 +1392,11 @@ function startServer(opts, auth, clientToken, onReady) {
 
   // One request to the provider with the key of `account`. Answers 2xx and 3xx are forwarded here, while the account slot
   // is held. Every other answer is read up to heldBodyCapBytes and classified (responseClass); the caller decides.
-  async function oneAttempt({ req, res, body, ctx, abort, key, account, session, pool, env }) {
+  async function oneAttempt({ req, res, body, xlate, ctx, abort, key, account, session, pool, env, virtualModel = null }) {
     const { opts: options } = ctx;
-    const headers = buildUpstreamHeaders(req.headers, ctx.upstream.url.host, key, body.length, req.method);
+    const headers = { ...buildUpstreamHeaders(req.headers, ctx.upstream.url.host, key, body.length, req.method), ...ctx.extraHeaders, ...routerHeaders(req.headers) };
+    // A translated or routed answer is read and rewritten here, so the provider is asked for an uncompressed answer.
+    if (xlate || virtualModel !== null) headers['accept-encoding'] = 'identity';
     const result = await attemptOnce(ctx, headers, body, abort.signal);
     if (result.aborted) return { kind: 'aborted' };
     if (!result.res) {
@@ -1144,12 +1411,15 @@ function startServer(opts, auth, clientToken, onReady) {
       recordAnswer(options.recordHeadersFile, secretsOf(), logger, req.headers, code, upstreamRes.headers);
     }
     if (code >= 200 && code < 400) {
-      accountsLib.markSuccess(pool.view(), env, { session, account, now: Date.now() });
-      await forward(res, upstreamRes, [], false);
+      const usage = accountsLib.usageFromHeaders(upstreamRes.headers);
+      accountsLib.markSuccess(pool.view(), env, { session, account, usedPercent: usage.usedPercent, resetAt: usage.resetAt, now: Date.now() });
+      if (xlate) await answerTranslated(res, upstreamRes, xlate, options, secretsOf());
+      else if (virtualModel !== null) await forwardRouted(res, upstreamRes, virtualModel, options.maxBufferedBodyBytes);
+      else await forward(res, upstreamRes, [], false);
       return { kind: 'success', status: code };
     }
     if (code === 429) counters.rate_limit_429 += 1;
-    const read = await readHeld(upstreamRes, options.heldBodyCapBytes, options.responseHeaderTimeoutMs);
+    const read = await readHeld(upstreamRes, xlate ? options.maxBufferedBodyBytes : options.heldBodyCapBytes, options.responseHeaderTimeoutMs);
     if (abort.signal.aborted) {
       upstreamRes.destroy();
       return { kind: 'aborted' };
@@ -1182,9 +1452,12 @@ function startServer(opts, auth, clientToken, onReady) {
     return { ...answer, kind: 'other' };
   }
 
-  // Sends a held answer (or the proxy's own error when the provider gave none) to the client.
-  async function forwardAnswer(res, answer) {
-    if (answer.held) {
+  // Sends a held answer (or the proxy's own error when the provider gave none) to the client. A translated route sends the held
+  // answer in the Anthropic error envelope.
+  async function forwardAnswer(res, answer, xlate) {
+    if (answer.held && xlate) {
+      sendTranslatedError(res, answer.held.upstreamRes, Buffer.concat(answer.held.chunks), secretsOf());
+    } else if (answer.held) {
       await forward(res, answer.held.upstreamRes, answer.held.chunks, answer.held.complete);
     } else {
       sendJson(res, answer.status, errorBody(answer.timedOut ? 'upstream timed out' : 'upstream unavailable'));
@@ -1193,8 +1466,8 @@ function startServer(opts, auth, clientToken, onReady) {
 
   // No free account: the last quota answer of the account whose bench ends first (the pinned account for a strict pin), with
   // retry-after counted from now. Without a kept answer a plain rate_limit_error. No provider request is made. Returns the
-  // status sent.
-  function answerExhausted(res, pick, pool, env) {
+  // status sent. `xlate` is the translation of the request, null when it goes to the provider unchanged.
+  function answerExhausted(res, pick, pool, env, xlate) {
     const seconds = retryAfterSecondsUntil(pick.resetAt, Date.now());
     const record = pick.account ? accountsLib.lastQuota(pool.view(), env, pick.account) : null;
     if (!record) {
@@ -1205,6 +1478,13 @@ function startServer(opts, auth, clientToken, onReady) {
       res.writeHead(429, { 'content-type': 'application/json', 'retry-after': String(seconds), 'content-length': Buffer.byteLength(text) });
       res.end(text);
       return 429;
+    }
+    if (xlate) {
+      // The kept answer is the provider's own; a translated request gets it in the Anthropic error envelope.
+      const failure = wire.classifyUpstreamError(record.status, record.body);
+      failure.error.message = redactText(failure.error.message, secretsOf());
+      sendJson(res, failure.status, { type: 'error', error: failure.error }, { 'retry-after': String(seconds) });
+      return failure.status;
     }
     const headers = [];
     for (let i = 0; i < record.headers.length; i += 2) {
@@ -1217,14 +1497,24 @@ function startServer(opts, auth, clientToken, onReady) {
     return record.status;
   }
 
-  function toFallback(pool, body, ctx, session) {
+  // The fallback request of an exhausted pool: the model is mapped to the fallback profile's, the body is translated when that model
+  // translates, and the request goes to the fallback upstream. `source` is the client's body before the translation and before any
+  // profile extraBody was merged, so the fallback profile adds only its own fields. Null when the fallback cannot take it.
+  function toFallback(pool, source, ctx, session, req) {
     if (!fallbackRoute) return null;
-    const doc = parseBody(body);
+    const doc = parseBody(source);
     if (doc === null || typeof doc.model !== 'string') return null;
     const model = mapModel(pool.view(), fallbackRoute.pool.view(), doc.model);
     if (model === null || hasThinkingBlock(doc)) return null;
-    const rewritten = replaceModel(body, model);
+    const rewritten = replaceModel(source, model);
     if (rewritten === null) return null;
+    let translated = null;
+    try {
+      translated = wireRoute(fallbackRoute.models, req.method, ctx.target.split('?')[0], rewritten, toolIdsFor(req.headers));
+    } catch (error) {
+      if (!(error instanceof wire.WireError)) throw error;
+      return null;
+    }
     const sessionKey = session ?? '';
     if (!onFallback.has(sessionKey)) {
       onFallback.add(sessionKey);
@@ -1238,8 +1528,12 @@ function startServer(opts, auth, clientToken, onReady) {
     }
     return {
       route: fallbackRoute,
-      ctx: { ...ctx, upstream: fallbackRoute.upstream, path: fallbackRoute.upstream.basePath + ctx.target },
-      body: rewritten,
+      xlate: translated,
+      ctx: {
+        ...ctx, upstream: fallbackRoute.upstream, path: fallbackRoute.upstream.basePath + (translated ? translated.path : ctx.target),
+        sessionAffinityHeader: fallbackRoute.sessionAffinityHeader, extraHeaders: fallbackRoute.extraHeaders,
+      },
+      body: withExtraBody(req.method, ctx.target.split('?')[0], translated ? translated.body : rewritten, fallbackRoute.extraBody),
     };
   }
 
@@ -1249,9 +1543,9 @@ function startServer(opts, auth, clientToken, onReady) {
   // with a reset) benches it and resends at once; throttle (429) retries on the account until the refusals bench it; forbidden
   // (403) is answered to the client and benches the account after three in a row; infra (5xx, transport failure) is retried
   // twice on the account, then once on the next account without a bench, then answered. When no account is free, the request
-  // goes to the fallback profile (allowFallback, which is false for a request already there) or gets the local answer. Resolves
-  // { status, attempts }.
-  async function poolRequest({ req, res, body, ctx, abort, session, agent, route, allowFallback = true }) {
+  // goes to the fallback profile (allowFallback, which is false for a request already there) or gets the local answer. `xlate` is
+  // the translation of the request (null when it goes to the provider unchanged). Resolves { status, attempts }.
+  async function poolRequest({ req, res, body, source, xlate, ctx, abort, session, agent, virtualModel = null, route, allowFallback = true }) {
     // env is the environment of the route: the fallback profile's own when the request is on the fallback route.
     const { pool, gateOf, env } = route;
     const tries = new Map(); // account -> attempts of this request by answer kind
@@ -1271,18 +1565,18 @@ function startServer(opts, auth, clientToken, onReady) {
       const pick = byRole?.ok ? byRole : accountsLib.select(pool.view(), env, { session, avoid, now: Date.now() });
       if (!pick.ok) {
         if (final) {
-          await forwardAnswer(res, final);
+          await forwardAnswer(res, final, xlate);
           return { status: final.status, attempts };
         }
         // Only an exhausted pool goes to the fallback profile. A strict pin (pinned_exhausted) never moves: it gets its own answer.
-        const via = allowFallback && pick.reason === 'exhausted' ? toFallback(pool, body, ctx, session) : null;
+        const via = allowFallback && pick.reason === 'exhausted' ? toFallback(pool, source, ctx, session, req) : null;
         if (via) {
           const nested = await poolRequest({
-            req, res, body: via.body, ctx: via.ctx, abort, session, agent, route: via.route, allowFallback: false,
+            req, res, body: via.body, source, xlate: via.xlate, ctx: via.ctx, abort, session, agent, virtualModel, route: via.route, allowFallback: false,
           });
           return { ...nested, attempts: attempts + nested.attempts };
         }
-        return { status: answerExhausted(res, pick, pool, env), attempts };
+        return { status: answerExhausted(res, pick, pool, env, xlate), attempts };
       }
       if (route === mainRoute) onFallback.delete(session ?? '');
       const account = pick.account;
@@ -1296,7 +1590,7 @@ function startServer(opts, auth, clientToken, onReady) {
       attempts += 1;
       let outcome;
       try {
-        outcome = await oneAttempt({ req, res, body, ctx, abort, key: pool.key(account), account, session, pool, env });
+        outcome = await oneAttempt({ req, res, body, xlate, ctx, abort, key: pool.key(account), account, session, pool, env, virtualModel });
       } finally {
         slot();
       }
@@ -1309,12 +1603,12 @@ function startServer(opts, auth, clientToken, onReady) {
         return { status: outcome.status, attempts };
       }
       if (outcome.kind === 'other') {
-        await forwardAnswer(res, outcome);
+        await forwardAnswer(res, outcome, xlate);
         return { status: outcome.status, attempts };
       }
       if (outcome.kind === 'forbidden') {
         accountsLib.refuse(pool.view(), env, { session, account, reason: 'forbidden', now });
-        await forwardAnswer(res, outcome);
+        await forwardAnswer(res, outcome, xlate);
         return { status: outcome.status, attempts };
       }
       // The held answer is dropped unless it is the one sent to the client (the final infra answer).
@@ -1364,7 +1658,7 @@ function startServer(opts, auth, clientToken, onReady) {
         avoid.push(account);
         continue;
       }
-      await forwardAnswer(res, final);
+      await forwardAnswer(res, final, xlate);
       return { status: final.status, attempts };
     }
   }
@@ -1466,9 +1760,10 @@ function openFallback(opts, env, token) {
   return { pool, profile, upstream: parseUpstream(profile.baseUrl), env: fallbackEnv };
 }
 
-// The environment of the fallback profile. The gateway's state directory, key file and base URL are the profile of the gateway's
-// own: the fallback profile reads its own stateDir and key sources, so its pool never shares accounts/state.json with the main pool.
-const GATEWAY_ONLY_ENV = ['OMC_PROVIDER_STATE_DIR', 'OMC_PROVIDER_API_KEY_FILE', 'OMC_PROVIDER_BASE_URL'];
+// The environment of the fallback profile. The gateway's state directory, key file, base URL and router switch belong to the
+// gateway's own profile: the fallback profile reads its own stateDir and key sources, so its pool never shares accounts/state.json
+// with the main pool, and it never gets the router of the main profile (it has no router module).
+const GATEWAY_ONLY_ENV = ['OMC_PROVIDER_STATE_DIR', 'OMC_PROVIDER_API_KEY_FILE', 'OMC_PROVIDER_BASE_URL', 'OMC_PROVIDER_ROUTER'];
 function fallbackEnvOf(env) {
   const copy = { ...env };
   for (const name of GATEWAY_ONLY_ENV) delete copy[name];
@@ -1476,6 +1771,7 @@ function fallbackEnvOf(env) {
 }
 
 // Refuses a fallback profile whose state directory is the one of the profile: both pools would then keep one accounts/state.json.
+// Returns the loaded fallback profile.
 function checkFallbackStateDir(profile, env) {
   const fallbackEnv = fallbackEnvOf(env);
   let fallback;
@@ -1488,6 +1784,7 @@ function checkFallbackStateDir(profile, env) {
   if (stateDirOf(fallback, fallbackEnv) === stateDirOf(profile, env)) {
     throw new OptionError(`the fallback profile ${fallback.name} and the profile ${profile.name} share a state directory; give ${fallback.name} its own stateDir`);
   }
+  return fallback;
 }
 
 function serve(opts, env) {
@@ -1513,6 +1810,14 @@ function serve(opts, env) {
     }
   }
   mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
+  if (opts.profile && opts.profile.router.enabled) {
+    try {
+      opts.routerModule = routerLib.loadModule(opts.profile.router.module);
+    } catch (error) {
+      process.stderr.write(`provider-proxy: the router module cannot be loaded: ${error.code ?? 'error'}\n`);
+      return EXIT.CONFIG;
+    }
+  }
   if (opts.pool) {
     const pool = createAccountPool(opts.profile, env, token, (line) => process.stderr.write(`provider-proxy: ${line}\n`));
     if (pool.usableCount() === 0) {
@@ -1641,10 +1946,10 @@ function ensureClientToken(opts) {
 // The pool gets the profile name and the profile file, never a key: the server reads the keys itself.
 function serverArguments(opts, tokenFile) {
   const args = ['_serve', '--upstream', opts.upstream.target, '--state-dir', opts.stateDir];
+  // The server reads the same profile file as the control command, whether or not the pool is on.
+  if (opts.profile) args.push('--profile', opts.profile.name, '--profiles-file', opts.profile.file);
   for (const [name, [flag]] of Object.entries(INT_OPTIONS)) args.push(flag, String(opts[name]));
-  if (opts.pool) {
-    args.push('--profile', opts.profile.name, '--profiles-file', opts.profile.file);
-  } else {
+  if (!opts.pool) {
     if (opts.keySources.command) args.push('--api-key-command', opts.keySources.command);
     if (opts.keySources.file) args.push('--api-key-file', opts.keySources.file);
     if (opts.keySources.env) args.push('--api-key-env', opts.keySources.env);
@@ -1675,6 +1980,31 @@ const normalizeTarget = (text) => String(text ?? '').trim().replace(/\/+$/, '');
 // Concurrency limit of the server: per account with the pool, otherwise the global limit.
 const limitOf = (opts) => (opts.pool ? opts.profile.accountPool.maxConcurrencyPerAccount : opts.maxConcurrency);
 
+// The translation the server applies: the model id and wireApi of each tier, when a tier translates. A running server keeps the models it
+// started with, so `start` replaces it when this value differs. Empty without translation, so a profile without it matches a server that
+// predates this field (its health document has no `translation`).
+const TIER_ORDER = ['opus', 'sonnet', 'haiku'];
+const translationOf = (opts) => {
+  const models = opts.profile ? opts.profile.models : null;
+  if (!wire.usesTranslation(models)) return '';
+  return JSON.stringify(TIER_ORDER.map((tier) => [models[tier]?.id ?? null, models[tier]?.wireApi ?? 'anthropic']));
+};
+
+// The values the server applies to each request: the extra headers and body, the affinity header and the keyless mode, of the profile and of
+// its fallback profile. A running server keeps the values it started with, so `start` replaces it when this digest differs. Empty while
+// both profiles keep their defaults, so a server that predates this field matches them. Only the digest reaches the health document.
+const valuesOf = (opts) => {
+  if (!opts.profile) return '';
+  const profiles = [opts.profile, opts.fallbackProfile ?? null];
+  const plain = (profile) => Object.keys(profile.extraHeaders).length === 0 && Object.keys(profile.extraBody).length === 0
+    && profile.sessionAffinityHeader === null && !isKeyless(profile);
+  if (profiles.every((profile) => profile === null || plain(profile))) return '';
+  const shape = (profile) => (profile === null ? null : {
+    extraHeaders: profile.extraHeaders, extraBody: profile.extraBody, sessionAffinityHeader: profile.sessionAffinityHeader, keyless: isKeyless(profile),
+  });
+  return createHash('sha256').update(JSON.stringify(profiles.map(shape))).digest('hex');
+};
+
 // Start check. Without the pool one key source must yield a key. With the pool at least one account must; accounts
 // without a usable key are named by id and left out of the pool.
 function checkKeys(opts, env) {
@@ -1704,6 +2034,14 @@ async function commandStart(opts, env) {
       return false;
     }
     const health = await proxyState.probeHealth(state.port, HEALTH_TIMEOUT_MS);
+    if (health && (health.translation ?? '') !== translationOf(opts)) {
+      await stopServer(dir, state);
+      return false;
+    }
+    if (health && (health.values ?? '') !== valuesOf(opts)) {
+      await stopServer(dir, state);
+      return false;
+    }
     const limit = health ? health.limit : '?';
     const note = health && limit !== limitOf(opts) ? '; changing the limit requires stop and start' : '';
     process.stdout.write(`already running pid=${state.pid} port=${state.port} limit=${limit}${note}\n`);
@@ -1752,6 +2090,31 @@ async function commandStart(opts, env) {
   }
 }
 
+// vision --timeout <value> [--model <extra model>]: the timeout of the vision bridge. The running gateway reads the file at each
+// bridge call, so the value applies to the next call. Without --model it is the timeout of every model; with it, of that model.
+async function commandVision(parsed, env) {
+  const profile = loadProfileOption(parsed, env);
+  const dir = resolveStateDir(parsed, env, profile);
+  const timeoutMs = parseTimeoutMs(parsed.flags.timeout);
+  if (timeoutMs === null) {
+    throw new OptionError('--timeout must be a whole number of seconds, or a whole number with s or ms, up to 2147483647 ms');
+  }
+  const model = nonEmpty(parsed.flags.model);
+  if (model !== null && !(profile && Object.hasOwn(profile.extraModels, model))) {
+    throw new OptionError('--model must name an extra model of the profile');
+  }
+  const saved = readVisionSettings(dir);
+  if (model === null) {
+    saved.timeoutMs = timeoutMs;
+  } else {
+    saved.models = { ...(saved.models ?? {}), [model]: timeoutMs };
+  }
+  mkdirSync(join(dir, 'route'), { recursive: true, mode: 0o700 });
+  writeAtomic(join(dir, SETTINGS_FILE), `${JSON.stringify(saved)}\n`);
+  process.stdout.write(`vision timeout ${timeoutMs} ms${model === null ? '' : ` for ${model}`}\n`);
+  return EXIT.OK;
+}
+
 async function commandStop(dir) {
   const state = runningServer(dir);
   if (!state) {
@@ -1789,10 +2152,11 @@ async function commandStatus(dir, json) {
 async function main(argv, env) {
   let parsed;
   try {
-    if (!['start', 'stop', 'status', '_serve'].includes(argv[0])) {
-      throw new OptionError('usage: provider-proxy.mjs start|stop|status [--json] [options]');
+    if (!['start', 'stop', 'status', 'vision', '_serve'].includes(argv[0])) {
+      throw new OptionError('usage: provider-proxy.mjs start|stop|status|vision [--json] [options]');
     }
     parsed = parseArgs(argv);
+    if (parsed.command === 'vision') return await commandVision(parsed, env);
     if (parsed.command === 'stop' || parsed.command === 'status') {
       const profile = loadProfileOption(parsed, env);
       const dir = resolveStateDir(parsed, env, profile);

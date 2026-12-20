@@ -348,6 +348,48 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect(existsSync(state) ? Object.keys(JSON.parse(readFileSync(state, 'utf8')).sessions) : []).toEqual([]);
   });
 
+  it('(FB) the pool request carries the profile extraBody, extraHeaders and affinity header; a request that moves to the fallback profile carries only the fallback profile values', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'fallback-values');
+    fake.answer = (r) => (r.account === 'alpha' ? RATE_LIMIT('7200') : OK);
+    const models = (id, small) => ({ opus: { id }, sonnet: { id }, haiku: { id: small }, default: 'sonnet' });
+    const doc = {
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: fake.url, shimNames: [], stateDir: c.stateDir, models: models('acme-large', 'acme-small'),
+          accounts: [{ id: 'alpha', label: 'alpha label', type: 'api-key', key: { file: c.keyFile('alpha') } }],
+          accountPool: { enabled: true, fallbackProfile: 'backup' },
+          extraHeaders: { 'x-team': 'main' }, extraBody: { top_k: 20 }, sessionAffinityHeader: 'x-main-affinity',
+        },
+        backup: {
+          baseUrl: fake.url, shimNames: [], stateDir: join(c.dir, 'state-backup'), models: models('beta-large', 'beta-small'),
+          accounts: [{ id: 'gamma', label: 'gamma label', type: 'api-key', key: { file: c.keyFile('gamma') } }],
+          accountPool: { enabled: true },
+          extraHeaders: { 'x-team': 'backup' }, extraBody: { min_p: 0.1 }, sessionAffinityHeader: 'x-backup-affinity',
+        },
+      },
+    };
+    writeFileSync(join(c.dir, 'providers.jsonc'), `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    expect((await start(c)).code).toBe(0);
+    expect((await call(c)).status).toBe(200);
+
+    const pool = fake.seen.find((r) => r.account === 'alpha');
+    expect(pool.headers['x-team']).toBe('main');
+    expect(pool.headers['x-main-affinity']).toBeDefined();
+    expect(JSON.parse(pool.body).top_k).toBe(20);
+
+    const fallback = fake.seen.find((r) => r.account === 'gamma');
+    expect(fallback, 'the fallback account got the request').toBeDefined();
+    expect(fallback.headers['x-team']).toBe('backup');
+    expect(fallback.headers['x-backup-affinity']).toBeDefined();
+    expect(fallback.headers['x-main-affinity']).toBeUndefined();
+    const sent = JSON.parse(fallback.body);
+    expect(sent.model).toBe('beta-large');
+    expect(sent.min_p).toBe(0.1);
+    expect(sent).not.toHaveProperty('top_k');
+  });
+
   it('(10) 5xx: the same account is retried twice, then one attempt on the next account without a bench, then its answer reaches the client', async () => {
     const fake = await makeFake();
     const c = newCase(fake, 'infra');
@@ -641,5 +683,30 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect((await call(c, { agent: 'agent-rec' })).status).toBe(200);
     const rows = readFileSync(recording, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
     expect(rows).toEqual([expect.objectContaining({ status: 200, agentId: 'agent-rec' })]);
+  });
+
+  it('(27) a translated model through the pool: the request goes out in chat-completions form and the chat-completions answer reaches the client as an Anthropic message', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'translated');
+    const file = join(c.dir, 'providers.jsonc');
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    doc.profiles.acme.models = {
+      opus: { id: 'acme-opus', wireApi: 'chat-completions' },
+      sonnet: { id: 'acme-large', wireApi: 'chat-completions' },
+      haiku: { id: 'acme-small', wireApi: 'chat-completions' },
+      default: 'sonnet',
+    };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    fake.answer = () => ({
+      status: 200,
+      body: JSON.stringify({ id: 'c1', object: 'chat.completion', model: 'acme-large', choices: [{ index: 0, message: { role: 'assistant', content: 'hi there' }, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 2 } }),
+    });
+    expect((await start(c)).code).toBe(0);
+    const response = await call(c);
+    expect(response.status).toBe(200);
+    expect(JSON.parse(response.text).content).toEqual([{ type: 'text', text: 'hi there' }]);
+    expect(fake.seen[0].account).toBe('alpha');
+    expect(JSON.parse(fake.seen[0].body).model).toBe('acme-large');
+    expect(Array.isArray(JSON.parse(fake.seen[0].body).messages)).toBe(true);
   });
 });
