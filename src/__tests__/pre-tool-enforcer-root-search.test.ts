@@ -211,6 +211,7 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     // The directory is unknown here, so the guard does not judge the search; this is the kept default, pinned on purpose.
     expect(verdictOf(bash('cd - && rg foo'))).toBe('allow');
     expect(verdictOf(bash('cd "$TARGET" && find . -name x'))).toBe('allow');
+    expect(verdictOf(bash('cd /does-not-exist && find . -name x'))).toBe('allow');
   });
 
   it('reads the recursive forms of grep and ls: -d recurse, --directories=recurse and ls --recursive', () => {
