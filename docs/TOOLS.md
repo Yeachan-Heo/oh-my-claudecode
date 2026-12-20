@@ -318,6 +318,22 @@ project_memory_add_directive(directive="Use structured logging instead of consol
 
 Use for coding rules, prohibitions, and requirements.
 
+A directive can expire. Pass `ttl` (a whole number and `s`, `m`, `h` or `d`, for example `"2h"`) or an absolute `expiresAt` in epoch milliseconds, not both. An invalid `ttl` returns `invalid ttl`.
+
+```
+project_memory_add_directive(directive="Freeze src/legacy/", ttl="2h")
+```
+
+#### `project_memory_remove_directive`
+
+Removes one directive by the id shown in `project_memory_read` with `section: "directives"`. That section lists every directive with its `id` and an `active` flag, including expired ones.
+
+Opt-in: the tool is registered only when `OMC_ENABLE_TOOLS` names the `memory-directives` group (see [Enabling Tool Groups](#enabling-tool-groups)). Without it, remove a directive with `omc memory directives remove <id>`.
+
+```
+project_memory_remove_directive(id="dir-1a2b3c4d")
+```
+
 ### Notes vs Directives
 
 | | Notes | Directives |
@@ -1236,6 +1252,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
+| `memory-directives` | `project_memory_remove_directive` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 | `x` | `x_read` |
 
@@ -1317,7 +1334,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `python` or `python-repl` | `python_repl` |
 | `state` | all `state_*` tools |
 | `notepad` | all `notepad_*` tools |
-| `memory` or `project-memory` | all `project_memory_*` tools |
+| `memory` or `project-memory` | all `project_memory_*` tools except `project_memory_remove_directive` (group `memory-directives`) |
 | `trace` | `trace_timeline`, `trace_summary`, `session_search` |
 | `skills` | `load_omc_skills_local`, `load_omc_skills_global`, `list_omc_skills` |
 | `shared-memory` | all `shared_memory_*` tools |
@@ -1325,6 +1342,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `wiki` | all `wiki_*` tools |
 | `task-list` | `task_list` |
 | `agent-result` | `agent_result` |
+| `memory-directives` | `project_memory_remove_directive`, the opt-in group of [Enabling Tool Groups](#enabling-tool-groups) |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `binary` | all `binary_*` tools |

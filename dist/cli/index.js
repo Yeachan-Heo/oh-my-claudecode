@@ -25,6 +25,7 @@ import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
+import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
@@ -1180,6 +1181,7 @@ Examples:
   $ omc doctor conflicts                        Check for plugin conflicts
   $ omc doctor team-routing                     Probe /team role-routing provider CLIs
   $ omc doctor jev                              Check the Jev key, endpoint and model
+  $ omc doctor binary                           Check Ghidra, the JDK and pyghidra for the binary tools
   $ omc doctor --team-routing                   Same as above (flag form)
   $ omc doctor --plugin-dir /path/to/plugin     Run diagnostics against a specific plugin dir`)
     .hook('preAction', (thisCommand) => {
@@ -1218,6 +1220,18 @@ Examples:
     .action(async (options, command) => {
     applyPluginDirOption(options.pluginDir);
     const exitCode = await doctorConflictsCommand({ ...options, json: command.optsWithGlobals().json });
+    process.exit(exitCode);
+});
+doctorCmd
+    .command('binary')
+    .description('Check the Ghidra install, the JDK and pyghidra that the binary tools need (runs no analysis)')
+    .option('--json', 'Output as JSON')
+    .addHelpText('after', `
+Examples:
+  $ omc doctor binary                           Check Ghidra, the JDK and pyghidra
+  $ omc doctor binary --json                    Output the checks as JSON`)
+    .action(async (_options, command) => {
+    const exitCode = await doctorBinaryCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
 });
 doctorCmd

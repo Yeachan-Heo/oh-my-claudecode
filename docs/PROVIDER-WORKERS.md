@@ -356,6 +356,31 @@ All switches below are off by default; without them the consultation behaves as 
 
 Exit codes: 0 delivered, 1 error of `claude` or an answer without the JSON result, 2 refusal (empty question, event, model, environment, path, limit, queue, role), 3 final gate not passed, 124 time limit, 127 no `claude` binary or it cannot start.
 
+## Account sessions (login mode)
+
+`scripts/provider/provider-accounts-launch.cjs` starts a Claude Code session on the subscription login of the host, with the requests sent through the local gateway of the profile (the account pool, `accountPool.enabled`). Start it with the profile named in the environment:
+
+```
+OMC_PROVIDER_PROFILE=<profile> node <plugin dir>/scripts/provider/provider-accounts-launch.cjs [claude arguments]
+```
+
+What it does, in order: loads the profile (a profile error ends the start); refuses the start with exit 2 when `accountPool.enabled` is off, when the profile's `baseUrl` is not an Anthropic host (`api.anthropic.com` or a subdomain of `anthropic.com`: the gateway forwards to it), when `--settings=<file>` is used (only the separate form `--settings <file>` is read), or when the user settings file or the `--settings` file has an `apiKeyHelper` (it turns the login off; a project `.claude/settings.json` is not read for it); removes `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN` from the child environment; starts the gateway with `provider-proxy.mjs start --profile <name>` (idempotent: a running gateway is kept); reads the gateway address and client token from the state directory of the proxy and exits with code 3 when no gateway runs; writes a settings copy and starts `claude` with it.
+
+The launcher never reads an account key. The settings copy gets exactly six keys added to its `env` block: `ANTHROPIC_BASE_URL` (the loopback address of the gateway), `ANTHROPIC_CUSTOM_HEADERS` (`x-omc-accounts-token: <client token>`), `OMC_ACCOUNT_POOL` (`anthropic`), `OMC_ALLOW_LOOPBACK_PROXY_PORT` (the gateway port), `OMC_ACCOUNTS_STATE_DIR` and `OMC_ACCOUNTS_GUARD` (the guard configuration). The guard configuration protects the gateway client token too: the proxy directory (absolute, `~` and `$HOME` forms), the bare name `client-token` and the relative name `accounts/settings/`. It adds the Bash and file-tool guard hook and sets no model mapping, no `OMC_PROVIDER` marker, no shim `PATH` and no `apiKeyHelper`. The copy is written with mode 0600 under `<stateDir>/accounts/settings/`; a start with `--settings` gets `<name>-<hash>-accounts.json` there (the hash is of the full source path, so two files with one name get two copies), a start without it gets `session-<pid>.json`, removed when the child ends. A background start (`--bg`) without `--settings` gets `background-<pid>.json`, which is kept when the starter returns, because the background session may read it later. A later start removes a `background-<pid>.json` older than seven days (the copy holds the gateway client token, so it does not stay for good; a session still running after seven days loses the file, not its process). A later start removes a `session-<pid>.json` only when that process is gone. A launcher refuses (exit 2) a user settings file or a `--settings` file whose `env` block sets `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN`: Claude Code applies that block over the process environment, which the scrub does not reach. The child environment sets `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`.
+
+The launcher also starts the gateway, so the account launcher is the one exception to "the gateway never starts by itself" (see the local proxy section).
+
+With `accountPool.enabled` on, a profile with a subscription account (`type: "oauth-token"`) is never started without the gateway: `provider-launch.cjs` and the provider worker exit with code 3 before a key is read, because a key in a settings copy is visible to every child process of the session. With the pool off the refusal does not apply and the start is unchanged.
+
+The file tools (Read, Grep, Glob, Edit, Write) of an account session refuse a path that is a parent of a credential file or of the accounts and proxy directories (a search over `~/.claude` or over the accounts directory would return their contents); a path under the accounts or proxy directory is refused too. A relative path is resolved against the directory of the session. The Bash guard applies to an account session when `OMC_ACCOUNT_POOL` is set and `OMC_PROVIDER` is not. It applies only the credential rules: reading the key and profile files, the accounts directory (`OMC_ACCOUNTS_STATE_DIR`, also written as `~` or `$HOME`), and the environment of processes. A command that prints the environment is refused where it is run: `env` with no command after it, `printenv`, `export` or `declare` with `-p` or no name, `set` with no argument, `/proc/*/environ`; `env -u NAME` (an option with an argument) with no command after it counts as printing. The token variables (`ANTHROPIC_CUSTOM_HEADERS`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`) are refused where they are referenced as `$NAME`, `${NAME}` or `%NAME%`. A command longer than 16384 characters is refused before the text is read (the cap also applies in an account session; it guards the executor text scan and has not been measured for the credential scan alone, so lifting or raising it is the owner's decision). Words that only appear in a message or an argument are not refused (`git commit -m "set up CI"`, `kubectl set image`, `export PATH=...`, `set -e`, `grep -r anthropic src`, `cat .env`). The executor rules (launching `claude`, stopping processes, `git push`, the task directory and the supervision files) do not apply to the session the user runs.
+
+A loopback gateway counts as Anthropic (no non-Claude provider, no forced inherit, no stderr line) only when the session carries `OMC_ACCOUNT_POOL=anthropic`, the port in `OMC_ALLOW_LOOPBACK_PROXY_PORT`, and `ANTHROPIC_BASE_URL` equal to `http://127.0.0.1:<that port>`. The same rule is in `src/config/models.ts`, `scripts/pre-tool-enforcer.mjs`, `scripts/session-start.mjs`, `templates/hooks/session-start.mjs` and `scripts/provider/lib/env.cjs`.
+
+Open decisions for the owner (not decided by the code):
+
+- The client token of the gateway is in the settings copy in plain text, and every child process of the session sees it in `ANTHROPIC_CUSTOM_HEADERS`. Anyone who can read it reaches all accounts of the pool through the gateway, from any local process. The copy is 0600 under the accounts state directory, and the gateway listens on 127.0.0.1 only. Whether this is acceptable on one user's machine is the owner's decision; a live check of whether the host keeps the variable in the child environment (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`) has not been run.
+- Whether a subscription login may be routed through the gateway and rotated between accounts is a question of the provider's terms, not of the code.
+
 ## Model gate and loopback proxy port
 
 Two small opt-in changes outside `scripts/provider/` let a provider session work with the rest of OMC:
@@ -398,7 +423,7 @@ provider-accounts.cjs remove <id>
 
 ## Local proxy
 
-`scripts/provider/provider-proxy.mjs` is a small reverse proxy that sits between provider sessions and the provider. One background server runs per state directory. It never starts by itself: nothing changes until `provider-proxy.mjs start` is run, and tools that look for it (`lib/proxy-state.cjs`) use the provider directly when no live proxy exists.
+`scripts/provider/provider-proxy.mjs` is a small reverse proxy that sits between provider sessions and the provider. One background server runs per state directory. It never starts by itself, with one exception: the account session launcher (see Account sessions) runs `provider-proxy.mjs start` before it reads the gateway. Otherwise nothing changes until `provider-proxy.mjs start` is run, and tools that look for it (`lib/proxy-state.cjs`) use the provider directly when no live proxy exists.
 
 What it does for every client:
 

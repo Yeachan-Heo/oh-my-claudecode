@@ -43,8 +43,8 @@ describe('registry projections — canonical JSON and digest', () => {
 describe('registry projections — drift check against installed surfaces', () => {
   it('matches the repository skills/ and commands/ surface exactly', () => {
     const installed = enumerateInstalledSurfaces(process.cwd());
-    // The installed tree currently contains 94 skill directories (accounts and task-list added; co-change, blue-green-deploy and pr-program added on top; km, doc-delivery and whats-new added with the work context mode, the docs export and the decision ledger) and 22 commands.
-    expect(installed.skills.length).toBe(94);
+    // The installed tree currently contains 99 skill directories (91 at dev, plus km, doc-delivery, whats-new, session-audit, aside, ui-design-qa, import-session and goal-draft) and 22 commands.
+    expect(installed.skills.length).toBe(99);
     expect(installed.commands.length).toBe(22);
     const drift = checkProjectionDrift(installed);
     expect(drift.unregistered).toEqual([]);

@@ -29,7 +29,7 @@ const { randomUUID } = require('node:crypto');
 const { homedir } = require('node:os');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { dirname, join } = require('node:path');
-const { ProfileError, accountsOf, loadProfile, stateDirOf, statePath } = require('./lib/profile.cjs');
+const { ProfileError, accountsOf, loadProfile, stateDirOf, statePath, subscriptionNeedsGateway } = require('./lib/profile.cjs');
 const { advisorControls, configDirOf, executorEnv, isForeignProvider, stripProviderEnv } = require('./lib/env.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
@@ -242,6 +242,12 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   let endpoint; let token;
   if (onProvider) {
     try { endpoint = resolveEndpoint(profile, env); } catch (e) { if (e instanceof ProfileError) fail(e.exit, `${e.message}; worker start aborted`); throw e; }
+    // With the account pool on, a subscription account is never written into a settings copy: without its gateway the start ends before any key is read.
+    if (!endpoint.viaProxy && subscriptionNeedsGateway(profile)) {
+      const reason = 'the profile has a subscription account (oauth-token): it starts only through the account gateway; worker start aborted';
+      record({ ...baseRow, session_id: null, result: RESULT.ABORTED_BAD_CONFIG, reason });
+      fail(3, reason);
+    }
     const read = settingsLib.readKey(profile, env, helperPath);
     if (read.error) { record({ role: `worker-${role}`, name: env.OMC_TEAM_WORKER, provider, result: RESULT.ABORTED_NO_KEY, session_id: null }); fail(3, read.error); }
     // Quota gate before the start of a provider worker: refusal with exit 4, no fallback to Claude, an event row as for a missing key.

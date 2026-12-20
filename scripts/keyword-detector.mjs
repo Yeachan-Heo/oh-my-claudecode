@@ -37,6 +37,7 @@ import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContex
 import { choiceOf } from './lib/jev-answers.mjs';
 import { consumeSpokenRequestNote } from './lib/voice-pending.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
+import { recordPromptShape } from './lib/plan-turn-guard.mjs';
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
 const _omcRoot = process.env.CLAUDE_PLUGIN_ROOT ||
@@ -169,6 +170,17 @@ const MODE_MESSAGE_KEYWORDS = new Map([
   ['tdd', TDD_MESSAGE],
   ['code-review', CODE_REVIEW_MESSAGE],
   ['security-review', SECURITY_REVIEW_MESSAGE],
+]);
+
+// Completion criteria per workflow on knowledge work (OMC_KNOWLEDGE_GATES=1). The idea follows claude-octopus (MIT),
+// .claude/skills/skill-context-detection/SKILL.md: quality gates depend on the work context. The lines are written here.
+// Only the workflows this detector emits have a line. Review keywords are spliced out before the gate runs (MODE_MESSAGE_KEYWORDS),
+// so they get none.
+const KNOWLEDGE_QUALITY_GATES = new Map([
+  ['ralplan', 'Quality gate: the plan names the deliverable, audience, sources and acceptance criteria.'],
+  ['autopilot', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
+  ['ralph', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
+  ['ultragoal', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
 ]);
 
 // Extract prompt from various JSON structures
@@ -2278,6 +2290,8 @@ async function main() {
     setJevSessionId(sessionId, data.agent_id || data.agentId);
     const omcRoot = await resolveOmcStateRoot(directory);
     await attachJevDeliveryGuardMessage(data, omcRoot);
+    // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): records the prompt before the early exits below.
+    await recordPromptShape(data);
     finishPlanAttestationNotice = await attachPlanAttestationNotice(data, omcRoot);
 
     const prompt = extractPrompt(input);
@@ -2850,6 +2864,24 @@ async function main() {
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
       return;
+    }
+
+    // Quality gate for knowledge work (OMC_KNOWLEDGE_GATES=1): a workflow started on document work names its completion
+    // criteria. The detection is the work-context function itself; when it fails, no line is added.
+    if (process.env.OMC_KNOWLEDGE_GATES === '1' && resolved.length > 0) {
+      try {
+        const workContext = detectWorkContext({
+          prompt: cleanPrompt,
+          files: scanProjectFiles(directory),
+          state: readWorkContextMode(omcRoot),
+        });
+        const gate = workContext.context === 'knowledge' && workContext.confidence !== 'low'
+          ? resolved.map((match) => KNOWLEDGE_QUALITY_GATES.get(match.name)).find(Boolean)
+          : undefined;
+        if (gate) additionalContextParts.push(`[OMC CONTEXT: knowledge]\n${gate}\n\n`);
+      } catch {
+        // Fail open: the workflow runs without the gate line.
+      }
     }
 
     if (resolved.length > 0) {

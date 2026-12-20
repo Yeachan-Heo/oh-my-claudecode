@@ -92,6 +92,7 @@ export type {
   SlackSocketEnvelope,
 } from "./slack-socket.js";
 export { redactTokens } from "./redact.js";
+export { whatsNewNotice } from "../features/whats-new/notice.js";
 
 import type {
   NotificationEvent,
@@ -112,6 +113,7 @@ import { dispatchNotifications } from "./dispatcher.js";
 import { getCurrentTmuxSession } from "./tmux.js";
 import { getHookConfig, resolveEventTemplate } from "./hook-config.js";
 import { interpolateTemplate } from "./template-engine.js";
+import { redactReplyTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
 
@@ -157,6 +159,15 @@ export async function notify(
     // Get tmux pane ID
     const { getCurrentTmuxPaneId } = await import("./tmux.js");
 
+    // Opt-in (OMC_NOTIFY_LAST_REPLY=1): the last reply is sent only at a verbosity that shows the pane tail; it then
+    // replaces the tail. Off, the payload and the message are the same as without the switch.
+    // Redact before cutting: redactedPrefix masks key shapes only with OMC_REDACT_KEY_SHAPES=1, but the token
+    // rules must always apply to text that leaves the machine.
+    const lastAssistantMessage =
+      process.env.OMC_NOTIFY_LAST_REPLY === "1" && shouldIncludeTmuxTail(verbosity) && data.lastAssistantMessage
+        ? redactReplyTokens(data.lastAssistantMessage.trim()).slice(0, 1500) || undefined
+        : undefined;
+
     // Build the full payload
     const payload: NotificationPayload = {
       event,
@@ -171,6 +182,7 @@ export async function notify(
         (data.projectPath ? basename(data.projectPath) : undefined),
       modesUsed: data.modesUsed,
       contextSummary: data.contextSummary,
+      lastAssistantMessage,
       durationMs: data.durationMs,
       agentsSpawned: data.agentsSpawned,
       agentsCompleted: data.agentsCompleted,
@@ -187,12 +199,14 @@ export async function notify(
       replyTarget: data.replyTarget ?? process.env.OPENCLAW_REPLY_TARGET ?? undefined,
       replyThread: data.replyThread ?? process.env.OPENCLAW_REPLY_THREAD ?? undefined,
       approval: data.approval,
+      cronOutput: data.cronOutput,
     };
 
     // Capture tmux tail for events that benefit from it
     if (
       shouldIncludeTmuxTail(verbosity) &&
       payload.tmuxPaneId &&
+      !payload.lastAssistantMessage &&
       (event === "session-idle" || event === "session-end")
     ) {
       try {
@@ -267,9 +281,11 @@ export async function notify(
       config, event, payload, platformMessages,
     );
 
-    // NEW: Register message IDs for reply correlation
+    // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers
+    // a pane: a chat reply to it would otherwise be typed into that shell.
     if (
       result.anySuccess &&
+      payload.event !== "cron-output" &&
       (payload.tmuxPaneId || payload.event === "approval-request")
     ) {
       try {

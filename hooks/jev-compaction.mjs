@@ -1223,7 +1223,10 @@ async function readTextSafe($, path) {
 async function appendLine($, path, line) {
   let text = '';
   for (let attempt = 0; attempt < APPEND_TRIES; attempt++) {
-    const current = (await readText($, path)) ?? '';
+    const read = await readTextSafe($, path);
+    // An unreadable file is left as it is: writing it whole would drop the lines other processes wrote, so nothing is written (fail-open).
+    if (read.unreadable) return text;
+    const current = read.text ?? '';
     // Idempotent: if the line is already present, don't write again.
     if (current.split('\n').includes(line)) return current;
     await $.fs.write(path, `${current === '' || current.endsWith('\n') ? current : `${current}\n`}${line}\n`);
@@ -1449,13 +1452,14 @@ export function sharedFailureClass(failure, now = Date.now()) {
 // before they append).
 async function noteNoResponse($, shared, now) {
   try {
-    await appendLine($, `${shared.dir}/noresp-${minuteKey(now)}`, String(now));
+    // One line per request: the token keeps a request apart from another one in the same millisecond, which appendLine would take for a line already there.
+    await appendLine($, `${shared.dir}/noresp-${minuteKey(now)}`, `${now} ${randomId()}`);
     const times = [];
     for (const key of [minuteKey(now - 60_000), minuteKey(now), minuteKey(now + 60_000)]) {
       const text = await readText($, `${shared.dir}/noresp-${key}`);
       if (text === undefined) continue;
       for (const line of text.split('\n')) {
-        const time = Number(line);
+        const time = Number(line.split(' ')[0]);
         if (line && Number.isFinite(time) && time <= now + NO_RESPONSE_SKEW_MS) times.push(time);
       }
     }
@@ -1517,31 +1521,36 @@ function foldMinute(text, token) {
   return { granted, ok: undefined };
 }
 
-// Reserves one request in the current UTC minute: refused without writing anything when the minute
+// Reserves one request in the UTC minute it goes out in: refused without writing anything when the minute
 // already reached the threshold; otherwise the line is added and the file folded again. The token of the
 // line is stored in `admission` before the line is written, so a give-back that comes meanwhile takes the
 // slot back, even when the caller stopped waiting for this step. ok is true without a limit and whenever
 // the files cannot be used. A read that outlives the decision deadline, or a read after the admission was
 // given back, returns {expired: true} without writing: the caller already gave up, so no request will use
 // the slot.
-async function reserveRequest($, shared, now, deadline, admission) {
+async function reserveRequest($, shared, deadline, admission) {
   const limit = shared.maxRpm;
   if (limit === undefined) return { ok: true };
   const threshold = mediumThreshold(limit);
   try {
-    if (Date.now() >= deadline) return { expired: true };
-    const path = `${shared.dir}/rpm-${minuteKey(now)}`;
-    const readResult = await readTextSafe($, path);
-    if (Date.now() >= deadline || admission.released) return { expired: true };
-    // Fail-open on unreadable: an error reading the RPM file is not grounds to block a request.
-    if (readResult.unreadable) return { ok: true };
-    const before = foldMinute(readResult.text ?? '');
-    if (before.granted >= threshold) return { ok: false, count: before.granted, threshold, limit };
-    const token = randomId();
-    admission.token = token;
-    const { granted, ok } = foldMinute(await appendLine($, path, `${token} ${threshold}`), token);
-    if (ok === undefined) return { ok: true };
-    return { ok, count: granted, threshold, limit };
+    for (;;) {
+      if (Date.now() >= deadline) return { expired: true };
+      // The minute is the one of this step: the breaker was read before it, and a minute that rolls over while the file is read is counted in the next one.
+      const minute = minuteKey(Date.now());
+      const path = `${shared.dir}/rpm-${minute}`;
+      const readResult = await readTextSafe($, path);
+      if (Date.now() >= deadline || admission.released) return { expired: true };
+      if (minuteKey(Date.now()) !== minute) continue;
+      // Fail-open on unreadable: an error reading the RPM file is not grounds to block a request.
+      if (readResult.unreadable) return { ok: true };
+      const before = foldMinute(readResult.text ?? '');
+      if (before.granted >= threshold) return { ok: false, count: before.granted, threshold, limit };
+      const token = randomId();
+      admission.token = token;
+      const { granted, ok } = foldMinute(await appendLine($, path, `${token} ${threshold}`), token);
+      if (ok === undefined) return { ok: true };
+      return { ok, count: granted, threshold, limit };
+    }
   } catch {
     return { ok: true };
   }
@@ -1585,7 +1594,7 @@ async function admitNow($, shared, deadline, admission) {
   // Recheck deadline after I/O to avoid writing reservations after the compaction deadline has passed. The deadline comes before a refusal, as in admitRequest.
   if (Date.now() >= deadline) return { skip: { mode: 'deadline' } };
   if (holdsBack(open)) return { skip: { mode: 'circuit-open', breaker: open } };
-  const slot = await reserveRequest($, shared, now, deadline, admission);
+  const slot = await reserveRequest($, shared, deadline, admission);
   if (slot.expired || Date.now() >= deadline) return { skip: { mode: 'deadline' } };
   if (!slot.ok) return { skip: { mode: 'cap', count: slot.count, threshold: slot.threshold, limit: slot.limit } };
   return {};
@@ -2113,9 +2122,11 @@ function privateByDirectory(messages, privatePaths, { cwd, home, earlier, moved,
   const held = new Map(earlier?.held);
   const dir = typeof cwd === 'string' ? resolvePath(undefined, cwd, home) : undefined;
   const began = typeof start === 'string' ? resolvePath(undefined, start, home) : undefined;
-  moved = moved || messages.some((m) => SHELL_TRACE.test(m.text || '') || (m.role === 'user' && (m.text || '').includes(TYPED_OPEN))
-    || (m.role === 'assistant' && (m.toolUses || []).some((u) => SHELL_TOOLS.has(u.tool) || WORKTREE_TOOLS.has(u.tool))));
-  const unknown = moved ? DIRECTORY_HOLD : dir === undefined || began !== dir ? START_HOLD : undefined;
+  // `moved` (also the value returned for the next compaction) tells whether the transcript holds a shell, worktree or typed-open row. The directory of a call is
+  // unknown only from the first such row on, in transcript order: a relative call before it is judged by the start alone.
+  const startHold = dir === undefined || began !== dir ? START_HOLD : undefined;
+  let unknown = moved ? DIRECTORY_HOLD : startHold;
+  const setMoved = () => { moved = true; unknown = DIRECTORY_HOLD; };
   const here = dir === undefined ? undefined : privateEntry(dir, privatePaths); // the private path the session stands in now
   const opened = (path) => {
     const full = resolvePath(dir, path, home);
@@ -2125,8 +2136,10 @@ function privateByDirectory(messages, privatePaths, { cwd, home, earlier, moved,
   const relative = (path) => unknown !== undefined && !(typeof path === 'string' && isAbsolutePath(shellPath(path, home)));
   const hold = (id, why) => { if (!held.has(id)) held.set(id, why); };
   for (const m of messages) {
+    if (!moved && (SHELL_TRACE.test(m.text || '') || (m.role === 'user' && (m.text || '').includes(TYPED_OPEN)))) setMoved();
     if (m.role !== 'assistant') continue;
     for (const { tool, input, tool_use_id: id } of m.toolUses || []) {
+      if (!moved && (SHELL_TOOLS.has(tool) || WORKTREE_TOOLS.has(tool))) setMoved();
       if (SHELL_TOOLS.has(tool)) continue;
       let hit;
       let dirs;
@@ -3281,7 +3294,8 @@ export function manualPlan(candidates, tokensBefore, rates = DEFAULT_RATES, shap
   return { pass: 'manual', predicted: Math.max(0, Math.round(tokensBefore - removed - (overhead?.removed() ?? 0))) };
 }
 
-const removableChars = (candidates) => candidates.reduce((s, c) => s + Math.max(0, c.fullCost - c.traceCost - (c.envelope || 0)), 0);
+// A task call stays whole (allocate), so it is no saving.
+const removableChars = (candidates) => candidates.reduce((s, c) => s + (c.task ? 0 : Math.max(0, c.fullCost - c.traceCost - (c.envelope || 0))), 0);
 
 // Rank and fill the budget: highest score first while the upgrade from a trace fits; a result that
 // does not fit whole and scores at least "may be useful" is cut to SHORT_CHARS when that fits; the rest
@@ -3296,6 +3310,9 @@ function allocate(candidates, before, target, added = 0) {
   // with its trace: they are given back before the ranking, so that no result is cut for them whatever the place of the notification in it.
   const keptWhole = candidates.filter((c) => c.note && !isForced(c) && c.fullCost - traced(c) < 0);
   let avail = Math.floor(before * target) - fixed - keptWhole.reduce((s, c) => s + c.fullCost - traced(c), 0);
+  // A task call is kept whole whatever the budget says: what its whole text adds to its trace comes off the budget before the ranking, so the results
+  // ranked after it are not given that room.
+  for (const c of candidates) if (c.task && !isForced(c)) avail -= Math.max(0, c.fullCost - traced(c));
   const ranked = [...candidates].sort((a, b) => b.score - a.score || b.resIdx - a.resIdx);
   for (const c of ranked) {
     const upFull = c.fullCost - traced(c);
@@ -8177,18 +8194,20 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
   if (failures.length) {
     record.failure = failures.map((f) => f.kind).join(',');
     noteFailures(failures, Date.now());
-    const sentAsked = asked.length - results.reduce((n, r) => (r.queued ? n + r.batch.length : n), 0);
-    if (answered / sentAsked < PARTIAL_OK) {
-      // Only a compaction that ends in the summary because of a refused batch is remembered; one that went on with the other batches is not.
-      if (results.some((r) => !r.value && BATCH_REFUSED_STATUSES.includes(r.error?.status))) {
-        session.batchRefusedUntil.set(refusedKey(record.session_id, e.agentId), Date.now() + BATCH_REFUSED_MS);
-        record.batch_refused = true;
-      }
-      session.failedInRow++;
-      // A deadline hold still records the failures of the requests that did go out.
-      if (held?.mode === 'deadline') return { fallback: 'timeout' };
-      return { fallback: failures.every((f) => f.kind === 'timeout') ? 'timeout' : 'jev_error' };
+  }
+  // The questions of the requests that went out: a request that gave up in the queue never went out, and a held one is no failure of the endpoint.
+  // A batch answered for under half of its questions counts as failed, whether or not a request failed.
+  const sentAsked = results.reduce((n, r) => (r.queued ? n : n + r.batch.length), 0);
+  if (sentAsked > 0 && answered / sentAsked < PARTIAL_OK) {
+    // Only a compaction that ends in the summary because of a refused batch is remembered; one that went on with the other batches is not.
+    if (results.some((r) => !r.value && BATCH_REFUSED_STATUSES.includes(r.error?.status))) {
+      session.batchRefusedUntil.set(refusedKey(record.session_id, e.agentId), Date.now() + BATCH_REFUSED_MS);
+      record.batch_refused = true;
     }
+    session.failedInRow++;
+    // A deadline hold still records the failures of the requests that did go out.
+    if (held?.mode === 'deadline') return { fallback: 'timeout' };
+    return { fallback: failures.length && failures.every((f) => f.kind === 'timeout') ? 'timeout' : 'jev_error' };
   }
   // Every batch gave up in the queue: nothing went out, so the counter neither grows nor resets.
   if (results.length && results.every((r) => r.queued)) return { fallback: 'timeout' };

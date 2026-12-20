@@ -121,6 +121,14 @@ async function main() {
       const { decideVerdictGate } = await import('./lib/verdict-gate.mjs');
       verdictBlock = decideVerdictGate(data);
     }
+    // The session premise audit judges the critic's last message in this process, so it needs no hook entry of its own. Only a
+    // critic stop loads its module (verdictHook does nothing for any other agent), and a failure there never skips the rest of the stop.
+    if (action === 'stop' && /(^|:)critic$/.test(String(data.agent_type ?? ''))) {
+      try {
+        const { verdictHook } = await import('./session-audit-verdict.mjs');
+        await verdictHook(data);
+      } catch { /* fail-open: the audit is advisory */ }
+    }
     const { processSubagentStart, handleSubagentStop } = await import('../dist/hooks/subagent-tracker/index.js');
 
     let result;

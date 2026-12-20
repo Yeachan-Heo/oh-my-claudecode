@@ -11,7 +11,7 @@ import type { NotificationPlatform } from "./types.js";
 export type TemplateVariable =
   // Raw payload fields
   | "event" | "sessionId" | "message" | "timestamp" | "tmuxSession"
-  | "projectPath" | "projectName" | "modesUsed" | "contextSummary"
+  | "projectPath" | "projectName" | "modesUsed" | "contextSummary" | "lastAssistantMessage"
   | "durationMs" | "agentsSpawned" | "agentsCompleted"
   | "reason" | "activeMode" | "iteration" | "maxIterations"
   | "question" | "questionOptions" | "incompleteTasks" | "agentName" | "agentType"
@@ -58,8 +58,10 @@ export interface HookNotificationConfig {
     "session-end"?: HookEventConfig;
     "session-idle"?: HookEventConfig;
     "approval-request"?: HookEventConfig;
+    "human-ask"?: HookEventConfig;
     "ask-user-question"?: HookEventConfig;
     "agent-call"?: HookEventConfig;
+    "cron-output"?: HookEventConfig;
   };
   /** Global default template (fallback when event has no template) */
   defaultTemplate?: string;

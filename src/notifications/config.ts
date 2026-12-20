@@ -458,6 +458,10 @@ const SESSION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
   // Approval requests gate a blocked pipeline; like ask-user-question they
   // must never be silently dropped by a coarse verbosity setting.
   "approval-request",
+  // An open question waits for a person's answer; like approval requests it is never dropped by verbosity.
+  "human-ask",
+  // A scheduled script's output is the reason the job exists; never dropped by verbosity.
+  "cron-output",
 ]);
 
 /**

@@ -301,6 +301,16 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(no.filter((c) => denied(respond(c, 'Bash', env)))).toEqual([]);
   });
 
+  it('the account launcher is a blocked provider command by default: by name, by launcher file, through node, by absolute path and in a shell', () => {
+    // provider-accounts-launch starts claude on the host login, so the default guard blocks it like provider-launch.
+    const env = { OMC_PROVIDER: 'acme' };
+    const yes = ['provider-accounts-launch', 'node scripts/provider/provider-accounts-launch.cjs', '/opt/omc/scripts/provider/provider-accounts-launch.cjs -p x', "bash -c 'node scripts/provider/provider-accounts-launch.cjs'", 'sudo -E node provider-accounts-launch.cjs'];
+    expect(yes.filter((c) => !denied(respond(c, 'Bash', env)))).toEqual([]);
+    expect(reasonOf(respond('node scripts/provider/provider-accounts-launch.cjs', 'Bash', env))).toMatch(/starting claude and its wrappers/);
+    const no = ['cat scripts/provider/provider-accounts-launch.cjs', 'echo provider-accounts-launch'];
+    expect(no.filter((c) => denied(respond(c, 'Bash', env)))).toEqual([]);
+  });
+
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
     const dir = join(tmp.dir, 'extra-protected');
     const env = { ...ENV, OMC_PROVIDER_GUARD: js({ extraProtectedPaths: [dir] }), HOME: tmp.home };

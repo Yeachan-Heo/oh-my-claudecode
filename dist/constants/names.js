@@ -31,6 +31,7 @@ export const TOOL_CATEGORIES = {
     RESEARCH: 'research',
     SSH: 'ssh',
     IMAGE: 'image',
+    BINARY: 'binary',
     ARTIFACT: 'artifact',
 };
 // Hook event names

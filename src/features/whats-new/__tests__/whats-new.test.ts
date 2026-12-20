@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -11,7 +11,7 @@ import { whatsNewNotice } from '../notice.js';
 import { buildWhatsNewReport } from '../report.js';
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../../..');
-const NOTICE_MODULE = join(REPO_ROOT, 'dist', 'features', 'whats-new', 'notice.js');
+const NOTICE_MODULE = join(REPO_ROOT, 'dist', 'notifications', 'index.js');
 const CURRENT = '5.13.0';
 const NO_TOKEN = () => false;
 
@@ -31,6 +31,11 @@ const TEST_MANIFEST: WhatsNewEntry[] = [
 
 function offerIds(output: string): string[] {
   return (JSON.parse(output).offer as Array<{ id: string }>).map((entry) => entry.id);
+}
+
+function additionalContextOf(stdout: string): string {
+  const text = stdout.trim();
+  return text ? (JSON.parse(text).hookSpecificOutput?.additionalContext ?? '') : '';
 }
 
 // Source files of src/ and scripts/ that production code is made of: tests and this feature's own files do not count.
@@ -59,7 +64,7 @@ describe('whats-new manifest', () => {
 
 describe('whats-new consent', () => {
   beforeAll(() => {
-    // The session-start notice loads the compiled module from dist/; it is built here when missing.
+    // The session-start notice loads the compiled notifications module from dist/; it is built here when missing.
     if (!existsSync(NOTICE_MODULE)) {
       execFileSync(process.execPath, [join(REPO_ROOT, 'node_modules', 'typescript', 'bin', 'tsc'), '-p', join(REPO_ROOT, 'tsconfig.build.json')], {
         cwd: REPO_ROOT,
@@ -295,5 +300,61 @@ describe('whats-new consent', () => {
     expect(spawnSync('git', ['init', '-q'], { cwd: workspace }).status).toBe(0);
     expect(run(true, workspace)).toContain('1 new switch waits for a decision');
     expect(run(false, workspace)).not.toContain('wait for a decision');
+  }, 120000);
+
+  // The hook scripts are copied next to a stub of dist/notifications/index.js, so the test shows what session start
+  // reads from the shipped module, with no build and no dist/features file.
+  function runSessionStartWithStubNotifications(stub: string) {
+    const root = mkdtempSync(join(tmpdir(), 'omc-whats-new-stub-'));
+    try {
+      cpSync(join(REPO_ROOT, 'scripts'), join(root, 'scripts'), { recursive: true });
+      mkdirSync(join(root, 'dist', 'notifications'), { recursive: true });
+      writeFileSync(join(root, 'dist', 'notifications', 'index.js'), stub);
+      writeFileSync(join(root, 'package.json'), JSON.stringify({ version: CURRENT }));
+      const project = join(home, 'project');
+      mkdirSync(project, { recursive: true });
+      return spawnSync(process.execPath, [join(root, 'scripts', 'session-start.mjs')], {
+        cwd: project,
+        input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'whats-new-stub', cwd: project, source: 'startup' }),
+        encoding: 'utf8',
+        timeout: 60000,
+        env: {
+          PATH: process.env.PATH ?? '',
+          HOME: home,
+          USERPROFILE: home,
+          CLAUDE_CONFIG_DIR: config,
+          CLAUDE_PLUGIN_ROOT: root,
+          OMC_HOME: join(home, 'omc'),
+          OMC_NOTIFY: '0',
+          OMC_WHATS_NEW_NOTICE: '1',
+        },
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  it('session start takes the notice from the shipped notifications module, with no dist/features file', () => {
+    const answered = Object.fromEntries(
+      WHATS_NEW_MANIFEST.filter((entry) => entry.id !== 'OMC_JEV').map((entry) => [entry.id, 'off' as const]),
+    );
+    writeLedger(ledgerPath(), { seenVersion: CURRENT, answered });
+
+    const result = runSessionStartWithStubNotifications(
+      "export const whatsNewNotice = () => 'notice from the shipped module';\n",
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(additionalContextOf(result.stdout)).toContain('notice from the shipped module');
+  }, 120000);
+
+  it('session start adds no notice and exits 0 when the shipped notifications module lacks the export', () => {
+    const answered = Object.fromEntries(
+      WHATS_NEW_MANIFEST.filter((entry) => entry.id !== 'OMC_JEV').map((entry) => [entry.id, 'off' as const]),
+    );
+    writeLedger(ledgerPath(), { seenVersion: CURRENT, answered });
+
+    const result = runSessionStartWithStubNotifications('export const notify = async () => null;\n');
+    expect(result.status, result.stderr).toBe(0);
+    expect(additionalContextOf(result.stdout)).not.toContain('wait for a decision');
   }, 120000);
 });
