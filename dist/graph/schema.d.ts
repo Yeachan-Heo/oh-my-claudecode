@@ -151,6 +151,56 @@ export declare const graphHumanApprovalNodeSchema: z.ZodObject<{
     id: string;
     title: string;
 }>;
+export declare const graphHumanAskNodeSchema: z.ZodObject<{
+    kind: z.ZodLiteral<"human-ask">;
+    prompt: z.ZodString;
+    fields: z.ZodArray<z.ZodObject<{
+        name: z.ZodString;
+        type: z.ZodEnum<["string", "number", "boolean", "enum", "filepath"]>;
+        required: z.ZodBoolean;
+        values: z.ZodOptional<z.ZodArray<z.ZodString, "many">>;
+    }, "strict", z.ZodTypeAny, {
+        name: string;
+        type: "string" | "number" | "boolean" | "enum" | "filepath";
+        required: boolean;
+        values?: string[] | undefined;
+    }, {
+        name: string;
+        type: "string" | "number" | "boolean" | "enum" | "filepath";
+        required: boolean;
+        values?: string[] | undefined;
+    }>, "many">;
+    timeout_ms: z.ZodDefault<z.ZodNumber>;
+    publish: z.ZodOptional<z.ZodArray<z.ZodString, "many">>;
+    id: z.ZodString;
+    title: z.ZodString;
+}, "strict", z.ZodTypeAny, {
+    prompt: string;
+    kind: "human-ask";
+    id: string;
+    title: string;
+    fields: {
+        name: string;
+        type: "string" | "number" | "boolean" | "enum" | "filepath";
+        required: boolean;
+        values?: string[] | undefined;
+    }[];
+    timeout_ms: number;
+    publish?: string[] | undefined;
+}, {
+    prompt: string;
+    kind: "human-ask";
+    id: string;
+    title: string;
+    fields: {
+        name: string;
+        type: "string" | "number" | "boolean" | "enum" | "filepath";
+        required: boolean;
+        values?: string[] | undefined;
+    }[];
+    publish?: string[] | undefined;
+    timeout_ms?: number | undefined;
+}>;
 export declare const graphJoinNodeSchema: z.ZodObject<{
     kind: z.ZodLiteral<"join">;
     fan_out_node_id: z.ZodString;
@@ -303,6 +353,55 @@ export declare const graphNodeSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObje
     kind: "human-approval";
     id: string;
     title: string;
+}>, z.ZodObject<{
+    kind: z.ZodLiteral<"human-ask">;
+    prompt: z.ZodString;
+    fields: z.ZodArray<z.ZodObject<{
+        name: z.ZodString;
+        type: z.ZodEnum<["string", "number", "boolean", "enum", "filepath"]>;
+        required: z.ZodBoolean;
+        values: z.ZodOptional<z.ZodArray<z.ZodString, "many">>;
+    }, "strict", z.ZodTypeAny, {
+        name: string;
+        type: "string" | "number" | "boolean" | "enum" | "filepath";
+        required: boolean;
+        values?: string[] | undefined;
+    }, {
+        name: string;
+        type: "string" | "number" | "boolean" | "enum" | "filepath";
+        required: boolean;
+        values?: string[] | undefined;
+    }>, "many">;
+    timeout_ms: z.ZodDefault<z.ZodNumber>;
+    publish: z.ZodOptional<z.ZodArray<z.ZodString, "many">>;
+    id: z.ZodString;
+    title: z.ZodString;
+}, "strict", z.ZodTypeAny, {
+    prompt: string;
+    kind: "human-ask";
+    id: string;
+    title: string;
+    fields: {
+        name: string;
+        type: "string" | "number" | "boolean" | "enum" | "filepath";
+        required: boolean;
+        values?: string[] | undefined;
+    }[];
+    timeout_ms: number;
+    publish?: string[] | undefined;
+}, {
+    prompt: string;
+    kind: "human-ask";
+    id: string;
+    title: string;
+    fields: {
+        name: string;
+        type: "string" | "number" | "boolean" | "enum" | "filepath";
+        required: boolean;
+        values?: string[] | undefined;
+    }[];
+    publish?: string[] | undefined;
+    timeout_ms?: number | undefined;
 }>, z.ZodObject<{
     kind: z.ZodLiteral<"join">;
     fan_out_node_id: z.ZodString;
@@ -616,6 +715,55 @@ export declare const graphDescriptorSchema: z.ZodObject<{
         id: string;
         title: string;
     }>, z.ZodObject<{
+        kind: z.ZodLiteral<"human-ask">;
+        prompt: z.ZodString;
+        fields: z.ZodArray<z.ZodObject<{
+            name: z.ZodString;
+            type: z.ZodEnum<["string", "number", "boolean", "enum", "filepath"]>;
+            required: z.ZodBoolean;
+            values: z.ZodOptional<z.ZodArray<z.ZodString, "many">>;
+        }, "strict", z.ZodTypeAny, {
+            name: string;
+            type: "string" | "number" | "boolean" | "enum" | "filepath";
+            required: boolean;
+            values?: string[] | undefined;
+        }, {
+            name: string;
+            type: "string" | "number" | "boolean" | "enum" | "filepath";
+            required: boolean;
+            values?: string[] | undefined;
+        }>, "many">;
+        timeout_ms: z.ZodDefault<z.ZodNumber>;
+        publish: z.ZodOptional<z.ZodArray<z.ZodString, "many">>;
+        id: z.ZodString;
+        title: z.ZodString;
+    }, "strict", z.ZodTypeAny, {
+        prompt: string;
+        kind: "human-ask";
+        id: string;
+        title: string;
+        fields: {
+            name: string;
+            type: "string" | "number" | "boolean" | "enum" | "filepath";
+            required: boolean;
+            values?: string[] | undefined;
+        }[];
+        timeout_ms: number;
+        publish?: string[] | undefined;
+    }, {
+        prompt: string;
+        kind: "human-ask";
+        id: string;
+        title: string;
+        fields: {
+            name: string;
+            type: "string" | "number" | "boolean" | "enum" | "filepath";
+            required: boolean;
+            values?: string[] | undefined;
+        }[];
+        publish?: string[] | undefined;
+        timeout_ms?: number | undefined;
+    }>, z.ZodObject<{
         kind: z.ZodLiteral<"join">;
         fan_out_node_id: z.ZodString;
         input_branch_ids: z.ZodArray<z.ZodString, "many">;
@@ -755,6 +903,19 @@ export declare const graphDescriptorSchema: z.ZodObject<{
         id: string;
         title: string;
     } | {
+        prompt: string;
+        kind: "human-ask";
+        id: string;
+        title: string;
+        fields: {
+            name: string;
+            type: "string" | "number" | "boolean" | "enum" | "filepath";
+            required: boolean;
+            values?: string[] | undefined;
+        }[];
+        timeout_ms: number;
+        publish?: string[] | undefined;
+    } | {
         kind: "join";
         id: string;
         title: string;
@@ -831,6 +992,19 @@ export declare const graphDescriptorSchema: z.ZodObject<{
         kind: "human-approval";
         id: string;
         title: string;
+    } | {
+        prompt: string;
+        kind: "human-ask";
+        id: string;
+        title: string;
+        fields: {
+            name: string;
+            type: "string" | "number" | "boolean" | "enum" | "filepath";
+            required: boolean;
+            values?: string[] | undefined;
+        }[];
+        publish?: string[] | undefined;
+        timeout_ms?: number | undefined;
     } | {
         kind: "join";
         id: string;
