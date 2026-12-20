@@ -228,7 +228,7 @@ describe('generate_image: Alibaba', () => {
     expect(result.isError).toBeUndefined();
     const [url] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe(
-      'https://token-plan.ap-southeast-1.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation',
+      'https://dashscope-intl.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation',
     );
     expect(bodyOf(0).model).toBe('wan2.7-image');
     expect(bodyOf(0).parameters).toEqual({ n: 1, watermark: false, size: '1K' });
