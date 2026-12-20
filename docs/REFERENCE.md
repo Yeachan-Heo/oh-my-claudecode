@@ -731,9 +731,9 @@ omc memory diagnose
 omc memory reset
 ```
 
-- `status` prints the switch, the index file, the searched root, the scope and the vector state (`off`, `ok`, `paused` or `empty`)
+- `status` prints the switch, the index file, the searched root, the scope and the vector state (`off`, `ok`, `paused`, `empty` or `unavailable` when better-sqlite3 or FTS5 is missing)
 - `index` builds or refreshes the index and fills missing vectors; `--force` rebuilds from nothing, which also re-embeds after a model change. It exits with 1 when FTS5 or better-sqlite3 is missing
-- `search` covers wiki pages, notes, directives and the notepad; each hit names its kind and id. `--json` also gives the score and the citation (`path`, lines, `offset`, snippet, `sha256`). An unknown `--kind` or a `--limit` that is not a positive whole number exits with 2
+- `search` covers wiki pages, notes, directives and the notepad; each hit names its kind and id. `--json` also gives the score and the citation (`path`, lines, `offset`, snippet, `sha256`). An unknown `--kind` exits with 2; a `--limit` that is not a positive whole number is a usage error and exits with 1, as the other integer options do
 - `forget --session <id>` deletes the wiki pages whose `sources` are only that session; `--dry-run` lists them. Each deletion is recorded in `log.md`. Notes and directives have no session id and are not affected. A page that a later `wiki_ingest` merged into without `sources` keeps the list it had, so it is deleted with the session that created it
 - `diagnose` says whether `better-sqlite3` and FTS5 load, and the vector state; it never prints an embedding key
 - `reset` deletes the index file; wiki pages and notes are kept

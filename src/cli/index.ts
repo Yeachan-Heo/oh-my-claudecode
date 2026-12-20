@@ -1296,7 +1296,7 @@ memoryCmd
   .command('search <query>')
   .description('Search wiki pages, notes, directives and the notepad')
   .option('--kind <kinds>', 'Comma-separated kinds: wiki, note, directive, notepad')
-  .option('--limit <n>', 'Maximum number of hits', (value) => Number.parseInt(value, 10), 10)
+  .option('--limit <n>', 'Maximum number of hits', integerOption(1), 10)
   .option('--json', 'Output as JSON')
   .action(async (query: string, options) => {
     const kinds = typeof options.kind === 'string' ? options.kind.split(',') : undefined;

@@ -16,14 +16,20 @@ import { join } from 'path';
 import { getOmcRoot, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
 import { getLegacyOmcDir } from '../../utils/paths.js';
 import { FtsUnavailableError, openFtsDatabase, type FtsDatabase } from '../../lib/fts-store.js';
-import { embedTexts, readEmbedConfig, type EmbedConfig } from '../../lib/embed-client.js';
+import {
+  embedTexts,
+  isRejectedInput,
+  pauseEmbedEndpoint,
+  readEmbedConfig,
+  type EmbedConfig,
+} from '../../lib/embed-client.js';
 import { getNotepadPath, readNotepad } from '../notepad/index.js';
 import { loadProjectMemory } from '../project-memory/storage.js';
 import { getWikiDir, isPageFilename, parseFrontmatter, readAllPages } from './storage.js';
 import type { WikiPage } from './types.js';
 
 /** Bump when the table layout changes; a stored index with another version is rebuilt. */
-export const MEMORY_INDEX_SCHEMA_VERSION = 3;
+export const MEMORY_INDEX_SCHEMA_VERSION = 4;
 
 /**
  * BM25 column weights in the order of the memory_fts columns: title, aliases, tags, content.
@@ -138,8 +144,11 @@ export interface MemoryWikiSearch {
 
 /** Vector state of the index, for `omc memory status`. */
 export interface MemoryVectorState {
-  /** `off` when OMC_EMBED_URL is unset; otherwise `ok`, `paused` (model or dimension differs) or `empty` (no index yet). */
-  state: 'off' | 'ok' | 'paused' | 'empty';
+  /**
+   * `off` when OMC_EMBED_URL is unset; `unavailable` when the index file cannot be opened (no better-sqlite3 or
+   * FTS5); otherwise `ok`, `paused` (model or dimension differs) or `empty` (no index yet).
+   */
+  state: 'off' | 'ok' | 'paused' | 'empty' | 'unavailable';
   model: string | null;
   configuredModel: string | null;
 }
@@ -153,8 +162,8 @@ export function memoryVectorState(root: string): MemoryVectorState {
   try {
     store = openIndexDatabase(dbPath);
   } catch (error) {
+    if (error instanceof FtsUnavailableError) return { state: 'unavailable', model: null, configuredModel: config.model };
     // A file that is not a database is reported as empty; the next search rebuilds it.
-    if (error instanceof FtsUnavailableError) throw error;
     return { state: 'empty', model: null, configuredModel: config.model };
   }
   try {
@@ -476,6 +485,11 @@ const SCHEMA_STATEMENTS = [
      text_sha256 TEXT NOT NULL, model TEXT NOT NULL, dim INTEGER NOT NULL, vec BLOB NOT NULL,
      PRIMARY KEY (text_sha256, model)
    )`,
+  // Texts the endpoint refused as input for a model; they are not sent again for that model.
+  `CREATE TABLE IF NOT EXISTS rejected (
+     text_sha256 TEXT NOT NULL, model TEXT NOT NULL,
+     PRIMARY KEY (text_sha256, model)
+   )`,
 ];
 
 interface IndexState {
@@ -596,7 +610,8 @@ async function fillVectors(db: FtsDatabase['db']): Promise<void> {
     SELECT d.text_sha256 AS sha, d.title AS title, d.aliases AS aliases, d.tags AS tags, d.content AS content
     FROM documents d
     WHERE NOT EXISTS (SELECT 1 FROM vectors v WHERE v.text_sha256 = d.text_sha256 AND v.model = ?)
-  `).all(config.model) as Array<{ sha: string; title: string; aliases: string; tags: string; content: string }>;
+      AND NOT EXISTS (SELECT 1 FROM rejected r WHERE r.text_sha256 = d.text_sha256 AND r.model = ?)
+  `).all(config.model, config.model) as Array<{ sha: string; title: string; aliases: string; tags: string; content: string }>;
   const pending = new Map<string, string>();
   for (const row of rows) {
     if (pending.has(row.sha)) continue;
@@ -609,24 +624,61 @@ async function fillVectors(db: FtsDatabase['db']): Promise<void> {
   }
   const entries = [...pending.entries()];
   const insert = db.prepare('INSERT OR REPLACE INTO vectors (text_sha256, model, dim, vec) VALUES (?, ?, ?, ?)');
+  const reject = db.prepare('INSERT OR REPLACE INTO rejected (text_sha256, model) VALUES (?, ?)');
   for (let start = 0; start < entries.length; start += EMBED_BATCH) {
     const batch = entries.slice(start, start + EMBED_BATCH);
-    let vectors: number[][];
+    let vectors: Array<number[] | null>;
     try {
-      vectors = await embedTexts(config, batch.map(([, text]) => text));
+      vectors = await embedBatch(config, batch.map(([, text]) => text));
     } catch (error) {
       warnOnce('embed-request', `[omc] embedding endpoint unavailable, using keyword results: ${errorText(error)}`);
       return;
     }
+    const accepted = batch.flatMap(([sha], index) => {
+      const vector = vectors[index];
+      return vector ? [{ sha, vector }] : [];
+    });
+    const refused = batch.flatMap(([sha], index) => (vectors[index] === null ? [sha] : []));
+    const dim = accepted[0].vector.length;
     const storedDim = metaValue(db, 'embed_dim');
-    const dim = vectors[0].length;
     if (storedDim !== null && Number(storedDim) !== dim) return;
     db.transaction(() => {
-      batch.forEach(([sha], index) => insert.run(sha, config.model, dim, encodeVector(vectors[index])));
+      for (const { sha, vector } of accepted) insert.run(sha, config.model, dim, encodeVector(vector));
+      for (const sha of refused) reject.run(sha, config.model);
     })();
     setMeta(db, 'embed_model', config.model);
     setMeta(db, 'embed_dim', String(dim));
+    if (refused.length > 0) {
+      warnOnce('embed-refused', `[omc] embedding endpoint refused ${refused.length} text(s); they stay out of vector search`);
+    }
   }
+}
+
+/**
+ * One vector per text, or null for a text the endpoint refused on its own. A batch refused as a whole is
+ * retried one text at a time, so one bad text cannot stop the texts after it. When every text is refused,
+ * the request itself is the problem: the endpoint is paused and the refusal is thrown.
+ */
+async function embedBatch(config: EmbedConfig, texts: string[]): Promise<Array<number[] | null>> {
+  try {
+    return await embedTexts(config, texts);
+  } catch (error) {
+    if (!isRejectedInput(error)) throw error;
+  }
+  const vectors: Array<number[] | null> = [];
+  for (const text of texts) {
+    try {
+      vectors.push((await embedTexts(config, [text]))[0]);
+    } catch (error) {
+      if (!isRejectedInput(error)) throw error;
+      vectors.push(null);
+    }
+  }
+  if (vectors.every(vector => vector === null)) {
+    pauseEmbedEndpoint(config);
+    throw new Error('embedding endpoint refused every text of the batch');
+  }
+  return vectors;
 }
 
 function errorText(error: unknown): string {
@@ -657,7 +709,7 @@ async function buildIndex(root: string, fingerprint: string, force: boolean): Pr
       const db = store.db;
       db.exec(reusable
         ? 'DROP TABLE IF EXISTS documents; DROP TABLE IF EXISTS memory_fts;'
-        : 'DROP TABLE IF EXISTS documents; DROP TABLE IF EXISTS memory_fts; DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS vectors;');
+        : 'DROP TABLE IF EXISTS documents; DROP TABLE IF EXISTS memory_fts; DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS vectors; DROP TABLE IF EXISTS rejected;');
       for (const statement of SCHEMA_STATEMENTS) db.exec(statement);
       insertDocs(db, docs);
       await fillVectors(db);
