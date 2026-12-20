@@ -23,6 +23,7 @@ const agentResultSchema = {
     id: z.string().optional().describe('agent_id of the subagent; omit to list the saved results'),
     session: z.string().optional().describe('Session that holds the result; needed when the id is saved in more than one session other than your own'),
     query: z.string().min(1).optional().describe('Dotted path into the first JSON of the report, e.g. items.0.n; the JSON is the whole text or a ```json block'),
+    structured: z.boolean().optional().describe('true: the value the agent yielded through agent_yield (its structured result) instead of the report text; query then reads into that value'),
     offset: z.number().int().min(0).optional().describe('Character to start from (default 0)'),
     limit: z.number().int().min(1).max(MAX_LIMIT).optional().describe('Characters to return (default 4000, at most 20000)'),
 };
@@ -211,7 +212,7 @@ async function agentResultHandler(args) {
     if (!parsed.success) {
         return fail(parsed.error.issues.map((issue) => `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; '));
     }
-    const { id, session, query, offset = 0, limit = DEFAULT_LIMIT } = parsed.data;
+    const { id, session, query, structured = false, offset = 0, limit = DEFAULT_LIMIT } = parsed.data;
     const root = sessionsRoot();
     if (id === undefined) {
         if (query !== undefined)
@@ -227,6 +228,11 @@ async function agentResultHandler(args) {
     if ('error' in read)
         return fail(read.error);
     let text = read.record.text;
+    if (structured) {
+        if (read.record.structured === undefined)
+            return fail(`${id} yielded no structured result.`);
+        text = JSON.stringify(read.record.structured, null, 2);
+    }
     if (query !== undefined) {
         const json = firstJson(text);
         if (!json)
@@ -244,7 +250,7 @@ async function agentResultHandler(args) {
 }
 export const agentResultTool = {
     name: 'agent_result',
-    description: 'Saved final report of a subagent, by its agent_id (saved only with OMC_AGENT_RESULT=1). Returns 4000 characters from offset; the footer gives the next offset. Without id, lists the saved results. query reads one field of the JSON in the report. A report that came back through SubagentHandback holds only its closing text.',
+    description: 'Saved final report of a subagent, by its agent_id (saved only with OMC_AGENT_RESULT=1). Returns 4000 characters from offset; the footer gives the next offset. Without id, lists the saved results. query reads one field of the JSON in the report; structured: true returns the value the agent yielded through agent_yield instead of the report. A report that came back through SubagentHandback holds only its closing text.',
     schema: agentResultSchema,
     handler: async (args) => agentResultHandler(args),
 };
