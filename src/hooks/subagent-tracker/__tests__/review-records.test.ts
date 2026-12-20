@@ -48,6 +48,22 @@ describe("reviewVerdictOf", () => {
     expect(reviewVerdictOf("critic", "**VERDICT: REJECT**\nReference: VERDICT: APPROVE_BLOCKED")).toBe("REJECT");
   });
 
+  it("does not read a longer word as the critic verdict, even on a line of its own", () => {
+    expect(reviewVerdictOf("critic", "VERDICT: APPROVED")).toBeNull();
+    expect(reviewVerdictOf("critic", "**VERDICT: APPROVE_BLOCKED**")).toBeNull();
+  });
+
+  it("reads the first critic verdict line, so a wrapped line later in the report cannot overwrite it", () => {
+    expect(reviewVerdictOf("critic", "**VERDICT: REJECT**\nThe reviewer wrote the sentence so that\nVERDICT: APPROVE cannot be granted.")).toBe("REJECT");
+    expect(reviewVerdictOf("critic", "**VERDICT: REJECT**\nVERDICT: APPROVE_BLOCKED\nVERDICT: APPROVED")).toBe("REJECT");
+  });
+
+  it("reads a critic verdict line with a list, quote or heading prefix", () => {
+    expect(reviewVerdictOf("critic", "- **VERDICT: REJECT**\nthe plan has gaps")).toBe("REJECT");
+    expect(reviewVerdictOf("critic", "> VERDICT: ITERATE\nthe plan has gaps")).toBe("ITERATE");
+    expect(reviewVerdictOf("critic", "## VERDICT: APPROVE\nthe plan is sound")).toBe("APPROVE");
+  });
+
   it("reads the first line under the last Recommendation heading of the code-reviewer report", () => {
     expect(reviewVerdictOf("code-reviewer", "### Recommendation\nREQUEST CHANGES\n### Recommendation\nAPPROVE")).toBe("APPROVE");
   });
