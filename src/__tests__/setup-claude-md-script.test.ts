@@ -2348,6 +2348,7 @@ describe('setup-claude-md.sh Volta shim + re-exec loop regression (issue #3743)'
     it('keeps the script package when it is newer than the profile cache during a doctor repair', () => {
       const fixture = createIssue3743Fixture();
       writeFileSync(join(fixture.checkoutRoot, 'package.json'), JSON.stringify({ version: '9.9.11' }));
+      buildCoordinatorFixture(fixture.checkoutRoot, readFileSync(join(fixture.checkoutRoot, 'docs', 'CLAUDE.md'), 'utf-8'), '9.9.11');
       createCacheVersion(fixture, '9.9.10');
 
       const { result, installed } = runRepair(fixture, true);
