@@ -48,7 +48,12 @@ async function readTeamProfiles(cwd: string): Promise<Record<string, WorkerProfi
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
     throw error;
   }
-  const parsed: unknown = JSON.parse(raw);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(`team_profiles_invalid:${path}:not_json (fix or remove the file)`);
+  }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error(`team_profiles_invalid:${path}`);
   }

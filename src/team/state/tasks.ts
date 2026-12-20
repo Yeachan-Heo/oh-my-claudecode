@@ -385,18 +385,6 @@ export async function transitionTaskStatus(
     };
     await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
 
-    if (to === 'completed' || to === 'failed') {
-      try {
-        await deps.recordOutcome({
-          owner: v.owner,
-          outcome: to,
-          durationMs: Date.now() - Date.parse(v.created_at),
-        });
-      } catch (error) {
-        logTrackRecordFailure(error);
-      }
-    }
-
     let eventAppended = true;
     try {
       if (to === 'completed') {
@@ -417,11 +405,25 @@ export async function transitionTaskStatus(
       logEventAppendFailure(error);
     }
 
-    return { ok: true as const, task: updated, eventAppended };
+    return { ok: true as const, task: updated, eventAppended, owner: v.owner };
   });
 
   if (!lock.ok) return { ok: false, error: 'claim_conflict' };
   if (!lock.value.ok) return lock.value;
+
+  // Outside the claim lock: the optional track record never extends the task transition.
+  if (to === 'completed' || to === 'failed') {
+    const durationMs = Date.now() - Date.parse(lock.value.task.created_at);
+    try {
+      await deps.recordOutcome({
+        owner: lock.value.owner,
+        outcome: to,
+        durationMs: Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : 0,
+      });
+    } catch (error) {
+      logTrackRecordFailure(error);
+    }
+  }
 
   if (to === 'completed' && lock.value.eventAppended) {
     try {

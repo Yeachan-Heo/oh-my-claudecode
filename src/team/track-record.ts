@@ -1,4 +1,4 @@
-import { mkdir, readFile } from 'node:fs/promises';
+import { mkdir, readFile, rename } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { atomicWriteJson } from '../lib/atomic-write.js';
 import { lockPathFor, withFileLock } from '../lib/file-lock.js';
@@ -12,6 +12,7 @@ export type TrustLevel = 'speculative' | 'tentative' | 'operational' | 'proven';
 
 export interface TrackRecordEntry {
   completions: number;
+  /** Informational only: trust tiers do not use it. */
   failures: number;
   /** Reserved for tasks returned to pending; nothing increments it yet, so it stays 0. */
   reopened: number;
@@ -33,6 +34,7 @@ export function trackRecordKey(workerCli: string, role: string): string {
   return `${workerCli}:${role}`;
 }
 
+/** Tier from completions only: failures are recorded but do not lower trust. */
 export function trustLevelFor(completions: number): TrustLevel {
   if (completions > 10) return 'proven';
   if (completions >= 4) return 'operational';
@@ -53,11 +55,29 @@ export async function readTrackRecord(cwd: string): Promise<TrackRecord> {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
     throw error;
   }
-  const parsed: unknown = JSON.parse(raw);
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('team_track_record_invalid');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(`team_track_record_invalid:${path}:not_json (fix or remove the file)`);
   }
-  return parsed as TrackRecord;
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`team_track_record_invalid:${path}`);
+  }
+  const record: TrackRecord = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    record[key] = isTrackRecordEntry(value) ? value : { completions: 0, failures: 0, reopened: 0, total_ms: 0 };
+  }
+  return record;
+}
+
+function isTrackRecordEntry(value: unknown): value is TrackRecordEntry {
+  if (value === null || typeof value !== 'object') return false;
+  const entry = value as Record<string, unknown>;
+  return (['completions', 'failures', 'reopened', 'total_ms'] as const).every((field) => {
+    const count = entry[field];
+    return typeof count === 'number' && Number.isFinite(count) && count >= 0;
+  });
 }
 
 /** Read-modify-write under a file lock, so concurrent completions never lose a count. */
@@ -71,7 +91,12 @@ export async function recordTrackRecordOutcome(
   await withFileLock(
     lockPathFor(path),
     async () => {
-      const record = await readTrackRecord(cwd);
+      // A corrupt file is kept as `<path>.corrupt` and counting restarts, so it does not fail every later write.
+      const record: TrackRecord = await readTrackRecord(cwd).catch(async (error: unknown): Promise<TrackRecord> => {
+        if (!(error instanceof Error) || !error.message.startsWith('team_track_record_invalid:')) throw error;
+        await rename(path, `${path}.corrupt`);
+        return {};
+      });
       const entry = record[key] ?? { completions: 0, failures: 0, reopened: 0, total_ms: 0 };
       record[key] = {
         ...entry,
