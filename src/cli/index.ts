@@ -56,6 +56,7 @@ import { crashListCommand, crashReportCommand, crashShowCommand, printCrashRepor
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { runTmpCommand, type TmpAction } from './commands/tmp.js';
+import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -1483,6 +1484,22 @@ planCmd
   .option('--checkbox-only', 'Accept a change that only ticks checkboxes of the attested version')
   .action((file: string, options: { checkboxOnly?: boolean }) => {
     planAttestCommand(file, options);
+  });
+
+// Authority-surface precheck of a pull request, read through gh (exit 3: a maintainer decides before review).
+program
+  .command('pr-precheck <pr>')
+  .description('Assess a pull request for changes to the authority surface before it is reviewed (reads through gh)')
+  .option('--repo <owner/repo>', 'Repository of the pull request (default: the one in its URL)')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Exit codes: 0 allow_triage, 3 manual_required, 2 the precheck could not run.
+
+Examples:
+  $ omc pr-precheck 7 --repo owner/repo        Assess PR #7 of owner/repo
+  $ omc pr-precheck 7 --json                   Output the assessment as JSON`)
+  .action(async (pr: string, options: { repo?: string; json?: boolean }) => {
+    process.exit(await prPrecheckCommand({ pr, repo: options.repo, json: options.json }));
   });
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
