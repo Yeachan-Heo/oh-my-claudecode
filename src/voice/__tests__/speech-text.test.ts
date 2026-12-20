@@ -126,6 +126,7 @@ describe("toSpeech", () => {
     expect(toSpeech("[x](url", "en")).toBe("[x](url.");
     expect(toSpeech("[x](url no-close", "en")).toBe("[x](url no-close.");
     expect(toSpeech("[x](".repeat(16_000), "en")).not.toBe("");
+    expect(toSpeech("[[x](url", "en")).toBe("[[x](url.");
   });
 
   it("does not treat an indented fence opener inside a paragraph as a fence", () => {
@@ -136,6 +137,21 @@ describe("toSpeech", () => {
     expect(toSpeech("| a | b |\n|---|---|\n| 1 | 2 |\n> Run `a | b` next.", "en")).toBe(
       "Table, 1 row. Run a | b next.",
     );
+  });
+
+  it("preserves outer list indentation when entering a blockquote", () => {
+    expect(
+      toSpeech("- Build.\n  > ~~~ts\n  > x\n  > ~~~\n\n    Keep the logs.", "en"),
+    ).toBe("Build. Code block, ts, 1 line. Keep the logs.");
+  });
+
+  it("ends table collection when its list container ends", () => {
+    expect(
+      toSpeech(
+        "- Results:\n  | a | b |\n  |---|---|\n  | 1 | 2 |\nRun `a | b` next.",
+        "en",
+      ),
+    ).toBe("Results. Table, 1 row. Run a | b next.");
   });
 
   it("ends a quoted fenced block when the blockquote ends", () => {

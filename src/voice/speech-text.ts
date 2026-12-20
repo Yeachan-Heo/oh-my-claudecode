@@ -121,27 +121,31 @@ function isTableBlockRow(content: string): boolean {
     && !/^#{1,6}\s+/.test(content.trim());
 }
 
-const QUOTE_MARK = /^\s{0,3}>\s?/;
+const QUOTE_MARK = /^([ \t]{0,3})>\s?/;
 
 function quotePrefix(line: string): { content: string; depth: number } {
-  let content = line;
+  let remaining = line;
+  let preserve = "";
   let depth = 0;
   for (;;) {
-    const match = QUOTE_MARK.exec(content);
-    if (!match) return { content, depth };
-    content = content.slice(match[0].length);
+    const match = QUOTE_MARK.exec(remaining);
+    if (!match) return { content: preserve + remaining, depth };
+    preserve += match[1];
+    remaining = remaining.slice(match[0].length);
     depth++;
   }
 }
 
 function stripQuoteDepth(line: string, maxDepth: number): string {
-  let content = line;
+  let remaining = line;
+  let preserve = "";
   for (let depth = 0; depth < maxDepth; depth++) {
-    const match = QUOTE_MARK.exec(content);
+    const match = QUOTE_MARK.exec(remaining);
     if (!match) break;
-    content = content.slice(match[0].length);
+    preserve += match[1];
+    remaining = remaining.slice(match[0].length);
   }
-  return content;
+  return preserve + remaining;
 }
 
 function leadingIndentWidth(line: string): number {
@@ -383,10 +387,14 @@ export function toSpeech(text: string, lang: string): string {
     const nextQuote = i + 1 < lines.length ? quotePrefix(lines[i + 1]) : null;
     const nextContent = nextQuote && nextQuote.depth === quoted.depth ? nextQuote.content : "";
     if (isTableBlockRow(content) && (isBoundedTableRow(content) || isTableSeparator(nextContent))) {
+      const tableListIndent = listIndents[listIndents.length - 1] ?? 0;
       let end = i;
       while (end < lines.length) {
         const rowQuote = quotePrefix(lines[end]);
         if (rowQuote.depth !== quoted.depth || !isTableBlockRow(rowQuote.content)) break;
+        if (tableListIndent > 0 && rowQuote.content.trim() !== "" && leadingIndentWidth(rowQuote.content) < tableListIndent) {
+          break;
+        }
         end++;
       }
       const rows = lines.slice(i, end).map((line) => quotePrefix(line).content);
