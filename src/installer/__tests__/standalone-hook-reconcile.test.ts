@@ -67,6 +67,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
   'session-guard.mjs',
+  'shell-options.mjs',
   'shell-parse.mjs',
   'shell-wrappers.mjs',
   'skill-entitlements.mjs',

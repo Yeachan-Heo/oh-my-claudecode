@@ -8,14 +8,21 @@ import { homedir } from 'os';
 import { dirname, isAbsolute, join, relative, sep } from 'path';
 import { WRITE_PATH_FIELDS, WRITE_TOOLS, walkKernelPath } from './kernel-path.mjs';
 import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './shell-parse.mjs';
+import {
+  envSplitText,
+  INPUT_TEXT,
+  POSIX_SHELL_OPTIONS,
+  readShellOptions,
+  SHELL_NAMES,
+  SHELL_OPTIONS,
+  UNDECODED,
+} from './shell-options.mjs';
 import { DEV_WRAPPERS, GIT_WRAPPERS, longOption, wrapperTakesValue } from './shell-wrappers.mjs';
 import { resolveSessionStatePathsForHook } from './state-root.mjs';
 
 const GUARD_STATE_NAME = 'guard';
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const SQL_CLIENTS = new Set(['psql', 'mysql', 'mariadb', 'sqlite3']);
-const SHELLS = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh']);
-const SHELL_COMMAND_OPTION = /^-[a-zA-Z]*c[a-zA-Z]*$/;
 // Reserved words that may lead a simple command (after ';', '&&' or a pipe, or in a group): the command is the word after them.
 const LEADING_RESERVED = new Set(['then', 'do', 'else', 'elif', '{', '!', 'if', 'while', 'until']);
 // git options that take a value in the next word, before the subcommand.
@@ -146,26 +153,42 @@ function collectSegments(tokens, source, segments) {
   return segments;
 }
 
-const readValue = (word) => word.value ?? word.text;
+const readValue = (word) => (word.value === null ? null : (word.value ?? word.text));
 
-// One option word of a wrapper, at words[index]: { next, text }. next is the index after the option and its value; text is the shell
+// One option word of a wrapper, at words[index]: { next, text, unreadable }. next is the index after the option and its value; text is the shell
 // text of a text option (env -S TEXT, -STEXT, --split-string TEXT, --split-string=TEXT). A short cluster holds the first letter that takes
 // a value: the rest of the word is that value, or the next word when nothing follows the letter (getopt: -nu root, -iu PATH).
 function readOption(wrapper, textOptions, words, index) {
   const option = readValue(words[index]);
+  if (option === null) return { next: index + 1, unreadable: true };
   const following = words[index + 1] === undefined ? undefined : readValue(words[index + 1]);
   if (option.startsWith('--')) {
     const equals = option.indexOf('=');
     const name = equals === -1 ? option : option.slice(0, equals);
-    if (longOption(textOptions, name)) return equals === -1 ? { next: index + 2, text: following } : { next: index + 1, text: option.slice(equals + 1) };
-    return { next: index + 1 + (wrapperTakesValue(wrapper.val, option) ? 1 : 0) };
+    if (longOption(textOptions, name)) {
+      if (equals !== -1) return { next: index + 1, text: option.slice(equals + 1) };
+      if (following === null) return { next: index + 2, unreadable: true };
+      return { next: index + 2, text: following };
+    }
+    if (wrapperTakesValue(wrapper.val, option)) {
+      if (following === null) return { next: index + 2, unreadable: true };
+      return { next: index + 2 };
+    }
+    return { next: index + 1 };
   }
   for (let at = 1; at < option.length; at += 1) {
     const letter = `-${option[at]}`;
     const attached = option.length > at + 1;
-    if (textOptions.includes(letter)) return attached ? { next: index + 1, text: option.slice(at + 1) } : { next: index + 2, text: following };
+    if (textOptions.includes(letter)) {
+      if (attached) return { next: index + 1, text: option.slice(at + 1) };
+      if (following === null) return { next: index + 2, unreadable: true };
+      return { next: index + 2, text: following };
+    }
     if (wrapper.opt?.includes(option[at])) return { next: index + 1 };
-    if (wrapper.val.includes(letter)) return { next: index + (attached ? 1 : 2) };
+    if (wrapper.val.includes(letter)) {
+      if (!attached && following === null) return { next: index + 2, unreadable: true };
+      return { next: index + (attached ? 1 : 2) };
+    }
   }
   return { next: index + 1 };
 }
@@ -182,10 +205,12 @@ function isShellOption(wrapper, shellOptions, word) {
 }
 
 // The wrappers in front of a command (sudo -u root, env A=1, timeout 5), the assignments and the reserved words before it are skipped.
-// Returns { words } (the command and its arguments), or { script } when a wrapper runs a shell text (env -S, sudo -s): the text and the words after it.
+// Returns { words } (the command and its arguments), { script } when a wrapper runs a shell text (env -S, sudo -s): the text and the words after it,
+// or { unreadable } when a wrapper word's value is not known before it runs.
 function unwrap(words) {
   let index = 0;
   while (index < words.length) {
+    if (words[index].value === null) return { unreadable: true };
     const word = words[index].text;
     if (LEADING_RESERVED.has(word) || ASSIGNMENT.test(word)) {
       index += 1;
@@ -198,19 +223,32 @@ function unwrap(words) {
     const shellOptions = GIT_WRAPPERS[name].shell ?? [];
     index += 1;
     let shell = false;
-    while (index < words.length && readValue(words[index]).startsWith('-')) {
-      if (isShellOption(wrapper, shellOptions, readValue(words[index]))) shell = true;
+    while (index < words.length) {
+      const optionWord = readValue(words[index]);
+      if (optionWord === null) return { unreadable: true };
+      if (!optionWord.startsWith('-')) break;
+      if (isShellOption(wrapper, shellOptions, optionWord)) shell = true;
       const option = readOption(wrapper, textOptions, words, index);
-      if (option.text !== undefined) return { script: [option.text, ...words.slice(option.next).map(readValue)].join(' ') };
+      if (option.unreadable) return { unreadable: true };
+      if (option.text !== undefined) {
+        const text = name === 'env' ? envSplitText(option.text) : option.text;
+        const rest = words.slice(option.next).map(readValue);
+        if (rest.includes(null)) return { unreadable: true };
+        return { script: [text, ...rest].join(' ') };
+      }
       index = option.next;
     }
-    if (shell) return { script: words.slice(index).map(readValue).join(' ') };
+    if (shell) {
+      const scriptWords = words.slice(index).map(readValue);
+      if (scriptWords.includes(null)) return { unreadable: true };
+      return { script: scriptWords.join(' ') };
+    }
     index += wrapper.skip ?? 0;
   }
   return { words: words.slice(index) };
 }
 
-const isRecursiveRemoval = (arg) => arg === '--recursive' || (/^-[^-]/.test(arg) && /[rR]/.test(arg));
+const isRecursiveRemoval = (arg) => longOption(['--recursive'], arg) !== undefined || (/^-[^-]/.test(arg) && /[rR]/.test(arg));
 // A long force option, or a short option cluster that holds f (-f, -uf, -fu).
 const isForceOption = (arg) => arg === '--force' || arg.startsWith('--force-with-lease') || (/^-[^-]/.test(arg) && arg.includes('f'));
 
@@ -303,7 +341,8 @@ function sqlDestructive(text, nestedComments) {
 
 // The label of the first simple command of `words` that the careful mode asks before, or null. `heredocs`: the bodies of the here-documents.
 function classify(words, heredocs) {
-  const { words: rest, script } = unwrap(words);
+  const { words: rest, script, unreadable } = unwrap(words);
+  if (unreadable) return UNREADABLE_LABEL;
   if (script !== undefined) return carefulLabel(script);
   if (rest.length === 0) return null;
   const [command, ...argWords] = rest;
@@ -323,11 +362,19 @@ function classify(words, heredocs) {
       ? 'SQL DROP, TRUNCATE or DELETE without WHERE'
       : null;
   }
-  if (SHELLS.has(name)) {
-    const option = args.findIndex((arg) => arg === null || SHELL_COMMAND_OPTION.test(arg));
-    if (option === -1) return null;
-    if (args[option] === null || args[option + 1] === null) return UNREADABLE_LABEL;
-    return args[option + 1] === undefined ? null : carefulLabel(args[option + 1]);
+  if (SHELL_NAMES.has(name)) {
+    const shellTokens = [name, ...args.map((arg) => (arg === null ? UNDECODED : arg))];
+    const spec = SHELL_OPTIONS.get(name) ?? POSIX_SHELL_OPTIONS;
+    const command = { index: 0, executable: name, xargs: false };
+    for (const nextValue of spec.readings) {
+      const reading = readShellOptions(command, shellTokens, spec, nextValue);
+      for (const text of reading.texts) {
+        if (text.includes(UNDECODED) || text.includes(INPUT_TEXT)) return UNREADABLE_LABEL;
+        const label = carefulLabel(text);
+        if (label) return label;
+      }
+    }
+    return null;
   }
   return null;
 }

@@ -196,6 +196,11 @@ describe('session guard: careful mode for Bash', () => {
     '>/dev/null rm -rf build',
     'sudo -iu root rm -rf build',
     'sudo -s -u root rm -rf build',
+    "bash -c -e 'rm -rf build'",
+    "bash -c -- 'rm -rf build'",
+    "env -S 'rm\\_-rf\\_build'",
+    "env -S $'\\u0072m -rf build'",
+    'rm --rec build',
     'cat <<EOF\n$(rm -rf build)\nEOF\n',
     'sqlite3 db "DELETE FROM [where]"',
     "sqlite3 db 'DELETE /* /* */ FROM users'",
@@ -207,7 +212,7 @@ describe('session guard: careful mode for Bash', () => {
     expect(reasonOf(result)).toMatch(/^\[GUARD\] /);
   });
 
-  it.each(['ls -la', 'echo "rm -rf x"', 'grep "DROP TABLE" a.sql', '>/dev/null ls -la', 'sqlite3 db "DELETE FROM [t] WHERE id = 1"', "cat <<'EOF'\n$(rm -rf build)\nEOF\n"])('gives no decision for %j', (command) => {
+  it.each(['ls -la', 'echo "rm -rf x"', 'grep "DROP TABLE" a.sql', '>/dev/null ls -la', "bash -c -e 'echo hi'", "env -S 'echo hi'", 'sqlite3 db "DELETE FROM [t] WHERE id = 1"', "cat <<'EOF'\n$(rm -rf build)\nEOF\n"])('gives no decision for %j', (command) => {
     setState(SESSION, { careful: true, freeze: null });
     expect(decisionOf(callTool('Bash', { command }))).toBe('allow');
   });
