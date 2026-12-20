@@ -177,6 +177,32 @@ Just garbage`;
       expect(parsed.patterns).toEqual([]);
       expect(parsed.entries).toEqual([]);
     });
+
+    it('should keep bullet items that contain section keywords', () => {
+      const content = `${PATTERNS_HEADER}
+${ENTRY_SEPARATOR}
+
+## [2026-01-01 10:00] - US-001
+
+**What was implemented:**
+- Added learnings export
+- Updated CLI
+
+**Files changed:**
+- src/learnings.ts
+- src/index.ts
+
+**Learnings for future iterations:**
+- Check files: section before writing
+
+${ENTRY_SEPARATOR}
+`;
+      const parsed = parseProgress(content);
+      expect(parsed.entries.length).toBe(1);
+      expect(parsed.entries[0].implementation).toEqual(['Added learnings export', 'Updated CLI']);
+      expect(parsed.entries[0].filesChanged).toEqual(['src/learnings.ts', 'src/index.ts']);
+      expect(parsed.entries[0].learnings).toEqual(['Check files: section before writing']);
+    });
   });
 
   describe('appendProgress', () => {
@@ -256,6 +282,16 @@ Just garbage`;
 
       const patterns = getPatterns(testDir);
       expect(patterns.length).toBe(3);
+    });
+
+    it('should keep patterns that contain the separator text intact', () => {
+      addPattern(testDir, 'YAML frontmatter uses --- delimiters');
+      addPattern(testDir, 'Always run pnpm test');
+
+      expect(getPatterns(testDir)).toEqual([
+        'YAML frontmatter uses --- delimiters',
+        'Always run pnpm test'
+      ]);
     });
 
     it('should create progress file if not exists', () => {
