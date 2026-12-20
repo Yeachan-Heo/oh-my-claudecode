@@ -585,6 +585,9 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(sp(`rsync ${rsyncSource} -M--log-file=${join(dir, 'log.txt')} ${target}`).stdout, 'a permitted forwarded option path passes').toBe('');
     expect(deniedRun(sp(`rsync ${rsyncSource} -e --exclude ${settings}`)), 'a separate -e argument that spells --exclude is not an option').toBe(true);
     expect(sp(`rsync ${rsyncSource} -e --exclude ${target}`).stdout, 'the separate -e form passes for a permitted target').toBe('');
+    expect(deniedRun(sp(`rsync ${rsyncSource} --rsh -f ${settings}`)), 'a separate --rsh argument that spells -f is not an option').toBe(true);
+    expect(sp(`rsync ${rsyncSource} --rsh -f ${target}`).stdout, 'the separate --rsh form passes for a permitted target').toBe('');
+    expect(sp(`rsync -a --exclude '${rsyncPattern}' ${dir}/ ${target}`).stdout, 'a separate --exclude value is consumed as data').toBe('');
     expect(deniedRun(sp(`rsync -T ${settings} ${rsyncSource} ${target}`)), 'a separate -T path is still checked').toBe(true);
     expect(sp(`rsync -T ${target} ${rsyncSource} ${target}`).stdout, 'a permitted separate -T path passes').toBe('');
     expect(deniedRun(sp(`rsync -T${settings} ${rsyncSource} ${target}`)), 'an attached -T path is still checked').toBe(true);
@@ -601,6 +604,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(deniedRun(sp(`sed -i -e 's a b w ${gitConfig}' ${target}`)), 'a space-delimited sed substitution w destination is still checked').toBe(true);
     expect(sp(`sed -i -e 's a b w ${join(dir, 'space-delimited.txt')}' ${target}`).stdout, 'a permitted space-delimited sed w destination passes').toBe('');
     expect(deniedRun(sp(`sed -i -e '/[/]/w ${gitConfig}' ${target}`)), 'a sed address bracket expression with a slash keeps the w destination checked').toBe(true);
+    expect(deniedRun(sp(`sed -i -e 's/a\\//hello there/w ${gitConfig}' ${target}`)), 'an escaped delimiter in a quoted sed expression keeps the w destination checked').toBe(true);
+    expect(deniedRun(sp(`sed -i -e 's[a[b[w ${gitConfig}' ${target}`)), 'the active bracket delimiter wins before opening a bracket expression').toBe(true);
     expect(deniedRun(sp(`sed -i'${join(dir, '.git', '*')}' 's/a/b/' ${target}`)), 'a sed in-place backup destination in .git is refused').toBe(true);
     expect(deniedRun(sp(`sed --in-place='${join(dir, '.git', '*')}' 's/a/b/' ${target}`)), 'a long --in-place backup destination in .git is refused').toBe(true);
     expect(sp(`sed -i.bak 's/a/b/' ${target}`).stdout, 'a permitted in-place backup suffix passes').toBe('');

@@ -731,6 +731,7 @@ function sedExpressionWriteTargets(script) {
     while (i < text.length) {
       const c = text[i];
       if (c === '\\') { i += 2; continue; }
+      if (!inBracket && c === delim) { i++; return true; } // the active delimiter wins before a bracket-expression opener
       if (bracket) {
         if (!inBracket && c === '[') {
           inBracket = true;
@@ -751,7 +752,6 @@ function sedExpressionWriteTargets(script) {
           continue;
         }
       }
-      if (c === delim) { i++; return true; }
       i++;
     }
     return false;
@@ -859,10 +859,19 @@ function writeCheckText(command) {
     const ch = source[i];
     if (ch === "'" || ch === '"') {
       let end = i + 1;
-      while (end < source.length && source[end] !== ch) end++;
+      if (ch === '"') {
+        while (end < source.length) {
+          if (source[end] === '\\') { end += 2; continue; }
+          if (source[end] === '"') break;
+          end++;
+        }
+      } else {
+        while (end < source.length && source[end] !== "'") end++;
+      }
       if (end >= source.length) { out += ch; continue; }
-      const raw = source.slice(i, end + 1);
-      out += raw.length === 2 ? (standaloneEmptyQuote(i, i + 2, source) ? EMPTY_QUOTE : '') : keepWord(raw);
+      const content = source.slice(i + 1, end);
+      const value = ch === '"' ? content.replace(/\\(["\\$`])/g, '$1') : content;
+      out += value.length === 0 ? (standaloneEmptyQuote(i, end + 1, source) ? EMPTY_QUOTE : '') : keepWord(value);
       i = end;
       continue;
     }
@@ -881,10 +890,10 @@ function writeCheckText(command) {
     }
     out += ch;
   }
-  return out.replace(/["'\\]/g, '');
+  return out;
 }
 const RSYNC_PATH_OPTIONS = new Set(['--backup-dir', '--compare-dest', '--copy-dest', '--early-input', '--exclude-from', '--files-from', '--include-from', '--link-dest', '--log-file', '--only-write-batch', '--partial-dir', '--password-file', '--read-batch', '--rsync-path', '--temp-dir', '--write-batch']);
-const RSYNC_DATA_OPTIONS = new Set(['--exclude', '--include', '--filter', '--out-format', '--log-file-format', '--log-format', '--chmod', '--usermap', '--groupmap', '--chown', '--suffix', '--max-size', '--min-size', '--bwlimit', '--timeout', '--contimeout', '--compress-level', '--compress-choice', '--skip-compress', '--block-size', '--port', '--sockopts', '--max-delete', '--modify-window', '--checksum-choice', '--checksum-seed', '--iconv', '--info', '--debug', '--stderr', '--protocol', '--address', '--outbuf', '--copy-as', '--stop-after', '--stop-at', '--time-limit', '--max-alloc']);
+const RSYNC_DATA_OPTIONS = new Set(['--exclude', '--include', '--filter', '--out-format', '--log-file-format', '--log-format', '--chmod', '--usermap', '--groupmap', '--chown', '--suffix', '--rsh', '--max-size', '--min-size', '--bwlimit', '--timeout', '--contimeout', '--compress-level', '--compress-choice', '--skip-compress', '--block-size', '--port', '--sockopts', '--max-delete', '--modify-window', '--checksum-choice', '--checksum-seed', '--iconv', '--info', '--debug', '--stderr', '--protocol', '--address', '--outbuf', '--copy-as', '--stop-after', '--stop-at', '--time-limit', '--max-alloc']);
 const RSYNC_SHORT_PATH_OPTIONS = new Set(['T']);
 const RSYNC_SHORT_DATA_OPTIONS = new Set(['@', 'B', 'e', 'f']);
 function rsyncForwardedOperands(value, depth) {
