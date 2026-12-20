@@ -11,7 +11,7 @@ import {
 } from "../../platforms/pairing.js";
 import { senderAllowed } from "../../platforms/inbound.js";
 import type { PlatformAdapter } from "../../platforms/registry.js";
-import type { NotificationPayload } from "../../types.js";
+import type { NotificationPayload, NotificationResult } from "../../types.js";
 
 const HOUR_MS = 60 * 60 * 1000;
 const T0 = 1_800_000_000_000;
@@ -113,7 +113,9 @@ describe("pairing", () => {
   });
 
   it("forgets a code the owner was not sent, so the sender can ask again", async () => {
-    const send = vi.fn(async (_payload: NotificationPayload) => ({ platform: "fake-chat", success: false, error: "down" }));
+    const send = vi.fn(
+      async (_payload: NotificationPayload): Promise<NotificationResult> => ({ platform: "fake-chat", success: false, error: "down" }),
+    );
     const adapter: PlatformAdapter = { id: "fake-chat", send };
     expect((await requestPairing(adapter, "gina", paths, T0))?.success).toBe(false);
     send.mockResolvedValueOnce({ platform: "fake-chat", success: true });
