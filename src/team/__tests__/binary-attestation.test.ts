@@ -231,6 +231,12 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
     expect(refusalCode(() => attestBinary(binary))).toBe('file_writable_by_others');
   });
 
+  it('refuses an executable writable by its group only', () => {
+    const { binary } = fixture();
+    chmodSync(binary, 0o775);
+    expect(refusalCode(() => attestBinary(binary))).toBe('file_writable_by_others');
+  });
+
   it.skipIf(canChownToSharedGroup === undefined)('refuses a 0775 ancestor owned by the user whose group is not the user private group', () => {
     const { dir, binary } = fixture();
     chownSync(dir, -1, canChownToSharedGroup as number);
@@ -343,6 +349,15 @@ describe.skipIf(process.platform === 'win32')('worker binary attestation switch'
     process.env.OMC_WORKER_BINARY_ATTEST = '1';
     expect(() => assertWorkerBinaryAttested('codex', undefined))
       .toThrow('worker_binary_attestation_failed:codex:attestation_missing');
+  });
+
+  it('refuses a spawn when the binary became group-writable after preflight', () => {
+    process.env.OMC_WORKER_BINARY_ATTEST = '1';
+    const { binary } = fixture();
+    const attestation = attestWorkerBinary('codex', binary);
+    chmodSync(binary, 0o775);
+    expect(() => assertWorkerBinaryAttested('codex', attestation))
+      .toThrow('worker_binary_attestation_failed:codex:file_writable_by_others');
   });
 
   it('refuses a spawn when the binary became writable by others after preflight', () => {
