@@ -99,6 +99,7 @@ describe('installer review regressions', () => {
     const pluginRoot = join(testClaudeDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '4.1.5');
     writeCompletePluginPayload(pluginRoot);
     // Without hooks.json the plugin does not own hook files, so settings hooks are configured.
+    // The payload sync is skipped: an incomplete payload would make install return before settings.
     rmSync(join(pluginRoot, 'hooks', 'hooks.json'));
     writeSettings({
       hooks: {
@@ -108,10 +109,16 @@ describe('installer review regressions', () => {
     process.env.CLAUDE_PLUGIN_ROOT = pluginRoot;
 
     const { install } = await loadInstaller();
-    const result = install({ refreshHooksInPlugin: true, forceHooks: true, skipClaudeCheck: true });
+    const result = install({
+      refreshHooksInPlugin: true,
+      forceHooks: true,
+      skipClaudeCheck: true,
+      skipPluginPayloadSync: true,
+    });
 
     const commands = readSettingsHookGroups('PreToolUse').flatMap(group => group.hooks.map(h => h.command));
     expect(result.success).toBe(true);
+    expect(result.hooksConfigured).toBe(true);
     expect(commands).toContain('node /opt/custom/guard.mjs');
   });
 

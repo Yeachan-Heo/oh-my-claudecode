@@ -143,7 +143,7 @@ function currentSkillsDir(): string {
  * newer installation during `omc setup`.
  */
 function isComparableVersion(version: string | null | undefined): version is string {
-  return !!version && /^v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(version);
+  return !!version && /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(version);
 }
 
 function extractOmcVersionMarker(content: string): string | null {
@@ -390,8 +390,9 @@ export function isOmcHook(command: string): boolean {
   if (omcPattern.test(lowerCommand) || fullNamePattern.test(lowerCommand)) {
     return true;
   }
-  // Check for known OMC hook filenames in a Claude config hooks directory.
-  const containsHooksDir = isClaudeHooksDirCommand(lowerCommand);
+  // Check for known OMC hook filenames in .claude/hooks/ path.
+  // Handles both Unix (.claude/hooks/) and Windows (.claude\hooks\) paths.
+  const containsHooksDir = /hooks[/\\]/.test(lowerCommand);
   const hookFilenameMatch = lowerCommand.match(/([a-z0-9-]+\.mjs)(?:$|["'\s])/);
   if (containsHooksDir && hookFilenameMatch && OMC_HOOK_FILENAMES.has(hookFilenameMatch[1])) {
     return true;
@@ -399,22 +400,9 @@ export function isOmcHook(command: string): boolean {
   return false;
 }
 
-/**
- * True when a hook command points into a Claude config hooks directory: the
- * resolved HOOKS_DIR, or a `claude*` config directory such as `.claude` or
- * `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`. A bare `hooks/` segment is not enough,
- * so a project's own hooks/ directory is not taken for OMC's.
- * Handles both Unix and Windows separators.
- */
-function isClaudeHooksDirCommand(lowerCommand: string): boolean {
-  const forwardCommand = lowerCommand.replace(/\\/g, '/');
-  return forwardCommand.includes(normalizePath(HOOKS_DIR).toLowerCase())
-    || /claude[^/]*\/hooks\//.test(forwardCommand);
-}
-
 function isStandaloneOmcHookCommand(command: string): boolean {
   const lowerCommand = command.toLowerCase();
-  const containsHooksDir = isClaudeHooksDirCommand(lowerCommand);
+  const containsHooksDir = /hooks[/\\]/.test(lowerCommand);
   const hookFilenameMatch = lowerCommand.match(/([a-z0-9-]+\.mjs)(?:$|["'\s])/);
   return !!(containsHooksDir && hookFilenameMatch && OMC_HOOK_FILENAMES.has(hookFilenameMatch[1]));
 }
@@ -520,13 +508,12 @@ export function isProjectScopedPlugin(): boolean {
   // Global plugins are installed under ~/.claude/plugins/
   const globalPluginBase = join(CLAUDE_CONFIG_DIR, 'plugins');
 
-  // If the plugin root is NOT under the global plugin directory, it's project-scoped.
-  // Compare canonical paths (resolving '..' and symlinks) on a path-segment boundary,
-  // so a sibling such as plugins-project/ is not mistaken for a global plugin.
-  const canonicalPluginRoot = canonicalizeExistingPath(pluginRoot);
-  const canonicalGlobalBase = canonicalizeExistingPath(globalPluginBase);
+  // If the plugin root is NOT under the global plugin directory, it's project-scoped
+  // Normalize paths for comparison (resolve symlinks, trailing slashes, etc.)
+  const normalizedPluginRoot = pluginRoot.replace(/\\/g, '/').replace(/\/$/, '');
+  const normalizedGlobalBase = globalPluginBase.replace(/\\/g, '/').replace(/\/$/, '');
 
-  return !(canonicalPluginRoot === canonicalGlobalBase || canonicalPluginRoot.startsWith(`${canonicalGlobalBase}/`));
+  return !normalizedPluginRoot.startsWith(normalizedGlobalBase);
 }
 
 export type HookEntry = { type: string; command: string };
@@ -702,33 +689,15 @@ function configureInstallerSettings(
       }
     }
 
-    const shouldConfigureSettingsHooks = (!context.runningAsPlugin || !!context.allowPluginHookRefresh) && !pluginHandlesHooks;
-
-    const isLegacyGroup = (group: HookGroup): boolean => isObjectRecord(group)
-      && Array.isArray(group.hooks)
-      && group.hooks.length > 0
-      && group.hooks.every(h =>
-        h.type === 'command'
-        && typeof h.command === 'string'
-        && isStandaloneOmcHookCommand(h.command)
-      );
-
     let legacyRemoved = 0;
     for (const [eventType, groups] of Object.entries(existingHooks)) {
-      if (!Array.isArray(groups)) continue;
       const groupList = groups as HookGroup[];
-      // When settings hooks are configured and the event holds only non-OMC groups,
-      // keep the legacy OMC group: mergeHookGroups skips such an event and would
-      // otherwise leave it without OMC's own hook.
-      const remainingGroups = groupList.filter(group => !isLegacyGroup(group));
-      const keepLegacyGroups = shouldConfigureSettingsHooks
-        && remainingGroups.length > 0
-        && remainingGroups.every(group => !(isObjectRecord(group) && Array.isArray(group.hooks) && group.hooks.some(h =>
-          h.type === 'command' && typeof h.command === 'string' && isOmcHook(h.command)
-        )));
       const filtered = groupList.filter(group => {
-        if (keepLegacyGroups) return true;
-        const isLegacy = isLegacyGroup(group);
+        const isLegacy = group.hooks.every(h =>
+          h.type === 'command'
+          && typeof h.command === 'string'
+          && isStandaloneOmcHookCommand(h.command)
+        );
         if (isLegacy) legacyRemoved++;
         return !isLegacy;
       });
@@ -748,6 +717,7 @@ function configureInstallerSettings(
       pruneLegacyStandaloneHookScripts(context.log, activeStandaloneOmcHookFilenames);
     }
 
+    const shouldConfigureSettingsHooks = (!context.runningAsPlugin || !!context.allowPluginHookRefresh) && !pluginHandlesHooks;
     if (shouldConfigureSettingsHooks) {
       const desiredHooks = HOOKS_SETTINGS_CONFIG_NODE.hooks as Record<string, HookGroup[]>;
 
@@ -757,7 +727,7 @@ function configureInstallerSettings(
           eventType,
           currentGroups,
           newOmcGroups,
-          { ...context.options, allowPluginHookRefresh: context.allowPluginHookRefresh },
+          context.options,
           context.log,
           context.result,
         );
@@ -1030,14 +1000,7 @@ export function mergeHookGroups(
     } else {
       log(`  Updated ${eventType} hook (--force)`);
     }
-    // Keep every non-OMC entry (http, prompt and agent hooks included) and drop
-    // only the OMC entries, so a mixed group is not duplicated by newOmcGroups.
-    const preservedGroups = existingGroups.flatMap((group): HookGroup[] => {
-      const userHooks = group.hooks.filter(h => h.type !== 'command' || !isOmcHook(h.command));
-      if (userHooks.length === group.hooks.length) return [group];
-      return userHooks.length > 0 ? [{ ...group, hooks: userHooks }] : [];
-    });
-    return [...preservedGroups, ...newOmcGroups];
+    return [...nonOmcGroups, ...newOmcGroups];
   }
 
   // Nothing is registered for this event yet, so this is a first-time install
@@ -1857,11 +1820,9 @@ function normalizeCompactSkillDescription(description: string): string {
 function upsertYamlStringField(frontmatter: string, key: string, value: string): string {
   const escaped = JSON.stringify(value);
   const line = `${key}: ${escaped}`;
-  // The pattern also consumes indented continuation lines (block scalars such as
-  // `description: >`), and the replacer function keeps `$&`-style sequences literal.
-  const pattern = new RegExp(`^${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:.*(?:\\r?\\n[ \\t]+.*)*$`, 'm');
+  const pattern = new RegExp(`^${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:.*$`, 'm');
   if (pattern.test(frontmatter)) {
-    return frontmatter.replace(pattern, () => line);
+    return frontmatter.replace(pattern, line);
   }
   return `${frontmatter.trimEnd()}\n${line}`;
 }
@@ -1953,16 +1914,12 @@ export function compactPluginSkillPayload(targetRoot: string): { compacted: numb
 
     try {
       const content = readFileSync(skillPath, 'utf-8');
-      // An already compacted skill keeps its archived full body; archiving the shim would overwrite it.
-      let shim = content;
-      if (!content.includes(PLUGIN_COMPACT_SKILL_SHIM_MARKER)) {
-        const archivedSkillDir = join(fullBodiesDir, entry.name);
-        rmSync(archivedSkillDir, { recursive: true, force: true });
-        cpSync(skillDir, archivedSkillDir, { recursive: true, force: true });
+      const archivedSkillDir = join(fullBodiesDir, entry.name);
+      rmSync(archivedSkillDir, { recursive: true, force: true });
+      cpSync(skillDir, archivedSkillDir, { recursive: true, force: true });
 
-        shim = renderCompactPluginSkillShim(entry.name, content, renderCompactPlaybookSelector(catalog, entry.name));
-        writeFileSync(skillPath, shim);
-      }
+      const shim = renderCompactPluginSkillShim(entry.name, content, renderCompactPlaybookSelector(catalog, entry.name));
+      writeFileSync(skillPath, shim);
       const shimBytes = Buffer.byteLength(shim, 'utf-8');
       totalBytes += shimBytes;
       if (isModelInvocableSkill(content)) contextBytes += shimBytes;
@@ -1997,7 +1954,6 @@ export function copyPluginSyncPayload(sourceRoot: string, targetRoots: string[])
     if (canonicalizeExistingPath(targetRoot) === canonicalSourceRoot) {
       continue;
     }
-    const errorCountBeforeTarget = errors.length;
     let copiedToTarget = false;
     let copiedSkills = false;
 
@@ -2030,8 +1986,7 @@ export function copyPluginSyncPayload(sourceRoot: string, targetRoots: string[])
       errors.push(...targetValidationErrors.map(error => `${targetRoot}: ${error}`));
     }
 
-    // Any error raised for this target (copy, compaction or validation) blocks synced.
-    synced = synced || (copiedToTarget && errors.length === errorCountBeforeTarget);
+    synced = synced || (copiedToTarget && !errors.some(error => error.startsWith(`${targetRoot}: `)));
   }
 
   return { synced, errors };
@@ -2093,20 +2048,6 @@ export function hasPluginProvidedHookFiles(): boolean {
   );
 }
 
-/**
- * True when `enabledPlugins` has an OMC entry and every OMC entry is set to false.
- * Such an explicit answer must not fall back to the legacy `plugins` field.
- */
-function isOmcExplicitlyDisabledInEnabledPlugins(enabledPlugins: unknown): boolean {
-  if (!enabledPlugins || typeof enabledPlugins !== 'object' || Array.isArray(enabledPlugins)) {
-    return false;
-  }
-  const omcValues = Object.entries(enabledPlugins as Record<string, unknown>)
-    .filter(([pluginId]) => pluginId.toLowerCase().includes('oh-my-claudecode'))
-    .map(([, value]) => value);
-  return omcValues.length > 0 && omcValues.every(value => value === false);
-}
-
 export function hasEnabledOmcPlugin(): boolean {
   if (process.env.CLAUDE_PLUGIN_ROOT?.trim()) {
     return true;
@@ -2124,10 +2065,6 @@ export function hasEnabledOmcPlugin(): boolean {
       // Claude Code installs that wrote `plugins` instead of `enabledPlugins`.
       plugins?: unknown;
     };
-
-    if (isOmcExplicitlyDisabledInEnabledPlugins(settings.enabledPlugins)) {
-      return false;
-    }
 
     // Prefer `enabledPlugins` (modern), fall back to `plugins` (legacy).
     // Returning on the first hit short-circuits the check whenever we find
@@ -2155,10 +2092,6 @@ export function hasEnabledOmcPlugin(): boolean {
 }
 
 function isOmcPluginEnabledInSettings(settings: Record<string, unknown>): boolean {
-  if (isOmcExplicitlyDisabledInEnabledPlugins(settings.enabledPlugins)) {
-    return false;
-  }
-
   for (const candidate of [settings.enabledPlugins, settings.plugins]) {
     if (Array.isArray(candidate)) {
       if (candidate.some(plugin =>
@@ -2440,8 +2373,7 @@ export function install(options: InstallOptions = {}): InstallResult {
     return result;
   }
 
-  // Stored version metadata never carries a leading 'v'; compareVersions ignores it.
-  const targetVersion = (options.version ?? VERSION).replace(/^v/, '');
+  const targetVersion = options.version ?? VERSION;
   const installedVersionHint = getNewestInstalledVersionHint();
 
   if (isComparableVersion(targetVersion)
