@@ -180,21 +180,14 @@ describe("Stop hook speech (scripts/lib/voice-speak.mjs)", () => {
     expect(await speakLatest(env)).toBe("already-read");
   });
 
-  it("stores the reply while OMC_VOICE is not 1, so omc voice latest reads it once", async () => {
-    const out = fakeTts();
+  it("stores no reply while OMC_VOICE is not 1, so omc voice latest has none to read", async () => {
     const { speakStopReply } = await import(pathToFileURL(HOOK_LIB).href);
-    const env: NodeJS.ProcessEnv = { ...process.env, OMC_VOICE_TTS_CMD: "fake-tts {text_path}" };
-    delete env.OMC_VOICE;
+    const env = { ...process.env, OMC_VOICE: "0" };
 
     expect(await speakStopReply({ last_assistant_message: "Done." }, env)).toBe(false);
-    // The store finishes before the hook returns; no speech starts with it.
-    expect(JSON.parse(readFileSync(join(dir, "omc-home", "state", "voice-latest.json"), "utf8")).text).toBe("Done.");
-    expect(existsSync(out)).toBe(false);
-    const { speakLatest } = await import(pathToFileURL(REPLY_MODULE).href);
-    expect(await speakLatest(env)).toBe("spoken");
-    await waitFor(() => written(out));
-    expect(readFileSync(out, "utf8")).toBe("Done.");
-    expect(await speakLatest(env)).toBe("already-read");
+    // A store that ran in the background would show within this second; none may appear.
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    expect(existsSync(join(dir, "omc-home", "state", "voice-latest.json"))).toBe(false);
   });
 
   it("stores the reply before speech starts, so a missing engine command does not lose it", async () => {
