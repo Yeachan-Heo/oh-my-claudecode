@@ -196,6 +196,41 @@ describe('PR fleet record', () => {
     expect(() => record(fake.runner, 2, 'progress')).toThrow(FleetError);
   });
 
+  it('refuses an array-shaped registry instead of recording rounds that would vanish', () => {
+    const fake = fakeGh();
+    mkdirSync(stateDir, { recursive: true });
+    const path = join(stateDir, 'pr-fleet.json');
+    const raw = JSON.stringify({ version: 1, prs: [] });
+    writeFileSync(path, raw);
+
+    expect(() => readFleetState(stateDir)).toThrow(FleetError);
+    expect(() => record(fake.runner, 1, 'progress')).toThrow(/cannot read/);
+    expect(fake.calls).toEqual([]);
+    expect(readFileSync(path, 'utf8')).toBe(raw);
+  });
+
+  it('claims an escalation in the registry so a concurrent record cannot comment twice', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
+    let nestedState: FleetState | undefined;
+    let nested = false;
+    const gh: GhRunner = (args) => {
+      if (!nested && args[0] === 'pr' && args[1] === 'edit' && args.includes(FLEET_NEEDS_HUMAN_LABEL)) {
+        nested = true;
+        // Another process records while this escalation's gh calls run; the claim is already stored.
+        record(fake.runner, 9, 'progress');
+        nestedState = readFleetState(stateDir);
+      }
+      return fake.runner(args);
+    };
+
+    record(gh, 8, 'progress');
+    expect(nestedState?.prs['o/r#12'].needsHumanAt).not.toBeNull();
+    expect(fake.calls.filter((c) => c[0] === 'pr' && c[1] === 'edit' && c.includes(FLEET_NEEDS_HUMAN_LABEL))).toHaveLength(1);
+    expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 9, needsHumanAt: expect.any(String) });
+  });
+
   it('surfaces a failed gh call and keeps the round recorded before an escalation error', () => {
     const fake = fakeGh();
     for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
@@ -277,7 +312,6 @@ describe('PR fleet rearm', () => {
 });
 
 describe('PR fleet registry under concurrent writers', () => {
-  const DAY = 24 * 3600_000;
   const NOW = Date.UTC(2026, 11, 18, 12, 0, 0);
   let root: string;
   let stateDir: string;

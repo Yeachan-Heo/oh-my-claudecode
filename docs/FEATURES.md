@@ -10,6 +10,7 @@
 5. [Task List](#task-list)
 6. [Team Task Escalation Marker](#team-task-escalation-marker)
 7. [Provider Session Slots and the Pool Hold](#provider-session-slots-and-the-pool-hold)
+8. [PR Fleet](#pr-fleet)
 
 ---
 
@@ -535,3 +536,53 @@ starts), `provider-task.cjs` (read-only start check); operator documentation in
 - Markers of dead holders, of holders past the age limit that name no identity, and of holders whose start names another life of their pid are cleaned up by the next taker: every marker is validated on its own freshly read content at cleanup time, so the pool unlocks itself after a holder that died without its release, and the live set a taker reads back is scanned after that cleanup, so a marker published while the taker read the directory refuses it instead of being missed.
 - A marker or a slot file may name the start identity of its process (field 22 of `/proc/<pid>/stat` on Linux, the start time `ps` reports on macOS, the .NET start time ticks on Windows; null where no identity is readable): it stands until an identity read at the named pid names another start, so a recycled pid neither keeps a dead pause in force nor inherits the exemption of its previous life, and a slot of a recycled pid frees the capacity again. An identity the reader cannot read back (a probe that fails or times out, a procfs that hides the pid) proves nothing: the record is then judged by the pid alone, so a failed probe never deletes the marker of a live holder or frees the slot of a live session. A scan reads the identities of all records it judges with one probe of the platform (`startIdentities`), so the critical section under the slot lock stays within a few probe timeouts however many slots stand. Records without the field, from an older writer or a host where no identity is readable, are judged by the pid alone, and only they by the slot age limit: a record that names the start of its owner stands as long as the owner lives in that life, however old it is, so a pause held for weeks (the weekly pause the guard extends at successive resets) does not age out under a holder that keeps running.
 - The holder command (`provider-slot-hold`) is in the default blocked commands of the worker Bash guard (`guard.blockedCommands`), so a worker cannot run the holder and keep the pool blocked with a live stdin.
+
+---
+
+## PR Fleet
+
+Registry of the PRs that babysit keeps moving, and escalation to a human when babysit stops on one (`src/features/pr-fleet/index.ts`). All GitHub access goes through the injected `gh` runner (`FleetContext.gh`), so the policy is testable without a network.
+
+### Configuration
+
+| Variable | Default | Behavior |
+|----------|---------|----------|
+| `OMC_FLEET` | off | The feature is on only when set to exactly `1` (`fleetEnabled(env)`). Recording and rearm refuse to run while `FleetContext.enabled` is false, before any `gh` call. |
+| `OMC_FLEET_MAX_ROUNDS` | `8` | Positive integer ceiling on recorded rounds before escalation (`readFleetSettings(env)`). Unset or empty takes the default; a malformed value throws `FleetError` instead of being guessed. |
+
+### State
+
+The registry lives at `pr-fleet.json` in the OMC state directory passed as `FleetContext.stateDir` (normally `.omc/state/pr-fleet.json`) as `{ version: 1, prs: Record<string, FleetEntry> }`, keyed by `repo#pr` (`prKey`). Reads, changes and writes are serialized under a file lock and written atomically, so a concurrent `omc fleet` process does not lose entries. A corrupt, non-object or array-shaped registry throws `FleetError` rather than resetting the round counts.
+
+### API
+
+```typescript
+import {
+  FLEET_NEEDS_HUMAN_LABEL, // 'omc:needs-human'
+  FLEET_TAKEOVER_LABEL,    // 'omc:takeover'
+  NEEDS_HUMAN_MARKER,      // '<!-- omc-fleet needs-human -->'
+  FleetError,
+  fleetEnabled,
+  prKey,
+  readFleetSettings,
+  readFleetState,
+  recordFleetRound,
+  rearmFleetPr,
+} from './features/pr-fleet/index.js';
+
+const ctx: FleetContext = { stateDir, gh, settings: readFleetSettings(env), enabled: fleetEnabled(env), now: Date.now() };
+const entry = recordFleetRound(ctx, { repo: 'owner/repo', pr: 12, round: 1, verdict: 'progress' });
+const rearmed = rearmFleetPr(ctx, 'owner/repo', 12);
+```
+
+- `FleetVerdict` is one of `progress`, `waiting`, `ready`, `blocked`, `failed`; `blocked` and `failed` count toward the failure streak.
+- `FleetEntry` records `rounds`, `lastRound`, `lastVerdict`, `consecutiveFailures`, `takeover`, `armedAt` and `needsHumanAt`.
+- `recordFleetRound(ctx, input)` takes the PR over on the first record (creates `omc:takeover` and `omc:needs-human` labels as needed, then adds `omc:takeover`), persists the round, and escalates once thresholds are met.
+- `rearmFleetPr(ctx, repo, pr)` clears an escalation after a person has looked at the PR: removes `omc:needs-human` (a 404 is tolerated), restores `omc:takeover`, resets `rounds` and `consecutiveFailures` to 0, and sets `armedAt` to the current time.
+
+### Escalation rules
+
+- Thresholds: after `OMC_FLEET_MAX_ROUNDS` records (default 8), or 3 consecutive `blocked`/`failed` rounds in a row; a non-failure verdict resets the streak.
+- Escalation adds `omc:needs-human` and posts one comment carrying `<!-- omc-fleet needs-human -->`, only when no marker comment exists since `armedAt`.
+- The round and an escalation claim (`needsHumanAt`) are persisted under the registry lock before the `gh` calls, so concurrent processes cannot both post the marker comment. If a `gh` call fails, the claim is released without discarding rounds recorded meanwhile, so the next record retries the escalation.
+- After a rearm, marker comments written before the new `armedAt` no longer count, so the next escalation posts a fresh comment.

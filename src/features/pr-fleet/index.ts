@@ -79,7 +79,7 @@ export interface FleetEntry {
   takeover: boolean;
   /** When the takeover began or was last re-armed; comments older than this do not count. */
   armedAt: string;
-  /** When the PR was escalated to a human; null while babysit still works on it. */
+  /** When the PR was escalated to a human (claimed in the registry before the gh calls); null while babysit still works on it. */
   needsHumanAt: string | null;
 }
 
@@ -101,7 +101,14 @@ export function readFleetState(stateDir: string): FleetState {
   if (!existsSync(path)) return { version: 1, prs: {} };
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf8')) as FleetState;
-    if (parsed.version !== 1 || typeof parsed.prs !== 'object' || parsed.prs === null) {
+    if (
+      parsed === null ||
+      typeof parsed !== 'object' ||
+      parsed.version !== 1 ||
+      typeof parsed.prs !== 'object' ||
+      parsed.prs === null ||
+      Array.isArray(parsed.prs)
+    ) {
       throw new Error('unexpected shape');
     }
     return parsed;
@@ -180,7 +187,7 @@ function markerCommentSince(ctx: FleetContext, repo: string, pr: number, marker:
   return (view.comments ?? []).some((c) => (c.body ?? '').includes(marker) && Date.parse(c.createdAt ?? '') >= sinceMs);
 }
 
-function escalate(ctx: FleetContext, entry: FleetEntry): FleetEntry {
+function escalate(ctx: FleetContext, entry: FleetEntry): void {
   editLabel(ctx, entry.repo, entry.pr, '--add-label', FLEET_NEEDS_HUMAN_LABEL);
   if (!markerCommentSince(ctx, entry.repo, entry.pr, NEEDS_HUMAN_MARKER, entry.armedAt)) {
     const body = [
@@ -190,7 +197,6 @@ function escalate(ctx: FleetContext, entry: FleetEntry): FleetEntry {
     ].join('\n');
     run(ctx, ['pr', 'comment', String(entry.pr), '--repo', entry.repo, '--body', body]);
   }
-  return { ...entry, needsHumanAt: iso(ctx.now) };
 }
 
 export interface RoundInput {
@@ -204,8 +210,9 @@ export interface RoundInput {
  * Records one babysit round. The first record takes the PR over (`omc:takeover`).
  * Escalation happens once per PR: after `maxRounds` records, or after three
  * failed rounds in a row, babysit's stop gets `omc:needs-human` and one comment.
- * The round is persisted before escalation, so a failed label edit is retried by
- * the next record instead of losing the count.
+ * The round and escalation claim are persisted before the GitHub calls, so a
+ * failed label edit is retried by the next record instead of losing the count,
+ * and concurrent records cannot post a second marker comment.
  */
 export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEntry {
   assertFleetEnabled(ctx);
@@ -214,7 +221,7 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
     ensureFleetLabels(ctx, input.repo);
     editLabel(ctx, input.repo, input.pr, '--add-label', FLEET_TAKEOVER_LABEL);
   }
-  let entry = updateFleetState(ctx, (state) => {
+  const recorded = updateFleetState(ctx, (state) => {
     const previous: FleetEntry = state.prs[key] ?? {
       repo: input.repo,
       pr: input.pr,
@@ -233,20 +240,30 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
       lastVerdict: input.verdict,
       consecutiveFailures: FAILURE_VERDICTS.has(input.verdict) ? previous.consecutiveFailures + 1 : 0,
     };
+    const stopped = next.rounds >= ctx.settings.maxRounds || next.consecutiveFailures >= CONSECUTIVE_FAILURE_LIMIT;
+    // Claim the escalation under the registry lock so a second process cannot also comment.
+    const claimed = next.needsHumanAt === null && stopped;
+    if (claimed) next.needsHumanAt = iso(ctx.now);
     state.prs[key] = next;
-    return next;
+    return { entry: next, claimed };
   });
 
-  const stopped = entry.rounds >= ctx.settings.maxRounds || entry.consecutiveFailures >= CONSECUTIVE_FAILURE_LIMIT;
-  if (entry.needsHumanAt === null && stopped) {
-    entry = escalate(ctx, entry);
-    const escalated = entry;
-    updateFleetState(ctx, (state) => {
-      // Merge into the stored entry: a round recorded while escalate's gh calls ran must survive this write.
-      state.prs[key] = { ...state.prs[key], needsHumanAt: escalated.needsHumanAt };
-    });
+  if (recorded.claimed) {
+    try {
+      escalate(ctx, recorded.entry);
+    } catch (error) {
+      // Release the claim (without discarding rounds recorded meanwhile) so the next record retries.
+      const claimedAt = recorded.entry.needsHumanAt;
+      updateFleetState(ctx, (state) => {
+        const current = state.prs[key];
+        if (current && current.needsHumanAt === claimedAt) {
+          state.prs[key] = { ...current, needsHumanAt: null };
+        }
+      });
+      throw error;
+    }
   }
-  return entry;
+  return recorded.entry;
 }
 
 /**
