@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 import { mkdirSync } from "fs";
+import type { EventEmitter } from "events";
 import { openInbox } from "../../features/commitments/inbox.js";
 import {
   pollDiscord,
