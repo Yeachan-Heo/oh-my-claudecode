@@ -237,7 +237,7 @@ cmd_review() {
         elif [[ $precheck_rc -eq 3 ]]; then
             log_error "PR #${pr_number} changes the authority surface; review stopped. Set OMC_PSM_REVIEW_ACK=1 to review it anyway."
             return 3
-        elif false; then
+        elif [[ $precheck_rc -ne 0 ]]; then
             log_error "PR precheck could not run (exit ${precheck_rc}); review stopped."
             return 1
         fi

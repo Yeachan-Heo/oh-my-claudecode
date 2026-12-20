@@ -768,13 +768,13 @@ Limits, by design. The guard protects against mistakes, not against the model: a
 
 #### PR Authority Gate (`pre-tool-enforcer.mjs`, `scripts/lib/pr-authority-gate.mjs`)
 
-Opt-in gate before `gh pr create`. With `OMC_PR_AUTHORITY_GATE=1` the hook reads the diff of `.claude/settings*.json` between the base and `HEAD`. A `gh pr create` is denied when an added line in those files has an `allow` or a `hooks` key, so a branch cannot widen the permissions it is reviewed under unnoticed. The base is the `--base` (or `-B`) value, else `origin/HEAD`; when the diff cannot be read, the call is denied and the reason asks for `--base`. `OMC_PR_AUTHORITY_ACK=1` in front of one command lets that command through.
+Opt-in gate before `gh pr create`. With `OMC_PR_AUTHORITY_GATE=1` the hook reads the `.claude/settings*.json` files that differ between the base and `HEAD`, as JSON. A `gh pr create` is denied when `HEAD` adds an entry to `permissions.allow`, or a hook under `hooks` (a new event, group or command) that the base does not have, so a branch cannot widen the permissions it is reviewed under unnoticed. The base is the `--base` (or `-B`) value, else `origin/HEAD`; when the diff cannot be read, the call is denied and the reason asks for `--base`. `OMC_PR_AUTHORITY_ACK=1` in front of one command lets that command through.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_PR_AUTHORITY_GATE` | (unset) | Only `1` enables the gate. Any other value leaves it off. |
 
-Limits: the command is read with the simple-command splitter, so a `gh pr create` inside a subshell or a command substitution is not seen. The check is a line test on the keys, not a comparison of the parsed settings.
+Limits: the command is read with the simple-command splitter, so a `gh pr create` inside a subshell or a command substitution is not seen. A settings file that is not valid JSON at the base or at `HEAD` makes the diff unreadable, so the call is denied. Removing an entry or a hook is not a widening.
 
 #### Generated File Guard (`pre-tool-enforcer.mjs`)
 

@@ -1,5 +1,5 @@
-// Gate before `gh pr create` (OMC_PR_AUTHORITY_GATE=1, wired in scripts/pre-tool-enforcer.mjs). The branch's diff of the Claude Code
-// settings files is read against the base; an added allow rule or hook key refuses the command. Written for OMC, not ported.
+// Gate before `gh pr create` (OMC_PR_AUTHORITY_GATE=1, wired in scripts/pre-tool-enforcer.mjs). The Claude Code settings files are read
+// as JSON at the base and at HEAD; an allow entry or a hook that the branch adds refuses the command. Written for OMC, not ported.
 // The command is read with bash-segments.mjs, so only plain simple commands are seen; a subshell or a substitution is not.
 // Exports: evaluatePrAuthorityGate(command, cwd) -> null (no decision) or { reason } for a deny.
 
@@ -8,8 +8,6 @@ import { splitSimpleCommands } from './bash-segments.mjs';
 
 const ACK = 'OMC_PR_AUTHORITY_ACK=1';
 const DEFAULT_BASE = 'origin/HEAD';
-// A settings key that widens what runs without a prompt: an allow list or a hook registration.
-const WIDENING_KEY = /"(?:allow|hooks)"\s*:/;
 
 function prCreateSegment(command) {
   const parsed = splitSimpleCommands(command);
@@ -26,44 +24,64 @@ function baseOf(words) {
   return DEFAULT_BASE;
 }
 
-// Added lines of the settings files between the base and HEAD, each with the file it belongs to.
-function addedSettingsLines(cwd, base) {
+function git(cwd, args) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 });
+}
+
+// The parsed settings file at a revision, or null when the file is not there. Invalid JSON throws.
+function settingsAt(cwd, rev, file) {
+  let text;
+  try {
+    text = git(cwd, ['show', `${rev}:${file}`]);
+  } catch {
+    return null;
+  }
+  return JSON.parse(text);
+}
+
+// The settings files changed between the merge base and HEAD, each read at both ends. The pathspec is anchored at the top of the
+// repository, so a run from a subdirectory sees the root's files too.
+function changedSettings(cwd, base) {
   if (base.startsWith('-')) throw new Error(`base "${base}" is not a branch`);
-  const diff = execFileSync('git', ['diff', '--unified=0', `${base}...HEAD`, '--', '.claude/settings*.json'], {
-    cwd,
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    maxBuffer: 64 * 1024 * 1024,
-  });
-  const added = [];
-  let file = '';
-  for (const line of diff.split('\n')) {
-    if (line.startsWith('+++ ')) {
-      const side = /^\+\+\+ b\/(.+)$/.exec(line);
-      file = side ? side[1] : '';
-    } else if (line.startsWith('+')) {
-      added.push({ file, text: line.slice(1) });
+  const mergeBase = git(cwd, ['merge-base', base, 'HEAD']).trim();
+  const files = git(cwd, ['diff', '--name-only', '--no-renames', mergeBase, 'HEAD', '--', ':(top).claude/settings*.json'])
+    .split('\n')
+    .filter(Boolean);
+  return files.map((file) => ({ file, before: settingsAt(cwd, mergeBase, file), after: settingsAt(cwd, 'HEAD', file) }));
+}
+
+// What a settings file lets run without a prompt: each allow entry, and each hook of each group under each event.
+function grants(settings) {
+  const items = new Set();
+  const allow = settings?.permissions?.allow;
+  if (Array.isArray(allow)) for (const rule of allow) items.add(`allow ${JSON.stringify(rule)}`);
+  for (const [event, groups] of Object.entries(settings?.hooks ?? {})) {
+    if (!Array.isArray(groups)) continue;
+    for (const group of groups) {
+      for (const hook of group?.hooks ?? []) items.add(`hook ${event} ${JSON.stringify(group.matcher ?? '')} ${JSON.stringify(hook)}`);
     }
   }
-  return added;
+  return items;
 }
 
 export function evaluatePrAuthorityGate(command, cwd) {
   const segment = prCreateSegment(command);
   if (!segment || segment.assignments.includes(ACK)) return null;
   const base = baseOf(segment.words);
-  let added;
+  let widened;
   try {
-    added = addedSettingsLines(cwd, base);
+    widened = changedSettings(cwd, base).find(({ before, after }) => {
+      const known = grants(before);
+      return [...grants(after)].some((item) => !known.has(item));
+    });
   } catch {
     // The branch cannot be compared with the base, so the pull request is not opened until the base is named.
     return {
       reason: `[PR AUTHORITY] The settings diff against "${base.slice(0, 100)}" cannot be read, so gh pr create is refused. Pass --base <branch> that exists locally.`,
     };
   }
-  const hit = added.find((line) => WIDENING_KEY.test(line.text));
-  if (!hit) return null;
+  if (!widened) return null;
   return {
-    reason: `[PR AUTHORITY] This branch adds an allow rule or a hook to ${hit.file.slice(0, 200)}, so gh pr create is refused. Maintainers review those changes. Put OMC_PR_AUTHORITY_ACK=1 in front of the command to open the pull request anyway.`,
+    reason: `[PR AUTHORITY] This branch adds an allow rule or a hook to ${widened.file.slice(0, 200)}, so gh pr create is refused. Maintainers review those changes. Put OMC_PR_AUTHORITY_ACK=1 in front of the command to open the pull request anyway.`,
   };
 }
