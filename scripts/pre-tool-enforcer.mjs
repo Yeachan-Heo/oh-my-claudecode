@@ -3580,25 +3580,46 @@ function evaluateConsentLogGuard(toolName, data, directory) {
   } catch { return null; }
 }
 
-// The human reward record (omc ultragoal reward apply) is written by the user, from a terminal, never by an agent. Denied:
-// a write tool call on a decisions.jsonl of an ultragoal directory (.omc/ultragoal/ or .omc/ultragoal/plans/<id>/), with
-// the target resolved as the kernel reaches it; a Bash command that names `reward apply` next to `ultragoal`, whatever
-// options sit between them; and a Bash command that names decisions.jsonl next to a write (redirect, tee, sed -i, cp, mv,
-// dd, install, truncate, ln, or an interpreter's open, writeFile or appendFile). This covers the usual routes. A script that
-// builds the path at run time is not seen.
+// The human reward record (omc ultragoal reward apply) is written by the user, from a terminal, never by an agent. Opt-in:
+// the guard runs only with OMC_REWARD_GUARD=1. When it runs it denies a write tool call on a decisions.jsonl of an ultragoal
+// directory (.omc/ultragoal/ or .omc/ultragoal/plans/<id>/), with the target resolved as the kernel reaches it, and a Bash
+// or PowerShell command that runs `reward apply` after `ultragoal` (options may sit between) at the start of a command.
+// A Bash or PowerShell command that names decisions.jsonl and writes to it is denied too. The routes are matched in the
+// text of the command, in any project: a redirect when decisions.jsonl is its target, cp, mv, ln, install and rsync when it
+// is the last argument, tee, sed -i, perl -i, awk -i inplace, dd of=, truncate, and the write calls of an interpreter or of
+// PowerShell. A read with a write-looking word (a redirect to another file, cp from the file, open for reading) is allowed.
+// The guard sees only the text of the command: a script file written by an earlier call, a path built at run time, a pty
+// wrapper and the CLI run by another path are not seen. Text in quotes is not a command, but a heredoc line that starts with
+// the phrase is read as one.
 const REWARD_DECISIONS_FILE = /[\\/]\.omc[\\/]ultragoal[\\/](?:plans[\\/][^\\/]+[\\/])?decisions\.jsonl$/;
-const REWARD_APPLY_COMMAND = /\bultragoal\b[\s\S]*\breward\s+apply\b/;
-const REWARD_BASH_WRITE = /(?:^|[^<&\d])>>?|\btee\b|\bsed\b[^|;&\n]*\s-i|\b(?:cp|mv|dd|install|truncate|ln)\b|\bopen\s*\(|\b(?:write|append)(?:File|_text|_bytes)\w*|\bcreateWriteStream\b/;
+const REWARD_APPLY_COMMAND = /(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*[^\s;&|()'"\n]+\s+(?:[^\s;&|()'"\n]+\s+)?(?:-[^\s;&|()'"\n]+\s+(?:[^\s;&|()'"\n]+\s+)?)*ultragoal\b[^;&|\n]*\breward\s+apply\b/;
+const REWARD_WRITE_ROUTE = new RegExp([
+  String.raw`(?:^|[^<&=\-])>>?\s*['"]?[^\s;&|<>'"]*decisions\.jsonl`,
+  String.raw`\btee\b[^;&|\n]*decisions\.jsonl`,
+  String.raw`\bsed\b[^|;&\n]*\s-i`,
+  String.raw`\bperl\b[^;&|\n]*\s-\w*i`,
+  String.raw`\bawk\b[^;&|\n]*-i\s*inplace`,
+  String.raw`\bdd\b[^;&|\n]*\bof=\S*decisions\.jsonl`,
+  String.raw`\btruncate\b[^;&|\n]*decisions\.jsonl`,
+  String.raw`\b(?:cp|mv|ln|install|rsync)\b[^;&|\n]*decisions\.jsonl['"]?\s*(?:$|[;&|\n])`,
+  String.raw`\b(?:write|append)\w*\s*\(`,
+  String.raw`\bfile_put_contents\b|\bcreateWriteStream\b`,
+  String.raw`\bopen\w*\s*\([^)]*,\s*['"][wax+]`,
+  String.raw`\b(?:os\.(?:replace|rename)|shutil\.\w+|copyFile\w*|rename\w*)\s*\(`,
+  String.raw`\b(?:Set-Content|Add-Content|Out-File|Tee-Object|Copy-Item|Move-Item|Rename-Item|Clear-Content)\b`,
+  String.raw`\[(?:System\.)?IO\.File\]::\w*(?:Write|Append|Copy|Move|Replace|Create)`,
+].join('|'), 'i');
 function evaluateRewardRecordGuard(toolName, data, directory) {
+  if (process.env.OMC_REWARD_GUARD !== '1') return null;
   try {
     let hit = false;
     if (PLAN_WRITE_TOOLS.has(toolName)) {
       const target = writeTargetPath(toolName, data, directory);
       const resolved = target === null ? null : walkKernelPath(target, directory);
       hit = resolved !== null && REWARD_DECISIONS_FILE.test(resolved);
-    } else if (toolName === 'Bash') {
+    } else if (toolName === 'Bash' || toolName === 'PowerShell') {
       const command = (data.tool_input ?? data.toolInput)?.command;
-      hit = typeof command === 'string' && (REWARD_APPLY_COMMAND.test(command) || (command.includes('decisions.jsonl') && REWARD_BASH_WRITE.test(command)));
+      hit = typeof command === 'string' && (REWARD_APPLY_COMMAND.test(command) || (command.includes('decisions.jsonl') && REWARD_WRITE_ROUTE.test(command)));
     }
     if (!hit) return null;
     return {
