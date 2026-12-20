@@ -15,7 +15,7 @@ import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { walkKernelPath, WRITE_PATH_FIELDS as PLAN_WRITE_PATH_FIELDS, WRITE_TOOLS as PLAN_WRITE_TOOLS } from './lib/kernel-path.mjs';
-import { carefulLabel, freezeVerdict, guardStateRoot, readGuardState } from './lib/session-guard.mjs';
+import { carefulLabel, freezeVerdict, guardOmcRoot, readGuardState } from './lib/session-guard.mjs';
 import { planDirectories } from './lib/plan-reminder.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
@@ -3592,7 +3592,7 @@ async function main() {
     // Opt-in session guard (OMC_SESSION_GUARD=1, lib/session-guard.mjs): a session with a state set by session-guard-cli.mjs.
     // A frozen directory refuses the write tools outside it here. The careful mode asks before a destructive Bash command, further
     // down, after the guards that may refuse the call, so their deny always wins over the ask. Without a state nothing here applies.
-    const sessionGuard = process.env.OMC_SESSION_GUARD === '1' && sessionId ? readGuardState(guardStateRoot(), sessionId) : null;
+    const sessionGuard = process.env.OMC_SESSION_GUARD === '1' && sessionId ? await readGuardState(guardOmcRoot(), sessionId) : null;
     if (sessionGuard) {
       const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
       const frozen = freezeVerdict(toolName, data.toolInput || data.tool_input, cwd, sessionGuard);

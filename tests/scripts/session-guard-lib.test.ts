@@ -6,13 +6,13 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { WRITE_PATH_FIELDS, WRITE_TOOLS } from '../../scripts/lib/kernel-path.mjs';
 import {
   carefulLabel,
   freezeVerdict,
-  guardStatePath,
+  guardStatePaths,
   readGuardState,
   removeGuardState,
   writeGuardState,
@@ -36,34 +36,41 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-describe('guardStatePath', () => {
-  it('names the file after a session id made of letters, digits, underscores and dashes', () => {
-    expect(guardStatePath(stateDir, 'ses_A-1')).toBe(join(stateDir, 'guard', 'ses_A-1.json'));
+describe('guardStatePaths', () => {
+  it('resolves the file through the canonical session-state resolver under a cwd-independent root', async () => {
+    const paths = await guardStatePaths(stateDir, 'ses_A-1');
+    expect(paths).toMatchObject({
+      writePath: join(stateDir, 'state', 'sessions', 'ses_A-1', 'guard-state.json'),
+      sessionScopedPath: join(stateDir, 'state', 'sessions', 'ses_A-1', 'guard-state.json'),
+      legacyPath: join(stateDir, 'state', 'guard-state.json'),
+    });
   });
 
-  it('hashes a session id that is not a plain name', () => {
+  it('hashes a session id that fails the shared resolver validation', async () => {
     const hash = createHash('sha256').update('../x').digest('hex');
-    expect(guardStatePath(stateDir, '../x')).toBe(join(stateDir, 'guard', `${hash}.json`));
+    const paths = await guardStatePaths(stateDir, '../x');
+    expect(paths.writePath).toBe(join(stateDir, 'state', 'sessions', hash, 'guard-state.json'));
   });
 });
 
 describe('guard state file', () => {
-  it('reads back what was written and returns null after removal', () => {
-    writeGuardState(stateDir, 'ses-1', { careful: true, freeze: join(base, 'src'), since: '2026-12-18T00:00:00.000Z' });
-    expect(readGuardState(stateDir, 'ses-1')).toEqual({
+  it('reads back what was written and returns null after removal', async () => {
+    await writeGuardState(stateDir, 'ses-1', { careful: true, freeze: join(base, 'src'), since: '2026-12-18T00:00:00.000Z' });
+    expect(await readGuardState(stateDir, 'ses-1')).toEqual({
       careful: true,
       freeze: join(base, 'src'),
       since: '2026-12-18T00:00:00.000Z',
     });
-    removeGuardState(stateDir, 'ses-1');
-    expect(readGuardState(stateDir, 'ses-1')).toBeNull();
+    await removeGuardState(stateDir, 'ses-1');
+    expect(await readGuardState(stateDir, 'ses-1')).toBeNull();
   });
 
-  it('returns null for a missing or corrupt file', () => {
-    expect(readGuardState(stateDir, 'ses-missing')).toBeNull();
-    mkdirSync(join(stateDir, 'guard'), { recursive: true });
-    writeFileSync(guardStatePath(stateDir, 'ses-bad'), '{not json');
-    expect(readGuardState(stateDir, 'ses-bad')).toBeNull();
+  it('returns null for a missing or corrupt file', async () => {
+    expect(await readGuardState(stateDir, 'ses-missing')).toBeNull();
+    const { writePath } = await guardStatePaths(stateDir, 'ses-bad');
+    mkdirSync(dirname(writePath), { recursive: true });
+    writeFileSync(writePath, '{not json');
+    expect(await readGuardState(stateDir, 'ses-bad')).toBeNull();
   });
 });
 
@@ -173,6 +180,12 @@ describe('carefulLabel', () => {
     'mysql -e "DELETE LOW_PRIORITY QUICK IGNORE FROM users"',
     'mysql -e "DELETE IGNORE FROM users"',
     'mysql -e "DELETE /**/ FROM users"',
+    'sqlite3 db "DELETE FROM [where]"',
+    '>/dev/null rm -rf build',
+    'rm >/dev/null -rf build',
+    'git >/dev/null push --force origin main',
+    'git push --force >/dev/null origin main',
+    'echo `sqlite3 db <<EOF\nDROP TABLE x;\nEOF\n`',
     '$RM -rf dir',
     "$'\\x72m' -rf dir",
     'bash -c "$CMD"',
@@ -210,6 +223,11 @@ describe('carefulLabel', () => {
     'sqlite3 db.sqlite "DELETE FROM t WHERE name = \'DROP TABLE t\'"',
     'sqlite3 db.sqlite "DELETE FROM t WHERE name = \'-- WHERE omitted\' AND id = 1"',
     'sqlite3 db.sqlite "DELETE FROM t WHERE name = \'; DROP TABLE t\'"',
+    'sqlite3 db.sqlite "DELETE FROM [t] WHERE [where] = 1"',
+    '>/dev/null ls -la',
+    'rm >/dev/null file.txt',
+    'git >/dev/null status',
+    'echo `cat <<EOF\nhello\nEOF\n`',
     'for f in a b; do echo "$f"; done',
   ])('does not ask before running %j', (command) => {
     expect(carefulLabel(command)).toBeNull();

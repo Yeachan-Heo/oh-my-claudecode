@@ -2,7 +2,6 @@
 // of a Bash command. The state file is written by scripts/session-guard-cli.mjs and read by the PreToolUse hook
 // (pre-tool-enforcer.mjs, OMC_SESSION_GUARD=1). It guards against mistakes; a model that runs the CLI itself can switch it off.
 
-import { createHash } from 'node:crypto';
 import process from 'node:process';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
@@ -10,8 +9,9 @@ import { dirname, isAbsolute, join, relative, sep } from 'path';
 import { WRITE_PATH_FIELDS, WRITE_TOOLS, walkKernelPath } from './kernel-path.mjs';
 import { ansiValue, tokenizeBash, walkBashParts, wordValue } from './shell-parse.mjs';
 import { DEV_WRAPPERS, GIT_WRAPPERS, longOption, wrapperTakesValue } from './shell-wrappers.mjs';
+import { resolveSessionStatePathsForHook } from './state-root.mjs';
 
-const PLAIN_SESSION_ID = /^[A-Za-z0-9_-]+$/;
+const GUARD_STATE_NAME = 'guard';
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const SQL_CLIENTS = new Set(['psql', 'mysql', 'mariadb', 'sqlite3']);
 const SHELLS = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh']);
@@ -30,22 +30,26 @@ const UNREADABLE_LABEL = 'a command the guard cannot read';
 // The word kinds of the tokenizer whose value is only known when the command runs (ansi: its escapes are not decoded by wordValue).
 const OPAQUE_KINDS = new Set(['param', 'cmdsub', 'procsub', 'arith', 'backtick', 'ansi']);
 
-// The folder of the session states: <OMC_STATE_DIR or ~/.omc>/state. It is the same for every working directory, so a `cd` into
+// The OMC root of the session states: $OMC_STATE_DIR or ~/.omc. It is the same for every working directory, so a `cd` into
 // another repository does not lose the state of a session (the state root of a repository depends on the directory).
-export function guardStateRoot() {
-  return join(process.env.OMC_STATE_DIR || join(homedir(), '.omc'), 'state');
+export function guardOmcRoot() {
+  return process.env.OMC_STATE_DIR || join(homedir(), '.omc');
 }
 
-// The file of a session's state: <stateDir>/guard/<session id>.json. A session id that is not a plain name is hashed, so no id writes outside the folder.
-export function guardStatePath(stateDir, sessionId) {
-  const name = PLAIN_SESSION_ID.test(sessionId) ? sessionId : createHash('sha256').update(String(sessionId)).digest('hex');
-  return join(stateDir, 'guard', `${name}.json`);
+// The resolved paths of a session's guard state, through the canonical session-state resolver. A session id that fails the
+// resolver's validation is hashed by the resolver, so no id writes outside the session folder.
+export async function guardStatePaths(omcRoot, sessionId) {
+  return resolveSessionStatePathsForHook(omcRoot, GUARD_STATE_NAME, sessionId, {
+    omcRoot,
+    hashInvalidSessionId: true,
+  });
 }
 
 // The state {careful, freeze, since} of a session, or null when there is none or the file does not read as one.
-export function readGuardState(stateDir, sessionId) {
+export async function readGuardState(omcRoot, sessionId) {
+  const { readPath } = await guardStatePaths(omcRoot, sessionId);
   try {
-    const state = JSON.parse(readFileSync(guardStatePath(stateDir, sessionId), 'utf8'));
+    const state = JSON.parse(readFileSync(readPath, 'utf8'));
     if (state === null || typeof state !== 'object' || typeof state.careful !== 'boolean') return null;
     if (state.freeze !== null && typeof state.freeze !== 'string') return null;
     return state;
@@ -54,16 +58,18 @@ export function readGuardState(stateDir, sessionId) {
   }
 }
 
-export function writeGuardState(stateDir, sessionId, state) {
-  const path = guardStatePath(stateDir, sessionId);
-  mkdirSync(dirname(path), { recursive: true });
-  const temp = `${path}.${process.pid}.tmp`;
+export async function writeGuardState(omcRoot, sessionId, state) {
+  const { writePath } = await guardStatePaths(omcRoot, sessionId);
+  mkdirSync(dirname(writePath), { recursive: true });
+  const temp = `${writePath}.${process.pid}.tmp`;
   writeFileSync(temp, `${JSON.stringify(state)}\n`);
-  renameSync(temp, path);
+  renameSync(temp, writePath);
 }
 
-export function removeGuardState(stateDir, sessionId) {
-  rmSync(guardStatePath(stateDir, sessionId), { force: true });
+export async function removeGuardState(omcRoot, sessionId) {
+  const { readPath, writePath } = await guardStatePaths(omcRoot, sessionId);
+  rmSync(readPath, { force: true });
+  if (writePath !== readPath) rmSync(writePath, { force: true });
 }
 
 function insideDirectory(path, directory) {
@@ -115,13 +121,26 @@ function decodedValue(token, source) {
 // escapes decoded (null when they do not decode, see decodedValue) and opaque marks a word whose value is not known (see isOpaque).
 function collectSegments(tokens, source, segments) {
   let current = [];
+  let redirectionTarget = false;
   const flush = () => {
     if (current.length > 0) segments.push(current);
     current = [];
+    redirectionTarget = false;
   };
   for (const token of tokens) {
-    if (token.type === 'word') current.push({ text: wordValue(token, source), value: decodedValue(token, source), opaque: isOpaque(token) });
-    else if (token.type === 'op') flush();
+    if (token.type === 'word') {
+      if (redirectionTarget) {
+        // The word after a redirection is its target, not an argument or the command; a here-document carries
+        // its delimiter in token.target instead and leaves the following words to the command.
+        redirectionTarget = false;
+        continue;
+      }
+      current.push({ text: wordValue(token, source), value: decodedValue(token, source), opaque: isOpaque(token) });
+    } else if (token.type === 'redir') {
+      if (!token.target) redirectionTarget = true;
+    } else if (token.type === 'op') {
+      flush();
+    }
   }
   flush();
   return segments;
@@ -236,6 +255,13 @@ function sqlCode(text) {
       }
       continue;
     }
+    if (char === '[') {
+      code += '[]';
+      index += 1;
+      while (index < text.length && text[index] !== ']') index += 1;
+      if (index < text.length) index += 1;
+      continue;
+    }
     if ((char === '-' && next === '-') || char === '#') {
       code += ' ';
       index += char === '#' ? 1 : 2;
@@ -308,12 +334,14 @@ export function carefulLabel(command) {
   const parsed = tokenizeBash(command);
   if (parsed.errors.length > 0) return UNREADABLE_LABEL;
   const segments = collectSegments(parsed.tokens, command, []);
+  const heredocs = parsed.heredocs.map((doc) => doc.body);
   walkBashParts(parsed.tokens, (part) => {
+    // A backtick substitution keeps its own here-documents on the part, not on the outer token list.
+    if (part.heredocs) for (const doc of part.heredocs) heredocs.push(doc.body);
     if (!part.tokens) return;
     const text = part.kind === 'backtick' ? part.text.replace(/\\([`\\$])/g, '$1') : command;
     collectSegments(part.tokens, text, segments);
   });
-  const heredocs = parsed.heredocs.map((doc) => doc.body);
   for (const words of segments) {
     const label = classify(words, heredocs);
     if (label) return label;
