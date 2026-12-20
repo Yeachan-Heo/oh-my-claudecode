@@ -475,7 +475,56 @@ function lexShell(text) {
   // The shell words of a context, as the lexer reads them: quotes and escapes are removed from a word's value, a command of its own
   // ($( ), backticks, a group) is skipped here and scanned from its own region, and a quote of an outer shell is also scanned on its
   // own (flat, as the inner shell's text), so `docker 'login' -p x` and `'docker' login -p x` are the same two words.
-  const scanContext = (start, end, flat, onWord, onBoundary) => {
+  // The matching `)` of a `$(` or `(` at `open` inside a flat context (the lexer opened no region for it), and the matching back quote.
+  const flatCloseParen = (open, end) => {
+    let depth = 1;
+    let j = open + 1;
+    while (j < end) {
+      const c = text[j];
+      if (c === '\\') {
+        j += 2;
+        continue;
+      }
+      if (c === "'") {
+        j++;
+        while (j < end && text[j] !== "'") j++;
+        j++;
+        continue;
+      }
+      if (c === '"') {
+        j++;
+        while (j < end) {
+          if (text[j] === '\\') j += 2;
+          else if (text[j] === '"') {
+            j++;
+            break;
+          } else j++;
+        }
+        continue;
+      }
+      if (c === '(' || (c === '$' && text[j + 1] === '(')) {
+        depth++;
+        j += c === '$' ? 2 : 1;
+        continue;
+      }
+      if (c === ')') {
+        depth--;
+        if (depth === 0) return j;
+      }
+      j++;
+    }
+    return end;
+  };
+  const flatCloseBacktick = (open, end) => {
+    let j = open + 1;
+    while (j < end) {
+      if (text[j] === '\\') j += 2;
+      else if (text[j] === '`') return j;
+      else j++;
+    }
+    return end;
+  };
+  const scanContext = (start, end, flat, onWord, onBoundary, onQuote, onSub) => {
     let i = start;
     while (i < end) {
       const c = text[i];
@@ -489,12 +538,24 @@ function lexShell(text) {
         continue;
       }
       if (flat) {
-        if (c === '$' && i + 1 < end && text[i + 1] === '(' && close[i + 1] !== 0) {
-          i = afterRegion(i + 1, end);
+        if (c === '$' && i + 1 < end && text[i + 1] === '(') {
+          if (close[i + 1] !== 0) {
+            i = afterRegion(i + 1, end);
+            continue;
+          }
+          const closeParen = flatCloseParen(i + 1, end);
+          onSub?.(i + 1, i + 2, closeParen, closeParen);
+          i = Math.min(closeParen + 1, end);
           continue;
         }
-        if (c === '`' && close[i] !== 0) {
-          i = afterRegion(i, end);
+        if (c === '`') {
+          if (close[i] !== 0) {
+            i = afterRegion(i, end);
+            continue;
+          }
+          const closeTick = flatCloseBacktick(i, end);
+          onSub?.(i, i + 1, closeTick, closeTick);
+          i = Math.min(closeTick + 1, end);
           continue;
         }
       } else {
@@ -513,15 +574,33 @@ function lexShell(text) {
       while (i < end) {
         const ch = text[i];
         if (WHITE.test(ch) || ch === ';' || ch === '&' || ch === '|' || ch === '\r' || ch === ')') break;
-        if (ch === '$' && i + 1 < end && text[i + 1] === '(' && close[i + 1] !== 0) {
-          i = afterRegion(i + 1, end);
-          has = true;
-          continue;
+        if (ch === '$' && i + 1 < end && text[i + 1] === '(') {
+          if (close[i + 1] !== 0) {
+            i = afterRegion(i + 1, end);
+            has = true;
+            continue;
+          }
+          if (flat) {
+            const closeParen = flatCloseParen(i + 1, end);
+            onSub?.(i + 1, i + 2, closeParen, closeParen);
+            i = Math.min(closeParen + 1, end);
+            has = true;
+            continue;
+          }
         }
-        if (ch === '`' && close[i] !== 0) {
-          i = afterRegion(i, end);
-          has = true;
-          continue;
+        if (ch === '`') {
+          if (close[i] !== 0) {
+            i = afterRegion(i, end);
+            has = true;
+            continue;
+          }
+          if (flat) {
+            const closeTick = flatCloseBacktick(i, end);
+            onSub?.(i, i + 1, closeTick, closeTick);
+            i = Math.min(closeTick + 1, end);
+            has = true;
+            continue;
+          }
         }
         if (!flat && ch === '$' && i + 1 < end && text[i + 1] === "'" && close[i + 1] !== 0) {
           const closed = close[i + 1] > 0;
@@ -554,6 +633,7 @@ function lexShell(text) {
         }
         if (ch === "'" || ch === '"') {
           const quote = ch;
+          const innerStart = i + 1;
           let j = i + 1;
           let inner = '';
           while (j < end) {
@@ -566,6 +646,7 @@ function lexShell(text) {
               j++;
             }
           }
+          if (flat) onQuote?.(i, innerStart, j, j);
           value += inner;
           has = true;
           i = j < end ? j + 1 : end;
@@ -574,10 +655,13 @@ function lexShell(text) {
         if (flat && ch === '\\' && i + 1 < end && (text[i + 1] === "'" || text[i + 1] === '"')) {
           // an escaped quote of the outer shell is a quote of the inner shell: `sh -c "docker \\"login\\" -p x"`
           const quote = text[i + 1];
+          const innerStart = i + 2;
           let j = i + 2;
+          let closeAt = end;
           let inner = '';
           while (j < end) {
             if (text[j] === '\\' && j + 1 < end && text[j + 1] === quote) {
+              closeAt = j;
               j += 2;
               break;
             }
@@ -585,6 +669,7 @@ function lexShell(text) {
               inner += text[j + 1];
               j += 2;
             } else if (text[j] === quote) {
+              closeAt = j;
               j++;
               break;
             } else {
@@ -592,6 +677,7 @@ function lexShell(text) {
               j++;
             }
           }
+          onQuote?.(i + 1, innerStart, closeAt, closeAt);
           value += inner;
           has = true;
           i = j;
@@ -619,14 +705,17 @@ function lexShell(text) {
   // password kind) a login phrase of adjacent words separated by blanks, so quoted words (`docker 'login'`, `'docker' login`) count too.
   // The gap between two adjacent shell words: blanks only, with escaped newlines (line continuations) allowed in between.
   const blankBetween = (from, to) => /^(?:[ \t]|\\\n)+$/.test(text.slice(from, to));
-  // Command boundaries inside the quoted scripts that are scanned as flat contexts, added to the lexer's marks once.
+  // Command boundaries and nested quoted scripts inside the quoted scripts that are scanned as flat contexts, added to the
+  // lexer's marks once.
   const flatBoundaries = [];
+  const nestedQuotes = [];
+  const nestedSubs = [];
   let flatMarksAdded = false;
   const programEvents = (kind) => {
     const events = [];
     const word = PROGRAM_WORD[kind];
     const allWords = new RegExp(word.source, 'gi');
-    const scan = (start, end, flat) => {
+    const scan = (start, end, flat, depth = 0) => {
       let prev = null;
       let prev2 = null;
       scanContext(start, end, flat, (from, to, value) => {
@@ -651,6 +740,14 @@ function lexShell(text) {
         }
       }, (at) => {
         if (flat && !flatMarksAdded) flatBoundaries.push(at);
+      }, (openAt, contentStart, contentEnd, closeAt) => {
+        if (!flat || depth >= LEX_MAX_DEPTH) return;
+        if (!flatMarksAdded) nestedQuotes.push([openAt, closeAt]);
+        if (contentStart < contentEnd) scan(contentStart, contentEnd, true, depth + 1);
+      }, (openAt, contentStart, contentEnd, closeAt) => {
+        if (!flat || depth >= LEX_MAX_DEPTH) return;
+        if (!flatMarksAdded) nestedSubs.push([openAt, closeAt]);
+        if (contentStart < contentEnd) scan(contentStart, contentEnd, true, depth + 1);
       });
     };
     scan(0, n, false);
@@ -661,10 +758,12 @@ function lexShell(text) {
     }
     if (!flatMarksAdded) {
       flatMarksAdded = true;
-      if (flatBoundaries.length > 0) {
+      if (flatBoundaries.length > 0 || nestedQuotes.length > 0 || nestedSubs.length > 0) {
         const pairs = [];
         for (let k = 0; k < marks.length; k += 2) pairs.push([marks[k], marks[k + 1]]);
         for (const at of flatBoundaries) pairs.push([at, 3]);
+        for (const [openAt, closeAt] of nestedQuotes) pairs.push([openAt, 4], [closeAt, 5]);
+        for (const [openAt, closeAt] of nestedSubs) pairs.push([openAt, 1], [closeAt, 2]);
         pairs.sort((a, b) => a[0] - b[0]);
         marks.length = 0;
         for (const [at, what] of pairs) marks.push(at, what);
@@ -755,7 +854,7 @@ function lexShell(text) {
               if (outer.length > 1) outer.pop();
               if (quoted.length > 1) quoted.pop();
             } else if (what === 3) quoted[quoted.length - 1] = false;
-            else if (what === 4) quoted.push(false);
+            else if (what === 4) quoted.push(quoted[quoted.length - 1]);
             else if (quoted.length > 1) quoted.pop();
             m += 2;
           } else {

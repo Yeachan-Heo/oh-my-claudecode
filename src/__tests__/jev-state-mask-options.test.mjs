@@ -196,6 +196,8 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     [`bash -c 'time -p redis-cli -a ${SECRET}; mysql --version'`, `bash -c 'time -p redis-cli -a ***; mysql --version'`],
     // a command boundary inside a quoted script ends the login scope, and every program occurrence in a quoted word counts
     [`bash -c 'docker login --help; time -p redis-cli -a ${SECRET}'`, `bash -c 'docker login --help; time -p redis-cli -a ***'`],
+    // a command substitution inside a quoted script is its own command scope
+    [`bash -c 'command $(docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`, `bash -c 'command $(docker login --help >/dev/null) -p redis-cli -a ***'`],
     [`{"command":"bash -c 'echo $(curl x);curl -U user:${SECRET}'"}`, `{"command":"bash -c 'echo $(curl x);curl -U user:***"}`],
     // a line continuation between the login tool and its subcommand keeps them adjacent shell words
     [`docker \\\n  login -p ${SECRET}`, `docker \\\n  login -p ***`],
@@ -251,7 +253,7 @@ describe('maskJevState: the decisions of the table, one by one', () => {
   });
 
   it('hides the password of an array written out as text, and of the arguments of a command inside a quoted string', () => {
-    for (const input of [`["mysql","-p","${SECRET}","db"]`, `["curl","-u","user:${SECRET}"]`, `["mysql", "-p${SECRET}"]`, `'bash' '-c' 'mysql -u r -p${SECRET}'`]) {
+    for (const input of [`["mysql","-p","${SECRET}","db"]`, `["curl","-u","user:${SECRET}"]`, `["mysql", "-p${SECRET}"]`, `'bash' '-c' 'mysql -u r -p${SECRET}'`, `sh -c 'sh -c "docker login -p ${SECRET}"'`]) {
       expect(asText(input), input).not.toContain(SECRET);
     }
   });
