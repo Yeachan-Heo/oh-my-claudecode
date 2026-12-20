@@ -23,6 +23,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'task-list': 'task-list',
   'agent-result': 'agent-result',
   'agent': 'agent',
+  'repo-map': 'repo-map',
   'sqlite': 'sqlite',
   'mermaid': 'mermaid',
   'archive': 'archive',

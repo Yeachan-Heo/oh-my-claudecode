@@ -15,6 +15,9 @@ process.once('message', async ({ step, options, deadline }) => {
     } else if (step === 'tree') {
       const { buildWorkspaceTree } = await import('./workspace-tree.mjs');
       result = buildWorkspaceTree(options.directory, { deadlineMs: options.deadlineMs, skipPaths: options.skipPaths });
+    } else if (step === 'repo-map') {
+      const { repoMapStartBlock } = await import('./repo-map-start.mjs');
+      result = repoMapStartBlock(options.directory, await resolveOmcStateRoot(options.directory), { budgetTokens: options.budgetTokens });
     } else {
       options.stateRoot ??= await resolveOmcStateRoot(options.directory);
       if (step === 'stale') {
