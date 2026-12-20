@@ -190,7 +190,8 @@ const rule = {
     const out = {};
     for (const [name, value] of Object.entries(v)) {
       const lower = rule.headerName(name, `${p}.${name}`);
-      if (typeof value !== 'string' || /[\r\n\0]/.test(value)) fail(`${p}.${name}`, 'a string without line breaks');
+      // Node sends only tab, 0x20-0x7E and 0x80-0xFF in a header value; anything else would throw when the request is made.
+      if (typeof value !== 'string' || /[^\t\x20-\x7e\x80-\xff]/.test(value)) fail(`${p}.${name}`, 'a string of printable characters (no line breaks, no characters above U+00FF)');
       out[lower] = value;
     }
     return out;

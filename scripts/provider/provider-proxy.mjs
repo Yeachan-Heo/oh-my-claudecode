@@ -916,7 +916,7 @@ function presentedTokens(headers) {
 }
 
 // One attempt: sends the buffered request and resolves when response headers arrive.
-// Resolves { res } with the unread response, { failure: 'transport' | 'timeout' } or { aborted: true }.
+// Resolves { res } with the unread response, { failure: 'transport' | 'timeout' | 'invalid' } or { aborted: true }.
 function attemptOnce(ctx, headers, body, signal) {
   const { upstream, opts } = ctx;
   return new Promise((done) => {
@@ -963,8 +963,9 @@ function attemptOnce(ctx, headers, body, signal) {
         settle({ res });
         res.once('close', () => signal.removeEventListener('abort', onAbort));
       });
-    } catch {
-      return fail('transport');
+    } catch (error) {
+      // A header value Node refuses is the same on every attempt: answer once instead of retrying.
+      return fail(error && (error.code === 'ERR_INVALID_CHAR' || error.code === 'ERR_HTTP_INVALID_HEADER_VALUE') ? 'invalid' : 'transport');
     }
     req.on('socket', (socket) => {
       if (!socket.connecting) return;
@@ -1295,7 +1296,7 @@ function startServer(opts, auth, clientToken, onReady) {
           logger.line(`held status=${heldStatus} attempt=${attempts} transport failure`);
         }
 
-        const permanent = held && isPermanentFailure(heldBuffer, held.upstreamRes.headers['content-encoding'], opts.patterns);
+        const permanent = result.failure === 'invalid' || (held && isPermanentFailure(heldBuffer, held.upstreamRes.headers['content-encoding'], opts.patterns));
         const exhausted = opts.retryMaxAttempts !== 0 && retries >= opts.retryMaxAttempts;
         if (permanent || exhausted) {
           status = heldStatus;
