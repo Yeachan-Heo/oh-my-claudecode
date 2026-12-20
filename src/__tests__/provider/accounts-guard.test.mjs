@@ -212,6 +212,13 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
     expect(denied(bash('cd /tmp && cat notes.txt'))).toBe(false);
   });
 
+  it('refuses the environ of a process reached through its task directory from the file tools', () => {
+    const tool = (name, path) => guard.guardResponse({ tool_name: name, tool_input: { file_path: path, path } }, ENV);
+    const yes = [`/proc/${process.pid}/task/${process.pid}/environ`, `/proc/self/task/${process.pid}/environ`];
+    const passed = yes.flatMap((p) => ['Read', 'Grep', 'Glob'].filter((name) => !denied(tool(name, p))).map((name) => `${name} ${p}`));
+    expect(passed).toEqual([]);
+  });
+
   it('refuses the process listing with an environment option, and the busybox and toybox applets that print the environment', () => {
     const yes = ['ps eww -p $$', 'ps e', 'busybox printenv', 'busybox env', 'toybox printenv'];
     expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
