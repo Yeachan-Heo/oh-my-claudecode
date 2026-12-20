@@ -8,7 +8,7 @@ A round is the directory `pr<n>-verify-<YYYYMMDD-HHMMSS>/` under the OMC state r
 - `boundary.json`: for container rounds `{"mode": "container", "detail": "boundary-gate.json"}`; for vm and host rounds, the same object as `executionApproval` in the host-held context. The checker refuses any other content.
 - `boundary-gate.json` (container rounds): the container name, runtime, image and `nonceSha256`. It never holds the nonce.
 - `mutations.json` (when the report claims per-commit coverage): `rows[]`, `coverageClaim: "per-commit"`, and `productionCommits` equal to `git log --no-merges base..head`.
-- `logs/exec-<n>.log`: one file per `exec`. Container rounds: each log starts with `container-nonce: <nonce>`.
+- `logs/exec-<n>.log`: one file per `exec`. Container rounds: each log starts with `container-nonce: <nonce>`; only that first line is read as the nonce.
 - `evidence/*.png`: optional captures. They are uploaded only when an assets repository is configured.
 - `clone/`: the PR head checkout. It is PR-controlled and is never trusted for the verdict.
 - `context.json` lives outside the round; it is host-held and its SHA-256 is the digest the checker takes.

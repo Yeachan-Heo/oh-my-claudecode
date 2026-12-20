@@ -8,6 +8,10 @@ and prints only:
 
 Silence means nothing changed. Silence starts no turn. Start the gate under the Monitor tool so that each printed line wakes the session.
 
+Exit codes: 0 when the PR is no longer open or after `--once`; 3 when another gate already owns the PR; 4 when the gate gives up:
+five polls failed in a row, a `--once` poll failed, or the state body has an invalid shape. Before exit 4 the gate prints
+`stop failed <reason>` on stdout, so a Monitor-driven gate that has died still wakes the session.
+
 State: `<omc state root>/state/verify-pr-watch/<n>.json` with `pr`, `registrationNonce`, `seq`, `verifiedHeads`,
 `inFlightHeads`, `deferredHeads`. Writes go through the file lock. A state body that holds only identity keys is refused.
 

@@ -29,6 +29,7 @@ Every subcommand refuses unless `OMC_ENABLE_VERIFY_PR=1` is set.
 2. Container rounds only: `omc verify-pr start --context <context.json>`.
 3. Run the PR's own checks with `omc verify-pr exec <round> -- <command ...>`, once per command, on the PR head
    and then on the base. Assertions the harness counts go into `assertions.json`; see `references/artifact-contract.md`.
+   The counts are your own record: the checker checks them against each other and against the report, not against the exec logs.
 4. Write `report.md`, `verdict.txt`, `assertions.json`, `boundary.json` (for container rounds the gate writes it), and
    `mutations.json` when the report claims per-commit coverage. Method and the A/B rules: `references/method.md`.
 5. `omc verify-pr scan <round>` must exit 0. Then `omc verify-pr check <round> --context <context.json> --context-sha256 <digest>`.
@@ -47,8 +48,8 @@ Exactly one of `merge-ready`, `findings`, `blocked`, `inconclusive`, on the firs
 
 The container is process enforcement, not a system boundary: the PR code runs as the same user inside a container
 that holds the PR clone and a nonce file. Say so in the report whenever the verdict depends on the container.
-Terminal output is posted as plain text in a collapsed block; PNG evidence is uploaded only when an assets
-repository is configured in the user config.
+The posted comment is the report with a footer. Terminal output and PNG evidence are not part of it yet: the helpers
+that render them exist, but `publish` does not call them.
 
 ## References
 

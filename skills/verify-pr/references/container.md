@@ -8,7 +8,9 @@
 - The nonce: 32 random bytes written to `$HOME/.omc-verify-nonce` through stdin. The host keeps only its SHA-256 in `boundary-gate.json`.
 
 `exec` checks the nonce in the container against the gate before every command. A changed nonce refuses the exec.
-The output is wrapped in `logs/exec-<n>.log` with a time limit. A timed-out command exits 124.
+The output is wrapped in `logs/exec-<n>.log` with a time limit. The limit runs inside the container as `timeout -k 5 <sec>`,
+so the command itself is stopped; a timed-out command exits 124. A runtime error (for example an output buffer overflow)
+exits 125 and the log says so.
 
 What this does not protect against: the PR code runs in the same container as the nonce and can read it. The container
 limits what the PR can reach on the host; it does not isolate a hostile kernel exploit. Treat a container verdict as
