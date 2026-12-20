@@ -35,6 +35,8 @@ const STATUS_PHRASES = [
 ];
 // A row starts with the server name, which ends at the first colon followed by whitespace (plugin names hold colons too).
 const ROW = /^(\S+?):\s+(.*)$/;
+// The progress line that `claude mcp list` prints before its rows.
+const LIST_HEADER = /^Checking MCP server health\b/;
 // A row ends with ` - <status>`: the status is read from the text after the last separator only, not from the command or URL.
 const STATUS_SEPARATOR = ' - ';
 const NAME_LIMIT = 100;
@@ -69,9 +71,18 @@ export function parseMcpList(text) {
   return servers;
 }
 
+// True when the output holds anything beyond blank lines and the progress header.
+function hasListBody(text) {
+  return String(text ?? '').split(/\r?\n/).some((line) => {
+    const trimmed = line.trim();
+    return trimmed !== '' && !LIST_HEADER.test(trimmed);
+  });
+}
+
 /**
  * Runs `claude mcp list` in cwd and stores the result. Returns the record, or null when the list could not be read
- * (no claude, a non-zero exit, a timeout); nothing is stored then. Blocking: call only from the detached refresh child or the doctor command.
+ * (no claude, a non-zero exit, a timeout, or output with text but no row the parser reads); nothing is stored then.
+ * Blocking: call only from the detached refresh child or the doctor command.
  */
 export function refreshMcpHealth(cwd, nowMs = Date.now()) {
   const result = spawnSync('claude', ['mcp', 'list'], {
@@ -83,7 +94,10 @@ export function refreshMcpHealth(cwd, nowMs = Date.now()) {
     env: childEnv(process.env),
   });
   if (result.error || result.status !== 0) return null;
-  const record = { checkedAt: new Date(nowMs).toISOString(), servers: parseMcpList(result.stdout) };
+  const servers = parseMcpList(result.stdout);
+  // Text without a parsed row means a list in a shape the parser does not read: storing it would report every required server as not listed.
+  if (servers.length === 0 && hasListBody(result.stdout)) return null;
+  const record = { checkedAt: new Date(nowMs).toISOString(), servers };
   atomicWriteFileSync(healthPath(cwd), `${JSON.stringify(record, null, 2)}\n`);
   return record;
 }

@@ -283,7 +283,7 @@ Set `OMC_MCP_HEALTH=1` to add a notice of the MCP servers that are not connected
 
 A server listed in `mcp.required` of `.omc-config.json` is named, marked `(required)`, whenever it is not connected, and the notice says not to assume their tools are available; a required server that the list does not name is shown as `not listed`. Other failed servers are named only when tool search is off (`ENABLE_TOOL_SEARCH=false` or `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS`), because the host then does not report them to the model.
 
-A record older than an hour, a missing record, and a record that shows a notice each start a refresh in a detached child (`claude mcp list`, 20 s limit), but at most one refresh starts per project per hour: a failed refresh stores nothing, and the start itself is recorded, so the sessions within that hour start none. A refreshed record shows from the next session on. `omc doctor mcp` runs the same check on demand and exits 1 when a required server is not connected.
+A record older than an hour, a missing record, and a record that shows a notice each start a refresh in a detached child (`claude mcp list`, 20 s limit), but at most one refresh starts per project per hour: a failed refresh stores nothing, and the start itself is recorded, so the sessions within that hour start none. A refreshed record shows from the next session on. Output that has text but no row the parser reads (for example a changed row shape or status words) stores nothing, so no notice is built from it. `omc doctor mcp` runs the same check on demand and exits 1 when a required server is not connected or the list cannot be read.
 
 ### Tool pruning (`scripts/lib/toolprune.mjs`)
 

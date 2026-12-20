@@ -19,6 +19,12 @@ fi
 project_dir=$1
 output_file=$2
 
+# A relative output path is relative to the caller's directory, so resolve it before the cd below.
+case "$output_file" in
+  /*) ;;
+  *) output_file=$PWD/$output_file ;;
+esac
+
 cd "$project_dir"
 claude mcp list > "$output_file"
 echo "saved $(wc -l < "$output_file") lines to $output_file" >&2
