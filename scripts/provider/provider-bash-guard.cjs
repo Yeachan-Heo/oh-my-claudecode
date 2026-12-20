@@ -53,7 +53,7 @@ const prefixOf = (p) => (p.endsWith('/') ? p : `${p}/`);
 const reaches = (path, entry) => entry.path === path || entry.path.startsWith(prefixOf(path)) || (entry.inside && path.startsWith(prefixOf(entry.path)));
 const compilePattern = (source) => { try { return new RegExp(source); } catch { return new RegExp(ESCAPE_RE(source)); } };
 // Scope: a provider session (OMC_PROVIDER) applies every rule of the executor; an account session (OMC_ACCOUNT_POOL, no OMC_PROVIDER) reads
-// OMC_ACCOUNTS_GUARD and applies only the credential rules (credentialReason, fileReason). The account session is started by the user or the lead.
+// OMC_ACCOUNTS_GUARD and applies only the credential rules (credentialReason, fileReason) and the account backstop (accountBackstop, the last rule of credentialReason). The account session is started by the user or the lead.
 function guardConfig(env = process.env) {
   const scope = !env.OMC_PROVIDER && env.OMC_ACCOUNT_POOL ? 'credentials' : 'worker';
   let raw = {};
@@ -533,7 +533,7 @@ const envOptions = (args) => {
       }
       continue;
     }
-    if (w === '-' || isAssignment(w)) continue;
+    if (w === '-' || w.includes('=')) continue; // GNU env reads any argument that holds = as an assignment (a.b=1 and 1x=2 included), not only a shell identifier
     return { end: k, split };
   }
   return { end: -1, split };
@@ -674,6 +674,26 @@ const credentialEnvHit = (plain, quoted, depth = 0) => {
   }
   return null;
 };
+// The account backstop: a fail-closed check of the words of the whole command, run after the precise reader. It refuses a command when a word of it names an environment
+// printer or eval (in quotes, a substitution, a here-document, an env -S string, a command string of watch, flock -c or sh -c: the whole text is read), when a word holds the
+// token name ANTHROPIC_, when ps shows the environment (an option word that holds e, also after a backtick), when a glob, a brace or an expansion can spell a printer, a
+// token or a process environ file (builtWordDenial, the rule of the worker scope), or when the command word is built by a glob, a brace or an expansion. The words are read in
+// two forms: the text with the quotes and backslashes removed, and the text where the escapes of env -S that end a word (\_ \t \n \f \r \v) are spaces. A plain word that
+// names a printer is refused too (grep -c printenv, git commit -m "set up CI"): an accepted false positive. A here-document with a quoted delimiter is data, so its
+// body is not read as a command word (its words are still read).
+const ACCOUNT_BACKSTOP_MESSAGE = 'the command could print the gateway credential in an account session: it holds a word that prints or names the environment (env, printenv, export, declare, typeset, set, compgen, environ, eval, a credential variable ANTHROPIC_, ps with an option word that holds e), or a glob, a brace or an expansion that builds such a word or a command word, and the guard refuses such a command by its words without reading the shell syntax; instead name the one value you need, or read a file with the Read and Grep tools';
+const EVAL_WORD = wordRegex(['eval'], 'i');
+const TOKEN_NAME_WORD = /ANTHROPIC_/i;
+const BUILT_COMMAND_WORD = /[*?]|\[[^\]\s]*\]|\{[^}\s]*\}|\$|`/;
+function accountBackstop(joined) {
+  const unquoted = decodeAnsiC(joined).replace(/["']/g, '');
+  const forms = [unquoted.replace(/\\/g, ''), unquoted.replace(/\\[_tnfrv]/g, ' ').replace(/\\/g, '')];
+  for (const text of forms) {
+    if (ENV_WORD.test(text) || EVAL_WORD.test(text) || TOKEN_NAME_WORD.test(text) || psEnvironmentHit(text.replace(/`/g, ';')) || builtWordDenial(text)) return ACCOUNT_BACKSTOP_MESSAGE;
+  }
+  const commands = decodeAnsiC(withoutQuotedHeredocs(joined)).replace(/["'\\]/g, '');
+  return programWords(commands).some((w) => BUILT_COMMAND_WORD.test(w)) ? ACCOUNT_BACKSTOP_MESSAGE : null;
+}
 function credentialReason(raw, config) {
   const joined = raw.replace(/\\\n/g, '');
   const plain = decodeAnsiC(joined).replace(/["'\\]/g, '');
@@ -683,7 +703,7 @@ function credentialReason(raw, config) {
   // A word that ends in environ reads a process environment through a relative path (cd /proc && cat self/environ), which procProcessDenial does not read.
   if (plain.split(/[\s;&|()<>`=]+/).some((w) => /(?:^|\/)environ$/.test(w))) return CREDENTIAL_MESSAGE;
   if (psEnvironmentHit(plain)) return CREDENTIAL_ENV_MESSAGE; // ps with an option that shows the environment (ps eww, ps e), as in the worker scope
-  return procProcessDenial(plain) || groupPathDenial(plain) || credentialEnvHit(plain, decodeAnsiC(joined));
+  return procProcessDenial(plain) || groupPathDenial(plain) || credentialEnvHit(plain, decodeAnsiC(joined)) || accountBackstop(joined);
 }
 
 // Returns the reason of a denial (text) or null.
