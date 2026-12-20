@@ -877,6 +877,17 @@ The log is `consents.jsonl` in the Claude config directory (`CLAUDE_CONFIG_DIR`)
 The `PermissionRequest` matcher in `hooks/hooks.json` covers `Bash|Edit|Write|MultiEdit|NotebookEdit|WebFetch`.
 
 Limits: an `edit` consent names one path and a `webfetch` consent one host, with no patterns. The `edit` subject is the path as written under the working directory and is not resolved through links, unlike the log protection.
+#### Public Boundary Lock (`OMC_PUBLIC_BOUNDARY_LOCK`)
+
+An opt-in lock of the public boundary rules for one session. It is off unless `OMC_PUBLIC_BOUNDARY_LOCK=1`, and it works only with `OMC_PUBLIC_BOUNDARY=1`.
+
+- `OMC_PUBLIC_BOUNDARY_CONFIG=<absolute path>` names an external rules file: a JSON object with the lists `orgMarkers` and `privatePaths` (regular expressions). Its organization markers add to `publicBoundary.orgMarkers`; its private paths are reported as `local_path`. The file must lie outside the project directory. A missing, unreadable or invalid file (an unknown key or an expression that does not compile included) denies every checked send, and `omc public-check` exits with code 2.
+- SessionStart stores in the session state (`public-boundary-rules.json`) a sha256 of the external file, of the `publicBoundary` section of the configuration file and of `scripts/lib/public-safe-text.mjs`. A checked send whose rules differ from that snapshot is denied with `rules-changed`; a session without a snapshot is denied too.
+- A Write, Edit, MultiEdit or NotebookEdit call, and a Bash command whose write target is the external file, the configuration file or `scripts/lib/public-safe-text.mjs`, is denied. Reading stays allowed.
+- A `gh` body file that cannot be read (`--body-file` or `-F`, `-F -` included) denies the write.
+- A deliberate change reaches the running sessions with `omc public-check --accept-rules` run from a terminal with the same `OMC_PUBLIC_BOUNDARY_LOCK` and `OMC_PUBLIC_BOUNDARY_CONFIG` as the sessions; a new session takes the rules as they are.
+
+`omc public-check --root <dir>` scans every file under a directory, and `--file <path>` scans one file, with the same rules and without a git repository.
 
 #### TDD Guard (`pre-tool-enforcer.mjs`, `post-tool-verifier.mjs`, `post-tool-use-failure.mjs`)
 

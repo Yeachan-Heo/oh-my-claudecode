@@ -135,10 +135,10 @@ function blankAllowedUrls(text, allowed) {
  *
  * @param {string} text
  * @param {Set<string>} [categories=ALL_CATEGORIES]
- * @param {{ orgMarkers?: string[], allowedUrls?: string[] }} [options] organization-marker expressions and allowed URL
- *   expressions (both default: none)
+ * @param {{ orgMarkers?: string[], allowedUrls?: string[], privatePaths?: string[] }} [options] organization-marker,
+ *   allowed URL and private path expressions (all default: none). A private path is a local_path hit.
  */
-export function classifyPrivateText(text, categories = ALL_CATEGORIES, { orgMarkers = [], allowedUrls = [] } = {}) {
+export function classifyPrivateText(text, categories = ALL_CATEGORIES, { orgMarkers = [], allowedUrls = [], privatePaths = [] } = {}) {
   const raw = typeof text === 'string' ? text : '';
   const value = blankAllowedUrls(raw, compileExpressions('allowedUrls', allowedUrls, 'i'));
   if (value === '') return [];
@@ -147,6 +147,12 @@ export function classifyPrivateText(text, categories = ALL_CATEGORIES, { orgMark
     pattern,
     category: CATEGORY_ORG_MARKER,
     reason: 'organization marker',
+  }));
+  const pathRules = compileExpressions('privatePaths', privatePaths, 'gi').map((pattern) => ({
+    pattern,
+    category: CATEGORY_LOCAL_PATH,
+    reason: 'configured private path',
+    subject: 'raw',
   }));
   const hits = [];
   const record = (category, reason, index, length) => {
@@ -165,6 +171,7 @@ export function classifyPrivateText(text, categories = ALL_CATEGORIES, { orgMark
   };
   // Local paths come first among the categorized rules; the organization markers follow them, as the rule order pins.
   CATEGORIZED_RULES.slice(0, 1).forEach(scan);
+  pathRules.forEach(scan);
   orgRules.forEach(scan);
   CATEGORIZED_RULES.slice(1).forEach(scan);
   SHAPE_RULES.forEach(scan);

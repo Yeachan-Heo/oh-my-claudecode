@@ -58,7 +58,7 @@ import { doctorGrepContextCommand } from './commands/doctor-grep-context.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
-import { publicCheckCommand } from './commands/public-check.js';
+import { acceptPublicBoundaryRulesCommand, publicCheckCommand } from './commands/public-check.js';
 import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -1718,13 +1718,20 @@ Exit codes: 0 clean, 1 findings, 2 error.
 Examples:
   $ omc public-check
   $ omc public-check --staged --json
-  $ omc public-check --range origin/main`)
+  $ omc public-check --range origin/main
+  $ omc public-check --root ./draft
+  $ omc public-check --file ./draft.md
+  $ omc public-check --accept-rules`)
   .option('--tracked', 'Scan tracked files (default)')
   .option('--staged', 'Scan the added lines of the staged diff')
   .option('--range <rev>', 'Scan the added lines of the diff against a revision')
+  .option('--root <dir>', 'Scan every file under a directory')
+  .option('--file <path>', 'Scan one file')
+  .option('--accept-rules', 'Take the current public boundary rules into every session snapshot (no scan)')
   .option('--json', 'Output as JSON')
-  .action((options) => {
-    process.exit(publicCheckCommand(options));
+  .action(async (options) => {
+    const exitCode = options.acceptRules === true ? await acceptPublicBoundaryRulesCommand() : publicCheckCommand(options);
+    process.exit(exitCode);
   });
 
 /**

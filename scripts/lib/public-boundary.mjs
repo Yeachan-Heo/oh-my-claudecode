@@ -8,16 +8,29 @@
  */
 
 import { execFileSync } from 'child_process';
+import { createHash } from 'crypto';
 import { Buffer } from 'buffer';
-import { closeSync, existsSync, readFileSync, readSync } from 'fs';
-import { basename, resolve } from 'path';
+import { closeSync, existsSync, readdirSync, readFileSync, readSync, realpathSync } from 'fs';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'path';
+import { fileURLToPath } from 'url';
+import { atomicWriteFileSync } from './atomic-write.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './bounded-git-timeout.mjs';
 import { openRegularFile } from './regular-file.mjs';
+import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './state-root.mjs';
 import { classifyPrivateText, PUBLIC_BOUNDARY_CATEGORIES } from './public-safe-text.mjs';
+import { absoluteWriteTargets } from './tdd-guard.mjs';
 import { tokenizeBash, wordValue } from './shell-parse.mjs';
 
 // Bytes read from a body file or a gist file: the rest of a longer file is not read.
 export const PUBLIC_BOUNDARY_READ_BYTES = 256 * 1024;
+
+// The owner of the rules: a write to it is refused under the lock, as a write to the rules files is.
+export const PUBLIC_SAFE_TEXT_PATH = fileURLToPath(new URL('./public-safe-text.mjs', import.meta.url));
+export const PUBLIC_BOUNDARY_RULES_STATE = 'public-boundary-rules';
+export const PUBLIC_BOUNDARY_RULES_FILE = 'public-boundary-rules.json';
+
+const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+const EXTERNAL_RULE_KEYS = new Set(['orgMarkers', 'privatePaths']);
 
 const GH_GROUPS = new Set(['issue', 'pr', 'release', 'gist']);
 const GH_ACTIONS = new Set(['create', 'edit', 'comment', 'review']);
@@ -27,13 +40,26 @@ const GH_BODY_FILE_FLAGS = new Set(['--body-file', '-F']);
 const MCP_GITHUB_WRITE = /^mcp__.*github.*__(create|add|update|push|merge)/i;
 const MCP_TEXT_FIELDS = ['body', 'title', 'message', 'content', 'description'];
 
-function listOf(section, key) {
+function listOf(section, key, label = 'publicBoundary') {
   const value = section[key];
   if (value === undefined) return [];
   if (!Array.isArray(value) || !value.every((item) => typeof item === 'string')) {
-    throw new Error(`publicBoundary.${key} must be a list of strings`);
+    throw new Error(`${label}.${key} must be a list of strings`);
   }
   return value;
+}
+
+// A list of regular expressions: each must compile, as the line scan compiles them.
+function expressionList(section, key, label) {
+  return listOf(section, key, label).map((expression, index) => {
+    try {
+      if (expression === '') throw new SyntaxError('empty');
+      new RegExp(expression, 'gi');
+    } catch {
+      throw new Error(`${label}.${key}[${index}] is not a valid regular expression`);
+    }
+    return expression;
+  });
 }
 
 /**
@@ -41,10 +67,10 @@ function listOf(section, key) {
  * or invalid one throws (the message names the file, not its path).
  *
  * @param {string} configPath
- * @returns {{ orgMarkers: string[], allowPrivateDocUrls: string[], publicRemotes: string[] }}
+ * @returns {{ orgMarkers: string[], allowPrivateDocUrls: string[], publicRemotes: string[], privatePaths: string[] }}
  */
 export function readPublicBoundarySettings(configPath) {
-  const settings = { orgMarkers: [], allowPrivateDocUrls: [], publicRemotes: [] };
+  const settings = { orgMarkers: [], allowPrivateDocUrls: [], publicRemotes: [], privatePaths: [] };
   if (!existsSync(configPath)) return settings;
   let parsed;
   try {
@@ -58,9 +84,88 @@ export function readPublicBoundarySettings(configPath) {
     throw new Error('publicBoundary must be an object');
   }
   return {
-    orgMarkers: listOf(section, 'orgMarkers'),
-    allowPrivateDocUrls: listOf(section, 'allowPrivateDocUrls'),
+    orgMarkers: expressionList(section, 'orgMarkers', 'publicBoundary'),
+    allowPrivateDocUrls: expressionList(section, 'allowPrivateDocUrls', 'publicBoundary'),
     publicRemotes: listOf(section, 'publicRemotes'),
+    privatePaths: [],
+  };
+}
+
+/** True when the rules lock is on (OMC_PUBLIC_BOUNDARY_LOCK=1). Only the value 1 counts. */
+export function lockOn(env = process.env) {
+  return env.OMC_PUBLIC_BOUNDARY_LOCK === '1';
+}
+
+/** The external rules file named by OMC_PUBLIC_BOUNDARY_CONFIG while the lock is on, else null. */
+export function externalRulesPath(env = process.env) {
+  if (!lockOn(env)) return null;
+  const value = env.OMC_PUBLIC_BOUNDARY_CONFIG;
+  return value === undefined || value.trim() === '' ? null : value;
+}
+
+function realOrResolved(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+// True when `child` lies under `parent` (both real paths).
+function isUnder(child, parent) {
+  const rel = relative(parent, child);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/**
+ * The external rules file: a JSON object with the lists `orgMarkers` and `privatePaths` (regular expressions). It must be
+ * an absolute path outside the project directory, so the agent cannot edit it from the project. Throws when it cannot be
+ * read or is invalid.
+ */
+function readExternalRules(path, cwd) {
+  if (!isAbsolute(path)) throw new Error('OMC_PUBLIC_BOUNDARY_CONFIG must be an absolute path');
+  let real;
+  try {
+    real = realpathSync(path);
+  } catch {
+    throw new Error('the external rules file cannot be read');
+  }
+  if (isUnder(real, realOrResolved(cwd))) {
+    throw new Error('the external rules file is inside the project; move it out of the project directory');
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(real, 'utf8'));
+  } catch {
+    throw new Error('the external rules file cannot be read or is not valid JSON');
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('the external rules file must hold a JSON object');
+  }
+  for (const key of Object.keys(parsed)) {
+    if (!EXTERNAL_RULE_KEYS.has(key)) throw new Error(`the external rules file has an unknown key: ${key}`);
+  }
+  return {
+    orgMarkers: expressionList(parsed, 'orgMarkers', 'externalRules'),
+    privatePaths: expressionList(parsed, 'privatePaths', 'externalRules'),
+  };
+}
+
+/**
+ * The rules the boundary applies: the `publicBoundary` section of the configuration file, and while the lock is on, the
+ * external rules file with its organization markers and private paths. Throws when a file cannot be read or is invalid.
+ *
+ * @param {{ configPath: string, cwd: string, env?: NodeJS.ProcessEnv }} call
+ */
+export function loadPublicBoundaryRules({ configPath, cwd, env = process.env }) {
+  const settings = readPublicBoundarySettings(configPath);
+  const path = externalRulesPath(env);
+  if (path === null) return settings;
+  const external = readExternalRules(path, cwd);
+  return {
+    ...settings,
+    orgMarkers: [...settings.orgMarkers, ...external.orgMarkers],
+    privatePaths: external.privatePaths,
   };
 }
 
@@ -110,6 +215,7 @@ export function scanLines(lines, settings) {
   const hits = classifyPrivateText(text, PUBLIC_BOUNDARY_CATEGORIES, {
     orgMarkers: settings.orgMarkers,
     allowedUrls: settings.allowPrivateDocUrls,
+    privatePaths: settings.privatePaths,
   });
   return hits.map((hit) => {
     let k = starts.length - 1;
@@ -173,8 +279,9 @@ function simpleCommands(command) {
   return commands;
 }
 
-// Text a `gh` write sends: the flag values and the body files of the command.
-function ghWriteTexts(words, cwd) {
+// Text a `gh` write sends: the flag values and the body files of the command. Under the lock (failClosed) a body file that
+// cannot be read is listed as unreadable, so the write is refused rather than sent unchecked.
+function ghWriteTexts(words, cwd, failClosed) {
   const [command, group, action, ...rest] = words;
   if (command !== 'gh' || !GH_GROUPS.has(group) || !GH_ACTIONS.has(action)) return [];
   const texts = [];
@@ -190,6 +297,7 @@ function ghWriteTexts(words, cwd) {
       const path = inline ?? rest[(i += 1)];
       const content = path === undefined ? null : readBoundedFile(resolve(cwd, path));
       if (content !== null) texts.push({ where: 'gh body file', text: content });
+      else if (failClosed) texts.push({ where: 'gh body file', unreadable: true });
     } else if (group === 'gist' && !arg.startsWith('-')) {
       const content = readBoundedFile(resolve(cwd, arg));
       if (content !== null) texts.push({ where: 'gist file', text: content });
@@ -238,20 +346,18 @@ function denialFor(hit) {
 /**
  * The denial reason for a tool call that would send text outside the machine, or null when it may go.
  *
- * @param {{ toolName: string, toolInput: Record<string, unknown>, cwd: string, configPath: string }} call
+ * @param {{ toolName: string, toolInput: Record<string, unknown>, cwd: string, configPath: string, env?: NodeJS.ProcessEnv }} call
  * @returns {string | null}
  */
-export function publicBoundaryDenial({ toolName, toolInput, cwd, configPath }) {
-  const isBash = toolName === 'Bash';
+export function publicBoundaryDenial({ toolName, toolInput, cwd, configPath, env = process.env }) {
+  if (!isBoundaryCall(toolName, toolInput)) return null;
   const isMcpWrite = MCP_GITHUB_WRITE.test(toolName);
-  if (!isBash && !isMcpWrite) return null;
-  const command = isBash && typeof toolInput.command === 'string' ? toolInput.command : '';
-  if (isBash && !/\b(gh|git)\b/.test(command)) return null;
+  const command = toolName === 'Bash' && typeof toolInput.command === 'string' ? toolInput.command : '';
   let settings;
   try {
-    settings = readPublicBoundarySettings(configPath);
+    settings = loadPublicBoundaryRules({ configPath, cwd, env });
   } catch (error) {
-    return `[PUBLIC BOUNDARY] the configuration cannot be read (${error.message}); fix publicBoundary in the configuration file.`;
+    return `[PUBLIC BOUNDARY] the rules cannot be read (${error.message}); nothing is sent until they load.`;
   }
   if (isMcpWrite) {
     for (const field of MCP_TEXT_FIELDS) {
@@ -264,13 +370,140 @@ export function publicBoundaryDenial({ toolName, toolInput, cwd, configPath }) {
   for (const words of simpleCommands(command)) {
     const texts = [];
     if (words[0] === 'gh') {
-      for (const text of ghWriteTexts(words, cwd)) texts.push({ where: text.where, lines: numbered(text.text) });
+      for (const text of ghWriteTexts(words, cwd, lockOn(env))) {
+        if (text.unreadable) return unreadableDenial(text.where);
+        texts.push({ where: text.where, lines: numbered(text.text) });
+      }
     } else if (words[0] === 'git' && words.indexOf('push') > 0) {
       texts.push(...pushTexts(words, cwd, settings));
     }
     for (const entry of texts) {
       for (const hit of scanLines(entry.lines, settings)) return denialFor({ ...hit, where: entry.where });
     }
+  }
+  return null;
+}
+
+// True for a tool call that can send text outside the machine: a Bash command naming gh or git, or a GitHub MCP write.
+function isBoundaryCall(toolName, toolInput) {
+  if (MCP_GITHUB_WRITE.test(toolName)) return true;
+  return toolName === 'Bash' && typeof toolInput?.command === 'string' && /\b(gh|git)\b/.test(toolInput.command);
+}
+
+function unreadableDenial(where) {
+  return `[PUBLIC BOUNDARY] ${where} cannot be read, so the write is refused. Make the file readable, or pass the text in the command.`;
+}
+
+// The fingerprint of the rules a session starts with: the external rules file, the publicBoundary section of the
+// configuration file and the owner of the rules. A file that cannot be read has the fingerprint null.
+function fileSha256(path) {
+  try {
+    return createHash('sha256').update(readFileSync(path)).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+function sectionSha256(configPath) {
+  try {
+    const parsed = JSON.parse(readFileSync(configPath, 'utf8'));
+    return createHash('sha256').update(JSON.stringify(parsed?.publicBoundary ?? null)).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+export function rulesFingerprint({ configPath, env = process.env }) {
+  const external = externalRulesPath(env);
+  return {
+    external: external === null ? null : { path: external, sha256: fileSha256(external) },
+    section: existsSync(configPath) ? sectionSha256(configPath) : null,
+    owner: fileSha256(PUBLIC_SAFE_TEXT_PATH),
+  };
+}
+
+/** The snapshot file of the session, or null when there is no session id. */
+export async function publicBoundarySnapshotPath(directory, sessionId) {
+  if (!sessionId) return null;
+  const paths = await resolveSessionStatePathsForHook(directory, PUBLIC_BOUNDARY_RULES_STATE, sessionId, {
+    fileName: PUBLIC_BOUNDARY_RULES_FILE,
+  });
+  return paths.sessionScopedPath ?? null;
+}
+
+function writeSnapshot(path, fingerprint) {
+  atomicWriteFileSync(path, JSON.stringify({ fingerprint }, null, 2));
+}
+
+function readSnapshot(path) {
+  if (path === null) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8'));
+    return parsed?.fingerprint && typeof parsed.fingerprint === 'object' ? parsed.fingerprint : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * SessionStart with the lock on: takes the rules of the session into its snapshot. Does nothing while the lock is off.
+ *
+ * @param {{ directory: string, sessionId: string | undefined, configPath: string, env?: NodeJS.ProcessEnv }} call
+ */
+export async function snapshotPublicBoundaryRules({ directory, sessionId, configPath, env = process.env }) {
+  if (!lockOn(env)) return;
+  const path = await publicBoundarySnapshotPath(directory, sessionId);
+  if (path === null) return;
+  writeSnapshot(path, rulesFingerprint({ configPath, env }));
+}
+
+/**
+ * `omc public-check --accept-rules`: takes the current rules into the snapshot of every session of the project, so the
+ * sessions go on after a deliberate change. Returns the number of snapshots written.
+ */
+export async function acceptPublicBoundaryRules({ directory, configPath, env = process.env }) {
+  const sessionsDir = join(await resolveOmcStateRoot(directory), 'state', 'sessions');
+  if (!existsSync(sessionsDir)) return 0;
+  const fingerprint = rulesFingerprint({ configPath, env });
+  let written = 0;
+  for (const entry of readdirSync(sessionsDir, { withFileTypes: true })) {
+    const path = join(sessionsDir, entry.name, PUBLIC_BOUNDARY_RULES_FILE);
+    if (!entry.isDirectory() || !existsSync(path)) continue;
+    writeSnapshot(path, fingerprint);
+    written += 1;
+  }
+  return written;
+}
+
+function rulesChangedDenial(detail) {
+  return `[PUBLIC BOUNDARY] rules-changed: ${detail}. Start a new session, or run \`omc public-check --accept-rules\` in a terminal to take the current rules.`;
+}
+
+// True when the call would change a rules file: the configuration file, the external rules file or the owner of the rules.
+function writesRulesFile(toolName, data, cwd, configPath, env) {
+  if (!WRITE_TOOLS.has(toolName) && toolName !== 'Bash') return false;
+  const rulesFiles = [configPath, externalRulesPath(env), PUBLIC_SAFE_TEXT_PATH].filter((path) => path !== null);
+  const targets = absoluteWriteTargets(toolName, data, cwd);
+  return targets.some((target) => rulesFiles.some((file) => realOrResolved(target) === realOrResolved(file)));
+}
+
+/**
+ * The denial reason of the rules lock (OMC_PUBLIC_BOUNDARY_LOCK=1), or null when the call may go on to publicBoundaryDenial.
+ * A call may not change a rules file. A call that sends text must run under the rules of its session: a missing snapshot or a
+ * snapshot that differs from the rules now is refused.
+ *
+ * @param {{ toolName: string, toolInput: Record<string, unknown>, data: Record<string, unknown>, cwd: string, configPath: string, env?: NodeJS.ProcessEnv, snapshotPath: string | null }} call
+ * @returns {string | null}
+ */
+export function publicBoundaryLockDenial({ toolName, toolInput, data, cwd, configPath, env = process.env, snapshotPath }) {
+  if (writesRulesFile(toolName, data, cwd, configPath, env)) {
+    return '[PUBLIC BOUNDARY] rules-locked: the public boundary rules change only outside the session, so this write is refused. Reading them stays allowed.';
+  }
+  if (!isBoundaryCall(toolName, toolInput)) return null;
+  const snapshot = readSnapshot(snapshotPath);
+  if (snapshot === null) return rulesChangedDenial('there is no rules snapshot for this session');
+  if (JSON.stringify(snapshot) !== JSON.stringify(rulesFingerprint({ configPath, env }))) {
+    return rulesChangedDenial('the rules changed after SessionStart');
   }
   return null;
 }
