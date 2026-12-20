@@ -53,8 +53,7 @@ export function isExtendedThinkingModel(modelID: string): boolean {
   }
 
   return (
-    lower.includes("claude-sonnet-4") ||
-    lower.includes("claude-opus-4") ||
+    /claude-(?:sonnet|opus|haiku|fable)-[4-9]/.test(lower) ||
     lower.includes("claude-3")
   );
 }
