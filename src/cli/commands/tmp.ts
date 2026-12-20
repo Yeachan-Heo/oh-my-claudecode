@@ -2,7 +2,9 @@
  * `omc tmp` — inspect and clean the temp files tracked under OMC_TEMP_CLEANUP (scripts/lib/temp-tracker.mjs),
  * track a file by hand, and delete stale OMC temp directories with `deep`.
  */
-import { join, resolve } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import {
   deleteDeepCandidates,
@@ -36,6 +38,24 @@ function formatPaths(paths: string[]): string {
 
 function done(output: string, exitCode = 0): TmpResult {
   return { output, exitCode };
+}
+
+function realpathOr(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/**
+ * The cwd is the project for the project-dir rule only when it lies strictly inside the temp root. A cwd at or above the
+ * temp root would otherwise make every temp file look like project content.
+ */
+function projectDirOf(cwd: string): string | undefined {
+  const rel = relative(realpathOr(tmpdir()), realpathOr(cwd));
+  const inside = rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+  return inside ? cwd : undefined;
 }
 
 /** Runs one `omc tmp` action against the tracked state of the project at `cwd`; the exit code is 0 unless refused. */
@@ -76,7 +96,7 @@ export function runTmpCommand(action: TmpAction, options: TmpCommandOptions): Tm
         sessionId: MANUAL_SESSION_ID,
         filePath: path,
         category: options.category,
-        projectDir: options.cwd,
+        projectDir: projectDirOf(options.cwd),
       });
       if (!result.ok) return done(`Refused by rule ${result.rule}: ${path}`, 1);
       return done(result.added ? `Tracked ${result.path} as ${options.category}.` : `Already tracked: ${result.path}`);

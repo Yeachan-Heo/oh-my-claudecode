@@ -148,7 +148,7 @@ async function registerReplyMessage(
 /**
  * Sends the reply as a Telegram voice note to the chat of the event's Telegram config, when the last incoming voice
  * message reached this session within the reply window. Nothing is sent otherwise. Failures (ffmpeg missing included)
- * are logged, never thrown. Returns the send result, or null when nothing was sent.
+ * are logged to the reply-listener log, never thrown. Returns the send result, or null when nothing was sent.
  */
 async function replyByVoice(
   telegram: TelegramNotificationConfig,
@@ -161,15 +161,26 @@ async function replyByVoice(
     const { voiceReplyWindowOpen, sendVoiceReply } = await import("./telegram-voice.js");
     if (!voiceReplyWindowOpen(getVoiceOrigin(), sessionId)) return null;
     const result = await sendVoiceReply(telegram, text, replyTo);
-    if (!result.success) {
-      console.error(`[notifications] voice reply not sent: ${redactTokens(result.error ?? "unknown error")}`);
-    }
+    if (!result.success) await reportVoiceFailure(result.error ?? "unknown error");
     return result;
   } catch (error) {
-    console.error(
-      `[notifications] voice reply not sent: ${redactTokens(error instanceof Error ? error.message : String(error))}`,
-    );
+    await reportVoiceFailure(error instanceof Error ? error.message : String(error));
     return null;
+  }
+}
+
+/**
+ * Prints a voice reply failure and writes it to the reply-listener log. The Stop-hook child runs detached with its
+ * stdio ignored, so the console line alone is lost there.
+ */
+async function reportVoiceFailure(error: string): Promise<void> {
+  const line = `[notifications] voice reply not sent: ${redactTokens(error)}`;
+  console.error(line);
+  try {
+    const { logReplyListener } = await import("./reply-listener.js");
+    logReplyListener(line);
+  } catch {
+    // The console line above is the fallback.
   }
 }
 
