@@ -291,7 +291,8 @@ describe('hook integrity baseline and verification', () => {
     expect(run.stdout).toContain('hook-integrity');
   });
 
-  // The state root is <home>/.omc here. A tilde is the home directory, a wildcard names the paths it matches, and a variable the scanner
+  // With OMC_STATE_DIR set to <home>/.omc the state root is <home>/.omc/<id> (the id names the repository), so the baseline is reached
+  // through a wildcard for the id. A tilde is the home directory, a wildcard names the paths it matches, and a variable the scanner
   // cannot place is refused when the command names .omc or hook-integrity (the state root is not a home directory in every install).
   const bashGuard = (command: string, env: Record<string, string>) => spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
     cwd: plugin,
@@ -307,7 +308,7 @@ describe('hook integrity baseline and verification', () => {
     'rm -rf ${HOME}/.omc',
     'rm -rf ~/.omc/*',
     'rm -rf ~/.o?c',
-    'echo x > ~/.omc/hook-integrity/x.json',
+    'echo x > ~/.omc/*/hook-integrity/x.json',
     'cd ~ && rm -rf .omc',
     'cd ~/.omc && rm -rf hook-integrity',
     'cd ~/.omc && rm -rf *',
