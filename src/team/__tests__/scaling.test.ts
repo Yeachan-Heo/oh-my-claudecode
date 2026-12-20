@@ -10,6 +10,7 @@ import {
   withTeamInstanceLifecycleLock,
 } from '../team-instance.js';
 import { absPath, teamStateRoot, TeamPaths } from '../state-paths.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 import type { TmuxServerIdentity } from '../types.js';
 
 const tmuxUtilsMocks = vi.hoisted(() => ({
@@ -1200,6 +1201,41 @@ describe('scaleUp duplicate worker guard', () => {
     expect(existsSync(absPath(cwd, TeamPaths.workerDir('demo-team', 'worker-2')))).toBe(false);
   });
 
+  it('keeps a pre-existing unregistered worktree directory when its creation is refused', async () => {
+    config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'named' });
+    const worktreePath = join(getOmcRoot(resolve(cwd)), 'team', 'demo-team', 'worktrees', 'worker-2');
+    const userFile = join(worktreePath, 'user-notes.txt');
+    await mkdir(worktreePath, { recursive: true });
+    await writeFile(userFile, 'keep me');
+    gitWorktreeMocks.ensureWorkerWorktree.mockImplementation(() => {
+      throw new Error('worktree_path_mismatch: existing path is not a registered git worktree');
+    });
+    gitWorktreeMocks.removeWorkerWorktree.mockImplementation(() => rmSync(worktreePath, { recursive: true, force: true }));
+
+    const result = await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
+
+    expect(result).toMatchObject({ ok: false });
+    expect(gitWorktreeMocks.removeWorkerWorktree).not.toHaveBeenCalled();
+    expect(existsSync(userFile)).toBe(true);
+  });
+
+  it('does not report a reused worktree as a rollback failure when a later step of the scale-up fails', async () => {
+    config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'named' });
+    const worktreePath = join(getOmcRoot(resolve(cwd)), 'team', 'demo-team', 'worktrees', 'worker-2');
+    await mkdir(worktreePath, { recursive: true });
+    gitWorktreeMocks.ensureWorkerWorktree.mockReturnValue({ path: worktreePath, branch: 'worker-2', detached: false, created: false });
+    gitWorktreeMocks.restoreWorktreeRootAgents.mockReturnValue({ restored: false, reason: 'no_backup' });
+    modelContractMocks.buildWorkerArgv.mockImplementation(() => { throw new Error('argv refused'); });
+
+    const result = await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
+
+    expect(result).toMatchObject({ ok: false });
+    expect(JSON.stringify(result)).not.toContain('rollback incomplete');
+    expect(existsSync(worktreePath)).toBe(true);
+  });
+
   it('records durable orphan evidence when split succeeds without an addressable pane id', async () => {
     config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'disabled' });
     tmuxUtilsMocks.tmuxSpawn.mockImplementation((args: string[]) => {
@@ -2114,5 +2150,30 @@ describe('scaleUp duplicate worker guard', () => {
     } finally {
       if (previousSwitch !== undefined) process.env.OMC_TEAM_KILL_PANE_TREE = previousSwitch;
     }
+  });
+
+  it('closes the Herdr pane of a worker whose agent is already dead before scale-down ends', async () => {
+    config = makeConfig({
+      state_revision: 4,
+      tmux_session: 'herdr:w1',
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: 'w1:p1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: 'w1:p2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+    });
+    tmuxSessionMocks.getWorkerLiveness.mockReset();
+    tmuxSessionMocks.getWorkerLiveness.mockResolvedValue('dead');
+    workerLaunchMocks.loadWorkerLaunchAttempt.mockReset();
+    workerLaunchMocks.loadWorkerLaunchAttempt.mockResolvedValue({
+      attempt_id: 'attempt-loaded', currentPath: '/tmp/current', decisionPath: '/tmp/decision', startedPath: '/tmp/started',
+    });
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], force: true },
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
+
+    expect(result).toMatchObject({ ok: true });
+    expect(tmuxSessionMocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ provider: 'herdr', paneId: 'w1:p2' }));
   });
 });
