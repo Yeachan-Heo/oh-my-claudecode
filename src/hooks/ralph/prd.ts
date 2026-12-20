@@ -958,6 +958,10 @@ function applyCriterionAmendment(
     if (!story) return { ok: false, error: 'story-not-found' } as CriterionAmendmentResult;
     const originalIndex = story.acceptanceCriteria.indexOf(original);
     if (originalIndex < 0) return { ok: false, error: 'original-not-active' } as CriterionAmendmentResult;
+    // Removing one copy would leave the other active; name the duplicate instead of the generic invariant error.
+    if (story.acceptanceCriteria.indexOf(original, originalIndex + 1) >= 0) {
+      return { ok: false, error: 'original-duplicated' } as CriterionAmendmentResult;
+    }
     const nextCriteria = [...story.acceptanceCriteria];
     nextCriteria.splice(originalIndex, 1);
     if (kind === 'replaced' && replacement !== undefined) nextCriteria.splice(originalIndex, 0, replacement);
