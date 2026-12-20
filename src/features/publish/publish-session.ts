@@ -28,6 +28,20 @@ function publishEnabled(env: NodeJS.ProcessEnv): boolean {
   return env.OMC_PUBLISH === '1';
 }
 
+/**
+ * Where the publish would send the page, checked the way the provider checks it before a publish. No request is made,
+ * so a missing or invalid setting is named at the consent step, not after the user has confirmed.
+ */
+async function destinationOf(env: NodeJS.ProcessEnv, fetchFn: typeof fetch): Promise<string> {
+  try {
+    const target = await createCloudflarePagesProvider({ env, fetchFn }).target();
+    if (target === 'cloudflare-pages:local') return 'nothing is sent (no Cloudflare credentials; a local record is kept)';
+    return `expected https://${cloudflarePagesSettings(env).projectName ?? ''}.pages.dev (the URL is printed after publishing)`;
+  } catch (error) {
+    return `unknown (${error instanceof Error ? error.message : String(error)})`;
+  }
+}
+
 /** The artifact ID of a session: `session-` and the session ID in lowercase, with other characters as hyphens. */
 export function sessionArtifactId(sessionId: string): string {
   const slug = sessionId
@@ -50,7 +64,13 @@ export async function publishSession(input: PublishSessionInput): Promise<Publis
   // The transcript holds the messages; a SessionMetrics summary does not, so it is not enough to publish.
   const transcript = input.targets.find((item) => item.sourceType === 'project-transcript' && item.fileSessionId === input.sessionId);
   if (transcript === undefined) {
-    return { exitCode: 1, lines: [`No session ${input.sessionId} is recorded in this project.`] };
+    return {
+      exitCode: 1,
+      lines: [
+        `No session ${input.sessionId} is recorded in this project.`,
+        'The transcript is looked up at the project root: a session started in a subfolder of the project is not found.',
+      ],
+    };
   }
 
   let session: PublishSession;
@@ -63,11 +83,7 @@ export async function publishSession(input: PublishSessionInput): Promise<Publis
     return { exitCode: 1, lines: [`Session ${input.sessionId} has no messages to publish.`] };
   }
   const masked = redactSession(session);
-  const settings = cloudflarePagesSettings(input.env);
-  const configured = settings.accountId !== undefined && settings.apiToken !== undefined;
-  const destination = configured && settings.projectName
-    ? `https://${settings.projectName}.pages.dev`
-    : 'nothing is sent (no Cloudflare credentials; a local record is kept)';
+  const destination = await destinationOf(input.env, input.fetchFn);
 
   if (!input.confirm) {
     return {

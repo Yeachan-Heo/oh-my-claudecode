@@ -17,6 +17,9 @@ const PROJECT_NAME = /^[a-z0-9][a-z0-9-]*$/;
 /** Upload batches: at most this many assets and this many bytes (base64 included) per request. */
 const BATCH_FILES = 100;
 const BATCH_BYTES = 50 * 1024 * 1024;
+/** A request that does not answer in time fails instead of hanging the publish; uploads get longer. */
+const REQUEST_TIMEOUT_MS = 60_000;
+const UPLOAD_TIMEOUT_MS = 5 * 60_000;
 
 export interface CloudflarePagesSettings {
   readonly accountId?: string;
@@ -68,10 +71,11 @@ async function call(
   path: string,
   bearer: string,
   body?: string | FormData,
+  timeoutMs = REQUEST_TIMEOUT_MS,
 ): Promise<Payload> {
   const headers: Record<string, string> = { accept: 'application/json', Authorization: `Bearer ${bearer}` };
   if (typeof body === 'string') headers['content-type'] = 'application/json';
-  const response = await fetchFn(`${API_BASE}${path}`, { method, headers, body });
+  const response = await fetchFn(`${API_BASE}${path}`, { method, headers, body, signal: AbortSignal.timeout(timeoutMs) });
   const text = await response.text();
   let payload: Payload = {};
   try {
@@ -173,7 +177,7 @@ export function createCloudflarePagesProvider(options: { env: NodeJS.ProcessEnv;
         metadata: { contentType: file.contentType },
         base64: true,
       }));
-      await call(fetchFn, 'POST', '/pages/assets/upload', jwt, JSON.stringify(payload));
+      await call(fetchFn, 'POST', '/pages/assets/upload', jwt, JSON.stringify(payload), UPLOAD_TIMEOUT_MS);
     }
     await call(fetchFn, 'POST', '/pages/assets/upsert-hashes', jwt, JSON.stringify({ hashes }));
   }

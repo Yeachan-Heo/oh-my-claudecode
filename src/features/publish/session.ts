@@ -15,11 +15,14 @@ function textOf(content: unknown): string | undefined {
 
 /**
  * The message of a record in the Claude transcript shape: `{type, message: {role, content}}`. A record with no text,
- * such as a tool call or a tool result, is not a message.
+ * such as a tool call or a tool result, is not a message. Subagent records, meta records (injected caveats and
+ * expanded skill prompts) and compaction summaries are not what the user typed, so they are not published either.
  */
 function messageOf(record: unknown): PublishMessage | undefined {
   if (!record || typeof record !== 'object') return undefined;
-  const message = (record as Record<string, unknown>).message;
+  const flags = record as Record<string, unknown>;
+  if (flags.isSidechain === true || flags.isMeta === true || flags.isCompactSummary === true) return undefined;
+  const message = flags.message;
   if (!message || typeof message !== 'object') return undefined;
   const { role, content } = message as Record<string, unknown>;
   if (typeof role !== 'string') return undefined;

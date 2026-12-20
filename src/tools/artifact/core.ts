@@ -406,7 +406,15 @@ export async function publishArtifact(args: ArtifactPublishArgs, deps: ArtifactD
   }
   const sorted = [...served].sort((a, b) => a.path.localeCompare(b.path));
   const entry = sorted.some((file) => file.path === 'index.html') ? 'index.html' : (sorted[0]?.path ?? '');
-  const result = await provider.publish({ id, entry, files: sorted, serverFiles, manifest, previous });
+  // A local record was never sent, so the provider reads only the receipt of a published artifact.
+  const sentBefore = previous?.status === 'published' ? previous : undefined;
+  const result = await provider.publish({ id, entry, files: sorted, serverFiles, manifest, previous: sentBefore });
+  // Nothing was sent, so the publish is refused here: the local record would orphan the objects of the published one.
+  if (result.status === 'local' && previous?.status === 'published') {
+    throw new Error(
+      `Artifact ${id} is published to ${previous.provider}; a local record would replace its receipt, so the publish is refused.`,
+    );
+  }
   writeReceipt(deps.root, {
     id,
     status: result.status,

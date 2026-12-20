@@ -1556,7 +1556,8 @@ ls .omc/sessions/*.json
 - `OMC_PUBLISH_CREATE_PROJECT=1` creates the Pages project when it does not exist.
 - Without credentials the publish keeps a local record in `.omc/artifacts/session-<id>.json` (`status: local`) and sends nothing.
 - The page is public: tokens are masked before rendering, and a folder that still holds a credential is refused.
-- The messages come from the session's Claude transcript, `<claude config>/projects/<encoded project>/<session-id>.jsonl`. A session without a transcript, or with no message in it, is refused with exit 1 before anything is sent.
+- The messages come from the session's Claude transcript, `<claude config>/projects/<encoded project>/<session-id>.jsonl`. The folder is the project root (the worktree root). A session started in a subfolder of the project keeps its transcript under that subfolder's folder, so it is not found and the command exits 1. A session without a transcript, or with no message in it, is refused with exit 1 before anything is sent.
+- Subagent records, meta records (injected caveats and expanded skill prompts) and compaction summaries are not published.
 
 ### HUD Presets
 
