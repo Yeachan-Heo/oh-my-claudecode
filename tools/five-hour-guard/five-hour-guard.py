@@ -489,6 +489,7 @@ def command_word(words, functions=()):
     function up before a builtin or a wrapper: `builtin() { true; }; builtin declare SCRIPT=x` runs the function), unless `command` suppresses
     function lookup for it. Nothing else is recognised."""
     wrapped = skip = command_bypass = False
+    active_wrapper = None
     for i, word in enumerate(words):
         if skip:
             skip = False
@@ -498,11 +499,13 @@ def command_word(words, functions=()):
             continue
         if isinstance(word, FdWord) and i + 1 < len(words) and is_operator(words[i + 1]) and ('<' in words[i + 1] or '>' in words[i + 1]) and not words[i + 1].endswith('('):
             continue
-        if is_operator(word) or (word in SHELL_KEYWORDS and not isinstance(word, QuotedWord)) or re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.DOTALL):
+        if (is_operator(word) or (word in SHELL_KEYWORDS and not isinstance(word, QuotedWord))
+                or (re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.DOTALL) and active_wrapper != 'command')):
             continue
         if word in functions and not command_bypass:
             return i
         if word in SHELL_WRAPPERS and not isinstance(word, QuotedWord) and not (word == 'time' and wrapped):
+            active_wrapper = word
             if word == 'command':
                 command_bypass = True
             wrapped = True
@@ -2039,6 +2042,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     builtins_disabled = False
     alias_seen = False
     unmodeled_effects = False
+    compound_scopes = []
     group_redirection_simple = group_redirection_hazards(simple)
     for k, words in enumerate(simple):
         if (heredoc_at is not None and starts[k] + len(words) > heredoc_at) or alias_seen:   # a here-document or an alias definition or what follows either: no command of it settles a name
@@ -2056,7 +2060,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         following = (simple[k + 1][0] if k + 1 < len(simple) and simple[k + 1] and is_operator(simple[k + 1][0]) else '').strip('\n')   # a multiline pipeline operator is written `|\n`, `|&\n` or `&\n`
         first = next((w for w in words if not is_operator(w)), None)
         is_coproc = compound_prefix_has_coproc(words)
-        own = join in ('', ';') and following not in ('|', '|&', '&') and not branch and not (group_conditional and group_conditional[-1]) and not is_coproc and k not in group_redirection_simple and not in_function and not unmodeled_effects
+        own = join in ('', ';') and following not in ('|', '|&', '&') and not branch and not (group_conditional and group_conditional[-1]) and not (compound_scopes and compound_scopes[-1][1]) and not is_coproc and k not in group_redirection_simple and not in_function and not unmodeled_effects
         row = []
         at_command_start = True
         prefix_mode = None
@@ -2072,7 +2076,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 quoted = isinstance(word, QuotedWord)
                 if not quoted and word == '{' and at_command_start:
                     groups.append(set(settled))
-                    group_conditional.append((not own) or is_coproc or bool(group_conditional and group_conditional[-1]))
+                    group_conditional.append((not own) or is_coproc or bool((group_conditional and group_conditional[-1]) or (compound_scopes and compound_scopes[-1][1])))
                     prefix_mode = None
                 elif not quoted and word == '}' and at_command_start and groups:
                     before = groups.pop()
@@ -2085,18 +2089,26 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     at_command_start = False
                     prefix_mode = None
                 elif at_command_start:
-                    if word in SHELL_KEYWORDS:
-                        pass
-                    elif word in ('time', 'coproc'):
-                        prefix_mode = word
-                    elif prefix_mode == 'time' and word.startswith('-'):
-                        pass   # `time -p { ... }`
-                    elif (prefix_mode == 'coproc' and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', word)
-                          and wi + 1 < len(words) and not isinstance(words[wi + 1], QuotedWord) and words[wi + 1] == '{'):
-                        prefix_mode = None   # `coproc NAME { ... }`: the optional name stands before the compound command
-                    else:
+                    if word in ('fi', 'done', 'esac') and compound_scopes and compound_scopes[-1][0] == word:
+                        compound_scopes.pop()
                         at_command_start = False
                         prefix_mode = None
+                    else:
+                        closer = {'if': 'fi', 'while': 'done', 'until': 'done', 'for': 'done', 'select': 'done', 'case': 'esac'}.get(word)
+                        if closer is not None:
+                            compound_scopes.append((closer, (not own) or bool((group_conditional and group_conditional[-1]) or (compound_scopes and compound_scopes[-1][1]))))
+                        if word in SHELL_KEYWORDS:
+                            pass
+                        elif word in ('time', 'coproc'):
+                            prefix_mode = word
+                        elif prefix_mode == 'time' and word.startswith('-'):
+                            pass   # `time -p { ... }`
+                        elif (prefix_mode == 'coproc' and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', word)
+                              and wi + 1 < len(words) and not isinstance(words[wi + 1], QuotedWord) and words[wi + 1] == '{'):
+                            prefix_mode = None   # `coproc NAME { ... }`: the optional name stands before the compound command
+                        else:
+                            at_command_start = False
+                            prefix_mode = None
             row.append(frozenset(settled))
             name, equals, _value = word.partition('=')
             if own and equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) and (run is None or (assignment_builtin is not None and not display_only and wi > run)):
@@ -2115,7 +2127,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             builtins_disabled = True
         if defines_alias(words, assigned, functions, bash):
             alias_seen = True
-        if effective_run is not None and words[effective_run] in ('eval', 'source', '.'):   # what they run may mark a variable readonly or disable a declaration builtin: no later declaration settles a name
+        if effective_run is not None and words[effective_run] in ('eval', 'source', '.', 'trap'):   # what they run may mark a variable readonly or disable a declaration builtin: no later declaration settles a name
             builtins_disabled = True
             unmodeled_effects = True
     code_later = defined or heredoc or any(token in ('while', 'until', 'for', 'select') for token in tokens) or any('()' in token or token in ('function', 'trap', 'alias') for token in tokens) or any(a == '(' and b == ')' for a, b in zip(tokens, tokens[1:]))   # code that the shell runs at a later point than its place in the text (a function body, a trap, an alias, a here-document's text): a bare name in such a command is looked up on a PATH that the text does not show; a loop (`while`, `until`, `for`, `select`) runs its text again, where a PATH or a directory that one pass changes is not the one of the next
