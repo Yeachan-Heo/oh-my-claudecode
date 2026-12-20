@@ -386,7 +386,7 @@ describe('references config edits (omc references add and rm)', () => {
     const file = join(project, '.omc', 'references.json');
     expect(JSON.parse(readFileSync(file, 'utf8')).references).toEqual({
       docs: { path: '../d', description: 'api docs' },
-      sdk: { path: '../e', description: 'sdk docs' },
+      sdk: { path: '../../e', description: 'sdk docs' },
     });
     expect(removeReference(project, 'project', 'sdk')).toBe(true);
     expect(removeReference(project, 'project', 'sdk')).toBe(false);
@@ -401,7 +401,8 @@ describe('references config edits (omc references add and rm)', () => {
   it('stores a folder relative to .omc in the project file, and an absolute path in the user file', () => {
     addReference(project, 'project', 'sdk', referenceSpecFromTarget('../e'));
     addReference(project, 'user', 'docs', referenceSpecFromTarget('../e'));
-    expect(JSON.parse(readFileSync(join(project, '.omc', 'references.json'), 'utf8')).references).toEqual({ sdk: { path: '../e' } });
+    // From the .omc folder, the sibling of the project folder is two levels up.
+    expect(JSON.parse(readFileSync(join(project, '.omc', 'references.json'), 'utf8')).references).toEqual({ sdk: { path: '../../e' } });
     expect(JSON.parse(readFileSync(join(root, 'claude', '.omc', 'references.json'), 'utf8')).references).toEqual({
       docs: { path: join(root, 'e') },
     });
