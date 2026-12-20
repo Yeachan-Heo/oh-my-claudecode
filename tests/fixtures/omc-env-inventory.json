@@ -98,6 +98,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_AUTO_MEMORY",
+      "class": "public"
+    },
+    {
       "name": "OMC_BG_JOBS_GATE",
       "class": "public"
     },
@@ -108,6 +112,10 @@
     {
       "name": "OMC_CLI_SKIP_PARSE",
       "class": "internal"
+    },
+    {
+      "name": "OMC_CODEGRAPH_BIN",
+      "class": "public"
     },
     {
       "name": "OMC_CODEX_DEFAULT_MODEL",
@@ -182,6 +190,18 @@
       "class": "internal"
     },
     {
+      "name": "OMC_EMBED_KEY_ENV",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EMBED_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EMBED_URL",
+      "class": "public"
+    },
+    {
       "name": "OMC_ENABLE_TOOLS",
       "class": "public"
     },
@@ -254,6 +274,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_GITHUB_CACHE_HARD_TTL_SEC",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GITHUB_CACHE_SOFT_TTL_SEC",
+      "class": "public"
+    },
+    {
       "name": "OMC_GRAPH_GC",
       "class": "public"
     },
@@ -282,11 +310,35 @@
       "class": "public"
     },
     {
+      "name": "OMC_GREP_CONTEXT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GREP_GRAPH",
+      "class": "public"
+    },
+    {
       "name": "OMC_GROK_DEFAULT_MODEL",
       "class": "public"
     },
     {
       "name": "OMC_GROUPED_OUTPUT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_API_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_BANK",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_TIMEOUT_MS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_URL",
       "class": "public"
     },
     {
@@ -446,6 +498,90 @@
       "class": "internal"
     },
     {
+      "name": "OMC_MEMORY_CAPTURE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_CAPTURE_EVERY_N",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_CONFLICT_POLICY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_GUARD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_INDEX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_JUDGE_API",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_JUDGE_KEY_ENV",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_JUDGE_MODE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_JUDGE_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_JUDGE_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_MMR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_RECALL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_RECALL_GATE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_RERANK_THRESHOLD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_RERANK_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_SCOPE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_IMPORTED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_INFERRED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_STATED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_TOOL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_UNKNOWN",
+      "class": "public"
+    },
+    {
       "name": "OMC_MIGRATE_LEGACY_STATE",
       "class": "public"
     },
@@ -490,6 +626,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_NOTIFY_LAST_REPLY",
+      "class": "public"
+    },
+    {
       "name": "OMC_NOTIFY_PROFILE",
       "class": "internal"
     },
@@ -500,6 +640,10 @@
     {
       "name": "OMC_NOTIFY_VERBOSITY",
       "class": "internal"
+    },
+    {
+      "name": "OMC_OFF_RECORD",
+      "class": "public"
     },
     {
       "name": "OMC_OPENCLAW",
@@ -734,6 +878,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SESSION_RESOURCES",
+      "class": "public"
+    },
+    {
       "name": "OMC_SESSION_START_CONTEXT_BUDGET",
       "class": "public"
     },
@@ -764,6 +912,10 @@
     {
       "name": "OMC_SLACK_WEBHOOK_URL",
       "class": "internal"
+    },
+    {
+      "name": "OMC_SMITHERY_API_KEY",
+      "class": "public"
     },
     {
       "name": "OMC_STATE_DIR",
@@ -990,6 +1142,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEST_NODE_SQLITE_LOAD_FAILURE",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEST_REGISTRY_DIR",
       "class": "internal"
     },
@@ -998,11 +1154,19 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEST_SQLITE_NO_FTS5",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEST_TERMINAL_CLEANUP_REPLACEMENTS_BASE64",
       "class": "internal"
     },
     {
       "name": "OMC_TRUSTED_CLI_DIRS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TRUST_PROJECT_SKILLS",
       "class": "public"
     },
     {
@@ -1028,6 +1192,18 @@
     {
       "name": "OMC_WEBHOOK",
       "class": "internal"
+    },
+    {
+      "name": "OMC_WIKI_CLAIMS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WIKI_GRAPH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WIKI_HISTORY",
+      "class": "public"
     },
     {
       "name": "OMC_WORKER_LAUNCH_ATTEMPT_ID",

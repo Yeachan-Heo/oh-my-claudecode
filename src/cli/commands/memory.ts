@@ -1,0 +1,231 @@
+/**
+ * `omc memory` subcommands for the memory index. Each command takes the
+ * project root and a logger, so tests can call it without a process.
+ */
+
+import { existsSync, rmSync } from 'fs';
+import { appendLog, deletePage, getWikiDir, listPages, readPage } from '../../hooks/wiki/storage.js';
+import { historyEnabled } from '../../hooks/wiki/history.js';
+import { claimsEnabled } from '../../hooks/wiki/claims.js';
+import { lintWiki } from '../../hooks/wiki/lint.js';
+import { writeLintReport } from '../../hooks/wiki/lint-report.js';
+import { formatPageHistory, listPageVersions, readPastPage } from '../../hooks/wiki/past-time.js';
+import {
+  collectMemoryDocs,
+  memoryIndexEnabled,
+  memoryIndexPath,
+  memoryIndexProbe,
+  memoryVectorState,
+  openMemoryIndex,
+  searchMemoryWiki,
+  type MemoryKind,
+} from '../../hooks/wiki/memory-index.js';
+import { FtsUnavailableError, type FtsDatabase } from '../../lib/fts-store.js';
+
+interface LoggerLike {
+  log: (message?: unknown) => void;
+  error: (message?: unknown) => void;
+}
+
+const KINDS: MemoryKind[] = ['wiki', 'note', 'directive', 'notepad'];
+
+/** `omc memory status`: the switch, the index file, the document counts and the vector state. */
+export async function memoryStatusCommand(root: string, logger: LoggerLike = console): Promise<number> {
+  const dbPath = memoryIndexPath(root);
+  const vectors = memoryVectorState(root);
+  logger.log(`OMC_MEMORY_INDEX: ${memoryIndexEnabled() ? 'on' : 'off'}`);
+  logger.log(`index: ${dbPath} (${existsSync(dbPath) ? 'present' : 'absent'})`);
+  logger.log(`searched root: ${root}`);
+  logger.log(`scope: ${process.env.OMC_MEMORY_SCOPE?.trim() || 'project'}`);
+  logger.log(`vectors: ${vectors.state === 'off' ? 'off'
+    : vectors.state === 'paused' ? `paused (stored ${vectors.model}, configured ${vectors.configuredModel})`
+      : vectors.state === 'empty' ? `empty (configured ${vectors.configuredModel})`
+        : vectors.model ?? 'off'}`);
+  return 0;
+}
+
+/** `omc memory index [--force]`: build or refresh the index, print the counts. */
+export async function memoryIndexCommand(
+  root: string,
+  options: { force?: boolean },
+  logger: LoggerLike = console,
+): Promise<number> {
+  let store: FtsDatabase;
+  try {
+    store = await openMemoryIndex(root, { force: options.force === true });
+  } catch (error) {
+    if (!(error instanceof FtsUnavailableError)) throw error;
+    logger.error(`memory index unavailable: ${error.message}`);
+    logger.error('run `omc memory diagnose` to see which part is missing');
+    return 1;
+  }
+  try {
+    const count = store.db.prepare('SELECT COUNT(*) AS n FROM documents').get() as { n: number };
+    logger.log(`indexed ${count.n} documents at ${memoryIndexPath(root)}`);
+  } finally {
+    store.close();
+  }
+  return 0;
+}
+
+/** `omc memory reset`: delete the index file. The wiki pages and the notes stay. */
+export async function memoryResetCommand(root: string, logger: LoggerLike = console): Promise<number> {
+  const dbPath = memoryIndexPath(root);
+  for (const path of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) rmSync(path, { force: true });
+  logger.log(`removed ${dbPath}`);
+  return 0;
+}
+
+/**
+ * `omc memory search <query> [--kind ...] [--limit n] [--json]`: keyword and, when
+ * configured, vector search over the chosen kinds. The results carry the kind of each hit.
+ */
+export async function memorySearchCommand(
+  root: string,
+  query: string,
+  options: { kinds?: string[]; limit?: number; json?: boolean },
+  logger: LoggerLike = console,
+): Promise<number> {
+  const requested: string[] = options.kinds ?? KINDS;
+  const kinds = requested.map(kind => kind.trim());
+  const unknown = kinds.filter(kind => !KINDS.includes(kind as MemoryKind));
+  if (unknown.length > 0) {
+    logger.error(`unknown kind: ${unknown.join(', ')}; use ${KINDS.join(', ')}`);
+    return 2;
+  }
+  const limit = options.limit ?? 10;
+  if (!Number.isInteger(limit) || limit < 1) {
+    logger.error('--limit must be a positive whole number');
+    return 2;
+  }
+  const search = await searchMemoryWiki(root, query, { kinds: kinds as MemoryKind[], limit });
+  if (search === null) {
+    logger.error('memory index is unavailable; run `omc memory diagnose`');
+    return 1;
+  }
+  const hits = search.matches.map(match => ({
+    kind: match.doc.kind,
+    id: match.doc.id,
+    title: match.doc.title,
+    score: match.score,
+    citation: match.citation,
+  }));
+  if (options.json) {
+    logger.log(JSON.stringify(hits));
+    return 0;
+  }
+  if (search.vectorPaused) logger.log('vector_paused: true');
+  if (hits.length === 0) logger.log(`No memory matches "${query}".`);
+  for (const hit of hits) logger.log(`${hit.kind}  ${hit.id}  ${hit.title}  (score ${hit.score})`);
+  return 0;
+}
+
+/**
+ * `omc memory forget --session <id> [--dry-run]`: delete the wiki pages whose
+ * sources are all this session. A page that another session also contributed to stays.
+ */
+export async function memoryForgetCommand(
+  root: string,
+  options: { session: string; dryRun?: boolean },
+  logger: LoggerLike = console,
+): Promise<number> {
+  const doomed = listPages(root).filter((filename) => {
+    const page = readPage(root, filename);
+    if (!page) return false;
+    const sources = page.frontmatter.sources;
+    return sources.length > 0 && sources.every(source => source === options.session);
+  });
+  if (doomed.length === 0) {
+    logger.log(`No pages come only from session ${options.session}.`);
+    return 0;
+  }
+  for (const filename of doomed) {
+    if (options.dryRun) {
+      logger.log(`would delete ${filename}`);
+      continue;
+    }
+    if (!deletePage(root, filename)) {
+      logger.log(`already gone: ${filename}`);
+      continue;
+    }
+    appendLog(root, {
+      timestamp: new Date().toISOString(),
+      operation: 'delete',
+      pagesAffected: [filename],
+      summary: `Deleted page "${filename}"`,
+    });
+    logger.log(`deleted ${filename}`);
+  }
+  return 0;
+}
+
+/**
+ * `omc memory history <slug> [--as-of <time>] [--known-as-of <time>]`: the stored versions of a page;
+ * with a time, the verdict and coverage of the version that answers it. Needs OMC_WIKI_HISTORY=1.
+ */
+export async function memoryHistoryCommand(
+  root: string,
+  slug: string,
+  options: { asOf?: string; knownAsOf?: string },
+  logger: LoggerLike = console,
+): Promise<number> {
+  if (!historyEnabled()) {
+    logger.error('omc memory history needs OMC_WIKI_HISTORY=1');
+    return 1;
+  }
+  const filename = slug.endsWith('.md') ? slug : `${slug}.md`;
+  if (options.asOf === undefined && options.knownAsOf === undefined) {
+    const versions = listPageVersions(root, filename);
+    if (versions.length === 0) {
+      logger.error(`Wiki page not found: ${filename}`);
+      return 1;
+    }
+    logger.log(formatPageHistory(filename, versions));
+    return 0;
+  }
+  for (const value of [options.asOf, options.knownAsOf]) {
+    if (value !== undefined && Number.isNaN(Date.parse(value))) {
+      logger.error(`Not a date: ${value}`);
+      return 1;
+    }
+  }
+  const read = readPastPage(root, filename, options);
+  if (!read) {
+    logger.error(`Wiki page not found: ${filename}`);
+    return 1;
+  }
+  logger.log(`**Verdict:** ${read.verdict}${read.revision === null ? '' : ` | **Revision:** ${read.revision}`}`);
+  logger.log(read.coverage.summary);
+  if (read.page) logger.log(read.page.content.trimEnd());
+  return 0;
+}
+
+/**
+ * `omc memory report`: the wiki lint, with the claim checks, written to .omc/wiki/reports/lint.md; prints the path.
+ * Needs OMC_WIKI_CLAIMS=1.
+ */
+export async function memoryReportCommand(root: string, logger: LoggerLike = console): Promise<number> {
+  if (!claimsEnabled()) {
+    logger.error('omc memory report needs OMC_WIKI_CLAIMS=1');
+    return 1;
+  }
+  logger.log(writeLintReport(root, lintWiki(root)));
+  return 0;
+}
+
+/** `omc memory diagnose`: whether the index can run, and why not. Never prints an embedding key. */
+export async function memoryDiagnoseCommand(root: string, logger: LoggerLike = console): Promise<number> {
+  const probe = memoryIndexProbe(root);
+  if (probe.ok) {
+    logger.log('better-sqlite3: ok');
+    logger.log('FTS5: ok');
+  } else {
+    logger.log(`better-sqlite3 or FTS5: no (${probe.reason})`);
+    logger.log('fix: npm rebuild better-sqlite3 (or reinstall with build tools available)');
+  }
+  const vectors = memoryVectorState(root);
+  logger.log(`vectors: ${vectors.state}${vectors.configuredModel ? ` (model ${vectors.configuredModel})` : ''}`);
+  logger.log(`wiki directory: ${getWikiDir(root)}`);
+  logger.log(`documents: ${(await collectMemoryDocs(root)).length}`);
+  return probe.ok ? 0 : 1;
+}
