@@ -71,7 +71,7 @@ function parentOf(base, platform = process.platform) {
 // contains through its last segment and a name that merely extends the root (C:\repository against
 // C:\repo) stays outside.
 function pathWithin(path, root, platform = process.platform) {
-  if (!isWindows(platform)) return path === root || path.startsWith(`${root}/`);
+  if (!isWindows(platform)) return /^\/+$/.test(root) ? path.startsWith('/') : path === root || path.startsWith(`${root}/`);
   const segments = (p) => canonicalPath(p, platform).toLowerCase().split('/').filter((segment) => segment !== '');
   const p = segments(path);
   const r = segments(root);

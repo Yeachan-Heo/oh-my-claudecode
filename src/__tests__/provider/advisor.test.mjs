@@ -788,7 +788,10 @@ describe('provider advisor verifyPath path handling', () => {
       [win(base, 'notes.txt').toLowerCase(), win(base, 'notes.txt')],
       [win(base, 'src', 'app.js').toLowerCase(), 'c:\\users\\worker\\WORKTREE\\src\\app.js'],
       [win(base, 'sub', '.omc', 'state.txt').toLowerCase(), win(base, 'sub', '.omc', 'state.txt')],
+      [win(base, 'sub', '.OMC', 'state.txt').toLowerCase(), win(base, 'sub', '.OMC', 'state.txt')],
       [win(base, '.env.local').toLowerCase(), win(base, '.env.local')],
+      [win(base, '.ENV.local').toLowerCase(), win(base, '.ENV.local')],
+      [win(base, 'NOTES.PEM').toLowerCase(), win(base, 'NOTES.PEM')],
       ['c:\\users\\worker\\worktree2\\notes.txt', 'c:\\users\\worker\\worktree2\\notes.txt'],
       ['c:\\users\\worker\\other\\notes.txt', 'c:\\users\\worker\\other\\notes.txt'],
       ['d:\\users\\worker\\worktree\\notes.txt', 'd:\\users\\worker\\worktree\\notes.txt'],
@@ -811,7 +814,33 @@ describe('provider advisor verifyPath path handling', () => {
     check(otherDrive.refusal && otherDrive.refusal.includes('outside the worktree'), js(otherDrive));
     const component = verify('sub/.omc/state.txt');
     check(component.refusal && component.refusal.includes('component .git, .claude or .omc'), js(component));
+    const upperComponent = verify('sub/.OMC/state.txt');
+    check(upperComponent.refusal && upperComponent.refusal.includes('component .git, .claude or .omc'), js(upperComponent));
     const key = verify('.env.local');
+    check(key.refusal && key.refusal.includes('key file'), js(key));
+    const upperKey = verify('.ENV.local');
+    check(upperKey.refusal && upperKey.refusal.includes('key file'), js(upperKey));
+    const upperPem = verify('NOTES.PEM');
+    check(upperPem.refusal && upperPem.refusal.includes('key file'), js(upperPem));
+  });
+  it('(P3) POSIX filesystem-root base: absolute descendants stay contained in / and reach the component and key-name checks', () => {
+    const paths = new Map([
+      ['/', '/'],
+      ['/etc/notes.txt', '/etc/notes.txt'],
+      ['/work/.git/config', '/work/.git/config'],
+      ['/work/.env', '/work/.env'],
+    ]);
+    const realpathFn = (p) => {
+      const hit = paths.get(String(p));
+      if (hit === undefined) throw new Error(`unexpected realpath input: ${p}`);
+      return hit;
+    };
+    const verify = (raw) => inputLib.verifyPath(raw, '/', { realpathFn, env: {}, platform: 'linux' });
+    const ok = verify('/etc/notes.txt');
+    check(ok.real === '/etc/notes.txt' && !ok.refusal, js(ok));
+    const git = verify('/work/.git/config');
+    check(git.refusal && git.refusal.includes('component .git'), js(git));
+    const key = verify('/work/.env');
     check(key.refusal && key.refusal.includes('key file'), js(key));
   });
 });

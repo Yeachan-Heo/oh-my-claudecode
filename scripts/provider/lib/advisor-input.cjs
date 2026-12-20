@@ -49,6 +49,8 @@ function caps(env) {
 // The credential patterns of the Bash guard for file paths (the same function the guard uses; built from the running
 // session configuration in the environment).
 const credentialPatterns = (env = process.env) => guardConfig(env).fileCredentials;
+// Same pattern without case: Windows and macOS file systems open `.CLAUDE.JSON` as `.claude.json`.
+const caseless = (re) => (re.flags.includes('i') ? re : new RegExp(re.source, `${re.flags}i`));
 // Components refused under the worktree (like the file guard); key files: .env and variants (.env, .env.name),
 // certificates and PEM keys (*.pem), OpenSSH keys (id_rsa and id_rsa.name).
 const FORBIDDEN_COMPONENTS = new Set(['.git', '.claude', '.omc']);
@@ -62,7 +64,7 @@ const MARKER_RESERVE = 64;
 // { refusal: reason }.
 function verifyPath(raw, base, { realpathFn = realpathSync, env = process.env, platform = process.platform } = {}) {
   const pathApi = platform === 'win32' ? win32Path : posixPath;
-  if (credentialPatterns(env).some((re) => re.test(raw))) return { refusal: 'credential pattern (login of the host, copies of the session settings, provider key and profile files)' };
+  if (credentialPatterns(env).some((re) => caseless(re).test(raw))) return { refusal: 'credential pattern (login of the host, copies of the session settings, provider key and profile files)' };
   const absolute = pathApi.isAbsolute(raw) ? raw : pathApi.join(base, raw);
   let real;
   try { real = realpathFn(absolute); } catch { return { refusal: 'inaccessible (missing file, permissions or a broken symlink)' }; }
@@ -71,8 +73,11 @@ function verifyPath(raw, base, { realpathFn = realpathSync, env = process.env, p
   // Containment is separator- and case-aware the way the platform names paths (native Windows realpath returns backslashes).
   if (!pathWithin(real, baseReal, platform)) return { refusal: `outside the worktree (${base})` };
   const rel = pathApi.relative(baseReal, real);
-  if (rel.split(platform === 'win32' ? /[\\/]/ : '/').some((x) => FORBIDDEN_COMPONENTS.has(x))) return { refusal: 'component .git, .claude or .omc (shared repository state and session configuration)' };
-  if (KEY_NAME_PATTERN.test(pathApi.basename(rel))) return { refusal: 'key file (.env*, *.pem, id_rsa*)' };
+  // A case-insensitive Windows file system opens `.ENV.LOCAL` and `sub/.OMC/state` via the same paths, and realpath keeps the
+  // requested casing, so fold the components and basename before the sensitive-name checks.
+  const foldCase = platform === 'win32' ? (x) => x.toLowerCase() : (x) => x;
+  if (rel.split(platform === 'win32' ? /[\\/]/ : '/').some((x) => FORBIDDEN_COMPONENTS.has(foldCase(x)))) return { refusal: 'component .git, .claude or .omc (shared repository state and session configuration)' };
+  if (KEY_NAME_PATTERN.test(foldCase(pathApi.basename(rel)))) return { refusal: 'key file (.env*, *.pem, id_rsa*)' };
   return { real };
 }
 

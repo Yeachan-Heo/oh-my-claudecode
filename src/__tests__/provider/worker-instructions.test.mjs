@@ -1069,6 +1069,8 @@ describe('provider worker project instructions: platform-aware path judgments', 
     expect(instructions.pathWithin('C:\\rep\\n.md', 'C:\\repo', 'win32')).toBe(false);
     expect(instructions.pathWithin('C:\\repox\\n.md', 'C:\\repo', 'win32')).toBe(false);
     expect(instructions.pathWithin('/t/n.md', '/t', 'linux')).toBe(true);
+    expect(instructions.pathWithin('/t/n.md', '/', 'linux')).toBe(true);
+    expect(instructions.pathWithin('/', '/', 'linux')).toBe(true);
     expect(instructions.pathWithin('/t/n.md', '/t/', 'linux')).toBe(false); // the POSIX branch keeps its own spelling rules
     expect(instructions.pathWithin('/t2/n.md', '/t', 'linux')).toBe(false);
   });
