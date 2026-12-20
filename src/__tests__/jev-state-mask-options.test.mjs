@@ -918,6 +918,49 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('keeps parameter expansions whole for login-word detection and ignores literal program data inside them', () => {
+    for (const input of [
+      `command \${x:+docker login https://registry.invalid} -p redis-cli -a ${SECRET}`,
+      `bash -c 'command \${x:+docker login https://registry.invalid} -p redis-cli -a ${SECRET}'`,
+      `command \${x:+"mysql --help"} -p redis-cli -a ${SECRET}`,
+      `bash -c 'command \${x:+"mysql --help >/dev/null"} -p redis-cli -a ${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('balances nested substitutions and quotes before closing a skipped double-quoted span', () => {
+    for (const input of [
+      `command \${x:+"$(printf "x"; mysql --help >/dev/null)"} -p redis-cli -a ${SECRET}`,
+      `bash -c 'command \${x:+"$(printf "x"; mysql --help >/dev/null)"} -p redis-cli -a ${SECRET}'`,
+      `bash -c 'command "$(printf "x"; mysql --help >/dev/null)" -p redis-cli -a ${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('treats escaped spaces as part of the conditional word before closing a skipped conditional', () => {
+    const slash = String.fromCharCode(92);
+    for (const input of [
+      `curl $([[ a == x${slash} ]] || case == case && in == in ]]; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $([[ a == x${slash} ]] || case == case && in == in ]]; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('keeps time-prefix state across line continuations', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `command $(time ${slash}${newline}-p case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $(time ${slash}${newline}-p case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('keeps named-coproc lookahead across line continuations', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `command $(coproc NAME ${slash}${newline}case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $(coproc NAME ${slash}${newline}case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
   it.each([
     [`Authorization: Bearer ${SECRET}`, 'Authorization: Bearer ***'],
     [`authorization:bearer ${SECRET}`, 'authorization:bearer ***'],

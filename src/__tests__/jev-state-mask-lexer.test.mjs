@@ -183,6 +183,7 @@ describe('the lexer of maskJevState: the cost is the window, not the input', () 
     'url with a long password and no @': (n) => `//u:${repeatTo('a', n)}`,
     'url with many @': (n) => `//u:${repeatTo('p@', n)}`,
     'many urls': (n) => repeatTo('http://u:p@h/x ', n),
+    'literal brackets': (n) => `curl -U u:x ${repeatTo('a[', n)}`,
   };
   it.each(Object.keys(shapes))('reads %s of 8 MiB to its window and no further', (name) => {
     const text = shapes[name](8 * 1024 * 1024);

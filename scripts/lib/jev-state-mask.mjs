@@ -380,6 +380,16 @@ function lexShell(text) {
     const frame = state.cases[state.cases.length - 1];
     if (frame && frame.state === 'pattern') frame.start = false;
   };
+  const suffixCloseBracket = text.includes('[') ? new Int32Array(n + 1) : null;
+  const suffixAssignClose = suffixCloseBracket ? new Int32Array(n + 1) : null;
+  if (suffixCloseBracket) {
+    for (let p = n - 1; p >= 0; p--) {
+      const closeBracket = text[p] === ']';
+      suffixCloseBracket[p] = suffixCloseBracket[p + 1] + (closeBracket ? 1 : 0);
+      const assignClose = closeBracket && (text[p + 1] === '=' || (text[p + 1] === '+' && text[p + 2] === '='));
+      suffixAssignClose[p] = suffixAssignClose[p + 1] + (assignClose ? 1 : 0);
+    }
+  }
   const skipRawArithmetic = (at, limit = n, record = true) => {
     let k = at;
     let depth = 2;
@@ -528,6 +538,7 @@ function lexShell(text) {
     let k = at;
     let depth = 1;
     while (k < limit && depth > 0) {
+      if (suffixCloseBracket && (suffixAssignClose[k] - suffixAssignClose[limit] === 0 || suffixCloseBracket[k] - suffixCloseBracket[limit] < depth)) return limit;
       const ch = text[k];
       if (ch === '\\') k += 2;
       else if (ch === "'") {
@@ -563,6 +574,15 @@ function lexShell(text) {
     }
     return k;
   };
+  const conditionalBoundary = (at, idx) => {
+    if (idx <= at) return true;
+    let p = idx - 1;
+    if (!/[\s;&|()<>]/.test(text[p])) return false;
+    if (text[p] === '\n' && p > at && text[p - 1] === '\r') p--;
+    let backslashes = 0;
+    for (let q = p - 1; q >= at && text[q] === '\\'; q--) backslashes++;
+    return backslashes % 2 === 0;
+  };
   const skipRawConditional = (at, limit = n, record = true) => {
     let k = at;
     while (k < limit) {
@@ -594,7 +614,7 @@ function lexShell(text) {
       if (ch === '$' && text[k + 1] === '(') { k = skipRawSub(k + 1, limit, record); continue; }
       if (ch === '$' && text[k + 1] === '{') { k = skipRawParameter(k + 2, limit, record); continue; }
       if (ch === ']' && text[k + 1] === ']'
-        && (k === at || /[\s;&|()<>]/.test(text[k - 1]))
+        && conditionalBoundary(at, k)
         && (k + 2 >= limit || /[\s;&|()<>]/.test(text[k + 2]))) return k + 2;
       k++;
     }
@@ -645,11 +665,32 @@ function lexShell(text) {
   const skipRawDoubleQuoted = (at, limit = n, record = true) => {
     let k = at + 1;
     while (k < limit) {
-      if (text[k] === '\\') k += 2;
-      else if (text[k] === '"') {
+      const ch = text[k];
+      if (ch === '\\') {
+        k += 2;
+        continue;
+      }
+      if (ch === '"') {
         k++;
         break;
-      } else k++;
+      }
+      if (ch === '`') {
+        k = Math.min(flatCloseBacktick(k, limit, false) + 1, limit);
+        continue;
+      }
+      if (ch === '$' && text[k + 1] === '(' && text[k + 2] === '(') {
+        k = Math.min(skipRawArithmetic(k + 3, limit, false), limit);
+        continue;
+      }
+      if (ch === '$' && text[k + 1] === '(') {
+        k = Math.min(flatCloseParen(k + 1, limit, false, false) + 1, limit);
+        continue;
+      }
+      if (ch === '$' && text[k + 1] === '{') {
+        k = Math.min(skipRawParameter(k + 2, limit, false), limit);
+        continue;
+      }
+      k++;
     }
     if (record) recordNestedSubs(at, k);
     return k;
@@ -679,15 +720,36 @@ function lexShell(text) {
     return { token, end: k };
   };
   const coprocNameEnd = (at, limit = n) => {
-    let p = at;
-    while (p < limit && /\s/.test(text[p])) p++;
+    const skipSpace = (p) => {
+      while (p < limit) {
+        if (/\s/.test(text[p])) { p++; continue; }
+        if (text[p] === '\\' && (text[p + 1] === '\n' || text[p + 1] === '\r')) {
+          p += text[p + 1] === '\r' && text[p + 2] === '\n' ? 3 : 2;
+          continue;
+        }
+        break;
+      }
+      return p;
+    };
+    const p = skipSpace(at);
     if (p >= limit || !/[A-Za-z_]/.test(text[p])) return -1;
-    let q = p + 1;
-    while (q < limit && /[A-Za-z0-9_]/.test(text[q])) q++;
-    const name = text.slice(p, q);
-    if (/^(?:if|case|for|while|until|select|time|coproc|function|then|do|else|elif|fi|done|esac)$/.test(name)) return -1;
-    let r = q;
-    while (r < limit && /\s/.test(text[r])) r++;
+    let q = p;
+    let name = '';
+    while (q < limit) {
+      const ch = text[q];
+      if (/[A-Za-z0-9_]/.test(ch)) {
+        name += ch;
+        q++;
+        continue;
+      }
+      if (ch === '\\' && (text[q + 1] === '\n' || text[q + 1] === '\r')) {
+        q += text[q + 1] === '\r' && text[q + 2] === '\n' ? 3 : 2;
+        continue;
+      }
+      break;
+    }
+    if (!name || /^(?:if|case|for|while|until|select|time|coproc|function|then|do|else|elif|fi|done|esac)$/.test(name)) return -1;
+    const r = skipSpace(q);
     if (r >= limit) return -1;
     if (/[{(<!]/.test(text[r])) return q;
     if (/^(?:if|case|for|while|until|select|time|function)\b/.test(text.slice(r))) return q;
@@ -926,7 +988,7 @@ function lexShell(text) {
       i += 2;
       continue;
     }
-    if (state.timePrefix && !/\s/.test(c)) state.timePrefix = false;
+    if (state.timePrefix && !/\s/.test(c) && !caseContinuation) state.timePrefix = false;
     if (c === '\\') {
       if (text[i + 1] !== '\n' && text[i + 1] !== '\r') consumeWord(state);
       i += 2;
@@ -1442,6 +1504,7 @@ function lexShell(text) {
     }
     while (j < end) {
       const c = text[j];
+      const continuation = c === '\\' && (text[j + 1] === '\n' || text[j + 1] === '\r');
       if (redirectionPending && depth === redirectionPendingDepth) {
         const redirectionContinuation = c === '\\' && (text[j + 1] === '\n' || text[j + 1] === '\r');
         if (/\s/.test(c) || redirectionContinuation) {
@@ -1461,7 +1524,6 @@ function lexShell(text) {
       let caseSubjectStart = false;
       if (cases.length > 0) {
         const top = cases[cases.length - 1];
-        const continuation = c === '\\' && (text[j + 1] === '\n' || text[j + 1] === '\r');
         if (top.depth === depth && top.state === 'start' && !/\s/.test(c) && !continuation) {
           top.state = 'subject';
           caseSubjectStart = true;
@@ -1473,7 +1535,7 @@ function lexShell(text) {
         j += 2;
         continue;
       }
-      if (timePrefix && !/\s/.test(c)) timePrefix = false;
+      if (timePrefix && !/\s/.test(c) && !continuation) timePrefix = false;
       if (c === '\\') {
         if (escapedQuotes && text[j + 1] === '"') {
           atWordStart = false;
@@ -1760,7 +1822,6 @@ function lexShell(text) {
       const patternStartBefore = cases.length > 0 && cases[cases.length - 1].state === 'pattern' && cases[cases.length - 1].depth === depth && cases[cases.length - 1].patternStart;
       if (cases.length > 0) {
         const top = cases[cases.length - 1];
-        const continuation = c === '\\' && (text[j + 1] === '\n' || text[j + 1] === '\r');
         if (top.state === 'pattern' && top.depth === depth && top.patternStart && !/\s/.test(c) && c !== '(' && !continuation && !(c === '#' && atWordStart)) top.patternStart = false;
       }
       if (/[A-Za-z_]/.test(c) && !inArrayData && (j === open + 1 || /[\s;&|()<>]/.test(text[j - 1]))) {
@@ -2014,9 +2075,31 @@ function lexShell(text) {
       const wordStart = i;
       let value = '';
       let has = false;
+      let braces = 0;
+      let outerParamStart = -1;
+      const literalRanges = [];
       while (i < end) {
         const ch = text[i];
-        if (WHITE.test(ch) || ch === ';' || ch === '&' || ch === '|' || ch === '\r' || ch === ')') break;
+        if (braces === 0 && (WHITE.test(ch) || ch === ';' || ch === '&' || ch === '|' || ch === '\r' || ch === ')')) break;
+        if (ch === '$' && i + 1 < end && text[i + 1] === '{') {
+          if (braces === 0) outerParamStart = i;
+          braces++;
+          value += '${';
+          has = true;
+          i += 2;
+          continue;
+        }
+        if (braces > 0 && ch === '}') {
+          braces--;
+          value += ch;
+          has = true;
+          i++;
+          if (braces === 0 && outerParamStart >= 0) {
+            literalRanges.push([outerParamStart, i]);
+            outerParamStart = -1;
+          }
+          continue;
+        }
         if (ch === '$' && i + 1 < end && text[i + 1] === '(') {
           if (close[i + 1] !== 0) {
             i = afterRegion(i + 1, end);
@@ -2101,12 +2184,29 @@ function lexShell(text) {
           let j = i + 1;
           let inner = '';
           while (j < end) {
-            if (text[j] === '\\' && j + 1 < end) {
+            const qc = text[j];
+            if (qc === '\\' && j + 1 < end) {
               inner += text[j + 1];
               j += 2;
-            } else if (text[j] === quote) break;
-            else {
-              inner += text[j];
+            } else if (qc === quote) break;
+            else if (quote === '"' && qc === '`') {
+              const afterTick = Math.min(flatCloseBacktick(j, end, false) + 1, end);
+              inner += text.slice(j, afterTick);
+              j = afterTick;
+            } else if (quote === '"' && qc === '$' && text[j + 1] === '(' && text[j + 2] === '(') {
+              const afterArith = Math.min(skipRawArithmetic(j + 3, end, false), end);
+              inner += text.slice(j, afterArith);
+              j = afterArith;
+            } else if (quote === '"' && qc === '$' && text[j + 1] === '(') {
+              const afterSub = Math.min(flatCloseParen(j + 1, end, false, serializedNewlines) + 1, end);
+              inner += text.slice(j, afterSub);
+              j = afterSub;
+            } else if (quote === '"' && qc === '$' && text[j + 1] === '{') {
+              const afterParam = Math.min(skipRawParameter(j + 2, end, false), end);
+              inner += text.slice(j, afterParam);
+              j = afterParam;
+            } else {
+              inner += qc;
               j++;
             }
           }
@@ -2167,7 +2267,8 @@ function lexShell(text) {
         i++;
         has = true;
       }
-      if (has && value.length > 0) onWord(wordStart, i, value);
+      if (outerParamStart >= 0) literalRanges.push([outerParamStart, i]);
+      if (has && value.length > 0) onWord(wordStart, i, value, literalRanges);
     }
   };
   // The program events of a kind, from the lexed shell words of every context: a word that is a program of the kind, and (for the
@@ -2246,14 +2347,28 @@ function lexShell(text) {
     const scan = (start, end, flat, depth = 0, serializedNewlines = false) => {
       let prev = null;
       let prev2 = null;
-      scanContext(start, end, flat, (from, to, value) => {
+      scanContext(start, end, flat, (from, to, value, literalRanges) => {
         // a program of the kind at its source position in the raw word (a shell escape such as C:\\bin\\mysql.exe or
         // /opt/my\\ tools/curl keeps the program name there), or in the unescaped word when shell quoting split the name;
-        // a quoted word is scanned from its region too, at the exact position of each of its words
+        // a quoted word is scanned from its region too, at the exact position of each of its words. Literal data inside a
+        // parameter expansion is not a program of the enclosing shell; a real substitution inside it opens its own region.
+        const ranges = literalRanges.slice();
+        const raw = text.slice(from, to);
+        if (raw.includes('${')) {
+          let p = raw.indexOf('${');
+          while (p !== -1) {
+            const startAt = from + p;
+            const endAt = Math.min(skipRawParameter(startAt + 2, to, false), to);
+            ranges.push([startAt, endAt]);
+            p = raw.indexOf('${', endAt);
+          }
+        }
         let foundRaw = false;
-        for (const match of text.slice(from, to).matchAll(allWords)) {
-          events.push([from + match.index, flat]);
+        for (const match of raw.matchAll(allWords)) {
+          const at = from + match.index;
           foundRaw = true;
+          if (ranges.some(([startAt, endAt]) => at >= startAt && at < endAt)) continue;
+          events.push([at, flat]);
         }
         if (!foundRaw && word.test(value)) events.push([from, flat]);
         if (kind === 'password') {
