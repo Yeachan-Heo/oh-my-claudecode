@@ -113,7 +113,7 @@ import { dispatchNotifications } from "./dispatcher.js";
 import { getCurrentTmuxSession } from "./tmux.js";
 import { getHookConfig, resolveEventTemplate } from "./hook-config.js";
 import { interpolateTemplate } from "./template-engine.js";
-import { redactReplyTokens } from "./redact.js";
+import { redactReplyTokens, redactTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
 import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
