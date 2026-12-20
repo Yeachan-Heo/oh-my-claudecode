@@ -219,7 +219,7 @@ const stripCode = (text) => {
     return true;
   };
   const openRaw = (line) => {
-    const raw = !comment && line.match(/^ {0,3}<(pre|script|style|textarea)(?=[\s>])/i);
+    const raw = !comment && line.match(/^ {0,3}<(pre|script|style|textarea)(?=[\s>]|$)/i);
     if (!raw) return false;
     inParagraph = false;
     code = 0;
@@ -244,6 +244,7 @@ const stripCode = (text) => {
   let currentItem = -1;
   let rawUntil = null;
   let rawBlock = false;
+  let rawBlockItem = -1;
   const withoutComments = (line) => {
     let out = '';
     let at = 0;
@@ -316,8 +317,10 @@ const stripCode = (text) => {
       } else rawUntil = null;
     }
     if (rawBlock) {
-      if (/^[ \t]*$/.test(line)) rawBlock = false;
-      continue;
+      const indent = itemMarkerIndent(line);
+      const sibling = rawBlockItem >= 0 && indent >= 0 && indent <= rawBlockItem;
+      if (/^[ \t]*$/.test(line) || sibling) { rawBlock = false; rawBlockItem = -1; }
+      else continue;
     }
     if (fence) {
       const inContainer = !fence.container || (!fenceListBreak(line, fence) && inFenceContainer(line, fence));
@@ -386,7 +389,7 @@ const stripCode = (text) => {
       if (!line || openFence(line) || openRaw(line)) continue;
     }
     const blockTag = !comment && /^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?=[\s>]|\/?$)/i.test(line);
-    if (blockTag) { inParagraph = false; code = 0; rawBlock = true; breakBlock(); continue; }
+    if (blockTag) { inParagraph = false; code = 0; rawBlock = true; rawBlockItem = itemMarkerIndent(line) >= 0 ? itemMarkerIndent(line) : currentItem; breakBlock(); continue; }
     if (!comment && !code) {
       if (inIndented) {
         if (rawBlank || rawIndented) continue;
