@@ -15,6 +15,7 @@ const STUB_SOURCE = [
   "const path = require('path');",
   'const name = path.basename(process.argv[1]);',
   'const argv = process.argv.slice(2);',
+  "if (argv[0] === '--version' && process.env.COUNCIL_STUB_HANG_VERSION === name) { setTimeout(() => process.exit(0), 60000); return; }",
   "if (argv[0] === '--version') { process.stdout.write('stub\\n'); process.exit(0); }",
   'const emit = (ev) => fs.appendFileSync(process.env.COUNCIL_STUB_LOG, JSON.stringify(Object.assign({ bin: name, argv, t: Date.now() }, ev)) + "\\n");',
   "emit({ ev: 'start' });",
@@ -31,6 +32,11 @@ const STUB_SOURCE = [
   "      process.stderr.write('stub failure for seat ' + seat + '\\n');",
   '      process.exit(1);',
   '    }',
+  "    if (prompt.includes('You are the council chair') && process.env.COUNCIL_STUB_CHAIR_FAIL === '1') {",
+  "      emit({ ev: 'end', code: 1 });",
+  "      process.stderr.write('stub chair failure\\n');",
+  '      process.exit(1);',
+  '    }',
   "    let text = 'Advice from the stub. See `src/service.ts:1` for the entry point.\\nVERDICT: APPROVE';",
   "    if (prompt.includes('You are the council chair')) {",
   "      text = 'Chair synthesis from the stub.\\nVERDICT: COMMENT';",
@@ -38,6 +44,7 @@ const STUB_SOURCE = [
   "      text = 'Seat ' + seat + ' says `function nieistnieje()` exists.\\nVERDICT: COMMENT';",
   '    } else if (seat && seat === process.env.COUNCIL_STUB_EMPTY_SEAT) {',
   "      text = '';",
+  "      process.stderr.write('stub empty answer for seat ' + seat + '\\n');",
   '    }',
   "    emit({ ev: 'end', code: 0 });",
   '    process.stdout.write(text + "\\n");',
@@ -197,6 +204,17 @@ describe('omc council run, wait and status', () => {
     expect(start.runDir).toBeUndefined();
   });
 
+  it('drops a provider whose --version hangs from the roster when OMC_COUNCIL_ROSTER is unset', async () => {
+    const env = councilEnv({ COUNCIL_STUB_HANG_VERSION: 'gemini' });
+    delete env.OMC_COUNCIL_ROSTER;
+    const start = await startCouncilRun({ cwd: wd, env, task: 'review it', contextFiles: [], argv: ['council', 'run'] });
+    expect(start.exitCode).toBe(0);
+    const runDir = start.runDir as string;
+    const request = JSON.parse(readFileSync(join(runDir, 'request.json'), 'utf8')) as { roster: string[] };
+    expect(request.roster).toEqual(['codex', 'claude']);
+    await waitCouncilRun({ runDir, timeoutSec: 60, pollMs: 100 });
+  }, 30_000);
+
   it('marks seat B blind for a fabricated quote and keeps quorum from the two valid seats', async () => {
     const { start, summary } = await runCouncil(councilEnv({ COUNCIL_STUB_BAD_SEAT: 'B' }));
     expect(summary?.run_id).toBe(start.runId);
@@ -222,6 +240,17 @@ describe('omc council run, wait and status', () => {
     expect(summary?.failed).toEqual(['C']);
     expect(summary?.quorum).toEqual({ met: true, valid: 2, blind_seats: [] });
     expect(existsSync(join(runDir, 'chair.txt'))).toBe(true);
+    expect(readFileSync(join(runDir, 'stderr', 'C.log'), 'utf8')).toContain('stub empty answer for seat C');
+    const seatC = readJsonLines(join(runDir, 'usage.jsonl')).find((line) => line.seat === 'C' && line.phase === 'advice');
+    expect(seatC?.ok).toBe(false);
+  });
+
+  it('reports partial, not complete, when every chair attempt fails', async () => {
+    const { summary, runDir } = await runCouncil(councilEnv({ COUNCIL_STUB_CHAIR_FAIL: '1' }));
+    expect(summary?.quorum).toEqual({ met: true, valid: 3, blind_seats: [] });
+    expect(summary?.chair).toMatchObject({ seat: null, status: 'failed', attempts: 2 });
+    expect(summary?.status).toBe('partial');
+    expect(existsSync(join(runDir, 'chair.txt'))).toBe(false);
   });
 
   it('runs one call at a time for a single provider when its limit is 1', async () => {
@@ -242,6 +271,23 @@ describe('omc council run, wait and status', () => {
       const argv = event.argv as string[];
       expect(argv).toContain('read-only');
       expect(argv).not.toContain('--dangerously-bypass-approvals-and-sandbox');
+    }
+  });
+
+  it('dispatches gemini and claude read-only too', async () => {
+    await runCouncil(councilEnv());
+    const starts = readJsonLines(stubLog).filter((event) => event.ev === 'start');
+    const gemini = starts.filter((event) => event.bin === 'gemini');
+    const claude = starts.filter((event) => event.bin === 'claude');
+    expect(gemini.length).toBeGreaterThan(0);
+    expect(claude.length).toBeGreaterThan(0);
+    for (const event of gemini) {
+      const argv = event.argv as string[];
+      expect(argv).toEqual(expect.arrayContaining(['--approval-mode', 'plan']));
+      expect(argv).not.toContain('--yolo');
+    }
+    for (const event of claude) {
+      expect(event.argv as string[]).toEqual(expect.arrayContaining(['--permission-mode', 'plan']));
     }
   });
 
@@ -270,6 +316,7 @@ describe('omc council run, wait and status', () => {
     });
     expect(start.exitCode).toBe(0);
     expect(start.message).toMatch(/--context-file/);
+    await waitCouncilRun({ runDir: start.runDir as string, timeoutSec: 60, pollMs: 100 });
   });
 
   it('refuses an artifact path without a context file when OMC_COUNCIL_REQUIRE_CONTEXT=1', async () => {
