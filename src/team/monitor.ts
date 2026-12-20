@@ -12,9 +12,10 @@
 import { existsSync } from 'fs';
 import { readFile, mkdir, rm, writeFile, rename } from 'fs/promises';
 import { randomUUID } from 'node:crypto';
-import { dirname } from 'path';
-import { CANONICAL_TEAM_ROLES, KNOWN_AGENT_NAMES } from '../shared/types.js';
-import type { RoleAssignment } from '../shared/types.js';
+import { dirname, isAbsolute } from 'path';
+import { CANONICAL_TEAM_ROLES, CLI_HOME_VARIABLE_BY_PROVIDER, KNOWN_AGENT_NAMES, TEAM_CLI_ACCOUNT_ID } from '../shared/types.js';
+import type { CliHome, RoleAssignment } from '../shared/types.js';
+import { isBuiltinAgentType } from './providers.js';
 
 import { WORKER_NAME_SAFE_PATTERN } from './contracts.js';
 
@@ -117,10 +118,10 @@ function isNonEmptyString(value: unknown): value is string {
 function isOptionalExternalModelsDefaults(value: unknown): boolean {
   if (value === undefined) return true;
   if (!isRecord(value)) return false;
-  const allowed = new Set(['provider', 'codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel']);
+  const allowed = new Set(['provider', 'codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel', 'opencodeModel', 'blackboxModel', 'openhandsModel']);
   if (Object.keys(value).some(key => !allowed.has(key))) return false;
   if (value.provider !== undefined && !['codex', 'gemini', 'antigravity'].includes(value.provider as string)) return false;
-  return ['codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel']
+  return ['codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel', 'opencodeModel', 'blackboxModel', 'openhandsModel']
     .every(key => value[key] === undefined || value[key] === '' || isNonEmptyString(value[key]));
 }
 
@@ -150,7 +151,7 @@ function isWorkerInfo(value: unknown): boolean {
   if (!isRecord(value) || typeof value.name !== 'string' || !WORKER_NAME_SAFE_PATTERN.test(value.name) || !isSafeCounter(value.index) || value.index < 1) return false;
   return (value.role === undefined || typeof value.role === 'string')
     && (value.assigned_tasks === undefined || isStringArray(value.assigned_tasks))
-    && (value.worker_cli === undefined || ['claude', 'codex', 'gemini', 'cursor', 'grok', 'antigravity'].includes(value.worker_cli as string))
+    && (value.worker_cli === undefined || isBuiltinAgentType(value.worker_cli))
     && (value.pid === undefined || (isSafeCounter(value.pid) && value.pid > 0))
     && (value.pane_id === undefined || typeof value.pane_id === 'string')
     && (value.working_dir === undefined || typeof value.working_dir === 'string')
@@ -166,12 +167,21 @@ function isWorkerInfo(value: unknown): boolean {
     && (value.pane_attempt_id === undefined || isNonEmptyString(value.pane_attempt_id))
     && (value.operational_state === undefined || ['starting', 'active', 'dead', 'stopped'].includes(value.operational_state as string))
     && (value.launch_attempt_id === undefined || isNonEmptyString(value.launch_attempt_id))
-    && (value.launch_descriptor === undefined || isLaunchDescriptor(value.launch_descriptor));
+    && (value.launch_descriptor === undefined || isLaunchDescriptor(value.launch_descriptor))
+    && (value.cli_home === undefined || (isRecord(value.launch_descriptor) && isCliHome(value.cli_home, value.launch_descriptor.provider)));
+}
+
+/** A CLI home names the account directory under the variable that its provider reads its home from. */
+function isCliHome(value: unknown, provider: unknown): value is CliHome {
+  const variable = typeof provider === 'string' && isBuiltinAgentType(provider) ? CLI_HOME_VARIABLE_BY_PROVIDER[provider] : undefined;
+  return isRecord(value) && variable !== undefined && value.variable === variable
+    && typeof value.account === 'string' && TEAM_CLI_ACCOUNT_ID.test(value.account)
+    && typeof value.dir === 'string' && isAbsolute(value.dir);
 }
 
 function isLaunchDescriptor(value: unknown): boolean {
   return isRecord(value) && value.schema_version === 1
-    && ['claude', 'codex', 'gemini', 'cursor', 'grok', 'antigravity'].includes(value.provider as string)
+    && isBuiltinAgentType(value.provider)
     && (value.model === null || typeof value.model === 'string')
     && isNonEmptyString(value.binary) && isStringArray(value.args);
 }
@@ -206,7 +216,7 @@ function isScaleDownAttempt(value: unknown): boolean {
       && (worker.worktree_path === undefined || typeof worker.worktree_path === 'string')
       && (worker.worktree_created === undefined || typeof worker.worktree_created === 'boolean')
       && (worker.launch_attempt_id === undefined || isNonEmptyString(worker.launch_attempt_id))
-      && (worker.provider === undefined || ['claude', 'codex', 'gemini', 'cursor', 'grok', 'antigravity'].includes(worker.provider as string))
+      && (worker.provider === undefined || isBuiltinAgentType(worker.provider))
       && (worker.launch_descriptor === undefined || isLaunchDescriptor(worker.launch_descriptor)))
     && isSafeCounter(value.state_revision) && isTimestamp(value.created_at) && isTimestamp(value.updated_at)
     && (value.failure_reason === undefined || typeof value.failure_reason === 'string');
@@ -338,9 +348,10 @@ function isResolvedRoleRoute(value: unknown): value is { primary: RoleAssignment
 function isRoleAssignment(value: unknown, allowEmptyExternalModel = false): value is RoleAssignment {
   const provider = isRecord(value) ? value.provider as string : undefined;
   return isRecord(value)
-    && ['claude', 'codex', 'gemini', 'grok', 'cursor', 'antigravity'].includes(provider as string)
+    && isBuiltinAgentType(provider)
     && (isNonEmptyString(value.model) || (allowEmptyExternalModel && provider !== 'claude' && value.model === ''))
-    && KNOWN_AGENT_NAMES.some(agent => agent === value.agent);
+    && KNOWN_AGENT_NAMES.some(agent => agent === value.agent)
+    && (value.cliHome === undefined || isCliHome(value.cliHome, provider));
 }
 
 function hasMatchingActiveFenceRevisions(value: Record<string, unknown>): boolean {

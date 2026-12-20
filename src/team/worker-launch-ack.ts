@@ -8,6 +8,7 @@ import type { Writable } from 'node:stream';
 
 import { captureOwnedProcessGroup, getProcessStartIdentitySync, isProcessAlive, isProcessIdentityLive, terminateOwnedProcessGroup } from '../platform/process-utils.js';
 import type { CliAgentType } from './model-contract.js';
+import { isBuiltinAgentType } from './providers.js';
 import { isValidTeamInstanceId, type TeamInstanceId } from './types.js';
 import { absPath, TeamPaths } from './state-paths.js';
 import { atomicWriteJson } from '../lib/atomic-write.js';
@@ -426,8 +427,7 @@ function isUuid(value: unknown): value is string {
 }
 
 function isProvider(value: unknown): value is CliAgentType {
-  return value === 'claude' || value === 'codex' || value === 'gemini'
-    || value === 'cursor' || value === 'grok' || value === 'antigravity';
+  return isBuiltinAgentType(value);
 }
 
 function identityMatches(value: unknown, expected: WorkerLaunchIdentity): boolean {

@@ -1,13 +1,20 @@
 #!/usr/bin/env node
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { spawnSync } from 'child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { mkdir, writeFile } from 'fs/promises';
-import { tmpdir } from 'os';
+import { homedir, tmpdir } from 'os';
 import { join } from 'path';
 import process from 'process';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
-import { PROVIDER_BINARIES, buildProviderArgs } from './lib/provider-args.mjs';
+import {
+  PROVIDER_BINARIES,
+  buildProviderArgs,
+  buildProviderEnv,
+  extractOpenhandsAnswer,
+  resolveCopilotModel,
+  shouldPipePromptViaStdin,
+} from './lib/provider-args.mjs';
 
 hardenWindowsExeSearch();
 
@@ -52,44 +59,19 @@ function parseTimeoutMs(provider, envVarName, defaultMs) {
 
 const ANTIGRAVITY_TIMEOUT_MS = parseTimeoutMs('antigravity', 'OMC_ANTIGRAVITY_TIMEOUT_MS', TIMEOUT_DEFAULT_MS);
 const MUSE_TIMEOUT_MS = parseTimeoutMs('muse', 'OMC_MUSE_TIMEOUT_MS', TIMEOUT_DEFAULT_MS);
-
-function shouldPipePromptViaStdin(provider, prompt) {
-  if (provider === 'codex' || provider === 'gemini') {
-    if (typeof prompt === 'string' && (prompt.includes('\n') || prompt.length > 500)) {
-      return true;
-    }
-
-    return SHOULD_USE_WINDOWS_SHELL;
-  }
-
-  // antigravity (`agy`): `-p` requires its prompt as an arg value and errors if
-  // the prompt is piped via stdin, so it never uses the stdin pipe path. Long /
-  // multiline prompts are safe as a single argv value (spawn without a shell).
-
-  // #3221: long/multiline/frontmatter prompts must not be passed to Claude as a
-  // raw argv value. Claude's CLI parses a leading `-`/`--`/`---` (YAML
-  // frontmatter) token as an option and either errors out or drops the prompt.
-  // Route those over stdin (`claude -p` reads the prompt from stdin). Short,
-  // single-line, non-option prompts keep the existing `-p <prompt>` behavior.
-  if (provider === 'claude') {
-    if (typeof prompt !== 'string') {
-      return false;
-    }
-
-    return prompt.includes('\n') || prompt.length > 500 || /^\s*-/.test(prompt);
-  }
-
-  // grok and muse (prompt file), cursor-agent (interactive stdin), and any other
-  // provider never pipe the prompt.
-  return false;
-}
+// The three CLIs that can block on a missing answer are bounded the same way: SIGKILL after the limit.
+const BOUNDED_TIMEOUT_MS = {
+  opencode: parseTimeoutMs('opencode', 'OMC_OPENCODE_TIMEOUT_MS', TIMEOUT_DEFAULT_MS),
+  blackbox: parseTimeoutMs('blackbox', 'OMC_BLACKBOX_TIMEOUT_MS', TIMEOUT_DEFAULT_MS),
+  openhands: parseTimeoutMs('openhands', 'OMC_OPENHANDS_TIMEOUT_MS', TIMEOUT_DEFAULT_MS),
+};
 
 const ASK_ORIGINAL_TASK_ENV = 'OMC_ASK_ORIGINAL_TASK';
 const ASK_ORIGINAL_TASK_ENV_ALIAS = 'OMX_ASK_ORIGINAL_TASK';
 
 function usage() {
-  console.error('Usage: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> "<prompt>"');
-  console.error('Legacy direct usage: node scripts/run-provider-advisor.js <claude|codex|gemini|antigravity|grok|cursor|muse> <prompt...>');
+  console.error('Usage: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot|opencode|blackbox|openhands> "<prompt>"');
+  console.error('Legacy direct usage: node scripts/run-provider-advisor.js <claude|codex|gemini|antigravity|grok|cursor|muse|copilot|opencode|blackbox|openhands> <prompt...>');
   console.error('                 or: node scripts/run-provider-advisor.js claude --print "<prompt>"');
   console.error('                 or: node scripts/run-provider-advisor.js gemini --prompt "<prompt>"');
 }
@@ -133,25 +115,6 @@ function parseArgs(argv) {
   return { provider, prompt: rest.join(' ').trim(), readOnly };
 }
 
-// Strip Claude session markers so provider advisors do not detect or inherit the active Claude Code session.
-const CLAUDE_SESSION_STRIPPED_ENV_VARS = new Set([
-  'CLAUDECODE',
-  'CLAUDE_SESSION_ID',
-  'CLAUDECODE_SESSION_ID',
-  'CLAUDE_CODE_ENTRYPOINT',
-]);
-const CODEX_STRIPPED_ENV_VARS = new Set(['RUST_LOG', 'RUST_BACKTRACE', 'RUST_LIB_BACKTRACE']);
-
-function buildProviderEnv(provider, env = process.env) {
-  const strippedEnvVars = provider === 'codex'
-    ? new Set([...CLAUDE_SESSION_STRIPPED_ENV_VARS, ...CODEX_STRIPPED_ENV_VARS])
-    : CLAUDE_SESSION_STRIPPED_ENV_VARS;
-
-  return Object.fromEntries(
-    Object.entries(env).filter(([key]) => !strippedEnvVars.has(key)),
-  );
-}
-
 // Antigravity (`agy`) headless print mode requires the prompt as an argv value
 // (it cannot read the prompt from stdin). To avoid cmd.exe parsing issues on Windows,
 // spawn agy without a shell (shell: false) — agy is a real executable and does not
@@ -159,6 +122,19 @@ function buildProviderEnv(provider, env = process.env) {
 function guardProviderPlatform(provider) {
   // No platform-specific blocks; all providers are supported.
   // The Windows spawn path uses shell: false for antigravity to pass the prompt safely.
+}
+
+// blackbox hangs without a terminal (Hermes docs: blackbox.md:155), so it runs under script(1):
+// BSD script on macOS, util-linux script on Linux. Windows has no such wrapper here.
+function shellQuote(value) {
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
+function runUnderTerminal(binary, args) {
+  if (process.platform === 'darwin') {
+    return { command: 'script', args: ['-q', '/dev/null', binary, ...args] };
+  }
+  return { command: 'script', args: ['-qfec', [binary, ...args].map(shellQuote).join(' '), '/dev/null'] };
 }
 
 function ensureBinary(provider, binary) {
@@ -233,7 +209,7 @@ function resolveOriginalTask(prompt) {
   return prompt;
 }
 
-async function writeArtifact({ provider, originalTask, finalPrompt, rawOutput, exitCode }) {
+async function writeArtifact({ provider, originalTask, finalPrompt, rawOutput, exitCode, stdout, stderr }) {
   const root = process.cwd();
   const artifactDir = join(await resolveOmcStateRoot(root), 'artifacts', 'ask');
   const slug = slugify(originalTask);
@@ -276,6 +252,11 @@ async function writeArtifact({ provider, originalTask, finalPrompt, rawOutput, e
 
   await mkdir(artifactDir, { recursive: true });
   await writeFile(artifactPath, body, 'utf8');
+  // Same name with .json: the provider's own stdout and stderr, unwrapped, for callers that parse the answer. Written only
+  // when the caller asks for it (the extragoal gate sets OMC_ASK_ARTIFACT_JSON=1); plain `omc ask` runs leave no sidecar.
+  if (process.env.OMC_ASK_ARTIFACT_JSON === '1') {
+    await writeFile(artifactPath.replace(/\.md$/, '.json'), JSON.stringify({ provider, exitCode, stdout, stderr }), 'utf8');
+  }
   return artifactPath;
 }
 
@@ -289,7 +270,16 @@ async function main() {
   }
 
   guardProviderPlatform(provider);
+  if (provider === 'blackbox' && process.platform === 'win32') {
+    console.error('[ask-blackbox] blackbox needs a terminal wrapper (script), which Windows does not provide here; run omc ask blackbox on Linux or macOS.');
+    process.exit(1);
+  }
   ensureBinary(provider, binary);
+  // openhands waits for input when no model is configured, so refuse before starting it.
+  if (provider === 'openhands' && !process.env.LLM_MODEL && !existsSync(join(homedir(), '.openhands', 'settings.json'))) {
+    console.error('[ask-openhands] openhands needs LLM_MODEL (with LLM_API_KEY) or ~/.openhands/settings.json; without one it waits for input.');
+    process.exit(1);
+  }
 
   const pipePromptViaStdin = shouldPipePromptViaStdin(provider, prompt);
   // Antigravity on Windows: spawn without a shell to avoid cmd.exe prompt parsing.
@@ -309,8 +299,13 @@ async function main() {
         promptFile = `"${promptFile}"`;
       }
     }
-    const providerArgs = buildProviderArgs(provider, prompt, { pipePromptViaStdin, promptFile, readOnly });
-    run = spawnSync(binary, providerArgs, {
+    const model = provider === 'copilot' ? resolveCopilotModel() : undefined;
+    const overrideWithEnvs = provider === 'openhands' && Boolean(process.env.LLM_MODEL);
+    const providerArgs = buildProviderArgs(provider, prompt, { pipePromptViaStdin, promptFile, readOnly, model, overrideWithEnvs });
+    const target = provider === 'blackbox'
+      ? runUnderTerminal(binary, providerArgs)
+      : { command: binary, args: providerArgs };
+    run = spawnSync(target.command, target.args, {
       encoding: 'utf8',
       maxBuffer: 10 * 1024 * 1024,
       env: buildProviderEnv(provider),
@@ -322,6 +317,7 @@ async function main() {
       // Muse `exec` can also hang indefinitely; apply the same timeout bound.
       ...(provider === 'antigravity' ? { timeout: ANTIGRAVITY_TIMEOUT_MS, killSignal: TIMEOUT_KILL_SIGNAL } : {}),
       ...(provider === 'muse' ? { timeout: MUSE_TIMEOUT_MS, killSignal: TIMEOUT_KILL_SIGNAL } : {}),
+      ...(BOUNDED_TIMEOUT_MS[provider] ? { timeout: BOUNDED_TIMEOUT_MS[provider], killSignal: TIMEOUT_KILL_SIGNAL } : {}),
       ...(pipePromptViaStdin ? { input: prompt } : { stdio: ['ignore', 'pipe', 'pipe'] }),
     });
   } finally {
@@ -332,7 +328,9 @@ async function main() {
 
   const stdout = run.stdout || '';
   const stderr = run.stderr || '';
-  const rawOutput = [stdout, stderr].filter(Boolean).join(stdout && stderr ? '\n\n' : '');
+  // openhands answers in a JSON event stream; the answer is its FinishAction message when there is one.
+  const openhandsAnswer = provider === 'openhands' ? extractOpenhandsAnswer(stdout) : undefined;
+  const rawOutput = openhandsAnswer ?? [stdout, stderr].filter(Boolean).join(stdout && stderr ? '\n\n' : '');
   let exitCode = typeof run.status === 'number' ? run.status : 1;
 
   // Antigravity (#76): the headless non-TTY bug surfaces two ways — a clean
@@ -362,12 +360,19 @@ async function main() {
     exitCode = exitCode === 0 ? 1 : exitCode;
   }
 
+  if (BOUNDED_TIMEOUT_MS[provider] && (run.error?.code === 'ETIMEDOUT' || run.signal === TIMEOUT_KILL_SIGNAL)) {
+    console.error(`[ask-${provider}] ${provider} timed out after ${BOUNDED_TIMEOUT_MS[provider]}ms with no completed response.`);
+    exitCode = exitCode === 0 ? 1 : exitCode;
+  }
+
   const artifactPath = await writeArtifact({
     provider,
     originalTask: resolveOriginalTask(prompt),
     finalPrompt: prompt,
     rawOutput,
     exitCode,
+    stdout,
+    stderr,
   });
 
   console.log(artifactPath);

@@ -26,7 +26,7 @@ interface HookCommand {
 interface HooksJson {
   hooks: Record<string, Array<{ matcher?: string; hooks: HookCommand[] }>>;
 }
-type Seed = 'project-memory' | 'rules' | 'learned' | 'update-cache';
+type Seed = 'project-memory' | 'rules' | 'learned' | 'update-cache' | 'accounts-journal' | 'media-job';
 interface Scenario {
   id: string;
   script: string;
@@ -34,6 +34,8 @@ interface Scenario {
   payload: Record<string, unknown>;
   seed?: Seed[];
   env?: Record<string, string>;
+  // Substrings the run's stdout must hold (a scenario whose output must not be empty).
+  expectOut?: string[];
 }
 interface Outcome {
   status: number | null;
@@ -63,7 +65,18 @@ const KNOWN_EXCEPTIONS: Record<string, { event: string; matcher: string; reason:
 // For these the static check replaces the empty-stdin check.
 const STATIC_STDIN_ONLY = new Set(['workflow-drift-guard.mjs', 'code-simplifier.mjs']);
 
+const MEDIA_JOB_ID = '33333333-4444-4555-8666-777777777777';
+
 const SEEDS: Record<Seed, (home: string, proj: string) => void> = {
+  // A finished video job that was not delivered yet: the wake hook reports it and marks it delivered.
+  'media-job': (_home, proj) =>
+    write(join(proj, '.omc', 'state', 'media-jobs', `${MEDIA_JOB_ID}.json`), JSON.stringify({
+      id: MEDIA_JOB_ID, kind: 'video', status: 'succeeded', prompt: 'a cat', candidates: [], provider: null, attempts: [],
+      outputPath: join(proj, 'out.mp4'), error: null, delivered: false, createdAt: 1766000000000, updatedAt: 1766000001000, finishedAt: 1766000001000,
+    })),
+  // The pool journal of an account session: one change of this session, which the notice hooks show (their state directory is $HOME/acc).
+  'accounts-journal': (home) =>
+    write(join(home, 'acc', 'journal.jsonl'), `${JSON.stringify({ t: '2026-12-16T10:00:00.000Z', session: SESSION_ID, from: 'a', to: 'b', model: null, reason: 'benched', reset: null, source: 'select' })}\n`),
   // A fresh update-check cache keeps session-start from querying the npm registry,
   // whose answer within its 2 s timeout would otherwise decide what the cache holds.
   'update-cache': (home) =>
@@ -107,6 +120,8 @@ const SCENARIOS: Scenario[] = [
   { id: 'pte-bash-ls', script: 'pre-tool-enforcer.mjs', payload: pre('Bash', { command: 'ls -la', description: 'list' }) },
   { id: 'pte-agent', script: 'pre-tool-enforcer.mjs', payload: pre('Agent', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix src/a.ts' }) },
   { id: 'pte-task', script: 'pre-tool-enforcer.mjs', payload: pre('Task', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix src/a.ts' }) },
+  // A subagent call under OMC_AGENT_MAX_STEPS stays within the limit, so the hook prints nothing and writes its per-agent step counter into the state directory.
+  { id: 'bg-agent-steps', script: 'budget-gate.mjs', env: { OMC_AGENT_MAX_STEPS: '1' }, payload: { ...pre('Bash', { command: 'ls -la', description: 'list' }), agent_id: 'agent-abc123' } },
   { id: 'gg-forcepush', script: 'git-guardrails.mjs', env: { OMC_GIT_GUARDRAILS: '1' }, payload: pre('Bash', { command: 'git push --force origin main' }) },
   { id: 'gg-status', script: 'git-guardrails.mjs', env: { OMC_GIT_GUARDRAILS: '1' }, payload: pre('Bash', { command: 'git status' }) },
   { id: 'perm-gitstatus', script: 'permission-handler.mjs', payload: { hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'git status' } } },
@@ -117,6 +132,8 @@ const SCENARIOS: Scenario[] = [
   { id: 'pm-read', script: 'project-memory-posttool.mjs', seed: ['project-memory'], payload: post('Read', { file_path: '$PROJ/src/a.ts' }, readResponse('$PROJ/src/a.ts')) },
   { id: 'pm-bash', script: 'project-memory-posttool.mjs', seed: ['project-memory'], payload: post('Bash', { command: 'python --version' }, { stdout: 'Python 3.12.1', stderr: '', interrupted: false, isImage: false }) },
   { id: 'rules-read', script: 'post-tool-rules-injector.mjs', seed: ['rules'], payload: post('Read', { file_path: '$PROJ/src/a.ts' }, readResponse('$PROJ/src/a.ts')) },
+  // media-wake waits for the job of a generate call; a finished job ends it at once with exit code 2 and the result on stderr.
+  { id: 'mw-succeeded', script: 'media-wake.mjs', seed: ['media-job'], payload: post('mcp__plugin_oh-my-claudecode_t__video_generate', { action: 'generate', prompt: 'a cat' }, { job_id: MEDIA_JOB_ID }) },
   { id: 'il-session-start', script: 'instructions-loaded-journal.mjs', payload: { hook_event_name: 'InstructionsLoaded', file_path: '$PROJ/src/a.ts', load_reason: 'session_start' } },
   { id: 'ptf-bash', script: 'post-tool-use-failure.mjs', payload: { hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_use_id: 'toolu_x1', error: 'Command failed with exit code 1', is_interrupt: false } },
   { id: 'sa-start', script: 'subagent-tracker.mjs', args: ['start'], payload: { hook_event_name: 'SubagentStart', agent_id: 'agent-abc123', agent_type: 'oh-my-claudecode:executor' } },
@@ -128,6 +145,15 @@ const SCENARIOS: Scenario[] = [
   { id: 'budget-stop', script: 'budget-guard.mjs', payload: stop('Partially done, more to do.') },
   { id: 'cs-stop', script: 'code-simplifier.mjs', payload: stop('Done.') },
   { id: 'se-exit', script: 'session-end.mjs', payload: { hook_event_name: 'SessionEnd', reason: 'prompt_input_exit' } },
+  // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) each account notice hook ends with no output.
+  { id: 'an-stop', script: 'accounts-notice.mjs', args: ['stop'], payload: stop('Done.') },
+  { id: 'an-prompt', script: 'accounts-notice.mjs', args: ['prompt'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'continue' } },
+  { id: 'an-failure', script: 'accounts-notice.mjs', args: ['failure'], payload: { hook_event_name: 'StopFailure', session_id: 'sess-1', error: 'rate_limit' } },
+  // Inside an account session (OMC_ACCOUNTS_STATE_DIR under the sandbox home) the same hooks print the change of the session: run.cjs and direct execution must agree on the text.
+  { id: 'an-stop-change', script: 'accounts-notice.mjs', args: ['stop'], seed: ['accounts-journal'], env: { OMC_ACCOUNTS_STATE_DIR: '$HOME/acc' }, payload: stop('Done.'), expectOut: ['account changed from a to b'] },
+  { id: 'an-prompt-change', script: 'accounts-notice.mjs', args: ['prompt'], seed: ['accounts-journal'], env: { OMC_ACCOUNTS_STATE_DIR: '$HOME/acc' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'continue' }, expectOut: ['account changed from a to b'] },
+  // StopFailure answers with the terminal sequences (OSC 777, BEL) as JSON, so ESC and BEL appear in the stdout text as the escapes \\u001b and \\u0007.
+  { id: 'an-failure-session', script: 'accounts-notice.mjs', args: ['failure'], env: { OMC_ACCOUNTS_STATE_DIR: '$HOME/acc' }, payload: { hook_event_name: 'StopFailure', session_id: SESSION_ID, error: 'rate_limit' }, expectOut: ['\\u001b]777;', '\\u0007'] },
 ];
 
 // Commands that run.cjs routes through a Worker thread, derived from run.cjs itself.
@@ -164,7 +190,7 @@ function normalize(text: string, base: string): string {
     .split(base).join('<SB>')
     .replace(/\d{4}-\d\d-\d\dT\d\d[:-]\d\d[:-]\d\d(?:[.-]\d+)?Z?/g, '<TS>')
     .replace(/\b1[78]\d{8,11}\b/g, '<EPOCH>')
-    .replace(/"(pid|t|durationMs|duration_ms|elapsedMs|ms|lastAccessed|uptime)":\s*[\d.]+/g, '"$1":<N>')
+    .replace(/"(pid|t|durationMs|duration_ms|elapsedMs|ms|lastAccessed|uptime|inode)":\s*[\d.]+/g, '"$1":<N>')
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, id => (id === SESSION_ID ? id : '<UUID>'));
 }
 
@@ -245,7 +271,7 @@ function runOnce(scenario: Scenario, mode: 'run' | 'direct' | 'empty'): Outcome 
       CLAUDE_PLUGIN_DATA: join(home, '.claude', 'plugins', 'data', 'oh-my-claudecode-omc'),
       GIT_CONFIG_GLOBAL: '/dev/null',
       GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t',
-      ...scenario.env,
+      ...Object.fromEntries(Object.entries(scenario.env ?? {}).map(([name, value]) => [name, value.split('$HOME').join(home)])),
     };
     execFileSync('git', ['init', '-q'], { cwd: proj, env });
     execFileSync('git', ['add', '-A'], { cwd: proj, env });
@@ -340,6 +366,7 @@ describe.skipIf(process.platform === 'win32')('hooks/hooks.json through run.cjs 
   it.each(SCENARIOS.map(scenario => [scenario.id, scenario] as const))('%s: run.cjs matches direct execution', (_id, scenario) => {
     const run = outcome(scenario, 'run');
     expect(run.stderr).not.toMatch(RUN_TIMEOUT_MARKER);
+    for (const text of scenario.expectOut ?? []) expect(run.stdout).toContain(text);
     expect(run).toEqual(outcome(scenario, 'direct'));
   }, 60_000);
 

@@ -1,0 +1,47 @@
+/**
+ * Limits and the handling of text that comes from an image provider: the size caps, the masking of keys, the cut to
+ * 4096 characters and the untrusted frame. Ported from the limits and the prose handling of the source tool (gajae-code
+ * packages/coding-agent/src/tools/image-gen.ts, MIT licence).
+ */
+
+import { redactTokens } from '../../notifications/redact.js';
+import { frameUntrusted } from '../tool-output.js';
+
+/** A provider reply larger than this is refused (64 MiB). */
+export const PROVIDER_BODY_MAX_BYTES = 64 * 1024 * 1024;
+
+/** An image downloaded from a URL, or read from a file, larger than this is refused (35 MiB). */
+export const IMAGE_MAX_BYTES = 35 * 1024 * 1024;
+
+/** A download may follow this many redirects; the next one is an error. */
+export const IMAGE_MAX_REDIRECTS = 5;
+
+/** Provider prose is cut to this many characters before it is framed. */
+export const PROVIDER_TEXT_MAX_CHARS = 4096;
+
+export const PROVIDER_OVERSIZED_MESSAGE = 'Provider image response exceeded the supported size.';
+
+/**
+ * Masks the key shapes in `text` and the literal key. Every text from a provider goes through this, so a key the
+ * provider echoes back does not reach the model.
+ */
+export function redactProviderText(text: string, apiKey: string | undefined): string {
+  const masked = redactTokens(text, { keyShapes: true });
+  return apiKey ? masked.split(apiKey).join('[redacted]') : masked;
+}
+
+/** Cuts provider prose to PROVIDER_TEXT_MAX_CHARS, keeping its head and its tail, with a marker in the middle. */
+export function cutProviderText(text: string): string {
+  if (text.length <= PROVIDER_TEXT_MAX_CHARS) return text;
+  const budget = PROVIDER_TEXT_MAX_CHARS - 1;
+  const headLength = Math.floor(budget / 2);
+  return `${text.slice(0, headLength)}…${text.slice(-(budget - headLength))}`;
+}
+
+/**
+ * The provider's prose as text for the model: masked, cut, then framed as untrusted data. The frame is added last, so
+ * the cut never removes it.
+ */
+export function frameProviderText(text: string, apiKey: string | undefined, source: string): string {
+  return frameUntrusted(cutProviderText(redactProviderText(text, apiKey)), { tool: 'generate_image', source });
+}
