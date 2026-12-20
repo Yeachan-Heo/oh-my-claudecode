@@ -513,6 +513,16 @@ def assignment_builtin_index(words):
     return None
 
 
+def standalone_assignment_words(plain_words):
+    """The NAME=value words of a standalone assignment command, after an optional `time [-p]` prefix, or [] if any word is not an assignment."""
+    candidates = [w for w in plain_words if w not in SHELL_KEYWORDS]
+    if candidates and candidates[0] == 'time':
+        candidates = candidates[1:]
+        if candidates and candidates[0] == '-p':
+            candidates = candidates[1:]
+    return candidates if candidates and all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL) for w in candidates) else []
+
+
 def redirect_words(words):
     """The indices of the words that command_word skips as redirections: an operator with `<` or `>` (not a process substitution `<(`) with the file
     after it, and a descriptor (FdWord) glued in front of such an operator. A word after a wrapper that is one of them is no program name."""
@@ -1597,8 +1607,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             if builtin is not None:
                 assignment_words = [w for i, w in enumerate(words) if i > builtin and not is_operator(w) and i not in redirected and w not in SHELL_KEYWORDS]
             else:
-                candidates = [w for w in plain_words if w not in SHELL_KEYWORDS]
-                assignment_words = candidates if candidates and all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL) for w in candidates) else []
+                assignment_words = standalone_assignment_words(plain_words)
             for w in assignment_words:
                 name, equals, value = w.partition('=')
                 if equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
@@ -1889,7 +1898,11 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             return False
         for path in output_paths:
             try:
-                if text == path or text == os.path.basename(path) or os.path.normcase(os.path.normpath(text)) == os.path.normcase(os.path.normpath(path)):
+                normalized = os.path.normcase(os.path.normpath(msys_drive(text)))
+                normalized_path = os.path.normcase(os.path.normpath(path))
+                if text == path or text == os.path.basename(path) or normalized == normalized_path:
+                    return True
+                if any(c in normalized for c in '*?[') and fnmatch.fnmatchcase(normalized_path, normalized):
                     return True
             except (TypeError, ValueError):
                 pass
@@ -2005,8 +2018,7 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             if builtin is not None:
                 assignment_words = [w for i, w in enumerate(words) if i > builtin and not is_operator(w) and i not in redirected and w not in SHELL_KEYWORDS]
             else:
-                candidates = [w for w in plain_words if w not in SHELL_KEYWORDS]
-                assignment_words = candidates if candidates and all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL) for w in candidates) else []
+                assignment_words = standalone_assignment_words(plain_words)
             for w in assignment_words:
                 name, equals, value = w.partition('=')
                 if equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
@@ -2384,6 +2396,7 @@ def registered_runtime_files():
                 words = []
                 extra += [(UNSCANNED, f'{err}: {handler["command"][:60]}')] + [(SHADOWED, path) for path in dict.fromkeys([err.path, *absent_in(err.search)])]
             except UnknownProgram as err:
+                extra += unknown_entries(f'{err}: {handler["command"][:60]}', err)
                 words = [path for _role, path in windows_literal_entries(decoded, env, set(), err.search, err.cwd, exclude)]
             except ScanIncomplete as err:
                 expand_globs = 'too many files to scan' not in str(err) and not any(m in handler['command'] for m in GLOB_MODES) and not any(s in handler['command'] for s in EXTGLOB_STARTS)
