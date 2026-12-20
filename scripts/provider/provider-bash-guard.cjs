@@ -364,8 +364,11 @@ const ANSI_C_ESCAPE = /\\(?:([0-7]{1,3})|x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})
 // A control escape (\cX) and a value above U+10FFFF stay as written; the residuals are named in docs/HOOKS.md.
 const ANSI_C_NAMED = { n: '\n', t: '\t', r: '\r', e: '\x1b', a: '\x07', b: '\b', f: '\f', v: '\v' };
 const decodeAnsiCBody = (body) => body.replace(ANSI_C_ESCAPE, (whole, oct, hex, u4, u8, cc, e) => { // the characters the process receives for the body of one $'...' span; a NUL stays as a NUL char
-  const code = oct !== undefined ? parseInt(oct, 8) : hex !== undefined ? parseInt(hex, 16) : u4 !== undefined ? parseInt(u4, 16) : u8 !== undefined ? parseInt(u8, 16) : cc !== undefined ? cc.charCodeAt(0) & 0x1f : -1;
+  // A numeric escape names one byte, so a value above 255 wraps ($'\400' is the NUL byte, as Bash writes it), and a backslash before a backslash, an apostrophe,
+  // a double quote or a question mark is that character (\' is '): the two rules the delimiter and the flags of a word depend on.
+  const code = oct !== undefined ? (parseInt(oct, 8) & 0xff) : hex !== undefined ? (parseInt(hex, 16) & 0xff) : u4 !== undefined ? parseInt(u4, 16) : u8 !== undefined ? parseInt(u8, 16) : cc !== undefined ? cc.charCodeAt(0) & 0x1f : -1;
   if (code >= 0) return code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+  if (e === '\\' || e === "'" || e === '"' || e === '?') return e;
   return e in ANSI_C_NAMED ? ANSI_C_NAMED[e] : `\\${e}`;
 });
 // The worker channel of the team mode, as OMC renders it to a worker (src/team/worker-bootstrap.ts, src/team/runtime-v2.ts): the whole instruction is `omc` or `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs`,
@@ -591,7 +594,11 @@ const restoreQuoted = (word) => {
 const WORD_DELIMITER = /[\s;&|`(){}<>\n]/;
 const standaloneEmptyQuote = (start, end, whole) => {
   let left = start - 1;
-  while (left >= 0 && (whole[left] === "'" || whole[left] === '"')) left--;
+  while (left >= 0) {
+    if (whole[left] === "'" || whole[left] === '"') { left--; continue; }
+    if (whole[left] === '$' && (whole[left + 1] === "'" || whole[left + 1] === '"')) { left--; continue; } // the $ of the span before it: $''$'' is one empty word
+    break;
+  }
   let right = end;
   while (right < whole.length && (whole[right] === "'" || whole[right] === '"')) right++;
   return (left < 0 || WORD_DELIMITER.test(whole[left])) && (right >= whole.length || WORD_DELIMITER.test(whole[right]));
@@ -825,6 +832,7 @@ function reason(command, config = guardConfig(), depth = 0) {
       if (rest.includes('ask')) return 'starting claude and its wrappers (omc ask)';
     }
     const args = t.slice(1);
+    if (name === 'find') { for (const action of findActionCommands(t)) { const actionReason = reason(action, config, depth + 1); if (actionReason) return actionReason; } }
     if (PACKAGE_RUNNERS.has(name) && args.some((x) => /claude-code|anthropic-ai\/claude/.test(x))) return 'starting claude and its wrappers (claude-code through a package manager)';
     if (SHELLS.has(name)) { const k = t.findIndex((x) => /^-[a-z]*c[a-z]*$/.test(x)); if (k >= 0 && t[k + 1]) { const w = reason(t.slice(k + 1).join(' '), config, depth + 1); if (w) return w; } }
     for (const x of args) if (!READERS.has(name) && isClaudeBinary(x, config)) return 'starting claude and its wrappers (a binary path in the command)'; // arguments of a file reader are not checked for a binary
@@ -845,6 +853,22 @@ const normalizeRedirects = (text) => String(text)
   .replace(/&>>/g, '>>')
   .replace(/&>/g, '>')
   .replace(/>\s*&/g, '>');
+
+const FIND_ACTIONS = new Set(['-exec', '-execdir', '-ok', '-okdir']);
+// The command words of the find actions (-exec, -execdir, -ok, -okdir); an action ends at its `;` or `+` word, and find runs the command, so the words are read as a
+// command of their own (find . -exec bash -c 'echo changed > .git/config' \; writes the configuration through the nested shell).
+const findActionCommands = (words) => {
+  const out = [];
+  for (let i = 0; i < words.length; i++) {
+    if (!FIND_ACTIONS.has(words[i])) continue;
+    const action = [];
+    let j = i + 1;
+    for (; j < words.length && words[j] !== ';' && words[j] !== '\\;' && words[j] !== '+'; j++) action.push(words[j]);
+    if (action.length) out.push(action.join(' '));
+    i = j;
+  }
+  return out;
+};
 
 // Protected supervision configuration of the worker: host settings (<config dir>/settings*.json), hooks (<config dir>/hooks/), plugins
 // (<config dir>/plugins, includes the OMC plugin directory) and the OMC jev state. A process stopped by the guard could switch the supervision off
@@ -1082,17 +1106,23 @@ function doubleQuotedText(content, depth) {
       k++;
       continue;
     }
-    if (c === '$' && content[k + 1] === '(') {
-      const j = commandSubEnd(content, k + 1);
-      const body = content.slice(k + 2, j < content.length ? j : content.length);
-      out += ` ; ${writeCheckText(body, depth + 1)} ; `;
-      k = j < content.length ? j : content.length - 1;
-      continue;
+    if (c === '$') {
+      // the dollar and the parenthesis of a substitution may be separated by line continuations, which Bash removes ($\<newline>( runs the substitution)
+      let open = k + 1;
+      while (content[open] === '\\' && content[open + 1] === '\n') open += 2;
+      if (content[open] === '(') {
+        const j = commandSubEnd(content, open);
+        const body = content.slice(open + 1, j < content.length ? j : content.length);
+        out += ` ; ${writeCheckText(body, depth + 1)} ; `;
+        k = j < content.length ? j : content.length - 1;
+        continue;
+      }
     }
     if (c === '`') {
       let j = k + 1;
       for (; j < content.length; j++) { if (content[j] === '\\') { j++; continue; } if (content[j] === '`') break; }
-      const body = content.slice(k + 1, j < content.length ? j : content.length);
+      // Bash removes one backslash before a backslash, a dollar or a backtick of the body before it runs it (\` inside backticks starts a nested substitution)
+      const body = content.slice(k + 1, j < content.length ? j : content.length).replace(/\\([\\`$])/g, '$1');
       out += ` ; ${writeCheckText(body, depth + 1)} ; `;
       k = j < content.length ? j : content.length - 1;
       continue;
@@ -1330,6 +1360,7 @@ function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
     if (!u.length) continue;
     const name = base(u[0]);
     const args = u.slice(1);
+    if (name === 'find' && depth < 8) { for (const action of findActionCommands(u)) { const nested = bashWritesSupervision(action, config, depth + 1); if (nested) return nested; } }
     const writes = WRITE_COMMANDS.has(name) || (name === 'sed' && args.some((x) => /^-{1,2}i/.test(x)));
     const pathArgs = writeCommandPathOperands(name, args);
     if (writes && pathArgs.some((x) => isProtected(x))) return `write to the supervision configuration (command ${name})`;
