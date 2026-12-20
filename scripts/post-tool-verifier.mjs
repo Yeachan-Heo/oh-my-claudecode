@@ -30,7 +30,7 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
-import { toolPruneMode } from './lib/toolprune.mjs';
+import { toolPruneMode, toolPruneProjectOf } from './lib/toolprune.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -1408,8 +1408,9 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
-    // Update session statistics. The project path is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
-    const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : directory);
+    // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply), as the
+    // root SessionStart also uses, so a session run from a subdirectory counts for its repository.
+    const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : toolPruneProjectOf(directory));
 
     // Append Bash commands to ~/.bash_history for terminal recall
     if ((toolName === 'Bash' || toolName === 'bash') && getBashHistoryConfig()) {

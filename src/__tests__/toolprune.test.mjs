@@ -8,7 +8,8 @@ import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync
 import { execFileSync } from 'child_process';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, URL } from 'url';
+import process from 'node:process';
 
 import {
   TOOLPRUNE_CANDIDATES,

@@ -11,7 +11,8 @@ describe('standalone install and the drift guard', () => {
 
   it('does not install the plan-turn guard library into hooks/lib', () => {
     const installer = readFileSync(join(process.cwd(), 'src', 'installer', 'index.ts'), 'utf8');
-    const libList = installer.match(/const STANDALONE_HOOK_LIB_FILES = \[([\s\S]*?)\];/)?.[1];
+    const libList = installer.match(/const STANDALONE_HOOK_LIB_FILES = \[([\s\S]*?)\] as const;/)?.[1];
+    expect(libList).toBeDefined();
     expect(libList).toContain("'atomic-write.mjs'");
     expect(libList).not.toContain("'plan-turn-guard.mjs'");
   });

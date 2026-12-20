@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
@@ -8,6 +8,22 @@ import { resolveOmcPath } from '../../../lib/worktree-paths.js';
 import { readUnifiedMcpRegistry } from '../../../installer/mcp-registry.js';
 import { applyMigrationPlan, rollbackMigration } from '../apply.js';
 import { buildMigrationPlan } from '../plan.js';
+
+// Makes only the manifest write fail on request: the manifest and the backups share one directory, so a filesystem blocker
+// would hit the backups first.
+const manifestWrites = vi.hoisted(() => ({ fail: false }));
+vi.mock('../../../lib/atomic-write.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/atomic-write.js')>();
+  return {
+    ...actual,
+    atomicWriteJsonSync: (path: string, value: unknown) => {
+      if (manifestWrites.fail && path.endsWith('manifest.json')) {
+        throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+      }
+      return actual.atomicWriteJsonSync(path, value);
+    },
+  };
+});
 
 const SECRET = 'gamma-secret-999';
 
@@ -192,11 +208,13 @@ describe('config migration apply and rollback', () => {
   });
 
   it('names the migration id when the manifest cannot be written after the servers were written', () => {
-    // The manifest goes under <project>/.omc; a file in its place makes its write fail after .mcp.json was written.
-    writeFileSync(join(projectDir, '.omc'), 'not a directory');
     const plan = buildMigrationPlan({ from: 'codex', scope: 'project', projectRoot: projectDir });
-
-    expect(() => applyMigrationPlan(plan, { overwrite: false })).toThrow(/migration \S+ was applied, but its manifest could not be written/);
+    manifestWrites.fail = true;
+    try {
+      expect(() => applyMigrationPlan(plan, { overwrite: false })).toThrow(/migration \S+ was applied, but its manifest could not be written/);
+    } finally {
+      manifestWrites.fail = false;
+    }
     expect(readJson(mcpPath).mcpServers.alpha).toEqual({ command: 'alpha-bin' });
   });
 
