@@ -585,6 +585,84 @@ describe('Ralph PRD Criterion Amendment', () => {
       expect(story?.acceptanceCriteria).toEqual([FDFT_ORIGINAL]);
       expect(story?.criterionAmendments).toBeUndefined();
     });
+
+    it('rejects a replacement equal to its original and keeps the PRD readable', () => {
+      writeSamplePrd();
+
+      const result = amendCriterion(testDir, 'US-001', {
+        original: FDFT_ORIGINAL,
+        replacement: FDFT_ORIGINAL,
+        ...amendmentBase,
+      });
+
+      expect(result).toEqual({ ok: false, error: 'criterion-invariant-violated' });
+      const story = readPrd(testDir)?.userStories[0];
+      expect(story?.acceptanceCriteria).toEqual([FDFT_ORIGINAL]);
+      expect(story?.criterionAmendments).toBeUndefined();
+    });
+
+    it('rejects re-introducing an earlier original and keeps the PRD readable', () => {
+      writeSamplePrd();
+      expect(
+        amendCriterion(testDir, 'US-001', {
+          original: FDFT_ORIGINAL,
+          replacement: FDFT_REPLACEMENT,
+          ...amendmentBase,
+        }).ok
+      ).toBe(true);
+
+      const back = amendCriterion(testDir, 'US-001', {
+        original: FDFT_REPLACEMENT,
+        replacement: FDFT_ORIGINAL,
+        ...amendmentBase,
+      });
+
+      expect(back).toEqual({ ok: false, error: 'criterion-invariant-violated' });
+      const story = readPrd(testDir)?.userStories[0];
+      expect(story?.acceptanceCriteria).toEqual([FDFT_REPLACEMENT]);
+      expect(story?.criterionAmendments).toHaveLength(1);
+    });
+
+    it('rejects a supersession that would leave a copy of the original active', () => {
+      writeSamplePrd({
+        ...samplePrd,
+        userStories: [
+          {
+            ...samplePrd.userStories[0],
+            acceptanceCriteria: [FDFT_ORIGINAL, FDFT_ORIGINAL],
+          },
+        ],
+      });
+
+      const result = supersedeCriterion(testDir, 'US-001', {
+        original: FDFT_ORIGINAL,
+        reason: amendmentBase.reason,
+        evidence: amendmentBase.evidence,
+        authority: amendmentBase.authority,
+      });
+
+      expect(result).toEqual({ ok: false, error: 'criterion-invariant-violated' });
+      expect(readPrd(testDir)?.userStories[0].acceptanceCriteria).toEqual([
+        FDFT_ORIGINAL,
+        FDFT_ORIGINAL,
+      ]);
+    });
+
+    it('falls back to now when the timestamp is blank', () => {
+      writeSamplePrd();
+      const before = Date.now();
+
+      const result = amendCriterion(testDir, 'US-001', {
+        original: FDFT_ORIGINAL,
+        replacement: FDFT_REPLACEMENT,
+        ...amendmentBase,
+        timestamp: '   ',
+      });
+
+      expect(result.ok).toBe(true);
+      const recorded = readPrd(testDir)?.userStories[0].criterionAmendments?.[0];
+      expect(Date.parse(recorded?.timestamp ?? '')).toBeGreaterThanOrEqual(before);
+    });
   });
 
   describe('fail-closed normalization invariants', () => {

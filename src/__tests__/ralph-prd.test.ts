@@ -251,6 +251,19 @@ describe('Ralph PRD Module', () => {
       expect(status.incompleteIds).toEqual([]);
     });
 
+    it('should not report allComplete for a PRD with no stories', () => {
+      const prd: PRD = {
+        project: 'Test',
+        branchName: 'test',
+        description: 'Test',
+        userStories: []
+      };
+
+      const status = getPrdStatus(prd);
+      expect(status.total).toBe(0);
+      expect(status.allComplete).toBe(false);
+    });
+
     it('should sort pending stories by priority', () => {
       const prd: PRD = {
         project: 'Test',
