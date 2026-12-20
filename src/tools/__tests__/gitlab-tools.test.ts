@@ -438,6 +438,7 @@ describe.skipIf(IS_WINDOWS)('gitlab_write', () => {
   });
 
   it('checks out a merge request into one worktree, however often it is asked for', async () => {
+    process.env.FAKE_GIT_REMOTE = 'git@gitlab.com:g/s/p.git';
     const first = await tool.handler({ op: 'mr_checkout', project: 'g/s/p', iid: 5 });
     const second = await tool.handler({ op: 'mr_checkout', project: 'g/s/p', iid: 5 });
     const path = join(work, '.omc', 'state', 'gitlab-worktrees', 'gitlab.com', 'g', 's', 'p', '5');
@@ -490,6 +491,7 @@ describe.skipIf(IS_WINDOWS)('gitlab_write', () => {
   });
 
   it('runs git without a credential prompt, so a fetch cannot wait on the terminal', async () => {
+    process.env.FAKE_GIT_REMOTE = 'git@gitlab.com:g/s/p.git';
     await tool.handler({ op: 'mr_checkout', project: 'g/s/p', iid: 5 });
     expect(readFileSync(`${gitLog}.env`, 'utf8').split('\n')).toContain('0');
   });

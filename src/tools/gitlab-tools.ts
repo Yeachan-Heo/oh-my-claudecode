@@ -9,7 +9,7 @@ import { credentialParts, resolveTarget } from './gitlab/glab.js';
 import { SYSTEM_CLOCK, viewText, type Clock, type ViewOp } from './gitlab/view.js';
 import { WRITE_OPS, writeText } from './gitlab/write.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
-import { credentialFingerprint, formatFreshnessNote, getView } from '../lib/view-cache.js';
+import { credentialFingerprint, dropStoredViews, formatFreshnessNote, getView } from '../lib/view-cache.js';
 
 interface ToolResult {
   content: Array<{ type: 'text'; text: string }>;
@@ -124,6 +124,16 @@ export async function gitlabWrite(args: unknown): Promise<ToolResult> {
   try {
     const target = await resolveTarget(parsed.data);
     const text = await writeText(parsed.data.op, target, parsed.data);
+    // A write can change what a stored view shows, so the views of its merge request or issue are read again.
+    if (parsed.data.iid !== undefined) {
+      dropStoredViews({
+        authKey: credentialFingerprint(credentialParts()),
+        provider: 'gitlab',
+        target: `${target.host}/${target.project}`,
+        number: parsed.data.iid,
+        kinds: [...STORED_OPS],
+      });
+    }
     return { content: [{ type: 'text', text: frameUntrusted(capToolText(text, WRITE_MAX_BYTES), WRITE_FRAME_META) }] };
   } catch (error) {
     return fail(`gitlab_write: ${message(error)}`);

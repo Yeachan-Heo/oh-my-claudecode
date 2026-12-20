@@ -121,6 +121,28 @@ function removeStoredView(dir: string, file: string): void {
   }
 }
 
+export interface DropRequest {
+  authKey: string | undefined;
+  provider: ViewProvider;
+  /** The repository or host and project that the views are of. */
+  target: string;
+  number: number;
+  /** The kinds of view to drop, for example mr, mr_diff and issue. */
+  kinds: string[];
+}
+
+/** Drops the stored views of one number under the caller's credentials, so the next read is fetched again. */
+export function dropStoredViews(request: DropRequest): void {
+  if (request.authKey === undefined) return;
+  const dir = cacheDir();
+  for (const kind of request.kinds) {
+    for (const comments of [false, true]) {
+      const { provider, target, number } = request;
+      removeStoredView(dir, viewFileName(request.authKey, { provider, target, kind, number, comments }));
+    }
+  }
+}
+
 /** Removes the stored views past the hard TTL (and unreadable ones) at most once per SWEEP_INTERVAL_MS in this process. */
 function sweepIfDue(dir: string, hardMs: number, now: number): void {
   if (lastSweepAt !== undefined && now - lastSweepAt < SWEEP_INTERVAL_MS) return;

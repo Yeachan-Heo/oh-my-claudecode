@@ -18,11 +18,12 @@
 
 import { createHash } from 'crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
-import { dirname, join, relative, sep } from 'path';
+import { dirname, join } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { readStdin } from './lib/stdin.mjs';
 import { untrustedEnvelope } from './lib/context-text-sanitize.mjs';
 import { findMediaPaths } from './lib/media-paths.mjs';
+import { resolveOmcStateRoot } from './lib/state-root.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -62,44 +63,49 @@ function cutText(text, maxChars) {
   return `${text.slice(0, maxChars)}\n[transcript cut: ${text.length - maxChars} characters left out]`;
 }
 
-function cachePath(project, sha) {
-  return join(project, '.omc', 'state', 'media-cache', `${sha}.txt`);
+function cachePath(omcRoot, sha) {
+  return join(omcRoot, 'state', 'media-cache', `${sha}.txt`);
 }
 
-function readCache(project, sha) {
-  const file = cachePath(project, sha);
+function readCache(omcRoot, sha) {
+  const file = cachePath(omcRoot, sha);
   return existsSync(file) ? readFileSync(file, 'utf8') : null;
 }
 
-function writeCache(project, sha, text) {
-  const file = cachePath(project, sha);
+function writeCache(omcRoot, sha, text) {
+  const file = cachePath(omcRoot, sha);
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   writeFileSync(file, text, { mode: 0o600 });
 }
 
 /** One audio file: its block for the prompt context, or the deadline line when the deadline passed. */
-async function describeAudio(item, { settings, deadlineAt, project }) {
+async function describeAudio(item, { settings, deadlineAt, omcRoot }) {
   if (item.size < MIN_AUDIO_BYTES) return '[Audio] (empty or corrupt file)';
-  const sha = sha256(item.path);
-  let text = readCache(project, sha);
-  if (text === null) {
-    try {
+  // The size is checked before the file is read, so a huge file is never hashed or sent.
+  if (item.size > settings.maxBytes) return `[Audio] ${item.path}: file is larger than OMC_MEDIA_MAX_BYTES`;
+  let sha;
+  let text;
+  try {
+    sha = sha256(item.path);
+    text = readCache(omcRoot, sha);
+    if (text === null) {
       const stt = await loadDist('voice/stt.js');
       if (!stt) throw new Error('the plugin build is missing');
       text = (await stt.transcribeQueued(item.path, { maxBytes: settings.maxBytes, deadlineAt })).text;
-    } catch (error) {
-      if (Date.now() >= deadlineAt) return DEADLINE_LINE;
-      return `[Audio] transcription failed: ${oneLine(error)}`;
+      // Empty text is not cached, so a later prompt tries the recognizers again.
+      if (text !== '') writeCache(omcRoot, sha, text);
     }
-    writeCache(project, sha, text);
+  } catch (error) {
+    if (Date.now() >= deadlineAt) return DEADLINE_LINE;
+    return `[Audio] transcription failed: ${oneLine(error)}`;
   }
   return `[Audio] ${item.path}\n${untrustedEnvelope(cutText(text, settings.maxChars), 'file-content')}`;
 }
 
 /** One video file: its contact sheet and duration, or the reason no sheet was made. */
-async function describeVideo(item, { media, deadlineAt, project }) {
+async function describeVideo(item, { media, deadlineAt, omcRoot }) {
   if (item.size > VIDEO_MAX_BYTES) return `[Video] ${item.path}: file is larger than 50 MB`;
-  const sheetFile = join(project, '.omc', 'artifacts', 'media', `${sha256(item.path).slice(0, 16)}.png`);
+  const sheetFile = join(omcRoot, 'artifacts', 'media', `${sha256(item.path).slice(0, 16)}.png`);
   let duration;
   try {
     mkdirSync(dirname(sheetFile), { recursive: true });
@@ -108,11 +114,10 @@ async function describeVideo(item, { media, deadlineAt, project }) {
     if (Date.now() >= deadlineAt) return DEADLINE_LINE;
     return `[Video] ${item.path}: ${oneLine(error)}`;
   }
-  const sheet = relative(project, sheetFile).split(sep).join('/');
   return [
     `[Video] ${item.path}`,
     `duration: ${duration === null ? 'unknown' : `${duration.toFixed(1)} s`}`,
-    `contact sheet (16 frames, 4x4): ${sheet}, read it with the Read tool`,
+    `contact sheet (16 frames, 4x4): ${sheetFile}, read it with the Read tool`,
     'for one frame at full size, use the media_frame tool with the path and a position',
   ].join('\n');
 }
@@ -147,12 +152,13 @@ async function main() {
       print({ continue: true });
       return;
     }
-    const media = await loadDist('tools/media-tools.js');
+    const media = await loadDist('tools/media-frames.js');
     if (!media) {
       print(createHookOutput('[Media] the plugin build is missing'));
       return;
     }
     const settings = media.mediaSettings(process.env);
+    const omcRoot = await resolveOmcStateRoot(project);
     const deadlineAt = Date.now() + settings.deadlineMs;
     const blocks = [];
     for (const item of items) {
@@ -162,8 +168,8 @@ async function main() {
       }
       const block =
         item.kind === 'video'
-          ? await describeVideo(item, { media, deadlineAt, project })
-          : await describeAudio(item, { settings, deadlineAt, project });
+          ? await describeVideo(item, { media, deadlineAt, omcRoot })
+          : await describeAudio(item, { settings, deadlineAt, omcRoot });
       blocks.push(block);
       if (block === DEADLINE_LINE) break;
     }

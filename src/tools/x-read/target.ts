@@ -37,6 +37,15 @@ const APP_ROUTES = new Set([
   'tos',
 ]);
 
+/** A path part decoded from its percent-encoding, or undefined when it is not valid encoding. */
+function decodePathPart(part: string): string | undefined {
+  try {
+    return decodeURIComponent(part);
+  } catch {
+    return undefined;
+  }
+}
+
 const MAX_HANDLE_LENGTH = 15;
 const MAX_POST_ID_LENGTH = 20;
 
@@ -65,7 +74,9 @@ export function parseXUrl(raw: string): XTarget | undefined {
   }
 
   if (first === 'hashtag' && second !== undefined) {
-    return { kind: 'search', query: `#${second}`, latest: url.searchParams.get('f') === 'live' };
+    const tag = decodePathPart(second);
+    if (tag === undefined || /[\s:()"]/.test(tag) || tag.includes('#')) return undefined;
+    return { kind: 'search', query: `#${tag}`, latest: url.searchParams.get('f') === 'live' };
   }
 
   // `<handle>/status/<id>[/photo/1]`, `i/status/<id>` or `i/web/status/<id>`.

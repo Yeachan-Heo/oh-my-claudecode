@@ -11,7 +11,8 @@ import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { buildOptInTools } from '../../src/tools/opt-in-tools.js';
-import { extractFrame, mediaFrameTool } from '../../src/tools/media-tools.js';
+import { extractFrame } from '../../src/tools/media-frames.js';
+import { mediaFrameTool } from '../../src/tools/media-tools.js';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const HOOK = join(REPO, 'scripts', 'media-understanding.mjs');
@@ -89,7 +90,7 @@ function contextOf(stdout: string): string {
 }
 
 beforeAll(() => {
-  if (!existsSync(join(REPO, 'dist', 'voice', 'stt.js')) || !existsSync(join(REPO, 'dist', 'tools', 'media-tools.js'))) {
+  if (!existsSync(join(REPO, 'dist', 'voice', 'stt.js')) || !existsSync(join(REPO, 'dist', 'tools', 'media-frames.js'))) {
     throw new Error('dist is not built: run the build before this test');
   }
 });

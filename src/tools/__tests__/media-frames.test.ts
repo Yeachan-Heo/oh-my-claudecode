@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
-import { extractFrame } from '../media-tools.js';
+import { extractFrame } from '../media-frames.js';
 
 const FRAMES_SOURCE = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'media-frames.ts');
 const NODE_BUILTINS = new Set(['child_process', 'crypto', 'fs', 'path', 'os', 'url']);
