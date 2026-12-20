@@ -1160,6 +1160,33 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('recognizes heredoc and redirection operators across continuations', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $(cat <${slash}${newline}<EOF${newline}case x in${newline}EOF${newline}printf https://example.com/${newline}) -U user:${SECRET}`,
+      `bash -c 'curl $(cat <${slash}${newline}<EOF${newline}case x in${newline}EOF${newline}printf https://example.com/${newline}) -U user:${SECRET}'`,
+      `curl $(cat <${slash}${newline}<${slash}${newline}<https://example.com/) -U user:${SECRET}`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('makes skipped-body boundary recording heredoc-aware', () => {
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `echo \${x:-$(cat <<EOF${newline}docker login '${newline}EOF${newline}command -p redis-cli -a ${SECRET}${newline})}`,
+      `bash -c 'echo \${x:-$(cat <<EOF${newline}docker login '${newline}EOF${newline}command -p redis-cli -a ${SECRET}${newline})}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('normalizes continuations before detecting extglob openers', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $([[ a == @${slash}${newline}(]]|x) ]]; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $([[ a == @${slash}${newline}(]]|x) ]]; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
   it.each([
     [`Authorization: Bearer ${SECRET}`, 'Authorization: Bearer ***'],
     [`authorization:bearer ${SECRET}`, 'authorization:bearer ***'],
