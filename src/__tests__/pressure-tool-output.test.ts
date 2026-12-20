@@ -188,9 +188,11 @@ describe('pressure stage in composeToolOutput', () => {
 });
 
 describe('pressure stage through the PostToolUse hook', () => {
-  it('cuts and masks a Bash stdout with the window from the HUD cache, and stores the masked original', () => {
-    const session = 'pressure-hook-spawn';
-    const token = `ghp_${'z9Y8x7W6v5U4t3S2r1Q0p9O8n7M6l5K4j3I2'}`;
+  const session = 'pressure-hook-spawn';
+  const token = `ghp_${'z9Y8x7W6v5U4t3S2r1Q0p9O8n7M6l5K4j3I2'}`;
+
+  // Runs scripts/post-tool-verifier.mjs for real on a Bash result with the token at its head; the window comes from the HUD cache.
+  const runBashHook = (extraEnv: Record<string, string>) => {
     const cacheDir = join(stateRoot, 'state', 'sessions', session);
     mkdirSync(cacheDir, { recursive: true });
     writeFileSync(join(cacheDir, 'hud-stdin-cache.json'), JSON.stringify({
@@ -225,13 +227,24 @@ describe('pressure stage through the PostToolUse hook', () => {
         OMC_PRESSURE_WINDOW_TOKENS: '200000',
         CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90',
         OMC_REDACT_TOOL_OUTPUT: '1',
+        ...extraEnv,
       },
     });
-    const out = JSON.parse(stdout.trim()).hookSpecificOutput.updatedToolOutput;
+    return JSON.parse(stdout.trim()).hookSpecificOutput.updatedToolOutput;
+  };
+
+  it('cuts and masks a Bash stdout with the window from the HUD cache, and stores the masked original', () => {
+    const out = runBashHook({});
     expect(out.stdout).toContain(MARKER);
     expect(out.stdout).not.toContain(token);
     expect(out.stderr).toBe('warn: slow');
     const path = out.stdout.split('full output: ')[1].replace(/]$/, '');
     expect(readFileSync(path, 'utf8')).not.toContain(token);
+  });
+
+  it('keeps the token out of the result with compression on as well', () => {
+    const out = runBashHook({ OMC_COMPRESS_OUTPUT: '1' });
+    expect(JSON.stringify(out)).not.toContain(token);
+    expect(out.stderr).toBe('warn: slow');
   });
 });
