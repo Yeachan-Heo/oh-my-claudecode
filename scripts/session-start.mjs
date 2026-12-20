@@ -1845,6 +1845,15 @@ async function main() {
         // Retention is advisory: session start goes on.
       }
     }
+    // Retention of the session journal (scripts/lib/session-journal.mjs): the files of sessions idle for 30 days; loaded only when a journal exists.
+    if (existsSync(join(omcRoot, 'state', 'session-journal'))) {
+      try {
+        const { pruneSessionJournals } = await import(pathToFileURL(join(__dirname, 'lib', 'session-journal.mjs')).href);
+        pruneSessionJournals(omcRoot);
+      } catch {
+        // Retention is advisory: session start goes on.
+      }
+    }
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
     let messages = [];

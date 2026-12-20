@@ -3,7 +3,6 @@ import {
   searchSessionHistory,
   type SessionHistorySearchOptions,
 } from '../features/session-history-search/index.js';
-import { sessionResume } from '../../scripts/lib/session-journal.mjs';
 import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { ToolDefinition } from './types.js';
 
@@ -77,6 +76,8 @@ export const sessionResumeTool = {
       return { content: [{ type: 'text' as const, text: `session_resume: ${issues}` }], isError: true };
     }
     try {
+      // Loaded here, not at import: with OMC_COMPACT_STATE unset the journal module is never read.
+      const { sessionResume } = await import('../../scripts/lib/session-journal.mjs');
       const text = sessionResume(
         getOmcRoot(validateWorkingDirectory()),
         parsed.data.session_id,

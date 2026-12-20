@@ -1,19 +1,20 @@
 /* global process, Buffer */
 /**
  * Session journal (OMC_COMPACT_STATE=1). One JSONL file per session and agent under <state root>/state/session-journal/, with
- * the prompts the user typed, the shell commands that are not git, and the events of the work-state registry (see
- * deriveCompactionEvents in jev-compaction-state.mjs). Rows are only appended: `seq` is the line number when the file is read
- * and `turn` the count of prompt rows before a row, so parallel hooks need no lock. After a compaction journalBlock builds the
+ * the prompts the user typed and the events of the work-state registry (see deriveCompactionEvents in jev-compaction-state.mjs).
+ * Rows are only appended: `seq` is the line number when the file is read and `turn` the count of prompt rows before a row, so
+ * parallel hooks need no lock. The errors still open sit in a marker file next to the journal, so a tool call reads no row. After a compaction journalBlock builds the
  * block SessionStart adds: a deterministic function of the rows, with no model and no clock. session_resume reads a row back.
  *
  * Text is masked with scripts/lib/jev-mask.mjs before it is written. Every function is fail-open: an error never changes what
  * a hook outputs. The journal works without the Jev compaction point.
  */
 
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { atomicWriteFileSync } from './atomic-write.mjs';
 import { appendRegularFile, readRegularFile } from './regular-file.mjs';
-import { deriveCompactionEvents, errorKey, GIT_CHANGE, SHELL_TOOLS } from './jev-compaction-state.mjs';
+import { deriveCompactionEvents, errorKey } from './jev-compaction-state.mjs';
 import { maskSecrets } from './jev-mask.mjs';
 
 export const JOURNAL_HEADER = '[OMC: work state from before the compaction, session journal]';
@@ -25,7 +26,11 @@ const RESUME_MAX_BYTES = 8192;
 // A prompt is kept up to this many characters (after masking).
 const PROMPT_STORE_CHARS = 8192;
 const SECTION_MAX = 85;
-const COMMAND_STORE_CHARS = 200;
+// The pinned request keeps this many bytes of its head in the block; the pointer to the whole row follows them.
+const PINNED_HEAD_BYTES = 500;
+// A journal stops growing at this size. The files of a session not written for JOURNAL_KEEP_MS are removed (pruneSessionJournals).
+const JOURNAL_MAX_BYTES = 4 * 1024 * 1024;
+const JOURNAL_KEEP_MS = 30 * 24 * 3600 * 1000;
 // Weights of a candidate line: an open error, a request, an edit, an open task, a git command.
 const WEIGHT = { error: 900, request: 500, edit: 400, task: 300, git: 200 };
 // The decay of a row by its age in turns, in thousandths: 0.25 + 0.75 * 2^(-age / 4), an integer table up to age 64, then the last value.
@@ -68,9 +73,26 @@ export function journalPath(stateRoot, sessionId, agentId = null) {
   return join(stateRoot, 'state', 'session-journal', `${safeName(sessionId)}--${agentId ? safeName(agentId) : 'main'}.jsonl`);
 }
 
+const markerOf = (path) => path.replace(/\.jsonl$/, '.open.json');
+
+function fileSize(path) {
+  try { return statSync(path).size; } catch { return 0; }
+}
+
+// Appends rows unless the journal has reached its size cap; false when nothing was written.
 function appendRows(path, rows) {
+  if (fileSize(path) >= JOURNAL_MAX_BYTES) return false;
   mkdirSync(dirname(path), { recursive: true });
   appendRegularFile(path, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+  return true;
+}
+
+// The open errors of a journal, by tool and key, from its marker file (a list of [tool, key] pairs); none when it is missing.
+function readOpenMarker(path) {
+  try {
+    const pairs = JSON.parse(readRegularFile(markerOf(path)));
+    return new Map(pairs.map(([tool, key]) => [keyOf(tool, key), { tool, key }]));
+  } catch { return new Map(); }
 }
 
 // Rows of a journal text: each keeps its line number as `seq` and the count of prompt rows before it as `turn`. A line that is not
@@ -112,8 +134,8 @@ export function recordPrompt(stateRoot, sessionId, agentId, prompt, env = proces
 }
 
 /**
- * Appends the events of one PostToolUse ("post") or PostToolUseFailure ("failure") input: the registry events (deriveCompactionEvents)
- * and, for a shell command that is not git, a `cmd` row. An `ok` row names the error it resolves by its tool and key.
+ * Appends the registry events of one PostToolUse ("post") or PostToolUseFailure ("failure") input (deriveCompactionEvents). An `ok`
+ * row names the error it resolves by its tool and key; the open errors are kept in the marker file, not read from the rows.
  */
 export function recordToolEvent(kind, data, stateRoot, { env = process.env, listRecord = null } = {}) {
   try {
@@ -125,14 +147,36 @@ export function recordToolEvent(kind, data, stateRoot, { env = process.env, list
     const rawInput = data.tool_input ?? data.toolInput;
     const input = rawInput && typeof rawInput === 'object' ? rawInput : {};
     const key = errorKey(tool, input);
-    const isOpen = openErrors(readRows(path)).has(keyOf(tool, key));
-    const events = deriveCompactionEvents(kind, data, env, listRecord, isOpen ? { tool, key } : null)
+    const open = readOpenMarker(path);
+    const events = deriveCompactionEvents(kind, data, env, listRecord, open.has(keyOf(tool, key)) ? { tool, key } : null)
       .map((event) => (event.t === 'ok' ? { ...event, tool, key } : event));
-    if (kind !== 'failure' && SHELL_TOOLS.has(tool) && typeof input.command === 'string' && !GIT_CHANGE.test(input.command)) {
-      events.push({ t: 'cmd', tool, key, v: squash(maskSecrets(input.command)).slice(0, COMMAND_STORE_CHARS) });
+    if (events.length === 0 || !appendRows(path, events)) return;
+    let changed = false;
+    for (const event of events) {
+      if (event.t === 'error') {
+        open.set(keyOf(event.tool, event.key), { tool: event.tool, key: event.key });
+        changed = true;
+      } else if (event.t === 'ok') {
+        open.delete(keyOf(event.tool, event.key));
+        changed = true;
+      }
     }
-    if (events.length) appendRows(path, events);
+    if (changed) atomicWriteFileSync(markerOf(path), JSON.stringify([...open.values()].map(({ tool: t, key: k }) => [t, k])));
   } catch { /* the journal never breaks a hook */ }
+}
+
+/**
+ * Removes the journal files and open-error markers of the sessions not written for 30 days (SessionStart calls it once; a failure
+ * leaves the files as they are).
+ */
+export function pruneSessionJournals(stateRoot, now = Date.now()) {
+  const dir = join(stateRoot, 'state', 'session-journal');
+  try {
+    for (const name of readdirSync(dir)) {
+      const file = join(dir, name);
+      if (now - statSync(file).mtimeMs > JOURNAL_KEEP_MS) rmSync(file, { force: true });
+    }
+  } catch { /* retention is advisory */ }
 }
 
 // The errors still open, by tool and key, in the order of their latest error row. An `ok` row closes its error.
@@ -184,42 +228,44 @@ function bonusOf(repetitions) {
 
 const decayOf = (age) => DECAY_MILLI[Math.min(Math.max(age, 0), DECAY_MILLI.length - 1)];
 
-// The rows of one section, newest first, within `room` bytes: each step takes the candidate with the best score per byte, the score of
-// a line already taken from the section counting 0.7 ^ k times less. The title costs once, with the first line taken.
-function pick(candidates, room, titleBytes) {
-  const pool = [...candidates].sort((a, b) => b.seq - a.seq).slice(0, SECTION_MAX);
-  const taken = [];
+// The lines of all sections chosen together within `room` bytes: each step takes the candidate with the best score per byte over every
+// section, the score of a line already taken from its section counting 0.7 ^ k times less. So a long list of errors cannot take the
+// room of the tasks and the files. A section's title costs once, with its first line taken. Returns the pools, each with its `taken`.
+function pickAll(sections, room) {
+  const pools = sections.map((section) => ({
+    section,
+    pool: [...section.candidates].sort((a, b) => b.seq - a.seq).slice(0, SECTION_MAX),
+    taken: [],
+  }));
   let used = 0;
-  while (pool.length > 0) {
-    let best = 0;
-    let bestRatio = -1;
-    for (let i = 0; i < pool.length; i += 1) {
-      const ratio = (pool[i].score * Math.pow(TAKEN_FACTOR, taken.length)) / pool[i].bytes;
-      if (ratio > bestRatio || (ratio === bestRatio && pool[i].seq > pool[best].seq)) {
-        best = i;
-        bestRatio = ratio;
+  for (;;) {
+    let best = null;
+    for (const entry of pools) {
+      for (const candidate of entry.pool) {
+        const ratio = (candidate.score * Math.pow(TAKEN_FACTOR, entry.taken.length)) / candidate.bytes;
+        if (!best || ratio > best.ratio || (ratio === best.ratio && candidate.seq > best.candidate.seq)) best = { entry, candidate, ratio };
       }
     }
-    const [candidate] = pool.splice(best, 1);
-    const cost = candidate.bytes + 1 + (taken.length === 0 ? titleBytes : 0);
+    if (!best) return pools;
+    best.entry.pool.splice(best.entry.pool.indexOf(best.candidate), 1);
+    const cost = best.candidate.bytes + 1 + (best.entry.taken.length === 0 ? bytes(best.entry.section.title) + 1 : 0);
     if (used + cost <= room) {
-      taken.push(candidate);
+      best.entry.taken.push(best.candidate);
       used += cost;
     }
   }
-  return { taken, used };
 }
 
 // The block of the rows, or '' when there are none. Its sections come in a fixed order: the last request (always), the open errors,
 // the open tasks, the changed files with their edit counts, the git commands, the earlier requests.
-function compose(rows, sessionId) {
+function compose(rows, sessionId, agentId) {
   const state = fold(rows);
   const current = state.requests.length;
+  // The pointer names the agent when the rows are an agent's: session_resume reads that agent's journal.
+  const pointer = (seq, size) => `- #${seq} (${size} B) session_resume(session_id:${JSON.stringify(sessionId)}${agentId ? `, agent_id:${JSON.stringify(agentId)}` : ''}, seq:${seq})`;
   const candidate = (seq, row, body, weight, repetitions) => {
     const text = `- ${body}`;
-    const full = bytes(text) > LINE_MAX_BYTES
-      ? `- #${seq} (${bytes(text)} B) session_resume(session_id:${JSON.stringify(sessionId)}, seq:${seq})`
-      : text;
+    const full = bytes(text) > LINE_MAX_BYTES ? pointer(seq, bytes(text)) : text;
     return { seq, text: full, bytes: bytes(full), score: WEIGHT[weight] * decayOf(current - row.turn) * bonusOf(repetitions) };
   };
   const sections = [];
@@ -227,7 +273,10 @@ function compose(rows, sessionId) {
   const sameText = new Map();
   for (const request of state.requests) sameText.set(request.text, (sameText.get(request.text) ?? 0) + 1);
   if (last) {
-    sections.push({ title: 'Last request:', pinned: true, candidates: [{ ...candidate(last.seq, last, `request: ${squash(last.text)}`, 'request', 1) }] });
+    // A newest request longer than a line keeps its head, and the pointer to the whole row follows it.
+    const text = `- request: ${squash(last.text)}`;
+    const full = bytes(text) > LINE_MAX_BYTES ? `${capBytes(text, PINNED_HEAD_BYTES)}\n${pointer(last.seq, bytes(text))}` : text;
+    sections.push({ title: 'Last request:', pinned: true, candidates: [{ text: full, bytes: bytes(full) }] });
   }
   sections.push({
     title: 'Open errors:',
@@ -258,17 +307,13 @@ function compose(rows, sessionId) {
   });
   const out = [JOURNAL_HEADER];
   let used = bytes(JOURNAL_HEADER) + 1;
-  for (const section of sections) {
-    const titleBytes = bytes(section.title) + 1;
-    if (section.pinned) {
-      out.push(section.title, ...section.candidates.map((item) => item.text));
-      used += titleBytes + section.candidates.reduce((sum, item) => sum + item.bytes + 1, 0);
-      continue;
-    }
-    const { taken, used: spent } = pick(section.candidates, BLOCK_MAX_BYTES - used, titleBytes);
+  for (const section of sections.filter((item) => item.pinned)) {
+    out.push(section.title, ...section.candidates.map((item) => item.text));
+    used += bytes(section.title) + 1 + section.candidates.reduce((sum, item) => sum + item.bytes + 1, 0);
+  }
+  for (const { section, taken } of pickAll(sections.filter((item) => !item.pinned), BLOCK_MAX_BYTES - used)) {
     if (taken.length === 0) continue;
     out.push(section.title, ...taken.sort((a, b) => a.seq - b.seq).map((item) => item.text));
-    used += spent;
   }
   return out.length > 1 ? out.join('\n') : '';
 }
@@ -280,7 +325,7 @@ function compose(rows, sessionId) {
 export function journalBlock(stateRoot, sessionId, agentId = null) {
   try {
     const rows = readRows(journalPath(stateRoot, sessionId, agentId));
-    return rows.length === 0 ? '' : compose(rows, sessionId);
+    return rows.length === 0 ? '' : compose(rows, sessionId, agentId);
   } catch { return ''; }
 }
 
