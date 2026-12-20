@@ -280,6 +280,10 @@ describe('errorSeriesKey', () => {
     const quotedParamBacktick = "x=${v:-\"`printf %s '/__omc_missing__}'`a  b\"}; test -f \"$x\"";
     expect(exit(quotedParamBacktick)).not.toBe(exit(quotedParamBacktick.replace('a  b', 'a b')));
     expect(exit(quotedParamBacktick)).toBe(exit(quotedParamBacktick.replace('; test', ';   test')));
+    // An unquoted closing brace inside a backtick operand belongs to the substitution, not the parameter.
+    const bareBraceParamBacktick = 'x=${v:-`printf %s /__omc_missing__}`a  b}; test -f "$x"';
+    expect(exit(bareBraceParamBacktick)).not.toBe(exit(bareBraceParamBacktick.replace('a  b', 'a b')));
+    expect(exit(bareBraceParamBacktick)).toBe(exit(bareBraceParamBacktick.replace('; test', ';   test')));
     expect(exit("echo ${v:-'a  b'}")).not.toBe(exit("echo ${v:-'a b'}"));
     expect(exit('echo ${v:-"a  b"}')).not.toBe(exit('echo ${v:-"a b"}'));
     // Escaped quotes and braces inside the operand are retained, including at EOF.
