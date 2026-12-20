@@ -1983,4 +1983,79 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
     runCase('upstream-only-rebase');
     runCase('rebased-ff-cleanup');
   });
+
+  it('(52) cherry-pick and revert are worker provenance; reset, pull and leader-sync merge are inherited', () => {
+    const { taskRow } = logModule();
+    const runCase = (kind) => {
+      const f = fixture();
+      const repo = join(f.dir, 'repo');
+      const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+      assert.equal(spawnSync('git', ['init', '-q', repo], { encoding: 'utf8' }).status, 0, `${kind}: git init`);
+      writeFileSync(join(repo, 'a.txt'), 'old\n');
+      assert.equal(git('add', 'a.txt').status, 0, `${kind}: git add`);
+      assert.equal(git('commit', '-q', '-m', 'base').status, 0, `${kind}: git commit base`);
+      const baseSha = git('rev-parse', 'HEAD').stdout.trim();
+      const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+      const z = buildTask(f, {});
+      const branch = `omc-team/${z.team}/executor`;
+      let metadataBase = baseSha;
+      let expectedBase = baseSha;
+      let expectedFiles = 1;
+      if (kind === 'cherry-pick') {
+        assert.equal(git('checkout', '-q', '-b', 'feature').status, 0, `${kind}: feature`);
+        writeFileSync(join(repo, 'f.txt'), 'feature\n');
+        assert.equal(git('add', 'f.txt').status, 0, `${kind}: add feature`);
+        assert.equal(git('commit', '-q', '-m', 'feature').status, 0, `${kind}: feature commit`);
+        assert.equal(git('checkout', '-q', '-b', branch, baseSha).status, 0, `${kind}: branch`);
+        assert.equal(git('cherry-pick', 'feature').status, 0, `${kind}: cherry-pick`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main`);
+        assert.equal(git('merge', '-q', '--ff-only', branch).status, 0, `${kind}: leader ff`);
+      } else {
+        writeFileSync(join(repo, 'a.txt'), 'upstream\n');
+        assert.equal(git('commit', '-q', '-am', 'leader').status, 0, `${kind}: leader commit`);
+        const leaderSha = git('rev-parse', 'HEAD').stdout.trim();
+        if (kind === 'revert') {
+          metadataBase = leaderSha;
+          expectedBase = leaderSha;
+          assert.equal(git('checkout', '-q', '-b', branch, leaderSha).status, 0, `${kind}: branch`);
+          assert.equal(git('revert', '--no-edit', 'HEAD').status, 0, `${kind}: revert`);
+          assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main`);
+          assert.equal(git('merge', '-q', '--ff-only', branch).status, 0, `${kind}: leader ff`);
+        } else if (kind === 'reset') {
+          assert.equal(git('branch', branch, baseSha).status, 0, `${kind}: branch`);
+          assert.equal(git('checkout', '-q', branch).status, 0, `${kind}: checkout branch`);
+          assert.equal(git('reset', '-q', '--hard', main).status, 0, `${kind}: reset`);
+          assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main`);
+          expectedBase = leaderSha;
+          expectedFiles = 0;
+        } else if (kind === 'pull') {
+          assert.equal(git('branch', branch, baseSha).status, 0, `${kind}: branch`);
+          assert.equal(git('checkout', '-q', branch).status, 0, `${kind}: checkout branch`);
+          assert.equal(git('pull', '-q', '--ff-only', '.', main).status, 0, `${kind}: pull`);
+          assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main`);
+          expectedBase = leaderSha;
+          expectedFiles = 0;
+        } else {
+          assert.equal(git('branch', branch, baseSha).status, 0, `${kind}: branch`);
+          assert.equal(git('checkout', '-q', branch).status, 0, `${kind}: checkout branch`);
+          assert.equal(git('merge', '-q', '--no-ff', '-m', 'sync', main).status, 0, `${kind}: leader-sync merge`);
+          expectedBase = git('rev-parse', 'HEAD').stdout.trim();
+          assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main`);
+          assert.equal(git('merge', '-q', '--ff-only', branch).status, 0, `${kind}: leader ff merge`);
+          expectedFiles = 0;
+        }
+      }
+      const taskPath = join(f.state, 'tasks', `${z.id}.json`);
+      writeFileSync(taskPath, JSON.stringify({ ...JSON.parse(readFileSync(taskPath, 'utf8')), cwd: repo }));
+      const metaDir = join(repo, '.omc', 'state', 'team', z.team);
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(join(metaDir, 'worktrees.json'), JSON.stringify([{ workerName: 'executor', baseCommit: metadataBase }]));
+      const w = taskRow(z.id, { env: f.env });
+      assert.equal(w.base_sha, expectedBase.slice(0, 12), `${kind}: selected base`);
+      assert.equal(w.files_changed, expectedFiles, `${kind}: change count`);
+      if (expectedFiles === 0) assert.ok(w.warnings.includes('success_without_changes'), `${kind}: untouched worker downgraded`);
+      else assert.ok(!w.warnings.includes('success_without_changes'), `${kind}: not downgraded`);
+    };
+    for (const kind of ['cherry-pick', 'revert', 'reset', 'pull', 'leader-sync']) runCase(kind);
+  });
 });

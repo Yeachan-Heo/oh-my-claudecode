@@ -410,17 +410,23 @@ const branchReflogEntries = (branch, cwd, env, opts, limit = 200) => {
   });
   return entries.length > 0 ? entries : null;
 };
-const isDirectWorkerReflogEntry = (subject) => /^(commit|cherry-pick)/.test(subject) || (/^merge /.test(subject) && !/Fast-forward|Already up to date/i.test(subject));
-const isWorkerReflogEntry = (entries, index) => {
+const currentBranchName = (cwd, env, opts) => {
+  const r = git(['symbolic-ref', '--quiet', '--short', 'HEAD'], cwd, env, opts);
+  return r.code === 0 && r.out ? r.out : null;
+};
+const isLeaderSyncMergeSubject = (subject, leader) => Boolean(leader) && [`merge ${leader}:`, `merge refs/heads/${leader}:`, `merge origin/${leader}:`, `merge remotes/origin/${leader}:`].some((prefix) => subject.startsWith(prefix));
+const isDirectWorkerReflogEntry = (subject, leader) => /^(commit|cherry-pick|revert):/.test(subject) || (/^merge /.test(subject) && !/Fast-forward|Already up to date/i.test(subject) && !isLeaderSyncMergeSubject(subject, leader));
+const isWorkerReflogEntry = (entries, index, leader) => {
   const { subject } = entries[index];
-  if (isDirectWorkerReflogEntry(subject)) return true;
-  if (/^rebase \(finish\)/.test(subject)) return entries.slice(index + 1).some((e) => isDirectWorkerReflogEntry(e.subject));
+  if (isDirectWorkerReflogEntry(subject, leader)) return true;
+  if (/^rebase \(finish\)/.test(subject)) return entries.slice(index + 1).some((e) => isDirectWorkerReflogEntry(e.subject, leader));
   return false;
 };
 const boundaryIncludesWorkerCommits = (boundary, branch, wtBase, cwd, env, opts) => {
   const entries = branchReflogEntries(branch, cwd, env, opts);
   if (entries) {
-    return entries.some(({ sha }, index) => SHA_RE.test(sha) && isWorkerReflogEntry(entries, index) && isAncestor(sha, boundary, cwd, env, opts) && !isAncestor(sha, wtBase, cwd, env, opts));
+    const leader = currentBranchName(cwd, env, opts);
+    return entries.some(({ sha }, index) => SHA_RE.test(sha) && isWorkerReflogEntry(entries, index, leader) && isAncestor(sha, boundary, cwd, env, opts) && !isAncestor(sha, wtBase, cwd, env, opts));
   }
   const r = git(['rev-list', '--parents', '-n', '1', boundary], cwd, env, opts);
   if (r.code !== 0) return false;
@@ -433,8 +439,10 @@ const boundaryIncludesWorkerCommits = (boundary, branch, wtBase, cwd, env, opts)
 const branchTipInheritedFromLeader = (branch, branchTip, cwd, env, opts) => {
   const entries = branchReflogEntries(branch, cwd, env, opts);
   if (!entries || entries[0].sha !== branchTip) return false;
-  if (/^rebase \(finish\)/.test(entries[0].subject)) return !isWorkerReflogEntry(entries, 0);
-  return /^(merge .*: Fast-forward|reset:|branch:|pull |checkout: removing)/.test(entries[0].subject);
+  const leader = currentBranchName(cwd, env, opts);
+  if (/^rebase \(finish\)/.test(entries[0].subject)) return !isWorkerReflogEntry(entries, 0, leader);
+  if (/^merge /.test(entries[0].subject)) return isLeaderSyncMergeSubject(entries[0].subject, leader) || /Fast-forward|Already up to date/i.test(entries[0].subject);
+  return /^(reset:|branch:|pull |checkout: removing)/.test(entries[0].subject);
 };
 const gitPart = (team, worker, cwd, status, env, opts, startSha) => {
   const out = { branch: null, base_sha: null, files_changed: null, added: null, removed: null, success_without_changes: false };

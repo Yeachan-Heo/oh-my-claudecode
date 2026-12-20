@@ -1724,6 +1724,93 @@ process.exit(code);
     await runCase('e0000086', 'upstream-only-rebase');
     await runCase('e0000087', 'rebased-ff-cleanup');
   });
+  it('(L8ao) result with cherry-pick, revert, reset, pull and leader-sync merge: baselines, counts and persisted verdicts', async () => {
+    const runCase = async (id, kind) => {
+      const f = fixture();
+      const team = `ptask-${id}-x`;
+      const branch = `omc-team/${team}/executor`;
+      const git = (...args) => spawnSync('git', ['-C', f.cwd, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+      check(git('init', '-q').status === 0, `${kind}: git init failed`);
+      writeFileSync(join(f.cwd, 'a.txt'), 'old\n');
+      check(git('add', 'a.txt').status === 0, `${kind}: git add failed`);
+      check(git('commit', '-q', '-m', 'base').status === 0, `${kind}: git commit base failed`);
+      const baseSha = git('rev-parse', 'HEAD').stdout.trim();
+      const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+      let metadataBase = baseSha;
+      let expectedBase = baseSha;
+      let expectedChanges = 'changes: 1 file(s), +1/-0 lines';
+      let expectSuccess = true;
+      if (kind === 'cherry-pick') {
+        check(git('checkout', '-q', '-b', 'feature').status === 0, `${kind}: feature failed`);
+        writeFileSync(join(f.cwd, 'f.txt'), 'feature\n');
+        check(git('add', 'f.txt').status === 0, `${kind}: add feature failed`);
+        check(git('commit', '-q', '-m', 'feature').status === 0, `${kind}: feature commit failed`);
+        check(git('checkout', '-q', '-b', branch, baseSha).status === 0, `${kind}: branch failed`);
+        check(git('cherry-pick', 'feature').status === 0, `${kind}: cherry-pick failed`);
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main failed`);
+        check(git('merge', '-q', '--ff-only', branch).status === 0, `${kind}: leader ff failed`);
+      } else {
+        writeFileSync(join(f.cwd, 'a.txt'), 'upstream\n');
+        check(git('commit', '-q', '-am', 'leader').status === 0, `${kind}: leader commit failed`);
+        const leaderSha = git('rev-parse', 'HEAD').stdout.trim();
+        if (kind === 'revert') {
+          metadataBase = leaderSha;
+          expectedBase = leaderSha;
+          expectedChanges = 'changes: 1 file(s), +1/-1 lines';
+          check(git('checkout', '-q', '-b', branch, leaderSha).status === 0, `${kind}: branch failed`);
+          check(git('revert', '--no-edit', 'HEAD').status === 0, `${kind}: revert failed`);
+          check(git('checkout', '-q', main).status === 0, `${kind}: back main failed`);
+          check(git('merge', '-q', '--ff-only', branch).status === 0, `${kind}: leader ff failed`);
+        } else if (kind === 'reset') {
+          check(git('branch', branch, baseSha).status === 0, `${kind}: branch failed`);
+          check(git('checkout', '-q', branch).status === 0, `${kind}: checkout failed`);
+          check(git('reset', '-q', '--hard', main).status === 0, `${kind}: reset failed`);
+          check(git('checkout', '-q', main).status === 0, `${kind}: back main failed`);
+          expectedBase = leaderSha;
+          expectedChanges = 'changes: 0 file(s), +0/-0 lines';
+          expectSuccess = false;
+        } else if (kind === 'pull') {
+          check(git('branch', branch, baseSha).status === 0, `${kind}: branch failed`);
+          check(git('checkout', '-q', branch).status === 0, `${kind}: checkout failed`);
+          check(git('pull', '-q', '--ff-only', '.', main).status === 0, `${kind}: pull failed`);
+          check(git('checkout', '-q', main).status === 0, `${kind}: back main failed`);
+          expectedBase = leaderSha;
+          expectedChanges = 'changes: 0 file(s), +0/-0 lines';
+          expectSuccess = false;
+        } else {
+          check(git('branch', branch, baseSha).status === 0, `${kind}: branch failed`);
+          check(git('checkout', '-q', branch).status === 0, `${kind}: checkout failed`);
+          check(git('merge', '-q', '--no-ff', '-m', 'sync', main).status === 0, `${kind}: leader-sync merge failed`);
+          expectedBase = git('rev-parse', 'HEAD').stdout.trim();
+          check(git('checkout', '-q', main).status === 0, `${kind}: back main failed`);
+          check(git('merge', '-q', '--ff-only', branch).status === 0, `${kind}: leader ff merge failed`);
+          expectedChanges = 'changes: 0 file(s), +0/-0 lines';
+          expectSuccess = false;
+        }
+      }
+      f.put(id, { id, team, start: '2026-11-14T10:00:00.000Z', cwd: f.cwd, start_exit_code: 0 });
+      const metaDir = join(await teamDirOf(f), team);
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(join(metaDir, 'worktrees.json'), js([{ workerName: 'executor', baseCommit: metadataBase }]));
+      const rr = runSuccessResult(f, id, team);
+      check(rr.status === 0, `${kind}: result exit ${rr.status}`);
+      const w = JSON.parse(rr.stdout);
+      check(typeof w.header === 'string' && w.header.includes(`base ${expectedBase.slice(0, 12)}`), `${kind}: base ${js(w.header)}`);
+      check(w.header.includes(expectedChanges), `${kind}: changes ${js(w.header)}`);
+      if (expectSuccess) {
+        check(w.status === 'success' && !w.errors.some((b) => b.startsWith('success_without_changes')), `${kind}: ${js(w)}`);
+        check(f.task(id).verdict && f.task(id).verdict.status === 'success', `${kind}: verdict ${js(f.task(id).verdict)}`);
+      } else {
+        check(w.status === 'unknown' && w.handoff === true && w.errors.some((b) => b.startsWith('success_without_changes')), `${kind}: ${js(w)}`);
+        check(f.task(id).verdict && f.task(id).verdict.status === 'unknown', `${kind}: verdict ${js(f.task(id).verdict)}`);
+      }
+    };
+    await runCase('e0000088', 'cherry-pick');
+    await runCase('e0000089', 'revert');
+    await runCase('e0000090', 'reset');
+    await runCase('e0000091', 'pull');
+    await runCase('e0000092', 'leader-sync');
+  });
   it('(L9) kill: killed (ISO) written to the task file BEFORE shutdown --force (the fake omc confirms from the file); the argv of shutdown exactly; exit code 0', async () => {
     const f = fixture();
     const stop = join(f.dir, 'stop-z9');
