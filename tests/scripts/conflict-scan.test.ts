@@ -75,7 +75,9 @@ describe('scanConflictLines', () => {
   });
 
   it('rejects a block whose base marker comes after the separator', () => {
-    expect(scanConflictLines(['<<<<<<< A', 'o', '=======', 't', '|||||||', 'b', '>>>>>>> B'], 1)).toEqual([]);
+    // A second separator follows the late base marker, so only the phase guard can reject the block: without it the scanner
+    // would read the base section and then close the block in the wrong phase.
+    expect(scanConflictLines(['<<<<<<< A', 'o', '=======', 't', '|||||||', 'b', '=======', 'u', '>>>>>>> B'], 1)).toEqual([]);
   });
 
   it('rejects a block with a second base marker', () => {

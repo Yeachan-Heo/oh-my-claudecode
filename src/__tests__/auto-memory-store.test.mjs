@@ -80,6 +80,28 @@ describe('auto memory store: lease', () => {
     expect(acquireLease(dir, 'other', start + 11 * 60 * 1000)).toBe(false);
   });
 
+  it('reports busy, and does not take or renew the lease, while a fresh lock directory is held by another caller', async () => {
+    const { acquireLease, renewLease } = await import(STORE_URL);
+    const dir = join(root, 'lease-fresh-lock');
+    mkdirSync(join(dir, 'lease.lock'), { recursive: true });
+    expect(acquireLease(dir, 'owner')).toBe(false);
+    expect(existsSync(join(dir, 'lease.json'))).toBe(false);
+    expect(renewLease(dir, 'owner')).toBe(false);
+    // The held lock is the other caller's: it stays in place.
+    expect(existsSync(join(dir, 'lease.lock'))).toBe(true);
+  });
+
+  it('reports busy while a fresh lock is held, even when the lease in the file is the caller\'s own', async () => {
+    const { acquireLease, renewLease } = await import(STORE_URL);
+    const dir = join(root, 'lease-fresh-lock-own');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'lease.json'), JSON.stringify({ owner: 'owner', expiresAt: Date.now() + 60 * 1000 }));
+    mkdirSync(join(dir, 'lease.lock'), { recursive: true });
+    expect(acquireLease(dir, 'owner')).toBe(false);
+    expect(renewLease(dir, 'owner')).toBe(false);
+    expect(JSON.parse(readFileSync(join(dir, 'lease.json'), 'utf8')).owner).toBe('owner');
+  });
+
   it('takes over an unreadable lease file and a lock left by a process that died', async () => {
     const { acquireLease } = await import(STORE_URL);
     const dir = join(root, 'lease-unreadable');

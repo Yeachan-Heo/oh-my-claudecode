@@ -375,12 +375,21 @@ describe('omc session usage', () => {
     expect(parsed.sessions[0].models['model-b'].input_tokens).toBe(4);
   });
 
-  it('reads every project with --project all', async () => {
+  it('reads every project with --project all, and the default scope only the current project', async () => {
     writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
-    const logger = newLogger();
-    expect(await sessionUsageCommand({ project: 'all', workingDirectory: repoRoot, json: true }, logger)).toBe(0);
-    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as UsageJson;
-    expect(parsed.sessions.map((session) => session.sessionId)).toContain(SESSION);
+    // A second project directory with its own session: only --project all may read it.
+    const otherProjectDir = join(root, 'claude', 'projects', 'other-project-dir');
+    writeJsonl(join(otherProjectDir, 'other-session.jsonl'), usageRows());
+
+    const all = newLogger();
+    expect(await sessionUsageCommand({ project: 'all', workingDirectory: repoRoot, json: true }, all)).toBe(0);
+    const allIds = (JSON.parse(String(all.log.mock.calls[0][0])) as UsageJson).sessions.map((session) => session.sessionId);
+    expect(allIds).toEqual(expect.arrayContaining([SESSION, 'other-session']));
+
+    const current = newLogger();
+    expect(await sessionUsageCommand({ workingDirectory: repoRoot, json: true }, current)).toBe(0);
+    const currentIds = (JSON.parse(String(current.log.mock.calls[0][0])) as UsageJson).sessions.map((session) => session.sessionId);
+    expect(currentIds).toEqual([SESSION]);
   });
 
   it('rejects an unreadable --since value with exit 1', async () => {
