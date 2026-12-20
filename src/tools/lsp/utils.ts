@@ -315,15 +315,22 @@ export function formatWorkspaceEdit(edit: WorkspaceEdit | null): string {
   if (edit.documentChanges) {
     for (const docChange of edit.documentChanges as DocumentChange[]) {
       if (docChange.kind !== undefined) {
-        const target = docChange.newUri !== undefined
-          ? `${uriToPath(docChange.oldUri ?? '')} -> ${uriToPath(docChange.newUri)}`
+        const renamed = docChange.newUri !== undefined;
+        if (renamed ? docChange.oldUri === undefined : docChange.uri === undefined) {
+          throw new Error(`malformed ${docChange.kind} resource operation`);
+        }
+        const target = renamed
+          ? `${uriToPath(docChange.oldUri ?? '')} -> ${uriToPath(docChange.newUri ?? '')}`
           : uriToPath(docChange.uri ?? '');
         lines.push(`${docChange.kind}: ${target}`);
         continue;
       }
-      const path = uriToPath(docChange.textDocument?.uri ?? '');
+      if (!docChange.textDocument || !docChange.edits) {
+        throw new Error('malformed document change');
+      }
+      const path = uriToPath(docChange.textDocument.uri);
       lines.push(`File: ${path}`);
-      for (const change of docChange.edits ?? []) {
+      for (const change of docChange.edits) {
         const range = formatRange(change.range);
         const preview = change.newText.length > 50
           ? change.newText.slice(0, 50) + '...'
@@ -353,7 +360,9 @@ export function countEdits(edit: WorkspaceEdit | null): { files: number; edits: 
   if (edit.documentChanges) {
     for (const doc of edit.documentChanges as DocumentChange[]) {
       files += 1;
-      edits += (doc.edits ?? []).length;
+      if (doc.kind !== undefined) continue;
+      if (!doc.edits) throw new Error('malformed document change');
+      edits += doc.edits.length;
     }
   }
 
