@@ -1588,6 +1588,16 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
     expect(required.stderr).toContain('target-unknown');
   });
 
+  it.each(['git --work-tree=/other/tree reset --hard', 'git --work-tree /other/tree reset --hard'])(
+    'marks the work tree named by --work-tree as uncertain, and refuses it under require: %s',
+    async (command) => {
+      const repo = dirtyRepo();
+      const required = await runHook(command, { OMC_PRESERVE_DIRTY: 'require' }, repo);
+      expect(required.code).toBe(2);
+      expect(required.stderr).toContain('target-unknown');
+    },
+  );
+
   it('refuses under require when an untracked file is over the byte limit', async () => {
     const repo = dirtyRepo();
     writeFileSync(join(repo, 'big.txt'), 'x'.repeat(200));

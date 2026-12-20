@@ -484,7 +484,7 @@ describe('SessionEnd durable worker', () => {
     expect(workerEnvironment()).not.toHaveProperty('UNRELATED_SESSION_END_SECRET');
   });
 
-  it('forwards OMC_TEMP_CLEANUP to the worker, which runs the foreground cleanup that sweeps tracked temp files', () => {
+  it('forwards OMC_TEMP_CLEANUP into the worker environment; the runner passes it on to the foreground cleanup only', () => {
     vi.stubEnv('OMC_TEMP_CLEANUP', 'clean');
     expect(workerEnvironment()).toHaveProperty('OMC_TEMP_CLEANUP', 'clean');
     vi.stubEnv('OMC_TEMP_CLEANUP', 'track');

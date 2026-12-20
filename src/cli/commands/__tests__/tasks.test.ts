@@ -236,6 +236,36 @@ describe('tasksCommand gated tasks with a timer whose time has come', () => {
     expect(text).not.toContain('Past timer  blocked');
     expect(text).toContain('Future timer  blocked: timer');
   });
+
+  it('keeps the failed state of a timer in the past, and blocks only that one', async () => {
+    vi.stubEnv('OMC_GRAPH_WAITS', '1');
+    const sid = session();
+    const path = saveTimers(sid);
+    L.setGateStates(path, (gate) => (gate.until === past ? 'failed' : 'open'), env());
+
+    const text = (await run({ session: sid })).stdout;
+
+    expect(text).toContain('Past timer  blocked: timer (failed)');
+    expect(text).toContain('Future timer  blocked: timer');
+  });
+
+  it('shows a task whose timer has no readable time without a block, since the gate is not stored', async () => {
+    vi.stubEnv('OMC_GRAPH_WAITS', '1');
+    const sid = session();
+    L.recordListCall(
+      {
+        session_id: sid,
+        tool_name: LIST_TOOL,
+        tool_input: { items: [{ content: 'Bad timer', status: 'pending', gate: { type: 'timer', until: 'tomorrow' } }] },
+      },
+      env(),
+    );
+
+    const text = (await run({ session: sid })).stdout;
+
+    expect(text).toContain('Bad timer');
+    expect(text).not.toContain('Bad timer  blocked');
+  });
 });
 
 describe('tasksCommand edits of the main list (user edits)', () => {

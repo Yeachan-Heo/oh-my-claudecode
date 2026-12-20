@@ -553,8 +553,11 @@ describe('omc ultragoal start-next --basis (OMC_QUOTA_HORIZON=1)', () => {
       await ultragoalCommand(['create-goals', '--brief', 'brief', '--goal', 'First::first', '--goal', 'Second::second']);
       await writeHudCache(cwd);
       const basis = currentHorizon({ omcRoot: join(cwd, '.omc') })?.basis;
+      expect(basis).toMatch(/^[0-9a-f]{12}$/);
       await ultragoalCommand(['start-next', 'G002-second', `--basis=${basis}`]);
       expect(process.exitCode).toBe(0);
+      expect(captured.err.join('\n')).not.toMatch(/stale_basis/);
+      expect(existsSync(join(cwd, '.omc/ultragoal/horizon-recovery.json'))).toBe(false);
       const plan = JSON.parse(await readFile(join(cwd, '.omc/ultragoal/goals.json'), 'utf-8')) as { goals: Array<{ id: string; status: string }> };
       expect(plan.goals.find((goal) => goal.id === 'G002-second')?.status).toBe('in_progress');
     });
@@ -581,6 +584,20 @@ describe('omc ultragoal start-next --basis (OMC_QUOTA_HORIZON=1)', () => {
       await ultragoalCommand(['start-next', 'G002-second', '--basis', 'zly']);
       expect(process.exitCode).toBe(0);
       expect(existsSync(join(cwd, '.omc/ultragoal/horizon-recovery.json'))).toBe(false);
+    });
+  });
+
+  it.each([['--basis=zly'], ['--basis=']])('ignores %s without the switch and starts the goal', async (flag) => {
+    delete process.env.OMC_QUOTA_HORIZON;
+    await withTempCwd(async (cwd) => {
+      await ultragoalCommand(['create-goals', '--brief', 'brief', '--goal', 'First::first', '--goal', 'Second::second']);
+      await writeHudCache(cwd);
+      await ultragoalCommand(['start-next', 'G002-second', flag]);
+      expect(process.exitCode).toBe(0);
+      expect(captured.err.join('\n')).not.toMatch(/stale_basis/);
+      expect(existsSync(join(cwd, '.omc/ultragoal/horizon-recovery.json'))).toBe(false);
+      const plan = JSON.parse(await readFile(join(cwd, '.omc/ultragoal/goals.json'), 'utf-8')) as { goals: Array<{ id: string; status: string }> };
+      expect(plan.goals.find((goal) => goal.id === 'G002-second')?.status).toBe('in_progress');
     });
   });
 });

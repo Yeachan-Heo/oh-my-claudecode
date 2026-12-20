@@ -76,7 +76,8 @@ function runHook(command: string, cwd: string, env: Record<string, string>): num
   return result.status;
 }
 
-// The `if` rule of a Bash hook entry: `Bash(<pattern>)`, where each `*` matches any text and the rest is literal.
+// The `if` rule of a Bash hook entry: `Bash(<pattern>)`, where each `*` matches any text and the rest is literal. This is how this file
+// reads the rule, not Claude Code's own matcher, which is not in this repository; the rule strings themselves are pinned below.
 function matchesIf(rule: string, command: string): boolean {
   const match = /^Bash\((.*)\)$/.exec(rule);
   if (!match) return false;
@@ -113,6 +114,10 @@ describe('hooks.json delivery entries', () => {
     'cd ../other && gh pr merge 7 --squash',
   ])('start the hook for %s', (command) => {
     expect(DELIVERY_ENTRIES.some((hook) => hook.if !== undefined && matchesIf(hook.if, command))).toBe(true);
+  });
+
+  it('pins the two `if` rules of the delivery entries as hooks.json writes them', () => {
+    expect(DELIVERY_ENTRIES.map((hook) => hook.if).sort()).toEqual(['Bash(*gh *)', 'Bash(*git *)']);
   });
 
   it('gives each entry a timeout that covers the whole check budget of one hook call', () => {
@@ -298,6 +303,10 @@ describe('delivery check timeout in whole milliseconds', () => {
     expect(ms).toBeLessThanOrEqual(MAX_TIMEOUT_S * 1000);
   });
 
+  it('never gives 0 ms, which spawnSync reads as no timeout, for a value below half a millisecond', () => {
+    expect(deliveryCheckTimeoutMs({ OMC_DELIVERY_CHECK_TIMEOUT_S: '0.0004' })).toBe(1);
+  });
+
   it.each(['16.1', '2.01', '32.2'])('runs an accepting check when OMC_DELIVERY_CHECK_TIMEOUT_S=%s', (seconds) => {
     const repo = makeRepo();
     const { script } = recordingCheck('accepted');
@@ -323,10 +332,13 @@ describe('delivery check timeout in whole milliseconds', () => {
     expect(result.verdict).toBe('accepted');
   });
 
-  it('lets the hook accept a push with OMC_DELIVERY_CHECK_TIMEOUT_S=16.1', () => {
+  it('lets the hook run the check and accept a push with OMC_DELIVERY_CHECK_TIMEOUT_S=16.1', () => {
     const repo = makeRepo();
-    const { script } = recordingCheck('accepted');
+    const { script, record } = recordingCheck('accepted');
     expect(runHook('git push origin main', repo, { OMC_DELIVERY_CHECK_COMMAND: script, OMC_DELIVERY_CHECK_TIMEOUT_S: '16.1' })).toBe(0);
+    // Exit 0 also comes from a hook that skipped the check, so the record the check writes is the proof that it ran.
+    expect(existsSync(record)).toBe(true);
+    expect(JSON.parse(readFileSync(record, 'utf8')).cwd).toBe(repo);
   });
 });
 

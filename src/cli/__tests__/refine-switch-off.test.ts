@@ -55,6 +55,25 @@ describe('omc refine with the switch off', () => {
   });
 });
 
+describe('omc refine with the switch on', () => {
+  it('registers the refine command, so the parser takes it before the default action', async () => {
+    process.env.OMC_REFINE = '1';
+    vi.resetModules();
+    const { buildProgram } = await import('../index.js');
+    expect(buildProgram().commands.map((command) => command.name())).toContain('refine');
+  });
+});
+
+describe('other first words with the switch off', () => {
+  it('still reach the default action, which launches Claude with them', async () => {
+    process.argv = ['node', 'omc', 'the', 'auth', 'module'];
+    vi.resetModules();
+    const { buildProgram } = await import('../index.js');
+    await buildProgram().parseAsync(['the', 'auth', 'module'], { from: 'user' });
+    expect(launchCommandMock).toHaveBeenCalledWith(['the', 'auth', 'module']);
+  });
+});
+
 describe('refine phase references', () => {
   it.each(['phase-2.md', 'phase-4.md', 'phase-5.md'])('%s names the OMC_REFINE=1 requirement before the first command', (file) => {
     const text = readFileSync(join(process.cwd(), 'skills', 'refine', 'references', file), 'utf8');
