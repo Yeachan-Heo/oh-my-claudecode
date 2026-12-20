@@ -223,6 +223,7 @@ const launchMocks = vi.hoisted(() => ({
   ): Promise<WorkerLaunchProviderObservation> => 'dead'),
   isWorkerLaunchAttemptAccepted: vi.fn(async () => true),
   isWorkerLaunchAttemptCurrent: vi.fn(async () => true),
+  isWorkerLaunchRetirementPending: vi.fn(async () => false),
 }));
 
 const mergeMocks = vi.hoisted(() => ({
@@ -360,6 +361,7 @@ vi.mock('../worker-launch-ack.js', async (importOriginal) => {
     observeWorkerLaunchProvider: launchMocks.observeWorkerLaunchProvider,
     isWorkerLaunchAttemptAccepted: launchMocks.isWorkerLaunchAttemptAccepted,
     isWorkerLaunchAttemptCurrent: launchMocks.isWorkerLaunchAttemptCurrent,
+    isWorkerLaunchRetirementPending: launchMocks.isWorkerLaunchRetirementPending,
   };
 });
 
@@ -1123,6 +1125,8 @@ describe('runtime v2 startup inbox dispatch', () => {
     launchMocks.isWorkerLaunchAttemptAccepted.mockResolvedValue(true);
     launchMocks.isWorkerLaunchAttemptCurrent.mockReset();
     launchMocks.isWorkerLaunchAttemptCurrent.mockResolvedValue(true);
+    launchMocks.isWorkerLaunchRetirementPending.mockReset();
+    launchMocks.isWorkerLaunchRetirementPending.mockResolvedValue(false);
 
     mocks.createTeamSession.mockResolvedValue({
       sessionName: 'dispatch-session',
@@ -6289,6 +6293,50 @@ describe('runtime v2 startup inbox dispatch', () => {
         expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
         expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
         expect(existsSync(splitPath)).toBe(true);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('resumes a pending adopted-pane retirement before rejecting unknown liveness', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture, splitPath } = await commitRecoveryPaneThenRestart('adopted-retirement-retry');
+        await replaceCodexBinary(binaryPath);
+        let retirementPending = false;
+        launchMocks.isWorkerLaunchRetirementPending.mockImplementation(async () => retirementPending);
+        launchMocks.observeWorkerLaunchProvider.mockImplementation(async () => retirementPending ? 'unknown' : 'dead');
+        launchMocks.retireAndCleanupCurrentWorkerLaunchAttempt.mockImplementation(async (
+          _attempt: DurableWorkerLaunchAttempt,
+          _reason: string,
+          cleanup: () => Promise<boolean>,
+        ) => {
+          const cleaned = await cleanup();
+          retirementPending = !cleaned;
+          return cleaned;
+        });
+        mocks.killOwnedWorkerPane.mockRejectedValue(new Error('owned_pane_tmux_server_identity_unknown'));
+        const first = await executeRecovery(fixture);
+        expect(first).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+        expect(retirementPending).toBe(true);
+        expect(existsSync(splitPath)).toBe(true);
+
+        mocks.killOwnedWorkerPane.mockResolvedValue(undefined);
+        mocks.getWorkerLiveness.mockResolvedValue('dead');
+        const second = await executeRecovery(fixture);
+        expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+        expect(existsSync(splitPath)).toBe(false);
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'pending' });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(task.recovery_adoption).toBeUndefined();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
       } finally {
         vi.unstubAllEnvs();
       }

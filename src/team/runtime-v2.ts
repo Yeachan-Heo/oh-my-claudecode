@@ -322,6 +322,7 @@ import {
   discardWorkerLaunchFencedCapture,
   isWorkerLaunchAttemptCurrent,
   isWorkerLaunchAttemptAccepted,
+  isWorkerLaunchRetirementPending,
   isValidCurrentWorkerLaunchRecord,
   loadCurrentWorkerLaunchAttempt,
   loadWorkerLaunchAttempt,
@@ -3072,6 +3073,57 @@ async function refuseRecordedRecoveryPanes(
  * current launch, so it is stopped with that launch's fenced cleanup, the same cleanup a prior launch gets. The pane is
  * reported stopped only when that cleanup proves the provider gone; otherwise the marker stays and the retry is transient.
  */
+async function cleanupRefusedAdoptedRecoveryLaunchUnlocked(
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+  launch: WorkerLaunchAttempt,
+  ownership: WorkerPaneOwnership,
+  paneAttemptId: string,
+): Promise<boolean> {
+  const fence = paneTreeFence(ownership);
+  const cleaned = await retireAndCleanupCurrentWorkerLaunchAttempt(
+    launch,
+    "worker_binary_attestation_failed",
+    async () => {
+      try {
+        await fence.terminate();
+        await killOwnedWorkerPane(ownership);
+        return (await getOwnedWorkerLiveness(ownership)) === "dead";
+      } catch {
+        return false;
+      }
+    },
+    fence.read,
+  ).catch(() => false);
+  if (cleaned)
+    await clearRecoveryPaneSplit(input, recoveryId, paneAttemptId);
+  return cleaned;
+}
+
+async function cleanupRefusedAdoptedRecoveryLaunch(
+  instance: TeamInstanceBinding,
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+  launch: WorkerLaunchAttempt,
+  ownership: WorkerPaneOwnership,
+  paneAttemptId: string,
+): Promise<boolean> {
+  return withTeamInstanceLifecycleLock(
+    instance.cwd,
+    instance.team_name,
+    async () => {
+      await assertTeamInstanceUnderLock(instance);
+      return cleanupRefusedAdoptedRecoveryLaunchUnlocked(
+        input,
+        recoveryId,
+        launch,
+        ownership,
+        paneAttemptId,
+      );
+    },
+  );
+}
+
 async function refuseAdoptedRecoveryPane(
   instance: TeamInstanceBinding,
   input: RecoverDeadWorkerOwnerInput,
@@ -3103,29 +3155,58 @@ async function refuseAdoptedRecoveryPane(
         launch.context.pane_attempt_id !== paneAttemptId
       )
         return false;
-      const fence = paneTreeFence(ownership);
-      const cleaned = await retireAndCleanupCurrentWorkerLaunchAttempt(
+      return cleanupRefusedAdoptedRecoveryLaunchUnlocked(
+        input,
+        recoveryId,
         launch,
-        "worker_binary_attestation_failed",
-        async () => {
-          try {
-            await fence.terminate();
-            await killOwnedWorkerPane(ownership);
-            return (await getOwnedWorkerLiveness(ownership)) === "dead";
-          } catch {
-            return false;
-          }
-        },
-        fence.read,
-      ).catch(() => false);
-      if (cleaned)
-        await clearRecoveryPaneSplit(input, recoveryId, paneAttemptId);
-      return cleaned;
+        ownership,
+        paneAttemptId,
+      );
     },
   );
   if (!stopped) return "worker_cleanup_incomplete";
   pendingRecoveryPanes.delete(recoveryId);
   return recoveryDescriptorError(error);
+}
+
+async function resumeRefusedAdoptedPaneRetirement(
+  instance: TeamInstanceBinding,
+  input: RecoverDeadWorkerOwnerInput,
+  config: TeamConfig,
+  launch: WorkerLaunchAttempt,
+  recoveryId: string,
+  replacementGeneration: number,
+): Promise<boolean> {
+  const context = launch.context;
+  if (
+    !context ||
+    context.kind !== "recovery" ||
+    context.recovery_id !== recoveryId ||
+    context.replacement_generation !== replacementGeneration ||
+    !context.pane_attempt_id ||
+    !(await isWorkerLaunchRetirementPending(launch))
+  )
+    return false;
+  const configured = configuredPaneOwnership(config, {
+    pane_id: launch.pane_id,
+  });
+  const adopted = configured
+    ? null
+    : await adoptWorkerPaneOwnership(
+        workerPaneOwnershipInput(config, input.workerName, launch.pane_id),
+      );
+  const ownership = configured ?? (adopted?.ok ? adopted.ownership : null);
+  if (!ownership) return false;
+  const cleaned = await cleanupRefusedAdoptedRecoveryLaunch(
+    instance,
+    input,
+    recoveryId,
+    launch,
+    ownership,
+    context.pane_attempt_id,
+  );
+  if (cleaned) pendingRecoveryPanes.delete(recoveryId);
+  return cleaned;
 }
 
 async function buildRecoveryPaneContext(
@@ -5175,7 +5256,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 adopted.ownership,
               );
             }
-            const currentLiveness = await getWorkerExecutionLiveness(
+            let currentLiveness = await getWorkerExecutionLiveness(
               input.teamName,
               input.cwd,
               instance.instance_id,
@@ -5187,6 +5268,30 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 launch_descriptor: launchDescriptor,
               },
             );
+            if (
+              currentLiveness === "unknown" &&
+              (await resumeRefusedAdoptedPaneRetirement(
+                instance,
+                input,
+                config,
+                currentLaunch,
+                recoveryId,
+                attempt.replacement_generation,
+              ))
+            ) {
+              currentLiveness = await getWorkerExecutionLiveness(
+                input.teamName,
+                input.cwd,
+                instance.instance_id,
+                {
+                  name: input.workerName,
+                  pane_id: currentLaunch.pane_id,
+                  worker_cli: launchDescriptor.provider,
+                  launch_attempt_id: currentLaunch.attempt_id,
+                  launch_descriptor: launchDescriptor,
+                },
+              );
+            }
             if (currentLaunch.context?.kind === "recovery") {
               if (
                 currentLaunch.context.recovery_id !== recoveryId ||
@@ -5285,14 +5390,56 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           );
         }
 
-        committedReplacementLiveness = currentWorker
-          ? await getWorkerExecutionLiveness(
-              input.teamName,
-              input.cwd,
-              instance.instance_id,
-              currentWorker,
-            )
-          : "unknown";
+        if (currentWorker) {
+          committedReplacementLiveness = await getWorkerExecutionLiveness(
+            input.teamName,
+            input.cwd,
+            instance.instance_id,
+            currentWorker,
+          );
+          if (committedReplacementLiveness === "unknown" && currentWorker.pane_id) {
+            const launch =
+              (await loadCurrentWorkerLaunchAttempt({
+                cwd: input.cwd,
+                teamName: input.teamName,
+                instanceId: instance.instance_id,
+                workerName: input.workerName,
+                provider: launchDescriptor.provider,
+              })) ??
+              (currentWorker.launch_attempt_id
+                ? await loadWorkerLaunchAttempt({
+                    cwd: input.cwd,
+                    teamName: input.teamName,
+                    instanceId: instance.instance_id,
+                    workerName: input.workerName,
+                    paneId: currentWorker.pane_id,
+                    provider: launchDescriptor.provider,
+                    attemptId: currentWorker.launch_attempt_id,
+                    runtimeCliPath: resolveRuntimeCliPath(),
+                  })
+                : null);
+            if (
+              launch &&
+              (await resumeRefusedAdoptedPaneRetirement(
+                instance,
+                input,
+                config,
+                launch,
+                recoveryId,
+                attempt.replacement_generation,
+              ))
+            ) {
+              committedReplacementLiveness = await getWorkerExecutionLiveness(
+                input.teamName,
+                input.cwd,
+                instance.instance_id,
+                currentWorker,
+              );
+            }
+          }
+        } else {
+          committedReplacementLiveness = "unknown";
+        }
         return committedReplacementLiveness;
       },
       listOwnedInProgressTasks: async () =>

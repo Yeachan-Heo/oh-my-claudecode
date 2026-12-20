@@ -1375,6 +1375,18 @@ export async function retireAndCleanupCurrentWorkerLaunchAttempt(
   }
 }
 
+export async function isWorkerLaunchRetirementPending(
+  attempt: WorkerLaunchAttempt,
+): Promise<boolean> {
+  if (!isValidIdentity(attempt)) return false;
+  try {
+    return await readWorkerLaunchRetirementState(attempt) === 'valid'
+      && await readWorkerLaunchRetirementCleanupState(attempt) === 'absent';
+  } catch {
+    return false;
+  }
+}
+
 type WorkerLaunchRetirementCleanupState = 'absent' | 'valid' | 'invalid';
 
 type WorkerLaunchRetirementState = 'absent' | 'valid' | 'invalid';
