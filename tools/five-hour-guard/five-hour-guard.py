@@ -1820,10 +1820,43 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             if all(index in expanded or not is_nested(token) for index, token in enumerate(outer)):
                 return outer + words
 
+    def source_candidates(text, depth):
+        """The files of the guard that a `source` or `.` operand may run, with the hook cwd unknown as in source_hits."""
+        try:
+            try:
+                found = command_tokens(text, depth > 0)
+            except LocaleQuote as e:
+                found = command_tokens(e.decoded, depth > 0)
+        except ScanIncomplete:
+            return []
+        simple, words = [], []
+        for token in found or []:
+            if is_operator(token):
+                if '<' not in token and '>' not in token:
+                    simple.append(words)
+                    words = []
+            words.append(token)
+        simple.append(words)
+        hits = []
+        for words in simple:
+            index = source_operand_index(words, command_word(words), redirect_words(words))
+            if index is not None:
+                hits.extend(source_hits(words[index], None))
+            for token in words:
+                if depth < 2 and re.search(r'[ \t\n]', token) and not is_operator(token):
+                    hits.extend(source_candidates(token, depth + 1))
+        return list(dict.fromkeys(hits))
+
     tokens = collect(command, 0, MAX_COMMAND_WORDS)
     # Spend the recovery budget on explicit paths before speculative PATH joins.
     if len(recovered) >= MAX_COMMAND_PROGRAMS:
         return
+    for path in source_candidates(command, 0):
+        if path not in recovered:
+            recovered.add(path)
+            yield OTHER_PROGRAM, path
+            if len(recovered) >= MAX_COMMAND_PROGRAMS:
+                return
     assigned = {}
     for name, values in (env or {}).items():
         if not isinstance(name, str):
