@@ -3994,7 +3994,8 @@ export function isExactRecoverySidecar(
   // transition after adoption (+1 each) move it further while the owner stays.
   if (
     task.owner !== input.workerName ||
-    task.version < sidecar.old_task_version + 2
+    (typeof task.version === "number" &&
+      task.version < sidecar.old_task_version + 2)
   )
     return false;
   if (task.status === "in_progress")
