@@ -201,10 +201,45 @@ describe('errorSeriesKey', () => {
     expect(exit(escapedArrayGlob)).toBe(exit(escapedArrayGlob.replace('test -f', 'test  -f')));
     const quotedParenGlob = 'a=(@(")")); test -f /__omc_missing__';
     expect(exit(quotedParenGlob)).toBe(exit(quotedParenGlob.replace('test -f', 'test  -f')));
+    const singleQuotedParenGlob = "a=(@(')  x')); test -f /__omc_missing__";
+    expect(exit(singleQuotedParenGlob)).not.toBe(exit(singleQuotedParenGlob.replace(')  x', ') x')));
+    expect(exit(singleQuotedParenGlob)).toBe(exit(singleQuotedParenGlob.replace('test -f', 'test  -f')));
+    const doubleQuotedEscapedGlob = String.raw`a=(@(")\"  x")); test -f /__omc_missing__`;
+    expect(exit(doubleQuotedEscapedGlob)).not.toBe(exit(doubleQuotedEscapedGlob.replace('  x', ' x')));
+    expect(exit(doubleQuotedEscapedGlob)).toBe(exit(doubleQuotedEscapedGlob.replace('test -f', 'test  -f')));
+    const doubleQuotedBackslashGlob = String.raw`a=(@("x)  \\")); test -f /__omc_missing__`;
+    expect(exit(doubleQuotedBackslashGlob)).not.toBe(exit(doubleQuotedBackslashGlob.replace('x)  ', 'x) ')));
+    expect(exit(doubleQuotedBackslashGlob)).toBe(exit(doubleQuotedBackslashGlob.replace('test -f', 'test  -f')));
     // Spaces in Bash regex operands are data.
     const regex = "[[ 'a  b' =~ (a  b) ]] && echo matched || false";
     expect(exit(regex)).not.toBe(exit(regex.replace('(a  b)', '(a b)')));
     expect(exit(regex)).toBe(exit(regex.replace('=~ (', '=~   (')));
+  });
+
+  it('preserves quoted regex operands and closes at conditional boundaries', () => {
+    const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
+    // Single-quoted regex operands keep literal `]]`, escaped-looking text and whitespace.
+    const singleQuotedRegex = `[[ 'a  b' =~ 'x]]  y' ]] && echo matched || false`;
+    expect(exit(singleQuotedRegex)).not.toBe(exit(singleQuotedRegex.replace('x]]  y', 'x]] y')));
+    expect(exit(singleQuotedRegex)).toBe(exit(singleQuotedRegex.replace(']] && echo matched || false', ']]   &&   echo matched ||   false')));
+    // Double-quoted regex operands keep escaped quotes, literal `]]` and whitespace.
+    const doubleQuotedRegex = String.raw`[[ 'a  b' =~ "x\"q]]  y" ]] && echo matched || false`;
+    expect(exit(doubleQuotedRegex)).not.toBe(exit(doubleQuotedRegex.replace(']]  y', ']] y')));
+    expect(exit(doubleQuotedRegex)).toBe(exit(doubleQuotedRegex.replace(']] && echo matched || false', ']]   &&   echo matched ||   false')));
+    // A literal `=~` argument to echo is not a conditional regex operator.
+    const echoRegexArg = 'echo =~; test -f /__omc_missing_one__';
+    expect(exit(echoRegexArg)).not.toBe(exit('echo =~; test -f /__omc_missing_two__'));
+    expect(exit(echoRegexArg)).toBe(exit('echo =~;   test -f /__omc_missing_one__'));
+    // Escaped trailing blanks are regex data, not syntactic padding.
+    const escapedSpaceRegex = String.raw`echo banner; [[ 'a ' =~ a\  ]] && echo matched; false`;
+    const escapedTabRegex = `echo banner; [[ 'a ' =~ a\\\t ]] && echo matched; false`;
+    expect(exit(escapedSpaceRegex)).not.toBe(exit(escapedTabRegex));
+    expect(exit(escapedSpaceRegex)).toBe(exit(escapedSpaceRegex.replace('; false', ';   false')));
+    // A regex operand ends before the next conditional expression.
+    const conditionalAnd = '[[ abc =~ a && -f /__omc_missing__ ]]';
+    expect(exit(conditionalAnd)).toBe(exit(conditionalAnd.replace('&& -f', '&&   -f')));
+    const conditionalOr = '[[ abc =~ a || -f /__omc_missing__ ]]';
+    expect(exit(conditionalOr)).toBe(exit(conditionalOr.replace('|| -f', '||   -f')));
   });
 
   it('handles case pattern alternatives and newlines after in', () => {

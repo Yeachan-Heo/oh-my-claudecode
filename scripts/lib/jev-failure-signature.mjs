@@ -47,6 +47,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
   const arrayAssignmentOpens = new Map();
   const casePatternOpens = new Set();
   const caseArmClosers = new Set();
+  const regexOperatorPositions = new Set();
   if (shell === 'PowerShell') {
     try {
       for (const segment of tokenizePowerShell(command)) {
@@ -71,6 +72,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       const commandPrefixWords = new Set(['if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', 'time', '{']);
       const scanList = (list, toCommand) => {
         const cases = [];
+        let conditionalDepth = 0;
         let atCommandStart = true;
         let prevEnd = -1;
         for (const token of list) {
@@ -81,7 +83,13 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           const open = cases[cases.length - 1];
           if (token.type === 'word') {
             const lit = literalWord(token);
-            if (open?.phase === 'subject') {
+            if (lit === ']]' && conditionalDepth > 0) {
+              conditionalDepth--;
+              atCommandStart = false;
+            } else if (lit === '=~' && conditionalDepth > 0) {
+              regexOperatorPositions.add(startAbs);
+              atCommandStart = false;
+            } else if (open?.phase === 'subject') {
               open.phase = 'await-in';
               atCommandStart = false;
             } else if (open?.phase === 'await-in') {
@@ -95,6 +103,9 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
               atCommandStart = false;
             } else if (atCommandStart && lit === 'esac') {
               cases.pop();
+              atCommandStart = false;
+            } else if (atCommandStart && lit === '[[') {
+              conditionalDepth++;
               atCommandStart = false;
             } else if (atCommandStart && lit && commandPrefixWords.has(lit)) {
               atCommandStart = true;
@@ -174,6 +185,18 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       // Unreadable shell text is still normalized as plain words.
     }
   }
+  const trimRegexPadding = (text) => {
+    let start = 0;
+    let end = text.length;
+    while (start < end && (text[start] === ' ' || text[start] === '\t')) start++;
+    while (end > start && (text[end - 1] === ' ' || text[end - 1] === '\t')) {
+      let backslashes = 0;
+      for (let k = end - 2; k >= start && text[k] === '\\'; k--) backslashes++;
+      if (backslashes % 2 === 1) break; // an escaped blank is regex data, not padding
+      end--;
+    }
+    return text.slice(start, end);
+  };
   let out = '';
   let pendingSpace = false;
   let wordStart = true; // whether the next character begins a new shell word
@@ -250,13 +273,22 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       continue;
     }
     if (top.quote === 'regex') {
-      if (ch === ']' && command[i + 1] === ']' && !top.regexQuote) {
-        out += (top.buf ?? '').replace(/^[ \t]+|[ \t]+$/g, '');
-        out += ']]';
-        i++;
+      const regexBoundary = !top.regexQuote && (
+        (ch === ']' && command[i + 1] === ']')
+        || (ch === '&' && command[i + 1] === '&')
+        || (ch === '|' && command[i + 1] === '|')
+      );
+      if (regexBoundary) {
+        out += trimRegexPadding(top.buf ?? '');
         stack.pop();
-        wordStart = false;
-        afterListOperator = false;
+        if (ch === ']') {
+          out += ']]';
+          i++;
+          wordStart = false;
+          afterListOperator = false;
+        } else {
+          i--; // process the conditional operator in the enclosing context
+        }
       } else if (top.regexQuote === 'single') {
         top.buf += ch;
         if (ch === "'") top.regexQuote = null;
@@ -565,7 +597,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       out += ch; // an unescaped CR in Bash is word data, not a line break
       wordStart = false;
       afterListOperator = false;
-    } else if (shell === 'Bash' && ch === '=' && command[i + 1] === '~') {
+    } else if (shell === 'Bash' && ch === '=' && command[i + 1] === '~' && regexOperatorPositions.has(i)) {
       flushSpace();
       out += '=~';
       i++;
