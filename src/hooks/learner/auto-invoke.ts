@@ -199,10 +199,18 @@ export function getInvocationStats(state: AutoInvokeState): {
   };
 }
 
+// The session id names the history file, so only plain id characters may reach a path.
+const SAFE_SESSION_ID = /^[a-zA-Z0-9_-]{1,128}$/;
+
 /**
  * Save invocation history to disk for analytics
  */
 export function saveInvocationHistory(state: AutoInvokeState): Promise<void> {
+  if (!SAFE_SESSION_ID.test(state.sessionId)) {
+    console.error('[auto-invoke] Refusing to save invocation history: unsafe session id');
+    return Promise.resolve();
+  }
+
   const historyDir = getGlobalOmcStatePath('analytics', 'invocations');
   const historyFile = path.join(historyDir, `${state.sessionId}.json`);
 
@@ -233,6 +241,10 @@ function invocationHistoryDirs(): string[] {
  * Load invocation history from disk
  */
 export function loadInvocationHistory(sessionId: string): AutoInvokeState | null {
+  if (!SAFE_SESSION_ID.test(sessionId)) {
+    return null;
+  }
+
   const historyFileCandidates = invocationHistoryDirs().map((dir) => path.join(dir, `${sessionId}.json`));
 
   try {
@@ -290,12 +302,22 @@ export function getAggregatedStats(): {
     const files = [...sessionFiles.values()];
     const allInvocations: InvocationRecord[] = [];
     const skillStats = new Map<string, { name: string; total: number; successful: number }>();
+    let validSessions = 0;
 
     for (const file of files) {
-      const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
-      allInvocations.push(...data.invocations);
+      let invocations: InvocationRecord[];
+      try {
+        const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
+        if (!Array.isArray(data?.invocations)) continue;
+        invocations = data.invocations;
+      } catch (error) {
+        console.error('[auto-invoke] Skipping unreadable invocation history:', error);
+        continue;
+      }
+      validSessions++;
+      allInvocations.push(...invocations);
 
-      for (const inv of data.invocations as InvocationRecord[]) {
+      for (const inv of invocations) {
         const existing = skillStats.get(inv.skillId) || { name: inv.skillName, total: 0, successful: 0 };
         existing.total++;
         if (inv.wasSuccessful === true) {
@@ -319,7 +341,7 @@ export function getAggregatedStats(): {
       .slice(0, 10);
 
     return {
-      totalSessions: files.length,
+      totalSessions: validSessions,
       totalInvocations: allInvocations.length,
       successRate: withKnownStatus > 0 ? (successful / withKnownStatus) * 100 : 0,
       topSkills,
