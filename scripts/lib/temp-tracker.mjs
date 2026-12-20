@@ -78,7 +78,6 @@ export function classifyTempFile(filePath, { tmpRoot = tmpdir(), scratchpadDir, 
     if (!stat.isFile()) return null;
     const path = realpathSync(filePath);
     const root = realpathSync(tmpRoot);
-    if (!isInside(root, path)) return null;
     if (relative(root, path).split(sep).some((segment) => segment.startsWith('claude-'))) return null;
     if (scratchpadDir && isInside(realpathOr(scratchpadDir), path)) return null;
     if (projectDir && isInside(realpathOr(projectDir), path)) return null;

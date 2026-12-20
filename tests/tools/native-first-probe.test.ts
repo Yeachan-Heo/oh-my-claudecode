@@ -107,6 +107,19 @@ describe('native-first-probe.sh', () => {
     expect(result.runs).toBe(0);
   });
 
+  it('reads the skill list, not the init text: a cwd or a slash command that names it is not a listing', () => {
+    const cwdOnly = JSON.stringify({ type: 'system', subtype: 'init', cwd: '/work/native-first-test', skills: ['security-review'] }) + '\n';
+    const commandOnly = JSON.stringify({ type: 'system', subtype: 'init', skills: [], slash_commands: ['oh-my-claudecode:native-first'] }) + '\n';
+    for (const stream of [cwdOnly, commandOnly]) {
+      const result = probe({ stream });
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain('native-first is not in the session');
+      expect(result.stdout).not.toContain('verdict:');
+      expect(result.runs).toBe(1);
+    }
+  });
+
   it('stops after run 1 when native-first is not in the session skill list', () => {
     const result = probe({ stream: init(['security-review']) });
 

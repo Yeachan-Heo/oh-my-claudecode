@@ -288,6 +288,22 @@ describe('applyTools and restoreTools', () => {
     });
   });
 
+  it('writes no deny rule when the ownership state cannot be written, so no rule is left unowned', () => {
+    withTempDir((repo) => {
+      // A file where the state directory belongs makes the state write fail.
+      mkdirSync(join(repo, '.omc'), { recursive: true });
+      writeFileSync(join(repo, '.omc', 'state'), 'not a directory');
+      mkdirSync(join(repo, '.claude'), { recursive: true });
+      const settingsPath = join(repo, '.claude', 'settings.local.json');
+      const before = '{"permissions":{"deny":["WebFetch"]}}\n';
+      writeFileSync(settingsPath, before);
+
+      const result = applyTools(repo, ['NotebookEdit']);
+      expect(result.ok).toBe(false);
+      expect(readFileSync(settingsPath, 'utf8')).toBe(before);
+    });
+  });
+
   it('applies nothing when there is nothing new to add', () => {
     withTempDir((repo) => {
       expect(applyTools(repo, [])).toMatchObject({ ok: true, added: [] });
