@@ -7,13 +7,16 @@ import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { buildAllTools, buildListToolsResponse } from '../tool-registry.js';
+import { buildAllTools, buildListToolsResponse, type ToolDef } from '../tool-registry.js';
 import { optInInstructions } from '../../tools/opt-in-tools.js';
 import { TOOL_CATEGORIES } from '../../constants/index.js';
 import { OPT_IN_GROUPS } from '../../../scripts/lib/tool-groups.mjs';
 
 const PROJECT_ROOT = join(import.meta.dirname, '../../..');
 const ALL_GROUPS = OPT_IN_GROUPS.join(',');
+
+/** A registered tool of the given category: the index reads only the name and the category. */
+const tool = (name: string, category: string): ToolDef => ({ name, category }) as unknown as ToolDef;
 
 // Registry names before OMC_ENABLE_TOOLS existed: the default surface must not change.
 const BASELINE_REGISTRY_NAMES: string[] = [
@@ -113,7 +116,7 @@ describe('default registry', () => {
   });
 
   it('keeps the default ListTools payload free of instructions', () => {
-    expect(optInInstructions({})).toBeUndefined();
+    expect(optInInstructions([], {})).toBeUndefined();
   });
 });
 
@@ -148,20 +151,40 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   });
 
   it('keeps the server instructions within 1000 bytes with every group enabled', () => {
-    const instructions = optInInstructions({ OMC_ENABLE_TOOLS: ALL_GROUPS });
+    const env = { OMC_ENABLE_TOOLS: ALL_GROUPS };
+    const instructions = optInInstructions(buildAllTools(env), env);
     expect(instructions).toBeDefined();
     expect(Buffer.byteLength(instructions ?? '')).toBeLessThanOrEqual(1000);
   });
 
-  it('gives one instruction line per enabled group', () => {
-    const lines = (optInInstructions({ OMC_ENABLE_TOOLS: 'sqlite,mermaid' }) ?? '').split('\n');
-    expect(lines).toHaveLength(2);
-    expect(lines[0]).toContain('sqlite');
-    expect(lines[1]).toContain('mermaid');
+  it('adds at most 40 bytes of instructions per opt-in group, from the registered tools', () => {
+    const env = { OMC_ENABLE_TOOLS: ALL_GROUPS };
+    const tools = buildAllTools(env);
+    const full = Buffer.byteLength(optInInstructions(tools, env) ?? '');
+    for (const group of OPT_IN_GROUPS) {
+      const without = { OMC_ENABLE_TOOLS: OPT_IN_GROUPS.filter((name) => name !== group).join(',') };
+      expect(full - Buffer.byteLength(optInInstructions(tools, without) ?? ''), group).toBeLessThanOrEqual(40);
+    }
   });
 
-  it('leaves a group that is disabled out of the instructions', () => {
-    expect(optInInstructions({ OMC_ENABLE_TOOLS: 'sqlite', OMC_DISABLE_TOOLS: 'sqlite' })).toBeUndefined();
+  it('writes the enabled groups as one index line, in OPT_IN_GROUPS order', () => {
+    expect(optInInstructions([], { OMC_ENABLE_TOOLS: 'mermaid,sqlite' })).toBe(
+      "Opt-in tools: sqlite; mermaid. Each tool's description says when to use it.",
+    );
+  });
+
+  it('names the registered tools of each enabled group in the index', () => {
+    const tools = [tool('sqlite_read', 'sqlite'), tool('render_mermaid', 'mermaid'), tool('ssh_exec', 'ssh')];
+    expect(optInInstructions(tools, { OMC_ENABLE_TOOLS: 'sqlite,mermaid' })).toBe(
+      "Opt-in tools: sqlite (sqlite_read); mermaid (render_mermaid). Each tool's description says when to use it.",
+    );
+  });
+
+  it('leaves a group that is disabled out of the index', () => {
+    const tools = [tool('sqlite_read', 'sqlite'), tool('render_mermaid', 'mermaid')];
+    expect(
+      optInInstructions(tools, { OMC_ENABLE_TOOLS: 'sqlite,mermaid', OMC_DISABLE_TOOLS: 'sqlite' }),
+    ).toBe("Opt-in tools: mermaid (render_mermaid). Each tool's description says when to use it.");
   });
 });
 
