@@ -214,6 +214,14 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
+  it('writes the header into an existing empty file', () => {
+    const out = join(root, 'empty.csv');
+    writeFileSync(out, '');
+    const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
   it('appends the next day without repeating the header', () => {
     const out = join(root, 'first.csv');
     const result = runCollector(okDir, ['--out', out, '--date', '2026-12-17']);
