@@ -312,6 +312,71 @@ describe('standup skill: room protocol', () => {
     expect(existsSync(lock)).toBe(false);
   }, 30_000);
 
+  it('waits for an in-progress stale-lock takeover before acquiring the room lock', async () => {
+    const { repo } = makeWorktreeRepo();
+    openRoom(repo);
+    const lock = `${roomPath(repo)}.lock`;
+    const takeover = `${lock}.takeover`;
+    mkdirSync(takeover);
+    const child = spawn(process.execPath, [STANDUP, 'post', '--agent', 'waiting', '--message', 'written after takeover'], {
+      cwd: repo,
+      env: childEnv({}),
+      stdio: 'ignore',
+    });
+    const closed = new Promise<number>((resolve, reject) => {
+      child.on('error', reject);
+      child.on('close', (code) => resolve(code ?? -1));
+    });
+    const early = await Promise.race([
+      closed.then((code) => `exit ${code}`),
+      new Promise<string>((resolve) => setTimeout(() => resolve('running'), 1000)),
+    ]);
+    expect(early).toBe('running');
+    expect(existsSync(lock)).toBe(false);
+    rmSync(takeover, { recursive: true, force: true });
+    expect(await closed).toBe(0);
+    expect(readFileSync(roomPath(repo), 'utf8')).toContain('written after takeover');
+  }, 15_000);
+
+  it('reads the transcript in order and filters it with --since and --tail across interleaved agents', () => {
+    const { repo } = makeWorktreeRepo();
+    openRoom(repo);
+    const turns = [
+      ['a', 'm1'],
+      ['b', 'm2'],
+      ['a', 'm3'],
+      ['b', 'm4'],
+      ['a', 'm5'],
+    ] as const;
+    for (const [agent, message] of turns) {
+      const posted = standup(repo, ['post', '--agent', agent, '--message', message]);
+      expect(posted.status, posted.stderr).toBe(0);
+    }
+
+    const all = standup(repo, ['read']);
+    expect(all.status, all.stderr).toBe(0);
+    expect(all.stdout.match(/^### /gm)).toHaveLength(5);
+    expect(all.stdout.indexOf('m1')).toBeLessThan(all.stdout.indexOf('m2'));
+    expect(all.stdout.indexOf('m2')).toBeLessThan(all.stdout.indexOf('m3'));
+    expect(all.stdout.indexOf('m4')).toBeLessThan(all.stdout.indexOf('m5'));
+
+    const sinceB = standup(repo, ['read', '--since', 'b']);
+    expect(sinceB.status, sinceB.stderr).toBe(0);
+    expect(sinceB.stdout.match(/^### /gm)).toHaveLength(1);
+    expect(sinceB.stdout).toContain('### a — ');
+    expect(sinceB.stdout).toContain('m5');
+    expect(sinceB.stdout).not.toContain('m4');
+
+    const tail = standup(repo, ['read', '--tail', '2']);
+    expect(tail.status, tail.stderr).toBe(0);
+    expect(tail.stdout.match(/^### /gm)).toHaveLength(2);
+    expect(tail.stdout).toContain('### b — ');
+    expect(tail.stdout).toContain('m4');
+    expect(tail.stdout).toContain('### a — ');
+    expect(tail.stdout).toContain('m5');
+    expect(tail.stdout).not.toContain('m3');
+  });
+
   it('exits 3 and leaves the room untouched when a fresh lock outlasts the wait time', () => {
     const { repo } = makeWorktreeRepo();
     openRoom(repo);

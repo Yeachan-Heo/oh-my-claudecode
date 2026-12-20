@@ -10,8 +10,9 @@
  *     worktree of one repository and outside the working tree; OMC_STANDUP_FILE
  *     overrides it.
  *   - a lock directory is taken over only when its mtime is older than
- *     OMC_STANDUP_LOCK_STALE_MS (default 30000); the stale directory is moved aside
- *     by rename before a new lock is created.
+ *     OMC_STANDUP_LOCK_STALE_MS (default 30000); reclamation and normal acquisition
+ *     coordinate through a takeover directory and a per-holder owner token so a
+ *     fresh lock is never removed.
  *   - prs prints a warning and an empty list when gh is unavailable.
  *   - the watch command is removed; agents are brought in per round instead.
  *   - summation sets status: agreed, and later post, join, agree and summation
@@ -143,19 +144,86 @@ function sleep(ms) {
 }
 
 // ---------------------------------------------------------------------- lock
-// mkdir is the atomic primitive. A lock directory older than LOCK_STALE_MS is
-// removed by the one process that holds the takeover directory (see takeOverStaleLock).
+// mkdir is the atomic primitive. A lock directory holds an owner token so a release or
+// backoff removes only its own lock. A lock older than LOCK_STALE_MS is removed by the
+// one process that holds the takeover directory (see takeOverStaleLock); ordinary
+// acquisition waits for takeovers and verifies ownership after mkdir.
+const LOCK_OWNER = "owner";
+
+function lockOwnerPath(lock) {
+  return join(lock, LOCK_OWNER);
+}
+
+function newLockToken() {
+  return `${process.pid}-${Date.now()}-${randomBytes(8).toString("hex")}`;
+}
+
+// Removes the lock directory only when its owner record is ours, so a stale reclamation
+// that already replaced it can never make this process delete another writer's lock.
+async function releaseLock(lock, token) {
+  try {
+    if ((await readFile(lockOwnerPath(lock), "utf8")) !== token) return;
+    await unlink(lockOwnerPath(lock));
+  } catch {
+    return;
+  }
+  await rmdir(lock).catch(() => {});
+}
+
+// True while another process is taking a stale lock over. A takeover directory older than
+// the stale threshold belongs to a process that died inside it: clear it and retry.
+async function takeoverInProgress(lock) {
+  const takeover = `${lock}.takeover`;
+  const ageMs = await ageOf(takeover);
+  if (ageMs === null) return false;
+  if (ageMs < LOCK_STALE_MS) return true;
+  await rmdir(takeover).catch(() => {});
+  return (await ageOf(takeover)) !== null;
+}
+
 async function acquireLock(lock) {
   const deadline = Date.now() + LOCK_WAIT_MS;
+  const token = newLockToken();
   for (;;) {
+    if (await takeoverInProgress(lock)) {
+      if (Date.now() >= deadline) return null;
+      await sleep(LOCK_RETRY_MS);
+      continue;
+    }
+    let created = false;
     try {
       await mkdir(lock);
-      return true;
+      created = true;
     } catch (err) {
       if (err.code !== "EEXIST") throw err;
     }
+    if (created) {
+      try {
+        await writeFile(lockOwnerPath(lock), token, { flag: "wx" });
+      } catch {
+        if (Date.now() >= deadline) return null;
+        await sleep(LOCK_RETRY_MS);
+        continue;
+      }
+      // The takeover check before mkdir is not atomic with it: a reaper may start in between
+      // and reclaim this lock. Wait for it and confirm we still own the directory before entering.
+      if (await takeoverInProgress(lock)) {
+        await releaseLock(lock, token);
+        if (Date.now() >= deadline) return null;
+        await sleep(LOCK_RETRY_MS);
+        continue;
+      }
+      const owner = await readFile(lockOwnerPath(lock), "utf8").catch(() => null);
+      if (owner !== token) {
+        await releaseLock(lock, token);
+        if (Date.now() >= deadline) return null;
+        await sleep(LOCK_RETRY_MS);
+        continue;
+      }
+      return token;
+    }
     if (!(await takeOverStaleLock(lock))) {
-      if (Date.now() >= deadline) return false;
+      if (Date.now() >= deadline) return null;
       await sleep(LOCK_RETRY_MS);
     }
   }
@@ -173,8 +241,8 @@ async function ageOf(path) {
 // Returns true when the lock vanished or was removed, so acquisition may retry at once. Returns false when the lock is fresh,
 // or another process is taking a stale lock over, and must be waited for.
 // The takeover runs under a second directory, `<lock>.takeover`, which only one process can create at a time. The holder of
-// it checks the lock's age itself and removes the lock only while it is still stale, so a fresh lock is never moved, and two
-// processes never take the same stale lock. The lock is an empty directory, so rmdir refuses to remove one that is being written.
+// it checks the lock's age itself and removes the lock only while it is still stale, and ordinary acquisition backs off
+// while a takeover exists, so a fresh lock is never removed and two processes never take the same stale lock.
 async function takeOverStaleLock(lock) {
   const takeover = `${lock}.takeover`;
   try {
@@ -190,10 +258,13 @@ async function takeOverStaleLock(lock) {
     const ageMs = await ageOf(lock);
     if (ageMs === null) return true;
     if (ageMs < LOCK_STALE_MS) return false;
+    await unlink(lockOwnerPath(lock)).catch((err) => {
+      if (err.code !== "ENOENT") throw err;
+    });
     await rmdir(lock);
     return true;
   } catch (err) {
-    // Gone meanwhile: retry at once. Written to meanwhile (not empty): a live holder, so wait.
+    // Gone meanwhile: retry at once. Refused because a live writer added files meanwhile: wait.
     return err.code === "ENOENT";
   } finally {
     await rmdir(takeover).catch(() => {});
@@ -202,13 +273,14 @@ async function takeOverStaleLock(lock) {
 
 async function withLock(file, fn) {
   const lock = `${file}.lock`;
-  if (!(await acquireLock(lock))) {
+  const token = await acquireLock(lock);
+  if (token === null) {
     throw new StandupError(`room is locked by another writer (${lock}); retry later`, 3);
   }
   try {
     return await fn();
   } finally {
-    await rmdir(lock).catch(() => {});
+    await releaseLock(lock, token);
   }
 }
 
