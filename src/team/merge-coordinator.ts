@@ -93,15 +93,16 @@ export interface MergeResult {
 }
 
 /**
- * Conflicting path in one `git merge-tree --write-tree` CONFLICT line. Each
+ * Conflicting paths in one `git merge-tree --write-tree` CONFLICT line. Each
  * conflict kind words the path differently; content and add/add conflicts
- * use "Merge conflict in <path>".
+ * use "Merge conflict in <path>". A pattern captures every path left in the tree.
  */
 const CONFLICT_PATH_RES = [
   /^CONFLICT \([^)]*\): Merge conflict in (.+)$/,
   /^CONFLICT \(modify\/delete\): (.+?) deleted in /,
   /^CONFLICT \(file\/directory\): directory in the way of (.+?) from /,
-  /^CONFLICT \(rename\/delete\): (.+?) renamed to /,
+  /^CONFLICT \(rename\/delete\): .+? renamed to (.+?) in /,
+  /^CONFLICT \(rename\/rename\): .+? renamed to (.+?) in .+? and to (.+?) in /,
 ];
 
 /**
@@ -136,7 +137,11 @@ export function checkMergeConflicts(
       for (const line of lines) {
         const match = CONFLICT_PATH_RES.map((re) => line.match(re)).find((m) => m);
         if (match) {
-          conflicts.push(match[1].trim());
+          conflicts.push(...match.slice(1).map((path) => path.trim()));
+        } else {
+          // Conflict kinds without a pattern keep the previous parse.
+          const legacy = line.match(/^CONFLICT\s.*?:\s+.*?\s+in\s+(.+)$/);
+          if (legacy) conflicts.push(legacy[1].trim());
         }
       }
       return conflicts.length > 0 ? conflicts : ['(merge-tree reported conflicts)'];
@@ -228,6 +233,19 @@ export function mergeWorkerBranch(
       } catch {
         return undefined;
       }
+    }
+
+    // A merge the user has in progress is not ours: refuse rather than let the abort below discard it.
+    let userMergeInProgress = true;
+    try {
+      execFileSync('git', ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], {
+        cwd: repoRoot, stdio: 'pipe', windowsHide: true
+      });
+    } catch {
+      userMergeInProgress = false;
+    }
+    if (userMergeInProgress) {
+      throw new Error('A merge is already in progress: conclude or abort it before merging');
     }
 
     // Attempt merge
