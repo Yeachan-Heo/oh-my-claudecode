@@ -154,18 +154,32 @@ export function claimFile({ stateDir, filePath, agentId, sessionId, tool, env = 
 export function releaseOwnerClaims({ stateDir, agentId, sessionId }) {
   const dir = join(stateDir, CLAIMS_DIR);
   if (!existsSync(dir)) return 0;
+  const owner = { agent_id: agentId, session_id: sessionId };
   let removed = 0;
   for (const name of readdirSync(dir)) {
     if (!name.endsWith('.json')) continue;
     const recordPath = join(dir, name);
+    // Most records belong to other owners: they are read without the lock, and only this owner's records are locked.
+    const candidate = readClaim(recordPath);
+    if (!candidate || !sameOwner(candidate.owner, owner)) continue;
     removed += withClaimLock(recordPath, DEFAULT_WAIT_MS, () => {
       const current = readClaim(recordPath);
-      if (!current || current.owner.agent_id !== agentId || current.owner.session_id !== sessionId) return 0;
+      if (!current || !sameOwner(current.owner, owner)) return 0;
       unlinkSync(recordPath);
       return 1;
     }) ?? 0;
   }
   return removed;
+}
+
+/** Undo the claim of one owner on one file, for a call that is denied after it took the claim (a later target is held). */
+export function unclaimFile({ stateDir, filePath, agentId, sessionId }) {
+  const recordPath = fileClaimPath(stateDir, filePath);
+  const owner = { agent_id: agentId, session_id: sessionId ?? null };
+  withClaimLock(recordPath, DEFAULT_WAIT_MS, () => {
+    const current = readClaim(recordPath);
+    if (current && sameOwner(current.owner, owner)) unlinkSync(recordPath);
+  });
 }
 
 /**

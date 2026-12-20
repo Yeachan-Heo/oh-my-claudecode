@@ -43,7 +43,7 @@ import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteB
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
-import { claimFile, fileLocksOn } from './lib/file-edit-claims.mjs';
+import { claimFile, fileLocksOn, unclaimFile } from './lib/file-edit-claims.mjs';
 import { absoluteWriteTargets, bashWriteRels, isGuardedSource, isTddSkill, isTddStatePath, readTddRules, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
@@ -3284,11 +3284,14 @@ async function recordAgentFileOwnership(directory, agentId, target, sessionId) {
   } catch { /* the claim record is the gate; the tracker entry is best-effort */ }
 }
 
-// The files a call writes: the target of a write tool, or the write targets that the Bash scanner reads in a command. Paths under /dev
-// (a redirect to /dev/null, for example) are pseudo devices that no agent edits, so they are not claimed; the /dev guard covers them.
+// The files a call writes: the target of a write tool, or the write targets that the Bash scanner reads in a command. Pseudo devices
+// (a redirect to /dev/null, for example) are not claimed: no agent edits them, and the /dev guard covers them. The set is DEV_SINK of
+// dev-guard.mjs, repeated here so the hook does not load the guard. Other paths under /dev, such as /dev/shm scratch files, are claimed.
+const PSEUDO_DEVICE = /^\/dev\/(?:null|zero|full|random|urandom|stdout|stderr|tty|fd\/\d+|tcp\/.+|udp\/.+)$/;
+
 function fileEditTargets(toolName, data, directory) {
   const targets = toolName === 'Bash' ? absoluteWriteTargets('Bash', data, directory) : [writeTargetPath(toolName, data, directory)];
-  return targets.filter((target) => typeof target === 'string' && target !== '/dev' && !target.startsWith('/dev/'));
+  return targets.filter((target) => typeof target === 'string' && target !== '/dev' && !PSEUDO_DEVICE.test(target));
 }
 
 async function evaluateFileEditClaim(toolName, data, directory, stateDir) {
@@ -3299,15 +3302,19 @@ async function evaluateFileEditClaim(toolName, data, directory, stateDir) {
     const rawAgent = data.agent_id ?? data.agentId;
     const agentId = typeof rawAgent === 'string' && rawAgent !== '' ? rawAgent : 'main';
     const sessionId = String(data.session_id || data.sessionId || '');
+    const taken = []; // the new claims and takeovers of this call; a renewal was taken by an earlier call
     for (const target of targets) {
       const claim = claimFile({ stateDir, filePath: target, agentId, sessionId, tool: toolName, env: process.env });
       if (claim.status === 'held_by_other') {
+        for (const earlier of taken) unclaimFile({ stateDir, filePath: earlier, agentId, sessionId });
         const holder = claim.record;
         const who = holder.owner.agent_id === 'main' ? 'the main thread' : `agent ${holder.owner.agent_id}`;
         return `[FILE LOCK] "${target.slice(0, 300)}" is claimed by ${who} since ${new Date(holder.claimed_at).toISOString()}. Wait for it to finish, or release the claim with "omc locks release <path>" (a live owner needs --force).`;
       }
-      if (agentId !== 'main' && claim.status !== 'unavailable') await recordAgentFileOwnership(directory, agentId, target, sessionId);
+      if (claim.status === 'claimed' || claim.status === 'taken_over') taken.push(target);
     }
+    // The tracker entry is written once for each new claim of the call, when the call is not denied.
+    if (agentId !== 'main') for (const target of taken) await recordAgentFileOwnership(directory, agentId, target, sessionId);
     return null;
   } catch { return null; }
 }
