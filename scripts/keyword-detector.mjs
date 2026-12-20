@@ -204,9 +204,8 @@ const RALPH_GATE_BYPASS_PREFIXES = ['force:', '!'];
 const RALPH_GATE_WELL_SPECIFIED_SIGNALS = [
   /\b[\w/.-]+\.(?:ts|js|py|go|rs|java|tsx|jsx|vue|svelte|rb|c|cpp|h|css|scss|html|json|yaml|yml|toml)\b/,
   /(?:src|lib|test|spec|app|pages|components|hooks|utils|services|api|dist|build|scripts)\/\w+/,
-  // The declaration word counts only before an identifier-shaped token (snake_case or with a digit); "let me" or
-  // "type the summary" are prose. A camelCase name is caught by the camelCase signal below.
-  /\b(?:function|class|method|interface|type|const|let|var|def|fn|struct|enum)\s+(?=\w*[_\d])\w{2,}/i,
+  // A declaration word counts with a following name, unless the next word is prose ("let me", "type the summary").
+  /\b(?:function|class|method|interface|type|const|let|var|def|fn|struct|enum)\s+(?!(?:me|the|a|an|to|it|this)\b)\w{2,}/i,
   /\b[a-z]+(?:[A-Z][a-z]+)+\b/,
   /\b[A-Z][a-z]+(?:[A-Z][a-z0-9]*)+\b/,
   /\b[a-z]+(?:_[a-z]+)+\b/,
@@ -383,6 +382,7 @@ function stripPastedCommandPayloads(text) {
   let magicBlockSawUserRequest = false;
   let magicBlockSawRequestPayload = false;
   let magicBlockPayloadEnded = false;
+  let sawPastedMagicHeader = false;
   let previousLineWasUserRequest = false;
 
   for (const line of lines) {
@@ -432,8 +432,14 @@ function stripPastedCommandPayloads(text) {
       continue;
     }
 
+    // Once a pasted header is in this prompt, its template footer is pasted text wherever it sits after the block.
+    if (sawPastedMagicHeader && MAGIC_KEYWORD_FOOTER_PATTERN.test(trimmed)) {
+      continue;
+    }
+
     if (PASTED_MAGIC_KEYWORD_HEADER_PATTERN.test(line)) {
       insideMagicKeywordBlock = true;
+      sawPastedMagicHeader = true;
       magicBlockSawUserRequest = false;
       magicBlockSawRequestPayload = false;
       magicBlockPayloadEnded = false;
@@ -1037,13 +1043,19 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
 const KEYWORD_QUESTION_START = /^\s*["'(*_`]*(?:should\s+i|how\s+do\s+i|do\s+i)\b/i;
 // "can you run ..." before the keyword in the same sentence, e.g. "but can you run ralph now ...".
 const KEYWORD_REQUEST_BEFORE = /\b(?:can|could|would|will)\s+you\s+(?:\S+\s+){0,3}$/i;
+// The emergency stop is never disabled by a question about it.
+const EMERGENCY_STOP_KEYWORD_PATTERN = /^(?:cancelomc|stopomc)$/i;
 function isQuestionAboutKeyword(text, position, keywordLength) {
+  if (EMERGENCY_STOP_KEYWORD_PATTERN.test(text.slice(position, position + keywordLength))) return false;
   const { start, end } = getLineBounds(text, position);
   const head = text.slice(start, position);
-  if (/(?:^|[\s"'(])\/(?:oh-my-claudecode:)?$/i.test(head) || /\bforce:\s*$/i.test(head)) return false;
+  if (/(?:^|[\s"'(])[\/$!](?:oh-my-claudecode:|omc:)?$/i.test(head) || /\bforce:\s*$/i.test(head)) return false;
   const sentenceHead = head.replace(/^.*[.!?]\s*/, '');
   if (KEYWORD_REQUEST_BEFORE.test(sentenceHead)) return false;
-  const endsWithQuestion = /^[^.!?]*\?/.test(text.slice(position + keywordLength, end));
+  // A '?' later on the line asks about the keyword only when no comma or semicolon comes first and no command verb
+  // follows the keyword: "ralph fix the bug, ok?" and "use ralplan to plan this, thoughts?" are requests.
+  const endsWithQuestion = /^[^.!?,;]*\?/.test(text.slice(position + keywordLength, end))
+    && !hasLeadingCommandVerb(text, position, keywordLength);
   return endsWithQuestion || KEYWORD_QUESTION_START.test(sentenceHead);
 }
 
