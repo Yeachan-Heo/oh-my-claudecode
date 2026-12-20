@@ -454,6 +454,9 @@ export function advanceStage(
     return { adapter: null, phase: "complete" };
   }
   const currentStage = stages[currentStageIndex];
+  if (currentStage.status === "failed") {
+    return { adapter: null, phase: "failed" };
+  }
   if (currentStage.status !== "active") {
     return {
       adapter: getCurrentStageAdapter(tracking),

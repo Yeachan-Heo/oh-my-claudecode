@@ -595,6 +595,15 @@ function checkPipelineAutopilot(
       sessionId,
     );
 
+    // Check "failed" first: a failed stage returns no adapter, and must not read as complete.
+    if (nextPhase === "failed") {
+      return {
+        shouldBlock: false,
+        message: "[AUTOPILOT FAILED] Pipeline stage transition failed.",
+        phase: "failed",
+      };
+    }
+
     if (!nextAdapter || nextPhase === "complete") {
       // Pipeline complete
       transitionPhase(directory, "complete", sessionId);
@@ -603,14 +612,6 @@ function checkPipelineAutopilot(
         message:
           "[AUTOPILOT COMPLETE] All pipeline stages finished successfully!",
         phase: "complete",
-      };
-    }
-
-    if (nextPhase === "failed") {
-      return {
-        shouldBlock: false,
-        message: "[AUTOPILOT FAILED] Pipeline stage transition failed.",
-        phase: "failed",
       };
     }
 
