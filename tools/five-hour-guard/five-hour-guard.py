@@ -501,6 +501,18 @@ def command_word(words):
     return None
 
 
+def assignment_builtin_index(words):
+    """The index of the assignment builtin (export, declare, typeset, readonly, local) that a simple command runs, through `builtin` and wrapper words, or None."""
+    index = command_word(words)
+    while index is not None and index < len(words):
+        if words[index] != 'builtin':
+            return index if words[index] in ASSIGNMENT_BUILTINS else None
+        index += 1
+        while index < len(words) and (is_operator(words[index]) or words[index].startswith('-')):
+            index += 1
+    return None
+
+
 def redirect_words(words):
     """The indices of the words that command_word skips as redirections: an operator with `<` or `>` (not a process substitution `<(`) with the file
     after it, and a descriptor (FdWord) glued in front of such an operator. A word after a wrapper that is one of them is no program name."""
@@ -1474,6 +1486,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     groups = []   # for each `{` group that is not closed yet: the names that have a value before it (a group that a pipe or `&` follows runs in a subshell, so what it sets is gone after it)
     for k, words in enumerate(simple):
         run = command_word(words)
+        assignment_builtin = assignment_builtin_index(words)
         branch = branch or next((w for w in words if not is_operator(w)), None) in BRANCH_WORDS
         join = (words[0] if words and is_operator(words[0]) else '').strip('\n')   # the operator in front of this simple command, and in front of the next one: an assignment is the shell's own only where the command stands first or after `;` or a new line and no pipe or `&` follows it (not after `&&` or `||`, in a subshell, in a pipeline or in the background)
         following = simple[k + 1][0] if k + 1 < len(simple) and simple[k + 1] and is_operator(simple[k + 1][0]) else ''
@@ -1485,7 +1498,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         for word in words:
             row.append(frozenset(settled))
             name, equals, _value = word.partition('=')
-            if own and equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) and (run is None or words[run] in ASSIGNMENT_BUILTINS):
+            if own and equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) and (run is None or assignment_builtin is not None):
                 if not (name == 'PATH' and 'PATH' not in settled and any((m.group(1) or m.group(2) or m.group(5)) == 'PATH' for m in PARAMETER.finditer(_value))):   # a $PATH in the value is the PATH that the session has before this assignment: where no PATH is given before it, no PATH is known after it
                     settled.add(name)
             if own:
@@ -1548,17 +1561,23 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 pushd_n = words[run] == 'pushd' and any(words[i].startswith('-') and not words[i].startswith('--') and 'n' in words[i] for i in range(run + 1, len(words)) if i not in redirected)
                 if len(operands) == 1 and not pushd_n:
                     target = words[operands[0]]
-                    if is_directory(target, current):
-                        for variant in parameter_variants(target, current):
-                            path = msys_drive(variant)
-                            if os.path.isabs(path) and not re.search(r'[$`~{}*?[\]]', path):
-                                moves.append(path)
-            for j, w in enumerate(words[:before]):
-                target = words[j + 1] if w in CHDIR_WORDS and j + 1 < len(words) else w.partition('=')[2] if w.startswith(('--directory=', '--chdir=')) else None
-                if target is not None and is_directory(target, current):
                     for variant in parameter_variants(target, current):
                         path = msys_drive(variant)
-                        if os.path.isabs(path) and not re.search(r'[$`~{}*?[\]]', path):
+                        if os.path.isabs(path) and not re.search(r'[$`~{}*?[\]]', path) and os.path.isdir(path) and path not in moves:
+                            moves.append(path)
+            for j, w in enumerate(words[:before]):
+                if w in CHDIR_WORDS and j + 1 < len(words):
+                    target = words[j + 1]
+                elif w.startswith(('--directory=', '--chdir=')):
+                    target = w.partition('=')[2]
+                elif w.startswith('-C') and len(w) > 2:
+                    target = w[2:]
+                else:
+                    target = None
+                if target is not None:
+                    for variant in parameter_variants(target, current):
+                        path = msys_drive(variant)
+                        if os.path.isabs(path) and not re.search(r'[$`~{}*?[\]]', path) and os.path.isdir(path) and path not in moves:
                             moves.append(path)
             nested_current = {name: list(values) for name, values in current.items()}
             for w in words:
@@ -1574,8 +1593,9 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             for word in words:
                 moves.extend(nested_cwd_moves(word, depth + 1, nested_current))
             plain_words = [w for i, w in enumerate(words) if not is_operator(w) and i not in redirected]
-            if run is not None and words[run] in ASSIGNMENT_BUILTINS:
-                assignment_words = [w for i, w in enumerate(words) if i > run and not is_operator(w) and i not in redirected and w not in SHELL_KEYWORDS]
+            builtin = assignment_builtin_index(words)
+            if builtin is not None:
+                assignment_words = [w for i, w in enumerate(words) if i > builtin and not is_operator(w) and i not in redirected and w not in SHELL_KEYWORDS]
             else:
                 candidates = [w for w in plain_words if w not in SHELL_KEYWORDS]
                 assignment_words = candidates if candidates and all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL) for w in candidates) else []
@@ -1645,10 +1665,10 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             rec_bad = rec_after < len(words) and rec_after not in redir and words[rec_after].startswith('-') and len(words[rec_after]) > 1
             rec_operands = [i for i in range(rec_after, len(words)) if i not in redir and not is_operator(words[i])]
             pushd_n = words[run] == 'pushd' and any(words[i].startswith('-') and not words[i].startswith('--') and 'n' in words[i] for i in range(run + 1, len(words)) if i not in redir)
-            if not rec_bad and len(rec_operands) == 1 and not pushd_n and is_directory(words[rec_operands[0]], assigned):
+            if not rec_bad and len(rec_operands) == 1 and not pushd_n:
                 for variant in parameter_variants(words[rec_operands[0]], assigned):
                     target = msys_drive(variant)
-                    if os.path.isabs(target) and not re.search(r'[$`~{}*?[\]]', target) and target not in cmd_moves:
+                    if os.path.isabs(target) and not re.search(r'[$`~{}*?[\]]', target) and os.path.isdir(target) and target not in cmd_moves:
                         cmd_moves.append(target)
         else:
             prev_known = False   # any other simple command: a `&&` after it does not make a cd known
@@ -1663,20 +1683,27 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         known_dir = unknown_dir = False   # the working-directory options of a wrapper in front of the program (`env -C DIR prog`): a target that is an existing absolute directory moves the program there; any other target, and an option that is not read (`-C/abs`, `--ch`, `--d`), moves it to a place that is not known
         for j, w in enumerate(words[:stop]):
             front = j < before
+            rec_target = None
             if w in CHDIR_WORDS:
+                if front and j + 1 < len(words):
+                    rec_target = words[j + 1]
                 ok = front and j + 1 < len(words) and not has_unsettled(words[j + 1], settled_at[k][j + 1]) and is_directory(words[j + 1], assigned)
             elif w.startswith(('--directory=', '--chdir=')):
+                if front:
+                    rec_target = w.partition('=')[2]
                 ok = front and not has_unsettled(w, settled_at[k][j]) and is_directory(w.partition('=')[2], assigned)
+            elif front and w.startswith('-C') and len(w) > 2:
+                rec_target = w[2:]
+                ok = False
             elif front and w.startswith('-') and ('C' in w or w.startswith(('--c', '--d'))):
                 ok = False
             else:
                 continue
             known_dir, unknown_dir = known_dir or ok, unknown_dir or not ok
-            if ok:
-                target = words[j + 1] if w in CHDIR_WORDS else w.partition('=')[2]
-                for variant in parameter_variants(target, assigned):
+            if rec_target is not None:
+                for variant in parameter_variants(rec_target, assigned):
                     expanded = msys_drive(variant)
-                    if os.path.isabs(expanded) and not re.search(r'[$`~{}*?[\]]', expanded):
+                    if os.path.isabs(expanded) and not re.search(r'[$`~{}*?[\]]', expanded) and os.path.isdir(expanded) and expanded not in cmd_moves:
                         cmd_moves.append(expanded)
         moved_at.append(not unknown_dir and (chain or known_dir))
         for nested_word in words:
@@ -1854,6 +1881,37 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
     turned into a collision by guessing shell pattern or trimming semantics; plain known parameters and paths still recover."""
     excluded = set(exclude)
     search = list(search) if search else process_search_dirs()
+    output_paths = [path for _label, path in written_files() if path]
+
+    def is_output_candidate(token):
+        text = token.strip('\'"')
+        if not text:
+            return False
+        for path in output_paths:
+            try:
+                if text == path or text == os.path.basename(path) or os.path.normcase(os.path.normpath(text)) == os.path.normcase(os.path.normpath(path)):
+                    return True
+            except (TypeError, ValueError):
+                pass
+        return False
+
+    def limited_indices(seq, limit):
+        """Indices of seq within limit, keeping configured output candidates before ordinary tokens."""
+        if limit <= 0:
+            return []
+        if len(seq) <= limit:
+            return list(range(len(seq)))
+        picked = set()
+        for i, token in enumerate(seq):
+            if len(picked) >= limit:
+                break
+            if is_output_candidate(token):
+                picked.add(i)
+        for i in range(len(seq)):
+            if len(picked) >= limit:
+                break
+            picked.add(i)
+        return sorted(picked)
 
     def collect(text, depth, budget):
         """The words of text (in order) followed by those of its nested commands, at most `budget` in all. At the top level,
@@ -1868,22 +1926,24 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             return []
         kept = [token for token in found or [] if token not in excluded and token.strip('\'"') not in excluded]
         is_nested = lambda token: depth < 2 and re.search(r'[ \t\n]', token) and not is_operator(token)
-        outer = kept[:budget - 256 if depth < 2 and budget > 256 and any(is_nested(token) for token in kept) else budget]
+        outer_budget = budget - 256 if depth < 2 and budget > 256 and any(is_nested(token) for token in kept) else budget
+        selected = limited_indices(kept, outer_budget)
         words = []
         expanded = set()
         while True:
-            for index, token in enumerate(outer):
+            for index in selected:
+                token = kept[index]
                 if index in expanded or not is_nested(token):
                     continue
                 expanded.add(index)
-                room = budget - len(outer) - len(words)
+                room = budget - len(selected) - len(words)
                 if room <= 0:
                     continue
                 words.extend(collect(token, depth + 1, room))
             # Reclaim the slots the nested commands left unused, and read any nested command the reclaimed prefix added.
-            outer = kept[:min(len(kept), budget - len(words))]
-            if all(index in expanded or not is_nested(token) for index, token in enumerate(outer)):
-                return outer + words
+            selected = limited_indices(kept, min(len(kept), budget - len(words)))
+            if all(index in expanded or not is_nested(kept[index]) for index in selected):
+                return [kept[index] for index in selected] + words
 
     assigned = {}
     for name, values in (env or {}).items():
@@ -1941,9 +2001,9 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                 if depth < 2 and re.search(r'[ \t\n]', token) and not is_operator(token):
                     hits.extend(source_candidates(token, depth + 1, nested_current))
             plain_words = [w for i, w in enumerate(words) if not is_operator(w) and i not in redirected]
-            run = command_word(words)
-            if run is not None and words[run] in ASSIGNMENT_BUILTINS:
-                assignment_words = [w for i, w in enumerate(words) if i > run and not is_operator(w) and i not in redirected and w not in SHELL_KEYWORDS]
+            builtin = assignment_builtin_index(words)
+            if builtin is not None:
+                assignment_words = [w for i, w in enumerate(words) if i > builtin and not is_operator(w) and i not in redirected and w not in SHELL_KEYWORDS]
             else:
                 candidates = [w for w in plain_words if w not in SHELL_KEYWORDS]
                 assignment_words = candidates if candidates and all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL) for w in candidates) else []
