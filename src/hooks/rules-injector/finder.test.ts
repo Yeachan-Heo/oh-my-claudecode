@@ -276,6 +276,24 @@ describe('finder: symlinks, root comparison and relative paths (review finding G
     expect(projectRules).toEqual([]);
   });
 
+  it('does not load a user-level rule that is a symlink whose target lies outside its rule directory', () => {
+    const userDir = join(base, 'user-rules');
+    mkdirSync(userDir, { recursive: true });
+    const outside = join(base, 'outside');
+    mkdirSync(join(outside, 'rules-dir'), { recursive: true });
+    writeFileSync(join(outside, 'secret.md'), '# secret');
+    writeFileSync(join(outside, 'rules-dir', 'deep.md'), '# deep rule');
+    symlinkSync(join(outside, 'secret.md'), join(userDir, 'notes.md'));
+    symlinkSync(join(outside, 'rules-dir'), join(userDir, 'linked'));
+    const own = join(userDir, 'own.md');
+    writeFileSync(own, '# own rule');
+
+    const currentFile = addFile(base, 'src/app.ts');
+    const userRules = findRuleFiles(null, currentFile, { userDirs: [userDir] }).filter((c) => c.isGlobal);
+
+    expect(userRules.map((c) => c.path)).toEqual([own]);
+  });
+
   it('does not climb above a project root given with a trailing separator', () => {
     const anc = join(base, 'anc');
     addRule(anc, '.claude', 'rules', 'leaked.md');
