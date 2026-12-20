@@ -68,6 +68,17 @@ function socketAnswers(socketPath: string): Promise<boolean> {
   });
 }
 
+/** Whether an entry exists, including a dangling symlink. */
+function entryExists(entryPath: string): boolean {
+  try {
+    fs.lstatSync(entryPath);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
 /** A staging socket pathname in the same directory that fits whenever the target path fits. */
 function stagingSocketPath(socketPath: string): string {
   const dir = path.dirname(socketPath);
@@ -83,9 +94,30 @@ function stagingSocketPath(socketPath: string): string {
     }
     if (name === base) continue;
     const candidate = path.join(dir, name);
-    if (!fs.existsSync(candidate)) return candidate;
+    if (!entryExists(candidate)) return candidate;
   }
   throw new Error(`cannot choose a staging socket path for ${socketPath}`);
+}
+
+interface SocketIdentity {
+  dev: number;
+  ino: number;
+}
+
+function lstatIdentity(entryPath: string): SocketIdentity {
+  const stat = fs.lstatSync(entryPath);
+  return { dev: stat.dev, ino: stat.ino };
+}
+
+/** Removes entryPath only if it still names the inode this daemon created. */
+function removeOwnedEntry(entryPath: string | undefined, identity: SocketIdentity | undefined): void {
+  if (!entryPath || !identity) return;
+  try {
+    const stat = fs.lstatSync(entryPath);
+    if (stat.dev === identity.dev && stat.ino === identity.ino) fs.rmSync(entryPath, { force: true });
+  } catch {
+    // Missing or replaced entries are not ours to remove.
+  }
 }
 
 /** Serializes Unix startup by socket pathname across daemons that use different pid-file paths. */
@@ -284,6 +316,7 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
       });
     });
   let stagedSocketPath: string | undefined;
+  let listenerIdentity: SocketIdentity | undefined;
   const startUnix = async (): Promise<void> => {
     if (await socketAnswers(options.socketPath)) {
       throw new Error(`an LSP daemon already answers at ${options.socketPath}`);
@@ -291,16 +324,15 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
     fs.rmSync(options.socketPath, { force: true });
     // Node unlinks the pathname passed to listen() when the server closes. Bind a private staging name and publish it
     // only after setup, so closing this listener can never remove a replacement socket that another daemon published.
-    stagedSocketPath = stagingSocketPath(options.socketPath);
-    await listen(stagedSocketPath);
+    const stagingPath = stagingSocketPath(options.socketPath);
+    stagedSocketPath = stagingPath;
+    await listen(stagingPath);
+    listenerIdentity = lstatIdentity(stagingPath);
     server.on('error', (error: Error) => console.error(`LSP daemon server error: ${error.message}`));
-    fs.chmodSync(stagedSocketPath, 0o600);
-    const stagingPath = stagedSocketPath;
+    fs.chmodSync(stagingPath, 0o600);
+    // Keep the bound staging pathname reserved for the listener lifetime; Node unlinks this path when the server closes.
     // A hard link publishes the live listener atomically without replacing a socket another start published concurrently.
     fs.linkSync(stagingPath, options.socketPath);
-    stagedSocketPath = options.socketPath;
-    fs.unlinkSync(stagingPath);
-    stagedSocketPath = undefined;
   };
   try {
     if (process.platform !== 'win32') {
@@ -313,8 +345,8 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
     const wasListening = server.listening;
     if (wasListening) {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      removeOwnedEntry(stagedSocketPath, listenerIdentity);
     }
-    if (stagedSocketPath !== undefined) fs.rmSync(stagedSocketPath, { force: true });
     if (ownsPidFile(options.pidPath)) fs.rmSync(options.pidPath, { force: true });
     throw error;
   }
@@ -328,7 +360,7 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
         await new Promise<void>((resolve) => server.close(() => resolve()));
         // Only the files that this daemon wrote are removed: a daemon that replaced this one's pid file is left alone.
         if (ownsPidFile(options.pidPath)) {
-          if (process.platform !== 'win32') fs.rmSync(options.socketPath, { force: true });
+          if (process.platform !== 'win32') removeOwnedEntry(options.socketPath, listenerIdentity);
           fs.rmSync(options.pidPath, { force: true });
         }
         await options.onExit?.();

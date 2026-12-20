@@ -450,6 +450,24 @@ describe('LSP daemon start and attach failures', () => {
     }
   });
 
+  it.skipIf(process.platform === 'win32')('closing preserves a replacement socket while it still owns the pid file', async () => {
+    const paths = pathsIn('replaced-socket-owned-pid');
+    const server = await serve(paths, [hoverTool()]);
+    fs.rmSync(paths.socketPath);
+    const replacement = net.createServer();
+    await new Promise<void>((resolve) => replacement.listen(paths.socketPath, resolve));
+    try {
+      await server.close();
+
+      expect(fs.existsSync(paths.pidPath)).toBe(false);
+      expect(fs.existsSync(paths.socketPath)).toBe(true);
+      const probe = await rawConnect(paths.socketPath);
+      probe.socket.destroy();
+    } finally {
+      await new Promise<void>((resolve) => replacement.close(() => resolve()));
+    }
+  });
+
   it.skipIf(process.platform === 'win32')('a chmod failure after listen closes the listener and removes pid artifacts', async () => {
     const paths = pathsIn('chmod-failure');
     chmodControl.fail = true;
