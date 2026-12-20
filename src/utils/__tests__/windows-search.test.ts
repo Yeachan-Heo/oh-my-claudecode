@@ -179,6 +179,10 @@ describe('every Node entry point hardens the Windows executable search', () => {
     expect(entryPoints().filter((rel) => !hardens(rel) && !(rel in UNHARDENED))).toEqual([]);
   });
 
+  it('the utility hook script hardens the search itself, since its bridge is exempt above', () => {
+    expect(hardens('scripts/memory-utility-posttool.mjs')).toBe(true);
+  });
+
   it('UNHARDENED lists only provider scripts that still lack the call', () => {
     const found = entryPoints();
     expect(Object.keys(UNHARDENED).filter((rel) => !found.includes(rel) || hardens(rel))).toEqual([]);

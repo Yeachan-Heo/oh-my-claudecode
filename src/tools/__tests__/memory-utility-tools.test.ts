@@ -31,6 +31,10 @@ describe('memory_feedback', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it('asks the host to confirm every call, so a verdict comes from the owner and not from a page', () => {
+    expect(memoryFeedbackTool._meta).toEqual({ 'anthropic/requiresUserInteraction': true });
+  });
+
   it('is registered only with OMC_MEMORY_UTILITY=1', () => {
     expect(buildAllTools({ OMC_MEMORY_UTILITY: '1' }).map(tool => tool.name)).toContain('memory_feedback');
     expect(buildAllTools({}).map(tool => tool.name)).not.toContain('memory_feedback');

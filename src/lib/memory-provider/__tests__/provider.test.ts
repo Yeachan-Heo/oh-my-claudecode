@@ -6,7 +6,7 @@
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isInsideRepository, loadProviderConfig } from '../config.js';
 import { createMemoryProvider, externalEnvelope, MAX_ENVELOPE_BYTES } from '../provider.js';
 import {
@@ -181,6 +181,26 @@ describe('HTTP client', () => {
     expect(await createMemoryProvider(config, env).search('deploy', 5, 5000)).toEqual({ ok: false, reason: 'failed' });
   });
 
+  it('stops reading an answer that streams past 1 MiB, without waiting for its end', async () => {
+    let pulled = 0;
+    const chunk = new Uint8Array(64 * 1024).fill(0x61);
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1;
+        controller.enqueue(chunk);
+      },
+    });
+    // No service is started: the fetch is replaced by an endless answer, which only a capped reader can finish.
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(stream, { status: 200 }));
+    try {
+      const { config, env } = configFor('https://memory.example.com');
+      expect(await createMemoryProvider(config, env).get('m1', 5000)).toEqual({ ok: false, reason: 'failed' });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+    expect(pulled).toBeLessThan(40);
+  });
+
   it('gives up at the timeout and reports failed', async () => {
     service = await startFakeService(() => 'hang');
     const { config, env } = configFor(service.origin);
@@ -216,6 +236,15 @@ describe('untrusted envelope', () => {
     for (const item of parsed.untrusted_external_context.items) {
       expect([...item.content].length).toBe(1000);
     }
+  });
+
+  it('skips an item that cannot fit alone and keeps the items after it', () => {
+    const big = { id: 'big', content: '\u{1F600}'.repeat(1000) };
+    const small = { id: 'small', content: 'short text' };
+    const envelope = externalEnvelope('notice', [big, small]);
+    expect(envelope).not.toBeNull();
+    const ids = JSON.parse(envelope ?? '{}').untrusted_external_context.items.map((item: { id: string }) => item.id);
+    expect(ids).toEqual(['small']);
   });
 
   it('returns null without items', () => {

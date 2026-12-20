@@ -133,6 +133,12 @@ describe('owner corrections', () => {
     ]);
   });
 
+  it('does not take a longer id that starts with an injected id for a reference to it', () => {
+    recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'wiki:deploy-old jest nieaktualna' });
+
+    expect(readObservations(root)).toEqual([]);
+  });
+
   it('records nothing for a correction that names no injected item, or for a system prompt', () => {
     recordOwnerCorrection(root, { sessionId: SESSION, prompt: 'to jest nieprawda, popraw kod w module' });
     recordOwnerCorrection(root, { sessionId: SESSION, prompt: '<task-notification> deploy jest nieaktualne' });

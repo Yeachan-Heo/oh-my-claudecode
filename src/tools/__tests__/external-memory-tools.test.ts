@@ -114,6 +114,35 @@ describe('explicit forget', () => {
     expect(service.requests.map(request => request.method)).toEqual(['GET', 'DELETE']);
   });
 
+  it('gives up on a precheck that never answers: not_deleted, after the timeout, and no DELETE', async () => {
+    service = await startFakeService(() => 'hang');
+    const env = writeProviderFiles(dir, service.origin, { ...FULL });
+    const started = Date.now();
+    const result = await callTool(env, 'external_memory_forget', { memoryId: MEMORY_ID, expectedContent: 'alpha' });
+    const elapsed = Date.now() - started;
+    expect(JSON.parse(textOf(result)).status).toBe('not_deleted');
+    expect(service.requests.map(request => request.method)).toEqual(['GET']);
+    expect(elapsed).toBeGreaterThanOrEqual(1900);
+    expect(elapsed).toBeLessThan(5000);
+  });
+
+  it('reports unknown when the control read after a successful DELETE never answers, within the timeout', async () => {
+    let gets = 0;
+    service = await startFakeService(request => {
+      if (request.method === 'DELETE') return { status: 200, body: '{}' };
+      gets += 1;
+      return gets === 1 ? { status: 200, body: record('alpha') } : 'hang';
+    });
+    const env = writeProviderFiles(dir, service.origin, { ...FULL });
+    const started = Date.now();
+    const result = await callTool(env, 'external_memory_forget', { memoryId: MEMORY_ID, expectedContent: 'alpha' });
+    const elapsed = Date.now() - started;
+    expect(JSON.parse(textOf(result)).status).toBe('unknown');
+    expect(service.requests.map(request => request.method)).toEqual(['GET', 'DELETE', 'GET']);
+    expect(elapsed).toBeGreaterThanOrEqual(1900);
+    expect(elapsed).toBeLessThan(5000);
+  });
+
   it('refuses a record of another scope before any DELETE', async () => {
     service = await startFakeService(() => ({ status: 200, body: record('alpha', 'someone-else') }));
     const env = writeProviderFiles(dir, service.origin, { ...FULL });

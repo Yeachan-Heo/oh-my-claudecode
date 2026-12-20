@@ -64,7 +64,7 @@ describe('memory utility projection file', () => {
     expect(effect?.factor).toBeGreaterThan(1);
   });
 
-  it('rejects a stored projection that another reducer wrote', () => {
+  it('rejects a stored projection that another reducer wrote, and rebuilds the effects from the rows', () => {
     ownerVerdict('wiki:deploy', 'harmful');
     rebuildProjection(root);
     const path = projectionPath(root);
@@ -72,6 +72,6 @@ describe('memory utility projection file', () => {
     writeFileSync(path, JSON.stringify({ ...stored, reducer_identity: 'another-reducer' }));
 
     expect(loadProjection(root)).toBeNull();
-    expect(utilityEffects(root).size).toBe(0);
+    expect(utilityEffects(root).get('wiki:deploy')?.attenuated).toBe(true);
   });
 });

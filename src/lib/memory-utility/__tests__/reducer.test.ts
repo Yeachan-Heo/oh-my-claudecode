@@ -20,6 +20,21 @@ function itemOf(projection: UtilityProjection, id = 'wiki:deploy') {
 }
 
 describe('memory utility reducer', () => {
+  // Pins the attenuation rule per tier at its boundary (utility -0.5, confidence 0.6). Whether one automatic
+  // observation may attenuate is the owner's choice; these tests show what the rule does today.
+  it('attenuates at the boundary for owner and replay tiers, and at -0.5 and 0.6 for one deterministic effect', () => {
+    expect(itemOf(reduceObservations([obs('o', { label: 'harmful', evidence: 'owner_correction' })]))?.attenuated).toBe(true);
+    expect(itemOf(reduceObservations([obs('r', { label: 'harmful', evidence: 'controlled_replay' })]))?.attenuated).toBe(true);
+    expect(itemOf(reduceObservations([obs('d', { label: 'harmful', evidence: 'deterministic_effect' })]))?.attenuated).toBe(true);
+  });
+
+  it('does not attenuate one evaluator inference, whatever its label', () => {
+    const subject = itemOf(reduceObservations([obs('e', { label: 'harmful', evidence: 'evaluator_inference' })]));
+
+    expect(subject?.utility).toBe(-0.3);
+    expect(subject?.attenuated).toBe(false);
+  });
+
   it('counts an exact replay once, whatever its created_at', () => {
     const projection = reduceObservations([obs('o1'), obs('o1', { created_at: '2026-12-18T11:00:00.000Z' })]);
 

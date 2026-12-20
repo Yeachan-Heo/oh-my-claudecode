@@ -109,6 +109,32 @@ describe('scripts/memory-utility-posttool.mjs', () => {
     expect(JSON.parse(rows[0])).toMatchObject({ scope: 'set', memory_ids: ['wiki:deploy'], label: 'helpful', evidence: 'deterministic_effect' });
   });
 
+  it('does not count a Bash call the user interrupted as a failed run', async () => {
+    const cwd = tempDir('utility-script-interrupt-');
+    await seedTestCommand(cwd);
+    const env = { OMC_MEMORY_UTILITY: '1' };
+    const sessionId = 's-utility-interrupt';
+
+    // Esc during the test command: Claude Code sends PostToolUseFailure with is_interrupt true, and nothing failed.
+    expect(runHook({
+      hook_event_name: 'PostToolUseFailure', session_id: sessionId, cwd, tool_name: 'Bash', tool_input: { command: TEST_COMMAND },
+      tool_use_id: 'toolu_utility_interrupt', error: 'Interrupted by user', is_interrupt: true,
+    }, env).stdout.trim()).toBe(SILENT);
+    runHook({
+      hook_event_name: 'PostToolUse', session_id: sessionId, cwd, tool_name: WIKI_QUERY, tool_input: { query: 'deploy' },
+      tool_response: '**File:** deploy.md | **Tags:** deploy | **Score:** 1',
+    }, env);
+    expect(runHook(bash(cwd, sessionId, TEST_COMMAND, 'ok'), env).stdout.trim()).toBe(SILENT);
+
+    expect(existsSync(join(cwd, '.omc', 'memory', 'utility', 'observations.jsonl'))).toBe(false);
+  });
+
+  it('loads the verifier module only after the switch check', () => {
+    const source = readFileSync(SCRIPT, 'utf-8');
+    expect(source).not.toMatch(/^import .*post-tool-verifier/m);
+    expect(source.indexOf('if (isDisabled) return')).toBeLessThan(source.indexOf("import('./post-tool-verifier.mjs')"));
+  });
+
   it('is registered under PostToolUseFailure for Bash as an async hook', () => {
     const manifest = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'hooks', 'hooks.json'), 'utf-8')) as {
       hooks: Record<string, Array<{ matcher: string; hooks: Array<{ async?: boolean; args?: string[] }> }>>;

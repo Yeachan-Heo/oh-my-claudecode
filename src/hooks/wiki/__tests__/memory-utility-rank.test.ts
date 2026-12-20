@@ -84,13 +84,17 @@ describe('memory utility in wiki_query, wiki_lint and recall', () => {
     expect(recall.context).not.toContain('wiki:a');
   });
 
-  it('keeps the order when the switch is off', async () => {
+  it('keeps the order and reports no low-utility page when the switch is off', async () => {
     delete process.env.OMC_MEMORY_UTILITY;
+    const query = () => wikiQueryIndexTool.handler({ query: 'deploy', workingDirectory: root });
+    const before = files((await query()).content[0].text);
     recordFeedback(root, { id: 'wiki:a', verdict: 'harmful' });
 
-    const result = await wikiQueryIndexTool.handler({ query: 'deploy', workingDirectory: root });
+    const after = files((await query()).content[0].text);
 
-    expect(files(result.content[0].text)).toHaveLength(2);
+    expect(before).toHaveLength(2);
+    expect(after).toEqual(before);
+    expect(lintWiki(root).issues.filter(issue => issue.type === 'low-utility')).toEqual([]);
     const recall = await runRecall({
       root,
       sessionId: 'session-utility-rank-2',
@@ -100,6 +104,23 @@ describe('memory utility in wiki_query, wiki_lint and recall', () => {
     });
     expect(recall.context).toContain('wiki:a');
     expect(recall.context).toContain('wiki:b');
+  });
+
+  it('leaves an attenuated search hit out of the recall pointers, and shows it while the switch is off', async () => {
+    // Not an approved candidate (recall false), so only the search of the free hits can offer it.
+    writePage(root, { ...deployPage('c.md'), content: '\nRollback steps in full.\n', frontmatter: { ...deployPage('c.md').frontmatter, title: 'Rollback', recall: false } });
+    recordFeedback(root, { id: 'wiki:c', verdict: 'harmful' });
+    const prompt = 'jak ustaliliśmy wcześniej, kiedy robimy rollback?';
+
+    const on = await runRecall({
+      root, sessionId: 'session-utility-rank-3', prompt, env: { OMC_MEMORY_RECALL: 'on', OMC_MEMORY_UTILITY: '1' }, now: Date.now(),
+    });
+    expect(on.context ?? '').not.toContain('[wiki:c]');
+
+    const off = await runRecall({
+      root, sessionId: 'session-utility-rank-4', prompt, env: { OMC_MEMORY_RECALL: 'on' }, now: Date.now(),
+    });
+    expect(off.context).toContain('[wiki:c]');
   });
 
   it('reports the attenuated page as low-utility in wiki_lint, and keeps the page', () => {
