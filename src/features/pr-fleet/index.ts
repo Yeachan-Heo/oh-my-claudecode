@@ -630,6 +630,13 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
       } catch (error) {
         if (!(error instanceof FleetError)) throw error;
       }
+    } else if (entry?.rearmPending) {
+      try {
+        reconcilePendingRearm(ctx, repo, pr.number, key);
+        recoveredAny = true;
+      } catch (error) {
+        if (!(error instanceof FleetError)) throw error;
+      }
     }
   }
   if (recoveredAny) {
@@ -739,6 +746,11 @@ function reconcilePendingRearm(ctx: FleetContext, repo: string, pr: number, key:
   const after = readFleetState(ctx.stateDir).prs[key];
   if (hasActiveEscalation(after)) {
     // An escalation claimed or completed while this removal was in flight; keep its stop label in place.
+    let markedRestore = false;
+    if (!after.rearmPending) {
+      markRearmPending(ctx, key);
+      markedRestore = true;
+    }
     editLabel(ctx, repo, pr, '--add-label', FLEET_NEEDS_HUMAN_LABEL);
     const current = readFleetState(ctx.stateDir).prs[key];
     if (!hasActiveEscalation(current)) {
@@ -750,6 +762,8 @@ function reconcilePendingRearm(ctx: FleetContext, repo: string, pr: number, key:
       }
       removeLabelToleratingMissing(ctx, repo, pr, FLEET_NEEDS_HUMAN_LABEL);
       if (markedHere) clearRearmPending(ctx, key);
+    } else if (markedRestore) {
+      clearRearmPending(ctx, key, after.armedAt);
     }
   }
   if (rearmArm !== undefined) clearRearmPending(ctx, key, rearmArm);

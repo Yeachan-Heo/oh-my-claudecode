@@ -541,6 +541,40 @@ describe('PR fleet rearm', () => {
     expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
   });
 
+  it('persists rearm intent when restoring the stop label fails', () => {
+    const fake = fakeGh();
+    const settings = { maxRounds: 1, autoReleaseDays: 3 };
+    const at = Date.now();
+    recordFleetRound({ stateDir, gh: fake.runner, settings, now: at, enabled: true }, { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
+    let firstRace = false;
+    const runner: GhRunner = (args) => {
+      const isRemoval = args[0] === 'pr' && args[1] === 'edit' && args.includes('--remove-label')
+        && args.includes(FLEET_NEEDS_HUMAN_LABEL);
+      const isRestoreAdd = args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label')
+        && args.includes(FLEET_NEEDS_HUMAN_LABEL);
+      if (!firstRace && isRemoval) {
+        firstRace = true;
+        recordFleetRound(
+          { stateDir, gh: fake.runner, settings, now: at + 1000, enabled: true },
+          { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' },
+        );
+      }
+      if (isRestoreAdd) return { status: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' };
+      return fake.runner(args);
+    };
+
+    expect(() => rearmFleetPr({ stateDir, gh: runner, settings, now: at + 2000, enabled: true }, 'o/r', 12)).toThrow(/502/);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ needsHumanAt: expect.any(String), rearmPending: true });
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
+
+    recordFleetRound({ stateDir, gh: fake.runner, settings, now: at + 3000, enabled: true }, { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect(fake.labels.get(12)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+    const entry = readFleetState(stateDir).prs['o/r#12'];
+    expect(entry.needsHumanAt).not.toBeNull();
+    expect(entry.rearmPending).toBeUndefined();
+  });
+
   it('revalidates the arm after restoring a stop label when a second rearm lands', () => {
     const fake = fakeGh();
     const settings = { maxRounds: 1, autoReleaseDays: 3 };
