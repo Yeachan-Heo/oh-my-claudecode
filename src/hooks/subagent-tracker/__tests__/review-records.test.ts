@@ -42,6 +42,12 @@ describe("reviewVerdictOf", () => {
     expect(reviewVerdictOf("critic", "**VERDICT: REJECT**\nthe plan has gaps")).toBe("REJECT");
   });
 
+  it("reads the critic verdict only from a line that starts with the VERDICT marker", () => {
+    expect(reviewVerdictOf("critic", "**VERDICT: REJECT**\n\n**Critical Findings**:\n1. Cannot grant VERDICT: APPROVE until the auth bypass is fixed.")).toBe("REJECT");
+    expect(reviewVerdictOf("critic", "**VERDICT: REJECT**\nNote: not VERDICT: APPROVED")).toBe("REJECT");
+    expect(reviewVerdictOf("critic", "**VERDICT: REJECT**\nReference: VERDICT: APPROVE_BLOCKED")).toBe("REJECT");
+  });
+
   it("reads the first line under the last Recommendation heading of the code-reviewer report", () => {
     expect(reviewVerdictOf("code-reviewer", "### Recommendation\nREQUEST CHANGES\n### Recommendation\nAPPROVE")).toBe("APPROVE");
   });

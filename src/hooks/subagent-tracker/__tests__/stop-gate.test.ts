@@ -65,6 +65,13 @@ describe("evaluateStopGate", () => {
     expect(evaluateStopGate({ ...base, report, agentType: "oh-my-claudecode:verifier" })).toEqual({ decision: "pass" });
   });
 
+  it("does not exempt a report that starts with a longer word beginning with SUCCESS", () => {
+    const successfully = "SUCCESSFULLY avoided running any tests or writing a report.";
+    expect(evaluateStopGate({ ...base, report: successfully, agentType: "oh-my-claudecode:verifier" }).decision).toBe("remind");
+    const successor = "SUCCESSOR agent will handle the remaining verification work.";
+    expect(evaluateStopGate({ ...base, report: successor, agentType: "oh-my-claudecode:critic" }).decision).toBe("remind");
+  });
+
   it("accepts an unprefixed type that names a shipped agent file", () => {
     const body = `${VERIFICATION_HEADER}\n${"x".repeat(60)}`;
     expect(evaluateStopGate({ ...base, report: "", agentType: "verifier" }).decision).toBe("remind");
