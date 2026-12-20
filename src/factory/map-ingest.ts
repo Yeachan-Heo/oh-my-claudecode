@@ -133,6 +133,8 @@ const TRACKED_GH_SCRIPT = [
   "  if (typeof child.pid === 'number') {",
   "    try {",
   "      if (process.env.OMC_FLEET_GH_FAIL_AFTER_SPAWN === '1') throw new Error('injected child publication failure');",
+  "      const delayMs = Number(process.env.OMC_FLEET_GH_DELAY_AFTER_SPAWN_MS || '0');",
+  "      if (delayMs > 0) { const end = Date.now() + delayMs; while (Date.now() < end) {} }",
   "      publish(child.pid, null);",
   "      const start = startIdentity(child.pid);",
   "      if (start !== null) publish(child.pid, start);",
@@ -239,7 +241,7 @@ function drainTrackedChild(pidFile: string, expectedToken: string, scanToken: bo
   if (scanToken && tokenToUse) {
     killTokenProcesses(tokenToUse);
     if (!killedDirect && process.platform === 'win32' && findTokenProcesses(tokenToUse).length === 0 && pid !== null) {
-      const cmd = `Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
+      const cmd = `$children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}"); foreach ($child in $children) { Stop-Process -Id $child.ProcessId -Force -ErrorAction SilentlyContinue }; foreach ($child in $children) { Wait-Process -Id $child.ProcessId -Timeout 5 -ErrorAction SilentlyContinue }`;
       spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', cmd], {
         encoding: 'utf8', timeout: 5000, windowsHide: true,
       });

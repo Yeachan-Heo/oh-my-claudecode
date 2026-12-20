@@ -1,6 +1,17 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  return { ...actual, readdirSync: vi.fn(actual.readdirSync) };
+});
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('child_process')>();
+  return { ...actual, spawnSync: vi.fn(actual.spawnSync) };
+});
 import { spawn } from 'child_process';
+import * as childProcess from 'child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import * as fsModule from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { defaultGhRunner, executePlanActions, loadMapRecords, parseMapRef, planFromMap, renderMapPlan, type GhRunner } from '../map-ingest.js';
@@ -175,6 +186,124 @@ describe('defaultGhRunner tracking', () => {
       else process.env.PATH = oldPath;
       if (oldPidFile === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
       else process.env.OMC_FLEET_GH_PID_FILE = oldPidFile;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('Windows descendant cleanup drains an unpublished gh child without procfs, then retries', async () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const root = mkdtempSync(join(tmpdir(), 'gh-tracked-win-descendant-'));
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const childPidFile = join(root, 'gh-child.pid');
+    const marker = join(root, 'gh-ran');
+    const pidFile = join(root, 'gh.pid');
+    const script = join(bin, 'gh');
+    writeFileSync(script, [
+      '#!/usr/bin/env node',
+      "const fs = require('fs');",
+      `fs.writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid));`,
+      `setTimeout(() => { fs.writeFileSync(${JSON.stringify(marker)}, 'ran'); process.exit(0); }, 400);`,
+    ].join('\n'));
+    chmodSync(script, 0o755);
+    const oldPath = process.env.PATH;
+    const oldPidFile = process.env.OMC_FLEET_GH_PID_FILE;
+    const oldDelay = process.env.OMC_FLEET_GH_DELAY_AFTER_SPAWN_MS;
+    process.env.PATH = `${bin}:${oldPath ?? ''}`;
+    process.env.OMC_FLEET_GH_PID_FILE = pidFile;
+    process.env.OMC_FLEET_GH_DELAY_AFTER_SPAWN_MS = '3000';
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+
+    const readdirMock = fsModule.readdirSync as unknown as ReturnType<typeof vi.fn>;
+    const actualReaddir = readdirMock.getMockImplementation() as (...args: unknown[]) => unknown;
+    const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;
+    const actualSpawnSync = spawnSyncMock.getMockImplementation() as (...args: unknown[]) => unknown;
+    let hideProc = true;
+    readdirMock.mockImplementation((...args: unknown[]) => {
+      if (hideProc && args[0] === '/proc') {
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      }
+      return actualReaddir(...args);
+    });
+    let powershellCalled = false;
+    spawnSyncMock.mockImplementation((...args: unknown[]) => {
+      if (args[0] === 'powershell') {
+        powershellCalled = true;
+        if (existsSync(childPidFile)) {
+          const childPid = Number(readFileSync(childPidFile, 'utf8').trim());
+          if (Number.isInteger(childPid) && childPid > 0) {
+            try { process.kill(childPid, 'SIGKILL'); } catch { /* already gone */ }
+          }
+        }
+        return { status: 0, stdout: '', stderr: '', output: [], pid: 1, signal: null };
+      }
+      return actualSpawnSync(...args);
+    });
+
+    const killer = spawn(process.execPath, [
+      '-e',
+      [
+        "const fs = require('fs');",
+        'const childPidFile = process.argv[1];',
+        'const pidFile = process.argv[2];',
+        'const deadline = Date.now() + 5000;',
+        'const timer = setInterval(() => {',
+        '  try {',
+        '    if (fs.existsSync(childPidFile)) {',
+        "      const sidecar = JSON.parse(fs.readFileSync(pidFile, 'utf8'));",
+        '      if (Number.isInteger(sidecar.pid) && sidecar.pid > 0) {',
+        "        process.kill(sidecar.pid, 'SIGKILL');",
+        '        clearInterval(timer);',
+        '        process.exit(0);',
+        '      }',
+        '    }',
+        '  } catch {}',
+        '  if (Date.now() > deadline) { clearInterval(timer); process.exit(1); }',
+        '}, 5);',
+      ].join('\n'),
+      childPidFile,
+      pidFile,
+    ], { stdio: 'ignore' });
+
+    let childPid: number | null = null;
+    try {
+      const result = defaultGhRunner(['--version'], { timeoutMs: 5000 });
+      expect(result.status).not.toBe(0);
+      expect(powershellCalled).toBe(true);
+      childPid = Number(readFileSync(childPidFile, 'utf8').trim());
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(existsSync(marker)).toBe(false);
+      expect(isProcessAlive(childPid)).toBe(false);
+      const killerCode = await new Promise<number | null>((resolve) => {
+        if (killer.exitCode !== null) resolve(killer.exitCode);
+        else killer.once('exit', (code) => resolve(code));
+      });
+      expect(killerCode).toBe(0);
+
+      hideProc = false;
+      delete process.env.OMC_FLEET_GH_DELAY_AFTER_SPAWN_MS;
+      writeFileSync(script, '#!/bin/sh\nprintf retried\n');
+      chmodSync(script, 0o755);
+      const retry = defaultGhRunner(['--version'], { timeoutMs: 2000 });
+      expect(retry).toMatchObject({ status: 0, stdout: 'retried' });
+    } finally {
+      if (childPid !== null) {
+        try { process.kill(childPid, 'SIGKILL'); } catch { /* already gone */ }
+      }
+      if (killer.exitCode === null) killer.kill('SIGKILL');
+      await new Promise<void>((resolve) => {
+        if (killer.exitCode !== null) resolve();
+        else killer.once('exit', () => resolve());
+      });
+      readdirMock.mockImplementation(actualReaddir);
+      spawnSyncMock.mockImplementation(actualSpawnSync);
+      Object.defineProperty(process, 'platform', originalPlatform);
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+      if (oldPidFile === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
+      else process.env.OMC_FLEET_GH_PID_FILE = oldPidFile;
+      if (oldDelay === undefined) delete process.env.OMC_FLEET_GH_DELAY_AFTER_SPAWN_MS;
+      else process.env.OMC_FLEET_GH_DELAY_AFTER_SPAWN_MS = oldDelay;
       rmSync(root, { recursive: true, force: true });
     }
   });

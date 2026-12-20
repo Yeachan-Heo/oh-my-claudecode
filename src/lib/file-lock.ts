@@ -107,9 +107,10 @@ function hasLiveWindowsDescendant(parentPid: number): boolean {
     const result = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', cmd], {
       encoding: 'utf8', timeout: 3000, windowsHide: true,
     });
-    return result.status === 0 && (result.stdout ?? '').trim() === 'yes';
+    // Fail closed: only a successful, explicit negative probe proves no descendant remains.
+    return !(result.status === 0 && (result.stdout ?? '').trim() === 'no');
   } catch {
-    return false;
+    return true;
   }
 }
 
@@ -132,13 +133,16 @@ function hasLiveRelatedProcess(pidFiles: string[] | undefined, incompleteGraceMs
         // Non-JSON payloads are treated as in-flight markers below.
       }
       if (pid !== null) {
+        let identityMismatch = false;
         if (isLiveProcess(pid)) {
           if (start === null) return true;
           const current = getProcessStartIdentitySync(pid);
           if (current === null || current === start) return true;
+          identityMismatch = true;
         }
         if (token !== null && hasLiveProcessWithToken(token)) return true;
-        if (process.platform === 'win32' && hasLiveWindowsDescendant(pid)) return true;
+        // A reused PID's children belong to an unrelated process; never block recovery on them.
+        if (!identityMismatch && process.platform === 'win32' && hasLiveWindowsDescendant(pid)) return true;
         continue;
       }
       if (token !== null && hasLiveProcessWithToken(token)) return true;
