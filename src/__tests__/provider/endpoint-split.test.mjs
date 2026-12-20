@@ -3,16 +3,17 @@
 // (state directory proxy-worker, provider-proxy --role worker) and the MiniMax and Synthetic presets.
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { makeTmp, stubProxyProcess, writeProfile } from './_helpers.mjs';
+import { fakeClaude, fakeProvider, makeTmp, stubProxyProcess, writeProfile } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const state = require('../../../scripts/provider/lib/proxy-state.cjs');
 const profileLib = require('../../../scripts/provider/lib/profile.cjs');
 const PROXY = fileURLToPath(new URL('../../../scripts/provider/provider-proxy.mjs', import.meta.url));
+const TASK = fileURLToPath(new URL('../../../scripts/provider/provider-task.cjs', import.meta.url));
 const EXAMPLES = fileURLToPath(new URL('../../../examples/provider/', import.meta.url));
 const WORKER_URL = 'https://b.example/anthropic';
 
@@ -163,5 +164,64 @@ describe.skipIf(process.platform === 'win32')('worker endpoint split', () => {
     expect(loaded.profile.models.opus.id).toBe(model);
     expect(loaded.profile.models.sonnet.id).toBe(model);
     expect(loaded.profile.worker.baseUrl).toBeNull();
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('worker gateway and the doctor smoke test use the worker endpoint', () => {
+  let tmp;
+  beforeAll(() => {
+    tmp = makeTmp('endpoint-split-gw-');
+  });
+  afterAll(() => {
+    tmp.cleanup();
+  });
+
+  it('start --role worker runs a gateway of its own (state directory, own port, worker.baseUrl as upstream); stop --role worker leaves the interactive gateway running', async () => {
+    const dir = join(tmp.dir, 'gateways');
+    const upstream = await fakeProvider([{ status: 200, body: '{"ok":true}' }]);
+    const { env, profile } = loadWith(dir, { worker: { baseUrl: upstream.url } });
+    const cli = (args) => spawnSync(process.execPath, [PROXY, ...args, '--profile', 'acme'], { encoding: 'utf8', env, timeout: 60000 });
+    try {
+      const started = cli(['start', '--role', 'worker']);
+      expect(started.status, started.stderr).toBe(0);
+      const workerDir = state.proxyDir(profile, env, 'worker');
+      const workerPort = Number(readFileSync(join(workerDir, 'proxy.port'), 'utf8'));
+      const token = readFileSync(join(workerDir, 'client-token'), 'utf8').trim();
+      const interactiveDir = state.proxyDir(profile, env);
+      expect(existsSync(join(interactiveDir, 'proxy.port')), 'the worker start did not start the interactive gateway').toBe(false);
+
+      const call = await fetch(`http://127.0.0.1:${workerPort}/v1/messages`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'acme-small[1m]', max_tokens: 1, messages: [] }),
+      });
+      expect(call.status).toBe(200);
+      expect(upstream.requests, 'the worker gateway forwards to worker.baseUrl').toHaveLength(1);
+
+      const interactive = cli(['start']);
+      expect(interactive.status, interactive.stderr).toBe(0);
+      const interactivePort = Number(readFileSync(join(interactiveDir, 'proxy.port'), 'utf8'));
+      expect(interactivePort, 'the two gateways have two ports').not.toBe(workerPort);
+
+      expect(cli(['stop', '--role', 'worker']).status).toBe(0);
+      expect(JSON.parse(cli(['status', '--json', '--role', 'worker']).stdout)).toMatchObject({ running: false });
+      expect(JSON.parse(cli(['status', '--json']).stdout), 'the interactive gateway is still running').toMatchObject({ running: true, port: interactivePort });
+    } finally {
+      cli(['stop', '--role', 'worker']);
+      cli(['stop']);
+      await upstream.close();
+    }
+  });
+
+  it('provider-task doctor writes the worker settings with worker.baseUrl (the endpoint the workers use), not profile.baseUrl', () => {
+    const dir = join(tmp.dir, 'doctor');
+    const { env } = loadWith(dir, { worker: { baseUrl: WORKER_URL } });
+    mkdirSync(join(dir, 'home'), { recursive: true });
+    mkdirSync(join(tmp.dir, 'doctor-bin'), { recursive: true });
+    const claude = fakeClaude(join(tmp.dir, 'doctor-bin'));
+    spawnSync(process.execPath, [TASK, 'doctor'], { encoding: 'utf8', env: { ...env, OMC_PROVIDER_CLAUDE_BIN: claude }, timeout: 120000 });
+    const argv = JSON.parse(readFileSync(join(dir, 'home', 'fake.argv'), 'utf8'));
+    const settingsFile = argv[argv.indexOf('--settings') + 1];
+    expect(JSON.parse(readFileSync(settingsFile, 'utf8')).env.ANTHROPIC_BASE_URL).toBe(WORKER_URL);
   });
 });
