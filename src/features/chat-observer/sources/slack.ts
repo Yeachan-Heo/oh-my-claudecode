@@ -15,6 +15,8 @@ const REQUIRED_SCOPES = ['channels:history', 'channels:read'];
 const OPTIONAL_SCOPES = ['users:read', 'users:read.email', 'reactions:read'];
 const ALLOWED_SCOPES = new Set([...REQUIRED_SCOPES, ...OPTIONAL_SCOPES]);
 const HISTORY_LIMIT = 200;
+/** Pages of history read per channel and poll: 50 pages of 200 messages. */
+const HISTORY_MAX_PAGES = 50;
 const DAY_MS = 24 * 60 * 60_000;
 
 export const SLACK_POLL_MS = 60_000;
@@ -166,20 +168,34 @@ export async function collectThreadEvents(input: {
   windowStart: number;
   fetch?: SlackFetch;
   seen: Set<string>;
+  log?: (message: string) => void;
 }): Promise<ChatEvent[]> {
   const fetchImpl = input.fetch ?? defaultSlackFetch;
   const { channel, windowStart } = input;
-  const history = await callSlack(fetchImpl, input.token, 'conversations.history', {
-    channel: channel.id,
-    oldest: toSeconds(windowStart),
-    limit: String(HISTORY_LIMIT),
-  });
-  const messages = ((history.body.messages as SlackMessage[] | undefined) ?? []).slice().reverse();
+  // Newest first, page by page; the reader works from the oldest.
+  const messages: SlackMessage[] = [];
+  let cursor: string | undefined;
+  for (let page = 1; ; page += 1) {
+    const params: Record<string, string> = { channel: channel.id, oldest: toSeconds(windowStart), limit: String(HISTORY_LIMIT) };
+    if (cursor !== undefined) params.cursor = cursor;
+    const history = await callSlack(fetchImpl, input.token, 'conversations.history', params);
+    messages.push(...((history.body.messages as SlackMessage[] | undefined) ?? []));
+    const next = (history.body.response_metadata as { next_cursor?: unknown } | undefined)?.next_cursor;
+    if (history.body.has_more !== true || typeof next !== 'string' || next === '') break;
+    if (page === HISTORY_MAX_PAGES) {
+      input.log?.(`Reading #${channel.name} stopped after ${HISTORY_MAX_PAGES} pages; older messages are not read.`);
+      break;
+    }
+    cursor = next;
+  }
+  messages.reverse();
   const events: ChatEvent[] = [];
+  // Keys join `seen` only when the whole call succeeds: a failed call returns nothing, so its events must come back next time.
+  const fresh = new Set<string>();
   const push = (message: SlackMessage, thread: string | undefined): void => {
     const key = `${channel.id}:${message.ts}`;
-    if (input.seen.has(key) || !message.text) return;
-    input.seen.add(key);
+    if (input.seen.has(key) || fresh.has(key) || !message.text) return;
+    fresh.add(key);
     events.push({
       chatId: channel.id,
       chatName: channel.name,
@@ -207,6 +223,7 @@ export async function collectThreadEvents(input: {
       push(reply, message.ts);
     }
   }
+  for (const key of fresh) input.seen.add(key);
   return events;
 }
 
@@ -243,11 +260,14 @@ export class SlackSource implements ChatSource {
             windowStart: this.options.windowStart,
             fetch: this.options.fetch,
             seen: this.seen,
+            log: this.options.log,
           });
           for (const event of events) onEvent(event);
         } catch (error) {
-          if (!(error instanceof SlackError)) throw error;
-          if (error.reason === 'rate_limited') {
+          if (!(error instanceof SlackError)) {
+            // A network error, a timeout or a body that is not JSON: the next turn tries again.
+            this.options.log(`Reading #${channel.name} failed: ${error instanceof Error ? error.message : String(error)}.`);
+          } else if (error.reason === 'rate_limited') {
             const seconds = Number(error.detail.retry_after_s) || this.options.pollMs / 1000;
             this.options.log(`Slack limited the reads; waiting ${seconds}s.`);
             await this.sleep(seconds * 1000);

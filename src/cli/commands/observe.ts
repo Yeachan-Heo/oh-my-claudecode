@@ -75,6 +75,7 @@ async function runReplay(options: ObserveOptions & { replay: string }): Promise<
     onlyChats: options.chat,
     handle,
     log: logLine,
+    replay: true,
   });
   await replayEvents(readReplayFile(options.replay), observer);
 }
@@ -156,6 +157,8 @@ function requireSwitch(): boolean {
  */
 export function observeCommand(): Command {
   const command = new Command('observe');
+  // Options after `slack add` belong to that subcommand; the parent's --dry-run and --root must not take them.
+  command.enablePositionalOptions();
   command.description('Turn chat groups into wiki notes (off unless OMC_OBSERVER=1)');
   command
     .option('--replay <file>', 'replay a JSONL file of chat events instead of a live source')

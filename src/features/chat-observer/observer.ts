@@ -14,6 +14,8 @@ export interface ChatObserverOptions {
   handle: (window: ChatWindow) => Promise<void>;
   log: (message: string) => void;
   now?: () => number;
+  /** A replay keeps every window: its clock is the file's, so no window waits for the model or is refused. */
+  replay?: boolean;
 }
 
 /**
@@ -33,7 +35,9 @@ export class ChatObserver {
     this.collector = new WindowCollector(options.windows);
     this.clock = options.now ?? Date.now;
     this.lastSeen = this.clock();
-    this.queue = new WindowQueue(QUEUE_LIMIT, QUEUE_MAX_WAIT_MS, message => options.log(`${options.sourceId}: ${message}`));
+    const limit = options.replay ? Infinity : QUEUE_LIMIT;
+    const maxWaitMs = options.replay ? Infinity : QUEUE_MAX_WAIT_MS;
+    this.queue = new WindowQueue(limit, maxWaitMs, message => options.log(`${options.sourceId}: ${message}`));
   }
 
   /** Add one event, after the direct-chat and chat-list filters. A chat without a known name is not written. */

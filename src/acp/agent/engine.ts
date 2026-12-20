@@ -44,6 +44,17 @@ export interface AgentSessionOptions {
   onSessionId?: (sessionId: string) => void;
 }
 
+/** Built-in tools that only read. The SDK runs a tool in allowedTools without asking the client. */
+const READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'TodoWrite']);
+
+/**
+ * Keeps the reads and the external MCP servers pre-approved. Bash, Edit, Write, Task and every OMC tool (several write
+ * files or run code) are left out, so they reach canUseTool and the client decides.
+ */
+function preApprovedTools(allowedTools: string[] = []): string[] {
+  return allowedTools.filter(tool => READ_TOOLS.has(tool) || (tool.startsWith('mcp__') && !tool.startsWith('mcp__t__')));
+}
+
 interface Turn {
   handlers: TurnHandlers;
   resolve(stopReason: StopReason): void;
@@ -66,6 +77,8 @@ export class AgentSession {
     const base = createOmcSession({ workingDirectory: options.cwd }).queryOptions.options;
     const sdkOptions = {
       ...base,
+      allowedTools: preApprovedTools(base.allowedTools),
+      permissionMode: 'default' as const,
       includePartialMessages: true,
       canUseTool: (toolName: string, input: Block, extra: { toolUseID: string }) =>
         this.permit(toolName, input, extra.toolUseID),
