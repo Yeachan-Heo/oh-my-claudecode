@@ -22,9 +22,9 @@
 // assistant row has non-empty text), success_without_changes (git diff base..branch empty with status success;
 // without the branch or the repo the git fields stay null and there is no warning), model_mismatch. The failure
 // class comes from the worker event journal (the class field). Extra fields: branch, base_sha (12 characters, so
-// it survives the redaction of 40+ character blobs; the base is the merge-base with HEAD, or when the worker branch
-// is already an ancestor of HEAD the worktree baseCommit (the branch's actual base) and then the task-start SHA
-// recorded in the task file), files_changed/added/removed
+// it survives the redaction of 40+ character blobs; the base is the worktree baseCommit (the branch's actual base)
+// when present, else the merge-base with HEAD, or when the worker branch is already an ancestor of HEAD the task-start
+// SHA recorded in the task file), files_changed/added/removed
 // (numbers only, from git diff --shortstat, no file paths) and the options of taskRow(id, opts) and writeRow(id, opts): { env, profile,
 // git: false (skips git), gitBin }; the git binary is opts.gitBin, then OMC_PROVIDER_TASK_GIT_BIN, then 'git'.
 // Redaction (mask) is applied to every text field of the row and of the header: no task text, answers, paths or secrets.
@@ -196,10 +196,11 @@ const parseShortstat = (text) => {
 // Branch or repo missing: the fields stay null and there is no success_without_changes warning.
 // The base is the merge-base with HEAD of the lead repo. When the lead has already merged the worker branch into HEAD
 // (or OMC_TEAMS_AUTO_MERGE did), the branch tip is an ancestor of HEAD and merge-base returns that tip, so the diff
-// would be empty despite committed work; the worktree baseCommit recorded when ensureWorkerWorktree created the branch
-// is then the base (the task-start SHA is the fallback when the metadata is missing). The worktree baseCommit is used
-// before start_sha because the lead can commit between the task-start snapshot and worktree creation: the branch is
-// then created from that newer HEAD, and start_sha would count the lead commit as worker work.
+// would be empty despite committed work. The worktree baseCommit recorded when ensureWorkerWorktree created the branch
+// is the base when present: it also covers a partially integrated branch (only an intermediate tip merged, so the
+// merge-base is that tip and the unmerged suffix can be empty) and a lead commit between the task-start snapshot and
+// worktree creation (the branch is created from that newer HEAD, so start_sha would count the lead commit as worker
+// work). When the branch is an ancestor of HEAD and the metadata is missing, the task-start SHA is the fallback.
 // Without worktree metadata or start_sha (older task files or a non-git cwd at start) the merge-base stays the base.
 const SHA_RE = /^[0-9a-f]{40,}$/;
 const sanitizeName = (name) => String(name).replace(/[^a-zA-Z0-9-]/g, '');
@@ -252,14 +253,11 @@ const gitPart = (team, worker, cwd, status, env, opts, startSha) => {
   const branch = `omc-team/${team}/${worker}`;
   if (git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], cwd, env, opts).code !== 0) return out;
   out.branch = branch;
-  let baseSha = null;
+  let baseSha = worktreeBaseCommit(team, worker, branch, cwd, env, opts);
   const start = typeof startSha === 'string' && SHA_RE.test(startSha) ? startSha : null;
-  if (git(['merge-base', '--is-ancestor', branch, 'HEAD'], cwd, env, opts).code === 0) {
-    baseSha = worktreeBaseCommit(team, worker, branch, cwd, env, opts);
-    if (!baseSha && start) {
-      const verified = git(['rev-parse', '--verify', '--quiet', `${start}^{commit}`], cwd, env, opts);
-      if (verified.code === 0 && verified.out === start) baseSha = start;
-    }
+  if (!baseSha && start && git(['merge-base', '--is-ancestor', branch, 'HEAD'], cwd, env, opts).code === 0) {
+    const verified = git(['rev-parse', '--verify', '--quiet', `${start}^{commit}`], cwd, env, opts);
+    if (verified.code === 0 && verified.out === start) baseSha = start;
   }
   if (!baseSha) {
     const base = git(['merge-base', branch, 'HEAD'], cwd, env, opts);
@@ -269,7 +267,8 @@ const gitPart = (team, worker, cwd, status, env, opts, startSha) => {
   if (baseSha) {
     out.base_sha = baseSha.slice(0, 12);
     // --no-relative: with diff.relative=true and a task cwd in a subdirectory git would drop changes outside it and print nothing, which reads as zero work.
-    diff = git(['diff', '--no-relative', '--shortstat', `${baseSha}..${branch}`], cwd, env, opts);
+    // --ignore-submodules=none: with diff.ignoreSubmodules=all a gitlink change would print nothing and read as zero work.
+    diff = git(['diff', '--no-relative', '--ignore-submodules=none', '--shortstat', `${baseSha}..${branch}`], cwd, env, opts);
     const stat = parseShortstat(diff.out);
     if (stat) { out.files_changed = stat.files; out.added = stat.added; out.removed = stat.removed; }
     else if (diff.code === 0 && !diff.out) { out.files_changed = 0; out.added = 0; out.removed = 0; } // git prints no shortstat for an empty diff: zero changes, not no data

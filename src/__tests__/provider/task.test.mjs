@@ -600,6 +600,54 @@ process.exit(code);
   it('(L8f) result with a present-but-unresolvable start_sha and an unmerged worker branch: the invalid SHA is ignored and committed work stays success', () => {
     unmergedFallback({ id: 'e0000043', recorded: 'invalid', leadCommit: false });
   });
+  // Rejected worktree metadata (an unresolvable baseCommit or one outside the branch ancestry): the task-start SHA is
+  // the fallback base, change counts come from it and the persisted verdict stays success.
+  const metadataRejectedFallback = async ({ id, kind }) => {
+    const f = fixture();
+    const git = (...args) => spawnSync('git', ['-C', f.cwd, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+    check(git('init', '-q').status === 0, 'git init failed');
+    writeFileSync(join(f.cwd, 'a.txt'), 'base\n');
+    check(git('add', 'a.txt').status === 0, 'git add failed');
+    check(git('commit', '-q', '-m', 'base').status === 0, 'git commit base failed');
+    const baseSha = git('rev-parse', 'HEAD').stdout.trim();
+    const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+    const team = `ptask-${id}-x`;
+    const branch = `omc-team/${team}/executor`;
+    check(git('checkout', '-q', '-b', branch).status === 0, 'git checkout branch failed');
+    writeFileSync(join(f.cwd, 'a.txt'), 'worker work\n');
+    check(git('commit', '-q', '-am', 'worker').status === 0, 'git commit worker failed');
+    check(git('checkout', '-q', main).status === 0, 'git checkout main failed');
+    let metadataBase = 'e'.repeat(40);
+    if (kind === 'non-ancestor') {
+      writeFileSync(join(f.cwd, 'b.txt'), 'lead\n');
+      check(git('add', 'b.txt').status === 0, 'git add lead failed');
+      check(git('commit', '-q', '-m', 'lead').status === 0, 'git commit lead failed');
+      metadataBase = git('rev-parse', 'HEAD').stdout.trim();
+    }
+    check(git('merge', '-q', '--no-ff', '-m', 'merge worker', branch).status === 0, 'git merge failed');
+    f.put(id, { id, team, start: '2026-11-14T10:00:00.000Z', cwd: f.cwd, start_sha: baseSha, start_exit_code: 0 });
+    writeFileSync(join(f.state, 'workers.jsonl'), `${js({ ts: '2026-11-14T10:00:01.000Z', point: 'team-worker', role: 'executor', name: `${team}/executor`, team, session_id: `5e5e5e5e-0000-4000-8000-0000000000${id.slice(-2)}`, started_with: { model: 'haiku' } })}\n`);
+    const metaDir = join(await teamDirOf(f), team);
+    mkdirSync(metaDir, { recursive: true });
+    writeFileSync(join(metaDir, 'worktrees.json'), js([{ workerName: 'executor', baseCommit: metadataBase }]));
+    const scenario = f.scenario({
+      listTasks: { ok: true, data: { count: 1, tasks: [{ id: 'task-1', subject: `ptask-${id} Test rejected metadata`, status: 'completed', owner: 'worker-1' }] } },
+      readTask: { 'task-1': { id: 'task-1', status: 'completed', owner: 'worker-1', result: 'Summary: changed a.txt.\nStatus: success' } },
+    });
+    const rr = f.run(['result', id], scenario, { OMC_PROVIDER_TASK_RESULT_MODULE: RESULT_MODULE, OMC_PROVIDER_TASK_LOG_MODULE: LOG_MODULE });
+    check(rr.status === 0, `result exit code ${rr.status}, err ${rr.stderr.slice(0, 300)}`);
+    const w = JSON.parse(rr.stdout);
+    check(w.status === 'success' && w.handoff === false && !w.errors.some((b) => b.startsWith('success_without_changes')), js(w));
+    check(typeof w.header === 'string' && w.header.includes(`base ${baseSha.slice(0, 12)}`), `base: ${js(w.header)}`);
+    check(w.header.includes('changes: 1 file(s), +1/-1 lines'), `changes: ${js(w.header)}`);
+    check(f.task(id).verdict && f.task(id).verdict.status === 'success', js(f.task(id).verdict));
+  };
+  it('(L8g) result with an unresolvable worktree baseCommit: the task-start SHA is the fallback base and the verdict stays success', async () => {
+    await metadataRejectedFallback({ id: 'e0000044', kind: 'unresolvable' });
+  });
+  it('(L8h) result with a worktree baseCommit outside the worker branch ancestry: the task-start SHA is the fallback base and the verdict stays success', async () => {
+    await metadataRejectedFallback({ id: 'e0000045', kind: 'non-ancestor' });
+  });
   it('(L9) kill: killed (ISO) written to the task file BEFORE shutdown --force (the fake omc confirms from the file); the argv of shutdown exactly; exit code 0', async () => {
     const f = fixture();
     const stop = join(f.dir, 'stop-z9');
