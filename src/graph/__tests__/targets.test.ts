@@ -672,7 +672,7 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
         await waitFor(() => callsOf("docker").some((argv) => argv[0] === "run"));
         const run = callsOf("docker").find((argv) => argv[0] === "run")!;
 
-        onSigint();
+        onSigint("SIGINT");
 
         await waitFor(() => exit.mock.calls.length > 0);
         expect(callsOf("docker")).toContainEqual(["rm", "-f", run[run.indexOf("--name") + 1]!]);
