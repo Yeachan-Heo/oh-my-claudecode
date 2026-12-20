@@ -6,6 +6,7 @@
 // The main model reads images when its tier has vision true, or when it is a vision extra model; requests to a model id
 // that the profile does not know are treated as text-only.
 
+const { createHash } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { callModel } = require('./model-call.cjs');
@@ -13,7 +14,11 @@ const { callModel } = require('./model-call.cjs');
 const PLACEHOLDER = '[image omitted: handled by the vision model in an earlier turn]';
 const TIER_NAMES = ['opus', 'sonnet', 'haiku'];
 // Bridge: one description per image, at most DESCRIPTION_LIMIT characters; a failed call is retried once.
+// Descriptions are kept in the gateway process (at most DESCRIPTION_CACHE_LIMIT, oldest dropped first): every tool
+// continuation carries the images of its turn again, so an image is described once and the text put in its place stays the same.
 const DESCRIPTION_LIMIT = 6000;
+const DESCRIPTION_CACHE_LIMIT = 256;
+const descriptionCache = new Map();
 const BRIDGE_ATTEMPTS = 2;
 const DESCRIBE_PROMPT = 'Describe this image in plain text: visible text, numbers, paths and layout. Answer with the description only.';
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
@@ -122,8 +127,23 @@ function mainHasVision(profile, model) {
   return Object.values(profile.extraModels).some((entry) => entry.id === model && entry.vision === true);
 }
 
-// Text of one image from the vision model (the bridge). Throws VisionError 502 when every attempt fails.
+// Key of a cached description: the vision model and the image block (its data or url, media type included).
+function descriptionKey(ref, image) {
+  return createHash('sha256').update(ref).update('\n').update(JSON.stringify(image)).digest('hex');
+}
+
+// Stores a description of the bridge and returns it; the oldest entry goes when the cache is full.
+function remember(key, description) {
+  if (descriptionCache.size >= DESCRIPTION_CACHE_LIMIT) descriptionCache.delete(descriptionCache.keys().next().value);
+  descriptionCache.set(key, description);
+  return description;
+}
+
+// Text of one image from the vision model (the bridge), from the cache when the image was described before. Throws
+// VisionError 502 when every attempt fails; a failed image is not cached.
 async function describe(profile, ref, image, { env, timeoutMs }) {
+  const key = descriptionKey(ref, image);
+  if (descriptionCache.has(key)) return descriptionCache.get(key);
   const request = { max_tokens: 1024, messages: [{ role: 'user', content: [image, { type: 'text', text: DESCRIBE_PROMPT }] }] };
   for (let attempt = 0; attempt < BRIDGE_ATTEMPTS; attempt++) {
     try {
@@ -131,7 +151,7 @@ async function describe(profile, ref, image, { env, timeoutMs }) {
       const text = Array.isArray(answer.content)
         ? answer.content.filter((block) => isObject(block) && block.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n').trim()
         : '';
-      if (text !== '') return text.slice(0, DESCRIPTION_LIMIT);
+      if (text !== '') return remember(key, text.slice(0, DESCRIPTION_LIMIT));
     } catch {
       // retried below; the error text can hold the request, so it is not kept
     }
