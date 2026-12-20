@@ -112,7 +112,8 @@ describe('provider-task start: an unlistable team state root', () => {
     mkdirSync(dirname(root), { recursive: true });
     writeFileSync(root, 'not a directory\n', 'utf8');
     const started = run(['start', '--cwd', work, 'fix login']);
-    expect(started.status, `start is refused: ${started.stdout} ${started.stderr}`).not.toBe(0);
+    expect(started.status, `start is refused: ${started.stdout} ${started.stderr}`).toBe(1);
+    expect(started.stderr, 'the refusal comes from the unlistable team root, not from an earlier gate').toMatch(/cannot be listed, so no free team name can be proven/);
     expect(taskFiles(), 'the refused start leaves no task file').toEqual([]);
   });
 });
