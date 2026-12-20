@@ -314,8 +314,11 @@ describe('media understanding hook: .omc root', () => {
     const result = runHook(`przeczytaj ${audio}`, {}, sub);
     expect(contextOf(result.stdout)).toContain('ala ma kota');
     // A failure names where the cache went, so a wrong root shows its value and not a bare boolean.
-    const found = [join(paths.project, '.omc'), join(sub, '.omc')].filter((root) => existsSync(join(root, 'state', 'media-cache')));
-    expect(found).toEqual([join(paths.project, '.omc')]);
+    const cacheDirs = (dir: string): string[] =>
+      readdirSync(dir, { withFileTypes: true, recursive: true })
+        .filter((entry) => entry.isDirectory() && entry.name === 'media-cache')
+        .map((entry) => join(entry.parentPath ?? entry.path, entry.name));
+    expect(cacheDirs(paths.project)).toEqual([join(paths.project, '.omc', 'state', 'media-cache')]);
   });
 
   it('outside git, keeps the cache in the project .omc and never in the home directory', () => {
