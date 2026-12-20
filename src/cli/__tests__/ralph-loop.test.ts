@@ -7,6 +7,7 @@ import { join } from 'path';
 import { Command } from 'commander';
 import { AFK_INCLUDE_USER_SETTINGS_ENV } from '../../hooks/session-end/spawn-next.js';
 import { getSessionStateDir } from '../../lib/worktree-paths.js';
+import { getPrdPath } from '../../hooks/ralph/prd.js';
 import { prepareRalphSkill, ralphAfkArgv, ralphCommand, RALPH_AFK_FEEDBACK_ENV } from '../commands/ralph.js';
 import { carryLoopState, parseReviewVerdict, ralphLoopCommand, type RalphLoopDeps } from '../commands/ralph-loop.js';
 
@@ -68,6 +69,11 @@ const REVISE_THEN_SHIP = String.raw`if (role === 'reviewer') { out = n === 1 ? '
 
 const ALWAYS_SHIP = String.raw`if (role === 'reviewer') { out = 'VERDICT: SHIP\n'; }
 `;
+
+/** A PRD with one unfinished story and the given feedback commands. */
+function prdWithFeedback(feedbackCommands: string[]): string {
+  return JSON.stringify({ project: 'p', branchName: 'b', description: 'd', userStories: [{ id: 'US-001', title: 'Add tests', description: 'd', acceptanceCriteria: ['tests exist'], priority: 1, passes: false }], feedbackCommands });
+}
 
 function readCalls(logPath: string): SessionCall[] {
   if (!existsSync(logPath)) return [];
@@ -316,6 +322,26 @@ describe('omc ralph loop', () => {
     expect(readFileSync(join(toDir, 'prd.json'), 'utf8')).toBe('from-prd');
     expect(readdirSync(toDir).filter((name) => name.endsWith('.tmp'))).toEqual([]);
   });
+
+  it('runs the SHIP gate with the commands the PRD held before the loop, not the ones a worker wrote into its session PRD', async () => {
+    const trustedMarker = join(bin, 'trusted-ran');
+    const workerMarker = join(bin, 'worker-ran');
+    writeFileSync(getPrdPath(project), prdWithFeedback([`touch ${trustedMarker}`]));
+    writeFakeClaude(bin, `if (role === 'worker' && n === 1) {
+  fs.mkdirSync(path.dirname(prdPath), { recursive: true });
+  fs.writeFileSync(prdPath, ${JSON.stringify(prdWithFeedback([`touch ${workerMarker}`]))});
+}
+` + ALWAYS_SHIP);
+    const program = new Command();
+    program.exitOverride();
+    process.env.OMC_RALPH_LOOP = '1';
+    ralphCommand(program);
+    await program.parseAsync(['ralph', 'loop', 'add tests', '--yes', '--max-iterations', '1', '--claude', join(bin, 'fake-claude')], { from: 'user' });
+
+    expect(process.exitCode).toBe(0);
+    expect(existsSync(trustedMarker)).toBe(true);
+    expect(existsSync(workerMarker)).toBe(false);
+  }, 20_000);
 
   it('reads the reviewer verdict from the VERDICT line and treats a missing line as REVISE', () => {
     expect(parseReviewVerdict('VERDICT: REVISE\n- brak testu\n')).toEqual({ verdict: 'REVISE', notes: '- brak testu' });
