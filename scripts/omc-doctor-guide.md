@@ -187,6 +187,12 @@ const stripCode = (text) => {
     const marker = body.match(/^( {0,3})(?:[*+-]|\d{1,9}[.)])[ \t]/);
     return Boolean(marker) && marker[1].length < fence.listColumn;
   };
+  const containerKey = (line) => {
+    const quote = (line.match(/^(?: {0,3}>[ \t]?)+/) || [''])[0];
+    const marker = line.slice(quote.length).match(/^( {0,3})(?:[*+-]|\d{1,9}[.)])[ \t]/);
+    return `${(quote.match(/>/g) || []).length}:${marker ? marker[1].length : -1}`;
+  };
+  let lastKey = '';
   let inParagraph = false;
   let inIndented = false;
   let defLines = 0;
@@ -250,7 +256,7 @@ const stripCode = (text) => {
   };
   for (let line of lines) {
     if (rawTag) {
-      if (new RegExp(`</${rawTag}\\s*>`, 'i').test(line)) rawTag = null;
+      if (new RegExp(`</${rawTag}>`, 'i').test(line)) rawTag = null;
       continue;
     }
     if (rawUntil) {
@@ -279,8 +285,11 @@ const stripCode = (text) => {
       defLines = !definition ? 0 : defLines === 2 && !defDestinationWithTitleRe.test(line) ? 1 : 0;
       if (definition) continue;
     }
-    // An inline-code span cannot continue across a blank line, a heading, or a thematic break.
+    // An inline-code span cannot continue across a blank line, a heading, a thematic break, or a new container.
     const blockLine = /^ {0,3}#{1,6}(?:[ \t]|$)/.test(line) || /^ {0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,}|=+) *$/.test(line);
+    const key = containerKey(line);
+    if (!/^[ \t]*$/.test(line) && key != lastKey) code = 0;
+    if (!/^[ \t]*$/.test(line)) lastKey = key;
     if (code && (/^[ \t]*$/.test(line) || blockLine)) code = 0;
     // A fenced code block interrupts a paragraph, so its opener is read before an open inline-code span suppresses blocks.
     const fenceLine = fenceSource(line);
@@ -304,7 +313,7 @@ const stripCode = (text) => {
       inParagraph = false;
       code = 0;
       rawTag = raw[1].toLowerCase();
-      if (new RegExp(`</${rawTag}\\s*>`, 'i').test(line.slice(raw[0].length))) rawTag = null;
+      if (new RegExp(`</${rawTag}>`, 'i').test(line.slice(raw[0].length))) rawTag = null;
       breakBlock();
       continue;
     }
@@ -409,7 +418,9 @@ const stripCode = (text) => {
   let block = [];
   const flushBlock = () => { if (block.length) { blocks.push(block.join('\n')); block = []; } };
   for (const line of active) {
-    if (/^[ \t]*$/.test(line)) { flushBlock(); continue; }
+    if (/^[ \t]*$/.test(line)) { flushBlock(); lastKey = ''; continue; }
+    const key = containerKey(line);
+    if (key != lastKey) { flushBlock(); lastKey = key; }
     if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(line) || /^ {0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,}|=+) *$/.test(line)) {
       flushBlock();
       blocks.push(line);
