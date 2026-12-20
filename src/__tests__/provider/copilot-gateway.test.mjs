@@ -1,4 +1,4 @@
-/* global process, Buffer, URL */
+/* global process, Buffer, URL, setTimeout */
 // Copilot provider gateway (scripts/provider/provider-copilot.mjs): the commands, the loopback gateway that speaks OpenAI
 // Chat Completions, and the provider profile that login writes. The Python adapter is replaced by a fake interpreter (a
 // Node script named by OMC_COPILOT_PYTHON) that answers from a scripted file and records every request; no test reaches
@@ -357,6 +357,7 @@ describeUnix('gateway: Chat Completions over loopback', () => {
 
   it('stops the adapter when the client disconnects before the answer', async () => {
     s.script({ call: [{ hang: true }] });
+    const before = s.adapterRequests().length;
     let pid = 0;
     try {
       const req = http.request({
@@ -368,7 +369,8 @@ describeUnix('gateway: Chat Completions over loopback', () => {
       });
       req.on('error', () => {});
       req.end(JSON.stringify(chat()));
-      pid = await waitFor(() => s.adapterRequests().at(-1)?.pid);
+      // Only the adapter run of this request counts: an earlier run of the shared gateway has already exited.
+      pid = await waitFor(() => (s.adapterRequests().length > before ? s.adapterRequests().at(-1).pid : 0));
       expect(pid).toBeGreaterThan(0);
       req.destroy();
       expect(await waitFor(() => !alive(pid))).toBe(true);
