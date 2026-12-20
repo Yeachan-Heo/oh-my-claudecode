@@ -9,7 +9,7 @@ import { appendFileSync, mkdirSync } from 'fs';
 import { join } from 'path';
 import { z } from 'zod';
 import { resolveSessionId } from '../lib/session-id.js';
-import { getSessionStateDir } from '../lib/worktree-paths.js';
+import { getOmcRoot, getSessionStateDir } from '../lib/worktree-paths.js';
 
 const STUCK_CATEGORIES = [
   'looping',
@@ -57,12 +57,12 @@ export const stuckReportTool = {
     const fail = (text: string): StuckToolResult => ({ content: [{ type: 'text', text }], isError: true });
     const parsed = stuckReportInput.safeParse(args ?? {});
     if (!parsed.success) return fail(`category: one of ${STUCK_CATEGORIES.join(', ')}.`);
+    // An MCP server gets no session id from Claude Code. Without OMC_SESSION_ID the row goes to the global state dir.
     const sessionId = resolveSessionId({ context: 'cli' });
-    if (!sessionId) return fail('Not recorded: no session id. Set OMC_SESSION_ID.');
     const { category } = parsed.data;
     const detail = cutStuckDetail(parsed.data.detail ?? '');
     try {
-      const dir = getSessionStateDir(sessionId);
+      const dir = sessionId ? getSessionStateDir(sessionId) : join(getOmcRoot(), 'state');
       mkdirSync(dir, { recursive: true });
       const row = { ts: new Date().toISOString(), category, detail };
       appendFileSync(join(dir, 'stuck-reports.jsonl'), `${JSON.stringify(row)}\n`);
@@ -70,10 +70,11 @@ export const stuckReportTool = {
       return fail(`Not recorded: ${error instanceof Error ? error.message : String(error)}`);
     }
     // The owner hears about the report only when the agent-stuck event is enabled explicitly in the notification config.
-    // The report is already recorded, so a notification failure never changes the answer.
+    // The report is already recorded, so a notification failure never changes the answer. The notice needs a session id:
+    // without one the row is recorded and no notice is sent.
     try {
       const { getNotificationConfig } = await import('../notifications/config.js');
-      if (getNotificationConfig()?.events?.['agent-stuck']?.enabled === true) {
+      if (sessionId && getNotificationConfig()?.events?.['agent-stuck']?.enabled === true) {
         const { notify } = await import('../notifications/index.js');
         await notify('agent-stuck', { sessionId, stuckReport: { category, detail } });
       }
