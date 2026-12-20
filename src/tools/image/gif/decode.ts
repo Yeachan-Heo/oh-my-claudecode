@@ -4,6 +4,7 @@
  * rows are put back in order. The disposal method is not applied: every frame is drawn over the one before it.
  */
 
+import { GIF_MAX_FRAMES, checkSide } from './limits.js';
 import type { RgbaImage } from './rgba.js';
 
 export interface DecodedGifFrame {
@@ -150,7 +151,10 @@ function interlaceOrder(height: number): number[] {
   return order;
 }
 
-/** Decodes every frame of a GIF to RGBA on the logical screen. */
+/**
+ * Decodes every frame of a GIF to RGBA on the logical screen. The side and frame limits of the GIF tools are checked
+ * while decoding, before the canvas and the frames are allocated from sizes the file gives.
+ */
 export function decodeGif(bytes: Uint8Array): DecodedGif {
   const head = Buffer.from(bytes.subarray(0, 6)).toString('ascii');
   if (head !== 'GIF87a' && head !== 'GIF89a') throw new Error('Not a GIF file.');
@@ -162,6 +166,7 @@ export function decodeGif(bytes: Uint8Array): DecodedGif {
   reader.byte(); // background colour index
   reader.byte(); // pixel aspect ratio
   if (width === 0 || height === 0) throw new Error('GIF logical screen is empty.');
+  checkSide(width, height);
   const globalTable = screenPacked & 0x80 ? reader.take(3 * (1 << ((screenPacked & 7) + 1))) : undefined;
 
   const canvas = new Uint8Array(width * height * 4);
@@ -181,11 +186,15 @@ export function decodeGif(bytes: Uint8Array): DecodedGif {
       continue;
     }
     if (block !== 0x2c) throw new Error(`GIF has an unknown block at byte ${reader.pos - 1}.`);
+    if (frames.length === GIF_MAX_FRAMES) {
+      throw new Error(`A GIF has 2-16 frames; this one has ${GIF_MAX_FRAMES + 1} or more.`);
+    }
 
     const left = reader.u16();
     const top = reader.u16();
     const frameWidth = reader.u16();
     const frameHeight = reader.u16();
+    checkSide(frameWidth, frameHeight);
     const framePacked = reader.byte();
     const table = framePacked & 0x80 ? reader.take(3 * (1 << ((framePacked & 7) + 1))) : globalTable;
     if (!table) throw new Error('GIF frame has no colour table.');

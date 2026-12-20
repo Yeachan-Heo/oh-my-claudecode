@@ -4,7 +4,7 @@
  * write is inside the project.
  */
 
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import type { ToolDef } from '../../../mcp/tool-registry.js';
@@ -69,6 +69,21 @@ function projectOutputDir(path: string): string {
   return resolveToolFile(target, { insideProject: true });
 }
 
+/** A symbolic link at the path, dangling or not: writing through it would change a file outside the project. */
+function isSymbolicLink(file: string): boolean {
+  try {
+    return lstatSync(file).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/** Writes a file the tool owns. A symbolic link at its path is refused instead of followed. */
+function writeOutput(file: string, bytes: Uint8Array): void {
+  if (isSymbolicLink(file)) throw new Error(`Output file is a symbolic link: ${basename(file)}`);
+  writeFileSync(file, bytes);
+}
+
 const makeGifShape = {
   frames: z.array(z.string()).optional().describe('PNG frame files in the project, all of one size, in play order'),
   spritesheet: z
@@ -115,7 +130,7 @@ async function makeGif(args: unknown): Promise<ToolResult> {
       images.map((image) => ({ image, delayMs: frame_duration_ms })),
       loop,
     );
-    writeFileSync(projectOutputFile(out), bytes);
+    writeOutput(projectOutputFile(out), bytes);
     return ok(`Wrote ${out}: ${images.length} frames, ${bytes.length} bytes.`);
   } catch (error) {
     return fail(error instanceof Error ? error.message : String(error));
@@ -149,9 +164,9 @@ async function gifFrames(args: unknown): Promise<ToolResult> {
     checkFrameCount(gif.frames.length);
     const frames = gif.frames.map((frame) => frame.image);
     const dir = projectOutputDir(input.data.out_dir);
-    frames.forEach((frame, index) => writeFileSync(join(dir, `frame-${index + 1}.png`), encodePng(frame)));
+    frames.forEach((frame, index) => writeOutput(join(dir, `frame-${index + 1}.png`), encodePng(frame)));
     const { cols, rows } = gridFor(frames.length);
-    writeFileSync(join(dir, 'sheet.png'), encodePng(joinSheet(frames, cols, rows)));
+    writeOutput(join(dir, 'sheet.png'), encodePng(joinSheet(frames, cols, rows)));
     return ok(`Wrote ${frames.length} frames and sheet.png (${cols} by ${rows} cells) to ${input.data.out_dir}.`);
   } catch (error) {
     return fail(error instanceof Error ? error.message : String(error));
