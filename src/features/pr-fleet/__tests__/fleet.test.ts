@@ -228,14 +228,44 @@ describe('PR fleet record', () => {
       rounds: 8,
       escalationPending: true,
       escalationOwnerPid: 2_147_483_647,
+      escalationPendingAt: new Date(at).toISOString(),
     };
     writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
 
     const entry = record(fake.runner, 9, 'progress', at + 1000);
 
-    expect(entry.needsHumanAt).not.toBeNull();
+    expect(entry.needsHumanAt).toBe(new Date(at).toISOString());
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 9, needsHumanAt: expect.any(String) });
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 9, needsHumanAt: new Date(at).toISOString() });
+  });
+
+  it('claims recovery ownership so overlapping recoveries post one notification', () => {
+    const fake = fakeGh();
+    const at = Date.now();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress', at);
+    const state = readFleetState(stateDir);
+    state.prs['o/r#12'] = {
+      ...state.prs['o/r#12'],
+      rounds: 8,
+      escalationPending: true,
+      escalationOwnerPid: 2_147_483_647,
+      escalationPendingAt: new Date(at).toISOString(),
+    };
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
+    let nested = false;
+    const gh: GhRunner = (args) => {
+      if (!nested && args[0] === 'pr' && args[1] === 'comment') {
+        nested = true;
+        recordFleetRound(ctxWith(fake.runner, at + 500), { repo: 'o/r', pr: 12, round: 9, verdict: 'progress' });
+      }
+      return fake.runner(args);
+    };
+
+    recordFleetRound(ctxWith(gh, at + 1000), { repo: 'o/r', pr: 12, round: 10, verdict: 'progress' });
+
+    expect(nested).toBe(true);
+    expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
+    expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
   });
 
   it('undoes the stop label when escalation fails after adding it', () => {
@@ -854,6 +884,58 @@ describe('PR fleet sweep', () => {
     writeStopped({});
     const live = new Map([[40, new Set(BOTH)]]);
     expect(run(new Map([[40, BOTH]]), live).outcomes).toEqual([]);
+  });
+
+  it('reconciles an abandoned pending escalation during a sweep', () => {
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: {
+      'o/r#95': {
+        repo: 'o/r', pr: 95, rounds: 8, lastRound: 8, lastVerdict: 'progress', consecutiveFailures: 0,
+        takeover: true, armedAt: new Date(NOW - 30 * DAY).toISOString(), needsHumanAt: null, releasedAt: null,
+        escalationPending: true, escalationOwnerPid: 2_147_483_647,
+        escalationPendingAt: new Date(NOW - 4 * DAY).toISOString(),
+      },
+    } }));
+    const live = new Map([[95, new Set(BOTH)]]);
+    const { outcomes } = run(new Map([[95, BOTH]]), live);
+
+    expect(outcomes).toEqual([expect.objectContaining({ pr: 95, action: 'released' })]);
+    expect([...(live.get(95) ?? [])]).toEqual([FLEET_NEEDS_HUMAN_LABEL]);
+    expect(readFleetState(stateDir).prs['o/r#95']).toMatchObject({ takeover: false, needsHumanAt: new Date(NOW - 4 * DAY).toISOString() });
+  });
+
+  it('persists rearm reconciliation when stale sweep label restoration fails', () => {
+    writeStopped({ 83: 4 });
+    const live = new Map([[83, new Set(BOTH)]]);
+    const base = sweepRunner(new Map([[83, BOTH]]), live, []);
+    let rearmed = false;
+    let failNextAdd = false;
+    const runner: GhRunner = (args) => {
+      const sweepRemoval = args[0] === 'pr' && args[1] === 'edit' && args[2] === '83'
+        && args.includes('--remove-label') && args.includes(FLEET_TAKEOVER_LABEL);
+      if (!rearmed && sweepRemoval) {
+        rearmed = true;
+        rearmFleetPr({ stateDir, gh: runner, settings: SETTINGS, now: NOW + 1000, enabled: true }, 'o/r', 83);
+        failNextAdd = true;
+      }
+      if (failNextAdd && args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label')
+        && args.includes(FLEET_TAKEOVER_LABEL)) {
+        failNextAdd = false;
+        return { status: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' };
+      }
+      return base(args);
+    };
+
+    const outcomes = sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW, enabled: true }, 'o/r');
+
+    expect(outcomes).toEqual([expect.objectContaining({ pr: 83, action: 'skipped' })]);
+    expect(readFleetState(stateDir).prs['o/r#83']).toMatchObject({ takeover: true, needsHumanAt: null, rearmPending: true });
+    expect(live.get(83)?.has(FLEET_TAKEOVER_LABEL)).toBe(false);
+
+    recordFleetRound({ stateDir, gh: base, settings: SETTINGS, now: NOW + 2000, enabled: true }, { repo: 'o/r', pr: 83, round: 1, verdict: 'progress' });
+    expect(live.get(83)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+    expect(live.get(83)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
+    expect(readFleetState(stateDir).prs['o/r#83'].rearmPending).toBeUndefined();
   });
 
   it('fails the sweep without touching labels when a later page errors', () => {
