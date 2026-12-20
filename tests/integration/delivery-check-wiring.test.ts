@@ -106,6 +106,11 @@ describe('hooks.json delivery entries', () => {
     'command git push origin main',
     '/usr/bin/git push origin main',
     'echo ok && xargs git push',
+    'cd ../other && git push origin main',
+    'npm test && git push origin main',
+    'sudo git push origin main',
+    'GH_TOKEN=x gh pr merge 7 --squash',
+    'cd ../other && gh pr merge 7 --squash',
   ])('start the hook for %s', (command) => {
     expect(DELIVERY_ENTRIES.some((hook) => hook.if !== undefined && matchesIf(hook.if, command))).toBe(true);
   });
@@ -128,12 +133,44 @@ describe('the push and merge labels of the guard', () => {
     'gh --repo=owner/repo pr merge 7',
     'env GH_TOKEN=x gh pr merge 7',
     'sudo gh pr merge 7',
+    'gh pr -R owner/repo merge 7',
+    'gh pr --repo owner/repo merge 7',
+    'gh pr --repo=owner/repo merge 7 --squash',
+    'gh -R owner/repo pr -R owner/repo merge 7',
   ])('labels %s as a merge', (command) => {
     expect(commandLabels(command)).toContain(MERGE_LABEL);
   });
 });
 
 describe('deliveryTargets', () => {
+  it.each(['gh pr -R owner/repo merge 7', 'gh pr --repo owner/repo merge 7', 'gh pr --repo=owner/repo merge 7 --squash'])(
+    'finds the merge of %s, with gh options between pr and merge',
+    (command) => {
+      expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'merge', dir: '/here', targetUncertain: false }]);
+    },
+  );
+
+  it.each(['gh pr -R owner/repo view 7', 'gh pr --repo=owner/repo checkout 7', 'gh pr list --search merge'])(
+    'finds no merge in %s',
+    (command) => {
+      expect(deliveryTargets(command, '/here')).toEqual([]);
+      expect(commandLabels(command)).not.toContain(MERGE_LABEL);
+    },
+  );
+
+  it.each(['git --work-tree=/other/repo push origin main', 'git --work-tree /other/repo push origin main'])(
+    'keeps the directory of the shell for %s: --work-tree does not change the repository that is pushed',
+    (command) => {
+      expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'push', dir: '/here', targetUncertain: false }]);
+    },
+  );
+
+  it('reads -C and ignores --work-tree when both are given', () => {
+    expect(deliveryTargets('git -C /a --work-tree=/b push origin main', '/here')).toEqual([
+      { stage: 'push', dir: '/a', targetUncertain: false },
+    ]);
+  });
+
   it('reads the directory of git -C', () => {
     expect(deliveryTargets('git -C /other/repo push origin main', '/here')).toEqual([
       { stage: 'push', dir: '/other/repo', targetUncertain: false },
@@ -183,6 +220,29 @@ describe('delivery check hook targets', () => {
     expect(request.head_revision).toBe(headOf(other));
     expect(request.head_revision).not.toBe(headOf(here));
   });
+
+  it.each(['git --work-tree=%OTHER% push origin main', 'git --work-tree %OTHER% push origin main'])(
+    'checks the repository of the working directory for %s, not the work tree it names',
+    (template) => {
+      const here = makeRepo('here');
+      const other = makeRepo('other');
+      const { script, record } = recordingCheck('accepted');
+      const status = runHook(template.replace('%OTHER%', other), here, { OMC_DELIVERY_CHECK_COMMAND: script });
+      expect(status).toBe(0);
+      const request = JSON.parse(readFileSync(record, 'utf8'));
+      expect(request.cwd).toBe(here);
+      expect(request.head_revision).toBe(headOf(here));
+    },
+  );
+
+  it.each(['gh pr -R owner/repo merge 7 --squash', 'gh pr --repo owner/repo merge 7', 'gh pr --repo=owner/repo merge 7'])(
+    'runs the merge check for %s and blocks a repair verdict',
+    (command) => {
+      const repo = makeRepo();
+      const { script } = recordingCheck('repair');
+      expect(runHook(command, repo, { OMC_DELIVERY_CHECK_COMMAND: script })).toBe(2);
+    },
+  );
 
   it('runs the merge check for gh -R owner/repo pr merge and blocks a repair verdict', () => {
     const repo = makeRepo();
