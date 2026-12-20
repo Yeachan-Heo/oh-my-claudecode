@@ -204,6 +204,16 @@ function archiveOne(transcript: TranscriptFile, move: boolean): ArchiveMeta {
     return { name, bytes: subBytes.length, sha256: sha256Hex(subBytes), archiveSha256: sha256Hex(subGz) };
   });
 
+  // A file written after it was read is not in the archive: nothing is listed as archived, and every original is kept.
+  if (move) {
+    for (const file of removable) {
+      const now = statSync(file.filePath);
+      if (now.size !== file.size || now.mtimeMs !== file.mtimeMs) {
+        throw new SessionArchiveError('integrity', `changed while archiving, original kept: ${file.filePath}`);
+      }
+    }
+  }
+
   const meta: ArchiveMeta = {
     sessionId,
     project,
@@ -218,14 +228,8 @@ function archiveOne(transcript: TranscriptFile, move: boolean): ArchiveMeta {
   atomicWriteJsonSync(join(dir, `${sessionId}.meta.json`), meta);
   appendFileSync(join(archiveRoot(), META_LOG), `${JSON.stringify(meta)}\n`);
 
+  // Only the originals of this archive are removed, after its meta file and log line are written.
   if (move) {
-    // A file written after it was read is not in the archive: keep it and every other file, and report the change.
-    for (const file of removable) {
-      const now = statSync(file.filePath);
-      if (now.size !== file.size || now.mtimeMs !== file.mtimeMs) {
-        throw new SessionArchiveError('integrity', `changed while archiving, original kept: ${file.filePath}`);
-      }
-    }
     for (const file of removable) rmSync(file.filePath, { force: true });
   }
   return meta;

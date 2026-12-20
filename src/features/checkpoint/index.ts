@@ -23,7 +23,7 @@
 
 import { execFileSync } from "child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
-import { tmpdir } from "os";
+import { homedir, tmpdir } from "os";
 import { dirname, join, resolve } from "path";
 import { getProjectIdentifier } from "../../lib/worktree-paths.js";
 import { getGlobalOmcStateRoot } from "../../utils/paths.js";
@@ -122,6 +122,10 @@ function repoToplevel(cwd: string): string {
  */
 function shadowRepo(cwd: string, deadline?: number): Repo {
   const worktree = resolve(cwd);
+  // A snapshot of the home directory or of the filesystem root would copy secrets and grow without bound.
+  if (worktree === resolve(homedir()) || dirname(worktree) === worktree) {
+    throw new CheckpointError("no shadow checkpoint for the home directory or the filesystem root; start the session in a project");
+  }
   const gitDir = join(getGlobalOmcStateRoot(), "checkpoints", `${getProjectIdentifier(worktree)}.git`);
   if (!existsSync(join(gitDir, "HEAD"))) {
     mkdirSync(dirname(gitDir), { recursive: true });
@@ -142,7 +146,9 @@ function resolveRepo(cwd: string, shadowFallback: boolean, deadline?: number): R
   try {
     return { ...plainRepo(repoToplevel(cwd)), deadline };
   } catch (error) {
-    if (!shadowFallback) throw error;
+    // Only a directory outside git gets the shadow repository; any other git failure stays an error.
+    const outsideGit = error instanceof CheckpointError && /not (a|inside a) git repository/.test(error.message);
+    if (!shadowFallback || !outsideGit) throw error;
     return shadowRepo(cwd, deadline);
   }
 }
@@ -161,7 +167,8 @@ function snapshotTree(repo: Repo): string {
     // executables and symlinks as plain files when core.fileMode or
     // core.symlinks is false. Without stat data or assume-unchanged bits,
     // every tracked file is still read from the worktree.
-    const trackedEntries = gitBytes(repo, ["ls-files", "--stage", "-z"]);
+    // Tracked .omc files are left out too: the exclude below keeps them out of the tree, so they stay out of the seed.
+    const trackedEntries = gitBytes(repo, ["ls-files", "--stage", "-z", "--", ".", OMC_STATE_EXCLUDE]);
     gitBytes(repo, ["update-index", "-z", "--index-info"], { env: tmpIndexEnv, input: trackedEntries });
     git(repo, ["add", "-A", "--", ".", OMC_STATE_EXCLUDE], { env: tmpIndexEnv });
     return git(repo, ["write-tree"], { env: tmpIndexEnv });
@@ -192,10 +199,14 @@ function listRefs(repo: Repo): RefEntry[] {
   });
 }
 
-/** The newest checkpoint commit, or undefined when none exists. */
-function latestCheckpointSha(repo: Repo): string | undefined {
-  const sha = git(repo, ["for-each-ref", "--format=%(objectname)", "--sort=-creatordate", "--count=1", REF_PREFIX]);
-  return sha || undefined;
+/** The newest checkpoint commit whose label starts with the family (when given), or undefined when none exists. */
+function latestCheckpointSha(repo: Repo, family?: string): string | undefined {
+  const raw = git(repo, ["for-each-ref", "--format=%(objectname)%09%(subject)", "--sort=-creatordate", REF_PREFIX]);
+  for (const line of raw.split("\n")) {
+    const [sha, subject = ""] = line.split("\t");
+    if (sha && (family === undefined || subject.replace(/^omc checkpoint: /, "").startsWith(family))) return sha;
+  }
+  return undefined;
 }
 
 /**
@@ -210,7 +221,8 @@ function snapshotCommit(repo: Repo, label: string, skipIfUnchanged: boolean): st
   const tree = snapshotTree(repo);
 
   if (skipIfUnchanged) {
-    const latest = latestCheckpointSha(repo);
+    // Only the newest automatic checkpoint counts for an automatic one: a manual point never stands in for a turn.
+    const latest = latestCheckpointSha(repo, subject.startsWith("auto ") ? "auto " : undefined);
     if (latest && git(repo, ["rev-parse", `${latest}^{tree}`]) === tree) return latest;
   }
 

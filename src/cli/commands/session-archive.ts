@@ -58,20 +58,33 @@ export function sessionArchiveCommand(ids: string[], options: SessionArchiveOpti
     if (modes !== 1) throw new SessionArchiveError('invalid', ARCHIVE_USAGE);
 
     const move = options.move === true;
-    let archived: ArchiveMeta[];
+    const line = (meta: ArchiveMeta): string => `Archived ${meta.sessionId} (${meta.bytes} bytes)${move ? '; original moved' : ''}`;
+    // Each session is archived and reported on its own: a failure of one does not hide the others, and with --move the
+    // originals of the ones already archived are reported before the command ends.
+    let code = 0;
     if (ids.length > 0) {
-      archived = ids.map((id) => archiveSession(id, { move }));
-    } else {
-      const idleMs = options.olderThan !== undefined ? parseDurationMs(options.olderThan) : CLOSED_AFTER_MS;
-      const cutoff = Date.now() - idleMs;
-      archived = archiveTranscripts(listTranscripts().filter((transcript) => transcript.mtimeMs < cutoff), { move });
+      for (const id of ids) {
+        try {
+          logger.log(line(archiveSession(id, { move })));
+        } catch (error) {
+          code = Math.max(code, fail(logger, error));
+        }
+      }
+      return code;
     }
-
-    for (const meta of archived) {
-      logger.log(`Archived ${meta.sessionId} (${meta.bytes} bytes)${move ? '; original moved' : ''}`);
+    const idleMs = options.olderThan !== undefined ? parseDurationMs(options.olderThan) : CLOSED_AFTER_MS;
+    const cutoff = Date.now() - idleMs;
+    const selected = listTranscripts().filter((transcript) => transcript.mtimeMs < cutoff);
+    if (selected.length === 0) logger.log('No sessions matched.');
+    for (const transcript of selected) {
+      try {
+        const [meta] = archiveTranscripts([transcript], { move });
+        logger.log(line(meta));
+      } catch (error) {
+        code = Math.max(code, fail(logger, error));
+      }
     }
-    if (archived.length === 0) logger.log('No sessions matched.');
-    return 0;
+    return code;
   } catch (error) {
     return fail(logger, error);
   }

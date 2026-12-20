@@ -364,6 +364,8 @@ describe("pruneCheckpoints and checkpointIdForTurn", () => {
     createCheckpoint(dir, "manual");
     for (let turn = 1; turn <= 3; turn++) {
       writeFileSync(join(dir, "base.txt"), `v${turn + 1}\n`);
+      // Refs are ordered by commit time with one-second resolution: one second apart keeps the order of the turns.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
       createCheckpoint(dir, `auto t${turn} main: task`);
     }
 
