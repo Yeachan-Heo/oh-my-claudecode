@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildOptInTools } from '../opt-in-tools.js';
+import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { ttsTool } from '../tts/tool.js';
 import { generateMusicTool } from '../media/music.js';
 import { lettaVideoAdapter } from '../../../scripts/lib/media-letta.mjs';
@@ -198,8 +199,36 @@ describe('letta speech provider of tts', () => {
 
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('already exists');
+    expect(textOf(result)).toContain('remove it or choose another output_path');
     expect(fetchMock).not.toHaveBeenCalled();
     expect(readFileSync(join(projectRoot, 'package.json'), 'utf8')).toBe('{"name":"demo"}');
+  });
+
+  it('keeps the audio and reports the timings as not written when the .json file appears after the check', async () => {
+    fetchMock.mockImplementationOnce(async () => {
+      writeFileSync(join(projectRoot, 'a.json'), 'other');
+      return timedReply();
+    });
+
+    const result = await run(ttsTool, { text: 'Hello', output_path: 'a.mp3', voice_id: VOICE, with_timestamps: true });
+
+    expect(result.isError).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(readFileSync(join(projectRoot, 'a.mp3'), 'utf8')).toBe('abc');
+    expect(readFileSync(join(projectRoot, 'a.json'), 'utf8')).toBe('other');
+    expect(textOf(result)).toContain('Word timings not written');
+    expect(textOf(result)).toContain('already exists');
+  });
+
+  it('refuses speech under disableExternalLLM before any request', async () => {
+    vi.mocked(isExternalLLMDisabled).mockReturnValueOnce(true);
+
+    const result = await run(ttsTool, { text: 'Hello', output_path: 'a.mp3', voice_id: VOICE });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('disableExternalLLM');
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(existsSync(join(projectRoot, 'a.mp3'))).toBe(false);
   });
 
   it('refuses word timings when output_path is itself the .json file, which would overwrite the audio', async () => {
@@ -236,6 +265,34 @@ describe('generate_music in the music group', () => {
     expect(bodyOf(0)).toMatchObject({ prompt: 'lofi', music_length_ms: 30000, model_id: 'music_v2_5' });
     expect(bodyOf(0)).not.toHaveProperty('output_format');
     expect(readFileSync(join(projectRoot, 'm.mp3'), 'utf8')).toBe('song');
+    expect(statSync(join(projectRoot, 'm.mp3')).mode & 0o777).toBe(0o600);
+  });
+
+  it('refuses a song under disableExternalLLM before any request', async () => {
+    vi.mocked(isExternalLLMDisabled).mockReturnValueOnce(true);
+
+    const result = await run(generateMusicTool, { prompt: 'lofi', music_length_ms: 30000, output_path: 'm.mp3' });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('disableExternalLLM');
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(existsSync(join(projectRoot, 'm.mp3'))).toBe(false);
+  });
+
+  it('refuses a .wav output_path and a plan of 603000 ms before any request', async () => {
+    const wav = await run(generateMusicTool, { prompt: 'lofi', music_length_ms: 30000, output_path: 'm.wav' });
+    const long = await run(generateMusicTool, {
+      composition_plan: {
+        chunks: [...Array.from({ length: 5 }, (_, index) => ({ ...chunk(index), duration_ms: 120000 })), { ...chunk(5), duration_ms: 3000 }],
+      },
+      output_path: 'm.mp3',
+    });
+
+    expect(wav.isError).toBe(true);
+    expect(textOf(wav)).toContain('must end with .mp3');
+    expect(long.isError).toBe(true);
+    expect(textOf(long)).toContain('603000 ms long: the limit is 600000 ms');
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('refuses a plan with 31 chunks, or a prompt together with a plan, before any request', async () => {
@@ -276,6 +333,15 @@ describe('letta video provider of video_generate', () => {
       lettaVideoAdapter.start({ kind: 'video', prompt: 'a fox', params: { duration: 7 }, config, env: env() }),
     ).rejects.toThrow(/duration/);
     expect(urls()).toEqual(['https://x.test/v1/videos/models']);
+  });
+
+  it('does not mark a failed start request retryable, so the worker cannot submit a second paid video', async () => {
+    fetchMock.mockResolvedValueOnce(new Response('{"message":"boom"}', { status: 502 }));
+
+    const error = await lettaVideoAdapter.start({ kind: 'video', prompt: 'a fox', config, env: env() }).catch((caught) => caught);
+
+    expect(error).toMatchObject({ status: 502, retryable: false });
+    expect(urls()).toEqual(['https://x.test/v1/videos']);
   });
 
   it('submits a job with the values the model lists', async () => {
