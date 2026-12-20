@@ -306,4 +306,16 @@ describe('installed pack policy that is unavailable', () => {
     expect(await directCall('ls', { OMC_TOOL_POLICY_TIMEOUT_MS: '500' })).toBeNull();
     expect(logRows()).toContainEqual(expect.objectContaining({ policy: 'demo/guard', decision: 'timeout' }));
   });
+
+  it('enforces the unavailable deny over an earlier catalog instruct hit on the same call', async () => {
+    const dir = writePack('demo', PACK_MANIFEST, { 'guard.mjs': GUARD_OK });
+    writeFileSync(join(dir, 'guard.mjs'), `${GUARD_OK}// tampered\n`);
+    writeFileSync(join(projectDir, 'pnpm-lock.yaml'), '');
+    writeUser({ enabledPolicies: ['warn-package-manager', 'demo/guard'] });
+    try {
+      expect(await directCall('npm install lodash')).toMatchObject({ decision: 'deny', policy: 'demo/guard' });
+    } finally {
+      rmSync(join(projectDir, 'pnpm-lock.yaml'), { force: true });
+    }
+  });
 });
