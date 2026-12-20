@@ -535,6 +535,31 @@ describe('omc ultragoal start-next --basis (OMC_QUOTA_HORIZON=1)', () => {
     });
   });
 
+  it.each([['--basis=zly'], ['--basis=']])('refuses a stale basis given as %s and does not start the goal', async (flag) => {
+    await withTempCwd(async (cwd) => {
+      await ultragoalCommand(['create-goals', '--brief', 'brief', '--goal', 'First::first', '--goal', 'Second::second']);
+      await writeHudCache(cwd);
+      await ultragoalCommand(['start-next', 'G002-second', flag]);
+      expect(process.exitCode).toBe(1);
+      expect(captured.err.join('\n')).toMatch(/stale_basis/);
+      expect(existsSync(join(cwd, '.omc/ultragoal/horizon-recovery.json'))).toBe(true);
+      const plan = JSON.parse(await readFile(join(cwd, '.omc/ultragoal/goals.json'), 'utf-8')) as { goals: Array<{ id: string; status: string }> };
+      expect(plan.goals.find((goal) => goal.id === 'G002-second')?.status).toBe('pending');
+    });
+  });
+
+  it('starts the named goal when the current basis is given as --basis=<value>', async () => {
+    await withTempCwd(async (cwd) => {
+      await ultragoalCommand(['create-goals', '--brief', 'brief', '--goal', 'First::first', '--goal', 'Second::second']);
+      await writeHudCache(cwd);
+      const basis = currentHorizon({ omcRoot: join(cwd, '.omc') })?.basis;
+      await ultragoalCommand(['start-next', 'G002-second', `--basis=${basis}`]);
+      expect(process.exitCode).toBe(0);
+      const plan = JSON.parse(await readFile(join(cwd, '.omc/ultragoal/goals.json'), 'utf-8')) as { goals: Array<{ id: string; status: string }> };
+      expect(plan.goals.find((goal) => goal.id === 'G002-second')?.status).toBe('in_progress');
+    });
+  });
+
   it('starts the named goal when the basis is the current one', async () => {
     await withTempCwd(async (cwd) => {
       await ultragoalCommand(['create-goals', '--brief', 'brief', '--goal', 'First::first', '--goal', 'Second::second']);

@@ -205,7 +205,7 @@ describe("applyGateResult", () => {
     expect(replayed.transition).toEqual(first.transition);
   });
 
-  it("refuses an outcome for a node that is not a gate", () => {
+  it("refuses an outcome for an activation that does not exist", () => {
     const { sealed, projection } = setup();
     const code = schedulerCode(() =>
       applyGateResult(sealed, projection, {
@@ -215,6 +215,24 @@ describe("applyGateResult", () => {
       }),
     );
     expect(code).toBe("activation_not_found");
+  });
+
+  it("refuses an outcome for a ready activation of a node that is not a gate", () => {
+    const { sealed, projection } = setup();
+    const afterSatisfied = applyGateResult(sealed, projection, {
+      activation_id: "wait-act0",
+      transition_id: "t-gate-1",
+      outcome: "satisfied",
+      identities: { next_activation_ids: { "e-wait-next": "next-act0" } },
+    });
+    const code = schedulerCode(() =>
+      applyGateResult(sealed, afterSatisfied.projection, {
+        activation_id: "next-act0",
+        transition_id: "t-gate-2",
+        outcome: "satisfied",
+      }),
+    );
+    expect(code).toBe("unsupported_node_kind");
   });
 });
 

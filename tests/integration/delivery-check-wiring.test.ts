@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { commandLabels, deliveryTargets, MERGE_LABEL } from '../../scripts/git-guardrails.mjs';
-import { checkTimeoutMs, GIT_TIMEOUT_MS, MAX_TIMEOUT_S, runDeliveryCheck } from '../../scripts/lib/delivery-check.mjs';
+import { checkTimeoutMs, deliveryCheckTimeoutMs, GIT_TIMEOUT_MS, MAX_TIMEOUT_S, runDeliveryCheck } from '../../scripts/lib/delivery-check.mjs';
 
 const root = process.cwd();
 const hookScript = join(root, 'scripts', 'delivery-check-hook.mjs');
@@ -288,6 +288,45 @@ describe('delivery check budget', () => {
     expect(loop).toBeGreaterThan(-1);
     expect(source.indexOf('const deadlineMs = ')).toBeLessThan(loop);
     expect(source).toMatch(/runDeliveryCheck\(\{[^}]*\bdeadlineMs\b[^}]*\}\)/);
+  });
+});
+
+describe('delivery check timeout in whole milliseconds', () => {
+  it.each(['16.1', '2.01', '32.2', '540'])('gives a whole number of milliseconds for OMC_DELIVERY_CHECK_TIMEOUT_S=%s', (seconds) => {
+    const ms = deliveryCheckTimeoutMs({ OMC_DELIVERY_CHECK_TIMEOUT_S: seconds });
+    expect(Number.isInteger(ms)).toBe(true);
+    expect(ms).toBeLessThanOrEqual(MAX_TIMEOUT_S * 1000);
+  });
+
+  it.each(['16.1', '2.01', '32.2'])('runs an accepting check when OMC_DELIVERY_CHECK_TIMEOUT_S=%s', (seconds) => {
+    const repo = makeRepo();
+    const { script } = recordingCheck('accepted');
+    const result = runDeliveryCheck({
+      stage: 'push',
+      cwd: repo,
+      args: ['git push origin main'],
+      env: { OMC_DELIVERY_CHECK_COMMAND: script, OMC_DELIVERY_CHECK_TIMEOUT_S: seconds },
+    });
+    expect(result).toEqual({ verdict: 'accepted', reason: '' });
+  });
+
+  it('runs an accepting check when the hook budget ends on a fraction of a millisecond', () => {
+    const repo = makeRepo();
+    const { script } = recordingCheck('accepted');
+    const result = runDeliveryCheck({
+      stage: 'push',
+      cwd: repo,
+      args: ['git push origin main'],
+      env: { OMC_DELIVERY_CHECK_COMMAND: script },
+      deadlineMs: Date.now() + 60_000.5,
+    });
+    expect(result.verdict).toBe('accepted');
+  });
+
+  it('lets the hook accept a push with OMC_DELIVERY_CHECK_TIMEOUT_S=16.1', () => {
+    const repo = makeRepo();
+    const { script } = recordingCheck('accepted');
+    expect(runHook('git push origin main', repo, { OMC_DELIVERY_CHECK_COMMAND: script, OMC_DELIVERY_CHECK_TIMEOUT_S: '16.1' })).toBe(0);
   });
 });
 
