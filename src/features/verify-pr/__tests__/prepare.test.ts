@@ -120,7 +120,7 @@ describe('verify-pr prepare', () => {
     ]);
     prepareRound(options({ trustPrHead: true }));
     const context = JSON.parse(readFileSync(join(root, 'context.json'), 'utf8'));
-    expect(context.productionCommits).toEqual([merged.sideSha, merged.head.headSha].sort());
+    expect(context.productionCommits).toEqual([merged.sideSha, origin.headSha].sort());
   });
 
   it('records null, not an error, when git cannot list base..head', () => {

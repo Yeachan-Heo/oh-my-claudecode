@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { execInContainer, scanArtifacts, startContainer } from '../container.js';
 import type { PrepareContext } from '../prepare.js';
 import { installFakeTools, prependPath, readDockerCalls } from './fakes.js';
@@ -145,6 +146,20 @@ describe('verify-pr container', () => {
     expect(result.exitCode).toBe(124);
     const log = readFileSync(join(roundDir, 'logs', result.logFile), 'utf8');
     expect(log).toContain('timed out after 1s');
+  });
+
+  it('stops a timed-out command itself, so it writes nothing after its limit', () => {
+    startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
+    const late = join(root, 'late.txt');
+    const result = execInContainer({
+      roundDir,
+      timeoutSec: 1,
+      argv: ['node', '-e', `setTimeout(() => require('fs').writeFileSync(${JSON.stringify(late)}, 'late'), 2000)`],
+    });
+    expect(result.exitCode).toBe(124);
+    // Long enough for a command that survived its limit to reach its write.
+    execFileSync('sleep', ['3']);
+    expect(existsSync(late)).toBe(false);
   });
 
   it('reports a missing container runtime as a start failure', () => {
