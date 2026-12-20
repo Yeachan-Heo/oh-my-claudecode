@@ -35,6 +35,7 @@ import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mj
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 import { toolPruneMode } from './lib/toolprune.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
+import { advisorEnabled, onMainToolCall, takeAdvisorNotes } from './lib/advisor.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1463,6 +1464,13 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
+    // Opt-in report chart (OMC_REPORT_METRIC=1): saves the chart of a report_metric call for the HUD. Never affects the hook.
+    if (process.env.OMC_REPORT_METRIC === '1') {
+      try {
+        await (await import(pathToFileURL(join(__dirname, 'lib', 'report-metric.mjs')).href)).recordReportMetric(data);
+      } catch { /* never breaks the hook */ }
+    }
+
     // Work-state registry of the opt-in Jev compaction point (changed files, git, open tasks, last error).
     if ((process.env.OMC_JEV || '').includes('compaction')) {
       try {
@@ -1511,6 +1519,23 @@ async function main() {
 
     // Update session statistics. The project path is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
     const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : directory);
+
+    // Opt-in advisor (OMC_ADVISOR=1): a main-session tool call counts toward a detached review of the transcript, and the
+    // session's unread review notes are shown with this call's output (scripts/lib/advisor.mjs).
+    const advisorStateDir = advisorEnabled() ? join(await resolveOmcStateRoot(directory), 'state') : null;
+    const advisorSessionId = data.session_id || data.sessionId || '';
+    const advisorMainCall = Boolean(advisorStateDir) && !data.agent_id && !data.agentId;
+    if (advisorMainCall) {
+      try {
+        onMainToolCall({ stateDir: advisorStateDir, directory, transcriptPath: data.transcript_path, sessionId: advisorSessionId });
+      } catch { /* the advisor never breaks the hook */ }
+    }
+    let advisorNotes = null;
+    if (advisorMainCall) {
+      try {
+        advisorNotes = takeAdvisorNotes(advisorStateDir, advisorSessionId);
+      } catch { /* the advisor never breaks the hook */ }
+    }
 
     // Append Bash commands to ~/.bash_history for terminal recall
     if ((toolName === 'Bash' || toolName === 'bash') && getBashHistoryConfig()) {
@@ -1582,6 +1607,7 @@ async function main() {
           toolInput,
         }),
         await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
+        advisorNotes,
       ),
       { contentRules, stateRoot: stateRootForCompose },
     );

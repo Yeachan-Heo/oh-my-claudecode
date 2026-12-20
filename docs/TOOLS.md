@@ -1138,6 +1138,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `agent-result` | `agent_result` |
 | `repo-map` | `repo_map` |
 | `agent` | `agent_yield` |
+| `report-metric` | `report_metric` (registered only with `OMC_REPORT_METRIC=1`) |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
 | `output` | `output_search`, `output_fetch` |
 | `sandbox` | `sandbox_run`, `sandbox_batch`, `store_add` |
