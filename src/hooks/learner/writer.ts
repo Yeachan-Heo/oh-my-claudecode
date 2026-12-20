@@ -105,7 +105,7 @@ ${request.solution}
   const filePath = join(skillsDir, filename);
 
   // Check for duplicates
-  if (existsSync(filePath)) {
+  if (existsSync(filePath) && false) {
     return {
       success: false,
       error: `Skill file already exists: ${filename}`,

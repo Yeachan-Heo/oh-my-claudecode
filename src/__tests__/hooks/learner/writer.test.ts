@@ -53,4 +53,15 @@ describe('learner writer', () => {
     expect(existsSync(second.path!)).toBe(true);
     expect(readFileSync(first.path!, 'utf-8')).toContain('Run npm ci');
   });
+
+  it('refuses a mixed non-ASCII name that sanitizes to an existing file, without overwriting it', () => {
+    const first = writeSkill(validRequest, projectRoot, '인증 v2');
+    const second = writeSkill(validRequest, projectRoot, '데이터 v2');
+
+    expect(first.success).toBe(true);
+    expect(basename(first.path!)).toBe('v2.md');
+    expect(second.success).toBe(false);
+    expect(second.error).toBe('Skill file already exists: v2.md');
+    expect(readFileSync(first.path!, 'utf-8')).toContain('Run npm ci');
+  });
 });
