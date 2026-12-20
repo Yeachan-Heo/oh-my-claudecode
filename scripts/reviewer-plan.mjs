@@ -28,6 +28,9 @@ const REQUEST_SCHEMA = 'omc.reviewer_request.v0';
 const PATTERN_SUPPORT = 'common_subset';
 const CODEOWNERS_FILES = ['.github/CODEOWNERS', 'CODEOWNERS', 'docs/CODEOWNERS'];
 const HISTORY_LIMIT = 500;
+// Domain commits per author count up to this cap, so the domain evidence (12 each) stays far below the
+// declared primary contact (800) and the CODEOWNERS match (1000), however many commits an author has.
+const DOMAIN_HISTORY_CAP = 10;
 const PR_URL_PATTERN = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d+$/;
 const LOGIN_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,38})$/;
 
@@ -315,7 +318,9 @@ function recommend({ repoPath, baseRef, excluded, identities, routes, domainFile
   // The domain evidence is opt-in with --domain-files; without it the ranking is the path ranking.
   const blameRev = domainFiles === undefined ? undefined : git(repoPath, ['merge-base', baseRef, 'HEAD']).trim();
   if (domainFiles !== undefined) {
-    for (const [login, commits] of domainCommitCounts(repoPath, domainFiles, identities, self)) add(login, 'domain_history', commits);
+    for (const [login, commits] of domainCommitCounts(repoPath, domainFiles, identities, self)) {
+      add(login, 'domain_history', Math.min(commits, DOMAIN_HISTORY_CAP));
+    }
   }
 
   for (const file of files) {
