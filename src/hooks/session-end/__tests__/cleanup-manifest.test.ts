@@ -326,4 +326,12 @@ describe('durable SessionEnd cleanup manifest', () => {
     expect(keyB).not.toBe(keyA);
     expect(keySamePayload).not.toBe(keyA);
   });
+
+  it('gives two fresh manifests with the same payload their own action idempotencyKey', () => {
+    const directory = project();
+    const keyA = prepareCoreManifest(directory, 'fresh-a', {})?.actions.callback.idempotencyKey;
+    const keyB = prepareCoreManifest(directory, 'fresh-b', {})?.actions.callback.idempotencyKey;
+    expect(keyA).toBeDefined();
+    expect(keyB).not.toBe(keyA);
+  });
 });
