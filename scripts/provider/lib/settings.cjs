@@ -170,9 +170,20 @@ function addProvider(settings, opts) {
   return next;
 }
 
+// The env keys of an account session: the launcher writes them, the disable of a settings copy removes them.
+const ACCOUNT_ENV_KEYS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT', 'OMC_ACCOUNTS_STATE_DIR', 'OMC_ACCOUNTS_GUARD'];
+// The guard script of this package. A copy written from another install path names the same script, so the entries are matched by its name.
+const GUARD_SCRIPT = 'provider-bash-guard.cjs';
+// True when a PreToolUse entry runs the guard of this package.
+const isGuardEntry = (entry) => Array.isArray(entry?.hooks) && entry.hooks.some((h) => h && typeof h.command === 'string' && h.command.includes(GUARD_SCRIPT));
+// The name of a session copy: the launcher writes `session-<pid>.json` for a start without --settings and removes it when that process ends.
+// A background start (--bg) without --settings writes `background-<pid>.json` instead: a named copy that is kept, so it is not a session copy here.
+const SESSION_COPY_NAME = /^session-(\d+)\.json$/;
+
 // Adds an account session to a settings object: the env block gets exactly six keys (the gateway address, the client token as a header, the pool
 // marker and its port, the accounts directory, the guard configuration) and the guard hook. No model mapping, provider marker, shim
-// PATH or apiKeyHelper is set; the env keys that the file already holds stay. The account key never reaches this function.
+// PATH or apiKeyHelper is set; the env keys that the file already holds stay. The account key never reaches this function. The guard hook is added once:
+// an earlier guard entry of the same command is replaced, so a copy that is written again keeps one.
 function addAccountsSession(settings, opts) {
   const { profile, baseUrl, port, token, accountsDir, proxyDir, guardPath } = opts;
   const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
@@ -186,9 +197,23 @@ function addAccountsSession(settings, opts) {
     OMC_ACCOUNTS_GUARD: guardEnv(profile, accountGuardPatterns(proxyDir), [proxyDir]),
   };
   const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : {};
+  const command = guardCommand(guardPath);
   const existing = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
-  hooks.PreToolUse = [...existing, { matcher: GUARD_MATCHER, hooks: [{ type: 'command', command: guardCommand(guardPath), timeout: 10 }] }];
+  hooks.PreToolUse = [...existing.filter((entry) => !isGuardEntry(entry)), { matcher: GUARD_MATCHER, hooks: [{ type: 'command', command, timeout: 10 }] }];
   next.hooks = hooks;
+  return next;
+}
+
+// The inverse of addAccountsSession: the six account keys and the guard hook are removed; the rest of the object stays. A hook list left empty is dropped.
+function removeAccountsSession(settings) {
+  const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
+  if (next.env && typeof next.env === 'object' && !Array.isArray(next.env)) for (const key of ACCOUNT_ENV_KEYS) delete next.env[key];
+  const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : null;
+  if (hooks && Array.isArray(hooks.PreToolUse)) {
+    hooks.PreToolUse = hooks.PreToolUse.filter((entry) => !isGuardEntry(entry));
+    if (hooks.PreToolUse.length === 0) delete hooks.PreToolUse;
+    if (Object.keys(hooks).length === 0) delete next.hooks;
+  }
   return next;
 }
 
@@ -646,6 +671,9 @@ module.exports = {
   guardCommand,
   addProvider,
   addAccountsSession,
+  SESSION_COPY_NAME,
+  removeAccountsSession,
+  ACCOUNT_ENV_KEYS,
   sweepCopies,
   shimDir,
   installShims,
