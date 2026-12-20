@@ -1,3 +1,7 @@
+/**
+ * Contract for manual-only skills (disable-model-invocation: true). Each entry of MANUAL_SKILLS, sorted by name, must
+ * declare the flag, link only to references/ and scripts/ files that exist, and keep its SKILL.md below maxBytes.
+ */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -15,6 +19,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'pr-program', maxBytes: 8192 },
   { name: 'refine', maxBytes: 6000 },
   { name: 'string-review', maxBytes: 4000 },
+  { name: 'test-failures', maxBytes: 4000 },
 ];
 
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
