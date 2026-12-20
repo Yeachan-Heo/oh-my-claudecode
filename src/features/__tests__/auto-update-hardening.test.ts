@@ -5,7 +5,6 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from "fs";
 import { tmpdir } from "os";
@@ -36,6 +35,21 @@ function writeFile(path: string, content: string): void {
 async function loadAutoUpdate() {
   vi.resetModules();
   return import("../auto-update.js");
+}
+
+// The smallest package that copyPluginSyncPayload accepts (validatePluginSyncPayload).
+function writeSourcePackage(root: string, version: string): void {
+  writeFile(join(root, "package.json"), JSON.stringify({ name: "oh-my-claude-sisyphus", version }));
+  writeFile(
+    join(root, ".claude-plugin", "plugin.json"),
+    JSON.stringify({ name: "oh-my-claudecode", commands: "commands" }),
+  );
+  writeFile(join(root, "commands", "omc.md"), "# omc\n");
+  writeFile(join(root, "skills", "omc-test", "SKILL.md"), "# skill\n");
+  writeFile(join(root, "dist", "hooks", "skill-bridge.cjs"), "");
+  writeFile(join(root, "bridge", "claude-md-coordinator.cjs"), "");
+  writeFile(join(root, "bridge", "cli.cjs"), "");
+  writeFile(join(root, "hooks", "hooks.json"), "{}");
 }
 
 function reconcileCalls(): unknown[][] {
@@ -130,6 +144,84 @@ describe("auto-update hardening", () => {
     });
   });
 
+  describe("silent update state, log and team flag follow CLAUDE_CONFIG_DIR set after import", () => {
+    function useOtherConfigDir(): string {
+      const otherDir = join(tempRoot, "profile-b");
+      process.env.CLAUDE_CONFIG_DIR = otherDir;
+      return otherDir;
+    }
+
+    it("treats an unparseable lastAttempt as no previous attempt, so the backoff is not applied", async () => {
+      const autoUpdate = await loadAutoUpdate();
+      const otherDir = useOtherConfigDir();
+      writeFile(join(otherDir, ".omc-config.json"), JSON.stringify({ silentAutoUpdate: true }));
+      writeFile(
+        join(otherDir, ".omc-silent-update.json"),
+        JSON.stringify({ consecutiveFailures: 3, pendingRestart: false, lastAttempt: "x" }),
+      );
+
+      await autoUpdate.silentAutoUpdate({ autoApply: false });
+
+      const log = readFileSync(join(otherDir, ".omc-update.log"), "utf-8");
+      expect(log).toContain("Starting silent update check");
+      expect(log).not.toContain("in backoff period");
+    });
+
+    it("reads the state file and writes the log in the directory active at call time", async () => {
+      const autoUpdate = await loadAutoUpdate();
+      const otherDir = useOtherConfigDir();
+      writeFile(join(otherDir, ".omc-config.json"), JSON.stringify({ silentAutoUpdate: true }));
+      writeFile(
+        join(otherDir, ".omc-silent-update.json"),
+        JSON.stringify({
+          consecutiveFailures: 3,
+          pendingRestart: false,
+          lastAttempt: new Date().toISOString(),
+        }),
+      );
+
+      await expect(autoUpdate.silentAutoUpdate({ autoApply: false })).resolves.toBeNull();
+
+      const log = readFileSync(join(otherDir, ".omc-update.log"), "utf-8");
+      expect(log).toContain("Skipping update check (in backoff period: 72h)");
+      expect(existsSync(join(configDir, ".omc-update.log"))).toBe(false);
+    });
+
+    it("writes the silent update state into the directory active at call time", async () => {
+      const autoUpdate = await loadAutoUpdate();
+      const otherDir = useOtherConfigDir();
+      writeFile(join(otherDir, ".omc-config.json"), JSON.stringify({ silentAutoUpdate: true }));
+      writeFile(
+        join(otherDir, ".omc-version.json"),
+        JSON.stringify({
+          version: "9.9.9",
+          installedAt: "2026-01-01T00:00:00.000Z",
+          installMethod: "npm",
+        }),
+      );
+
+      await expect(autoUpdate.silentAutoUpdate()).resolves.toBeNull();
+
+      const state = JSON.parse(readFileSync(join(otherDir, ".omc-silent-update.json"), "utf-8"));
+      expect(state).toMatchObject({ consecutiveFailures: 0, pendingRestart: false });
+      expect(existsSync(join(configDir, ".omc-silent-update.json"))).toBe(false);
+    });
+
+    it("reads the team flag from settings.json in the directory active at call time", async () => {
+      delete process.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS;
+      const autoUpdate = await loadAutoUpdate();
+      const otherDir = useOtherConfigDir();
+      writeFile(
+        join(otherDir, "settings.json"),
+        JSON.stringify({ env: { CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "1" } }),
+      );
+
+      expect(autoUpdate.isTeamEnabled()).toBe(true);
+      process.env.CLAUDE_CONFIG_DIR = configDir;
+      expect(autoUpdate.isTeamEnabled()).toBe(false);
+    });
+  });
+
   describe("shouldCheckForUpdates timestamps", () => {
     it("checks for updates when lastCheckAt cannot be parsed", async () => {
       writeFile(
@@ -149,18 +241,11 @@ describe("auto-update hardening", () => {
 
   describe("plugin registry install paths", () => {
     it("points every omc entry at the cache version directory that sync populated", async () => {
-      const sourceVersion = JSON.parse(
-        readFileSync(join(process.cwd(), "package.json"), "utf-8"),
-      ).version as string;
+      const sourceVersion = "9.8.7";
       const pluginCacheRoot = join(configDir, "plugins", "cache", "omc", "oh-my-claudecode");
       const activeRoot = join(pluginCacheRoot, sourceVersion);
       const sourceRoot = join(tempRoot, "global-node-modules", "oh-my-claude-sisyphus");
-      mkdirSync(dirname(sourceRoot), { recursive: true });
-      symlinkSync(
-        process.cwd(),
-        sourceRoot,
-        process.platform === "win32" ? "junction" : "dir",
-      );
+      writeSourcePackage(sourceRoot, sourceVersion);
       mkdirSync(join(pluginCacheRoot, "5.21.0"), { recursive: true });
       writeFile(
         join(configDir, "plugins", "installed_plugins.json"),
