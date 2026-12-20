@@ -28,7 +28,7 @@ import { mkdir, readdir, readFile, writeFile, rmdir, rename, stat, unlink } from
 import { lstatSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { hardenWindowsExeSearch } from "./lib/windows-search.mjs";
 
 hardenWindowsExeSearch();
@@ -162,6 +162,21 @@ function newLockToken() {
   return `${process.pid}-${Date.now()}-${randomBytes(8).toString("hex")}`;
 }
 
+function lockTokenPid(entry) {
+  if (!entry.startsWith(LOCK_OWNER_PREFIX)) return null;
+  const pid = Number.parseInt(entry.slice(LOCK_OWNER_PREFIX.length), 10);
+  return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+}
+
+function processIsAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === "EPERM";
+  }
+}
+
 // Unlinks only our token path. A delayed release after a stale takeover sees ENOENT and
 // leaves the replacement holder's token untouched.
 async function releaseLock(lock, token) {
@@ -236,6 +251,11 @@ async function takeOverStaleLock(lock) {
   const ageMs = await ageOf(lock);
   if (ageMs === null) return true;
   if (ageMs < LOCK_STALE_MS) return false;
+  // An owner process that is still alive keeps its lock past the age threshold; only a dead or tokenless lock is reclaimed.
+  for (const entry of entries) {
+    const pid = lockTokenPid(entry);
+    if (pid !== null && processIsAlive(pid)) return false;
+  }
   try {
     for (const entry of entries) await unlink(join(lock, entry));
     await rmdir(lock);
@@ -246,6 +266,13 @@ async function takeOverStaleLock(lock) {
   }
 }
 
+async function assertLockOwned(lock, token) {
+  const entries = await readdir(lock).catch(() => null);
+  if (entries === null || entries.length !== 1 || entries[0] !== lockOwnerName(token)) {
+    throw new StandupError(`room lock was taken over by another writer (${lock}); retry later`, 3);
+  }
+}
+
 async function withLock(file, fn) {
   const lock = `${file}.lock`;
   const token = await acquireLock(lock);
@@ -253,7 +280,7 @@ async function withLock(file, fn) {
     throw new StandupError(`room is locked by another writer (${lock}); retry later`, 3);
   }
   try {
-    return await fn();
+    return await fn(() => assertLockOwned(lock, token));
   } finally {
     await releaseLock(lock, token);
   }
@@ -342,7 +369,7 @@ function parseTurns(body) {
 // Append a turn under "## Chat" while holding the lock. Adds the author to
 // participants if missing. Refuses to write once the room is closed.
 async function appendTurn(file, { agent, message, agree }) {
-  await withLock(file, async () => {
+  await withLock(file, async (assertOwned) => {
     const { yaml, body } = splitDoc(await readFile(file, "utf8"));
     if (yamlScalar(yaml, "status") === "agreed") {
       throw new StandupError("room is closed (status: agreed)", 2);
@@ -367,6 +394,7 @@ async function appendTurn(file, { agent, message, agree }) {
     if (!/^##\s+Chat\s*$/m.test(newBody)) newBody += `\n## Chat\n`;
     newBody = newBody.replace(/\s*$/, "\n") + block;
 
+    await assertOwned();
     await replaceRoom(file, `---\n${newYaml.replace(/\n?$/, "\n")}---\n${newBody}`);
   });
 }
@@ -413,6 +441,23 @@ function pathActivityMs(path) {
   }
 }
 
+// Activity of the nearest existing ancestor of `start` inside the worktree, so deleting a whole tracked directory still
+// records the removal at the highest directory that remains.
+function ancestorActivityMs(worktree, start) {
+  const root = resolve(worktree);
+  let current = start;
+  for (;;) {
+    const mt = pathActivityMs(current);
+    if (mt > 0) return mt;
+    if (resolve(current) === root) return 0;
+    const parent = dirname(current);
+    if (parent === current) return 0;
+    const resolvedParent = resolve(parent);
+    if (resolvedParent !== root && !resolvedParent.startsWith(`${root}${sep}`)) return 0;
+    current = parent;
+  }
+}
+
 function worktreeActivityMs(path) {
   let last = 0;
   const sec = run("git", ["-C", path, "log", "-1", "--format=%ct"]);
@@ -437,8 +482,8 @@ function worktreeActivityMs(path) {
       // lstat reads a symlink itself instead of its target; ctime catches metadata-only changes such as chmod +x.
       let mt = pathActivityMs(full);
       if (renamed || mt === 0) {
-        // A rename preserves the file's mtime and a deleted path has no stat, so use the parent directory's activity.
-        const parentMt = pathActivityMs(dirname(full));
+        // A rename preserves the file's mtime and a deleted path has no stat, so use the nearest existing ancestor's activity.
+        const parentMt = ancestorActivityMs(path, dirname(full));
         if (parentMt > mt) mt = parentMt;
       }
       if (mt > last) last = mt;
@@ -564,7 +609,7 @@ async function cmdOpen() {
 
   const file = roomFile();
   await mkdir(dirname(file), { recursive: true });
-  await withLock(file, async () => {
+  await withLock(file, async (assertOwned) => {
     if (await exists(file)) {
       if (!opts.force) {
         throw new StandupError(`room exists: ${file} (use --force to rotate it aside)`, 2);
@@ -604,6 +649,7 @@ The room is open. Post under **## Chat** following the protocol above.
 
 ## Chat
 `;
+    await assertOwned();
     await replaceRoom(file, doc);
   });
   console.log(`opened ${file} (opened by "${agent}")`);
@@ -695,13 +741,14 @@ async function cmdSummation() {
   const text = flag("text");
   if (!text) throw new StandupError("summation needs --text");
   const file = await requireRoom();
-  await withLock(file, async () => {
+  await withLock(file, async (assertOwned) => {
     const { yaml, body } = splitDoc(await readFile(file, "utf8"));
     if (yamlScalar(yaml, "status") === "agreed") {
       throw new StandupError("room is already closed (status: agreed)", 2);
     }
     const newYaml = yaml.replace(/^status:\s*.+$/m, "status: agreed");
     const block = `\n## SUMMATION\n\n_by ${agent} — ${nowIso()}_\n\n${text.trim()}\n`;
+    await assertOwned();
     await replaceRoom(
       file,
       `---\n${newYaml.replace(/\n?$/, "\n")}---\n${body.replace(/\s*$/, "\n")}${block}`,

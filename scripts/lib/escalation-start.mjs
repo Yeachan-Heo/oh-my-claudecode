@@ -92,9 +92,24 @@ export function escalationBlock(file, inboxSeverities = SEVERITY_ORDER) {
 const RAISABLE_SEVERITIES = ['MEDIUM', 'HIGH'];
 const DEFAULT_STALE_THRESHOLD_MINUTES = 240;
 const DEFAULT_MAX_REESCALATIONS = 2;
+const PENDING_RAISE_LEASE_MS = 60 * 60_000;
 
 function wholeNumberOr(value, min, fallback) {
   return Number.isSafeInteger(value) && value >= min ? value : fallback;
+}
+
+function pendingRaiseIsLive(marker) {
+  if (!marker || typeof marker !== 'object') return false;
+  if (typeof marker.token !== 'string' || typeof marker.started_at !== 'string') return false;
+  const started = Date.parse(marker.started_at);
+  if (!Number.isFinite(started) || Date.now() - started > PENDING_RAISE_LEASE_MS) return false;
+  if (typeof marker.pid !== 'number' || !Number.isSafeInteger(marker.pid) || marker.pid <= 0) return false;
+  try {
+    process.kill(marker.pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
 }
 
 export function hasStaleEntry(file, config, now = Date.now()) {
@@ -108,9 +123,13 @@ export function hasStaleEntry(file, config, now = Date.now()) {
     return false;
   }
   const list = Array.isArray(parsed?.escalations) ? parsed.escalations : [];
-  return list.some((entry) => entry && !entry.acked_at && !entry.closed_at && !entry.pending_raise && RAISABLE_SEVERITIES.includes(entry.severity)
-    && !(entry.reescalation_count >= maxRaises)
-    && now - Date.parse(entry.last_escalated_at) > thresholdMs);
+  return list.some((entry) => {
+    if (!entry || entry.acked_at || entry.closed_at) return false;
+    if (entry.pending_raise) return !pendingRaiseIsLive(entry.pending_raise);
+    if (!RAISABLE_SEVERITIES.includes(entry.severity)) return false;
+    if (entry.reescalation_count >= maxRaises) return false;
+    return now - Date.parse(entry.last_escalated_at) > thresholdMs;
+  });
 }
 
 // Re-escalates the stale entries in a detached child (dist/notifications/index.js); a failure changes nothing here.

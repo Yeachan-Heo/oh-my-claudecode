@@ -589,6 +589,40 @@ describe("escalate: stale re-escalation", () => {
     expect(readStore(file)[0].pending_raise).toBeUndefined();
   });
 
+  it("an orphaned pending raise is restored and raised again after its runner is gone", async () => {
+    writeConfig({ routes: { medium: ["inbox"], high: ["webhook"] }, stale_threshold_minutes: 1 });
+    const { esc } = await load();
+    const file = esc.escalationStorePath();
+    const raisedAt = new Date(Date.now() - 5 * HOUR_MS).toISOString();
+    writeStore(file, [
+      {
+        id: "esc-orphan",
+        severity: "HIGH",
+        original_severity: "MEDIUM",
+        source: "test",
+        message: "orphan",
+        created_at: raisedAt,
+        last_escalated_at: new Date().toISOString(),
+        acked_at: null,
+        reescalation_count: 1,
+        closed_at: null,
+        pending_raise: {
+          token: "dead-token",
+          pid: 0,
+          started_at: new Date().toISOString(),
+          before: { severity: "MEDIUM", reescalation_count: 0, last_escalated_at: raisedAt },
+        },
+      },
+    ]);
+
+    const changes = await esc.reescalateStale(file);
+
+    expect(changes).toMatchObject([{ from: "MEDIUM", to: "HIGH", delivered: true }]);
+    expect(readStore(file)[0]).toMatchObject({ severity: "HIGH", reescalation_count: 1 });
+    expect(readStore(file)[0].pending_raise).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("an acknowledged old entry is left alone and sends nothing", async () => {
     writeConfig({ routes: { high: ["inbox", "webhook"] } });
     const { esc, cli } = await load();

@@ -185,6 +185,14 @@ const LOCK_PRELOAD = [
   "  }",
   "  return result;",
   "};",
+  "const realRename = fsp.rename;",
+  "fsp.rename = async function (from, to) {",
+  "  if (process.env.STANDUP_TEST_RENAME_MARKER && String(to).endsWith('STANDUP.md')) {",
+  "    fs.writeFileSync(process.env.STANDUP_TEST_RENAME_MARKER, 'paused');",
+  "    while (!fs.existsSync(process.env.STANDUP_TEST_RENAME_RELEASE)) await sleep(20);",
+  "  }",
+  "  return realRename.call(this, from, to);",
+  "};",
   "syncBuiltinESMExports();",
 ].join('\n');
 
@@ -263,6 +271,22 @@ describe('standup skill: worktrees and prs', () => {
     rmSync(join(wtA, 'a.txt'));
 
     const result = standup(repo, ['worktrees', '--since', '30m', '--json']);
+
+    expect(result.status, result.stderr).toBe(0);
+    const rows = JSON.parse(result.stdout) as Array<{ branch: string }>;
+    expect(rows.map((row) => row.branch)).toEqual(['feat-a']);
+  });
+
+  posixIt('--since sees a recent deletion of an entire tracked directory', () => {
+    const { repo, wtA } = makeWorktreeRepo();
+    const dir = join(wtA, 'retired-component');
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'index.js'), 'x\n');
+    git(wtA, ['add', 'retired-component/index.js']);
+    commitAt(wtA, 'add component', Math.floor(Date.now() / 1000) - 7_200);
+    rmSync(dir, { recursive: true });
+
+    const result = standup(repo, ['worktrees', '--since', '1h', '--json']);
 
     expect(result.status, result.stderr).toBe(0);
     const rows = JSON.parse(result.stdout) as Array<{ branch: string }>;
@@ -564,6 +588,50 @@ describe('standup skill: room protocol', () => {
     expect(doc).toContain('rejected original');
     expect(doc).toContain('rejected replacement');
     expect(existsSync(lock)).toBe(false);
+  }, 30_000);
+
+  it('does not reclaim the lock from a live owner stalled past the stale threshold', async () => {
+    const { repo } = makeWorktreeRepo();
+    openRoom(repo);
+    const root = tempRoot();
+    const preload = join(root, 'preload.cjs');
+    writeFileSync(preload, LOCK_PRELOAD);
+    const renameMarker = join(root, 'rename.marker');
+    const releaseRename = join(root, 'releaseRename');
+    const startPost = (agent: string, message: string, extra: Record<string, string>) => {
+      const child = spawn(process.execPath, ['--require', preload, STANDUP, 'post', '--agent', agent, '--message', message], {
+        cwd: repo,
+        env: { ...childEnv({}), STANDUP_TEST_LOCK: `${roomPath(repo)}.lock`, OMC_STANDUP_LOCK_STALE_MS: '50', ...extra },
+        stdio: 'ignore',
+      });
+      let exitCode: number | null = null;
+      const done = new Promise<number>((resolve, reject) => {
+        child.on('error', reject);
+        child.on('close', (code) => {
+          exitCode = code ?? -1;
+          resolve(exitCode);
+        });
+      });
+      return { done, exited: () => exitCode !== null };
+    };
+
+    const original = startPost('original', 'stalled original', {
+      STANDUP_TEST_RENAME_MARKER: renameMarker,
+      STANDUP_TEST_RENAME_RELEASE: releaseRename,
+    });
+    await waitFor(() => existsSync(renameMarker));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const replacement = startPost('replacement', 'waited replacement', {});
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(replacement.exited()).toBe(false);
+
+    writeFileSync(releaseRename, 'go');
+    expect(await original.done).toBe(0);
+    expect(await replacement.done).toBe(0);
+    const doc = readFileSync(roomPath(repo), 'utf8');
+    expect(doc).toContain('stalled original');
+    expect(doc).toContain('waited replacement');
+    expect(existsSync(`${roomPath(repo)}.lock`)).toBe(false);
   }, 30_000);
 
   it('reclaims an aged lock with an owner token and keeps every racing post', async () => {

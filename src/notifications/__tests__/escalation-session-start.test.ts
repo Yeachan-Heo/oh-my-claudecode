@@ -176,7 +176,19 @@ describe("SessionStart re-escalation of stale entries", () => {
     writeEscalations([
       entry("esc-fresh", "HIGH", 1),
       entry("esc-critical", "CRITICAL", 300),
-      { ...entry("esc-pending", "HIGH", 300), pending_raise: "token" },
+      {
+        ...entry("esc-pending", "HIGH", 300),
+        pending_raise: {
+          token: "token",
+          pid: process.pid,
+          started_at: new Date().toISOString(),
+          before: {
+            severity: "MEDIUM",
+            reescalation_count: 0,
+            last_escalated_at: new Date(Date.now() - 300 * 60_000).toISOString(),
+          },
+        },
+      },
     ]);
     const marker = join(project, "reescalated.txt");
 

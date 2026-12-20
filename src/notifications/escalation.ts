@@ -45,8 +45,15 @@ export interface EscalationRecord {
   reescalation_count: number;
   closed_at: string | null;
   close_reason?: string;
-  /** Internal: token of a stale raise whose delivery is still running; pending raises are not raised again. */
-  pending_raise?: string;
+  /** Internal: marker of a stale raise whose delivery is still running; pending raises are not raised again. */
+  pending_raise?: PendingRaiseMarker;
+}
+
+export interface PendingRaiseMarker {
+  token: string;
+  pid: number;
+  started_at: string;
+  before: Pick<EscalationRecord, "severity" | "reescalation_count" | "last_escalated_at">;
 }
 
 export interface EscalationInput {
@@ -220,9 +227,48 @@ export interface ReescalationChange {
   delivered: boolean | null;
 }
 
-interface PendingRaise {
+interface PendingSettlement {
   before: EscalationRecord;
   change: ReescalationChange;
+}
+
+const PENDING_RAISE_LEASE_MS = 60 * 60_000;
+
+function pendingRaiseIsLive(marker: PendingRaiseMarker): boolean {
+  if (!marker || typeof marker !== "object") return false;
+  if (typeof marker.token !== "string" || typeof marker.started_at !== "string") return false;
+  const started = Date.parse(marker.started_at);
+  if (!Number.isFinite(started) || Date.now() - started > PENDING_RAISE_LEASE_MS) return false;
+  if (typeof marker.pid !== "number" || !Number.isSafeInteger(marker.pid) || marker.pid <= 0) return false;
+  try {
+    process.kill(marker.pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** Restores orphaned pending raises to the state before their raise, so a later run can raise them again. */
+function reconcilePendingRaises(escalations: EscalationRecord[]): boolean {
+  let changed = false;
+  for (const record of escalations) {
+    const marker = record.pending_raise;
+    if (!marker || pendingRaiseIsLive(marker)) continue;
+    delete record.pending_raise;
+    const before = marker.before;
+    if (
+      before &&
+      (ESCALATION_SEVERITIES as readonly string[]).includes(before.severity) &&
+      typeof before.reescalation_count === "number" &&
+      typeof before.last_escalated_at === "string"
+    ) {
+      record.severity = before.severity;
+      record.reescalation_count = before.reescalation_count;
+      record.last_escalated_at = before.last_escalated_at;
+    }
+    changed = true;
+  }
+  return changed;
 }
 
 const NEXT_SEVERITY: Partial<Record<EscalationSeverity, EscalationSeverity>> = {
@@ -249,7 +295,8 @@ export async function reescalateStale(
   const token = randomBytes(8).toString("hex");
   const pending = withStoreLock(file, () => {
     const escalations = readEscalations(file);
-    const raises: PendingRaise[] = [];
+    const reconciled = reconcilePendingRaises(escalations);
+    const raises: PendingSettlement[] = [];
     escalations.forEach((record, index) => {
       const to = NEXT_SEVERITY[record.severity];
       if (!to || record.acked_at || record.closed_at || record.pending_raise) return;
@@ -261,13 +308,23 @@ export async function reescalateStale(
         reescalation_count: record.reescalation_count + 1,
         last_escalated_at: now.toISOString(),
       };
-      escalations[index] = options.dryRun ? updated : { ...updated, pending_raise: token };
+      const marker: PendingRaiseMarker = {
+        token,
+        pid: process.pid,
+        started_at: new Date().toISOString(),
+        before: {
+          severity: record.severity,
+          reescalation_count: record.reescalation_count,
+          last_escalated_at: record.last_escalated_at,
+        },
+      };
+      escalations[index] = options.dryRun ? updated : { ...updated, pending_raise: marker };
       raises.push({
         before: record,
         change: { record: updated, from: record.severity, to, delivered: options.dryRun ? null : false },
       });
     });
-    if (!options.dryRun && raises.length > 0) writeEscalations(file, escalations);
+    if (!options.dryRun && (reconciled || raises.length > 0)) writeEscalations(file, escalations);
     return raises;
   });
   if (options.dryRun || pending.length === 0) return pending.map((raise) => raise.change);
@@ -291,12 +348,12 @@ async function raiseReachedLevel(record: EscalationRecord, settings: EscalationS
 }
 
 /** Clears pending raises and puts back the severity, count and raise time of raises that reached no platform. Other fields, such as an acknowledgement made meanwhile, stay. */
-function settleRaises(file: string, raises: PendingRaise[], token: string): void {
+function settleRaises(file: string, raises: PendingSettlement[], token: string): void {
   withStoreLock(file, () => {
     const escalations = readEscalations(file);
     for (const raise of raises) {
       const current = escalations.find((record) => record.id === raise.before.id);
-      if (!current || current.pending_raise !== token) continue;
+      if (!current || !current.pending_raise || current.pending_raise.token !== token) continue;
       delete current.pending_raise;
       if (raise.change.delivered === false && current.last_escalated_at === raise.change.record.last_escalated_at) {
         Object.assign(current, {
