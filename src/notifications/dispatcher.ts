@@ -28,6 +28,7 @@ import type {
 
 import {
   parseMentionAllowedMentions,
+  validateMention,
   validateSlackMention,
   validateSlackChannel,
   validateSlackUsername,
@@ -225,11 +226,13 @@ function telegramRequestOptions(
  */
 function composeDiscordContent(
   message: string,
-  mention: string | undefined,
+  rawMention: string | undefined,
 ): {
   content: string;
   allowed_mentions: { parse: string[]; users?: string[]; roles?: string[] };
 } {
+  // Re-validate here: callers may pass a mention that never went through config.ts.
+  const mention = validateMention(rawMention);
   const mentionParsed = parseMentionAllowedMentions(mention);
   const allowed_mentions = {
     parse: [] as string[], // disable implicit @everyone/@here
