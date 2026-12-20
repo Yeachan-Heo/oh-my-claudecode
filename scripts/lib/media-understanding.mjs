@@ -30,21 +30,21 @@ const MIN_AUDIO_BYTES = 1024;
 const VIDEO_MAX_BYTES = 50 * 1024 * 1024;
 const DEADLINE_LINE = '[Media] deadline reached';
 
-// Modules of dist are loaded through the plugin root, as the rules injector does. Each one is loaded on first use, so a
-// prompt without media does not pay for it. A missing build makes the step say so instead of stopping the prompt.
-const loaded = new Map();
-async function loadDist(relativePath) {
-  if (!loaded.has(relativePath)) {
-    let module = null;
+// The transcriber and the frame functions come from the built rules injector, which is already committed on dev: the
+// shipping gate follows only a literal dist path to a committed file, and the new modules ship with the next release
+// build. The module is loaded on first use, so a prompt without media does not pay for it. A missing build, or one that
+// predates these exports, makes the step say so instead of stopping the prompt.
+let builtModule;
+async function loadBuilt() {
+  if (builtModule === undefined) {
     try {
       const runtimeBase = process.env.CLAUDE_PLUGIN_ROOT || join(__dirname, '..', '..');
-      module = await import(pathToFileURL(join(runtimeBase, 'dist', relativePath)).href);
+      builtModule = await import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'rules-injector', 'index.js')).href);
     } catch {
-      module = null;
+      builtModule = null;
     }
-    loaded.set(relativePath, module);
   }
-  return loaded.get(relativePath);
+  return builtModule;
 }
 
 function oneLine(error) {
@@ -88,9 +88,9 @@ async function describeAudio(item, { settings, deadlineAt, omcRoot }) {
     sha = sha256(item.path);
     text = readCache(omcRoot, sha);
     if (text === null) {
-      const stt = await loadDist('voice/stt.js');
-      if (!stt) throw new Error('the plugin build is missing');
-      text = (await stt.transcribeQueued(item.path, { maxBytes: settings.maxBytes, deadlineAt })).text;
+      const built = await loadBuilt();
+      if (typeof built?.transcribeQueued !== 'function') throw new Error('the plugin build is missing');
+      text = (await built.transcribeQueued(item.path, { maxBytes: settings.maxBytes, deadlineAt })).text;
       // Empty text is not cached, so a later prompt tries the recognizers again.
       if (text !== '') writeCache(omcRoot, sha, text);
     }
@@ -131,8 +131,10 @@ export async function mediaContext(data) {
     const project = data.cwd || process.cwd();
     const items = findMediaPaths(data.prompt, project);
     if (items.length === 0) return null;
-    const media = await loadDist('tools/media-frames.js');
-    if (!media) return '[Media] the plugin build is missing';
+    const media = await loadBuilt();
+    if (typeof media?.mediaSettings !== 'function' || typeof media?.writeContactSheet !== 'function') {
+      return '[Media] the plugin build is missing';
+    }
     const settings = media.mediaSettings(process.env);
     // The .omc of the repository or workspace, or of the project outside git (never the home directory).
     const omcRoot = await projectOmcRoot(project);

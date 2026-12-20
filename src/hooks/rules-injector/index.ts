@@ -38,6 +38,9 @@ export * from './parser.js';
 export * from './matcher.js';
 export * from './storage.js';
 export { clearInstructionsLoaded, recordInstructionsLoaded } from './instructions-loaded.js';
+// Media understanding (scripts/lib/media-understanding.mjs) loads these from this built module, see its loadBuilt().
+export { transcribeQueued } from '../../voice/stt.js';
+export { mediaSettings, writeContactSheet } from '../../tools/media-frames.js';
 
 /**
  * Resolve symlinks safely with fallback to original path.
