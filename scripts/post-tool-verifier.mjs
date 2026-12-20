@@ -30,7 +30,7 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
-import { compressToolOutput, compressedMarker, isCompressedOutput, storeOriginal } from './lib/tool-output-compress.mjs';
+import { compressToolOutput, compressedMarker, indexOriginal, isCompressedOutput, storeOriginal } from './lib/tool-output-compress.mjs';
 import { runCommandFilter } from './lib/command-filters/index.mjs';
 import { applyCompressRules, claimCompressNotice, loadCompressRules, ruleFilePaths } from './lib/compress-rules.mjs';
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
@@ -1295,12 +1295,16 @@ function compressResult(composed, toolName, value, data, mode, stateRoot, rules)
     return;
   }
 
+  // With OMC_OUTPUT_INDEX=1 the original is also indexed, so output_fetch can read it by the sha12 that the marker names.
+  const sha12 = process.env.OMC_OUTPUT_INDEX === '1'
+    ? indexOriginal(stateRoot, { session, agent: data.agent_id || data.agentId || null, toolName, text: shape.text })
+    : null;
   // A JSON result that only a lossless step cut carries no marker. Any other cut, and any cut after a filter or a rule,
   // keeps the masked original and gets the marker.
   if (kind !== 'json' || filter || ruled) {
     const { path } = storeOriginal(stateRoot, session, shape.text);
     const compressedBytes = Buffer.byteLength(text, 'utf8');
-    text = `${text}\n${compressedMarker({ originalBytes: before, compressedBytes, kind, path })}`;
+    text = `${text}\n${compressedMarker({ originalBytes: before, compressedBytes, kind, path, sha12 })}`;
   }
   composed.updatedToolOutput = shape.key === null ? text : { ...value, [shape.key]: text };
   composed.savings.push(saving(Buffer.byteLength(text, 'utf8')));
