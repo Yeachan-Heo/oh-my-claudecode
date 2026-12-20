@@ -1,5 +1,5 @@
 import { spawnSync } from 'child_process';
-import { isAbsolute, normalize, sep, win32 as win32Path } from 'path';
+import { isAbsolute, normalize, resolve, sep, win32 as win32Path } from 'path';
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
 import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
@@ -10,6 +10,15 @@ import type { ExternalModelsDefaults } from '../shared/types.js';
 import { isBuiltinAgentType, type BuiltinAgentType, type CustomProviderName } from './providers.js';
 import { customProviderFingerprint, getCustomProviderContract } from './custom-providers.js';
 import { parseCodexJsonlOutput } from './cli-output-parsers.js';
+import {
+  buildContainerRemoveArgv,
+  buildContainerRunArgv,
+  containerNameFor,
+  containerRuntimeOfDescriptor,
+  readContainerTeamConfig,
+  resolveExecutionBackend,
+  type ContainerRuntime,
+} from './container-launch.js';
 
 export type CliAgentType = BuiltinAgentType | CustomProviderName;
 
@@ -496,11 +505,124 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
   };
 }
 
+/** Host binary of a container runtime; a container launch pins this path. */
+export function resolveContainerRuntimeBinary(runtime: ContainerRuntime): string {
+  try {
+    return resolveCliBinaryPath(runtime);
+  } catch (error) {
+    throw new Error(
+      `team_container_unavailable: ${runtime} is not available: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+/** The image must already be present: a missing image fails the launch instead of pulling one. */
+function assertContainerImageAvailable(runtimePath: string, image: string): void {
+  const result = spawnSync(runtimePath, ['image', 'inspect', image], {
+    stdio: 'ignore',
+    timeout: 30_000,
+  });
+  if (result.error || result.status !== 0) {
+    throw new Error(`team_container_unavailable: image ${image} is not available locally`);
+  }
+}
+
+function resolveGitCommonDir(cwd: string): string | undefined {
+  const result = spawnSync('git', ['rev-parse', '--git-common-dir'], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (result.status !== 0) return undefined;
+  const commonDir = result.stdout.trim();
+  return commonDir ? resolve(cwd, commonDir) : undefined;
+}
+
+/**
+ * Launch descriptor for a worker in a container. The descriptor binary is the runtime, and the
+ * provider runs inside the image under its contract name, so no host provider path is pinned.
+ */
+function buildContainerWorkerLaunchDescriptor(
+  runtime: ContainerRuntime,
+  agentType: CliAgentType,
+  config: WorkerLaunchConfig,
+  appendedArgs: readonly string[],
+  env: NodeJS.ProcessEnv,
+): WorkerLaunchDescriptor {
+  validateTeamName(config.teamName);
+  const contract = getContract(agentType);
+  if (!/^[A-Za-z0-9._-]+$/.test(contract.binary)) {
+    throw new Error(`Invalid CLI binary name: ${contract.binary}`);
+  }
+  const containerConfig = readContainerTeamConfig(env);
+  const name = containerNameFor(config.teamName, config.workerName);
+  const uid = process.getuid?.();
+  const gid = process.getgid?.();
+  if (uid === undefined || gid === undefined) {
+    throw new Error('team_container_unavailable: container workers need POSIX user and group ids');
+  }
+  const binary = resolveContainerRuntimeBinary(runtime);
+  assertContainerImageAvailable(binary, containerConfig.image);
+  const gitCommonDir = resolveGitCommonDir(config.cwd);
+  const args = buildContainerRunArgv({
+    name,
+    image: containerConfig.image,
+    workspace: config.cwd,
+    ...(gitCommonDir ? { gitCommonDir } : {}),
+    envNames: containerConfig.envNames,
+    mounts: containerConfig.mounts,
+    maskGit: containerConfig.maskGit,
+    ...(containerConfig.network ? { network: containerConfig.network } : {}),
+    uid,
+    gid,
+    providerArgv: [contract.binary, ...buildLaunchArgs(agentType, config), ...appendedArgs],
+  });
+  return validateWorkerLaunchDescriptor({
+    schema_version: 1,
+    provider: agentType,
+    model: config.model ?? null,
+    binary,
+    args,
+    ...(isBuiltinAgentType(agentType) ? {} : { provider_config_sha256: customProviderFingerprint(agentType) }),
+  });
+}
+
+/**
+ * Removes a worker's container by its deterministic name. Stopping the pane only stops the runtime
+ * client, so every teardown path calls this. A container that is already gone counts as removed.
+ */
+export function removeWorkerContainer(
+  descriptor: WorkerLaunchDescriptor,
+  teamName: string,
+  workerName: string,
+): void {
+  const name = containerNameFor(teamName, workerName);
+  if (!containerRuntimeOfDescriptor(descriptor, name)) return;
+  const result = spawnSync(descriptor.binary, buildContainerRemoveArgv(name), {
+    encoding: 'utf8',
+    timeout: 30_000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (result.status === 0) return;
+  if (!result.error && /no such container|no container with name or id/i.test(result.stderr)) return;
+  throw new Error(`team_container_remove_failed: ${name}`);
+}
+
+/**
+ * Launch descriptor for a worker. With OMC_TEAM_EXECUTION_BACKEND set to docker or podman the
+ * descriptor runs the provider in a container; otherwise it pins the host provider binary.
+ */
 export function buildValidatedWorkerLaunchDescriptor(
   agentType: CliAgentType,
   config: WorkerLaunchConfig,
   appendedArgs: readonly string[] = [],
+  env: NodeJS.ProcessEnv = process.env,
 ): WorkerLaunchDescriptor {
+  const backend = resolveExecutionBackend(env);
+  if (backend !== 'host') {
+    return buildContainerWorkerLaunchDescriptor(backend, agentType, config, appendedArgs, env);
+  }
   const [binary, ...args] = buildWorkerArgv(agentType, config);
   return validateWorkerLaunchDescriptor({
     schema_version: 1,
