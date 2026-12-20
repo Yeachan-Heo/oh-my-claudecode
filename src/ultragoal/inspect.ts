@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { readUltragoalPlan, resolveActivePlanId, ultragoalLedgerPath, type UltragoalPlan } from './artifacts.js';
+import { readUltragoalPlan, resolveActivePlanId, ultragoalLedgerPath, UltragoalError, type UltragoalPlan } from './artifacts.js';
 
 export const ULTRAGOAL_INSPECTION_VERSION = 'omc_ultragoal_inspection_v1';
 
@@ -46,7 +46,7 @@ const EVENT_FOR_STATUS: Record<string, string> = {
  */
 export async function inspectUltragoal(cwd: string, planId?: string): Promise<UltragoalInspection> {
   const resolvedPlanId = await resolveActivePlanId(cwd, planId);
-  const plan = await readUltragoalPlan(cwd, resolvedPlanId);
+  const plan = await readPlanForInspection(cwd, resolvedPlanId);
   const ledger = await readLedger(ultragoalLedgerPath(cwd, resolvedPlanId));
   const aggregate = lastAggregateEntry(ledger.entries);
   const findings = [
@@ -63,6 +63,21 @@ export async function inspectUltragoal(cwd: string, planId?: string): Promise<Ul
     findings,
     recovery_decision: recoveryDecision(plan, ledger.entries, findings),
   };
+}
+
+/** The plan, or an UltragoalError the CLI prints: a truncated goals.json or a goal that is not an object is not a crash. */
+async function readPlanForInspection(cwd: string, planId: string | undefined): Promise<UltragoalPlan> {
+  let plan: UltragoalPlan;
+  try {
+    plan = await readUltragoalPlan(cwd, planId);
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new UltragoalError(`goals.json cannot be parsed: ${error.message}`);
+    throw error;
+  }
+  if (plan.goals.some((goal) => typeof goal !== 'object' || goal === null)) {
+    throw new UltragoalError('goals.json has an entry in goals that is not an object');
+  }
+  return plan;
 }
 
 async function readLedger(path: string): Promise<LedgerRead> {
@@ -193,7 +208,8 @@ function checkMalformedLines(lines: number[]): UltragoalInspectionFinding[] {
 
 /**
  * `append-ledger` only when the single finding is a status mismatch of one goal and the plan is newer than the ledger.
- * Every other disagreement needs a person to decide.
+ * Every other disagreement needs a person to decide. The event is the last one of a checkpoint that writes several ledger
+ * lines (for example final_review_failed or goal_review_blocked), so a person checks the ledger before appending it.
  */
 function recoveryDecision(plan: UltragoalPlan, entries: LedgerEntry[], findings: UltragoalInspectionFinding[]): string {
   const first = findings[0];
