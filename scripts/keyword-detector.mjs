@@ -2325,7 +2325,7 @@ async function main() {
     setJevSessionId(sessionId, data.agent_id || data.agentId);
     const omcRoot = await resolveOmcStateRoot(directory);
     // One wish turn per user prompt (OMC_WISHLIST=1). Counted before any early return below.
-    if (true) {
+    if (process.env.OMC_WISHLIST === '1') {
       try { advanceWishTurn(omcRoot); } catch { /* the counter never breaks the hook */ }
     }
     const ownership = sessionOwnershipNotice(sessionId);
