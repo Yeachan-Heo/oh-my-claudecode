@@ -252,7 +252,14 @@ describe('auto memory with the endpoint backend', () => {
     writeSession(box, 'gap-a', 20 * HOUR);
     writeSession(box, 'gap-b', 26 * HOUR);
     writeSession(box, 'fresh', 1 * HOUR);
-    const result = await runAsync(box, ['gaps', '--project', box.project]);
+    writeSession(box, 'extracted', 20 * HOUR);
+    writeSession(box, 'skipped-one', 20 * HOUR);
+    writeSession(box, 'too-old', 31 * 24 * HOUR);
+    writeSession(box, 'excluded-one', 20 * HOUR);
+    mkdirSync(join(storeOf(box), 'raw'), { recursive: true });
+    writeFileSync(join(storeOf(box), 'raw', 'extracted.md'), 'an extract\n');
+    writeFileSync(join(storeOf(box), 'jobs.json'), JSON.stringify({ 'skipped-one': { mtimeMs: 1, state: 'skipped', at: 1 } }));
+    const result = await runAsync(box, ['gaps', '--project', box.project, '--exclude-session', 'excluded-one']);
     expect(result.status).toBe(0);
     expect(result.stdout.trim().split('\n').sort()).toEqual(['gap-a', 'gap-b']);
   }, 120000);
