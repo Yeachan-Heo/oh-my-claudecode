@@ -153,6 +153,8 @@ export function verifyAttestation(attestation: WorkerBinaryAttestation): void {
     fresh.realpath !== attestation.realpath ||
     fresh.dev !== attestation.dev ||
     fresh.ino !== attestation.ino ||
+    fresh.uid !== attestation.uid ||
+    fresh.mode !== attestation.mode ||
     fresh.size !== attestation.size ||
     fresh.mtimeMs !== attestation.mtimeMs ||
     !sameChain

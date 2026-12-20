@@ -6269,6 +6269,31 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
+    const canMakeDirectoryUnreadable =
+      process.platform !== 'win32' && (process.getuid?.() ?? 0) !== 0;
+
+    it.skipIf(!canMakeDirectoryUnreadable)('keeps a refused recovery transient when the split marker directory cannot be read', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('split-dir-unreadable');
+        await replaceCodexBinary(binaryPath);
+        const splitsDir = absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId));
+        await mkdir(splitsDir, { recursive: true });
+        await chmod(splitsDir, 0o000);
+        try {
+          const result = await executeRecovery(fixture);
+          expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+          expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+          expect(mocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+          expect(readRecoveryOutcome(cwd, fixture.requestId)).not.toMatchObject({ kind: 'final' });
+        } finally {
+          await chmod(splitsDir, 0o755);
+        }
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('clears the marker of a leftover pane that is dead and can no longer be adopted, so the retry ends the refusal', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       try {

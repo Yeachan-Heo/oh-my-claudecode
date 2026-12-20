@@ -2861,32 +2861,39 @@ function workerBinaryAttestationRefused(
   }
 }
 
-/** Whether this recovery has a split marker, i.e. a pane it split and has not yet proven stopped or carried. */
+/**
+ * Whether this recovery has a split marker, i.e. a pane it split and has not yet proven stopped or carried. Null when
+ * the marker directory cannot be read for a reason other than ENOENT, which keeps the caller's failure transient.
+ */
 async function recoveryPaneSplitsExist(
   input: RecoverDeadWorkerOwnerInput,
   recoveryId: string,
-): Promise<boolean> {
-  if (!isSafeRecoveryRequestId(recoveryId)) return true;
-  const markers = await readdir(
+): Promise<boolean | null> {
+  if (!isSafeRecoveryRequestId(recoveryId)) return null;
+  return readdir(
     absPath(
       input.cwd,
       TeamPaths.recoveryPaneSplits(input.teamName, recoveryId),
     ),
-  ).catch(() => []);
-  return markers.length > 0;
+  ).then(
+    (markers) => markers.length > 0,
+    (error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? false : null),
+  );
 }
 
 /**
  * Whether this recovery already holds a pane (committed on the worker row or split), a split marker or a task
  * reservation. Such a recovery must settle that state in the spawn path; only a recovery holding none is refused early.
+ * Null when the split marker state cannot be read, which keeps the refusal transient.
  */
 async function recoveryHoldsPaneOrTasks(
   input: RecoverDeadWorkerOwnerInput,
   recoveryId: string,
   worker: WorkerInfo,
-): Promise<boolean> {
+): Promise<boolean | null> {
   if (worker.recovery_id === recoveryId) return true;
-  if (await recoveryPaneSplitsExist(input, recoveryId)) return true;
+  const splits = await recoveryPaneSplitsExist(input, recoveryId);
+  if (splits !== false) return splits;
   const tasks = await teamListTasks(input.teamName, input.cwd);
   return tasks.some(
     (task) =>
@@ -5034,21 +5041,22 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
     const deps: RecoverySagaDependencies = {
       cwd: input.cwd,
       // A refused binary ends a recovery that holds no pane, split marker or reservation, after the liveness decision
-      // and before any task is reserved. A recovery that holds one keeps the spawn path, which stops that pane first.
+      // and before any task is reserved. A recovery that holds one keeps the spawn path, which stops that pane first;
+      // an unreadable split marker state keeps the refusal transient.
       refuseBeforeReservation: async (sagaInput) => {
         const current = await ensureFence();
         const currentWorker = current.workers.find(
           (candidate) => candidate.name === sagaInput.workerName,
         );
         if (!currentWorker) return null;
-        return workerBinaryAttestationRefused(launchDescriptor) &&
-          !(await recoveryHoldsPaneOrTasks(
-            input,
-            sagaInput.recoveryId,
-            currentWorker,
-          ))
-          ? "worker_binary_attestation_failed"
-          : null;
+        if (!workerBinaryAttestationRefused(launchDescriptor)) return null;
+        const holds = await recoveryHoldsPaneOrTasks(
+          input,
+          sagaInput.recoveryId,
+          currentWorker,
+        );
+        if (holds === null) return "worker_cleanup_incomplete";
+        return holds ? null : "worker_binary_attestation_failed";
       },
       isCommittedReplacement: async (sagaInput) => {
         const current = await ensureFence();

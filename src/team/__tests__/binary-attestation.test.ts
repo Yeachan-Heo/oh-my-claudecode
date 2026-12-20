@@ -80,6 +80,21 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
     expect(refusalCode(() => attestBinary(binary))).toBe('file_writable_by_others');
   });
 
+  it('reports binary_replaced when privilege bits are added after attestation', () => {
+    const { binary } = fixture();
+    const attestation = attestBinary(binary);
+    chmodSync(binary, 0o4755);
+    expect(refusalCode(() => verifyAttestation(attestation))).toBe('binary_replaced');
+  });
+
+  it('reports binary_replaced when the captured owner or mode differs on revalidation', () => {
+    const { binary } = fixture();
+    const attestation = attestBinary(binary);
+    if (attestation.status !== 'attested') throw new Error('expected an attested binary');
+    expect(refusalCode(() => verifyAttestation({ ...attestation, uid: attestation.uid + 1 }))).toBe('binary_replaced');
+    expect(refusalCode(() => verifyAttestation({ ...attestation, mode: attestation.mode ^ 0o100 }))).toBe('binary_replaced');
+  });
+
   it.skipIf(canChownToSharedGroup === undefined)('refuses a 0775 ancestor owned by the user whose group is not the user private group', () => {
     const { dir, binary } = fixture();
     chownSync(dir, -1, canChownToSharedGroup as number);
