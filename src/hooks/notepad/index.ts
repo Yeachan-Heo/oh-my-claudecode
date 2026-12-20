@@ -368,14 +368,19 @@ export function pruneOldEntries(
       const cutoff = new Date();
       cutoff.setUTCDate(cutoff.getUTCDate() - daysOld);
 
-      // A comment may hide old dated lines, but it cannot run across a recent entry heading.
-      // So an unclosed `<!--` in an old note cannot swallow the newer entries after it.
-      const recentHeadings = [...body.matchAll(/^### (\d{4}-\d{2}-\d{2} \d{2}:\d{2})/gm)]
-        .filter((heading) => new Date(`${heading[1]}Z`) >= cutoff)
-        .map((heading) => heading.index);
+      // A comment may hide old dated lines. It cannot run across a recent entry heading unless it
+      // opens inside a recent entry: then the hidden lines are only not-pruned text, so no recent
+      // text is removed. An unclosed `<!--` in an old note still cannot swallow the newer entries.
+      const headings = [...body.matchAll(/^### (\d{4}-\d{2}-\d{2} \d{2}:\d{2})/gm)].map((heading) => ({
+        at: heading.index,
+        recent: new Date(`${heading[1]}Z`) >= cutoff,
+      }));
       const commentEnd = (open: number): number => {
         const close = body.indexOf("-->", open + 4);
-        if (close < 0 || recentHeadings.some((at) => at > open && at < close)) return 0;
+        if (close < 0) return 0;
+        const crossesRecent = headings.some((h) => h.recent && h.at > open && h.at < close);
+        const opener = headings.filter((h) => h.at < open).at(-1);
+        if (crossesRecent && !opener?.recent) return 0;
         return close + 3;
       };
 
