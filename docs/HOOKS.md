@@ -787,7 +787,9 @@ Limits: the guard checks only the four write tools, so a `Bash` command can stil
 
 Opt-in claims that give one owner per file to parallel agents. With `OMC_FILE_LOCKS=1`, a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call claims its target (the same path fields as the guards above) for the agent that made the call, or for the main thread when the call has no `agent_id`. The claim is a record under `<state directory>/file-claims/`, named by the hash of the target's real path. A write to a file that another live owner claimed is denied, and the reason names the owner, the time of the claim and the way out.
 
-An owner is live while its lease is fresh and, for an agent, while the agent is `running` in the subagent tracking state of its session. A claim of an owner that is no longer live is taken over, and the takeover appends one `file_lock_incident_v0` row to `file-claims/incidents.jsonl`. The claim of an agent is removed when its SubagentStop is processed; the main thread's claims of a session are removed at session end. A taken claim is also recorded as the agent's file ownership in the subagent tracker.
+An owner is live while its lease is fresh and, for an agent, while the agent is `running` in the subagent tracking state of its session. A claim of an owner that is no longer live is taken over, and the takeover appends one `file_lock_incident_v0` row to `file-claims/incidents.jsonl`. The claim of an agent is removed when its SubagentStop is processed; the main thread's claims of a session are removed at session end. A new claim or a takeover is also recorded as the agent's file ownership in the subagent tracker, on a best-effort basis: this needs `CLAUDE_PLUGIN_ROOT` set to a plugin with a built `dist/hooks/subagent-tracker/index.js`. Without it only the claim record is written. A renewed claim is not recorded again, and the main thread has no ownership entry.
+
+Limits, by design. The hook cannot see a refusal at the permission prompt, so a claim taken for a call that the user then refuses stays until its lease ends or its owner stops; `omc locks release <path>` removes it sooner. The main thread's claim is live for the lease after its last write to the file, so an agent started to continue work on that file is denied until the lease has passed, or until the main thread's claim is released with `omc locks release <path>`. A call with several targets keeps no claim when a later target is held by another owner.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -797,7 +799,7 @@ An owner is live while its lease is fresh and, for an agent, while the agent is 
 
 `omc locks list` shows every claim with its owner and whether it is live. `omc locks release <path>` removes a claim; a live owner keeps it (exit code 1) unless `--force` is given.
 
-A `Bash` command claims the write targets that the Bash scanner reads (redirects, `tee`, `cp`, `mv`, `sed -i` and the other forms listed under the TDD guard). Limits, by design: a write that the scanner cannot read to its end, and a write made by interpreter code (`python3 -c`, `node -e`), is not claimed.
+A `Bash` command claims every write target that the Bash scanner reads (redirects, `tee`, `cp`, `mv`, `sed -i` and the other forms listed under the TDD guard), including paths outside the project. The pseudo devices of the `/dev` guard (`/dev/null`, `/dev/stderr`, `/dev/fd/N` and the other sinks) are not claimed; other `/dev` paths, such as the scratch files under `/dev/shm`, are. Limits, by design: a write that the scanner cannot read to its end, and a write made by interpreter code (`python3 -c`, `node -e`), is not claimed.
 
 #### TDD Guard (`pre-tool-enforcer.mjs`, `post-tool-verifier.mjs`, `post-tool-use-failure.mjs`)
 
