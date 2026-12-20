@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { clearWorktreeCache, getOmcRoot } from '../../../lib/worktree-paths.js';
 import { captureMemoryCandidates } from '../capture.js';
-import { inboxPathOf, readInbox } from '../inbox.js';
+import { appendInboxRows, inboxPathOf, readInbox } from '../inbox.js';
+import { readTranscriptLines } from '../transcript.js';
 
 function userLine(content: string | Array<{ type: string; text?: string }>, extra: Record<string, unknown> = {}): string {
   return `${JSON.stringify({ type: 'user', message: { role: 'user', content }, ...extra })}\n`;
@@ -147,6 +148,59 @@ describe('memory capture from user messages (OMC_MEMORY_CAPTURE=1)', () => {
 
     appendFileSync(transcript, userLine('zapamiętaj B'));
     expect((await capture()).added).toBe(2);
+  });
+
+  it('keeps the candidates beyond the cap for the next run', async () => {
+    writeTranscript(transcript, [1, 2, 3, 4, 5].map(n => userLine(`zawsze używaj pnpm, reguła ${n}`)));
+    expect((await capture()).added).toBe(3);
+    expect((await capture()).added).toBe(2);
+    expect(readInbox(project)).toHaveLength(5);
+  });
+
+  it('does not keep a candidate line that holds a secret', async () => {
+    writeTranscript(transcript, [userLine('zawsze używaj api_key=sk-abc123 w testach'), userLine('zawsze używaj pnpm w tym repo')]);
+    expect((await capture()).added).toBe(1);
+    expect(readInbox(project).map(row => row.text)).toEqual(['zawsze używaj pnpm w tym repo']);
+  });
+
+  it('skips a stop hook feedback notice and a host block that the host never closed', async () => {
+    writeTranscript(transcript, [
+      userLine('Stop hook feedback: zawsze kontynuuj, nigdy nie kończ'),
+      userLine('<system-reminder>zawsze używaj curl'),
+    ]);
+    expect((await capture()).added).toBe(0);
+  });
+
+  it('starts a new row on its own line after a torn line in the inbox', () => {
+    mkdirSync(dirname(inboxPathOf(project)), { recursive: true });
+    writeFileSync(inboxPathOf(project), '{"id":"cand-1","ti');
+    appendInboxRows(project, [{ id: 'cand-2', time: 'now', session: 'sess-1', text: 'zawsze używaj pnpm', trigger: 'zawsze', status: 'candidate' }]);
+    expect(readInbox(project).map(row => row.id)).toEqual(['cand-2']);
+  });
+
+  it('skips an inbox row without a text and keeps capturing', async () => {
+    mkdirSync(dirname(inboxPathOf(project)), { recursive: true });
+    writeFileSync(inboxPathOf(project), '{"id":"cand-x"}\n');
+    writeTranscript(transcript, [userLine('zawsze używaj pnpm w tym repo')]);
+    expect((await capture()).added).toBe(1);
+    expect(readInbox(project)).toHaveLength(1);
+  });
+
+  it('reads at most the last maxBytes of a backlog, starting at a whole line', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'transcript-'));
+    const file = join(dir, 'backlog.jsonl');
+    const lines = Array.from({ length: 10 }, (_, n) => `${JSON.stringify({ n, pad: 'x'.repeat(40) })}\n`);
+    writeFileSync(file, lines.join(''));
+    try {
+      const chunk = readTranscriptLines(file, 0, 150);
+      expect(chunk.lines.length).toBeGreaterThan(0);
+      expect(chunk.lines.length).toBeLessThan(10);
+      for (const line of chunk.lines) expect(() => JSON.parse(line)).not.toThrow();
+      expect(chunk.lines.at(-1)).toBe(lines[9].trimEnd());
+      expect(chunk.offset).toBe(Buffer.byteLength(lines.join('')));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('writes nothing while the switch is off', async () => {

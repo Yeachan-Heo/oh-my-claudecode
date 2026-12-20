@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { writePage } from '../hooks/wiki/storage.js';
 
 // Every command in hooks/hooks.json is run twice in fresh, hermetic sandboxes:
 // once through scripts/run.cjs (as Claude Code invokes it) and once with node
@@ -26,7 +27,7 @@ interface HookCommand {
 interface HooksJson {
   hooks: Record<string, Array<{ matcher?: string; hooks: HookCommand[] }>>;
 }
-type Seed = 'project-memory' | 'project-directive' | 'rules' | 'learned' | 'update-cache';
+type Seed = 'project-memory' | 'project-directive' | 'rules' | 'learned' | 'update-cache' | 'wiki-deploy';
 interface Scenario {
   id: string;
   script: string;
@@ -82,6 +83,18 @@ const SEEDS: Record<Seed, (home: string, proj: string) => void> = {
       structure: { isMonorepo: false, workspaces: [], mainDirectories: ['src'], gitBranches: null },
       customNotes: [], directoryMap: {}, hotPaths: [], userDirectives: [],
     })),
+  // One approved wiki page about the deploy day, for the recall hook.
+  'wiki-deploy': (_home, proj) => {
+    writePage(proj, {
+      filename: 'deploy.md',
+      content: 'Deploy notes.',
+      frontmatter: {
+        title: 'Deploy', tags: [], created: '2026-12-01T00:00:00.000Z', updated: '2026-12-01T00:00:00.000Z',
+        sources: [], links: [], category: 'decision', confidence: 'high', schemaVersion: 1,
+        recall: true, recall_summary: 'Deploy tylko w czwartek po 14:00',
+      },
+    });
+  },
   // The project memory of project-memory, with one high-priority directive for the top-of-mind block.
   'project-directive': (home, proj) => {
     SEEDS['project-memory'](home, proj);
@@ -115,7 +128,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'si-match', script: 'skill-injector.mjs', seed: ['learned'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'I have a flaky vitest test with fake timers, help' } },
   { id: 'tom-text', script: 'skill-injector.mjs', env: { OMC_TOP_OF_MIND_TEXT: 'Never push to main' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectStdout: ['<top-of-mind>', 'Never push to main'] },
   { id: 'tom-directives', script: 'skill-injector.mjs', seed: ['project-directive'], env: { OMC_TOP_OF_MIND_DIRECTIVES: '1' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectStdout: ['<top-of-mind>', 'Never use rm -rf'] },
-  { id: 'mr-prompt', script: 'memory-recall.mjs', env: { OMC_MEMORY_RECALL: 'on' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'jak ustaliliśmy wcześniej, kiedy robimy deploy?' } },
+  { id: 'mr-prompt', script: 'memory-recall.mjs', seed: ['wiki-deploy'], env: { OMC_MEMORY_RECALL: 'on' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'jak ustaliliśmy wcześniej, kiedy robimy deploy?' }, expectStdout: ['czwartek'] },
   { id: 'mr-precompact', script: 'memory-recall.mjs', env: { OMC_MEMORY_RECALL: 'on' }, payload: { hook_event_name: 'PreCompact', trigger: 'auto' } },
   { id: 'mr-postcompact', script: 'memory-recall.mjs', payload: { hook_event_name: 'PostCompact', trigger: 'auto' } },
   { id: 'ss-startup', script: 'session-start.mjs', seed: ['update-cache'], env: { OMC_HOOK_BACKGROUND_CHILD: '1', OMC_NOTIFY: '0' }, payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
@@ -144,7 +157,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'persist-stop', script: 'persistent-mode.mjs', payload: stop('Partially done, more to do.') },
   { id: 'budget-stop', script: 'budget-guard.mjs', payload: stop('Partially done, more to do.') },
   { id: 'cs-stop', script: 'code-simplifier.mjs', payload: stop('Done.') },
-  { id: 'mc-stop', script: 'memory-capture.mjs', payload: stop('Done.') },
+  { id: 'mc-stop', script: 'memory-capture.mjs', env: { OMC_MEMORY_CAPTURE: '1' }, payload: stop('Done.') },
   { id: 'se-exit', script: 'session-end.mjs', payload: { hook_event_name: 'SessionEnd', reason: 'prompt_input_exit' } },
 ];
 

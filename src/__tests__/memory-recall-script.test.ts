@@ -84,12 +84,20 @@ describe('scripts/memory-recall.mjs', () => {
     expect(JSON.parse(result.stdout.trim())).toEqual({ continue: true, suppressOutput: true });
   });
 
-  it('clears the dedupe state on PostCompact and writes nothing to stdout', () => {
+  it('clears the dedupe state on PostCompact, so the next prompt injects the page again', () => {
     const cwd = tempDir('recall-script-compact-');
-    const result = runHook({ hook_event_name: 'PostCompact', session_id: 's-script-4', cwd }, { OMC_MEMORY_RECALL: 'on' });
-    expect(result.status).toBe(0);
-    expect(result.stdout.trim()).toBe('');
-    expect(existsSync(join(getSessionStateDir('s-script-4', cwd), 'memory-recall.json'))).toBe(false);
+    writeDeployPage(cwd);
+    const env = { OMC_MEMORY_RECALL: 'on' };
+    const statePath = join(getSessionStateDir('s-script-4', cwd), 'memory-recall.json');
+    const first = runHook({ hook_event_name: 'UserPromptSubmit', session_id: 's-script-4', cwd, prompt: PAST_PROMPT }, env);
+    expect(first.stdout).toContain('czwartek');
+    expect(JSON.parse(readFileSync(statePath, 'utf-8')).injected).toHaveProperty('wiki:deploy');
+    const compact = runHook({ hook_event_name: 'PostCompact', session_id: 's-script-4', cwd }, env);
+    expect(compact.status).toBe(0);
+    expect(compact.stdout.trim()).toBe('');
+    expect(JSON.parse(readFileSync(statePath, 'utf-8')).injected).toEqual({});
+    const again = runHook({ hook_event_name: 'UserPromptSubmit', session_id: 's-script-4', cwd, prompt: PAST_PROMPT }, env);
+    expect(again.stdout).toContain('czwartek');
   });
 
   it('prints the injected items for the summary at PreCompact', () => {

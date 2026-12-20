@@ -40,6 +40,7 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // PostToolUse counts post-tool-grep-context.mjs (OMC_GREP_CONTEXT=1, default off) on top of its three Worker hooks: +2 on Linux, +3 on Windows.
 // memory-recall.mjs (OMC_MEMORY_RECALL, default off) is a separate hook process on UserPromptSubmit, PreCompact and PostCompact: +2 each on Linux, +3 on Windows.
 // Stop counts memory-capture.mjs (OMC_MEMORY_CAPTURE, default off, async), a separate hook process: +2 on Linux, +3 on Windows.
+// These are the registered counts. With its switch off, each memory script exits in run.cjs before node starts it (memoryHookPreCheck).
 // Counts are exact so that a change in hooks.json or in the runner's trusted lists shows up here.
 // The pins count hook processes started by run.cjs, not the detached children session-start.mjs forks itself
 // (deferLegacyToolFailureCleanup, deferToolFailureCleanupStabilization and refreshUpdateCacheInBackground spawn them).
@@ -117,6 +118,18 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.grepContextPreCheck(target, { OMC_GREP_CONTEXT: '0' })).toBe(0);
     expect(runner.grepContextPreCheck(target, { OMC_GREP_CONTEXT: '1' })).toBeNull();
     expect(runner.grepContextPreCheck(join(REPO_ROOT, 'scripts', 'post-tool-verifier.mjs'), {})).toBeNull();
+  });
+
+  it('starts no memory recall or capture child unless its switch is on', () => {
+    const recall = join(REPO_ROOT, 'scripts', 'memory-recall.mjs');
+    const capture = join(REPO_ROOT, 'scripts', 'memory-capture.mjs');
+    expect(runner.memoryHookPreCheck(recall, {})).toBe(0);
+    expect(runner.memoryHookPreCheck(recall, { OMC_MEMORY_RECALL: 'off' })).toBe(0);
+    expect(runner.memoryHookPreCheck(recall, { OMC_MEMORY_RECALL: 'on' })).toBeNull();
+    expect(runner.memoryHookPreCheck(recall, { OMC_MEMORY_RECALL: 'shadow' })).toBeNull();
+    expect(runner.memoryHookPreCheck(capture, {})).toBe(0);
+    expect(runner.memoryHookPreCheck(capture, { OMC_MEMORY_CAPTURE: '1' })).toBeNull();
+    expect(runner.memoryHookPreCheck(join(REPO_ROOT, 'scripts', 'post-tool-verifier.mjs'), {})).toBeNull();
   });
 
   it('registers only the state-checkpoint script and the recall list on PreCompact', () => {
