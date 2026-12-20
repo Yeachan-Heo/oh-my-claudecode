@@ -239,12 +239,13 @@ describe('sweepTempCleanup', () => {
       trackedAt: new Date().toISOString(),
       sessionId: 'sA',
     });
+    const insideReal = realpathSync(inside);
     writeTempTracked(sessionFile('sA'), { endedAt: null, entries: [row(outside), row(inside)] });
 
     const result = sweepTempCleanup({ stateDir, endingSessionId: 'sA', tmpRoot });
 
     expect(existsSync(outside)).toBe(true);
-    expect(result.deleted).toEqual([realpathSync(inside)]);
+    expect(result.deleted).toEqual([insideReal]);
     expect(entriesOf('sA')).toHaveLength(0);
   });
 
