@@ -212,8 +212,8 @@ export interface ReescalationChange {
   from: EscalationSeverity;
   to: EscalationSeverity;
   /**
-   * Whether the raise reached its level: the level's route has no platform (the inbox view shows the entry) or a platform
-   * accepted the message. A raise that did not reach its level is undone in the store. Null with dryRun.
+   * Whether the raise reached its level: the level's route names the inbox and has no platform (so the inbox view shows the
+   * entry), or a platform accepted the message. A raise that did not reach its level is undone in the store. Null with dryRun.
    */
   delivered: boolean | null;
 }
@@ -234,7 +234,8 @@ const NEXT_SEVERITY: Partial<Record<EscalationSeverity, EscalationSeverity>> = {
  * A raise sets last_escalated_at to now, so the next level comes one threshold later.
  * The raise and its write run under the store lock, so two runs cannot both raise one entry. The state is written before
  * anything is sent, so a send that is cut off is not repeated by the next run.
- * A raise that reaches no platform is undone: the severity, count and raise time go back, so a later run tries again.
+ * A raise that reaches neither a platform nor the inbox is undone: the severity, count and raise time go back, so a later run
+ * tries again.
  * With dryRun, nothing is written or sent: the planned changes are returned.
  */
 export async function reescalateStale(
@@ -275,9 +276,10 @@ export async function reescalateStale(
   return pending.map((raise) => raise.change);
 }
 
-/** A raise reached its level when the level's route has no platform (the inbox view shows it) or a platform accepted the message. */
+/** A raise reached its level when the level's route names the inbox and has no platform, or a platform accepted the message. */
 async function raiseReachedLevel(record: EscalationRecord, settings: EscalationSettings): Promise<boolean> {
-  if (escalationPlatforms(settings.routes[record.severity]).length === 0) return true;
+  const routes = settings.routes[record.severity] ?? [];
+  if (routes.includes("inbox") && escalationPlatforms(routes).length === 0) return true;
   const result = await routeEscalation(record, settings);
   return result?.anySuccess === true;
 }
