@@ -157,7 +157,13 @@ export async function processSessionEndWorker(payload: SessionEndWorkerPayload):
   let claimed = claimSessionEndJob(payload.directory, payload.sessionId, nonce, identity, deadlineAt);
   let ownerProvenStale = false;
   if (!claimed) { ownerProvenStale = await reapIfProvenStale(payload, deadlineAt); claimed = claimSessionEndJob(payload.directory, payload.sessionId, nonce, identity, deadlineAt); }
-  if (!claimed || !claimed.owner) { retryAfterBoundedRunners(payload, readSessionEndJob(payload.directory, payload.sessionId), ownerProvenStale); return; }
+  if (!claimed || !claimed.owner) {
+    const job = readSessionEndJob(payload.directory, payload.sessionId);
+    // A live owner that won the claim after our reap is working the job itself, so no retry is needed.
+    const liveOwner = job?.owner != null && Date.now() < Date.parse(job.owner.leaseExpiresAt);
+    retryAfterBoundedRunners(payload, job, ownerProvenStale && !liveOwner);
+    return;
+  }
   let admitted = readSessionEndJob(payload.directory, payload.sessionId);
   const graceExpired = admitted ? Date.now() >= Date.parse(admitted.producerGraceExpiresAt) : false;
   if (admitted && graceExpired) {
