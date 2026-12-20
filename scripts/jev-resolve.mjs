@@ -844,7 +844,6 @@ export async function resolveRequest(
     if (!response.ok) {
       if (!guard && response.status === ACCOUNT_PAYMENT_STATUS) {
         failure = { status: response.status }; // no breaker to tell, but the account probe needs the 402 in the log
-        dropBody(response);
       }
       if (guard) {
         const retryAfter = response.headers?.get?.("retry-after") ?? undefined;
@@ -853,8 +852,9 @@ export async function resolveRequest(
         if (guard.settings.breaker && response.status === 429 && guard.breaker.retryAfterSeconds(retryAfter) === undefined) {
           failure.body = await readErrorBody(response, guard.breaker.RETRY_BODY_MAX_CHARS);
         }
-        dropBody(response);
       }
+      // Every failed status, also with the shared breaker off: an unended body would keep this process alive.
+      dropBody(response);
       throw new Error("jev request failed: HTTP " + response.status);
     }
     const body = validateJevResponse(await response.json());
