@@ -1907,10 +1907,23 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         matches = list(PARAMETER.finditer(text))
         if not matches:
             return [text]
+        if any(m.group(3) is not None or m.group(5) is not None for m in matches):
+            if not expand_operators:
+                return [text]
+            snapshot = {name: list(values) for name, values in assigned.items()}
+            for m in matches:
+                name = m.group(1) or m.group(2) or m.group(5)
+                if name and name not in snapshot and name in os.environ:
+                    try:
+                        snapshot[name] = [own_value(name, os.environ[name])]
+                    except Exception:
+                        snapshot[name] = [os.environ[name]]
+            try:
+                return literal_parameter_variants(text, snapshot, expand_operators)
+            except ScanIncomplete:
+                return [text]
         resolved = [text]
         for m in matches:
-            if m.group(3) is not None or m.group(5) is not None:
-                return [text]
             name = m.group(1) or m.group(2)
             values = assigned.get(name)
             if values is None and name in os.environ:
@@ -2208,14 +2221,20 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                         break
     expanded = list(pieces)
     seen = set(expanded)
-    brace_budget = MAX_COMMAND_PROGRAMS
+    brace_entries = []
     for piece in pieces:
-        if brace_budget <= 0 or '{' not in piece:
+        if '{' not in piece:
             continue
         try:
             variants = brace_variants(piece)
         except ScanIncomplete:
             continue
+        priority = 0 if any(is_output_candidate(variant) for variant in variants) else 1
+        brace_entries.append((priority, piece, variants))
+    brace_budget = MAX_COMMAND_PROGRAMS
+    for _priority, piece, variants in sorted(brace_entries, key=lambda entry: entry[0]):
+        if brace_budget <= 0:
+            break
         for variant in variants:
             if variant in seen:
                 continue
