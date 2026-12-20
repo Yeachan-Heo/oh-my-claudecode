@@ -193,7 +193,10 @@ const stripCode = (text) => {
     return `${(quote.match(/>/g) || []).length}:${marker ? marker[1].length : -1}`;
   };
   const listStartOf = (line) => /^(?: {0,3}>[ \t]?)*(?: {0,3})(?:[*+-]|\d{1,9}[.)])[ \t]/.test(line);
-  const headingLine = (line) => /^ {0,3}#{1,6}(?:[ \t]|$)/.test(line) || /^ {0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,}|-+|=+) *$/.test(line);
+  const headingLine = (line) => {
+    const body = fenceSource(line);
+    return /^ {0,3}#{1,6}(?:[ \t]|$)/.test(body) || /^ {0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,}|-+|=+) *$/.test(body);
+  };
   const containerContinues = (line) => Number(containerKey(line).split(':')[0]) >= lastDepth;
   let lastKey = '';
   let lastDepth = 0;
@@ -202,6 +205,7 @@ const stripCode = (text) => {
   let defLines = 0;
   let fence = null;
   let comment = false;
+  let commentItem = false;
   let code = 0;
   let rawTag = null;
   let rawUntil = null;
@@ -298,7 +302,8 @@ const stripCode = (text) => {
     const depth = Number(key.split(':')[0]);
     const newItem = listStartOf(line);
     if (!/^[ \t]*$/.test(line)) {
-      if (depth < lastDepth) { comment = false; code = 0; }
+      if (newItem && commentItem) { comment = false; commentItem = false; }
+      if (depth < lastDepth) { comment = false; commentItem = false; code = 0; }
       else if (key != lastKey) code = 0;
       lastDepth = depth;
       lastKey = key;
@@ -376,7 +381,9 @@ const stripCode = (text) => {
       if (!inParagraph && defRe.test(line)) { breakBlock(); continue; }
       if (!inParagraph && (/^ {0,3}<(?!script|pre|style|textarea)[a-z][\w-]*(?: +[a-zA-Z:_][\w.:-]*(?: *= *"[^"\n]*"| *= *'[^'\n]*'| *= *[^\s"'=<>`]+)?)*? *\/?>[ \t]*$/i.test(line) || /^ {0,3}<\/(?!script|pre|style|textarea)[a-z][\w-]*\s*>[ \t]*$/i.test(line))) { inParagraph = false; rawBlock = true; breakBlock(); continue; }
     }
+    const hadComment = comment;
     const stripped = withoutComments(line);
+    if (!hadComment && comment && newItem) commentItem = true;
     const blank = /^[ \t]*$/.test(stripped);
     const indented = /^(?: {4}| {0,3}\t)/.test(stripped);
     if (inIndented) {

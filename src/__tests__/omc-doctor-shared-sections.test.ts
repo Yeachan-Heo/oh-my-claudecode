@@ -829,6 +829,12 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         // A comment inside a blockquote ends with the quote, so the paragraph after the blank line is live.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '> <!--\n\n**Rules** @omc.md\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A comment inside a list item ends with the item, so the sibling item's heading is live.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '- <!--\n- # **Rules** @omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A heading inside a blockquote is a block boundary, so backticks on either side cannot pair across it.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '> intro `\n> # **Rules** @omc.md\n> outro `\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         // An extensionless import is still inspected for OMC instructions.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '@rules\n');
         writeFileSync(path.join(configDir, 'rules'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
