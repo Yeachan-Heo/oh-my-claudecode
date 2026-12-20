@@ -283,6 +283,50 @@ describe('LSP daemon start and attach failures', () => {
     }
   });
 
+  it('an attach response with a mismatched id is refused, destroys the socket, and clears the deadline', async () => {
+    const paths = pathsIn('attach-mismatched-id');
+    let markClosed!: () => void;
+    const closed = new Promise<void>((resolve) => {
+      markClosed = resolve;
+    });
+    const peerSockets = new Set<net.Socket>();
+    let peerSocket: net.Socket | undefined;
+    const server = net.createServer((socket) => {
+      peerSocket = socket;
+      peerSockets.add(socket);
+      socket.on('error', () => undefined);
+      socket.on('close', () => {
+        peerSockets.delete(socket);
+        markClosed();
+      });
+      const reader = new LineReader();
+      socket.on('data', (chunk: Buffer) => {
+        for (const line of reader.push(chunk)) {
+          const request = JSON.parse(line) as { id?: unknown };
+          if (typeof request.id === 'string') {
+            socket.write(
+              encodeMessage({
+                id: `${request.id}-wrong`,
+                result: { pid: process.pid, protocol: LSP_DAEMON_PROTOCOL_VERSION },
+              }),
+            );
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(paths.socketPath, resolve));
+    try {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      await expect(LspDaemonConnection.attach(paths.socketPath)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+      expect(vi.getTimerCount()).toBe(0);
+      await closed;
+      expect(peerSocket?.destroyed).toBe(true);
+    } finally {
+      for (const socket of peerSockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it.each([
     ['invalid JSON', 'not-json\n'],
     ['invalid response envelope', `${JSON.stringify({ id: 'wrong', result: null, error: 'both' })}\n`],
