@@ -1052,7 +1052,7 @@ export async function dispatchNotifications(
     config,
     event,
   );
-  if (feishuConfig?.enabled) {
+  if (feishuConfig?.enabled && selected("feishu")) {
     promises.push(sendFeishu(feishuConfig, payloadFor("feishu")));
   }
 

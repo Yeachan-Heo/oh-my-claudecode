@@ -2,7 +2,9 @@
  * ntfy adapter: publishes notifications to a topic and reads the topic's JSON stream for inbound messages.
  * Settings come from the environment: OMC_NTFY_TOPIC, OMC_NTFY_SERVER_URL (default https://ntfy.sh),
  * OMC_NTFY_TOKEN (Bearer token, or user:password for Basic), OMC_NTFY_PUBLISH_TOPIC, OMC_NTFY_MARKDOWN=1.
- * The topic is the sender identity; the Title header is not used for authorization.
+ * The topic is the sender identity; the Title header is not used for authorization. Without OMC_NTFY_TOKEN, anyone
+ * who knows the topic name can publish inbound messages, and they pass the sender gate when the topic is allowed.
+ * With OMC_NTFY_PUBLISH_TOPIC unset, OMC's own publications come back on the subscription as inbound messages.
  */
 
 import type { NotificationPayload, NotificationResult } from "../types.js";
@@ -34,6 +36,18 @@ export function ntfySettings(env: NodeJS.ProcessEnv = process.env): NtfySettings
     token: env.OMC_NTFY_TOKEN?.trim() || undefined,
     markdown: env.OMC_NTFY_MARKDOWN === "1",
   };
+}
+
+/** Startup warnings for inbound: the topic is the only sender check, and own publications can come back as inbound. */
+export function ntfyInboundWarnings(settings: NtfySettings): string[] {
+  const warnings: string[] = [];
+  if (!settings.token && settings.serverUrl === DEFAULT_SERVER_URL) {
+    warnings.push("WARN: ntfy inbound on the public ntfy.sh without OMC_NTFY_TOKEN: the topic name is the only sender check");
+  }
+  if (settings.publishTopic === settings.topic) {
+    warnings.push("WARN: OMC_NTFY_PUBLISH_TOPIC equals OMC_NTFY_TOPIC: OMC's own notifications come back as inbound messages when the topic is allowed");
+  }
+  return warnings;
 }
 
 /** Basic for "user:password", Bearer for an access token. */
@@ -192,6 +206,7 @@ export const ntfyAdapter: PlatformAdapter = {
   async startInbound(onMessage, signal, log) {
     const settings = ntfySettings();
     if (!settings) return;
+    for (const warning of ntfyInboundWarnings(settings)) log(warning);
     await runNtfyInbound({ settings, onMessage, signal, log });
   },
 };
