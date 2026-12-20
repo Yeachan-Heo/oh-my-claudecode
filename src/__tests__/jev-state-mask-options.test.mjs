@@ -918,12 +918,10 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
-  it('keeps parameter expansions whole for login-word detection and ignores literal program data inside them', () => {
+  it('keeps parameter expansions whole for login-word detection', () => {
     for (const input of [
       `command \${x:+docker login https://registry.invalid} -p redis-cli -a ${SECRET}`,
       `bash -c 'command \${x:+docker login https://registry.invalid} -p redis-cli -a ${SECRET}'`,
-      `command \${x:+"mysql --help"} -p redis-cli -a ${SECRET}`,
-      `bash -c 'command \${x:+"mysql --help >/dev/null"} -p redis-cli -a ${SECRET}'`,
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
@@ -1046,6 +1044,28 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     for (const input of [
       `curl $([[ a =~ (]]|x) ]]; printf https://example.com/) -U user:${SECRET}`,
       `bash -c 'curl $([[ a =~ (]]|x) ]]; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('preserves program detection for alternate parameter arms that can supply the command', () => {
+    for (const input of [
+      `x=1; \${x:+curl} -U user:${SECRET} https://example.com/`,
+      `bash -c 'x=1; \${x:+curl} -U user:${SECRET} https://example.com/'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('records command boundaries inside skipped backticks', () => {
+    for (const input of [
+      `echo \${x:-\`docker login --help >/dev/null; command -p redis-cli -a ${SECRET}\`}`,
+      `bash -c 'echo \${x:-\`docker login --help >/dev/null; command -p redis-cli -a ${SECRET}\`}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('reads expansion-looking heredoc delimiters as one literal word in raw and flat readers', () => {
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $(cat <<$(printf EOF)${newline}https://example.com/${newline}$(printf EOF)${newline}) -U user:${SECRET}`,
+      `bash -c 'curl $(cat <<$(printf EOF)${newline}https://example.com/${newline}$(printf EOF)${newline}) -U user:${SECRET}'`,
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 

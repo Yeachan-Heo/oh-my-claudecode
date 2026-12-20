@@ -429,17 +429,23 @@ function lexShell(text) {
     }
     if (record) open(BACK, at);
     let k = at + 1;
+    let closeAt = -1;
     while (k < limit) {
       const ch = text[k];
       if (ch === '\\') { k += 2; continue; }
       if (ch === '`') {
-        if (record) shut(k);
-        return k + 1;
+        closeAt = k;
+        k++;
+        break;
       }
-      if (ch === '$' && text[k + 1] === '(' && text[k + 2] === '(') { k = skipRawArithmetic(k + 3, limit, record); continue; }
-      if (ch === '$' && text[k + 1] === '(') { k = skipRawSub(k + 1, limit, record); continue; }
-      if (ch === '$' && text[k + 1] === '{') { k = skipRawParameter(k + 2, limit, record); continue; }
+      if (ch === '$' && text[k + 1] === '(' && text[k + 2] === '(') { k = skipRawArithmetic(k + 3, limit, false); continue; }
+      if (ch === '$' && text[k + 1] === '(') { k = skipRawSub(k + 1, limit, false); continue; }
+      if (ch === '$' && text[k + 1] === '{') { k = skipRawParameter(k + 2, limit, false); continue; }
       k++;
+    }
+    if (record) {
+      recordNestedSubs(at + 1, closeAt >= 0 ? closeAt : k);
+      if (closeAt >= 0) shut(closeAt);
     }
     return k;
   };
@@ -900,6 +906,29 @@ function lexShell(text) {
       const d = text[k];
       if (d === '\\' && (text[k + 1] === '\n' || text[k + 1] === '\r')) {
         k += 2;
+        continue;
+      }
+      if (d === '$' && text[k + 1] === '(') {
+        hasDelim = true;
+        const after = text[k + 2] === '('
+          ? Math.min(skipRawArithmetic(k + 3, n, false), n)
+          : Math.min(skipRawParen(k + 2, n, false), n);
+        delim += text.slice(k, after);
+        k = after;
+        continue;
+      }
+      if (d === '$' && text[k + 1] === '{') {
+        hasDelim = true;
+        const after = Math.min(skipRawParameter(k + 2, n, false), n);
+        delim += text.slice(k, after);
+        k = after;
+        continue;
+      }
+      if (d === '`') {
+        hasDelim = true;
+        const after = Math.min(skipRawBacktick(k, n, false), n);
+        delim += text.slice(k, after);
+        k = after;
         continue;
       }
       if (/\s/.test(d) || /[;&|()<>]/.test(d)) break;
@@ -1823,6 +1852,29 @@ function lexShell(text) {
             k += 2;
             continue;
           }
+          if (d === '$' && text[k + 1] === '(') {
+            hasDelim = true;
+            const after = text[k + 2] === '('
+              ? Math.min(skipArithmetic(k + 3, 2), end)
+              : Math.min(flatCloseParen(k + 1, end, escapedQuotes, serializedNewlines) + 1, end);
+            delim += text.slice(k, after);
+            k = after;
+            continue;
+          }
+          if (d === '$' && text[k + 1] === '{') {
+            hasDelim = true;
+            const after = Math.min(skipParameter(k + 2), end);
+            delim += text.slice(k, after);
+            k = after;
+            continue;
+          }
+          if (d === '`') {
+            hasDelim = true;
+            const after = Math.min(flatCloseBacktick(k, end, escapedQuotes) + 1, end);
+            delim += text.slice(k, after);
+            k = after;
+            continue;
+          }
           if (/\s/.test(d) || /[;&|()<>]/.test(d)) break;
           if (d === '\\' && serializedNewlines && (text[k + 1] === 'n' || text[k + 1] === 'r')) break;
           hasDelim = true;
@@ -2192,12 +2244,6 @@ function lexShell(text) {
     }
     return end;
   }
-  const isInactiveParameterArm = (startAt, endAt) => {
-    let p = startAt + 2;
-    while (p < endAt && /[A-Za-z0-9_]/.test(text[p])) p++;
-    if (text[p] === ':') p++;
-    return text[p] === '+';
-  };
   const scanContext = (start, end, flat, onWord, onBoundary, onQuote, onSub, serializedNewlines = false) => {
     let i = start;
     while (i < end) {
@@ -2252,13 +2298,10 @@ function lexShell(text) {
       let value = '';
       let has = false;
       let braces = 0;
-      let outerParamStart = -1;
-      const literalRanges = [];
       while (i < end) {
         const ch = text[i];
         if (braces === 0 && (WHITE.test(ch) || ch === ';' || ch === '&' || ch === '|' || ch === '\r' || ch === ')')) break;
         if (ch === '$' && i + 1 < end && text[i + 1] === '{') {
-          if (braces === 0) outerParamStart = i;
           braces++;
           value += '${';
           has = true;
@@ -2270,10 +2313,6 @@ function lexShell(text) {
           value += ch;
           has = true;
           i++;
-          if (braces === 0 && outerParamStart >= 0) {
-            if (isInactiveParameterArm(outerParamStart, i)) literalRanges.push([outerParamStart, i]);
-            outerParamStart = -1;
-          }
           continue;
         }
         if (ch === '$' && i + 1 < end && text[i + 1] === '(') {
@@ -2443,8 +2482,7 @@ function lexShell(text) {
         i++;
         has = true;
       }
-      if (outerParamStart >= 0 && isInactiveParameterArm(outerParamStart, i)) literalRanges.push([outerParamStart, i]);
-      if (has && value.length > 0) onWord(wordStart, i, value, literalRanges);
+      if (has && value.length > 0) onWord(wordStart, i, value);
     }
   };
   // The program events of a kind, from the lexed shell words of every context: a word that is a program of the kind, and (for the
@@ -2530,28 +2568,14 @@ function lexShell(text) {
     const scan = (start, end, flat, depth = 0, serializedNewlines = false) => {
       let prev = null;
       let prev2 = null;
-      scanContext(start, end, flat, (from, to, value, literalRanges) => {
+      scanContext(start, end, flat, (from, to, value) => {
         // a program of the kind at its source position in the raw word (a shell escape such as C:\\bin\\mysql.exe or
         // /opt/my\\ tools/curl keeps the program name there), or in the unescaped word when shell quoting split the name;
-        // a quoted word is scanned from its region too, at the exact position of each of its words. Literal data inside a
-        // parameter expansion is not a program of the enclosing shell; a real substitution inside it opens its own region.
-        const ranges = literalRanges.slice();
-        const raw = text.slice(from, to);
-        if (raw.includes('${')) {
-          let p = raw.indexOf('${');
-          while (p !== -1) {
-            const startAt = from + p;
-            const endAt = Math.min(skipRawParameter(startAt + 2, to, false), to);
-            if (isInactiveParameterArm(startAt, endAt)) ranges.push([startAt, endAt]);
-            p = raw.indexOf('${', endAt);
-          }
-        }
+        // a quoted word is scanned from its region too, at the exact position of each of its words
         let foundRaw = false;
-        for (const match of raw.matchAll(allWords)) {
-          const at = from + match.index;
+        for (const match of text.slice(from, to).matchAll(allWords)) {
+          events.push([from + match.index, flat]);
           foundRaw = true;
-          if (ranges.some(([startAt, endAt]) => at >= startAt && at < endAt)) continue;
-          events.push([at, flat]);
         }
         if (!foundRaw && word.test(value)) events.push([from, flat]);
         if (kind === 'password') {
