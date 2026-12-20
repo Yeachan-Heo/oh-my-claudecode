@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { spawn } from 'child_process';
 import { mkdirSync, rmSync, existsSync, readFileSync, writeFileSync, utimesSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -136,6 +137,38 @@ describe('file-lock', () => {
       const handle = acquireFileLockSync(lockPath, opts);
       expect(handle).not.toBeNull();
       releaseFileLockSync(handle!);
+    });
+
+    it.skipIf(process.platform !== 'linux')('should treat a zombie related child PID as dead', async () => {
+      const lockPath = join(testDir, 'test.lock');
+      const childPidFile = join(testDir, 'test.lock.child');
+      const child = spawn('sh', ['-c', 'exit 0']);
+      try {
+        const deadline = Date.now() + 2000;
+        for (;;) {
+          try {
+            const stat = readFileSync(`/proc/${child.pid}/stat`, 'utf-8');
+            const closeParen = stat.lastIndexOf(')');
+            if (stat.charAt(closeParen + 2) === 'Z') break;
+          } catch {
+            // proc entry not ready yet
+          }
+          if (Date.now() > deadline) throw new Error('child did not become a zombie');
+        }
+        writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+        writeFileSync(childPidFile, String(child.pid));
+
+        const handle = acquireFileLockSync(lockPath, {
+          staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile],
+        });
+        expect(handle).not.toBeNull();
+        releaseFileLockSync(handle!);
+      } finally {
+        await new Promise<void>((resolve) => {
+          if (child.exitCode !== null || child.signalCode !== null) resolve();
+          else child.once('exit', () => resolve());
+        });
+      }
     });
 
     it('should retry with timeout and acquire stale lock', () => {

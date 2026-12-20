@@ -32,11 +32,11 @@ const TRACKED_GH_SCRIPT = [
   "const tmp = pidFile + '.' + process.pid + '.tmp';",
   "fs.writeFileSync(tmp, String(process.pid));",
   "fs.renameSync(tmp, pidFile);",
-  "const result = spawnSync('gh', ghArgs, { encoding: 'utf8', windowsHide: true, timeout: 60_000, maxBuffer: 32 * 1024 * 1024 });",
+  "const result = spawnSync('gh', ghArgs, { encoding: 'utf8', windowsHide: true, timeout: 60_000, killSignal: 'SIGKILL', maxBuffer: 32 * 1024 * 1024 });",
   "if (result.error) process.stderr.write(String(result.error.message));",
   "if (result.stdout) process.stdout.write(result.stdout);",
   "if (result.stderr) process.stderr.write(result.stderr);",
-  "process.exit(typeof result.status === 'number' ? result.status : 1);",
+  "process.exitCode = typeof result.status === 'number' ? result.status : 1;",
 ].join('\n');
 
 export const defaultGhRunner: GhRunner = (args) => {
@@ -44,10 +44,11 @@ export const defaultGhRunner: GhRunner = (args) => {
   if (pidFile) {
     // Publish an in-flight marker before spawning the wrapper, which replaces it atomically with its own PID.
     writeFileSync(pidFile, 'pending');
+    // The wrapper enforces the 60 s deadline itself so it never exits before its gh child is killed.
     const result = spawnSync(process.execPath, ['-e', TRACKED_GH_SCRIPT, pidFile, ...args], {
       encoding: 'utf8',
       windowsHide: true,
-      timeout: 60_000,
+      timeout: 70_000,
       maxBuffer: 32 * 1024 * 1024,
     });
     return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };

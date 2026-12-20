@@ -30,7 +30,7 @@ describe('defaultGhRunner tracking', () => {
     const bin = join(root, 'bin');
     mkdirSync(bin);
     const script = join(bin, 'gh');
-    writeFileSync(script, '#!/bin/sh\nprintf tracked\n');
+    writeFileSync(script, "#!/usr/bin/env node\nprocess.stdout.write('x'.repeat(1000000));\n");
     chmodSync(script, 0o755);
     const pidFile = join(root, 'gh.pid');
     const oldPath = process.env.PATH;
@@ -39,7 +39,8 @@ describe('defaultGhRunner tracking', () => {
     process.env.OMC_FLEET_GH_PID_FILE = pidFile;
     try {
       const result = defaultGhRunner(['--version']);
-      expect(result).toMatchObject({ status: 0, stdout: 'tracked' });
+      expect(result.status).toBe(0);
+      expect(result.stdout).toHaveLength(1_000_000);
       const recorded = Number(readFileSync(pidFile, 'utf8'));
       expect(Number.isInteger(recorded)).toBe(true);
       expect(recorded).not.toBe(process.pid);

@@ -62,6 +62,21 @@ const DEFAULT_RETRY_DELAY_MS = 50;
  * Check if an existing lock file is stale.
  * A lock is stale if older than staleLockMs AND the owning PID is dead.
  */
+function isLiveProcess(pid: number): boolean {
+  if (!isProcessAlive(pid)) return false;
+  if (process.platform === 'linux') {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf-8");
+      const closeParen = stat.lastIndexOf(')');
+      const state = closeParen >= 0 ? stat.charAt(closeParen + 2) : '';
+      if (state === 'Z' || state === 'X') return false;
+    } catch {
+      // /proc unavailable -- signal 0 result stands.
+    }
+  }
+  return true;
+}
+
 function hasLiveRelatedProcess(pidFiles: string[] | undefined, incompleteGraceMs: number): boolean {
   if (!pidFiles) return false;
   for (const pidFile of pidFiles) {
@@ -69,7 +84,7 @@ function hasLiveRelatedProcess(pidFiles: string[] | undefined, incompleteGraceMs
       const raw = readFileSync(pidFile, "utf-8").trim();
       const pid = Number(raw);
       if (Number.isInteger(pid) && pid > 0) {
-        if (isProcessAlive(pid)) return true;
+        if (isLiveProcess(pid)) return true;
         continue;
       }
       const ageMs = Date.now() - statSync(pidFile).mtimeMs;
@@ -98,7 +113,7 @@ function isLockStale(
       const raw = readFileSync(lockPath, "utf-8");
       const payload = JSON.parse(raw) as { pid?: number } | null;
       if (payload && typeof payload.pid === "number" && payload.pid > 0) {
-        return !isProcessAlive(payload.pid);
+        return !isLiveProcess(payload.pid);
       }
     } catch {
       // Incomplete or unreadable payload -- fall through to the grace period.
