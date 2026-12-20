@@ -198,6 +198,32 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(fs.existsSync(archive) ? fs.readdirSync(archive).filter(name => name.endsWith('.md')) : []).toEqual([]);
   });
 
+  it('refuses an undo of a correction when the new page changed, and changes nothing before the refusal', () => {
+    seed('auth.md', 'Auth', 'old text');
+    runWikiLifecycle(tempDir, {
+      action: 'correct',
+      page: 'auth.md',
+      title: 'Auth v2',
+      content: 'new text',
+      expectedRevision: 1,
+      requestId: 'req-correct-undo',
+      reason: 'fixed the flow',
+    });
+    seed('auth-v2.md', 'Auth v2', 'edited after the correction');
+
+    expect(() => runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-correct-undo',
+      requestId: 'req-undo-refused',
+      reason: 'undo the correction',
+    })).toThrow(/auth-v2\.md changed since req-correct-undo; undo refused/);
+
+    expect(readPage(tempDir, 'auth.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'auth-v2.md' });
+    expect(readPage(tempDir, 'auth-v2.md')?.content).toContain('edited after the correction');
+    const receipt = JSON.parse(fs.readFileSync(wikiPath('.receipts/req-correct-undo.json'), 'utf-8'));
+    expect(receipt.undoneBy).toBeUndefined();
+  });
+
   it('refuses to run with the switch off', () => {
     seed('auth.md', 'Auth', 'old text');
     delete process.env.OMC_WIKI_HISTORY;

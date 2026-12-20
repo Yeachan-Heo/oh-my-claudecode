@@ -8,7 +8,7 @@ import path from 'path';
 import os from 'os';
 import { writePage } from '../storage.js';
 import { queryWiki } from '../query.js';
-import { wikiReadTool } from '../../../tools/wiki-tools.js';
+import { wikiReadIndexTool, wikiReadTool } from '../../../tools/wiki-tools.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
 
 const CREATED = '2026-01-10T09:00:00.000Z';
@@ -77,6 +77,30 @@ describe('reads at an earlier time (OMC_WIKI_HISTORY=1)', () => {
   function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
     return result.content.map(part => part.text ?? '').join('\n');
   }
+
+  function indexRead(args: Record<string, unknown>) {
+    return wikiReadIndexTool.handler(args as Parameters<typeof wikiReadIndexTool.handler>[0]);
+  }
+
+  it('reads a wiki page given by id at the asked time and by revision', async () => {
+    writeRate(FIRST_WRITE, 'alpha text');
+    writeRate(SECOND_WRITE, 'bravo text');
+
+    const first = textOf(await indexRead({ id: 'wiki:rate', revision: 1 }));
+    const at12 = textOf(await indexRead({ id: 'wiki:rate', knownAsOf: '2026-01-12T00:00:00.000Z' }));
+
+    expect(first).toContain('alpha text');
+    expect(first).not.toContain('bravo text');
+    expect(at12).toContain('**Verdict:** value');
+    expect(at12).toContain('alpha text');
+  });
+
+  it('refuses time arguments with a memory item id that is not a wiki page', async () => {
+    const result = await indexRead({ id: 'note:5', knownAsOf: '2026-01-12T00:00:00.000Z' });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('wiki:');
+  });
 
   it('answers with the version recorded at the asked instant', async () => {
     writeRate(FIRST_WRITE, 'alpha text');
