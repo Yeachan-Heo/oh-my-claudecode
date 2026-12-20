@@ -120,7 +120,7 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
       (item.questions || []).forEach(function (question) {
         card.appendChild(el('p', question.question));
         var choice = el('select');
-        var key = item.question_id + '\n' + question.question;
+        var key = item.question_id + '\\n' + question.question;
         var kept = before[key] ? before[key].value : '';
         (question.options || []).forEach(function (option) {
           var node = el('option', option.label);
