@@ -47,6 +47,13 @@ describe('failureSignature', () => {
     expect(failureSignature('Exit code 1')).not.toBe(failureSignature('Exit code 2'));
     expect(failureSignature('Exit code 127')).toBe('Exit code 127');
     expect(failureSignature('Exit code 1\n3 tests failed')).toBe('Exit code 1 # tests failed');
+    // The wrapped `Error: Exit code N` spelling keeps its code, output line and command key.
+    expect(failureSignature('Error: Exit code 1\nnpm ERR! test failed')).toBe('Exit code 1 npm ERR! test failed');
+    expect(failureSignature('Error: Exit code 2')).toBe('Exit code 2');
+    const wrapped = errorSeriesKey('Bash', { command: 'npm test' }, 'Error: Exit code 1\nnpm ERR! test failed');
+    expect(wrapped.signature).toBe('Exit code 1 npm ERR! test failed');
+    expect(wrapped.key).toMatch(/^Bash\|[0-9a-f]{16}\|[0-9a-f]{16}$/);
+    expect(wrapped.key).not.toBe(errorSeriesKey('Bash', { command: 'npm run lint' }, 'Error: Exit code 1\nnpm ERR! test failed').key);
   });
 
   it('cuts the signature to SIGNATURE_MAX characters deterministically', () => {
@@ -173,6 +180,13 @@ describe('errorSeriesKey', () => {
       .toBe(exit('test -f "$(case case in case)   pwd ;; esac)"/missing'));
   });
 
+  it('preserves spaces inside extended-glob pattern groups', () => {
+    const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
+    const glob = "[[ 'a  b' == @(a  b) ]] && echo yes || false";
+    expect(exit(glob)).not.toBe(exit(glob.replace('@(a  b)', '@(a b)')));
+    expect(exit(glob)).toBe(exit(glob.replace('== @', '==   @')));
+  });
+
   it('handles case pattern alternatives and newlines after in', () => {
     const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
     const alternatives = `test -f "$(case x in x|y) echo 'a  b' ;; esac)"/missing`;
@@ -231,6 +245,9 @@ describe('errorSeriesKey', () => {
     expect(exit('echo ${v:-"{"}; test -f /missing')).toBe(exit('echo ${v:-"{"}; test  -f /missing'));
     // Nested expansions and quoted operands stay intact.
     expect(exit("echo ${v:-${w:-'{'}}; test -f /missing")).toBe(exit("echo ${v:-${w:-'{'}}; test  -f /missing"));
+    const paramCmdsub = "x=${v:-$(printf '%s' '/__omc_missing__}')a  b}; test -f \"$x\"";
+    expect(exit(paramCmdsub)).not.toBe(exit(paramCmdsub.replace('a  b', 'a b')));
+    expect(exit(paramCmdsub)).toBe(exit(paramCmdsub.replace('; test', ';   test')));
     expect(exit("echo ${v:-'a  b'}")).not.toBe(exit("echo ${v:-'a b'}"));
     expect(exit('echo ${v:-"a  b"}')).not.toBe(exit('echo ${v:-"a b"}'));
     // Escaped quotes and braces inside the operand are retained, including at EOF.
@@ -314,6 +331,10 @@ describe('errorSeriesKey', () => {
     expect(exit(escaped)).not.toBe(exit(escaped.replace("'a  b'", "'a b'")));
     const nestedBacktick = "test -f \"`echo \\`echo true\\` \"$(case x in x) pwd ;; esac)\"`\"/missing";
     expect(exit(nestedBacktick)).toBe(exit(nestedBacktick.replace('x) pwd', 'x)   pwd')));
+    // Backtick children are unescaped before their quote contexts are tracked.
+    const escapedDollarBacktick = 'x=`printf "%s" "\\$(printf "/__omc_missing__a  b")"`; test -f "$x"';
+    expect(exit(escapedDollarBacktick)).not.toBe(exit(escapedDollarBacktick.replace('a  b', 'a b')));
+    expect(exit(escapedDollarBacktick)).toBe(exit(escapedDollarBacktick.replace('; test', ';   test')));
   });
 
   it('ignores shell comments when tracking quotes', () => {

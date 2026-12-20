@@ -42,6 +42,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
   const escapeChar = shell === 'PowerShell' ? '`' : '\\';
   const stack = [{ quote: 'none', paren: false, start: 0 }]; // `$(` opens a plain shell context until `)`
   const literalSpans = new Map();
+  const globSpans = new Map();
   const casePatternOpens = new Set();
   const caseArmClosers = new Set();
   if (shell === 'PowerShell') {
@@ -123,6 +124,9 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       };
       const visitPart = (part, toCommand) => {
         if (!part || typeof part !== 'object') return;
+        if (part.kind === 'group' && part.end > part.start) {
+          globSpans.set(toCommand(part.start), toCommand(part.end));
+        }
         if (part.kind === 'backtick' && Array.isArray(part.tokens)) {
           const text = part.text ?? '';
           const map = new Array(text.length + 1);
@@ -160,6 +164,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
   let pendingSpace = false;
   let wordStart = true; // whether the next character begins a new shell word
   let afterListOperator = false; // out ends with &&, ||, | or |& in the current shell context
+  let backtickDepth = 0;
   const flushSpace = () => {
     if (pendingSpace) {
       out += ' ';
@@ -173,6 +178,15 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     const ch = command[i];
     const hadLeadingSpace = top.leadingSpace === true;
     if (!isHorizontalBlank(ch)) top.leadingSpace = false;
+    if (globSpans.has(i)) {
+      const end = globSpans.get(i);
+      out += command.slice(i, end);
+      i = end - 1;
+      pendingSpace = false;
+      wordStart = false;
+      afterListOperator = false;
+      continue;
+    }
     if (literalSpans.has(i)) {
       const end = literalSpans.get(i);
       if (shell === 'PowerShell') {
@@ -226,6 +240,11 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           out += '{';
           i++;
           stack.push({ quote: 'param', paramQuote: null });
+        } else if (ch === '$' && command[i + 1] === '(') {
+          out += '(';
+          i++;
+          stack.push({ quote: 'none', paren: true, depth: 0, savedStarts: [], start: out.length, leadingSpace: false });
+          wordStart = true;
         }
         continue;
       }
@@ -243,6 +262,11 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         out += '{';
         i++;
         stack.push({ quote: 'param', paramQuote: null });
+      } else if (ch === '$' && command[i + 1] === '(') {
+        out += '(';
+        i++;
+        stack.push({ quote: 'none', paren: true, depth: 0, savedStarts: [], start: out.length, leadingSpace: false });
+        wordStart = true;
       } else if (ch === '}') {
         stack.pop();
         wordStart = false;
@@ -256,6 +280,12 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         || (shell === 'PowerShell' && next === '\r' && command[i + 2] === '\n');
       if (continuation) { // line continuation
         i += next === '\r' ? 2 : 1;
+        continue;
+      }
+      if (backtickDepth > 0 && shell === 'Bash' && next === '$') {
+        flushSpace();
+        out += ch; // the child shell removes this backslash; let $ open its context
+        wordStart = false;
         continue;
       }
       flushSpace();
@@ -281,6 +311,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       } else if (ch === '`' && escapeChar === '\\') {
         out += ch;
         stack.push({ quote: 'none', paren: false, backtick: true, start: out.length });
+        backtickDepth++;
         wordStart = true;
       } else {
         out += ch;
@@ -298,12 +329,14 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         out = out.replace(/\n+$/, '');
         out += ch;
         stack.pop();
+        backtickDepth = Math.max(0, backtickDepth - 1);
         wordStart = false;
         afterListOperator = false;
       } else {
         flushSpace();
         out += ch;
         stack.push({ quote: 'none', paren: false, backtick: true, start: out.length });
+        backtickDepth++;
         wordStart = true;
       }
     } else if (ch === '#' && escapeChar === '\\' && wordStart) {
