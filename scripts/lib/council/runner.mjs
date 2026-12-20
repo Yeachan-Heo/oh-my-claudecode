@@ -235,7 +235,7 @@ export async function runCouncil(request) {
   if (chair.text !== null) writeFileSync(join(runDir, 'chair.txt'), `${chair.text}\n`);
 
   const seatRecords = seats.map((seat, i) => {
-    if (!adviceResults[i].ok) return { seat: seat.seat, provider: seat.provider, status: 'failed', grounding: null };
+    if (advice.get(seat.seat) === null) return { seat: seat.seat, provider: seat.provider, status: 'failed', grounding: null };
     const grade = grades.get(seat.seat);
     return {
       seat: seat.seat,

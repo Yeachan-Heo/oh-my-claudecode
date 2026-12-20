@@ -7,6 +7,9 @@
 import { join } from 'node:path';
 import { TERMINAL_STATES, readJob, updateJob } from './lib/media-jobs.mjs';
 import { ADAPTERS, readMediaConfig, saveDownload, timeoutFor } from './lib/media-providers.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const POLL_INTERVAL_MS = 1000;
 

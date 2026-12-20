@@ -5,6 +5,9 @@
 
 import { TERMINAL_STATES, readJob, updateJob } from './lib/media-jobs.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const POLL_MS = 2000;
 // The host ends an asyncRewake hook at its declared timeout (900 s). Stop a little earlier; SessionStart reports the job later.

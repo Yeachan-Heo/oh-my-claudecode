@@ -4,6 +4,9 @@
 import { readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { runCouncil } from './runner.mjs';
+import { hardenWindowsExeSearch } from '../windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const runDir = process.argv[2];
 
