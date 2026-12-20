@@ -4,7 +4,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 
 import { toolpruneCommand } from '../toolprune.js';
-import { TOOLPRUNE_CANDIDATES } from '../../../../scripts/lib/toolprune.mjs';
+import { TOOLPRUNE_CANDIDATES, toolPruneRecordPath } from '../../../../scripts/lib/toolprune.mjs';
 
 const SESSION_SEARCH = 'mcp__plugin_oh-my-claudecode_t__session_search';
 const NOW = Math.floor(Date.now() / 1000);
@@ -101,13 +101,13 @@ describe('omc toolprune', () => {
 
     expect(await run(['apply'], { OMC_TOOLPRUNE: 'apply' })).toBe(0);
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch', 'NotebookEdit', SESSION_SEARCH]);
-    const state = JSON.parse(readFileSync(join(project, '.omc', 'state', 'toolprune.json'), 'utf8'));
+    const state = JSON.parse(readFileSync(toolPruneRecordPath(project), 'utf8'));
     expect(state.tools).toEqual(['NotebookEdit', SESSION_SEARCH]);
 
     // restore needs no switch: it only undoes what apply added.
     expect(await run(['restore'], {})).toBe(0);
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch']);
-    expect(existsSync(join(project, '.omc', 'state', 'toolprune.json'))).toBe(false);
+    expect(existsSync(toolPruneRecordPath(project))).toBe(false);
   });
 
   it('restore under mode apply says the next quiet start writes the rules again', async () => {

@@ -9,8 +9,9 @@
  * Every function here reads and writes files only; the hook and the CLI decide when to call them.
  */
 
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, existsSync, unlinkSync } from 'fs';
-import { dirname, join } from 'path';
+import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, existsSync, unlinkSync } from 'fs';
+import { createHash } from 'crypto';
+import { dirname, join, resolve } from 'path';
 import { getClaudeConfigDir } from './config-dir.mjs';
 import { anchoredOmcRootSync } from './state-root.mjs';
 
@@ -60,10 +61,21 @@ function canonicalToolName(name) {
 }
 
 const SETTINGS_RELATIVE = join('.claude', 'settings.local.json');
-// The record of the deny rules this module added. Inside git or a workspace it lives under the anchored .omc root; outside git it
-// lives under the project's own .omc, so each project keeps its own record and two projects never share one.
-function stateFileOf(projectDir) {
-  return join(anchoredOmcRootSync(projectDir) ?? join(projectDir, '.omc'), 'state', 'toolprune.json');
+
+/**
+ * The file that records the deny rules this module added for one project. It sits under the state root: the anchored .omc root
+ * inside git or a workspace, which several projects of that repository or workspace share, otherwise the project's own .omc. The
+ * file name is the hash of the project's real path, so each project has its own record under that root.
+ */
+export function toolPruneRecordPath(projectDir) {
+  let real;
+  try {
+    real = realpathSync(projectDir);
+  } catch {
+    real = resolve(projectDir);
+  }
+  const key = createHash('sha256').update(real).digest('hex');
+  return join(anchoredOmcRootSync(projectDir) ?? join(projectDir, '.omc'), 'state', 'toolprune', `${key}.json`);
 }
 
 function isRecord(value) {
@@ -177,7 +189,7 @@ function readSettings(projectDir) {
 
 // The deny rules this module added in the project. A broken file is refused, because it would not know which rules are its own.
 function readOwned(projectDir) {
-  const path = stateFileOf(projectDir);
+  const path = toolPruneRecordPath(projectDir);
   if (!existsSync(path)) return { ok: true, tools: [] };
   try {
     const state = JSON.parse(readFileSync(path, 'utf8'));
@@ -206,7 +218,7 @@ export function applyTools(projectDir, tools) {
     const settings = { ...current.settings, permissions: { ...(current.settings.permissions ?? {}), deny: [...current.deny, ...added] } };
     writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
     const ownTools = [...new Set([...owned.tools, ...added])];
-    writeFileAtomic(stateFileOf(projectDir), `${JSON.stringify({ schemaVersion: 1, tools: ownTools }, null, 2)}\n`);
+    writeFileAtomic(toolPruneRecordPath(projectDir), `${JSON.stringify({ schemaVersion: 1, tools: ownTools }, null, 2)}\n`);
     return { ok: true, added };
   } catch (error) {
     return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}` };
@@ -219,7 +231,7 @@ export function restoreTools(projectDir) {
     const owned = readOwned(projectDir);
     if (!owned.ok) return owned;
     if (owned.tools.length === 0) {
-      rmSync(stateFileOf(projectDir), { force: true });
+      rmSync(toolPruneRecordPath(projectDir), { force: true });
       return { ok: true, removed: [] };
     }
     const current = readSettings(projectDir);
@@ -230,7 +242,7 @@ export function restoreTools(projectDir) {
       const settings = { ...current.settings, permissions: { ...current.settings.permissions, deny } };
       writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
     }
-    rmSync(stateFileOf(projectDir), { force: true });
+    rmSync(toolPruneRecordPath(projectDir), { force: true });
     return { ok: true, removed };
   } catch (error) {
     return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}` };

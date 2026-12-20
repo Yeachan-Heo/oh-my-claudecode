@@ -21,8 +21,10 @@ import {
   applyToolPruneAtSessionStart,
   restoreTools,
   toolPruneMode,
+  toolPruneRecordPath,
   toolPruneThresholds,
 } from '../../scripts/lib/toolprune.mjs';
+import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { buildAllTools } from '../mcp/tool-registry.js';
 
 const SESSION_SEARCH = `${TOOLPRUNE_MCP_PREFIX}session_search`;
@@ -273,8 +275,9 @@ describe('the ownership record location', () => {
       mkdirSync(two);
       expect(applyTools(one, ['NotebookEdit']).ok).toBe(true);
       expect(applyTools(two, [SESSION_SEARCH]).ok).toBe(true);
-      expect(existsSync(join(one, '.omc', 'state', 'toolprune.json'))).toBe(true);
-      expect(existsSync(join(two, '.omc', 'state', 'toolprune.json'))).toBe(true);
+      expect(dirname(toolPruneRecordPath(one))).toBe(join(one, '.omc', 'state', 'toolprune'));
+      expect(existsSync(toolPruneRecordPath(one))).toBe(true);
+      expect(existsSync(toolPruneRecordPath(two))).toBe(true);
 
       expect(restoreTools(one)).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
       const twoSettings = JSON.parse(readFileSync(join(two, '.claude', 'settings.local.json'), 'utf8'));
@@ -290,8 +293,8 @@ describe('the ownership record location', () => {
       execFileSync('git', ['init', '-q'], { cwd: project, stdio: 'ignore' });
       expect(applyTools(project, ['NotebookEdit']).ok).toBe(true);
 
-      const { resolveOmcStateRoot } = await import('../../scripts/lib/state-root.mjs');
-      const record = join(await resolveOmcStateRoot(project), 'state', 'toolprune.json');
+      const record = toolPruneRecordPath(project);
+      expect(dirname(record)).toBe(join(await resolveOmcStateRoot(project), 'state', 'toolprune'));
       expect(existsSync(record)).toBe(true);
       expect(existsSync(join(project, '.omc'))).toBe(false);
       expect(restoreTools(project)).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
@@ -308,6 +311,9 @@ describe('one record per project under a shared anchored root', () => {
     writeFileSync(join(two, '.claude', 'settings.local.json'), JSON.stringify({ permissions: { deny: ['NotebookEdit'] } }));
     expect(applyTools(one, ['NotebookEdit'])).toMatchObject({ ok: true, added: ['NotebookEdit'] });
     expect(applyTools(two, [SESSION_SEARCH])).toMatchObject({ ok: true, added: [SESSION_SEARCH] });
+    // Both records sit under the anchored root, in two files: one per project.
+    expect(dirname(toolPruneRecordPath(one))).toBe(join(await resolveOmcStateRoot(one), 'state', 'toolprune'));
+    expect(toolPruneRecordPath(two)).not.toBe(toolPruneRecordPath(one));
 
     expect(restoreTools(two)).toMatchObject({ ok: true, removed: [SESSION_SEARCH] });
     expect(JSON.parse(readFileSync(join(two, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual(['NotebookEdit']);
@@ -370,14 +376,14 @@ describe('applyTools and restoreTools', () => {
       const afterApply = JSON.parse(readFileSync(settingsPath, 'utf8'));
       expect(afterApply.model).toBe('opus');
       expect(afterApply.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch', 'NotebookEdit', SESSION_SEARCH]);
-      const state = JSON.parse(readFileSync(join(repo, '.omc', 'state', 'toolprune.json'), 'utf8'));
+      const state = JSON.parse(readFileSync(toolPruneRecordPath(repo), 'utf8'));
       expect(state.tools).toEqual(['NotebookEdit', SESSION_SEARCH]);
 
       expect(restoreTools(repo)).toMatchObject({ ok: true, removed: ['NotebookEdit', SESSION_SEARCH] });
       const afterRestore = JSON.parse(readFileSync(settingsPath, 'utf8'));
       expect(afterRestore.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch']);
       expect(afterRestore.model).toBe('opus');
-      expect(existsSync(join(repo, '.omc', 'state', 'toolprune.json'))).toBe(false);
+      expect(existsSync(toolPruneRecordPath(repo))).toBe(false);
     });
   });
 
@@ -399,7 +405,7 @@ describe('applyTools and restoreTools', () => {
       expect(result.ok).toBe(false);
       expect(result.message).toContain('settings.local.json');
       expect(readFileSync(settingsPath, 'utf8')).toBe(broken);
-      expect(existsSync(join(repo, '.omc', 'state', 'toolprune.json'))).toBe(false);
+      expect(existsSync(toolPruneRecordPath(repo))).toBe(false);
     });
   });
 

@@ -402,13 +402,16 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     // A live holder on this host: this test process.
     const lock = join(tmp.dir, 'state', 'batch', task, 'lock');
     writeFileSync(lock, `${JSON.stringify({ pid: process.pid, host: hostname(), at: new Date().toISOString() })}\n`);
-    expect(await batchAutocollectLine({ directory: project, env: { ...env } })).toBeNull();
-    expect(existsSync(join(project, 'busy/k.md'))).toBe(false);
-    // The manual collect of every ready task still reports the busy task.
-    const manual = await run(['collect', '--all-ready', '--project'], { cwd: project, env });
-    expect(manual.stdout).toContain(`task ${task}: not collected`);
-    expect(manual.stdout).toContain('task is busy');
-    rmSync(lock);
+    try {
+      expect(await batchAutocollectLine({ directory: project, env: { ...env } })).toBeNull();
+      expect(existsSync(join(project, 'busy/k.md'))).toBe(false);
+      // The manual collect of every ready task still reports the busy task.
+      const manual = await run(['collect', '--all-ready', '--project'], { cwd: project, env });
+      expect(manual.stdout).toContain(`task ${task}: not collected`);
+      expect(manual.stdout).toContain('task is busy');
+    } finally {
+      rmSync(lock, { force: true });
+    }
     expect((await run(['collect', task], { cwd: project, env })).stdout).toContain('1 delivered');
   });
 
