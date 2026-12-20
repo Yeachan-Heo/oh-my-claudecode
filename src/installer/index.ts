@@ -972,7 +972,7 @@ function ensureStandaloneHookScripts(log: (msg: string) => void): void {
   // A standalone directory has no hooks.json, so its baseline names the files the installer just copied (read back by
   // `omc hook-integrity verify --root`). Nothing is stored unless OMC_HOOK_INTEGRITY is warn or enforce.
   if (hookIntegrityMode()) {
-    storeBaseline(HOOKS_DIR, getOmcRoot(process.cwd()), [
+    storeBaseline(HOOKS_DIR, getOmcRoot(HOOKS_DIR), [
       ...STANDALONE_HOOK_TEMPLATE_FILES,
       ...STANDALONE_HOOK_LIB_FILES.map((filename) => `lib/${filename}`),
     ], VERSION);

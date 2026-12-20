@@ -81,16 +81,16 @@ Handle code quality, permissions, and subagent tracking.
 
 ## Hook integrity (opt-in)
 
-With `OMC_HOOK_INTEGRITY` set to `warn` or `enforce` (any other value leaves the check off, and it is off by default), OMC keeps a SHA-256 baseline of the hook scripts of the plugin. The baseline is written at the first SessionStart of each plugin version, in the OMC state directory, read-only (0444). Before a hook runs, `scripts/run.cjs` compares its script with the baseline:
+With `OMC_HOOK_INTEGRITY` set to `warn` or `enforce` (any other value leaves the check off, and it is off by default), OMC keeps a SHA-256 baseline of the hook scripts of the plugin. The baseline is written at the first SessionStart of each plugin version, in the state directory of the plugin root (`~/.omc` for an installed plugin, so every project shares it), read-only (0444). Before a hook runs, `scripts/run.cjs` compares its script with the baseline:
 
 - `warn`: a tampered script runs, and stderr names it.
 - `enforce`: a tampered `PreToolUse` hook is refused with a permission decision (`deny`); any other tampered hook is skipped with a system message. The hook does not run in either case.
 
-The model cannot write the baseline directory while the check is on: a write tool call or a Bash command that targets it is refused.
+While the check is on, a write tool call or a Bash command that writes into the baseline directory, or into one of its parents (for example `rm -rf` of the state directory), is refused. A Bash command the scanner cannot read to its end is refused too when it names `hook-integrity` or `.omc`. A write the scanner does not read (a shell variable that holds the path, a glob, a script run by an interpreter) is not caught.
 
 `omc hook-integrity verify [--json] [--root <dir>]` prints `PASS`, `FAIL`, `WARN` or `SKIP` for each script and exits 1 when one is tampered. `omc hook-integrity store` replaces the baseline; use it after a deliberate change of a script within the same version.
 
-Limits: the check protects a script changed after the first start of a version. It does not stop a malicious package, nor a process that also rewrites the baseline outside a session. A standalone install (`~/.claude/hooks`) has no `hooks.json`. With the switch on, the installer stores a baseline of the files it copies there, and `omc hook-integrity verify --root ~/.claude/hooks` checks them against that baseline. Those hooks do not go through `scripts/run.cjs`, so a tampered standalone hook is reported but not blocked. The baseline is stored for the state root of the directory the installer runs in, so verify must run from the same directory.
+Limits: the check protects a script changed after the first start of a version. It does not stop a malicious package, nor a process that also rewrites the baseline outside a session. A standalone install (`~/.claude/hooks`) has no `hooks.json`. With the switch on, the installer stores a baseline of the files it copies there, and `omc hook-integrity verify --root ~/.claude/hooks` checks them against that baseline. Those hooks do not go through `scripts/run.cjs`, so a tampered standalone hook is reported but not blocked. The baseline is stored for the state root of the hooks directory itself, so `verify --root` finds it from any working directory.
 
 ## Disabling Hooks
 

@@ -11,8 +11,6 @@ import { storeBaseline, verifyHookIntegrity } from '../../../scripts/lib/hook-in
 export interface HookIntegrityOptions {
   /** Plugin root; CLAUDE_PLUGIN_ROOT, then the package root, by default. */
   root?: string;
-  /** Directory whose state root holds the baseline; the current directory by default. */
-  cwd?: string;
   /** Print the entries as JSON (verify only). */
   json?: boolean;
 }
@@ -33,7 +31,7 @@ function pluginRoot(options: HookIntegrityOptions): string {
 /** Runs `omc hook-integrity verify`. Returns 1 when a script is tampered, 0 otherwise. */
 export async function hookIntegrityVerifyCommand(options: HookIntegrityOptions = {}): Promise<number> {
   const root = pluginRoot(options);
-  const stateRoot = await resolveOmcStateRoot(resolve(options.cwd ?? process.cwd()));
+  const stateRoot = await resolveOmcStateRoot(root);
   const entries = verifyHookIntegrity(root, stateRoot);
   if (options.json) {
     console.log(JSON.stringify(entries, null, 2));
@@ -49,7 +47,7 @@ export async function hookIntegrityVerifyCommand(options: HookIntegrityOptions =
 /** Runs `omc hook-integrity store`: writes the baseline of the plugin root, replacing an existing one. Returns 0. */
 export async function hookIntegrityStoreCommand(options: HookIntegrityOptions = {}): Promise<number> {
   const root = pluginRoot(options);
-  const stateRoot = await resolveOmcStateRoot(resolve(options.cwd ?? process.cwd()));
+  const stateRoot = await resolveOmcStateRoot(root);
   const file = storeBaseline(root, stateRoot);
   console.log(`stored ${file}`);
   return 0;

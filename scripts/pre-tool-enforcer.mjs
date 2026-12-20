@@ -45,6 +45,8 @@ import { openContentRules, preToolContentDecision } from './lib/content-rules.mj
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 import { hookIntegrityMode } from './lib/hook-integrity.mjs';
+import { bashWriteTargets, anyPathJudge } from './lib/bash-write-targets.mjs';
+import { tokenizeBash } from './lib/shell-parse.mjs';
 import { absoluteWriteTargets, bashWriteRels, isGuardedSource, isTddSkill, isTddStatePath, readTddRules, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.mjs';
 
@@ -3378,16 +3380,22 @@ function planWriteTargets(data) {
     .filter((value) => typeof value === 'string' && value.trim() !== '');
 }
 
-// Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the baseline directory <omcRoot>/hook-integrity is written by the hooks and by
-// omc hook-integrity only. A write tool call, or a Bash command, whose target lies in that directory is refused. Fail-open: an error
-// gives no refusal.
-function evaluateHookIntegrityGuard(toolName, data, directory, omcRoot) {
+// Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the baseline directory <state root of the plugin>/hook-integrity is written by the hooks
+// and by omc hook-integrity only. A write tool call, or a Bash command, that writes into that directory or into one of its parents (rm -rf
+// of the state root) is refused. So is a Bash command the scanner cannot read to its end when it names the baseline or .omc. Fail-open: an
+// error gives no refusal.
+async function evaluateHookIntegrityGuard(toolName, data, directory) {
   if (!hookIntegrityMode(process.env) || (toolName !== 'Bash' && !PLAN_WRITE_TOOLS.has(toolName))) return null;
   try {
     const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-    const baselineDir = join(omcRoot, 'hook-integrity');
-    const inside = absoluteWriteTargets(toolName, data, cwd).some((path) => path === baselineDir || path.startsWith(baselineDir + sep));
-    if (!inside) return null;
+    const baselineDir = join(await resolveOmcStateRoot(join(dirname(fileURLToPath(import.meta.url)), '..')), 'hook-integrity');
+    const inside = absoluteWriteTargets(toolName, data, cwd).some((path) => (
+      path === baselineDir || path.startsWith(baselineDir + sep) || baselineDir.startsWith(path.endsWith(sep) ? path : path + sep)
+    ));
+    const command = toolName === 'Bash' ? (data?.tool_input?.command ?? data?.toolInput?.command) : null;
+    const unreadNamed = typeof command === 'string' && /hook-integrity|\.omc/.test(command)
+      && bashWriteTargets(tokenizeBash(command), { cwd, judge: anyPathJudge }).some((target) => target.unread);
+    if (!inside && !unreadNamed) return null;
     return {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
@@ -3799,7 +3807,7 @@ async function main() {
     }
 
     // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the baseline directory is not written by the model.
-    const integrityDeny = evaluateHookIntegrityGuard(toolName, data, directory, omcRoot);
+    const integrityDeny = await evaluateHookIntegrityGuard(toolName, data, directory);
     if (integrityDeny) {
       integrityDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('hook-integrity', integrityDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
       emitPreToolUseOutput(integrityDeny, data);

@@ -1,8 +1,8 @@
 /* global process */
 // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce). A baseline holds the SHA-256 of every hook script of a plugin root at the
 // version that stored it. scripts/run.cjs compares the target of each hook with the baseline before it starts, and
-// `omc hook-integrity verify` compares all of them. The baseline lives in the state root, outside the plugin, and is written
-// read-only (0444). It protects against a change to a script after the first start of a version; it does not stop a
+// `omc hook-integrity verify` compares all of them. The baseline lives in the state root of the plugin root (`~/.omc` for an installed
+// plugin), not of the project, so one baseline serves every project of a user; it is written read-only (0444). It protects against a change to a script after the first start of a version; it does not stop a
 // malicious package or a process that also rewrites the baseline outside a session.
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
@@ -147,12 +147,12 @@ export function pluginRelativePath(pluginRoot, absolutePath) {
 
 /**
  * The state of one hook target for scripts/run.cjs: { rel, event, state }. `event` is the event of the hook in hooks.json, or null.
- * The state root is resolved from the working directory, as the hooks do. A target outside the plugin root has state null.
+ * The baseline's state root is the one of the plugin root, not of the working directory. A target outside the plugin root has state null.
  */
 export async function gateHookTarget(pluginRoot, targetPath) {
   const rel = pluginRelativePath(pluginRoot, targetPath);
   if (rel === null) return { rel: null, event: null, state: null };
-  const stateRoot = await resolveOmcStateRoot(process.cwd());
+  const stateRoot = await resolveOmcStateRoot(pluginRoot);
   const event = listHookFiles(pluginRoot).find((entry) => entry.rel === rel)?.event ?? null;
   return { rel, event, state: checkFile(pluginRoot, rel, stateRoot) };
 }

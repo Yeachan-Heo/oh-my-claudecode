@@ -232,7 +232,7 @@ describe('hook integrity baseline and verification', () => {
   });
 
   it('pre-tool-enforcer refuses a Write into the baseline directory only with the switch on', async () => {
-    const sr = await stateRoot();
+    const sr = await resolveOmcStateRoot(REPO_ROOT);
     const target = join(sr, 'hook-integrity', 'x.json');
     const input = JSON.stringify({ tool_name: 'Write', tool_input: { file_path: target }, cwd: plugin, session_id: 'sess-1' });
     const run = (env: Record<string, string>) => spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
@@ -247,7 +247,7 @@ describe('hook integrity baseline and verification', () => {
   });
 
   it('pre-tool-enforcer refuses a Bash write into the baseline directory', async () => {
-    const sr = await stateRoot();
+    const sr = await resolveOmcStateRoot(REPO_ROOT);
     const command = `printf '{}' > ${join(sr, 'hook-integrity', 'x.json')}`;
     const input = JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: plugin, session_id: 'sess-1' });
     const run = spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
@@ -307,8 +307,8 @@ describe('hook integrity baseline and verification', () => {
 
   it('omc hook-integrity: store, then verify exits 0 and prints PASS lines', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-    expect(await hookIntegrityStoreCommand({ root: plugin, cwd: plugin })).toBe(0);
-    expect(await hookIntegrityVerifyCommand({ root: plugin, cwd: plugin })).toBe(0);
+    expect(await hookIntegrityStoreCommand({ root: plugin })).toBe(0);
+    expect(await hookIntegrityVerifyCommand({ root: plugin })).toBe(0);
     const lines = log.mock.calls.map((c) => String(c[0]));
     expect(lines).toContain('PASS scripts/a.mjs');
     expect(lines).toContain('PASS scripts/b.mjs');
@@ -316,19 +316,19 @@ describe('hook integrity baseline and verification', () => {
 
   it('omc hook-integrity verify exits 1 on FAIL, names the changed file and reports orphans', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-    await hookIntegrityStoreCommand({ root: plugin, cwd: plugin });
+    await hookIntegrityStoreCommand({ root: plugin });
     writeFileSync(join(plugin, 'scripts', 'a.mjs'), `${hookScript('ran-a')}// changed\n`);
-    expect(await hookIntegrityVerifyCommand({ root: plugin, cwd: plugin })).toBe(1);
+    expect(await hookIntegrityVerifyCommand({ root: plugin })).toBe(1);
     expect(log.mock.calls.map((c) => String(c[0]))).toContain('FAIL scripts/a.mjs');
     log.mockClear();
     writeFileSync(join(plugin, 'hooks', 'hooks.json'), JSON.stringify({ hooks: { PreToolUse: HOOKS_JSON.hooks.PreToolUse } }));
-    expect(await hookIntegrityVerifyCommand({ root: plugin, cwd: plugin })).toBe(1);
+    expect(await hookIntegrityVerifyCommand({ root: plugin })).toBe(1);
     expect(log.mock.calls.map((c) => String(c[0]))).toContain('WARN orphaned scripts/b.mjs');
   });
 
   it('omc hook-integrity verify without a baseline exits 0 with WARN lines', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-    expect(await hookIntegrityVerifyCommand({ root: plugin, cwd: plugin })).toBe(0);
+    expect(await hookIntegrityVerifyCommand({ root: plugin })).toBe(0);
     expect(log.mock.calls.map((c) => String(c[0]))).toContain('WARN scripts/a.mjs');
   });
 });
@@ -375,12 +375,12 @@ describe('hook integrity baseline of a standalone hooks directory', () => {
 
   it('omc hook-integrity verify --root checks the standalone files and exits 1 on a tampered one', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-    storeBaseline(hooks, await resolveOmcStateRoot(root), ['keyword-detector.mjs', 'lib/atomic-write.mjs'], '2.0.0');
-    expect(await hookIntegrityVerifyCommand({ root: hooks, cwd: root })).toBe(0);
+    storeBaseline(hooks, await resolveOmcStateRoot(hooks), ['keyword-detector.mjs', 'lib/atomic-write.mjs'], '2.0.0');
+    expect(await hookIntegrityVerifyCommand({ root: hooks })).toBe(0);
     expect(log.mock.calls.map((c) => String(c[0]))).toEqual(['PASS keyword-detector.mjs', 'PASS lib/atomic-write.mjs']);
     log.mockClear();
     writeFileSync(join(hooks, 'lib', 'atomic-write.mjs'), 'export const changed = 1;\n');
-    expect(await hookIntegrityVerifyCommand({ root: hooks, cwd: root })).toBe(1);
+    expect(await hookIntegrityVerifyCommand({ root: hooks })).toBe(1);
     expect(log.mock.calls.map((c) => String(c[0]))).toContain('FAIL lib/atomic-write.mjs');
   });
 });

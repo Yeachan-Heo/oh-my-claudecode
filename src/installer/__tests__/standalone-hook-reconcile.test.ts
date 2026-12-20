@@ -1162,7 +1162,7 @@ describe('install() standalone hook integrity baseline', () => {
     expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
 
     const hooksDir = join(testClaudeDir, 'hooks');
-    const stateRoot = getOmcRoot(process.cwd());
+    const stateRoot = getOmcRoot(hooksDir);
     const baselineDir = join(stateRoot, 'hook-integrity');
     const [baselineName] = readdirSync(baselineDir);
     expect(statSync(join(baselineDir, baselineName)).mode & 0o777).toBe(0o444);
@@ -1182,7 +1182,7 @@ describe('install() standalone hook integrity baseline', () => {
 
     const hooksDir = join(testClaudeDir, 'hooks');
     writeFileSync(join(hooksDir, 'keyword-detector.mjs'), '// changed\n');
-    const states = verifyHookIntegrity(hooksDir, getOmcRoot(process.cwd()));
+    const states = verifyHookIntegrity(hooksDir, getOmcRoot(hooksDir));
     expect(states.find((e) => e.rel === 'keyword-detector.mjs')?.state).toBe('Tampered');
     expect(states.filter((e) => e.state !== 'Verified').map((e) => e.rel)).toEqual(['keyword-detector.mjs']);
   });
@@ -1190,6 +1190,6 @@ describe('install() standalone hook integrity baseline', () => {
   it('stores no baseline while OMC_HOOK_INTEGRITY is unset', async () => {
     const { install } = await loadInstaller();
     expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
-    expect(existsSync(join(getOmcRoot(process.cwd()), 'hook-integrity'))).toBe(false);
+    expect(existsSync(join(getOmcRoot(join(testClaudeDir, 'hooks')), 'hook-integrity'))).toBe(false);
   });
 });
