@@ -773,7 +773,12 @@ async function cmdAgree() {
 
 async function cmdRead() {
   const file = await requireRoom();
-  const { body } = splitDoc(await readFile(file, "utf8"));
+  const raw = await readFile(file, "utf8");
+  if (!opts.since && !opts.tail) {
+    console.log(raw.trimEnd());
+    return;
+  }
+  const { body } = splitDoc(raw);
   let turns = parseTurns(body);
   if (opts.since) {
     // turns after the named agent's last post
@@ -852,7 +857,7 @@ usage: standup <command> [--flags]
   join      [--agent N] [--message "..."]           add yourself and say hello
   post      --message "..." [--agree "..."] [--agent N]   append a turn
   agree     --deliverable "..." [--agent N]         append an AGREE turn
-  read      [--tail N] [--since AGENT]              print the chat
+  read      [--tail N] [--since AGENT]              print the room, or only chat turns after an agent / at the tail
   status                                            participants, AGREEs and consensus
   summation --text "..." [--agent N]                write the SUMMATION and close the room
 

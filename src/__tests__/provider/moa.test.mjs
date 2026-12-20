@@ -15,7 +15,7 @@ import { makeTmp, fakeKeyFile, writeProfile } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const { loadProfile } = require('../../../scripts/provider/lib/profile.cjs');
-const { describePresets, normalizeMoa, referenceBody, boundReferenceCall, AdviceCache } = require('../../../scripts/provider/lib/moa.cjs');
+const { describePresets, normalizeMoa, referenceBody, boundReferenceCall, AdviceCache, adviceKeyOf } = require('../../../scripts/provider/lib/moa.cjs');
 
 const SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-proxy.mjs', import.meta.url));
 const CLIENT_CREDENTIAL = 'client-placeholder-credential';
@@ -1195,6 +1195,14 @@ describe('mixture of agents: reference calls and the listing', () => {
     for (const bad of [0, -1, 1.5, 'big']) {
       expect(() => normalizeMoa({ presets: { duo: { reference_models: [reference], aggregator: { model: 'agg' }, reference_max_tokens: bad } } }, 'moa', fail)).toThrow(/reference_max_tokens/);
     }
+  });
+
+  it('(43) equivalent tool_result content string and text block produce the same advice key', () => {
+    const opening = [user('plan X'), toolUse('t1')];
+    const stringResult = { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'file body' }] };
+    const blockResult = { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: [{ type: 'text', text: 'file body' }] }] };
+    const key = (result) => adviceKeyOf({ preset: 'duo', session: 's', agent: null, messages: [...opening, result, user('continue')] });
+    expect(key(blockResult)).toBe(key(stringResult));
   });
 
   it('(21) the listing warning says each reference is billed by its own provider and receives the conversation text', () => {

@@ -143,8 +143,9 @@ function withoutCacheControl(value) {
 function stripBlockCacheControl(block) {
   const clean = withoutCacheControl(block);
   if (!clean || typeof clean !== 'object' || Array.isArray(clean)) return clean;
-  if (clean.type === 'tool_result' && Array.isArray(clean.content)) {
-    return { ...clean, content: clean.content.map(withoutCacheControl) };
+  if (clean.type === 'tool_result') {
+    if (typeof clean.content === 'string') return { ...clean, content: [{ type: 'text', text: clean.content }] };
+    if (Array.isArray(clean.content)) return { ...clean, content: clean.content.map(withoutCacheControl) };
   }
   return clean;
 }

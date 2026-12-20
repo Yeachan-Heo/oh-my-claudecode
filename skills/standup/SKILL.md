@@ -167,7 +167,7 @@ node "<script>" <command> [--flags]
 | `join [--message "..."]` | add yourself to the participants and say hello |
 | `post --message "..." [--agree "..."]` | append a turn |
 | `agree --deliverable "..."` | append an AGREE turn |
-| `read [--tail N] [--since AGENT]` | print the chat, or only the turns after AGENT's last one |
+| `read [--tail N] [--since AGENT]` | print the room (goal, prompt, chat), or only the turns after AGENT's last one / at the tail |
 | `status` | participants, AGREE lines, and `consensus: true` or `false` |
 | `summation --text "..."` | write the SUMMATION and set `status: agreed` |
 

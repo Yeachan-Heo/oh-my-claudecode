@@ -756,6 +756,18 @@ describe('standup skill: room protocol', () => {
     expect(existsSync(lock)).toBe(false);
   }, 30_000);
 
+  it('unfiltered read includes the room front matter and instructions before any turns', () => {
+    const { repo } = makeWorktreeRepo();
+    openRoom(repo, 'CONSOLIDATE-GOAL', 'CONSOLIDATE-PROMPT');
+
+    const read = standup(repo, ['read']);
+
+    expect(read.status, read.stderr).toBe(0);
+    expect(read.stdout).toContain('CONSOLIDATE-GOAL');
+    expect(read.stdout).toContain('CONSOLIDATE-PROMPT');
+    expect(read.stdout).toContain('# Standup — group chat');
+  });
+
   it('reads the transcript in order and filters it with --since and --tail across interleaved agents', () => {
     const { repo } = makeWorktreeRepo();
     openRoom(repo);
