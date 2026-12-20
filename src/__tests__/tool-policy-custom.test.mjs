@@ -6,6 +6,7 @@
  */
 
 import { createHash } from 'crypto';
+import process from 'node:process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
