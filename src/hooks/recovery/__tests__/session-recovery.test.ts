@@ -134,6 +134,17 @@ describe('recovery session-recovery provider error text (outside review of #105,
       },
       'thinking_block_order',
     ],
+    [
+      'an unrelated "empty" word in a raw responseBody',
+      {
+        message: 'Request failed',
+        data: {
+          responseBody:
+            '{"type":"error","error":{"type":"rate_limit_error","message":"Queue is empty, retry later"}}',
+        },
+      },
+      null,
+    ],
   ])('reads the provider text from %s', async (_name, error, expected) => {
     const { detectErrorType } = await import('../session-recovery.js');
     expect(detectErrorType(error)).toBe(expected);
