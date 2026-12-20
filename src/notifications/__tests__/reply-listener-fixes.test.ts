@@ -89,6 +89,11 @@ describe("Slack messages are injected only from authorized users", () => {
     authorizedSlackUserIds: ["U_OWNER"],
   } as unknown as ReplyListenerDaemonConfig;
 
+  beforeEach(() => {
+    mocks.capturePaneContent.mockReturnValue("Claude Code session output");
+    mocks.sendToPane.mockReturnValue(true);
+  });
+
   const slackMessage = (user: string, text: string): string =>
     JSON.stringify({
       type: "events_api",
