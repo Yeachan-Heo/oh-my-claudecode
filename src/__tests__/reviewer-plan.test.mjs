@@ -295,6 +295,7 @@ describe('reviewer-plan domain evidence', () => {
 
 describe('reviewer-plan domain evidence stays below the CODEOWNERS weight', () => {
   const HEAVY_EMAIL = 'heavy@example.test';
+  const LIGHT_EMAIL = 'light@example.test';
   const heavyIdentityPath = join(tmp, 'heavy-identity.json');
   writeFileSync(heavyIdentityPath, JSON.stringify({ [HEAVY_EMAIL]: 'heavy' }));
   const heavyDomainFilesPath = join(tmp, 'heavy-domain-files.txt');
@@ -319,6 +320,10 @@ describe('reviewer-plan domain evidence stays below the CODEOWNERS weight', () =
       writeFileSync(join(repo, 'src', 'slash', 'a.ts'), `h${i}\n`);
       commitAs(HEAVY_EMAIL, 'Heavy', `heavy ${i}`, ['src/slash/a.ts']);
     }
+    for (let i = 0; i < 10; i += 1) {
+      writeFileSync(join(repo, 'src', 'slash', 'a.ts'), `l${i}\n`);
+      commitAs(LIGHT_EMAIL, 'Light', `light ${i}`, ['src/slash/a.ts']);
+    }
     gitIn(repo, ['checkout', '-q', '-b', 'feat']);
     writeFileSync(join(repo, 'src', 'auth', 'x.ts'), 'export const x = 2;\n');
     commitAs('eve@example.test', 'Eve', 'change auth', ['src/auth/x.ts']);
@@ -333,6 +338,78 @@ describe('reviewer-plan domain evidence stays below the CODEOWNERS weight', () =
     const heavy = json.candidates.find((candidate) => candidate.login === 'heavy');
     expect(heavy.reasons).toEqual(['domain_history']);
     expect(heavy.score).toBeLessThan(json.candidates[0].score);
+  });
+
+  it('a domain author with 90 commits outweighs one with 10 on the same file', () => {
+    const identityPath = join(tmp, 'cap-identity.json');
+    writeFileSync(identityPath, JSON.stringify({ [HEAVY_EMAIL]: 'heavy', [LIGHT_EMAIL]: 'light' }));
+    const result = runScript(['plan', '--repo-path', repo, '--base-ref', 'main', '--domain-files', heavyDomainFilesPath, '--identity-map-json', identityPath]);
+    expect(result.status).toBe(0);
+    const scoreOf = (login) => JSON.parse(result.stdout).candidates.find((candidate) => candidate.login === login).score;
+    expect(scoreOf('heavy')).toBeGreaterThan(scoreOf('light'));
+  });
+});
+
+describe('reviewer-plan domain history stops at the merge base', () => {
+  const ALA_EMAIL = 'ala@example.test';
+  const baseDomainFilesPath = join(tmp, 'base-domain-files.txt');
+  writeFileSync(baseDomainFilesPath, 'src/slash/a.ts\n');
+
+  let repo;
+  beforeAll(() => {
+    repo = join(tmp, 'domain-base');
+    mkdirSync(join(repo, 'src', 'slash'), { recursive: true });
+    execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+    const commitAs = (email, name, message, files) => {
+      const env = { ...process.env, GIT_AUTHOR_NAME: name, GIT_COMMITTER_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_EMAIL: email };
+      execFileSync('git', ['-C', repo, 'add', '--', ...files], { env });
+      execFileSync('git', ['-C', repo, '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', message], { env });
+    };
+    writeFileSync(join(repo, 'src', 'slash', 'a.ts'), 'base\n');
+    commitAs(BOB_EMAIL, 'Bob', 'bob base', ['src/slash/a.ts']);
+    gitIn(repo, ['checkout', '-q', '-b', 'feat']);
+    // The pull request author makes 12 commits on the branch, all in the domain file.
+    for (let i = 1; i <= 12; i += 1) {
+      writeFileSync(join(repo, 'src', 'slash', 'a.ts'), `ala ${i}\n`);
+      commitAs(ALA_EMAIL, 'Ala', `ala ${i}`, ['src/slash/a.ts']);
+    }
+  }, 60000);
+
+  it('does not credit the pull request author with the commits on the branch', () => {
+    const identityPath = join(tmp, 'base-identity.json');
+    writeFileSync(identityPath, JSON.stringify({ [BOB_EMAIL]: 'bob', [ALA_EMAIL]: 'ala' }));
+    const result = runScript(['plan', '--repo-path', repo, '--base-ref', 'main', '--domain-files', baseDomainFilesPath, '--identity-map-json', identityPath]);
+    expect(result.status).toBe(0);
+    const json = JSON.parse(result.stdout);
+    expect(json.candidates[0].login).toBe('bob');
+    const ala = json.candidates.find((candidate) => candidate.login === 'ala');
+    expect(ala?.reasons ?? []).not.toContain('domain_history');
+  });
+});
+
+describe('reviewer-plan line blame cap', () => {
+  const FILE_COUNT = 51;
+  const names = Array.from({ length: FILE_COUNT }, (_, index) => `src/slash/f${index}.ts`);
+  const blameDomainFilesPath = join(tmp, 'blame-cap-domain-files.txt');
+  writeFileSync(blameDomainFilesPath, 'src/slash/f0.ts\n');
+
+  let repo;
+  beforeAll(() => {
+    repo = join(tmp, 'blame-cap');
+    mkdirSync(join(repo, 'src', 'slash'), { recursive: true });
+    execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+    for (const name of names) writeFileSync(join(repo, name), 'base\n');
+    gitIn(repo, ['add', '.']);
+    gitIn(repo, ['commit', '-q', '-m', 'base']);
+    gitIn(repo, ['checkout', '-q', '-b', 'feat']);
+    for (const name of names) writeFileSync(join(repo, name), 'changed\n');
+    gitIn(repo, ['commit', '-q', '-am', 'change every file']);
+  }, 60000);
+
+  it('inspects at most 50 changed files for line blame and reports the cap', () => {
+    const result = runScript(['plan', '--repo-path', repo, '--base-ref', 'main', '--domain-files', blameDomainFilesPath, '--identity-map-json', identityPath]);
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout).diagnostics).toContainEqual({ code: 'line_blame_truncated', limit: 50 });
   });
 });
 
