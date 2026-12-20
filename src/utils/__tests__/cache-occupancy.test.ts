@@ -1,14 +1,17 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
-import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, renameSync, rmSync, existsSync, lstatSync, symlinkSync, utimesSync } from 'fs';
+import { chmodSync, copyFileSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, renameSync, rmSync, existsSync, lstatSync, symlinkSync, utimesSync } from 'fs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { purgeStalePluginCacheVersions } from '../paths.js';
+import { copyHookLibDir } from '../../__tests__/helpers/hook-lib.js';
 import { pathIdentity, processStartIdentities, publishCacheOccupancy, readOccupiedPluginRoots, renewCacheOccupancy } from '../cache-occupancy.js';
 
 const readFailures = vi.hoisted(() => new Map<string, string>());
 const lstatFailures = vi.hoisted(() => new Map<string, string>());
+// One-shot hooks run right after a path is read, to interleave renewal with a reader scan.
+const readHooks = vi.hoisted(() => new Map<string, () => void>());
 // Fault-injected write/rename prefixes for renewal failure tests.
 const fsFailures = vi.hoisted(() => ({ write: '', rename: '' }));
 // What the machine id file holds while a test plays another machine; empty reads the real file.
@@ -52,11 +55,14 @@ vi.mock('fs', async () => {
       return actual.lstatSync(...args);
     }),
     readFileSync: vi.fn((...args: Parameters<typeof actual.readFileSync>) => {
-      if (String(args[0]) === '/etc/machine-id' || String(args[0]) === '/var/lib/dbus/machine-id') placeProbes.machineId++;
-      const code = readFailures.get(String(args[0]));
+      const file = String(args[0]);
+      if (file === '/etc/machine-id' || file === '/var/lib/dbus/machine-id') placeProbes.machineId++;
+      const code = readFailures.get(file);
       if (code) throw Object.assign(new Error(code), { code });
-      if (machineId.value && String(args[0]) === '/etc/machine-id') return `${machineId.value}\n`;
-      return actual.readFileSync(...args);
+      const value = machineId.value && file === '/etc/machine-id' ? `${machineId.value}\n` : actual.readFileSync(...args);
+      const hook = readHooks.get(file);
+      if (hook) { readHooks.delete(file); hook(); }
+      return value;
     }),
     writeFileSync: vi.fn((...args: Parameters<typeof actual.writeFileSync>) => {
       if (fsFailures.write && String(args[0]).startsWith(fsFailures.write)) throw Object.assign(new Error('injected write failure'), { code: 'EIO' });
@@ -72,7 +78,7 @@ vi.mock('fs', async () => {
 describe('cache occupancy registry', () => {
   let dir: string;
   beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'omc-occupancy-')); });
-  afterEach(() => { vi.unstubAllEnvs(); readFailures.clear(); lstatFailures.clear(); fsFailures.write = ''; fsFailures.rename = ''; placeProbes.machineId = 0; placeProbes.namespace = 0; rmSync(dir, { recursive: true, force: true }); });
+  afterEach(() => { vi.unstubAllEnvs(); readFailures.clear(); lstatFailures.clear(); readHooks.clear(); fsFailures.write = ''; fsFailures.rename = ''; placeProbes.machineId = 0; placeProbes.namespace = 0; rmSync(dir, { recursive: true, force: true }); });
 
   it.each([
     ['typescript', null],
@@ -633,35 +639,92 @@ describe('cache occupancy registry', () => {
     expect(Date.now() - Date.parse(renewed.updatedAt)).toBeLessThan(60_000);
   });
 
-  it.skipIf(process.platform === 'win32')('the plugin UserPromptSubmit hook renews its session occupancy record', async () => {
-    const pluginRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
-    // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
-    const mod = await import('../../../scripts/lib/cache-occupancy.mjs');
+  // Renewal and the foreign expiry scan coordinate: a record renewed after the reader read its old snapshot stays occupied and kept.
+  it.each([
+    ['typescript', null],
+    ['script', '../../../scripts/lib/cache-occupancy.mjs'],
+  ])('keeps a foreign record renewed while the reader scans it, for %s', async (_name, path) => {
+    const mod = path
+      ? await import(path)
+      : { publishCacheOccupancy, renewCacheOccupancy, readOccupiedPluginRoots, pathIdentity };
     const registry = join(dir, '.omc', 'cache-occupancy');
-    expect(mod.publishCacheOccupancy(pluginRoot, dir, process.pid, 'owner-start')).toBe(true);
-    const file = join(registry, readdirSync(registry)[0]);
-    const record = JSON.parse(readFileSync(file, 'utf8')) as { updatedAt: string; pluginRoot: string };
-    expect(record.pluginRoot).toBe(mod.pathIdentity(pluginRoot));
-    writeFileSync(file, JSON.stringify({ ...record, updatedAt: new Date(Date.now() - 40 * 24 * 60 * 60 * 1000).toISOString() }));
+    const root = join(dir, 'checkout');
+    mkdirSync(root, { recursive: true });
+    const day = 24 * 60 * 60 * 1000;
+    machineId.value = 'id-of-owner-machine';
+    try {
+      const published = path
+        ? mod.publishCacheOccupancy(root, dir, process.pid, 'owner-start')
+        : await mod.publishCacheOccupancy(root, dir, 'owner-start');
+      expect(published).toBe(true);
+      const file = join(registry, readdirSync(registry)[0]);
+      const record = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+      writeFileSync(file, JSON.stringify({ ...record, updatedAt: new Date(Date.now() - 40 * day).toISOString() }));
 
-    const hook = join(pluginRoot, 'scripts', 'keyword-detector.mjs');
-    const result = spawnSync(process.execPath, [hook], {
-      input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', prompt: 'hello', cwd: dir, session_id: '11111111-2222-4333-8444-555555555555' }),
-      encoding: 'utf8',
-      timeout: 15_000,
-      env: {
-        ...process.env,
-        HOME: dir,
-        USERPROFILE: dir,
-        CLAUDE_CONFIG_DIR: dir,
-        CLAUDE_PLUGIN_ROOT: pluginRoot,
-        OMC_SESSION_OWNER_PID: String(process.pid),
-      },
-    });
-    expect(result.error).toBeUndefined();
-    expect(result.status).toBe(0);
-    const renewed = JSON.parse(readFileSync(file, 'utf8')) as { updatedAt: string };
-    expect(Date.now() - Date.parse(renewed.updatedAt)).toBeLessThan(60_000);
+      machineId.value = 'id-of-reader-machine';
+      readHooks.set(file, () => {
+        machineId.value = 'id-of-owner-machine';
+        expect(mod.renewCacheOccupancy(root, dir, process.pid)).toBe(true);
+        machineId.value = 'id-of-reader-machine';
+      });
+      const result = mod.readOccupiedPluginRoots(dir);
+      expect(existsSync(file)).toBe(true);
+      expect([...result.roots]).toEqual([mod.pathIdentity(root)]);
+      const renewed = JSON.parse(readFileSync(file, 'utf8')) as { updatedAt: string };
+      expect(Date.now() - Date.parse(renewed.updatedAt)).toBeLessThan(60_000);
+    } finally {
+      readHooks.clear();
+      machineId.value = '';
+    }
+  });
+
+  // The per-tool and standalone hooks are independent renewal entry points; each must refresh an aged record of this session.
+  it.skipIf(process.platform === 'win32')('the plugin and standalone hook entry points renew the session occupancy record', async () => {
+    const pluginRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+    const standaloneHooks = join(dir, 'standalone-hooks');
+    mkdirSync(join(standaloneHooks, 'lib'), { recursive: true });
+    copyHookLibDir(join(standaloneHooks, 'lib'));
+    copyFileSync(join(pluginRoot, 'templates', 'hooks', 'keyword-detector.mjs'), join(standaloneHooks, 'keyword-detector.mjs'));
+    copyFileSync(join(pluginRoot, 'templates', 'hooks', 'pre-tool-use.mjs'), join(standaloneHooks, 'pre-tool-use.mjs'));
+    const session = '11111111-2222-4333-8444-555555555555';
+    const promptPayload = { hook_event_name: 'UserPromptSubmit', prompt: 'hello', cwd: dir, session_id: session };
+    const toolPayload = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'true' }, cwd: dir, session_id: session };
+    const entries = [
+      ['plugin UserPromptSubmit hook', join(pluginRoot, 'scripts', 'keyword-detector.mjs'), promptPayload],
+      ['plugin PreToolUse hook', join(pluginRoot, 'scripts', 'pre-tool-enforcer.mjs'), toolPayload],
+      ['standalone UserPromptSubmit template', join(standaloneHooks, 'keyword-detector.mjs'), promptPayload],
+      ['standalone PreToolUse template', join(standaloneHooks, 'pre-tool-use.mjs'), toolPayload],
+    ] as const;
+    for (const [label, hook, payload] of entries) {
+      rmSync(join(dir, '.omc'), { recursive: true, force: true });
+      // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
+      const mod = await import('../../../scripts/lib/cache-occupancy.mjs');
+      expect(mod.publishCacheOccupancy(pluginRoot, dir, process.pid, 'owner-start'), label).toBe(true);
+      const registry = join(dir, '.omc', 'cache-occupancy');
+      const file = join(registry, readdirSync(registry)[0]);
+      const record = JSON.parse(readFileSync(file, 'utf8')) as { updatedAt: string; pluginRoot: string };
+      expect(record.pluginRoot, label).toBe(mod.pathIdentity(pluginRoot));
+      writeFileSync(file, JSON.stringify({ ...record, updatedAt: new Date(Date.now() - 40 * 24 * 60 * 60 * 1000).toISOString() }));
+
+      const result = spawnSync(process.execPath, [hook], {
+        input: JSON.stringify(payload),
+        cwd: dir,
+        encoding: 'utf8',
+        timeout: 15_000,
+        env: {
+          ...process.env,
+          HOME: dir,
+          USERPROFILE: dir,
+          CLAUDE_CONFIG_DIR: dir,
+          CLAUDE_PLUGIN_ROOT: pluginRoot,
+          OMC_SESSION_OWNER_PID: String(process.pid),
+        },
+      });
+      expect(result.error, label).toBeUndefined();
+      expect(result.status, label).toBe(0);
+      const renewed = JSON.parse(readFileSync(file, 'utf8')) as { updatedAt: string };
+      expect(Date.now() - Date.parse(renewed.updatedAt), label).toBeLessThan(60_000);
+    }
   });
 
   // Where no machine id file can be read, Windows and macOS name the machine through one program (MachineGuid, IOPlatformUUID), run once per process;

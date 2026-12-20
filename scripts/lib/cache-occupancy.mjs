@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, lstatSync, readFileSync, readlinkSync, unlinkSync, mkdirSync, writeFileSync, renameSync } from 'fs';
+import { existsSync, readdirSync, lstatSync, readFileSync, readlinkSync, unlinkSync, mkdirSync, writeFileSync, renameSync, openSync, closeSync } from 'fs';
 import { type as osType } from 'os';
 import { dirname, isAbsolute, join, resolve, sep } from 'path';
 import { createHash, randomUUID } from 'crypto';
@@ -159,6 +159,27 @@ const FOREIGN_RECORD_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 // A hook refreshes its session's record at most once a day: enough to keep a live foreign session well inside the bound without probing the
 // machine id (a subprocess on Windows and macOS) on every hook invocation.
 const RENEW_INTERVAL_MS = 24 * 60 * 60 * 1000;
+// Renewal and expiry both change a record path; a short exclusive lock file keeps expiry from unlinking a record renewed after the scan.
+const RECORD_LOCK_MAX_AGE_MS = 30_000;
+function withRecordLock(path, action) {
+  const lock = `${path}.lock`;
+  const deadline = Date.now() + 250;
+  for (;;) {
+    try {
+      closeSync(openSync(lock, 'wx', 0o600));
+      break;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') return undefined;
+      try {
+        if (Date.now() - lstatSync(lock).mtimeMs > RECORD_LOCK_MAX_AGE_MS) { try { unlinkSync(lock); } catch {} continue; }
+      } catch (staleError) { if (staleError?.code === 'ENOENT') continue; }
+      if (Date.now() >= deadline) return undefined;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+    }
+  }
+  try { return action(); }
+  finally { try { unlinkSync(lock); } catch {} }
+}
 export function isForeignOwner(record) {
   return typeof record?.host !== 'string' || record.host === '' || machineId() === '' || record.host !== placeId();
 }
@@ -214,11 +235,19 @@ export function renewCacheOccupancy(pluginRoot, configDir, pid) {
     host ??= placeId();
     if (record.host !== host) continue;
     matched = true;
-    const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
-    try {
-      writeFileSync(temp, JSON.stringify({ ...record, updatedAt: new Date(now).toISOString() }), { mode: 0o600 });
-      renameSync(temp, path);
-    } catch { try { unlinkSync(temp); } catch {} }
+    withRecordLock(path, () => {
+      let current;
+      try { current = JSON.parse(readFileSync(path, 'utf8')); } catch { return; }
+      if (current?.version !== 1 || current.pid !== owner || typeof current.processStartIdentity !== 'string' || !current.processStartIdentity || typeof current.pluginRoot !== 'string' || pathIdentity(current.pluginRoot) !== root) return;
+      const currentUpdated = Date.parse(current.updatedAt);
+      const currentFresh = Number.isFinite(currentUpdated) && now - currentUpdated >= -300000 && now - currentUpdated < RENEW_INTERVAL_MS;
+      if (currentFresh || current.host !== host) return;
+      const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+      try {
+        writeFileSync(temp, JSON.stringify({ ...current, updatedAt: new Date(now).toISOString() }), { mode: 0o600 });
+        renameSync(temp, path);
+      } catch { try { unlinkSync(temp); } catch {} }
+    });
   }
   return matched;
 }
@@ -320,18 +349,37 @@ export function readOccupiedPluginRoots(configDir, options = {}) {
         records,
       ));
   for (const { path, record } of records) {
+    let activeRecord = record;
     // Checked here, after the machine is named: judging a foreign record reads the machine id, which must not spawn the naming program early.
-    if (isForeignOwner(record) && Date.now() - Date.parse(record.updatedAt) > FOREIGN_RECORD_MAX_AGE_MS) {
+    if (isForeignOwner(activeRecord) && Date.now() - Date.parse(activeRecord.updatedAt) > FOREIGN_RECORD_MAX_AGE_MS) {
+      const outcome = withRecordLock(path, () => {
+        let current;
+        try { current = JSON.parse(readFileSync(path, 'utf8')); } catch (error) {
+          return error?.code === 'ENOENT' ? { removed: true, record: null } : { removed: false, record: null };
+        }
+        if (!current || typeof current !== 'object' || current.version !== 1 || !Number.isSafeInteger(current.pid) || typeof current.processStartIdentity !== 'string' || !current.processStartIdentity || typeof current.pluginRoot !== 'string' || !Number.isFinite(Date.parse(current.updatedAt))) {
+          return { removed: false, record: null };
+        }
+        if (isForeignOwner(current) && Date.now() - Date.parse(current.updatedAt) > FOREIGN_RECORD_MAX_AGE_MS) {
+          try { unlinkSync(path); return { removed: true, record: null }; } catch { return { removed: false, record: null }; }
+        }
+        return { removed: false, record: current };
+      });
+      if (outcome === undefined) {
+        // The lock is held by a writer: keep the record conservatively rather than delete from the stale snapshot.
+      } else if (outcome.removed || !outcome.record) {
+        continue;
+      } else {
+        activeRecord = outcome.record;
+      }
+    }
+    const current = currentIdentities.get(activeRecord.pid);
+    if ((windows && stale(activeRecord)) || (current && current !== activeRecord.processStartIdentity && !isForeignOwner(activeRecord))) {
       try { unlinkSync(path); } catch {}
       continue;
     }
-    const current = currentIdentities.get(record.pid);
-    if ((windows && stale(record)) || (current && current !== record.processStartIdentity && !isForeignOwner(record))) {
-      try { unlinkSync(path); } catch {}
-      continue;
-    }
-    if (isUnmappableForeignRoot(record, configDir)) unavailable = true;
-    roots.add(pathIdentity(record.pluginRoot));
+    if (isUnmappableForeignRoot(activeRecord, configDir)) unavailable = true;
+    roots.add(pathIdentity(activeRecord.pluginRoot));
   }
   return { roots, unavailable, identities: currentIdentities };
 }
