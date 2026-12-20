@@ -15,6 +15,7 @@ const doc = readFileSync(join(PROJECT_ROOT, 'docs/TOOLS.md'), 'utf-8');
 
 const SAVED = process.env.OMC_TASK_LIST;
 const SAVED_ENABLE = process.env.OMC_ENABLE_TOOLS;
+const SAVED_SEMANTIC = process.env.OMC_SEMANTIC_INDEX;
 
 async function loadRegistry(taskList: string | undefined, enableTools?: string) {
   if (taskList === undefined) delete process.env.OMC_TASK_LIST;
@@ -30,11 +31,14 @@ afterEach(() => {
   else process.env.OMC_TASK_LIST = SAVED;
   if (SAVED_ENABLE === undefined) delete process.env.OMC_ENABLE_TOOLS;
   else process.env.OMC_ENABLE_TOOLS = SAVED_ENABLE;
+  if (SAVED_SEMANTIC === undefined) delete process.env.OMC_SEMANTIC_INDEX;
+  else process.env.OMC_SEMANTIC_INDEX = SAVED_SEMANTIC;
   vi.resetModules();
 });
 
 describe('docs/TOOLS.md', () => {
-  it('has a tool heading for every registered tool and no other, with OMC_TASK_LIST=1 and every opt-in group enabled', async () => {
+  it('has a tool heading for every registered tool and no other, with OMC_TASK_LIST=1, OMC_SEMANTIC_INDEX=1 and every opt-in group enabled', async () => {
+    process.env.OMC_SEMANTIC_INDEX = '1';
     const registry = await loadRegistry('1', OPT_IN_GROUPS.join(','));
     const documented = [...doc.matchAll(/^#### `([a-z_0-9]+)`$/gm)].map((m) => m[1]).sort();
     const registered = registry.allTools.map((t) => t.name).sort();
