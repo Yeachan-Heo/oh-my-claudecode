@@ -18,7 +18,7 @@ import { join } from 'node:path';
 
 const require = createRequire(import.meta.url);
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const CHUNK_BYTES = 1536;
 const CHUNK_OVERLAP_LINES = 2;
 const RRF_K = 60;
@@ -120,12 +120,24 @@ function quarantine(file) {
   }
 }
 
+// The columns that schema 2 adds to sources. A file of schema 1 has none of them, and SCHEMA cannot index them until they exist.
+const ROW_COLUMNS_V2 = [['ref', 'TEXT'], ['row_key', 'TEXT'], ['pos', 'INTEGER']];
+
+function addRowColumns(db) {
+  const existing = db.prepare('PRAGMA table_info(sources)').all().map((column) => column.name);
+  if (existing.length === 0) return;
+  for (const [name, type] of ROW_COLUMNS_V2) {
+    if (!existing.includes(name)) db.exec(`ALTER TABLE sources ADD COLUMN ${name} ${type}`);
+  }
+}
+
 function migrate(db) {
   if (db.pragma('user_version', { simple: true }) === SCHEMA_VERSION) return;
   db.transaction(() => {
     const version = db.pragma('user_version', { simple: true });
     if (version > SCHEMA_VERSION) throw new Error(`FTS index schema ${version} is newer than this OMC (${SCHEMA_VERSION}).`);
     if (version === SCHEMA_VERSION) return;
+    addRowColumns(db);
     db.exec(SCHEMA);
     db.pragma(`user_version = ${SCHEMA_VERSION}`);
   }).immediate();

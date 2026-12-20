@@ -67,13 +67,13 @@ describe('fts-store: engine', () => {
     expect(options, 'better-sqlite3 is built without ENABLE_FTS5; run `npm rebuild better-sqlite3`').toContain('ENABLE_FTS5');
   });
 
-  it('creates the index under <state root>/state/fts with user_version 1', () => {
+  it('creates the index under <state root>/state/fts with user_version 2', () => {
     const stateRoot = makeStateRoot();
     const store = openStore('output', { stateRoot, retentionDays: 7 });
     expect(store).not.toBeNull();
     expect(existsSync(indexFile(stateRoot, 'output'))).toBe(true);
     const db = new Database(indexFile(stateRoot, 'output'), { readonly: true });
-    expect(db.pragma('user_version', { simple: true })).toBe(1);
+    expect(db.pragma('user_version', { simple: true })).toBe(2);
     db.close();
   });
 
