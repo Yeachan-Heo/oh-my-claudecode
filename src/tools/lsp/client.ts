@@ -1366,7 +1366,9 @@ export class LspClientManager {
       return null;
     }
 
+    const generation = this.clientGeneration;
     const devContainerContext = await resolveDevContainerContext(workspaceRoot);
+    this.assertNotSuperseded(generation);
     const key = `${workspaceRoot}:${serverConfig.command}:${devContainerContext?.containerId ?? 'host'}`;
 
     while (true) {
@@ -1389,7 +1391,9 @@ export class LspClientManager {
       throw new Error(`No language server available for: ${filePath}`);
     }
 
+    const generation = this.clientGeneration;
     const devContainerContext = await resolveDevContainerContext(workspaceRoot);
+    this.assertNotSuperseded(generation);
     const key = `${workspaceRoot}:${serverConfig.command}:${devContainerContext?.containerId ?? 'host'}`;
 
     const client = await this.acquireClientLease(key, workspaceRoot, serverConfig, devContainerContext);
@@ -1504,6 +1508,12 @@ export class LspClientManager {
         this.inFlightCount.set(key, (this.inFlightCount.get(key) || 0) + 1);
         return client;
       }
+    }
+  }
+
+  private assertNotSuperseded(generation: number): void {
+    if (generation !== this.clientGeneration || this.disconnecting) {
+      throw new Error('LSP client manager shut down during connection');
     }
   }
 

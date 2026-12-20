@@ -188,7 +188,7 @@ export class LspDaemonConnection {
 
   close(): void {
     if (this.closed) return;
-    this.socket.end();
+    this.socket.destroy();
     this.failAll(new LspDaemonUnavailableError('LSP daemon connection closed'));
   }
 
