@@ -51,6 +51,29 @@ function bashBlocks(fragment: string): string[] {
   return out;
 }
 
+describe('scientist prompt: research_exec is the one path outside the sandbox and never writes', () => {
+  const text = read('agents/scientist.md');
+  const section = (tag: string): string => {
+    const start = text.indexOf(`<${tag}>`);
+    expect(start).toBeGreaterThanOrEqual(0);
+    return text.slice(start, text.indexOf(`</${tag}>`, start));
+  };
+
+  test('Role, Failure_Modes_To_Avoid and Final_Checklist name research_exec next to python_repl', () => {
+    for (const tag of ['Role', 'Failure_Modes_To_Avoid', 'Final_Checklist']) {
+      expect(section(tag)).toContain('research_exec');
+    }
+  });
+
+  test('Constraints forbid research_exec code from writing or deleting files', () => {
+    expect(section('Constraints')).toMatch(/research_exec[^\n]*must not write or delete files/);
+  });
+
+  test('the agent description in src/agents/scientist.ts names research_exec', () => {
+    expect(read('src/agents/scientist.ts')).toMatch(/description: '[^']*research_exec[^']*'/);
+  });
+});
+
 describe('git-master agent prompt', () => {
   const text = read('agents/git-master.md');
 

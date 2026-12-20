@@ -16,7 +16,7 @@ import { join } from 'path';
 import { pathToFileURL } from 'url';
 import { promisify } from 'util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { researchRunDir } from '../../lib/research-notebook.js';
+import { executionCell, researchRunDir, type ExecutionRecord } from '../../lib/research-notebook.js';
 import {
   ResearchRunnerTimeoutError,
   executeInResearchRunner,
@@ -250,6 +250,28 @@ describe('research_exec', () => {
     const text = String(readNotebook().cells[0].outputs[0].text);
     expect(text.length).toBeLessThan(1024 * 1024 + 200);
     expect(text).toContain('[truncated');
+  });
+
+  it('stops the interpreter when one reply passes 16 MiB, records an error cell and starts a new interpreter next', async () => {
+    await start('run-1');
+    const pid = pidOf(await exec('import os\nprint(os.getpid())'));
+    const result = await exec("print('x' * (17 * 1024 * 1024))");
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('the interpreter was stopped');
+    expect(readNotebook().cells.at(-1)?.outputs).toEqual([
+      expect.objectContaining({ output_type: 'error', ename: 'ResearchRunnerOutputError' }),
+    ]);
+    const next = await exec('import os\nprint(os.getpid())');
+    expect(next.isError).toBeUndefined();
+    expect(pidOf(next)).not.toBe(pid);
+  });
+
+  it('caps the error message of a failed cell at 1 MiB', async () => {
+    await start('run-1');
+    await exec("raise ValueError('m' * (2 * 1024 * 1024))");
+    const output = readNotebook().cells[0].outputs.at(-1) as { evalue: string };
+    expect(output.evalue.length).toBeLessThan(1024 * 1024 + 200);
+    expect(output.evalue).toContain('[truncated');
   });
 
   it('records an interpreter that exits as an error cell, and starts a new one on the next call', async () => {
@@ -487,5 +509,26 @@ describe('research_complete final report gates', () => {
 
   it('keeps the ledger file where research_ledger writes it', () => {
     expect(researchLedgerPath('run-1').endsWith(join('research', 'runs', 'run-1', 'ledger.json'))).toBe(true);
+  });
+});
+
+describe('executionCell caps', () => {
+  const MIB = 1024 * 1024;
+  const cell = (fields: Partial<ExecutionRecord>) =>
+    executionCell({ source: 'research_exec', code: '', success: true, stdout: '', stderr: '', error: null, ...fields });
+
+  it('caps the stderr kept in the cell metadata at 1 MiB', () => {
+    const omc = cell({ stderr: 'e'.repeat(2 * MIB) }).metadata.omc as { stderr: string };
+    expect(omc.stderr.length).toBeLessThan(MIB + 200);
+    expect(omc.stderr).toContain('[truncated');
+  });
+
+  it('caps the error message and the traceback of a failed cell at 1 MiB', () => {
+    const output = cell({
+      success: false,
+      error: { name: 'ValueError', message: 'm'.repeat(2 * MIB), traceback: 't'.repeat(2 * MIB) },
+    }).outputs.at(-1) as { evalue: string; traceback: string[] };
+    expect(output.evalue.length).toBeLessThan(MIB + 200);
+    expect(output.traceback.join('\n').length).toBeLessThan(MIB + 200);
   });
 });
