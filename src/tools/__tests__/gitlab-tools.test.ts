@@ -565,6 +565,19 @@ describe.skipIf(IS_WINDOWS)('gitlab_write', () => {
     expect(putCalls()).toEqual([]);
   });
 
+  it('finds a discussion on the second page of a merge request with more than 100 discussions', async () => {
+    const firstPage = Array.from({ length: 100 }, (_, i) => ({ id: `00000000${String(i).padStart(8, '0')}` }));
+    setRoutes([
+      ...baseRoutes(),
+      { re: `^projects/${PROJECT}/merge_requests/5/discussions\\?per_page=100(&page=1)?$`, out: json(firstPage) },
+      { re: `^projects/${PROJECT}/merge_requests/5/discussions\\?per_page=100&page=2$`, out: json([{ id: 'abcdef0123456789' }]) },
+      { re: `^projects/${PROJECT}/merge_requests/5/discussions/abcdef0123456789$`, method: 'PUT', out: json({ id: 'abcdef0123456789' }) },
+    ]);
+    const result = await tool.handler({ op: 'mr_discussion_resolve', project: 'g/s/p', iid: 5, discussion_id: 'abcdef01' });
+    expect(result.isError).not.toBe(true);
+    expect(textOf(result)).toContain('discussion abcdef01 resolved');
+  });
+
   it('retries a job with a POST to its retry endpoint and names the new state', async () => {
     setRoutes([{ re: `^projects/${PROJECT}/jobs/9/retry$`, method: 'POST', out: json({ name: 'build', status: 'pending' }) }]);
     const result = await tool.handler({ op: 'job_retry', project: 'g/s/p', job_id: 9 });

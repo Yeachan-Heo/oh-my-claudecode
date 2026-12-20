@@ -36,6 +36,8 @@ function makePaths(): Paths {
   const home = join(dir, 'home');
   const bin = join(dir, 'bin');
   for (const d of [project, home, bin]) mkdirSync(d, { recursive: true });
+  // The hook runs under a PATH that holds the fakes and node only, wherever node is installed.
+  symlinkSync(process.execPath, join(bin, 'node'));
   const audio = join(project, 'a.mp3');
   writeFileSync(audio, Buffer.alloc(4096, 'x'));
   const video = join(project, 'a.mp4');
@@ -76,7 +78,7 @@ function runHook(prompt: string, env: Record<string, string> = {}, cwd = paths.p
     encoding: 'utf8',
     timeout: 30_000,
     env: {
-      PATH: `${paths.bin}:${dirname(process.execPath)}`,
+      PATH: paths.bin,
       HOME: paths.home,
       OMC_MEDIA_UNDERSTANDING: '1',
       // The plugin root as in a real install: the hook takes its state root from the built dist.
@@ -320,11 +322,11 @@ describe('media understanding hook: .omc root', () => {
     return { sub, audio };
   }
 
-  // The hook environment of this file has no git on PATH (the fakes directory and the node directory only). The repository
-  // is then known from its .git entry alone, and the canonical resolver, which asks git, would send the cache to the home
-  // directory.
+  // The hook environment of this file has no git on PATH (the fakes directory and node only). The repository is then known
+  // from its .git entry alone, and the canonical resolver, which asks git, would send the cache to the home directory.
   it('keeps the cache and the contact sheet in the repository .omc when the prompt runs in a subdirectory and git is not on PATH', () => {
     const { sub, audio } = repositorySubdirectoryAudio();
+    expect(spawnSync('git', ['--version'], { env: { PATH: paths.bin }, encoding: 'utf8' }).error?.code).toBe('ENOENT');
     const result = runHook(`przeczytaj ${audio}`, {}, sub);
     expect(contextOf(result.stdout)).toContain('ala ma kota');
     expect(cacheDirs(paths.dir)).toEqual([join(paths.project, '.omc', 'state', 'media-cache')]);
