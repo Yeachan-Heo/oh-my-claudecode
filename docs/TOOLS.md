@@ -1150,6 +1150,9 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `binary` | all `binary_*` tools |
+| `conflict` | `conflict_list`, `conflict_resolve` (opt-in group) |
+| `testreport` | `test_report_import`, `test_report_query` (opt-in group) |
+| `web` | `web_search` (opt-in group) |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 
