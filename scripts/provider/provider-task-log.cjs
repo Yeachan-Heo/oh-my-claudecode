@@ -215,7 +215,7 @@ const findWorkspaceRoot = (startDir, env) => {
   try { current = resolve(startDir); } catch { return null; }
   const home = (() => { try { return resolve(env.HOME || homedir()); } catch { return null; } })();
   let cursor = current;
-  for (let i = 0; i < 64; i++) {
+  while (true) {
     if (home && cursor === home) break;
     if (existsSync(join(cursor, '.omc-workspace'))) return cursor;
     const parent = dirname(cursor);
