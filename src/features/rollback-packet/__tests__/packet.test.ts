@@ -170,6 +170,73 @@ describe("rollback packet create and check", () => {
     });
     expect(codes(checkRollbackPacket(repo, file))).toEqual(["schema_version"]);
   });
+  it("checks the text of fields the schema does not name, so an extra field cannot hide a credential", () => {
+    const { file } = createRollbackPacket(repo, {
+      goalId: "G002-x",
+      commit: short,
+      trigger: "validation_regression",
+      summary: "testy czerwone",
+    });
+    mutate(file, (packet) => {
+      packet.notes = "password: hunter2xyz123";
+    });
+    expect(codes(checkRollbackPacket(repo, file))).toContain("credential_value");
+  });
+
+  it("reports org_marker for an organization marker of the public boundary settings", () => {
+    const { file } = createRollbackPacket(repo, {
+      goalId: "G002-x",
+      commit: short,
+      trigger: "validation_regression",
+      summary: "testy czerwone",
+    });
+    mutate(file, (packet) => {
+      packet.trigger.summary = "release note for Acme Corp";
+    });
+    expect(codes(checkRollbackPacket(repo, file))).toEqual([]);
+    expect(codes(checkRollbackPacket(repo, file, { orgMarkers: ["Acme Corp"], allowedUrls: [] }))).toEqual(["org_marker"]);
+  });
+
+  it("refuses to write a packet whose summary holds a credential, and writes no file", () => {
+    expect(() =>
+      createRollbackPacket(repo, {
+        goalId: "G002-x",
+        commit: short,
+        trigger: "validation_regression",
+        summary: "token: hunter2xyz123",
+      }),
+    ).toThrow(/credential_value/);
+    expect(fs.existsSync(path.join(repo, ".omc", "rollback-packets"))).toBe(false);
+  });
+
+  it("refuses a linkage file with a broken line, and names the line", () => {
+    const { file } = createRollbackPacket(repo, {
+      goalId: "G002-x",
+      trigger: "validation_regression",
+      summary: "testy czerwone",
+    });
+    fs.writeFileSync(path.join(repo, ".omc", "rollback-packets", "linkage.jsonl"), '{"commit":\n');
+    expect(() => checkRollbackPacket(repo, file)).toThrow(/linkage\.jsonl line 1/);
+  });
+
+  it("reports destructive_step_requires_gate and schema_invalid, and keeps a validates link", () => {
+    const { file } = createRollbackPacket(repo, {
+      goalId: "G002-x",
+      commit: short,
+      trigger: "validation_regression",
+      summary: "testy czerwone",
+    });
+    mutate(file, (packet) => {
+      packet.plan[0].destructive = true;
+      packet.plan[0].requires_gate = false;
+    });
+    expect(codes(checkRollbackPacket(repo, file))).toEqual(["destructive_step_requires_gate"]);
+    mutate(file, (packet) => {
+      packet.plan[0].kind = "not_a_kind";
+    });
+    expect(codes(checkRollbackPacket(repo, file))).toContain("schema_invalid");
+    expect(linkCommit(repo, short, "G002-x", "validates")).toMatchObject({ relation: "validates" });
+  });
 });
 
 describe("rollback packet link and show", () => {
@@ -208,7 +275,7 @@ describe("rollback packet command line", () => {
 
       log.mockClear();
       await rollbackPacketCommand().parseAsync(["check", packetId], { from: "user" });
-      expect(log.mock.calls.flat().join("\n")).toContain("ok");
+      expect(log.mock.calls.flat()).toContain(`ok ${packetId}`);
       expect(process.exitCode).toBeUndefined();
 
       await rollbackPacketCommand().parseAsync(["link", "--commit", short, "--goal-id", "G002-x"], { from: "user" });
@@ -219,4 +286,30 @@ describe("rollback packet command line", () => {
       process.exitCode = previousExitCode;
     }
   });
+
+  it("exits 1 with one line per finding, and does not print the matched text", async () => {
+    vi.spyOn(process, "cwd").mockReturnValue(repo);
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const previousExitCode = process.exitCode;
+    try {
+      const { file } = createRollbackPacket(repo, {
+        goalId: "G002-x",
+        commit: short,
+        trigger: "validation_regression",
+        summary: "testy czerwone",
+      });
+      mutate(file, (packet) => {
+        packet.trigger.summary = "token: hunter2xyz123";
+      });
+      log.mockClear();
+      await rollbackPacketCommand().parseAsync(["check", path.basename(file, ".json")], { from: "user" });
+      const output = log.mock.calls.flat().join("\n");
+      expect(process.exitCode).toBe(1);
+      expect(output).toMatch(/^credential_value\s+trigger\.summary\s/m);
+      expect(output).not.toContain("hunter2xyz123");
+    } finally {
+      process.exitCode = previousExitCode;
+    }
+  });
 });
+

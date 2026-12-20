@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { readFileSync } from 'node:fs';
-import { appendFile, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { existsSync, readFileSync } from 'node:fs';
+import { appendFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ultragoalCommand } from '../../../cli/commands/ultragoal.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { createUltragoalPlan, startNextUltragoal } from '../../../ultragoal/artifacts.js';
-import { applyHumanReward, applyRefusal, previewHumanReward, readHumanRewards, RewardError, type RewardInput } from '../reward.js';
+import { applyHumanReward, applyRefusal, parseRewardArgs, previewHumanReward, readHumanRewards, RewardError, type RewardInput } from '../reward.js';
 
 const NO_MARKERS = { orgMarkers: [], allowedUrls: [] };
 
@@ -49,6 +49,20 @@ async function startedGoal(): Promise<{ goalId: string; ts: string }> {
 
 function rewardInput(goalId: string, ts: string, overrides: Partial<RewardInput> = {}): RewardInput {
   return { goalId, target: ts, reward: '4', reason: 'green tests', ...overrides };
+}
+
+// Sets process.stdin.isTTY for one test; the returned function restores it.
+function setStdinIsTTY(value: boolean): () => void {
+  const before = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
+  Object.defineProperty(process.stdin, 'isTTY', { value, configurable: true });
+  return () => {
+    if (before) Object.defineProperty(process.stdin, 'isTTY', before);
+    else delete (process.stdin as { isTTY?: boolean }).isTTY;
+  };
+}
+
+function decisionsPath(): string {
+  return join(cwd, '.omc', 'ultragoal', 'decisions.jsonl');
 }
 
 function decisionRows(): Array<Record<string, unknown>> {
@@ -103,27 +117,103 @@ describe('reward agent boundary', () => {
     expect(applyRefusal({}, true)).toBeNull();
   });
 
-  it('exits 2 from the command and writes no row when apply is run under a child session', async () => {
+  it('exits 2 from the command and writes no row when apply is run under a child session at a terminal', async () => {
     const { goalId, ts } = await startedGoal();
     const preview = await previewHumanReward(cwd, rewardInput(goalId, ts), { settings: NO_MARKERS });
     vi.spyOn(process, 'cwd').mockReturnValue(cwd);
-    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const errors: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((line?: unknown) => { errors.push(String(line)); });
     const previousChild = process.env.CLAUDE_CODE_CHILD_SESSION;
+    const restoreTTY = setStdinIsTTY(true);
     process.env.CLAUDE_CODE_CHILD_SESSION = '1';
     try {
       await ultragoalCommand(['reward', 'apply', '--goal-id', goalId, '--target', ts, '--reward', '4', '--reason', 'green tests', '--preview-id', preview.preview_id]);
     } finally {
+      restoreTTY();
       if (previousChild === undefined) delete process.env.CLAUDE_CODE_CHILD_SESSION;
       else process.env.CLAUDE_CODE_CHILD_SESSION = previousChild;
     }
     expect(process.exitCode).toBe(2);
     process.exitCode = undefined;
-    expect(await readFile(join(cwd, '.omc', 'ultragoal', 'decisions.jsonl'), 'utf-8').catch(() => '')).toBe('');
+    expect(errors.join('\n')).toContain('CLAUDE_CODE_CHILD_SESSION is set');
+    expect(existsSync(decisionsPath())).toBe(false);
+  });
+});
+
+describe('reward apply from a terminal', () => {
+  it('records the row through the command when stdin is a terminal and no child session is set', async () => {
+    const { goalId, ts } = await startedGoal();
+    const preview = await previewHumanReward(cwd, rewardInput(goalId, ts), { settings: NO_MARKERS });
+    vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    const lines: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((line?: unknown) => { lines.push(String(line)); });
+    const previousChild = process.env.CLAUDE_CODE_CHILD_SESSION;
+    delete process.env.CLAUDE_CODE_CHILD_SESSION;
+    const restoreTTY = setStdinIsTTY(true);
+    try {
+      await ultragoalCommand(['reward', 'apply', '--goal-id', goalId, '--target', ts, '--reward', '4', '--reason', 'green tests', '--preview-id', preview.preview_id]);
+    } finally {
+      restoreTTY();
+      if (previousChild !== undefined) process.env.CLAUDE_CODE_CHILD_SESSION = previousChild;
+    }
+    expect(process.exitCode).toBeUndefined();
+    expect(lines).toContain(`ultragoal reward recorded: ${goalId} 4 (decisions.jsonl)`);
+    expect(decisionRows()).toEqual([expect.objectContaining({ decision_kind: 'human_reward', goal_id: goalId, preview_id: preview.preview_id })]);
+  });
+
+  it('exits 1 and writes nothing when apply is given no --preview-id', async () => {
+    const { goalId, ts } = await startedGoal();
+    vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    const errors: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((line?: unknown) => { errors.push(String(line)); });
+    const restoreTTY = setStdinIsTTY(true);
+    try {
+      await ultragoalCommand(['reward', 'apply', '--goal-id', goalId, '--target', ts, '--reward', '4', '--reason', 'green tests']);
+    } finally {
+      restoreTTY();
+    }
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined;
+    expect(errors.join('\n')).toContain('Missing --preview-id');
+    expect(existsSync(decisionsPath())).toBe(false);
+  });
+
+  it('refuses a plan id that is a path', () => {
+    expect(() => parseRewardArgs(['apply', '--plan-id', '../../outside', '--preview-id', 'abc'])).toThrow(/--plan-id/);
+    expect(() => parseRewardArgs(['preview', '--plan-id', 'a/b'])).toThrow(/--plan-id/);
+    expect(parseRewardArgs(['preview', '--plan-id', 'p1']).planId).toBe('p1');
+  });
+});
+
+describe('reward ledger and lock', () => {
+  it('skips a broken ledger line, so the preview still finds the goal start', async () => {
+    const { goalId, ts } = await startedGoal();
+    await appendFile(join(cwd, '.omc', 'ultragoal', 'ledger.jsonl'), '{"event":\n');
+    const preview = await previewHumanReward(cwd, rewardInput(goalId, ts), { settings: NO_MARKERS });
+    expect(preview.goal_id).toBe(goalId);
+  });
+
+  it('refuses apply while the lock file of the decisions file exists, and appends nothing', async () => {
+    const { goalId, ts } = await startedGoal();
+    const preview = await previewHumanReward(cwd, rewardInput(goalId, ts), { settings: NO_MARKERS });
+    await writeFile(`${decisionsPath()}.lock`, '');
+    const refused = await applyHumanReward(cwd, rewardInput(goalId, ts), preview.preview_id, { settings: NO_MARKERS }).catch((error: unknown) => error);
+    expect(refused).toBeInstanceOf(RewardError);
+    expect(existsSync(decisionsPath())).toBe(false);
+    expect(existsSync(`${decisionsPath()}.lock`)).toBe(true);
+  });
+
+  it('removes its lock file after a successful apply', async () => {
+    const { goalId, ts } = await startedGoal();
+    const preview = await previewHumanReward(cwd, rewardInput(goalId, ts), { settings: NO_MARKERS });
+    await applyHumanReward(cwd, rewardInput(goalId, ts), preview.preview_id, { settings: NO_MARKERS });
+    expect(existsSync(`${decisionsPath()}.lock`)).toBe(false);
+    expect(decisionRows()).toHaveLength(1);
   });
 });
 
 describe('reward status line', () => {
-  it('lists the reward next to its goal in omc ultragoal status', async () => {
+  it('lists the reward in the text output of omc ultragoal status', async () => {
     const { goalId, ts } = await startedGoal();
     const preview = await previewHumanReward(cwd, rewardInput(goalId, ts), { settings: NO_MARKERS });
     await applyHumanReward(cwd, rewardInput(goalId, ts), preview.preview_id, { settings: NO_MARKERS });
