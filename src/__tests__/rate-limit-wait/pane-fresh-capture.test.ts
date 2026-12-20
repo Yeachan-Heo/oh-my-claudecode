@@ -167,7 +167,8 @@ describe('pane-fresh-capture', () => {
 
     it('still updates the stored position even when stale', () => {
       withStateFile({ [PANE_ID]: 100 });
-      vi.mocked(tmuxExec).mockReturnValueOnce('100\n');
+      // Capture must succeed here: a failed capture keeps the saved state (see the failed-capture test).
+      vi.mocked(tmuxExec).mockReturnValueOnce('100\n').mockReturnValueOnce('screen\n');
 
       getNewPaneTail(PANE_ID, STATE_DIR, 15);
 
