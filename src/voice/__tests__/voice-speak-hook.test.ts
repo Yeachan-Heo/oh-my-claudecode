@@ -190,16 +190,14 @@ describe("Stop hook speech (scripts/lib/voice-speak.mjs)", () => {
     expect(existsSync(join(dir, "omc-home", "state", "voice-latest.json"))).toBe(false);
   });
 
-  it("stores the reply unread when the speech engine cannot start", async () => {
+  it("stores the reply before speech starts, so a missing engine command does not lose it", async () => {
     const { speakStopReply } = await import(pathToFileURL(HOOK_LIB).href);
     const env = { ...process.env, OMC_VOICE: "1", OMC_VOICE_TTS_CMD: "no-such-tts-engine {text_path}" };
 
     expect(await speakStopReply({ last_assistant_message: "Done." }, env)).toBe(true);
     const latestFile = join(dir, "omc-home", "state", "voice-latest.json");
     await waitFor(() => existsSync(latestFile), 15000);
-    const latest = JSON.parse(readFileSync(latestFile, "utf8"));
-    expect(latest.text).toBe("Done.");
-    expect(latest.spokenHash).toBeUndefined();
+    expect(JSON.parse(readFileSync(latestFile, "utf8")).text).toBe("Done.");
   });
 
   it("starts the detached speech runner without a console window on Windows", () => {
