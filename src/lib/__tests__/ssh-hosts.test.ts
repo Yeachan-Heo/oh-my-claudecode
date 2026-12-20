@@ -81,6 +81,13 @@ describe('validateSshHostEntry', () => {
     const result = validateSshHostEntry({ name: 'prod', host: 'example.com', extra: 'ignored' });
     expect(result).toEqual({ ok: true, entry: { name: 'prod', host: 'example.com' } });
   });
+
+  it('rejects a key path containing OpenSSH % expansion syntax', () => {
+    const percentKey = join(root, 'id%foo');
+    writeFileSync(percentKey, 'key');
+    const result = validateSshHostEntry({ name: 'prod', host: 'example.com', key: percentKey });
+    expect(result).toEqual({ ok: false, reason: 'key path must not contain "%"' });
+  });
 });
 
 describe('loadSshHosts', () => {
@@ -201,6 +208,39 @@ describe('loadSshHosts', () => {
     } finally {
       if (savedHome === undefined) delete process.env.OMC_HOME;
       else process.env.OMC_HOME = savedHome;
+    }
+  });
+
+  it('reads a project file from a non-git directory with a non-sensitive workspace marker', () => {
+    const workspace = join(root, 'workspace');
+    const decoyTemp = join(root, 'decoy-tmp');
+    mkdirSync(join(workspace, '.omc'), { recursive: true });
+    mkdirSync(decoyTemp, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), '{}');
+    writeFileSync(
+      join(workspace, '.omc', 'ssh-hosts.json'),
+      JSON.stringify([{ name: 'workspace', host: 'workspace.example.com' }]),
+    );
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    const savedTemp = process.env.TMPDIR;
+    const savedTempWin = process.env.TEMP;
+    const savedTmpWin = process.env.TMP;
+    delete process.env.OMC_STATE_DIR;
+    process.env.TMPDIR = decoyTemp;
+    process.env.TEMP = decoyTemp;
+    process.env.TMP = decoyTemp;
+    process.chdir(workspace);
+    try {
+      expect(loadSshHosts()).toEqual([{ name: 'workspace', host: 'workspace.example.com', scope: 'project' }]);
+    } finally {
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+      if (savedTemp === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = savedTemp;
+      if (savedTempWin === undefined) delete process.env.TEMP;
+      else process.env.TEMP = savedTempWin;
+      if (savedTmpWin === undefined) delete process.env.TMP;
+      else process.env.TMP = savedTmpWin;
     }
   });
 

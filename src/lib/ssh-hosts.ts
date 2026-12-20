@@ -58,6 +58,7 @@ const sshHostEntrySchema = z.object(
     key: z
       .string({ required_error: KEY_MESSAGE, invalid_type_error: KEY_MESSAGE })
       .refine((value) => isAbsolute(value) && isKeyFile(value), KEY_MESSAGE)
+      .refine((value) => !value.includes('%'), 'key path must not contain "%"')
       .optional(),
   },
   { required_error: 'the entry is not an object', invalid_type_error: 'the entry is not an object' },
