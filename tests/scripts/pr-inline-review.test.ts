@@ -1,0 +1,311 @@
+// Tests of skills/interrogate/scripts/pr-inline-review.mjs: the inline review payload built from interrogate findings,
+// the outbound gate, the fingerprint de-duplication and the publication switch. `gh` and the scanner are injected, so no
+// request leaves the test process; the gh stub records every call and the payload of every write.
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  fingerprint,
+  globMatches,
+  loadScanConfig,
+  parseLocation,
+  runInlineReview,
+  scanText,
+  skipPatterns,
+} from '../../skills/interrogate/scripts/pr-inline-review.mjs';
+
+const SHA = '0123456789abcdef0123456789abcdef01234567';
+const ENABLED = { OMC_PR_INLINE_PUBLISH: '1' };
+
+// The new side of src/a.ts holds lines 8 to 17; lines 10 to 14 are added. src/gen/x.ts is a new file.
+const PATCH = [
+  'diff --git a/src/a.ts b/src/a.ts',
+  'index 1111111..2222222 100644',
+  '--- a/src/a.ts',
+  '+++ b/src/a.ts',
+  '@@ -8,5 +8,10 @@ export function a() {',
+  ' l8',
+  ' l9',
+  '+l10',
+  '+l11',
+  '+l12',
+  '+l13',
+  '+l14',
+  ' l15',
+  ' l16',
+  ' l17',
+  'diff --git a/src/gen/x.ts b/src/gen/x.ts',
+  'new file mode 100644',
+  '--- /dev/null',
+  '+++ b/src/gen/x.ts',
+  '@@ -0,0 +1,3 @@',
+  '+g1',
+  '+g2',
+  '+g3',
+  '',
+].join('\n');
+
+const BLOCKER = {
+  severity: 'blocker',
+  claim: 'Crash on empty input',
+  location: 'src/a.ts:12',
+  command: 'npm test -- a',
+  actualOutput: 'throws',
+  expectedOutput: 'returns []',
+  intendedBehavior: 'empty input is valid',
+  reviewers: ['claude', 'codex'],
+};
+const OFF_DIFF = { severity: 'major', claim: 'Off-diff problem', location: 'src/a.ts:40', reviewers: ['gemini'] };
+const GENERATED = { severity: 'minor', claim: 'Generated file issue', location: 'src/gen/x.ts:3' };
+const NO_LINE = { severity: 'minor', claim: 'Description only problem', location: 'opis bez linii' };
+
+type Call = string[];
+
+interface Harness {
+  dir: string;
+  calls: Call[];
+  posted: Record<string, unknown>[];
+  gh: (args: Call) => string;
+}
+
+function setup(options: {
+  findings: unknown[];
+  comments?: unknown[];
+  reviews?: unknown[];
+  failPost?: boolean;
+}): Harness {
+  const dir = mkdtempSync(join(tmpdir(), 'pr-inline-review-'));
+  writeFileSync(join(dir, 'findings.json'), JSON.stringify({ verdict: 'block', findings: options.findings }));
+  writeFileSync(join(dir, 'REVIEW.md'), '# Review\n\n## Skip\n\n- src/gen/\n');
+  const harness: Harness = {
+    dir,
+    calls: [],
+    posted: [],
+    gh: (args: Call): string => {
+      harness.calls.push(args);
+      if (args[0] === 'pr' && args[1] === 'diff') return PATCH;
+      if (args[0] === 'pr' && args[1] === 'view') return JSON.stringify({ headRefOid: SHA });
+      if (args.includes('--method')) {
+        if (options.failPost === true) throw new Error('connection reset');
+        const file = args[args.indexOf('--input') + 1];
+        harness.posted.push(JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>);
+        return '{}';
+      }
+      const endpoint = args.find((arg) => arg.includes('/pulls/7/')) ?? '';
+      const rows = endpoint.endsWith('/comments') ? options.comments ?? [] : options.reviews ?? [];
+      return rows.map((row) => JSON.stringify(row)).join('\n');
+    },
+  };
+  return harness;
+}
+
+function run(harness: Harness, argv: string[], options: { env?: Record<string, string>; scan?: typeof scanText } = {}) {
+  const out: string[] = [];
+  const err: string[] = [];
+  return runInlineReview(
+    [join(harness.dir, 'findings.json'), '--pr', '7', '--repo', 'o/r', ...argv],
+    {
+      cwd: harness.dir,
+      env: options.env ?? {},
+      gh: harness.gh,
+      scanText: options.scan ?? (() => []),
+      loadConfig: () => ({ orgMarkers: [], allowPrivateDocUrls: [], privatePaths: [] }),
+      out: (text: string) => out.push(text),
+      err: (text: string) => err.push(text),
+    },
+  ).then((code) => ({ code, stdout: out.join(''), stderr: err.join('') }));
+}
+
+const dirs: string[] = [];
+beforeEach(() => {
+  dirs.length = 0;
+});
+afterEach(() => {
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+});
+
+function track(harness: Harness): Harness {
+  dirs.push(harness.dir);
+  return harness;
+}
+
+function writes(harness: Harness): Call[] {
+  return harness.calls.filter((call) => call.includes('--method'));
+}
+
+describe('pr-inline-review: payload in trial mode', () => {
+  it('posts nothing: an in-diff finding is an inline comment, the rest go to the summary with a reason', async () => {
+    const harness = track(setup({ findings: [BLOCKER, OFF_DIFF, GENERATED, NO_LINE] }));
+    const result = await run(harness, []);
+    expect(result.code, result.stderr).toBe(0);
+    expect(writes(harness)).toEqual([]);
+
+    const report = JSON.parse(result.stdout) as {
+      mode: string;
+      new: number;
+      persistent: number;
+      payload: { event: string; commit_id: string; body: string; comments: Record<string, unknown>[] };
+    };
+    expect(report.mode).toBe('trial');
+    expect(report.payload.event).toBe('COMMENT');
+    expect(report.payload.commit_id).toBe(SHA);
+    expect(report.payload.comments).toHaveLength(1);
+    expect(report.payload.comments[0]).toMatchObject({ path: 'src/a.ts', line: 12, side: 'RIGHT' });
+    expect(String(report.payload.comments[0].body)).toMatch(/<!-- omc-interrogate:[0-9a-f]{16} -->/);
+    expect(report.payload.body).toContain('src/a.ts:40');
+    expect(report.payload.body).toContain('outside the diff');
+    expect(report.payload.body).toContain('no line');
+    expect(JSON.stringify(report.payload)).not.toContain('src/gen/x.ts');
+    expect(report.new).toBe(3);
+    expect(report.persistent).toBe(0);
+  });
+
+  it('a gate hit stops the trial with exit 1 and prints no payload', async () => {
+    const harness = track(setup({ findings: [{ ...BLOCKER, claim: 'token ghp_leaked' }] }));
+    const result = await run(harness, [], {
+      scan: (text: string) => (text.includes('ghp_') ? [{ category: 'credential', line: 1, reason: 'x' }] : []),
+    });
+    expect(result.code).toBe(1);
+    expect(result.stdout).not.toContain('ghp_');
+    expect(result.stderr).toContain('credential');
+  });
+});
+
+describe('pr-inline-review: publication switch', () => {
+  it('--post without OMC_PR_INLINE_PUBLISH=1 exits 2 and calls no gh at all', async () => {
+    const harness = track(setup({ findings: [BLOCKER] }));
+    const result = await run(harness, ['--post'], { env: { OMC_PR_INLINE_PUBLISH: '0' } });
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('publication disabled');
+    expect(harness.calls).toEqual([]);
+  });
+
+  it('with the switch on, --post sends one review to pulls/N/reviews', async () => {
+    const harness = track(setup({ findings: [BLOCKER] }));
+    const result = await run(harness, ['--post'], { env: ENABLED });
+    expect(result.code, result.stderr).toBe(0);
+    expect(writes(harness)).toHaveLength(1);
+    expect(writes(harness)[0].join(' ')).toContain('repos/o/r/pulls/7/reviews');
+    expect(harness.posted).toHaveLength(1);
+    expect(harness.posted[0]).toMatchObject({ event: 'COMMENT', commit_id: SHA });
+    expect(harness.posted[0].comments).toHaveLength(1);
+  });
+});
+
+describe('pr-inline-review: outbound gate', () => {
+  it('a credential hit exits 1, nothing is written, and the value is not echoed', async () => {
+    const harness = track(setup({ findings: [{ ...BLOCKER, claim: 'token ghp_leaked' }] }));
+    const result = await run(harness, ['--post'], {
+      env: ENABLED,
+      scan: (text: string) => (text.includes('ghp_') ? [{ category: 'credential', line: 1, reason: 'x' }] : []),
+    });
+    expect(result.code).toBe(1);
+    expect(writes(harness)).toEqual([]);
+    expect(result.stderr).not.toContain('ghp_');
+  });
+
+  it('a scanner that throws fails closed: exit 1, nothing is written', async () => {
+    const harness = track(setup({ findings: [BLOCKER] }));
+    const result = await run(harness, ['--post'], {
+      env: ENABLED,
+      scan: () => {
+        throw new Error('scanner broke');
+      },
+    });
+    expect(result.code).toBe(1);
+    expect(writes(harness)).toEqual([]);
+  });
+
+  it('a claim with a 40-character commit SHA and no hit goes through', async () => {
+    const claim = `Commit ${SHA} changes the parser`;
+    const harness = track(setup({ findings: [{ ...BLOCKER, claim }] }));
+    const result = await run(harness, ['--post'], { env: ENABLED, scan: () => [] });
+    expect(result.code, result.stderr).toBe(0);
+    expect(harness.posted).toHaveLength(1);
+  });
+
+  it('the default scanner blocks a provider token and passes a commit SHA', () => {
+    const config = { orgMarkers: [], allowPrivateDocUrls: [], privatePaths: [] };
+    expect(scanText(`token ghp_${'A'.repeat(36)}`, config).length).toBeGreaterThan(0);
+    expect(scanText(`commit ${SHA}`, config)).toEqual([]);
+  });
+
+  it('loadScanConfig reads the rules from the Claude config directory, not from the project', () => {
+    const configDir = mkdtempSync(join(tmpdir(), 'pr-inline-config-'));
+    dirs.push(configDir);
+    const previous = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = configDir;
+    try {
+      writeFileSync(join(configDir, '.omc-config.json'), JSON.stringify({ publicBoundary: { orgMarkers: ['Acme-Internal'] } }));
+      expect(loadScanConfig({ cwd: configDir }).orgMarkers).toEqual(['Acme-Internal']);
+    } finally {
+      if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = previous;
+    }
+  });
+});
+
+describe('pr-inline-review: de-duplication', () => {
+  it('a finding whose fingerprint is already on the PR is persistent and nothing is written', async () => {
+    const existing = {
+      body: `still there\n<!-- omc-interrogate:${fingerprint('src/a.ts', BLOCKER.claim)} -->`,
+      path: 'src/a.ts',
+    };
+    const harness = track(setup({ findings: [BLOCKER], comments: [existing] }));
+    const result = await run(harness, ['--post'], { env: ENABLED });
+    expect(result.code, result.stderr).toBe(0);
+    const report = JSON.parse(result.stdout) as { persistent: number; new: number };
+    expect(report).toMatchObject({ persistent: 1, new: 0 });
+    expect(writes(harness)).toEqual([]);
+  });
+
+  it('a summary item already on the PR (marker in an earlier review body) is not repeated', async () => {
+    const review = { body: `<!-- omc-interrogate:${fingerprint('opis bez linii', NO_LINE.claim)} -->` };
+    const harness = track(setup({ findings: [NO_LINE], reviews: [review] }));
+    const result = await run(harness, [], {});
+    expect(JSON.parse(result.stdout)).toMatchObject({ persistent: 1, new: 0 });
+  });
+});
+
+describe('pr-inline-review: failed write', () => {
+  it('a failed write reports an unknown write state and is not retried', async () => {
+    const harness = track(setup({ findings: [BLOCKER], failPost: true }));
+    const result = await run(harness, ['--post'], { env: ENABLED });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('write state unknown');
+    expect(writes(harness)).toHaveLength(1);
+  });
+});
+
+describe('pr-inline-review: helpers', () => {
+  it('parses single lines and ranges; anything else has no line', () => {
+    expect(parseLocation('src/a.ts:12')).toEqual({ path: 'src/a.ts', start: 12, end: undefined });
+    expect(parseLocation('src/a.ts:10-14')).toEqual({ path: 'src/a.ts', start: 10, end: 14 });
+    expect(parseLocation('opis bez linii')).toBeNull();
+    expect(parseLocation('src/a.ts:14-10')).toBeNull();
+  });
+
+  it('a skip glob: * crosses slashes, ? is one character, [abc] is a class, a trailing slash holds descendants', () => {
+    expect(globMatches('*.lock', 'a/b/c.lock')).toBe(true);
+    expect(globMatches('docs/?.md', 'docs/a.md')).toBe(true);
+    expect(globMatches('docs/?.md', 'docs/ab.md')).toBe(false);
+    expect(globMatches('[ab].ts', 'a.ts')).toBe(true);
+    expect(globMatches('[ab].ts', 'c.ts')).toBe(false);
+    expect(globMatches('src/gen/', 'src/gen/x.ts')).toBe(true);
+    expect(globMatches('src/gen/', 'src/generated.ts')).toBe(false);
+  });
+
+  it('reads the Skip section up to the next heading, dropping bullets and quotes', () => {
+    const text = "# R\n\n## Skip\n\n- 'src/gen/'\n\"*.lock\"\n\n## Other\n- ignored/\n";
+    expect(skipPatterns(text)).toEqual(['src/gen/', '*.lock']);
+    expect(skipPatterns('# no section\n')).toEqual([]);
+  });
+
+  it('the fingerprint is 16 hex characters and ignores case and whitespace, not the path', () => {
+    const base = fingerprint('src/a.ts', 'Crash on empty input');
+    expect(base).toMatch(/^[0-9a-f]{16}$/);
+    expect(fingerprint('src/a.ts', '  crash   ON empty\ninput ')).toBe(base);
+    expect(fingerprint('src/b.ts', 'Crash on empty input')).not.toBe(base);
+  });
+});
