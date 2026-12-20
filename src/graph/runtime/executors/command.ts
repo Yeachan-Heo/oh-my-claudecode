@@ -47,7 +47,8 @@ const REMOVE_TIMEOUT_MS = 30_000;
 // Graph run signal cleanup. Active only when OMC_GRAPH_SIGNAL_CLEANUP is exactly "1";
 // any other value keeps the upstream behavior (no handlers, no AbortSignal, no child tracking).
 const graphSignalState = { interrupted: false };
-const graphActiveChildren = new Set<ChildProcess>();
+// Each target child carries the call that removes its container or pod, so an interrupt removes it too.
+const graphActiveChildren = new Map<ChildProcess, (() => Promise<void>) | undefined>();
 
 function graphSignalCleanupEnabled(): boolean {
   return process.env.OMC_GRAPH_SIGNAL_CLEANUP === "1";
@@ -77,30 +78,35 @@ export function installGraphSignalCleanup(): AbortSignal | undefined {
       process.exit(exitCode);
     }
     let open = children.length;
-    const hardDeadline = setTimeout(() => process.exit(exitCode), KILL_ESCALATION_MS * 2);
-    for (const child of children) {
+    const removalWindow = children.some(([, removeRemnants]) => removeRemnants !== undefined) ? REMOVE_TIMEOUT_MS : 0;
+    const hardDeadline = setTimeout(() => process.exit(exitCode), KILL_ESCALATION_MS * 2 + removalWindow);
+    for (const [child, removeRemnants] of children) {
       terminateProcessTree(child, "SIGTERM");
       const escalation = setTimeout(() => terminateProcessTree(child, "SIGKILL"), KILL_ESCALATION_MS);
+      // A stopped client leaves its container or pod behind. The removal starts now and is bounded by REMOVE_TIMEOUT_MS.
+      const remnantsRemoved = removeRemnants?.() ?? Promise.resolve();
       child.once("close", () => {
-        // The shell closing does not prove that its descendants stopped: one that ignores SIGTERM
-        // and has closed or ignored stdio outlives it. Count the child as done only when its whole
-        // process group is gone; the escalation timer sends SIGKILL to what is left.
-        const settleWhenGroupIsGone = (): boolean => {
-          if (!processGroupExists(child)) {
-            clearTimeout(escalation);
-            open -= 1;
-            if (open === 0) {
-              clearTimeout(hardDeadline);
-              process.exit(exitCode);
+        void remnantsRemoved.then(() => {
+          // The shell closing does not prove that its descendants stopped: one that ignores SIGTERM
+          // and has closed or ignored stdio outlives it. Count the child as done only when its whole
+          // process group is gone; the escalation timer sends SIGKILL to what is left.
+          const settleWhenGroupIsGone = (): boolean => {
+            if (!processGroupExists(child)) {
+              clearTimeout(escalation);
+              open -= 1;
+              if (open === 0) {
+                clearTimeout(hardDeadline);
+                process.exit(exitCode);
+              }
+              return true;
             }
-            return true;
-          }
-          return false;
-        };
-        if (settleWhenGroupIsGone()) return;
-        const poll = setInterval(() => {
-          if (settleWhenGroupIsGone()) clearInterval(poll);
-        }, GROUP_POLL_MS);
+            return false;
+          };
+          if (settleWhenGroupIsGone()) return;
+          const poll = setInterval(() => {
+            if (settleWhenGroupIsGone()) clearInterval(poll);
+          }, GROUP_POLL_MS);
+        });
       });
     }
   };
@@ -262,7 +268,7 @@ function runCommandProcess(
 
     // Tracked for the signal cleanup; a no-op while OMC_GRAPH_SIGNAL_CLEANUP is off.
     if (graphSignalCleanupEnabled()) {
-      graphActiveChildren.add(child);
+      graphActiveChildren.set(child, launch.removeRemnants);
     }
     let settled = false;
     let timedOut = false;
@@ -355,8 +361,32 @@ function runShellCommand(
 }
 
 /**
- * Runs a command node on a container or Kubernetes target. The forwarded variables are the GRAPH_*
- * ones of the local command environment; a launch that cannot be built is an infra error.
+ * Settings the container client needs to reach its daemon or cluster (kubeconfig, docker host and
+ * credentials, the podman runtime directory). Only the client gets them: a container never does.
+ */
+const TARGET_CLIENT_ENV_ALLOWLIST = [
+  "KUBECONFIG",
+  "DOCKER_HOST",
+  "DOCKER_CONFIG",
+  "DOCKER_CONTEXT",
+  "DOCKER_TLS_VERIFY",
+  "DOCKER_CERT_PATH",
+  "XDG_RUNTIME_DIR",
+] as const;
+
+function targetClientEnv(): NodeJS.ProcessEnv {
+  const client: NodeJS.ProcessEnv = {};
+  for (const key of TARGET_CLIENT_ENV_ALLOWLIST) {
+    const value = process.env[key];
+    if (value !== undefined) client[key] = value;
+  }
+  return client;
+}
+
+/**
+ * Runs a command node on a container or Kubernetes target. The client gets the GRAPH_* variables and the
+ * target client settings; a container gets only the names of the GRAPH_* variables, a pod only the
+ * idempotency key. A launch that cannot be built is an infra error.
  */
 function runTargetCommand(
   target: ResolvedGraphTarget,
@@ -367,11 +397,17 @@ function runTargetCommand(
   idempotencyKey?: string,
 ): Promise<CommandRunResult> {
   const commandEnv = buildCommandEnv(idempotencyKey);
-  const env = childEnv(commandEnv);
+  const env = childEnv({ ...commandEnv, ...targetClientEnv() });
   const envNames = Object.keys(commandEnv).filter((key) => key.startsWith("GRAPH_"));
   let launch: TargetCommandLaunch;
   try {
-    launch = graphTargetCommandLaunch(target, { runId, nodeId: node.id, command: node.command, envNames });
+    launch = graphTargetCommandLaunch(target, {
+      runId,
+      nodeId: node.id,
+      command: node.command,
+      envNames,
+      ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+    });
   } catch (error) {
     return Promise.resolve({ timed_out: false, exit_code: null, infra_error: describeError(error) });
   }

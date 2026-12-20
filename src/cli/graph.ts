@@ -367,7 +367,7 @@ export function graphCommand(): Command {
     )
     .option(
       '--target <name>',
-      'Run command nodes on a named graph target at the committed revision (requires OMC_GRAPH_TARGETS=1)',
+      'Run command nodes on a named graph target at the committed revision, as a git archive (requires OMC_GRAPH_TARGETS=1)',
     )
     .addHelpText(
       'after',

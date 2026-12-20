@@ -140,9 +140,15 @@ export interface ResolvedGraphTarget {
   readonly target: GraphTarget;
   /** Full commit id of the committed HEAD that the run executes. */
   readonly revision: string;
-  /** Run-local extraction of the revision: container nodes mount it, the agent SDK reads it. */
+  /**
+   * Run-local extraction of the revision: container nodes mount it read-write and the agent SDK reads it.
+   * Files that a node writes stay there, so later nodes and resumed attempts see them.
+   */
   readonly workspace: string;
-  /** `git archive` of the revision: extracted into the workspace, streamed to kubectl. */
+  /**
+   * `git archive` of the revision: extracted into the workspace, streamed to kubectl. It is not a checkout:
+   * files marked export-ignore are absent, export-subst is expanded, submodule directories are empty and there is no .git.
+   */
   readonly archive: string;
 }
 
@@ -206,13 +212,15 @@ function writeTargetRecord(runDir: RunDirHandle, record: TargetRecord): void {
   });
 }
 
-/** Replaces the run workspace with the extraction of `revision`: `git archive` written, then unpacked. */
-function materializeRevision(repoDir: string, revision: string, runDirPath: string): void {
-  const workspace = join(runDirPath, "workspace");
-  const archive = join(runDirPath, "source.tar");
+/** Writes the `git archive` of `revision` to the run's source.tar; kubernetes targets stream this file. */
+function writeRevisionArchive(repoDir: string, revision: string, archive: string): void {
+  gitOutput(repoDir, ["archive", "--format=tar", `--output=${archive}`, revision]);
+}
+
+/** Replaces the run workspace with the unpacked run archive. */
+function extractRevisionArchive(archive: string, workspace: string): void {
   rmSync(workspace, { recursive: true, force: true });
   mkdirSync(workspace, { recursive: true });
-  gitOutput(repoDir, ["archive", "--format=tar", `--output=${archive}`, revision]);
   try {
     execFileSync("tar", ["-x", "--no-same-owner", "-f", archive, "-C", workspace], {
       windowsHide: true,
@@ -221,6 +229,36 @@ function materializeRevision(repoDir: string, revision: string, runDirPath: stri
     });
   } catch (error) {
     throw new GraphTargetError(`cannot extract the revision: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/** Repo-relative path with `/` separators; undefined for the repo root itself and for paths outside the repo. */
+function repoRelativePath(repoDir: string, path: string): string | undefined {
+  const rel = relative(repoDir, resolve(path));
+  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined;
+  return rel.split(sep).join("/");
+}
+
+/** A `git status --porcelain -z` entry that is an untracked path under one of the runtime-state roots. */
+function isRuntimeStateEntry(entry: string, stateRoots: readonly string[]): boolean {
+  if (!entry.startsWith("?? ")) return false;
+  const path = entry.slice(3);
+  return stateRoots.some((root) => path === root || path.startsWith(`${root}/`));
+}
+
+/**
+ * Refuses a first start on a working tree with changes. Runtime state is not a change: the run
+ * directories of this repo's own runs (default .omc/graph-runs) and the target registry are left out
+ * when they are untracked. Only untracked entries are left out, so an edited tracked file stays dirty
+ * even inside the runs root.
+ */
+function assertCleanTree(repoDir: string, runsRoot: string, registryPath: string): void {
+  const stateRoots = [repoRelativePath(repoDir, runsRoot), repoRelativePath(repoDir, registryPath)].filter(
+    (root): root is string => root !== undefined,
+  );
+  const entries = gitOutput(repoDir, ["status", "--porcelain", "-z", "--untracked-files=all"]).split("\0");
+  if (entries.some((entry) => entry !== "" && !isRuntimeStateEntry(entry, stateRoots))) {
+    throw new GraphTargetError("working tree has uncommitted changes: commit them or use the local target");
   }
 }
 
@@ -276,21 +314,15 @@ export function prepareGraphTarget(options: PrepareGraphTargetOptions): Resolved
     );
   }
 
-  // The run directories of this repo's own runs (default .omc/graph-runs) are runtime state, not user changes.
-  // A runs root outside the repo, or the repo root itself, is not excluded, so the check stays as strict as before.
-  const runsRelative = relative(repoDir, runsRoot);
-  const excludeRuns =
-    runsRelative !== "" && runsRelative !== ".." && !runsRelative.startsWith(`..${sep}`) && !isAbsolute(runsRelative);
-  const statusArgs = ["status", "--porcelain", "--untracked-files=normal"];
-  if (excludeRuns) statusArgs.push("--", `:(exclude,literal)${runsRelative}`);
-  if (gitOutput(repoDir, statusArgs).trim() !== "") {
-    throw new GraphTargetError("working tree has uncommitted changes: commit them or use the local target");
-  }
   if (stored !== undefined) {
-    if (!existsSync(workspace)) materializeRevision(repoDir, revision, runDir.path);
+    // A resumed run executes its own extraction and never reads the working copy, so it has no clean-tree check.
+    if (!existsSync(archive)) writeRevisionArchive(repoDir, revision, archive);
+    if (!existsSync(workspace)) extractRevisionArchive(archive, workspace);
     return resolved;
   }
-  materializeRevision(repoDir, revision, runDir.path);
+  assertCleanTree(repoDir, runsRoot, options.registryPath);
+  writeRevisionArchive(repoDir, revision, archive);
+  extractRevisionArchive(archive, workspace);
   writeTargetRecord(runDir, { name: targetName, target, revision });
   return resolved;
 }
@@ -323,8 +355,13 @@ export interface TargetCommandOptions {
   readonly runId: string;
   readonly nodeId: string;
   readonly command: string;
-  /** Environment variable names forwarded into a container with `-e NAME`; values never enter argv. */
+  /** Environment variable names forwarded into a container with `-e NAME`; values never enter argv. Containers only. */
   readonly envNames: readonly string[];
+  /**
+   * Idempotency key of an idempotent node. A pod gets it as GRAPH_IDEMPOTENCY_KEY through `--env`, the one
+   * GRAPH_* value that goes into argv: it is a derived identifier, not a secret. Other GRAPH_* values are not forwarded to pods.
+   */
+  readonly idempotencyKey?: string;
 }
 
 /** Builds the launch of one `command` node on a container or Kubernetes target. */
@@ -336,6 +373,7 @@ export function graphTargetCommandLaunch(
   const spec = target.target;
   if (spec.kind === "kubernetes") {
     const scope = ["--context", spec.context, "-n", spec.namespace];
+    const keyArgs = options.idempotencyKey === undefined ? [] : [`--env=GRAPH_IDEMPOTENCY_KEY=${options.idempotencyKey}`];
     return {
       binary: "kubectl",
       argv: [
@@ -346,6 +384,7 @@ export function graphTargetCommandLaunch(
         "-i",
         "--restart=Never",
         `--image=${spec.image}`,
+        ...keyArgs,
         "--command",
         "--",
         "sh",
