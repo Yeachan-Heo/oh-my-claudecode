@@ -15,6 +15,7 @@ import {
   mkdtempSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -109,7 +110,8 @@ function ensureMirroredPath(
 
     const sourceStat = statSync(sourcePath);
     if (sourceStat.isDirectory()) {
-      cpSync(sourcePath, targetPath, { recursive: true, dereference: true });
+      // Resolve only the root: nested symlinks stay links, so a cycle cannot recurse.
+      cpSync(realpathSync(sourcePath), targetPath, { recursive: true });
       return;
     }
     copyFileSync(sourcePath, targetPath);
@@ -406,10 +408,6 @@ function refreshRuntimeClaudeJson(
   const sourceMcpServers = mcpServersSourceJson?.mcpServers;
   if (isJsonObject(sourceMcpServers)) {
     runtimeClaudeJson.mcpServers = sourceMcpServers;
-    changed = true;
-  } else if (mcpServersSourceJson && hasOwn(runtimeClaudeJson, 'mcpServers')) {
-    // The source no longer defines mcpServers, so the runtime copy must not keep them.
-    delete runtimeClaudeJson.mcpServers;
     changed = true;
   }
 
