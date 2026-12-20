@@ -7,16 +7,18 @@ import { fileURLToPath } from 'url';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 
 export const ASK_USAGE = [
-  'Usage: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> <question or task>',
-  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> -p "<prompt>"',
-  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --print "<prompt>"',
-  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --prompt "<prompt>"',
-  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --agent-prompt <role> "<prompt>"',
-  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --agent-prompt=<role> --prompt "<prompt>"',
+  'Usage: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|throng> <question or task>',
+  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|throng> -p "<prompt>"',
+  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|throng> --print "<prompt>"',
+  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|throng> --prompt "<prompt>"',
+  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|throng> --agent-prompt <role> "<prompt>"',
+  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|throng> --agent-prompt=<role> --prompt "<prompt>"',
+  'omc ask throng --via-mise downloads and runs GitHub release 0.5.20 through mise. Omit --via-mise to use an installed CLI.',
+  'Throng runs in plan mode. Use a trusted checkout since repository settings can override the model provider.',
   'Agent roles analyst, architect, code-reviewer, critic, document-specialist, explore and security-reviewer run read-only by default on claude, codex and gemini; --allow-write gives write access.',
 ].join('\n');
 
-const ASK_PROVIDERS = ['claude', 'codex', 'gemini', 'antigravity', 'grok', 'cursor', 'muse'] as const;
+const ASK_PROVIDERS = ['claude', 'codex', 'gemini', 'antigravity', 'grok', 'cursor', 'muse', 'throng'] as const;
 export type AskProvider = (typeof ASK_PROVIDERS)[number];
 const ASK_PROVIDER_SET = new Set<string>(ASK_PROVIDERS);
 
@@ -44,6 +46,7 @@ export interface ParsedAskArgs {
   prompt: string;
   agentPromptRole?: string;
   readOnly?: boolean;
+  viaMise?: boolean;
 }
 
 function askUsageError(reason: string): Error {
@@ -148,10 +151,15 @@ export function parseAskArgs(args: readonly string[]): ParsedAskArgs {
   let agentPromptRole: string | undefined;
   let explicitReadOnly = false;
   let allowWrite = false;
+  let viaMise = false;
   let prompt = '';
 
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i];
+    if (token === '--via-mise' && provider === 'throng' && !prompt) {
+      viaMise = true;
+      continue;
+    }
     if (token === ASK_READ_ONLY_FLAG) {
       explicitReadOnly = true;
       continue;
@@ -201,6 +209,10 @@ export function parseAskArgs(args: readonly string[]): ParsedAskArgs {
   }
 
   // --allow-write overrides both the explicit --read-only and the role default.
+  if (provider === 'throng' && allowWrite) {
+    throw askUsageError('Throng advisors only support plan mode. Remove --allow-write.');
+  }
+
   const roleReadOnly = agentPromptRole !== undefined && ASK_READ_ONLY_ROLES.has(agentPromptRole.toLowerCase());
   const readOnly = !allowWrite && (explicitReadOnly || roleReadOnly);
 
@@ -209,6 +221,7 @@ export function parseAskArgs(args: readonly string[]): ParsedAskArgs {
     prompt,
     ...(agentPromptRole ? { agentPromptRole } : {}),
     ...(readOnly ? { readOnly } : {}),
+    ...(viaMise ? { viaMise } : {}),
   };
 }
 
@@ -267,7 +280,13 @@ export async function askCommand(args: string[]): Promise<void> {
 
   const child = spawnSync(
     process.execPath,
-    [advisorScriptPath, ...(parsed.readOnly ? [ASK_READ_ONLY_FLAG] : []), parsed.provider, finalPrompt],
+    [
+      advisorScriptPath,
+      ...(parsed.viaMise ? ['--via-mise'] : []),
+      ...(parsed.readOnly ? [ASK_READ_ONLY_FLAG] : []),
+      parsed.provider,
+      finalPrompt,
+    ],
     {
       cwd: process.cwd(),
       env: {

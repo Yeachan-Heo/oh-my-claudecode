@@ -742,6 +742,61 @@ describe('run-provider-advisor script contract', () => {
     }
   });
 
+  it('uses the pinned GitHub release only when --via-mise is requested', () => {
+    expect(parseAskArgs(['throng', '--prompt', '--via-mise']).viaMise).toBeUndefined();
+    expect(parseAskArgs(['throng', '--via-mise', 'review']).viaMise).toBe(true);
+    expect(parseAskArgs(['throng', 'explain', '--via-mise'])).toMatchObject({
+      provider: 'throng', prompt: 'explain --via-mise',
+    });
+    expect(parseAskArgs(['throng', 'explain', '--via-mise']).viaMise).toBeUndefined();
+    expect(parseAskArgs(['throng', '--agent-prompt', 'planner', '--via-mise', 'review']).viaMise).toBe(true);
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-throng-mise-'));
+    try {
+      const capturePath = join(wd, 'calls.json');
+      const result = runAdvisorScriptWithPrelude(
+        writeSpawnSyncCapturePrelude(wd),
+        ['--via-mise', '--read-only', 'throng', 'review'],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath },
+      );
+      expect(result.status).toBe(0);
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8'));
+      expect(calls[1]).toMatchObject({
+        command: 'mise',
+        args: ['--no-config', 'x', 'aqua:Mattbusel/throng@0.5.20', '--', 'throng', '--mode', 'plan', '-p', '-'],
+        options: { shell: false, input: 'review' },
+      });
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('runs Throng in plan mode and passes dash-leading prompts only over stdin', () => {
+    const prompt = '---\nReview this change & explain the risks';
+    expect(parseAskArgs(['throng', '--prompt', prompt]).provider).toBe('throng');
+    expect(() => parseAskArgs(['throng', '--allow-write', 'edit'])).toThrow(/plan mode/);
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-throng-'));
+    try {
+      const capturePath = join(wd, 'calls.json');
+      const result = runAdvisorScriptWithPrelude(
+        writeSpawnSyncCapturePrelude(wd),
+        ['--read-only', 'throng', '--prompt', prompt],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath },
+      );
+      expect(result.status).toBe(0);
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8'));
+      expect(calls[1]).toMatchObject({
+        command: 'throng',
+        args: ['--mode', 'plan', '-p', '-'],
+        options: { shell: false, input: prompt },
+      });
+      expect(buildProviderArgs('throng', prompt)).toEqual(calls[1].args);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
   it.each(['grok', 'muse'])('quotes the %s prompt-file path for Windows shell launches', (provider) => {
     const wd = mkdtempSync(join(tmpdir(), 'omc ask file args '));
     try {
@@ -1849,6 +1904,7 @@ describe('scripts/lib/provider-args.mjs', () => {
       grok: 'grok',
       cursor: 'cursor-agent',
       muse: 'muse',
+      throng: 'throng',
     });
   });
 });
