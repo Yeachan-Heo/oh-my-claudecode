@@ -592,6 +592,30 @@ for (const p of procs) p.on('exit', (code) => { finished++; if (code === 0) ok++
     const shown = w.shown || {};
     check(!('notes.txt' in shown) && !('.env.local' in shown) && !('.omc/x.txt' in shown) && !('alias.go' in shown), js(shown));
   });
+  it('(K19) an untracked lstat failure (EACCES, ENOTDIR) or a vanished entry is omitted without aborting the consultation, and the remaining untracked file is still embedded', () => {
+    const wt = worktree();
+    writeFileSync(join(wt, 'bad.txt'), 'BAD-EACCES-91\n');
+    writeFileSync(join(wt, 'dirgone.txt'), 'BAD-ENOTDIR-92\n');
+    writeFileSync(join(wt, 'gone.txt'), 'BAD-GONE-93\n');
+    writeFileSync(join(wt, 'good.txt'), 'GOOD-UNTRACKED-94\n');
+    const hook = join(TMP, 'lstat-fault.cjs');
+    writeFileSync(hook, [
+      "const fs = require('node:fs');",
+      'const orig = fs.lstatSync;',
+      'fs.lstatSync = function (p, opts) {',
+      '  const s = String(p);',
+      "  if (s.endsWith('bad.txt')) { const e = new Error('EACCES: permission denied'); e.code = 'EACCES'; throw e; }",
+      "  if (s.endsWith('dirgone.txt')) { const e = new Error('ENOTDIR: not a directory'); e.code = 'ENOTDIR'; throw e; }",
+      "  if (s.endsWith('gone.txt')) return undefined;",
+      '  return orig.call(this, p, opts);',
+      '};',
+    ].join('\n'));
+    const r = advisor(inputOn(wt, { NODE_OPTIONS: `--require=${hook}` }), [withoutFiles]);
+    check(r.status === 0 && r.called, js({ s: r.status, e: r.stderr.slice(0, 300) }));
+    check(!r.stdin.includes('BAD-EACCES-91') && !r.stdin.includes('BAD-ENOTDIR-92') && !r.stdin.includes('BAD-GONE-93'), js(r.stdin.slice(-600)));
+    check(r.stdin.includes('UNTRACKED FILES OMITTED:') && r.stdin.includes('bad.txt (inaccessible at read time)') && r.stdin.includes('dirgone.txt (inaccessible at read time)') && r.stdin.includes('gone.txt (inaccessible at read time)'), js(r.stdin.slice(-600)));
+    check(r.stdin.includes('=== file good.txt (untracked, 1 lines) ===') && r.stdin.includes('GOOD-UNTRACKED-94'), js(r.stdin.slice(-600)));
+  });
   it('(K14) parseDiff: the marker `\\ No newline at end of file` has no number and is not in shown (a 3-line file = shown [1,2,3]); a diff row `+++ b/bad` as the content of an added line does not replace the file name and the numbering does not shift', () => {
     const inputLib = require('../../../scripts/provider/lib/advisor-input.cjs');
     const diff1 = [
