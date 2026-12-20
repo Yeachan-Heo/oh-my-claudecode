@@ -11,7 +11,7 @@ Run the session guard CLI for the current Claude Code session. It sets a state t
 
 ## Procedure
 
-1. Resolve the CLI and run it with the user's argument, each word of it quoted as its own shell word. The resolution works without the plugin variables, so it also finds the CLI of an npm or standalone install:
+1. Resolve the CLI and run it with the user's argument. Quote the directory as one shell word, so a path with a space stays one argument; quote each other word as its own shell word. The resolution works without the plugin variables, so it also finds the CLI of an npm or standalone install:
 
    ```bash
    cli="${CLAUDE_PLUGIN_ROOT:-${OMC_PLUGIN_ROOT:-}}/scripts/session-guard-cli.mjs"

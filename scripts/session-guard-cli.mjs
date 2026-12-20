@@ -3,7 +3,8 @@
 // when OMC_SESSION_GUARD=1 (see lib/session-guard.mjs). The session is CLAUDE_CODE_SESSION_ID. Exit 0 on success, 2 when the
 // command, the session or the directory is missing or wrong; a failed run leaves the state as it was.
 //
-// Usage: session-guard-cli.mjs guard <dir> | careful | freeze <dir> | unfreeze | off | status. A bare <dir> is `guard <dir>`.
+// Usage: session-guard-cli.mjs guard <dir> | careful | freeze <dir> | unfreeze | off | status. A bare <dir> is `guard <dir>`. The directory is
+// one argument: a path with a space must be quoted, and a split path exits 2 instead of freezing its first word.
 // The hook reads the state only when OMC_SESSION_GUARD=1 is set in the environment that started Claude Code; the output says so when it is not.
 
 import process from 'node:process';
@@ -51,12 +52,14 @@ function run(command, args, sessionId, stateDir) {
   };
   switch (command) {
     case 'guard': {
+      if (args.length > 1) throw new UsageError(USAGE);
       const freeze = frozenDirectory(args[0]);
       return set(true, freeze);
     }
     case 'careful':
       return set(true, existing?.freeze ?? null);
     case 'freeze': {
+      if (args.length > 1) throw new UsageError(USAGE);
       const freeze = frozenDirectory(args[0]);
       return set(existing?.careful ?? false, freeze);
     }

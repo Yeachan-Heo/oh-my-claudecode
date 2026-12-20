@@ -8,8 +8,8 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, isAbsolute, join, relative, sep } from 'path';
 import { WRITE_PATH_FIELDS, WRITE_TOOLS, walkKernelPath } from './kernel-path.mjs';
-import { tokenizeBash, walkBashParts, wordValue } from './shell-parse.mjs';
-import { DEV_WRAPPERS } from './shell-wrappers.mjs';
+import { ansiValue, tokenizeBash, walkBashParts, wordValue } from './shell-parse.mjs';
+import { DEV_WRAPPERS, GIT_WRAPPERS, longOption, wrapperTakesValue } from './shell-wrappers.mjs';
 
 const PLAIN_SESSION_ID = /^[A-Za-z0-9_-]+$/;
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
@@ -19,7 +19,7 @@ const SHELL_COMMAND_OPTION = /^-[a-zA-Z]*c[a-zA-Z]*$/;
 // Reserved words that may lead a simple command (after ';', '&&' or a pipe, or in a group): the command is the word after them.
 const LEADING_RESERVED = new Set(['then', 'do', 'else', 'elif', '{', '!', 'if', 'while', 'until']);
 // git options that take a value in the next word, before the subcommand.
-const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace']);
+const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env']);
 const SQL_DROP = /\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE)\b/i;
 const SQL_DELETE = /\bDELETE\s+FROM\b/i;
 const SQL_WHERE = /\bWHERE\b/i;
@@ -94,9 +94,25 @@ function isOpaque(token) {
   return opaque;
 }
 
-// Each simple command of the tokens (split at the operators) as its words: { text, opaque }, where text is the word as written in the
-// source (an expansion stays as written, so an argument such as the SQL text of psql keeps it) and opaque marks a word whose value
-// is not known (see isOpaque).
+// The value of a word as the shell reads it, when that is known before the command runs: quote removal, and the escapes of a $'...' text
+// decoded (ansiValue). null when a $'...' part does not decode or does not close.
+function decodedValue(token, source) {
+  let value = '';
+  for (const part of token.parts) {
+    if (part.kind !== 'ansi') {
+      value += wordValue({ parts: [part] }, source);
+      continue;
+    }
+    const decoded = part.closed ? ansiValue(part.text) : null;
+    if (decoded === null) return null;
+    value += decoded;
+  }
+  return value;
+}
+
+// Each simple command of the tokens (split at the operators) as its words: { text, value, opaque }, where text is the word as written in
+// the source (an expansion stays as written, so an argument such as the SQL text of psql keeps it), value is the word with its $'...'
+// escapes decoded (null when they do not decode, see decodedValue) and opaque marks a word whose value is not known (see isOpaque).
 function collectSegments(tokens, source, segments) {
   let current = [];
   const flush = () => {
@@ -104,14 +120,39 @@ function collectSegments(tokens, source, segments) {
     current = [];
   };
   for (const token of tokens) {
-    if (token.type === 'word') current.push({ text: wordValue(token, source), opaque: isOpaque(token) });
+    if (token.type === 'word') current.push({ text: wordValue(token, source), value: decodedValue(token, source), opaque: isOpaque(token) });
     else if (token.type === 'op') flush();
   }
   flush();
   return segments;
 }
 
+const readValue = (word) => word.value ?? word.text;
+
+// One option word of a wrapper, at words[index]: { next, text }. next is the index after the option and its value; text is the shell
+// text of a text option (env -S TEXT, -STEXT, --split-string TEXT, --split-string=TEXT). A short cluster holds the first letter that takes
+// a value: the rest of the word is that value, or the next word when nothing follows the letter (getopt: -nu root, -iu PATH).
+function readOption(wrapper, textOptions, words, index) {
+  const option = readValue(words[index]);
+  const following = words[index + 1] === undefined ? undefined : readValue(words[index + 1]);
+  if (option.startsWith('--')) {
+    const equals = option.indexOf('=');
+    const name = equals === -1 ? option : option.slice(0, equals);
+    if (longOption(textOptions, name)) return equals === -1 ? { next: index + 2, text: following } : { next: index + 1, text: option.slice(equals + 1) };
+    return { next: index + 1 + (wrapperTakesValue(wrapper.val, option) ? 1 : 0) };
+  }
+  for (let at = 1; at < option.length; at += 1) {
+    const letter = `-${option[at]}`;
+    const attached = option.length > at + 1;
+    if (textOptions.includes(letter)) return attached ? { next: index + 1, text: option.slice(at + 1) } : { next: index + 2, text: following };
+    if (wrapper.opt?.includes(option[at])) return { next: index + 1 };
+    if (wrapper.val.includes(letter)) return { next: index + (attached ? 1 : 2) };
+  }
+  return { next: index + 1 };
+}
+
 // The wrappers in front of a command (sudo -u root, env A=1, timeout 5), the assignments and the reserved words before it are skipped.
+// Returns { words } (the command and its arguments), or { script } when a wrapper runs a shell text (env -S): the text and the words after it.
 function unwrap(words) {
   let index = 0;
   while (index < words.length) {
@@ -123,33 +164,37 @@ function unwrap(words) {
     const name = word.split('/').pop();
     if (!Object.hasOwn(DEV_WRAPPERS, name)) break;
     const wrapper = DEV_WRAPPERS[name];
+    const textOptions = GIT_WRAPPERS[name].text ?? [];
     index += 1;
-    while (index < words.length && words[index].text.startsWith('-')) {
-      const option = words[index].text;
-      index += 1;
-      if (wrapper.val.includes(option)) index += 1;
+    while (index < words.length && readValue(words[index]).startsWith('-')) {
+      const option = readOption(wrapper, textOptions, words, index);
+      if (option.text !== undefined) return { script: [option.text, ...words.slice(option.next).map(readValue)].join(' ') };
+      index = option.next;
     }
     index += wrapper.skip ?? 0;
   }
-  return words.slice(index);
+  return { words: words.slice(index) };
 }
 
 const isRecursiveRemoval = (arg) => arg === '--recursive' || (/^-[^-]/.test(arg) && /[rR]/.test(arg));
 // A long force option, or a short option cluster that holds f (-f, -uf, -fu).
 const isForceOption = (arg) => arg === '--force' || arg.startsWith('--force-with-lease') || (/^-[^-]/.test(arg) && arg.includes('f'));
 
+// args: the decoded arguments, null for a $'...' text that does not decode. Such an argument could be a flag or the subcommand, so it is
+// unreadable where it can decide the label: before the subcommand, and among the arguments of push, reset and clean.
 function gitLabel(args) {
   let index = 0;
-  while (index < args.length && args[index].startsWith('-')) index += GIT_VALUE_OPTIONS.has(args[index]) ? 2 : 1;
+  while (index < args.length && (args[index] === null || args[index].startsWith('-'))) {
+    if (args[index] === null) return UNREADABLE_LABEL;
+    index += GIT_VALUE_OPTIONS.has(args[index]) ? 2 : 1;
+  }
   const subcommand = args[index];
   const rest = args.slice(index + 1);
-  if (subcommand === 'push' && rest.some(isForceOption)) {
-    return 'git push --force';
-  }
-  if (subcommand === 'reset' && rest.includes('--hard')) return 'git reset --hard';
-  if (subcommand === 'clean' && rest.some(isForceOption)) {
-    return 'git clean -f';
-  }
+  const hidden = rest.includes(null) ? UNREADABLE_LABEL : null;
+  const forced = rest.some((arg) => arg !== null && isForceOption(arg));
+  if (subcommand === 'push') return forced ? 'git push --force' : hidden;
+  if (subcommand === 'reset') return rest.includes('--hard') ? 'git reset --hard' : hidden;
+  if (subcommand === 'clean') return forced ? 'git clean -f' : hidden;
   return null;
 }
 
@@ -161,21 +206,26 @@ function sqlDestructive(text) {
 
 // The label of the first simple command of `words` that the careful mode asks before, or null. `heredocs`: the bodies of the here-documents.
 function classify(words, heredocs) {
-  const rest = unwrap(words);
+  const { words: rest, script } = unwrap(words);
+  if (script !== undefined) return carefulLabel(script);
   if (rest.length === 0) return null;
   const [command, ...argWords] = rest;
   if (command.opaque) return UNREADABLE_LABEL;
   const name = command.text.split('/').pop();
-  const args = argWords.map((word) => word.text);
-  if (name === 'rm') return args.some(isRecursiveRemoval) ? 'rm -r (recursive delete)' : null;
+  const args = argWords.map((word) => word.value);
+  if (name === 'rm') {
+    if (args.some((arg) => arg !== null && isRecursiveRemoval(arg))) return 'rm -r (recursive delete)';
+    return args.includes(null) ? UNREADABLE_LABEL : null;
+  }
   if (name === 'git') return gitLabel(args);
   if (SQL_CLIENTS.has(name)) {
-    return [...args, ...heredocs].some(sqlDestructive) ? 'SQL DROP, TRUNCATE or DELETE without WHERE' : null;
+    return [...argWords.map(readValue), ...heredocs].some(sqlDestructive) ? 'SQL DROP, TRUNCATE or DELETE without WHERE' : null;
   }
   if (SHELLS.has(name)) {
-    const option = args.findIndex((arg) => SHELL_COMMAND_OPTION.test(arg));
-    if (option === -1 || args[option + 1] === undefined) return null;
-    return carefulLabel(args[option + 1]);
+    const option = args.findIndex((arg) => arg === null || SHELL_COMMAND_OPTION.test(arg));
+    if (option === -1) return null;
+    if (args[option] === null || args[option + 1] === null) return UNREADABLE_LABEL;
+    return args[option + 1] === undefined ? null : carefulLabel(args[option + 1]);
   }
   return null;
 }
