@@ -364,8 +364,6 @@ function select(profile, env, { session = null, model = null, avoid = [], now = 
     const pick = choose(profile, state, { session: name, model, now: at, avoid: skip });
     if (pick.account === null) {
       // The session was asked for, so it is kept by the prune of this write.
-      const asked = name === null ? undefined : own(state.sessions, name);
-      if (asked) touch(asked, at);
       return { result: exhaustedOf(pick), rows: strictExhaustion(at, { session: name, model, pick }) };
     }
     if (name === null) return { result: { ok: true, account: pick.account, reason: pick.reason }, rows: [] };
