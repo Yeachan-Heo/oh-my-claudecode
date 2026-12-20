@@ -6,6 +6,9 @@
 //   NOT_CONFIGURED               the project has no finalize commands
 import { execFileSync } from 'node:child_process';
 import {
+  childEnv,
+  clearPrReceipt,
+  commandProblems,
   gitBranch,
   isReceiptValid,
   readPrReceipt,
@@ -22,21 +25,22 @@ function verdict(name, reasons = [], missing = []) {
 }
 
 /**
- * Command receipts that do not satisfy the gate, as { name, reason }. `state` is the repoState of the evaluation. A command
- * without a lane is always required; a laned command is required when its lane is listed in `lanes` (or `lanes` is absent).
+ * Command receipts that do not satisfy the gate, as { name, reason }. An entry that cannot run is reported first, by its
+ * problem. `state` is the repoState of the evaluation. A command without a lane is always required; a laned command is
+ * required when its lane is listed in `lanes` (or `lanes` is absent).
  */
 export function missingCommandReceipts(state, commands, lanes) {
-  const selected = commands.filter((command) => command.lane == null || !lanes || lanes.includes(command.lane));
-  const missing = [];
-  for (const command of selected) {
+  const missing = commandProblems(commands).map((problem) => ({ name: String(problem.name ?? 'unnamed'), reason: problem.reason }));
+  commands.forEach((command, index) => {
+    if (commandProblems([command]).length > 0 || (command.lane != null && lanes && !lanes.includes(command.lane))) return;
     const receipt = readReceipt(state.dir, command.name);
-    if (isReceiptValid(receipt, state)) continue;
+    if (isReceiptValid(receipt, state)) return;
     const failed = receipt && receipt.head === state.head && (receipt.timedOut || receipt.exitCode !== 0);
     const reason = failed
       ? `command ${command.name} failed (${receipt.timedOut ? 'timeout' : `exit ${receipt.exitCode}`})`
       : `command ${command.name} has no valid receipt for HEAD (run omc finalize run)`;
     missing.push({ name: command.name, reason });
-  }
+  });
   return missing;
 }
 
@@ -48,6 +52,7 @@ function queryOpenPr(cwd) {
       timeout: GH_TIMEOUT_MS,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'ignore'],
+      env: childEnv(),
     });
     return JSON.parse(out);
   } catch {
@@ -55,6 +60,16 @@ function queryOpenPr(cwd) {
   }
 }
 
+// The reason why a pull request answer is not an open PR at HEAD, or null when it is one.
+function openPrProblem(pr, head) {
+  if (!pr || typeof pr.number !== 'number') return 'no pull request for this branch (gh pr view failed)';
+  if (pr.headRefOid !== head) return `pull request #${pr.number} points at ${String(pr.headRefOid).slice(0, 12)}, not HEAD`;
+  if (pr.state !== 'OPEN') return `pull request #${pr.number} is ${pr.state}, not open`;
+  return null;
+}
+
+// The network check writes the PR receipt only for an open PR at HEAD. Any other answer clears it, so the hook (which reads
+// receipts only) cannot keep completing on a PR that was closed, merged, moved or could not be checked.
 function pullRequestReasons(cwd, state, network) {
   if (!network) {
     const receipt = readPrReceipt(state.dir);
@@ -62,9 +77,11 @@ function pullRequestReasons(cwd, state, network) {
     return ['no open pull request receipt for HEAD (run omc finalize check with gh available)'];
   }
   const pr = queryOpenPr(cwd);
-  if (!pr || typeof pr.number !== 'number') return ['no pull request for this branch (gh pr view failed)'];
-  if (pr.headRefOid !== state.head) return [`pull request #${pr.number} points at ${String(pr.headRefOid).slice(0, 12)}, not HEAD`];
-  if (pr.state !== 'OPEN') return [`pull request #${pr.number} is ${pr.state}, not open`];
+  const problem = openPrProblem(pr, state.head);
+  if (problem) {
+    clearPrReceipt(state.dir);
+    return [problem];
+  }
   writePrReceipt(state.dir, { head: state.head, number: pr.number, state: pr.state, at: new Date().toISOString() });
   return [];
 }
@@ -81,7 +98,7 @@ export function evaluateFinalize(cwd, { omcRoot, config, lanes, network = true }
   if (!state.head) reasons.push('the repository has no commit');
   if (!gitBranch(cwd)) reasons.push('HEAD is detached; check out a branch');
   if (state.head && !state.clean) reasons.push('the working tree has uncommitted changes outside the state directory');
-  const selected = lanes ? commands.filter((command) => command.lane == null || lanes.includes(command.lane)) : commands;
+  const selected = lanes ? commands.filter((command) => command?.lane == null || lanes.includes(command.lane)) : commands;
   if (lanes && selected.length === 0) reasons.push(`no finalize command covers lanes ${lanes.join(', ')}`);
   const missing = missingCommandReceipts(state, commands, lanes);
   reasons.push(...missing.map((entry) => entry.reason));
