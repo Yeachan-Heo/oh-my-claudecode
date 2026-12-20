@@ -30,6 +30,7 @@ const CODE_EXTENSIONS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '
 // follow the predicate ("будет готово", "готово будет").
 const ENGLISH_COMPLETION_RE = /\b(?:done|complete[sd]?|finished|implemented|fixed|resolved|all set|ready\s+(?:for\s+(?:review|merge|release|qa|testing)|to\s+(?:merge|ship|release|submit)))\b/iu;
 const RUSSIAN_COMPLETION_RE = /(?<![\p{L}\p{N}_])(?<!(?<![\p{L}\p{N}_])(?:не|почти|частично|наполовину|буду|будешь|будет|будем|будете|будут)\s+(?:[\p{L}\p{N}_-]+\s+){0,2})(?:готово|готов[аы]?\s+к\s+(?:ревью|мерж\p{L}*|слиянию|релизу|деплою|выкатке|проверке|review|merge)|сделано|выполнено|выполнен[аы]?|исправлено|исправлен[аы]?|исправил[аи]?|починено|починил[аи]?|пофиксил[аи]?|реализовано|доделано|завершено|устранено|(?:вс[её]|теперь|снова|опять|уже|наконец)\s+работает|работает\s+(?:корректно|правильно|как\s+надо|как\s+ожидалось|исправно|стабильно)|вс[её]\s+(?:ок|окей|в\s+порядке))(?![\p{L}\p{N}_])(?!\s+(?:ли|буду|будешь|будет|будем|будете|будут)(?![\p{L}\p{N}_]))/iu;
+const QUESTION_END_RE = /\?[)\]"'”’!?]*$/u;
 const WORD_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 const NAME_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._/+:-]*$/;
 const RESERVED_CANDIDATES = new Set(['this', 'that', 'it', 'something', 'yes', 'no', 'not']);
@@ -64,8 +65,10 @@ const BLOCKER_PATTERNS = [
   { kind: 'skipped test', pattern: /\b(?:it|test|describe)\.skip\s*\(\s*(?:\)|,|$)/i },
   { kind: 'focused test', pattern: /\b(?:it|test|describe)\.only\s*\(/i },
   { kind: 'placeholder TODO', pattern: /\bTODO\b(?:\([^)]*\))?\s*:?\s*(?:implement|fix|replace|stub|placeholder|later|follow[- ]?up|wire|add\b|fill)/i },
-  // The message is a string literal, which the scan text blanks, so this pattern reads the raw line.
-  { kind: 'unimplemented throw', raw: true, pattern: /throw\s+new\s+Error\s*\(\s*["'`](?:TODO|Not implemented|unimplemented|stub)/i },
+  // The message is a string literal, which the scan text blanks. `throw new Error(`
+  // is read in code only (no strings, no comments), and the literal is read from
+  // the raw line at the same offset.
+  { kind: 'unimplemented throw', pattern: /throw\s+new\s+Error\s*\(/gi, literal: /^\s*["'`](?:TODO|Not implemented|unimplemented|stub)/i },
   { kind: 'placeholder return', pattern: /\breturn\s+(?:null|undefined)\s*;?\s*\/\/\s*(?:TODO|stub|placeholder|not implemented)/i },
   { kind: 'placeholder implementation', pattern: /\b(?:stub|placeholder|not implemented|unimplemented)\s+(?:implementation|branch|path|test|coverage)\b/i },
 ];
@@ -102,11 +105,22 @@ function claimsCompletion(message) {
   // Strip emphasis at word edges without splitting snake_case identifiers.
   const plain = folded.replace(/(?<![\p{L}\p{N}_])(\*{1,3}|_{1,3})([^*_\r\n]+)\1(?![\p{L}\p{N}_])/gu, '$2');
   // A question may extend beyond the matched phrase. Keep separate assertions.
-  // A sentence ends at . ! ? ; only before a space or the end, so `index.ts` stays whole.
-  for (const clause of plain.split(/[\r\n]|(?<=[.!?;])(?=\s|$)/u)) {
-    if (!clause.endsWith('?') && (ENGLISH_COMPLETION_RE.test(clause) || RUSSIAN_COMPLETION_RE.test(clause))) return true;
+  // A sentence ends at . ! ? ; (and any closing brackets or quotes after it) only
+  // before a space or the end, so `index.ts` stays whole.
+  for (const clause of plain.split(/[\r\n]|(?<=[.!?;]+[)\]"'”’]*)(?=\s|$)/u)) {
+    if (ENGLISH_COMPLETION_RE.test(clause) && !isEnglishQuestion(clause)) return true;
+    if (!QUESTION_END_RE.test(clause) && RUSSIAN_COMPLETION_RE.test(clause)) return true;
   }
   return false;
+}
+
+// A clause ending in ? (closing brackets, quotes and !? marks may follow) is a
+// question. An English question also opens with an auxiliary, so a claim with a
+// question after it, such as "Done, want me to push?", still counts as a claim.
+function isEnglishQuestion(clause) {
+  if (!QUESTION_END_RE.test(clause)) return false;
+  const [first = ''] = clause.replace(/^[\s("'“‘\[*_~]+/u, '').split(/[\s?]/u);
+  return ACTION_AUXILIARIES.has(first.toLowerCase());
 }
 
 function skippedByEnv() {
@@ -183,7 +197,11 @@ function addedLinesForPath(cwd, path) {
   } catch { return []; }
 }
 
-function stripQuotedAndRegexLiterals(line) {
+// keepComments: the scan text keeps comment text for the blocker patterns; the
+// code-only text blanks comments, so a pattern can ignore them.
+function stripQuotedAndRegexLiterals(line, keepComments = true) {
+  // A line that continues a block comment (` * text`) is comment text as a whole.
+  if (/^\s*\*(?:\s|$)/.test(line)) return keepComments ? line : ' '.repeat(line.length);
   let result = '';
   let quote = '';
   let escaped = false;
@@ -220,8 +238,16 @@ function stripQuotedAndRegexLiterals(line) {
     }
     // A comment keeps its text and its quotes: an apostrophe in `// don't` would
     // otherwise open a string that blanks the rest of the line.
-    if (char === '/' && line[index + 1] === '/') return result + line.slice(index);
-    if (char === '#' && (index === 0 || /\s/.test(prev))) return result + line.slice(index);
+    if (char === '/' && line[index + 1] === '/') return result + (keepComments ? line.slice(index) : ' '.repeat(line.length - index));
+    if (char === '#' && (index === 0 || /\s/.test(prev))) return result + (keepComments ? line.slice(index) : ' '.repeat(line.length - index));
+    if (char === '/' && line[index + 1] === '*') {
+      // A block comment on one line: its text and quotes stay, and code after `*/` is read as usual.
+      const close = line.indexOf('*/', index + 2);
+      const stop = close < 0 ? line.length : close + 2;
+      result += keepComments ? line.slice(index, stop) : ' '.repeat(stop - index);
+      index = stop - 1;
+      continue;
+    }
     if (char === '/' && line[index + 1] !== '*' && startsRegexLiteral(line, index)) {
       inRegex = true;
       result += ' ';
@@ -244,7 +270,9 @@ function startsRegexLiteral(line, index) {
   if (end < 0) return true;
   const tail = line.slice(Math.max(0, end - 16), end + 1);
   if (/(?:^|[^\p{L}\p{N}_$.])(?:return|typeof|case|void|throw|await|yield|else|do)$/u.test(tail)) return true;
-  return !/[\p{L}\p{N}_$)\]}'"`*<]$/u.test(tail);
+  if (tail.endsWith('=>')) return true;
+  // A path (./x, ~/x), a postfix ++ or --, and a shell redirect (> /x) all end in an operand or an operator that cannot start a regex.
+  return !/[\p{L}\p{N}_$)\]}'"`*<>.~+-]$/u.test(tail);
 }
 
 // One `git diff` for all changed code files instead of one spawn per path
@@ -352,8 +380,12 @@ function findCompletionBlockers(cwd) {
       : (batched && batched.has(path) ? batched.get(path) : addedLinesForPath(cwd, path));
     lines.forEach(({ lineNumber, text }) => {
       const scanText = stripQuotedAndRegexLiterals(text);
-      for (const { kind, pattern, raw } of BLOCKER_PATTERNS) {
-        if (pattern.test(raw ? text : scanText)) {
+      const codeText = stripQuotedAndRegexLiterals(text, false);
+      for (const { kind, pattern, literal } of BLOCKER_PATTERNS) {
+        const matched = literal
+          ? [...codeText.matchAll(pattern)].some(match => literal.test(text.slice(match.index + match[0].length)))
+          : pattern.test(scanText);
+        if (matched) {
           blockers.push({ path, line: lineNumber, kind, text: text.trim().slice(0, 160) });
           break;
         }
