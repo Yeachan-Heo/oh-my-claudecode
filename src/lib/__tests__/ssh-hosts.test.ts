@@ -172,13 +172,35 @@ describe('loadSshHosts', () => {
     const hosts = [{ name: 'plain', host: 'plain.example.com' }];
     writeFileSync(join(plain, '.omc', 'ssh-hosts.json'), JSON.stringify(hosts));
     const savedStateDir = process.env.OMC_STATE_DIR;
-    process.env.OMC_STATE_DIR = join(root, 'state');
+    const stateDir = join(root, 'state');
+    mkdirSync(join(stateDir, 'non-git'), { recursive: true });
+    writeFileSync(join(stateDir, 'non-git', 'ssh-hosts.json'), JSON.stringify(hosts));
+    process.env.OMC_STATE_DIR = stateDir;
     process.chdir(plain);
     try {
       expect(loadSshHosts()).toEqual([]);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain('ssh host registry (project) skipped:');
     } finally {
       if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
       else process.env.OMC_STATE_DIR = savedStateDir;
+    }
+  });
+
+  it('does not reread the user registry as the project registry from a non-git directory', () => {
+    const plain = join(root, 'plain-user');
+    const home = join(plain, '.omc');
+    mkdirSync(home, { recursive: true });
+    const savedHome = process.env.OMC_HOME;
+    process.env.OMC_HOME = home;
+    process.chdir(plain);
+    try {
+      writeFileSync(join(home, 'ssh-hosts.json'), JSON.stringify([{ name: 'home', host: 'home.example.com' }]));
+      expect(loadSshHosts()).toEqual([{ name: 'home', host: 'home.example.com', scope: 'user' }]);
+      expect(warnings).toEqual([expect.stringContaining('ssh host registry (project) skipped:')]);
+    } finally {
+      if (savedHome === undefined) delete process.env.OMC_HOME;
+      else process.env.OMC_HOME = savedHome;
     }
   });
 
@@ -226,6 +248,17 @@ describe('sshTargetArgs', () => {
     ]);
   });
 
+  it('removes brackets from bracketed IPv6 hosts in bare and user-qualified targets', () => {
+    expect(sshTargetArgs({ name: 'v6', host: '[::1]' })).toEqual([...FIXED_OPTIONS, '--', '::1']);
+    expect(sshTargetArgs({ name: 'v6', host: '[2001:db8::1]', user: 'root', port: 2222 })).toEqual([
+      ...FIXED_OPTIONS,
+      '-p',
+      '2222',
+      '--',
+      'root@2001:db8::1',
+    ]);
+  });
+
   it('ends with "--" and the target for every host that validateSshHostEntry accepts', () => {
     const accepted = [
       { name: 'a', host: 'example.com' },
@@ -236,7 +269,10 @@ describe('sshTargetArgs', () => {
       const check = validateSshHostEntry(raw);
       expect(check.ok).toBe(true);
       if (!check.ok) continue;
-      const target = check.entry.user !== undefined ? `${check.entry.user}@${check.entry.host}` : check.entry.host;
+      const host = check.entry.host.startsWith('[') && check.entry.host.endsWith(']')
+        ? check.entry.host.slice(1, -1)
+        : check.entry.host;
+      const target = check.entry.user !== undefined ? `${check.entry.user}@${host}` : host;
       expect(sshTargetArgs(check.entry).slice(-2)).toEqual(['--', target]);
     }
   });

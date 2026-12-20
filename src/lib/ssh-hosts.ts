@@ -12,7 +12,13 @@ import { isAbsolute, join } from 'path';
 import { z } from 'zod';
 import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { getGlobalOmcConfigRoot } from '../utils/paths.js';
-import { resolveOmcPath, validateWorkingDirectory } from './worktree-paths.js';
+import {
+  findWorkspaceRoot,
+  getGitTopLevel,
+  isSensitiveStateLocation,
+  resolveOmcPath,
+  validateWorkingDirectory,
+} from './worktree-paths.js';
 
 // A registry file is small; reading stops after MAX_REGISTRY_BYTES + 1 bytes.
 const MAX_REGISTRY_BYTES = 64 * 1024;
@@ -89,7 +95,8 @@ export function sshTargetArgs(entry: SshHostEntry): string[] {
   const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes'];
   if (entry.port !== undefined) args.push('-p', String(entry.port));
   if (entry.key !== undefined) args.push('-i', entry.key);
-  args.push('--', entry.user !== undefined ? `${entry.user}@${entry.host}` : entry.host);
+  const host = entry.host.startsWith('[') && entry.host.endsWith(']') ? entry.host.slice(1, -1) : entry.host;
+  args.push('--', entry.user !== undefined ? `${entry.user}@${host}` : host);
   return args;
 }
 
@@ -102,7 +109,14 @@ export function userSshHostsPath(): string {
  * Throws when there is no trusted project root.
  */
 export function projectSshHostsPath(): string {
-  return resolveOmcPath('ssh-hosts.json', validateWorkingDirectory());
+  const projectRoot = validateWorkingDirectory();
+  const workspaceRoot = findWorkspaceRoot(projectRoot);
+  const hasProjectAnchor =
+    getGitTopLevel(projectRoot) !== null || (workspaceRoot !== null && !isSensitiveStateLocation(workspaceRoot));
+  if (!hasProjectAnchor) {
+    throw new Error('no trusted project root: the working directory is not a repository or workspace');
+  }
+  return resolveOmcPath('ssh-hosts.json', projectRoot);
 }
 
 function projectSshHostsPathOrWarn(): string | undefined {
