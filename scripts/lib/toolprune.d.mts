@@ -48,15 +48,15 @@ export function quietCheck(
 /** The project root of a directory: the workspace or git root above it, else the directory itself. */
 export function pruneProjectRoot(directory: string, env?: Record<string, string | undefined>): string;
 
-/** The record file of a project's deny rules under the state root. */
-export function pruneRecordFile(stateRoot: string, projectDir: string): string;
+/** The record of the deny rules apply added: .claude/toolprune-record.json at the project root. */
+export function pruneRecordFile(projectDir: string): string;
 
-export function applyTools(projectDir: string, tools: readonly string[], options: { stateRoot: string }): ToolPruneResult;
+export function applyTools(projectDir: string, tools: readonly string[]): ToolPruneResult;
 
-export function restoreTools(projectDir: string, options: { stateRoot: string }): ToolPruneRestore;
+export function restoreTools(projectDir: string): ToolPruneRestore;
 
 /** SessionStart: the one-line notice when mode apply wrote the proposal, otherwise null. */
 export function applyToolPruneAtSessionStart(
   projectDir: string,
-  options: { env?: Record<string, string | undefined>; statsFile?: string; nowSec?: number; stateRoot: string },
+  options?: { env?: Record<string, string | undefined>; statsFile?: string; nowSec?: number },
 ): string | null;

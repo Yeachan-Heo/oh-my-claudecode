@@ -58,7 +58,7 @@ describe('omc toolprune', () => {
   });
 
   const run = (args: string[], env: Record<string, string>) =>
-    toolpruneCommand(args, { env, cwd: project, statsFile, stateRoot: join(sandbox, 'state') });
+    toolpruneCommand(args, { env, cwd: project, statsFile });
 
   it('propose needs OMC_TOOLPRUNE=propose or apply, and names the unused tools of six busy sessions', async () => {
     writeFileSync(statsFile, JSON.stringify(statsFor(project, 6, 7200)));
@@ -101,20 +101,18 @@ describe('omc toolprune', () => {
 
     expect(await run(['apply'], { OMC_TOOLPRUNE: 'apply' })).toBe(0);
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch', 'NotebookEdit', SESSION_SEARCH]);
-    const state = JSON.parse(readFileSync(pruneRecordFile(join(sandbox, 'state'), project), 'utf8'));
+    const state = JSON.parse(readFileSync(pruneRecordFile(project), 'utf8'));
     expect(state.tools).toEqual(['NotebookEdit', SESSION_SEARCH]);
 
     // restore needs no switch: it only undoes what apply added.
     expect(await run(['restore'], {})).toBe(0);
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch']);
-    expect(existsSync(pruneRecordFile(join(sandbox, 'state'), project))).toBe(false);
+    expect(existsSync(pruneRecordFile(project))).toBe(false);
   });
 
   it('restores the rules SessionStart applied from a shell that has no OMC_STATE_DIR', async () => {
     writeFileSync(statsFile, JSON.stringify(statsFor(project, 6, 7200)));
-    // The hook resolves the state root from the settings.json env, where OMC_STATE_DIR is set; the shell does not have it.
-    const hookStateRoot = join(sandbox, 'centralized', 'project-id');
-    expect(applyToolPruneAtSessionStart(project, { env: { OMC_TOOLPRUNE: 'apply' }, statsFile, stateRoot: hookStateRoot })).not.toBeNull();
+    expect(applyToolPruneAtSessionStart(project, { env: { OMC_TOOLPRUNE: 'apply' }, statsFile })).not.toBeNull();
 
     expect(toolpruneCommand(['restore'], { env: {}, cwd: project, statsFile })).toBe(0);
     expect(logs.join('\n')).toContain('Removed 2 deny rule(s)');
@@ -123,8 +121,8 @@ describe('omc toolprune', () => {
 
   it('restores the rules SessionStart applied when the shell sets another OMC_STATE_DIR', async () => {
     writeFileSync(statsFile, JSON.stringify(statsFor(project, 6, 7200)));
-    const hookStateRoot = join(sandbox, 'hook-state', 'project-id');
-    expect(applyToolPruneAtSessionStart(project, { env: { OMC_TOOLPRUNE: 'apply' }, statsFile, stateRoot: hookStateRoot })).not.toBeNull();
+    const hookEnv = { OMC_TOOLPRUNE: 'apply', OMC_STATE_DIR: join(sandbox, 'hook-state') };
+    expect(applyToolPruneAtSessionStart(project, { env: hookEnv, statsFile })).not.toBeNull();
 
     expect(toolpruneCommand(['restore'], { env: { OMC_STATE_DIR: join(sandbox, 'shell-state') }, cwd: project, statsFile })).toBe(0);
     expect(logs.join('\n')).toContain('Removed 2 deny rule(s)');

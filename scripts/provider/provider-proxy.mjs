@@ -1916,14 +1916,18 @@ const normalizeTarget = (text) => String(text ?? '').trim().replace(/\/+$/, '');
 // Concurrency limit of the server: per account with the pool, otherwise the global limit.
 const limitOf = (opts) => (opts.pool ? opts.profile.accountPool.maxConcurrencyPerAccount : opts.maxConcurrency);
 
-// The translation the server applies: the model id and wireApi of each tier, when a tier translates. A running server keeps the models it
-// started with, so `start` replaces it when this value differs. Empty without translation, so a profile without it matches a server that
-// predates this field (its health document has no `translation`).
+// The models the server routes by: the id and wireApi of each tier of the profile and, when a fallback profile is set, of that too. A
+// request that moves to the fallback is sent with the fallback's ids and wire, and the fallback's model is named by the ids of the profile
+// (mapModel), so both sets are in the value even when the profile itself does not translate. A running server keeps the models it started
+// with, so `start` replaces it when this value differs. Empty without translation and without a fallback profile, so a profile without them
+// matches a server that predates this field (its health document has no `translation`).
 const TIER_ORDER = ['opus', 'sonnet', 'haiku'];
+const tiersOf = (models) => TIER_ORDER.map((tier) => [models[tier]?.id ?? null, models[tier]?.wireApi ?? 'anthropic']);
 const translationOf = (opts) => {
-  const models = opts.profile ? opts.profile.models : null;
-  if (!wire.usesTranslation(models)) return '';
-  return JSON.stringify(TIER_ORDER.map((tier) => [models[tier]?.id ?? null, models[tier]?.wireApi ?? 'anthropic']));
+  if (!opts.profile) return '';
+  const fallback = opts.fallbackProfile ?? null;
+  if (fallback === null && !wire.usesTranslation(opts.profile.models)) return '';
+  return JSON.stringify([tiersOf(opts.profile.models), fallback === null ? null : tiersOf(fallback.models)]);
 };
 
 // The values the server applies to each request: the extra headers and body, the affinity header and the keyless mode, of the profile and of

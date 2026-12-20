@@ -8,7 +8,6 @@ import {
   toolPruneMode,
   toolPruneThresholds,
 } from '../../../scripts/lib/toolprune.mjs';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
 
 export const TOOLPRUNE_HELP = `omc toolprune - Propose and apply deny rules for tools no recent session of this project used (OMC_TOOLPRUNE)
 
@@ -26,15 +25,12 @@ export interface ToolPruneCommandOptions {
   cwd?: string;
   /** The session statistics file; defaults to the Claude config directory. */
   statsFile?: string;
-  /** The state root (the .omc directory) that holds the record of apply; defaults to the one of the project. */
-  stateRoot?: string;
 }
 
 /** Runs one `omc toolprune` subcommand and returns the exit code. */
 export function toolpruneCommand(args: string[], options: ToolPruneCommandOptions = {}): number {
   const env = options.env ?? process.env;
   const project = pruneProjectRoot(options.cwd ?? process.cwd(), env);
-  const stateRoot = () => options.stateRoot ?? getOmcRoot(project, env);
   const mode = toolPruneMode(env);
   const thresholds = toolPruneThresholds(env);
   const stats = readStats(options.statsFile);
@@ -72,7 +68,7 @@ export function toolpruneCommand(args: string[], options: ToolPruneCommandOption
         console.error(`omc toolprune apply refused: ${quiet.message}`);
         return 1;
       }
-      const result = applyTools(project, proposeTools(stats, project, thresholds), { stateRoot: stateRoot() });
+      const result = applyTools(project, proposeTools(stats, project, thresholds));
       if (!result.ok) {
         console.error(`omc toolprune apply refused: ${result.message}`);
         return 1;
@@ -83,7 +79,7 @@ export function toolpruneCommand(args: string[], options: ToolPruneCommandOption
       return 0;
     }
     case 'restore': {
-      const result = restoreTools(project, { stateRoot: stateRoot() });
+      const result = restoreTools(project);
       if (!result.ok) {
         console.error(`omc toolprune restore refused: ${result.message}`);
         return 1;
