@@ -336,7 +336,7 @@ describe('resolveLiveData - security', () => {
     setupPolicy({ denied_commands: ['rm'], allowed_patterns: ['.*'] });
     const result = resolveLiveData('!/usr/bin/rm -rf /tmp/test');
     expect(result).toContain('error="true"');
-    expect(result).toContain("command &#39;rm&#39; is denied");
+    expect(result).toContain("command &#39;/usr/bin/rm&#39; is denied");
     expect(mockedExecFileSync).not.toHaveBeenCalled();
   });
 
