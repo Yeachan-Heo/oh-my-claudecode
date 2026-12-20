@@ -76,6 +76,7 @@ import { sessionUsageCommand } from './commands/session-usage.js';
 import { sessionCompareCommand } from './commands/session-compare.js';
 import { sessionExportCommand } from './commands/session-export.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
+import { memoryRecallLogCommand } from './commands/memory-recall.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1454,6 +1455,14 @@ memoryCmd
   .action(async () => {
     const exitCode = await memoryReportCommand(resolveProjectMemoryRoot(process.cwd()));
     if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('recall-log')
+  .description('Show the last shadow rows of the recall hook: what OMC_MEMORY_RECALL=on would have injected')
+  .option('--tail [count]', 'Rows to show, the last 20 by default')
+  .action((options: { tail?: string | boolean }) => {
+    process.exit(memoryRecallLogCommand(resolveProjectMemoryRoot(process.cwd()), options));
   });
 
 memoryDirectivesCmd

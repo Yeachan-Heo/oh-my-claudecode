@@ -59,6 +59,10 @@ export interface WikiPageFrontmatter {
   conflicted?: boolean;
   /** Ids of the memory items this page conflicts with (wiki:<slug>, note:<timestamp>, directive:<timestamp>) */
   conflict_with?: string[];
+  /** Owner approval: the recall hook (OMC_MEMORY_RECALL) may inject recall_summary for this page */
+  recall?: boolean;
+  /** The approved text the recall hook injects for this page */
+  recall_summary?: string;
   /** Raw frontmatter lines of keys this version does not know, written back unchanged */
   extra?: string[];
 }

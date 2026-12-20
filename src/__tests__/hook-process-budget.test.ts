@@ -38,11 +38,12 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 //   On Windows run.cjs first spawns a supervisor (--generic-child-supervisor) that spawns the script: 3.
 // PreToolUse counts memory-write-guard.mjs (default off, a separate hook process) on top of its two Worker hooks: +2 on Linux, +3 on Windows.
 // PostToolUse counts post-tool-grep-context.mjs (OMC_GREP_CONTEXT=1, default off) on top of its three Worker hooks: +2 on Linux, +3 on Windows.
+// memory-recall.mjs (OMC_MEMORY_RECALL, default off) is a separate hook process on UserPromptSubmit, PreCompact and PostCompact: +2 each on Linux, +3 on Windows.
 // Counts are exact so that a change in hooks.json or in the runner's trusted lists shows up here.
 // The pins count hook processes started by run.cjs, not the detached children session-start.mjs forks itself
 // (deferLegacyToolFailureCleanup, deferToolFailureCleanupStabilization and refreshUpdateCacheInBackground spawn them).
 const EXPECTED_LINUX: Record<string, number> = {
-  UserPromptSubmit: 2,
+  UserPromptSubmit: 4,
   SessionStart: 6,
   PreToolUse: 4,
   PermissionRequest: 1,
@@ -50,14 +51,15 @@ const EXPECTED_LINUX: Record<string, number> = {
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
-  PreCompact: 1,
+  PreCompact: 3,
+  PostCompact: 2,
   InstructionsLoaded: 2,
   Stop: 9, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
   SessionEnd: 1,
 };
 
 const EXPECTED_WINDOWS: Record<string, number> = {
-  UserPromptSubmit: 2,
+  UserPromptSubmit: 5,
   SessionStart: 9,
   PreToolUse: 5,
   PermissionRequest: 1,
@@ -65,7 +67,8 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
-  PreCompact: 1,
+  PreCompact: 4,
+  PostCompact: 3,
   InstructionsLoaded: 3,
   Stop: 13, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
   SessionEnd: 1,
@@ -107,10 +110,6 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(nodeProcessesPerEvent('win32')).toEqual(EXPECTED_WINDOWS);
   });
 
-  it('registers no PostCompact hook: it would start node on every compaction with the switch off', () => {
-    expect(HOOKS.hooks).not.toHaveProperty('PostCompact');
-  });
-
   it('starts no grep context child unless OMC_GREP_CONTEXT=1', () => {
     const target = join(REPO_ROOT, 'scripts', 'post-tool-grep-context.mjs');
     expect(runner.grepContextPreCheck(target, {})).toBe(0);
@@ -119,13 +118,14 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.grepContextPreCheck(join(REPO_ROOT, 'scripts', 'post-tool-verifier.mjs'), {})).toBeNull();
   });
 
-  it('registers only the state-checkpoint script on PreCompact', () => {
-    // Claude Code discards PreCompact systemMessage/continue and feeds stdout to the summarizer,
-    // so the memory and wiki scripts (which print that JSON) must stay out of this event.
+  it('registers only the state-checkpoint script and the recall list on PreCompact', () => {
+    // Claude Code discards PreCompact systemMessage/continue and feeds stdout to the summarizer, so the scripts that
+    // print that JSON must stay out of this event. The recall script prints plain text here (the list of items it
+    // injected), never JSON, and is the only addition.
     const targets = (HOOKS.hooks.PreCompact ?? [])
       .flatMap(entry => entry.hooks)
       .map(hook => hook.args?.at(-1)?.replace(`${PLUGIN_ROOT_VAR}/`, ''));
 
-    expect(targets).toEqual(['scripts/pre-compact.mjs']);
+    expect(targets).toEqual(['scripts/pre-compact.mjs', 'scripts/memory-recall.mjs']);
   });
 });
