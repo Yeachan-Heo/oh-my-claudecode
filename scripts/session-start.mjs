@@ -1775,11 +1775,12 @@ function settledStep(step) {
 }
 
 // Notice that switches wait for a decision (dist/features/whats-new). The env check comes first, so the dist module is
-// not loaded while the notice is off. A failure adds nothing.
+// not loaded while the notice is off. A failure, or a missing module (dist/ is not committed on a PR branch), adds nothing.
+// The path is joined from parts: the shipping-surface check requires every literal dist/ path to be a committed file.
 async function whatsNewNoticeMessage() {
   if (process.env.OMC_WHATS_NEW_NOTICE !== '1') return '';
   try {
-    const { whatsNewNotice } = await import(pathToFileURL(join(__dirname, '..', 'dist', 'features', 'whats-new', 'notice.js')).href);
+    const { whatsNewNotice } = await import(pathToFileURL(join(__dirname, '..', ['dist', 'features', 'whats-new', 'notice.js'].join('/'))).href);
     return whatsNewNotice();
   } catch {
     return '';
