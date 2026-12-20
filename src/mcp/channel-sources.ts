@@ -3,6 +3,7 @@ import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 /** One event from a source. `sender` is the account that wrote it, when the source knows one. */
 export interface ChannelEvent {
   content: string;
+  /** Sent without framing, so keep values short. A source must not put external free text here. */
   meta?: Record<string, string | number>;
   sender?: string;
   eventId?: string;
@@ -33,7 +34,7 @@ export type ChannelSourceFactory = (ctx: ChannelSourceContext) => void | Promise
 export interface ChannelSourceOptions {
   /** Only one session runs this source; the others skip it. */
   singleton?: boolean;
-  /** Events wait in a pending file until the model acknowledges them with channel_ack. */
+  /** Events wait in a pending file until the model acknowledges them with channel_ack. Requires singleton. */
   durable?: boolean;
   /** Events without a sender pass the gate. Use it for sources that only write local data. */
   trusted?: boolean;
@@ -54,6 +55,9 @@ export function registerChannelSource(
 ): void {
   if (!SOURCE_NAME.test(name)) throw new Error(`invalid channel source name: ${name}`);
   if (registry.has(name)) throw new Error(`channel source already registered: ${name}`);
+  if (options.durable && !options.singleton) {
+    throw new Error(`durable channel source must also be a singleton: ${name}`);
+  }
   registry.set(name, {
     name,
     factory,

@@ -3,8 +3,13 @@ import { channelInboxDir } from '../features/ai-comments/channel-inbox.js';
 import { getGitTopLevel, getOmcRoot } from '../lib/worktree-paths.js';
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
 import { parseAllowedSenders } from './channel-gate.js';
-import { type ChannelRuntime, planChannelSources, sourceInstructions, startChannelSources } from './channel-runtime.js';
-import { channelSourceNames, registerChannelSource } from './channel-sources.js';
+import {
+  type ChannelRuntime,
+  planChannelSourcesFromEnv,
+  sourceInstructions,
+  startChannelSources,
+} from './channel-runtime.js';
+import { registerChannelSource } from './channel-sources.js';
 import { createChannelServer, pollChannelInbox, runChannelServer } from './channel-server.js';
 
 hardenWindowsExeSearch();
@@ -13,7 +18,7 @@ hardenWindowsExeSearch();
 registerChannelSource('inbox', (ctx) => pollChannelInbox(ctx.server, channelInboxDir(ctx.omcRoot), ctx.signal));
 
 async function main(): Promise<void> {
-  const plan = planChannelSources(channelSourceNames(process.env.OMC_CHANNEL_SOURCES), {
+  const plan = planChannelSourcesFromEnv(process.env, {
     omcRoot: getOmcRoot(getGitTopLevel() ?? process.cwd()),
   });
   for (const name of plan.unknown) {

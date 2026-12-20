@@ -45,7 +45,7 @@ export function acquireLease(path: string, owner: LeaseOwner): boolean {
     if (createLease(path, { pid: owner.pid, refreshedAt: owner.now() })) return true;
     const current = readLease(path);
     if (current && isLive(current, owner)) return false;
-    rmSync(path, { force: true });
+    removeStaleLease(path, current);
   }
   return false;
 }
@@ -60,6 +60,34 @@ export function refreshLease(path: string, owner: LeaseOwner): boolean {
 
 export function releaseLease(path: string, owner: LeaseOwner): void {
   if (readLease(path)?.pid === owner.pid) rmSync(path, { force: true });
+}
+
+/**
+ * Removes a lease that was stale when it was read. The lease is renamed away first, so a fresh lease that another
+ * session wrote after that read is put back instead of being removed.
+ */
+function removeStaleLease(path: string, stale: LeaseRecord | null): void {
+  const moved = stagePath(path);
+  try {
+    renameSync(path, moved);
+  } catch {
+    return; // gone already
+  }
+  if (sameRecord(readLease(moved), stale)) {
+    rmSync(moved, { force: true });
+    return;
+  }
+  try {
+    linkSync(moved, path); // back in place, unless another session has written the path since
+  } catch {
+    // the path is taken again: that lease is the live one
+  }
+  rmSync(moved, { force: true });
+}
+
+function sameRecord(a: LeaseRecord | null, b: LeaseRecord | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.pid === b.pid && a.refreshedAt === b.refreshedAt;
 }
 
 function isLive(record: LeaseRecord, owner: LeaseOwner): boolean {
