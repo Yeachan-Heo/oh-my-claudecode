@@ -46,7 +46,7 @@ psm_review_path_rule() {
     local path="$1"
     local base="${path##*/}"
     case "$path" in
-        .github/*|.claude/*|.husky/*|.gitmodules|.gitattributes)
+        .github/*|.claude/*|.omc/*|hooks/*|agents/*|skills/*|templates/*|*/.github/*|*/.claude/*|.husky/*|.gitmodules|.gitattributes)
             echo ci_or_agent_config
             return 0
             ;;
@@ -60,6 +60,10 @@ psm_review_path_rule() {
             ;;
     esac
     case "$base" in
+        CLAUDE.md|AGENTS.md|.mcp.json|settings.json|settings.local.json)
+            echo ci_or_agent_config
+            return 0
+            ;;
         package.json|package-lock.json|pnpm-lock.yaml|yarn.lock|bun.lock|bun.lockb|.npmrc|.yarnrc|.yarnrc.yml|.pnpmfile.cjs|.pnpmfile.mjs|pom.xml|Cargo.toml|Cargo.lock|go.mod|go.sum|pyproject.toml|setup.py|requirements*.txt|Gemfile|Gemfile.lock|build.gradle*|settings.gradle*|gradlew|gradlew.bat|mvnw|mvnw.cmd)
             echo dependency_manifest
             return 0
@@ -72,13 +76,14 @@ psm_review_path_rule() {
     return 1
 }
 
-# Escalation reasons of a review: manual_required from the authority precheck (exit 3) and the path rules
-# of the changed files. Usage: psm_review_escalations <pr_info_json> <precheck_rc>
+# Escalation reasons of a review: manual_required from the authority precheck (exit 3), the path rules
+# of the changed files, and files_truncated when gh listed fewer files than the PR changed.
+# Usage: psm_review_escalations <pr_info_json> <precheck_rc>
 # Prints one reason per line; prints nothing when there is none.
 psm_review_escalations() {
     local pr_info="$1"
     local precheck_rc="$2"
-    local path rule
+    local path rule listed changed
     if [[ "$precheck_rc" == "3" ]]; then
         echo manual_required
     fi
@@ -87,6 +92,12 @@ psm_review_escalations() {
             echo "path:${rule}"
         fi
     done < <(printf '%s' "$pr_info" | jq -r '.files[]?.path // empty' 2>/dev/null)
+    # gh pr view --json files returns at most 100 files (GraphQL files(first: 100)); the rest of a longer PR is unchecked.
+    listed=$(printf '%s' "$pr_info" | jq -r '(.files // []) | length' 2>/dev/null || true)
+    changed=$(printf '%s' "$pr_info" | jq -r '.changedFiles // 0' 2>/dev/null || true)
+    if (( ${changed:-0} > ${listed:-0} )); then
+        echo files_truncated
+    fi
     return 0
 }
 
@@ -142,8 +153,9 @@ psm_review_decide() {
         return 0
     fi
 
-    if [[ "$trust" != "collaborator" && "${PSM_SKIP_PERMISSIONS:-0}" == "1" ]]; then
-        echo "refuse||PSM_SKIP_PERMISSIONS=1 is refused for a review that is not from a collaborator"
+    # Same condition as dontAsk in psm.sh: a bypass flag would override the dontAsk mode of an escalated review.
+    if [[ "$risky" -eq 1 && "${PSM_SKIP_PERMISSIONS:-0}" == "1" ]]; then
+        echo "refuse||PSM_SKIP_PERMISSIONS=1 is refused for a review that is not from a collaborator or has escalations"
         return 0
     fi
 
@@ -180,8 +192,10 @@ psm_review_decide() {
 }
 
 # Extra claude arguments of a review session: the sandbox settings file lives outside the worktree.
-# For a PR that is not from a collaborator (dont_ask 1) claude runs in permission mode dontAsk with a read-only
-# tool list; PR code runs only through omc verify-pr exec.
+# For a PR that is not from a collaborator or has escalations (dont_ask 1) claude runs in permission mode dontAsk
+# with a fixed tool list (Read, Grep, Glob, git and gh inspection, omc verify-pr exec). The list is not limited to
+# the worktree, and user-level allow rules still apply (--setting-sources user); the sandbox settings are the barrier.
+# PR code runs only through omc verify-pr exec.
 # Usage: psm_review_claude_args <backend> <dont_ask 0|1> <alias> <pr_number>
 # Prints the argument string; prints nothing for host and vm, which start no sandboxed session.
 psm_review_claude_args() {
