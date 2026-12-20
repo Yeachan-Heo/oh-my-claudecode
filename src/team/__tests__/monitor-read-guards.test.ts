@@ -35,6 +35,26 @@ function revisionedConfig(stateRevision: number): TeamConfig {
   } as TeamConfig;
 }
 
+function manifestOnly(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    schema_version: 2,
+    name: teamName,
+    task: 'read guard test',
+    worker_count: 1,
+    workers: [{ name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [] }],
+    created_at: new Date().toISOString(),
+    tmux_session: `${teamName}:0`,
+    leader_pane_id: null,
+    policy: {
+      display_mode: 'split_pane',
+      worker_launch_mode: 'interactive',
+      dispatch_mode: 'hook_preferred_with_fallback',
+      dispatch_ack_timeout_ms: 15_000,
+    },
+    ...overrides,
+  };
+}
+
 function writeAt(path: string, content: string): void {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, content);
@@ -80,15 +100,27 @@ describe('team config reads with corrupt or foreign manifest state', () => {
     await expect(readRevisionedTeamConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
   });
 
+  it('rejects a revisioned config when manifest.json is unreadable', async () => {
+    writeAt(configPath(), JSON.stringify(revisionedConfig(1)));
+    mkdirSync(manifestPath(), { recursive: true });
+
+    await expect(readTeamConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
+  });
+
+  it('returns a valid manifest-only team without a config.json', async () => {
+    writeAt(manifestPath(), JSON.stringify(manifestOnly()));
+
+    await expect(readTeamConfig(teamName, cwd)).resolves.toMatchObject({ name: teamName, worker_count: 1 });
+  });
+
   it('rejects a manifest-only record that names another team', async () => {
-    writeAt(manifestPath(), JSON.stringify({
-      name: 'other-team',
-      task: 't',
-      worker_count: -1,
-      workers: 'bad',
-      created_at: 'not-a-date',
-      tmux_session: '',
-    }));
+    writeAt(manifestPath(), JSON.stringify(manifestOnly({ name: 'other-team' })));
+
+    await expect(readTeamConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
+  });
+
+  it('rejects a manifest-only record with a negative worker_count', async () => {
+    writeAt(manifestPath(), JSON.stringify(manifestOnly({ worker_count: -1 })));
 
     await expect(readTeamConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
   });
