@@ -190,6 +190,13 @@ describe('research_ledger researchSessionID', () => {
 });
 
 describe('research_ledger evaluate and status', () => {
+  it('returns no claims before the first claim and creates no ledger', async () => {
+    const result = await call({ op: 'evaluate', researchSessionID: 'run-1' });
+    expect(result.isError).toBeUndefined();
+    expect(textOf(result)).toBe('no claims in the ledger');
+    expect(existsSync(researchLedgerPath('run-1'))).toBe(false);
+  });
+
   it('accepts a claim with two supporting entries and leaves a claim without entries uncertain', async () => {
     await call(claimArgs('run-1', 'supported'));
     await call(claimArgs('run-1', 'unsupported'));
