@@ -104,6 +104,12 @@ describe('readonly profile: git', () => {
     expect(ro('git -C ~root status')).toBe(false);
     expect(ro('git -C ~- status')).toBe(false);
     expect(ro('git -C~ status')).toBe(false);
+    expect(ro('git -C{~,.} status')).toBe(false);
+    expect(ro('git -C{/etc,.} log')).toBe(false);
+    expect(ro('git -C {/etc,.} log')).toBe(false);
+    expect(ro('git -C{..,.} status')).toBe(false);
+    expect(ro('git -C s*c status')).toBe(false);
+    expect(ro('git -C s[r]c status')).toBe(false);
     expect(ro('git branch')).toBe(false);
     expect(ro('git stash')).toBe(false);
   });
