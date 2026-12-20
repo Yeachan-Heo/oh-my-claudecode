@@ -57,6 +57,9 @@ function formatApplyResult(result: ApplyResult): string {
   for (const item of result.skipped) {
     lines.push(`  skipped: ${labelOf(item.name, item.kind)} (${item.action}${item.reason ? `: ${item.reason}` : ''})`);
   }
+  for (const note of result.sideEffects) {
+    lines.push(`  side effect: ${note}`);
+  }
   return lines.join('\n');
 }
 

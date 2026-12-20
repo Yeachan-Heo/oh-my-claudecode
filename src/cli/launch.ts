@@ -1701,15 +1701,20 @@ export async function launchCommand(args: string[]): Promise<void> {
   }
   let launchArgs = argsAfterProfile;
   if (modelProfile) {
+    // The environment names the profile before the config loads: the loader then takes this name, so a stale
+    // activeModelProfile in the file (a profile deleted by hand) does not stop the launch that is meant to pass it.
+    const envBefore = process.env.OMC_MODEL_PROFILE;
+    process.env.OMC_MODEL_PROFILE = modelProfile;
     // A name that no config defines is refused here: the loader only warns about an unknown name it is given by the environment,
     // and the launch would then run on the default models without the user noticing.
     const config = loadConfig(process.cwd());
     const defined = listModelProfileNames(config);
     if (!defined.includes(modelProfile)) {
+      if (envBefore === undefined) delete process.env.OMC_MODEL_PROFILE;
+      else process.env.OMC_MODEL_PROFILE = envBefore;
       console.error(`[omc] Error: model profile "${modelProfile}" is not defined. Defined: ${defined.join(', ') || 'none'}`);
       process.exit(1);
     }
-    process.env.OMC_MODEL_PROFILE = modelProfile;
     launchArgs = withProfileMainModel(argsAfterProfile, config.modelProfiles?.[modelProfile]?.main);
   }
 

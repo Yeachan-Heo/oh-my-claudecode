@@ -48,6 +48,8 @@ export interface ApplyResult {
   manifestPath: string;
   written: AppliedItem[];
   skipped: AppliedItem[];
+  /** The plan's side effects, so a run that writes secrets states it in its own output. */
+  sideEffects: string[];
 }
 
 interface ServerRecord {
@@ -253,7 +255,7 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
         servers.push({ name, scope: 'project', sha256Before: before ? sha256Entry(before) : null, sha256After: sha256Entry(item.entry as UnifiedMcpRegistryEntry) });
       }
       atomicWriteJsonSync(projectTarget.path, { ...projectTarget.doc, mcpServers: nextServers });
-      if (projectTarget.mode !== null) chmodSync(projectTarget.path, projectTarget.mode);
+      // Recorded right after the atomic write and before the mode is set: a failing chmod then still leaves a record for rollback.
       files.push({
         path: projectTarget.path,
         kind: 'mcp-config',
@@ -263,6 +265,7 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
         backup: projectBackup,
         modeBefore: projectTarget.mode,
       });
+      if (projectTarget.mode !== null) chmodSync(projectTarget.path, projectTarget.mode);
       for (const item of projectItems) written.push(toApplied(item));
     }
 
@@ -286,7 +289,7 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
         // The source's mode when it has one, else the target's own: a rewritten file keeps the mode it had.
         const mode = write.mode ?? beforeMode ?? undefined;
         atomicWriteFileSync(write.path, write.content);
-        if (mode !== undefined) chmodSync(write.path, mode);
+        // Recorded before the mode is set, as for the project file: a failing chmod leaves the written file in the manifest.
         files.push({
           path: write.path,
           kind: 'file',
@@ -296,6 +299,7 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
           backup: backups.get(write.path) ?? null,
           modeBefore: beforeMode,
         });
+        if (mode !== undefined) chmodSync(write.path, mode);
       }
       written.push(toApplied(item));
     }
@@ -311,13 +315,18 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
   }
 
   // Phase 4: manifest. Names, scopes, hashes and file paths only, never values.
-  atomicWriteJsonSync(manifestPath, manifestOf());
+  try {
+    atomicWriteJsonSync(manifestPath, manifestOf());
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`${message} (migration ${id} was applied, but its manifest could not be written)`);
+  }
 
   const skipped = plan.items
     .filter(item => !toWrite.includes(item))
     .map(item => toApplied(item, item.reason));
 
-  return { id, manifestPath, written, skipped };
+  return { id, manifestPath, written, skipped, sideEffects: plan.sideEffects };
 }
 
 function readManifest(manifestPath: string, id: string): Manifest {
@@ -357,13 +366,14 @@ function rollbackProjectServers(
   const doc = exists ? readJsonObjectStrict(path) : {};
   const current = extractClaudeMcpRegistry(doc);
   const nextServers: Record<string, unknown> = { ...(isRecord(doc.mcpServers) ? doc.mcpServers : {}) };
-  let changed = false;
+  // Settled only after the write below: a failed write must leave these records in the manifest for a retry.
+  const undone: ServerRecord[] = [];
 
   for (const record of records) {
     const now = current[record.name];
     const hash = now ? sha256Entry(now) : null;
     if (hash === record.sha256After) {
-      changed = true;
+      undone.push(record);
       const before = beforeEntryOf(entriesBefore, 'project', record.name);
       if (before) {
         nextServers[record.name] = before;
@@ -372,7 +382,6 @@ function rollbackProjectServers(
         delete nextServers[record.name];
         result.removed.push(record.name);
       }
-      settled.add(serverKey(record));
     } else if (hash === record.sha256Before) {
       settled.add(serverKey(record));
     } else {
@@ -380,7 +389,7 @@ function rollbackProjectServers(
     }
   }
 
-  if (!changed) {
+  if (undone.length === 0) {
     return;
   }
   const next: Record<string, unknown> = { ...doc };
@@ -389,10 +398,10 @@ function rollbackProjectServers(
   } else {
     delete next.mcpServers;
   }
-  if (!exists && Object.keys(next).length === 0) {
-    return;
+  if (exists || Object.keys(next).length > 0) {
+    atomicWriteJsonSync(path, next);
   }
-  atomicWriteJsonSync(path, next);
+  for (const record of undone) settled.add(serverKey(record));
 }
 
 function rollbackUserServers(
@@ -403,13 +412,14 @@ function rollbackUserServers(
 ): void {
   const registry = readUnifiedMcpRegistryStrict();
   const next: UnifiedMcpRegistry = { ...registry };
-  let changed = false;
+  // Settled only after the write below, as for the project file.
+  const undone: ServerRecord[] = [];
 
   for (const record of records) {
     const now = registry[record.name];
     const hash = now ? sha256Entry(now) : null;
     if (hash === record.sha256After) {
-      changed = true;
+      undone.push(record);
       const before = beforeEntryOf(entriesBefore, 'user', record.name);
       if (before) {
         next[record.name] = before;
@@ -418,7 +428,6 @@ function rollbackUserServers(
         delete next[record.name];
         result.removed.push(record.name);
       }
-      settled.add(serverKey(record));
     } else if (hash === record.sha256Before) {
       settled.add(serverKey(record));
     } else {
@@ -426,9 +435,10 @@ function rollbackUserServers(
     }
   }
 
-  if (changed) {
+  if (undone.length > 0) {
     writeUnifiedMcpRegistry(next);
     syncUnifiedMcpRegistryTargets({});
+    for (const record of undone) settled.add(serverKey(record));
   }
 }
 

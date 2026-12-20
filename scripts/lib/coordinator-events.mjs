@@ -11,7 +11,7 @@
  * the gate events). A session is recorded only when its key is known: the OMC_COORDINATOR_SESSION_KEY of its environment, or
  * the session_id of a session added with register_session while coordinator.enabled is true.
  */
-import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
@@ -68,10 +68,22 @@ export function writeCoordinatorFile(path, value) {
  */
 export function writeCoordinatorFileOnce(path, value) {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const body = `${JSON.stringify(value)}\n`;
   const temporary = `${path}.${randomUUID().slice(0, 8)}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify(value)}\n`, { encoding: 'utf8', mode: 0o600 });
+  writeFileSync(temporary, body, { encoding: 'utf8', mode: 0o600 });
   try {
-    linkSync(temporary, path);
+    try {
+      linkSync(temporary, path);
+    } catch (error) {
+      if (error.code === 'EEXIST') throw error;
+      // A filesystem without hard links (some bind mounts, network and exFAT shares): an exclusive create keeps the guarantee.
+      const fd = openSync(path, 'wx', 0o600);
+      try {
+        writeSync(fd, body);
+      } finally {
+        closeSync(fd);
+      }
+    }
   } finally {
     rmSync(temporary, { force: true });
   }

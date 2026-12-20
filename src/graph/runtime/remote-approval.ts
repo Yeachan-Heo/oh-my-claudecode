@@ -468,7 +468,10 @@ export function createHumanAskPrompter(options: HumanAskPrompterOptions): HumanA
       const runDir = runDirFor();
       const decision = readDecisionFile(runDir, request.activation_id);
       if (decision === null || !isAnswerDecision(decision)) return null;
-      const roots = [realpathSync(options.projectRoot), realpathSync(runDir.path)];
+      // The roots writeHumanAnswer checked the answer against: the project root recorded when the question was opened.
+      // A resumed run may run from another directory, so the cwd of this process is not the same root.
+      const pending = readPendingRecord(runDir, request.activation_id);
+      const roots = [realpathSync(pending?.project_root ?? options.projectRoot), realpathSync(runDir.path)];
       try {
         return checkHumanAnswer(request.fields, decision.answer, storedFileValue(roots));
       } catch (error) {

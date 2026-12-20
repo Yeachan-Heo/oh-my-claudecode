@@ -124,10 +124,13 @@ async function smoke(env: NodeJS.ProcessEnv, lines: string[]): Promise<boolean> 
   }
 }
 
-export async function runSetup(options: SetupOptions, env: NodeJS.ProcessEnv = process.env): Promise<SetupResult> {
+export async function runSetup(
+  options: SetupOptions,
+  env: NodeJS.ProcessEnv = process.env,
+  bundle: string = bundlePath(),
+): Promise<SetupResult> {
   const starter = env.OMC_JEV_SESSION_STARTER?.trim() || 'claude';
   const node = process.execPath;
-  const bundle = bundlePath();
   const lines: string[] = [];
   try {
     if (options.check) {
@@ -138,6 +141,10 @@ export async function runSetup(options: SetupOptions, env: NodeJS.ProcessEnv = p
       lines.push(...checkHost(starter, env));
       const completed = await smoke(env, lines);
       return { exitCode: completed ? 0 : 1, lines: completed ? lines : [...lines, 'smoke: the turn did not complete'] };
+    }
+    // A registration names the bundle, so a bundle that is not there is refused before anything is printed or written.
+    if (!existsSync(bundle)) {
+      throw new CoordinatorError('bundle_missing', `the coordinator bundle is not at ${bundle}; reinstall the plugin`);
     }
     if (options.client === 'claude') {
       lines.push(`claude mcp add --scope user omc_coordinator -- ${node} ${bundle}`);
