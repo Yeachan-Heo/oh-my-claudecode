@@ -7,10 +7,11 @@
 // resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or the git root).
 // Merge windows are UTC days: the 7 days that end on --date.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
-// Exit codes: 0 row appended; 2 bad arguments, bad date, gh failure, truncated list, or write failure.
+// A date that already has a row in the file is rejected (exit 2), so each date appears at most once.
+// Exit codes: 0 row appended; 2 bad arguments, bad date, duplicate date, gh failure, truncated list, or write failure.
 
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
@@ -100,6 +101,16 @@ function buildRow(date) {
   return [date, issues.length, openPulls.length, merged.length, median(hours), untriaged].join(',');
 }
 
+// The date column is the first field; the header and blank lines are not dates.
+function hasDate(out, date) {
+  if (!existsSync(out) || statSync(out).size === 0) return false;
+  for (const line of readFileSync(out, 'utf8').split(/\r?\n/)) {
+    if (!line || line === HEADER) continue;
+    if (line.split(',')[0] === date) return true;
+  }
+  return false;
+}
+
 function appendRow(out, row) {
   mkdirSync(dirname(out), { recursive: true });
   const needsHeader = !existsSync(out) || statSync(out).size === 0;
@@ -109,8 +120,9 @@ function appendRow(out, row) {
 async function main(argv) {
   try {
     const options = parseArgs(argv);
-    const row = buildRow(options.date);
     const out = options.out ?? join(await resolveOmcStateRoot(process.cwd()), 'repo-health', 'metrics-timeseries.csv');
+    if (hasDate(out, options.date)) throw new Error(`date already present in ${out}: ${options.date}`);
+    const row = buildRow(options.date);
     appendRow(out, row);
     return 0;
   } catch (error) {

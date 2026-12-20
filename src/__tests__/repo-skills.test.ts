@@ -50,6 +50,10 @@ describe('repo-health skill', () => {
     expect(body).toContain('node "${CLAUDE_SKILL_DIR}/scripts/collect-metrics.mjs"');
     expect(body).not.toContain('{skill_dir}');
   });
+
+  it('requires three distinct dates before measuring a trend', () => {
+    expect(readSkill('repo-health')).toContain('three distinct dates');
+  });
 });
 
 function rows(count: number, make: (number: number) => object): object[] {
@@ -162,6 +166,18 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     const result = runCollector(okDir, ['--out', out, '--date', '2026-12-17']);
     expect(result.status, result.stderr).toBe(0);
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2', '2026-12-17,4,3,0,,2']);
+  });
+
+  it('exits 2 and leaves the file unchanged when the date already has a row', () => {
+    const out = join(root, 'duplicate.csv');
+    const first = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+    expect(first.status, first.stderr).toBe(0);
+    const before = readFileSync(out, 'utf8');
+    const second = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+    expect(second.status).toBe(2);
+    expect(second.stderr).toMatch(/date already present/);
+    expect(readFileSync(out, 'utf8')).toBe(before);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
   it('counts merged pull requests and the median merge time inside the 7-day window', () => {
