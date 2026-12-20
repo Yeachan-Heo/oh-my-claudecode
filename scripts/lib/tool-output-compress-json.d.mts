@@ -13,5 +13,6 @@ export function compressJson(input: {
   text: string;
   value: unknown;
   floor: JsonFloor;
-  storeText?: ((text: string) => string) | null;
+  original?: { pathOf: (text: string) => string; write: (text: string) => void } | null;
+  deadline?: number;
 }): { text: string; savedBytes: number } | null;

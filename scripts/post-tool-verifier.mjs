@@ -29,7 +29,7 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
-import { compressToolOutput, compressedMarker, storeOriginal } from './lib/tool-output-compress.mjs';
+import { compressToolOutput, compressedMarker, originalPath, storeOriginal } from './lib/tool-output-compress.mjs';
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 import { toolPruneMode } from './lib/toolprune.mjs';
@@ -1213,8 +1213,9 @@ function listReplyOutput(text) {
 
 const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
 
-// Tools whose result OMC_COMPRESS_OUTPUT cuts. OMC_COMPRESS_TOOLS adds names (an mcp__ tool only by that list).
-const COMPRESS_DEFAULT_TOOLS = ['Bash', 'WebFetch', 'Grep', 'Glob'];
+// Tools whose result OMC_COMPRESS_OUTPUT cuts by default. Only Bash: the shape of the other tools' results is not verified.
+// OMC_COMPRESS_TOOLS adds names (an mcp__ tool only by that list).
+const COMPRESS_DEFAULT_TOOLS = ['Bash'];
 
 // The compression mode: `on` for OMC_COMPRESS_OUTPUT=1, `shadow` for `shadow`, null otherwise.
 function compressMode() {
@@ -1239,12 +1240,15 @@ function resultText(toolName, value) {
 /**
  * Cuts the text of a masked result. In `on` mode the masked original goes to `<stateRoot>/state/compress/<session>/`, the cut
  * text (with its marker) replaces the text in `composed.updatedToolOutput`, and the saving is added to `composed.savings`. In
- * `shadow` mode only the saving is added. Throws on a failure; composeToolOutput keeps the result as it was then.
+ * `shadow` mode the same cut and marker are computed and counted, and nothing is written or replaced. Throws on a failure;
+ * composeToolOutput keeps the result as it was then.
  */
 function compressResult(composed, toolName, value, data, mode, stateRoot) {
   const shape = resultText(toolName, value);
   if (!shape) return;
   const session = data.session_id || data.sessionId || 'unknown';
+  const shadow = mode === 'shadow';
+  if (!shadow && !stateRoot) throw new Error('tool-result compression needs a state root');
   const before = Buffer.byteLength(shape.text, 'utf8');
   const saving = (kind, after) => ({
     ts: new Date().toISOString(),
@@ -1255,26 +1259,20 @@ function compressResult(composed, toolName, value, data, mode, stateRoot) {
     rule: null,
     before,
     after,
-    shadow: mode === 'shadow',
+    shadow,
   });
 
-  if (mode === 'shadow') {
-    const result = compressToolOutput({ toolName, text: shape.text });
-    if (result) composed.savings.push(saving(result.kind, before - result.savedBytes));
-    return;
-  }
-
-  if (!stateRoot) throw new Error('tool-result compression needs a state root');
-  const result = compressToolOutput({ toolName, text: shape.text, store: { stateRoot, session } });
+  const result = compressToolOutput({ toolName, text: shape.text, store: { stateRoot: stateRoot ?? '', session, dryRun: shadow } });
   if (!result) return;
   let text = result.text;
   // A JSON result carries its own marker and original; the other kinds get the original stored here and the marker added.
+  // Shadow mode names the path the original would have, so its saving has the size of the `on` mode row.
   if (result.kind !== 'json') {
-    const { path } = storeOriginal(stateRoot, session, shape.text);
+    const path = shadow ? originalPath(stateRoot ?? '', session, shape.text) : storeOriginal(stateRoot, session, shape.text).path;
     const compressedBytes = Buffer.byteLength(text, 'utf8');
     text = `${text}\n${compressedMarker({ originalBytes: before, compressedBytes, kind: result.kind, path })}`;
   }
-  composed.updatedToolOutput = shape.key === null ? text : { ...value, [shape.key]: text };
+  if (!shadow) composed.updatedToolOutput = shape.key === null ? text : { ...value, [shape.key]: text };
   composed.savings.push(saving(result.kind, Buffer.byteLength(text, 'utf8')));
 }
 
