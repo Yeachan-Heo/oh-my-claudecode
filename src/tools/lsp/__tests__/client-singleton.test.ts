@@ -74,8 +74,14 @@ describe('lspClientManager signal cleanup', () => {
       process.on('SIGTERM', other);
       try {
         const manager = new LspClientManager({ exitOnSignal: true });
+        const client = { forceKill: vi.fn(), disconnect: vi.fn(async () => undefined) };
+        (manager as unknown as { clients: Map<string, unknown> }).clients.set('fake-server', client);
+        expect(process.listenerCount('SIGTERM')).toBe(2);
+
         process.emit('SIGTERM');
 
+        expect(client.forceKill).toHaveBeenCalledOnce();
+        expect(process.listenerCount('SIGTERM')).toBe(1);
         expect(other).toHaveBeenCalledOnce();
         expect(kill).not.toHaveBeenCalled();
         await manager.disconnectAll();
