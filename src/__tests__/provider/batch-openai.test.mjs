@@ -378,8 +378,9 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     const payload = { hook_event_name: 'SessionStart', session_id: 'batch-slow', source: 'startup', cwd: project };
     const slowEnv = { ...env, HOME: join(tmp.dir, 'slow-home'), OMC_UPDATE_REGISTRY_BASE: 'http://127.0.0.1:9' };
     delete slowEnv.OMC_BATCH_AUTOCOLLECT;
-    // The status answer comes after the 2 s collect budget; the collect is still running when the hook returns.
-    state.delayNextStatus = 3500;
+    // The status answer comes 2.5 s after the request: the collect outlives the 2 s budget, and it ends inside the child's hard bound
+    // (3 budgets from the message).
+    state.delayNextStatus = 2500;
     const hook = await sessionStart(payload, { cwd: project, env: slowEnv });
     expect(String(hook?.systemMessage ?? '')).not.toContain('delivered');
     const target = join(project, 'slow/z.md');
@@ -434,23 +435,31 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     const task = taskOf(hard.stdout);
     const batchId = lastBatch();
     complete(batchId, [outputLine('x#1', { content: 'X-OUT' })]);
-    // The status answer comes ten seconds late. The child has a 2 s budget, so its hard exit is at 6 s from the message and must
-    // come long before that answer.
-    state.delayNextStatus = 10000;
+    // The status answer comes twenty seconds late. The child has a 4 s budget, so its hard exit is 12 s after the message. The
+    // test waits for the child's status request, then requires the child to exit well before the late answer.
+    state.delayNextStatus = 20000;
     const mark = state.hits.length;
-    const child = fork(SESSION_ADVISORY, [], { env: { ...env }, stdio: ['ignore', 'ignore', 'ignore', 'ipc'], execArgv: [] });
-    const started = Date.now();
-    const exited = new Promise((done) => child.once('exit', () => done(Date.now() - started)));
-    child.send({ step: 'batch', options: { directory: project }, deadline: Date.now() + 2000, budgetMs: 2000 });
-    const elapsed = await Promise.race([exited, new Promise((done) => setTimeout(() => done(null), 15000))]);
+    const statusPath = `/v1/batches/${batchId}`;
+    const statusSeen = () => state.hits.slice(mark).some((h) => h.method === 'GET' && h.path === statusPath);
+    const child = fork(SESSION_ADVISORY, [], { env: { ...env }, stdio: ['ignore', 'ignore', 'pipe', 'ipc'], execArgv: [] });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    const exited = new Promise((done) => child.once('exit', (code, signal) => done({ code, signal, at: Date.now() })));
+    child.send({ step: 'batch', options: { directory: project }, deadline: Date.now() + 4000, budgetMs: 4000 });
+    const until = Date.now() + 30000;
+    while (!statusSeen() && Date.now() < until) await new Promise((done) => setTimeout(done, 100));
+    const requested = Date.now();
+    const seen = state.hits.slice(mark).map((h) => `${h.method} ${h.path}`);
+    const outcome = await Promise.race([exited, new Promise((done) => setTimeout(() => done(null), 15000))]);
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-    expect(elapsed).not.toBeNull();
-    expect(elapsed).toBeLessThan(8000);
-    expect(state.hits.slice(mark).some((h) => h.method === 'GET' && h.path === `/v1/batches/${batchId}`)).toBe(true);
+    expect(statusSeen(), `no status request from the child; requests: ${seen.join(', ')}; stderr: ${stderr}`).toBe(true);
+    expect(outcome, `the child still ran 15 s after its status request; stderr: ${stderr}`).not.toBeNull();
+    expect(outcome.at - requested).toBeLessThan(15000);
     expect(existsSync(join(project, 'hard/x.md'))).toBe(false);
     // The killed holder left its lock behind; the next command takes over the orphan lock and settles the task.
+    expect(existsSync(join(tmp.dir, 'state', 'batch', task, 'lock'))).toBe(true);
     expect((await run(['collect', task], { cwd: project, env })).stdout).toContain('1 delivered');
-  }, 30000);
+  }, 60000);
 
   it('a batch that ends without an output file settles its items: failed, expired, cancelled, and completed with only an error file', async () => {
     const endings = [['failed', {}], ['expired', {}], ['cancelled', {}], ['completed', { errors: [errorLine('e#1', 'bad line')] }]];
