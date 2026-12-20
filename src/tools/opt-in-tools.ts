@@ -28,7 +28,10 @@ import { artifactProviders } from './artifact/providers.js';
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
 
-/** One short line per opt-in group, shown in the server instructions while the group is enabled. */
+/**
+ * One short line per opt-in group, shown in the server instructions while the group is enabled. The lines are
+ * kept short because all of them together must stay within the 1000-byte budget (mcp/__tests__/enable-tools.test.ts).
+ */
 const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read reads SQLite, read-only.',
   [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid renders diagrams to text.',
