@@ -489,7 +489,7 @@ def command_word(words, functions=()):
     the word after it, which is its file. A name that a function definition of the command `functions` gives is the word it runs (Bash looks a
     function up before a builtin or a wrapper: `builtin() { true; }; builtin declare SCRIPT=x` runs the function), unless `command` suppresses
     function lookup for it. Nothing else is recognised."""
-    wrapped = skip = command_bypass = options_done = assignment_seen = False
+    wrapped = skip = command_bypass = options_done = assignment_seen = time_option_seen = False
     active_wrapper = None
     for i, word in enumerate(words):
         if skip:
@@ -514,12 +514,19 @@ def command_word(words, functions=()):
             active_wrapper = word
             if word == 'command':
                 command_bypass = True
+            if word == 'time':
+                time_option_seen = False
             wrapped = True
             options_done = False
         elif wrapped and word == '--' and not options_done:
             options_done = True   # `command -- -p`: after `--` every word is a command operand, no wrapper option
         elif wrapped and word.startswith('-') and not options_done:
-            skip = takes_operand(word)   # the operand of an option of a wrapper is no program: `env -u NAME prog`, `exec -a NAME prog`
+            if active_wrapper == 'time':
+                if word != '-p' or time_option_seen:   # `time -pp` and `time -p -p` make the option the command operand
+                    return i
+                time_option_seen = True
+            else:
+                skip = takes_operand(word)   # the operand of an option of a wrapper is no program: `env -u NAME prog`, `exec -a NAME prog`
         else:
             return i
     return None
@@ -653,7 +660,7 @@ def wrapper_option_allowed(wrapper, word):
     if wrapper == 'exec':
         return len(word) > 1 and all(c in 'cla' for c in word[1:])
     if wrapper == 'time':
-        return re.fullmatch(r'-p+', word) is not None
+        return word == '-p'
     return False
 
 
@@ -661,6 +668,7 @@ def wrapper_option_blocks_execution(words, end):
     """Whether an option of a wrapper in words[:end] prints help, displays something, or is invalid instead of running the command."""
     wrapper = None
     skip = False
+    time_p = False
     for word in words[:end]:
         if skip:
             skip = False
@@ -671,6 +679,7 @@ def wrapper_option_blocks_execution(words, end):
             if word in {'env', 'exec', 'nohup'}:
                 return True
             wrapper = word
+            time_p = False
             continue
         if wrapper is None:
             continue
@@ -682,7 +691,11 @@ def wrapper_option_blocks_execution(words, end):
                 continue
             return True
         if word.startswith('-'):
-            if not wrapper_option_allowed(wrapper, word):
+            if wrapper == 'time':
+                if word != '-p' or time_p:
+                    return True
+                time_p = True
+            elif not wrapper_option_allowed(wrapper, word):
                 return True
             if takes_operand(word):
                 skip = True
@@ -2156,9 +2169,10 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     group_conditional = []   # whether each open `{` group is conditional: it stands after a pipe, `&&` or `||`, in a branch, or inside another conditional group, so no command inside it may settle a name
     subshell_groups = []
     readonly_names = set()
-    builtins_disabled = False
+    startup_effects = bash and any(assigned.get('BASH_ENV', []))
+    builtins_disabled = startup_effects
     alias_seen = False
-    unmodeled_effects = False
+    unmodeled_effects = startup_effects
     compound_scopes = []
     group_redirection_simple = group_redirection_hazards(simple)
     for k, words in enumerate(simple):
