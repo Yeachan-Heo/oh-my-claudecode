@@ -340,6 +340,22 @@ describe('effect_commit', () => {
     expect(callCounts(c).accept).toBe(1);
   });
 
+  it('refuses an effect with no session id, twice, before any record or provider call', async () => {
+    const c = freshCase();
+    const env = { OMC_EFFECT_ACCEPT: '1', OMC_EFFECT_PROVIDER_CMD: c.providerCommand };
+    const input = { ...RELEASE_INPUT, effect_id: 'e16' };
+
+    const first = await runEffectCommitTool(input, { projectRoot: c.root, env, sessionId: undefined });
+    const second = await runEffectCommitTool(input, { projectRoot: c.root, env, sessionId: undefined });
+    for (const result of [first, second]) {
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(result.content[0].text)).toMatchObject({ ok: false, error: 'session_required' });
+    }
+    expect(await effectCommit(input, c.options({ sessionId: undefined }))).toMatchObject({ ok: false, error: 'session_required' });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 0, query: 0 });
+    expect(existsSync(join(c.stateDir, 'effects'))).toBe(false);
+  });
+
   it('stores the provider receipt and never the argument payload', async () => {
     const c = freshCase();
     await effectCommit({ ...RELEASE_INPUT, effect_id: 'e9', args: { tag: 'v1', body: 'secret-payload' } }, c.options());

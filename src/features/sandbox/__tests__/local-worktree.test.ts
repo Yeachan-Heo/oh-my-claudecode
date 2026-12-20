@@ -1,14 +1,47 @@
-import { execFileSync } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { resolveOmcPath } from '../../../lib/worktree-paths.js';
 import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider } from '../local-worktree.js';
 import { SandboxError } from '../spi.js';
 
+const PROVIDER_URL = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'local-worktree.ts')).href;
+// One process: wait until START_AT, then take TRIALS snapshots, each after writing one new untracked file.
+const SNAPSHOT_CHILD = `
+const { join } = await import('path');
+const { writeFileSync } = await import('fs');
+const { createLocalWorktreeProvider, LOCAL_WORKTREE_HANDLE } = await import(process.env.PROVIDER_URL);
+await new Promise((resolve) => setTimeout(resolve, Number(process.env.START_AT) - Date.now()));
+const provider = createLocalWorktreeProvider(process.env.REPO);
+for (let trial = 0; trial < Number(process.env.TRIALS); trial += 1) {
+  writeFileSync(join(process.env.REPO, process.env.TAG + '-' + trial + '.txt'), String(trial));
+  provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+}
+`;
+
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+}
+
+function snapshotInChild(env: Record<string, string>): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', SNAPSHOT_CHILD], {
+      env: { ...process.env, ...env },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`child exited with ${code}: ${stderr}`));
+    });
+  });
 }
 
 function codeOf(fn: () => unknown): string | undefined {
@@ -115,4 +148,19 @@ describe('local_worktree sandbox provider', () => {
     expect(() => provider.release(snapshot.snapshot_id)).not.toThrow();
   });
 
+  it('keeps every snapshot when two processes snapshot the same repository at once', async () => {
+    writeFileSync(join(repo, '.gitignore'), '.omc/\n');
+    const trials = 15;
+    const startAt = String(Date.now() + 1_500);
+    await Promise.all(
+      ['left', 'right'].map((tag) =>
+        snapshotInChild({ PROVIDER_URL, REPO: repo, TAG: tag, TRIALS: String(trials), START_AT: startAt }),
+      ),
+    );
+
+    const registry = JSON.parse(readFileSync(resolveOmcPath('state/sandbox/registry.json', repo), 'utf8')) as {
+      snapshots: Record<string, unknown>;
+    };
+    expect(Object.keys(registry.snapshots)).toHaveLength(2 * trials);
+  }, 120_000);
 });
