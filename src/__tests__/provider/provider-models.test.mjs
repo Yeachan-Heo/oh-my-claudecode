@@ -113,6 +113,11 @@ describe.skipIf(process.platform === 'win32')('provider models: discover and det
     expect(first('http://192.168.1.10:9999')).toEqual({ engine: 'ollama', host: '192.168.1.10', port: 9999 });
     expect(first('https://10.1.2.3:11434')).toEqual({ engine: 'ollama', host: '10.1.2.3', port: 11434, scheme: 'https' });
     expect(first('https://10.1.2.3')).toEqual({ engine: 'ollama', host: '10.1.2.3', port: 443, scheme: 'https' });
+    expect(first('http://10.1.2.3')).toEqual({ engine: 'ollama', host: '10.1.2.3', port: 80 });
+    expect(first('tcp://10.0.0.5')).toEqual({ engine: 'ollama', host: '10.0.0.5', port: 11434 });
+    // An https entry is probed over https: the plain-http fake neither answers nor records a request.
+    expect(await detect([{ engine: 'ollama', host: '127.0.0.1', port: fake.port, scheme: 'https' }])).toEqual([]);
+    expect(fake.requests).toHaveLength(0);
     const found = await detect([first(`http://127.0.0.1:${fake.port}`)]);
     expect(found).toEqual([{ engine: 'ollama', baseUrl: `http://127.0.0.1:${fake.port}/v1`, models: ['m1'] }]);
   });

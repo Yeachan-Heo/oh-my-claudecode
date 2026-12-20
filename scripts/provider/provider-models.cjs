@@ -69,7 +69,7 @@ async function discover(env, { name, file }) {
 // The engines that answer a model list, with the models each one serves. Addresses are probed at once.
 async function detect(engines) {
   const found = await Promise.all(engines.map(async (entry) => {
-    const baseUrl = `${entry.scheme ?? 'http'}://${entry.host}:${entry.port}/v1`;
+    const baseUrl = `http://${entry.host}:${entry.port}/v1`;
     try {
       return { engine: entry.engine, baseUrl, models: await listModels(baseUrl, {}) };
     } catch {

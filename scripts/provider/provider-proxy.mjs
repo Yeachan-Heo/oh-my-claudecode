@@ -1296,7 +1296,7 @@ function startServer(opts, auth, clientToken, onReady) {
           logger.line(`held status=${heldStatus} attempt=${attempts} transport failure`);
         }
 
-        const permanent = result.failure === 'invalid' || (held && isPermanentFailure(heldBuffer, held.upstreamRes.headers['content-encoding'], opts.patterns));
+        const permanent = (held && isPermanentFailure(heldBuffer, held.upstreamRes.headers['content-encoding'], opts.patterns));
         const exhausted = opts.retryMaxAttempts !== 0 && retries >= opts.retryMaxAttempts;
         if (permanent || exhausted) {
           status = heldStatus;
@@ -1980,7 +1980,6 @@ async function commandStart(opts, env) {
       return false;
     }
     if (health && (health.values ?? '') !== valuesOf(opts)) {
-      await stopServer(dir, state);
       return false;
     }
     const limit = health ? health.limit : '?';

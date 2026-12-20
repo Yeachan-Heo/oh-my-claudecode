@@ -823,6 +823,43 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect(fake.requests).toEqual([]);
   });
 
+  it('a running server whose profile no longer loads is still stopped by stop --state-dir', async () => {
+    const dir = join(tmp.dir, 'stop-after-invalid');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const file = join(dir, 'providers.jsonc');
+    const keyFile = fakeKeyFile(dir);
+    const doc = (extra) => `${JSON.stringify({ defaultProfile: 'acme', profiles: { acme: { baseUrl: fake.url, shimNames: [], stateDir: join(dir, 'state'), models: { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' }, proxy: { clientToken: 'none' }, apiKey: { file: keyFile }, ...extra } } })}\n`;
+    const env = { OMC_PROVIDER_PROFILES_FILE: file };
+    writeFileSync(file, doc({}), { mode: 0o600 });
+    expect((await run(['start', '--profile', 'acme', '--port', '0'], { env })).code).toBe(0);
+    const pid = JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out).pid;
+    // The profile now names an unsendable header: start and status refuse it, but stop only needs the state directory.
+    writeFileSync(file, doc({ extraHeaders: { 'x-team': 'ł' } }), { mode: 0o600 });
+    expect((await run(['status', '--json', '--profile', 'acme'], { env })).code).toBe(2);
+    const stopped = await run(['stop', '--state-dir', join(dir, 'state')], { env });
+    expect(stopped.code, stopped.err).toBe(0);
+    expect(stopped.out).toContain(`stopped pid=${pid}`);
+    expect(await waitFor(() => !processAlive(pid))).toBe(true);
+  });
+
+  it('an API key with a character above U+00FF is answered once with 502; a refused connection is still retried', async () => {
+    const wide = newCase('t-wide-key');
+    wide.keyFile = fakeKeyFile(join(wide.dir, 'wide'), 'FAKE-KEY-ĉ');
+    const fake = await makeFake();
+    expect((await start(wide, fake, ['--retry-max-attempts', '2'])).code).toBe(0);
+    expect((await call(wide)).status).toBe(502);
+    expect(fake.requests).toEqual([]);
+    expect(readFileSync(join(wide.stateDir, 'proxy.log'), 'utf8')).toContain('attempts=1');
+
+    const refused = newCase('t-refused-retry');
+    const gone = await makeFake();
+    expect((await start(refused, gone, ['--retry-max-attempts', '2'])).code).toBe(0);
+    await gone.close();
+    expect((await call(refused)).status).toBe(502);
+    expect(readFileSync(join(refused.stateDir, 'proxy.log'), 'utf8')).toContain('attempts=3');
+  });
+
   it('(32b) extraHeaders and extraBody of the profile reach the upstream request; the client model and messages stay', async () => {
     const dir = join(tmp.dir, 'extra-case');
     mkdirSync(dir, { recursive: true });
@@ -1028,6 +1065,8 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
       expect(typeof info.pid).toBe('number');
       expect(info.pid).not.toBe(previous);
       expect(() => process.kill(info.pid, 0)).not.toThrow();
+      // The server it replaced is stopped, so a replacement leaves no orphan behind.
+      expect(await waitFor(() => !processAlive(previous))).toBe(true);
       return info.pid;
     };
 

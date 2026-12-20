@@ -459,6 +459,18 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect(fake.count('beta')).toBe(1);
   });
 
+  it('(27) an account whose key Node cannot put on a header is answered once: no retry on it, and the next account serves the request', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'invalid-key');
+    writeFileSync(join(c.dir, 'key-alpha'), `${KEYS.alpha}ĉ\n`, { mode: 0o600 });
+    expect((await start(c)).code).toBe(0);
+    expect((await call(c)).status).toBe(200);
+    expect(fake.count('alpha')).toBe(0);
+    expect(fake.count('beta')).toBe(1);
+    const log = readFileSync(join(c.proxyDir, 'proxy.log'), 'utf8');
+    expect(log.split('\n').filter((line) => line.includes('held status=502 account=alpha'))).toHaveLength(1);
+  });
+
   it('(11) 403: the first answers reach the client unchanged; the third one in a row benches the account for 10 minutes with reason forbidden', async () => {
     const fake = await makeFake();
     const c = newCase(fake, 'forbidden');
