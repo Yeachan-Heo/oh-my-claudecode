@@ -606,6 +606,12 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(deniedRun(sp(`sed -i -e '/[/]/w ${gitConfig}' ${target}`)), 'a sed address bracket expression with a slash keeps the w destination checked').toBe(true);
     expect(deniedRun(sp(`sed -i -e 's/a\\//hello there/w ${gitConfig}' ${target}`)), 'an escaped delimiter in a quoted sed expression keeps the w destination checked').toBe(true);
     expect(deniedRun(sp(`sed -i -e 's[a[b[w ${gitConfig}' ${target}`)), 'the active bracket delimiter wins before opening a bracket expression').toBe(true);
+    expect(deniedRun(sp(`sed -i -e '/[[:alpha:]/]/w ${gitConfig}' ${target}`)), 'a sed POSIX-class address keeps the w destination checked').toBe(true);
+    expect(sp(`sed -i -e '/[[:alpha:]/]/w ${join(dir, 'posix-class.txt')}' ${target}`).stdout, 'a permitted sed POSIX-class address write passes').toBe('');
+    expect(deniedRun(sp(`sed -i -e 's/false/true/ # > -e' ${settings}`)), 'a quoted sed script with metacharacters stays one argv word').toBe(true);
+    expect(sp(`sed -i -e 's/false/true/ # > -e' ${target}`).stdout, 'the quoted metacharacter script passes for a permitted target').toBe('');
+    expect(deniedRun(sp(`sed -i -e $'s\\x2fa/b/w ${gitConfig}' ${target}`)), 'an ANSI-C quoted sed script decodes to the protected w destination').toBe(true);
+    expect(sp(`sed -i -e $'s\\x2fa/b/w ${join(dir, 'ansi-c.txt')}' ${target}`).stdout, 'a permitted ANSI-C quoted sed write passes').toBe('');
     expect(deniedRun(sp(`sed -i'${join(dir, '.git', '*')}' 's/a/b/' ${target}`)), 'a sed in-place backup destination in .git is refused').toBe(true);
     expect(deniedRun(sp(`sed --in-place='${join(dir, '.git', '*')}' 's/a/b/' ${target}`)), 'a long --in-place backup destination in .git is refused').toBe(true);
     expect(sp(`sed -i.bak 's/a/b/' ${target}`).stdout, 'a permitted in-place backup suffix passes').toBe('');

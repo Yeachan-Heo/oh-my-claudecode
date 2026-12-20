@@ -376,9 +376,26 @@ const TEAM_API_CHANNEL = new RegExp(`^(?:omc|node "\\$CLAUDE_PLUGIN_ROOT"/bridge
 // An instruction that starts like the worker channel but is not exactly its form: the refusal of the built program name gets the advice that fits `omc team api` (it takes the JSON as the --input word only, not as a file).
 const TEAM_API_PREFIX = /^(?:omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api(?![\w-])/;
 const TEAM_API_INPUT_MESSAGE = `this instruction starts like the worker channel (omc team api) but is not exactly its form, so the guard reads it as any other command and refuses a word that an expansion or a glob builds ($, backtick, * ? [ {, ~ inside the word); omc team api takes the JSON only as the word behind --input, not as a file; instead put the JSON in single quotes (omc team api <verb> --input '{"team_name":"t",...}' [--json], one verb of: ${TEAM_API_VERBS.join(', ')}) and run no other command in the same instruction; the JSON in double quotes passes only without $ and backtick`;
-const GLUE = '\x1f'; // the byte the whitespace of a quoted span becomes, so the span stays one word
+const QUOTED_ESC = '\uE1FF'; // escapes whitespace and shell metacharacters inside a quoted or escaped span
 const EMPTY_QUOTE = '\x1e'; // an empty quoted argument: kept as a word so argv positions stay aligned
-const keepWord = (span) => (/\s/.test(span) && !/[;&|`(){}<>\n]/.test(span) ? span.replace(/\s/g, GLUE) : span);
+const QUOTED_META = /[;&|(){}`$<>]/;
+const protectQuoted = (span) => {
+  let out = '';
+  for (const ch of span) out += (/\s/.test(ch) || ch === QUOTED_ESC || ch === EMPTY_QUOTE || ch === '\x1f' || QUOTED_META.test(ch)) ? `${QUOTED_ESC}${ch.codePointAt(0).toString(16)},` : ch;
+  return out;
+};
+const restoreQuoted = (word) => {
+  let out = '';
+  for (let i = 0; i < word.length;) {
+    if (word[i] === QUOTED_ESC) {
+      const end = word.indexOf(',', i + 1);
+      if (end > i + 1) { out += String.fromCodePoint(parseInt(word.slice(i + 1, end), 16)); i = end + 1; continue; }
+    }
+    if (word[i] === EMPTY_QUOTE) { i++; continue; }
+    out += word[i++];
+  }
+  return out;
+};
 const WORD_DELIMITER = /[\s;&|`(){}<>\n]/;
 const standaloneEmptyQuote = (start, end, whole) => {
   let left = start - 1;
@@ -857,6 +874,19 @@ function writeCheckText(command) {
   let out = '';
   for (let i = 0; i < source.length; i++) {
     const ch = source[i];
+    if (ch === '$' && source[i + 1] === "'") {
+      let end = i + 2;
+      while (end < source.length) {
+        if (source[end] === '\\') { end += 2; continue; }
+        if (source[end] === "'") break;
+        end++;
+      }
+      if (end >= source.length) { out += ch; continue; }
+      const value = decodeAnsiCBody(source.slice(i + 2, end));
+      out += value.length === 0 ? (standaloneEmptyQuote(i, end + 1, source) ? EMPTY_QUOTE : '') : protectQuoted(value);
+      i = end;
+      continue;
+    }
     if (ch === "'" || ch === '"') {
       let end = i + 1;
       if (ch === '"') {
@@ -871,13 +901,13 @@ function writeCheckText(command) {
       if (end >= source.length) { out += ch; continue; }
       const content = source.slice(i + 1, end);
       const value = ch === '"' ? content.replace(/\\(["\\$`])/g, '$1') : content;
-      out += value.length === 0 ? (standaloneEmptyQuote(i, end + 1, source) ? EMPTY_QUOTE : '') : keepWord(value);
+      out += value.length === 0 ? (standaloneEmptyQuote(i, end + 1, source) ? EMPTY_QUOTE : '') : protectQuoted(value);
       i = end;
       continue;
     }
     if (ch === '\\' && i + 1 < source.length) {
       const next = source[i + 1];
-      out += next === ' ' || next === '\t' ? GLUE : next;
+      if (next !== '\n') out += protectQuoted(next); // a line continuation disappears
       i++;
       continue;
     }
@@ -953,12 +983,12 @@ function writeCommandPathOperands(name, args) {
 }
 // A Bash command that writes to the supervision or to a .git component: a write command (or sed -i) with a protected path among the arguments, or a redirect (>, >>) with a protected target.
 // A heuristic like the parser above: interpreters (python -c, node -e), scripts and variables are not seen.
-function bashWritesSupervision(command, config = guardConfig()) {
+function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
   const text = writeCheckText(command);
   const segments = text.split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   const isProtected = (x) => writesSupervision(x) || inExtraPaths(x, config);
   for (const segment of segments) {
-    const t = segment.replace(/^[ \t]+|[ \t]+$/g, '').split(/[ \t]+/).filter(Boolean).map((word) => word.split(EMPTY_QUOTE).join('').split(GLUE).join(' '));
+    const t = segment.replace(/^[ \t]+|[ \t]+$/g, '').split(/[ \t]+/).filter(Boolean).map(restoreQuoted);
     if (!t.length) continue;
     const name = base(t[0]);
     const args = t.slice(1);
@@ -966,6 +996,14 @@ function bashWritesSupervision(command, config = guardConfig()) {
     const pathArgs = writeCommandPathOperands(name, args);
     if (writes && pathArgs.some((x) => isProtected(x))) return `write to the supervision configuration (command ${name})`;
     if (writes && pathArgs.some((x) => writesGit(x))) return `write to a .git component of the repository (command ${name}); a hook written by the worker would run at the lead's next commit`;
+    if (depth < 8 && SHELLS.has(name)) {
+      const ci = args.findIndex((x) => /^-[a-z]*c[a-z]*$/.test(x));
+      if (ci >= 0) {
+        const flag = args[ci];
+        const script = flag.endsWith('c') ? args[ci + 1] : flag.slice(flag.indexOf('c') + 1);
+        if (script) { const nested = bashWritesSupervision(script, config, depth + 1); if (nested) return nested; }
+      }
+    }
     for (let i = 0; i < t.length; i++) {
       const m = t[i].match(/^(\d*)(>>|>)(.*)$/);
       if (m) {
