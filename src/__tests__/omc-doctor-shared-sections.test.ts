@@ -648,6 +648,9 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         // Removing the managed block can leave the opener of a fence behind, so the projected output is checked.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), 'text\n~~~\n<!-- OMC:START -->\n~~~\n<!-- OMC:END -->\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // An existing import block is removed as well, so an old import cannot make the projection look active.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '<!-- OMC:IMPORT:START -->\n@CLAUDE-omc.md\n<!-- OMC:IMPORT:END -->\n~~~\n<!-- OMC:START -->\n~~~\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '<!-- OMC:START -->\n<!-- OMC:END -->\n\ntext\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global preserve`, err: '' });
         // A block that ends mid-line leaves its remainder to be read again: a `<pre>` or fence after it still opens.
@@ -870,6 +873,9 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '- notes\n\n  <?unfinished\n- # **Rules** @omc.md\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '- notes\n\n  <custom>\n  body\n- # **Rules** @omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // An outdented heading ends the item and its HTML block too.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '- notes\n\n  <pre>\n  body\n# **Rules** @omc.md\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         // A heading inside a blockquote is a block boundary, so backticks on either side cannot pair across it.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '> intro `\n> # **Rules** @omc.md\n> outro `\n');

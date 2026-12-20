@@ -214,6 +214,11 @@ const stripCode = (text) => {
     return width;
   };
   const codeIndented = (line) => indentWidth(line) >= (currentItemCol >= 0 ? currentItemCol + 4 : 4);
+  const itemEnded = (line) => {
+    if (currentItemCol < 0) return false;
+    const body = fenceSource(line);
+    return !/^[ \t]*$/.test(body) && indentWidth(body) < currentItemCol;
+  };
   const openFence = (line) => {
     if (comment) return false;
     const fenceLine = fenceSource(line);
@@ -317,14 +322,14 @@ const stripCode = (text) => {
       if (new RegExp(`</${rawTag}>`, 'i').test(line)) { rawTag = null; rawTagItem = -1; continue; }
       const indent = itemMarkerIndent(line);
       const sibling = rawTagItem >= 0 && indent >= 0 && indent <= rawTagItem;
-      if (!sibling && containerContinues(line)) continue;
+      if (!sibling && !itemEnded(line) && containerContinues(line)) continue;
       rawTag = null;
       rawTagItem = -1;
     }
     if (rawUntil) {
       const indent = itemMarkerIndent(line);
       const sibling = rawUntilItem >= 0 && indent >= 0 && indent <= rawUntilItem;
-      if (sibling || !containerContinues(line)) { rawUntil = null; rawUntilItem = -1; }
+      if (sibling || itemEnded(line) || !containerContinues(line)) { rawUntil = null; rawUntilItem = -1; }
       else {
         const end = rawUntil.exec(line);
         if (!end) continue;
@@ -337,7 +342,7 @@ const stripCode = (text) => {
     if (rawBlock) {
       const indent = itemMarkerIndent(line);
       const sibling = rawBlockItem >= 0 && indent >= 0 && indent <= rawBlockItem;
-      if (/^[ \t]*$/.test(line) || sibling) { rawBlock = false; rawBlockItem = -1; }
+      if (/^[ \t]*$/.test(line) || sibling || itemEnded(line)) { rawBlock = false; rawBlockItem = -1; }
       else continue;
     }
     if (fence) {
@@ -511,12 +516,15 @@ while (queue.length) {
   const prose = stripCode(text);
   if (real === rootReal && endsHidden && lstatPresent(defaultCompanion)) refuse('its content ends inside an open code fence, HTML comment, or raw HTML block, and the companion layout appends the @CLAUDE-omc.md import after that block, where it would not load; close the block in CLAUDE.md, then retry.');
   if (real === rootReal && lstatPresent(defaultCompanion)) {
+    const drop = analysis.markers.managedRanges.map((range) => [range.start, range.end]);
+    for (const match of text.matchAll(/<!-- OMC:IMPORT:START -->\r?\n@CLAUDE-omc\.md\r?\n<!-- OMC:IMPORT:END -->[^\n]*\n?/g)) drop.push([match.index, match.index + match[0].length]);
+    drop.sort((left, right) => left[0] - right[0]);
     let rest = '';
     let at = 0;
-    for (const range of analysis.markers.managedRanges) {
-      if (range.start < at) continue;
-      rest += text.slice(at, range.start);
-      at = range.end;
+    for (const [start, end] of drop) {
+      if (start < at) continue;
+      rest += text.slice(at, start);
+      at = end;
     }
     rest += text.slice(at);
     const projected = `${rest}${rest.length ? '\n\n' : ''}<!-- OMC:IMPORT:START -->\n@CLAUDE-omc.md\n<!-- OMC:IMPORT:END -->\n`;
