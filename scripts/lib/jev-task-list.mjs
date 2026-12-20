@@ -1170,7 +1170,7 @@ const OPEN_TASK_CHARS = 120;
 const OPEN_STATUS_LABEL = { in_progress: 'in progress', pending: 'pending' };
 export function openTasksLine(record) {
   const live = (Array.isArray(record?.items) ? record.items : []).filter((x) => x.status !== 'completed' && x.status !== 'abandoned');
-  const open = live;
+  const open = [...live.filter((x) => x.status === 'in_progress'), ...live.filter((x) => x.status !== 'in_progress')];
   if (!open.length) return '';
   const parts = open.slice(0, OPEN_TASKS_SHOWN).map((x) => `[${OPEN_STATUS_LABEL[x.status] || x.status}] ${cut(String(x.content).replace(/\s+/g, ' '), OPEN_TASK_CHARS)}`);
   if (open.length > OPEN_TASKS_SHOWN) parts.push(`+${open.length - OPEN_TASKS_SHOWN} more`);
