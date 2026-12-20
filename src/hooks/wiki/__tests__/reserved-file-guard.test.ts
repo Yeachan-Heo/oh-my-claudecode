@@ -73,7 +73,7 @@ describe('writePageUnsafe reserved file guard', () => {
     expect(readPage(tempDir, 'environment.md')?.frontmatter.title).toBe('Test');
   });
 
-  it.each(['index.md', 'log.md', 'environment.md', 'notes.txt'])('deletePageUnsafe refuses to delete %s', (filename) => {
+  it.each(['index.md', 'Index.md', 'log.md', 'LOG.md', 'environment.md', 'notes.txt'])('deletePageUnsafe refuses to delete %s', (filename) => {
     const filePath = path.join(getWikiDir(tempDir), filename);
     writeFileSync(filePath, '# keep');
     expect(withWikiLock(tempDir, () => deletePageUnsafe(tempDir, filename))).toBe(false);
