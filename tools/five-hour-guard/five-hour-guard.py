@@ -572,9 +572,18 @@ def sets_by_name(words, run, assigned):
         names_one_of(names, {'declare', 'typeset', 'local'}) and any(re.fullmatch(r'-[A-Za-z]*n[A-Za-z]*', o) for o in options))
 
 
-def transforms_declared_value(words, assigned):
-    """Whether a declaration builtin sets an attribute that transforms the value it is given (`declare -l`, `-u`, `-i`), so the
-    literal value in the command is not what the variable holds."""
+DECLARATION_OPTIONS = {
+    'declare': frozenset('aAfFgiIlnprtux'),
+    'typeset': frozenset('aAfFgiIlnprtux'),
+    'local': frozenset('aAfFgiIlnprtux'),
+    'export': frozenset('fnp'),
+    'readonly': frozenset('aAfp'),
+}
+
+
+def unsafe_declaration(words, assigned):
+    """Whether a declaration builtin has an unmodeled option: a value transform (`-l`, `-u`, `-i`), a name reference (`-n`),
+    an inherited attribute (`-I`), an invalid flag, or an option whose expansion is not known."""
     index = effective_builtin_index(words)
     if index is None:
         return False
@@ -582,17 +591,21 @@ def transforms_declared_value(words, assigned):
         names = program_names(words[index], assigned)
     except ScanIncomplete:
         return False
-    if not names_one_of(names, {'declare', 'typeset', 'local'}):
+    builtin = next((name for name in DECLARATION_OPTIONS if names_one_of(names, {name})), None)
+    if builtin is None:
         return False
+    valid = DECLARATION_OPTIONS[builtin]
+    transform = frozenset('luiIn') if builtin in ('declare', 'typeset', 'local') else frozenset()
     for word in words[index + 1:]:
         if word == '--' or word == '-':
             break
-        if word.startswith('+'):
-            if not re.fullmatch(r'\+[A-Za-z]+', word) or PARAMETER.search(word):
+        if word.startswith('-') or word.startswith('+'):
+            flags = word[1:]
+            if not flags or not flags.isascii() or not flags.isalpha() or PARAMETER.search(word):
                 return True
-            continue
-        if word.startswith('-'):
-            if re.fullmatch(r'-[A-Za-z]*[lui][A-Za-z]*', word) or not re.fullmatch(r'-[A-Za-z]+', word) or PARAMETER.search(word):
+            if any(c not in valid for c in flags):
+                return True
+            if word.startswith('-') and any(c in transform for c in flags):
                 return True
             continue
         if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.DOTALL) and (PARAMETER.search(word) or any(c in word for c in '$`{}*?[')):
@@ -1559,8 +1572,8 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         run = command_word(words)
         if run is not None and sets_by_name(words, run, assigned):
             raise ScanIncomplete('command runs a builtin that assigns to a variable it is given by name (printf -v, read, mapfile, readarray, getopts, let, declare -n), so what the variable holds cannot be known without running it')
-        if transforms_declared_value(words, assigned):
-            raise ScanIncomplete('command runs a declaration builtin with an option that transforms the value it assigns (declare -l, -u, -i), so what the variable holds cannot be known without running it')
+        if unsafe_declaration(words, assigned):
+            raise ScanIncomplete('command runs a declaration builtin with an unmodeled option (a value transform, name reference, or invalid flag), so what the variable holds cannot be known without running it')
     settled_at = []   # for each simple command, for each word and once more after the last: the names that have a value for the whole command at that place, in the order of the words (the settings, an assignment that stands alone or after export, declare, typeset, readonly or local, and ${NAME:=word} count from the word after theirs on, but only in a simple command that stands first or after `;` or a new line, that no pipe or `&` follows and that no `then`, `else`, `elif`, `do` or `case` has come before in the command, `unset NAME` takes the name away from the next command on): `"$A"; A=/x` runs the A of the session, `A=/x; "$A"` does not, and neither does `false && A=/x; "$A"` or `if false; then A=/x; fi; "$A"`. The operators around the simple command and those five words are read, no other word of control flow and no reachability: from the first of them on nothing settles a name (the branch or the body may not run, and the command does not tell where it ends), so an assignment after the `fi` or `done` that closes it counts as not made too
     branch = False   # set at the first `then`, `else`, `elif`, `do` or `case` that starts a simple command, and for the rest of the command: it does not tell where the branch ends
     groups = []   # for each `{` group that is not closed yet: the names that have a value before it (a group that a pipe or `&` follows runs in a subshell, so what it sets is gone after it)
@@ -2446,6 +2459,7 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                         return 0
             return best
         candidates = [piece]
+        truncated = False
         for m in matches:
             values = snapshot.get(m.group(1) or m.group(2), [])
             if not values:
@@ -2454,11 +2468,23 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             grown = []
             for base in candidates:
                 for value in values:
-                    if len(grown) >= 32:
+                    if len(grown) >= MAX_COMMAND_PROGRAMS:
+                        truncated = True
                         break
                     grown.append(base.replace(token, value, 1))
+                if truncated:
+                    break
             candidates = grown
-        return min((output_candidate_rank(candidate) for candidate in candidates), default=2)
+        best = 2
+        for candidate in candidates:
+            best = min(best, output_candidate_rank(candidate))
+            if best == 0:
+                return 0
+            for word in candidate.split():
+                best = min(best, output_candidate_rank(word))
+                if best == 0:
+                    return 0
+        return 0 if truncated else best
 
     param_budget = MAX_COMMAND_PROGRAMS
     for piece, at in sorted(param_candidates, key=lambda candidate: (param_output_priority(candidate[0], candidate[1]), param_rank(candidate[0]))):
