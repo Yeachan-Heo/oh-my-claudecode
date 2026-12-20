@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-|- [Skills (91 Total)](#skills-91-total)
+|- [Skills (93 Total)](#skills-93-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -1028,7 +1028,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (91 Total)
+## Skills (93 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1040,6 +1040,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | ------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------- |
 | `ai-slop-cleaner`         | Anti-slop cleanup workflow with optional reviewer-only `--review` pass        | `/oh-my-claudecode:ai-slop-cleaner`         |
 | `agent-doc-discipline`    | Writing-time discipline for agent-facing documents: checkable rules with a why, steps first, one meaning one home | `/oh-my-claudecode:agent-doc-discipline` |
+| `agent-quality`           | Manual checklist for a session that feels less capable: model, context pressure, compaction, memory, skills | `/oh-my-claudecode:agent-quality`           |
 | `architect`               | Parallel design exploration before cross-boundary code; decision with rejected alternatives | `/oh-my-claudecode:architect`             |
 | `architecture-survey`     | Shipyard survey: report ranked architecture-deepening candidates with evidence, never edit code | `/oh-my-claudecode:architecture-survey`     |
 | `arena`                   | N-candidate bakeoff: parallel attempts, cross-judge, pick by rubric, graft the best parts      | `/oh-my-claudecode:arena`                   |
@@ -1072,6 +1073,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `fix-ci`                  | Classify CI failures (real/flaky/environmental) and fix the real ones          | `/oh-my-claudecode:fix-ci`                  |
 | `fix-merge-conflicts`     | Resolve conflicts preserving both sides' intent, non-interactively             | `/oh-my-claudecode:fix-merge-conflicts`     |
 | `get-pr-comments`         | Fetch and triage review threads: fix / dismiss / ask                           | `/oh-my-claudecode:get-pr-comments`         |
+| `goal-draft`              | Turn a fuzzy intention into a /goal condition the Goal evaluator can judge; writes it for the user to apply | `/oh-my-claudecode:goal-draft`              |
 | `hillclimb`                 | Sustained single-metric climbing loop: hypothesis, measurement, one commit per verified win | `/oh-my-claudecode:hillclimb`               |
 | `harbor`                  | Shipyard intake gate: verify external issues and PRs, hand a signature docket  | `/oh-my-claudecode:harbor`                  |
 | `handoff`                 | Write a handoff file that carries the session into a fresh one, loaded once after `/clear` | `/oh-my-claudecode:handoff`                 |
@@ -1522,6 +1524,31 @@ Enable a supported preset for agent and context visibility in your status line:
 - **[MarginLab.ai](https://marginlab.ai)** - SWE-Bench-Pro performance tracking with statistical significance testing for detecting Claude model degradation
 
 ---
+
+## ACP client (`omc acp`)
+
+Off unless `OMC_ACP=1`. `omc acp run <alias> --cwd <dir> --task <text> [--model <id>] [--timeout <seconds>]` starts the ACP adapter configured under `acp.agents` in `.omc/config.json` (defaults: `claude`, `codex`, `gemini`, `opencode`), runs one prompt, prints the reply, and stops the adapter's process group when the turn ends. Each run writes its `session/update` events to `.omc/state/acp/<id>.jsonl`.
+
+An incoming protocol message larger than `OMC_ACP_MAX_MESSAGE_BYTES` (default 67108864, 64 MiB) fails the run with `ACP_MESSAGE_TOO_LARGE`; `0` removes the limit.
+
+Permission requests (`session/request_permission`) follow `acp.permissions` in `.omc/config.json`:
+
+- `approve-reads` (default): allows tool calls of kind `read`, `search` or `think`; refuses the others.
+- `deny`: refuses every request. `approve-all`: allows every request.
+- `ask`: needs a person. A non-interactive run fails the turn with `PermissionPromptUnavailableError`; with `acp.nonInteractivePermissions: "deny"` the request is refused instead.
+
+The adapter receives only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `TZ`, `TMPDIR`, `TMP`, `TEMP`, `LC_*`, `XDG_*` and the names listed in the alias's `envAllow`.
+
+Sessions: `omc acp spawn [alias] --cwd <dir> --task <text> [--mode run|session] [--label <name>] [--resume <target>] [--model <id>] [--timeout <seconds>]`. `--mode run` is one-shot; `--mode session` keeps the agent session, so `--resume <target>` continues it in a later turn (`session/load` on a v1 agent that advertises `loadSession`, `session/resume` on protocol v2; any other agent fails with `ACP_RESUME_UNSUPPORTED` instead of starting a new session). There is no daemon: the process that runs a turn listens on `.omc/state/acp/<id>.sock` while the turn runs.
+
+- `omc acp steer [target] --message <text>` queues an instruction; it is sent as the next prompt of the same session when the running turn ends. Without a running turn it fails with `ACP_SESSION_IDLE`.
+- `omc acp cancel [target]` cancels the running turn: `session/cancel`, held permission requests answer `cancelled`, and the turn ends within one second with exit code 130.
+- `omc acp close [target]` marks the session closed; a closed session cannot be resumed.
+- `omc acp status|sessions [target]` read the records in `.omc/state/acp/sessions/<id>.json`. A target is a session id, a label, or, when omitted, the project's most recent record; an unknown target fails with `Unable to resolve session target`.
+- `omc acp doctor [alias]` prints each adapter command with its `--version` and the session the target resolves to.
+- `omc acp doctor --reap` stops the adapters of orphaned records: status running, owner process gone, not updated for 15 minutes. The records are closed. Nothing else is probed.
+
+MCP tool `acp_run {agent, task, cwd?, mode?, resume?}` is in the `acp` group: it is registered only with `OMC_ACP=1` and `OMC_ENABLE_TOOLS=acp`. Its reply is plain text, clipped to 8000 bytes; the full stream stays in `.omc/state/acp/<id>.jsonl`. The PreToolUse hook refuses `acp_run` in plan mode and for an agent type whose definition disallows both `Write` and `Edit`, because an ACP run works with the agent's own permissions.
 
 ## Troubleshooting
 

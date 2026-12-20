@@ -47,6 +47,7 @@ import {
   waitDetectCommand
 } from './commands/wait.js';
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
+import { acpCommand, reportAcpError } from './commands/acp.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
@@ -79,6 +80,7 @@ import { graphCommand } from './graph.js';
 import { checkpointCommand } from './checkpoint.js';
 import { lookoutCommand } from './lookout.js';
 import { intakeCommand } from './commands/intake.js';
+import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
 import { factoryCommand } from './commands/factory.js';
 import { warnIfWin32 } from './win32-warning.js';
@@ -1743,8 +1745,10 @@ program.addCommand(graphCommand());
 program.addCommand(checkpointCommand());
 program.addCommand(lookoutCommand());
 program.addCommand(intakeCommand());
+program.addCommand(goalCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
 program.addCommand(factoryCommand());
+program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 
 /**
@@ -1776,6 +1780,10 @@ if (hookArg) {
   // CLI is also spawned as a child process from tests (e.g. cli-boot.test.ts),
   // and child processes inherit VITEST from the parent vitest worker, which
   // would cause the CLI to silently exit with no output.
+  // `omc acp` actions are async and reject with AcpError: a one-line report instead of a stack. Any other rejection stays fatal.
+  process.on('unhandledRejection', (error) => {
+    if (!reportAcpError(error)) throw error;
+  });
   try {
     program.parse();
   } catch (error) {

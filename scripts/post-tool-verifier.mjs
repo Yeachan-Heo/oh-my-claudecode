@@ -1256,6 +1256,38 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   return composed;
 }
 
+// Opt-in structured result (OMC_AGENT_YIELD=1): after an Agent call that returned, the value its subagent yielded through agent_yield is
+// added to the context of the parent, at most 4 KB, with the way to read the full value (agent_result with structured: true, OMC_AGENT_RESULT=1). The record is
+// the one the PreToolUse hook wrote (scripts/lib/agent-yield.mjs). Undefined when the subagent yielded nothing or the switch is off.
+const AGENT_YIELD_CONTEXT_MAX_BYTES = 4096;
+
+async function agentYieldMessage(toolName, data, rawResponse, directory) {
+  if (process.env.OMC_AGENT_YIELD !== '1' || (toolName !== 'Agent' && toolName !== 'Task')) return undefined;
+  const agentId = typeof rawResponse?.agentId === 'string' ? rawResponse.agentId : '';
+  if (!agentId) return undefined;
+  try {
+    const { hookSessionId } = await import('./lib/agent-result-store.mjs');
+    const { readYieldRecord, structuredOf, yieldRecordFile } = await import('./lib/agent-yield.mjs');
+    const file = yieldRecordFile(await resolveOmcStateRoot(directory), hookSessionId(data), agentId);
+    const structured = file === undefined ? undefined : structuredOf(readYieldRecord(file));
+    if (structured === undefined) return undefined;
+    // Masked as the rest of the context is with OMC_REDACT_TOOL_OUTPUT=1, before the cut: a token cut in half would not be masked.
+    const json = process.env.OMC_REDACT_TOOL_OUTPUT === '1' ? maskHighConfidenceSecrets(JSON.stringify(structured)) : JSON.stringify(structured);
+    const truncated = Buffer.byteLength(json, 'utf8') > AGENT_YIELD_CONTEXT_MAX_BYTES;
+    // The cut is by bytes; a character split by the cut decodes as U+FFFD at the end, and that is dropped.
+    const value = truncated
+      ? Buffer.from(json, 'utf8').subarray(0, AGENT_YIELD_CONTEXT_MAX_BYTES).toString('utf8').replace(/\uFFFD+$/, '')
+      : json;
+    // The full value is read back only through agent_result, which exists with OMC_AGENT_RESULT=1; without it the cut is final.
+    const saved = process.env.OMC_AGENT_RESULT === '1'
+      ? ` The full result is saved: read it with agent_result (id ${agentId}, structured: true).`
+      : '';
+    return `Structured result of agent ${agentId} (agent_yield): ${value}${truncated ? ' ...(cut)' : ''}${saved}`;
+  } catch {
+    return undefined;
+  }
+}
+
 async function main() {
   if (HOOK_DISABLED) {
     console.log(JSON.stringify({ continue: true }));
@@ -1449,9 +1481,10 @@ async function main() {
     );
 
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
+    const yieldMessage = await agentYieldMessage(toolName, data, rawResponse, directory);
     const response = { continue: true };
     const hookOutput = {};
-    const additionalContext = combineMessages(composed.message, listOutput?.additionalContext);
+    const additionalContext = [combineMessages(composed.message, listOutput?.additionalContext), yieldMessage].filter(Boolean).join('\n\n');
     if (additionalContext) hookOutput.additionalContext = additionalContext;
 
     if (composed.updatedToolOutput !== undefined) hookOutput.updatedToolOutput = composed.updatedToolOutput;

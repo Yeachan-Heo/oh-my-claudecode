@@ -8,7 +8,7 @@
 /** Verbosity levels for notification filtering (ordered most to least verbose) */
 export type VerbosityLevel = "verbose" | "agent" | "session" | "minimal";
 /** Events that can trigger notifications */
-export type NotificationEvent = "session-start" | "session-end" | "session-idle" | "ask-user-question" | "agent-call" | "approval-request";
+export type NotificationEvent = "session-start" | "session-end" | "session-idle" | "ask-user-question" | "agent-call" | "approval-request" | "compact-start" | "human-ask" | "cron-output";
 /** Supported notification platforms */
 export type NotificationPlatform = "discord" | "discord-bot" | "telegram" | "slack" | "slack-bot" | "feishu" | "webhook";
 /** Discord webhook configuration */
@@ -147,6 +147,9 @@ export interface NotificationConfig {
         "ask-user-question"?: EventNotificationConfig;
         "agent-call"?: EventNotificationConfig;
         "approval-request"?: EventNotificationConfig;
+        "compact-start"?: EventNotificationConfig;
+        "human-ask"?: EventNotificationConfig;
+        "cron-output"?: EventNotificationConfig;
     };
 }
 /** Payload sent with each notification */
@@ -183,6 +186,8 @@ export interface NotificationPayload {
     iteration?: number;
     /** Max iterations (for stop events) */
     maxIterations?: number;
+    /** Trigger of a compaction (compact-start), as the host reports it */
+    compactTrigger?: "manual" | "auto";
     /** Approval-gate correlation for approval-request events */
     approval?: {
         /** Absolute runs root holding the run directory */
@@ -204,6 +209,8 @@ export interface NotificationPayload {
     agentName?: string;
     /** Agent type for agent-call events (e.g., "oh-my-claudecode:executor") */
     agentType?: string;
+    /** Output of a scheduled cron script (for cron-output events) */
+    cronOutput?: string;
     /** Captured tmux pane content (last N lines) */
     tmuxTail?: string;
     /** Max meaningful lines to display from tmux tail */

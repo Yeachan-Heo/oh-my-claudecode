@@ -22,6 +22,8 @@ export interface StoreAgentResultOptions {
   maskBudgetMs?: number;
   now?: number;
   env?: Record<string, string | undefined>;
+  /** The value the agent yielded through agent_yield (OMC_AGENT_YIELD=1), saved as `structured`; absent when it yielded none. */
+  structured?: unknown;
 }
 
 export function agentResultPath(
