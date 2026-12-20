@@ -109,7 +109,8 @@ export function withProcessIdentityFileLockSync<T>(lockPath: string, fn: () => T
         const reclaimer = readLock(reclaimPath);
         if (reclaimer && !isProcessIdentityDead(reclaimer)) throw new Error('process_identity_lock_busy');
         try {
-          if (reclaimer) unlinkSync(reclaimPath);
+          // Re-read before unlinking: another contender may have replaced the dead record since our read.
+          if (reclaimer && readLock(reclaimPath)?.nonce === reclaimer.nonce) unlinkSync(reclaimPath);
           linkSync(tempPath, reclaimPath);
           const current = readLock(lockPath);
           if (current?.nonce === existing.nonce && isProcessIdentityDead(current)) unlinkSync(lockPath);
