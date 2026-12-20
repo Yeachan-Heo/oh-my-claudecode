@@ -810,6 +810,18 @@ Limits, by design. The guard protects against mistakes, not against the model: a
 
 `apply` runs only in a terminal: it exits 2 and records nothing when `CLAUDE_CODE_CHILD_SESSION` is set or stdin is not a TTY. The hook refuses the agent route too, always and without a switch: a `Bash` command that runs `omc ultragoal reward apply`, and a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call whose target is a `decisions.jsonl` under `.omc/ultragoal/` (or `.omc/ultragoal/plans/<id>/`), are denied. The denial goes through the [denial counter](#denial-counter) under the guard name `reward-record-guard`.
 
+#### Replan Hints (`OMC_REPLAN_HINTS`, `keyword-detector.mjs`)
+
+A replan hint is a prefer or avoid note derived from a `human_reward` row (a reward at or above `OMC_REPLAN_PREFER_MIN`, default 4, gives prefer; at or below `OMC_REPLAN_AVOID_MAX`, default 2, gives avoid) or added by hand with `omc hint add --kind prefer|avoid --summary <text> --source-ref <ref>`. Hints are listed with `omc hint list`, changed with `omc hint edit` and dropped with `omc hint retire`; a manual hint without a source ref is refused, and a hint expires 30 days after its row unless `--expires-after-days` says otherwise. Hints are stored in `.omc/state/replan-hints.json`; derived hints are read from `.omc/ultragoal/decisions.jsonl` on every read.
+
+With `OMC_REPLAN_HINTS=1`, the hook adds a `[REPLAN HINTS]` block (at most three hints, at most 600 bytes) to an explicit `/ralplan` start and to a `ralplan` keyword match, and `omc ultragoal next` appends the same block to the goal handoff. The block is advisory: a hint reorders candidates and never overrides a gate, claim or scope.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_REPLAN_HINTS` | (unset) | Only `1` adds the `[REPLAN HINTS]` block. Any other value leaves it off. |
+| `OMC_REPLAN_PREFER_MIN` | `4` | Lowest `human_reward` value (1 to 5 scale) that gives a prefer hint. |
+| `OMC_REPLAN_AVOID_MAX` | `2` | Highest `human_reward` value that gives an avoid hint. |
+
 #### Generated File Guard (`pre-tool-enforcer.mjs`)
 
 Opt-in guard against editing generated files by hand. With `OMC_GENERATED_FILE_GUARD=1`, a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call is denied when its target is a generated file. The target is the first non-blank path field of the call (`file_path`, `filePath`, `notebook_path`, `path` or `file`), resolved against the call's `cwd`. A file is generated when its name matches a known generator output (for example `*.pb.go`, `*_pb2.py`, `*.g.dart`, `zz_generated*.go`), or when a comment in its leading header carries a generator marker such as `DO NOT EDIT`, `@generated` or `auto-generated`. The header is the comment lines before the first code line, within the first 1024 bytes and 40 lines; a shebang line does not end it. A marker on a later line, or after code, does not count. A file that is missing or cannot be read is not refused.

@@ -1445,9 +1445,15 @@ export async function recordUserBlocker(cwd: string, options: RecordUserBlockerO
   return { plan, goal };
 }
 
-export function buildClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan): string {
-  if (claudeGoalMode(plan) === 'aggregate') return buildAggregateClaudeGoalInstruction(goal, plan);
-  return buildPerStoryClaudeGoalInstruction(goal, plan);
+/**
+ * The /goal handoff for the goal. `replanHints` is the advisory [REPLAN HINTS] block (OMC_REPLAN_HINTS=1), appended after
+ * the handoff; it never changes which goal is started.
+ */
+export function buildClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan, replanHints = ''): string {
+  const handoff = claudeGoalMode(plan) === 'aggregate'
+    ? buildAggregateClaudeGoalInstruction(goal, plan)
+    : buildPerStoryClaudeGoalInstruction(goal, plan);
+  return replanHints ? `${handoff}\n\n${replanHints}` : handoff;
 }
 
 function buildPerStoryClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan): string {

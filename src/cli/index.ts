@@ -91,6 +91,7 @@ import {
   changeWindowUninstall,
   changeWindowVerify,
 } from './commands/change-window.js';
+import { hintCommand, HINT_HELP } from './hint.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
 import { toolpruneCommand, TOOLPRUNE_HELP } from './commands/toolprune.js';
 import {
@@ -2474,6 +2475,26 @@ program
   .addHelpText('after', `\n${EXTRAGOAL_HELP}`)
   .action(async (args: string[]) => {
     await extragoalCommand(args);
+  });
+
+/**
+ * Replanning hints from explicit feedback: `omc hint add|list|retire|edit`. A hint reorders candidates; it never gates them.
+ */
+program
+  .command('hint')
+  .description('Replanning hints from explicit feedback (see omc hint help)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'hint subcommand arguments')
+  .addHelpText('after', `\n${HINT_HELP}`)
+  .action(async (args: string[]) => {
+    try {
+      await hintCommand(args);
+    } catch (error) {
+      console.error(`[hint] ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 1;
+    }
   });
 
 /**
