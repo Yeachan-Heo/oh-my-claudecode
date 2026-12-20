@@ -156,6 +156,11 @@ export async function checkSlackSource(input: { token: string; channelIds: strin
 
 const toMs = (ts: string): number => Math.round(Number(ts) * 1000);
 const toSeconds = (ms: number): string => (ms / 1000).toFixed(6);
+/** Subtypes that are not someone's message. File shares and broadcast replies are messages and stay. */
+const SYSTEM_SUBTYPES = new Set([
+  'bot_message', 'channel_join', 'channel_leave', 'channel_topic', 'channel_purpose', 'channel_name', 'channel_archive', 'channel_unarchive', 'tombstone',
+]);
+const isSystemMessage = (message: SlackMessage): boolean => message.subtype !== undefined && SYSTEM_SUBTYPES.has(message.subtype);
 
 /**
  * The events of one channel since `windowStart`: top-level messages, and each thread started inside the window with
@@ -194,9 +199,9 @@ export async function collectThreadEvents(input: {
   // A message's events are delivered once its replies call has succeeded; each key joins `seen` when its event is delivered.
   const emit = (batch: SlackMessage[], thread: string | undefined): void => {
     for (const message of batch) {
-      const key = `${channel.id}:${message.ts}`;
+      // A top-level message and the same message read inside its thread are two events, so the key carries the thread.
+      const key = `${channel.id}:${thread ?? ''}:${message.ts}`;
       if (input.seen.has(key) || !message.text) continue;
-      input.seen.add(key);
       input.deliver({
         chatId: channel.id,
         chatName: channel.name,
@@ -208,11 +213,13 @@ export async function collectThreadEvents(input: {
         id: message.ts,
         direct: false,
       });
+      // Marked seen only once delivered: an event whose delivery throws is read again on the next poll.
+      input.seen.add(key);
     }
   };
 
   for (const message of messages) {
-    if (message.subtype || toMs(message.ts) < windowStart) continue;
+    if (isSystemMessage(message) || toMs(message.ts) < windowStart) continue;
     // Replies come with their thread's root; a reply that shows at the top level is skipped here.
     if (message.thread_ts && message.thread_ts !== message.ts) continue;
     if (!message.reply_count || message.reply_count === 0) {
@@ -229,7 +236,7 @@ export async function collectThreadEvents(input: {
       continue;
     }
     emit(
-      ((replies.body.messages as SlackMessage[] | undefined) ?? []).filter(reply => !reply.subtype && toMs(reply.ts) >= windowStart),
+      ((replies.body.messages as SlackMessage[] | undefined) ?? []).filter(reply => !isSystemMessage(reply) && toMs(reply.ts) >= windowStart),
       message.ts,
     );
   }

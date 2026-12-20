@@ -157,6 +157,7 @@ export class ImessageSource implements ChatSource {
   async start(onEvent: (event: ChatEvent) => void): Promise<void> {
     let wait = this.options.retryMs ?? 1000;
     while (!this.stopped) {
+      const startedAt = Date.now();
       try {
         await this.runOnce(onEvent);
         if (this.stopped) return;
@@ -170,6 +171,8 @@ export class ImessageSource implements ChatSource {
         await this.closeClients();
       }
       if (this.stopped) return;
+      // A stream that ran for a minute was healthy: the next wait starts from the first value again.
+      if (Date.now() - startedAt >= 60_000) wait = this.options.retryMs ?? 1000;
       try {
         await delay(wait, undefined, { signal: this.abort.signal });
       } catch {
@@ -198,8 +201,13 @@ export class ImessageSource implements ChatSource {
 
   private async consume(client: PhotonClient, onEvent: (event: ChatEvent) => void): Promise<void> {
     for await (const raw of client.messages.subscribeEvents()) {
-      const event = await this.toChatEvent(client, raw);
-      if (event) onEvent(event);
+      // One malformed event is logged and skipped; it must not tear down the streams of the other lines.
+      try {
+        const event = await this.toChatEvent(client, raw);
+        if (event) onEvent(event);
+      } catch (error) {
+        this.options.log(`Skipped an event that could not be read: ${error instanceof Error ? error.message : String(error)}.`);
+      }
     }
   }
 

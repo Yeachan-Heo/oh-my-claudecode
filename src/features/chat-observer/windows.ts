@@ -55,6 +55,11 @@ export function windowKey(event: Pick<ChatEvent, 'chatId' | 'thread'>): string {
   return JSON.stringify([event.chatId, event.thread ?? null]);
 }
 
+/** A window key is [chatId, thread]; a thread window has a thread. */
+function isThreadKey(key: string): boolean {
+  return (JSON.parse(key) as [string, string | null])[1] !== null;
+}
+
 interface ChatState {
   open: ChatWindow | null;
   conversation: number;
@@ -94,10 +99,13 @@ export class WindowCollector {
   /** Hand over the windows whose chat has gone quiet or that are too old. */
   tick(now: number): ChatWindow[] {
     const handed: ChatWindow[] = [];
-    for (const state of this.states.values()) {
-      if (!state.open || state.lastAt === null) continue;
-      if (now - state.lastAt >= this.options.quietMs || now - state.open.openedAt >= this.options.maxAgeMs) {
+    for (const [key, state] of this.states) {
+      if (state.open && state.lastAt !== null && (now - state.lastAt >= this.options.quietMs || now - state.open.openedAt >= this.options.maxAgeMs)) {
         handed.push(this.handOver(state));
+      }
+      // A closed thread that has been quiet for a conversation gap is forgotten; a chat keeps its conversation number.
+      if (!state.open && isThreadKey(key) && (state.lastAt === null || now - state.lastAt >= this.options.conversationGapMs)) {
+        this.states.delete(key);
       }
     }
     return handed;
@@ -151,7 +159,8 @@ export class WindowCollector {
 
   private unsend(event: ChatEvent, state: ChatState): void {
     const open = state.open;
-    if (!open) return;
+    // Without a target there is no message to remove; the open window stays as it is.
+    if (!open || event.targetId === undefined) return;
     // The message goes, and so do the tapbacks on it.
     open.lines = open.lines.filter(line => line.id !== event.targetId && line.targetId !== event.targetId);
     if (open.lines.length === 0) state.open = null;
