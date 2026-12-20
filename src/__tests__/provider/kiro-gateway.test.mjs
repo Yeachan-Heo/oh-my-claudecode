@@ -224,7 +224,7 @@ describe('Kiro through the gateway', () => {
       });
       const model = { id: 'auto', wireApi: 'kiro' };
       const profilesFile = join(dir, 'pool-providers.json');
-      writeFileSync(profilesFile, JSON.stringify({ defaultProfile: 'kiro', profiles: { kiro: { baseUrl: upstreamUrl, stateDir: poolState, models: { opus: model, sonnet: model, haiku: model, default: 'sonnet' }, accounts: accountList, accountPool: { enabled: true } } } }), { mode: 0o600 });
+      writeFileSync(profilesFile, JSON.stringify({ defaultProfile: 'kiro', profiles: { kiro: { baseUrl: upstreamUrl, stateDir: poolState, models: { opus: model, sonnet: model, haiku: model, default: 'sonnet' }, accounts: accountList, accountPool: { enabled: true, throttleBenchAfter: 1 } } } }), { mode: 0o600 });
       const started = await runProxy(['start', '--profile', 'kiro', '--state-dir', poolState, '--port', '0', '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'], { OMC_KIRO: '1', OMC_PROVIDER_PROFILES_FILE: profilesFile });
       expect(started.code, started.err).toBe(0);
     });
