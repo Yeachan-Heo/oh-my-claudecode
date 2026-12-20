@@ -25,7 +25,7 @@ import { randomUUID } from 'crypto';
 import { pathToFileURL } from 'node:url';
 import { getProcessStartIdentitySync } from '../../platform/process-utils.js';
 // @ts-expect-error Hook runtime source is intentionally JavaScript-only.
-import { acquireStateFileLockAtPathSync, getStateFileLockFailureKind, releaseStateFileLockSync, withStateFileLockAtPathSync, withStateFileLockSync } from '../../../scripts/lib/atomic-write.mjs';
+import { acquireStateFileLockAtPathSync, getStateFileLockDiagnostic, getStateFileLockFailureKind, getStateFileLockFailureMessage, releaseStateFileLockSync, withStateFileLockAtPathSync, withStateFileLockSync } from '../../../scripts/lib/atomic-write.mjs';
 
 import { tmpdir } from 'os';
 
@@ -1134,6 +1134,7 @@ describe('state mutation lock review fixes (SQLite backend)', () => {
 
       expect(result).toEqual({ acquired: false, value: undefined, callbackRan: true });
       expect(getStateFileLockFailureKind()).toBe('unverifiable');
+      expect(getStateFileLockFailureMessage()).toContain('owner metadata changed or disappeared');
       const next = acquireStateFileLockAtPathSync(lockPath, 2, true, false, 100, 500, 500);
       expect(next).not.toBeNull();
       expect(releaseStateFileLockSync(next)).toBe(true);
@@ -1179,25 +1180,27 @@ describe('state mutation lock review fixes (SQLite backend)', () => {
 
     expect(lock).toBeNull();
     expect(getStateFileLockFailureKind()).toBe('unverifiable');
+    // A sidecar refusal records no backend error, so it is not the poisoned-backend path.
+    expect(getStateFileLockDiagnostic()).toBeNull();
     expect(readFileSync(victimPath).length).toBe(0);
   });
 
-  it('keeps a later SQLite lock in the process fail-closed after a non-binding database open error', () => {
-    const firstStateDirectory = stateDirectoryFor('poison-first');
-    const secondStateDirectory = stateDirectoryFor('poison-second');
-    const secondLockPath = join(secondStateDirectory, 'b.lock');
-    const otherPath = join(secondStateDirectory, '..', 'other.db');
-    writeFileSync(otherPath, '');
-    linkSync(otherPath, join(secondStateDirectory, '.state-mutation-locks.db'));
-    expect(acquireStateFileLockAtPathSync(secondLockPath, 1, true, false, 200)).toBeNull();
-    expect(getStateFileLockFailureKind()).toBe('unverifiable');
+  it('limits a non-binding database open error to the acquisition that hit it', () => {
+    const poisonedStateDirectory = stateDirectoryFor('poison-open');
+    const healthyStateDirectory = stateDirectoryFor('poison-healthy');
+    writeFileSync(join(poisonedStateDirectory, '.state-mutation-locks.db'), 'not a sqlite db');
 
-    writeFileSync(join(firstStateDirectory, '.state-mutation-locks.db'), 'not a sqlite db');
-    const firstLock = acquireStateFileLockAtPathSync(join(firstStateDirectory, 'a.lock'), 1, true, false, 200);
-    expect(firstLock).not.toBeNull();
-    expect(releaseStateFileLockSync(firstLock)).toBe(true);
+    // The acquisition that hits the open error falls back to the file lock.
+    const poisoned = acquireStateFileLockAtPathSync(join(poisonedStateDirectory, 'a.lock'), 1, true, false, 200);
+    expect(poisoned).not.toBeNull();
+    expect(getStateFileLockDiagnostic()).toContain('SQLite backend initialization failed');
+    expect(releaseStateFileLockSync(poisoned)).toBe(true);
 
-    expect(acquireStateFileLockAtPathSync(secondLockPath, 1, true, false, 200)).toBeNull();
-    expect(getStateFileLockFailureKind()).toBe('unverifiable');
+    // A later acquisition in this process uses SQLite again: the error is not process-wide.
+    const healthy = acquireStateFileLockAtPathSync(join(healthyStateDirectory, 'b.lock'), 1, true, false, 200);
+    expect(healthy).not.toBeNull();
+    expect(getStateFileLockDiagnostic()).toBeNull();
+    expect(existsSync(join(healthyStateDirectory, '.state-mutation-locks.db'))).toBe(true);
+    expect(releaseStateFileLockSync(healthy)).toBe(true);
   });
 });

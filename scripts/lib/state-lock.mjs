@@ -552,7 +552,6 @@ export function acquireStateFileLockAtPathSync(lockPath, attempts = 50, requireE
 function acquireStateFileLockAtPathWithDeadline(lockPath, attempts, requireExclusive, bypassTestOverride, busyTimeoutMs, processProbeDeadline, operationDeadline, testHooks) {
   lastLockFailureDetail = null;
   lastLockFailure = null;
-  openBackendError = null;
   void requireExclusive;
   if (remainingOperationTimeoutMs(operationDeadline) <= 0) {
     recordFailure('contention');
