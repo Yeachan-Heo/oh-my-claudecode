@@ -3,10 +3,11 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { commitAgent, countOccupied, releaseAgent } from '../../scripts/lib/jev-pool.mjs';
 
 const root = process.cwd();
 const script = join(root, 'scripts', 'pre-tool-enforcer.mjs');
+const trackerScript = join(root, 'scripts', 'subagent-tracker.mjs');
+const failureScript = join(root, 'scripts', 'post-tool-use-failure.mjs');
 const SESSION = 'sess-spend-1';
 const fixtures: string[] = [];
 
@@ -50,9 +51,10 @@ interface RunResult {
   stderr: string;
 }
 
-function runHook(fx: Fixture, env: Record<string, string>, toolUseId = 'tu-1'): Promise<RunResult> {
+/** Runs one hook script with the payload on stdin, in the fixture repo, with the pool switch off. */
+function runEvent(file: string, args: string[], fx: Fixture, env: Record<string, string>, payload: Record<string, unknown>): Promise<RunResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [script], {
+    const child = spawn(process.execPath, [file, ...args], {
       cwd: fx.dir,
       env: { ...process.env, OMC_JEV_POOL: '', ...env },
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -67,16 +69,18 @@ function runHook(fx: Fixture, env: Record<string, string>, toolUseId = 'tu-1'): 
     });
     child.on('error', reject);
     child.on('close', (code) => resolve({ code, stdout, stderr }));
-    child.stdin.write(JSON.stringify({
-      hook_event_name: 'PreToolUse',
-      tool_name: 'Agent',
-      tool_use_id: toolUseId,
-      tool_input: { subagent_type: 'executor', description: 'fix it', prompt: 'fix the bug' },
-      session_id: SESSION,
-      cwd: fx.dir,
-      transcript_path: fx.transcript,
-    }));
+    child.stdin.write(JSON.stringify({ cwd: fx.dir, session_id: SESSION, ...payload }));
     child.stdin.end();
+  });
+}
+
+function runHook(fx: Fixture, env: Record<string, string>, toolUseId = 'tu-1'): Promise<RunResult> {
+  return runEvent(script, [], fx, env, {
+    hook_event_name: 'PreToolUse',
+    tool_name: 'Agent',
+    tool_use_id: toolUseId,
+    tool_input: { subagent_type: 'executor', description: 'fix it', prompt: 'fix the bug' },
+    transcript_path: fx.transcript,
   });
 }
 
@@ -143,6 +147,24 @@ describe('PreToolUse admission of an Agent call against the spend ceiling', () =
     expect(reservations(fx.poolDir)).toMatchObject([{ state: 'pending', bound_tokens: 0 }]);
   });
 
+  it('counts the spend of a subagent toward the ceiling', async () => {
+    const fx = makeFixture(0);
+    // The subagent transcript of the session: <session>/subagents/agent-<id>.jsonl, next to the session transcript.
+    const folder = join(fx.dir, 'transcript', 'subagents');
+    mkdirSync(folder, { recursive: true });
+    const record = {
+      type: 'assistant',
+      timestamp: new Date().toISOString(),
+      message: { id: 'sub-msg-1', model: 'm-x', usage: { input_tokens: 900000, output_tokens: 0 } },
+    };
+    writeFileSync(join(folder, 'agent-s1.jsonl'), `${JSON.stringify(record)}\n`);
+    const result = await runHook(fx, { ...SOFT_CEILING, OMC_SPEND_LAUNCH_BOUND_TOKENS: '150000' });
+    const output = hookOutput(result.stdout);
+    expect(output.permissionDecision).toBe('deny');
+    expect(output.permissionDecisionReason).toContain('[SPEND] spend_ceiling_exceeded');
+    expect(reservations(fx.poolDir)).toEqual([]);
+  });
+
   it('leaves no pool state behind when no ceiling is set', async () => {
     const fx = makeFixture(900000);
     const result = await runHook(fx, {});
@@ -150,18 +172,29 @@ describe('PreToolUse admission of an Agent call against the spend ceiling', () =
     expect(existsSync(fx.poolDir)).toBe(false);
   });
 
-  it('releases the reservation when the subagent stops', () => {
+  it('holds the reservation from the start to the stop of the subagent, with no pool switch', async () => {
     const fx = makeFixture(0);
-    const now = Date.now();
-    const dir = fx.poolDir;
-    mkdirSync(join(dir, 'pool-agents'), { recursive: true });
-    writeFileSync(
-      join(dir, 'pool-agents', `${now}-abcdef12.json`),
-      `${JSON.stringify({ ts: now, state: 'pending', session_id: SESSION, tool_use_id: 'tu-1', subagent_type: 'executor', bound_tokens: 50000 })}\n`,
-    );
-    expect(countOccupied(dir, now)).toBe(1);
-    expect(commitAgent(dir, SESSION, now, { agentId: 'a1', agentType: 'executor' })).toBe(true);
-    expect(releaseAgent(dir, SESSION, now, { agentId: 'a1' })).toBe(true);
-    expect(countOccupied(dir, now)).toBe(0);
+    const env = { ...SOFT_CEILING, OMC_SPEND_LAUNCH_BOUND_TOKENS: '50000' };
+    await runHook(fx, env, 'tu-run');
+    expect(reservations(fx.poolDir)).toMatchObject([{ state: 'pending', tool_use_id: 'tu-run' }]);
+    await runEvent(trackerScript, ['start'], fx, env, { hook_event_name: 'SubagentStart', agent_id: 'a1', agent_type: 'executor', description: 'fix it' });
+    expect(reservations(fx.poolDir)).toMatchObject([{ state: 'alive', agent_id: 'a1' }]);
+    await runEvent(trackerScript, ['stop'], fx, env, { hook_event_name: 'SubagentStop', agent_id: 'a1', agent_type: 'executor' });
+    expect(reservations(fx.poolDir)).toEqual([]);
+  }, 30_000);
+
+  it('releases the reservation of a failed launch by its tool_use_id', async () => {
+    const fx = makeFixture(0);
+    const env = { ...SOFT_CEILING, OMC_SPEND_LAUNCH_BOUND_TOKENS: '50000' };
+    await runHook(fx, env, 'tu-failed');
+    expect(reservations(fx.poolDir)).toHaveLength(1);
+    await runEvent(failureScript, [], fx, env, {
+      hook_event_name: 'PostToolUseFailure',
+      tool_name: 'Agent',
+      tool_use_id: 'tu-failed',
+      tool_input: { subagent_type: 'executor', description: 'fix it' },
+      error: 'refused',
+    });
+    expect(reservations(fx.poolDir)).toEqual([]);
   });
 });
