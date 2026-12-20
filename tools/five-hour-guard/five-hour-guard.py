@@ -331,6 +331,7 @@ PUNCTUATION = '();<>|&\n'
 SHELL_KEYWORDS = frozenset({'if', 'then', 'else', 'elif', 'fi', 'while', 'until', 'do', 'done', '!', '{', '}'})   # words that stand before the command of a simple command
 BRANCH_WORDS = frozenset({'then', 'else', 'elif', 'do', 'case', 'for', 'select'})   # the words that start a branch, a case, a loop body, or the list of a `for` or `select` (its body may run zero times): what stands after them in the command may not run, so no assignment and no `cd` from there on settles anything
 SHELL_GROUPING = frozenset({'esac', 'function', 'time', 'coproc'})   # words that group or time a command, or define one: a simple command with one of them may run its cd in a way the scan does not follow (`case` and `!` are in BRANCH_WORDS and SHELL_KEYWORDS)
+RESERVED_SYNTAX_WORDS = SHELL_KEYWORDS | SHELL_GROUPING | BRANCH_WORDS | frozenset({'in'})   # reserved words that the shell recognises only as unquoted words (`'time'` runs a command named time instead of timing a pipeline)
 SHELL_WRAPPERS = frozenset({'exec', 'command', 'env', 'time', 'nohup'})   # words that run the word after them (and its options)
 OPERAND_RUNNERS = SHELL_WRAPPERS | {'timeout', 'sudo', 'nice', 'xargs', 'stdbuf', 'ionice'}   # programs whose operand is the program they run (`timeout 5 audit`, `sudo -u root audit`): every word after one is a program name too, as after a SHELL_WRAPPERS word; command_word reads them as the program word only
 CHDIR_WORDS = frozenset({'-C', '--directory', '--chdir'})   # options of a wrapper that change the working directory of the command it runs (`--directory=DIR` and `--chdir=DIR` too); `cd` and `pushd` change that of the shell: together the only constructs that tell where a relative path is run from
@@ -485,8 +486,9 @@ def command_word(words, functions=()):
     no wrapper (`exec`, `command`, `env`, `time`, `nohup`) or option of a wrapper, and no redirection: an operator with `<` or `>` (not a process
     substitution `<(`), a descriptor in front of it (a FdWord: digits glued to the operator, `2>&1`; `2 >&1` and `'2'>out` have a word there), and
     the word after it, which is its file. A name that a function definition of the command `functions` gives is the word it runs (Bash looks a
-    function up before a builtin or a wrapper: `builtin() { true; }; builtin declare SCRIPT=x` runs the function). Nothing else is recognised."""
-    wrapped = skip = False
+    function up before a builtin or a wrapper: `builtin() { true; }; builtin declare SCRIPT=x` runs the function), unless `command` suppresses
+    function lookup for it. Nothing else is recognised."""
+    wrapped = skip = command_bypass = False
     for i, word in enumerate(words):
         if skip:
             skip = False
@@ -496,11 +498,13 @@ def command_word(words, functions=()):
             continue
         if isinstance(word, FdWord) and i + 1 < len(words) and is_operator(words[i + 1]) and ('<' in words[i + 1] or '>' in words[i + 1]) and not words[i + 1].endswith('('):
             continue
-        if is_operator(word) or word in SHELL_KEYWORDS or re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.DOTALL):
+        if is_operator(word) or (word in SHELL_KEYWORDS and not isinstance(word, QuotedWord)) or re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.DOTALL):
             continue
-        if word in functions:
+        if word in functions and not command_bypass:
             return i
-        if word in SHELL_WRAPPERS and not (word == 'time' and wrapped):
+        if word in SHELL_WRAPPERS and not isinstance(word, QuotedWord) and not (word == 'time' and wrapped):
+            if word == 'command':
+                command_bypass = True
             wrapped = True
         elif wrapped and word.startswith('-'):
             skip = takes_operand(word)   # the operand of an option of a wrapper is no program: `env -u NAME prog`, `exec -a NAME prog`
@@ -509,12 +513,37 @@ def command_word(words, functions=()):
     return None
 
 
+def command_bypasses_functions(words, end):
+    """Whether a `command` wrapper before words[end] suppresses shell function lookup for the command word there."""
+    wrapped = skip = bypass = False
+    for i, word in enumerate(words[:end]):
+        if skip:
+            skip = False
+            continue
+        if is_operator(word) and ('<' in word or '>' in word) and not word.endswith('('):
+            skip = True
+            continue
+        if isinstance(word, FdWord) and i + 1 < len(words) and is_operator(words[i + 1]) and ('<' in words[i + 1] or '>' in words[i + 1]) and not words[i + 1].endswith('('):
+            continue
+        if is_operator(word) or (word in SHELL_KEYWORDS and not isinstance(word, QuotedWord)) or re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.DOTALL):
+            continue
+        if word in SHELL_WRAPPERS and not isinstance(word, QuotedWord) and not (word == 'time' and wrapped):
+            if word == 'command':
+                bypass = True
+            wrapped = True
+        elif wrapped and word.startswith('-'):
+            skip = takes_operand(word)
+        else:
+            return bypass
+    return bypass
+
+
 def defined_function_names(tokens):
     """The names that a function definition in the tokens gives (`name ()`, `name ( )`, `function name`): Bash looks a function up before a
     builtin or a wrapper of the same name, so those words run the function and not the builtin."""
     names = set()
     for i, token in enumerate(tokens):
-        if token == 'function' and i + 1 < len(tokens) and not is_operator(tokens[i + 1]):
+        if token == 'function' and not isinstance(token, QuotedWord) and i + 1 < len(tokens) and not is_operator(tokens[i + 1]):
             names.add(tokens[i + 1])
         elif token == '()' and i > 0 and not is_operator(tokens[i - 1]):
             names.add(tokens[i - 1])
@@ -539,6 +568,59 @@ def compound_prefix_has_coproc(words):
             continue
         return False
     return False
+
+
+def group_redirection_hazards(simple):
+    """The simple commands inside a brace group whose own redirection (`{ ...; } 1>&9`) may fail before the group runs; a failure leaves no
+    assignment of the group standing, including one in a nested group."""
+    group_stack = []
+    parents = {}
+    redirected = set()
+    simple_groups = [set() for _ in simple]
+    next_gid = 0
+    for k, words in enumerate(simple):
+        at_command_start = True
+        prefix_mode = None
+        for wi, word in enumerate(words):
+            if not is_operator(word):
+                quoted = isinstance(word, QuotedWord)
+                if not quoted and word == '{' and at_command_start:
+                    parent = group_stack[-1] if group_stack else None
+                    gid = next_gid
+                    next_gid += 1
+                    parents[gid] = parent
+                    group_stack.append(gid)
+                    prefix_mode = None
+                elif not quoted and word == '}' and at_command_start and group_stack:
+                    gid = group_stack.pop()
+                    if redirect_words(words[wi + 1:]):
+                        redirected.add(gid)
+                    at_command_start = False
+                    prefix_mode = None
+                elif quoted:
+                    at_command_start = False
+                    prefix_mode = None
+                elif at_command_start:
+                    if word in SHELL_KEYWORDS:
+                        pass
+                    elif word in ('time', 'coproc'):
+                        prefix_mode = word
+                    elif prefix_mode == 'time' and word.startswith('-'):
+                        pass
+                    elif (prefix_mode == 'coproc' and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', word)
+                          and wi + 1 < len(words) and not isinstance(words[wi + 1], QuotedWord) and words[wi + 1] == '{'):
+                        prefix_mode = None
+                    else:
+                        at_command_start = False
+                        prefix_mode = None
+            simple_groups[k].update(group_stack)
+    def under_redirect(gid):
+        while gid is not None:
+            if gid in redirected:
+                return True
+            gid = parents.get(gid)
+        return False
+    return {k for k, gids in enumerate(simple_groups) if any(under_redirect(gid) for gid in gids)}
 
 
 def wrapper_option_allowed(wrapper, word):
@@ -570,7 +652,7 @@ def wrapper_option_blocks_execution(words, end):
             continue
         if is_operator(word):
             continue
-        if word in SHELL_WRAPPERS:
+        if word in SHELL_WRAPPERS and not isinstance(word, QuotedWord):
             if word in {'env', 'exec', 'nohup'}:
                 return True
             wrapper = word
@@ -603,7 +685,7 @@ def effective_builtin_index(words, functions=(), bash=True):
     index = command_word(words, functions)
     if index is None or index >= len(words):
         return None
-    if wrapper_option_blocks_execution(words, index) or words[index] in functions:
+    if wrapper_option_blocks_execution(words, index) or (words[index] in functions and not command_bypasses_functions(words, index)):
         return None
     while bash and words[index] == 'builtin':
         index += 1
@@ -660,7 +742,7 @@ def defines_alias(words, assigned, functions=(), bash=True):
 def standalone_assignment_words(plain_words):
     """The NAME=value words of a standalone assignment command, after an optional `time [-p]` prefix, or [] if any word is not an assignment."""
     candidates = [w for w in plain_words if w not in SHELL_KEYWORDS]
-    if candidates and candidates[0] == 'time':
+    if candidates and candidates[0] == 'time' and not isinstance(candidates[0], QuotedWord):
         candidates = candidates[1:]
         if candidates and candidates[0] == '-p':
             candidates = candidates[1:]
@@ -1323,11 +1405,11 @@ def unquoted_mask(text):
     return mask
 
 
-def is_unquoted_operator(text, token, end, mask=None):
-    """Whether the token that the lexer returned from text is the operator characters or a brace word themselves, not a quoted or escaped word
-    that looks like one (`python3 ';'`, `printf '%s' ')'`, `'} '`): a raw occurrence of the token before `end` (shlex's position, which may
-    include one lookahead character) is unquoted and unescaped."""
-    if not token or not (all(c in PUNCTUATION for c in token) or token in ('{', '}')):
+def is_unquoted_token(text, token, end, mask=None):
+    """Whether the token that the lexer returned from text is the raw word itself, not a quoted or escaped word that looks like it (`python3 ';'`,
+    `printf '%s' ')'`, `'} '`, `'time'`): a raw occurrence of the token before `end` (shlex's position, which may include one lookahead
+    character) is unquoted and unescaped."""
+    if not token:
         return False
     if mask is None:
         mask = unquoted_mask(text)
@@ -1528,8 +1610,10 @@ def command_tokens(command, quoted=False, locale_raises=True):
                 end = lex.instream.tell()   # (tell() is the end of the token: the lexer reads nothing past the character that ends it)
                 if is_descriptor(text, token, end):   # (in the decoded text too: a number that a quote gives is quoted there, so it is no descriptor)
                     token = FdWord(token)
-                elif (token in ('{', '}') or (token and all(c in PUNCTUATION for c in token))) and not is_unquoted_operator(text, token, end, mask):
+                elif (token in ('{', '}') or (token and all(c in PUNCTUATION for c in token))) and not is_unquoted_token(text, token, end, mask):
                     token = QuotedWord(token)   # a quoted or escaped word of operator or brace characters is a word, no delimiter of a scope or a pipe
+                elif token in RESERVED_SYNTAX_WORDS and not is_unquoted_token(text, token, end, mask):
+                    token = QuotedWord(token)   # a quoted or escaped reserved word is a command word, no keyword (`'time'` does not time a pipeline)
                 found.append(token)
                 if len(found) > MAX_COMMAND_WORDS:
                     raise ScanIncomplete('command has too many words to scan')
@@ -1910,6 +1994,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     readonly_names = set()
     builtins_disabled = False
     alias_seen = False
+    group_redirection_simple = group_redirection_hazards(simple)
     for k, words in enumerate(simple):
         if (heredoc_at is not None and starts[k] + len(words) > heredoc_at) or alias_seen:   # a here-document or an alias definition or what follows either: no command of it settles a name
             settled_at.append([frozenset(settled) for _ in range(len(words) + 1)])
@@ -1919,12 +2004,13 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         in_function = any(ti in function_token_indices for ti in range(starts[k], starts[k] + len(words)))
         has_redirection = bool(redirect_words(words))
         display_only = in_function or display_declaration(words, assigned, functions, bash) or local_declaration(words, assigned, functions, bash) or (assignment_builtin is not None and (has_redirection or builtins_disabled))
-        branch = branch or next((w for w in words if not is_operator(w)), None) in BRANCH_WORDS
+        branch_first = next((w for w in words if not is_operator(w)), None)
+        branch = branch or (not isinstance(branch_first, QuotedWord) and branch_first in BRANCH_WORDS)
         join = (words[0] if words and is_operator(words[0]) else '').strip('\n')   # the operator in front of this simple command, and in front of the next one: an assignment is the shell's own only where the command stands first or after `;` or a new line and no pipe or `&` follows it (not after `&&` or `||`, in a subshell, in a pipeline or in the background)
         following = (simple[k + 1][0] if k + 1 < len(simple) and simple[k + 1] and is_operator(simple[k + 1][0]) else '').strip('\n')   # a multiline pipeline operator is written `|\n`, `|&\n` or `&\n`
         first = next((w for w in words if not is_operator(w)), None)
         is_coproc = compound_prefix_has_coproc(words)
-        own = join in ('', ';') and following not in ('|', '|&', '&') and not branch and not (group_conditional and group_conditional[-1]) and not is_coproc
+        own = join in ('', ';') and following not in ('|', '|&', '&') and not branch and not (group_conditional and group_conditional[-1]) and not is_coproc and k not in group_redirection_simple
         row = []
         at_command_start = True
         prefix_mode = None
