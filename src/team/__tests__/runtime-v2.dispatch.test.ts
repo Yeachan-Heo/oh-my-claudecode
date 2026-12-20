@@ -6236,6 +6236,58 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
+    it('latches refusal claim harvesting when an adopted pane first fails attestation in the spawn path', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await commitRecoveryPaneThenRestart('spawn-refusal-latched-claims');
+        const task2Path = absPath(cwd, TeamPaths.taskFile(fixture.teamName, '2'));
+        await writeFile(task2Path, JSON.stringify({
+          id: '2',
+          subject: 'Ordinary claimed task',
+          description: 'Claimed by the replacement before the spawn-time refusal.',
+          status: 'in_progress',
+          owner: 'worker-1',
+          version: 1,
+          claim: {
+            owner: 'worker-1',
+            token: 'spawn-refusal-claim-token',
+            leased_until: '2099-01-01T00:00:00.000Z',
+          },
+          created_at: new Date().toISOString(),
+        }));
+        const adoptDefault = mocks.adoptWorkerPaneOwnership.getMockImplementation()!;
+        mocks.adoptWorkerPaneOwnership.mockImplementationOnce(async (input: AdoptWorkerPaneOwnershipInput) => {
+          // The descriptor passes the initial inventories, then the binary changes before the spawn-path check.
+          await replaceCodexBinary(binaryPath);
+          return adoptDefault(input);
+        });
+        launchMocks.retireAndCleanupCurrentWorkerLaunchAttempt.mockImplementationOnce(async (
+          _attempt: DurableWorkerLaunchAttempt,
+          _reason: string,
+          cleanup: () => Promise<boolean>,
+        ) => {
+          // Restoring the binary during cleanup must not hide the refusal from claim settlement.
+          attestationFault.accept = true;
+          return cleanup();
+        });
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+        const task = JSON.parse(await readFile(task2Path, 'utf8'));
+        expect(task).toMatchObject({ status: 'pending', version: 2 });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+      } finally {
+        attestationFault.accept = false;
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('settles a known refusal without validating an unreadable continuation checkpoint', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       try {

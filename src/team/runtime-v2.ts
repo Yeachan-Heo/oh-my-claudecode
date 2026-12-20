@@ -5729,11 +5729,15 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             (paneId) =>
               configuredPaneOwnership(owner.config, { pane_id: paneId }),
           );
+        const latchRefusal = (error: unknown): void => {
+          if (isWorkerBinaryAttestationRefusal(error)) refusalClaimSettlement = true;
+        };
         const refuseAdoptedAndSettlePanes = async (
           ownership: WorkerPaneOwnership,
           paneAttemptId: string,
           error: unknown,
         ): Promise<RecoverDeadWorkerV2Error> => {
+          latchRefusal(error);
           const refused = await refuseAdoptedRecoveryPane(
             instance,
             input,
@@ -5751,6 +5755,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           paneAttemptId: string,
           error: unknown,
         ): Promise<RecoverDeadWorkerV2Error> => {
+          latchRefusal(error);
           const refused = await refuseUnspawnedRecoveryPane(
             instance,
             input,
@@ -6115,6 +6120,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           // A split an earlier attempt left behind is stopped through the pane its marker names before the refusal is final.
           if (!isWorkerBinaryAttestationRefusal(error))
             return { ok: false, error: recoveryDescriptorError(error) };
+          latchRefusal(error);
           return {
             ok: false,
             error: await refuseRecordedRecoveryPanes(
@@ -6867,6 +6873,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               }
             }
             if (terminal) {
+              refusalClaimSettlement = true;
               const stopped = await withTeamInstanceLifecycleLock(
                 instance.cwd,
                 instance.team_name,
