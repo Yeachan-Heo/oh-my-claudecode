@@ -407,40 +407,133 @@ describe('ip_lookup download, cache and refresh', () => {
   });
 
   it('refuses a download that declares a size over the cap, before it reads the body', async () => {
-    const declared = new Response('', { headers: { 'content-length': String(600 * 1024 * 1024) } });
+    let pulls = 0;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          pulls++;
+          controller.enqueue(new Uint8Array(1));
+          controller.close();
+        },
+      },
+      // Pull only when read, so the count stays at zero unless the code reads the body.
+      { highWaterMark: 0 },
+    );
+    const declared = new Response(body, { headers: { 'content-length': String(600 * 1024 * 1024) } });
     const result = await tool({ fetchImpl: fetchStub(() => declared) }).handler({ ips: ['203.0.113.7'] });
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('larger');
+    expect(pulls).toBe(0);
+    expect(() => readdirSync(storeDir)).toThrow();
   });
 
-  it('refuses a body that grows past the cap, without buffering the rest of it', async () => {
-    // Nine 64 MiB chunks: 576 MiB, more than the 512 MiB cap. The same chunk is queued each time to keep the test light.
-    const chunk = new Uint8Array(64 * 1024 * 1024);
+  it('refuses a body that grows past the cap, and stops reading it there', async () => {
+    // One shared 1 MiB chunk, pulled on demand: 520 MiB in all, more than the 512 MiB cap.
+    const chunk = new Uint8Array(1024 * 1024);
+    const chunkCount = 520;
+    let pulls = 0;
+    let cancelled = false;
     const body = new ReadableStream<Uint8Array>({
-      start(controller) {
-        for (let i = 0; i < 9; i++) controller.enqueue(chunk);
-        controller.close();
+      pull(controller) {
+        pulls++;
+        if (pulls > chunkCount) controller.close();
+        else controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
       },
     });
     const result = await tool({ fetchImpl: fetchStub(() => new Response(body)) }).handler({ ips: ['203.0.113.7'] });
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('larger');
+    expect(cancelled).toBe(true);
+    // 512 chunks fit under the cap, the 513th crosses it, and one pull runs ahead of the reads.
+    expect(pulls).toBeLessThanOrEqual(512 + 2);
+    expect(() => readdirSync(storeDir)).toThrow();
   });
 
-  it('refuses a redirect to a loopback address and never requests that address', async () => {
-    const probe = 'http://127.0.0.1/latest/meta-data/probe';
+  it.each<[number, string]>([
+    [301, 'http://169.254.169.254/latest/meta-data/'],
+    [302, 'http://127.0.0.1/probe'],
+    [303, 'http://10.0.0.5/probe'],
+    [307, 'http://[::1]/probe'],
+    [308, 'http://localhost/probe'],
+  ])('refuses a %i redirect to %s and never requests that address', async (status, location) => {
     const requested: string[] = [];
     // Like the runtime fetch, a request that leaves redirect at its default follows the Location by itself.
     const fetchImpl = vi.fn<FetchLike>(async (url, init) => {
       requested.push(url);
-      if (init.redirect === 'manual') return new Response(null, { status: 302, headers: { location: probe } });
-      requested.push(probe);
+      if (init.redirect === 'manual') return new Response(null, { status, headers: { location } });
+      requested.push(location);
       return new Response(GZIPPED_FIXTURE);
     });
     const result = await tool({ fetchImpl }).handler({ ips: ['203.0.113.7'] });
+    // A refusal is an error, so the previous month is not tried after it.
     expect(requested).toEqual([expect.stringContaining('2026-12')]);
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('refused');
+    expect(() => readdirSync(storeDir)).toThrow();
+  });
+
+  it('follows a relative redirect against the release host', async () => {
+    env = { OMC_GEOIP_DB_URL: 'https://mirror.test/dbip-{yyyy}-{mm}.mmdb.gz' };
+    const fetchImpl = fetchStub((url) =>
+      url.includes('/copies/')
+        ? new Response(GZIPPED_FIXTURE)
+        : new Response(null, { status: 307, headers: { location: '/copies/dbip-2026-12.mmdb.gz' } }),
+    );
+    const payload = payloadOf(await tool({ fetchImpl }).handler({ ips: ['203.0.113.7'] }));
+    expect(payload.results[0]).toMatchObject({ status: 'found' });
+    expect(fetchImpl.mock.calls.map((call) => call[0])).toEqual([
+      'https://mirror.test/dbip-2026-12.mmdb.gz',
+      'https://mirror.test/copies/dbip-2026-12.mmdb.gz',
+    ]);
+  });
+
+  it('refuses a redirect from https to http, and never requests the http URL', async () => {
+    env = { OMC_GEOIP_DB_URL: 'https://mirror.test/dbip-{yyyy}-{mm}.mmdb.gz' };
+    const fetchImpl = fetchStub(
+      () => new Response(null, { status: 302, headers: { location: 'http://mirror.test/copies/dbip-2026-12.mmdb.gz' } }),
+    );
+    const result = await tool({ fetchImpl }).handler({ ips: ['203.0.113.7'] });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('refused');
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops with an error after 20 redirects', async () => {
+    let hop = 0;
+    const fetchImpl = fetchStub(
+      () => new Response(null, { status: 302, headers: { location: `https://download.db-ip.com/hop-${++hop}` } }),
+    );
+    const result = await tool({ fetchImpl }).handler({ ips: ['203.0.113.7'] });
+    // The first request and 20 followed redirects: 21 requests in all.
+    expect(fetchImpl).toHaveBeenCalledTimes(21);
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('redirects too many times');
+  });
+
+  it('treats a redirect status without a Location as the answer, and fails on it', async () => {
+    const result = await tool({ fetchImpl: fetchStub(() => new Response(null, { status: 302 })) }).handler({
+      ips: ['203.0.113.7'],
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('HTTP 302');
+  });
+
+  it('shares one timeout signal across the redirect hops and the next release month', async () => {
+    const fetchImpl = vi.fn<FetchLike>(async (url) => {
+      if (url.includes('/copies/')) return new Response('', { status: 404 });
+      if (url.includes('2026-12')) {
+        return new Response(null, { status: 302, headers: { location: 'https://download.db-ip.com/copies/dbip-2026-12.mmdb.gz' } });
+      }
+      return new Response(GZIPPED_FIXTURE);
+    });
+    const payload = payloadOf(await tool({ fetchImpl }).handler({ ips: ['203.0.113.7'] }));
+    expect(payload.results[0]).toMatchObject({ status: 'found' });
+    const signals = fetchImpl.mock.calls.map((call) => call[1].signal);
+    expect(signals).toHaveLength(3);
+    expect(new Set(signals).size).toBe(1);
   });
 
   it('says the download failed, with the HTTP status, when the first download answers 500', async () => {
