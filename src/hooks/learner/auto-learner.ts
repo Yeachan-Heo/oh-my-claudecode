@@ -440,11 +440,12 @@ export function getSuggestedSkills(
   // suggestedSkills holds only patterns at the default threshold; a lower
   // threshold also needs the other recorded patterns. Keeping suggestedSkills
   // first preserves the order of ties at the default threshold.
-  const candidates = new Set<PatternDetection>([
-    ...state.suggestedSkills,
-    ...state.patterns.values(),
-  ]);
-  return [...candidates]
+  // Patterns are identified by id, so a copy of a pattern in both lists is returned once.
+  const candidates = new Map<string, PatternDetection>();
+  for (const p of [...state.suggestedSkills, ...state.patterns.values()]) {
+    if (!candidates.has(p.id)) candidates.set(p.id, p);
+  }
+  return [...candidates.values()]
     .filter((p) => p.confidence >= threshold)
     .sort((a, b) => b.confidence - a.confidence);
 }
