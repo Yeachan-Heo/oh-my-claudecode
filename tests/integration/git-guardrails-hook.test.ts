@@ -734,6 +734,8 @@ describe('git-guardrails hook', () => {
     // The options after -c end with --, or are read as options: the script after them is echo ok.
     "bash -c -- 'echo ok'",
     "bash -c -e 'echo ok'",
+    // After -- the next word is the script even when it is an option word: the -c after it is a positional parameter, not a script.
+    "bash -c -- --login -c 'git push -f'",
     "fish -iC 'echo ok'",
     "fish -C 'echo ok' -c 'ls'",
     "fish -D 1 -c 'echo ok'",
@@ -898,6 +900,13 @@ describe('git-guardrails hook', () => {
   ];
 
   it.each(allowed)('allows %s', async (command) => {
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe('');
+  });
+
+  it('allows a long tail of -c options without recursing', async () => {
+    const command = `bash ${'-c '.repeat(3000)}'echo ok'`;
     const result = await runHook(command, enabled);
     expect(result.code).toBe(0);
     expect(result.stderr).toBe('');

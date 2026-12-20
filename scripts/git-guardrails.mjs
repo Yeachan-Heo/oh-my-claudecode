@@ -740,21 +740,29 @@ function shellCommand(tokens) {
 // Reads the options of a shell command from the words after its name: the script (the value of -c or --command), the text fish runs first (the value
 // of -C or --init-command), and the values of the options that are skipped. nextValue: a value letter takes the next word even when more letters follow
 // in its word (-oc pipefail); otherwise it takes the rest of its word, or the next word when the rest is empty. Returns the texts it found and whether a script decided them.
-// start: the first word read; afterScript: the words are the options after a -c, so the first word that is no option is the script (bash -c -- 'git push').
-function readShellOptions(command, tokens, spec, nextValue, start = command.index + 1, afterScript = false) {
+function readShellOptions(command, tokens, spec, nextValue) {
   const texts = [];
   let scripted = false; // the script has decided the text, or an undecoded word may stand for it
+  let afterScript = false; // the words are the options after a -c, so the first word that is no option is the script (bash -c -- 'git push')
   const add = (text) => {
     if (text !== null) texts.push(text);
   };
-  for (let index = start; index < tokens.length; index += 1) {
+  for (let index = command.index + 1; index < tokens.length; index += 1) {
     const option = tokens[index];
     if (option.includes(UNDECODED)) {
       texts.push(UNDECODED); // this word may be -c, or the script: the text that runs is not known
       scripted = true;
       break;
     }
-    if (option === '--') continue;
+    if (option === '--') {
+      // -- ends the options: after a -c the next word is the script (bash -c -- --login), even when it starts with - or +, and a -c after it is its
+      // positional parameter. Before a -c the next word is the script file, which runs no text.
+      if (afterScript && index + 1 < tokens.length) {
+        add(shellScript(command, tokens[index + 1], index + 2 < tokens.length));
+        scripted = true;
+      }
+      break;
+    }
     if (option.startsWith('--')) {
       // A long option takes its value after = or in the next word. The text of the script ends the options; the words after it are its positional
       // parameters. The text of an init option (fish --init-command) is read, and the options go on.
@@ -777,7 +785,10 @@ function readShellOptions(command, tokens, spec, nextValue, start = command.inde
     }
     if (option[0] !== '-' && option[0] !== '+') {
       // A word that is no option: the script file, or an argument of it; after a -c it is the script.
-      if (afterScript) add(shellScript(command, option, index + 1 < tokens.length));
+      if (afterScript) {
+        add(shellScript(command, option, index + 1 < tokens.length));
+        scripted = true;
+      }
       break;
     }
     // A short option cluster. The script letter takes the rest of its word as text too where the shell does (fish), otherwise the next word is the
@@ -813,12 +824,14 @@ function readShellOptions(command, tokens, spec, nextValue, start = command.inde
     if (scripted && !spec.optionsAfterScript) break;
     if (scriptNext) {
       const valueIndex = index + 1;
-      add(shellScript(command, tokens[valueIndex], valueIndex + 1 < tokens.length));
       // A POSIX shell reads options after -c too, and `--` ends them: `bash -c -- 'git push -f'`, `bash -c -e 'git push -f'`. The script is the first
-      // word after them that is no option, so the options after the next word are read as well.
-      if (valueIndex < tokens.length && (tokens[valueIndex][0] === '-' || tokens[valueIndex][0] === '+')) {
-        texts.push(...readShellOptions(command, tokens, spec, nextValue, valueIndex, true).texts);
+      // word after them that is no option, so read the tail as options in this loop (an iterative scan: a long tail of -c words must not recurse).
+      if (!spec.optionsAfterScript && valueIndex < tokens.length && (tokens[valueIndex][0] === '-' || tokens[valueIndex][0] === '+')) {
+        afterScript = true;
+        index = valueIndex - 1;
+        continue;
       }
+      add(shellScript(command, tokens[valueIndex], valueIndex + 1 < tokens.length));
       index = valueIndex;
       scripted = true;
       break;
