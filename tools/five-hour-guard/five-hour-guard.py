@@ -1893,21 +1893,29 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
     excluded = set(exclude)
     search = list(search) if search else process_search_dirs()
     output_paths = [path for _label, path in written_files() if path]
+    cwd_dirs = list(dict.fromkeys(d for d in cwd if os.path.isabs(d)))
 
     def is_output_candidate(token):
         text = token.strip('\'"')
         if not text:
             return False
-        for path in output_paths:
-            try:
-                normalized = os.path.normcase(os.path.normpath(msys_drive(text)))
-                normalized_path = os.path.normcase(os.path.normpath(path))
-                if text == path or text == os.path.basename(path) or normalized == normalized_path:
-                    return True
-                if any(c in normalized for c in '*?[') and fnmatch.fnmatchcase(normalized_path, normalized):
-                    return True
-            except (TypeError, ValueError):
-                pass
+        candidates = [text]
+        if os.path.dirname(text):
+            for directory in cwd_dirs:
+                candidates.append(os.path.join(directory, text))
+        for candidate in candidates:
+            for path in output_paths:
+                try:
+                    normalized = os.path.normcase(os.path.normpath(msys_drive(candidate)))
+                    normalized_path = os.path.normcase(os.path.normpath(path))
+                    if candidate == path or text == os.path.basename(path) or normalized == normalized_path:
+                        return True
+                    if os.path.basename(normalized) == os.path.basename(normalized_path):
+                        return True
+                    if any(c in normalized for c in '*?[') and fnmatch.fnmatchcase(normalized_path, normalized):
+                        return True
+                except (TypeError, ValueError):
+                    pass
         return False
 
     def limited_indices(seq, limit):
@@ -2115,8 +2123,30 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             return 1
         return 2
 
+    def param_output_priority(piece, snapshot):
+        """Whether a plain parameter substitution (no shell operator) resolves to a configured output, without spending the expansion budget."""
+        matches = list(PARAMETER.finditer(piece))
+        if not matches:
+            return 1
+        candidates = [piece]
+        for m in matches:
+            if m.group(3) is not None or m.group(5) is not None:
+                return 1
+            values = snapshot.get(m.group(1) or m.group(2), [])
+            if not values:
+                return 1
+            token = m.group(0)
+            grown = []
+            for base in candidates:
+                for value in values:
+                    if len(grown) >= 32:
+                        break
+                    grown.append(base.replace(token, value, 1))
+            candidates = grown
+        return 0 if any(is_output_candidate(candidate) for candidate in candidates) else 1
+
     param_budget = MAX_COMMAND_PROGRAMS
-    for piece, at in sorted(param_candidates, key=lambda candidate: param_rank(candidate[0])):
+    for piece, at in sorted(param_candidates, key=lambda candidate: (param_output_priority(candidate[0], candidate[1]), param_rank(candidate[0]))):
         if param_budget <= 0:
             break
         for variant in literal_parameter_variants(piece, at, expand_operators):
@@ -2170,8 +2200,6 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
     def path_forms(word):
         expanded = os.path.expanduser(os.path.expandvars(word))
         return dict.fromkeys((msys_drive(expanded), expanded, msys_drive(word), word))
-
-    cwd_dirs = list(dict.fromkeys(d for d in cwd if os.path.isabs(d)))
 
     def resolved_path_entries(value):
         out = []
@@ -2296,7 +2324,6 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                 yield OTHER_PROGRAM, candidate
                 if len(recovered) >= MAX_COMMAND_PROGRAMS:
                     return
-    cwd_dirs = list(dict.fromkeys(d for d in cwd if os.path.isabs(d)))
     for word in words:
         if not word or is_operator(word):
             continue
