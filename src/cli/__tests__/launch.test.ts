@@ -2165,7 +2165,7 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
     expect(readlinkSync(second)).toBe(first);
   });
 
-  it('preserves runtime .claude.json when source .claude.json is absent, invalid, or has no mcpServers', () => {
+  it('keeps runtime session data when source .claude.json is absent, invalid, or has no mcpServers', () => {
     const homeDir = join(tempRoot!, 'home');
     const configDir = join(homeDir, '.claude');
     mkdirSync(configDir, { recursive: true });
@@ -3037,7 +3037,39 @@ describe('launch review findings', () => {
     try {
       const { prepareOmcLaunchConfigDir: prepareWithFailedSymlink } = await import('../launch.js');
       const runtimeDir = prepareWithFailedSymlink(configDir);
+      expect(lstatSync(join(runtimeDir, 'skills')).isSymbolicLink()).toBe(false);
       expect(readFileSync(join(runtimeDir, 'skills', 'alpha.md'), 'utf-8')).toBe('# Alpha');
+    } finally {
+      vi.doUnmock('fs');
+      vi.resetModules();
+    }
+  });
+
+  it('copies a nested symlink as a link in the symlink fallback instead of following it', async () => {
+    const configDir = join(tempRoot, '.claude');
+    const realSkills = join(tempRoot, 'real-skills');
+    mkdirSync(configDir, { recursive: true });
+    mkdirSync(realSkills, { recursive: true });
+    writeFileSync(join(realSkills, 'alpha.md'), '# Alpha');
+    symlinkSync('.', join(realSkills, 'loop'), 'dir');
+    symlinkSync(realSkills, join(configDir, 'skills'), 'dir');
+    writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
+
+    vi.resetModules();
+    const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    vi.doMock('fs', () => ({
+      ...actualFs,
+      symlinkSync: vi.fn(() => {
+        throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+      }),
+    }));
+
+    try {
+      const { prepareOmcLaunchConfigDir: prepareWithFailedSymlink } = await import('../launch.js');
+      const runtimeDir = prepareWithFailedSymlink(configDir);
+      expect(lstatSync(join(runtimeDir, 'skills')).isSymbolicLink()).toBe(false);
+      expect(readFileSync(join(runtimeDir, 'skills', 'alpha.md'), 'utf-8')).toBe('# Alpha');
+      expect(lstatSync(join(runtimeDir, 'skills', 'loop')).isSymbolicLink()).toBe(true);
     } finally {
       vi.doUnmock('fs');
       vi.resetModules();
@@ -3067,7 +3099,7 @@ describe('launch review findings', () => {
     expect(process.env.OMC_NOTIFY).toBe('0');
   });
 
-  it('drops runtime mcpServers once the source .claude.json no longer defines them', () => {
+  it('keeps runtime mcpServers when the source .claude.json defines none, is invalid, or is absent', () => {
     const configDir = join(tempRoot, '.claude');
     mkdirSync(configDir, { recursive: true });
     writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
@@ -3077,7 +3109,14 @@ describe('launch review findings', () => {
 
     writeFileSync(join(configDir, '.claude.json'), JSON.stringify({ numStartups: 1 }));
     prepareOmcLaunchConfigDir(configDir);
+    expect(JSON.parse(readFileSync(runtimeClaudeJsonPath, 'utf-8')).mcpServers).toHaveProperty('exa');
 
-    expect(JSON.parse(readFileSync(runtimeClaudeJsonPath, 'utf-8')).mcpServers).toBeUndefined();
+    writeFileSync(join(configDir, '.claude.json'), '{not json');
+    prepareOmcLaunchConfigDir(configDir);
+    expect(JSON.parse(readFileSync(runtimeClaudeJsonPath, 'utf-8')).mcpServers).toHaveProperty('exa');
+
+    rmSync(join(configDir, '.claude.json'));
+    prepareOmcLaunchConfigDir(configDir);
+    expect(JSON.parse(readFileSync(runtimeClaudeJsonPath, 'utf-8')).mcpServers).toHaveProperty('exa');
   });
 });
