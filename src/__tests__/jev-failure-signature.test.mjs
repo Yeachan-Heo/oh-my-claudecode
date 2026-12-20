@@ -254,6 +254,46 @@ describe('errorSeriesKey', () => {
     expect(exit(functionBodyRegex)).toBe(exit(functionBodyRegex.replace(']] && echo', ']]   &&   echo')));
   });
 
+  it('opens regex frames only for conditional operators, after any command-start context', () => {
+    const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
+    // A tilde after `=` in an assignment and a `=~` word in a single-bracket test are not conditional operators.
+    expect(exit('DIR=~/proj; test -f /__omc_missing__')).toBe(exit('DIR=~/proj;   test   -f /__omc_missing__'));
+    expect(exit('export DIR=~/proj; grep -q foo x')).toBe(exit('export DIR=~/proj;   grep -q foo x'));
+    expect(exit('[ a =~ b ]; test -f /__omc_missing__')).toBe(exit('[ a =~   b ]; test   -f /__omc_missing__'));
+    // A conditional after a prefix word or a list operator is still a regex operand.
+    const commandStarts = [
+      "if [[ 'a  b' =~ (a  b) ]]; then echo y; fi; false",
+      "if true; then [[ 'a  b' =~ (a  b) ]] && echo y; fi; false",
+      "true && [[ 'a  b' =~ (a  b) ]] && echo y; false",
+      "! [[ 'a  b' =~ (a  b) ]] && echo y; false",
+      "while [[ 'a  b' =~ (a  b) ]]; do echo y; break; done; false",
+    ];
+    for (const command of commandStarts) {
+      expect(exit(command)).not.toBe(exit(command.replace('(a  b)', '(a b)')));
+      expect(exit(command)).toBe(exit(command.replace('=~ (', '=~   (')));
+    }
+  });
+
+  it('tracks bracket expressions in regex operands and keeps the text of an unterminated regex', () => {
+    const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
+    // A literal `[` inside a bracket expression does not open another one, so `]]` still ends the operand.
+    const literalBracket = '[[ $line =~ ^[[] ]] && rm a';
+    expect(exit(literalBracket)).not.toBe(exit(literalBracket.replace('rm a', 'rm b')));
+    expect(exit(literalBracket)).toBe(exit(literalBracket.replace(']] && rm', ']]   &&   rm')));
+    // A leading `]` (after `[` or `[^`) is a literal member, and `[:` nests only with a class name.
+    for (const bracket of ['[^[]', '[a[]', '[]a]', '[^]a]']) {
+      const regex = `[[ $line =~ ^${bracket} ]] && rm a`;
+      expect(exit(regex)).not.toBe(exit(regex.replace('rm a', 'rm b')));
+      expect(exit(regex)).toBe(exit(regex.replace(']] && rm', ']]   &&   rm')));
+    }
+    // Spaces inside a bracket expression are regex data.
+    const spacedBracket = "[[ 'a  b' =~ [a  b] ]] && echo matched; false";
+    expect(exit(spacedBracket)).not.toBe(exit(spacedBracket.replace('[a  b]', '[a b]')));
+    expect(exit(spacedBracket)).toBe(exit(spacedBracket.replace('=~ [', '=~   [')));
+    // An unterminated regex operand (open bracket, no `]]`) keeps its tail in the key.
+    expect(exit('[[ $x =~ [ && rm file1')).not.toBe(exit('[[ $x =~ [ && rm file2'));
+  });
+
   it('handles case pattern alternatives and newlines after in', () => {
     const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
     const alternatives = `test -f "$(case x in x|y) echo 'a  b' ;; esac)"/missing`;
