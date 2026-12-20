@@ -10,6 +10,7 @@ import { defaultWindow, nextWindow } from '../../skills/manager/scripts/window.m
 const REPORT_CLI = fileURLToPath(new URL('../../skills/manager/scripts/report.mjs', import.meta.url));
 const MANAGER_SCRIPTS = fileURLToPath(new URL('../../skills/manager/scripts/', import.meta.url));
 const STATE_ROOT = fileURLToPath(new URL('../../scripts/lib/state-root.mjs', import.meta.url));
+const WINDOWS_SEARCH = fileURLToPath(new URL('../../scripts/lib/windows-search.mjs', import.meta.url));
 
 function writeLedger(root: string, planId: string, lines: unknown[]): void {
   const dir = join(root, '.omc', 'ultragoal', 'plans', planId);
@@ -90,6 +91,7 @@ describe('manager portfolio', () => {
     mkdirSync(join(plugin, 'dist', 'features', 'boulder-state'), { recursive: true });
     for (const file of ['report.mjs', 'portfolio.mjs', 'window.mjs']) copyFileSync(join(MANAGER_SCRIPTS, file), join(scripts, file));
     copyFileSync(STATE_ROOT, join(plugin, 'scripts', 'lib', 'state-root.mjs'));
+    copyFileSync(WINDOWS_SEARCH, join(plugin, 'scripts', 'lib', 'windows-search.mjs'));
     writeFileSync(
       join(plugin, 'dist', 'features', 'boulder-state', 'inventory.js'),
       'export async function listPlanInventory() {\n  return { total: 1, complete: 0, inProgress: 0, pending: 1, unreadable: 0 };\n}\n',
@@ -102,6 +104,15 @@ describe('manager portfolio', () => {
     ], { encoding: 'utf8', timeout: 15000, env });
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain(rootWithPlan);
+  });
+
+  it('hardens the Windows exe search in report.mjs before it spawns git from the working directory', () => {
+    // report.mjs resolves the OMC state root through git. On Windows a bare 'git' would otherwise run a git.exe planted in the cwd.
+    const source = readFileSync(REPORT_CLI, 'utf8');
+    expect(source).toContain("import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';");
+    const call = source.indexOf('\nhardenWindowsExeSearch();\n');
+    expect(call).toBeGreaterThan(-1);
+    expect(call).toBeLessThan(source.indexOf('\nmain(process.argv.slice(2))'));
   });
 
   it('nextWindow returns the newest full window and the missed ones after a long gap', () => {
