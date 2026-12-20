@@ -1,4 +1,4 @@
-import { spawnSync } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { createHash } from 'crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
@@ -94,6 +94,7 @@ function writeFakeGh(
   dir: string,
   pulls: { open: unknown[]; merged: unknown[] } | null,
   issues: unknown[] = ISSUES,
+  logArgs = true,
 ): void {
   mkdirSync(dir, { recursive: true });
   const prBody = (rows: unknown[]) => `cat <<'EOF'\n${JSON.stringify(rows)}\nEOF`;
@@ -108,8 +109,7 @@ function writeFakeGh(
         ;;
     esac`;
   const script = `#!/bin/sh
-printf '%s\\n' "$*" >> "${join(dir, 'args.log')}"
-case "$1 $2" in
+${logArgs ? `printf '%s\\n' "$*" >> "${join(dir, 'args.log')}"\n` : ''}case "$1 $2" in
   "issue list")
     cat <<'EOF'
 ${JSON.stringify(issues)}
@@ -156,6 +156,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
   let okDir: string;
   let mergedDir: string;
   let oddDir: string;
+  let noLogDir: string;
   let failDir: string;
 
   beforeAll(() => {
@@ -163,6 +164,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     okDir = join(root, 'gh-open');
     mergedDir = join(root, 'gh-merged');
     oddDir = join(root, 'gh-odd');
+    noLogDir = join(root, 'gh-no-log');
     failDir = join(root, 'gh-fail');
     writeFakeGh(okDir, { open: THREE_OPEN_PRS, merged: [] });
     writeFakeGh(mergedDir, {
@@ -174,6 +176,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
       merged: ODD_MERGED_AND_OPEN_PRS.filter((pull) => pull.state === 'MERGED'),
     });
     writeFakeGh(failDir, null);
+    writeFakeGh(noLogDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, false);
   });
 
   afterAll(() => {
@@ -321,10 +324,51 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     writeFileSync(out, previous);
     const result = spawnSync('sh', ['-c', 'ulimit -f 1; exec "$@"', 'sh', process.execPath, COLLECTOR, '--out', out, '--date', '2026-12-16'], {
       encoding: 'utf8',
-      env: { ...process.env, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+      env: { ...process.env, PATH: `${noLogDir}${delimiter}${process.env.PATH ?? ''}` },
     });
     expect(result.status, result.stderr).toBe(2);
+    expect(result.stderr).toContain('EFBIG: file too large, write');
     expect(readFileSync(out, 'utf8')).toBe(previous);
+  });
+
+  it('waits for the series lock before a concurrent rewrite', async () => {
+    const out = join(root, 'locked.csv');
+    writeFileSync(out, `${CSV_HEADER}\n2026-12-15,1,1,0,,0\n`);
+    const holder = spawn(process.execPath, ['--input-type=module', '-e', `
+      import { withStateFileLockSync } from ${JSON.stringify(join(REPO_ROOT, 'scripts', 'lib', 'atomic-write.mjs'))};
+      const result = withStateFileLockSync(${JSON.stringify(out)}, () => {
+        console.log('locked');
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1200);
+      });
+      if (!result.acquired) process.exit(1);
+    `], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const exited = new Promise<void>((resolve) => holder.once('exit', () => resolve()));
+    await new Promise<void>((resolve, reject) => {
+      holder.stdout.setEncoding('utf8');
+      holder.stdout.on('data', (chunk: string) => {
+        if (chunk.includes('locked')) resolve();
+      });
+      holder.once('error', reject);
+      holder.once('exit', (code) => reject(new Error(`lock holder exited early with ${code}`)));
+    });
+    const started = Date.now();
+    const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+    const elapsed = Date.now() - started;
+    await exited;
+    expect(result.status, result.stderr).toBe(0);
+    expect(elapsed).toBeGreaterThan(700);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-15,1,1,0,,0', '2026-12-16,4,3,0,,2']);
+  });
+
+  it.each([
+    ['--date'],
+    ['--out'],
+    ['--unknown', 'x'],
+  ])('exits 2 and writes nothing for malformed arguments %s', (...args: string[]) => {
+    const out = join(root, `malformed-${args[0].replace(/\W/g, '')}.csv`);
+    const result = runCollector(okDir, ['--out', out, ...args]);
+    expect(result.status).toBe(2);
+    expect(existsSync(out)).toBe(false);
   });
 
   it('exits 2 and writes nothing for an impossible date', () => {

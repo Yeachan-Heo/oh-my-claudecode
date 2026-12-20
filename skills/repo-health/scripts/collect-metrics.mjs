@@ -16,8 +16,8 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
-import { atomicWriteFileSync } from '../../../scripts/lib/atomic-write.mjs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { atomicWriteFileSync, ensureDirSync, withStateFileLockSync } from '../../../scripts/lib/atomic-write.mjs';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 
@@ -28,6 +28,9 @@ const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 const WINDOW_DAYS = 7;
 const GH_LIMIT = '1000';
+// A concurrent collector holds the series lock only for one read and one atomic write, so wait longer than the
+// default before giving up: a parallel backfill then queues instead of failing with exit 2.
+const LOCK_ATTEMPTS = 400;
 
 // The window of this date ends at the UTC midnight that has most recently passed.
 function lastCompletedUtcDay() {
@@ -128,13 +131,18 @@ function buildRow(date) {
 }
 
 // Replace the row of an existing date so a rerun leaves one sample per date; append otherwise.
+// The lock covers the whole read-modify-write, so concurrent collectors cannot drop each other's dates.
 function writeRow(out, row) {
-  const date = row.split(',', 1)[0];
-  const lines = existsSync(out) && statSync(out).size > 0 ? readFileSync(out, 'utf8').trimEnd().split('\n') : [HEADER];
-  const index = lines.findIndex((line) => line.split(',', 1)[0] === date);
-  if (index === -1) lines.push(row);
-  else lines[index] = row;
-  atomicWriteFileSync(out, `${lines.join('\n')}\n`);
+  ensureDirSync(dirname(out));
+  const lock = withStateFileLockSync(out, () => {
+    const date = row.split(',', 1)[0];
+    const lines = existsSync(out) && statSync(out).size > 0 ? readFileSync(out, 'utf8').trimEnd().split('\n') : [HEADER];
+    const index = lines.findIndex((line) => line.split(',', 1)[0] === date);
+    if (index === -1) lines.push(row);
+    else lines[index] = row;
+    atomicWriteFileSync(out, `${lines.join('\n')}\n`);
+  }, false, LOCK_ATTEMPTS);
+  if (!lock.acquired) throw new Error(`could not lock ${out}`);
 }
 
 async function main(argv) {
