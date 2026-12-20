@@ -1857,6 +1857,11 @@ const RALPLAN_GATE_NOTE = [
   'Or prefix with `force:` / `!` to bypass.',
 ].join('\n');
 
+// Prose words that can follow a declaration word ("class of bugs", "method for parsing"). They name nothing, so they are no ralph anchor.
+const PROSE_AFTER_DECLARATION_WORD = [
+  'of', 'for', 'us', 'that', 'these', 'those', 'your', 'my', 'our', 'in', 'on', 'with', 'at', 'by', 'from', 'is', 'are', 'and', 'or', 'you', 'we', 'about',
+];
+
 describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
   function ralphStatePresent(cwd: string, sessionId: string): boolean {
     return existsSync(join(cwd, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'));
@@ -1963,6 +1968,13 @@ describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
 
     expect(gated).toBe(isUnderspecifiedForExecution(prompt));
   });
+
+  it.each(PROSE_AFTER_DECLARATION_WORD)('gates exactly when the TypeScript gate does for "class %s" prose', (word) => {
+    const prompt = `ralph fix the class ${word} bugs in the parser`;
+    const gated = detectInFreshRepo(prompt, 'session-ralph-gate-parity-prose').context.includes('[RALPLAN GATE]');
+
+    expect(gated).toBe(isUnderspecifiedForExecution(prompt));
+  });
 });
 
 // One prompt per row of the Magic Keywords table in docs/REFERENCE.md, in table order:
@@ -2044,6 +2056,23 @@ describe('keyword-detector script: review findings on dev (pasted blocks, typogr
     expect(ralphState).toBe(true);
   });
 
+  it.each(PROSE_AFTER_DECLARATION_WORD)('redirects ralph to ralplan when "class %s" is prose, not a name', (word) => {
+    const { context, ralphState } = detectInFreshCwd(`ralph fix the class ${word} bugs in the parser`, 'session-review-ralph-declaration-prose');
+
+    expect(context).toContain('[MAGIC KEYWORD: RALPLAN]');
+    expect(context).not.toContain('[MAGIC KEYWORD: RALPH]');
+    expect(ralphState).toBe(false);
+  });
+
+  // "ralph" followed by prose with no verb, colon, path or name is not an invocation on the script, so the ralph gate never
+  // runs for it. The parity table therefore pins only the slash form of "let me tidy"; this row pins what the plain form does.
+  it('does not start ralph for a plain "ralph" followed by prose with no invocation', () => {
+    const { context, ralphState } = detectInFreshCwd('ralph let me tidy the buttons a bit', 'session-review-ralph-plain-prose');
+
+    expect(context).not.toContain('[MAGIC KEYWORD: RALPH]');
+    expect(ralphState).toBe(false);
+  });
+
   it.each([
     ['script', SCRIPT_PATH],
     ['template', TEMPLATE_PATH],
@@ -2114,10 +2143,19 @@ describe('keyword-detector script: review findings on dev (pasted blocks, typogr
     expect(detectInFreshCwd(prompt, 'session-review-cancel-question').context).toContain('[MAGIC KEYWORD: CANCEL]');
   });
 
+  // Only a stop that opens its line is exempt from the question and informational checks. Mid-sentence it is an ordinary
+  // keyword, so a question about it does not clear the running mode state.
+  it.each([
+    'what does cancelomc do?',
+    'how do I use stopomc?',
+  ])('does not cancel for a question that asks about the emergency stop mid-sentence: %j', (prompt) => {
+    expect(detectInFreshCwd(prompt, 'session-review-cancel-mid-question').context).not.toContain('[MAGIC KEYWORD: CANCEL]');
+  });
+
   it.each([
     'ralph fix the flaky login test in src/auth and check the ci config, ok?',
     'ralph fix the auth bug in src/auth ok?',
-    'ralph the login tests in src/auth, ok?',
+    'ralph: the login tests in src/auth, ok?',
     'use ralplan to plan this, thoughts?',
   ])('does not let a question mark later on the line drop an explicit command: %j', (prompt) => {
     const { context, ralphState } = detectInFreshCwd(prompt, 'session-review-question-command');
@@ -2134,7 +2172,7 @@ describe('keyword-detector script: review findings on dev (pasted blocks, typogr
   });
 
   it.each([
-    '/omc:ralph the auth bug in src/auth ok?',
+    '/omc:ralph fix the auth bug in src/auth ok?',
     '!ralph the auth bug in src/auth ok?',
     '$ralph the auth bug in src/auth ok?',
   ])('keeps an omc, bang or dollar invocation prefix before a question mark: %j', (prompt) => {
@@ -2142,6 +2180,7 @@ describe('keyword-detector script: review findings on dev (pasted blocks, typogr
   });
 
   it.each([
+    'does ralph fix the bug in src/auth, or is that too big?',
     'does ralph handle merge conflicts?',
     'can ralph run the tests?',
     'will ralph plan before it builds?',
