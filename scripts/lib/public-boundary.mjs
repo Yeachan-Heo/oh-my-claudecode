@@ -499,8 +499,10 @@ function writesRulesFile(toolName, data, cwd, configPath, env) {
 
 // True when a Bash command names a rules file or a snapshot: by full path, or by the snapshot or configuration file name. The scanner of
 // the write targets does not read every interpreter or variable, so a command that names the file is refused whatever it does with it.
+// This is a substring match and best effort only: a name built by a glob, a concatenation or a variable, or a session directory copied
+// whole, is not matched.
 function namesRulesFile(command, configPath, env) {
-  const names = [...rulesPaths(configPath, env), PUBLIC_BOUNDARY_RULES_FILE, basename(configPath)];
+  const names = [...rulesPaths(configPath, env), PUBLIC_BOUNDARY_RULES_FILE, basename(configPath)].filter((name) => name !== '');
   return names.some((name) => command.includes(name));
 }
 
@@ -514,7 +516,7 @@ function namesRulesFile(command, configPath, env) {
  */
 export function publicBoundaryLockDenial({ toolName, toolInput, data, cwd, configPath, env = process.env, snapshotPath }) {
   if (writesRulesFile(toolName, data, cwd, configPath, env)) {
-    return '[PUBLIC BOUNDARY] rules-locked: the public boundary rules change only outside the session, so this write is refused. Reading them stays allowed.';
+    return '[PUBLIC BOUNDARY] rules-locked: the public boundary rules change only outside the session, so this write is refused. Reading them with the Read tool stays allowed.';
   }
   const command = toolName === 'Bash' && typeof toolInput?.command === 'string' ? toolInput.command : null;
   if (command !== null && /accept-rules/.test(command)) {

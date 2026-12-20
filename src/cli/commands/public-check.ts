@@ -187,8 +187,9 @@ export function publicCheckCommand(options: PublicCheckOptions): number {
 
 /**
  * `omc public-check --accept-rules`: takes the current rules into the snapshot of every session of the project, so the
- * sessions go on after a deliberate change of the rules. It runs only from a terminal (stdin and stdout are TTYs), and the rules must
- * load first. Returns the exit code.
+ * sessions go on after a deliberate change of the rules. It runs only from a terminal (stdin and stdout are TTYs), with or without the
+ * lock. A TTY test is not an identity check: under the lock the session is kept from it by the Bash hook, which refuses a command that
+ * contains accept-rules (lib/public-boundary.mjs), not by this function. The rules must load first. Returns the exit code.
  */
 export async function acceptPublicBoundaryRulesCommand(options: { cwd?: string } = {}): Promise<number> {
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
