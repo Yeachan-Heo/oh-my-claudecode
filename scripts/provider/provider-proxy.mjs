@@ -1541,7 +1541,7 @@ function serve(opts, env) {
 
 // --- control commands -----------------------------------------------------------------------------
 
-function pidGone(pid) {
+export function pidGone(pid) {
   try {
     process.kill(pid, 0);
   } catch {
@@ -1563,7 +1563,7 @@ function runningServer(dir) {
   return proxyState.isLive(state) ? state : null;
 }
 
-async function stopServer(dir, state) {
+export async function stopServer(dir, state) {
   try {
     process.kill(state.pid, 'SIGTERM');
   } catch { /* gone already */ }
