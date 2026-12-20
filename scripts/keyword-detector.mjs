@@ -2288,52 +2288,6 @@ async function main() {
       return;
     }
 
-    // Named profiles are an explicit command surface. Handle them before generic
-    // autopilot keyword activation so only a complete, validated state is written.
-    const workflowInvocation = parseWorkflowInvocation(prompt);
-    if (workflowInvocation.kind === 'invalid-explicit-workflow-invocation') {
-      console.log(JSON.stringify(createHookOutput(
-        `[AUTOPILOT WORKFLOW ERROR] ${workflowInvocation.error} No autopilot state was activated.`
-      )));
-      return;
-    }
-    if (workflowInvocation.kind === 'valid') {
-      try {
-        if (!isWorkflowRuntimeSupported()) throw new Error('named autopilot workflow profiles require Linux with flock');
-        const resumedPrompt = resumeWorkflowProfile(directory, sessionId, workflowInvocation.workflowName, omcRoot);
-        if (resumedPrompt === false) throw new Error('workflow_descriptor_integrity_failed');
-        if (resumedPrompt) {
-          console.log(JSON.stringify(createHookOutput(resumedPrompt)));
-          return;
-        }
-        const workflow = selectWorkflowProfile(directory, workflowInvocation.workflowName);
-        const stagePrompt = activateWorkflowProfile(directory, sessionId, workflowInvocation.task, workflow, omcRoot, data.transcript_path || data.transcriptPath);
-        if (!stagePrompt) {
-          throw new Error('Could not persist workflow state.');
-        }
-        console.log(JSON.stringify(createHookOutput(stagePrompt)));
-      } catch (error) {
-        const message = error instanceof Error ? error.message : 'Workflow activation failed.';
-        console.log(JSON.stringify(createHookOutput(
-          `[AUTOPILOT WORKFLOW ERROR] ${message} No autopilot state was activated.`
-        )));
-      }
-      return;
-    }
-
-    if (isRetiredSlashInvocation(prompt)) {
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
-      return;
-    }
-
-    // `/ask <provider> ...` delegates the remainder of the prompt to an
-    // advisor process. Magic keywords inside that delegated payload must not
-    // activate modes in the current Claude Code session.
-    if (isExplicitAskSlashInvocation(prompt)) {
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
-      return;
-    }
-
     // Strip pasted system-echo blocks BEFORE any mode-keyword dispatch runs.
     // This covers both the hasActionableKeyword() call sites AND alternative
     // matchers (e.g. isAntiSlopCleanupRequest) that bypass it. The helper
@@ -2356,6 +2310,54 @@ async function main() {
       const workContextNote = await workContextNoteFor(directory, sessionId, workContext);
       commitWorkContextNote = workContextNote.commit;
       workContextNoteText = workContextNote.text;
+    }
+
+    // Named profiles are an explicit command surface. Handle them before generic
+    // autopilot keyword activation so only a complete, validated state is written.
+    const workflowInvocation = parseWorkflowInvocation(prompt);
+    if (workflowInvocation.kind === 'invalid-explicit-workflow-invocation') {
+      console.log(JSON.stringify(createHookOutput(
+        `[AUTOPILOT WORKFLOW ERROR] ${workflowInvocation.error} No autopilot state was activated.`
+      )));
+      return;
+    }
+    if (workflowInvocation.kind === 'valid') {
+      try {
+        if (!isWorkflowRuntimeSupported()) throw new Error('named autopilot workflow profiles require Linux with flock');
+        const resumedPrompt = resumeWorkflowProfile(directory, sessionId, workflowInvocation.workflowName, omcRoot);
+        if (resumedPrompt === false) throw new Error('workflow_descriptor_integrity_failed');
+        if (resumedPrompt) {
+          commitWorkContextNote();
+          console.log(JSON.stringify(createHookOutput(workContextNoteText + resumedPrompt)));
+          return;
+        }
+        const workflow = selectWorkflowProfile(directory, workflowInvocation.workflowName);
+        const stagePrompt = activateWorkflowProfile(directory, sessionId, workflowInvocation.task, workflow, omcRoot, data.transcript_path || data.transcriptPath);
+        if (!stagePrompt) {
+          throw new Error('Could not persist workflow state.');
+        }
+        commitWorkContextNote();
+        console.log(JSON.stringify(createHookOutput(workContextNoteText + stagePrompt)));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Workflow activation failed.';
+        console.log(JSON.stringify(createHookOutput(
+          `[AUTOPILOT WORKFLOW ERROR] ${message} No autopilot state was activated.`
+        )));
+      }
+      return;
+    }
+
+    if (isRetiredSlashInvocation(prompt)) {
+      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      return;
+    }
+
+    // `/ask <provider> ...` delegates the remainder of the prompt to an
+    // advisor process. Magic keywords inside that delegated payload must not
+    // activate modes in the current Claude Code session.
+    if (isExplicitAskSlashInvocation(prompt)) {
+      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      return;
     }
 
     if (isExplicitRalplanSlashInvocation(prompt)) {

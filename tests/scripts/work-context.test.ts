@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it, vi } from 'vitest';
@@ -163,9 +163,19 @@ describe('scanProjectFiles', () => {
   });
 
   it('resolves a non-git .omc-workspace marker before scanning from a subdirectory', () => {
-    const root = tree({ '.omc-workspace': '{}', 'a.js': '', 'docs/guide.md': '' });
+    const root = mkdtempSync(join(homedir(), 'work-context-workspace-'));
+    scanRoots.push(root);
+    mkdirSync(join(root, 'docs'), { recursive: true });
+    writeFileSync(join(root, '.omc-workspace'), '{}');
+    writeFileSync(join(root, 'a.js'), '');
+    writeFileSync(join(root, 'docs', 'guide.md'), '');
     const files = scanProjectFiles(join(root, 'docs'));
     expect(files).toEqual(expect.arrayContaining(['a.js', 'docs/guide.md']));
+  });
+
+  it('does not let a temporary-directory workspace marker redirect the scan root', () => {
+    const root = tree({ '.omc-workspace': '{}', 'a.js': '', 'docs/guide.md': '' });
+    expect(scanProjectFiles(join(root, 'docs'))).toEqual(['guide.md']);
   });
 
   it('caps scheduled directories as well as directory reads', () => {
@@ -320,12 +330,13 @@ function runKeywordHook(
   sessionId: string,
   env: NodeJS.ProcessEnv = {},
   detectorPath = KEYWORD_DETECTOR,
+  extraInput: Record<string, unknown> = {},
 ): string {
   const home = mkdtempSync(join(tmpdir(), 'work-context-home-'));
   try {
     const raw = execFileSync(process.execPath, [detectorPath], {
       cwd,
-      input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd, session_id: sessionId, prompt }),
+      input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd, session_id: sessionId, prompt, ...extraInput }),
       encoding: 'utf-8',
       env: {
         ...process.env,
@@ -404,7 +415,7 @@ describe('keyword detector work context note (OMC_KNOWLEDGE_MODE=1)', () => {
   });
 
   it('keeps the workspace marker scope when scanning from a subdirectory', () => {
-    const cwd = mkdtempSync(join(tmpdir(), 'work-context-workspace-'));
+    const cwd = mkdtempSync(join(homedir(), 'work-context-workspace-'));
     cwds.push(cwd);
     writeFileSync(join(cwd, '.omc-workspace'), '{}');
     for (const name of ['a.js', 'b.js', 'c.js']) writeFileSync(join(cwd, name), '');
@@ -413,6 +424,31 @@ describe('keyword detector work context note (OMC_KNOWLEDGE_MODE=1)', () => {
     writeFileSync(join(cwd, 'docs', 'b.md'), '');
     expect(scanProjectFiles(join(cwd, 'docs'))).toEqual(expect.arrayContaining(['a.js', 'docs/a.md']));
     expect(runKeywordHook(join(cwd, 'docs'), 'help me', 'session-workspace', ON)).not.toContain(NOTE_START);
+  });
+
+  it('includes the context note in successful named workflow startup', () => {
+    for (const detectorPath of [KEYWORD_DETECTOR, STANDALONE_KEYWORD_DETECTOR]) {
+      const cwd = fixtureProject();
+      const sessionId = `session-workflow-${detectorPath === KEYWORD_DETECTOR ? 'plugin' : 'standalone'}`;
+      const configDir = join(cwd, '.claude');
+      mkdirSync(join(configDir, 'projects'), { recursive: true });
+      writeFileSync(join(configDir, 'omc.jsonc'), JSON.stringify({
+        autopilot: { workflows: { 'release-flow': { version: 1, stages: ['ralplan', 'execution'] } } },
+      }));
+      const transcriptPath = join(configDir, 'projects', `${sessionId}.jsonl`);
+      writeFileSync(transcriptPath, '');
+      writeWorkContextMode(join(cwd, '.omc'), 'knowledge');
+      const output = runKeywordHook(
+        cwd,
+        '/oh-my-claudecode:autopilot --workflow release-flow summarize the interviews',
+        sessionId,
+        { ...ON, CLAUDE_CONFIG_DIR: configDir },
+        detectorPath,
+        { transcript_path: transcriptPath },
+      );
+      expect(output).toContain(NOTE_START);
+      expect(output.length).toBeGreaterThan(NOTE_START.length);
+    }
   });
 
   it('includes the context note on an explicit /ralplan invocation', () => {

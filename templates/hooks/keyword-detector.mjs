@@ -1844,6 +1844,24 @@ async function main() {
       return;
     }
 
+    const cleanPrompt = sanitizeForKeywordDetection(prompt).toLowerCase();
+
+    // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
+    // Its seen record is committed only when the note is included in the hook output.
+    let workContextText = '';
+    let commitWorkContextNote = () => {};
+    if (process.env.OMC_KNOWLEDGE_MODE === '1') {
+      const omcRoot = await resolveOmcStateRoot(directory);
+      const workContext = detectWorkContext({
+        prompt: cleanPrompt,
+        files: () => scanProjectFiles(directory),
+        state: readWorkContextMode(omcRoot),
+      });
+      const workContextNote = await workContextNoteFor(directory, sessionId, workContext);
+      commitWorkContextNote = workContextNote.commit;
+      workContextText = workContextNote.text;
+    }
+
     // Named profiles are parsed before generic autopilot detection so a failed
     // profile lookup cannot leave a generic autopilot state behind.
     const workflowInvocation = parseWorkflowInvocation(prompt);
@@ -1860,7 +1878,8 @@ async function main() {
         const resumedPrompt = await resumeWorkflowProfile(directory, invocationSessionId, workflowInvocation.workflowName);
         if (resumedPrompt === false) throw new Error('workflow_descriptor_integrity_failed');
         if (resumedPrompt) {
-          console.log(JSON.stringify(createHookOutput(resumedPrompt)));
+          commitWorkContextNote();
+          console.log(JSON.stringify(createHookOutput(workContextText + resumedPrompt)));
           return;
         }
         const workflow = selectWorkflowProfile(directory, workflowInvocation.workflowName);
@@ -1868,7 +1887,8 @@ async function main() {
         if (!stagePrompt) {
           throw new Error('Could not persist workflow state.');
         }
-        console.log(JSON.stringify(createHookOutput(stagePrompt)));
+        commitWorkContextNote();
+        console.log(JSON.stringify(createHookOutput(workContextText + stagePrompt)));
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Workflow activation failed.';
         console.log(JSON.stringify(createHookOutput(
@@ -1889,24 +1909,6 @@ async function main() {
     if (isExplicitAskSlashInvocation(prompt)) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
-    }
-
-    const cleanPrompt = sanitizeForKeywordDetection(prompt).toLowerCase();
-
-    // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
-    // Its seen record is committed only when the note is included in the hook output.
-    let workContextText = '';
-    let commitWorkContextNote = () => {};
-    if (process.env.OMC_KNOWLEDGE_MODE === '1') {
-      const omcRoot = await resolveOmcStateRoot(directory);
-      const workContext = detectWorkContext({
-        prompt: cleanPrompt,
-        files: () => scanProjectFiles(directory),
-        state: readWorkContextMode(omcRoot),
-      });
-      const workContextNote = await workContextNoteFor(directory, sessionId, workContext);
-      commitWorkContextNote = workContextNote.commit;
-      workContextText = workContextNote.text;
     }
 
     // Collect all matching keywords
