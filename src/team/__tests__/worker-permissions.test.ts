@@ -244,15 +244,22 @@ describe('read profile for roles without Write and Edit', () => {
     expect(permission.flags).toContain('Bash(node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api:*)');
   });
 
+  // The Codex home and the cwd are temporary directories of the test: a shared /tmp/.codex/config.toml or the
+  // real ~/.codex would add MCP servers that the expectations do not name.
   it('codex read role keeps workspace-write with approval never asked and the restricted surface', () => {
-    withEnv(GUARDED_ENV, () => {
-      expect(
-        buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp', role: 'architect', stateRoot: '/s' }),
-      ).toEqual([
-        '-s', 'workspace-write', '-a', 'never', '--add-dir', '/s',
-        '-c', 'web_search="disabled"', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false',
-      ]);
-    });
+    const codexHome = mkdtempSync(join(tmpdir(), 'worker-permissions-empty-codex-'));
+    try {
+      withEnv({ ...GUARDED_ENV, CODEX_HOME: codexHome }, () => {
+        expect(
+          buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: codexHome, role: 'architect', stateRoot: '/s' }),
+        ).toEqual([
+          '-s', 'workspace-write', '-a', 'never', '--add-dir', '/s',
+          '-c', 'web_search="disabled"', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false',
+        ]);
+      });
+    } finally {
+      rmSync(codexHome, { recursive: true, force: true });
+    }
   });
 
   it('codex read role switches off the MCP servers of the Codex config', () => {
@@ -260,7 +267,7 @@ describe('read profile for roles without Write and Edit', () => {
     try {
       writeFileSync(join(codexHome, 'config.toml'), '[mcp_servers.github]\ncommand = "npx"\n');
       withEnv({ ...GUARDED_ENV, CODEX_HOME: codexHome }, () => {
-        expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp', role: 'critic' })).toEqual([
+        expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: codexHome, role: 'critic' })).toEqual([
           '-s', 'workspace-write', '-a', 'never',
           '-c', 'mcp_servers.github.enabled=false',
           '-c', 'web_search="disabled"', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false',
@@ -276,7 +283,7 @@ describe('read profile for roles without Write and Edit', () => {
     try {
       mkdirSync(join(codexHome, 'config.toml'));
       withEnv({ ...GUARDED_ENV, CODEX_HOME: codexHome }, () => {
-        expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp', role: 'critic' })).toEqual([
+        expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: codexHome, role: 'critic' })).toEqual([
           '-s', 'workspace-write', '-a', 'never',
           '-c', 'web_search="disabled"', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false',
         ]);
