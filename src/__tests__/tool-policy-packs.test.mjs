@@ -173,14 +173,14 @@ describe('tool policy packs: add', () => {
     const bytes = readFileSync(archive);
     const url = 'https://packs.example/demo-pack.tar.gz';
     vi.stubGlobal('fetch', vi.fn(async () => new Response(bytes)));
-    await expect(addPack({ source: url, home, cwd: project, env: {}, sha256: '0'.repeat(64) })).rejects.toThrow(/sha256/i);
+    await expect(addPack({ source: url, home, cwd: project, env: {}, sha256Pin: '0'.repeat(64) })).rejects.toThrow(/sha256/i);
     expect(existsSync(installedDir())).toBe(false);
-    const result = await addPack({ source: url, home, cwd: project, env: {}, sha256: sha256(bytes) });
+    const result = await addPack({ source: url, home, cwd: project, env: {}, sha256Pin: sha256(bytes) });
     expect(result.enabled).toEqual(['demo-pack/no-rm-env']);
   });
 
   it('refuses --sha256 for a source that is not an https URL', async () => {
-    await expect(addPack({ source, home, cwd: project, env: {}, sha256: '0'.repeat(64) })).rejects.toThrow(/https URL only/);
+    await expect(addPack({ source, home, cwd: project, env: {}, sha256Pin: '0'.repeat(64) })).rejects.toThrow(/https URL only/);
   });
 });
 
