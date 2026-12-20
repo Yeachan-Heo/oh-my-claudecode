@@ -1,15 +1,16 @@
 /**
  * Shape of the computer-use observations (opt-in OMC_COMPUTER=1). A snapshot of the qwen-cua-driver MCP server is a text block:
  * a header line, then the accessibility tree with one `[N]` element line per row, for example `  - [3] Button "Save" focused`.
- * The driver writes the bare word `focused` into the row body of the focused element (platform-macos ax/projection.rs,
- * format_app_body); a word inside a quoted label or value is not the field. A focused row is kept when the tree is cut. The
+ * The driver writes the bare word `focused` into the row body of the focused element: format_app_body in
+ * packages/cua-driver/rust/crates/platform-macos/src/ax/projection.rs (qwen-code). Labels and values are written as JSON strings,
+ * so a word inside them is quoted and is not the field. A focused row is kept when the tree is cut. The
  * tree is cut to TREE_BUDGET_BYTES; the image blocks (screenshots) are not touched. The replacement goes through
  * composeToolOutput (post-tool-verifier.mjs), the one PostToolUse composer.
  */
 
 import { isComputerTool } from './lib/computer-use.mjs';
 
-export const TREE_BUDGET_BYTES = 8000;
+export const TREE_BUDGET_BYTES = 12000;
 
 const TREE_ROW = /^[\s+\-~]*\[\d+\]/;
 const QUOTED = /"(?:[^"\\]|\\.)*"/g;
