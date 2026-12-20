@@ -42,6 +42,8 @@ export interface HookRegistryEntry {
   matcher: string;
   /** Execution order within the same event+matcher group (0-based). */
   order: number;
+  /** Position of the matcher group in hooks.json for this event (0-based); absent means 0. */
+  groupIndex?: number;
   /** Installed script entrypoint basename, e.g. 'keyword-detector.mjs'. */
   entrypoint: string;
   /** Extra argv after the script (e.g. 'start'/'stop' for subagent-tracker). */
