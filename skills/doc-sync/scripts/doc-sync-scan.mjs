@@ -177,6 +177,12 @@ function dirtyDocs() {
 function riskyHeadings(text) {
   const risky = [];
   const lines = text.split(/\r?\n/);
+  const setextUnderline = /^ {0,3}(?:=+|-+)[ \t]*$/;
+  const riskyTitle = (title) => {
+    if (RISKY_HEADINGS.some((word) => new RegExp(`\\b${escapeRegExp(word)}\\b`, 'i').test(title))) {
+      risky.push(title);
+    }
+  };
   let fenceChar = null;
   let fenceLength = 0;
   for (let i = 0; i < lines.length; i++) {
@@ -196,16 +202,29 @@ function riskyHeadings(text) {
       continue;
     }
     const heading = line.match(/^ {0,3}#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*$/);
-    const setextUnderline = /^ {0,3}(?:=+|-+)[ \t]*$/;
-    const next = lines[i + 1];
-    const title = heading
-      ? heading[1]
-      : line.trim() !== '' && next !== undefined && setextUnderline.test(next) && !setextUnderline.test(line)
-        ? line.trim()
-        : null;
-    if (title === null) continue;
-    if (RISKY_HEADINGS.some((word) => new RegExp(`\\b${escapeRegExp(word)}\\b`, 'i').test(title))) {
-      risky.push(title);
+    if (heading) {
+      riskyTitle(heading[1]);
+      continue;
+    }
+    if (line.trim() === '' || setextUnderline.test(line)) continue;
+    const paragraph = [line.trim()];
+    let j = i + 1;
+    let setext = false;
+    while (j < lines.length) {
+      if (setextUnderline.test(lines[j])) {
+        setext = true;
+        break;
+      }
+      const next = lines[j];
+      if (next.trim() === '' || /^ {0,3}#{1,6}[ \t]+/.test(next) || /^ {0,3}(`{3,}|~{3,})/.test(next)) break;
+      paragraph.push(next.trim());
+      j++;
+    }
+    if (setext) {
+      riskyTitle(paragraph.join(' '));
+      i = j;
+    } else {
+      i = j - 1;
     }
   }
   return risky;
@@ -213,10 +232,50 @@ function riskyHeadings(text) {
 
 function markdownLinkTargets(text) {
   const targets = [];
-  for (const match of text.matchAll(/!?\[[^\]]*\]\(\s*(<[^>]*>|[^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g)) {
-    let target = match[1];
-    if (target.startsWith('<') && target.endsWith('>')) target = target.slice(1, -1);
-    targets.push(target);
+  for (let i = 0; i < text.length - 1; i++) {
+    if (text[i] !== ']' || text[i + 1] !== '(') continue;
+    let j = i + 2;
+    while (j < text.length && /\s/.test(text[j])) j++;
+    const innerStart = j;
+    let depth = 1;
+    while (j < text.length) {
+      const char = text[j];
+      if (char === '\\' && j + 1 < text.length) {
+        j += 2;
+        continue;
+      }
+      if (char === '(') depth += 1;
+      else if (char === ')') {
+        depth -= 1;
+        if (depth === 0) break;
+      }
+      j++;
+    }
+    if (depth !== 0) continue;
+    const inner = text.slice(innerStart, j).trim();
+    let target = '';
+    if (inner.startsWith('<')) {
+      const end = inner.indexOf('>');
+      if (end !== -1) target = inner.slice(1, end);
+    } else {
+      let nested = 0;
+      let end = inner.length;
+      for (let k = 0; k < inner.length; k++) {
+        const char = inner[k];
+        if (char === '\\' && k + 1 < inner.length) {
+          k++;
+          continue;
+        }
+        if (char === '(') nested += 1;
+        else if (char === ')') nested = Math.max(0, nested - 1);
+        else if (/\s/.test(char) && nested === 0) {
+          end = k;
+          break;
+        }
+      }
+      target = inner.slice(0, end).trim();
+    }
+    if (target !== '') targets.push(target);
   }
   for (const match of text.matchAll(/^ {0,3}\[[^\]]+\]:[ \t]*(?:<([^>]+)>|(\S+))(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$/gm)) {
     targets.push(match[1] ?? match[2]);

@@ -137,6 +137,11 @@ function statePathOf(tag: string, repo = 'o/r'): string {
   return join(work, 'omc-state', 'non-git', 'release-watch', owner, name, `${tag}.json`);
 }
 
+function writeRawState(content: string): void {
+  mkdirSync(join(work, 'omc-state', 'non-git', 'release-watch', 'o', 'r'), { recursive: true });
+  writeFileSync(statePathOf(TAG), content);
+}
+
 function writeState(overrides: Record<string, unknown>): void {
   const state = {
     schema_version: 1,
@@ -698,6 +703,35 @@ describe.skipIf(!POSIX)('sweep', () => {
     const r = runScript(['sweep', TAG]);
     expect(r.status, r.stderr).toBe(0);
     expect(surfaceOf(JSON.parse(r.stdout) as SweepOutput, 'source-ci').status).toBe('ok');
+  });
+
+  it('fails closed without probes or a leftover lock when state JSON is truncated', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    writeRawState('{"schema_version":1,');
+    const before = readFileSync(statePathOf(TAG), 'utf8');
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('is not valid JSON');
+    expect(readFileSync(statePathOf(TAG), 'utf8')).toBe(before);
+    expect(existsSync(`${statePathOf(TAG)}.lock`)).toBe(false);
+    expect(existsSync(join(work, 'gh.log'))).toBe(false);
+  });
+
+  it('fails closed without probes or a leftover lock for an unsupported schema version', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    const marker = join(work, 'probe-ran.txt');
+    const probe = [process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1')`];
+    writeState({ schema_version: 999, probes: [probe], started_at: hoursAgo(25) });
+    const before = readFileSync(statePathOf(TAG), 'utf8');
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('unknown schema version');
+    expect(existsSync(marker)).toBe(false);
+    expect(readFileSync(statePathOf(TAG), 'utf8')).toBe(before);
+    expect(existsSync(`${statePathOf(TAG)}.lock`)).toBe(false);
+    expect(existsSync(join(work, 'gh.log'))).toBe(false);
   });
 
   it('keeps the watch open and checks other surfaces when fetching CI runs fails after tag resolution', () => {

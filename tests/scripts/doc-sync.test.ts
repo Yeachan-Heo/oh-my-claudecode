@@ -147,6 +147,42 @@ describe('doc-sync scan', () => {
     expect(readme?.stale).toContainEqual({ kind: 'version', old: '1.2.3', new: '1.2.4' });
   });
 
+  it('collects a multiline Setext heading paragraph before checking risk', () => {
+    const cwd = makeRepo();
+    write(
+      cwd,
+      'README.md',
+      '# Demo\n\nSecurity\nand privacy\n----------------\n\nEntry point: `src/old.ts`.\n',
+    );
+    git(cwd, ['add', 'README.md']);
+    git(cwd, ['commit', '-q', '-m', 'multiline setext']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.risky_sections).toContain('Security and privacy');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
+  it('matches Markdown link targets containing balanced parentheses', () => {
+    const cwd = tempDir();
+    git(cwd, ['init', '-q', '-b', 'main']);
+    write(cwd, 'README.md', '# Demo\n');
+    write(cwd, 'src/app/(auth)/old.ts', 'export const value = 1;\n');
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'base']);
+    git(cwd, ['checkout', '-q', '-b', 'feature']);
+    git(cwd, ['mv', 'src/app/(auth)/old.ts', 'src/app/(auth)/new.ts']);
+    write(cwd, 'README.md', '# Demo\n\nSee [Source](./src/app/(auth)/old.ts).\n');
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'rename and link']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.stale).toContainEqual({
+      kind: 'path',
+      old: 'src/app/(auth)/old.ts',
+      new: 'src/app/(auth)/new.ts',
+    });
+  });
+
   it('recognizes risky ATX headings indented by up to three spaces', () => {
     const cwd = makeRepo();
     write(cwd, 'README.md', '# Demo\n\n  ## Security\n\nEntry point: `src/old.ts`.\n');
