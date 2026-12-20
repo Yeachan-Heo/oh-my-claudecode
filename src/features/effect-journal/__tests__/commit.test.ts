@@ -7,13 +7,31 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EffectRule } from '../../../../scripts/lib/effect-accept.mjs';
-import { effectCommit, resolveEffectByOwner, type EffectCommitOptions } from '../commit.js';
-import { beginEffect, readEffectRecord, transitionEffect } from '../journal.js';
+import { canonicalJson, effectCommit, resolveEffectByOwner, type EffectCommitOptions } from '../commit.js';
+import { beginEffect, readEffectRecord, sha256Hex, transitionEffect } from '../journal.js';
 import { effectResolveCommand } from '../../../cli/commands/effect.js';
 import { buildOptInTools } from '../../../tools/opt-in-tools.js';
 import { runEffectCommitTool } from '../../../tools/effect-tools.js';
+
+// A passthrough on transitionEffect: a test can run one action right before the next dispatched transition.
+const dispatchHook = vi.hoisted(() => ({ beforeDispatch: undefined as (() => void) | undefined }));
+
+vi.mock('../journal.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../journal.js')>();
+  return {
+    ...actual,
+    transitionEffect: (input: Parameters<typeof actual.transitionEffect>[0]) => {
+      if (input.to === 'dispatched' && dispatchHook.beforeDispatch) {
+        const hook = dispatchHook.beforeDispatch;
+        dispatchHook.beforeDispatch = undefined;
+        hook();
+      }
+      return actual.transitionEffect(input);
+    },
+  };
+});
 
 const FAKE_PROVIDER = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'fake-provider.mjs');
 const RELEASE_INPUT = { effect_kind: 'release', effect_id: 'e1', args: { tag: 'v1' } };
@@ -220,6 +238,53 @@ describe('effect_commit', () => {
     });
     expect(await effectCommit(input, c.options())).toMatchObject({ ok: true, decision: 'rejected', replayed: true });
     expect(callCounts(c).accept).toBe(1);
+  });
+
+  it('does not call accept when the record is settled between begin and the dispatched transition', async () => {
+    const c = freshCase();
+    dispatchHook.beforeDispatch = () => {
+      transitionEffect({
+        stateDir: c.stateDir,
+        scope: 'release',
+        key: 'e13',
+        to: 'rejected',
+        receipt: { decision: 'rejected', receipt_id: null, projection: null, source: 'owner' },
+      });
+    };
+
+    const outcome = await effectCommit({ effect_kind: 'release', effect_id: 'e13', args: { tag: 'v1' } }, c.options());
+    expect(outcome).toMatchObject({ ok: true, decision: 'rejected', replayed: true });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 0, query: 0 });
+  });
+
+  it('tells the owner how an intent effect reaches outcome_unknown: a retry of effect_commit after the provider timeout', () => {
+    const c = freshCase();
+    beginEffect({ stateDir: c.stateDir, scope: 'release', key: 'e14', bindingSha256: 'binding' });
+
+    expect(resolveEffectByOwner({ stateDir: c.stateDir, effectId: 'e14', decision: 'rejected', stdinIsTTY: true })).toMatchObject({
+      ok: false,
+      error: 'effect_in_flight',
+      message: expect.stringContaining('retry effect_commit with the same effect_id and args'),
+    });
+  });
+
+  it('does not move a dispatched effect to outcome_unknown on a failed retry query while its accept may still run', async () => {
+    const c = freshCase();
+    const bindingSha256 = sha256Hex(canonicalJson({ effect_kind: 'release', args: { tag: 'v1' }, session_id: 'session-1' }));
+    beginEffect({ stateDir: c.stateDir, scope: 'release', key: 'e15', bindingSha256 });
+    transitionEffect({ stateDir: c.stateDir, scope: 'release', key: 'e15', bindingSha256, to: 'dispatched' });
+    setMode(c, 'crash_and_query_down');
+
+    expect(await effectCommit({ effect_kind: 'release', effect_id: 'e15', args: { tag: 'v1' } }, c.options())).toMatchObject({
+      ok: false,
+      error: 'outcome_unknown',
+    });
+    expect(readEffectRecord(c.stateDir, 'release', 'e15')).toMatchObject({ state: 'dispatched' });
+    expect(resolveEffectByOwner({ stateDir: c.stateDir, effectId: 'e15', decision: 'rejected', stdinIsTTY: true })).toMatchObject({
+      ok: false,
+      error: 'effect_in_flight',
+    });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 0, query: 1 });
   });
 
   it('refuses the owner settling an effect the provider may still be running on, and leaves its record alone', () => {

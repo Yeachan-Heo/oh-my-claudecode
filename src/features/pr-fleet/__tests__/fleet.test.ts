@@ -536,12 +536,37 @@ describe('PR fleet registry under concurrent writers', () => {
   }
 
   it('keeps a rearm another process made while an escalation was calling gh', () => {
+    let clockMs = NOW;
+    const fake = fakeGh(() => clockMs);
+    sevenRounds(fake);
+    let rearmed = false;
+    const runner: GhRunner = (args) => {
+      // The eighth record escalates; the rearm lands during its marker comment call, so that comment is stored after it.
+      if (args[0] === 'pr' && args[1] === 'comment' && !rearmed) {
+        rearmed = true;
+        clockMs = NOW + HOUR;
+        rearmFleetPr({ stateDir, gh: fake.runner, settings: SETTINGS, now: NOW + HOUR }, 'o/r', 5);
+      }
+      return fake.runner(args);
+    };
+    recordFleetRound({ stateDir, gh: runner, settings: SETTINGS, now: NOW }, { repo: 'o/r', pr: 5, round: 8, verdict: 'progress' });
+
+    const armedAt = new Date(NOW + HOUR).toISOString();
+    expect(readFleetState(stateDir).prs['o/r#5']).toMatchObject({ rounds: 0, takeover: true, needsHumanAt: null, armedAt });
+    expect(fake.labels.get(5)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
+    // Accepted: the in-flight escalation's comment is created after the rearm, so it counts for the next escalation's check.
+    const markers = (fake.comments.get(5) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER));
+    expect(markers).toHaveLength(1);
+    expect(Date.parse(markers[0].createdAt)).toBeGreaterThanOrEqual(Date.parse(armedAt));
+  });
+
+  it('removes omc:needs-human when a rearm lands between the escalation label add and its state write', () => {
     const fake = fakeGh(() => NOW);
     sevenRounds(fake);
     let rearmed = false;
     const runner: GhRunner = (args) => {
-      // The eighth record escalates; the rearm lands during its marker comment call.
-      if (args[0] === 'pr' && args[1] === 'comment' && !rearmed) {
+      // The rearm runs after the eighth record's escalation has been asked to add the label, so the add lands on a PR that is then armed.
+      if (args[0] === 'pr' && args[1] === 'edit' && args.includes(FLEET_NEEDS_HUMAN_LABEL) && args.includes('--add-label') && !rearmed) {
         rearmed = true;
         rearmFleetPr({ stateDir, gh: fake.runner, settings: SETTINGS, now: NOW + HOUR }, 'o/r', 5);
       }
@@ -549,12 +574,8 @@ describe('PR fleet registry under concurrent writers', () => {
     };
     recordFleetRound({ stateDir, gh: runner, settings: SETTINGS, now: NOW }, { repo: 'o/r', pr: 5, round: 8, verdict: 'progress' });
 
-    expect(readFleetState(stateDir).prs['o/r#5']).toMatchObject({
-      rounds: 0,
-      takeover: true,
-      needsHumanAt: null,
-      armedAt: new Date(NOW + HOUR).toISOString(),
-    });
+    expect(readFleetState(stateDir).prs['o/r#5']).toMatchObject({ rounds: 0, takeover: true, needsHumanAt: null });
+    expect(fake.labels.get(5)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
   });
 
   it('keeps a round another process recorded while an escalation was calling gh', () => {
@@ -569,13 +590,18 @@ describe('PR fleet registry under concurrent writers', () => {
       }
       return fake.runner(args);
     };
-    recordFleetRound({ stateDir, gh: runner, settings: SETTINGS, now: NOW }, { repo: 'o/r', pr: 5, round: 8, verdict: 'progress' });
+    // The outer record has a later clock: the escalation time written must be the nested record's, not this one's.
+    recordFleetRound({ stateDir, gh: runner, settings: SETTINGS, now: NOW + HOUR }, { repo: 'o/r', pr: 5, round: 8, verdict: 'progress' });
 
     expect(readFleetState(stateDir).prs['o/r#5']).toMatchObject({
       rounds: 9,
       lastRound: 9,
       needsHumanAt: new Date(NOW).toISOString(),
     });
+    // Accepted race: the outer escalation checked for a marker before the nested one stored its comment, so both post one.
+    const needsEdits = fake.calls.filter((c) => c[0] === 'pr' && c[1] === 'edit' && c.includes(FLEET_NEEDS_HUMAN_LABEL));
+    expect(needsEdits).toHaveLength(2);
+    expect((fake.comments.get(5) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(2);
   });
 
   it('refuses a record while another process holds the registry lock, and writes nothing', () => {
