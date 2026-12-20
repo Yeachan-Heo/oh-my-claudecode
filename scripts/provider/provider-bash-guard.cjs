@@ -382,6 +382,18 @@ const QUOTED_META = /[;&|(){}`$<>]/;
 function commandSubEnd(source, open) {
   let level = 0;
   let quote = null;
+  let word = '';
+  const cases = []; // a case pattern's closing ) does not close the command substitution
+  const flushWord = () => {
+    if (!word) return;
+    const c = cases[cases.length - 1];
+    if (word === 'case') cases.push({ phase: 'subject' });
+    else if (c) {
+      if (word === 'in' && c.phase === 'subject') c.phase = 'pattern';
+      else if (word === 'esac') cases.pop();
+    }
+    word = '';
+  };
   for (let j = open; j < source.length; j++) {
     const d = source[j];
     if (quote) {
@@ -389,10 +401,19 @@ function commandSubEnd(source, open) {
       if (d === quote) quote = null;
       continue;
     }
-    if (d === '\\') { j++; continue; }
+    if (d === '\\') { j++; word = ''; continue; }
+    if (/[A-Za-z0-9_]/.test(d)) { word += d; continue; }
+    flushWord();
     if (d === "'" || d === '"') { quote = d; continue; }
-    if (d === '(') level++;
-    else if (d === ')') { level--; if (level === 0) return j; }
+    if (d === ';' && source[j + 1] === ';') { const c = cases[cases.length - 1]; if (c) c.phase = 'pattern'; j++; continue; }
+    if (d === '(') { level++; continue; }
+    if (d === ')') {
+      const c = cases[cases.length - 1];
+      if (c && c.phase === 'pattern') { c.phase = 'body'; continue; }
+      level--;
+      if (level === 0) return j;
+      continue;
+    }
   }
   return source.length;
 }
@@ -418,6 +439,7 @@ const protectQuoted = (span) => {
   for (const ch of span) out += (/\s/.test(ch) || ch === QUOTED_ESC || ch === EMPTY_QUOTE || ch === '\x1f' || QUOTED_META.test(ch)) ? `${QUOTED_ESC}${ch.codePointAt(0).toString(16)},` : ch;
   return out;
 };
+const escapeMarkers = (text) => String(text).replace(/[\uE1FF\x1e\x1f]/g, (ch) => `${QUOTED_ESC}${ch.codePointAt(0).toString(16)},`);
 const restoreQuoted = (word) => {
   let out = '';
   for (let i = 0; i < word.length;) {
@@ -932,6 +954,7 @@ function doubleQuotedText(content, depth) {
 function writeCheckText(command, depth = 0) {
   const source = String(command);
   let out = '';
+  let inWord = false;
   const heredocs = [];
   for (let i = 0; i < source.length; i++) {
     const ch = source[i];
@@ -941,13 +964,21 @@ function writeCheckText(command, depth = 0) {
       while (heredocs.length) {
         const h = heredocs.shift();
         let p = bodyStart;
+        let logicalStart = p;
+        let logical = '';
         let found = false;
         while (p <= source.length) {
           const q = source.indexOf('\n', p);
           const lineEnd = q < 0 ? source.length : q;
           const line = source.slice(p, lineEnd);
-          if ((h.stripTabs ? line.replace(/^\t+/, '') : line) === h.delim) {
-            const body = source.slice(bodyStart, p);
+          if (h.expand) {
+            let bs = 0;
+            while (bs < line.length && line[line.length - 1 - bs] === '\\') bs++;
+            if (bs % 2 === 1 && q >= 0) { logical += line.slice(0, -1); p = q + 1; continue; }
+          }
+          logical += line;
+          if ((h.stripTabs ? logical.replace(/^\t+/, '') : logical) === h.delim) {
+            const body = source.slice(bodyStart, logicalStart);
             out += h.expand ? doubleQuotedText(body, depth) : protectQuoted(body);
             out += '\n';
             i = lineEnd;
@@ -956,13 +987,16 @@ function writeCheckText(command, depth = 0) {
             break;
           }
           if (q < 0) break;
-          p = q + 1;
+          logical = '';
+          logicalStart = lineEnd + 1;
+          p = logicalStart;
         }
         if (!found) { const body = source.slice(bodyStart); out += h.expand ? doubleQuotedText(body, depth) : protectQuoted(body); i = source.length; break; }
       }
+      inWord = false;
       continue;
     }
-    if (ch === '#' && (i === 0 || /[\s;&|()]/.test(source[i - 1]))) {
+    if (!inWord && ch === '#') {
       const q = source.indexOf('\n', i);
       const end = q < 0 ? source.length : q;
       out += protectQuoted(source.slice(i, end));
@@ -972,8 +1006,9 @@ function writeCheckText(command, depth = 0) {
     if (ch === '<' && source[i + 1] === '<' && source[i + 2] === '<') {
       let j = i + 3;
       while (j < source.length && source[j] === '<') j++;
-      out += ` ${source.slice(i, j)} `;
+      out += ` ${protectQuoted(source.slice(i, j))} `;
       i = j - 1;
+      inWord = false;
       continue;
     }
     if (ch === '<' && source[i + 1] === '<') {
@@ -1003,7 +1038,15 @@ function writeCheckText(command, depth = 0) {
           const qch = c;
           j++;
           while (j < source.length && source[j] !== qch) {
-            if (qch === '"' && source[j] === '\\' && j + 1 < source.length) { j++; delim += source[j]; j++; continue; }
+            if (qch === '"' && source[j] === '\\' && j + 1 < source.length) {
+              const next = source[j + 1];
+              if (next !== '\n') {
+                if ('$`"\\'.includes(next)) delim += next;
+                else { delim += '\\'; delim += next; }
+              }
+              j += 2;
+              continue;
+            }
             delim += source[j]; j++;
           }
           if (j < source.length) j++;
@@ -1013,8 +1056,9 @@ function writeCheckText(command, depth = 0) {
         delim += c; j++;
       }
       if (delim) heredocs.push({ delim, stripTabs, expand: !quoted });
-      out += source.slice(i, j);
+      out += ` ${protectQuoted(source.slice(i, j))} `;
       i = j - 1;
+      inWord = false;
       continue;
     }
     if (ch === '$' && source[i + 1] === "'") {
@@ -1024,25 +1068,27 @@ function writeCheckText(command, depth = 0) {
         if (source[end] === "'") break;
         end++;
       }
-      if (end >= source.length) { out += ch; continue; }
+      if (end >= source.length) { out += escapeMarkers(ch); inWord = true; continue; }
       const value = decodeAnsiCBody(source.slice(i + 2, end));
       out += value.length === 0 ? (standaloneEmptyQuote(i, end + 1, source) ? EMPTY_QUOTE : '') : protectQuoted(value);
       i = end;
+      inWord = true;
       continue;
     }
     if (ch === "'" || ch === '"') {
       let end = i + 1;
       if (ch === '"') end = doubleQuoteEnd(source, i);
       else while (end < source.length && source[end] !== "'") end++;
-      if (end >= source.length) { out += ch; continue; }
+      if (end >= source.length) { out += escapeMarkers(ch); inWord = true; continue; }
       const content = source.slice(i + 1, end);
       out += content.length === 0 ? (standaloneEmptyQuote(i, end + 1, source) ? EMPTY_QUOTE : '') : ch === '"' ? doubleQuotedText(content, depth) : protectQuoted(content);
       i = end;
+      inWord = true;
       continue;
     }
     if (ch === '\\' && i + 1 < source.length) {
       const next = source[i + 1];
-      if (next !== '\n') out += protectQuoted(next); // a line continuation disappears
+      if (next !== '\n') { out += protectQuoted(next); inWord = true; } // a line continuation disappears
       i++;
       continue;
     }
@@ -1051,9 +1097,13 @@ function writeCheckText(command, depth = 0) {
       while (end < source.length && source[end] === '>') end++;
       out += ` ${source.slice(i, end)} `;
       i = end - 1;
+      inWord = false;
       continue;
     }
-    out += ch;
+    out += escapeMarkers(ch);
+    if (ch === ' ' || ch === '\t') inWord = false;
+    else if (/[;&|(){}<>]/.test(ch)) inWord = false;
+    else inWord = true;
   }
   return out;
 }
@@ -1116,6 +1166,33 @@ function writeCommandPathOperands(name, args) {
   if (name === 'rsync') return rsyncPathOperands(args);
   return args;
 }
+// The command string operand of a shell invoked with -c, after its option arguments (-o option, -O shopt, --rcfile file).
+function shellCommandString(args) {
+  let hasC = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!arg) continue;
+    if (arg === '--') return hasC ? args[i + 1] : null;
+    if (arg === '--rcfile' || arg === '--init-file') { i++; continue; }
+    if (arg === '--command') { hasC = true; continue; }
+    if (arg.startsWith('--')) continue;
+    if (arg === '-' || arg === '+') continue;
+    if (arg.startsWith('-') || arg.startsWith('+')) {
+      const chars = arg.slice(1);
+      for (let j = 0; j < chars.length; j++) {
+        const c = chars[j];
+        if (c === 'c') { hasC = true; continue; }
+        if (c === 'o' || c === 'O') {
+          if (j + 1 >= chars.length && i + 1 < args.length) i++;
+          break;
+        }
+      }
+      continue;
+    }
+    if (hasC) return arg;
+  }
+  return null;
+}
 // A Bash command that writes to the supervision or to a .git component: a write command (or sed -i) with a protected path among the arguments, or a redirect (>, >>) with a protected target.
 // A heuristic like the parser above: interpreters (python -c, node -e), scripts and variables are not seen.
 function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
@@ -1129,6 +1206,13 @@ function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
     for (let n = 0; n < 16 && u.length; n++) {
       const p = u[0];
       if (isAssignment(p) || SHELL_WORDS.has(p)) { u = u.slice(1); continue; }
+      if (base(p) === 'eval') {
+        if (depth >= 8) return 'command nesting deeper than the analysis limit of the guard (repeated shell or eval wrappers)';
+        const nested = bashWritesSupervision(u.slice(1).join(' '), config, depth + 1);
+        if (nested) return nested;
+        u = [];
+        break;
+      }
       if (WRAPPERS.has(base(p))) {
         const wrapper = base(p);
         u = u.slice(1);
@@ -1148,11 +1232,12 @@ function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
     const pathArgs = writeCommandPathOperands(name, args);
     if (writes && pathArgs.some((x) => isProtected(x))) return `write to the supervision configuration (command ${name})`;
     if (writes && pathArgs.some((x) => writesGit(x))) return `write to a .git component of the repository (command ${name}); a hook written by the worker would run at the lead's next commit`;
-    if (depth < 8 && SHELLS.has(name)) {
-      const ci = args.findIndex((x) => /^-[a-z]*c[a-z]*$/.test(x));
-      if (ci >= 0) {
-        const script = args[ci + 1]; // bundled shell options after c are flags; the command string is the following operand
-        if (script) { const nested = bashWritesSupervision(script, config, depth + 1); if (nested) return nested; }
+    if (SHELLS.has(name)) {
+      const script = shellCommandString(args);
+      if (script) {
+        if (depth >= 8) return 'command nesting deeper than the analysis limit of the guard (repeated shell or eval wrappers)';
+        const nested = bashWritesSupervision(script, config, depth + 1);
+        if (nested) return nested;
       }
     }
     for (let i = 0; i < t.length; i++) {

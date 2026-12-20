@@ -520,6 +520,21 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     }
     expect(sp('Write', { file_path: join(wt, 'ordinary', 'ok.txt') }).stdout, 'an ordinary file under the same target passes').toBe('');
   });
+  it('(22e-forbidden-real-root) a pinned task-root alias refuses forbidden components under the real root name and its alias, while ordinary files pass', () => {
+    const base = join(tmp.dir, 'wt-forbidden-real-root');
+    const real = join(base, 'real');
+    const alias = join(base, 'alias');
+    mkdirSync(join(real, 'ordinary'), { recursive: true });
+    symlinkSync(real, alias);
+    symlinkSync(join(real, 'ordinary'), join(real, '.claude'));
+    const sp = (tool, input) => run({ tool_name: tool, tool_input: input }, { ...ENV, OMC_TEAM_WORKTREE_PATH: alias, OMC_PROVIDER_FILE_ROOT_REAL: real });
+    for (const path of [join(real, '.claude', 'settings.json'), join(alias, '.claude', 'settings.json')]) {
+      const r = sp('Write', { file_path: path });
+      expect(deniedRun(r), `${path} is refused by the pinned real-root forbidden check`).toBe(true);
+      expect(JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason).toMatch(/\.git, \.claude or \.omc/);
+    }
+    for (const path of [join(real, 'ordinary', 'ok.txt'), join(alias, 'ordinary', 'ok.txt')]) expect(sp('Write', { file_path: path }).stdout, `${path} passes`).toBe('');
+  });
   it('(22e-links-error) a non-missing error enumerating a settings directory or reading a settings link denies a permitted Write fail-closed', () => {
     const home = join(tmp.dir, 'home-links-error');
     const claudeDir = join(home, '.claude');
@@ -637,6 +652,20 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(sp(`# <<'EOF'\ncp ${rsyncSource} ${target}`).stdout, 'a permitted command after a commented heredoc passes').toBe('');
     expect(deniedRun(sp(`cat <<-EOF\nhi\n\tEOF\ncp ${rsyncSource} ${gitConfig}`)), 'a tab-indented heredoc terminator ends the body before the following write').toBe(true);
     expect(sp(`cat <<-EOF\nhi\n\tEOF\ncp ${rsyncSource} ${target}`).stdout, 'a permitted command after a tab-indented heredoc terminator passes').toBe('');
+    expect(deniedRun(sp(`echo \\ #; cp ${rsyncSource} ${gitConfig}`)), 'an escaped space keeps a following # out of comment context').toBe(true);
+    expect(sp(`echo \\ #; cp ${rsyncSource} ${target}`).stdout, 'the escaped-space non-comment passes for a permitted target').toBe('');
+    expect(deniedRun(sp(`eval 'echo changed > ${gitConfig}'`)), 'eval arguments are inspected as shell source').toBe(true);
+    expect(sp(`eval 'echo changed > ${target}'`).stdout, 'a permitted eval source passes').toBe('');
+    expect(deniedRun(sp(`bash -co pipefail 'echo changed > ${gitConfig}'`)), 'a shell -o option argument is consumed before the -c script operand').toBe(true);
+    expect(sp(`bash -co pipefail 'echo changed > ${target}'`).stdout, 'a permitted -co shell invocation passes').toBe('');
+    expect(deniedRun(sp(`echo "$(case x in x) cp ${rsyncSource} ${gitConfig};; esac)"`)), 'a case-pattern ) does not close the command substitution').toBe(true);
+    expect(sp(`echo "$(case x in x) cp ${rsyncSource} ${target};; esac)"`).stdout, 'a permitted case command substitution passes').toBe('');
+    expect(deniedRun(sp(`cat <<"E\\OF"\nhi\nE\\OF\ncp ${rsyncSource} ${gitConfig}`)), 'a double-quoted heredoc delimiter keeps ordinary backslashes').toBe(true);
+    expect(sp(`cat <<"E\\OF"\nhi\nE\\OF\ncp ${rsyncSource} ${target}`).stdout, 'a permitted command after the double-quoted heredoc delimiter passes').toBe('');
+    expect(deniedRun(sp(`cat <<EOF\nhi\nE\\\nOF\ncp ${rsyncSource} ${gitConfig}`)), 'a folded heredoc terminator ends the body before the following write').toBe(true);
+    expect(sp(`cat <<EOF\nhi\nE\\\nOF\ncp ${rsyncSource} ${target}`).stdout, 'a permitted command after a folded terminator passes').toBe('');
+    expect(deniedRun(sp(`sed -i 's/false/true/' \x1e-e ${settings}`)), 'a raw marker byte in a filename is not turned into an option').toBe(true);
+    expect(sp(`sed -i 's/false/true/' \x1e-e ${target}`).stdout, 'a raw marker byte filename passes for a permitted target').toBe('');
     expect(deniedRun(sp(`sed -i'${join(dir, '.git', '*')}' 's/a/b/' ${target}`)), 'a sed in-place backup destination in .git is refused').toBe(true);
     expect(deniedRun(sp(`sed --in-place='${join(dir, '.git', '*')}' 's/a/b/' ${target}`)), 'a long --in-place backup destination in .git is refused').toBe(true);
     expect(sp(`sed -i.bak 's/a/b/' ${target}`).stdout, 'a permitted in-place backup suffix passes').toBe('');
