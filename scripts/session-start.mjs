@@ -1640,7 +1640,7 @@ async function runAbsorbedStep(step, options, budgetMs = ABSORBED_STEP_BUDGET_MS
       child.once('message', resolve);
       child.once('exit', () => resolve(null));
       child.on('error', () => resolve(null));
-      child.send({ step, options, deadline: Date.now() + budgetMs });
+      child.send({ step, options, deadline: Date.now() + budgetMs, budgetMs });
     });
   } finally {
     clearTimeout(timer);

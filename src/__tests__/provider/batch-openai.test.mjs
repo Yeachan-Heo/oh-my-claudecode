@@ -422,7 +422,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     const task = taskOf(late.stdout);
     complete(lastBatch(), [outputLine('d#1', { content: 'D-OUT' })]);
     const mark = state.hits.length;
-    expect(await batchAutocollectLine({ directory: project, env: { ...env }, deadline: Date.now() - 1 })).toBeNull();
+    expect(await batchAutocollectLine({ directory: project, env: { ...env }, budgetMs: 0 })).toBeNull();
     expect(state.hits.length).toBe(mark);
     expect(existsSync(join(project, 'deadline/d.md'))).toBe(false);
     expect((await run(['collect', task], { cwd: project, env })).stdout).toContain('1 delivered');
@@ -434,17 +434,18 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     const task = taskOf(hard.stdout);
     const batchId = lastBatch();
     complete(batchId, [outputLine('x#1', { content: 'X-OUT' })]);
-    // The status answer comes ten seconds late. The child has an 800 ms budget and must be gone long before that answer.
+    // The status answer comes ten seconds late. The child has a 2 s budget, so its hard exit is at 6 s from the message and must
+    // come long before that answer.
     state.delayNextStatus = 10000;
     const mark = state.hits.length;
     const child = fork(SESSION_ADVISORY, [], { env: { ...env }, stdio: ['ignore', 'ignore', 'ignore', 'ipc'], execArgv: [] });
     const started = Date.now();
     const exited = new Promise((done) => child.once('exit', () => done(Date.now() - started)));
-    child.send({ step: 'batch', options: { directory: project }, deadline: Date.now() + 800 });
+    child.send({ step: 'batch', options: { directory: project }, deadline: Date.now() + 2000, budgetMs: 2000 });
     const elapsed = await Promise.race([exited, new Promise((done) => setTimeout(() => done(null), 15000))]);
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     expect(elapsed).not.toBeNull();
-    expect(elapsed).toBeLessThan(5000);
+    expect(elapsed).toBeLessThan(8000);
     expect(state.hits.slice(mark).some((h) => h.method === 'GET' && h.path === `/v1/batches/${batchId}`)).toBe(true);
     expect(existsSync(join(project, 'hard/x.md'))).toBe(false);
     // The killed holder left its lock behind; the next command takes over the orphan lock and settles the task.
