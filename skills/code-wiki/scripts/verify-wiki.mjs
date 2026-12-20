@@ -44,8 +44,12 @@ const CLOSERS = new Set(Object.values(PAIRS));
 // members) do not, so their brackets are not checked.
 const BRACKET_TYPE = /^(flowchart|graph|stateDiagram(-v2)?)\b/;
 const FLOW_TYPE = /^(flowchart|graph)\b/;
-// The flowchart asymmetric shape `A>text]`. The identifier must start a word, so `A[x>y]` is not matched.
-const ASYMMETRIC = /(?:^|[\s&])[A-Za-z0-9_]+>[^\]\n]*\]/g;
+// The flowchart asymmetric shape `A>text]`. It is a node definition only at the start of a statement or right after an arrow,
+// `&` or edge label, so `A[x>y]` and a decision label such as `B{is n>0?}` are not matched.
+const ASYMMETRIC = /(?:^\s*|(?:-\.->|-\.-|==>|-->|---|==|--|&)\s*(?:\|[^|\n]*\|\s*)?)[A-Za-z0-9_]+>[^\]\n]*\]/g;
+// A Key Files claim: a list item or table cell whose backticked path opens the line, as in the template
+// `- [`path`](link) - purpose`.
+const KEY_FILE_PREFIX = /^\s*(?:[-*+]|\d+\.|\|)\s*\[?$/;
 const FLOW_ARROW = /-\.->|-\.-|==>|-->|---|==|--|&/g;
 
 function usage() {
@@ -161,8 +165,9 @@ function isFileCitation(path) {
   return path.includes('/') || SOURCE_EXT.test(path);
 }
 
-// Module pages are checked outside fenced code. A backticked path is repository-root-relative, and it is checked only when
-// its first segment is a directory of the repository, so an example or runtime path such as `dist/index.js` is not reported.
+// Module pages are checked outside fenced code. A backticked path is repository-root-relative. It is checked when its first
+// segment is a directory of the repository, or when it is a Key Files claim with a source or doc extension, so a runtime path
+// such as `dist/index.js` in prose is not reported. A path in prose under an unknown directory is not checked.
 function checkModulePage(ctx, file, lines, problems) {
   let fenced = false;
   lines.forEach((text, index) => {
@@ -180,11 +185,9 @@ function checkModulePage(ctx, file, lines, problems) {
     }
     for (const match of text.matchAll(BACKTICK)) {
       const token = match[1];
-      if (
-        PATH_TOKEN.test(token) &&
-        isDirectory(join(ctx.root, token.split('/')[0])) &&
-        resolveRepoFile(ctx.root, token) === null
-      ) {
+      if (!PATH_TOKEN.test(token) || resolveRepoFile(ctx.root, token) !== null) continue;
+      const keyFile = KEY_FILE_PREFIX.test(text.slice(0, match.index)) && SOURCE_EXT.test(token);
+      if (keyFile || isDirectory(join(ctx.root, token.split('/')[0]))) {
         problems.push({ file, line, kind: 'path_missing' });
       }
     }

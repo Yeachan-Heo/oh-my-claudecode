@@ -7,8 +7,9 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
-// `path:line` or `path:from-to`. A file extension is required so prose such as `e.g.:3` does not match.
-const CITATION = /(?<![\w./-])(\/?[A-Za-z0-9_][\w./-]*\.[A-Za-z0-9]+):(\d+)(?:-(\d+))?/g;
+// `path:line` or `path:from-to`. A file extension is required so prose such as `e.g.:3` does not match. A path may start
+// with `.` (`.github/workflows/ci.yml`), `./` or `../`; the last two resolve outside the repository and are reported.
+const CITATION = /(?<![\w./-])(\/?(?:\.{1,2}\/)?\.?[A-Za-z0-9_][\w./-]*\.[A-Za-z0-9]+):(\d+)(?:-(\d+))?/g;
 const MERMAID_OPEN = /^\s*```mermaid\s*$/;
 const FENCE = /^\s*```/;
 const HEADING = /^#{1,3}\s/;
@@ -119,6 +120,8 @@ export function checkFlowchartLabels(file, lines, problems) {
     }
     parseMermaidLine(text, index + 1, block);
   });
+  // A block still open at the end of the file is checked as well.
+  if (block !== null) closeMermaidBlock(file, block, problems);
 }
 
 export function checkDuplicationSections(file, lines, problems) {
