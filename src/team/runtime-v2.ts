@@ -5693,6 +5693,54 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           .filter((paneId): paneId is string => Boolean(paneId));
         const leaderPaneId = config.leader_pane_id ?? "";
         if (!leaderPaneId) return { ok: false, error: "spawn_failed" };
+        const refuseAdoptedAndSettlePanes = async (
+          ownership: WorkerPaneOwnership,
+          paneAttemptId: string,
+          error: unknown,
+        ): Promise<RecoverDeadWorkerV2Error> => {
+          const refused = await refuseAdoptedRecoveryPane(
+            instance,
+            input,
+            sagaInput.recoveryId,
+            launchDescriptor.provider,
+            ownership,
+            paneAttemptId,
+            error,
+          );
+          if (refused !== "worker_binary_attestation_failed") return refused;
+          return refuseRecordedRecoveryPanes(
+            instance,
+            input,
+            sagaInput.recoveryId,
+            error,
+            async (paneId) => {
+              const adopted = await adoptWorkerPaneOwnership({
+                provider: providerForTeamTarget(
+                  owner.config.tmux_session!,
+                  paneId,
+                ),
+                providerTarget: owner.config.tmux_session!,
+                paneId,
+                leaderPaneId,
+                reservedPaneIds,
+                ...(tmuxServerIdentityForTarget(
+                  owner.config.tmux_session!,
+                  owner.config.tmux_server_identity,
+                )
+                  ? {
+                      tmuxServerIdentity: tmuxServerIdentityForTarget(
+                        owner.config.tmux_session!,
+                        owner.config.tmux_server_identity,
+                      ),
+                    }
+                  : {}),
+              });
+              return adopted.ok ? adopted.ownership : null;
+            },
+            (paneId) =>
+              configuredPaneOwnership(owner.config, { pane_id: paneId }),
+          );
+        };
         const committedPane = resolveCommittedRecoveryPaneAttempt(
           existingAttempt,
           sagaInput.recoveryId,
@@ -5739,11 +5787,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               } catch (error) {
                 return {
                   ok: false,
-                  error: await refuseAdoptedRecoveryPane(
-                    instance,
-                    input,
-                    sagaInput.recoveryId,
-                    launchDescriptor.provider,
+                  error: await refuseAdoptedAndSettlePanes(
                     adopted.ownership,
                     committedPane.paneAttemptId,
                     error,
@@ -5774,11 +5818,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             } catch (error) {
               return {
                 ok: false,
-                error: await refuseAdoptedRecoveryPane(
-                  instance,
-                  input,
-                  sagaInput.recoveryId,
-                  launchDescriptor.provider,
+                error: await refuseAdoptedAndSettlePanes(
                   pending.ownership,
                   pending.paneAttemptId,
                   error,
@@ -5887,11 +5927,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 if (ownership && (await paneProvenDead(ownership))) {
                   return {
                     ok: false,
-                    error: await refuseAdoptedRecoveryPane(
-                      instance,
-                      input,
-                      sagaInput.recoveryId,
-                      launchDescriptor.provider,
+                    error: await refuseAdoptedAndSettlePanes(
                       ownership,
                       context.pane_attempt_id,
                       refusal,
@@ -5907,11 +5943,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             } catch (error) {
               return {
                 ok: false,
-                error: await refuseAdoptedRecoveryPane(
-                  instance,
-                  input,
-                  sagaInput.recoveryId,
-                  launchDescriptor.provider,
+                error: await refuseAdoptedAndSettlePanes(
                   adopted.ownership,
                   context.pane_attempt_id,
                   error,

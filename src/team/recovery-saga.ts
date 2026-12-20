@@ -62,6 +62,22 @@ export async function runRecoverySaga(input: RecoverySagaInput, deps: RecoverySa
     writeRecoveryPhase(deps.cwd, { schema_version: 1, kind: 'phase', request_id: input.requestId, recovery_id: input.recoveryId, team_name: input.teamName, worker_name: input.workerName, phase: value, continuation, adoption, services, manifest: 'not_started', updated_at: new Date().toISOString() });
   };
   const finalize = (result: RecoverDeadWorkerV2Result, _continuation: 'none' | 'selected' | 'reserved' | 'adopted', _adoption: 'not_started' | 'pending' | 'adopted', _services: 'synced' | 'repair_required' | 'terminal_degraded' = 'terminal_degraded'): RecoverDeadWorkerV2Result => result;
+  const releaseClaimTasks = async (initial: TeamTask[]): Promise<RecoverDeadWorkerV2Failure | null> => {
+    const claimed = new Map<string, TeamTask>();
+    for (const task of initial) claimed.set(task.id, task);
+    for (const task of await deps.listOwnedInProgressTasks(input.teamName, input.workerName)) claimed.set(task.id, task);
+    for (const task of claimed.values()) {
+      if (!(await deps.releaseReservation(input, task.id))) return failure(input, 'worker_cleanup_incomplete');
+    }
+    const late = new Map<string, TeamTask>();
+    for (const task of await deps.listOwnedInProgressTasks(input.teamName, input.workerName)) {
+      if (!claimed.has(task.id)) late.set(task.id, task);
+    }
+    for (const task of late.values()) {
+      if (!(await deps.releaseReservation(input, task.id))) return failure(input, 'worker_cleanup_incomplete');
+    }
+    return null;
+  };
 
   const liveness = await deps.getLiveness(input.teamName, input.workerName);
   const committedReplacement = liveness === 'alive'
@@ -91,9 +107,8 @@ export async function runRecoverySaga(input: RecoverySagaInput, deps: RecoverySa
     // Settle a known refusal without letting checkpoint validity defer or strand its pane and claims.
     const pane = await deps.spawnGatedPane(input, { cleanupOnly: true });
     if (!pane.ok && pane.error === 'worker_binary_attestation_failed') {
-      for (const task of tasks) {
-        if (!(await deps.releaseReservation(input, task.id))) return finalize(failure(input, 'worker_cleanup_incomplete'), 'reserved', 'not_started');
-      }
+      const released = await releaseClaimTasks(tasks);
+      if (released) return finalize(released, 'reserved', 'not_started');
       try {
         persistPhase('reserved', 'none', 'not_started');
       } catch (error) {
@@ -123,11 +138,10 @@ export async function runRecoverySaga(input: RecoverySagaInput, deps: RecoverySa
     }
   }
   const pane = await deps.spawnGatedPane(input);
-  if (!pane.ok && pane.error === 'worker_binary_attestation_failed' && tasks.length) {
+  if (!pane.ok && pane.error === 'worker_binary_attestation_failed') {
     // The refused binary never ran and its pane is settled. The reservations go back to the queue, where claims can take them again; the refusal is then final, since nothing is left to wait for.
-    for (const task of tasks) {
-      if (!(await deps.releaseReservation(input, task.id))) return finalize(failure(input, 'worker_cleanup_incomplete'), 'reserved', 'not_started');
-    }
+    const released = await releaseClaimTasks(tasks);
+    if (released) return finalize(released, 'reserved', 'not_started');
     try {
       persistPhase('reserved', 'none', 'not_started');
     } catch (error) {

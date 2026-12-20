@@ -6193,22 +6193,32 @@ describe('runtime v2 startup inbox dispatch', () => {
         const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8'));
         const worker = config.workers.find((candidate: { name?: string }) => candidate.name === 'worker-1');
         const task2Path = absPath(cwd, TeamPaths.taskFile(fixture.teamName, '2'));
-        await writeFile(task2Path, JSON.stringify({
-          id: '2',
-          subject: 'Ordinary claimed task',
-          description: 'Claimed by the committed replacement before refusal.',
-          status: 'in_progress',
-          owner: 'worker-1',
-          version: 1,
-          claim: {
-            owner: 'worker-1',
-            token: 'ordinary-claim-token',
-            leased_until: '2099-01-01T00:00:00.000Z',
-            launch_attempt_id: worker.launch_attempt_id ?? 'committed-launch-attempt',
-          },
-          created_at: new Date().toISOString(),
-        }));
+        const launchAttemptId = worker.launch_attempt_id ?? 'committed-launch-attempt';
         await replaceCodexBinary(binaryPath);
+        // Simulate the running replacement claiming another ordinary task after the saga's initial inventory snapshot
+        // but before retirement stops the provider.
+        launchMocks.retireAndCleanupCurrentWorkerLaunchAttempt.mockImplementationOnce(async (
+          _attempt: DurableWorkerLaunchAttempt,
+          _reason: string,
+          cleanup: () => Promise<boolean>,
+        ) => {
+          await writeFile(task2Path, JSON.stringify({
+            id: '2',
+            subject: 'Ordinary claimed task',
+            description: 'Claimed by the committed replacement before refusal.',
+            status: 'in_progress',
+            owner: 'worker-1',
+            version: 1,
+            claim: {
+              owner: 'worker-1',
+              token: 'ordinary-claim-token',
+              leased_until: '2099-01-01T00:00:00.000Z',
+              launch_attempt_id: launchAttemptId,
+            },
+            created_at: new Date().toISOString(),
+          }));
+          return cleanup();
+        });
         const result = await executeRecovery(fixture);
         expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
         const task = JSON.parse(await readFile(task2Path, 'utf8'));
@@ -6784,6 +6794,52 @@ describe('runtime v2 startup inbox dispatch', () => {
           outcome: 'failed',
           result: { error: 'worker_binary_attestation_failed' },
         });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('settles remaining recorded split panes when a committed adopted pane is refused', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await commitRecoveryPaneThenRestart('adopted-refusal-settles-splits');
+        await replaceCodexBinary(binaryPath);
+        const splitsDir = absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId));
+        const extraMarker = join(splitsDir, 'earlier-split.json');
+        await writeFile(extraMarker, JSON.stringify({ pane_id: '%3' }));
+        const dead = new Set(['%91']);
+        mocks.getWorkerLiveness.mockImplementation(async (paneId: string) => dead.has(paneId) ? 'dead' : 'alive');
+        mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
+          dead.add(ownership.paneId);
+        });
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%3' }));
+        expect(existsSync(extraMarker)).toBe(false);
+        expect(await splitMarkers(fixture.teamName, fixture.recoveryId)).toEqual([]);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('keeps committed-pane refusal transient when another recorded split pane cannot be stopped', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await commitRecoveryPaneThenRestart('adopted-refusal-split-unproven');
+        await replaceCodexBinary(binaryPath);
+        const splitsDir = absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId));
+        const extraMarker = join(splitsDir, 'earlier-split.json');
+        await writeFile(extraMarker, JSON.stringify({ pane_id: '%3' }));
+        const dead = new Set(['%91']);
+        mocks.getWorkerLiveness.mockImplementation(async (paneId: string) => dead.has(paneId) ? 'dead' : 'alive');
+        mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
+          if (ownership.paneId === '%3') throw new Error('owned_pane_tmux_server_identity_unknown');
+          dead.add(ownership.paneId);
+        });
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+        expect(existsSync(extraMarker)).toBe(true);
       } finally {
         vi.unstubAllEnvs();
       }
