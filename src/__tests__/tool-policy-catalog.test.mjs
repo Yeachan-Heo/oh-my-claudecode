@@ -218,6 +218,12 @@ describe('tool policy hook: command policies read the argv', () => {
     expect(reasonOf(result)).toContain('block-sudo');
   });
 
+  it('refuses a bash -c text the tokenizer cannot read in the same way', () => {
+    const result = callTool('Bash', { command: `bash -c 'sudo true; echo ${'$('.repeat(65)}x${')'.repeat(65)}'` });
+    expect(decisionOf(result)).toBe('deny');
+    expect(reasonOf(result)).toContain('block-sudo');
+  });
+
   it('does not take the word sudo in an argument for the command', () => {
     expect(decisionOf(callTool('Bash', { command: 'echo "sudo is a word"' }))).toBe('allow');
   });
