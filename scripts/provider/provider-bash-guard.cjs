@@ -379,21 +379,28 @@ const TEAM_API_INPUT_MESSAGE = `this instruction starts like the worker channel 
 const QUOTED_ESC = '\uE1FF'; // escapes whitespace and shell metacharacters inside a quoted or escaped span
 const EMPTY_QUOTE = '\x1e'; // an empty quoted argument: kept as a word so argv positions stay aligned
 const QUOTED_META = /[;&|(){}`$<>]/;
+// `case` and `esac` are reserved words only where a command starts, and the keywords before a command keep that position: `echo esac` and `cat > esac` pass `esac`
+// as an argument, and popping the case there would let the `)` of the next pattern close the substitution (case x in y) echo esac ;; x) cp src .git/config;; esac).
+const CASE_KEYWORDS = new Set(['case', 'in', 'esac', 'if', 'then', 'elif', 'else', 'fi', 'while', 'until', 'do', 'done', 'for', 'select', 'time', 'coproc', '!', '{', '}']);
 function commandSubEnd(source, open) {
   let level = 0;
   let quote = null;
   let word = '';
   let inWord = false;
+  let cmdPos = true; // the next word starts a command
+  let redirectTarget = false; // the next word is the target of a `<` or `>`: no reserved word
   const cases = []; // a case pattern's closing ) does not close the command substitution
   const heredocs = [];
   const flushWord = () => {
     if (!word) return;
     const c = cases[cases.length - 1];
-    if (word === 'case') cases.push({ phase: 'subject' });
-    else if (c) {
-      if (word === 'in' && c.phase === 'subject') c.phase = 'pattern';
-      else if (word === 'esac') cases.pop();
-    }
+    const target = redirectTarget;
+    redirectTarget = false;
+    if (target) { word = ''; cmdPos = false; return; }
+    if (word === 'case' && cmdPos) cases.push({ phase: 'subject' });
+    else if (c && c.phase === 'subject' && word === 'in') c.phase = 'pattern';
+    else if (c && word === 'esac' && cmdPos) cases.pop();
+    cmdPos = cmdPos && CASE_KEYWORDS.has(word);
     word = '';
   };
   for (let j = open; j < source.length; j++) {
@@ -419,6 +426,7 @@ function commandSubEnd(source, open) {
     if (d === '\n') {
       flushWord();
       inWord = false;
+      cmdPos = true;
       let bodyStart = j + 1;
       while (heredocs.length) {
         const h = heredocs.shift();
@@ -445,16 +453,19 @@ function commandSubEnd(source, open) {
     }
     // The three terminators of a case body reopen the pattern list: `;;`, `;&` (fall through to the next body) and `;;&` (continue matching). After each one the `)` of the
     // next pattern belongs to the case, not to the substitution: without the reset it closed the substitution and the body ran outside the analysis.
-    if (d === ';' && (source[j + 1] === ';' || source[j + 1] === '&')) { const c = cases[cases.length - 1]; if (c) c.phase = 'pattern'; j++; inWord = false; continue; }
-    if (d === '(') { level++; inWord = false; continue; }
+    if (d === ';' && (source[j + 1] === ';' || source[j + 1] === '&')) { const c = cases[cases.length - 1]; if (c) c.phase = 'pattern'; j++; inWord = false; cmdPos = true; continue; }
+    if (d === '(') { level++; inWord = false; cmdPos = true; continue; }
     if (d === ')') {
       const c = cases[cases.length - 1];
-      if (c && c.phase === 'pattern') { c.phase = 'body'; inWord = false; continue; }
+      if (c && c.phase === 'pattern') { c.phase = 'body'; inWord = false; cmdPos = true; continue; }
       level--;
       if (level === 0) return j;
       inWord = false;
+      cmdPos = true;
       continue;
     }
+    if (/[;&|]/.test(d)) cmdPos = true;
+    if (d === '<' || d === '>') { cmdPos = true; redirectTarget = true; }
     inWord = !/[;&|()<>]/.test(d);
   }
   return source.length;
@@ -502,7 +513,7 @@ function readHeredocWord(source, start) {
     }
     if (j < source.length) j++;
   };
-  while (j < source.length && !/[\s;&|<>()]/.test(source[j])) {
+  while (j < source.length && !/[ \t\n;&|<>()]/.test(source[j])) {
     const c = source[j];
     if (c === '$' && source[j + 1] === "'") {
       quoted = true;
@@ -830,7 +841,7 @@ const blockedCommand = (command, config) => reason(command, config) !== null;
 const REDIRECT_WORD = /^\d*(?:<<<|<<|<>|<|>>|>)/;
 const redirectTargetAttached = (word) => { const m = REDIRECT_WORD.exec(word); return Boolean(m) && word.length > m[0].length; };
 const normalizeRedirects = (text) => String(text)
-  .replace(/\d*\s*[<>]\s*&\s*(?:\d+|-)/g, ' ')
+  .replace(/\d*\s*[<>]\s*&\s*(?:\d+|-)-?/g, ' ')
   .replace(/&>>/g, '>>')
   .replace(/&>/g, '>')
   .replace(/>\s*&/g, '>');
@@ -1150,7 +1161,7 @@ function writeCheckText(command, depth = 0) {
         end++;
       }
       if (end >= source.length) { out += escapeMarkers(ch); inWord = true; continue; }
-      const value = decodeAnsiCBody(source.slice(i + 2, end));
+      const value = decodeAnsiCBody(source.slice(i + 2, end)).replace(/\u0000[\s\S]*$/, ''); // Bash ends the word at the first decoded NUL ($'-n\0e' passes -n), so the flags a program reads are the text before it
       out += value.length === 0 ? (standaloneEmptyQuote(i, end + 1, source) ? EMPTY_QUOTE : '') : protectQuoted(value);
       i = end;
       inWord = true;
