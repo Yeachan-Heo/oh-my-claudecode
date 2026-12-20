@@ -25,7 +25,7 @@ const MERMAID_KEYWORD = /^(flowchart|graph|subgraph|end|classDef|class|style|lin
 // `ID["label"]`, `ID[label]`, `ID("label")`, `ID(label)`, `ID{label}` and quoted variants.
 const NODE_DEF = /([A-Za-z0-9_][\w-]*)\s*(\["[^"]*"\]|\[[^\]]*\]|\("[^"]*"\)|\([^)]*\)|\{"[^"]*"\}|\{[^}]*\})/g;
 const NODE_ID = /^[A-Za-z0-9_][\w-]*$/;
-const ARROW = /-\.->|-\.-|==>|-->|---|==|--|&/;
+const ARROW = /[<ox]?(?:--+|==+|-[.]-?)(?:>|o|x)?|~{3,}|&/g;
 
 function usage() {
   process.stderr.write('usage: check-citations.mjs <artifact-dir> [--root REPO]\n');
@@ -176,7 +176,10 @@ function stripEdgeLabels(text) {
     }
     out += char;
   }
-  return out.replace(/--\s+[^>-]+?\s+-->/g, ' --> ');
+  return out
+    .replace(/--\s+[^>-]+?\s+-->/g, ' --> ')
+    .replace(/==\s+[^>=]+?\s+==>/g, ' ==> ')
+    .replace(/-[.]\s+[^.>-]+?\s+[.]->/g, ' -.-> ');
 }
 
 function parseMermaidLine(text, lineNo, block) {
@@ -188,14 +191,14 @@ function parseMermaidLine(text, lineNo, block) {
     for (const match of withoutClasses.matchAll(NODE_DEF)) {
       block.defs.push({ id: match[1], line: lineNo, cited: citations(match[2]).length > 0 });
     }
-    // Drop node labels and edge labels, then read the node ids between the arrows.
+    // Drop node labels and edge operators, then read the remaining node ids.
     const edges = withoutClasses
       .replace(NODE_DEF, ' ')
       .replace(/\|[^|]*\|/g, ' ')
-      .replace(/--\s+[^>-]+?\s+-->/g, ' --> ');
-    for (const part of edges.split(ARROW)) {
+      .replace(ARROW, ' ');
+    for (const part of edges.split(/\s+/)) {
       const id = part.trim();
-      if (NODE_ID.test(id)) block.refs.push({ id, line: lineNo });
+      if (id !== '' && NODE_ID.test(id)) block.refs.push({ id, line: lineNo });
     }
   }
 }

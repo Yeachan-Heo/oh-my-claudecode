@@ -12,7 +12,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import process from 'node:process';
-import { basename, join, posix, resolve } from 'node:path';
+import { basename, join, posix, relative, resolve } from 'node:path';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 
@@ -36,7 +36,8 @@ function repositoryNamespace(root) {
   return `${name}-${createHash('sha256').update(root).digest('hex').slice(0, 16)}`;
 }
 
-const PROGRESS_DIR = join(await resolveOmcStateRoot(process.cwd()), 'learn-codebase', repositoryNamespace(repositoryRoot()));
+const REPO_ROOT = repositoryRoot();
+const PROGRESS_DIR = join(await resolveOmcStateRoot(REPO_ROOT), 'learn-codebase', repositoryNamespace(REPO_ROOT));
 const PROGRESS_FILE = join(PROGRESS_DIR, 'progress.json');
 const USAGE = 'usage: list-sources.mjs --manifest | --next [N] | --done <path>';
 
@@ -61,16 +62,21 @@ function normalizePath(value) {
 }
 
 function gitFiles() {
-  const r = spawnSync('git', ['ls-files', '-z'], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+  const r = spawnSync('git', ['ls-files', '-z', '--full-name'], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+    maxBuffer: 256 * 1024 * 1024,
+  });
   if (r.error || r.status !== 0) return null;
   return r.stdout.split('\0').filter(Boolean).map(normalizePath);
 }
 
 function walkFiles(dir = '', out = []) {
-  for (const entry of readdirSync(dir || '.', { withFileTypes: true })) {
+  const fullDir = dir ? join(REPO_ROOT, dir) : REPO_ROOT;
+  for (const entry of readdirSync(fullDir, { withFileTypes: true })) {
     if (entry.name === '.git') continue;
     const rel = dir ? `${dir}/${entry.name}` : entry.name;
-    if (resolve(rel) === PROGRESS_DIR) continue;
+    if (resolve(REPO_ROOT, rel) === PROGRESS_DIR) continue;
     if (entry.isDirectory()) walkFiles(rel, out);
     else out.push(rel);
   }
@@ -96,7 +102,7 @@ function pagesOf(lines) {
 }
 
 function hasNulInProbe(rel, size) {
-  const fd = openSync(rel, 'r');
+  const fd = openSync(join(REPO_ROOT, rel), 'r');
   try {
     const probe = Buffer.alloc(Math.min(BINARY_PROBE_BYTES, size));
     const read = readSync(fd, probe, 0, probe.length, 0);
@@ -109,9 +115,10 @@ function hasNulInProbe(rel, size) {
 // Returns null for anything that is not a regular file (directories, symbolic links, submodules) and for a tracked
 // path that is gone from the working tree.
 function describeFile(rel) {
+  const fullPath = join(REPO_ROOT, rel);
   let st;
   try {
-    st = lstatSync(rel);
+    st = lstatSync(fullPath);
   } catch (error) {
     if (error.code === 'ENOENT') return null;
     throw error;
@@ -120,7 +127,7 @@ function describeFile(rel) {
   const bytes = st.size;
   if (bytes === 0) return { path: rel, kind: 'empty', bytes, lines: 0, pages: [] };
   if (hasNulInProbe(rel, bytes)) return { path: rel, kind: 'binary', bytes, lines: null, pages: [] };
-  const lines = countLines(readFileSync(rel));
+  const lines = countLines(readFileSync(fullPath));
   return { path: rel, kind: 'text', bytes, lines, pages: pagesOf(lines) };
 }
 
@@ -155,8 +162,14 @@ function writeProgress(progress) {
 }
 
 function markDone(path) {
-  const rel = normalizePath(path);
-  const listed = listFiles().includes(rel) ? describeFile(rel) : null;
+  const files = listFiles();
+  const direct = normalizePath(path);
+  let rel = direct;
+  if (!files.includes(rel)) {
+    const fromCwd = normalizePath(relative(REPO_ROOT, resolve(process.cwd(), path)));
+    if (files.includes(fromCwd)) rel = fromCwd;
+  }
+  const listed = files.includes(rel) ? describeFile(rel) : null;
   if (!listed || listed.kind !== 'text') throw new Error(`not a text file in the manifest: ${path}`);
   const progress = readProgress();
   progress.done = [...new Set([...progress.done, rel])].sort();

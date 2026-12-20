@@ -298,4 +298,33 @@ describe('learn-codebase list-sources.mjs in a git repository', () => {
     expect(r.status).toBe(1);
     expect(r.stderr).toContain('gone.md');
   });
+
+  it('anchors source paths and progress to the repository root when resumed from a subdirectory', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'learn-codebase-git-subdir-'));
+    dirs.push(dir);
+    const state = join(dir, 'omc-state');
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    writeFileSync(join(dir, 'a.ts'), 'export const root = 1;\n');
+    writeFileSync(join(dir, 'src', 'a.ts'), 'export const nested = 2;\n');
+    const git = (args: string[]) =>
+      execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], {
+        cwd: dir,
+        stdio: 'ignore',
+      });
+    git(['init', '-q']);
+    git(['add', '-A']);
+    git(['commit', '-qm', 'init']);
+
+    expect(run(dir, ['--done', 'a.ts'], state).status).toBe(0);
+    const subdirRun = run(join(dir, 'src'), ['--next'], state);
+    expect(subdirRun.status, subdirRun.stderr).toBe(0);
+    const subdirNext = JSON.parse(subdirRun.stdout) as Next;
+    expect(subdirNext).toMatchObject({ files_text: 2, read: 1, remaining: 1 });
+    expect(subdirNext.next.map((f) => f.path)).toEqual(['src/a.ts']);
+
+    expect(run(join(dir, 'src'), ['--done', 'src/a.ts'], state).status).toBe(0);
+    const rootRun = run(dir, ['--next'], state);
+    expect(rootRun.status, rootRun.stderr).toBe(0);
+    expect(JSON.parse(rootRun.stdout) as Next).toMatchObject({ files_text: 2, read: 2, remaining: 0 });
+  });
 });

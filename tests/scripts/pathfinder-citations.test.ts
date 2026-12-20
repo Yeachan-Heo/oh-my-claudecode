@@ -237,6 +237,30 @@ describe('pathfinder check-citations.mjs', () => {
       kind: 'node-no-citation',
     },
     {
+      name: 'a cross-ended Mermaid edge to an uncited node',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] --o B\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'a bidirectional Mermaid edge to an uncited node',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] <--> B\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'a labeled dotted Mermaid edge to an uncited node',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] -. parse(input) .-> B\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
       name: 'a duplication section with a single citation',
       overrides: {
         duplication: '# Duplication\n\n### Config readers\n\n- `src/a.ts:3` reads the config\n',

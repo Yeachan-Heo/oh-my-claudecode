@@ -296,6 +296,47 @@ describe('doc-sync scan', () => {
     expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
   });
 
+  it.each([
+    {
+      name: 'Cargo workspace.package fallback',
+      file: 'Cargo.toml',
+      before: '[workspace.package]\nversion = "1.2.3"\n',
+      after: '[workspace.package]\nversion = "1.2.4"\n',
+    },
+    {
+      name: 'Poetry tool.poetry fallback',
+      file: 'pyproject.toml',
+      before: '[tool.poetry]\nversion = "1.2.3"\n',
+      after: '[tool.poetry]\nversion = "1.2.4"\n',
+    },
+    {
+      name: 'Cargo package over workspace.package',
+      file: 'Cargo.toml',
+      before: '[workspace.package]\nversion = "9.9.9"\n\n[package]\nname = "demo"\nversion = "1.2.3"\n',
+      after: '[workspace.package]\nversion = "9.9.9"\n\n[package]\nname = "demo"\nversion = "1.2.4"\n',
+    },
+    {
+      name: 'Poetry project over tool.poetry',
+      file: 'pyproject.toml',
+      before: '[tool.poetry]\nversion = "9.9.9"\n\n[project]\nname = "demo"\nversion = "1.2.3"\n',
+      after: '[tool.poetry]\nversion = "9.9.9"\n\n[project]\nname = "demo"\nversion = "1.2.4"\n',
+    },
+  ])('reads the version from $name and honors precedence', ({ file, before, after }) => {
+    const cwd = tempDir();
+    git(cwd, ['init', '-q', '-b', 'main']);
+    write(cwd, 'README.md', '# Demo\n\nCurrent version v1.2.3.\n');
+    write(cwd, file, before);
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'base']);
+    git(cwd, ['checkout', '-q', '-b', 'feature']);
+    write(cwd, file, after);
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'bump']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.stale).toContainEqual({ kind: 'version', old: '1.2.3', new: '1.2.4' });
+  });
+
   it('adds a warning when the diff against the base is empty, because the base is HEAD', () => {
     const cwd = makeRepo();
     git(cwd, ['checkout', '-q', 'main']);
