@@ -45,8 +45,10 @@ const LABELS = {
   restore: 'git restore . (working-tree discard)',
 };
 
-// The cap on candidate shell text a command may expand to while its shell options are read. Text beyond it is refused, not parsed.
-const MAX_SHELL_TEXT = 20_000_000;
+// The cap on candidate shell text and option suffixes a command may expand to while its shell options are read.
+// Text beyond it is refused, not parsed.
+const MAX_SHELL_TEXT = 2_000_000;
+const MAX_SHELL_TEXTS = 150_000;
 // A shell text that exceeds MAX_SHELL_TEXT: refused rather than allocated unboundedly.
 const OVERSIZED = '\u0003';
 const OVERSIZED_LABEL = 'shell text too large to inspect';
@@ -733,7 +735,7 @@ function shellCommand(tokens) {
   const command = commandStart(tokens);
   if (!command) return null;
   const texts = command.text === undefined ? [] : [command.text];
-  const budget = { remaining: MAX_SHELL_TEXT };
+  const budget = { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS };
   if (SHELL_NAMES.has(command.executable)) {
     const spec = SHELL_OPTIONS.get(command.executable) ?? POSIX_SHELL_OPTIONS;
     const readings = spec.readings.map((nextValue) => readShellOptions(command, tokens, spec, nextValue, budget));
@@ -748,17 +750,18 @@ function shellCommand(tokens) {
 // Reads the options of a shell command from the words after its name: the script (the value of -c or --command), the text fish runs first (the value
 // of -C or --init-command), and the values of the options that are skipped. nextValue: a value letter takes the next word even when more letters follow
 // in its word (-oc pipefail); otherwise it takes the rest of its word, or the next word when the rest is empty. Returns the texts it found and whether a script decided them.
-function readShellOptions(command, tokens, spec, nextValue, budget = { remaining: MAX_SHELL_TEXT }) {
+function readShellOptions(command, tokens, spec, nextValue, budget = { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS }) {
   const texts = [];
   let scripted = false; // the script has decided the text, or an undecoded word may stand for it
   let afterScript = false; // the words are the options after a -c, so the first word that is no option is the script (bash -c -- 'git push')
   const add = (text) => {
     if (text === null || budget.remaining < 0) return;
-    if (text.length > budget.remaining) {
+    if (text.length > budget.remaining || budget.texts <= 0) {
       budget.remaining = -1;
       return;
     }
     budget.remaining -= text.length;
+    budget.texts -= 1;
     texts.push(text);
   };
   for (let index = command.index + 1; index < tokens.length; index += 1) {

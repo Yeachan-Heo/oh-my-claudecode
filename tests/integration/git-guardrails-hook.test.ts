@@ -922,7 +922,7 @@ describe('git-guardrails hook', () => {
   });
 
   it('allows a long tail of -c clusters without exceeding the argument limit', async () => {
-    const command = `bash ${Array(500).fill(`-${'c'.repeat(255)}`).join(' ')} 'echo ok'`;
+    const command = `bash ${Array(130000).fill('-cc').join(' ')} 'echo ok'`;
     const result = await runHook(command, enabled);
     expect(result.code).toBe(0);
     expect(result.stderr).toBe('');
@@ -936,6 +936,16 @@ describe('git-guardrails hook', () => {
     const withPush = await runHook(`${huge}; git push -f`, enabled);
     expect(withPush.code).toBe(2);
     expect(withPush.stderr).toContain('blocked "git push"');
+    const splitterOnly = await runHook(huge.replace(' ', '\u00a0'), enabled);
+    expect(splitterOnly.code).toBe(2);
+    expect(splitterOnly.stderr).toContain('blocked "shell text too large to inspect"');
+  });
+
+  it('bounds generated commands from a semicolon-heavy -c option scan', async () => {
+    const command = `bash -c '-${'c;'.repeat(3000)}' || :; g$'it' push -f`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "');
   });
 
   // A single quote is data in $[...], $((...)) and ((...)): bash expands the substitution between two quotes there. The unquoted
