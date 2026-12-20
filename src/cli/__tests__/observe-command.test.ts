@@ -27,6 +27,9 @@ describe('omc observe slack add options', () => {
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'observe-command-'));
+    // A non-git root under the temp dir has no state of its own: its state goes to the home directory. Pin the state
+    // root to the test root so the source file is checked where --root points.
+    vi.stubEnv('OMC_STATE_DIR', root);
     vi.stubEnv('OMC_OBSERVER', '1');
     vi.mocked(runSlackAdd).mockClear();
   });
