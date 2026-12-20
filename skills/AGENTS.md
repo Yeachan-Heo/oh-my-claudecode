@@ -53,6 +53,9 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 |-----------|-------|---------|
 | `diagram/SKILL.md` | diagram | Model-invoked visual explanations — smallest view (pseudocode, tree, Mermaid, diff) that carries the point |
 | `visual-verdict/SKILL.md` | visual-verdict | Structured visual QA verdict for screenshot/reference comparisons |
+| `ui-design-qa/SKILL.md` | ui-design-qa | Design contract for UI work: design branch, DESIGN.md before code, fresh full-surface visual evidence |
+| `aside/SKILL.md` | aside | Run the external Aside CLI via `omc aside` (manual; OMC never installs it) |
+| `import-session/SKILL.md` | import-session | Import a Codex or Claude transcript as a redacted context document, then read it in ranges (manual) |
 
 ### Utility Skills
 
@@ -60,6 +63,8 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 |-----------|-------|---------|
 | `ai-slop-cleaner/SKILL.md` | ai-slop-cleaner | Regression-safe cleanup workflow for AI-generated code slop |
 | `agent-doc-discipline/SKILL.md` | agent-doc-discipline | Writing-time discipline for agent-facing documents |
+| `actions-audit/SKILL.md` | actions-audit | Manual audit of staged scripts and GitHub Actions workflows: 18-point checklist, fixes only the staged diff, ends with [APPROVED] or [REJECTED] |
+| `doc-delivery/SKILL.md` | doc-delivery | Manual Markdown export to PPTX, DOCX, PDF or Markdown via omc docs export, after the user confirms the text |
 | `drydock/SKILL.md` | drydock | Shipyard harness scaffold: 4-pillar shared environment, two faces seeded on day one (CLAUDE.md + GLOSSARY.md), other surfaces on first use, with --check drift audit |
 | `harbor/SKILL.md` | harbor | Shipyard intake gate: sweeps external issues and PRs, verifies claims, hands the maintainer a signature docket |
 | `loft/SKILL.md` | loft | Shipyard shape-before-steel discipline: throwaway artifacts answer design questions prose cannot settle |
@@ -92,6 +97,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | File | Skill | Purpose |
 |-----------|-------|---------|
 | `project-session-manager/SKILL.md` | project-session-manager (+ `psm` alias) | Isolated dev environments |
+| `repo-health/SKILL.md` | repo-health | Manual report-only review of a repository metrics series: trend, competing hypotheses with gh evidence, maintainer workload, blocking actor |
 | `release/SKILL.md` | release | Generic release assistant — analyzes repo CI/rules, caches in `.omc/RELEASE_RULE.md`, guides the release |
 ## For AI Agents
 

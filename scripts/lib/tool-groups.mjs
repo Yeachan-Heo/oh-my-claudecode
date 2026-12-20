@@ -37,6 +37,11 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'image': 'image',
   'acp': 'acp',
   'binary': 'binary',
+  'edit': 'edit',
+  'debug': 'debug',
+  'patch': 'patch',
+  'encoding': 'encoding',
+  'memory-directives': 'memory-directives',
   'artifact': 'artifact',
 };
 
@@ -55,6 +60,11 @@ const OPT_IN_GROUPS = [
   'image',
   'acp',
   'binary',
+  'edit',
+  'debug',
+  'patch',
+  'encoding',
+  'memory-directives',
   'artifact',
 ];
 

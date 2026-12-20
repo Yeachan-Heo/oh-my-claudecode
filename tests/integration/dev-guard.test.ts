@@ -735,6 +735,17 @@ describe('/dev guard in the pre-tool-enforcer hook', () => {
     }
   });
 
+  it('sends an edit_file call through the /dev guard only with OMC_SHELL_CHECKS=1', () => {
+    const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+    const input = { input: '[/dev/null#ABCD]\nPUT 1.=1:\n+x' };
+    const on = hook(EDIT_FILE, input);
+    expect(on.denied, on.stdout).toBe(true);
+    expect(on.reason).toMatch(/\/dev\/null/);
+    expect(hook(EDIT_FILE, input, { OMC_SHELL_CHECKS: '0' }).denied).toBe(false);
+    expect(hook(EDIT_FILE, input, {}).denied).toBe(false);
+    expect(hook(EDIT_FILE, { input: '[notes.txt#ABCD]\nMV "/dev/null"' }).denied).toBe(true);
+  });
+
   it('denies Write, Edit, MultiEdit and NotebookEdit to /dev/null, and not a write to an ordinary path', () => {
     const calls: Array<[string, Record<string, unknown>]> = [
       ['Write', { file_path: '/dev/null', content: 'x' }],
@@ -1010,6 +1021,22 @@ describe('/dev guard: working directory and symbolic links', () => {
       expect(call(tool, field, 'null').decision, tool).toBe('allow');
       expect(call(tool, field, `${join(dir, 'plainlink')}/f`, '/dev').decision, tool).toBe('allow');
     }
+  });
+
+  it('refuses the edit_file tool on a /dev path that one of its sections names', () => {
+    const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+    const edit = (input: string, cwd?: string) =>
+      shell.runShellChecks(EDIT_FILE, { session_id: 's', tool_name: EDIT_FILE, cwd, tool_input: { input } }, { platform: 'linux', env: {}, logDir: undefined });
+    expect(edit('[/dev/null#ABCD]\nPUT 1.=1:\n+x\n').decision).toBe('deny');
+    expect(edit('[null#ABCD]\nPUT 1.=1:\n+x\n', '/dev').decision).toBe('deny');
+    expect(edit('[/tmp/x.txt#ABCD]\nPUT 1.=1:\n+x\n').decision).toBe('allow');
+  });
+
+  it('refuses an edit_file MV whose quoted destination is under /dev', () => {
+    const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+    const edit = (input: string) =>
+      shell.runShellChecks(EDIT_FILE, { session_id: 's', tool_name: EDIT_FILE, tool_input: { input } }, { platform: 'linux', env: {}, logDir: undefined });
+    expect(edit('[notes.txt#ABCD]\nMV "/dev/null"').decision).toBe('deny');
   });
 });
 

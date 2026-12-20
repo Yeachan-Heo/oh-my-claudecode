@@ -9,10 +9,12 @@ import { existsSync, readFileSync, mkdirSync } from 'fs';
 import { join, sep, resolve } from 'path';
 import { readStdin } from './lib/stdin.mjs';
 import { atomicWriteFileSync, withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
-import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { recordTddFields, tddFieldsOfBash, tddStateOn, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
 // Opt-in repeated-failure series helpers (OMC_JEV_FAILURE_SERIES=1): the series key, the nudge
 // and final thresholds. Unused while the switch is off.
 import { errorSeriesKey, finalThreshold, nudgeThreshold } from './lib/jev-failure-signature.mjs';
+import { blockedErrorHint } from './lib/page-recovery-hint.mjs';
 
 // ============================================================================
 // Session ID resolution (mirrors src/lib/session-id.ts — inlined for .mjs)
@@ -432,6 +434,17 @@ async function main() {
     const isInterrupt = data.is_interrupt || false;
     const directory = data.cwd || data.directory || process.cwd();
 
+    // Opt-in TDD guard (OMC_TDD_GUARD): a failed test command is a red run. A user interrupt is not a run.
+    if (!isInterrupt && toolName === 'Bash' && tddStateOn(process.env)) {
+      try {
+        const fields = tddFieldsOfBash(data.tool_input?.command, { failed: true });
+        if (fields.length > 0) {
+          const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
+          recordTddFields(writePath, fields);
+        }
+      } catch { /* never breaks the hook */ }
+    }
+
     // Ignore user interrupts
     if (isInterrupt) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
@@ -542,6 +555,9 @@ async function main() {
       console.error('[omc-tool-failure] state write skipped because the exclusive lock was unavailable');
     }
 
+    // Opt-in (OMC_PAGE_RECOVERY=1): a WebFetch error that names a block points at the recovery skill.
+    const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedErrorHint(toolName, toolInput, error) : null;
+
     // Inject continuation guidance so the model analyzes the error instead of stopping.
     // Without this, PostToolUseFailure returns silently and the model may end its turn.
     // The PostToolUse hook (post-tool-verifier.mjs) provides similar guidance for
@@ -556,6 +572,7 @@ async function main() {
     } else {
       guidance = `Tool "${toolName}" failed. Analyze the error, fix the issue, and continue working.`;
     }
+    if (pageRecoveryHint) guidance = `${guidance} ${pageRecoveryHint}`;
 
     console.log(JSON.stringify({
       continue: true,
