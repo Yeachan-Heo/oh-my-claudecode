@@ -33,11 +33,11 @@
 // without a transcript file; bash_last_code is unchanged (null = no Bash results in the transcript).
 // With require the module exports { taskRow, writeRow, resultHeader } and does nothing else (main runs only with require.main === module).
 'use strict';
-const { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync } = require('node:fs');
+const { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
-const { homedir } = require('node:os');
-const { basename, dirname, join, resolve } = require('node:path');
+const { homedir, tmpdir } = require('node:os');
+const { basename, dirname, isAbsolute, join, relative, resolve, sep } = require('node:path');
 const { loadProfile, stateDirOf, statePath } = require('./lib/profile.cjs');
 const { liveChange } = require('./lib/git-integrity.cjs');
 const { mask } = require('./lib/redact.cjs');
@@ -262,10 +262,61 @@ const projectIdentifier = (root, workspaceRoot, env, opts) => {
   const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
   return `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_')}-${hash}`;
 };
-// Canonical .omc root of getOmcRoot() in src/lib/worktree-paths.ts: OMC_STATE_DIR selects the centralized project
-// root (never local .omc), else a workspace marker, else the outermost superproject of the task cwd, else the cwd.
+// Mirrors isSensitiveStateLocation of src/lib/worktree-paths.ts: state is not anchored at $HOME, hidden or sensitive
+// directories, filesystem roots or the temp/system roots.
+const SENSITIVE_DIR_BASENAMES = new Set(['.ssh', '.gnupg', '.aws', '.azure', '.gcloud', '.kube', 'ssh', '.pki', '.config', '.claude', '.claude.json', '.codex', '.gemini', '.cursor', '.vscode', '.ollama', '.docker', '.npm', '.cache', '.local', 'desktop', 'documents', 'downloads', 'pictures', 'photos', 'music', 'movies', 'videos', 'public', 'library']);
+const isFilesystemRoot = (dir) => dirname(dir) === dir;
+const isWithinPath = (ancestor, candidate) => {
+  const rel = relative(ancestor, candidate);
+  return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
+};
+const sensitiveAbsoluteRoots = () => {
+  const roots = [];
+  try { roots.push(resolve(tmpdir())); } catch { /* no temp root */ }
+  if (process.platform === 'win32') {
+    let home = null;
+    try { home = resolve(homedir()); } catch { /* no home */ }
+    roots.push('C:\\Windows', 'C:\\Program Files', 'C:\\Program Files (x86)', 'C:\\ProgramData');
+    const drive = home && /^[a-zA-Z]:/.exec(home)?.[0];
+    if (drive) roots.push(`${drive}\\Windows`, `${drive}\\Program Files`, `${drive}\\Program Files (x86)`, `${drive}\\ProgramData`);
+  } else {
+    roots.push('/var', '/usr', '/etc', '/opt', '/private/var');
+  }
+  return roots;
+};
+const isSensitiveStateLocation = (dir, env) => {
+  let candidate;
+  try {
+    candidate = resolve(dir);
+    try { candidate = realpathSync(candidate); } catch { /* lexical */ }
+  } catch { return true; }
+  const home = (() => { try { const p = resolve(env.HOME || homedir()); try { return realpathSync(p); } catch { return p; } } catch { return null; } })();
+  let cursor = candidate;
+  for (;;) {
+    const name = basename(cursor);
+    const lowerName = name.toLowerCase();
+    if (home && cursor === candidate && (cursor === home || (process.platform === 'win32' && cursor.toLowerCase() === home.toLowerCase()))) return true;
+    if (name.startsWith('.') && name !== '.omc') return true;
+    if (SENSITIVE_DIR_BASENAMES.has(lowerName)) return true;
+    if (isFilesystemRoot(cursor)) break;
+    cursor = dirname(cursor);
+  }
+  if (candidate === '/tmp' || candidate === '/private/tmp') return true;
+  if (isFilesystemRoot(candidate)) return true;
+  return sensitiveAbsoluteRoots().some((root) => {
+    const normalizedCandidate = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
+    let canonicalRoot = root;
+    try { canonicalRoot = realpathSync(root); } catch { /* missing roots retain lexical protection */ }
+    const normalizedRoot = process.platform === 'win32' ? canonicalRoot.toLowerCase() : canonicalRoot;
+    return normalizedCandidate === normalizedRoot || isWithinPath(normalizedRoot, normalizedCandidate);
+  });
+};
+// Canonical .omc root of getOmcRoot() in src/lib/worktree-paths.ts: physical cwd, OMC_STATE_DIR selects the
+// centralized project root (never local .omc), else an accepted workspace marker, else the outermost superproject of
+// the task cwd, else the cwd (or the home .omc anchor for a non-git cwd).
 const omcRootFor = (cwd, env, opts) => {
-  const root = resolve(cwd);
+  let root;
+  try { root = realpathSync(resolve(cwd)); } catch { root = resolve(cwd); }
   if (env.OMC_STATE_DIR) {
     const workspaceRoot = findWorkspaceRoot(root, env);
     let gitTop = null;
@@ -277,7 +328,7 @@ const omcRootFor = (cwd, env, opts) => {
     return join(env.OMC_STATE_DIR, id);
   }
   const workspaceRoot = findWorkspaceRoot(root, env);
-  if (workspaceRoot) return join(workspaceRoot, '.omc');
+  if (workspaceRoot && !isSensitiveStateLocation(workspaceRoot, env)) return join(workspaceRoot, '.omc');
   // resolveStateAnchorRoot(worktreeRoot): the outermost superproject of cwd, else cwd.
   let probe = root;
   let outer = null;
@@ -287,7 +338,13 @@ const omcRootFor = (cwd, env, opts) => {
     outer = superTop.out;
     probe = superTop.out;
   }
-  return join(outer || root, '.omc');
+  const anchor = outer || root;
+  const top = git(['rev-parse', '--show-toplevel'], anchor, env, opts);
+  if (top.code !== 0 || !top.out) {
+    const home = resolve(env.HOME || homedir());
+    try { return join(realpathSync(home), '.omc'); } catch { return join(home, '.omc'); }
+  }
+  return join(anchor, '.omc');
 };
 // Actual base of a worker branch from the team worktree metadata (worktrees.json, state/team or legacy team-bridge)
 // at the canonical root. Only a valid commit that is an ancestor of the branch is accepted.

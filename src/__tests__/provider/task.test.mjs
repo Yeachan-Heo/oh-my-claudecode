@@ -158,10 +158,10 @@ process.exit(code);
   });
 
   // The team state directory of a fixture: <omc root>/state/team, as resolved by the child processes.
-  const teamDirOf = async (f) => {
+  const teamDirOf = async (f, cwd = f.cwd) => {
     process.env.OMC_STATE_DIR = f.env.OMC_STATE_DIR;
     delete process.env.CLAUDE_PLUGIN_ROOT;
-    try { return join(await STATE_ROOT.resolveOmcStateRoot(f.cwd), 'state', 'team'); } finally {
+    try { return join(await STATE_ROOT.resolveOmcStateRoot(cwd), 'state', 'team'); } finally {
       for (const [name, value] of Object.entries(savedEnv)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
     }
   };
@@ -758,7 +758,7 @@ process.exit(code);
     delete f.env.OMC_STATE_DIR;
     let rr;
     try {
-      rr = f.run(['result', id], scenario, { OMC_PROVIDER_TASK_RESULT_MODULE: RESULT_MODULE, OMC_PROVIDER_TASK_LOG_MODULE: LOG_MODULE });
+      rr = f.run(['result', id], scenario, { OMC_PROVIDER_TASK_RESULT_MODULE: RESULT_MODULE, OMC_PROVIDER_TASK_LOG_MODULE: LOG_MODULE, TMPDIR: join(f.dir, 'not-tmp') });
     } finally {
       if (savedStateDir !== undefined) f.env.OMC_STATE_DIR = savedStateDir;
     }
@@ -769,13 +769,13 @@ process.exit(code);
     check(w.header.includes('changes: 1 file(s), +1/-1 lines'), `changes: ${js(w.header)}`);
     check(f.task(id).verdict && f.task(id).verdict.status === 'success', js(f.task(id).verdict));
   });
-  const runSuccessResult = (f, id, team) => {
+  const runSuccessResult = (f, id, team, extraEnv = {}) => {
     writeFileSync(join(f.state, 'workers.jsonl'), `${js({ ts: '2026-11-14T10:00:01.000Z', point: 'team-worker', role: 'executor', name: `${team}/executor`, team, session_id: `5e5e5e5e-0000-4000-8000-0000000000${id.slice(-2)}`, started_with: { model: 'haiku' } })}\n`);
     const scenario = f.scenario({
       listTasks: { ok: true, data: { count: 1, tasks: [{ id: 'task-1', subject: `ptask-${id} Test canonical`, status: 'completed', owner: 'worker-1' }] } },
       readTask: { 'task-1': { id: 'task-1', status: 'completed', owner: 'worker-1', result: 'Summary: changed a.txt.\nStatus: success' } },
     });
-    return f.run(['result', id], scenario, { OMC_PROVIDER_TASK_RESULT_MODULE: RESULT_MODULE, OMC_PROVIDER_TASK_LOG_MODULE: LOG_MODULE });
+    return f.run(['result', id], scenario, { OMC_PROVIDER_TASK_RESULT_MODULE: RESULT_MODULE, OMC_PROVIDER_TASK_LOG_MODULE: LOG_MODULE, ...extraEnv });
   };
   const canonicalMetadataResult = async ({ id, kind }) => {
     const f = fixture();
@@ -860,6 +860,122 @@ process.exit(code);
     const w = JSON.parse(rr.stdout);
     check(w.status === 'success' && w.handoff === false && !w.errors.some((b) => b.startsWith('success_without_changes')), js(w));
     check(typeof w.header === 'string' && w.header.includes(`base ${startSha.slice(0, 12)}`), `base: ${js(w.header)}`);
+    check(w.header.includes('changes: 1 file(s), +1/-1 lines'), `changes: ${js(w.header)}`);
+    check(f.task(id).verdict && f.task(id).verdict.status === 'success', js(f.task(id).verdict));
+  });
+  const identityMetadataResult = async ({ id, kind }) => {
+    const f = fixture();
+    const ws = join(f.dir, 'ws');
+    const repo = join(ws, 'repo');
+    mkdirSync(repo, { recursive: true });
+    if (kind !== 'origin') writeFileSync(join(ws, '.omc-workspace'), kind === 'workspace-id' ? JSON.stringify({ id: 'my workspace' }) + '\n' : '{}\n');
+    const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+    check(git('init', '-q').status === 0, 'git init failed');
+    writeFileSync(join(repo, 'a.txt'), 'base\n');
+    check(git('add', 'a.txt').status === 0, 'git add failed');
+    check(git('commit', '-q', '-m', 'base').status === 0, 'git commit base failed');
+    const baseSha = git('rev-parse', 'HEAD').stdout.trim();
+    const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+    if (kind === 'origin') check(git('remote', 'add', 'origin', 'https://example.com/acme/project.git').status === 0, 'git remote add failed');
+    const team = `ptask-${id}-x`;
+    const branch = `omc-team/${team}/executor`;
+    check(git('checkout', '-q', '-b', branch).status === 0, 'git checkout branch failed');
+    writeFileSync(join(repo, 'a.txt'), 'worker\n');
+    check(git('commit', '-q', '-am', 'worker').status === 0, 'git commit worker failed');
+    check(git('checkout', '-q', main).status === 0, 'git checkout main failed');
+    check(git('merge', '-q', '--ff-only', branch).status === 0, 'git merge failed');
+    f.put(id, { id, team, start: '2026-11-14T10:00:00.000Z', cwd: repo, start_exit_code: 0 });
+    const metaDir = join(await teamDirOf(f, repo), team);
+    mkdirSync(metaDir, { recursive: true });
+    writeFileSync(join(metaDir, 'worktrees.json'), js([{ workerName: 'executor', baseCommit: baseSha }]));
+    const rr = runSuccessResult(f, id, team);
+    check(rr.status === 0, `result exit code ${rr.status}, err ${rr.stderr.slice(0, 300)}`);
+    const w = JSON.parse(rr.stdout);
+    check(w.status === 'success' && w.handoff === false && !w.errors.some((b) => b.startsWith('success_without_changes')), js(w));
+    check(typeof w.header === 'string' && w.header.includes(`base ${baseSha.slice(0, 12)}`), `base: ${js(w.header)}`);
+    check(w.header.includes('changes: 1 file(s), +1/-1 lines'), `changes: ${js(w.header)}`);
+    check(f.task(id).verdict && f.task(id).verdict.status === 'success', js(f.task(id).verdict));
+  };
+  it('(L8p) result with a centralized workspace identity (explicit id) worktree metadata: base, counts and success verdict', async () => {
+    await identityMetadataResult({ id: 'e0000053', kind: 'workspace-id' });
+  });
+  it('(L8q) result with a centralized workspace identity (no id) worktree metadata: base, counts and success verdict', async () => {
+    await identityMetadataResult({ id: 'e0000054', kind: 'workspace-noid' });
+  });
+  it('(L8r) result with a centralized repository origin-URL identity worktree metadata: base, counts and success verdict', async () => {
+    await identityMetadataResult({ id: 'e0000055', kind: 'origin' });
+  });
+  it('(L8s) result where a workspace marker is sensitive (temp root): repository-local metadata is used and the verdict stays success', async () => {
+    const f = fixture();
+    const id = 'e0000056';
+    const team = `ptask-${id}-x`;
+    const ws = join(f.dir, 'ws');
+    const repo = join(ws, 'repo');
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(ws, '.omc-workspace'), '{}\n');
+    const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+    check(git('init', '-q').status === 0, 'git init failed');
+    writeFileSync(join(repo, 'a.txt'), 'base\n');
+    check(git('add', 'a.txt').status === 0, 'git add failed');
+    check(git('commit', '-q', '-m', 'base').status === 0, 'git commit base failed');
+    const baseSha = git('rev-parse', 'HEAD').stdout.trim();
+    const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+    const branch = `omc-team/${team}/executor`;
+    check(git('checkout', '-q', '-b', branch).status === 0, 'git checkout branch failed');
+    writeFileSync(join(repo, 'a.txt'), 'worker\n');
+    check(git('commit', '-q', '-am', 'worker').status === 0, 'git commit worker failed');
+    check(git('checkout', '-q', main).status === 0, 'git checkout main failed');
+    check(git('merge', '-q', '--ff-only', branch).status === 0, 'git merge failed');
+    f.put(id, { id, team, start: '2026-11-14T10:00:00.000Z', cwd: repo, start_exit_code: 0 });
+    const metaDir = join(repo, '.omc', 'state', 'team', team);
+    mkdirSync(metaDir, { recursive: true });
+    writeFileSync(join(metaDir, 'worktrees.json'), js([{ workerName: 'executor', baseCommit: baseSha }]));
+    const savedStateDir = f.env.OMC_STATE_DIR;
+    delete f.env.OMC_STATE_DIR;
+    let rr;
+    try { rr = runSuccessResult(f, id, team, { TMPDIR: f.dir }); } finally { if (savedStateDir !== undefined) f.env.OMC_STATE_DIR = savedStateDir; }
+    check(rr.status === 0, `result exit code ${rr.status}, err ${rr.stderr.slice(0, 300)}`);
+    const w = JSON.parse(rr.stdout);
+    check(w.status === 'success' && w.handoff === false && !w.errors.some((b) => b.startsWith('success_without_changes')), js(w));
+    check(typeof w.header === 'string' && w.header.includes(`base ${baseSha.slice(0, 12)}`), `base: ${js(w.header)}`);
+    check(w.header.includes('changes: 1 file(s), +1/-1 lines'), `changes: ${js(w.header)}`);
+    check(f.task(id).verdict && f.task(id).verdict.status === 'success', js(f.task(id).verdict));
+  });
+  it('(L8t) result with a symlinked task cwd into a marked workspace: the physical workspace metadata is used and the verdict stays success', async () => {
+    const f = fixture();
+    const id = 'e0000057';
+    const team = `ptask-${id}-x`;
+    const ws = join(f.dir, 'ws');
+    const repo = join(ws, 'repo');
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(ws, '.omc-workspace'), '{}\n');
+    const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+    check(git('init', '-q').status === 0, 'git init failed');
+    writeFileSync(join(repo, 'a.txt'), 'base\n');
+    check(git('add', 'a.txt').status === 0, 'git add failed');
+    check(git('commit', '-q', '-m', 'base').status === 0, 'git commit base failed');
+    const baseSha = git('rev-parse', 'HEAD').stdout.trim();
+    const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+    const branch = `omc-team/${team}/executor`;
+    check(git('checkout', '-q', '-b', branch).status === 0, 'git checkout branch failed');
+    writeFileSync(join(repo, 'a.txt'), 'worker\n');
+    check(git('commit', '-q', '-am', 'worker').status === 0, 'git commit worker failed');
+    check(git('checkout', '-q', main).status === 0, 'git checkout main failed');
+    check(git('merge', '-q', '--ff-only', branch).status === 0, 'git merge failed');
+    const alias = join(f.dir, 'alias');
+    symlinkSync(repo, alias, 'dir');
+    f.put(id, { id, team, start: '2026-11-14T10:00:00.000Z', cwd: alias, start_exit_code: 0 });
+    const metaDir = join(ws, '.omc', 'state', 'team', team);
+    mkdirSync(metaDir, { recursive: true });
+    writeFileSync(join(metaDir, 'worktrees.json'), js([{ workerName: 'executor', baseCommit: baseSha }]));
+    const savedStateDir = f.env.OMC_STATE_DIR;
+    delete f.env.OMC_STATE_DIR;
+    let rr;
+    try { rr = runSuccessResult(f, id, team, { TMPDIR: join(f.dir, 'not-tmp') }); } finally { if (savedStateDir !== undefined) f.env.OMC_STATE_DIR = savedStateDir; }
+    check(rr.status === 0, `result exit code ${rr.status}, err ${rr.stderr.slice(0, 300)}`);
+    const w = JSON.parse(rr.stdout);
+    check(w.status === 'success' && w.handoff === false && !w.errors.some((b) => b.startsWith('success_without_changes')), js(w));
+    check(typeof w.header === 'string' && w.header.includes(`base ${baseSha.slice(0, 12)}`), `base: ${js(w.header)}`);
     check(w.header.includes('changes: 1 file(s), +1/-1 lines'), `changes: ${js(w.header)}`);
     check(f.task(id).verdict && f.task(id).verdict.status === 'success', js(f.task(id).verdict));
   });
