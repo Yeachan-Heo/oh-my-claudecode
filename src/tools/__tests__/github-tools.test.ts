@@ -327,7 +327,10 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
   });
 
   it('uses gh default host for unqualified repositories when only an Enterprise login is configured', async () => {
-    writeFileSync(join(process.env.GH_CONFIG_DIR as string, 'hosts.yml'), 'ghe.example.com:\n  user: enterprise\n');
+    writeFileSync(
+      join(process.env.GH_CONFIG_DIR as string, 'hosts.yml'),
+      'ghe.example.com: # work\n  user: enterprise\n',
+    );
     process.env.GH_TOKEN = 'public-token-one';
     process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token-one';
     const unqualified = { kind: 'issue', number: 1, repo: 'a/b' } as const;

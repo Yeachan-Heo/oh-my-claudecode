@@ -113,14 +113,59 @@ async function activeGhToken(host: string): Promise<string | undefined> {
   }
 }
 
+/** The host key of a top-level YAML mapping line, with comments and quoted keys handled. */
+function yamlTopLevelKey(line: string): string | undefined {
+  if (!line || /^\s/.test(line) || line.startsWith('#') || line === '---' || line === '...') return undefined;
+  let key = '';
+  let index = 0;
+  const quote = line[0];
+  if (quote === '"' || quote === "'") {
+    index = 1;
+    let closed = false;
+    while (index < line.length) {
+      const ch = line[index];
+      if (quote === '"' && ch === '\\') {
+        key += line[index + 1] ?? '';
+        index += 2;
+        continue;
+      }
+      if (ch === quote) {
+        if (quote === "'" && line[index + 1] === "'") {
+          key += "'";
+          index += 2;
+          continue;
+        }
+        index += 1;
+        closed = true;
+        break;
+      }
+      key += ch;
+      index += 1;
+    }
+    if (!closed) return undefined;
+    while (line[index] === ' ' || line[index] === '\t') index += 1;
+    if (line[index] !== ':') return undefined;
+    index += 1;
+  } else {
+    const separator = line.search(/:(?:[ \t]|$)/);
+    if (separator <= 0) return undefined;
+    key = line.slice(0, separator).trimEnd();
+    index = separator + 1;
+  }
+  if (!key || key.startsWith('#')) return undefined;
+  const rest = line.slice(index).trim();
+  if (rest && !rest.startsWith('#')) return undefined;
+  return key;
+}
+
 /** The top-level host names configured in gh's hosts.yml, in file order. */
 function configuredHosts(): string[] {
   const hosts = readHostsFile();
   if (hosts === undefined) return [];
   const names: string[] = [];
   for (const line of hosts.split(/\r?\n/)) {
-    const match = /^(\S+):\s*$/.exec(line);
-    if (match) names.push(match[1].replace(/^['"]|['"]$/g, ''));
+    const key = yamlTopLevelKey(line);
+    if (key !== undefined) names.push(key);
   }
   return names;
 }
