@@ -108,6 +108,22 @@ describe('effect acceptance rule matching', () => {
   it('searches the string values nested in the input', () => {
     expect(findProtectedRule([release], 'Bash', { args: { steps: ['echo', 'gh release create v1'] } })).toBe(release);
   });
+
+  it('ignores non-string fields of the input', () => {
+    const star = { tool: 'Bash', match: '*', effect_kind: 'shell' };
+    expect(findProtectedRule([release], 'Bash', { command: 'gh release create v1', retries: 3, dryRun: false, note: null })).toBe(release);
+    expect(findProtectedRule([release], 'Bash', { retries: 3, dryRun: false, note: null })).toBeUndefined();
+    expect(findProtectedRule([star], 'Bash', { retries: 3, dryRun: false, note: null })).toBe(star);
+  });
+
+  it('treats a null, undefined or non-object input as empty text', () => {
+    const star = { tool: 'Bash', match: '*', effect_kind: 'shell' };
+    for (const input of [null, undefined, 42, false]) {
+      expect(findProtectedRule([release], 'Bash', input)).toBeUndefined();
+      expect(findProtectedRule([star], 'Bash', input)).toBe(star);
+      expect(findProtectedRule([star], 'Write', input)).toBeUndefined();
+    }
+  });
 });
 
 describe('effect acceptance rules file writes', () => {
