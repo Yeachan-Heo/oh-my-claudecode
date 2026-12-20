@@ -345,6 +345,21 @@ describe.skipIf(process.platform === 'win32')('worker binary attestation switch'
       .toThrow('worker_binary_attestation_failed:codex:file_writable_by_others');
   });
 
+  it('propagates a native filesystem error when the binary vanished before attestation', () => {
+    process.env.OMC_WORKER_BINARY_ATTEST = '1';
+    const { binary } = fixture();
+    rmSync(binary);
+    // Not a refusal: the attester could not read the path at all, so the platform error is the one to report.
+    let thrown: unknown;
+    try {
+      attestWorkerBinary('codex', binary);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as Error).message).toMatch(/ENOENT/);
+  });
+
   it('requires a stored attestation for a spawn when the switch is on', () => {
     process.env.OMC_WORKER_BINARY_ATTEST = '1';
     expect(() => assertWorkerBinaryAttested('codex', undefined))
