@@ -358,6 +358,21 @@ describe('Auto-Learner Module', () => {
       });
     });
 
+    it('getSuggestedSkills with a lower threshold also returns patterns below the default suggestion threshold', () => {
+      const pattern = recordPattern(
+        state,
+        'Build fails in src/app.ts when bundling',
+        'Update the output target in tsconfig to es2022 and rebuild cleanly',
+      );
+
+      expect(pattern).not.toBeNull();
+      expect(pattern!.confidence).toBeGreaterThanOrEqual(60);
+      expect(pattern!.confidence).toBeLessThan(70);
+
+      const suggestions = getSuggestedSkills(state, 60);
+      expect(suggestions.map((s) => s.id)).toContain(pattern!.id);
+    });
+
     it('higher threshold returns fewer suggestions', () => {
       // Add multiple patterns with varying quality
       const patterns = [
