@@ -36,9 +36,15 @@ const TOUCHED_ENV = [
   'OMC_GITHUB_CACHE_SOFT_TTL_SEC',
   'OMC_GITHUB_CACHE_HARD_TTL_SEC',
   'OMC_HOME',
+  'AppData',
+  'APPDATA',
   'FAKE_GH_LOG',
   'FAKE_GH_FAIL',
   'FAKE_GH_BODY_BYTES',
+  'FAKE_GH_TOKEN',
+  'FAKE_GH_AUTH_FAIL',
+  'FAKE_GH_ISSUE_BODY',
+  'FAKE_GH_ISSUE_DELAY_MS',
 ] as const;
 const savedEnv = new Map<string, string | undefined>(TOUCHED_ENV.map((name) => [name, process.env[name]]));
 
@@ -49,13 +55,19 @@ const args = process.argv.slice(2);
 fs.appendFileSync(process.env.FAKE_GH_LOG, JSON.stringify(args) + '\\n');
 const fail = (text) => { process.stderr.write(text + '\\n'); process.exit(1); };
 if (process.env.FAKE_GH_FAIL === '1' && args[0] !== 'repo') fail('gh: simulated failure');
-if (args[0] === 'repo' && args[1] === 'view') {
+if (args[0] === 'auth' && args[1] === 'token') {
+  if (process.env.FAKE_GH_AUTH_FAIL === '1') fail('gh: no active token');
+  process.stdout.write((process.env.FAKE_GH_TOKEN || 'keyring-token-one') + '\\n');
+} else if (args[0] === 'repo' && args[1] === 'view') {
   if (!fs.existsSync('repo.txt')) fail('gh: no default repository for this directory');
   process.stdout.write(fs.readFileSync('repo.txt', 'utf8'));
 } else if (args[0] === 'issue' && args[1] === 'view') {
   const size = Number(process.env.FAKE_GH_BODY_BYTES || 0);
-  const body = size > 0 ? 'x'.repeat(size) : 'issue body';
-  process.stdout.write('Issue ' + args[2] + '\\n' + body + '\\n' + (args.includes('--comments') ? 'issue comment\\n' : ''));
+  const body = process.env.FAKE_GH_ISSUE_BODY || (size > 0 ? 'x'.repeat(size) : 'issue body');
+  const output = 'Issue ' + args[2] + '\\n' + body + '\\n' + (args.includes('--comments') ? 'issue comment\\n' : '');
+  const delay = Number(process.env.FAKE_GH_ISSUE_DELAY_MS || 0);
+  if (delay > 0) setTimeout(() => process.stdout.write(output), delay);
+  else process.stdout.write(output);
 } else if (args[0] === 'pr' && args[1] === 'view') {
   process.stdout.write('PR ' + args[2] + '\\npr body\\n' + (args.includes('--comments') ? 'pr comment\\n' : ''));
 } else if (args[0] === 'pr' && args[1] === 'diff') {
@@ -122,8 +134,14 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
       'OMC_GITHUB_CACHE_SOFT_TTL_SEC',
       'OMC_GITHUB_CACHE_HARD_TTL_SEC',
       'OMC_HOME',
+      'AppData',
+      'APPDATA',
       'FAKE_GH_FAIL',
       'FAKE_GH_BODY_BYTES',
+      'FAKE_GH_TOKEN',
+      'FAKE_GH_AUTH_FAIL',
+      'FAKE_GH_ISSUE_BODY',
+      'FAKE_GH_ISSUE_DELAY_MS',
     ]) {
       delete process.env[name];
     }
@@ -256,6 +274,56 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     expect(callsOf('issue')).toHaveLength(2);
   });
 
+  it('calls gh again when the active keyring token changes while hosts.yml stays the same', async () => {
+    delete process.env.GH_TOKEN;
+    process.env.FAKE_GH_TOKEN = 'keyring-one';
+    await tool.handler(issue1);
+    expect(firstLine(await tool.handler(issue1))).toBe('Cached: 0s ago');
+    expect(callsOf('issue')).toHaveLength(1);
+    expect(callsOf('auth').every((args) => args.includes('--no-refresh'))).toBe(true);
+
+    process.env.FAKE_GH_TOKEN = 'keyring-two';
+    const second = await tool.handler(issue1);
+    expect(firstLine(second)).toBe('Fetched live');
+    expect(callsOf('issue')).toHaveLength(2);
+    for (const file of cachedFiles()) {
+      expect(readFileSync(join(cacheDir, file), 'utf8')).not.toContain('keyring');
+    }
+  });
+
+  it('disables the cache when the active token cannot be read', async () => {
+    delete process.env.GH_TOKEN;
+    process.env.FAKE_GH_AUTH_FAIL = '1';
+    const first = await tool.handler(issue1);
+    const second = await tool.handler(issue1);
+    expect(firstLine(first)).toBe('Cache disabled; fetched live');
+    expect(firstLine(second)).toBe('Cache disabled; fetched live');
+    expect(callsOf('issue')).toHaveLength(2);
+    expect(cachedFiles()).toEqual([]);
+  });
+
+  it('reads the gh hosts file from $AppData/GitHub CLI on Windows', async () => {
+    delete process.env.GH_TOKEN;
+    delete process.env.GH_CONFIG_DIR;
+    const appData = join(root, 'appdata');
+    const winGhConfig = join(appData, 'GitHub CLI');
+    mkdirSync(winGhConfig, { recursive: true });
+    writeFileSync(join(winGhConfig, 'hosts.yml'), 'github.com:\n  user: windows-tester\n');
+    process.env.AppData = appData;
+    process.env.FAKE_GH_TOKEN = 'win-keyring-token';
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      const first = await tool.handler(issue1);
+      const second = await tool.handler(issue1);
+      expect(firstLine(first)).toBe('Fetched live');
+      expect(firstLine(second)).toBe('Cached: 0s ago');
+      expect(callsOf('issue')).toHaveLength(1);
+    } finally {
+      if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform);
+    }
+  });
+
   it('fetches live every time and stores nothing without a credential source', async () => {
     delete process.env.GH_TOKEN;
     rmSync(join(process.env.GH_CONFIG_DIR as string, 'hosts.yml'));
@@ -304,6 +372,45 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     await tool.handler({ kind: 'pr', number: 2, repo: 'a/b' });
     expect(calls()).toHaveLength(3);
     expect(calls()[2]).toEqual(['pr', 'view', '2', '--repo', 'a/b']);
+  });
+
+  it('skips the inline review comment fetch with inlineComments false and keeps that view apart', async () => {
+    const withoutInline = await tool.handler({
+      kind: 'pr',
+      number: 2,
+      repo: 'a/b',
+      comments: true,
+      inlineComments: false,
+    });
+    expect(calls()).toEqual([['pr', 'view', '2', '--repo', 'a/b', '--comments']]);
+    expect(textOf(withoutInline)).not.toContain('Review comments:');
+
+    const withInline = await tool.handler({ kind: 'pr', number: 2, repo: 'a/b', comments: true });
+    expect(calls().slice(1)).toEqual([
+      ['pr', 'view', '2', '--repo', 'a/b', '--comments'],
+      ['api', 'repos/a/b/pulls/2/comments', '--paginate'],
+    ]);
+    expect(textOf(withInline)).toContain('f.ts:3 x: a][b');
+  });
+
+  it('does not let an older background refresh overwrite a newer explicit refresh', async () => {
+    await tool.handler(issue1);
+    vi.setSystemTime(T0 + 301_000);
+    process.env.FAKE_GH_ISSUE_BODY = 'background old';
+    process.env.FAKE_GH_ISSUE_DELAY_MS = '150';
+    const stale = await tool.handler(issue1);
+    expect(firstLine(stale)).toBe('Cached: 5m ago (refreshing in background)');
+    await vi.waitFor(() => expect(callsOf('issue')).toHaveLength(2));
+
+    process.env.FAKE_GH_ISSUE_BODY = 'explicit new';
+    process.env.FAKE_GH_ISSUE_DELAY_MS = '0';
+    const refreshed = await tool.handler({ ...issue1, refresh: true });
+    expect(textOf(refreshed)).toContain('explicit new');
+    await new Promise((resolve) => setTimeout(resolve, 350));
+
+    const after = await tool.handler(issue1);
+    expect(textOf(after)).toContain('explicit new');
+    expect(textOf(after)).not.toContain('background old');
   });
 
   it('asks for a pull request diff without colour', async () => {

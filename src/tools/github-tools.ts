@@ -35,6 +35,10 @@ const viewInput = z.object({
     .optional()
     .describe('owner/name; default: the repository of the working directory'),
   comments: z.boolean().optional().describe('Also the comments; for pr, the inline review comments too'),
+  inlineComments: z
+    .boolean()
+    .optional()
+    .describe('With comments on a pr, also fetch the inline review comments (default true)'),
   refresh: z.boolean().optional().describe('Skip the stored view and fetch it again'),
 });
 
@@ -113,7 +117,7 @@ function reviewCommentLines(pages: string): string[] {
     });
 }
 
-async function fetchGhView(kind: ViewKind, repo: string, number: number, comments: boolean): Promise<string> {
+async function fetchGhView(kind: ViewKind, repo: string, number: number, comments: boolean, inlineComments: boolean): Promise<string> {
   const n = String(number);
   const commentFlag = comments ? ['--comments'] : [];
   let text: string;
@@ -121,7 +125,7 @@ async function fetchGhView(kind: ViewKind, repo: string, number: number, comment
     text = await runGh(['issue', 'view', n, '--repo', repo, ...commentFlag]);
   } else if (kind === 'pr') {
     text = await runGh(['pr', 'view', n, '--repo', repo, ...commentFlag]);
-    if (comments) {
+    if (comments && inlineComments) {
       const lines = reviewCommentLines(await runGh(['api', `repos/${repo}/pulls/${n}/comments`, '--paginate']));
       if (lines.length > 0) text += `\n\nReview comments:\n${lines.join('\n')}`;
     }
@@ -137,7 +141,7 @@ async function githubView(args: unknown): Promise<ToolResult> {
     const issue = parsed.error.issues[0];
     return fail(`github_view: ${issue.path.join('.')}: ${issue.message}`);
   }
-  const { kind, number, comments = false, refresh = false } = parsed.data;
+  const { kind, number, comments = false, inlineComments = true, refresh = false } = parsed.data;
   let repo: string;
   try {
     repo = parsed.data.repo ?? (await resolveRepo());
@@ -150,8 +154,9 @@ async function githubView(args: unknown): Promise<ToolResult> {
       kind,
       number,
       comments,
+      inlineComments,
       refresh,
-      fetchView: () => fetchGhView(kind, repo, number, comments),
+      fetchView: () => fetchGhView(kind, repo, number, comments, inlineComments),
     });
     const framed = frameUntrusted(view.text, FRAME_META);
     return { content: [{ type: 'text', text: `${formatFreshnessNote(view.status, view.fetchedAt)}${framed}` }] };

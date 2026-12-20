@@ -6,12 +6,16 @@
  * freshness notes follow it. The store is JSON files, not SQLite, because the plugin may run without better-sqlite3.
  */
 
+import { execFile } from 'child_process';
 import { createHash } from 'crypto';
 import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
+import { promisify } from 'util';
 import { atomicWriteJsonSync } from './atomic-write.js';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
+
+const execFileAsync = promisify(execFile);
 
 export type ViewKind = 'issue' | 'pr' | 'pr-diff';
 export type ViewStatus = 'fresh' | 'stale' | 'miss' | 'disabled';
@@ -21,6 +25,8 @@ export interface ViewRequest {
   kind: ViewKind;
   number: number;
   comments: boolean;
+  /** Whether a pr with comments also fetches its inline review comments. Default true. */
+  inlineComments?: boolean;
   refresh: boolean;
   /** Fetches the view text from gh. Rejects when gh fails. */
   fetchView: () => Promise<string>;
@@ -40,12 +46,16 @@ interface StoredView {
 const DEFAULT_SOFT_TTL_SEC = 300;
 const DEFAULT_HARD_TTL_SEC = 7 * 24 * 60 * 60;
 const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
+const GH_TOKEN_TIMEOUT_MS = 5_000;
 const TOKEN_VARIABLES = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'] as const;
 const VIEW_FILE = /^[0-9a-f]{64}\.json$/;
 
 let lastSweepAt: number | undefined;
 // One background refresh per view file: a second stale read while it runs does not start another.
 const refreshing = new Map<string, Promise<void>>();
+// The newest fetch started for each view file: an older fetch never publishes over a newer one.
+const latestFetch = new Map<string, number>();
+let nextFetchSeq = 0;
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
@@ -71,6 +81,8 @@ function cacheDir(): string {
 function ghConfigDir(): string {
   if (process.env.GH_CONFIG_DIR) return process.env.GH_CONFIG_DIR;
   if (process.env.XDG_CONFIG_HOME) return join(process.env.XDG_CONFIG_HOME, 'gh');
+  const appData = process.env.AppData ?? process.env.APPDATA;
+  if (process.platform === 'win32' && appData) return join(appData, 'GitHub CLI');
   return join(homedir(), '.config', 'gh');
 }
 
@@ -83,17 +95,37 @@ function readHostsFile(): string | undefined {
 }
 
 /**
- * Fingerprint of the gh credentials in use, or undefined when there is none, and then nothing is stored. It hashes the
- * host, the token variables and the gh hosts file, so a stored view is handed out only to the same credentials. The gh
- * account is not asked: that call would cost a round trip on every read from memory.
+ * The token of the active gh account when no token environment variable is set. gh may keep the token in the system
+ * keyring, so the hosts file alone does not identify the credential: a replaced token must change the fingerprint.
  */
-export function credentialAuthKey(): string | undefined {
-  const parts = [`host:${process.env.GH_HOST || 'github.com'}`];
+async function activeGhToken(host: string): Promise<string | undefined> {
+  try {
+    const { stdout } = await execFileAsync('gh', ['auth', 'token', '--hostname', host, '--no-refresh'], {
+      timeout: GH_TOKEN_TIMEOUT_MS,
+      maxBuffer: 1024 * 1024,
+    });
+    const token = stdout.trim();
+    return token || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Fingerprint of the gh credentials in use, or undefined when there is none, and then nothing is stored. It hashes the
+ * host, the token variables, the active token from gh when the token is not in the environment, and the gh hosts file,
+ * so a stored view is handed out only to the same credentials. Without a token that can be included, reuse is disabled.
+ */
+export async function credentialAuthKey(): Promise<string | undefined> {
+  const host = process.env.GH_HOST || 'github.com';
+  const parts = [`host:${host}`];
   let found = false;
+  let hasTokenVariable = false;
   for (const name of TOKEN_VARIABLES) {
     const value = process.env[name];
     if (value) {
       found = true;
+      hasTokenVariable = true;
       parts.push(`${name}=${value}`);
     }
   }
@@ -103,12 +135,25 @@ export function credentialAuthKey(): string | undefined {
     parts.push(`hosts:${hosts}`);
   }
   if (!found) return undefined;
+  if (!hasTokenVariable) {
+    const token = await activeGhToken(host);
+    if (token === undefined) return undefined;
+    parts.push(`token:${token}`);
+  }
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
-/** The file that holds one view: a hash of `authKey|owner/name|kind|number|comments`. */
-export function viewFileName(authKey: string, repo: string, kind: ViewKind, number: number, comments: boolean): string {
-  return `${createHash('sha256').update(`${authKey}|${repo}|${kind}|${number}|${comments}`).digest('hex')}.json`;
+/** The file that holds one view: a hash of `authKey|owner/name|kind|number|comments|inlineComments`. */
+export function viewFileName(
+  authKey: string,
+  repo: string,
+  kind: ViewKind,
+  number: number,
+  comments: boolean,
+  inlineComments = true,
+): string {
+  const key = `${authKey}|${repo}|${kind}|${number}|${comments}|${comments ? inlineComments : false}`;
+  return `${createHash('sha256').update(key).digest('hex')}.json`;
 }
 
 function isStoredView(value: unknown): value is StoredView {
@@ -161,16 +206,35 @@ function sweepIfDue(dir: string, hardMs: number, now: number): void {
   }
 }
 
+function claimFetch(file: string): number {
+  const seq = ++nextFetchSeq;
+  latestFetch.set(file, seq);
+  return seq;
+}
+
+function releaseFetch(file: string, seq: number): void {
+  if (latestFetch.get(file) === seq) latestFetch.delete(file);
+}
+
+function publishIfLatest(dir: string, file: string, seq: number, text: string): boolean {
+  if (latestFetch.get(file) !== seq) return false;
+  writeStoredView(dir, file, { fetchedAt: Date.now(), text });
+  releaseFetch(file, seq);
+  return true;
+}
+
 function scheduleRefresh(dir: string, file: string, fetchView: () => Promise<string>): void {
   if (refreshing.has(file)) return;
+  const seq = claimFetch(file);
   const job = fetchView()
     .then((text) => {
-      writeStoredView(dir, file, { fetchedAt: Date.now(), text });
+      publishIfLatest(dir, file, seq, text);
     })
     .catch((error: unknown) => {
       console.error(`github_view: background refresh failed: ${message(error)}`);
     })
     .finally(() => {
+      releaseFetch(file, seq);
       refreshing.delete(file);
     });
   refreshing.set(file, job);
@@ -192,7 +256,7 @@ export function formatFreshnessNote(status: ViewStatus, fetchedAt: number, now: 
  * from memory when `refresh` is set. A failed fetch rejects, and nothing is stored.
  */
 export async function getGithubView(request: ViewRequest): Promise<ViewResult> {
-  const authKey = credentialAuthKey();
+  const authKey = await credentialAuthKey();
   if (authKey === undefined) {
     return { text: await request.fetchView(), status: 'disabled', fetchedAt: Date.now() };
   }
@@ -200,7 +264,8 @@ export async function getGithubView(request: ViewRequest): Promise<ViewResult> {
   const now = Date.now();
   const hardMs = hardTtlMs();
   sweepIfDue(dir, hardMs, now);
-  const file = viewFileName(authKey, request.repo, request.kind, request.number, request.comments);
+  const inlineComments = request.inlineComments ?? true;
+  const file = viewFileName(authKey, request.repo, request.kind, request.number, request.comments, inlineComments);
   if (!request.refresh) {
     const stored = readStoredView(dir, file);
     if (stored !== undefined && now - stored.fetchedAt <= hardMs) {
@@ -211,8 +276,15 @@ export async function getGithubView(request: ViewRequest): Promise<ViewResult> {
       return { text: stored.text, status: 'stale', fetchedAt: stored.fetchedAt };
     }
   }
-  const text = await request.fetchView();
+  const seq = claimFetch(file);
+  let text: string;
+  try {
+    text = await request.fetchView();
+  } catch (error) {
+    releaseFetch(file, seq);
+    throw error;
+  }
   const fetchedAt = Date.now();
-  writeStoredView(dir, file, { fetchedAt, text });
+  publishIfLatest(dir, file, seq, text);
   return { text, status: 'miss', fetchedAt };
 }
