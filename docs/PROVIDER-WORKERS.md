@@ -223,7 +223,7 @@ A task file that exists but is not valid JSON (an empty file included) or is val
 - Protocols: `anthropic_messages` (no `wireApi`), `openai_chat_completions` (`wireApi: chat-completions`), `openai_responses` (`wireApi: responses`). Gemini protocols are refused.
 - Models: `opus:ID,sonnet:ID,haiku:ID`, or one model for every tier, or several models with `--opus`, `--sonnet` and optionally `--haiku`.
 - `--target endpoints` writes an `openai-chat` profile to `endpoints.jsonc` (the endpoint registry); it takes only `openai_chat_completions` and `--key-slot`.
-- Addresses must be https and must resolve only to public addresses. The preview lists the fields it does not import (icon, source, account usage).
+- Addresses must be https. The import checks that the name resolves only to public addresses before it fetches; this is a best-effort pre-check, because the fetch resolves the name again and a DNS answer that changes between the two lookups is not caught. The preview lists the fields it does not import (icon, source, account usage).
 - Without a terminal and without `--yes` the command prints the preview and exits 3. On a terminal it asks first. Writing keeps the comments of the file and a `.bak` copy; a profile that does not load is rolled back.
 
 ## Exit codes
