@@ -47,8 +47,10 @@ const FLOW_TYPE = /^(flowchart|graph)\b/;
 // The flowchart asymmetric shape `A>text]`. It is a node definition only at the start of a statement or right after an arrow,
 // `&` or edge label, so `A[x>y]` and a decision label such as `B{is n>0?}` are not matched.
 const ASYMMETRIC = /(?:^\s*|(?:-\.->|-\.-|==>|-->|---|==|--|&)\s*(?:\|[^|\n]*\|\s*)?)[A-Za-z0-9_]+>[^\]\n]*\]/g;
-// A Key Files claim: a list item or table cell whose backticked path opens the line, as in the template
-// `- [`path`](link) - purpose`.
+// A Key Files claim is a list item or table cell in the `## Key Files` section whose backticked path opens the line, as in
+// the template `- [`path`](link) - purpose`.
+const KEY_FILES_HEADING = /^#{1,6}\s+Key Files\s*$/i;
+const ANY_HEADING = /^#{1,6}\s/;
 const KEY_FILE_PREFIX = /^\s*(?:[-*+]|\d+\.|\|)\s*\[?$/;
 const FLOW_ARROW = /-\.->|-\.-|==>|-->|---|==|--|&/g;
 
@@ -166,16 +168,19 @@ function isFileCitation(path) {
 }
 
 // Module pages are checked outside fenced code. A backticked path is repository-root-relative. It is checked when its first
-// segment is a directory of the repository, or when it is a Key Files claim with a source or doc extension, so a runtime path
-// such as `dist/index.js` in prose is not reported. A path in prose under an unknown directory is not checked.
+// segment is a directory of the repository, or when it is a Key Files claim with a source or doc extension, whatever its first
+// segment, so a runtime path such as `dist/index.js` in prose is not reported. A path in prose under an unknown directory is
+// not checked.
 function checkModulePage(ctx, file, lines, problems) {
   let fenced = false;
+  let inKeyFiles = false;
   lines.forEach((text, index) => {
     if (FENCE.test(text)) {
       fenced = !fenced;
       return;
     }
     if (fenced) return;
+    if (ANY_HEADING.test(text)) inKeyFiles = KEY_FILES_HEADING.test(text);
     const line = index + 1;
     for (const match of citations(text)) {
       if (!isFileCitation(match[1])) continue;
@@ -186,7 +191,7 @@ function checkModulePage(ctx, file, lines, problems) {
     for (const match of text.matchAll(BACKTICK)) {
       const token = match[1];
       if (!PATH_TOKEN.test(token) || resolveRepoFile(ctx.root, token) !== null) continue;
-      const keyFile = KEY_FILE_PREFIX.test(text.slice(0, match.index)) && SOURCE_EXT.test(token);
+      const keyFile = inKeyFiles && KEY_FILE_PREFIX.test(text.slice(0, match.index)) && SOURCE_EXT.test(token);
       if (keyFile || isDirectory(join(ctx.root, token.split('/')[0]))) {
         problems.push({ file, line, kind: 'path_missing' });
       }
