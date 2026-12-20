@@ -180,7 +180,7 @@ function parseSingleShellWord(text) {
     const match = part.exec(text);
     if (!match) return null;
     if (match[1] !== undefined) value += match[1];
-    else if (match[2] !== undefined) value += match[2].replace(/\\([$`"\\\n])/g, '$1');
+    else if (match[2] !== undefined) value += match[2];
     else if (match[3] !== undefined) value += match[3];
     else value += match[4];
     index = part.lastIndex;

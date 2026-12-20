@@ -15,6 +15,7 @@ describe('read budget preflight: a bare cat of a quoted path with a space', () =
     stateDir = join(cwd, '.state');
     writeFileSync(join(cwd, 'my file.txt'), `${Array.from({ length: 2000 }, (_, i) => `line ${i}`).join('\n')}\n`);
     writeFileSync(join(cwd, 'plain.txt'), `${Array.from({ length: 2000 }, (_, i) => `line ${i}`).join('\n')}\n`);
+    writeFileSync(join(cwd, 'my "file".txt'), `${Array.from({ length: 2000 }, (_, i) => `line ${i}`).join('\n')}\n`);
   });
 
   afterEach(() => {
@@ -46,5 +47,16 @@ describe('read budget preflight: a bare cat of a quoted path with a space', () =
 
   it('still blocks a double-quoted cat of a plain file name', () => {
     expect(evaluateBash('cat "plain.txt"')?.decision).toBe('block');
+  });
+
+  it('blocks a double-quoted cat whose file name holds escaped double quotes', () => {
+    expect(evaluateBash('cat "my \\"file\\".txt"')?.decision).toBe('block');
+  });
+
+  it('does not budget a bare cat with two words, an unclosed quote or a trailing backslash', () => {
+    expect(evaluateBash('cat my file.txt')?.decision ?? null).toBeNull();
+    expect(evaluateBash('cat "my file.txt" plain.txt')?.decision ?? null).toBeNull();
+    expect(evaluateBash('cat "my file.txt')?.decision ?? null).toBeNull();
+    expect(evaluateBash('cat plain.txt\\')?.decision ?? null).toBeNull();
   });
 });
