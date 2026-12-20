@@ -45,6 +45,7 @@ const TOUCHED_ENV = [
   'FAKE_GH_AUTH_FAIL',
   'FAKE_GH_ISSUE_BODY',
   'FAKE_GH_ISSUE_DELAY_MS',
+  'FAKE_GH_REPO_HOST',
 ] as const;
 const savedEnv = new Map<string, string | undefined>(TOUCHED_ENV.map((name) => [name, process.env[name]]));
 
@@ -56,11 +57,15 @@ fs.appendFileSync(process.env.FAKE_GH_LOG, JSON.stringify(args) + '\\n');
 const fail = (text) => { process.stderr.write(text + '\\n'); process.exit(1); };
 if (process.env.FAKE_GH_FAIL === '1' && args[0] !== 'repo') fail('gh: simulated failure');
 if (args[0] === 'auth' && args[1] === 'token') {
+  if (args.includes('--no-refresh')) fail('gh: unknown flag: --no-refresh');
+  if (args.length !== 4 || args[2] !== '--hostname') fail('gh: unexpected auth token arguments');
   if (process.env.FAKE_GH_AUTH_FAIL === '1') fail('gh: no active token');
   process.stdout.write((process.env.FAKE_GH_TOKEN || 'keyring-token-one') + '\\n');
 } else if (args[0] === 'repo' && args[1] === 'view') {
   if (!fs.existsSync('repo.txt')) fail('gh: no default repository for this directory');
-  process.stdout.write(fs.readFileSync('repo.txt', 'utf8'));
+  const nameWithOwner = fs.readFileSync('repo.txt', 'utf8').trim();
+  const host = process.env.FAKE_GH_REPO_HOST || 'github.com';
+  process.stdout.write(JSON.stringify({ nameWithOwner, url: 'https://' + host + '/' + nameWithOwner }) + '\\n');
 } else if (args[0] === 'issue' && args[1] === 'view') {
   const size = Number(process.env.FAKE_GH_BODY_BYTES || 0);
   const body = process.env.FAKE_GH_ISSUE_BODY || (size > 0 ? 'x'.repeat(size) : 'issue body');
@@ -142,6 +147,7 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
       'FAKE_GH_AUTH_FAIL',
       'FAKE_GH_ISSUE_BODY',
       'FAKE_GH_ISSUE_DELAY_MS',
+      'FAKE_GH_REPO_HOST',
     ]) {
       delete process.env[name];
     }
@@ -280,7 +286,10 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     await tool.handler(issue1);
     expect(firstLine(await tool.handler(issue1))).toBe('Cached: 0s ago');
     expect(callsOf('issue')).toHaveLength(1);
-    expect(callsOf('auth').every((args) => args.includes('--no-refresh'))).toBe(true);
+    expect(callsOf('auth')).toEqual([
+      ['auth', 'token', '--hostname', 'github.com'],
+      ['auth', 'token', '--hostname', 'github.com'],
+    ]);
 
     process.env.FAKE_GH_TOKEN = 'keyring-two';
     const second = await tool.handler(issue1);
@@ -469,6 +478,32 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     expect(firstLine(stale)).toBe('Cached: 5m ago (refreshing in background)');
     await vi.waitFor(() => expect(stderr).toHaveBeenCalledWith(expect.stringMatching(/background refresh/)));
     expect(callsOf('issue')).toHaveLength(2);
+  });
+
+  it('keeps the resolved enterprise host in gh calls and cache keys', async () => {
+    process.env.FAKE_GH_REPO_HOST = 'ghe.example.com';
+    const enterprise = join(root, 'enterprise');
+    mkdirSync(enterprise);
+    writeFileSync(join(enterprise, 'repo.txt'), 'e/r\n');
+    process.chdir(enterprise);
+    const enterprisePr = { kind: 'pr', number: 2, comments: true } as const;
+    const first = await tool.handler(enterprisePr);
+    expect(firstLine(first)).toBe('Fetched live');
+    expect(calls()).toEqual([
+      ['repo', 'view', '--json', 'nameWithOwner,url'],
+      ['pr', 'view', '2', '--repo', 'ghe.example.com/e/r', '--comments'],
+      ['api', 'repos/e/r/pulls/2/comments', '--paginate', '--hostname', 'ghe.example.com'],
+    ]);
+
+    process.env.FAKE_GH_REPO_HOST = 'github.com';
+    const github = join(root, 'github');
+    mkdirSync(github);
+    writeFileSync(join(github, 'repo.txt'), 'e/r\n');
+    process.chdir(github);
+    const second = await tool.handler(enterprisePr);
+    expect(firstLine(second)).toBe('Fetched live');
+    expect(calls()[5]).toEqual(['api', 'repos/e/r/pulls/2/comments', '--paginate']);
+    expect(cachedFiles()).toHaveLength(2);
   });
 
   it('skips the stored view when refresh is true and stores the new one', async () => {

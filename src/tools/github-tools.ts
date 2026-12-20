@@ -24,7 +24,8 @@ const RESULT_MAX_BYTES = 40 * 1024;
 const NOTE_RESERVE_BYTES = 128;
 const FRAME_META = { tool: 'github_view', source: 'github' };
 const VIEW_MAX_BYTES = RESULT_MAX_BYTES - NOTE_RESERVE_BYTES - Buffer.byteLength(frameUntrusted('', FRAME_META));
-const REPO_PATTERN = /^[\w.-]+\/[\w.-]+$/;
+// owner/name or host/owner/name (for example an enterprise host)
+const REPO_PATTERN = /^(?:[\w.-]+\/)?[\w.-]+\/[\w.-]+$/;
 
 const viewInput = z.object({
   kind: z.enum(['issue', 'pr', 'pr-diff']).describe('issue, pr (pull request) or pr-diff (pull request diff)'),
@@ -60,12 +61,33 @@ async function runGh(args: string[]): Promise<string> {
 // The repository of each working directory, resolved once per process.
 const resolvedRepos = new Map<string, string>();
 
+/** The host and owner/name of a `[HOST/]OWNER/REPO` value. */
+function splitRepo(repo: string): { host: string | undefined; nameWithOwner: string } {
+  const parts = repo.split('/');
+  return parts.length === 3
+    ? { host: parts[0], nameWithOwner: `${parts[1]}/${parts[2]}` }
+    : { host: undefined, nameWithOwner: repo };
+}
+
 async function resolveRepo(): Promise<string> {
   const cwd = process.cwd();
   const known = resolvedRepos.get(cwd);
   if (known !== undefined) return known;
-  const repo = (await runGh(['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'])).trim();
-  if (!REPO_PATTERN.test(repo)) throw new Error(`gh repo view returned "${repo}"`);
+  const output = await runGh(['repo', 'view', '--json', 'nameWithOwner,url']);
+  let nameWithOwner: unknown;
+  let url: unknown;
+  try {
+    ({ nameWithOwner, url } = JSON.parse(output) as { nameWithOwner?: unknown; url?: unknown });
+  } catch {
+    throw new Error(`gh repo view returned invalid JSON: ${output.trim()}`);
+  }
+  const name = typeof nameWithOwner === 'string' ? nameWithOwner.trim() : '';
+  const host = typeof url === 'string' ? new URL(url).hostname : '';
+  if (!REPO_PATTERN.test(name) || !/^[\w.-]+$/.test(host)) {
+    throw new Error(`gh repo view returned "${String(nameWithOwner)}" at "${String(url)}"`);
+  }
+  // A bare owner/name selects github.com in gh --repo, so keep the host of any other repository.
+  const repo = host === 'github.com' ? name : `${host}/${name}`;
   resolvedRepos.set(cwd, repo);
   return repo;
 }
@@ -126,7 +148,15 @@ async function fetchGhView(kind: ViewKind, repo: string, number: number, comment
   } else if (kind === 'pr') {
     text = await runGh(['pr', 'view', n, '--repo', repo, ...commentFlag]);
     if (comments && inlineComments) {
-      const lines = reviewCommentLines(await runGh(['api', `repos/${repo}/pulls/${n}/comments`, '--paginate']));
+      const { host, nameWithOwner } = splitRepo(repo);
+      const hostFlag = host ? ['--hostname', host] : [];
+      const pages = await runGh([
+        'api',
+        `repos/${nameWithOwner}/pulls/${n}/comments`,
+        '--paginate',
+        ...hostFlag,
+      ]);
+      const lines = reviewCommentLines(pages);
       if (lines.length > 0) text += `\n\nReview comments:\n${lines.join('\n')}`;
     }
   } else {

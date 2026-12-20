@@ -100,7 +100,7 @@ function readHostsFile(): string | undefined {
  */
 async function activeGhToken(host: string): Promise<string | undefined> {
   try {
-    const { stdout } = await execFileAsync('gh', ['auth', 'token', '--hostname', host, '--no-refresh'], {
+    const { stdout } = await execFileAsync('gh', ['auth', 'token', '--hostname', host], {
       timeout: GH_TOKEN_TIMEOUT_MS,
       maxBuffer: 1024 * 1024,
     });
