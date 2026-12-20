@@ -96,6 +96,15 @@ function findGitRootFs(directory) {
   }
 }
 
+// The top level git reports for a directory, or null when git cannot be spawned or says it is not a repository.
+function gitTopLevelBySpawn(directory) {
+  try {
+    return execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: directory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 function probeGitRoot(directory) {
   // The filesystem walk is the primary probe. The git spawn is a refinement
   // for exotic layouts only, and its failure must NEVER degrade the answer
@@ -104,11 +113,7 @@ function probeGitRoot(directory) {
   // consumer (guardrails, watchdog, session restore) at ~/.omc.
   const fsRoot = findGitRootFs(directory);
   if (!fsRoot) return null;
-  try {
-    return execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: directory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim() || fsRoot;
-  } catch {
-    return fsRoot;
-  }
+  return gitTopLevelBySpawn(directory) || fsRoot;
 }
 
 function isSafeWorkspaceRoot(workspaceRoot) {
@@ -129,11 +134,12 @@ function isSafeWorkspaceRoot(workspaceRoot) {
  * Resolve the .omc root directory, respecting OMC_STATE_DIR.
  *
  * @param {string} directory - Worktree root directory
+ * @param {boolean} [inlineOnly] - Skip the built resolver: it asks git, and without git it answers with the home directory
  * @returns {Promise<string>} Absolute path to the .omc root
  */
-export async function resolveOmcStateRoot(directory) {
+export async function resolveOmcStateRoot(directory, inlineOnly = false) {
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
-  if (pluginRoot) {
+  if (pluginRoot && !inlineOnly) {
     const distPath = join(pluginRoot, 'dist', 'lib', 'worktree-paths.js');
     if (existsSync(distPath)) {
       const { getOmcRoot } = await import(pathToFileURL(distPath).href);
@@ -189,7 +195,10 @@ export async function projectOmcRoot(directory) {
   if (!inWorkspace && !gitRoot) return join(directory, '.omc');
   // The resolver is called with the repository top level: from a subdirectory, the dist getOmcRoot would otherwise return
   // <subdirectory>/.omc, which splits the state tree.
-  return resolveOmcStateRoot(inWorkspace ? workspaceRoot : gitRoot);
+  const root = inWorkspace ? workspaceRoot : gitRoot;
+  // The built resolver finds a repository by running git. When git is not on PATH it sees none, and answers with the home
+  // directory for a repository the filesystem walk above found; the inline resolver works from that walk.
+  return resolveOmcStateRoot(root, !inWorkspace && gitTopLevelBySpawn(root) === null);
 }
 
 /**
