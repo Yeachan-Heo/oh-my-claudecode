@@ -174,6 +174,32 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('rg -t py foo src', { cwd: homeDir }))).toBe('allow');
   });
 
+  it('reads ag and ack search roots past option values', () => {
+    for (const command of [
+      'ag needle /',
+      'ag -G "*.ts" needle /',
+      'ag --ignore node_modules needle /',
+      'ack needle /',
+      'ack --ignore-dir node_modules needle /',
+      'ack --type-add foo:ext:ts needle /',
+    ]) {
+      expect(verdictOf(bash(command)), command).toBe('deny');
+    }
+    expect(verdictOf(bash('ag needle src'))).toBe('allow');
+    expect(verdictOf(bash('ack needle src'))).toBe('allow');
+    expect(verdictOf(bash('git log | ag needle', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('git log | ack needle', { cwd: homeDir }))).toBe('allow');
+  });
+
+  it('recognizes grep directory-action recursion options', () => {
+    expect(verdictOf(bash('grep --directories=recurse needle /'))).toBe('deny');
+    expect(verdictOf(bash('grep --directories recurse needle /'))).toBe('deny');
+    expect(verdictOf(bash('grep -d recurse needle /'))).toBe('deny');
+    expect(verdictOf(bash('grep -drecurse needle /'))).toBe('deny');
+    expect(verdictOf(bash('grep --directories skip needle /'))).toBe('allow');
+    expect(verdictOf(bash('grep -d recurse needle src'))).toBe('allow');
+  });
+
   it('judges a Glob by the directory its pattern reads when it has no path field', () => {
     expect(verdictOf(callTool('Glob', { pattern: `${projectDir}/**/*.ts` }, { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(callTool('Glob', { pattern: 'projekty/x/**/*.ts' }, { cwd: homeDir }))).toBe('allow');
@@ -186,10 +212,24 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('rg foo', { cwd: homeDir }))).toBe('deny');
   });
 
+  it('checks cwd when the pipe supplies patterns or --files lists files', () => {
+    expect(verdictOf(bash("printf 'needle\\n' | rg -f -", { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash("printf 'needle\\n' | rg --file=-", { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('ls | rg --files', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('printf x | rg -e needle', { cwd: homeDir }))).toBe('allow');
+  });
+
   it('allows a search limited to a shallow depth', () => {
     expect(verdictOf(bash('find / -maxdepth 1 -name x'))).toBe('allow');
     expect(verdictOf(bash('tree -L 1 ~'))).toBe('allow');
     expect(verdictOf(bash('find / -maxdepth 9 -name x'))).toBe('deny');
+  });
+
+  it('uses the effective (last) depth limit when options repeat', () => {
+    expect(verdictOf(bash('rg --max-depth 1 --max-depth 9 needle /'))).toBe('deny');
+    expect(verdictOf(bash('rg --max-depth 9 --max-depth 1 needle /'))).toBe('allow');
+    expect(verdictOf(bash('find / -maxdepth 1 -maxdepth 9 -name x'))).toBe('deny');
+    expect(verdictOf(bash('find / -maxdepth 9 -maxdepth 1 -name x'))).toBe('allow');
   });
 
   it("does not treat du's display depth as a traversal limit", () => {
@@ -209,6 +249,9 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
       expect(verdictOf(bash(`${name} --base-directory ${homeDir} needle`)), name).toBe('deny');
       expect(verdictOf(bash(`${name} --base-directory / needle etc`)), name).toBe('allow');
       expect(verdictOf(bash(`${name} --base-directory ${homeDir} --search-path projekty needle`)), name).toBe('allow');
+      expect(verdictOf(bash(`${name} --base-directory="$HOME" needle`)), name).toBe('deny');
+      expect(verdictOf(bash(`${name} --search-path="$HOME" needle`)), name).toBe('deny');
+      expect(verdictOf(bash(`${name} -C"$HOME" needle`)), name).toBe('deny');
       expect(verdictOf(bash(`${name} needle src`)), name).toBe('allow');
     }
   });
@@ -231,6 +274,21 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('cd / && echo $(find . -name x)'))).toBe('deny');
     expect(verdictOf(bash('cd / && cat <<EOF\n$(find .)\nEOF'))).toBe('deny');
     expect(verdictOf(bash(`cd ${projectDir} && echo "$(find . -name x)"`, { cwd: homeDir }))).toBe('allow');
+  });
+
+  it('does not leak a cd out of subshells or pipelines', () => {
+    expect(verdictOf(bash(`(cd ${projectDir}); find . -name x`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('(cd / && find . -name x)', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash(`cd ${projectDir} | cat; find . -name x`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`cd ${projectDir} && find . -name x`, { cwd: homeDir }))).toBe('allow');
+  });
+
+  it('applies env directory changes to the wrapped command only', () => {
+    expect(verdictOf(bash('env -C / find . -name x'))).toBe('deny');
+    expect(verdictOf(bash('env --chdir=/ find . -name x'))).toBe('deny');
+    expect(verdictOf(bash('env --chdir="$HOME" find . -name x'))).toBe('deny');
+    expect(verdictOf(bash(`env -C ${projectDir} find . -name x`, { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('env -C / true; find . -name x', { cwd: projectDir }))).toBe('allow');
   });
 
   it('reads the command of a shell -c string, of a control word and of a loop body', () => {
