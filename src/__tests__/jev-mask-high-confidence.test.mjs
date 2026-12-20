@@ -40,6 +40,14 @@ describe('maskHighConfidenceSecrets: shapes it masks', () => {
     expect(maskHighConfidenceSecrets('_AKIAIOSFODNN7EXAMPLE')).toBe('_AKIA***');
   });
 
+  it('masks the hf, npm, live key, gsk and xai shapes that follow an underscore', () => {
+    expect(maskHighConfidenceSecrets('x_hf_0123456789abcdef')).toBe('x_hf_***');
+    expect(maskHighConfidenceSecrets('x_npm_0123456789abcdef')).toBe('x_npm_***');
+    expect(maskHighConfidenceSecrets('a_sk_live_0123456789abcdef')).toBe('a_sk_live_***');
+    expect(maskHighConfidenceSecrets('a_gsk_abcdefghijklmnopqrst')).toBe('a_gsk_***');
+    expect(maskHighConfidenceSecrets('a_xai-abcdefghijklmnopqrst')).toBe('a_xai-***');
+  });
+
   it('masks Authorization and Cookie header values and bearer tokens', () => {
     expect(maskHighConfidenceSecrets('Authorization: Bearer abcdefghijklmnop')).toBe('Authorization: Bearer ***');
     expect(maskHighConfidenceSecrets('Cookie: session=abc123; other=1')).toBe('Cookie: ***');
