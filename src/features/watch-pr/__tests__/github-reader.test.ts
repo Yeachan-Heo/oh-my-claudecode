@@ -466,6 +466,25 @@ describe('live GitHub watch reader', () => {
     }
   });
 
+  it('bounds timeout settlement when descendants retain inherited pipes', async () => {
+    const { createGhProcessExecutor } = await import('../github-reader.js');
+    const dir = mkdtempSync(join(tmpdir(), 'omc-gh-desc-'));
+    try {
+      const wrapper = join(dir, 'wrapper.mjs');
+      writeFileSync(wrapper, [
+        'import { spawn } from "node:child_process";',
+        'spawn(process.execPath, ["-e", "setTimeout(() => {}, 2000)"], { stdio: "inherit" });',
+        'setInterval(() => {}, 1000);',
+      ].join('\n'));
+      const started = Date.now();
+      const result = await createGhProcessExecutor({ ghBinary: process.execPath, timeoutMs: 100, killGraceMs: 50 })([wrapper]);
+      expect(result).toMatchObject({ code: 124, stop: 'timeout' });
+      expect(Date.now() - started).toBeLessThan(1000);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('forwards the reader signal to an injected executor for pre-cancel and between-query cancel', async () => {
     const { executor, calls } = transport({
       view: () => view(7), checks: passingChecks,
