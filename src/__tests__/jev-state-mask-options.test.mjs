@@ -961,6 +961,41 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('records process-substitution scopes in skipped command bodies', () => {
+    for (const input of [
+      `echo \${x:-$(command < <(docker login --help >/dev/null) -p redis-cli -a ${SECRET})}`,
+      `bash -c 'echo \${x:-$(command < <(docker login --help >/dev/null) -p redis-cli -a ${SECRET})}'`,
+      `echo \${x:-$(command > >(docker login --help >/dev/null) -p redis-cli -a ${SECRET})}`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('removes continuations before checking conditional boundaries', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $([[ a == a ${slash}${newline}]]; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $([[ a == a ${slash}${newline}]]; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('consumes the time option terminator before its command', () => {
+    for (const input of [
+      `command $(time -- case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $(time -- case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+      `command $(time -p -- case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('truncates decoded ANSI-C heredoc delimiters at NUL', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $(cat <<$'EOF${slash}0junk'${newline}https://example.com/${newline}EOF${newline}) -U user:${SECRET}`,
+      `bash -c 'curl $(cat <<$'EOF${slash}0junk'${newline}https://example.com/${newline}EOF${newline}) -U user:${SECRET}'`,
+      `curl $(cat <<$'EOF${slash}x00junk'${newline}https://example.com/${newline}EOF${newline}) -U user:${SECRET}`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
   it.each([
     [`Authorization: Bearer ${SECRET}`, 'Authorization: Bearer ***'],
     [`authorization:bearer ${SECRET}`, 'authorization:bearer ***'],
