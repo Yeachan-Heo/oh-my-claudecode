@@ -231,7 +231,7 @@ describe('sweepTempCleanup', () => {
     mkdirSync(tmpRoot, { recursive: true });
     const outside = makeFile('test_user.py', join(root, 'work'));
     const inside = makeFile('test_inside.py', tmpRoot);
-    const row = (path: string) => ({
+    const row = (path: string): TempEntry => ({
       path: realpathSync(path),
       inode: lstatSync(path).ino,
       size: 1,
