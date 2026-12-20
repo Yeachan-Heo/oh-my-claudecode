@@ -12,7 +12,7 @@ The other fields are optional text: `location`, `command`, `actualOutput`, `expe
 ## Placement
 
 - `location` is `path:line` or `path:start-end`. Anything else has no line and goes to the summary as `no line`.
-- The line map comes from `gh pr diff <n> --patch`: a line can carry an inline comment when it is an added or a context line of a hunk, on the new side (`RIGHT`).
+- The line map comes from the combined diff of the pull request, `gh pr diff <n>`, the same diff GitHub places review comments on. `--patch` is not used: it returns one patch per commit, with hunk numbers relative to each commit's parent. A line can carry an inline comment when it is an added or a context line of a hunk, on the new side (`RIGHT`).
 - A finding inside the diff is an inline comment. A finding outside it goes to the review body with the reason `outside the diff`.
 - A range is an inline comment only when every line of it is in the diff; it is sent with `start_line` and `line`.
 - `REVIEW.md` at the repository root may list globs under `## Skip`, one per line, optional `- ` bullet and quotes. `*` crosses `/`, `?` is one character, `[abc]` is a class, and a trailing `/` covers a directory and everything under it. A finding on a skipped file is left out of the review.
@@ -43,4 +43,4 @@ If that call fails, the script says `write state unknown`. Whether GitHub applie
 ## Not verified
 
 - Atomicity of one review call with a `comments` array.
-- Behaviour of `gh pr diff --patch` for quoted or unusual file names: the line map reads the plain `+++ b/<path>` header.
+- Behaviour of `gh pr diff` for quoted or unusual file names: the line map reads the plain `+++ b/<path>` header.

@@ -284,7 +284,7 @@ export async function runInlineReview(argv, options = {}) {
     const repoArgs = args.repo === null ? [] : ['-R', args.repo];
     const repoPath = args.repo === null ? 'repos/{owner}/{repo}' : `repos/${args.repo}`;
     const head = JSON.parse(gh(['pr', 'view', args.pr, ...repoArgs, '--json', 'headRefOid']));
-    const lines = commentableLines(gh(['pr', 'diff', args.pr, '--patch', ...repoArgs]));
+    const lines = commentableLines(gh(['pr', 'diff', args.pr, ...repoArgs]));
     const patterns = skipPatterns(existsSync(join(cwd, 'REVIEW.md')) ? readFileSync(join(cwd, 'REVIEW.md'), 'utf8') : '');
     const known = markersIn([
       ...parseLines(gh(['api', `${repoPath}/pulls/${args.pr}/comments`, '--paginate', '--jq', '.[] | tojson'])),
