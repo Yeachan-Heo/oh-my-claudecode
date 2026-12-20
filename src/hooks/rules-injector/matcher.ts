@@ -7,7 +7,7 @@
  */
 
 import { createHash } from 'crypto';
-import { relative } from 'path';
+import { isAbsolute, relative } from 'path';
 import vm from 'vm';
 import type { ContentRule, RuleMetadata, MatchResult } from './types.js';
 
@@ -149,6 +149,9 @@ function matchingGlob(globs: string | string[], currentFilePath: string, project
 
   // Normalize path separators to forward slashes for matching
   const normalizedPath = relativePath.replace(/\\/g, '/');
+
+  // A file outside the project root is not matched by its globs: its relative path starts with `..` or is absolute.
+  if (projectRoot && (normalizedPath === '..' || normalizedPath.startsWith('../') || isAbsolute(relativePath))) return undefined;
 
   for (const pattern of patterns) {
     if (matchGlob(pattern, normalizedPath)) {
