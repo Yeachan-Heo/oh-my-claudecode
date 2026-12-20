@@ -168,7 +168,7 @@ function resolveExternalModel(
  */
 function claudeModelInput(spec: TeamRoleAssignmentSpec | undefined): string | undefined {
   const externalSpec = (spec?.provider ?? 'claude') !== 'claude';
-  return spec?.model;
+  return externalSpec && spec?.model && !isTier(spec.model) ? undefined : spec?.model;
 }
 
 /**
