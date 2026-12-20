@@ -1,0 +1,133 @@
+/**
+ * Wiki Merge
+ *
+ * Duplicate-page proposals for graph mode. This only lists likely duplicate pages with their evidence and
+ * changes nothing; merging is not part of this module.
+ */
+
+import { readGraphSchema } from './relations.js';
+import { readAllPages, resolveStoredLinks } from './storage.js';
+import type { WikiPage } from './types.js';
+
+/** Aliases up to this length may be matched as an acronym (e.g. SEU for Southeast University). */
+const MAX_ACRONYM_LENGTH = 6;
+
+export interface WikiMergeProposal {
+  a: string;
+  b: string;
+  evidence: string[];
+  confidence: 'high' | 'medium' | 'low';
+}
+
+/** List the duplicate-page candidates of a wiki root. Throws with the reason when it cannot run. */
+export function runWikiMerge(root: string): string {
+  if (!readGraphSchema(root)) {
+    throw new Error('graph mode off: set OMC_WIKI_GRAPH=1 and add a ## Relations section to .omc/wiki/SCHEMA.md');
+  }
+  const proposals = proposeMerges(root);
+  if (proposals.length === 0) return 'no merge candidates';
+  return proposals
+    .map(p => `${p.a} + ${p.b} | confidence: ${p.confidence} | ${p.evidence.join('; ')}`)
+    .join('\n');
+}
+
+/**
+ * Pairs of pages that share a tag and a name key (same name, an alias equal to a name,
+ * or a short alias that is a subsequence of a name), and that do not have disjoint neighbours.
+ */
+function proposeMerges(root: string): WikiMergeProposal[] {
+  const pages = readAllPages(root);
+  const byFilename = new Map(pages.map(p => [p.filename, p]));
+  const neighbours = new Map(pages.map(p => [p.filename, new Set<string>()]));
+  for (const page of pages) {
+    for (const target of linkedFilenames(page, byFilename)) {
+      if (target === page.filename) continue;
+      neighbours.get(page.filename)!.add(target);
+      neighbours.get(target)?.add(page.filename);
+    }
+  }
+  const proposals: WikiMergeProposal[] = [];
+
+  for (let i = 0; i < pages.length; i++) {
+    for (let j = i + 1; j < pages.length; j++) {
+      const a = pages[i];
+      const b = pages[j];
+      if (!a.frontmatter.tags.some(tag => b.frontmatter.tags.includes(tag))) continue;
+
+      const keys = nameKeys(a, b);
+      if (keys.evidence.length === 0) continue;
+
+      const na = neighbours.get(a.filename)!;
+      const nb = neighbours.get(b.filename)!;
+      // A link between the two candidates connects them as a shared neighbour does: a stub that links to the full page is a candidate.
+      const linked = na.has(b.filename);
+      const shared = [...na].filter(n => nb.has(n) && n !== a.filename && n !== b.filename).sort();
+      if (!linked && na.size > 0 && nb.size > 0 && shared.length === 0) continue;
+
+      const evidence = [...keys.evidence];
+      if (linked) evidence.push('the two pages link to each other');
+      if (shared.length > 0) evidence.push(`shared neighbours: ${shared.join(', ')}`);
+      const connected = linked || shared.length > 0;
+      const hasNeighbourInfo = na.size > 0 && nb.size > 0;
+      const confidence: WikiMergeProposal['confidence'] =
+        keys.exact && connected ? 'high'
+          : (keys.exact && !hasNeighbourInfo) || (!keys.exact && connected) ? 'medium'
+            : 'low';
+      proposals.push({ a: a.filename, b: b.filename, evidence, confidence });
+    }
+  }
+  return proposals;
+}
+
+/** Name evidence for a pair. `exact` is true for equal names or an alias equal to a name. */
+function nameKeys(a: WikiPage, b: WikiPage): { evidence: string[]; exact: boolean } {
+  const evidence: string[] = [];
+  let exact = false;
+  const nameA = normalizeName(a.frontmatter.title);
+  const nameB = normalizeName(b.frontmatter.title);
+  if (nameA && nameA === nameB) {
+    evidence.push(`same name "${a.frontmatter.title}"`);
+    exact = true;
+  }
+  for (const [x, y] of [[a, b], [b, a]] as const) {
+    const yNames = [normalizeName(y.frontmatter.title), ...(y.frontmatter.aliases ?? []).map(normalizeName)];
+    for (const alias of x.frontmatter.aliases ?? []) {
+      const key = normalizeName(alias);
+      if (!key) continue;
+      if (yNames.includes(key)) {
+        evidence.push(`alias ${alias} matches "${y.frontmatter.title}"`);
+        exact = true;
+      } else if (key.length >= 2 && key.length <= MAX_ACRONYM_LENGTH && isAcronymOf(key, normalizeName(y.frontmatter.title))) {
+        evidence.push(`alias ${alias} is a subsequence of "${y.frontmatter.title}"`);
+      }
+    }
+  }
+  return { evidence, exact };
+}
+
+/** The first letter matches and the alias letters appear in order in the name. */
+function isAcronymOf(alias: string, name: string): boolean {
+  if (!name || alias[0] !== name[0]) return false;
+  let position = 0;
+  for (const letter of alias) {
+    position = name.indexOf(letter, position);
+    if (position === -1) return false;
+    position += 1;
+  }
+  return true;
+}
+
+/**
+ * Name key: compatibility forms folded (NFKC) and case folded, with spaces and common separators dropped. Letters and digits
+ * of every script stay, and so do other symbols, so "C++" and "C#" are different names.
+ */
+function normalizeName(text: string): string {
+  return text.normalize('NFKC').toLowerCase().replace(/[\s\-_.,:;!?'"’()]+/gu, '');
+}
+
+/** Filenames of the pages a page links to: [[links]] and typed relations. Inbound links are added by the caller. */
+function linkedFilenames(page: WikiPage, byFilename: Map<string, WikiPage>): Set<string> {
+  const names = new Set<string>(resolveStoredLinks(page, filename => byFilename.get(filename)));
+  for (const relation of page.frontmatter.relations ?? []) names.add(relation.to);
+  return names;
+}
