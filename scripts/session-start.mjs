@@ -1908,6 +1908,17 @@ async function main() {
     try { data = JSON.parse(input); } catch {}
 
     const rawDirectory = data.cwd || data.directory || process.cwd();
+    // Opt-in delta delivery of the Stop context (OMC_CONTEXT_DELTA=1): a compact or clear starts a new epoch, so the next block is in full.
+    // The state root is the one the Stop hook resolves from the same cwd, and the bump runs before the no-workspace return below.
+    const deltaSessionId = data.session_id || data.sessionId || '';
+    if ((data.source === 'compact' || data.source === 'clear') && deltaSessionId && process.env.OMC_CONTEXT_DELTA === '1') {
+      try {
+        const { bumpContextEpoch } = await import(pathToFileURL(join(__dirname, 'lib', 'context-delivery.mjs')).href);
+        bumpContextEpoch({ stateRoot: await resolveOmcStateRoot(rawDirectory), session: deltaSessionId, source: data.source });
+      } catch {
+        // never breaks the hook
+      }
+    }
     const directory = validateCwd(rawDirectory);
     if (directory === null) {
       // No workspace here, but the registry update checks do not need one, so
@@ -1950,15 +1961,6 @@ async function main() {
     }
     const sessionId = data.session_id || data.sessionId || '';
     const omcRoot = await resolveOmcStateRoot(directory);
-    // Opt-in delta delivery of the Stop context (OMC_CONTEXT_DELTA=1): a compact or clear starts a new epoch, so the next block is in full.
-    if ((data.source === 'compact' || data.source === 'clear') && sessionId && process.env.OMC_CONTEXT_DELTA === '1') {
-      try {
-        const { bumpContextEpoch } = await import(pathToFileURL(join(__dirname, 'lib', 'context-delivery.mjs')).href);
-        bumpContextEpoch({ stateRoot: omcRoot, session: sessionId, source: data.source });
-      } catch {
-        // never breaks the hook
-      }
-    }
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
     startAutoMemoryInBackground(directory, sessionId);
