@@ -15,6 +15,25 @@ afterEach(async () => {
 });
 
 describe('LSP daemon idle shutdown', () => {
+  it('the daemon exits 30 minutes after startup when no client ever attaches', async () => {
+    const paths = pathsIn('idle-never-attached');
+    const onExit = vi.fn();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await serve(paths, [hoverTool()], onExit);
+    expect(fs.existsSync(paths.socketPath)).toBe(true);
+    expect(fs.existsSync(paths.pidPath)).toBe(true);
+
+    vi.advanceTimersByTime(LSP_DAEMON_IDLE_MS - 1);
+    expect(onExit).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+
+    await until(() => onExit.mock.calls.length === 1);
+    expect(fs.existsSync(paths.socketPath)).toBe(false);
+    expect(fs.existsSync(paths.pidPath)).toBe(false);
+    expect(onExit).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('the daemon exits 30 minutes after the last lease closes and removes its socket', async () => {
     const paths = pathsIn('idle-exit');
     const onExit = vi.fn();
