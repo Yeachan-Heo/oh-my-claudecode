@@ -57,6 +57,29 @@ describe('reward record guard (pre-tool-enforcer.mjs)', () => {
     expect(decisionOf(result)).toBe('deny');
   });
 
+  it('denies omc ultragoal reward apply when options sit between the words', () => {
+    const command = 'omc ultragoal --plan-id p1 reward apply --goal-id G001-x --preview-id abc';
+    expect(decisionOf(runHook({ tool_name: 'Bash', tool_input: { command } }))).toBe('deny');
+  });
+
+  it('denies a Bash write to decisions.jsonl by redirect, tee, sed -i or cp', () => {
+    const row = '{"decision_kind":"human_reward","goal_id":"G001-x","reward":1}';
+    for (const command of [
+      `echo '${row}' >> .omc/ultragoal/decisions.jsonl`,
+      `echo '${row}' | tee -a .omc/ultragoal/plans/p1/decisions.jsonl`,
+      `sed -i 's/G001/G002/' .omc/ultragoal/decisions.jsonl`,
+      `cp /tmp/row.jsonl .omc/ultragoal/decisions.jsonl`,
+    ]) {
+      expect(decisionOf(runHook({ tool_name: 'Bash', tool_input: { command } })), command).toBe('deny');
+    }
+  });
+
+  it('does not deny Bash reads of decisions.jsonl', () => {
+    for (const command of ['cat .omc/ultragoal/decisions.jsonl', 'grep human_reward .omc/ultragoal/decisions.jsonl']) {
+      expect(decisionOf(runHook({ tool_name: 'Bash', tool_input: { command } })), command).not.toBe('deny');
+    }
+  });
+
   it('does not deny the preview, the status or other ultragoal commands', () => {
     for (const command of ['omc ultragoal reward preview --goal-id G001-x --reward 4', 'omc ultragoal status', 'omc ultragoal checkpoint --goal-id G001-x']) {
       expect(decisionOf(runHook({ tool_name: 'Bash', tool_input: { command } })), command).not.toBe('deny');
