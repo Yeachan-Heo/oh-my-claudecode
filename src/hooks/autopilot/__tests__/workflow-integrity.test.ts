@@ -546,4 +546,76 @@ describe("workflow descriptor integrity enforcement (#3487)", () => {
     expect(refreshNamedWorkflowBoundaryForCommit(prepared!)).toBe(false);
     expect(readAutopilotState(testDir, sessionId)).toEqual(unadvanced);
   });
+
+  it("advances a named workflow past a pre-activation transcript record over the JSONL cap", () => {
+    const sessionId = "named-oversized-prefix-session";
+    const base = initAutopilot(testDir, "ship the release", sessionId)!;
+    const descriptor = createWorkflowDescriptor("release-flow", {
+      version: 1,
+      stages: ["ralplan", "execution"],
+    })!;
+    const transcriptRoot = join(testDir, "claude-config", "projects");
+    const transcriptPath = join(transcriptRoot, `${sessionId}.jsonl`);
+    const prefix = `${JSON.stringify({
+      sessionId,
+      type: "user",
+      message: { role: "user", content: "x".repeat(8 * 1024 * 1024 + 1024) },
+    })}\n`;
+    writeFileSync(transcriptPath, prefix);
+    const byteOffset = Buffer.byteLength(prefix);
+    const stat = statSync(transcriptPath);
+    const signal = JSON.stringify({
+      sessionId,
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "Signal: PIPELINE_RALPLAN_COMPLETE" }],
+      },
+    });
+    writeAutopilotState(
+      testDir,
+      {
+        ...base,
+        phase: "ralplan",
+        prompt: "ship the release",
+        workflow: descriptor,
+        workflowRunId: "22222222-2222-4222-8222-222222222222",
+        pipelineTracking: {
+          stages: [
+            {
+              id: "ralplan",
+              status: "active",
+              iterations: 0,
+              startedAt: new Date().toISOString(),
+            },
+            { id: "execution", status: "pending", iterations: 0 },
+          ],
+          currentStageIndex: 0,
+          trackingRevision: 0,
+          activationBoundary: {
+            transcriptPath,
+            transcriptRoot,
+            transcriptBasename: `${sessionId}.jsonl`,
+            sessionId,
+            byteOffset,
+            fileIdentity: {
+              device: stat.dev,
+              inode: stat.ino,
+              size: byteOffset,
+              mtimeNs: "0",
+              ctimeNs: "0",
+              contentSha256: createHash("sha256").update(prefix).digest("hex"),
+            },
+          },
+          completionObservations: [],
+        },
+      },
+      sessionId,
+    );
+    writeFileSync(transcriptPath, `${prefix}${signal}\n`);
+    const unadvanced = readAutopilotState(testDir, sessionId)!;
+
+    const prepared = prepareNamedWorkflowAdvance(unadvanced, sessionId);
+    expect(prepared).not.toBeNull();
+  });
 });
