@@ -80,4 +80,21 @@ describe('getAggregatedStats with a bad history file', () => {
     expect(stats.totalInvocations).toBe(2);
     expect(stats.topSkills[0]?.count).toBe(2);
   });
+
+  it('skips a file with a null or non-object invocation record instead of zeroing the stats', () => {
+    writeFileSync(
+      join(historyDir, 'good-session.json'),
+      JSON.stringify({ sessionId: 'good-session', config: {}, invocations: [INVOCATION, INVOCATION] }),
+    );
+    writeFileSync(
+      join(historyDir, 'null-record.json'),
+      JSON.stringify({ sessionId: 'null-record', config: {}, invocations: [null] }),
+    );
+
+    const stats = getAggregatedStats();
+
+    expect(stats.totalSessions).toBe(1);
+    expect(stats.totalInvocations).toBe(2);
+    expect(stats.topSkills[0]?.count).toBe(2);
+  });
 });
