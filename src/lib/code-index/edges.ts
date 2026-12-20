@@ -308,6 +308,11 @@ export function historyOf(root: string, db: Database, name: string): GraphAnswer
 }> {
   const def = defsNamed(db, name)[0];
   if (def === undefined) throw new Error(`No definition named ${name} in the index`);
+  // git log -L reads the committed file, but the lines come from the working tree: with uncommitted edits they can point elsewhere.
+  const pending = execFileSync('git', ['-C', root, 'status', '--porcelain', '--', def.path], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] });
+  if (pending.trim() !== '') {
+    throw new Error(`${def.path} has uncommitted edits or is untracked: code_history follows the committed lines, so commit the file first`);
+  }
   let output: string;
   try {
     // The lines of the index, not a funcname regex: git cannot match an indented method or a name inside another one.

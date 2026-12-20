@@ -965,6 +965,13 @@ function disableOmcPreCheck(targetPath, env = process.env) {
   return 0;
 }
 
+// code-pointers.mjs does nothing unless one of its two switches is on, so with both off run.cjs exits without starting it.
+// Returns 0 to exit without starting the hook, or null to run it.
+function codePointersPreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'code-pointers.mjs') return null;
+  return env.OMC_CODE_POINTERS === '1' || env.OMC_CODE_POINTERS_AGENTS === '1' ? null : 0;
+}
+
 async function runWorker(targetPath, manifestHook, timeoutMs) {
   let worker;
   let terminal = false;
@@ -1100,7 +1107,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || codePointersPreCheck(target) === 0) {
     process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
@@ -1167,6 +1174,7 @@ module.exports = {
   resolveGenericChildCommand,
   resolveGenericChildStdio,
   disableOmcPreCheck,
+  codePointersPreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,

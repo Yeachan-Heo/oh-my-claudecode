@@ -80,6 +80,9 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   const targetPath = scriptArg.replace(PLUGIN_ROOT_VAR, REPO_ROOT);
   if (!existsSync(targetPath)) throw new Error(`hook target is missing: ${targetPath}`);
 
+  // Switched off: run.cjs exits before it starts the script, so only its own process is counted.
+  if (runner.codePointersPreCheck(targetPath, {}) === 0) return 1;
+
   const resolution: Resolution = { targetPath, trustedPluginRoot: REPO_ROOT };
   if (runner.resolveWorkerTarget(resolution, extraArgs)) return 1;
   if (runner.resolveTrustedSessionEndTarget(resolution, extraArgs)) return 1;
