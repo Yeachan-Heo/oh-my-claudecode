@@ -171,8 +171,8 @@ export interface ExplicitWorkflowSlashInvocation {
  * Parse an explicit workflow slash invocation at the start of a prompt.
  *
  * Recognizes `/<skill>`, `/omc:<skill>`, and `/oh-my-claudecode:<skill>` for
- * the canonical workflow skill list. Code fences and inline backticks are
- * stripped first so quoted commands do not match. The trailing lookahead
+ * the canonical workflow skill list. The slash must open the raw prompt, so a
+ * leading code fence or inline backtick span does not move it to the start. The trailing lookahead
  * (whitespace, end-of-text, or punctuation) prevents file paths like
  * `/ralph-logs/foo.txt` from matching `/ralph`.
  *
@@ -182,11 +182,10 @@ export function parseExplicitWorkflowSlashInvocation(
   promptText: string,
 ): ExplicitWorkflowSlashInvocation | null {
   if (typeof promptText !== 'string' || promptText.length === 0) return null;
-  const stripped = removeCodeBlocks(promptText);
-  const match = WORKFLOW_SLASH_PATTERN.exec(stripped);
+  const match = WORKFLOW_SLASH_PATTERN.exec(promptText);
   if (!match) return null;
   const skill = match[1].toLowerCase() as CanonicalWorkflowSlashSkill;
-  const args = stripped.slice(match[0].length).trim();
+  const args = removeCodeBlocks(promptText.slice(match[0].length)).trim();
   return { skill, args, raw: match[0] };
 }
 
@@ -208,7 +207,13 @@ export function removeCodeBlocks(text: string): string {
 const PASTED_MAGIC_KEYWORD_HEADER_PATTERN =
   /^\s*\[MAGIC KEYWORDS?(?: DETECTED)?:.*$/i;
 const ROLE_BOUNDARY_PATTERN =
-  /^<\s*(?:\/\s*)?(system|human|assistant|user|tool_use|tool_result)\b[^>]*>/i;
+  /^<\s*(?:\/\s*)?(system|human|assistant|user|tool_use|tool_result)(?=[\s/>])[^>]*>/i;
+// An opening role tag starts a block only when it is not self-closing and its closing tag is not on the same line.
+function opensRoleBlock(trimmed: string): boolean {
+  if (/^<\s*\//.test(trimmed) || /\/\s*>$/.test(trimmed)) return false;
+  const role = ROLE_BOUNDARY_PATTERN.exec(trimmed)?.[1] ?? '';
+  return !new RegExp(`</\\s*${role}\\s*>`, 'i').test(trimmed);
+}
 const SKILL_TRANSCRIPT_LINE_PATTERN =
   /^\s*Skill:\s+oh-my-(?:claudecode|codex):/i;
 const USER_REQUEST_LINE_PATTERN = /^\s*User request(?:\s*\([^)]*\))?:\s*$/i;
@@ -244,7 +249,7 @@ function stripPastedCommandPayloads(text: string): string {
 
     if (insideMagicKeywordBlock) {
       if (ROLE_BOUNDARY_PATTERN.test(trimmed)) {
-        insideRoleBlock = !/^<\s*\//.test(trimmed);
+        insideRoleBlock = opensRoleBlock(trimmed);
         insideMagicKeywordBlock = false;
         magicBlockSawUserRequest = false;
         magicBlockSawRequestPayload = false;
@@ -283,7 +288,7 @@ function stripPastedCommandPayloads(text: string): string {
     }
 
     if (ROLE_BOUNDARY_PATTERN.test(trimmed)) {
-      insideRoleBlock = !/^<\s*\//.test(trimmed);
+      insideRoleBlock = opensRoleBlock(trimmed);
       continue;
     }
 
@@ -313,7 +318,8 @@ function stripPastedCommandPayloads(text: string): string {
     }
 
     if (insideDiffBlock) {
-      if (GIT_DIFF_CONTINUATION_PATTERNS.some((pattern) => pattern.test(trimmed))) {
+      // Diff context lines start with a space, so the untrimmed line is tested as well.
+      if (GIT_DIFF_CONTINUATION_PATTERNS.some((pattern) => pattern.test(trimmed) || pattern.test(line))) {
         continue;
       }
       insideDiffBlock = false;
@@ -1016,7 +1022,7 @@ function hasExplicitAutopilotInvocationContext(
       // parenStart is the index within sentenceText (which starts at lineStart).
       const keywordStartInSentence = position - lineStart;
       const keywordEndInSentence = keywordStartInSentence + keywordLength;
-      const keywordInsideParens = keywordStartInSentence > parenStart && keywordEndInSentence < sentenceText.length - 1;
+      const keywordInsideParens = keywordStartInSentence > parenStart && keywordEndInSentence <= sentenceText.length - 1;
       
       if (keywordInsideParens) {
         // Preserve polite-request exemptions: AUTOPILOT_REQUEST_START already exempts "can/could/would/will you"
@@ -1176,8 +1182,8 @@ export function detectKeywordsWithType(
   // The general sanitizer strips bare `/word` tokens as file paths, so bare
   // commands like `/ralph fix auth` would otherwise never match. This must be
   // robust to surrounding whitespace, namespace prefixes (`/omc:`,
-  // `/oh-my-claudecode:`), and code-fence/backtick wrapping (handled inside
-  // the parser via removeCodeBlocks).
+  // `/oh-my-claudecode:`). A code fence or backtick before the slash is not an
+  // invocation, so the parser matches the raw prompt.
   const explicitSlash = parseExplicitWorkflowSlashInvocation(text);
   const explicitSlashType = explicitSlash
     ? SLASH_SKILL_TO_KEYWORD_TYPE[explicitSlash.skill]
