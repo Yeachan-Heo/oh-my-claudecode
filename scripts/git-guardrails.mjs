@@ -49,6 +49,10 @@ const LABELS = {
 // Text beyond it is refused, not parsed.
 const MAX_SHELL_TEXT = 2_000_000;
 const MAX_SHELL_TEXTS = 150_000;
+let activeBudget = null;
+function freshBudget() {
+  return { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS };
+}
 // A shell text that exceeds MAX_SHELL_TEXT: refused rather than allocated unboundedly.
 const OVERSIZED = '\u0003';
 const OVERSIZED_LABEL = 'shell text too large to inspect';
@@ -735,7 +739,7 @@ function shellCommand(tokens) {
   const command = commandStart(tokens);
   if (!command) return null;
   const texts = command.text === undefined ? [] : [command.text];
-  const budget = { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS };
+  const budget = activeBudget ?? freshBudget();
   if (SHELL_NAMES.has(command.executable)) {
     const spec = SHELL_OPTIONS.get(command.executable) ?? POSIX_SHELL_OPTIONS;
     const readings = spec.readings.map((nextValue) => readShellOptions(command, tokens, spec, nextValue, budget));
@@ -750,7 +754,7 @@ function shellCommand(tokens) {
 // Reads the options of a shell command from the words after its name: the script (the value of -c or --command), the text fish runs first (the value
 // of -C or --init-command), and the values of the options that are skipped. nextValue: a value letter takes the next word even when more letters follow
 // in its word (-oc pipefail); otherwise it takes the rest of its word, or the next word when the rest is empty. Returns the texts it found and whether a script decided them.
-function readShellOptions(command, tokens, spec, nextValue, budget = { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS }) {
+function readShellOptions(command, tokens, spec, nextValue, budget = activeBudget ?? freshBudget()) {
   const texts = [];
   let scripted = false; // the script has decided the text, or an undecoded word may stand for it
   let afterScript = false; // the words are the options after a -c, so the first word that is no option is the script (bash -c -- 'git push')
@@ -1002,31 +1006,38 @@ function appendAll(target, source) {
 // targetUncertain is true when dir may not be the directory git acts on: a nested shell text, a label the guard cannot read, or a directory
 // that is an expansion or an empty word. The label is what the guard reports; the directory is what the snapshot of the worktree reads.
 function destructiveCommandLabel(command, cwd) {
-  const commands = shellCommands(command);
-  const topLevel = commands.length;
-  // A cd or pushd before the destructive command moves the directory of the commands after it. Parentheses and pipes run a command in a
-  // subshell, which this reading does not follow: a cd in such a text makes the directory uncertain.
-  const grouped = /[()|]/.test(command);
-  let location = { dir: cwd, uncertain: false };
-  let oversized = false;
-  for (let index = 0; index < commands.length; index += 1) {
-    const tokens = commands[index];
-    const nestedCommand = shellCommand(tokens);
-    if (nestedCommand !== null) {
-      if (nestedCommand.includes(OVERSIZED)) oversized = true;
-      else appendAll(commands, shellCommands(nestedCommand));
+  const previousBudget = activeBudget;
+  activeBudget = freshBudget();
+  try {
+    const commands = shellCommands(command);
+    const topLevel = commands.length;
+    // A cd or pushd before the destructive command moves the directory of the commands after it. Parentheses and pipes run a command in a
+    // subshell, which this reading does not follow: a cd in such a text makes the directory uncertain.
+    const grouped = /[()|]/.test(command);
+    let location = { dir: cwd, uncertain: false };
+    let oversized = false;
+    for (let index = 0; index < commands.length; index += 1) {
+      const tokens = commands[index];
+      const nestedCommand = shellCommand(tokens);
+      if (nestedCommand !== null) {
+        if (nestedCommand.includes(OVERSIZED)) oversized = true;
+        else appendAll(commands, shellCommands(nestedCommand));
+      }
+      const label = destructiveLabel(tokens);
+      if (label) {
+        return index < topLevel
+          ? destructiveTarget(label, tokens, location)
+          : { label, dir: location.dir, gitArgs: gitTarget(tokens)?.args ?? null, targetUncertain: true };
+      }
+      if (index < topLevel) location = moveLocation(location, tokens, grouped);
     }
-    const label = destructiveLabel(tokens);
-    if (label) {
-      return index < topLevel
-        ? destructiveTarget(label, tokens, location)
-        : { label, dir: location.dir, gitArgs: gitTarget(tokens)?.args ?? null, targetUncertain: true };
-    }
-    if (index < topLevel) location = moveLocation(location, tokens, grouped);
+    if (oversized) return { label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true };
+    activeBudget = freshBudget();
+    const label = parsedDestructiveLabel(command);
+    return label ? { label, dir: cwd, gitArgs: null, targetUncertain: true } : null;
+  } finally {
+    activeBudget = previousBudget;
   }
-  const label = parsedDestructiveLabel(command);
-  if (label) return { label, dir: cwd, gitArgs: null, targetUncertain: true };
-  return oversized ? { label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true } : null;
 }
 
 // A path that is read as written: no expansion, no home, no glob, not empty, and not an option of cd (cd -P, cd -).

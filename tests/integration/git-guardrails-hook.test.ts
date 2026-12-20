@@ -962,6 +962,13 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).toContain('blocked "');
   });
 
+  it('shares the expansion budget across the entire command', async () => {
+    const command = `${`bash -c '-${'c;'.repeat(1400)}' || :; `.repeat(12)}g$'it' push -f`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "');
+  });
+
   // A single quote is data in $[...], $((...)) and ((...)): bash expands the substitution between two quotes there. The unquoted
   // here-document bodies below are expanded, so their substitutions run.
   it.each([
