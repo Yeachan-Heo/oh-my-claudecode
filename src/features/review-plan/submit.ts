@@ -9,7 +9,8 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { readStoredReview, type ReviewVerdict } from '../../tools/review-findings-tools.js';
 
@@ -17,6 +18,7 @@ const SHA_PATTERN = /^[0-9a-f]{40,64}$/;
 const REVIEWS_PAGE_SIZE = 100;
 const LEDGER_AT_END = /<!-- omc-review-ledger (\{[^\n]*\}) -->$/;
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const DRY_RUN_PREVIEW_LINES = 10;
 
 export type ReviewEvent = 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT';
 
@@ -48,6 +50,8 @@ export interface SubmitOptions {
   artifactFile: string;
   /** Absolute path of the plan written by `omc review plan --out`. */
   planFile: string;
+  /** Project directory: the Markdown report must lie under it. Defaults to the working directory. */
+  cwd?: string;
   /** Review round of this submission; a stale review is dismissed only when its round is below this one. */
   round: number;
   dryRun: boolean;
@@ -66,6 +70,8 @@ export interface SubmitResult {
   staleReviewDismissalFailures: number;
   /** Review ids that a full submission would dismiss. Filled only in dry-run. */
   plannedDismissals: number[];
+  /** First lines of the review body that a full submission would post. Filled only in dry-run. */
+  bodyPreview?: string[];
 }
 
 /** A refusal or a failed call. The message carries no token and no review body. */
@@ -153,9 +159,22 @@ function readPlan(file: string): z.infer<typeof planSchema> {
   return result.data;
 }
 
-function readReport(reportPath: string | undefined): string {
+/** The path as the disk resolves it, so a symlink cannot lead a report out of the project. */
+function realPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+function readReport(reportPath: string | undefined, cwd: string): string {
   if (reportPath === undefined) {
     throw new SubmitError('the review has no Markdown report: attach one with omc review save-artifact first');
+  }
+  const inside = relative(realPath(cwd), realPath(reportPath));
+  if (inside === '' || isAbsolute(inside) || inside === '..' || inside.startsWith(`..${sep}`)) {
+    throw new SubmitError(`${reportPath}: the report must lie under the project directory ${cwd}`);
   }
   try {
     return readFileSync(reportPath, 'utf8').trimEnd();
@@ -292,7 +311,7 @@ export function submitReview(options: SubmitOptions): SubmitResult {
   const warn = options.warn ?? ((message: string) => console.error(message));
   const saved = readStoredReview(options.artifactFile);
   const event = EVENT_BY_VERDICT[saved.verdict];
-  const report = readReport(saved.reportPath);
+  const report = readReport(saved.reportPath, options.cwd ?? process.cwd());
   const plan = readPlan(options.planFile);
   const pullPath = `repos/${options.repo}/pulls/${options.pr}`;
   const headSha = ghJson(gh, ['api', pullPath], pullSchema).head.sha;
@@ -337,5 +356,6 @@ export function submitReview(options: SubmitOptions): SubmitResult {
     staleReviewsDismissed: options.dryRun ? 0 : stale.ids.length,
     staleReviewDismissalFailures: stale.failures,
     plannedDismissals: options.dryRun ? stale.ids : [],
+    ...(options.dryRun ? { bodyPreview: report.split('\n').slice(0, DRY_RUN_PREVIEW_LINES) } : {}),
   };
 }

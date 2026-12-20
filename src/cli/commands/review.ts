@@ -5,7 +5,8 @@
  *   plan [--base REF] [--max-units N] [--json] [--out FILE] splits the change into review units (read-only, reads git)
  *   submit <pr> --repo o/r --artifact <review-id|file> --plan <file> [--round N] [--dry-run] publishes the saved review
  *                                                    (needs OMC_ENABLE_REVIEW_SUBMIT=1) and dismisses superseded reviews
- * Exit code 0 when done; 1 when the review or the report cannot be used, or the usage is wrong.
+ * Exit code 0 when done; 1 when the review or the report cannot be used, or the usage is wrong; 2 when submit posted the
+ * review but could not dismiss a superseded one.
  */
 
 import { lstatSync } from 'node:fs';
@@ -42,7 +43,8 @@ Usage:
                                                   the plan must be for the pull request head with no uncovered file
 
 A review id is the id of the session that saved it. A file is a path to a review JSON file.
-Exit code: 0 on success, 1 when the review or the report cannot be used.`;
+Exit code: 0 on success, 1 when the review or the report cannot be used, 2 when submit posted the review but a superseded
+review was not dismissed.`;
 
 class ReviewCommandError extends Error {}
 
@@ -151,8 +153,10 @@ function submitCommand(args: string[], cwd: string): void {
     planFile: resolve(cwd, plan),
     round,
     dryRun,
+    cwd,
   });
   console.log(JSON.stringify(result, null, 2));
+  if (result.staleReviewDismissalFailures > 0) process.exitCode = 2;
 }
 
 function planCommand(args: string[], cwd: string): void {
