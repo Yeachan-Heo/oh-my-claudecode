@@ -1470,10 +1470,12 @@ async function main() {
           sessionId,
           agentId: data.agent_id || data.agentId || '',
           stateDir: join(await resolveOmcStateRoot(directory), 'state'),
+          transcriptPath: data.transcript_path || data.transcriptPath || '',
         });
         if (contentSession) contentRules = postToolContentDecision(contentSession, { toolName, toolInput, toolResponseTexts: toolResponseTexts(rawResponse) });
       } catch { /* the content rules are skipped for this call */ }
     }
+
     // Opt-in TDD guard (OMC_TDD_GUARD): a successful write of a test file, and a test run (red or green), are recorded for the
     // PreToolUse guard. A failure marker in the output of a test run makes it red; without one it is green.
     if (tddStateOn()) {
