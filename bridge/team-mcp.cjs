@@ -11159,6 +11159,17 @@ function loopbackProxyPort() {
   const port = Number(raw);
   return port >= 1 && port <= 65535 ? port : void 0;
 }
+function isAccountPoolGateway(baseUrl) {
+  if (process.env.OMC_ACCOUNT_POOL !== "anthropic") return false;
+  const port = loopbackProxyPort();
+  if (port === void 0) return false;
+  try {
+    const url = new URL(baseUrl);
+    return url.protocol === "http:" && url.hostname === "127.0.0.1" && url.port === String(port);
+  } catch {
+    return false;
+  }
+}
 function isTruthyProviderFlag(value) {
   const normalized = String(value ?? "").trim().toLowerCase();
   return normalized === "1" || normalized === "true";
@@ -11249,7 +11260,7 @@ function shouldAutoForceInherit() {
       console.error(`[SSRF Guard] Rejecting ANTHROPIC_BASE_URL: ${validation.reason}`);
       return true;
     }
-    if (!baseUrl.includes("anthropic.com")) {
+    if (!baseUrl.includes("anthropic.com") && !isAccountPoolGateway(baseUrl)) {
       return true;
     }
   }

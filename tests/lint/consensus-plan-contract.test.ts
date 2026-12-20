@@ -79,6 +79,23 @@ describe('Consensus Plan Contract', () => {
       expect(content).toContain("Critic returns `APPROVE`");
     });
 
+    it('content test (not a behaviour test): ralplan and plan reopen the review loop on an Architect BLOCK', () => {
+      const architect = readFileSync(join(root, 'agents', 'architect.md'), 'utf-8');
+      expect(architect).toContain('architectStatus: CLEAR | WATCH | BLOCK');
+
+      const ralplan = readFileSync(join(root, 'skills', 'ralplan', 'SKILL.md'), 'utf-8');
+      expect(ralplan).toContain('`architectStatus: BLOCK`');
+      expect(ralplan).toContain('Architect does not return `BLOCK`, and every available blocking gate returns `PASS`');
+      expect(ralplan).toContain('On Critic approval, no Architect `BLOCK`');
+      expect(ralplan).toContain('without meeting step 6');
+
+      const plan = readFileSync(join(root, 'skills', 'plan', 'SKILL.md'), 'utf-8');
+      expect(plan).toContain('`architectStatus: BLOCK`');
+      expect(plan).toContain('Critic approves and Architect does not return `BLOCK`');
+      expect(plan).toContain('On Critic approval without an Architect `BLOCK`');
+      expect(plan).toContain('without meeting step 7');
+    });
+
     it('No consumer code has stale verdict word literals', () => {
       const criticPath = join(root, 'agents', 'critic.md');
       const criticContent = readFileSync(criticPath, 'utf-8');
