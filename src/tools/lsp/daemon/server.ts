@@ -103,18 +103,25 @@ async function claimPidFile(pidPath: string, content: string): Promise<void> {
   });
 }
 
+/** Encodes an error reply, replacing an oversized diagnostic with a bounded message. */
+function encodeErrorReply(id: string, error: string): string {
+  const line = encodeMessage({ id, error });
+  if (line.length - 1 <= LSP_DAEMON_MAX_LINE_LENGTH) return line;
+  return encodeMessage({ id, error: `LSP tool reply exceeds ${LSP_DAEMON_MAX_LINE_LENGTH} characters` });
+}
+
 /**
  * The reply to one tool call. A result that is undefined, or that JSON cannot encode (circular, BigInt), becomes an error reply,
  * so the caller always gets exactly one answer.
  */
 function encodeCallReply(id: string, outcome: { result: unknown } | { error: string }): string {
   if ('result' in outcome && outcome.result === undefined) {
-    return encodeMessage({ id, error: 'LSP tool returned no result' });
+    return encodeErrorReply(id, 'LSP tool returned no result');
   }
   try {
     const line = JSON.stringify({ id, ...outcome });
     if (line.length > LSP_DAEMON_MAX_LINE_LENGTH) {
-      return encodeMessage({ id, error: `LSP tool reply exceeds ${LSP_DAEMON_MAX_LINE_LENGTH} characters` });
+      return encodeErrorReply(id, `LSP tool reply exceeds ${LSP_DAEMON_MAX_LINE_LENGTH} characters`);
     }
     // JSON.stringify drops function and symbol values (and objects whose toJSON returns one), leaving a reply without a result.
     if ('result' in outcome && !('result' in (JSON.parse(line) as Record<string, unknown>))) {
@@ -122,7 +129,7 @@ function encodeCallReply(id: string, outcome: { result: unknown } | { error: str
     }
     return line + '\n';
   } catch (error) {
-    return encodeMessage({ id, error: `LSP tool result cannot be encoded: ${errorMessage(error)}` });
+    return encodeErrorReply(id, `LSP tool result cannot be encoded: ${errorMessage(error)}`);
   }
 }
 

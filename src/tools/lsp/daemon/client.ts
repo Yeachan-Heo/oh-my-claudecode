@@ -74,6 +74,10 @@ export class LspDaemonConnection {
     socket.on('error', (error: Error) =>
       this.failAll(new LspDaemonUnavailableError(`LSP daemon connection error: ${error.message}`)),
     );
+    socket.on('end', () => {
+      this.failAll(new LspDaemonUnavailableError('LSP daemon connection ended'));
+      socket.destroy();
+    });
     socket.on('close', () => this.failAll(new LspDaemonUnavailableError('LSP daemon connection closed')));
   }
 
