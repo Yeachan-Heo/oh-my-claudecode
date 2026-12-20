@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-|- [Skills (92 Total)](#skills-92-total)
+|- [Skills (95 Total)](#skills-95-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -156,6 +156,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `DISABLE_OMC`              | _(unset)_            | Set to `1` or `true` to disable all OMC hooks |
 | `OMC_TERM_SESSION`         | _(unset)_            | Session name used by `omc term run` when `--name` is absent (set by `omc term init`). See [Shell Sessions](#shell-sessions-omc-term) |
 | `OMC_TERM_CONTEXT_WINDOW`  | `200000`             | Context window size in tokens for the `omc term` prompt segment |
+| `OMC_WHATS_NEW_NOTICE`     | _(unset)_            | Set to `1` in the settings.json `env` block to show a session-start line when switches wait for a decision (`omc whats-new` lists them; `omc whats-new record <id> on\|off\|later` answers). Off by default |
 | `OMC_SKIP_HOOKS`           | _(unset)_            | Comma-separated list of hook names to skip                                                                                                                                                                                                                                  |
 | `OMC_GIT_GUARDRAILS`       | _(unset)_            | `1` force-enables the destructive-git PreToolUse guard in any session; `0` always disables it (immediate exit, wins over everything). With the variable unset, the guard is on by default while an active unattended mode (ralph/autopilot/team/ultragoal) is detected.      |
 | `OMC_PRESERVE_DIRTY`       | _(unset)_            | `1` copies a dirty worktree into `<git common dir>/omc-preserve/` before a destructive git command (`reset --hard`, `clean`, `checkout .`, `restore .`, `branch -D` keeps the branch tips) and before `omc teleport remove --force` and team worktree cleanup. The copy keeps tracked changes as a stash commit under `refs/omc/preserve/`, plus the untracked and ignored files. `require` also refuses the destructive step when the copy is incomplete. Snapshots older than 14 days are pruned. Off by default. |
@@ -772,6 +773,19 @@ omc mcp add @owner/server --scope project --yes             # Claude Code projec
 - A sensitive value is stored in plain text in the entry's args, because the Smithery CLI takes `--config` only as a JSON string on its command line. The OMC registry, the Claude config and the Codex `config.toml` are written with mode `0600`, and a directory created for them with mode `0700`, so other local users cannot read the value from those files
 - Refused while `disableRemoteMcp` is on (`OMC_SECURITY=strict` or the config file)
 - Without `--yes`, a `y` answer is required; any other answer leaves everything unchanged and exits `1`
+### `omc docs export`
+
+Converts a Markdown file with a local `pandoc`. The `doc-delivery` skill runs it after the user confirms the text.
+
+```bash
+omc docs export notes.md --to pptx
+omc docs export notes.md --to docx --out out/notes.docx --reference-doc brand.docx
+omc docs export notes.md --to pdf --out out/notes.pdf --force
+```
+
+- Formats: `pptx`, `docx`, `pdf`, `md`. The output extension must match `--to`; the default output sits next to the input
+- PDF needs `typst` (preferred) or `xelatex` on `PATH`; a missing tool exits `2` and names what to install
+- An existing output is not replaced without `--force` (exit `1`); a path that resolves outside the working directory and the `--out` directory is refused
 
 ### Graph approval gates (remote approvals)
 
@@ -1065,7 +1079,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (92 Total)
+## Skills (95 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1102,6 +1116,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `deep-interview`          | Socratic deep interview with ambiguity gating                                  | `/oh-my-claudecode:deep-interview`                |
 | `deepinit`                | Generate hierarchical AGENTS.md documentation                                  | `/oh-my-claudecode:deepinit`                |
 | `diagram`                 | Model-invoked visual explanations — smallest view (pseudocode, tree, Mermaid, diff) that carries the point | `/oh-my-claudecode:diagram`                |
+| `doc-delivery`            | Export a Markdown document to PPTX, DOCX, PDF or Markdown with a local pandoc, after the user confirms the text | `/oh-my-claudecode:doc-delivery`           |
 | `drydock`                 | Shipyard harness scaffold: 4-pillar shared environment, --check drift audit    | `/oh-my-claudecode:drydock`                 |
 | `execute`                 | Carry an approved task through to working, verified code                       | `/oh-my-claudecode:execute`                |
 | `external-context`        | Parallel document-specialist research                                          | `/oh-my-claudecode:external-context`       |
@@ -1120,6 +1135,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `in-your-own-words`       | Play back the goal, problem, and success check before work starts              | `/oh-my-claudecode:in-your-own-words`       |
 | `ketchup`                 | Catch up on everything since your last message, with status lines              | `/oh-my-claudecode:ketchup`                 |
 | `ketchup-video`           | Catch up like `ketchup`, as a short subtitled video of slides                  | `/oh-my-claudecode:ketchup-video`           |
+| `km`                      | Knowledge Work context mode (dev, knowledge, auto) via `omc km`; the hook note also needs `OMC_KNOWLEDGE_MODE=1` ([FEATURES](FEATURES.md#knowledge-work-context)) | `/oh-my-claudecode:km`                      |
 | `launch`                  | Shipyard governed delivery pipeline: spec, tickets, frontier execution          | `/oh-my-claudecode:launch`                  |
 | `loft`                    | Shipyard shape-before-steel discipline: throwaway artifacts answer design questions | `/oh-my-claudecode:loft`              |
 | `map`                     | The yard's skill map: which skill owns which job, in delivery-loop order; routes, never executes | `/oh-my-claudecode:map`                  |
@@ -1166,6 +1182,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `verify`                  | Verify that a change really works before claiming completion                    | `/oh-my-claudecode:verify`                 |
 | `visual-verdict`          | Structured visual QA verdict for screenshot/reference comparisons              | `/oh-my-claudecode:visual-verdict`        |
 | `what-did-i-get-done`     | Summarize authored commits over a period, grouped by theme                     | `/oh-my-claudecode:what-did-i-get-done`    |
+| `whats-new`               | Ask about OMC switches that wait for a decision and record each answer          | `/oh-my-claudecode:whats-new`               |
 | `why`                     | Evidence-first investigation of why code is the way it is                      | `/oh-my-claudecode:why`                     |
 | `wiki`                    | Persistent markdown knowledge base that compounds across sessions              | `/oh-my-claudecode:wiki`                   |
 
@@ -1219,6 +1236,7 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:in-your-own-words`                     | Play back the goal, problem, and success check before starting                                |
 | `/oh-my-claudecode:ketchup`                               | Catch up on everything since your last message                                                |
 | `/oh-my-claudecode:ketchup-video`                         | Catch up as a short subtitled video of slides                                                 |
+| `/oh-my-claudecode:km [on\|off\|auto\|status]`            | Set or show the Knowledge Work context mode of this project                                    |
 | `/oh-my-claudecode:statechart <spec.tla>`                 | Check a TLA+ model and draw the statechart with bug paths                                     |
 | `/oh-my-claudecode:how <subsystem>`                       | Two-pass subsystem walkthrough with file:line citations                                       |
 | `/oh-my-claudecode:loft <design-question>`               | Loft the shape before cutting steel: a throwaway artifact answers a design question prose cannot settle |
@@ -1256,6 +1274,7 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:ultragoal <condition>`                | Track a durable multi-goal workflow                                                           |
 | `/oh-my-claudecode:verify <target>`                      | Verify that a change really works before claiming completion                                  |
 | `/oh-my-claudecode:what-did-i-get-done [period]`         | Summarize authored commits, grouped by theme                                                  |
+| `/oh-my-claudecode:whats-new`                           | Ask about switches that wait for a decision; `omc whats-new` lists them, `record` stores each answer |
 | `/oh-my-claudecode:why <question>`                       | Investigate why code is the way it is, from evidence                                          |
 | `/oh-my-claudecode:visual-verdict <task>`                | Structured visual QA verdict for screenshot/reference comparisons                             |
 | `/oh-my-claudecode:wiki <action>`                        | Query or update the persistent markdown knowledge base                                         |
