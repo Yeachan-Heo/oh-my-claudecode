@@ -262,6 +262,7 @@ describe('hook integrity baseline and verification', () => {
     writeFileSync(join(plugin, 'scripts', 'a.mjs'), `${hookScript('ran-a')}// changed\n`);
     const other = join(root, 'other-project');
     mkdirSync(other);
+    spawnSync('git', ['init', '-q', other]); // a git repository has its own state root; a plain directory shares the non-git one
     const run = runHook('a.mjs', { OMC_HOOK_INTEGRITY: 'enforce' }, other);
     expect(run.stdout).toContain('"permissionDecision":"deny"');
     expect(existsSync(join(marks, 'ran-a'))).toBe(false);
