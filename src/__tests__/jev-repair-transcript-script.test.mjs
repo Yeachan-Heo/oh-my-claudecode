@@ -21,7 +21,7 @@ const SUFFIX_VALUES = 4096; // 'Z' plus three hex digits; written out here so th
 const SCRIPT = join(root, 'scripts', 'jev-repair-transcript.mjs');
 
 const tmp = mkdtempSync(join(tmpdir(), 'jev-repair-transcript-test-'));
-afterAll(() => rmSync(tmp, { recursive: true, force: true }));
+afterAll(() => rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
 
 function writeTranscript(text) {
   const dir = mkdtempSync(join(tmp, 'case-'));
