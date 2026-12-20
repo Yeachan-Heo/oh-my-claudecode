@@ -112,7 +112,7 @@ export function mergeHookConfigIntoNotificationConfig(
     }
     for (const [platform, override] of Object.entries(hookEventConfig.platforms || {})) {
       if (typeof override?.enabled !== "boolean") continue;
-      const topLevel = (notifConfig as Record<string, unknown>)[platform];
+      const topLevel = notifConfig[platform as keyof NotificationConfig];
       const eventLevel = next[platform];
       next[platform] = {
         ...(topLevel as object),
