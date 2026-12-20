@@ -61,20 +61,23 @@ function messageId(message: unknown): string {
   return safeString(candidate.message_id).trim() || safeString(candidate.id).trim();
 }
 
-/** Parse the canonical mailbox JSON shape ({ worker, messages: [] } or a bare array). */
-async function readMailboxFileMessages(filePath: string): Promise<unknown[]> {
+/**
+ * Parse the canonical mailbox JSON shape ({ worker, messages: [] } or a bare array).
+ * Returns null when the file yields no message array (missing, malformed, mid-write, or no messages field).
+ */
+async function readMailboxFileMessages(filePath: string): Promise<unknown[] | null> {
   try {
-    if (!existsSync(filePath)) return [];
+    if (!existsSync(filePath)) return null;
     const raw = await readFile(filePath, 'utf-8');
     const parsed = JSON.parse(raw) as unknown;
     if (Array.isArray(parsed)) return parsed;
     if (parsed && typeof parsed === 'object' && Array.isArray((parsed as Record<string, unknown>).messages)) {
       return (parsed as Record<string, unknown>).messages as unknown[];
     }
-    return [];
+    return null;
   } catch {
     // A malformed mailbox (e.g. mid-write) must never break idle accounting.
-    return [];
+    return null;
   }
 }
 
@@ -106,7 +109,7 @@ async function readMailboxFileMessagesJsonl(filePath: string): Promise<unknown[]
 /**
  * Scan the team mailbox directory and compute undelivered directed-work
  * counts for every worker, reading each `{recipient}.json` / `{recipient}.jsonl`
- * mailbox at most once.
+ * mailbox at most once (a `{recipient}.json` is read again when its legacy twin exists).
  *
  * Missing directories and malformed files are tolerated (counted as zero)
  * so a transient mailbox write never crashes an idle notification.
@@ -128,11 +131,11 @@ export async function scanMailboxOutstanding(
     let messages: unknown[] = [];
     if (entry.endsWith('.json')) {
       recipient = entry.slice(0, -'.json'.length);
-      messages = await readMailboxFileMessages(join(mailboxDir, entry));
+      messages = (await readMailboxFileMessages(join(mailboxDir, entry))) ?? [];
     } else if (entry.endsWith('.jsonl')) {
       recipient = entry.slice(0, -'.jsonl'.length);
-      // A canonical {recipient}.json takes precedence over its legacy twin (see readMailbox in team-ops.ts).
-      if (entries.includes(`${recipient}.json`)) continue;
+      // A canonical {recipient}.json takes precedence over its legacy twin only when it yields messages (as readMailbox in team-ops.ts does).
+      if ((await readMailboxFileMessages(join(mailboxDir, `${recipient}.json`))) !== null) continue;
       messages = await readMailboxFileMessagesJsonl(join(mailboxDir, entry));
     } else {
       continue;
