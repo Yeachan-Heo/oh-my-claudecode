@@ -10,7 +10,7 @@
  * inventory cannot be loaded it throws inventory_unavailable.
  */
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -46,6 +46,9 @@ function pluginRoot() {
       // Try the next package name.
     }
   }
+  // This script lives in <plugin root>/skills/manager/scripts, which a Bash call from a skill does not get from the env.
+  const beside = fileURLToPath(new URL('../../..', import.meta.url));
+  if (existsSync(join(beside, 'dist', 'features', 'boulder-state', 'inventory.js'))) return beside;
   throw new InventoryUnavailableError(new Error('no plugin root found'));
 }
 

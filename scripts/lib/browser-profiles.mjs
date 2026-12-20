@@ -44,8 +44,9 @@ function optionalPath(value, name, key) {
 }
 
 /**
- * `source` is `user` or `project`. A project profile may not attach to a browser, pass a cdpUrl or auto-accept dialogs:
- * those reach the user's own logged-in browser or skip the page's prompts, and a cloned repository must not decide that.
+ * `source` is `user` or `project`. A project profile may not attach to a browser, pass a cdpUrl, auto-accept dialogs, or name
+ * a storageState or an executablePath: those reach the user's own logged-in browser, skip the page's prompts or start a
+ * program, and a cloned repository must not decide that.
  */
 function normalizeProfile(name, raw, source) {
   if (!PROFILE_NAME.test(name)) throw new Error(`Invalid browser profile name: ${name}`);
@@ -61,6 +62,11 @@ function normalizeProfile(name, raw, source) {
   }
   if (source === 'project' && raw.cdpUrl !== undefined) {
     throw new Error(`browser.profiles.${name}.cdpUrl is allowed only in the user config (${USER_CONFIG}), not in the project file`);
+  }
+  for (const key of ['storageState', 'executablePath']) {
+    if (source === 'project' && raw[key] !== undefined) {
+      throw new Error(`browser.profiles.${name}.${key} is allowed only in the user config (${USER_CONFIG}), not in the project file`);
+    }
   }
   if (mode === 'attach' && typeof raw.cdpUrl !== 'string') {
     throw new Error(`browser.profiles.${name}.cdpUrl is required for mode "attach"`);
