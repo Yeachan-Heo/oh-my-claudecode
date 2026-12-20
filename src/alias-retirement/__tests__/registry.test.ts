@@ -103,7 +103,8 @@ describe('alias-retirement registry', () => {
     // shipped as real skill directories; additions, not alias retirements.
     // Raised 88 -> 89 canonical when goal-draft shipped as a real skill
     // directory. Raised 89 -> 91 when co-change and blue-green-deploy shipped;
-    // Raised 91 -> 92 when pr-program shipped. All additions, not alias retirements.
+    // Raised 91 -> 92 when pr-program shipped; Raised 92 -> 93 when webchat shipped.
+    // All additions, not alias retirements.
     const all = createBuiltinSkills();
     expect(all).toHaveLength(94);
     const canonical = all.filter((s) => !s.aliasOf);
