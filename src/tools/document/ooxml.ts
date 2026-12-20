@@ -41,8 +41,11 @@ interface Relationship {
 const NO_NAMES: ReadonlySet<string> = new Set<string>();
 const PHONETIC_RUNS: ReadonlySet<string> = new Set(['rPh']);
 const FIELDS: ReadonlySet<string> = new Set(['fld']);
-/** A tracked move keeps its source in w:moveFrom as w:t, so the text is read from w:moveTo only. */
-const MOVED_FROM: ReadonlySet<string> = new Set(['moveFrom']);
+/**
+ * The elements of a tracked change that are not accepted text: a move keeps its source in w:moveFrom, and a deletion is w:del.
+ * Only the text that stays is read, so a moved text appears once and a deleted hyphen or tab adds nothing.
+ */
+const NOT_ACCEPTED: ReadonlySet<string> = new Set(['moveFrom', 'del']);
 /** The body-level wrappers whose paragraphs and tables are part of the body: content controls, custom XML and alternate content. */
 const DOCX_WRAPPERS: ReadonlySet<string> = new Set(['sdt', 'sdtContent', 'customXml', 'AlternateContent', 'Choice', 'Fallback']);
 
@@ -98,7 +101,7 @@ function docxBlocks(container: XmlElement, headings: ReadonlyMap<string, number>
 }
 
 function paragraphMarkdown(p: XmlElement, headings: ReadonlyMap<string, number>): string {
-  const text = textOf(p, 't', MOVED_FROM).trim();
+  const text = textOf(p, 't', NOT_ACCEPTED).trim();
   if (text === '') return '';
   const style = descendants(p, 'pStyle')[0]?.attrs.get('w:val') ?? '';
   const english = ENGLISH_HEADING_ID.exec(style);
@@ -138,7 +141,7 @@ function tableMarkdown(tbl: XmlElement): string {
       cells.set(
         column,
         descendants(tc, 'p')
-          .map((p) => textOf(p, 't', MOVED_FROM).trim())
+          .map((p) => textOf(p, 't', NOT_ACCEPTED).trim())
           .filter((text) => text !== '')
           .join(' '),
       );
