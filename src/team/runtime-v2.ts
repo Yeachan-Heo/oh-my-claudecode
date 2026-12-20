@@ -1640,7 +1640,7 @@ async function captureWorkerStartupBaseline(
   };
 }
 
-async function hasCurrentWorkerStartupEvidence(
+export async function hasCurrentWorkerStartupEvidence(
   teamName: string,
   workerName: string,
   taskId: string,
@@ -3903,7 +3903,7 @@ async function isExactDeadOrphanBootstrapCandidate(
   }
 }
 
-function isExactRecoverySidecar(
+export function isExactRecoverySidecar(
   value: unknown,
   task: TeamTask,
   input: RecoverDeadWorkerOwnerInput,

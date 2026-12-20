@@ -4306,6 +4306,11 @@ describe('runtime v2 startup inbox dispatch', () => {
       expect(mocks.retryStartupInboxSubmit).not.toHaveBeenCalled();
       expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
       expectOriginalProviderRetired(fixture);
+      if (provider === 'cursor') {
+        // The collector reads config's output file, so it must name the verdict file of the adopted task '1'.
+        const persisted = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf-8'));
+        expect(persisted.workers[0].output_file).toMatch(/\/workers\/worker-1\/verdict-1-[^/]+\.json$/);
+      }
       const requests = await listDispatchRequests(fixture.teamName, cwd, { kind: 'inbox' });
       expect(requests).toHaveLength(1);
       expect(requests[0]).toMatchObject({
