@@ -4,16 +4,20 @@
 //
 // Usage: node collect-metrics.mjs [--out FILE] [--date YYYY-MM-DD]
 // Default --date: the last completed UTC day, so its seven-day window is complete.
-// Default FILE: repo-health/metrics-timeseries.csv under the OMC state root, which is
+// Default FILE: repo-health/<repository-id>/metrics-timeseries.csv under the OMC state root, which is
 // resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or the git root).
+// <repository-id> is the Git top-level directory name and a short hash of its path, so repositories that
+// share one workspace state root keep separate series. The collector prints the written file on success.
 // Merge windows are UTC days: the 7 days that end on --date.
-// A rerun for a date that already has a row replaces that row, so one date stays one sample.
+// A rerun for a date that already has a row replaces that row atomically, so one date stays one sample.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
 // Exit codes: 0 row written; 2 bad arguments, bad date, gh failure, truncated list, or write failure.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
+import { atomicWriteFileSync } from '../../../scripts/lib/atomic-write.mjs';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 
@@ -41,6 +45,28 @@ function parseArgs(argv) {
     else throw new Error(`unknown argument: ${flag}`);
   }
   return options;
+}
+
+// The Git top-level of the measured repository, or the working directory outside Git.
+function repositoryRoot(directory) {
+  try {
+    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: directory,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
+    }).trim();
+    if (top) return top;
+  } catch {
+    // Not a Git repository: key the series by the working directory.
+  }
+  return resolve(directory);
+}
+
+// A stable, readable identity for one repository inside a state root that sibling repositories share.
+function repositoryId(root) {
+  const name = basename(root).replace(/[^a-zA-Z0-9_-]/g, '_') || 'repository';
+  return `${name}-${createHash('sha256').update(root).digest('hex').slice(0, 16)}`;
 }
 
 // Window start (inclusive) and end (exclusive) in epoch milliseconds, and the first day of the window as YYYY-MM-DD.
@@ -85,9 +111,9 @@ function buildRow(date) {
   const { start, end, startDay } = windowBounds(date);
   const issues = ghList(['issue', 'list', '--state', 'open', '--json', 'number,labels']);
   const openPulls = ghList(['pr', 'list', '--state', 'open', '--json', 'number']);
-  // merged:>= is a day filter; the exact window is applied below on mergedAt.
+  // `merged:start..date` bounds the remote search to the window; the exact window is applied below on mergedAt.
   const mergedPulls = ghList([
-    'pr', 'list', '--state', 'merged', '--search', `merged:>=${startDay}`, '--json', 'number,createdAt,mergedAt',
+    'pr', 'list', '--state', 'merged', '--search', `merged:${startDay}..${date}`, '--json', 'number,createdAt,mergedAt',
   ]);
   const merged = mergedPulls.filter((pull) => {
     if (!pull.mergedAt) return false;
@@ -103,21 +129,26 @@ function buildRow(date) {
 
 // Replace the row of an existing date so a rerun leaves one sample per date; append otherwise.
 function writeRow(out, row) {
-  mkdirSync(dirname(out), { recursive: true });
   const date = row.split(',', 1)[0];
   const lines = existsSync(out) && statSync(out).size > 0 ? readFileSync(out, 'utf8').trimEnd().split('\n') : [HEADER];
   const index = lines.findIndex((line) => line.split(',', 1)[0] === date);
   if (index === -1) lines.push(row);
   else lines[index] = row;
-  writeFileSync(out, `${lines.join('\n')}\n`);
+  atomicWriteFileSync(out, `${lines.join('\n')}\n`);
 }
 
 async function main(argv) {
   try {
     const options = parseArgs(argv);
     const row = buildRow(options.date);
-    const out = options.out ?? join(await resolveOmcStateRoot(process.cwd()), 'repo-health', 'metrics-timeseries.csv');
+    const out = options.out ?? join(
+      await resolveOmcStateRoot(process.cwd()),
+      'repo-health',
+      repositoryId(repositoryRoot(process.cwd())),
+      'metrics-timeseries.csv',
+    );
     writeRow(out, row);
+    process.stdout.write(`${out}\n`);
     return 0;
   } catch (error) {
     process.stderr.write(`collect-metrics: ${error instanceof Error ? error.message : String(error)}\n`);

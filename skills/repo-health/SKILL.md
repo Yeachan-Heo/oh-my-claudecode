@@ -13,7 +13,7 @@ Analyze the repository's health metrics over time and report what matters most. 
 
 ## Data
 
-- The metrics series is `repo-health/metrics-timeseries.csv` under the OMC state root (`.omc/` in the repository), with the header `date,open_issues,open_prs,prs_merged_7d,median_pr_merge_hours_7d,untriaged_issues`.
+- The metrics series is `repo-health/<repository-id>/metrics-timeseries.csv` under the OMC state root (`.omc/` in the repository), with the header `date,open_issues,open_prs,prs_merged_7d,median_pr_merge_hours_7d,untriaged_issues`. `<repository-id>` is the repository directory name plus a short hash of its absolute path, so repositories that share one workspace state root keep separate series. The collector prints the file it wrote.
 - Append a row with `node "${CLAUDE_SKILL_DIR}/scripts/collect-metrics.mjs"`. Without `--date` it records the last completed UTC day, so the seven-day merge window is complete; `--date YYYY-MM-DD` selects another day. `--out FILE` writes to another file.
 - A rerun for a date that already has a row replaces that row, so each date stays one sample.
 - The script calls `gh issue list` and `gh pr list`, so `gh` must be installed and logged in. On any failure, or when a list reaches the 1000-row limit (a truncated count), it exits with code 2 and leaves the file unchanged.
