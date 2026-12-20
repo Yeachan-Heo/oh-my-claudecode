@@ -15,6 +15,8 @@ import {
   TOOLPRUNE_NEVER_PRUNED,
   applyTools,
   proposeTools,
+  pruneProjectRoot,
+  pruneRecordFile,
   quietCheck,
   applyToolPruneAtSessionStart,
   restoreTools,
@@ -196,6 +198,34 @@ describe('quietCheck', () => {
   });
 });
 
+describe('pruneProjectRoot', () => {
+  it('is the git root above a subdirectory, and the directory itself without a marker', () => {
+    withTempDir((sandbox) => {
+      const repo = join(sandbox, 'repo');
+      const deep = join(repo, 'src', 'deep');
+      mkdirSync(deep, { recursive: true });
+      mkdirSync(join(repo, '.git'));
+      expect(pruneProjectRoot(deep)).toBe(repo);
+      expect(pruneProjectRoot(repo)).toBe(repo);
+      const plain = join(sandbox, 'plain');
+      mkdirSync(plain);
+      expect(pruneProjectRoot(plain)).toBe(plain);
+    });
+  });
+
+  it('is the workspace root above the git roots of a multi-repo workspace, unless OMC_DISABLE_MULTIREPO is 1', () => {
+    withTempDir((sandbox) => {
+      const workspace = join(sandbox, 'workspace');
+      const repo = join(workspace, 'app');
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      mkdirSync(join(repo, '.git'));
+      writeFileSync(join(workspace, '.omc-workspace'), '{}');
+      expect(pruneProjectRoot(join(repo, 'src'))).toBe(workspace);
+      expect(pruneProjectRoot(join(repo, 'src'), { OMC_DISABLE_MULTIREPO: '1' })).toBe(repo);
+    });
+  });
+});
+
 describe('applyToolPruneAtSessionStart', () => {
   const APPLY = { OMC_TOOLPRUNE: 'apply' };
   // Six sessions of the repository, all more than an hour old, that use every candidate except the two named ones.
@@ -206,8 +236,8 @@ describe('applyToolPruneAtSessionStart', () => {
     withTempDir((repo) => {
       const statsFile = join(repo, 'stats.json');
       writeFileSync(statsFile, JSON.stringify(quietStats(repo)));
-      expect(applyToolPruneAtSessionStart(repo, { env: { OMC_TOOLPRUNE: 'propose' }, statsFile, nowSec: NOW })).toBeNull();
-      expect(applyToolPruneAtSessionStart(repo, { env: {}, statsFile, nowSec: NOW })).toBeNull();
+      expect(applyToolPruneAtSessionStart(repo, { env: { OMC_TOOLPRUNE: 'propose' }, statsFile, nowSec: NOW, stateRoot: join(repo, '.omc') })).toBeNull();
+      expect(applyToolPruneAtSessionStart(repo, { env: {}, statsFile, nowSec: NOW, stateRoot: join(repo, '.omc') })).toBeNull();
       expect(existsSync(join(repo, '.claude'))).toBe(false);
     });
   });
@@ -216,7 +246,7 @@ describe('applyToolPruneAtSessionStart', () => {
     withTempDir((repo) => {
       const statsFile = join(repo, 'stats.json');
       writeFileSync(statsFile, JSON.stringify(quietStats(repo)));
-      const notice = applyToolPruneAtSessionStart(repo, { env: APPLY, statsFile, nowSec: NOW });
+      const notice = applyToolPruneAtSessionStart(repo, { env: APPLY, statsFile, nowSec: NOW, stateRoot: join(repo, '.omc') });
       expect(notice).toContain('removed 2 unused tool(s)');
       expect(notice).toContain('omc toolprune restore');
       expect(notice).toContain('unsetting OMC_TOOLPRUNE');
@@ -224,7 +254,7 @@ describe('applyToolPruneAtSessionStart', () => {
       const settings = JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8'));
       expect(settings.permissions.deny).toEqual(['NotebookEdit', SESSION_SEARCH]);
       // The same proposal again changes nothing and returns nothing.
-      expect(applyToolPruneAtSessionStart(repo, { env: APPLY, statsFile, nowSec: NOW })).toBeNull();
+      expect(applyToolPruneAtSessionStart(repo, { env: APPLY, statsFile, nowSec: NOW, stateRoot: join(repo, '.omc') })).toBeNull();
     });
   });
 
@@ -234,7 +264,7 @@ describe('applyToolPruneAtSessionStart', () => {
       const active = quietStats(repo);
       active.sessions.recent = session(repo, { Read: 1 }, 600);
       writeFileSync(statsFile, JSON.stringify(active));
-      expect(applyToolPruneAtSessionStart(repo, { env: APPLY, statsFile, nowSec: NOW })).toBeNull();
+      expect(applyToolPruneAtSessionStart(repo, { env: APPLY, statsFile, nowSec: NOW, stateRoot: join(repo, '.omc') })).toBeNull();
       expect(existsSync(join(repo, '.claude'))).toBe(false);
     });
   });
@@ -250,25 +280,26 @@ describe('applyTools and restoreTools', () => {
         JSON.stringify({ model: 'opus', permissions: { deny: ['Bash(rm -rf *)', 'WebFetch'] } }, null, 2),
       );
 
-      const applied = applyTools(repo, ['WebFetch', 'NotebookEdit', SESSION_SEARCH]);
+      const stateRoot = join(repo, '.omc');
+      const applied = applyTools(repo, ['WebFetch', 'NotebookEdit', SESSION_SEARCH], { stateRoot });
       expect(applied).toMatchObject({ ok: true, added: ['NotebookEdit', SESSION_SEARCH] });
       const afterApply = JSON.parse(readFileSync(settingsPath, 'utf8'));
       expect(afterApply.model).toBe('opus');
       expect(afterApply.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch', 'NotebookEdit', SESSION_SEARCH]);
-      const state = JSON.parse(readFileSync(join(repo, '.omc', 'state', 'toolprune.json'), 'utf8'));
+      const state = JSON.parse(readFileSync(pruneRecordFile(stateRoot, repo), 'utf8'));
       expect(state.tools).toEqual(['NotebookEdit', SESSION_SEARCH]);
 
-      expect(restoreTools(repo)).toMatchObject({ ok: true, removed: ['NotebookEdit', SESSION_SEARCH] });
+      expect(restoreTools(repo, { stateRoot })).toMatchObject({ ok: true, removed: ['NotebookEdit', SESSION_SEARCH] });
       const afterRestore = JSON.parse(readFileSync(settingsPath, 'utf8'));
       expect(afterRestore.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch']);
       expect(afterRestore.model).toBe('opus');
-      expect(existsSync(join(repo, '.omc', 'state', 'toolprune.json'))).toBe(false);
+      expect(existsSync(pruneRecordFile(stateRoot, repo))).toBe(false);
     });
   });
 
   it('creates the settings file when the repository has none', () => {
     withTempDir((repo) => {
-      expect(applyTools(repo, ['NotebookEdit']).ok).toBe(true);
+      expect(applyTools(repo, ['NotebookEdit'], { stateRoot: join(repo, '.omc') }).ok).toBe(true);
       const settings = JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8'));
       expect(settings.permissions.deny).toEqual(['NotebookEdit']);
     });
@@ -280,11 +311,12 @@ describe('applyTools and restoreTools', () => {
       const settingsPath = join(repo, '.claude', 'settings.local.json');
       const broken = '{ "permissions": { "deny": [ ';
       writeFileSync(settingsPath, broken);
-      const result = applyTools(repo, ['NotebookEdit']);
+      const stateRoot = join(repo, '.omc');
+      const result = applyTools(repo, ['NotebookEdit'], { stateRoot });
       expect(result.ok).toBe(false);
       expect(result.message).toContain('settings.local.json');
       expect(readFileSync(settingsPath, 'utf8')).toBe(broken);
-      expect(existsSync(join(repo, '.omc', 'state', 'toolprune.json'))).toBe(false);
+      expect(existsSync(pruneRecordFile(stateRoot, repo))).toBe(false);
     });
   });
 
@@ -316,7 +348,7 @@ describe('applyTools and restoreTools', () => {
 
   it('applies nothing when there is nothing new to add', () => {
     withTempDir((repo) => {
-      expect(applyTools(repo, [])).toMatchObject({ ok: true, added: [] });
+      expect(applyTools(repo, [], { stateRoot: join(repo, '.omc') })).toMatchObject({ ok: true, added: [] });
       expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
     });
   });

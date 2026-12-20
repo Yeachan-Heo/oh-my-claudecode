@@ -1891,7 +1891,7 @@ async function main() {
     if (process.env.OMC_TOOLPRUNE === 'apply') {
       try {
         const lib = await import(pathToFileURL(join(__dirname, 'lib', 'toolprune.mjs')).href);
-        const pruneNotice = lib.applyToolPruneAtSessionStart(directory);
+        const pruneNotice = lib.applyToolPruneAtSessionStart(directory, { stateRoot: omcRoot });
         if (pruneNotice) messages.push(pruneNotice);
       } catch { /* pruning is best-effort and must not delay SessionStart */ }
     }

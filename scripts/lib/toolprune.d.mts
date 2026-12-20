@@ -45,12 +45,18 @@ export function quietCheck(
   options: { quietMinutes: number; nowSec?: number },
 ): ToolPruneQuiet;
 
-export function applyTools(projectDir: string, tools: readonly string[]): ToolPruneResult;
+/** The project root of a directory: the workspace or git root above it, else the directory itself. */
+export function pruneProjectRoot(directory: string, env?: Record<string, string | undefined>): string;
 
-export function restoreTools(projectDir: string): ToolPruneRestore;
+/** The record file of a project's deny rules under the state root. */
+export function pruneRecordFile(stateRoot: string, projectDir: string): string;
+
+export function applyTools(projectDir: string, tools: readonly string[], options: { stateRoot: string }): ToolPruneResult;
+
+export function restoreTools(projectDir: string, options: { stateRoot: string }): ToolPruneRestore;
 
 /** SessionStart: the one-line notice when mode apply wrote the proposal, otherwise null. */
 export function applyToolPruneAtSessionStart(
   projectDir: string,
-  options?: { env?: Record<string, string | undefined>; statsFile?: string; nowSec?: number },
+  options: { env?: Record<string, string | undefined>; statsFile?: string; nowSec?: number; stateRoot: string },
 ): string | null;
