@@ -26,14 +26,15 @@ and `--execute` is given.
 | --- | --- | --- |
 | `head_mismatch` | local HEAD differs from the remote head | push or fetch so both are the same commit |
 | `not_open` | the pull request is closed or merged | nothing to merge |
-| `not_mergeable` | GitHub reports conflicts or a blocked state | resolve it; see the owner override below |
+| `not_mergeable` | GitHub reports conflicts (`mergeable` is not `MERGEABLE`) | resolve them; see the owner override below |
 | `changes_requested` | a reviewer requested changes | address them with a new review |
-| `no_review_on_head` | no reviewer review is attached to this head | get a review on this head |
-| `base_moved` | the base branch moved after the gate's last decision | rebase or re-check, then record a new decision |
-| `no_verification` | the ledger has no passing row for this head, or the newest row failed | run verification and append its row |
+| `no_review_on_head` | no review of this head by someone else with write access (an approval or a comment; a dismissed review, the author's own review and a decision review do not count) | get a review on this head |
+| `base_moved` | the base branch moved after the gate's last decision on this head | rebase or re-check, then record a new decision |
+| `no_verification` | the ledger has no row for this head with a passing verdict, or the newest row failed | run verification and append its row |
 | `unresolved_threads` | a review thread is open, or there are more than 100 threads | resolve them |
-| `protected_surface` | a changed path is in the protected list | a maintainer decides; see below |
-| `delivery_check_<verdict>` | `omc delivery check --stage merge` did not accept | fix what the check reports |
+| `protected_surface` | a changed path (or a rename's previous path) is in the protected list, or the pull request changes `.omc/merge-gate.json` | a maintainer decides; see below |
+| `files_truncated` | the pull request has 3000 changed files or more, so the list may be cut | split the pull request |
+| `delivery_check_<verdict>` | `omc delivery check --stage merge` did not accept | fix what the check reports; the check runs only when `OMC_DELIVERY_CHECK_COMMAND` is set, and without it the gate skips it with no reason in the output |
 
 ## Recording the decision
 
@@ -48,9 +49,13 @@ reasons: <comma separated reason codes, or none>
 ```
 
 Then run `gh pr review <nr> --comment --body-file <file>`. GitHub attaches the
-review to the head that is current when it is posted. The gate ignores its own
-decision reviews when it looks for a reviewer review on the head, so a decision
-alone does not satisfy `no_review_on_head`.
+review to the head that is current when it is posted. A decision review is a
+marked review by someone with write access. The gate does not count it as a
+reviewer review, so a decision alone does not satisfy `no_review_on_head`.
+
+`base_moved` compares the base with the base written in the newest decision
+review on the head. With no decision review on the head the gate has nothing to
+compare, so it does not check the base. Record a decision after every base change.
 
 After a rebase or any change to the head, the decision no longer applies: start
 again from step 1.
@@ -69,15 +74,20 @@ again from step 1.
 `protectedPaths` in `.omc/merge-gate.json` are glob patterns (`**` for any depth,
 `*` for one segment). Without that file, the authority-surface list of the plugin's
 `pr-safety-precheck.mjs` applies. A change to such a path is held until
-the maintainer passes `--maintainer-authorized` for this merge.
+the maintainer passes `--maintainer-authorized` for this merge. A rename counts
+both its old and its new path. `.omc/merge-gate.json` itself is always protected,
+whatever the list says: the gate reads it from the head, so a pull request that
+changes it is held the same way.
 
 ## Owner override
 
 `--admin` makes the merge with GitHub's administrator rights. It needs
-`--owner-requested` in the same command, and it bypasses only the GitHub
-readiness state (`not_mergeable`). It never bypasses the review on the head,
-the verification row, or the review threads. Without `--owner-requested` the
-script refuses before it reads anything.
+`--owner-requested` in the same command. The gate skips only its own
+`not_mergeable` reason. The flag itself is passed to `gh pr merge`, which
+bypasses branch protection (required checks and required reviews as well as
+conflicts); the gate reads neither checks nor required reviews. It never bypasses
+the review on the head, the verification row, or the review threads. Without
+`--owner-requested` the script refuses before it reads anything.
 
 ## Never
 

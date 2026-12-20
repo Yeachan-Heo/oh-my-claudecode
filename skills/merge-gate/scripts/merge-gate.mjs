@@ -13,7 +13,14 @@ import { isProtectedPath } from '../../../scripts/pr-safety-precheck.mjs';
 // A decision review carries this marker and a `base: <sha>` line; a review without it is a reviewer's own review.
 export const GATE_MARKER = 'omc-merge-gate';
 const MERGE_METHODS = new Set(['squash', 'merge', 'rebase']);
-const BLOCKING_VERDICTS = new Set(['verifier-blocked', 'verifier-failed']);
+// Authors with write access: their reviews count, and their marked reviews are gate decisions.
+const WRITE_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+const REVIEW_STATES_COUNTED = new Set(['APPROVED', 'COMMENTED']);
+// The ledger vocabulary minus the blocking verdicts 'verifier-blocked' and 'verifier-failed'; a word outside it does not pass.
+const PASSING_VERDICTS = new Set(['live-ui-verified', 'unit-test-verified', 'type-check-only', 'enforcement-verified', 'formally-verified']);
+const CONFIG_PATH = '.omc/merge-gate.json';
+const FILES_PAGE_SIZE = 100;
+const FILES_MAX_PAGES = 30; // GitHub lists at most 3000 changed files
 const THREADS_QUERY = 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) '
   + '{ pullRequest(number: $number) { reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved } } } } }';
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -57,23 +64,43 @@ function globToRegExp(glob) {
 }
 
 // The paths of the pull request against config.protectedPaths when that list is set (an empty list protects nothing);
-// without it, the authority surface that pr-safety-precheck classifies.
+// without it, the authority surface that pr-safety-precheck classifies. The config file is always protected: the gate
+// reads it from the working tree, which is the pull request head, so the pull request must not change its own rules.
 function touchesProtectedSurface(files, protectedPaths) {
+  if (files.includes(CONFIG_PATH)) return true;
   if (protectedPaths === undefined) return files.some((path) => isProtectedPath(path));
   const patterns = protectedPaths.map(globToRegExp);
   return files.some((path) => patterns.some((pattern) => pattern.test(path)));
 }
 
+// The changed files of the pull request, page by page. A rename lists its previous path too, so a file moved out of a
+// protected path is seen. `truncated` is true when the page limit was reached and the list may be cut.
+function changedFiles(run, owner, name, pr) {
+  const files = [];
+  for (let page = 1; page <= FILES_MAX_PAGES; page += 1) {
+    const batch = parseJson(
+      run('gh', ['api', `repos/${owner}/${name}/pulls/${pr}/files?per_page=${FILES_PAGE_SIZE}&page=${page}`]),
+      'gh api pull request files',
+    );
+    for (const file of batch) {
+      files.push(file.filename);
+      if (file.previous_filename) files.push(file.previous_filename);
+    }
+    if (batch.length < FILES_PAGE_SIZE) return { files, truncated: false };
+  }
+  return { files, truncated: true };
+}
+
 export function decide({ run, ledger, config = {}, args }) {
   const pr = String(args.pr);
   const view = parseJson(
-    run('gh', ['pr', 'view', pr, '--json', 'headRefOid,baseRefOid,headRefName,state,mergeable,reviewDecision,files']),
+    run('gh', ['pr', 'view', pr, '--json', 'headRefOid,baseRefOid,headRefName,state,mergeable,reviewDecision,author']),
     'gh pr view',
   );
   const headSha = view.headRefOid;
   const local = run('git', ['rev-parse', 'HEAD']);
-  // The owner override covers only GitHub's own readiness (branch protection shows up as not mergeable), never the review,
-  // the verification or the review threads.
+  // The owner override covers only the `mergeable` state (conflicts), never the review, the verification or the threads.
+  // The gate reads no status checks: --admin is passed to gh, which bypasses branch protection.
   const overrides = args.admin === true && args.ownerRequested === true;
   const reasons = [];
 
@@ -88,8 +115,17 @@ export function decide({ run, ledger, config = {}, args }) {
 
   const reviews = parseJson(run('gh', ['api', `repos/${owner}/${name}/pulls/${pr}/reviews?per_page=100`]), 'gh api reviews');
   const onHead = reviews.filter((review) => review.commit_id === headSha);
-  const gateReviews = onHead.filter((review) => String(review.body ?? '').includes(GATE_MARKER));
-  if (!onHead.some((review) => !gateReviews.includes(review))) reasons.push('no_review_on_head');
+  // A gate decision is a marked review by someone with write access.
+  const isGateReview = (review) => WRITE_ASSOCIATIONS.has(review.author_association)
+    && String(review.body ?? '').includes(GATE_MARKER);
+  const gateReviews = onHead.filter(isGateReview);
+  // A reviewer's review: not a gate decision, by someone with write access other than the pull request author,
+  // approved or commented (a dismissed review does not count).
+  const reviewerReviews = onHead.filter((review) => !isGateReview(review)
+    && WRITE_ASSOCIATIONS.has(review.author_association)
+    && REVIEW_STATES_COUNTED.has(review.state)
+    && review.user?.login !== undefined && review.user.login !== view.author?.login);
+  if (reviewerReviews.length === 0) reasons.push('no_review_on_head');
   const lastGate = gateReviews.at(-1);
   const recordedBase = lastGate ? /base: ([0-9a-f]{40})/.exec(lastGate.body)?.[1] : undefined;
   if (recordedBase !== undefined && recordedBase !== view.baseRefOid) reasons.push('base_moved');
@@ -97,7 +133,7 @@ export function decide({ run, ledger, config = {}, args }) {
   const rows = ledger.filter((row) => row.sha === headSha
     && (String(row.ref) === pr || (view.headRefName !== undefined && row.ref === view.headRefName)));
   const latest = rows.at(-1);
-  if (latest === undefined || BLOCKING_VERDICTS.has(latest.verdict)) reasons.push('no_verification');
+  if (latest === undefined || !PASSING_VERDICTS.has(latest.verdict)) reasons.push('no_verification');
 
   if (config.env?.OMC_DELIVERY_CHECK_COMMAND) {
     const check = run('omc', ['delivery', 'check', '--stage', 'merge', '--json']);
@@ -112,7 +148,8 @@ export function decide({ run, ledger, config = {}, args }) {
   if (threads.pageInfo.hasNextPage || threads.nodes.some((node) => !node.isResolved)) reasons.push('unresolved_threads');
 
   if (args.maintainerAuthorized !== true) {
-    const files = (view.files ?? []).map((file) => (typeof file === 'string' ? file : file.path));
+    const { files, truncated } = changedFiles(run, owner, name, pr);
+    if (truncated) reasons.push('files_truncated');
     if (touchesProtectedSurface(files, config.protectedPaths)) reasons.push('protected_surface');
   }
 
