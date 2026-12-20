@@ -1132,16 +1132,17 @@ async function checkAutoresearch(directory, sessionId, data) {
 
   const mission = typeof state.mission_slug === "string" && state.mission_slug ? state.mission_slug : "unknown-mission";
   const remaining = deadline === null ? "unknown" : `${Math.ceil((deadline - now) / 1000)}s`;
-  return {
-    decision: "block",
-    reason: `<autoresearch-continuation>
+  const fixed = `<autoresearch-continuation>
 
 [AUTORESEARCH - STATEFUL MISSION ACTIVE]
 Mission: ${mission}
 The autoresearch loop is still active and should continue iterating.
 Do not stop just because the latest evaluation did not pass.
 Strict stop boundary: explicit max-runtime ceiling.
-Remaining runtime: ${remaining}
+`;
+  return {
+    decision: "block",
+    reason: `${await deliveredStopText(directory, sessionId, "autoresearch", fixed)}Remaining runtime: ${remaining}
 
 </autoresearch-continuation>
 
@@ -1254,6 +1255,14 @@ function nonEmptyWait(value) {
 // object or a positive count.
 function waitsOnBackgroundWork(data) {
   return nonEmptyWait(data?.background_tasks) || nonEmptyWait(data?.session_crons);
+}
+
+// Opt-in delta delivery (OMC_CONTEXT_DELTA=1) of the fixed text of a Stop block: the full text or a reminder (lib/context-delivery.mjs).
+// Off, or without a valid session, the text goes out as it is.
+async function deliveredStopText(directory, sessionId, key, fixed) {
+  if (process.env.OMC_CONTEXT_DELTA !== "1" || !sessionId) return fixed;
+  const { deliverContext } = await import(pathToFileURL(join(__dirname, "lib", "context-delivery.mjs")).href);
+  return deliverContext({ stateRoot: await resolveOmcStateRoot(directory), session: sessionId, key, fixed });
 }
 
 // The ultragoal Stop block output: reason by default, additionalContext with OMC_JEV_STOP_CONTEXT_OUTPUT=1.
@@ -2064,6 +2073,14 @@ async function main() {
     const globalStateDir = join(homedir(), ".omc", "state");
     const stateSessionId = hasValidSessionId ? sessionId : undefined;
     const toolErrorPath = await resolveToolErrorStatePath(directory, stateSessionId);
+    // Opt-in delta delivery (OMC_CONTEXT_DELTA=1): this Stop follows the turn whose blocks it approves as their baseline.
+    if (process.env.OMC_CONTEXT_DELTA === "1" && hasValidSessionId) {
+      try {
+        (await import(pathToFileURL(join(__dirname, "lib", "context-delivery.mjs")).href)).approveContextBaselines({ stateRoot: omcRoot, session: sessionId });
+      } catch {
+        // never breaks the Stop
+      }
+    }
     const { readPath: subagentTrackingPath } = await resolveSessionStatePathsForHook(directory, "subagent-tracking", stateSessionId);
 
     // CRITICAL: Never block context-limit stops.
@@ -2186,7 +2203,7 @@ async function main() {
           if (commit.committed) {
             // Workflow advanced; dispatch the newly activated stage's prompt
             if (workflowAdvance.nextStage) {
-              emit({ decision: "block", reason: workflowAdvance.nextStagePrompt });
+              emit({ decision: "block", reason: await deliveredStopText(directory, stateSessionId, "workflow-stage", workflowAdvance.nextStagePrompt) });
             } else {
               emit({ decision: "block", reason: "[AUTOPILOT WORKFLOW] All selected stages are complete." });
             }
@@ -2348,7 +2365,8 @@ async function main() {
           if (cadence) ralph.state.cadence = cadence;
           writeJsonFile(ralph.path, ralph.state);
 
-          let reason = `[RALPH LOOP - ITERATION ${iteration + 1}/${maxIter}] Work is NOT done. Continue working.\nWhen FULLY complete (after Architect verification), run /oh-my-claudecode:cancel to cleanly exit ralph mode and clean up all state files. If cancel fails, retry with /oh-my-claudecode:cancel --force.\n${ralph.state.prompt ? `Task: ${contextText ? contextText.cleanHostText(ralph.state.prompt, 500) : ralph.state.prompt}` : ""}`;
+          const ralphFixed = "Work is NOT done. Continue working.\nWhen FULLY complete (after Architect verification), run /oh-my-claudecode:cancel to cleanly exit ralph mode and clean up all state files. If cancel fails, retry with /oh-my-claudecode:cancel --force.";
+          let reason = `[RALPH LOOP - ITERATION ${iteration + 1}/${maxIter}] ${await deliveredStopText(directory, stateSessionId, "ralph", ralphFixed)}\n${ralph.state.prompt ? `Task: ${contextText ? contextText.cleanHostText(ralph.state.prompt, 500) : ralph.state.prompt}` : ""}`;
           if (errorGuidance) {
             reason = errorGuidance + reason;
           }
@@ -2648,7 +2666,7 @@ async function main() {
           const commit = commitWorkflowAdvance(autopilot.path, workflowAdvance);
           if (commit.committed) {
             if (workflowAdvance.nextStage) {
-              emit({ decision: "block", reason: workflowAdvance.nextStagePrompt });
+              emit({ decision: "block", reason: await deliveredStopText(directory, stateSessionId, "workflow-stage", workflowAdvance.nextStagePrompt) });
             } else {
               emit({ decision: "block", reason: "[AUTOPILOT WORKFLOW] All selected stages are complete." });
             }

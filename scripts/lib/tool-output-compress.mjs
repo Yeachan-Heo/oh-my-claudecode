@@ -78,13 +78,18 @@ export function compressToolOutput({ toolName, text, limits = {}, store = null }
   return { text: out, savedBytes, kind, sha: sha256(text) };
 }
 
+/** The directory of one session's compression files: the stored originals and the pressure count. */
+export function compressSessionDir(stateRoot, session) {
+  return join(stateRoot, 'state', 'compress', safeSegment(session));
+}
+
 /**
  * Writes the original text to `<stateRoot>/state/compress/<session>/<sha12>.txt` atomically (a temporary file, then a rename)
  * and returns the path and the 12-character sha prefix. The session name is reduced to letters, digits, `_` and `-`.
  */
 export function storeOriginal(stateRoot, session, text) {
   const sha12 = sha256(text).slice(0, 12);
-  const dir = join(stateRoot, 'state', 'compress', safeSegment(session));
+  const dir = compressSessionDir(stateRoot, session);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const path = join(dir, `${sha12}.txt`);
   const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
