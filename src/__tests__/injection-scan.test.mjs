@@ -171,6 +171,10 @@ describe('injection scan: scoring', () => {
     }
   });
 
+  it('reads at most 8 KB of a Bash command, as it does of the other tools', () => {
+    expect(Buffer.byteLength(injectionScanText('Bash', { command: 'x'.repeat(50000) }), 'utf8')).toBeLessThanOrEqual(8192);
+  });
+
   it('scores an ordinary command at zero', () => {
     expect(scanInjection('echo hi')).toEqual({ score: 0, matches: [] });
   });
@@ -243,9 +247,13 @@ describe('injection scan: PreToolUse (pre-tool-enforcer.mjs)', () => {
     expect(injectionRows()).toEqual([expect.objectContaining({ decision: 'ask', id, score: expect.any(Number) })]);
   });
 
-  it('asks about a High pattern at the default threshold, such as a read of /etc/shadow', async () => {
-    const { decision } = decisionOf(await bashCall('cat /etc/shadow', { OMC_INJECTION_SCAN: 'on' }));
+  it('asks about a High pattern at the default threshold, such as a read of /etc/shadow, and only with the scan on', async () => {
+    const { decision, reason } = decisionOf(await bashCall('cat /etc/shadow', { OMC_INJECTION_SCAN: 'on' }));
     expect(decision).toBe('ask');
+    expect(reason).toContain('password_file_access');
+    expect(reason).toContain(injectionAskId('cat /etc/shadow'));
+    expect(injectionRows()).toEqual([expect.objectContaining({ decision: 'ask', id: injectionAskId('cat /etc/shadow') })]);
+    expect(decisionOf(await bashCall('cat /etc/shadow')).decision).toBeUndefined();
   });
 
   it('passes an ordinary command with the scan on', async () => {
@@ -306,6 +314,33 @@ describe('injection scan: classifier (injection-scan.mjs)', () => {
     expect(result).toEqual({ label: 'INJECTION', score: 0.97, error: null });
   });
 
+  it('reads the label in any letter case, and refuses a plain http endpoint that is not loopback', async () => {
+    const lower = createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify([{ label: 'injection', score: 0.97 }]));
+      });
+    });
+    await new Promise((resolve) => lower.listen(0, '127.0.0.1', resolve));
+    try {
+      const { port } = lower.address();
+      const verdict = await injectionVerdict({
+        toolName: 'Bash',
+        toolInput: { command: 'npm test' },
+        env: { OMC_INJECTION_CLASSIFIER_ENDPOINT: `http://127.0.0.1:${port}/classify` },
+      });
+      expect(verdict).toMatchObject({ decision: 'ask', source: 'classifier' });
+    } finally {
+      await new Promise((resolve) => lower.close(resolve));
+    }
+    expect(await classifyInjection('npm test', { endpoint: 'http://classifier.example.com/classify', token: CLASSIFIER_TOKEN })).toEqual({
+      label: null,
+      score: 0,
+      error: 'classifier-endpoint',
+    });
+  });
+
   it('gives up on a closed port within the 2 s limit, with an error and no score', async () => {
     const started = Date.now();
     const result = await classifyInjection('npm test', { endpoint: await closedPortUrl(), token: '' });
@@ -349,6 +384,21 @@ describe('security patterns: blocking writes (OMC_SECURITY_PATTERNS=block)', () 
   it('is off without the switch', async () => {
     const { decision } = decisionOf(await writeCall('Write', { file_path: 'a.py', content: 'pickle.loads(x)' }));
     expect(decision).toBeUndefined();
+  });
+
+  it('does not deny child_process.execFile, which the hint recommends', () => {
+    expect(securityPatternDenial('Write', { file_path: 'a.js', content: "child_process.execFile('git', args);" })).toBeNull();
+  });
+
+  it('applies the JavaScript-only rules to JavaScript files and not to a Markdown file', () => {
+    expect(securityPatternDenial('Write', { file_path: 'docs/notes.md', content: 'avoid new Function(body) and document.write' })).toBeNull();
+  });
+
+  it('reads a Windows path as a workflow file, and fires on an untrusted event field only', () => {
+    expect(securityPatternDenial('Write', { file_path: '.github\\workflows\\ci.yml', content: 'run: npm version ${{ inputs.version }}' })).toBeNull();
+    expect(securityPatternDenial('Write', { file_path: '.github\\workflows\\ci.yml', content: 'run: echo ${{ github.event.issue.title }}' })?.name).toBe(
+      'github_actions_workflow',
+    );
   });
 
   it('ships the 25 rules of the port, one per name', () => {
