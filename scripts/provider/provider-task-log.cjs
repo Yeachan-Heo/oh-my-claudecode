@@ -200,10 +200,13 @@ const parseShortstat = (text) => {
 // is the base when present: it also covers a partially integrated branch (only an intermediate tip merged, so the
 // merge-base is that tip and the unmerged suffix can be empty) and a lead commit between the task-start snapshot and
 // worktree creation (the branch is created from that newer HEAD, so start_sha would count the lead commit as worker
-// work). When the branch is an ancestor of HEAD and the metadata is missing, the task-start SHA is the fallback.
+// work). When the worker branch incorporates a newer leader tip (merge-base -h: is-ancestor; rebased or merged), the
+// newest first-parent ancestor of the branch on HEAD is the base instead, so inherited leader changes are excluded.
+// When the branch is fully integrated and the metadata is missing, the task-start SHA is the fallback.
 // Without worktree metadata or start_sha (older task files or a non-git cwd at start) the merge-base stays the base.
 const SHA_RE = /^[0-9a-f]{40,}$/;
 const sanitizeName = (name) => String(name).replace(/[^a-zA-Z0-9-]/g, '');
+const isAncestor = (ancestor, descendant, cwd, env, opts) => git(['merge-base', '--is-ancestor', ancestor, descendant], cwd, env, opts).code === 0;
 // Actual base of a worker branch from the team worktree metadata (worktrees.json, state/team or legacy team-bridge).
 // Only a valid commit that is an ancestor of the branch is accepted; null when no metadata entry matches.
 const worktreeBaseCommit = (team, worker, branch, cwd, env, opts) => {
@@ -213,8 +216,14 @@ const worktreeBaseCommit = (team, worker, branch, cwd, env, opts) => {
   const add = (list, value) => { if (typeof value === 'string' && value && !list.includes(value)) list.push(value); };
   const top = git(['rev-parse', '--show-toplevel'], cwd, env, opts);
   if (top.code === 0 && top.out) add(roots, top.out);
-  const superTop = git(['rev-parse', '--show-superproject-working-tree'], cwd, env, opts);
-  if (superTop.code === 0 && superTop.out) add(roots, superTop.out);
+  // getOmcRoot() anchors at the outermost superproject (src/lib/worktree-paths.ts resolveSuperprojectRoot).
+  let probe = cwd;
+  for (let depth = 0; depth < 32; depth++) {
+    const superTop = git(['rev-parse', '--show-superproject-working-tree'], probe, env, opts);
+    if (superTop.code !== 0 || !superTop.out) break;
+    add(roots, superTop.out);
+    probe = superTop.out;
+  }
   let dir = cwd;
   for (let i = 0; i < 64; i++) {
     if (existsSync(join(dir, '.omc-workspace'))) { add(roots, dir); break; }
@@ -240,24 +249,54 @@ const worktreeBaseCommit = (team, worker, branch, cwd, env, opts) => {
         if (!base) continue;
         const verified = git(['rev-parse', '--verify', '--quiet', `${base}^{commit}`], cwd, env, opts);
         if (verified.code !== 0 || verified.out !== base) continue;
-        if (git(['merge-base', '--is-ancestor', base, branch], cwd, env, opts).code !== 0) continue;
+        if (!isAncestor(base, branch, cwd, env, opts)) continue;
         return base;
       }
     }
   }
   return null;
 };
+// Newest commit on the first-parent history of HEAD that is an ancestor of branch (the leader state the worker
+// branch contains). null when it cannot be determined. A merge of a worker branch (--no-ff) has the previous leader
+// state as first parent, so a merged worker commit is not mistaken for a leader tip.
+const firstParentBase = (branch, cwd, env, opts) => {
+  const r = git(['rev-list', '--first-parent', 'HEAD', '--not', branch], cwd, env, opts);
+  if (r.code !== 0) return null;
+  const commits = r.out.split(/\s+/).filter(Boolean);
+  if (commits.length === 0) {
+    const head = git(['rev-parse', '--verify', '--quiet', 'HEAD'], cwd, env, opts);
+    return head.code === 0 && SHA_RE.test(head.out) && isAncestor(head.out, branch, cwd, env, opts) ? head.out : null;
+  }
+  const oldest = commits[commits.length - 1];
+  if (!SHA_RE.test(oldest)) return null;
+  const parent = git(['rev-parse', '--verify', '--quiet', `${oldest}^1`], cwd, env, opts);
+  if (parent.code !== 0 || !SHA_RE.test(parent.out)) return null;
+  return isAncestor(parent.out, branch, cwd, env, opts) ? parent.out : null;
+};
 const gitPart = (team, worker, cwd, status, env, opts, startSha) => {
   const out = { branch: null, base_sha: null, files_changed: null, added: null, removed: null, success_without_changes: false };
   if (opts?.git === false || !worker || !cwd) return out;
   const branch = `omc-team/${team}/${worker}`;
-  if (git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], cwd, env, opts).code !== 0) return out;
+  const branchRev = git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], cwd, env, opts);
+  if (branchRev.code !== 0) return out;
+  const branchTip = SHA_RE.test(branchRev.out) ? branchRev.out : null;
   out.branch = branch;
-  let baseSha = worktreeBaseCommit(team, worker, branch, cwd, env, opts);
-  const start = typeof startSha === 'string' && SHA_RE.test(startSha) ? startSha : null;
-  if (!baseSha && start && git(['merge-base', '--is-ancestor', branch, 'HEAD'], cwd, env, opts).code === 0) {
-    const verified = git(['rev-parse', '--verify', '--quiet', `${start}^{commit}`], cwd, env, opts);
-    if (verified.code === 0 && verified.out === start) baseSha = start;
+  const wtBase = worktreeBaseCommit(team, worker, branch, cwd, env, opts);
+  const boundary = firstParentBase(branch, cwd, env, opts);
+  let baseSha = null;
+  if (boundary && boundary !== branchTip) {
+    if (wtBase && wtBase !== boundary) {
+      if (isAncestor(wtBase, boundary, cwd, env, opts)) baseSha = boundary; // the branch incorporated a newer leader tip
+      else if (isAncestor(boundary, wtBase, cwd, env, opts)) baseSha = wtBase;
+      else baseSha = boundary;
+    } else baseSha = boundary;
+  } else {
+    baseSha = wtBase;
+    const start = typeof startSha === 'string' && SHA_RE.test(startSha) ? startSha : null;
+    if (!baseSha && start && git(['merge-base', '--is-ancestor', branch, 'HEAD'], cwd, env, opts).code === 0) {
+      const verified = git(['rev-parse', '--verify', '--quiet', `${start}^{commit}`], cwd, env, opts);
+      if (verified.code === 0 && verified.out === start) baseSha = start;
+    }
   }
   if (!baseSha) {
     const base = git(['merge-base', branch, 'HEAD'], cwd, env, opts);
