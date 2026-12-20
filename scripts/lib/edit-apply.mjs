@@ -142,6 +142,7 @@ export function parseHashline(body) {
       ops.push(open.op);
     } else if ((match = PUT_AFTER.exec(line))) {
       const gap = match[1] === '$' ? 'end' : Number(match[1]);
+      if (gap !== 'end' && gap < 1) fail('parse', `bad line in ${line}`);
       open = { text: line, op: { type: 'insert', gap, body: [] } };
       ops.push(open.op);
     } else if ((match = PUT_BLOCK.exec(line))) {
@@ -234,18 +235,24 @@ function matchFind(lines, find, nonOverlapping) {
   const hasGap = at >= 0;
   const head = hasGap ? find.slice(0, at) : find;
   const tail = hasGap ? find.slice(at + 1) : [];
+  // The tail positions are indexed once: a head that matches many lines must not rescan the suffix per head (n² on a
+  // rejected ellipsis edit). The first tail at or after a head is the shortest run for that head.
+  const tails = [];
+  if (hasGap) {
+    for (let j = 0; j + tail.length <= lines.length; j++) if (rowsAt(lines, j, tail)) tails.push(j);
+  }
   const matches = [];
+  let nextTail = 0;
   for (let i = 0; i <= lines.length; i++) {
     if (!rowsAt(lines, i, head)) continue;
     let found = null;
     if (!hasGap) {
       found = { start: i, end: i + head.length, captured: null };
     } else {
-      for (let j = i + head.length; j + tail.length <= lines.length; j++) {
-        if (rowsAt(lines, j, tail)) {
-          found = { start: i, end: j + tail.length, captured: lines.slice(i + head.length, j) };
-          break;
-        }
+      while (nextTail < tails.length && tails[nextTail] < i + head.length) nextTail++;
+      if (nextTail < tails.length) {
+        const j = tails[nextTail];
+        found = { start: i, end: j + tail.length, captured: lines.slice(i + head.length, j) };
       }
     }
     if (!found) continue;

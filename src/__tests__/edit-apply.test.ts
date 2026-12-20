@@ -78,6 +78,11 @@ describe('hashline operations', () => {
     expect(parseHashline(['PUT >$:', '+x']).ops).toEqual([{ type: 'insert', gap: 'end', body: ['x'] }]);
   });
 
+  it('refuses PUT >0 because PUT >N means after line N and line numbers start at 1', () => {
+    expect(errorCode(() => parseHashline(['PUT >0:', '+x']))).toBe('parse');
+    expect(parseHashline(['PUT >1:', '+x']).ops).toEqual([{ type: 'insert', gap: 1, body: ['x'] }]);
+  });
+
   it('refuses an insert that falls inside a changed range with overlap, and allows one at its edge', () => {
     const lines = ['1', '2', '3'];
     expect(errorCode(() => applyOps(lines, [
@@ -148,6 +153,21 @@ describe('find operations', () => {
 
   it('reuses the text captured by a … row on the old side on the new side', () => {
     expect(findEdit('a\nX\nY\nb\n', '@@:open a\n@@:find\na\n…\nb\n@@:rep\na\n…\nc')).toBe('a\nX\nY\nc\n');
+  });
+
+  it('indexes the … tail once instead of rescanning the suffix for every head match', () => {
+    const rows = Array.from({ length: 4000 }, () => 'a');
+    let indexReads = 0;
+    const counted = new Proxy(rows, {
+      get(target, key, receiver) {
+        if (typeof key === 'string' && /^\d+$/.test(key)) indexReads++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const input = ['@@:open a', '@@:find', 'a', '…', 'b', '@@:rep', 'x'];
+    expect(errorCode(() => compileFind(counted, parseFind(input)))).toBe('no_match');
+    // A suffix scan per head reads about n²/2 lines; one tail index reads each line a constant number of times.
+    expect(indexReads).toBeLessThan(10 * rows.length);
   });
 
   it('matches a literal header row that is escaped with a backslash', () => {
