@@ -166,10 +166,20 @@ const stripCode = (text) => {
   const defDestinationWithTitleRe = /^ {0,3}(?:<[^>\n]*>|[^<\s][^\s]*)[ \t]+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\([^()]*\))[ \t]*$/;
   const defTitleRe = /^ {0,3}(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\([^()]*\))[ \t]*$/;
   const fenceSource = (line) => line.replace(/^(?: {0,3}(?:>|[*+-]|\d{1,9}[.)])[ \t]?)+/, '');
-  const fenceCloser = (line, container) => (container ? fenceSource(line) : line).match(/^ {0,3}(`+|~+) *$/);
+  const fenceCloser = (line, fence) => {
+    if (!fence.container) return line.match(/^ {0,3}(`+|~+)[ \t]*$/);
+    const source = fenceSource(line);
+    const indent = source.length - source.trimStart().length;
+    return source.slice(Math.min(indent, fence.column)).match(/^ {0,3}(`+|~+)[ \t]*$/);
+  };
   const inFenceContainer = (line, fence) => {
-    if (/^[ \t]*$/.test(line)) return !fence.quote;
-    return fenceSource(line) != line || line.length - line.trimStart().length >= fence.column;
+    if (/^[ \t]*$/.test(line)) return !fence.quoteDepth;
+    const source = fenceSource(line);
+    if (fence.quoteDepth) {
+      const depth = (line.slice(0, line.length - source.length).match(/>/g) || []).length;
+      if (depth < fence.quoteDepth) return false;
+    }
+    return source != line || line.length - line.trimStart().length >= fence.column;
   };
   let inParagraph = false;
   let inIndented = false;
@@ -249,7 +259,7 @@ const stripCode = (text) => {
       continue;
     }
     if (fence) {
-      const close = fenceCloser(line, fence.container);
+      const close = inFenceContainer(line, fence) ? fenceCloser(line, fence) : null;
       if (close && close[1][0] === fence.marker[0] && close[1].length >= fence.marker.length) { fence = null; continue; }
       // A line that leaves the fence's container ends the container and the fence; the line itself is read again below.
       if (!fence.container || inFenceContainer(line, fence)) continue;
@@ -271,7 +281,7 @@ const stripCode = (text) => {
     if (!comment && open && (open[1][0] != '`' || !fenceLine.slice(open[0].length).includes('`'))) {
       inParagraph = false;
       code = 0;
-      fence = { marker: open[1], container: fenceLine != line, quote: line.slice(0, line.length - fenceLine.length).includes('>'), column: line.length - fenceLine.length + fenceLine.indexOf(open[1]) };
+      fence = { marker: open[1], container: fenceLine != line, quoteDepth: (line.slice(0, line.length - fenceLine.length).match(/>/g) || []).length, column: line.length - fenceLine.length + fenceLine.indexOf(open[1]) };
       breakBlock();
       continue;
     }

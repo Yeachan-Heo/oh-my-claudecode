@@ -788,6 +788,16 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
         rmSync(path.join(configDir, 'omc.md'));
+        // A closer may be indented to the list content column, so the list item after it is live prose.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '- ```\n  code\n    ```\n\n- **Rules** @omc.md\n');
+        writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        rmSync(path.join(configDir, 'omc.md'));
+        // A line with fewer quote markers than the opener leaves the inner quote and ends its fence.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '>> ```\n> code\n> **Rules** @omc.md\n');
+        writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        rmSync(path.join(configDir, 'omc.md'));
         // A line without the container prefix ends the container and its fence; the unprefixed delimiter then opens a new fence.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '> ```\ncode\n```\n\n@omc.md\n');
         writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
