@@ -312,8 +312,9 @@ export function createPreemptiveCompactionHook(
         usage.action = finalAction;
       }
 
-      // Jev's active 'none' means no warning for this output, whatever the heuristic said.
-      if (finalAction === 'none') {
+      // Jev's active 'none' silences the warning level only: a critical heuristic
+      // still gets the critical message, since Jev judges one output, not the context.
+      if (finalAction === 'none' && !usage.isCritical) {
         return null;
       }
 
@@ -333,9 +334,11 @@ export function createPreemptiveCompactionHook(
         return config.customMessage;
       }
 
-      return finalAction === 'compact'
-        ? CONTEXT_CRITICAL_MESSAGE
-        : CONTEXT_WARNING_MESSAGE;
+      // 'warn' gets the warning text. 'compact', and a 'none' that passed the check
+      // above on a critical heuristic, get the critical text.
+      return finalAction === 'warn'
+        ? CONTEXT_WARNING_MESSAGE
+        : CONTEXT_CRITICAL_MESSAGE;
     },
 
     /**
