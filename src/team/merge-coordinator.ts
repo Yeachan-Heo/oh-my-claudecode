@@ -218,6 +218,20 @@ export function mergeWorkerBranch(
       throw new Error('Working tree has uncommitted changes — commit or stash before merging');
     }
 
+    // A merge the user has in progress is not ours: refuse before checkout, which clears MERGE_HEAD,
+    // and never let the abort below discard it.
+    let userMergeInProgress = true;
+    try {
+      execFileSync('git', ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], {
+        cwd: repoRoot, stdio: 'pipe', windowsHide: true
+      });
+    } catch {
+      userMergeInProgress = false;
+    }
+    if (userMergeInProgress) {
+      throw new Error('A merge is already in progress: conclude or abort it before merging');
+    }
+
     // Ensure we're on the base branch
     execFileSync('git', ['checkout', baseBranch], {
       cwd: repoRoot, stdio: 'pipe', windowsHide: true
@@ -233,19 +247,6 @@ export function mergeWorkerBranch(
       } catch {
         return undefined;
       }
-    }
-
-    // A merge the user has in progress is not ours: refuse rather than let the abort below discard it.
-    let userMergeInProgress = true;
-    try {
-      execFileSync('git', ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], {
-        cwd: repoRoot, stdio: 'pipe', windowsHide: true
-      });
-    } catch {
-      userMergeInProgress = false;
-    }
-    if (userMergeInProgress) {
-      throw new Error('A merge is already in progress: conclude or abort it before merging');
     }
 
     // Attempt merge
