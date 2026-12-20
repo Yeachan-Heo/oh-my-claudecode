@@ -161,9 +161,10 @@ const FOREIGN_RECORD_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const RENEW_INTERVAL_MS = 24 * 60 * 60 * 1000;
 // Renewal and expiry both change a record path; a short exclusive lock file keeps expiry from unlinking a record renewed after the scan.
 const RECORD_LOCK_MAX_AGE_MS = 30_000;
+// A lock path that holds no regular file (a FIFO would block the read, a dangling link makes it fail and be retried) is never opened.
 function lockSnapshot(path) {
   const stats = lstatSync(path);
-  return { stats, content: readFileSync(path, 'utf8') };
+  return { stats, content: stats.isFile() ? readFileSync(path, 'utf8') : null };
 }
 function sameLock(a, b) {
   return a.stats.dev === b.stats.dev && a.stats.ino === b.stats.ino && a.stats.mtimeMs === b.stats.mtimeMs && a.content === b.content;
@@ -180,6 +181,7 @@ function withRecordLock(path, action) {
       if (error?.code !== 'EEXIST') return undefined;
       let observed = null;
       try { observed = lockSnapshot(lock); } catch (staleError) { if (staleError?.code === 'ENOENT') continue; }
+      if (observed && !observed.stats.isFile()) return undefined;
       if (observed && Date.now() - observed.stats.mtimeMs > RECORD_LOCK_MAX_AGE_MS) {
         try {
           if (sameLock(observed, lockSnapshot(lock))) { unlinkSync(lock); continue; }
