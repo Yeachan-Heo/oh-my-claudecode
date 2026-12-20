@@ -103,15 +103,69 @@ NODE
       printf '%s\n' "$(normalize_plugin_root "$doctor_root")"
       return 0
     fi
+    # Resolve a managed root with the doctor's version policy: the highest
+    # complete cache version in the current profile (package.json names its
+    # directory) wins only when it is newer than the loaded root's package
+    # version; otherwise the loaded root is retained. Manifestless or mismatched
+    # cache directories are not candidates.
+    local managed_choice
+    if ! managed_choice=$(node - "$config_dir" "$doctor_root" <<'NODE'
+const fs = require('node:fs');
+const path = require('node:path');
+const [configDir, doctorRoot] = process.argv.slice(2);
+const parse = (value) => {
+  if (typeof value !== 'string') return null;
+  const match = value.trim().match(/^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/);
+  if (!match) return null;
+  return { core: match.slice(1, 4).map(Number), pre: match[4] ? match[4].split('.') : [] };
+};
+const compare = (a, b) => {
+  const pa = parse(a); const pb = parse(b);
+  if (!pa || !pb) return 0;
+  for (let i = 0; i < 3; i += 1) if (pa.core[i] !== pb.core[i]) return pa.core[i] - pb.core[i];
+  if (!pa.pre.length || !pb.pre.length) return pb.pre.length - pa.pre.length;
+  for (let i = 0; i < Math.max(pa.pre.length, pb.pre.length); i += 1) {
+    const x = pa.pre[i]; const y = pb.pre[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    if (x === y) continue;
+    const xn = /^\d+$/.test(x); const yn = /^\d+$/.test(y);
+    if (xn && yn) return Number(x) - Number(y);
+    if (xn !== yn) return xn ? -1 : 1;
+    return x < y ? -1 : 1;
+  }
+  return 0;
+};
+const cacheDir = path.join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode');
+let latest = '';
+try {
+  const names = fs.readdirSync(cacheDir)
+    .filter((name) => /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(name))
+    .filter((name) => {
+      try { return JSON.parse(fs.readFileSync(path.join(cacheDir, name, 'package.json'), 'utf8')).version === name; } catch { return false; }
+    })
+    .sort(compare);
+  latest = names.length ? names[names.length - 1] : '';
+} catch {}
+let loaded = '';
+try { loaded = JSON.parse(fs.readFileSync(path.join(doctorRoot, 'package.json'), 'utf8')).version || ''; } catch {}
+if (latest && (!loaded || compare(latest, loaded) > 0)) process.stdout.write(path.join(cacheDir, latest));
+else if (loaded) process.stdout.write(doctorRoot);
+else process.exitCode = 1;
+NODE
+); then
+      echo "ERROR: Doctor plugin root has no complete OMC version: ${doctor_root}; refusing setup." >&2
+      return 1
+    fi
+    if ! is_valid_plugin_root "$managed_choice"; then
+      echo "ERROR: Managed doctor root lacks the required coordinator surface: ${managed_choice}; refusing setup." >&2
+      return 1
+    fi
+    printf '%s\n' "$(normalize_plugin_root "$managed_choice")"
+    return 0
   fi
   installed_plugins="${config_dir}/plugins/installed_plugins.json"
-  if [ "$doctor_managed" = "1" ]; then
-    # A managed doctor root is resolved against the current profile's cache,
-    # not the old script location where CLAUDE_PLUGIN_ROOT may still point.
-    cache_base="${config_dir}/plugins/cache/omc/oh-my-claudecode"
-  else
-    cache_base="$(dirname "$SCRIPT_PLUGIN_ROOT")"
-  fi
+  cache_base="$(dirname "$SCRIPT_PLUGIN_ROOT")"
 
   latest=$(list_cache_versions "$cache_base" | while IFS= read -r version; do
     is_valid_plugin_root "${cache_base}/${version}" && printf '%s\n' "$version"
