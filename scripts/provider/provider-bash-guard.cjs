@@ -734,6 +734,7 @@ function sedPathOperands(args) {
         const ch = arg[j];
         if (ch === 'e') { hasScriptOption = true; if (j + 1 === arg.length && i + 1 < args.length) i++; break; }
         if (ch === 'f') { hasScriptOption = true; if (j + 1 < arg.length) filePaths.push(arg.slice(j + 1)); else if (i + 1 < args.length) filePaths.push(args[++i]); break; }
+        if (ch === 'l') { if (j + 1 === arg.length && i + 1 < args.length) i++; break; }
         if (ch === 'i') break; // an optional suffix attached to -i is not an option
       }
       continue;
@@ -743,10 +744,43 @@ function sedPathOperands(args) {
   // With any -e/-f option the positional operands are files (GNU sed permutes options); otherwise the first positional is the script.
   return [...filePaths, ...(hasScriptOption ? positionals : positionals.slice(1))];
 }
+// Convert a Bash command to the text the heuristic scans: quoted whitespace stays in its word, empty quoted spans disappear
+// unless they are the whole word, escaped whitespace stays in its word, and unquoted redirect operators are separated from words.
+function writeCheckText(command) {
+  const source = String(command);
+  let out = '';
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === "'" || ch === '"') {
+      let end = i + 1;
+      while (end < source.length && source[end] !== ch) end++;
+      if (end >= source.length) { out += ch; continue; }
+      const raw = source.slice(i, end + 1);
+      out += raw.length === 2 ? (standaloneEmptyQuote(i, i + 2, source) ? EMPTY_QUOTE : '') : keepWord(raw);
+      i = end;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < source.length) {
+      const next = source[i + 1];
+      out += next === ' ' || next === '\t' ? GLUE : next;
+      i++;
+      continue;
+    }
+    if (ch === '>') {
+      let end = i + 1;
+      while (end < source.length && source[end] === '>') end++;
+      out += ` ${source.slice(i, end)} `;
+      i = end - 1;
+      continue;
+    }
+    out += ch;
+  }
+  return out.replace(/["'\\]/g, '');
+}
 // A Bash command that writes to the supervision or to a .git component: a write command (or sed -i) with a protected path among the arguments, or a redirect (>, >>) with a protected target.
 // A heuristic like the parser above: interpreters (python -c, node -e), scripts and variables are not seen.
 function bashWritesSupervision(command, config = guardConfig()) {
-  const text = String(command).replace(/"[^"]*"|'[^']*'/g, (q, start, whole) => (q.length === 2 ? (standaloneEmptyQuote(start, start + q.length, whole) ? EMPTY_QUOTE : '') : keepWord(q))).replace(/\\[ \t]/g, GLUE).replace(/["'\\]/g, ''); // the same word boundaries as the kill parser above: a quoted write target keeps its name whole (tee '/home/u/.claude/settings local.json')
+  const text = writeCheckText(command);
   const segments = text.split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   const isProtected = (x) => writesSupervision(x) || inExtraPaths(x, config);
   for (const segment of segments) {

@@ -480,6 +480,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const sp = (command) => run({ tool_name: 'Bash', tool_input: { command } }, { ...ENV, HOME: home });
     expect(deniedRun(sp(`c''p ${source} ${settings}`)), 'an empty quote inside the command name keeps cp and its protected target').toBe(true);
     expect(deniedRun(sp(`cp ${source} ${settings.replace('.claude', ".cla''ude")}`)), 'an empty quote inside the protected path keeps the path').toBe(true);
+    expect(deniedRun(sp(`echo \\ > ${settings}`)), 'an escaped-space argument does not hide the following redirect').toBe(true);
+    expect(deniedRun(sp(`echo a\\ > ${settings}`)), 'a word ending in escaped space stays separate from the following redirect').toBe(true);
     expect(sp(`cp ${source} ${target}`).stdout).toBe('');
   });
   it('(22e-extra-path-error) an extraProtectedPaths entry that cannot be canonicalized denies a permitted Write fail-closed', () => {
@@ -559,6 +561,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(deniedRun(sp(`sed -i ${settings} -e 's/false/true/'`)), 'a target before the script option is still a path operand').toBe(true);
     expect(deniedRun(sp(`sed -i -e 's/false/true/' -e '' ${settings}`)), 'an empty quoted expression keeps the target operand').toBe(true);
     expect(deniedRun(sp(`sed -i -e 's/false/true/' -e \\  ${settings}`)), 'an escaped-whitespace expression keeps the target operand').toBe(true);
+    expect(deniedRun(sp(`sed -i 's/false/true/' -l0e ${settings}`)), 'a short -l argument that spells e is not a script option').toBe(true);
     expect(deniedRun(sp(`sed -i -f ${settings} ${target}`)), 'a protected -f script file is still refused').toBe(true);
     expect(deniedRun(sp(`sed -i --file=${settings} ${target}`)), 'a protected --file script file is still refused').toBe(true);
   });
