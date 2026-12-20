@@ -552,6 +552,19 @@ function lexShell(text) {
         }
         continue;
       }
+      if ((c === '$' && text[j + 1] === '(' && text[j + 2] === '(') || (c === '(' && text[j + 1] === '(')) {
+        let nesting = 2;
+        j += c === '$' ? 3 : 2;
+        while (j < end && nesting > 0) {
+          if (text[j] === '\\') j += 2;
+          else {
+            if (text[j] === '(') nesting++;
+            else if (text[j] === ')') nesting--;
+            j++;
+          }
+        }
+        continue;
+      }
       if (c === '<' && text[j + 1] === '<' && text[j + 2] === '<') {
         j += 3;
         continue;
@@ -914,30 +927,34 @@ function lexShell(text) {
         i = j + 1;
       }
       const separated = (a, b) => /^\s*,\s*$/.test(text.slice(a.end, b.open));
-      const seenScopes = new Set();
+      const adjacent = new Array(tokens.length);
+      for (let k = 1; k < tokens.length; k++) adjacent[k] = separated(tokens[k - 1], tokens[k]);
+      const runOf = new Array(tokens.length);
+      for (let i = 0; i < tokens.length;) {
+        let e = i;
+        while (e + 1 < tokens.length && adjacent[e + 1]) e++;
+        let p = tokens[i].open - 1;
+        while (p >= 0 && /\s/.test(text[p])) p--;
+        let q = tokens[e].end;
+        while (q < n && /\s/.test(text[q])) q++;
+        const scope = p >= 0 && text[p] === '[' && q < n && text[q] === ']' ? [p, q] : null;
+        const run = { scope, scoped: false };
+        for (let t = i; t <= e; t++) runOf[t] = run;
+        i = e + 1;
+      }
       for (let k = 1; k < tokens.length; k++) {
-        if (!separated(tokens[k - 1], tokens[k]) || !LOGIN_WORD.test(tokens[k].value)) continue;
+        if (!adjacent[k] || !LOGIN_WORD.test(tokens[k].value)) continue;
         let toolIndex = -1;
         if (LOGIN_TOOL_WORD.test(tokens[k - 1].value)) toolIndex = k - 1;
-        else if (k >= 2 && REGISTRY_WORD.test(tokens[k - 1].value) && separated(tokens[k - 2], tokens[k - 1]) && HELM_WORD.test(tokens[k - 2].value)) toolIndex = k - 2;
+        else if (k >= 2 && REGISTRY_WORD.test(tokens[k - 1].value) && adjacent[k - 1] && HELM_WORD.test(tokens[k - 2].value)) toolIndex = k - 2;
         if (toolIndex === -1) continue;
         const tool = tokens[toolIndex];
         const region = innermost(tool.open);
         logins.push([tool.open, region !== -1 && regionKind[region] <= DQ]);
-        let lo = toolIndex;
-        while (lo > 0 && separated(tokens[lo - 1], tokens[lo])) lo--;
-        let hi = toolIndex;
-        while (hi + 1 < tokens.length && separated(tokens[hi], tokens[hi + 1])) hi++;
-        let p = tokens[lo].open - 1;
-        while (p >= 0 && /\s/.test(text[p])) p--;
-        let q = tokens[hi].end;
-        while (q < n && /\s/.test(text[q])) q++;
-        if (p >= 0 && text[p] === '[' && q < n && text[q] === ']') {
-          const key = `${p}:${q}`;
-          if (!seenScopes.has(key)) {
-            seenScopes.add(key);
-            scopes.push([p, q]);
-          }
+        const run = runOf[toolIndex];
+        if (run.scope !== null && !run.scoped) {
+          run.scoped = true;
+          scopes.push(run.scope);
         }
       }
     }

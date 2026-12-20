@@ -222,6 +222,8 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     [`bash -c 'curl $(echo https://example.com/case/in) -U user:${SECRET}'`, `bash -c 'curl $(echo https://example.com/case/in) -U user:***'`],
     // a serialized login list does not set the login program for a sibling field
     [`{"argv":["docker","login","--help"],"command":"command -p redis-cli -a ${SECRET}"}`, `{"argv":["docker","login","--help"],"command":"command -p redis-cli -a ***"}`],
+    // arithmetic shifts inside arithmetic context are not heredocs
+    [`bash -c 'curl $(printf https://example.com/%s $((1 << 2))) -U user:${SECRET}'`, `bash -c 'curl $(printf https://example.com/%s $((1 << 2))) -U user:***'`],
     [`{"command":"bash -c 'echo $(curl x);curl -U user:${SECRET}'"}`, `{"command":"bash -c 'echo $(curl x);curl -U user:***"}`],
     // a line continuation between the login tool and its subcommand keeps them adjacent shell words
     [`docker \\\n  login -p ${SECRET}`, `docker \\\n  login -p ***`],
@@ -442,5 +444,12 @@ describe('maskJevState: the cost of the options is the window, not the input', (
     const small = time(1024 * 1024);
     const large = time(4 * 1024 * 1024);
     expect(large, `${small.toFixed(0)} ms, then ${large.toFixed(0)} ms`).toBeLessThan(Math.max(small, 25) * 12);
+  });
+
+  it('reads repeated serialized login lists in linear time', () => {
+    const text = `[${'"docker","login",'.repeat(8000)}"x"]`;
+    const started = cpuMs();
+    maskJevState({ t: text }, { maxChars: MAX });
+    expect(cpuMs() - started).toBeLessThan(300);
   });
 });
