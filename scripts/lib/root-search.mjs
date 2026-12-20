@@ -318,6 +318,7 @@ function bashList(tokens, src, ctx, heredocs = []) {
   let scopes = [ctx];
   let listScopes = scopes;
   let piped = false;
+  let pipelineStage = false;
   let conditionalNext = false;
   let blockDepth = 0;
   let commandTokens = [];
@@ -377,7 +378,7 @@ function bashList(tokens, src, ctx, heredocs = []) {
       if (hit) return hit;
     }
     // A pipeline runs each command in its own subshell: its cd does not change the directory of later commands.
-    if (!piped && !pipeNext) {
+    if (!pipelineStage && !pipeNext) {
       const nextScopes = [];
       for (const scope of scopes) {
         const next = afterCd(words, src, scope);
@@ -405,6 +406,8 @@ function bashList(tokens, src, ctx, heredocs = []) {
         if (hit) return hit;
         scopeStack.push({ scopes, blockDepth, listScopes });
         listScopes = scopes;
+        // Inside a subshell, commands run sequentially; a pipeline stage's subshell tracks its own cd.
+        pipelineStage = false;
       } else if (token.value === ')') {
         const hit = flush(false);
         if (hit) return hit;
@@ -415,12 +418,14 @@ function bashList(tokens, src, ctx, heredocs = []) {
           listScopes = saved.listScopes;
         }
         piped = false;
+        pipelineStage = false;
         conditionalNext = false;
       } else {
         const pipe = token.value === '|' || token.value === '|&';
         const hit = flush(pipe);
         if (hit) return hit;
         piped = pipe;
+        pipelineStage = pipe;
         conditionalNext = token.value === '&&' || token.value === '||';
         if (token.value === '&') {
           // An asynchronous AND-OR list runs in a subshell: its cd does not change the parent's directory.
@@ -472,10 +477,27 @@ function bashList(tokens, src, ctx, heredocs = []) {
   }
   return flush(false);
 }
-// The arguments before the first --, where option parsing ends and every word is an operand.
-function optionArgs(args) {
-  const end = args.findIndex((arg) => arg.text === '--');
-  return end === -1 ? args : args.slice(0, end);
+// The arguments before the first -- that actually ends options. A -- consumed as an option value is kept with its option.
+function optionArgs(args, valued = { short: '', long: [] }) {
+  const kept = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const { text } = args[i];
+    if (text === '--') break;
+    kept.push(args[i]);
+    if (text.startsWith('--')) {
+      if (!text.includes('=') && valued.long.includes(text) && i + 1 < args.length) {
+        i += 1;
+        kept.push(args[i]);
+      }
+    } else if (isShortCluster(text)) {
+      const letter = valueLetter(text, valued);
+      if (letter !== undefined && text.indexOf(letter) === text.length - 1 && i + 1 < args.length) {
+        i += 1;
+        kept.push(args[i]);
+      }
+    }
+  }
+  return kept;
 }
 
 // The operands of find: the starting points before its first expression. -H, -L, -P and -O take no operand; -D takes its
@@ -545,7 +567,7 @@ function withoutOptionValues(args, valued) {
 function patternMode(args, valued) {
   let patternGiven = false;
   let noPattern = false;
-  const options = optionArgs(args);
+  const options = optionArgs(args, valued);
   for (let i = 0; i < options.length; i += 1) {
     const text = options[i].text;
     if (text === '--files') {
@@ -587,7 +609,7 @@ function patternOperands(args, valued) {
 // (rg -f - / --file=-) takes the patterns from stdin instead.
 function stdinSearchesInput(name, args, valued) {
   if (!STDIN_SEARCHERS.has(name)) return false;
-  const options = optionArgs(args);
+  const options = optionArgs(args, valued);
   if (options.some((arg) => arg.text === '--files')) return false;
   for (let i = 0; i < options.length; i += 1) {
     const text = options[i].text;
@@ -625,7 +647,7 @@ function stdinSearchesInput(name, args, valued) {
 
 // True when grep is recursive: -r/-R, or the directory action --directories=recurse / -d recurse. Values of options are skipped.
 function recursiveGrep(args, valued) {
-  const options = optionArgs(args);
+  const options = optionArgs(args, valued);
   for (let i = 0; i < options.length; i += 1) {
     const text = options[i].text;
     if (text === '--recursive' || text === '--dereference-recursive') return true;
@@ -714,7 +736,7 @@ const SEARCHERS = {
   ag: patternOperands,
   ack: patternOperands,
   grep: (args, valued) => (recursiveGrep(args, valued) ? patternOperands(args, valued) : null),
-  ls: (args, valued) => (optionArgs(args).some(recursiveLs) ? positionals(withoutOptionValues(args, valued)) : null),
+  ls: (args, valued) => (optionArgs(args, valued).some(recursiveLs) ? positionals(withoutOptionValues(args, valued)) : null),
   tree: (args, valued) => positionals(withoutOptionValues(args, valued)),
   du: (args, valued) => positionals(withoutOptionValues(args, valued)),
 };
@@ -730,14 +752,20 @@ const DEPTH_FLAGS = {
 };
 
 // True when the effective (last) depth limit of the search is SHALLOW_DEPTH levels or fewer. Values of other options are
-// skipped, so a pattern such as rg -e --max-depth=1 is not read as a traversal option.
+// skipped, so a pattern such as rg -e --max-depth=1 is not read as a traversal option; clustered short options are read too.
 function isShallow(name, args) {
   const flags = Object.hasOwn(DEPTH_FLAGS, name) ? DEPTH_FLAGS[name] : [];
   const valued = Object.hasOwn(VALUE_OPTIONS, name) ? VALUE_OPTIONS[name] : { short: '', long: [] };
-  const options = optionArgs(args);
+  const options = optionArgs(args, valued);
   let depth = null;
   for (let i = 0; i < options.length; i += 1) {
     const text = options[i].text;
+    if ((name === 'fd' || name === 'fdfind') && fdExecOption(text, valued)) {
+      let j = i + 1;
+      while (j < options.length && options[j].text !== ';') j += 1;
+      i = j;
+      continue;
+    }
     let isDepth = false;
     for (const flag of flags) {
       let value;
@@ -752,12 +780,38 @@ function isShallow(name, args) {
     if (isDepth) continue;
     if (text.startsWith('--')) {
       if (!text.includes('=') && valued.long.includes(text)) i += 1;
-    } else if (isShortCluster(text)) {
-      const letter = valueLetter(text, valued);
-      if (letter !== undefined && text.indexOf(letter) === text.length - 1) i += 1;
+      continue;
+    }
+    if (isShortCluster(text)) {
+      for (let k = 1; k < text.length; k += 1) {
+        const letter = text[k];
+        const shortFlag = flags.find((flag) => !flag.startsWith('--') && flag.length === 2 && flag[1] === letter);
+        if (shortFlag !== undefined) {
+          const value = k === text.length - 1 ? options[i + 1]?.text : text.slice(k + 1);
+          if (/^\d+$/.test(value ?? '')) depth = Number(value);
+          if (k === text.length - 1) i += 1;
+          break;
+        }
+        if (valued.short.includes(letter)) {
+          if (k === text.length - 1) i += 1;
+          break;
+        }
+      }
     }
   }
   return depth !== null && depth <= SHALLOW_DEPTH;
+}
+
+// True when an option starts fd's -x/--exec or -X/--exec-batch argument span.
+function fdExecOption(text, valued) {
+  if (text === '--exec' || text === '--exec-batch' || text.startsWith('--exec=') || text.startsWith('--exec-batch=')) return true;
+  if (!isShortCluster(text) || text.startsWith('--')) return false;
+  for (let k = 1; k < text.length; k += 1) {
+    const letter = text[k];
+    if (letter === 'x' || letter === 'X') return true;
+    if (letter === 'C' || valued.short.includes(letter)) return false;
+  }
+  return false;
 }
 
 // The positional words, --search-path values and --base-directory of an fd command. Options that take a value are removed
@@ -782,6 +836,12 @@ function fdRoots(args, valued) {
       const eq = text.indexOf('=');
       const name = eq === -1 ? text : text.slice(0, eq);
       const inline = eq === -1 ? undefined : text.slice(eq + 1);
+      if (name === '--exec' || name === '--exec-batch') {
+        let j = i + 1;
+        while (j < args.length && args[j].text !== ';') j += 1;
+        i = j;
+        continue;
+      }
       if (name === '--search-path') {
         if (inline !== undefined) searchPaths.push({ inlineWord: arg.word, prefix: text.slice(0, eq + 1) });
         else if (i + 1 < args.length) {
@@ -803,6 +863,7 @@ function fdRoots(args, valued) {
     }
     if (isShortCluster(text)) {
       let consumesNext = false;
+      let exec = false;
       for (let k = 1; k < text.length; k += 1) {
         const letter = text[k];
         if (letter === 'C') {
@@ -816,10 +877,20 @@ function fdRoots(args, valued) {
           }
           break;
         }
+        if (letter === 'x' || letter === 'X') {
+          exec = true;
+          break;
+        }
         if (valued.short.includes(letter)) {
           if (k === text.length - 1) consumesNext = true;
           break;
         }
+      }
+      if (exec) {
+        let j = i + 1;
+        while (j < args.length && args[j].text !== ';') j += 1;
+        i = j;
+        continue;
       }
       if (consumesNext) i += 1;
       continue;
@@ -957,6 +1028,8 @@ function commandTarget(words, src, ctx, stdinInput) {
     // A wrapper whose options are scanned (su, sg, strace...) is not read here: the command it runs is unknown.
     if (spec === null || spec.scan) return null;
     const next = wrapperEnd(values, i, spec);
+    // command -v/-V only queries an executable; it does not run the search.
+    if (name === 'command' && values.slice(i + 1, next).some((text) => isShortCluster(text) && /[vV]/.test(text))) return null;
     if (name === 'env') ctx = envContext(words, values, i, next, ctx);
     i = next;
   }
@@ -977,7 +1050,11 @@ function isDirectoryPath(path) {
 
 function afterCd(words, src, ctx) {
   let k = 0;
-  while (k < words.length && CONTROL_WORDS.has(wordValue(words[k], src))) k += 1;
+  while (k < words.length) {
+    const text = wordValue(words[k], src);
+    if (!CONTROL_WORDS.has(text) && !ASSIGNMENT.test(text)) break;
+    k += 1;
+  }
   if (k >= words.length || commandName(wordValue(words[k], src)) !== 'cd') return undefined;
   const rest = words.slice(k + 1);
   const options = rest.filter((word) => isOption(wordValue(word, src))).map((word) => wordValue(word, src));

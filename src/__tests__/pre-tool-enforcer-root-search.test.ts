@@ -268,6 +268,12 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('rg --replace -foo needle src'))).toBe('allow');
   });
 
+  it('recognizes -- only when it is not consumed as an option value', () => {
+    expect(verdictOf(bash('rg --replace -- -e needle /'))).toBe('deny');
+    expect(verdictOf(bash('rg --replace -- needle /'))).toBe('deny');
+    expect(verdictOf(bash('rg --replace -- -e needle src'))).toBe('allow');
+  });
+
   it("does not treat du's display depth as a traversal limit", () => {
     expect(verdictOf(bash('du -d 1 /'))).toBe('deny');
     expect(verdictOf(bash('du --max-depth=0 ~'))).toBe('deny');
@@ -294,6 +300,27 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
       expect(verdictOf(bash(`${name} --and needle needle`, { cwd: homeDir })), name).toBe('deny');
       expect(verdictOf(bash(`${name} --or needle needle`, { cwd: homeDir })), name).toBe('deny');
       expect(verdictOf(bash(`${name} needle src`)), name).toBe('allow');
+    }
+  });
+
+  it('reads fd/fdfind depth limits including clustered overrides', () => {
+    for (const name of ['fd', 'fdfind']) {
+      expect(verdictOf(bash(`${name} -d 1 needle ~`)), name).toBe('allow');
+      expect(verdictOf(bash(`${name} --max-depth 2 needle ~`)), name).toBe('allow');
+      expect(verdictOf(bash(`${name} -d 9 needle ~`)), name).toBe('deny');
+      expect(verdictOf(bash(`${name} --max-depth=9 needle ~`)), name).toBe('deny');
+      expect(verdictOf(bash(`${name} -d 1 -Hd9 needle ~`)), name).toBe('deny');
+      expect(verdictOf(bash(`${name} -d 9 -Hd1 needle ~`)), name).toBe('allow');
+    }
+  });
+
+  it('excludes fd exec command arguments from search operands and depth options', () => {
+    for (const name of ['fd', 'fdfind']) {
+      expect(verdictOf(bash(`${name} -x printf '%s'`, { cwd: homeDir })), name).toBe('deny');
+      expect(verdictOf(bash(`${name} --exec printf '%s'`, { cwd: homeDir })), name).toBe('deny');
+      expect(verdictOf(bash(`${name} --exec-batch printf '%s'`, { cwd: homeDir })), name).toBe('deny');
+      expect(verdictOf(bash(`${name} -x echo --max-depth=1`, { cwd: homeDir })), name).toBe('deny');
+      expect(verdictOf(bash(`${name} needle src -x echo`, { cwd: homeDir })), name).toBe('allow');
     }
   });
 
@@ -324,6 +351,12 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash(`cd ${projectDir} && find . -name x`, { cwd: homeDir }))).toBe('allow');
   });
 
+  it('tracks cd inside a piped subshell without leaking it to the parent', () => {
+    expect(verdictOf(bash('printf x | (cd /; find . -name x)', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash(`printf x | (cd ${projectDir}; find . -name x)`, { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash(`printf x | (cd ${projectDir}; find . -name x); find . -name x`, { cwd: homeDir }))).toBe('deny');
+  });
+
   it('keeps the incoming cwd possible when a conditional can skip a cd', () => {
     expect(verdictOf(bash(`if false; then cd ${projectDir}; fi; find . -name x`, { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash(`false && cd ${projectDir}; find . -name x`, { cwd: homeDir }))).toBe('deny');
@@ -335,6 +368,11 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('cd missing; find . -name needle', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('cd missing; find . -name needle', { cwd: projectDir }))).toBe('allow');
     expect(verdictOf(bash(`cd ${join(homeDir, 'input.txt')}; find . -name needle`, { cwd: projectDir }))).toBe('allow');
+  });
+
+  it('skips inline assignments before recognizing cd', () => {
+    expect(verdictOf(bash('CDPATH= cd /; find . -name needle', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash(`FOO=1 cd ${projectDir}; find . -name needle`, { cwd: homeDir }))).toBe('allow');
   });
 
   it('tracks cd - and ~- after a successful directory change', () => {
@@ -377,6 +415,12 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('if true; then find / -name x; fi'))).toBe('deny');
     expect(verdictOf(bash('for f in a b; do find / -name "$f"; done'))).toBe('deny');
     expect(verdictOf(bash("OMC_ALLOW_ROOT_SEARCH=1 bash -c 'find / -name x'"))).toBe('allow');
+  });
+
+  it('does not unwrap command -v or -V as an executed search', () => {
+    expect(verdictOf(bash('command -v rg', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('command -V rg', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('command -p rg needle /', { cwd: homeDir }))).toBe('deny');
   });
 
   it('consumes find debug options before collecting starting paths', () => {
