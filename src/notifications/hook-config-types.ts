@@ -63,6 +63,7 @@ export interface HookNotificationConfig {
     "agent-call"?: HookEventConfig;
     "compact-start"?: HookEventConfig;
     "cron-output"?: HookEventConfig;
+    "script-message"?: HookEventConfig;
   };
   /** Global default template (fallback when event has no template) */
   defaultTemplate?: string;

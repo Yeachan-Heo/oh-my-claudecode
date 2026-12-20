@@ -19,17 +19,11 @@ export type NotificationEvent =
   | "approval-request"
   | "compact-start"
   | "human-ask"
-  | "cron-output";
+  | "cron-output"
+  | "script-message";
 
-/** Supported notification platforms */
-export type NotificationPlatform =
-  | "discord"
-  | "discord-bot"
-  | "telegram"
-  | "slack"
-  | "slack-bot"
-  | "feishu"
-  | "webhook";
+/** Notification platform id: a built-in platform or an adapter registered under platforms/ */
+export type NotificationPlatform = string;
 
 /** Discord webhook configuration */
 export interface DiscordNotificationConfig {
@@ -192,6 +186,7 @@ export interface NotificationConfig {
     "compact-start"?: EventNotificationConfig;
     "human-ask"?: EventNotificationConfig;
     "cron-output"?: EventNotificationConfig;
+    "script-message"?: EventNotificationConfig;
   };
 }
 
@@ -327,7 +322,7 @@ export interface XReplyConfig {
 
 /** A chat route: messages in a listed chat that are not replies go to its pane or session. */
 export interface ReplyRoute {
-  platform: "telegram" | "discord-bot" | "slack-bot";
+  platform: string;
   /** Telegram chat id, Discord channel id or Slack channel id */
   chat: string;
   /** Telegram forum topic, Discord thread or Slack thread id */
