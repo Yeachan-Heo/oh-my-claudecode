@@ -221,6 +221,9 @@ describe('errorSeriesKey', () => {
     const joinedArrayGlob = 'a=(/__omc_missing__/@\\' + '\n' + '(a  b)); test -f "${a[0]}"';
     expect(exit(joinedArrayGlob)).not.toBe(exit(joinedArrayGlob.replace('a  b', 'a b')));
     expect(exit(joinedArrayGlob)).toBe(exit(joinedArrayGlob.replace('; test -f', ';   test   -f')));
+    const globSubstQuote = 'a=(@("$(printf ")  abc")")); test -f "${a[0]}"';
+    expect(exit(globSubstQuote)).not.toBe(exit(globSubstQuote.replace(')  abc', ') abc')));
+    expect(exit(globSubstQuote)).toBe(exit(globSubstQuote.replace('; test -f', ';   test   -f')));
     // Spaces in Bash regex operands are data.
     const regex = "[[ 'a  b' =~ (a  b) ]] && echo matched || false";
     expect(exit(regex)).not.toBe(exit(regex.replace('(a  b)', '(a b)')));
@@ -349,6 +352,22 @@ describe('errorSeriesKey', () => {
     const regexChildNestedBrace = "echo banner; [[ x =~ \"$(printf '%s' \"${undefined:-${other:-a  b}}\")\" ]] && echo matched; false";
     expect(exit(regexChildNestedBrace)).not.toBe(exit(regexChildNestedBrace.replace('a  b', 'a b')));
     expect(exit(regexChildNestedBrace)).toBe(exit(regexChildNestedBrace.replace(']] && echo', ']]   &&   echo')));
+    // Unquoted regex operands enter substitution contexts too.
+    const unquotedRegexChild = "echo banner; [[ x =~ $(printf '%s' 'a  b') ]] && echo matched; false";
+    expect(exit(unquotedRegexChild)).not.toBe(exit(unquotedRegexChild.replace("'a  b'", "'a b'")));
+    expect(exit(unquotedRegexChild)).toBe(exit(unquotedRegexChild.replace("printf '%s'", "printf   '%s'")));
+    expect(exit(unquotedRegexChild)).toBe(exit(unquotedRegexChild.replace(']] && echo', ']]   &&   echo')));
+    const unquotedRegexBrace = 'echo banner; [[ x =~ ${undefined:-a  b} ]] && echo matched; false';
+    expect(exit(unquotedRegexBrace)).not.toBe(exit(unquotedRegexBrace.replace('a  b', 'a b')));
+    expect(exit(unquotedRegexBrace)).toBe(exit(unquotedRegexBrace.replace(']] && echo', ']]   &&   echo')));
+    // A subshell separator inside a regex command substitution is preserved.
+    const regexChildSubshellSep = 'unset true; echo banner; [[ x =~ "$( (true) )" ]] && echo matched; false';
+    const regexChildArith = 'unset true; echo banner; [[ x =~ "$((true))" ]] && echo matched; false';
+    expect(exit(regexChildSubshellSep)).not.toBe(exit(regexChildArith));
+    // Heredoc bodies inside regex substitutions keep literal backslash-LF data.
+    const heredocRegexChild = "echo banner; [[ x =~ \"$(cat <<'EOF'\na" + bs + "\nb\nEOF\n)\" ]] && echo matched; false";
+    const heredocRegexJoined = "echo banner; [[ x =~ \"$(cat <<'EOF'\nab\nEOF\n)\" ]] && echo matched; false";
+    expect(exit(heredocRegexChild)).not.toBe(exit(heredocRegexJoined));
   });
 
   it('opens regex frames only for conditional operators, after any command-start context', () => {
