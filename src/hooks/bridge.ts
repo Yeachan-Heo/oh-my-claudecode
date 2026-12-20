@@ -1191,6 +1191,38 @@ function isWorkerBlockedTeamSpawn(words: string[]): boolean {
     && words[2]?.toLowerCase() !== "api";
 }
 
+const WORKER_BASH_SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
+
+/**
+ * Command text that a simple command runs as code: the argument of `sh -c` and
+ * the words of `eval`. The splitter keeps such a quoted argument as one word.
+ */
+function bashNestedCommands(words: string[]): string[] {
+  const name = (words[0] ?? "").split("/").pop()?.toLowerCase() ?? "";
+  if (name === "eval") return [words.slice(1).join(" ")];
+  if (WORKER_BASH_SHELLS.has(name)) {
+    const flag = words.findIndex((word, index) => index > 0 && /^-[a-z]*c[a-z]*$/i.test(word));
+    if (flag !== -1 && flag + 1 < words.length) return [words[flag + 1]];
+  }
+  return [];
+}
+
+/** Bodies of `$(...)` substitutions, which the splitter does not separate inside double quotes. */
+function bashSubstitutionBodies(command: string): string[] {
+  const bodies: string[] = [];
+  const starts: number[] = [];
+  for (let i = 0; i < command.length; i++) {
+    if (command[i] === "$" && command[i + 1] === "(") {
+      starts.push(i + 2);
+      i++;
+    } else if (command[i] === ")" && starts.length > 0) {
+      const start = starts.pop();
+      if (start !== undefined) bodies.push(command.slice(start, i));
+    }
+  }
+  return bodies;
+}
+
 function workerBashBlockReason(command: string): string | null {
   if (!command.trim()) return null;
   const simpleCommands = bashSimpleCommands(command)
@@ -1207,6 +1239,15 @@ function workerBashBlockReason(command: string): string | null {
   }
   if (WORKER_BLOCKED_SKILL_PATTERN.test(command)) {
     return "Team worker cannot invoke orchestration skills (`$team`, `$autopilot`, `$ralph`).";
+  }
+  // Commands run through `sh -c`, `eval` and `$(...)` are checked as commands of their own.
+  const nested = [
+    ...simpleCommands.flatMap(bashNestedCommands),
+    ...bashSubstitutionBodies(command),
+  ];
+  for (const body of nested) {
+    const reason = workerBashBlockReason(body);
+    if (reason) return reason;
   }
   return null;
 }
@@ -1757,6 +1798,9 @@ async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
 
   // Explicit workflow slash: arm the slot and seed startup state only when the
   // task-size filter and the ralplan gate did not drop that mode for this prompt.
+  // A dropped slash still runs its Skill: the PreToolUse Skill handler re-arms the
+  // workflow slot when that Skill fires, but startup state (autopilot, ralph loop)
+  // is not seeded here. This is the chosen behaviour; bridge-review-guards tests pin it.
   if (explicitSlash && explicitSlash.skill !== "ralplan") {
     const droppedModes: string[] = [
       ...sizeCheckResult.suppressedKeywords,
@@ -2740,8 +2784,9 @@ function processPreToolUse(input: HookInput): HookOutput {
     const skillName = getInvokedSkillName(input.toolInput);
     if (skillName) {
       const rawSkillName = getRawSkillName(input.toolInput);
-      // Other plugins' skills can share OMC skill names (my-plugin:ralph), so
-      // only OMC invocations may move OMC mode state and workflow slots.
+      // Other plugins' namespaces can share OMC skill names (my-plugin:ralph), so
+      // they may not move OMC mode state or workflow slots. Bare names and the
+      // oh-my-claudecode:/omc: namespaces still do, as on dev.
       const isOmcSkill = isOmcSkillInvocation(rawSkillName);
       // Use the statically-imported synchronous write so it completes before
       // the Stop hook can fire. The previous fire-and-forget .then() raced with
