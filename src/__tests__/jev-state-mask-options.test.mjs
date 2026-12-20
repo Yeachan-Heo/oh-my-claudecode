@@ -897,6 +897,27 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('preserves substitution scopes inside raw heredoc bodies', () => {
+    const newline = String.fromCharCode(10);
+    const input = [`cat >out.sh <<'EOF'`, `command $(docker login --help >/dev/null) -p redis-cli -a ${SECRET}`, 'EOF'].join(newline);
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('records nested substitutions in skipped double-quoted spans', () => {
+    for (const input of [
+      `command \${x:+"$(mysql --help >/dev/null)"} -p redis-cli -a ${SECRET}`,
+      `bash -c 'command \${x:+"$(mysql --help >/dev/null)"} -p redis-cli -a ${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('preserves case-item-start state across raw comments', () => {
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $(case x in (x) :;; # note${newline}esac; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $(case x in (x) :;; # note${newline}esac; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
   it.each([
     [`Authorization: Bearer ${SECRET}`, 'Authorization: Bearer ***'],
     [`authorization:bearer ${SECRET}`, 'authorization:bearer ***'],

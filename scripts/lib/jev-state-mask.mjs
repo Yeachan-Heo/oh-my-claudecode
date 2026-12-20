@@ -391,12 +391,7 @@ function lexShell(text) {
         while (k < limit && text[k] !== "'") k++;
         k++;
       } else if (ch === '"') {
-        k++;
-        while (k < limit && text[k] !== '"') {
-          if (text[k] === '\\') k++;
-          k++;
-        }
-        k++;
+        k = skipRawDoubleQuoted(k, limit, record);
       } else if (ch === '`') {
         k = skipRawBacktick(k, limit, record);
       } else if (ch === '$' && text[k + 1] === "'") {
@@ -464,12 +459,7 @@ function lexShell(text) {
         while (k < limit && text[k] !== "'") k++;
         k++;
       } else if (ch === '"') {
-        k++;
-        while (k < limit && text[k] !== '"') {
-          if (text[k] === '\\') k++;
-          k++;
-        }
-        k++;
+        k = skipRawDoubleQuoted(k, limit, record);
       } else if (ch === '`') {
         k = skipRawBacktick(k, limit, record);
       } else if (ch === '$' && text[k + 1] === "'") {
@@ -508,12 +498,7 @@ function lexShell(text) {
         while (k < limit && text[k] !== "'") k++;
         k++;
       } else if (ch === '"') {
-        k++;
-        while (k < limit && text[k] !== '"') {
-          if (text[k] === '\\') k++;
-          k++;
-        }
-        k++;
+        k = skipRawDoubleQuoted(k, limit, record);
       } else if (ch === '`') {
         k = skipRawBacktick(k, limit, record);
       } else if (ch === '$' && text[k + 1] === "'") {
@@ -550,12 +535,7 @@ function lexShell(text) {
         while (k < limit && text[k] !== "'") k++;
         k++;
       } else if (ch === '"') {
-        k++;
-        while (k < limit && text[k] !== '"') {
-          if (text[k] === '\\') k++;
-          k++;
-        }
-        k++;
+        k = skipRawDoubleQuoted(k, limit, record);
       } else if (ch === '`') {
         k = skipRawBacktick(k, limit, record);
       } else if (ch === '$' && text[k + 1] === "'") {
@@ -595,12 +575,7 @@ function lexShell(text) {
         continue;
       }
       if (ch === '"') {
-        k++;
-        while (k < limit && text[k] !== '"') {
-          if (text[k] === '\\') k++;
-          k++;
-        }
-        k++;
+        k = skipRawDoubleQuoted(k, limit, record);
         continue;
       }
       if (ch === '`') { k = skipRawBacktick(k, limit, record); continue; }
@@ -666,6 +641,18 @@ function lexShell(text) {
       if (ch === '$' && text[k + 1] === '{') { k = skipRawParameter(k + 2, end, true); continue; }
       k++;
     }
+  };
+  const skipRawDoubleQuoted = (at, limit = n, record = true) => {
+    let k = at + 1;
+    while (k < limit) {
+      if (text[k] === '\\') k += 2;
+      else if (text[k] === '"') {
+        k++;
+        break;
+      } else k++;
+    }
+    if (record) recordNestedSubs(at, k);
+    return k;
   };
   const scanReservedToken = (at, limit = n) => {
     let k = at;
@@ -845,7 +832,10 @@ function lexShell(text) {
   const consumeRawHeredocs = (at, heredocs) => {
     let k = at;
     for (const { delim, stripTabs, quoted } of heredocs) {
+      const bodyStart = k;
+      let bodyEnd = k;
       while (k < n) {
+        const lineStart = k;
         let line = '';
         for (;;) {
           let lineEnd = k;
@@ -866,8 +856,13 @@ function lexShell(text) {
           line += rawLine;
           break;
         }
-        if ((stripTabs ? line.replace(/^\t+/, '') : line) === delim) break;
+        if ((stripTabs ? line.replace(/^\t+/, '') : line) === delim) {
+          bodyEnd = lineStart;
+          break;
+        }
+        bodyEnd = k;
       }
+      recordNestedSubs(bodyStart, bodyEnd);
     }
     heredocs.length = 0;
     return k;
@@ -924,7 +919,7 @@ function lexShell(text) {
     const caseSubjectStart = Boolean(topCase && topCase.state === 'start' && !/\s/.test(c) && !caseContinuation);
     if (caseSubjectStart) topCase.state = 'subject';
     const patternStartBefore = Boolean(topCase && topCase.state === 'pattern' && topCase.start);
-    if (topCase && topCase.state === 'pattern' && topCase.start && c !== '(' && !/\s/.test(c) && !caseContinuation) topCase.start = false;
+    if (topCase && topCase.state === 'pattern' && topCase.start && c !== '(' && !/\s/.test(c) && !caseContinuation && !(c === '#' && state.atWordStart)) topCase.start = false;
     if (c === '-' && state.commandStart && state.timePrefix && text[i + 1] === 'p' && (i + 2 >= n || /[\s;&|()<>]/.test(text[i + 2]))) {
       state.timePrefix = false;
       state.atWordStart = false;
@@ -1766,7 +1761,7 @@ function lexShell(text) {
       if (cases.length > 0) {
         const top = cases[cases.length - 1];
         const continuation = c === '\\' && (text[j + 1] === '\n' || text[j + 1] === '\r');
-        if (top.state === 'pattern' && top.depth === depth && top.patternStart && !/\s/.test(c) && c !== '(' && !continuation) top.patternStart = false;
+        if (top.state === 'pattern' && top.depth === depth && top.patternStart && !/\s/.test(c) && c !== '(' && !continuation && !(c === '#' && atWordStart)) top.patternStart = false;
       }
       if (/[A-Za-z_]/.test(c) && !inArrayData && (j === open + 1 || /[\s;&|()<>]/.test(text[j - 1]))) {
         const scanned = scanReservedToken(j, end);
@@ -2311,6 +2306,11 @@ function lexShell(text) {
     return events.filter((event, i) => i === 0 || event[0] !== events[i - 1][0] || event[1] !== events[i - 1][1]);
   };
 
+  const markPairs = [];
+  for (let k = 0; k < marks.length; k += 2) markPairs.push([marks[k], marks[k + 1]]);
+  markPairs.sort((a, b) => a[0] - b[0]);
+  marks.length = 0;
+  for (const [at, what] of markPairs) marks.push(at, what);
   return {
     text,
     // whether a quote opens at `at` (it may never close)
