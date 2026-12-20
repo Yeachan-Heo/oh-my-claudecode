@@ -708,6 +708,19 @@ def display_declaration(words, assigned):
     return False
 
 
+def local_declaration(words, assigned):
+    """Whether a simple command runs `local`, whose assignment fails outside a function; its variables stay unsettled unless a
+    function context is known."""
+    index = effective_builtin_index(words)
+    if index is None:
+        return False
+    try:
+        names = program_names(words[index], assigned)
+    except ScanIncomplete:
+        return False
+    return names_one_of(names, {'local'})
+
+
 def has_unsettled(text, settled):
     """Whether the text holds a parameter that nothing gives a value to at its place (`settled`: the names that have one there), or a leading `~` (the
     HOME of the session): what it names is known only to the session."""
@@ -1644,7 +1657,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     for k, words in enumerate(simple):
         run = command_word(words)
         assignment_builtin = assignment_builtin_index(words)
-        display_only = display_declaration(words, assigned)
+        display_only = display_declaration(words, assigned) or local_declaration(words, assigned)
         branch = branch or next((w for w in words if not is_operator(w)), None) in BRANCH_WORDS
         join = (words[0] if words and is_operator(words[0]) else '').strip('\n')   # the operator in front of this simple command, and in front of the next one: an assignment is the shell's own only where the command stands first or after `;` or a new line and no pipe or `&` follows it (not after `&&` or `||`, in a subshell, in a pipeline or in the background)
         following = simple[k + 1][0] if k + 1 < len(simple) and simple[k + 1] and is_operator(simple[k + 1][0]) else ''
@@ -2511,6 +2524,16 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             return 1
         return 2
 
+    def variant_output_rank(variant):
+        best = output_candidate_rank(variant)
+        if best == 0:
+            return 0
+        for word in variant.split():
+            best = min(best, output_candidate_rank(word))
+            if best == 0:
+                return 0
+        return best
+
     def param_output_priority(piece, snapshot):
         """Best output rank of a parameter substitution, without spending the shared variant budget."""
         matches = list(PARAMETER.finditer(piece))
@@ -2565,7 +2588,9 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
     for piece, at in sorted(param_candidates, key=lambda candidate: (param_output_priority(candidate[0], candidate[1]), param_rank(candidate[0]))):
         if param_budget <= 0:
             break
-        for variant in literal_parameter_variants(piece, at, expand_operators):
+        variants = list(literal_parameter_variants(piece, at, expand_operators))
+        variants.sort(key=variant_output_rank)
+        for variant in variants:
             if param_budget <= 0:
                 break
             if variant != piece and variant not in seen_pieces:
@@ -2574,7 +2599,9 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                 param_budget -= 1
             if variant == piece or param_budget <= 0:
                 continue
-            for word in variant.split():
+            split_words = variant.split()
+            split_words.sort(key=output_candidate_rank)
+            for word in split_words:
                 if word not in seen_pieces:
                     seen_pieces.add(word)
                     pieces.append(word)
