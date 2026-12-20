@@ -63,6 +63,8 @@ interface LiveSession {
   record: AgentSessionRecord;
   /** allow_always and reject_always answers for this thread, per tool name. */
   remembered: Map<string, boolean>;
+  /** Aborts the graph run of a prompt that is running (graph mode only). */
+  abort?: AbortController;
 }
 
 class AcpAgentServer {
@@ -130,17 +132,21 @@ class AcpAgentServer {
     if (method !== 'session/cancel') return;
     const sessionId = recordOf(params).sessionId;
     if (typeof sessionId === 'string') {
-      this.sessions.get(sessionId)?.session?.cancel().catch((error: unknown) => console.error(`session/cancel failed: ${String(error)}`));
+      const live = this.sessions.get(sessionId);
+      live?.session?.cancel().catch((error: unknown) => console.error(`session/cancel failed: ${String(error)}`));
+      live?.abort?.abort();
     }
   }
 
   private initialize(params: unknown): unknown {
     this.readsFiles = recordOf(recordOf(recordOf(params).clientCapabilities).fs).readTextFile === true;
+    // A graph session keeps no Claude session, so there is nothing to load, list, resume or fork.
+    const graph = this.settings.graph !== undefined;
     return {
       protocolVersion: ACP_PROTOCOL_VERSION,
       agentCapabilities: {
-        loadSession: true,
-        sessionCapabilities: { list: {}, fork: {}, resume: {}, close: {} },
+        loadSession: !graph,
+        sessionCapabilities: graph ? { close: {} } : { list: {}, fork: {}, resume: {}, close: {} },
       },
       authMethods: [],
     };
@@ -161,7 +167,7 @@ class AcpAgentServer {
    */
   private async loadSession(params: unknown): Promise<unknown> {
     const { record, resume, mcpServers } = this.savedSession(params);
-    this.reopen(record, mcpServers, resume);
+    await this.reopen(record, mcpServers, resume);
     // Claude Code writes each transcript to projects/<encoded working directory>/<session id>.jsonl.
     const transcript = join(getClaudeConfigDir(), 'projects', encodeProjectPath(record.cwd), `${resume}.jsonl`);
     if (existsSync(transcript)) {
@@ -172,9 +178,9 @@ class AcpAgentServer {
   }
 
   /** session/resume: continues the saved Claude session like session/load, without replaying its transcript. */
-  private resumeSession(params: unknown): unknown {
+  private async resumeSession(params: unknown): Promise<unknown> {
     const { record, resume, mcpServers } = this.savedSession(params);
-    this.reopen(record, mcpServers, resume);
+    await this.reopen(record, mcpServers, resume);
     return {};
   }
 
@@ -190,10 +196,14 @@ class AcpAgentServer {
   /** session/close: cancels a running turn and ends the live session. The saved record stays, so it can be loaded again. */
   private async closeSession(params: unknown): Promise<unknown> {
     const sessionId = requireString(params, 'sessionId');
-    const { session } = this.sessionFor(sessionId);
+    const live = this.sessionFor(sessionId);
     this.sessions.delete(sessionId);
-    await session?.cancel();
-    session?.close();
+    try {
+      await live.session?.cancel();
+    } finally {
+      live.session?.close();
+      live.abort?.abort();
+    }
     return {};
   }
 
@@ -216,9 +226,14 @@ class AcpAgentServer {
     return { record, resume, mcpServers };
   }
 
-  /** Replaces a live session with a new conversation that continues the saved Claude session. */
-  private reopen(record: AgentSessionRecord, mcpServers: Record<string, McpServerConfig>, resume: string): void {
-    this.sessions.get(record.id)?.session?.close();
+  /**
+   * Replaces a live session with a new conversation that continues the saved Claude session. A turn still running in
+   * the old conversation is cancelled first, so two conversations never write to the same record.
+   */
+  private async reopen(record: AgentSessionRecord, mcpServers: Record<string, McpServerConfig>, resume: string): Promise<void> {
+    const previous = this.sessions.get(record.id)?.session;
+    await previous?.cancel();
+    previous?.close();
     this.start(record, mcpServers, { resume });
   }
 
@@ -255,21 +270,30 @@ class AcpAgentServer {
    * Graph mode: the prompt is the goal of one run of the graph, and the response is the output the run recorded for its
    * last node. A failed run is an error of the prompt.
    */
-  private async graphPrompt(record: AgentSessionRecord, text: string): Promise<unknown> {
+  private async graphPrompt(live: LiveSession, text: string): Promise<unknown> {
     const graph = this.settings.graph;
     if (graph === undefined) throw new JsonRpcError(-32603, 'no graph is configured');
-    const response = await runGraphPrompt({ graph, cwd: record.cwd, prompt: text });
-    if (response !== '') {
-      this.peer.notify('session/update', { sessionId: record.id, update: eventUpdate({ type: 'text', text: response }) });
+    const abort = new AbortController();
+    live.abort = abort;
+    try {
+      const response = await runGraphPrompt({ graph, cwd: live.record.cwd, prompt: text, signal: abort.signal });
+      if (response !== '') {
+        this.peer.notify('session/update', { sessionId: live.record.id, update: eventUpdate({ type: 'text', text: response }) });
+      }
+      return { stopReason: 'end_turn' };
+    } catch (error) {
+      if (abort.signal.aborted) return { stopReason: 'cancelled' };
+      throw error;
+    } finally {
+      live.abort = undefined;
     }
-    return { stopReason: 'end_turn' };
   }
 
   private async prompt(params: unknown): Promise<unknown> {
     const sessionId = requireString(params, 'sessionId');
     const live = this.sessionFor(sessionId);
     const text = promptText(recordOf(params).prompt);
-    if (live.session === undefined) return this.graphPrompt(live.record, text);
+    if (live.session === undefined) return this.graphPrompt(live, text);
     const stopReason = await live.session.prompt(text, {
       onEvent: (event) => this.peer.notify('session/update', { sessionId, update: eventUpdate(event) }),
       onPermission: (request) => this.requestPermission(sessionId, request),
@@ -330,8 +354,8 @@ class AcpAgentServer {
         options: [
           { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
           { optionId: 'reject_once', name: 'Reject once', kind: 'reject_once' },
-          { optionId: 'allow_always', name: 'Always allow', kind: 'allow_always' },
-          { optionId: 'reject_always', name: 'Always reject', kind: 'reject_always' },
+          { optionId: 'allow_always', name: `Always allow ${request.toolName} in this thread`, kind: 'allow_always' },
+          { optionId: 'reject_always', name: `Always reject ${request.toolName} in this thread`, kind: 'reject_always' },
         ],
       });
       const outcome = recordOf(recordOf(response).outcome);
@@ -348,6 +372,7 @@ class AcpAgentServer {
 
   /** The text of a file as the editor has it (fs/read_text_file, unsaved changes included). */
   private async readEditorFile(sessionId: string, path: string): Promise<string> {
+    if (!isAbsolute(path)) throw new Error(`editor_read needs an absolute path (got ${path})`);
     const content = recordOf(await this.peer.request('fs/read_text_file', { sessionId, path })).content;
     if (typeof content !== 'string') throw new Error(`the editor returned no text for ${path}`);
     return content;

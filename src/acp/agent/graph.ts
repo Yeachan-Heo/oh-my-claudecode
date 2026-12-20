@@ -1,6 +1,7 @@
 /**
  * Graph mode of `omc acp agent --graph`: one prompt is one run of the graph. The prompt becomes the goal of the run,
- * and the response is the output the run recorded for its last node (readRunOutput reads it from the journal).
+ * and the response is the output the run recorded for its terminal verification node (readRunOutput reads it from the
+ * journal).
  */
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -21,9 +22,14 @@ export interface GraphPromptOptions {
   /** Working directory of the session: the runs are stored under its .omc/graph-runs. */
   readonly cwd: string;
   readonly prompt: string;
+  /** Aborts the run before its next node starts (session/cancel, session/close). */
+  readonly signal?: AbortSignal;
 }
 
-/** Runs the graph once for the prompt and returns the output of its last node ('' when that node recorded none). */
+/**
+ * Runs the graph once for the prompt and returns the output of its terminal verification node ('' when that node
+ * recorded none). An aborted run throws, and so does a run that did not succeed.
+ */
 export async function runGraphPrompt(options: GraphPromptOptions): Promise<string> {
   const runId = `acp-${randomUUID()}`;
   const sealed = sealGraphDescriptor({ ...options.graph, run_id: runId, goal: options.prompt });
@@ -32,9 +38,10 @@ export async function runGraphPrompt(options: GraphPromptOptions): Promise<strin
     runsRoot,
     executors: [new CommandNodeExecutor(), new AgentNodeExecutor()],
     prompter: denyApprovals,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
   });
   if (result.terminal !== 'succeeded') {
     throw new AcpError('ACP_GRAPH_FAILED', `graph run ${runId} failed (exit ${result.exit_code})`);
   }
-  return readRunOutput({ runsRoot, runId }) ?? '';
+  return readRunOutput({ runsRoot, runId, nodeId: options.graph.terminal_verification_node_id }) ?? '';
 }

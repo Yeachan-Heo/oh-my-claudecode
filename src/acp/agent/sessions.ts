@@ -31,11 +31,12 @@ export function findAgentSession(cwd: string, id: string): AgentSessionRecord | 
 
 /**
  * The records saved for a working directory, most recently updated first. The store can be shared by
- * several working directories, so records of other directories are left out.
+ * several working directories, so records of other directories are left out. A record without a Claude
+ * session (a session that never ran) cannot be resumed, so it is left out too.
  */
 export function listAgentSessions(cwd: string): AgentSessionRecord[] {
   return Object.values(readStore(cwd))
-    .filter((record) => record.cwd === cwd)
+    .filter((record) => record.cwd === cwd && record.sdkSessionId !== undefined)
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 

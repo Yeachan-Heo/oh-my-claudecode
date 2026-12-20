@@ -14,7 +14,7 @@ export type ReadEditorFile = (path: string) => Promise<string>;
 export function editorReadTool(read: ReadEditorFile) {
   return tool(
     'editor_read',
-    'Read a file as the editor shows it, including unsaved changes. Use it for a file the user has open in the editor.',
+    'Read a file as the editor shows it, including unsaved changes. Use it for a file the user has open in the editor. The path must be absolute.',
     { path: z.string().min(1) },
     async ({ path }) => {
       try {

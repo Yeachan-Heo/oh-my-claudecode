@@ -13,10 +13,11 @@ import { readRunFiles } from "./run-status.js";
 export class RunOutputError extends Error {}
 
 /**
- * The output of the last node that succeeded in the run, or undefined when that node recorded no output. Throws
- * RunOutputError when the run does not exist or its files are not a readable run.
+ * The output the run recorded for the named node (its last successful attempt), or, without a node, for the last
+ * node that succeeded. Undefined when that node recorded no output. Throws RunOutputError when the run does not exist
+ * or its files are not a readable run.
  */
-export function readRunOutput(options: { readonly runsRoot: string; readonly runId: string }): string | undefined {
+export function readRunOutput(options: { readonly runsRoot: string; readonly runId: string; readonly nodeId?: string }): string | undefined {
   const { runId } = options;
   if (!RUN_ID_PATTERN.test(runId)) {
     throw new RunOutputError(`invalid run_id ${runId}`);
@@ -29,11 +30,12 @@ export function readRunOutput(options: { readonly runsRoot: string; readonly run
   if (verdict.state === "unreadable") {
     throw new RunOutputError(`run ${runId} is unreadable: ${verdict.detail}`);
   }
-  let lastSucceeded: string | undefined;
+  let output: string | undefined;
   for (const record of verdict.records) {
-    if (record.transition.outcome === "succeeded") {
-      lastSucceeded = record.transition.output_summary;
-    }
+    const { transition } = record;
+    if (transition.outcome !== "succeeded") continue;
+    if (options.nodeId !== undefined && transition.node_id !== options.nodeId) continue;
+    output = transition.output_summary;
   }
-  return lastSucceeded;
+  return output;
 }
