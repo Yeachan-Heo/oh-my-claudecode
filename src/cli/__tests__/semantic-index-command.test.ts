@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { runIndexBuild, runIndexClear, runIndexStatus } from '../semantic-index.js';
 import { semanticIndexDbPath, writeAutoBuildError } from '../../features/semantic-index/store.js';
@@ -48,6 +48,17 @@ describe('omc index build', () => {
     expect(result.stdout.join('\n')).toMatch(/Indexed 1 files?, \d+ chunks/);
   });
 
+  it('refuses to start while another build holds the lock, and writes no index', async () => {
+    mkdirSync(dirname(semanticIndexDbPath(root)), { recursive: true });
+    writeFileSync(join(dirname(semanticIndexDbPath(root)), 'build.lock'), String(process.pid));
+
+    const result = await runIndexBuild(root, { ...ON, OMC_SEMANTIC_BASE_URL: server.url });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr.join('\n')).toContain('another build is running');
+    expect(existsSync(semanticIndexDbPath(root))).toBe(false);
+  });
+
   it('reports a configuration error with exit code 1', async () => {
     const result = await runIndexBuild(root, { OMC_SEMANTIC_INDEX: '1' });
 
@@ -70,6 +81,21 @@ describe('omc index status', () => {
 
     expect(result.stdout.join('\n')).toContain('last automatic build failed');
     expect(result.stdout.join('\n')).toContain('provider down');
+  });
+
+  it('shows a build that is running', () => {
+    mkdirSync(dirname(semanticIndexDbPath(root)), { recursive: true });
+    writeFileSync(join(dirname(semanticIndexDbPath(root)), 'build.lock'), String(process.pid));
+
+    expect(runIndexStatus(root, false).stdout.join('\n')).toContain('build: running');
+    expect(runIndexStatus(root, true).stdout.join('\n')).toContain('"building": true');
+  });
+
+  it('clears the record of a failed automatic build after a good manual build', async () => {
+    writeAutoBuildError(semanticIndexDbPath(root), new Error('provider down'));
+    await runIndexBuild(root, { ...ON, OMC_SEMANTIC_BASE_URL: server.url });
+
+    expect(runIndexStatus(root, false).stdout.join('\n')).not.toContain('last automatic build failed');
   });
 
   it('prints the status as JSON on request', async () => {

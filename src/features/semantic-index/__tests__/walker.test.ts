@@ -83,6 +83,25 @@ describe('listIndexableFiles', () => {
     expect(listed()).toEqual(['.gitignore', 'config-1.json', 'lib/mod.py']);
   });
 
+  it('keeps the other rules of a file when one bracket class is out of order', () => {
+    write('.gitignore', 'private/\nbuild-[9-0].log\n*.token\n');
+    write('private/a.ts');
+    write('build-1.log');
+    write('api.token');
+    write('src/keep.ts');
+
+    expect(listed()).toEqual(['.gitignore', 'build-1.log', 'src/keep.ts']);
+  });
+
+  it('matches nothing for a class with an out-of-order range, and any character but / for its negation', () => {
+    write('.gitignore', 'file-[z-a].txt\nnote-[!z-a].txt\n');
+    write('file-1.txt');
+    write('note-1.txt');
+    write('src/keep.ts');
+
+    expect(listed()).toEqual(['.gitignore', 'file-1.txt', 'src/keep.ts']);
+  });
+
   it('skips credential files whose contents have no token shape', () => {
     for (const rel of [
       '.npmrc', '.netrc', '.pgpass', '.git-credentials', '.htpasswd', '.pypirc',

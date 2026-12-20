@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -90,6 +90,46 @@ describe('runBackgroundBuild', () => {
 
     expect(await runBackgroundBuild(projectRoot, enabled())).toMatchObject({ files: 1 });
     expect(existsSync(lockPath())).toBe(false);
+  });
+
+  it('takes over a lock whose pid is alive when nothing has refreshed it for longer than a build may run', async () => {
+    mkdirSync(dirname(lockPath()), { recursive: true });
+    writeFileSync(lockPath(), String(process.pid));
+    // The SessionStart build stops at 15 minutes; a lock untouched for 25 minutes has no live owner, whatever its pid.
+    const stale = new Date(Date.now() - 25 * 60 * 1000);
+    utimesSync(lockPath(), stale, stale);
+
+    expect(await runBackgroundBuild(projectRoot, enabled())).toMatchObject({ files: 1 });
+    expect(existsSync(lockPath())).toBe(false);
+  });
+
+  it('lets exactly one of two builds that start on a dead holder\'s lock run', async () => {
+    mkdirSync(dirname(lockPath()), { recursive: true });
+    writeFileSync(lockPath(), '2147483646');
+
+    const results = await Promise.all([runBackgroundBuild(projectRoot, enabled()), runBackgroundBuild(projectRoot, enabled())]);
+
+    expect(results.filter((result) => result !== null)).toHaveLength(1);
+  });
+
+  it('does not remove a lock that another process took over during the build', async () => {
+    const pending = runBackgroundBuild(projectRoot, enabled());
+    writeFileSync(lockPath(), String(process.ppid));
+
+    expect(await pending).toMatchObject({ files: 1 });
+    expect(readFileSync(lockPath(), 'utf8')).toBe(String(process.ppid));
+  });
+
+  it('replaces a stale lock even when a takeover left by a crashed process is in the way', async () => {
+    mkdirSync(dirname(lockPath()), { recursive: true });
+    writeFileSync(lockPath(), '2147483646');
+    const takeover = join(dirname(lockPath()), 'build.lock.takeover');
+    writeFileSync(takeover, '2147483645');
+    const old = new Date(Date.now() - 10 * 60 * 1000);
+    utimesSync(takeover, old, old);
+
+    expect(await runBackgroundBuild(projectRoot, enabled())).toMatchObject({ files: 1 });
+    expect(existsSync(takeover)).toBe(false);
   });
 
   it('records why an automatic build failed, and clears the record after a good build', async () => {
