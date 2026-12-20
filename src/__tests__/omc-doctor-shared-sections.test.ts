@@ -606,6 +606,8 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         rmSync(path.join(configDir, 'CLAUDE-omc.md'));
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc-custom.md\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '@split/CLAUDE-omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
         rmSync(path.join(configDir, 'CLAUDE.md'));

@@ -1877,6 +1877,14 @@ describe('setup-claude-md.sh Volta shim + re-exec loop regression (issue #3743)'
     writeFileSync(join(oldRoot, 'docs', 'CLAUDE.md'), canonicalOld);
     buildCoordinatorFixture(oldRoot, canonicalOld, '9.9.8');
 
+    // A newer sibling in the old profile's cache must not beat the current profile's install.
+    const oldSibling = join(fixture.root, 'old-home', '.claude', 'plugins', 'cache', 'omc', 'oh-my-claudecode', '9.9.12');
+    const canonicalOldSibling = `<!-- OMC:START -->\n<!-- OMC:VERSION:9.9.12 -->\n# Old profile newer sibling\n<!-- OMC:END -->\n`;
+    mkdirSync(join(oldSibling, 'docs'), { recursive: true });
+    installSetupSurface(oldSibling);
+    writeFileSync(join(oldSibling, 'docs', 'CLAUDE.md'), canonicalOldSibling);
+    buildCoordinatorFixture(oldSibling, canonicalOldSibling, '9.9.12');
+
     const newRoot = join(fixture.cacheBase, '9.9.10');
     const canonicalNew = `<!-- OMC:START -->\n<!-- OMC:VERSION:9.9.10 -->\n# New profile cache\n<!-- OMC:END -->\n`;
     mkdirSync(join(newRoot, 'docs'), { recursive: true });
@@ -1901,6 +1909,7 @@ describe('setup-claude-md.sh Volta shim + re-exec loop regression (issue #3743)'
     const installed = readFileSync(join(fixture.homeRoot, '.claude', 'CLAUDE.md'), 'utf-8');
     expect(installed).toContain('9.9.10');
     expect(installed).not.toContain('9.9.8');
+    expect(installed).not.toContain('9.9.12');
   });
 
   it('classifies a symlinked managed-cache doctor root lexically instead of by its target', () => {

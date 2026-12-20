@@ -80,7 +80,7 @@ resolve_active_plugin_root() {
   # The doctor's CLAUDE.md fix names the plugin root its diagnostics read. A root outside
   # the managed omc cache is the install the runtime reads (its own package, not a registry
   # cache entry), so bind the repair to it instead of re-execing a registered cache version.
-  local doctor_root="${OMC_SETUP_DOCTOR_ROOT:-}"
+  local doctor_root="${OMC_SETUP_DOCTOR_ROOT:-}" doctor_managed=0
   if [ -n "$doctor_root" ]; then
     if ! is_valid_plugin_root "$doctor_root"; then
       echo "ERROR: Doctor plugin root is not a complete OMC plugin install: ${doctor_root}; refusing setup." >&2
@@ -90,8 +90,7 @@ resolve_active_plugin_root() {
     # text (never through a link): a root inside this profile's omc cache, or
     # any text ending at a semver under plugins/cache/omc/oh-my-claudecode, is
     # managed even after a profile move. Canonicalize only for execution.
-    local managed
-    managed=$(node - "$config_dir" "$doctor_root" <<'NODE'
+    doctor_managed=$(node - "$config_dir" "$doctor_root" <<'NODE'
 const path = require('node:path');
 const [configDir, root] = process.argv.slice(2);
 const text = root.replace(/[\\/]+$/, '');
@@ -100,13 +99,19 @@ const managed = inside === '' || (inside && !inside.startsWith('..') && !path.is
 process.stdout.write(managed ? '1' : '0');
 NODE
 )
-    if [ "$managed" = "0" ]; then
+    if [ "$doctor_managed" = "0" ]; then
       printf '%s\n' "$(normalize_plugin_root "$doctor_root")"
       return 0
     fi
   fi
   installed_plugins="${config_dir}/plugins/installed_plugins.json"
-  cache_base="$(dirname "$SCRIPT_PLUGIN_ROOT")"
+  if [ "$doctor_managed" = "1" ]; then
+    # A managed doctor root is resolved against the current profile's cache,
+    # not the old script location where CLAUDE_PLUGIN_ROOT may still point.
+    cache_base="${config_dir}/plugins/cache/omc/oh-my-claudecode"
+  else
+    cache_base="$(dirname "$SCRIPT_PLUGIN_ROOT")"
+  fi
 
   latest=$(list_cache_versions "$cache_base" | while IFS= read -r version; do
     is_valid_plugin_root "${cache_base}/${version}" && printf '%s\n' "$version"
