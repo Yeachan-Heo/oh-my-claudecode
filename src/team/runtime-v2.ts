@@ -3151,6 +3151,8 @@ async function buildRecoveryPaneContext(
       ? currentProviderPath.toLowerCase() === descriptor.binary.toLowerCase()
       : currentProviderPath === descriptor.binary;
   if (!sameProviderPath) throw new Error("provider path changed");
+  // A killed pane can leave its container running under the deterministic name; the relaunch would fail on that name.
+  removeWorkerContainer(descriptor, input.teamName, sagaInput.workerName);
   const agentType = descriptor.provider;
   const workerCwd = worker.working_dir ?? input.cwd;
   const promptMode = isPromptModeAgent(agentType);
@@ -10600,6 +10602,8 @@ export async function shutdownTeamV2(
   }
 
   // Stopping a pane stops only the runtime client; a worker container is removed by name.
+  // Every container is tried before the shutdown is reported failed, so one failure does not leave the others running.
+  const containerFailures: string[] = [];
   for (const worker of config.workers) {
     if (
       !worker.launch_descriptor ||
@@ -10609,12 +10613,17 @@ export async function shutdownTeamV2(
     try {
       removeWorkerContainer(worker.launch_descriptor, sanitized, worker.name);
     } catch (err) {
-      return {
-        outcome: "failed",
-        reason: "worker_container_cleanup_failed",
-        detail: err instanceof Error ? err.message : String(err),
-      };
+      containerFailures.push(
+        `${worker.name}: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
+  }
+  if (containerFailures.length > 0) {
+    return {
+      outcome: "failed",
+      reason: "worker_container_cleanup_failed",
+      detail: containerFailures.join("; "),
+    };
   }
 
   // 5. Ralph completion logging
