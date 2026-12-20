@@ -277,6 +277,15 @@ expect_eq "PSM_SKIP_PERMISSIONS is refused for an escalated collaborator" \
     "$(decide required collaborator path:dependency_manifest "$PROBE" OMC_HAS_EXEC=1 PSM_SKIP_PERMISSIONS=1)"
 expect_eq "PSM_SKIP_PERMISSIONS stays allowed for a clean collaborator" "ok|cc-sandbox|" \
     "$(decide required collaborator '' "$PROBE" PSM_SKIP_PERMISSIONS=1)"
+# omc absent from PATH (command not found, no exit code at all): the same refusals as a missing verify-pr.
+NO_OMC_BIN="${TMPDIR_TEST}/no-omc-bin"
+mkdir -p "$NO_OMC_BIN"
+ln -sf "$(command -v bash)" "${NO_OMC_BIN}/bash"
+expect_eq "omc absent from PATH: the test PATH has no omc" "" "$(env PATH="$NO_OMC_BIN" bash -c 'command -v omc' || true)"
+expect_eq "required external with omc absent from PATH is refused" \
+    "refuse||external PR needs omc verify-pr exec (Docker or Podman)" "$(decide required external '' "$PROBE" "PATH=${NO_OMC_BIN}")"
+expect_eq "tiered external with omc absent from PATH is refused" \
+    "refuse||hardware-isolated review needs omc verify-pr vm" "$(decide tiered external '' "$PROBE" "PATH=${NO_OMC_BIN}")"
 
 echo ""
 echo "=== registry metadata default ==="
