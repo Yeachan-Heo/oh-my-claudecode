@@ -16,8 +16,11 @@ const require = createRequire(import.meta.url);
 const { loadProfile } = require('../../../scripts/provider/lib/profile.cjs');
 const GATEWAY = fileURLToPath(new URL('../../../scripts/provider/provider-copilot.mjs', import.meta.url));
 const PROXY = fileURLToPath(new URL('../../../scripts/provider/provider-proxy.mjs', import.meta.url));
+// The fake adapter is an extension-less Node script that runs directly, so the file is Unix-only.
+const describeUnix = process.platform === 'win32' ? describe.skip : describe;
 
 // Fake adapter: reads one request line on stdin, appends it to the log, then prints the scripted answer lines for its operation.
+// A scripted line { hang: true } keeps the process alive until it is killed, as a turn that never answers.
 function fakeAdapter(dir, scriptFile, logFile) {
   const file = join(dir, 'fake-python');
   writeFileSync(file, `#!/usr/bin/env node
@@ -25,10 +28,18 @@ const fs = require('node:fs');
 const request = JSON.parse(fs.readFileSync(0, 'utf8').split('\\n')[0]);
 fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({
   request,
-  env: { GH_TOKEN: process.env.GH_TOKEN ?? null, COPILOT_PROVIDER_BASE_URL: process.env.COPILOT_PROVIDER_BASE_URL ?? null, SDK: process.env.OMC_COPILOT_SDK_DIR ?? null },
+  pid: process.pid,
+  env: {
+    GH_TOKEN: process.env.GH_TOKEN ?? null, COPILOT_PROVIDER_BASE_URL: process.env.COPILOT_PROVIDER_BASE_URL ?? null, SDK: process.env.OMC_COPILOT_SDK_DIR ?? null,
+    HTTPS_PROXY: process.env.HTTPS_PROXY ?? null, NO_PROXY: process.env.NO_PROXY ?? null, SSL_CERT_FILE: process.env.SSL_CERT_FILE ?? null,
+  },
 }) + '\\n');
 const scripted = JSON.parse(fs.readFileSync(${JSON.stringify(scriptFile)}, 'utf8'));
 for (const line of scripted[request.operation] ?? [{ error: 'no scripted answer', status: 500 }]) {
+  if (line.hang === true) {
+    setInterval(() => {}, 1000);
+    break;
+  }
   process.stdout.write(JSON.stringify(line) + '\\n');
 }
 `);
@@ -78,7 +89,26 @@ function httpCall(gw, { method = 'POST', path = '/v1/chat/completions', token = 
 
 const chat = (extra = {}) => ({ model: 'gpt-x', messages: [{ role: 'user', content: 'ping' }], ...extra });
 
-describe('provider-copilot commands', () => {
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+async function waitFor(check, ms = 5000) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    const value = check();
+    if (value) return value;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return false;
+}
+
+describeUnix('provider-copilot commands', () => {
   it('is off unless OMC_COPILOT_GATEWAY=1', () => {
     const s = setup();
     const run = runNode(GATEWAY, ['status'], { env: { ...s.env, OMC_COPILOT_GATEWAY: '' } });
@@ -169,9 +199,51 @@ describe('provider-copilot commands', () => {
     expect(seen.env.SDK).toBe(join(s.env.OMC_PROVIDER_STATE_DIR, 'gateway', 'copilot-sdk'));
     s.t.cleanup();
   });
+
+  it('forwards the proxy and CA variables to the adapter, and still drops the BYOK overrides', () => {
+    const s = setup();
+    s.script({ status: [SIGNED_IN] });
+    const run = runNode(GATEWAY, ['status'], {
+      env: {
+        ...s.env,
+        HTTPS_PROXY: 'http://proxy.example.test:3128',
+        NO_PROXY: 'localhost',
+        SSL_CERT_FILE: '/etc/ssl/corporate-ca.pem',
+        COPILOT_PROVIDER_BASE_URL: 'https://byok.example.test',
+      },
+    });
+    expect(run.status).toBe(0);
+    const [seen] = s.adapterRequests();
+    expect(seen.env.HTTPS_PROXY).toBe('http://proxy.example.test:3128');
+    expect(seen.env.NO_PROXY).toBe('localhost');
+    expect(seen.env.SSL_CERT_FILE).toBe('/etc/ssl/corporate-ca.pem');
+    expect(seen.env.COPILOT_PROVIDER_BASE_URL).toBeNull();
+    s.t.cleanup();
+  });
+
+  it('stop reports that no gateway runs when there is no pid record', () => {
+    const s = setup();
+    const run = runNode(GATEWAY, ['stop'], { env: s.env });
+    expect(run.status).toBe(0);
+    expect(run.stdout).toContain('not running');
+    s.t.cleanup();
+  });
+
+  it('serve writes its start error to the gateway log when the port is taken', async () => {
+    const s = setup();
+    const gw = await startGateway({ dir: gatewayDir(s.env), port: 0, env: s.env, python: s.env.OMC_COPILOT_PYTHON });
+    try {
+      const run = runNode(GATEWAY, ['serve', '--port', String(gw.port)], { env: s.env });
+      expect(run.status).toBe(1);
+      expect(readFileSync(join(gatewayDir(s.env), 'gateway.log'), 'utf8')).toContain('EADDRINUSE');
+    } finally {
+      await gw.close();
+      s.t.cleanup();
+    }
+  });
 });
 
-describe('gateway: Chat Completions over loopback', () => {
+describeUnix('gateway: Chat Completions over loopback', () => {
   let s;
   let gw;
 
@@ -252,9 +324,61 @@ describe('gateway: Chat Completions over loopback', () => {
     expect(res.status).toBe(200);
     expect(JSON.parse(res.text).data[0].id).toBe('gpt-x');
   });
+
+  it('gives a streamed turn the real status when the adapter refuses before any output', async () => {
+    s.script({ call: [{ error: 'Not signed in with GitHub Copilot. Run login.', status: 401 }] });
+    const res = await httpCall(gw, { body: chat({ stream: true }) });
+    expect(res.status).toBe(401);
+    expect(JSON.parse(res.text).error.message).toContain('Not signed in');
+  });
+
+  it('streams tool calls as SSE tool_calls chunks and finishes with finish_reason tool_calls', async () => {
+    s.script({
+      call: [{ result: { text: '', tool_calls: [{ id: 'c2', name: 'Bash', arguments: { command: 'pwd' } }], usage: { input_tokens: 4, output_tokens: 1 }, finish: 'stop' } }],
+    });
+    const tools = [{ type: 'function', function: { name: 'Bash', description: 'run', parameters: { type: 'object' } } }];
+    const res = await httpCall(gw, { body: chat({ stream: true, tools }) });
+    expect(res.status).toBe(200);
+    const events = res.text.split('\n').filter((line) => line.startsWith('data: ') && line !== 'data: [DONE]').map((line) => JSON.parse(line.slice(6)));
+    const calls = events.flatMap((event) => event.choices[0].delta.tool_calls ?? []);
+    expect(calls[0]).toMatchObject({ index: 0, id: 'c2', type: 'function', function: { name: 'Bash', arguments: '{"command":"pwd"}' } });
+    expect(events.at(-1).choices[0].finish_reason).toBe('tool_calls');
+    expect(res.text.trimEnd().endsWith('data: [DONE]')).toBe(true);
+  });
+
+  it('ends a stream with an error event when the adapter fails after the first delta', async () => {
+    s.script({ call: [{ delta: 'Hel' }, { error: 'Copilot could not complete the request.', status: 502 }] });
+    const res = await httpCall(gw, { body: chat({ stream: true }) });
+    expect(res.status).toBe(200);
+    expect(res.text).toContain('"content":"Hel"');
+    expect(res.text).toContain('Copilot could not complete the request.');
+    expect(res.text.trimEnd().endsWith('data: [DONE]')).toBe(true);
+  });
+
+  it('stops the adapter when the client disconnects before the answer', async () => {
+    s.script({ call: [{ hang: true }] });
+    let pid = 0;
+    try {
+      const req = http.request({
+        host: '127.0.0.1',
+        port: gw.port,
+        method: 'POST',
+        path: '/v1/chat/completions',
+        headers: { host: `127.0.0.1:${gw.port}`, authorization: `Bearer ${gw.token}`, 'content-type': 'application/json' },
+      });
+      req.on('error', () => {});
+      req.end(JSON.stringify(chat()));
+      pid = await waitFor(() => s.adapterRequests().at(-1)?.pid);
+      expect(pid).toBeGreaterThan(0);
+      req.destroy();
+      expect(await waitFor(() => !alive(pid))).toBe(true);
+    } finally {
+      if (pid > 0 && alive(pid)) process.kill(pid, 'SIGKILL');
+    }
+  });
 });
 
-describe('gateway: streaming, profile and start', () => {
+describeUnix('gateway: streaming, profile and start', () => {
   it('streams the text deltas as Chat Completions SSE and ends with [DONE]', async () => {
     const s = setup();
     const gw = await startGateway({ dir: gatewayDir(s.env), port: 0, env: s.env, python: s.env.OMC_COPILOT_PYTHON });
@@ -292,9 +416,25 @@ describe('gateway: streaming, profile and start', () => {
     expect(statSync(tokenFile).mode & 0o777).toBe(0o600);
     s.t.cleanup();
   });
+
+  it('a login without flags keeps the port, the model ids and a hand-set contextWindow of the copilot profile', () => {
+    const s = setup();
+    s.script({ login: [{ login: { url: 'https://github.com/login/device', code: 'ABCD-1234' } }, SIGNED_IN] });
+    expect(runNode(GATEWAY, ['login', '--allow-plaintext', '--port', '40001', '--opus', 'gpt-5'], { env: s.env }).status).toBe(0);
+    const doc = JSON.parse(readFileSync(s.env.OMC_PROVIDER_PROFILES_FILE, 'utf8'));
+    doc.profiles.copilot.contextWindow = 128000;
+    writeFileSync(s.env.OMC_PROVIDER_PROFILES_FILE, JSON.stringify(doc, null, 2));
+    s.script({ login: [{ login: { url: 'https://github.com/login/device', code: 'ABCD-1234' } }, SIGNED_IN] });
+    expect(runNode(GATEWAY, ['login', '--allow-plaintext'], { env: s.env }).status).toBe(0);
+    const profile = loadProfile(s.env, { name: 'copilot' }).profile;
+    expect(profile.baseUrl).toBe('http://127.0.0.1:40001/v1');
+    expect(profile.models.opus.id).toBe('gpt-5');
+    expect(profile.contextWindow).toBe(128000);
+    s.t.cleanup();
+  });
 });
 
-describe('gateway: context window and call counter', () => {
+describeUnix('gateway: context window and call counter', () => {
   let s;
   let gw;
 
@@ -330,7 +470,7 @@ describe('gateway: context window and call counter', () => {
   });
 });
 
-describe('acceptance: an Anthropic streaming request through the provider proxy', () => {
+describeUnix('acceptance: an Anthropic streaming request through the provider proxy', () => {
   it('reaches the gateway and the adapter and comes back as Anthropic events', async () => {
     const s = setup();
     const gw = await startGateway({ dir: gatewayDir(s.env), port: 0, env: s.env, python: s.env.OMC_COPILOT_PYTHON });
