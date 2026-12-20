@@ -55,6 +55,7 @@ import { processHook, type HookInput } from '../../bridge.js';
 import { processSessionEnd, runSessionEndOpenClaw } from '../index.js';
 import { readSessionEndJob } from '../cleanup-manifest.js';
 import { wakeOpenClaw } from '../../../openclaw/index.js';
+import { offRecordMarkedSync, setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 
 describe("session-end OpenClaw behavior (issue #1456)", () => {
   let tmpDir: string;
@@ -165,5 +166,31 @@ describe("session-end OpenClaw behavior (issue #1456)", () => {
     });
 
     await expect(runSessionEndOpenClaw(tmpDir, 'session-claw-4')).resolves.toBeUndefined();
+  });
+
+  it('sends no OpenClaw wake at session end for an off-record session, and wakes it once back on record', async () => {
+    vi.stubEnv('OMC_OPENCLAW', '1');
+    vi.stubEnv('OMC_OFF_RECORD', '1');
+    vi.stubEnv('OMC_JEV_LOG_DIR', path.join(tmpDir, 'jev-logs'));
+    setOffRecord({ sessionId: 'session-claw-off', offRecord: true });
+    expect(offRecordMarkedSync('session-claw-off')).toBe(true);
+
+    await processHook('session-end', {
+      session_id: 'session-claw-off',
+      transcript_path: transcriptPath,
+      cwd: tmpDir,
+      permission_mode: 'default',
+      hook_event_name: 'SessionEnd',
+      reason: 'clear',
+    } as unknown as HookInput);
+    await runSessionEndOpenClaw(tmpDir, 'session-claw-off');
+    expect(wakeOpenClaw).not.toHaveBeenCalled();
+
+    setOffRecord({ sessionId: 'session-claw-off', offRecord: false });
+    await runSessionEndOpenClaw(tmpDir, 'session-claw-off');
+    expect(wakeOpenClaw).toHaveBeenCalledWith(
+      'session-end',
+      expect.objectContaining({ sessionId: 'session-claw-off' }),
+    );
   });
 });

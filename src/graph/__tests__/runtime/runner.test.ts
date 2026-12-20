@@ -38,6 +38,7 @@ import type {
 import {
   approvalDescriptor,
   executableNode,
+  forkHumanAskDescriptor,
   forkJoinDescriptor,
   humanAskDescriptor,
 } from "../fixtures.js";
@@ -664,6 +665,53 @@ describe("runGraph human-ask waiting", () => {
     delete process.env.OMC_GRAPH_WAITS;
   });
 
+  it("routes an answer to a human-ask inside a fork branch and resolves the join once", async () => {
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(forkHumanAskDescriptor());
+    const executor = allSucceed();
+
+    const result = await runGraph(sealed, {
+      runsRoot,
+      executors: [executor],
+      prompter: { prompt: async () => "approved" },
+      askPrompter: { open: () => Date.now() + 600_000, close: () => undefined, poll: () => ({ env: "staging" }) },
+      askPollIntervalMs: 1,
+    });
+
+    expect(result.terminal).toBe("succeeded");
+    expect(executor.calls).toEqual(expect.arrayContaining(["x", "b2", "term"]));
+    expect(executor.calls.filter((id) => id === "term")).toHaveLength(1);
+    const records = await new FileJournal(runsRoot, sealed.run_id).readAll();
+    expect(records.filter((r) => r.transition.outcome === "join_resolved")).toHaveLength(1);
+    const snapshot = await new FileProjectionStore(runsRoot, sealed.run_id).load();
+    expect(snapshot).not.toBeNull();
+    if (snapshot) {
+      expect(Object.values(snapshot.projection.branch_tokens).every((token) => token.status === "consumed")).toBe(true);
+    }
+  });
+
+  it("resolves the join once when a fork branch's human-ask expires onto its timeout edge", async () => {
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(forkHumanAskDescriptor({ withTimeout: true }));
+    const executor = allSucceed();
+    const { prompter, clock } = expiringPrompter();
+
+    const result = await runGraph(sealed, {
+      runsRoot,
+      executors: [executor],
+      prompter: { prompt: async () => "approved" },
+      askPrompter: prompter,
+      now: () => clock.now,
+      askPollIntervalMs: 1,
+    });
+
+    expect(result.terminal).toBe("succeeded");
+    expect(executor.calls).toEqual(expect.arrayContaining(["notify", "b2", "term"]));
+    expect(executor.calls).not.toContain("x");
+    const records = await new FileJournal(runsRoot, sealed.run_id).readAll();
+    expect(records.filter((r) => r.transition.outcome === "join_resolved")).toHaveLength(1);
+  });
+
   it("lets a sibling branch run to its end while a human-ask waits unanswered", async () => {
     // Arrange: branch A waits on a human-ask; branch B runs b1 then b2.
     const runsRoot = makeRunsRoot();
@@ -865,15 +913,17 @@ describe("runGraph human-ask expiry and suspension", () => {
     expect(suspended.terminal).toBe("suspended");
 
     const runDir = join(runsRoot, sealed.run_id);
+    const journalPath = join(runDir, "journal.jsonl");
     const previous = process.env.OMC_GRAPH_WAITS;
     delete process.env.OMC_GRAPH_WAITS;
     try {
+      // The reader passes the journal as it is on disk; a run with committed records reads as in progress only with it.
       const classified = classifyRunFiles(sealed.run_id, {
         descriptor: readFileSync(join(runDir, "descriptor.json"), "utf8"),
-        journal: null,
+        journal: existsSync(journalPath) ? readFileSync(journalPath, "utf8") : null,
         projection: readFileSync(join(runDir, "projection.json"), "utf8"),
       });
-      expect(classified.state === "unreadable" ? classified.reason : "readable").not.toBe("descriptor-malformed");
+      expect(classified).toMatchObject({ state: "in_progress", approvalPending: true });
     } finally {
       if (previous !== undefined) process.env.OMC_GRAPH_WAITS = previous;
     }

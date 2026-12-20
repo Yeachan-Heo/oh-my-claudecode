@@ -194,6 +194,64 @@ export function approvalDescriptor(): GraphDescriptorInput {
 }
 
 /**
+ * Fan-out with a human-ask inside one branch: `fan` opens br1 (`ask` -> `x` -> join) and br2 (`b2` -> join).
+ * With `withTimeout`, an expiry of `ask` follows the timeout edge to `notify` -> join, so the branch token
+ * has to follow the answer or the expiry into the join.
+ */
+export function forkHumanAskDescriptor(options: { withTimeout?: boolean } = {}): GraphDescriptorInput {
+  const withTimeout = options.withTimeout ?? false;
+  const askNode = {
+    id: "ask",
+    kind: "human-ask" as const,
+    title: "Ask",
+    prompt: "Which environment?",
+    fields: [
+      {
+        name: "env",
+        type: "enum" as const,
+        required: true,
+        values: ["staging", "prod"],
+      },
+    ],
+    timeout_ms: 60_000,
+  };
+  const nodes: GraphDescriptorInput["nodes"] = [
+    { ...executableNode("fan", "agent"), title: "Fan out" },
+    askNode,
+    executableNode("x", "command"),
+    executableNode("b2", "command"),
+    { id: "join", kind: "join", title: "Join", fan_out_node_id: "fan", input_branch_ids: ["br1", "br2"] },
+    executableNode("term", "command"),
+    ...(withTimeout ? [executableNode("notify", "command")] : []),
+  ];
+  const edges: GraphDescriptorInput["edges"] = [
+    { id: "e-fan-ask", kind: "fan_out", from: "fan", to: "ask", branch_id: "br1", owner_join_id: "join" },
+    { id: "e-fan-b2", kind: "fan_out", from: "fan", to: "b2", branch_id: "br2", owner_join_id: "join" },
+    { id: "e-ask-x", kind: "fixed", from: "ask", to: "x" },
+    { id: "e-x-join", kind: "fixed", from: "x", to: "join" },
+    { id: "e-b2-join", kind: "fixed", from: "b2", to: "join" },
+    { id: "e-join-term", kind: "fixed", from: "join", to: "term" },
+    ...(withTimeout
+      ? [
+          { id: "e-ask-notify", kind: "conditional" as const, from: "ask", to: "notify", route: "timeout" },
+          { id: "e-notify-join", kind: "fixed" as const, from: "notify", to: "join" },
+        ]
+      : []),
+  ];
+  return {
+    descriptor_version: 1,
+    run_id: "run-fork-human-ask",
+    revision_id: "rev-fork-human-ask",
+    goal: "Verify a human-ask inside a fork branch",
+    nodes,
+    edges,
+    entry_node_ids: ["fan"],
+    concurrency_limit: 2,
+    terminal_verification_node_id: "term",
+  };
+}
+
+/**
  * Human-ask graph: `ask` routes an answer to `deploy` (fixed) and, when
  * `withTimeout`, an expiry to `notify_timeout` (conditional route `timeout`).
  */
