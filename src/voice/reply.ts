@@ -1,7 +1,7 @@
 /**
  * Speaks an assistant reply: the directives (speech-text.ts parseTtsDirectives), the speech text, the length limit
- * (voice.maxLength), then the engine (tts.ts). Called from the Stop hook only while OMC_VOICE=1, and by the
- * `omc voice latest` and `omc voice say` commands.
+ * (voice.maxLength), then the engine (tts.ts). Called from the Stop hook: the reply is stored always, and spoken only
+ * while OMC_VOICE=1. Also called by the `omc voice latest` and `omc voice say` commands.
  *
  * The last reply is kept in the state directory with its hash and the hash of the reply that was read aloud, so
  * `omc voice latest` reads a reply once.
