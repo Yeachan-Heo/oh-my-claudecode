@@ -299,6 +299,20 @@ describe('errorSeriesKey', () => {
     const joinedAnsiQuote = "x=$\\\n'can\\'t  stop'; test -f \"$x\"";
     expect(exit(joinedAnsiQuote)).not.toBe(exit(joinedAnsiQuote.replace('t  stop', 't stop')));
     expect(exit(joinedAnsiQuote)).toBe(exit(joinedAnsiQuote.replace('; test -f', ';   test   -f')));
+    // Nested substitutions in regex operands update their own quote state.
+    const nestedRegexSubst = String.raw`echo banner; [[ "&&  x" =~ "$(printf "&&  x")" ]] && echo matched; false`;
+    expect(exit(nestedRegexSubst)).not.toBe(exit(nestedRegexSubst.replace('printf "&&  x"', 'printf "&& x"')));
+    expect(exit(nestedRegexSubst)).toBe(exit(nestedRegexSubst.replace(']] && echo', ']]   &&   echo')));
+    // Line continuations are removed before buffering regex escapes.
+    const bs = '\\';
+    const regexContinuation = 'echo banner; [[ ab =~ a' + bs + '\n' + 'b ]] && echo matched; false';
+    expect(exit(regexContinuation)).toBe(exit('echo banner; [[ ab =~ ab ]] && echo matched; false'));
+    const quotedRegexContinuation = 'echo banner; [[ ab =~ "a' + bs + '\n' + 'b" ]] && echo matched; false';
+    expect(exit(quotedRegexContinuation)).toBe(exit('echo banner; [[ ab =~ "ab" ]] && echo matched; false'));
+    // Three raw backslashes before `$` leave one child backslash inside a backtick.
+    const tripleBackslashBacktick = 'x=`printf "%s" "/__omc_missing__a' + bs.repeat(3) + '$(a  b)"`; test -f "$x"';
+    expect(exit(tripleBackslashBacktick)).not.toBe(exit(tripleBackslashBacktick.replace('a  b', 'a b')));
+    expect(exit(tripleBackslashBacktick)).toBe(exit(tripleBackslashBacktick.replace('; test -f', ';   test   -f')));
   });
 
   it('opens regex frames only for conditional operators, after any command-start context', () => {
