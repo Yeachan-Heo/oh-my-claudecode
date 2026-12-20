@@ -199,6 +199,13 @@ function removeLabelToleratingMissing(ctx: FleetContext, repo: string, pr: numbe
   }
 }
 
+/** Only clear the stop label while no newer escalation owns it. */
+function removeStaleNeedsHumanLabel(ctx: FleetContext, repo: string, pr: number, key: string): void {
+  const current = readFleetState(ctx.stateDir).prs[key];
+  if (current && current.needsHumanAt !== null) return;
+  removeLabelToleratingMissing(ctx, repo, pr, FLEET_NEEDS_HUMAN_LABEL);
+}
+
 /** True when the entry still belongs to the same takeover arm and has not been reset by a rearm. */
 function escalationArmStillCurrent(entry: FleetEntry | undefined, expected: FleetEntry): entry is FleetEntry {
   return entry !== undefined && entry.armedAt === expected.armedAt && entry.rounds >= expected.rounds;
@@ -221,7 +228,7 @@ function escalate(ctx: FleetContext, entry: FleetEntry): boolean {
     return escalationArmStillCurrent(current, entry) && current.needsHumanAt === claim;
   };
   const discardStaleSideEffects = () => {
-    removeLabelToleratingMissing(ctx, entry.repo, entry.pr, FLEET_NEEDS_HUMAN_LABEL);
+    removeStaleNeedsHumanLabel(ctx, entry.repo, entry.pr, key);
     return true;
   };
 
@@ -308,14 +315,19 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
       escalate(ctx, escalationEntry);
       return readFleetState(ctx.stateDir).prs[key] ?? escalationEntry;
     } catch (error) {
+      let cleanupLabel = false;
       withFleetStateLock(ctx, () => {
         const state = readFleetState(ctx.stateDir);
         const current = state.prs[key];
         if (current && escalationArmStillCurrent(current, escalationEntry) && current.needsHumanAt === claimAt) {
           current.needsHumanAt = null;
           writeFleetState(ctx.stateDir, state);
+          cleanupLabel = true;
+        } else if (current && current.needsHumanAt === null) {
+          cleanupLabel = true;
         }
       });
+      if (cleanupLabel) removeStaleNeedsHumanLabel(ctx, input.repo, input.pr, key);
       throw error;
     }
   }

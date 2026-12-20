@@ -190,6 +190,53 @@ describe('PR fleet record', () => {
     expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 9, needsHumanAt: expect.any(String) });
   });
 
+  it('keeps a newer escalation label when stale cleanup races a rearm and re-escalation', () => {
+    const fake = fakeGh();
+    const settings = { maxRounds: 1, autoReleaseDays: 3 };
+    let nested = false;
+    const gh: GhRunner = (args) => {
+      const result = fake.runner(args);
+      if (!nested && args[0] === 'pr' && args[1] === 'view' && args.includes('comments')) {
+        nested = true;
+        rearmFleetPr({ stateDir, gh: fake.runner, settings, now: Date.now() + 1000, enabled: true }, 'o/r', 12);
+        recordFleetRound(
+          { stateDir, gh: fake.runner, settings, now: Date.now() + 2000, enabled: true },
+          { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' },
+        );
+      }
+      return result;
+    };
+
+    const entry = recordFleetRound(
+      { stateDir, gh, settings, now: Date.now(), enabled: true },
+      { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' },
+    );
+
+    expect(nested).toBe(true);
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect(entry.needsHumanAt).not.toBeNull();
+    expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
+  });
+
+  it('undoes the stop label when escalation fails after adding it', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
+    const failing: GhRunner = (args) => {
+      if (args[0] === 'pr' && args[1] === 'view') {
+        return { status: 1, stdout: '', stderr: 'transient view failure' };
+      }
+      return fake.runner(args);
+    };
+
+    expect(() => record(failing, 8, 'progress')).toThrow(/transient view failure/);
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 8, needsHumanAt: null });
+
+    record(fake.runner, 9, 'progress');
+    expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+  });
+
   it('claims an escalation once when two round records overlap', () => {
     const fake = fakeGh();
     for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
