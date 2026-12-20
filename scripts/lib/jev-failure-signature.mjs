@@ -39,7 +39,7 @@ const commandText = (toolInput) => {
 // commands.
 const collapseShellWhitespace = (command, shell = 'Bash') => {
   const escapeChar = shell === 'PowerShell' ? '`' : '\\';
-  const stack = [{ quote: 'none', paren: false }]; // `$(` opens a plain shell context until `)`
+  const stack = [{ quote: 'none', paren: false, start: 0 }]; // `$(` opens a plain shell context until `)`
   let out = '';
   let pendingSpace = false;
   const flushSpace = () => {
@@ -52,6 +52,15 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     const top = stack[stack.length - 1];
     const ch = command[i];
     if (top.quote === 'single') {
+      out += ch;
+      if (ch === "'") stack.pop();
+      continue;
+    }
+    if (top.quote === 'ansi') {
+      if (ch === '\\' && i + 1 < command.length) {
+        out += ch + command[++i];
+        continue;
+      }
       out += ch;
       if (ch === "'") stack.pop();
       continue;
@@ -72,9 +81,9 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         stack.pop();
         out += ch;
       } else if (ch === '$' && command[i + 1] === '(') {
-        stack.push({ quote: 'none', paren: true });
         out += '$(';
         i++;
+        stack.push({ quote: 'none', paren: true, start: out.length });
       } else {
         out += ch;
       }
@@ -86,15 +95,20 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       out += ch;
     } else if (ch === '$' && command[i + 1] === '(') {
       flushSpace();
-      stack.push({ quote: 'none', paren: true });
       out += '$(';
+      i++;
+      stack.push({ quote: 'none', paren: true, start: out.length });
+    } else if (ch === '$' && command[i + 1] === "'" && escapeChar === '\\') {
+      flushSpace();
+      stack.push({ quote: 'ansi', paren: false });
+      out += "$'";
       i++;
     } else if (ch === ')' && top.paren) {
       stack.pop();
       pendingSpace = false; // trailing whitespace of the substitution is insignificant
       out += ch;
     } else if (/\s/.test(ch)) {
-      pendingSpace = out.length > 0;
+      pendingSpace = out.length > top.start;
     } else {
       flushSpace();
       out += ch;

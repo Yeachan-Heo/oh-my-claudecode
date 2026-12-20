@@ -142,6 +142,26 @@ describe('errorSeriesKey', () => {
     expect(exit('test -f "$(pwd\t)"/missing')).toBe(exit('test -f "$(pwd)"/missing'));
   });
 
+  it('normalizes leading and trailing whitespace inside unquoted substitutions', () => {
+    const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
+    expect(exit('test -f $(pwd)/missing')).toBe(exit('test -f $( pwd)/missing'));
+    expect(exit('test -f $(pwd)/missing')).toBe(exit('test -f $(  pwd  )/missing'));
+    expect(exit('echo $( pwd )')).toBe(exit('echo $(pwd)'));
+    // Whitespace between words inside the substitution still separates them.
+    expect(exit('echo $(ls  -a)')).toBe(exit('echo $(ls -a)'));
+    expect(exit('echo $(ls -a)')).not.toBe(exit('echo $(ls -la)'));
+  });
+
+  it('keeps Bash ANSI-C string quoting distinct from ordinary single quotes', () => {
+    const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
+    // An escaped apostrophe inside $'...' does not close the string.
+    expect(exit("echo $'can\\'t  stop'")).not.toBe(exit("echo $'can\\'t stop'"));
+    expect(exit("echo $'can\\'t' next")).toBe(exit("echo $'can\\'t'    next"));
+    expect(exit("echo $'can\\'t' next")).not.toBe(exit("echo $'can\\'t'next"));
+    // Ordinary single quotes still keep whitespace verbatim.
+    expect(exit("echo 'foo  bar'")).not.toBe(exit("echo 'foo bar'"));
+  });
+
   it('normalizes backslash-newline continuations in Bash commands', () => {
     const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
     expect(exit('grep foo \\\nbar file')).toBe(exit('grep foo bar file'));
