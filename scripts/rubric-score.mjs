@@ -78,8 +78,9 @@ export function scoreRubric(rubric, scores) {
   });
   const aggregate = Math.round(total * 100) / 100;
   let verdict;
-  if (failingCriteria.length > 0) verdict = 'fail';
-  else if (unverifiedCriteria.length > 0) verdict = 'unverified';
+  // A null score is checked first: a criterion below the minimum must not hide a criterion that was never judged.
+  if (unverifiedCriteria.length > 0) verdict = 'unverified';
+  else if (failingCriteria.length > 0) verdict = 'fail';
   else verdict = aggregate >= aggregateTarget ? 'pass' : 'fail';
   return { aggregate, failingCriteria, unverifiedCriteria, verdict };
 }

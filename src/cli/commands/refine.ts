@@ -79,7 +79,7 @@ async function guardedAsync(step: () => Promise<void>): Promise<void> {
   } catch (error) {
     if (error instanceof RefineError) {
       console.error(`omc refine: ${error.code}: ${error.message}`);
-      process.exitCode = 1;
+      process.exitCode = error.code === 'rubric-changed' ? 4 : 1;
       return;
     }
     throw error;
