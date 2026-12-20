@@ -1,0 +1,124 @@
+ty 0.1.0
+Checking 60 files
+
+error[unresolved-reference]: Name `foo0` used when not defined
+  --> app/main0.py:10:5
+error[unresolved-reference]: Name `foo1` used when not defined
+  --> app/main1.py:10:5
+error[unresolved-reference]: Name `foo2` used when not defined
+  --> app/main2.py:10:5
+error[unresolved-reference]: Name `foo3` used when not defined
+  --> app/main3.py:10:5
+error[unresolved-reference]: Name `foo4` used when not defined
+  --> app/main4.py:10:5
+error[unresolved-reference]: Name `foo5` used when not defined
+  --> app/main5.py:10:5
+error[unresolved-reference]: Name `foo6` used when not defined
+  --> app/main6.py:10:5
+error[unresolved-reference]: Name `foo7` used when not defined
+  --> app/main7.py:10:5
+error[unresolved-reference]: Name `foo8` used when not defined
+  --> app/main8.py:10:5
+error[unresolved-reference]: Name `foo9` used when not defined
+  --> app/main9.py:10:5
+error[unresolved-reference]: Name `foo10` used when not defined
+  --> app/main10.py:10:5
+error[unresolved-reference]: Name `foo11` used when not defined
+  --> app/main11.py:10:5
+error[unresolved-reference]: Name `foo12` used when not defined
+  --> app/main12.py:10:5
+error[unresolved-reference]: Name `foo13` used when not defined
+  --> app/main13.py:10:5
+error[unresolved-reference]: Name `foo14` used when not defined
+  --> app/main14.py:10:5
+error[unresolved-reference]: Name `foo15` used when not defined
+  --> app/main15.py:10:5
+error[unresolved-reference]: Name `foo16` used when not defined
+  --> app/main16.py:10:5
+error[unresolved-reference]: Name `foo17` used when not defined
+  --> app/main17.py:10:5
+error[unresolved-reference]: Name `foo18` used when not defined
+  --> app/main18.py:10:5
+error[unresolved-reference]: Name `foo19` used when not defined
+  --> app/main19.py:10:5
+error[unresolved-reference]: Name `foo20` used when not defined
+  --> app/main20.py:10:5
+error[unresolved-reference]: Name `foo21` used when not defined
+  --> app/main21.py:10:5
+error[unresolved-reference]: Name `foo22` used when not defined
+  --> app/main22.py:10:5
+error[unresolved-reference]: Name `foo23` used when not defined
+  --> app/main23.py:10:5
+error[unresolved-reference]: Name `foo24` used when not defined
+  --> app/main24.py:10:5
+error[unresolved-reference]: Name `foo25` used when not defined
+  --> app/main25.py:10:5
+error[unresolved-reference]: Name `foo26` used when not defined
+  --> app/main26.py:10:5
+error[unresolved-reference]: Name `foo27` used when not defined
+  --> app/main27.py:10:5
+error[unresolved-reference]: Name `foo28` used when not defined
+  --> app/main28.py:10:5
+error[unresolved-reference]: Name `foo29` used when not defined
+  --> app/main29.py:10:5
+error[unresolved-reference]: Name `foo30` used when not defined
+  --> app/main30.py:10:5
+error[unresolved-reference]: Name `foo31` used when not defined
+  --> app/main31.py:10:5
+error[unresolved-reference]: Name `foo32` used when not defined
+  --> app/main32.py:10:5
+error[unresolved-reference]: Name `foo33` used when not defined
+  --> app/main33.py:10:5
+error[unresolved-reference]: Name `foo34` used when not defined
+  --> app/main34.py:10:5
+error[unresolved-reference]: Name `foo35` used when not defined
+  --> app/main35.py:10:5
+error[unresolved-reference]: Name `foo36` used when not defined
+  --> app/main36.py:10:5
+error[unresolved-reference]: Name `foo37` used when not defined
+  --> app/main37.py:10:5
+error[unresolved-reference]: Name `foo38` used when not defined
+  --> app/main38.py:10:5
+error[unresolved-reference]: Name `foo39` used when not defined
+  --> app/main39.py:10:5
+error[unresolved-reference]: Name `foo40` used when not defined
+  --> app/main40.py:10:5
+error[unresolved-reference]: Name `foo41` used when not defined
+  --> app/main41.py:10:5
+error[unresolved-reference]: Name `foo42` used when not defined
+  --> app/main42.py:10:5
+error[unresolved-reference]: Name `foo43` used when not defined
+  --> app/main43.py:10:5
+error[unresolved-reference]: Name `foo44` used when not defined
+  --> app/main44.py:10:5
+error[unresolved-reference]: Name `foo45` used when not defined
+  --> app/main45.py:10:5
+error[unresolved-reference]: Name `foo46` used when not defined
+  --> app/main46.py:10:5
+error[unresolved-reference]: Name `foo47` used when not defined
+  --> app/main47.py:10:5
+error[unresolved-reference]: Name `foo48` used when not defined
+  --> app/main48.py:10:5
+error[unresolved-reference]: Name `foo49` used when not defined
+  --> app/main49.py:10:5
+error[unresolved-reference]: Name `foo50` used when not defined
+  --> app/main50.py:10:5
+error[unresolved-reference]: Name `foo51` used when not defined
+  --> app/main51.py:10:5
+error[unresolved-reference]: Name `foo52` used when not defined
+  --> app/main52.py:10:5
+error[unresolved-reference]: Name `foo53` used when not defined
+  --> app/main53.py:10:5
+error[unresolved-reference]: Name `foo54` used when not defined
+  --> app/main54.py:10:5
+error[unresolved-reference]: Name `foo55` used when not defined
+  --> app/main55.py:10:5
+error[unresolved-reference]: Name `foo56` used when not defined
+  --> app/main56.py:10:5
+error[unresolved-reference]: Name `foo57` used when not defined
+  --> app/main57.py:10:5
+error[unresolved-reference]: Name `foo58` used when not defined
+  --> app/main58.py:10:5
+error[unresolved-reference]: Name `foo59` used when not defined
+  --> app/main59.py:10:5
+Found 60 errors

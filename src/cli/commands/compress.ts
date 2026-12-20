@@ -11,7 +11,9 @@
  */
 
 import { Buffer } from 'node:buffer';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { readSavingsRows, savingsLogPath, type SavingsRow } from '../../../scripts/lib/compress-savings-log.mjs';
 import {
@@ -29,13 +31,26 @@ import {
   COMPRESS_MIN_SAVED_RATIO,
   compressToolOutput,
 } from '../../../scripts/lib/tool-output-compress.mjs';
+import {
+  applyChain,
+  findCompressRule,
+  loadCompressRules,
+  readRulesFile,
+  ruleFilePaths,
+  trustRuleFile,
+  type RuleFilePaths,
+  type RuleTest,
+} from '../../../scripts/lib/compress-rules.mjs';
+import { RTK_RULES } from '../../../scripts/lib/command-filters/rtk-rules.mjs';
+import { filterFor } from '../../../scripts/lib/command-filters/index.mjs';
+import { claudeProjectDir, groupUncutCalls, listBashCalls } from '../../../scripts/lib/bash-history.mjs';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** The savings log keeps 30 days of rows, so a window cannot reach further back. */
 const MAX_WINDOW_DAYS = 30;
 const DEFAULT_SINCE = '7d';
 const DEFAULT_TOOL = 'Bash';
-const GROUP_FIELDS = ['tool', 'kind', 'rule', 'agent'] as const;
+const GROUP_FIELDS = ['tool', 'kind', 'rule', 'agent', 'day', 'week', 'month'] as const;
 type GroupField = (typeof GROUP_FIELDS)[number];
 const NOTE = 'Percentages are the byte ratio of the tool results. Tokens are bytes / 4, approximate; the saving on the bill is smaller.';
 
@@ -43,6 +58,7 @@ export interface CompressStatsOptions {
   since?: string;
   by?: string;
   json?: boolean;
+  csv?: boolean;
 }
 
 export interface CompressSimulateOptions {
@@ -98,11 +114,29 @@ function totalsOf(rows: SavingsRow[]): Totals {
   return { rows: rows.length, before, after, saved, pct: percent(saved, before) };
 }
 
+const pad2 = (value: number): string => String(value).padStart(2, '0');
+
+// The local day of a row (YYYY-MM-DD), its month (YYYY-MM) or the Monday of its week (YYYY-MM-DD).
+function timeKeyOf(ts: string, field: 'day' | 'week' | 'month'): string {
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return '(none)';
+  const day = `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+  if (field === 'day') return day;
+  if (field === 'month') return day.slice(0, 7);
+  const monday = new Date(date.getFullYear(), date.getMonth(), date.getDate() - ((date.getDay() + 6) % 7));
+  return `${monday.getFullYear()}-${pad2(monday.getMonth() + 1)}-${pad2(monday.getDate())}`;
+}
+
+function groupKeyOf(row: SavingsRow, field: GroupField): string {
+  if (field === 'day' || field === 'week' || field === 'month') return timeKeyOf(row.ts, field);
+  const value = row[field];
+  return value ? String(value) : '(none)';
+}
+
 function groupsOf(rows: SavingsRow[], field: GroupField): GroupTotals[] {
   const byKey = new Map<string, SavingsRow[]>();
   for (const row of rows) {
-    const value = row[field];
-    const key = value ? String(value) : '(none)';
+    const key = groupKeyOf(row, field);
     const members = byKey.get(key);
     if (members) members.push(row);
     else byKey.set(key, [row]);
@@ -111,6 +145,13 @@ function groupsOf(rows: SavingsRow[], field: GroupField): GroupTotals[] {
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([key, members]) => ({ key, ...totalsOf(members) }));
 }
+
+// One CSV line: a cell with a comma, a quote or a line break is quoted, and its quotes doubled.
+const csvLine = (cells: Array<string | number>): string =>
+  cells.map((cell) => {
+    const text = String(cell);
+    return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+  }).join(',');
 
 const totalsLine = (t: Totals): string =>
   `before ${t.before} B, after ${t.after} B, saved ${t.saved} B (${t.pct.toFixed(1)}%)`;
@@ -139,6 +180,13 @@ export function compressStatsCommand(
 
   if (options.json) {
     console.log(JSON.stringify({ since, ...total, ...(by === undefined ? {} : { by, groups }) }, null, 2));
+    return 0;
+  }
+  if (options.csv) {
+    const lines = by === undefined
+      ? [csvLine(['before', 'after', 'saved', 'pct']), csvLine([total.before, total.after, total.saved, total.pct])]
+      : [csvLine([by, 'before', 'after', 'saved', 'pct']), ...(groups ?? []).map((group) => csvLine([group.key, group.before, group.after, group.saved, group.pct]))];
+    console.log(lines.join('\n'));
     return 0;
   }
   const lines = [
@@ -254,4 +302,115 @@ export function compressTrustCommand(options: CompressCommandOptions = {}): numb
     console.error(`[omc compress] ${error instanceof Error ? error.message : String(error)}`);
     return 1;
   }
+}
+
+export interface CompressRulesTestOptions extends CompressCommandOptions {
+  /** Runs the tests of this rule only. */
+  rule?: string;
+}
+
+/**
+ * `omc compress rules test [--rule <id>]`: runs the tests of the built-in rules (ported from rtk), the user rules and the
+ * trusted project rules. Each failing test prints its rule id, its name and both texts. Returns 1 when a test fails or the
+ * named rule does not exist; 0 otherwise.
+ */
+export function compressRulesTestCommand(options: CompressRulesTestOptions = {}): number {
+  const suites: Array<{ id: string; tests: RuleTest[]; run: (input: string) => string }> = RTK_RULES.map((rule) => ({
+    id: rule.id,
+    tests: rule.tests,
+    run: (input: string) => applyChain(rule.chain, input),
+  }));
+  const { rules, notices } = loadCompressRules(pathsFor(options));
+  for (const notice of notices) console.log(notice);
+  for (const rule of rules) {
+    suites.push({
+      id: rule.id,
+      tests: rule.tests,
+      run: (input: string) => (rule.passthrough ? input : applyChain(rule.chain, input)),
+    });
+  }
+  const chosen = suites.filter((suite) => options.rule === undefined || suite.id === options.rule);
+  if (options.rule !== undefined && chosen.length === 0) {
+    console.error(`[omc compress] no rule named ${options.rule}`);
+    return 1;
+  }
+  let passed = 0;
+  let failed = 0;
+  for (const suite of chosen) {
+    for (const test of suite.tests) {
+      const actual = suite.run(test.input);
+      if (actual === test.expected) {
+        passed++;
+        continue;
+      }
+      failed++;
+      console.error(`[omc compress] ${suite.id}: test "${test.name}" failed: expected ${JSON.stringify(test.expected)}, got ${JSON.stringify(actual)}`);
+    }
+  }
+  if (failed > 0) return 1;
+  console.log(`${passed} rule test(s) passed`);
+  return 0;
+}
+
+export interface CompressDiscoverOptions {
+  json?: boolean;
+}
+
+export interface CompressDiscoverPlace {
+  /** The project directory; the working directory when omitted. */
+  cwd?: string;
+  /** The home directory that holds the transcripts; the user home when omitted. */
+  home?: string;
+}
+
+interface DiscoverGroup {
+  command: string | null;
+  calls: number;
+  bytes: number;
+}
+
+/**
+ * `omc compress stats --discover`: the Bash commands of this project's session transcripts that no rule or filter cuts and
+ * whose result is 1 KiB or more, grouped by their first two words, largest first (20 groups). When a call has no result in its
+ * transcript, the calls are counted from the savings log instead: the rows of the last 30 days with rule null, one group with
+ * no command names. Returns 1 when the transcripts or the savings log cannot be read.
+ */
+export async function compressDiscoverCommand(
+  options: CompressDiscoverOptions = {},
+  place: CompressDiscoverPlace = {},
+): Promise<number> {
+  const cwd = place.cwd ?? process.cwd();
+  const home = place.home ?? homedir();
+  const dir = claudeProjectDir(cwd, home);
+  const transcripts = existsSync(dir)
+    ? readdirSync(dir).filter((name) => name.endsWith('.jsonl')).sort().map((name) => join(dir, name))
+    : [];
+  let groups: DiscoverGroup[];
+  let header: string;
+  try {
+    const calls = await listBashCalls(transcripts);
+    if (calls.every((call) => call.resultBytes !== null)) {
+      const { rules } = loadCompressRules(ruleFilePaths({ projectDir: cwd, home }));
+      const isCut = (command: string) => filterFor(command) !== null || findCompressRule(rules, { tool: 'Bash', command }) !== null;
+      groups = groupUncutCalls(calls, isCut);
+      header = 'Bash commands with no rule or filter, result 1 KiB or more, grouped by their first two words:';
+    } else {
+      const rows = readSavingsRows(savingsLogPath(getOmcRoot(cwd)), windowStart('30d', Date.now()));
+      const uncut = rows.filter((row: SavingsRow) => row.rule === null && row.tool === 'Bash' && row.before >= 1024);
+      groups = [{ command: null, calls: uncut.length, bytes: uncut.reduce((sum: number, row: SavingsRow) => sum + row.before, 0) }];
+      header = 'Transcript calls could not be paired with their results; counts from the savings log, rule null (no command names):';
+    }
+  } catch (error) {
+    console.error(`omc compress stats: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+  if (options.json) {
+    console.log(JSON.stringify(groups, null, 2));
+    return 0;
+  }
+  const lines = groups.map((group) => (group.command === null
+    ? `  ${group.calls} calls, ${group.bytes} B`
+    : `  ${group.command}: ${group.calls} calls, ${group.bytes} B`));
+  console.log([header, ...lines].join('\n'));
+  return 0;
 }

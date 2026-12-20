@@ -1,0 +1,50 @@
+{
+  "id": "gcc",
+  "source": "rtk/src/filters/gcc.toml",
+  "match_command": "^g(cc|\\+\\+)\\b",
+  "chain": [
+    "ansi",
+    {
+      "strip_lines_matching": [
+        "^\\s*$",
+        "^\\s+\\|\\s*$",
+        "^In file included from",
+        "^\\s+from\\s",
+        "^\\d+ warnings? generated",
+        "^\\d+ errors? generated"
+      ]
+    },
+    {
+      "max_lines": 50
+    },
+    {
+      "on_empty": "gcc: ok"
+    }
+  ],
+  "tests": [
+    {
+      "name": "strips include chain, keeps errors and warnings",
+      "input": "In file included from /usr/include/stdio.h:42:\n                 from main.c:1:\nmain.c:10:5: error: use of undeclared identifier 'foo'\n    foo();\n    ^\nmain.c:15:12: warning: unused variable 'x' [-Wunused-variable]\n    int x = 42;\n        ^\n2 warnings generated.\n1 error generated.\n",
+      "expected": "main.c:10:5: error: use of undeclared identifier 'foo'\n    foo();\n    ^\nmain.c:15:12: warning: unused variable 'x' [-Wunused-variable]\n    int x = 42;\n        ^"
+    },
+    {
+      "name": "clean compilation",
+      "input": "",
+      "expected": "gcc: ok"
+    },
+    {
+      "name": "linker error kept",
+      "input": "/usr/bin/ld: /tmp/main.o: undefined reference to 'missing_func'\ncollect2: error: ld returned 1 exit status\n",
+      "expected": "/usr/bin/ld: /tmp/main.o: undefined reference to 'missing_func'\ncollect2: error: ld returned 1 exit status"
+    },
+    {
+      "name": "empty input returns on_empty message",
+      "input": "",
+      "expected": "gcc: ok"
+    }
+  ],
+  "savings": {
+    "command": "gcc -Wall -o main main.c",
+    "file": "rtk-gcc.txt"
+  }
+}

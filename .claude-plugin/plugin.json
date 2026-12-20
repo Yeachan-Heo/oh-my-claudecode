@@ -28,6 +28,7 @@
     "./skills/autopilot/",
     "./skills/autoresearch/",
     "./skills/babysit/",
+    "./skills/bash-stats/",
     "./skills/benchmark-checklist/",
     "./skills/blast-radius/",
     "./skills/blue-green-deploy/",

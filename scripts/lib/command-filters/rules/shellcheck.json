@@ -1,0 +1,32 @@
+{
+  "id": "shellcheck",
+  "source": "rtk/src/filters/shellcheck.toml",
+  "match_command": "^shellcheck\\b",
+  "chain": [
+    "ansi",
+    {
+      "strip_lines_matching": [
+        "^\\s*$"
+      ]
+    },
+    {
+      "max_lines": 50
+    }
+  ],
+  "tests": [
+    {
+      "name": "multi-warning output stripped of blank lines only",
+      "input": "In script.sh line 3:\nif [[ $1 == \"\" ]]\n     ^-- SC2236: Use -z instead of ! -n.\n\nIn script.sh line 7:\necho $var\n     ^-- SC2086: Double quote to prevent globbing.\n\n",
+      "expected": "In script.sh line 3:\nif [[ $1 == \"\" ]]\n     ^-- SC2236: Use -z instead of ! -n.\nIn script.sh line 7:\necho $var\n     ^-- SC2086: Double quote to prevent globbing."
+    },
+    {
+      "name": "empty input passes through",
+      "input": "",
+      "expected": ""
+    }
+  ],
+  "savings": {
+    "command": "shellcheck script.sh",
+    "file": "rtk-shellcheck.txt"
+  }
+}

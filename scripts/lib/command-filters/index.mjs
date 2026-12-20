@@ -7,6 +7,7 @@
 
 import { Buffer } from 'node:buffer';
 
+import { applyChain } from '../compress-rules.mjs';
 import { COMPRESS_MIN_SAVED_BYTES, COMPRESS_MIN_SAVED_RATIO } from '../tool-output-compress.mjs';
 import { CARGO_FILTERS } from './cargo.mjs';
 import { DOCKER_FILTERS } from './docker.mjs';
@@ -14,6 +15,7 @@ import { GIT_FILTERS } from './git.mjs';
 import { GROUPED_FILTERS } from './grouped.mjs';
 import { JS_FILTERS } from './js-test.mjs';
 import { PYTHON_FILTERS } from './python.mjs';
+import { RTK_RULES } from './rtk-rules.mjs';
 
 const COMPOUND = /[|&;<>`\n]|\$\(/;
 const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g; // eslint-disable-line no-control-regex
@@ -80,4 +82,14 @@ for (const filter of [
   ...GROUPED_FILTERS,
 ]) {
   registerCommandFilter(filter);
+}
+
+// The rules ported from rtk run after the built-in filters: a rule takes a command only when no built-in filter does.
+for (const rule of RTK_RULES) {
+  registerCommandFilter({
+    id: rule.id,
+    match: rule.match,
+    apply: (text) => applyChain(rule.chain, text),
+    fixtures: [{ file: rule.savings.file, command: rule.savings.command }],
+  });
 }
