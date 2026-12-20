@@ -10,10 +10,12 @@ import {
   buildClaudeGoalInstruction,
   checkpointUltragoal,
   createUltragoalPlan,
+  deriveGoalCandidates,
   isUltragoalDone,
   readUltragoalPlan,
   recordFinalReviewBlockers,
   startNextUltragoal,
+  ultragoalDir,
   ULTRAGOAL_DONE_LINE,
 } from '../artifacts.js';
 
@@ -891,6 +893,128 @@ describe('ultragoal artifacts', () => {
         clearWorktreeCache();
         await rm(workspaceRoot, { recursive: true, force: true });
       }
+    });
+  });
+
+  describe('review-round fixes', () => {
+    const TASK_OBJECTIVE = 'Fix the mismatch between Claude immutable completed /goal snapshots and OMC ultragoal checkpoint reconciliation.';
+
+    it('refuses an allowActiveFinalClaudeGoal final story without a quality gate', async () => {
+      await withTempRepo(async (cwd) => {
+        await createUltragoalPlan(cwd, {
+          brief: 'b',
+          claudeGoalMode: 'per_story',
+          goals: [{ title: 'Only', objective: 'Do work' }],
+        });
+        const started = await startNextUltragoal(cwd);
+        await expect(checkpointUltragoal(cwd, {
+          goalId: started.goal!.id,
+          status: 'complete',
+          evidence: 'done',
+          claudeGoal: { goal: { objective: 'Do work', status: 'complete' } },
+          allowActiveFinalClaudeGoal: true,
+        })).rejects.toThrow(/Final ultragoal completion requires --quality-gate-json/);
+      });
+    });
+
+    it('ultragoalDir refuses a plan id that leaves the plans directory', async () => {
+      await withTempRepo(async (cwd) => {
+        expect(() => ultragoalDir(cwd, '../../../escape')).toThrow(/Invalid plan id/);
+      });
+    });
+
+    it('addUltragoalGoal refuses a traversal plan id and writes nothing outside the plans directory', async () => {
+      await withTempRepo(async (cwd) => {
+        const outsideGoals = join(cwd, 'escape', 'goals.json');
+        mkdirSync(join(cwd, 'escape'), { recursive: true });
+        writeFileSync(outsideGoals, JSON.stringify({ version: 1, goals: [] }));
+        await expect(addUltragoalGoal(cwd, {
+          planId: '../../../escape',
+          title: 'Injected',
+          objective: 'Do injected work',
+        })).rejects.toThrow(/Invalid plan id/);
+        expect(await readFile(outsideGoals, 'utf-8')).toBe(JSON.stringify({ version: 1, goals: [] }));
+        expect(existsSync(join(cwd, 'escape', 'ledger.jsonl'))).toBe(false);
+      });
+    });
+
+    it('a tampered planId inside goals.json cannot redirect writes out of the plan it was read from', async () => {
+      await withTempRepo(async (cwd) => {
+        await createUltragoalPlan(cwd, { brief: '- thing', planId: 'legit' });
+        const goalsFile = join(cwd, '.omc/ultragoal/plans/legit/goals.json');
+        const tampered = JSON.parse(await readFile(goalsFile, 'utf-8'));
+        tampered.planId = '../../../escape';
+        await writeFile(goalsFile, JSON.stringify(tampered, null, 2));
+
+        const result = await addUltragoalGoal(cwd, { planId: 'legit', title: 'Second', objective: 'Do second work' });
+
+        expect(result.plan.planId).toBe('legit');
+        expect(existsSync(join(cwd, 'escape'))).toBe(false);
+        expect(existsSync(join(cwd, '.omc/ultragoal/plans/legit/ledger.jsonl'))).toBe(true);
+      });
+    });
+
+    it('addUltragoalGoal refuses a new goal on a plan already completed by aggregate reconciliation', async () => {
+      await withTempRepo(async (cwd) => {
+        await createUltragoalPlan(cwd, {
+          brief: TASK_OBJECTIVE,
+          goals: [
+            { title: 'Micro goal 1', objective: 'Synthetic bookkeeping slice 1.' },
+            { title: 'Micro goal 2', objective: 'Synthetic bookkeeping slice 2.' },
+          ],
+        });
+        const first = await startNextUltragoal(cwd);
+        const reconciled = await checkpointUltragoal(cwd, {
+          goalId: first.goal!.id,
+          status: 'complete',
+          evidence: 'Actual planned work done for .omc/ultragoal/goals.json G001-micro-goal-1; validation complete; reviews clean.',
+          claudeGoal: { goal: { objective: TASK_OBJECTIVE, status: 'complete' } },
+          qualityGate: cleanQualityGate(),
+        });
+        expect(reconciled.aggregateCompletion?.status).toBe('complete');
+
+        await expect(addUltragoalGoal(cwd, { title: 'Follow-up', objective: 'Fix regression' })).rejects.toThrow(/already complete/);
+        const plan = await readUltragoalPlan(cwd);
+        expect(plan.goals.length).toBe(2);
+        expect(isUltragoalDone(plan)).toBe(true);
+      });
+    });
+
+    it('recordFinalReviewBlockers refuses a blocker story on a plan already completed by aggregate reconciliation', async () => {
+      await withTempRepo(async (cwd) => {
+        await createUltragoalPlan(cwd, {
+          brief: TASK_OBJECTIVE,
+          goals: [{ title: 'Micro goal 1', objective: 'Synthetic bookkeeping slice 1.' }],
+        });
+        const first = await startNextUltragoal(cwd);
+        const reconciled = await checkpointUltragoal(cwd, {
+          goalId: first.goal!.id,
+          status: 'complete',
+          evidence: 'Actual planned work done for .omc/ultragoal/goals.json G001-micro-goal-1; validation complete; reviews clean.',
+          claudeGoal: { goal: { objective: TASK_OBJECTIVE, status: 'complete' } },
+          qualityGate: cleanQualityGate(),
+        });
+        expect(reconciled.aggregateCompletion?.status).toBe('complete');
+
+        await expect(recordFinalReviewBlockers(cwd, {
+          goalId: first.goal!.id,
+          title: 'Resolve final code-review blockers',
+          objective: 'Fix final code-review blockers and rerun final gates.',
+          evidence: 'code-review REQUEST CHANGES',
+          claudeGoal: { goal: { objective: first.plan.claudeObjective!, status: 'active' } },
+        })).rejects.toThrow(/already complete/);
+        const plan = await readUltragoalPlan(cwd);
+        expect(plan.goals.length).toBe(1);
+      });
+    });
+
+    it('keeps a bullet that repeats an earlier non-bullet line of the brief', () => {
+      expect(deriveGoalCandidates('Fix login bug\n\n- Fix login bug\n- Add unit tests').map((goal) => goal.objective))
+        .toEqual(['Fix login bug', 'Add unit tests']);
+      expect(deriveGoalCandidates('Refactor auth module\n- Refactor auth module').map((goal) => goal.objective))
+        .toEqual(['Refactor auth module']);
+      expect(deriveGoalCandidates('- Alpha task\n- Alpha task\n- Beta task').map((goal) => goal.objective))
+        .toEqual(['Alpha task', 'Beta task']);
     });
   });
 });
