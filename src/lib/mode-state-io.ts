@@ -298,7 +298,7 @@ function publishLockOwner(path: string, owner: MutationLockOwner): boolean {
   }
 }
 
-function openMutationDb(lockPath: string): BetterSqlite3 | 'unavailable' | 'transient' {
+function openMutationDb(lockPath: string): BetterSqlite3 | 'unavailable' | 'transient' | 'busy' {
   const Database = sqliteConstructor();
   if (!Database) return 'unavailable';
   let db: BetterSqlite3 | null = null;
@@ -319,10 +319,17 @@ function openMutationDb(lockPath: string): BetterSqlite3 | 'unavailable' | 'tran
         }
       }
     }
+    if (process.env.NODE_ENV === 'test' && process.env.OMC_TEST_SQLITE_OPEN_BUSY === '1') {
+      throw Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
+    }
     db = new Database(dbPath);
-    db.pragma('busy_timeout = 2000');
+    // Short wait for the open steps, so one attempt cannot block for seconds;
+    // the caller retries within its budget. The 2 s wait is restored for the
+    // transaction below.
+    db.pragma('busy_timeout = 50');
     db.pragma('journal_mode = WAL');
     db.exec('CREATE TABLE IF NOT EXISTS state_mutation_locks (lock_key TEXT PRIMARY KEY, version INTEGER NOT NULL, pid INTEGER NOT NULL, process_start TEXT NOT NULL, created_at TEXT NOT NULL, nonce TEXT NOT NULL)');
+    db.pragma('busy_timeout = 2000');
     return db;
   } catch (error) {
     if (process.env.OMC_LOCK_DEBUG) console.error(`[lock-debug] openMutationDb open/exec failed for ${lockPath}: ${(error as Error)?.message}`);
@@ -333,7 +340,7 @@ function openMutationDb(lockPath: string): BetterSqlite3 | 'unavailable' | 'tran
     // SQLITE_BUSY/SQLITE_LOCKED is contention from a concurrent owner, not a
     // missing backend: retry without recording a process-wide failure.
     const code = (error as { code?: string } | null)?.code;
-    if (code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED') return 'transient';
+    if (code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED') return 'busy';
     const detail = isNativeBindingError(error)
       ? errorMessage(error)
       : `SQLite backend initialization failed: ${errorMessage(error)}`;
@@ -439,12 +446,13 @@ function acquireLockAt(path: string, attempts = 50): MutationLock | null {
   if (held) { held.depth += 1; return held; }
   const db = openMutationDb(path);
   if (db === 'unavailable') return acquireFileLockAt(path, attempts);
-  if (db === 'transient') {
+  if (db === 'transient' || db === 'busy') {
     // Transient: sidecar validation can observe a mid-write WAL/SHM state
-    // from a concurrent owner. Retry with the same backoff as contention,
-    // rather than failing closed on a race that isn't a real integrity issue.
+    // from a concurrent owner. Busy: another owner holds the database. Both
+    // retry with the same backoff as contention. Only exhausted busy is
+    // reported as contention; exhausted sidecar validation stays unverifiable.
     if (attempts <= 1) {
-      lastMutationLockFailure = 'unverifiable';
+      lastMutationLockFailure = db === 'busy' ? 'contention' : 'unverifiable';
       return null;
     }
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
@@ -590,7 +598,8 @@ function releaseMutationLock(lock: MutationLock | null): boolean {
   if (lock.backend === 'file') {
     try {
       const artifact = readLockOwner(lock.path);
-      if (artifact === 'absent' || !artifact || !sameOwner(artifact, lock.owner)) {
+      if (artifact === 'absent') return true;
+      if (!artifact || !sameOwner(artifact, lock.owner)) {
         lastMutationLockFailure = 'unverifiable';
         lastMutationLockFailureDetail = `State mutation lock release failed; owner metadata changed or disappeared: ${lock.path}`;
         console.error(`[omc-lock] state_mutation_lock_release_failed: ${lock.path}`);
@@ -806,6 +815,7 @@ export function writeStateFileLockedIf(
       delete process.env.OMC_TEST_CONDITIONAL_WRITE_REPLACEMENT_BASE64;
     }
   }
+  if (!existsSync(filePath)) return 'skipped';
   const lock = acquireMutationLock(filePath);
   if (!lock) return 'failed';
   let result: ConditionalWriteResult = 'failed';
@@ -1460,7 +1470,9 @@ function recoverDeadEmergencyStateFile(filePath: string, authorizeState?: Emerge
   if (hasPrimary) {
     // The transaction already completed, or an unrelated replacement won before
     // capture: the newer primary stays and only this journal is finished.
-    if (!hasQuarantine && (journal.phase === 'published' || (journal.phase === 'prepared' && digest(filePath) !== originalDigest))) {
+    // An unreadable primary (digest null) is not evidence of a replacement.
+    const primaryDigest = digest(filePath);
+    if (!hasQuarantine && (journal.phase === 'published' || (journal.phase === 'prepared' && primaryDigest !== null && primaryDigest !== originalDigest))) {
       return finalize();
     }
     if (!hasQuarantine && journal.phase === 'prepared' && digest(filePath) === originalDigest) {
@@ -2138,7 +2150,7 @@ export function clearModeStateFile(
         directPath,
         current => canClearStateForSession(current, sessionId),
       );
-      if (directResult === 'failed' || (directResult === 'skipped' && existsSync(directPath))) return false;
+      if (directResult === 'failed' || (directResult === 'skipped' && existsSync(directPath))) success = false;
       for (const artifactPath of getRuntimeArtifactCandidates(mode, baseDir, sessionId)) {
         unlinkIfPresent(artifactPath);
       }
