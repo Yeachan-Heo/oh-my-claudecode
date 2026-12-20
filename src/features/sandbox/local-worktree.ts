@@ -95,16 +95,51 @@ function treeByteSize(root: string, tree: string): number {
   return total;
 }
 
-/** Keeps a snapshot's shadow commit reachable only through holders: deleting its ref is what lets it go. */
-function removeShadowRef(root: string, refPrefix: string, nativeRef: string): void {
-  git(root, ['update-ref', '-d', `${refPrefix}${nativeRef}`]);
+/** Whether git still has a worktree registered at `location`. */
+function isRegisteredWorktree(root: string, location: string): boolean {
+  const normalize = (path: string): string => {
+    const slashed = path.replace(/\\/g, '/');
+    return process.platform === 'win32' ? slashed.toLowerCase() : slashed;
+  };
+  const wanted = normalize(location);
+  return git(root, ['worktree', 'list', '--porcelain'])
+    .split('\n')
+    .filter((line) => line.startsWith('worktree '))
+    .some((line) => normalize(line.slice('worktree '.length)) === wanted);
 }
 
-/** Removes a branch's worktree and its directory. A worktree already deleted by hand is pruned from git. */
+/**
+ * Removes a branch's worktree and its directory. A worktree whose directory is already gone is still removed by path,
+ * so only that one registration goes: `git worktree prune` would also drop an unrelated checkout whose directory is
+ * temporarily unavailable.
+ */
 function removeBranchWorktree(root: string, location: string): void {
-  if (existsSync(location)) git(root, ['worktree', 'remove', '--force', location]);
-  else git(root, ['worktree', 'prune']);
+  if (isRegisteredWorktree(root, location)) git(root, ['worktree', 'remove', '--force', location]);
   rmSync(location, { recursive: true, force: true });
+}
+
+/** A worktree add leaves submodule directories empty, so a fork materializes them before it reports success. */
+function materializeSubmodules(location: string): void {
+  if (!existsSync(join(location, '.gitmodules'))) return;
+  git(location, ['submodule', 'update', '--init', '--recursive']);
+}
+
+/**
+ * Deletes the queued retention refs of snapshots whose last holder is gone. A deletion that fails (a stale ref lock,
+ * say) stays queued, so the next sandbox command retries it. Returns whether anything was deleted.
+ */
+function flushPendingRefRemovals(root: string, registry: SandboxRegistry): boolean {
+  let removed = false;
+  registry.pending_ref_removals = registry.pending_ref_removals.filter((ref) => {
+    try {
+      git(root, ['update-ref', '-d', ref]);
+      removed = true;
+      return false;
+    } catch {
+      return true;
+    }
+  });
+  return removed;
 }
 
 /**
@@ -120,7 +155,7 @@ function assertRemovableBranchLocation(
   const unsafe = (detail: string): SandboxError =>
     new SandboxError('unsafe_branch_location', `branch ${branchIsolationId} is recorded at ${location}, ${detail}; not removing it`);
   if (!isInside(sandboxesRoot, location)) throw unsafe(`outside ${sandboxesRoot}`);
-  // A location deleted by hand has nothing to remove or resolve; git only prunes its stale entry.
+  // A location deleted by hand has nothing to resolve; its registration is removed by path instead.
   const stats = lstatSync(location, { throwIfNoEntry: false });
   if (!stats) return;
   if (stats.isSymbolicLink()) throw unsafe('which is a symlink');
@@ -168,28 +203,41 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
       return update((registry) => {
         const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`, { exclude: ownPaths, refPrefix });
         const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
-        const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`]);
-        const descriptor: SandboxSnapshotDescriptor = {
-          snapshot_id: shortId,
-          parent_sandbox_id: handle.sandbox_id,
-          fidelity_tier: 'filesystem_only',
-          rootfs_digest: tree,
-          byte_size: treeByteSize(root, tree),
-        };
         // An unchanged tree gives the same shadow commit, so the record may already exist with its branch holders.
         const existing = registry.snapshots[nativeRef];
-        if (existing) {
-          if (!existing.holders.includes(PARENT_HOLDER)) existing.holders.push(PARENT_HOLDER);
-        } else {
-          registry.snapshots[nativeRef] = {
-            provider_id: 'local_worktree',
-            native_ref: nativeRef,
-            descriptor,
-            holders: [PARENT_HOLDER],
+        try {
+          const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`]);
+          const descriptor: SandboxSnapshotDescriptor = {
+            snapshot_id: shortId,
+            parent_sandbox_id: handle.sandbox_id,
+            fidelity_tier: 'filesystem_only',
+            rootfs_digest: tree,
+            byte_size: treeByteSize(root, tree),
           };
+          if (existing) {
+            if (!existing.holders.includes(PARENT_HOLDER)) existing.holders.push(PARENT_HOLDER);
+          } else {
+            registry.snapshots[nativeRef] = {
+              provider_id: 'local_worktree',
+              native_ref: nativeRef,
+              descriptor,
+              holders: [PARENT_HOLDER],
+            };
+          }
+          save(registry);
+          return descriptor;
+        } catch (error) {
+          // This call published the ref: no record holds it when the registry write failed, and nothing else would ever
+          // delete it. A record that was already there keeps the holders it had, so its ref stays.
+          if (!existing) {
+            try {
+              git(root, ['update-ref', '-d', `${refPrefix}${nativeRef}`]);
+            } catch {
+              // The failure to report is the registration's.
+            }
+          }
+          throw error;
         }
-        save(registry);
-        return descriptor;
       });
     },
 
@@ -206,6 +254,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
           // The add is inside the try too: a `post-checkout` hook that fails leaves the worktree registered and
           // populated while `git worktree add` exits nonzero, and nothing else would ever remove that checkout.
           git(root, ['worktree', 'add', '--detach', location, found.ref]);
+          materializeSubmodules(location);
           found.record.holders.push(branchHolder(branchIsolationId));
           registry.branches[branchIsolationId] = {
             provider_id: 'local_worktree',
@@ -241,15 +290,21 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
       return update((registry) => {
         // hasOwn: an id such as `__proto__` must not resolve to an inherited property.
         const branch = Object.hasOwn(registry.branches, branchIsolationId) ? registry.branches[branchIsolationId] : undefined;
-        if (!branch) return false;
+        if (!branch) {
+          // A removal that failed earlier is retried here, also when there is no branch left to remove.
+          if (flushPendingRefRemovals(root, registry)) save(registry);
+          return false;
+        }
         // The location comes from the registry file: never remove a path outside the sandboxes directory, and never
         // follow a symlink out of it.
         assertRemovableBranchLocation(sandboxesRoot, branchIsolationId, branch.location);
         removeBranchWorktree(root, branch.location);
         delete registry.branches[branchIsolationId];
         const gone = dropHolder(registry, branch.snapshot_ref, branchHolder(branchIsolationId));
+        if (gone) registry.pending_ref_removals.push(`${refPrefix}${gone.native_ref}`);
+        // The record is gone before the ref is: a deletion git refuses stays queued for the next command.
         save(registry);
-        if (gone) removeShadowRef(root, refPrefix, gone.native_ref);
+        if (flushPendingRefRemovals(root, registry)) save(registry);
         return true;
       });
     },
@@ -257,11 +312,12 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
     release(snapshotId: string): boolean {
       return update((registry) => {
         const found = findSnapshot(registry, snapshotId);
-        if (!found?.record.holders.includes(PARENT_HOLDER)) return false;
-        const gone = dropHolder(registry, found.ref, PARENT_HOLDER);
-        save(registry);
-        if (gone) removeShadowRef(root, refPrefix, gone.native_ref);
-        return true;
+        const released = found?.record.holders.includes(PARENT_HOLDER) ?? false;
+        const gone = released && found ? dropHolder(registry, found.ref, PARENT_HOLDER) : undefined;
+        if (gone) registry.pending_ref_removals.push(`${refPrefix}${gone.native_ref}`);
+        if (released) save(registry);
+        if (flushPendingRefRemovals(root, registry)) save(registry);
+        return released;
       });
     },
 

@@ -68,6 +68,16 @@ function git(args: readonly string[], options: GitOptions = {}): string {
   return gitBytes(args, options).toString("utf8").trim();
 }
 
+/** Whether the repository uses a sparse checkout, whose cone refuses a staged path outside it. */
+function isSparseCheckout(toplevel: string): boolean {
+  try {
+    return git(["config", "--bool", "core.sparseCheckout"], { cwd: toplevel }) === "true";
+  } catch {
+    // Unset: the key is absent, not false.
+    return false;
+  }
+}
+
 /** Resolve the enclosing repository toplevel, failing closed outside git. */
 function repoToplevel(cwd: string): string {
   const toplevel = git(["rev-parse", "--show-toplevel"], { cwd });
@@ -121,11 +131,19 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
       env: tmpIndexEnv,
       input: trackedEntries,
     });
-    git(["add", "-A", "--"], { cwd: toplevel, env: tmpIndexEnv });
+    // A sparse checkout's cone refuses a path outside it, and the sandbox's own files sit outside the cone whenever
+    // `.omc/` is not part of it. Staging with `--sparse` allows them, and the exclusion below drops them from the
+    // temporary index; on older Git a sparse repository keeps the old behavior and fails here.
+    const addArgs = isSparseCheckout(toplevel) ? ["add", "-A", "--sparse", "--"] : ["add", "-A", "--"];
+    git(addArgs, { cwd: toplevel, env: tmpIndexEnv });
     // Drop the excluded paths from the temporary index only. An exclude pathspec would refuse a path the ignore rules
-    // match, so removal from the index is the form that works whatever the ignore rules say.
+    // match, and `git rm --cached` is limited to the sparse cone, so the entries are listed from the index and removed
+    // by name.
     if (options.exclude && options.exclude.length > 0) {
-      git(["rm", "-r", "--cached", "--quiet", "--ignore-unmatch", "--", ...options.exclude], { cwd: toplevel, env: tmpIndexEnv });
+      const excluded = gitBytes(["ls-files", "-z", "--", ...options.exclude], { cwd: toplevel, env: tmpIndexEnv });
+      if (excluded.length > 0) {
+        gitBytes(["update-index", "--force-remove", "-z", "--stdin"], { cwd: toplevel, env: tmpIndexEnv, input: excluded });
+      }
     }
     const tree = git(["write-tree"], { cwd: toplevel, env: tmpIndexEnv });
 

@@ -89,6 +89,28 @@ describe("createCheckpoint", () => {
     expect(() => createCheckpoint(dir, "x", { refPrefix: "heads/main/" })).toThrow(CheckpointError);
   });
 
+  it("snapshots a sparse checkout whose excluded path sits outside the cone", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "sub"), { recursive: true });
+    writeFileSync(join(dir, "sub", "included.txt"), "in\n");
+    git(dir, ["add", "."]);
+    git(dir, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "add sub"]);
+    git(dir, ["sparse-checkout", "init", "--cone"]);
+    git(dir, ["sparse-checkout", "set", "sub"]);
+    // The provider's own bookkeeping sits outside the cone and is not ignored.
+    mkdirSync(join(dir, ".omc", "state", "sandbox"), { recursive: true });
+    writeFileSync(join(dir, ".omc", "state", "sandbox", "registry-1.json.lock"), "");
+
+    const id = createCheckpoint(dir, "sparse", { exclude: [".omc"] });
+
+    const tree = git(dir, ["rev-parse", `${id}^{tree}`]);
+    expect(git(dir, ["ls-tree", "-r", "--name-only", tree]).split("\n").sort()).toEqual([
+      ".gitignore",
+      "base.txt",
+      "sub/included.txt",
+    ]);
+  });
+
   it("fails outside a git repository", () => {
     const outside = mkdtempSync(join(tmpdir(), "omc-no-repo-"));
     tempDirs.push(outside);

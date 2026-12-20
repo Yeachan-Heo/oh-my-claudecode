@@ -9,6 +9,7 @@
 
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs';
 import { dirname } from 'path';
+import { z } from 'zod';
 import {
   FIDELITY_TIERS,
   SandboxError,
@@ -17,8 +18,6 @@ import {
   type SandboxProviderId,
   type SandboxSnapshotDescriptor,
 } from './spi.js';
-
-const FIDELITY_TIER_NAMES: ReadonlySet<string> = new Set(FIDELITY_TIERS);
 
 export const PARENT_HOLDER = 'parent';
 export const branchHolder = (branchIsolationId: string): string => `branch:${branchIsolationId}`;
@@ -46,80 +45,84 @@ export interface SandboxRegistry {
   snapshots: Record<string, SnapshotRecord>;
   /** Keyed by branch_isolation_id. */
   branches: Record<string, BranchRecord>;
+  /**
+   * Retention refs whose last holder is gone and whose deletion has not succeeded yet. Removing the record and trying
+   * the deletion in one update keeps the removal retryable after a Git error (a stale ref lock, for instance).
+   */
+  pending_ref_removals: string[];
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isFidelityTier(value: unknown): value is FidelityTier {
-  return typeof value === 'string' && FIDELITY_TIER_NAMES.has(value);
-}
+const providerIdSchema = z.enum(['local_worktree']);
+const fidelityTierSchema = z.enum(FIDELITY_TIERS);
 
 /**
  * Every field of a descriptor is read later: `findSnapshot` matches on `snapshot_id`, and `list` hands the descriptor
- * out as is. A partial descriptor must fail the registry check, not a match with a raw TypeError.
+ * out as is, so a partial descriptor fails here rather than in a lookup.
  */
-function isSnapshotDescriptor(value: unknown): value is SandboxSnapshotDescriptor {
-  return (
-    isRecord(value) &&
-    typeof value.snapshot_id === 'string' &&
-    typeof value.parent_sandbox_id === 'string' &&
-    isFidelityTier(value.fidelity_tier) &&
-    typeof value.rootfs_digest === 'string' &&
-    typeof value.byte_size === 'number' &&
-    Number.isFinite(value.byte_size)
-  );
-}
+const snapshotDescriptorSchema = z
+  .object({
+    snapshot_id: z.string(),
+    parent_sandbox_id: z.string(),
+    fidelity_tier: fidelityTierSchema,
+    rootfs_digest: z.string(),
+    byte_size: z.number().finite(),
+  })
+  .passthrough();
 
-function isSnapshotRecord(value: unknown): value is SnapshotRecord {
-  return (
-    isRecord(value) &&
-    typeof value.provider_id === 'string' &&
-    typeof value.native_ref === 'string' &&
-    isSnapshotDescriptor(value.descriptor) &&
-    Array.isArray(value.holders) &&
-    value.holders.every((holder) => typeof holder === 'string')
-  );
-}
+const snapshotRecordSchema = z
+  .object({
+    provider_id: providerIdSchema,
+    native_ref: z.string(),
+    descriptor: snapshotDescriptorSchema,
+    holders: z.array(z.string()),
+  })
+  .passthrough();
 
-function isBranchRecord(value: unknown): value is BranchRecord {
-  return (
-    isRecord(value) &&
-    typeof value.branch_isolation_id === 'string' &&
-    typeof value.provider_id === 'string' &&
-    typeof value.snapshot_id === 'string' &&
-    typeof value.snapshot_ref === 'string' &&
-    typeof value.location === 'string' &&
-    (value.egress_policy_id === null || typeof value.egress_policy_id === 'string') &&
-    isFidelityTier(value.achieved_fidelity)
-  );
-}
+const branchRecordSchema = z
+  .object({
+    provider_id: providerIdSchema,
+    branch_isolation_id: z.string(),
+    snapshot_id: z.string(),
+    snapshot_ref: z.string(),
+    location: z.string(),
+    egress_policy_id: z.string().nullable(),
+    achieved_fidelity: fidelityTierSchema,
+  })
+  .passthrough();
 
-/** Checks the fields the provider reads, so a damaged file fails with a clear error instead of a crash later. */
-function isRegistryShape(value: unknown): value is SandboxRegistry {
-  if (!isRecord(value) || !isRecord(value.snapshots) || !isRecord(value.branches)) return false;
+/** The registry as it is read, so a damaged file fails with `registry_invalid` instead of a crash in a later lookup. */
+const registrySchema: z.ZodType<SandboxRegistry, z.ZodTypeDef, unknown> = z.object({
   // Snapshots are keyed by the native ref, and that key is the ref the provider deletes, so a record that names
   // another ref would drop a snapshot from the file and leave its commit behind.
-  const snapshotsValid = Object.entries(value.snapshots).every(
-    ([ref, record]) => isSnapshotRecord(record) && record.native_ref === ref,
-  );
-  const branchesValid = Object.values(value.branches).every(isBranchRecord);
-  return snapshotsValid && branchesValid;
-}
+  snapshots: z
+    .record(z.string(), snapshotRecordSchema)
+    .refine(
+      (snapshots) => Object.entries(snapshots).every(([ref, record]) => record.native_ref === ref),
+      'a snapshot record must be keyed by its native_ref',
+    ),
+  branches: z.record(z.string(), branchRecordSchema),
+  pending_ref_removals: z.array(z.string()).default([]),
+});
 
+/** Checks the fields the provider reads, so a damaged file fails with a clear error instead of a crash later. */
 export function readRegistry(path: string): SandboxRegistry {
-  if (!existsSync(path)) return { snapshots: {}, branches: {} };
+  if (!existsSync(path)) return { snapshots: {}, branches: {}, pending_ref_removals: [] };
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(path, 'utf8'));
   } catch (error) {
     throw new SandboxError('registry_invalid', `sandbox registry ${path} is not valid JSON (${(error as Error).message}); fix or remove it`);
   }
-  if (!isRegistryShape(parsed)) {
-    throw new SandboxError('registry_invalid', `sandbox registry ${path} has an unexpected shape; fix or remove it`);
+  const result = registrySchema.safeParse(parsed);
+  if (!result.success) {
+    const [issue] = result.error.issues;
+    const where = issue.path.length > 0 ? `${issue.path.join('.')}: ` : '';
+    throw new SandboxError(
+      'registry_invalid',
+      `sandbox registry ${path} has an unexpected shape (${where}${issue.message}); fix or remove it`,
+    );
   }
-  return parsed;
+  return result.data;
 }
 
 export function writeRegistry(path: string, registry: SandboxRegistry): void {

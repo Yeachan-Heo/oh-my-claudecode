@@ -1,7 +1,7 @@
 import { execFileSync } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { dirname, join } from 'path';
+import { dirname, join, resolve } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider, registryPathFor } from '../local-worktree.js';
 import { SandboxError } from '../spi.js';
@@ -312,6 +312,14 @@ describe('local_worktree sandbox provider', () => {
 
     writeFileSync(registryPath, JSON.stringify({ snapshots: { ['a'.repeat(40)]: snapshotRecord({ ...descriptor, fidelity_tier: 'memory' }) }, branches: {} }));
     expect(codeOf(() => provider.list())).toBe('registry_invalid');
+
+    // A provider this build does not have is invalid, not a record that disappears from list() and stays forkable.
+    writeFileSync(
+      registryPath,
+      JSON.stringify({ snapshots: { ['a'.repeat(40)]: { ...snapshotRecord(descriptor), provider_id: 'unsupported-provider' } }, branches: {} }),
+    );
+    expect(codeOf(() => provider.list())).toBe('registry_invalid');
+    expect(codeOf(() => provider.fork('ffffff'))).toBe('registry_invalid');
   });
 
   it('reports git_failed outside a git repository', () => {
@@ -343,6 +351,100 @@ describe('local_worktree sandbox provider', () => {
       expect(providerA.list().branches.map((item) => item.branch_isolation_id)).toEqual([branch.branch_isolation_id]);
     } finally {
       rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves another missing checkout registered when a hand-deleted branch is destroyed', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+    // An unrelated checkout whose directory is temporarily unavailable keeps its registration.
+    const other = join(realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-other-'))), 'checkout');
+    git(repo, ['worktree', 'add', '--detach', other, 'HEAD']);
+    rmSync(other, { recursive: true, force: true });
+    rmSync(branch.location, { recursive: true, force: true });
+
+    try {
+      expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+      const listing = git(repo, ['worktree', 'list', '--porcelain']).replace(/\\/g, '/');
+      expect(listing).toContain(other.replace(/\\/g, '/'));
+    } finally {
+      rmSync(dirname(other), { recursive: true, force: true });
+    }
+  });
+
+  it('populates an initialized submodule in the fork', () => {
+    // A submodule added from a local path needs the file protocol allowed. Git ignores that setting when it comes from
+    // the repository config, so it is passed the way the provider's child git processes read it.
+    const saved = {
+      count: process.env.GIT_CONFIG_COUNT,
+      key: process.env.GIT_CONFIG_KEY_0,
+      value: process.env.GIT_CONFIG_VALUE_0,
+    };
+    process.env.GIT_CONFIG_COUNT = '1';
+    process.env.GIT_CONFIG_KEY_0 = 'protocol.file.allow';
+    process.env.GIT_CONFIG_VALUE_0 = 'always';
+    const submodule = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-submodule-')));
+    try {
+      git(submodule, ['init', '-q']);
+      git(submodule, ['config', 'user.email', 'owner@example.invalid']);
+      git(submodule, ['config', 'user.name', 'owner']);
+      writeFileSync(join(submodule, 's.txt'), 'submodule\n');
+      git(submodule, ['add', 's.txt']);
+      git(submodule, ['commit', '-q', '-m', 'init']);
+
+      git(repo, ['submodule', 'add', '-q', submodule, 'modsub']);
+      git(repo, ['commit', '-q', '-m', 'add submodule']);
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+
+      expect(readFileSync(join(branch.location, 'modsub', 's.txt'), 'utf8')).toBe('submodule\n');
+    } finally {
+      if (saved.count === undefined) delete process.env.GIT_CONFIG_COUNT;
+      else process.env.GIT_CONFIG_COUNT = saved.count;
+      if (saved.key === undefined) delete process.env.GIT_CONFIG_KEY_0;
+      else process.env.GIT_CONFIG_KEY_0 = saved.key;
+      if (saved.value === undefined) delete process.env.GIT_CONFIG_VALUE_0;
+      else process.env.GIT_CONFIG_VALUE_0 = saved.value;
+      rmSync(submodule, { recursive: true, force: true });
+    }
+  });
+
+  it('removes the retention ref a failed snapshot registration published', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    // A directory where the temporary registry file goes makes the registration fail after the ref is published.
+    const blocker = `${registryPathFor(repo)}.${process.pid}.tmp`;
+    mkdirSync(dirname(blocker), { recursive: true });
+    mkdirSync(blocker);
+
+    try {
+      expect(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' })).toThrow();
+    } finally {
+      rmSync(blocker, { recursive: true, force: true });
+    }
+
+    expect(git(repo, ['for-each-ref', 'refs/omc/sandboxes/'])).toBe('');
+    expect(provider.list().snapshots).toEqual([]);
+  });
+
+  it('retries a retention ref deletion that a stale ref lock blocked', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const [ref] = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/omc/sandboxes/']).split('\n');
+    const lockPath = resolve(repo, git(repo, ['rev-parse', '--git-path', `${ref}.lock`]));
+    mkdirSync(dirname(lockPath), { recursive: true });
+    writeFileSync(lockPath, '');
+
+    try {
+      expect(provider.release(snapshot.snapshot_id)).toBe(true);
+      // The record is gone but the ref is not: the deletion stays queued for the next command.
+      expect(git(repo, ['for-each-ref', 'refs/omc/sandboxes/'])).not.toBe('');
+      rmSync(lockPath, { force: true });
+      expect(provider.release(snapshot.snapshot_id)).toBe(false);
+      expect(git(repo, ['for-each-ref', 'refs/omc/sandboxes/'])).toBe('');
+    } finally {
+      rmSync(lockPath, { force: true });
     }
   });
 });
