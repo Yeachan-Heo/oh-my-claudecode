@@ -35,6 +35,10 @@ if (cmd === 'api') {
   process.exit(0);
 }
 if ((cmd === 'issue' || cmd === 'pr') && sub === 'view') {
+  if (fixture.comment_errors?.[args[2]]) {
+    process.stderr.write(fixture.comment_errors[args[2]]);
+    process.exit(1);
+  }
   process.stdout.write(JSON.stringify({ comments: fixture.comments[args[2]] ?? [] }));
   process.exit(0);
 }
@@ -77,6 +81,7 @@ interface Fixture {
   comments: Record<string, ReturnType<typeof comment>[]>;
   repo?: string;
   repo_error?: string;
+  comment_errors?: Record<string, string>;
 }
 
 const dirs: string[] = [];
@@ -285,6 +290,36 @@ describe('plan-clusters issues-snapshot: --prs', () => {
     const dateDirs = readdirSync(join(r.stateRoot, 'plan-clusters', 'octo', 'demo'));
     const data = JSON.parse(readFileSync(join(r.stateRoot, 'plan-clusters', 'octo', 'demo', dateDirs[0], 'prs.json'), 'utf8'));
     expect(data.items.map((item: { number: number }) => item.number)).toEqual([7]);
+  });
+});
+
+describe('plan-clusters issues-snapshot: comment fetch failures', () => {
+  it('exits 1 and neither writes nor overwrites a snapshot when a later comment lookup fails', () => {
+    const shared = mkdtempSync(join(tmpdir(), 'plan-clusters-state-'));
+    dirs.push(shared);
+    const failing: Fixture = {
+      items: [issue(1), issue(2)],
+      comments: { '1': [], '2': [] },
+      comment_errors: { '2': 'gh: HTTP 500' },
+    };
+
+    const first = run(['--repo', 'octo/demo'], failing, { stateDir: shared });
+    expect(first.status).toBe(1);
+    expect(first.stderr).toContain('gh issue view failed');
+    expect(first.stderr).toContain('HTTP 500');
+    expect(existsSync(join(shared, 'non-git', 'plan-clusters'))).toBe(false);
+
+    const successful = run(['--repo', 'octo/demo'], { items: [issue(1)], comments: { '1': [] } }, { stateDir: shared });
+    expect(successful.status, successful.stderr).toBe(0);
+    const root = join(shared, 'non-git', 'plan-clusters', 'octo', 'demo');
+    const dateDirs = readdirSync(root);
+    const snapshotPath = join(root, dateDirs[0], 'issues.json');
+    const before = readFileSync(snapshotPath, 'utf8');
+
+    const failedLater = run(['--repo', 'octo/demo'], failing, { stateDir: shared });
+    expect(failedLater.status).toBe(1);
+    expect(failedLater.stderr).toContain('HTTP 500');
+    expect(readFileSync(snapshotPath, 'utf8')).toBe(before);
   });
 });
 

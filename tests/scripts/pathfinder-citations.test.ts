@@ -162,6 +162,15 @@ describe('pathfinder check-citations.mjs', () => {
     expect(report).toEqual({ ok: true, problems: [] });
   });
 
+  it('accepts a cited Mermaid node whose quoted label spans physical lines', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A["Line one<br/>src/a.ts:1\nline two"] --> B["Next<br/>src/a.ts:2"]\n```\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
   it('accepts extensionless repository paths as citations and validates their line ranges', () => {
     mkdirSync(join(repo, 'bin'), { recursive: true });
     writeFileSync(join(repo, 'bin', 'omc'), '#!/usr/bin/env node\nconsole.log(1);\n');
@@ -190,7 +199,7 @@ describe('pathfinder check-citations.mjs', () => {
     );
   });
 
-  it.each(['src/app/[slug]/page.tsx', 'src/app/(auth)/page.tsx', '.github/workflows/ci.yml', './src/a.ts'])(
+  it.each(['src/app/[slug]/page.tsx', 'src/app/@modal/page.tsx', 'src/app/(auth)/page.tsx', '.github/workflows/ci.yml', './src/a.ts'])(
     'accepts a citation containing route or leading-dot path segments: %s',
     (routePath) => {
       const fullPath = join(repo, routePath);
@@ -298,6 +307,14 @@ describe('pathfinder check-citations.mjs', () => {
       name: 'a whitespace-free edge whose target definition hides an uncited source node',
       overrides: {
         flowchart: '```mermaid\nflowchart TD\n  A-->B["Target<br/>src/a.ts:1"]\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'an uncited Mermaid node whose quoted label spans physical lines',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  A["Uncited\nlabel"] --> B["Cited<br/>src/a.ts:1"]\n```\n',
       },
       file: join('01-flowcharts', 'main.md'),
       kind: 'node-no-citation',

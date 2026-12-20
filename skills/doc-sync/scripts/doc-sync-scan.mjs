@@ -4,7 +4,7 @@
 // rules from claude-octopus .claude/skills/skill-doc-sync/SKILL.md (MIT): the comparison-base order, the risky heading
 // list, and the path and version staleness checks. Node built-ins only.
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { posix } from 'node:path';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 
@@ -63,7 +63,13 @@ function findMarkdownDocs() {
   return tracked
     .filter((path) => path.split('/').length <= DOC_DEPTH)
     .filter((path) => !path.split('/').slice(0, -1).some((dir) => SKIP_DIRS.has(dir)))
-    .filter((path) => existsSync(path))
+    .filter((path) => {
+      try {
+        return existsSync(path) && !lstatSync(path).isSymbolicLink();
+      } catch {
+        return false;
+      }
+    })
     .sort((a, b) => a.split('/').length - b.split('/').length || (a < b ? -1 : a > b ? 1 : 0));
 }
 

@@ -2,7 +2,7 @@
 // the pr-section command splices one section between markers in a PR body. Each case builds a throwaway repository and
 // runs the script in a child process, so no network and no GitHub CLI are needed.
 import { execFileSync, spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -280,6 +280,22 @@ describe('doc-sync scan', () => {
     const usage = result.docs.find((d) => d.path === 'docs/usage.md');
     expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
     expect(usage?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
+  it('skips symlinked Markdown documents instead of treating a dirty target as clean', () => {
+    const cwd = makeRepo();
+    unlinkSync(join(cwd, 'README.md'));
+    write(cwd, 'docs/guide.md', '# Guide\n\nSee `src/old.ts`.\n');
+    symlinkSync('docs/guide.md', join(cwd, 'README.md'));
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'symlink readme']);
+    appendFileSync(join(cwd, 'docs', 'guide.md'), '\nunstaged edit\n');
+
+    const result = scan(cwd);
+    expect(result.docs.map((d) => d.path)).not.toContain('README.md');
+    const guide = result.docs.find((d) => d.path === 'docs/guide.md');
+    expect(guide?.dirty).toBe(true);
+    expect(guide?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
   });
 
   it('tracks the opening fence delimiter so inner tilde lines do not hide later risky headings', () => {

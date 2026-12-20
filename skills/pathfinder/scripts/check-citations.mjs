@@ -18,7 +18,7 @@ hardenWindowsExeSearch();
 
 // `path:line` or `path:from-to`. Extensionless paths are accepted when they look like repository paths
 // (contain `/`) or resolve to an existing root-level file; prose such as `e.g.:3` is filtered out.
-const CITATION = /(?<![\w./-])(\/?[A-Za-z0-9_.][\w./()\[\]-]*):(\d+)(?:-(\d+))?/g;
+const CITATION = /(?<![\w./-])(\/?[A-Za-z0-9_.@][\w./()\[\]@-]*):(\d+)(?:-(\d+))?/g;
 const MERMAID_OPEN = /^\s*```mermaid\s*$/;
 const FENCE = /^\s*```/;
 const HEADING = /^#{1,3}\s/;
@@ -103,45 +103,69 @@ function checkCitations(ctx, file, lines, problems) {
   return valid;
 }
 
-function splitMermaidStatements(text) {
+function splitMermaidStatements(text, startLine = 1) {
   const statements = [];
   let current = '';
+  let currentLine = startLine;
+  let line = startLine;
   let quote = null;
   let depth = 0;
+  let inComment = false;
+  const flush = () => {
+    if (current.trim() !== '') statements.push({ text: current, line: currentLine });
+    current = '';
+    currentLine = line;
+  };
   for (let i = 0; i < text.length; i += 1) {
     const char = text[i];
+    if (inComment) {
+      if (char === '\n') {
+        inComment = false;
+        line += 1;
+        currentLine = line;
+      }
+      continue;
+    }
     if (quote !== null) {
       current += char;
       if (char === '\\' && i + 1 < text.length) {
         current += text[++i];
       } else if (char === quote) {
         quote = null;
+      } else if (char === '\n') {
+        line += 1;
       }
       continue;
     }
-    if (char === '"' || char === "'") {
-      quote = char;
-      current += char;
-      continue;
-    }
-    if (char === '[' || char === '(' || char === '{') {
-      depth += 1;
-      current += char;
-      continue;
-    }
-    if (char === ']' || char === ')' || char === '}') {
-      depth = Math.max(0, depth - 1);
-      current += char;
-      continue;
-    }
-    if (char === ';' && depth === 0) {
-      statements.push(current);
+    if (char === '%' && text[i + 1] === '%' && current.trim() === '') {
+      inComment = true;
+      i += 1;
       current = '';
       continue;
     }
+    if (char === ';' && depth === 0) {
+      flush();
+      continue;
+    }
+    if (char === '\n' && depth === 0) {
+      flush();
+      line += 1;
+      currentLine = line;
+      continue;
+    }
+    if (current === '') currentLine = line;
     current += char;
+    if (char === '"' || char === "'") {
+      quote = char;
+    } else if (char === '[' || char === '(' || char === '{') {
+      depth += 1;
+    } else if (char === ']' || char === ')' || char === '}') {
+      depth = Math.max(0, depth - 1);
+    } else if (char === '\n') {
+      line += 1;
+    }
   }
-  statements.push(current);
+  flush();
   return statements;
 }
 
@@ -188,17 +212,16 @@ function stripEdgeLabels(text) {
     .replace(/-[.]\s+[^.>-]+?\s+[.]->/g, ' -.-> ');
 }
 
-function parseMermaidLine(text, lineNo, block, ctx) {
-  if (text.trim().startsWith('%%')) return;
-  for (const statement of splitMermaidStatements(text)) {
-    const trimmed = statement.trim();
+function parseMermaidBlock(text, startLine, block, ctx) {
+  for (const statement of splitMermaidStatements(text, startLine)) {
+    const trimmed = statement.text.trim();
     if (trimmed === '' || trimmed.startsWith('%%') || MERMAID_KEYWORD.test(trimmed)) continue;
     const withoutClasses = stripEdgeLabels(trimmed.replace(/:::[\w-]+/g, ''));
     for (const match of withoutClasses.matchAll(NODE_DEF)) {
-      block.defs.push({ id: match[1], line: lineNo, cited: citations(match[2], ctx).length > 0 });
+      block.defs.push({ id: match[1], line: statement.line, cited: citations(match[2], ctx).length > 0 });
     }
     for (const match of withoutClasses.matchAll(ASYMMETRIC_NODE_DEF)) {
-      block.defs.push({ id: match[1], line: lineNo, cited: citations(match[2], ctx).length > 0 });
+      block.defs.push({ id: match[1], line: statement.line, cited: citations(match[2], ctx).length > 0 });
     }
     // Drop node labels and edge operators, then read the remaining node ids.
     const edges = withoutClasses
@@ -208,7 +231,7 @@ function parseMermaidLine(text, lineNo, block, ctx) {
       .replace(ARROW, ' ');
     for (const part of edges.split(/\s+/)) {
       const id = part.trim();
-      if (id !== '' && NODE_ID.test(id)) block.refs.push({ id, line: lineNo });
+      if (id !== '' && NODE_ID.test(id)) block.refs.push({ id, line: statement.line });
     }
   }
 }
@@ -229,19 +252,30 @@ function closeMermaidBlock(file, block, problems) {
 
 function checkFlowchartLabels(file, lines, problems, ctx) {
   let block = null;
+  let content = '';
+  let contentStart = 0;
   lines.forEach((text, index) => {
     if (block === null) {
-      if (MERMAID_OPEN.test(text)) block = { defs: [], refs: [] };
+      if (MERMAID_OPEN.test(text)) {
+        block = { defs: [], refs: [] };
+        content = '';
+        contentStart = index + 2;
+      }
       return;
     }
     if (FENCE.test(text)) {
+      parseMermaidBlock(content, contentStart, block, ctx);
       closeMermaidBlock(file, block, problems);
       block = null;
+      content = '';
       return;
     }
-    parseMermaidLine(text, index + 1, block, ctx);
+    content += `${text}\n`;
   });
-  if (block !== null) closeMermaidBlock(file, block, problems);
+  if (block !== null) {
+    parseMermaidBlock(content, contentStart, block, ctx);
+    closeMermaidBlock(file, block, problems);
+  }
 }
 
 function checkDuplicationSections(file, lines, problems, ctx) {
