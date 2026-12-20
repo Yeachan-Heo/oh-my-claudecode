@@ -12,3 +12,4 @@ export {
   type ReviewPlan,
   type ReviewUnit,
 } from './plan.js';
+export { submitReview, type SubmitOptions, type SubmitResult, type ReviewEvent } from './submit.js';
