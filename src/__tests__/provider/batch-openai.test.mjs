@@ -304,12 +304,12 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
   });
 
   it('clean deletes the remote input and output files of a settled task', async () => {
-    const real = await submit('plan-clean.json', plan([{ id: 'k', source: 'a.md', target: 'clean/k.md' }]));
+    const real = await submit('plan-clean.json', plan([{ id: 'c', source: 'a.md', target: 'clean/own-c.md' }]));
     expect(real.status).toBe(0);
     const task = taskOf(real.stdout);
     const batchId = lastBatch();
     const inputFile = state.batches[batchId].input_file_id;
-    complete(batchId, [outputLine('k#1', { content: 'K-OUT' })]);
+    complete(batchId, [outputLine('c#1', { content: 'C-OWN' })]);
     expect((await run(['collect', task], { cwd: project, env })).stdout).toContain('1 delivered');
     expect(state.files[inputFile]).toBeDefined();
     const out = await run(['clean', task], { cwd: project, env });

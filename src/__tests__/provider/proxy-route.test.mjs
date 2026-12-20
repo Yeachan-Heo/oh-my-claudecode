@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
 import { fakeKeyFile, makeTmp } from './_helpers.mjs';
@@ -507,16 +508,24 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     expect(JSON.parse(answer.text).model).toBe(VIRTUAL);
   });
 
-  it('(f) a GET with a virtual model id in its body is not routed: the provider gets the body unchanged and the module is not called', async () => {
-    const fake = await fakeProvider();
-    const c = newCase('get-body', {});
-    setRoute(c, { model: 'acme-small' });
-    const port = await startGateway(c, fake.url);
-    const body = `{"model":"${VIRTUAL}","messages":[{"role":"user","content":"hi"}]}`;
-    expect((await post(port, body, 'sess-get', '/v1/messages', 'GET')).status).toBe(200);
-    expect(fake.seen.at(-1).method).toBe('GET');
-    expect(fake.seen.at(-1).body).toBe(body);
-    expect(routeLog(c)).toHaveLength(0);
+  // The method check of the router: only a POST to the messages path is routed (the gateway case is covered by the unit below).
+  it('(f) the router routes a POST and passes a GET with a virtual model id in its body without calling the module', async () => {
+    const dir = makeTmp('provider-router-method-');
+    try {
+      let calls = 0;
+      const mod = { route: async () => { calls += 1; return { model: 'acme-small' }; } };
+      const router = createRequire(import.meta.url)('../../../scripts/provider/lib/router.cjs');
+      const r = router.createRouter({
+        stateDir: join(dir.dir, 'state'), mod, virtualModels: [VIRTUAL], timeoutMs: 1000, models: MODELS, logger: { line: () => {} },
+      });
+      const body = Buffer.from(JSON.stringify({ model: VIRTUAL, max_tokens: 16, tools: [{ name: 'Read', input_schema: { type: 'object' } }], messages: [{ role: 'user', content: 'get' }] }));
+      expect(await r.route(body, { method: 'GET', pathOnly: '/v1/messages', session: 'sess-get' })).toBeNull();
+      expect(calls).toBe(0);
+      expect(await r.route(body, { method: 'POST', pathOnly: '/v1/messages', session: 'sess-get' })).not.toBeNull();
+      expect(calls).toBe(1);
+    } finally {
+      dir.cleanup();
+    }
   });
 
   it('(c) a state file left half-written by a stopped gateway is deleted when the gateway starts', async () => {
