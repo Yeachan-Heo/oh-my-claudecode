@@ -89,6 +89,8 @@ export interface FleetEntry {
   /** When the PR was escalated to a human; null while babysit still works on it. */
   needsHumanAt: string | null;
   releasedAt: string | null;
+  /** True while rearmFleetPr is finishing its label edits; the next round reconciles labels if it failed midway. */
+  rearmPending?: boolean;
 }
 
 export interface FleetState {
@@ -256,7 +258,10 @@ export interface RoundInput {
 export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEntry {
   assertFleetEnabled(ctx);
   const key = prKey(input.repo, input.pr);
-  if (!readFleetState(ctx.stateDir).prs[key]) {
+  const existing = readFleetState(ctx.stateDir).prs[key];
+  if (existing?.rearmPending) {
+    reconcilePendingRearm(ctx, input.repo, input.pr, key);
+  } else if (!existing) {
     ensureFleetLabels(ctx, input.repo);
     editLabel(ctx, input.repo, input.pr, '--add-label', FLEET_TAKEOVER_LABEL);
   }
@@ -612,16 +617,31 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
  * omc:takeover and starts the round counts again. The marker comments written
  * before the rearm no longer count, so the next escalation comments again.
  */
+function clearRearmPending(ctx: FleetContext, key: string): void {
+  withFleetStateLock(ctx, () => {
+    const state = readFleetState(ctx.stateDir);
+    const current = state.prs[key];
+    if (!current?.rearmPending) return;
+    delete current.rearmPending;
+    writeFleetState(ctx.stateDir, state);
+  });
+}
+
+function reconcilePendingRearm(ctx: FleetContext, repo: string, pr: number, key: string): void {
+  removeLabelToleratingMissing(ctx, repo, pr, FLEET_NEEDS_HUMAN_LABEL);
+  editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
+  clearRearmPending(ctx, key);
+}
+
 export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): FleetEntry {
   assertFleetEnabled(ctx);
   const key = prKey(repo, pr);
   const entry = readFleetState(ctx.stateDir).prs[key];
   if (!entry) throw new FleetError(`no fleet record for ${key}`);
 
-  removeLabelToleratingMissing(ctx, repo, pr, FLEET_NEEDS_HUMAN_LABEL);
-  // Reset the registry before restoring the takeover label: a stale sweep checks this record after its label edit, so
-  // writing it first makes the sweep see the rearm and put the takeover label back if its removal raced us.
-  const rearmed = updateFleetState(ctx, (state) => {
+  // Invalidate the old escalation arm and mark the rearm pending before touching labels: a stale escalation then fails
+  // its arm checks and removes any needs-human label it adds, while a failed label edit is reconciled on the next round.
+  updateFleetState(ctx, (state) => {
     const next: FleetEntry = {
       ...(state.prs[key] ?? entry),
       rounds: 0,
@@ -630,10 +650,11 @@ export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): Fleet
       armedAt: iso(ctx.now),
       needsHumanAt: null,
       releasedAt: null,
+      rearmPending: true,
     };
     state.prs[key] = next;
     return next;
   });
-  editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
-  return rearmed;
+  reconcilePendingRearm(ctx, repo, pr, key);
+  return readFleetState(ctx.stateDir).prs[key] ?? entry;
 }

@@ -390,6 +390,66 @@ describe('PR fleet rearm', () => {
   it('refuses a PR with no fleet record', () => {
     expect(() => rearmFleetPr(ctxWith(fakeGh().runner), 'o/r', 99)).toThrow(/no fleet record for o\/r#99/);
   });
+
+  it('does not let an overlapping round re-add needs-human between rearm label edits', () => {
+    const fake = fakeGh();
+    const at = Date.now();
+    for (let round = 1; round <= 7; round++) {
+      recordFleetRound(ctxWith(fake.runner, at), { repo: 'o/r', pr: 12, round, verdict: 'progress' });
+    }
+    let nested = false;
+    const gh: GhRunner = (args) => {
+      const result = fake.runner(args);
+      if (!nested && args[0] === 'pr' && args[1] === 'edit' && args.includes('--remove-label')
+        && args.includes(FLEET_NEEDS_HUMAN_LABEL)) {
+        nested = true;
+        // A round 8 record finishes while rearm is removing the stop label.
+        recordFleetRound(ctxWith(fake.runner, at + 500), { repo: 'o/r', pr: 12, round: 8, verdict: 'progress' });
+      }
+      return result;
+    };
+    rearmFleetPr(ctxWith(gh, at + 1000), 'o/r', 12);
+
+    expect(nested).toBe(true);
+    expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
+    const entry = readFleetState(stateDir).prs['o/r#12'];
+    expect(entry).toMatchObject({ takeover: true, needsHumanAt: null });
+    expect(entry.rearmPending).toBeUndefined();
+  });
+
+  it('recovers a failed takeover-label edit on the next round', () => {
+    const fake = fakeGh();
+    const at = Date.now();
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: {
+      'o/r#12': {
+        repo: 'o/r', pr: 12, rounds: 8, lastRound: 8, lastVerdict: 'progress', consecutiveFailures: 0,
+        takeover: false, armedAt: new Date(at - 10 * 24 * 3600_000).toISOString(),
+        needsHumanAt: new Date(at - 4 * 24 * 3600_000).toISOString(), releasedAt: new Date(at - 1000).toISOString(),
+      },
+    } }));
+    fake.labels.set(12, new Set([FLEET_NEEDS_HUMAN_LABEL]));
+    let failOnce = true;
+    const failing: GhRunner = (args) => {
+      if (failOnce && args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label')
+        && args.includes(FLEET_TAKEOVER_LABEL)) {
+        failOnce = false;
+        return { status: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' };
+      }
+      return fake.runner(args);
+    };
+
+    expect(() => rearmFleetPr(ctxWith(failing, at), 'o/r', 12)).toThrow(/502/);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ takeover: true, needsHumanAt: null, rounds: 0, rearmPending: true });
+    expect(fake.labels.get(12)?.has(FLEET_TAKEOVER_LABEL)).toBe(false);
+
+    recordFleetRound(ctxWith(fake.runner, at + 1000), { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
+    expect(fake.labels.get(12)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
+    const entry = readFleetState(stateDir).prs['o/r#12'];
+    expect(entry).toMatchObject({ rounds: 1, takeover: true });
+    expect(entry.rearmPending).toBeUndefined();
+  });
 });
 
 describe('PR fleet list', () => {
@@ -490,6 +550,36 @@ describe('PR fleet list', () => {
     const rows = listFleetPrs(ctxWith(listRunner(prs, seen)), 'o/r');
     expect(rows.map((row) => row.pr)).toEqual(prs.map((item) => item.number));
     expect(seen.filter((args) => args[0] === 'api' && args[1] === 'graphql')).toHaveLength(3);
+  });
+
+  it('fails listing on GraphQL errors instead of returning a partial fleet', () => {
+    const runner: GhRunner = (args) => (args[0] === 'api' && args[1] === 'graphql'
+      ? { status: 0, stderr: '', stdout: JSON.stringify({ errors: [{ message: 'rate limited' }] }) }
+      : { status: 1, stdout: '', stderr: `unexpected gh call: ${args.join(' ')}` });
+    expect(() => listFleetPrs(ctxWith(runner), 'o/r')).toThrow(/rate limited/);
+  });
+
+  it('fails listing when the GraphQL connection is missing', () => {
+    const runner: GhRunner = (args) => (args[0] === 'api' && args[1] === 'graphql'
+      ? { status: 0, stderr: '', stdout: JSON.stringify({ data: {} }) }
+      : { status: 1, stdout: '', stderr: `unexpected gh call: ${args.join(' ')}` });
+    expect(() => listFleetPrs(ctxWith(runner), 'o/r')).toThrow(/cannot parse gh output for pr list o\/r/);
+  });
+
+  it('rejects missing or repeated pagination cursors', () => {
+    const missing: GhRunner = (args) => (args[0] === 'api' && args[1] === 'graphql'
+      ? { status: 0, stderr: '', stdout: JSON.stringify({ data: { repository: { pullRequests: {
+        pageInfo: { hasNextPage: true, endCursor: null }, nodes: [],
+      } } } }) }
+      : { status: 1, stdout: '', stderr: `unexpected gh call: ${args.join(' ')}` });
+    expect(() => listFleetPrs(ctxWith(missing), 'o/r')).toThrow(/pagination made no progress/);
+
+    const repeated: GhRunner = (args) => (args[0] === 'api' && args[1] === 'graphql'
+      ? { status: 0, stderr: '', stdout: JSON.stringify({ data: { repository: { pullRequests: {
+        pageInfo: { hasNextPage: true, endCursor: 'same' }, nodes: [],
+      } } } }) }
+      : { status: 1, stdout: '', stderr: `unexpected gh call: ${args.join(' ')}` });
+    expect(() => listFleetPrs(ctxWith(repeated), 'o/r')).toThrow(/pagination made no progress/);
   });
 
   it('classifies a failing check past the first 100 contexts from the rollup state', () => {
@@ -670,6 +760,33 @@ describe('PR fleet sweep', () => {
     writeStopped({});
     const live = new Map([[40, new Set(BOTH)]]);
     expect(run(new Map([[40, BOTH]]), live).outcomes).toEqual([]);
+  });
+
+  it('fails the sweep without touching labels when a later page errors', () => {
+    writeStopped({ 91: 4 });
+    const live = new Map([[91, new Set(BOTH)]]);
+    const log: string[][] = [];
+    const base = sweepRunner(new Map([[91, BOTH]]), live, log);
+    let page = 0;
+    const runner: GhRunner = (args) => {
+      if (args[0] === 'api' && args[1] === 'graphql') {
+        page++;
+        if (page === 1) {
+          return { status: 0, stderr: '', stdout: JSON.stringify({ data: { repository: { pullRequests: {
+            pageInfo: { hasNextPage: true, endCursor: 'page:1' },
+            nodes: [{ number: 91, labels: { nodes: BOTH.map((name) => ({ name })) } }],
+          } } } }) };
+        }
+        return { status: 0, stderr: '', stdout: JSON.stringify({ errors: [{ message: 'second page failed' }] }) };
+      }
+      return base(args);
+    };
+
+    expect(() => sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW, enabled: true }, 'o/r'))
+      .toThrow(/second page failed/);
+    expect([...(live.get(91) ?? [])].sort()).toEqual([...BOTH].sort());
+    expect(readFleetState(stateDir).prs['o/r#91'].takeover).toBe(true);
+    expect(log.some((c) => c[0] === 'pr' && (c[1] === 'edit' || c[1] === 'comment'))).toBe(false);
   });
 
   it('finds sweep candidates past the first 200 PRs', () => {
