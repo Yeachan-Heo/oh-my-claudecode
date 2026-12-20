@@ -34,8 +34,11 @@ function makeTempDir(): string {
 function writeSubagentTrackingState(
   tempDir: string,
   agents: Array<Record<string, unknown>>,
+  sessionId?: string,
 ): void {
-  const stateDir = join(tempDir, '.omc', 'state');
+  const stateDir = sessionId
+    ? join(tempDir, '.omc', 'state', 'sessions', sessionId)
+    : join(tempDir, '.omc', 'state');
   mkdirSync(stateDir, { recursive: true });
   writeFileSync(
     join(stateDir, 'subagent-tracking-state.json'),
@@ -462,7 +465,7 @@ describe('skill-state', () => {
           parent_mode: 'none',
           status: 'running',
         },
-      ]);
+      ], 'session-1');
 
       const result = checkSkillActiveState(tempDir, 'session-1');
       expect(result.shouldBlock).toBe(false);
