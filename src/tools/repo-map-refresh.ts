@@ -2,6 +2,9 @@
 // SessionStart hook starts it detached with the folder and the refresh lock as arguments. It maps the folder with the
 // repo_map tool, which writes the cache the next session reads. The lock is removed when the process exits, however it ends.
 import { unlinkSync } from "node:fs";
+import { hardenWindowsExeSearch } from "../utils/windows-search.js";
+
+hardenWindowsExeSearch();
 
 // The refresh child stops itself after this long. The tool's first pass is capped at 20 s, so this is a hard limit only.
 const REFRESH_TIMEOUT_MS = 2 * 60_000;

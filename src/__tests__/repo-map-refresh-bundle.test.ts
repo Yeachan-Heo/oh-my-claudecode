@@ -1,17 +1,23 @@
-// The refresh bundle as shipped: bridge/repo-map-refresh.cjs from `npm run build`, started with no node_modules beside it.
-// It needs a built tree (the CI build job and the omc-pliki build=true run provide one).
+// The refresh bundle as shipped: bridge/repo-map-refresh.cjs from scripts/build-repo-map-refresh.mjs, started with no node_modules beside it.
+// beforeAll builds it, so the test also runs in the Test job, which only runs tsc and does not build bridge/.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { repoMapCachePath, repoMapStartBlock } from '../../scripts/lib/repo-map-start.mjs';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 
 const BUNDLE = fileURLToPath(new URL('../../bridge/repo-map-refresh.cjs', import.meta.url));
-const REPO_NODE_MODULES = fileURLToPath(new URL('../../node_modules', import.meta.url));
+const BUILD_SCRIPT = fileURLToPath(new URL('../../scripts/build-repo-map-refresh.mjs', import.meta.url));
+const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
+const REPO_NODE_MODULES = join(REPO_ROOT, 'node_modules');
 const roots: string[] = [];
+
+beforeAll(() => {
+  execFileSync(process.execPath, [BUILD_SCRIPT], { cwd: REPO_ROOT, stdio: 'ignore', timeout: 120_000 });
+}, 150_000);
 
 afterAll(() => {
   for (const dir of roots) rmSync(dir, { recursive: true, force: true });
