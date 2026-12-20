@@ -2071,7 +2071,7 @@ async function main() {
     if (shouldRestoreModeState(omcRoot, 'ralph', ralphState, sessionId)) {
       messages.push(`<session-restore>
 
-    [RALPH LOOP RESTORED]
+[RALPH LOOP RESTORED]
 
 You have an active ralph-loop session.
 Original task: ${cleanHost(ralphState.prompt || 'Task in progress', 500)}
