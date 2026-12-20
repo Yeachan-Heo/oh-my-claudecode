@@ -304,6 +304,10 @@ export class LspClient {
       );
     }
 
+    if (this.connectionGeneration !== connectionGeneration || this.disconnected) {
+      throw new Error('LSP client disconnected during server discovery');
+    }
+
     return new Promise((resolve, reject) => {
       // On Windows, npm-installed binaries are .cmd scripts that require
       // shell execution. Without this, spawn() fails with ENOENT. (#569)

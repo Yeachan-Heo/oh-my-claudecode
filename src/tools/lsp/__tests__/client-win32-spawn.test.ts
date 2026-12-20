@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { spawn } from 'child_process';
+import { commandExistsAsync } from '../servers.js';
 
 // Mock servers module
 vi.mock('../servers.js', () => ({
@@ -33,6 +34,7 @@ vi.mock('child_process', () => ({
 }));
 
 const mockSpawn = vi.mocked(spawn);
+const mockCommandExistsAsync = vi.mocked(commandExistsAsync);
 
 describe('LspClient Windows spawn shell option (#569)', () => {
   const originalPlatform = process.platform;
@@ -41,6 +43,8 @@ describe('LspClient Windows spawn shell option (#569)', () => {
     Object.defineProperty(process, 'platform', { value: originalPlatform });
     vi.resetModules();
     mockSpawn.mockClear();
+    mockCommandExistsAsync.mockReset();
+    mockCommandExistsAsync.mockResolvedValue(true);
   });
 
   it('should pass shell: true on win32', async () => {
@@ -98,5 +102,27 @@ describe('LspClient Windows spawn shell option (#569)', () => {
     expect(mockSpawn).toHaveBeenCalledOnce();
     const spawnOpts = mockSpawn.mock.calls[0][2];
     expect(spawnOpts).toMatchObject({ shell: false });
+  });
+
+  it('does not spawn a server when force-killed during executable discovery', async () => {
+    let resolveLookup!: (value: boolean) => void;
+    mockCommandExistsAsync.mockImplementationOnce(() => new Promise<boolean>((resolve) => {
+      resolveLookup = resolve;
+    }));
+    const { LspClient } = await import('../client.js');
+    const client = new LspClient('/tmp/workspace', {
+      name: 'test-server',
+      command: 'typescript-language-server',
+      args: ['--stdio'],
+      extensions: ['.ts'],
+      installHint: 'npm i -g typescript-language-server',
+    });
+
+    const connecting = client.connect();
+    client.forceKill();
+    resolveLookup(true);
+
+    await expect(connecting).rejects.toThrow('disconnected during server discovery');
+    expect(mockSpawn).not.toHaveBeenCalled();
   });
 });
