@@ -92,6 +92,9 @@ describe('admit', () => {
     ['hard counts the margin toward the ceiling', { ...hard, observed: 850000, bound: 150000, margin: 32000 }, 'deny', 'spend_ceiling_exceeded'],
     ['usd without a bound is admitted below the ceiling', { ...soft, unit: 'usd', ceiling: 5, observed: 4.5, bound: null }, 'allow', 'spend_launch_bound_unavailable'],
     ['usd at the ceiling is refused', { ...soft, unit: 'usd', ceiling: 5, observed: 5, bound: null }, 'deny', 'spend_ceiling_exceeded'],
+    ['usd in hard mode is refused by its own code, whatever the bound', { ...hard, unit: 'usd', ceiling: 5, observed: 0, bound: 1000 }, 'deny', 'spend_usd_hard_unsupported'],
+    // Conservative by design: a running agent's spend is in `observed` and its full bound is still reserved.
+    ['an alive reservation counts at its full bound on top of the spend measured for its agent', { ...soft, observed: 500000, reservations: [150000, 150000, 150000, 150000, 150000], bound: 150000 }, 'deny', 'spend_ceiling_exceeded'],
   ])('%s', (_name, input, decision, code) => {
     const result = admit(input);
     expect(result.decision).toBe(decision);
@@ -118,6 +121,14 @@ describe('measureSpend', () => {
     expect(measureSpend({ stateRoot: root, policy, nowMs: NOW })).toEqual({ observed: 900000 });
     const week = spendPolicy({ OMC_SPEND_CEILING_TOKENS: '1000000', OMC_SPEND_WINDOW: '7d' });
     expect(measureSpend({ stateRoot: root, policy: week, nowMs: NOW })).toEqual({ observed: 1400000 });
+  });
+
+  it('skips a last line without its newline, which may still be being written', () => {
+    const root = join(tempDir(), '.omc');
+    mkdirSync(join(root, 'usage'), { recursive: true });
+    writeFileSync(join(root, 'usage', 'sess-1.jsonl'), `${usageRow('m1', HOUR, 900000)}\n{"ts":"2026-12-18T11:`);
+    const policy = spendPolicy({ OMC_SPEND_CEILING_TOKENS: '1000000' });
+    expect(measureSpend({ stateRoot: root, policy, nowMs: NOW })).toEqual({ observed: 900000 });
   });
 
   it('is unreadable when a ledger line is corrupt', () => {

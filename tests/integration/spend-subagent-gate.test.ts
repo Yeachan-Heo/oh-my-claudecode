@@ -39,21 +39,35 @@ function makeFixture(agents: Record<string, number>): { dir: string; transcript:
 interface RunResult {
   code: number | null;
   stdout: string;
+  stderr: string;
+}
+
+/** The process environment without the spend, pricing and pool-folder variables of the developer's shell. */
+function gateEnv(): Record<string, string> {
+  const inherited: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined && !/^OMC_(SPEND_|PRICING_FILE$|JEV_LOG_DIR$|JEV_POOL$)/.test(key)) inherited[key] = value;
+  }
+  return inherited;
 }
 
 function runGate(fx: { dir: string; transcript: string }, payload: Record<string, unknown>, env: Record<string, string>): Promise<RunResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [script], {
       cwd: root,
-      env: { ...process.env, ...env },
+      env: { ...gateEnv(), ...env },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     let stdout = '';
+    let stderr = '';
     child.stdout.on('data', (chunk) => {
       stdout += String(chunk);
     });
+    child.stderr.on('data', (chunk) => {
+      stderr += String(chunk);
+    });
     child.on('error', reject);
-    child.on('close', (code) => resolve({ code, stdout }));
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
     child.stdin.write(JSON.stringify({ cwd: fx.dir, session_id: SESSION, transcript_path: fx.transcript, ...payload }));
     child.stdin.end();
   });
@@ -71,12 +85,16 @@ describe('budget-gate: hard launch bound for a subagent', () => {
     expect(out.hookSpecificOutput.permissionDecisionReason).toContain('spend_launch_bound_exceeded');
 
     const running = await runGate(fx, { tool_name: 'Bash', tool_input: { command: 'ls' }, agent_id: 'a2' }, HARD);
+    expect(running.code).toBe(0);
+    expect(running.stderr).toBe('');
     expect(running.stdout.trim()).toBe('');
   });
 
   it('does not stop the main session by the subagent bound', async () => {
     const fx = makeFixture({ a1: 1200 });
     const result = await runGate(fx, { tool_name: 'Bash', tool_input: { command: 'ls' } }, HARD);
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe('');
     expect(result.stdout.trim()).toBe('');
   });
 
@@ -84,6 +102,8 @@ describe('budget-gate: hard launch bound for a subagent', () => {
     const fx = makeFixture({ a1: 1200 });
     const env = { OMC_SPEND_CEILING_TOKENS: '1000000', OMC_SPEND_MODE: 'hard' };
     const result = await runGate(fx, { tool_name: 'Bash', tool_input: { command: 'ls' }, agent_id: 'a1' }, env);
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe('');
     expect(result.stdout.trim()).toBe('');
   });
 
@@ -91,6 +111,27 @@ describe('budget-gate: hard launch bound for a subagent', () => {
     const fx = makeFixture({ a1: 1200 });
     const env = { ...HARD, OMC_SPEND_MODE: 'soft' };
     const result = await runGate(fx, { tool_name: 'Bash', tool_input: { command: 'ls' }, agent_id: 'a1' }, env);
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe('');
+    expect(result.stdout.trim()).toBe('');
+  });
+
+  it('stops a subagent whose transcript cannot be read, with the unavailable reason', async () => {
+    const fx = makeFixture({ a1: 1200 });
+    // A directory where the transcript of agent x should be: it is found, and reading it fails.
+    mkdirSync(join(fx.dir, SESSION, 'subagents', 'agent-x.jsonl'));
+    const result = await runGate(fx, { tool_name: 'Bash', tool_input: { command: 'ls' }, agent_id: 'x' }, HARD);
+    expect(result.code).toBe(0);
+    const out = JSON.parse(result.stdout);
+    expect(out.continue).toBe(false);
+    expect(out.hookSpecificOutput.permissionDecisionReason).toContain('spend_launch_bound_unavailable');
+  });
+
+  it('does not stop a subagent by a USD ceiling, which has no token bound', async () => {
+    const fx = makeFixture({ a1: 1200 });
+    const env = { OMC_SPEND_CEILING_USD: '20', OMC_SPEND_MODE: 'hard', OMC_SPEND_LAUNCH_BOUND_TOKENS: '1000' };
+    const result = await runGate(fx, { tool_name: 'Bash', tool_input: { command: 'ls' }, agent_id: 'a1' }, env);
+    expect(result.code).toBe(0);
     expect(result.stdout.trim()).toBe('');
   });
 });

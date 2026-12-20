@@ -5,7 +5,7 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { dreamDecisionCommand, dreamDryRunCommand, dreamLoopTemplateCommand } from '../cli/dream.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
@@ -64,6 +64,21 @@ function commitTo(relPath: string, content: string): void {
   git(repo, ['commit', '-q', '-m', `change ${relPath}`]);
 }
 
+/** Every entry under a folder with its size and mtime, so a write into any subfolder shows up. */
+function snapshotTree(dir: string): string[] {
+  const entries: string[] = [];
+  const walk = (folder: string): void => {
+    for (const name of readdirSync(folder).sort()) {
+      const path = join(folder, name);
+      const info = statSync(path);
+      entries.push(`${relative(dir, path)} ${info.size} ${info.mtimeMs}`);
+      if (info.isDirectory()) walk(path);
+    }
+  };
+  walk(dir);
+  return entries;
+}
+
 function omcDir(): string {
   return join(repo, '.omc');
 }
@@ -93,8 +108,7 @@ describe('omc dream dry-run', () => {
     fourCommitsOnOneFile();
     mkdirSync(join(omcDir(), 'state'), { recursive: true });
     writeFileSync(join(omcDir(), 'state', 'keep.json'), '{}\n');
-    const before = statSync(omcDir()).mtimeMs;
-    const entriesBefore = readdirSync(omcDir()).sort();
+    const before = snapshotTree(omcDir());
 
     const preview = dryRunPreview();
 
@@ -104,8 +118,7 @@ describe('omc dream dry-run', () => {
     const refactor = preview.proposals.find((proposal) => proposal.classification === 'dreaming_refactor_warning');
     expect(refactor?.text).toContain('src/a.ts');
     expect(git(repo, ['status', '--porcelain'])).toBe('');
-    expect(statSync(omcDir()).mtimeMs).toBe(before);
-    expect(readdirSync(omcDir()).sort()).toEqual(entriesBefore);
+    expect(snapshotTree(omcDir())).toEqual(before);
   });
 
   it('does not report a file changed in fewer than 3 of the commits', () => {

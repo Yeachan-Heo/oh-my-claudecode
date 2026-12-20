@@ -52,11 +52,20 @@ interface RunResult {
 }
 
 /** Runs one hook script with the payload on stdin, in the fixture repo, with the pool switch off. */
+/** The process environment without the spend, pricing and pool-folder variables of the developer's shell. */
+function hookEnv(): Record<string, string> {
+  const inherited: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined && !/^OMC_(SPEND_|PRICING_FILE$|JEV_LOG_DIR$|JEV_POOL$)/.test(key)) inherited[key] = value;
+  }
+  return inherited;
+}
+
 function runEvent(file: string, args: string[], fx: Fixture, env: Record<string, string>, payload: Record<string, unknown>): Promise<RunResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [file, ...args], {
       cwd: fx.dir,
-      env: { ...process.env, OMC_JEV_POOL: '', ...env },
+      env: { ...hookEnv(), OMC_JEV_POOL: '', ...env },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -99,6 +108,18 @@ function reservations(dir: string): Array<{ bound_tokens?: number; state: string
 }
 
 const SOFT_CEILING = { OMC_SPEND_CEILING_TOKENS: '1000000' };
+
+/** Writes one file into the subagent folder of the fixture session: one assistant message with `tokens` input tokens. */
+function writeSubagentFile(fx: Fixture, name: string, tokens: number): void {
+  const folder = join(fx.dir, 'transcript', 'subagents');
+  mkdirSync(folder, { recursive: true });
+  const record = {
+    type: 'assistant',
+    timestamp: new Date().toISOString(),
+    message: { id: `${name}-msg-1`, model: 'm-x', usage: { input_tokens: tokens, output_tokens: 0 } },
+  };
+  writeFileSync(join(folder, name), `${JSON.stringify(record)}\n`);
+}
 
 describe('PreToolUse admission of an Agent call against the spend ceiling', () => {
   it('denies a launch whose bound would pass the ceiling, with no reservation', async () => {
@@ -162,6 +183,75 @@ describe('PreToolUse admission of an Agent call against the spend ceiling', () =
     const output = hookOutput(result.stdout);
     expect(output.permissionDecision).toBe('deny');
     expect(output.permissionDecisionReason).toContain('[SPEND] spend_ceiling_exceeded');
+    expect(reservations(fx.poolDir)).toEqual([]);
+  });
+
+  it('reads a subagent transcript once: a second launch counts the same spend', async () => {
+    const fx = makeFixture(0);
+    writeSubagentFile(fx, 'agent-s1.jsonl', 900000);
+    const env = { ...SOFT_CEILING, OMC_SPEND_LAUNCH_BOUND_TOKENS: '50000' };
+    expect(hookOutput((await runHook(fx, env, 'tu-1')).stdout).permissionDecision).toBeUndefined();
+    expect(hookOutput((await runHook(fx, env, 'tu-2')).stdout).permissionDecision).toBeUndefined();
+    // 900000 spent plus two reserved bounds of 50000 is exactly the ceiling; a third launch is over it.
+    expect(hookOutput((await runHook(fx, env, 'tu-3')).stdout).permissionDecision).toBe('deny');
+    expect(reservations(fx.poolDir)).toHaveLength(2);
+  });
+
+  it('refuses a launch when a subagent transcript cannot be read, with no reservation', async () => {
+    const fx = makeFixture(0);
+    // A directory named like a subagent transcript is found by the scan, and reading it fails.
+    mkdirSync(join(fx.dir, 'transcript', 'subagents', 'agent-x.jsonl'), { recursive: true });
+    const result = await runHook(fx, { ...SOFT_CEILING, OMC_SPEND_LAUNCH_BOUND_TOKENS: '150000' });
+    const output = hookOutput(result.stdout);
+    expect(output.permissionDecision).toBe('deny');
+    expect(output.permissionDecisionReason).toContain('[SPEND] spend_measurement_unreadable');
+    expect(reservations(fx.poolDir)).toEqual([]);
+  });
+
+  it('ignores a file in the subagent folder that is not an agent transcript', async () => {
+    const fx = makeFixture(0);
+    writeSubagentFile(fx, 'other.jsonl', 900000);
+    const result = await runHook(fx, { ...SOFT_CEILING, OMC_SPEND_LAUNCH_BOUND_TOKENS: '150000' });
+    expect(hookOutput(result.stdout).permissionDecision).toBeUndefined();
+    expect(reservations(fx.poolDir)).toMatchObject([{ state: 'pending', bound_tokens: 150000 }]);
+  });
+
+  it('refuses a launch when the usage ledger holds a line that is not JSON, with no reservation', async () => {
+    const fx = makeFixture(0);
+    mkdirSync(join(fx.dir, '.omc', 'usage'), { recursive: true });
+    writeFileSync(join(fx.dir, '.omc', 'usage', `${SESSION}.jsonl`), 'not json\n');
+    const result = await runHook(fx, { ...SOFT_CEILING, OMC_SPEND_LAUNCH_BOUND_TOKENS: '50000' });
+    const output = hookOutput(result.stdout);
+    expect(output.permissionDecision).toBe('deny');
+    expect(output.permissionDecisionReason).toContain('[SPEND] spend_measurement_unreadable');
+    expect(reservations(fx.poolDir)).toEqual([]);
+  });
+
+  it('reserves the bound plus the response margin in hard mode', async () => {
+    const fx = makeFixture(0);
+    const result = await runHook(fx, { ...SOFT_CEILING, OMC_SPEND_MODE: 'hard', OMC_SPEND_LAUNCH_BOUND_TOKENS: '150000' });
+    expect(hookOutput(result.stdout).permissionDecision).toBeUndefined();
+    expect(reservations(fx.poolDir)).toMatchObject([{ state: 'pending', bound_tokens: 182000 }]);
+  });
+
+  it('refuses a USD ceiling launch when no pricing file is set', async () => {
+    const fx = makeFixture(0);
+    const result = await runHook(fx, { OMC_SPEND_CEILING_USD: '20', OMC_SPEND_LAUNCH_BOUND_TOKENS: '50000' });
+    const output = hookOutput(result.stdout);
+    expect(output.permissionDecision).toBe('deny');
+    expect(output.permissionDecisionReason).toContain('[SPEND] spend_price_unknown');
+    expect(reservations(fx.poolDir)).toEqual([]);
+  });
+
+  it('names the unsupported USD hard combination instead of the missing bound', async () => {
+    const fx = makeFixture(0);
+    const pricing = join(fx.dir, 'pricing.json');
+    writeFileSync(pricing, JSON.stringify({ 'm-x': { input: 3 } }));
+    const env = { OMC_SPEND_CEILING_USD: '20', OMC_SPEND_MODE: 'hard', OMC_SPEND_LAUNCH_BOUND_TOKENS: '200000', OMC_PRICING_FILE: pricing };
+    const output = hookOutput((await runHook(fx, env)).stdout);
+    expect(output.permissionDecision).toBe('deny');
+    expect(output.permissionDecisionReason).toContain('[SPEND] spend_usd_hard_unsupported');
+    expect(output.permissionDecisionReason).not.toContain('OMC_SPEND_LAUNCH_BOUND_TOKENS');
     expect(reservations(fx.poolDir)).toEqual([]);
   });
 

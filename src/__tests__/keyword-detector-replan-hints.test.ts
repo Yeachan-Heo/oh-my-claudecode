@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -92,6 +92,53 @@ describe('keyword-detector replan hints', () => {
     try {
       expect(runDetector('/ralplan zaplanuj X', cwd)).not.toContain(BLOCK_MARK);
       expect(runDetector('ralplan zaplanuj X', cwd)).not.toContain(BLOCK_MARK);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the block under 600 bytes with many long hints and keeps the strongest one', () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'replan-hints-many-'));
+    try {
+      execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
+      for (let i = 0; i < 20; i += 1) {
+        addReplanHint(cwd, {
+          hint_kind: 'prefer',
+          summary: `Filler hint ${String(i).padStart(2, '0')} `.padEnd(200, 'x'),
+          strength: 'low',
+          topic: 'outcome evidence',
+          source_refs: [`decision:filler-${i}`],
+        });
+      }
+      addReplanHint(cwd, {
+        hint_kind: 'prefer',
+        summary: 'Strongest hint: keep the evidence bounded.',
+        strength: 'high',
+        topic: 'outcome evidence',
+        source_refs: ['decision:strongest'],
+      });
+
+      const block = blockOf(runDetector('/ralplan zaplanuj X', cwd, { OMC_REPLAN_HINTS: '1' }));
+
+      expect(Buffer.byteLength(block, 'utf8')).toBeLessThanOrEqual(600);
+      expect(block).toContain('Strongest hint');
+      expect(block.split('\n').filter((line) => line.startsWith('- ')).length).toBeLessThanOrEqual(3);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('still starts ralplan when the hint store is not valid JSON', () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'replan-hints-bad-store-'));
+    try {
+      execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
+      mkdirSync(join(cwd, '.omc', 'state'), { recursive: true });
+      writeFileSync(join(cwd, '.omc', 'state', 'replan-hints.json'), '{"hints": [');
+
+      const context = runDetector('/ralplan zaplanuj X', cwd, { OMC_REPLAN_HINTS: '1' });
+
+      expect(context).toContain('[RALPLAN INIT]');
+      expect(context).not.toContain(BLOCK_MARK);
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
