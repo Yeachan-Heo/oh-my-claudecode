@@ -56,7 +56,10 @@ function cacheFileName(template: string): string {
 /** Reads a download body, and stops with an error as soon as it is larger than the cap, so the rest is never buffered. */
 async function readBodyCapped(response: Response): Promise<Buffer> {
   const declared = response.headers.get('content-length');
-  if (declared !== null && Number(declared) > MAX_DATABASE_BYTES) throw new Error(DOWNLOAD_TOO_LARGE);
+  if (declared !== null && Number(declared) > MAX_DATABASE_BYTES) {
+    await response.body?.cancel();
+    throw new Error(DOWNLOAD_TOO_LARGE);
+  }
   const reader = response.body?.getReader();
   if (reader === undefined) return Buffer.alloc(0);
   const chunks: Uint8Array[] = [];
@@ -184,8 +187,14 @@ export class GeoipDatabaseStore {
     const signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
     for (const url of releaseUrls(config.databaseUrl, this.options.now())) {
       const response = await this.fetchRelease(url, signal);
-      if (response.status === 404) continue;
-      if (!response.ok) throw new Error(`HTTP ${response.status} from the download URL`);
+      if (response.status === 404) {
+        await response.body?.cancel();
+        continue;
+      }
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error(`HTTP ${response.status} from the download URL`);
+      }
       body = await readBodyCapped(response);
       break;
     }
