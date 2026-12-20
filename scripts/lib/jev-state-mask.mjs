@@ -636,6 +636,7 @@ function lexShell(text) {
   const skipRawConditional = (at, limit = n, record = true) => {
     if (tooDeep >= 0) return limit;
     let k = at;
+    let regexOperand = false;
     while (k < limit) {
       const ch = text[k];
       if (ch === '\\') { k += 2; continue; }
@@ -664,6 +665,42 @@ function lexShell(text) {
       if (ch === '$' && text[k + 1] === '(' && text[k + 2] === '(') { k = skipRawArithmetic(k + 3, limit, record); continue; }
       if (ch === '$' && text[k + 1] === '(') { k = skipRawSub(k + 1, limit, record); continue; }
       if (ch === '$' && text[k + 1] === '{') { k = skipRawParameter(k + 2, limit, record); continue; }
+      if (regexOperand) {
+        if (ch === '[') {
+          k++;
+          if (k < limit && text[k] === '^') k++;
+          if (k < limit && text[k] === ']') k++;
+          while (k < limit && text[k] !== ']') {
+            if (text[k] === '\\') k += 2;
+            else k++;
+          }
+          if (k < limit) k++;
+          continue;
+        }
+        if (/\s/.test(ch)) {
+          regexOperand = false;
+          k++;
+          continue;
+        }
+        k++;
+        continue;
+      }
+      if (ch === '=' && text[k + 1] === '~'
+        && conditionalBoundary(at, k)
+        && (k + 2 >= limit || /[\s;&|()<>]/.test(text[k + 2]))) {
+        let p = k + 2;
+        while (p < limit) {
+          if (/\s/.test(text[p])) { p++; continue; }
+          if (text[p] === '\\' && (text[p + 1] === '\n' || text[p + 1] === '\r')) {
+            p += text[p + 1] === '\r' && text[p + 2] === '\n' ? 3 : 2;
+            continue;
+          }
+          break;
+        }
+        regexOperand = true;
+        k = p;
+        continue;
+      }
       if (ch === ']') {
         const closeEnd = conditionalCloseEnd(k, limit);
         if (closeEnd > 0 && conditionalBoundary(at, k) && conditionalTrailingBoundary(closeEnd, limit)) return closeEnd;
@@ -724,6 +761,11 @@ function lexShell(text) {
       if (ch === '$' && text[k + 1] === '(' && text[k + 2] === '(') { k = skipRawArithmetic(k + 3, end, true); continue; }
       if (ch === '$' && text[k + 1] === '(') { k = skipRawSub(k + 1, end, true); continue; }
       if (ch === '$' && text[k + 1] === '{') { k = skipRawParameter(k + 2, end, true); continue; }
+      if (ch === ';' || ch === '&' || ch === '|' || ch === '\n' || ch === '\r') {
+        marks.push(k, 0);
+        k++;
+        continue;
+      }
       k++;
     }
   };
@@ -2150,6 +2192,12 @@ function lexShell(text) {
     }
     return end;
   }
+  const isInactiveParameterArm = (startAt, endAt) => {
+    let p = startAt + 2;
+    while (p < endAt && /[A-Za-z0-9_]/.test(text[p])) p++;
+    if (text[p] === ':') p++;
+    return text[p] === '+';
+  };
   const scanContext = (start, end, flat, onWord, onBoundary, onQuote, onSub, serializedNewlines = false) => {
     let i = start;
     while (i < end) {
@@ -2223,7 +2271,7 @@ function lexShell(text) {
           has = true;
           i++;
           if (braces === 0 && outerParamStart >= 0) {
-            literalRanges.push([outerParamStart, i]);
+            if (isInactiveParameterArm(outerParamStart, i)) literalRanges.push([outerParamStart, i]);
             outerParamStart = -1;
           }
           continue;
@@ -2395,7 +2443,7 @@ function lexShell(text) {
         i++;
         has = true;
       }
-      if (outerParamStart >= 0) literalRanges.push([outerParamStart, i]);
+      if (outerParamStart >= 0 && isInactiveParameterArm(outerParamStart, i)) literalRanges.push([outerParamStart, i]);
       if (has && value.length > 0) onWord(wordStart, i, value, literalRanges);
     }
   };
@@ -2494,7 +2542,7 @@ function lexShell(text) {
           while (p !== -1) {
             const startAt = from + p;
             const endAt = Math.min(skipRawParameter(startAt + 2, to, false), to);
-            ranges.push([startAt, endAt]);
+            if (isInactiveParameterArm(startAt, endAt)) ranges.push([startAt, endAt]);
             p = raw.indexOf('${', endAt);
           }
         }

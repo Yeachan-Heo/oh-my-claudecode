@@ -1025,6 +1025,30 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('keeps parameter defaults that supply executable names visible to program detection', () => {
+    for (const input of [
+      `\${x:-curl} -U user:${SECRET} https://example.com/`,
+      `bash -c '\${x:-curl} -U user:${SECRET} https://example.com/'`,
+      `\${x:-mysql} -p ${SECRET} db`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('records command boundaries inside skipped command substitutions', () => {
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `echo \${x:-$(docker login --help >/dev/null; command -p redis-cli -a ${SECRET})}`,
+      `bash -c 'echo \${x:-$(docker login --help >/dev/null; command -p redis-cli -a ${SECRET})}'`,
+      `echo \${x:-$(docker login --help >/dev/null${newline}command -p redis-cli -a ${SECRET})}`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('tracks regex operands before accepting conditional closers', () => {
+    for (const input of [
+      `curl $([[ a =~ (]]|x) ]]; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $([[ a =~ (]]|x) ]]; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
   it.each([
     [`Authorization: Bearer ${SECRET}`, 'Authorization: Bearer ***'],
     [`authorization:bearer ${SECRET}`, 'authorization:bearer ***'],
