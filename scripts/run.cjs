@@ -1128,6 +1128,30 @@ function startHookTiming(targetPath, args) {
   });
 }
 
+// Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the target is compared with its baseline by scripts/lib/hook-integrity.mjs in a
+// child process, since that module is ESM. Returns null when the hook runs. A tampered hook gives one of two outcomes: under warn a
+// stderr line and the hook still runs; under enforce a PreToolUse hook is refused with a permission decision, and any other hook is
+// skipped with a systemMessage. A failed check runs the hook (fail-open).
+const HOOK_INTEGRITY_GATE = join(__dirname, 'lib', 'hook-integrity.mjs');
+function hookIntegrityOutcome(targetPath) {
+  const mode = String(process.env.OMC_HOOK_INTEGRITY ?? '').trim();
+  if (mode !== 'warn' && mode !== 'enforce') return null;
+  const pluginRoot = dirname(dirname(targetPath));
+  const gate = spawnSync(process.execPath, [HOOK_INTEGRITY_GATE, pluginRoot, targetPath], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000, windowsHide: true,
+  });
+  if (gate.status !== 0) return null;
+  let verdict;
+  try { verdict = JSON.parse(gate.stdout); } catch { return null; }
+  if (verdict?.state !== 'Tampered') return null;
+  const name = basename(targetPath);
+  if (mode === 'warn') return { stderr: `[run.cjs] hook ${name} differs from its baseline (hook-integrity)\n` };
+  if (verdict.event === 'PreToolUse') {
+    return { stdout: `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `hook-integrity: ${name} differs from its baseline; run omc hook-integrity verify` } })}\n` };
+  }
+  return { stdout: `${JSON.stringify({ continue: true, systemMessage: `hook-integrity: ${name} skipped` })}\n` };
+}
+
 if (require.main === module) {
   const hookTiming = process.env.OMC_HOOK_TIMING === '1';
   ensureProcessDestGuards();
@@ -1146,6 +1170,13 @@ if (require.main === module) {
       process.exitCode = 0;
     } else {
       const extraArgs = process.argv.slice(3);
+      const integrity = hookIntegrityOutcome(resolution.targetPath);
+      if (integrity?.stdout) {
+        process.stdout.write(integrity.stdout);
+        process.exitCode = 0;
+        return;
+      }
+      if (integrity?.stderr) process.stderr.write(integrity.stderr);
       const workerManifestHook = resolveWorkerTarget(resolution, extraArgs);
       if (workerManifestHook) {
         // Pre-check for git-guardrails: exit immediately if guard is disabled

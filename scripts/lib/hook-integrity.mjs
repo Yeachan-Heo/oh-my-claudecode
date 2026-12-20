@@ -1,0 +1,168 @@
+/* global process */
+// Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce). A baseline holds the SHA-256 of every hook script of a plugin root at the
+// version that stored it. scripts/run.cjs compares the target of each hook with the baseline before it starts, and
+// `omc hook-integrity verify` compares all of them. The baseline lives in the state root, outside the plugin, and is written
+// read-only (0444). It protects against a change to a script after the first start of a version; it does not stop a
+// malicious package or a process that also rewrites the baseline outside a session.
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { join, relative, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { atomicWriteFileSync } from './atomic-write.mjs';
+import { resolveOmcStateRoot } from './state-root.mjs';
+
+export const HOOK_INTEGRITY_STATES = Object.freeze({
+  verified: 'Verified',
+  tampered: 'Tampered',
+  noBaseline: 'NoBaseline',
+  notInstalled: 'NotInstalled',
+  orphanedHash: 'OrphanedHash',
+});
+
+/** The mode of the switch OMC_HOOK_INTEGRITY: 'warn', 'enforce', or null when the check is off. Only the trimmed value counts. */
+export function hookIntegrityMode(env = process.env) {
+  const value = String(env?.OMC_HOOK_INTEGRITY ?? '').trim();
+  return value === 'warn' || value === 'enforce' ? value : null;
+}
+
+function sha256(buffer) {
+  return createHash('sha256').update(buffer).digest('hex');
+}
+
+function readJson(path) {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function pluginVersion(pluginRoot) {
+  const manifest = readJson(join(pluginRoot, '.claude-plugin', 'plugin.json'));
+  return typeof manifest?.version === 'string' ? manifest.version : '';
+}
+
+/**
+ * The hook scripts of a plugin root, sorted by path: the commands and modules of hooks/hooks.json, plus scripts/run.cjs. `event`
+ * is the event of the hook that runs the script, or null for a module and for the runner.
+ */
+export function listHookFiles(pluginRoot) {
+  const found = new Map();
+  const hooks = readJson(join(pluginRoot, 'hooks', 'hooks.json'));
+  if (hooks && typeof hooks === 'object') {
+    for (const [event, groups] of Object.entries(hooks.hooks ?? {})) {
+      for (const group of Array.isArray(groups) ? groups : []) {
+        for (const hook of Array.isArray(group?.hooks) ? group.hooks : []) {
+          for (const arg of Array.isArray(hook?.args) ? hook.args : []) {
+            const match = /\$\{CLAUDE_PLUGIN_ROOT\}\/(scripts\/[^\s"']+\.(?:mjs|cjs|js))$/.exec(String(arg));
+            if (match && match[1] !== 'scripts/run.cjs') found.set(match[1], event);
+          }
+        }
+      }
+    }
+    for (const module of Array.isArray(hooks.modules) ? hooks.modules : []) {
+      const rel = String(module).replace(/^\.\//, '');
+      if (/^[A-Za-z0-9._-]+\.mjs$/.test(rel)) found.set(`hooks/${rel}`, null);
+    }
+  }
+  found.set('scripts/run.cjs', null);
+  return [...found.keys()].sort().map((rel) => ({ rel, event: found.get(rel) }));
+}
+
+/** The baseline record for a plugin root, or null when none is stored: { version, files: { rel: sha256 } }. */
+export function readBaseline(stateRoot, pluginRoot) {
+  const record = readJson(baselinePath(stateRoot, pluginRoot));
+  if (!record || typeof record !== 'object' || typeof record.files !== 'object' || record.files === null) return null;
+  return { version: typeof record.version === 'string' ? record.version : '', files: record.files };
+}
+
+function baselinePath(stateRoot, pluginRoot) {
+  const key = sha256(realpathSync(pluginRoot)).slice(0, 16);
+  return join(stateRoot, 'hook-integrity', `${key}.json`);
+}
+
+/**
+ * Stores the baseline of a plugin root: the hash of every file in `rels` (default: listHookFiles) that exists now. `version`
+ * defaults to the version of the plugin manifest. The file is written atomically and then set to 0444.
+ */
+export function storeBaseline(
+  pluginRoot,
+  stateRoot,
+  rels = listHookFiles(pluginRoot).map((entry) => entry.rel),
+  version = pluginVersion(pluginRoot),
+) {
+  const real = realpathSync(pluginRoot);
+  const files = {};
+  for (const rel of rels) {
+    const abs = join(real, ...rel.split('/'));
+    if (existsSync(abs)) files[rel] = sha256(readFileSync(abs));
+  }
+  const file = baselinePath(stateRoot, pluginRoot);
+  atomicWriteFileSync(file, `${JSON.stringify({ version, files }, null, 2)}\n`);
+  chmodSync(file, 0o444);
+  return file;
+}
+
+/** Stores a baseline only when none exists or its version differs from the plugin version. Returns { stored }. */
+export function ensureBaseline(pluginRoot, stateRoot) {
+  const existing = readBaseline(stateRoot, pluginRoot);
+  if (existing && existing.version === pluginVersion(pluginRoot)) return { stored: false };
+  storeBaseline(pluginRoot, stateRoot);
+  return { stored: true };
+}
+
+/** The state of one hook script against the baseline (HOOK_INTEGRITY_STATES). `rel` is relative to the plugin root. */
+export function checkFile(pluginRoot, rel, stateRoot) {
+  const baseline = readBaseline(stateRoot, pluginRoot);
+  const expected = baseline?.files?.[rel];
+  const abs = join(realpathSync(pluginRoot), ...rel.split('/'));
+  if (!existsSync(abs) || !lstatSync(abs).isFile()) return HOOK_INTEGRITY_STATES.notInstalled;
+  if (expected === undefined) return HOOK_INTEGRITY_STATES.noBaseline;
+  return sha256(readFileSync(abs)) === expected ? HOOK_INTEGRITY_STATES.verified : HOOK_INTEGRITY_STATES.tampered;
+}
+
+/**
+ * Every hook script of the plugin root against its baseline, sorted by path: [{ rel, state }]. A script with no baseline is
+ * NoBaseline; a baseline entry with no script in hooks.json is OrphanedHash; a listed script missing on disk is NotInstalled.
+ * A directory without hooks.json (a standalone install) lists the files its baseline names.
+ */
+export function verifyHookIntegrity(pluginRoot, stateRoot) {
+  const baseline = readBaseline(stateRoot, pluginRoot);
+  const listed = existsSync(join(pluginRoot, 'hooks', 'hooks.json'))
+    ? listHookFiles(pluginRoot).map((entry) => entry.rel)
+    : Object.keys(baseline?.files ?? {});
+  const orphaned = Object.keys(baseline?.files ?? {}).filter((rel) => !listed.includes(rel));
+  return [...new Set([...listed, ...orphaned])].sort().map((rel) => ({
+    rel,
+    state: orphaned.includes(rel) ? HOOK_INTEGRITY_STATES.orphanedHash : checkFile(pluginRoot, rel, stateRoot),
+  }));
+}
+
+/** The path of a plugin file relative to its root, with '/' separators, for a file inside the root; null otherwise. */
+export function pluginRelativePath(pluginRoot, absolutePath) {
+  const rel = relative(realpathSync(pluginRoot), absolutePath);
+  if (rel === '' || rel.startsWith(`..${sep}`) || rel === '..') return null;
+  return rel.split(sep).join('/');
+}
+
+/**
+ * The state of one hook target for scripts/run.cjs: { rel, event, state }. `event` is the event of the hook in hooks.json, or null.
+ * The state root is resolved from the working directory, as the hooks do. A target outside the plugin root has state null.
+ */
+export async function gateHookTarget(pluginRoot, targetPath) {
+  const rel = pluginRelativePath(pluginRoot, targetPath);
+  if (rel === null) return { rel: null, event: null, state: null };
+  const stateRoot = await resolveOmcStateRoot(process.cwd());
+  const event = listHookFiles(pluginRoot).find((entry) => entry.rel === rel)?.event ?? null;
+  return { rel, event, state: checkFile(pluginRoot, rel, stateRoot) };
+}
+
+// Entry point for scripts/run.cjs, which is synchronous and cannot import this ESM module: argv is <pluginRoot> <targetPath>.
+// It prints one JSON line. A failure prints nothing and exits non-zero, so the runner runs the hook (fail-open).
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const [pluginRoot, targetPath] = process.argv.slice(2);
+  gateHookTarget(pluginRoot, targetPath).then(
+    (verdict) => process.stdout.write(`${JSON.stringify(verdict)}\n`),
+    () => process.exit(1),
+  );
+}

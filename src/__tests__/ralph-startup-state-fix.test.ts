@@ -20,7 +20,6 @@ const getInitializeRalphStateForSkill = async () => {
 };
 
 const getResolveSessionStatePathsForHook = async () => {
-  // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
   const { resolveSessionStatePathsForHook } = await import('../../scripts/lib/state-root.mjs');
   return resolveSessionStatePathsForHook;
 };
