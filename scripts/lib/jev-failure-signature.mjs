@@ -68,8 +68,6 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       for (const heredoc of parsed.heredocs) {
         if (heredoc.end > heredoc.start) literalSpans.set(heredoc.start, heredoc.end);
       }
-      const literalWord = (token) => (token.type === 'word'
-        && token.parts?.length === 1 && token.parts[0].kind === 'lit' ? token.parts[0].text : null);
       const joinedLiteral = (token) => (token.type === 'word'
         && token.parts?.length > 0 && token.parts.every((p) => p.kind === 'lit')
         ? token.parts.map((p) => p.text ?? '').join('') : null);
@@ -89,7 +87,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           prevEnd = endAbs;
           const open = cases[cases.length - 1];
           if (token.type === 'word') {
-            const lit = literalWord(token);
+            const lit = joinedLiteral(token);
             if (lit === ']]' && conditionalDepth > 0) {
               conditionalClosePositions.add(startAbs);
               conditionalDepth--;
@@ -220,6 +218,18 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     }
     return text.slice(start, end);
   };
+  const unescapeBacktickChild = (raw) => {
+    let result = '';
+    for (let k = 0; k < raw.length; k++) {
+      if (raw[k] === '\\' && k + 1 < raw.length && '`\\$'.includes(raw[k + 1])) {
+        result += raw[k + 1];
+        k++;
+      } else {
+        result += raw[k];
+      }
+    }
+    return result;
+  };
   const normalizeChild = (raw) => {
     let normalized = collapseShellWhitespace(raw, shell);
     if (/^[ \t\n]/.test(raw) && normalized.startsWith('(')) {
@@ -227,6 +237,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     }
     return normalized;
   };
+  const normalizeBacktickChild = (raw) => normalizeChild(unescapeBacktickChild(raw));
   let out = '';
   let pendingSpace = false;
   let wordStart = true; // whether the next character begins a new shell word
@@ -334,8 +345,21 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         if (next !== '\n') wordStart = false;
         j += 2;
       } else if (ch === '#' && openChar !== '{' && wordStart) {
-        const nl = command.indexOf('\n', j);
-        j = nl === -1 ? command.length : nl;
+        let end = command.indexOf('\n', j);
+        if (end === -1) end = command.length;
+        if (openChar === '`') {
+          for (let k = j + 1; k < command.length; k++) {
+            if (command[k] === '\\') {
+              k++;
+              continue;
+            }
+            if (command[k] === '`') {
+              if (k < end) end = k;
+              break;
+            }
+          }
+        }
+        j = end;
         wordStart = true;
       } else if (openChar === '`' && ch === '`') {
         return j;
@@ -375,7 +399,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       } else if (openChar === '{' && ch === '}') {
         return j;
       } else {
-        wordStart = false;
+        wordStart = ch === ';' || ch === '|' || ch === '&' || ch === '<' || ch === '>' || ch === '(' || ch === ')';
         j++;
       }
     }
@@ -427,7 +451,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       if ((top.globQuote === null || top.globQuote === undefined || top.globQuote === 'double')
         && ch === '`' && shell === 'Bash') {
         const end = findSubstitutionEnd(i, '`');
-        out += '`' + normalizeChild(command.slice(i + 1, end)) + '`';
+        out += '`' + normalizeBacktickChild(command.slice(i + 1, end)) + '`';
         i = end;
         wordStart = false;
         afterListOperator = false;
@@ -528,15 +552,28 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           top.buf += ch;
           sub.wordStart = true;
         } else if (ch === '#' && sub.kind !== 'brace' && sub.wordStart) {
-          const nl = command.indexOf('\n', i);
-          i = (nl === -1 ? command.length : nl) - 1;
+          let end = command.indexOf('\n', i);
+          if (end === -1) end = command.length;
+          if (sub.kind === 'backtick') {
+            for (let j = i + 1; j < command.length; j++) {
+              if (command[j] === '\\') {
+                j++;
+                continue;
+              }
+              if (command[j] === '`') {
+                if (j < end) end = j;
+                break;
+              }
+            }
+          }
+          i = end - 1;
           sub.wordStart = true;
         } else if (ch === '`' && sub.kind === 'backtick') {
           const raw = top.buf.slice(sub.childStart);
           const hasNormalizingAncestor = top.regexSubShells
             .slice(0, -1)
             .some((ancestor) => ancestor.kind === 'paren' || ancestor.kind === 'backtick');
-          top.buf = top.buf.slice(0, sub.childStart) + (hasNormalizingAncestor ? raw : normalizeChild(raw)) + '`';
+          top.buf = top.buf.slice(0, sub.childStart) + (hasNormalizingAncestor ? raw : normalizeBacktickChild(raw)) + '`';
           top.regexSubShells.pop();
         } else if (ch === '\\' && i + 1 < command.length) {
           const next = command[i + 1];

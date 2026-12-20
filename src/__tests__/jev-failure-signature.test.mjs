@@ -276,6 +276,13 @@ describe('errorSeriesKey', () => {
     expect(exit(globDirectBrace)).toBe(exit(globDirectBrace.replace('; test -f', ';   test   -f')));
     const globEscapedHash = globWrap(String.raw`printf '%s' a\ #one`);
     expect(exit(globEscapedHash)).not.toBe(exit(globEscapedHash.replace('a\\ #one', 'a\\ #two')));
+    const globBacktickComment = 'a=(@("`printf abc # comment`")); test -f "${a[0]}"';
+    expect(exit(globBacktickComment)).toBe(exit(globBacktickComment.replace('; test -f', ';   test   -f')));
+    const globBacktickEscapedDollar = 'a=(@("`printf %s "\\$(printf \'a  b\')"`")); test -f "${a[0]}"';
+    expect(exit(globBacktickEscapedDollar)).not.toBe(exit(globBacktickEscapedDollar.replace('a  b', 'a b')));
+    expect(exit(globBacktickEscapedDollar)).toBe(exit(globBacktickEscapedDollar.replace('; test -f', ';   test   -f')));
+    const globSemicolonComment = 'echo banner; ' + globWrap("printf abc;# don't\n") + '; false';
+    expect(exit(globSemicolonComment)).toBe(exit(globSemicolonComment.replace('test -f', 'test  -f')));
     // Spaces in Bash regex operands are data.
     const regex = "[[ 'a  b' =~ (a  b) ]] && echo matched || false";
     expect(exit(regex)).not.toBe(exit(regex.replace('(a  b)', '(a b)')));
@@ -456,6 +463,22 @@ describe('errorSeriesKey', () => {
     expect(exit(nonArrayGlob)).toBe(exit(nonArrayGlob.replace('printf abc', 'printf  abc')));
     const conditionalNewline = 'echo banner; [[\nabc =~ abc ]]; false';
     expect(exit(conditionalNewline)).toBe(exit('echo banner; [[ abc =~ abc ]]; false'));
+    const regexChildQuotedContinuation = "echo banner; [[ x =~ \"$(printf '%s' \"a" + bs + "\nb\")\" ]] && echo matched; false";
+    const regexChildQuotedJoined = "echo banner; [[ x =~ \"$(printf '%s' \"ab\")\" ]] && echo matched; false";
+    expect(exit(regexChildQuotedContinuation)).toBe(exit(regexChildQuotedJoined));
+    expect(exit(regexChildQuotedContinuation)).toBe(exit(regexChildQuotedContinuation.replace(']] && echo', ']]   &&   echo')));
+    const regexChildUnquotedContinuation = "echo banner; [[ x =~ \"$(printf '%s' a" + bs + "\nb)\" ]] && echo matched; false";
+    expect(exit(regexChildUnquotedContinuation)).toBe(exit("echo banner; [[ x =~ \"$(printf '%s' ab)\" ]] && echo matched; false"));
+    expect(exit(regexChildUnquotedContinuation)).toBe(exit(regexChildUnquotedContinuation.replace(']] && echo', ']]   &&   echo')));
+    const regexBacktickComment = 'echo banner; [[ abc =~ "`printf abc # comment`" ]] && echo one; false';
+    expect(exit(regexBacktickComment)).not.toBe(exit(regexBacktickComment.replace('echo one', 'echo two')));
+    expect(exit(regexBacktickComment)).toBe(exit(regexBacktickComment.replace(']] && echo', ']]   &&   echo')));
+    const regexBacktickEscapedDollar = 'echo banner; [[ "&&  x" =~ "`printf "%s" "\\$(printf "&&  x")"`" ]] && echo matched; false';
+    expect(exit(regexBacktickEscapedDollar)).not.toBe(exit(regexBacktickEscapedDollar.replace('printf "&&  x"', 'printf "&& x"')));
+    expect(exit(regexBacktickEscapedDollar)).toBe(exit(regexBacktickEscapedDollar.replace(']] && echo', ']]   &&   echo')));
+    const joinedConditionalOpen = 'echo banner; [\\\n[ "a  b" =~ (a  b) ]] && echo matched; false';
+    expect(exit(joinedConditionalOpen)).not.toBe(exit(joinedConditionalOpen.replace('(a  b)', '(a b)')));
+    expect(exit(joinedConditionalOpen)).toBe(exit(joinedConditionalOpen.replace(']] && echo', ']]   &&   echo')));
   });
 
   it('opens regex frames only for conditional operators, after any command-start context', () => {
