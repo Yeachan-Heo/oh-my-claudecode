@@ -2,7 +2,7 @@
  * make_gif and gif_frames: the frame and sheet inputs, the 2-16 frame and 1024 px limits, the frame delay, the project
  * paths, and a round trip from frames to a GIF and back to PNG frames. The project root is a temporary directory.
  */
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -275,6 +275,7 @@ describe('gif_frames', () => {
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('symbolic link');
     expect(readFileSync(victim, 'utf8')).toBe('keep');
+    expect(readdirSync(join(projectRoot, 'frames'))).toEqual(['sheet.png']);
   });
 
   it('refuses a GIF whose logical screen is over 1024 pixels on a side, before it decodes the frames', async () => {
@@ -285,5 +286,51 @@ describe('gif_frames', () => {
     const result = await gifFramesTool.handler({ path: 'huge.gif', out_dir: 'frames' });
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('1024 pixels on a side');
+  });
+
+  it('refuses a folder below a symbolic link to outside the project before it creates any folder', async () => {
+    writeFileSync(
+      join(projectRoot, 'anim.gif'),
+      encodeGif(
+        [solid(2, 2, [255, 0, 0]), solid(2, 2, [0, 255, 0])].map((image) => ({ image, delayMs: 100 })),
+        0,
+      ),
+    );
+    symlinkSync(outsideRoot, join(projectRoot, 'linked'));
+    const frames = await gifFramesTool.handler({ path: 'anim.gif', out_dir: 'linked/newdir' });
+    expect(frames.isError).toBe(true);
+    expect(textOf(frames)).toContain('outside the project');
+    writePng('a.png', solid(2, 2, [1, 2, 3]));
+    writePng('b.png', solid(2, 2, [1, 2, 3]));
+    const gif = await makeGifTool.handler({ frames: ['a.png', 'b.png'], out: 'linked/newdir/x.gif' });
+    expect(gif.isError).toBe(true);
+    expect(textOf(gif)).toContain('outside the project');
+    expect(readdirSync(outsideRoot)).toEqual([]);
+  });
+
+  it('refuses an output file that is a hard link to a file outside the project, and leaves that file unchanged', async () => {
+    const victim = join(outsideRoot, 'victim.gif');
+    writeFileSync(victim, 'keep');
+    linkSync(victim, join(projectRoot, 'out.gif'));
+    const result = await makeGifTool.handler({
+      frames: [writePng('a.png', solid(2, 2, [1, 2, 3])), writePng('b.png', solid(2, 2, [1, 2, 3]))],
+      out: 'out.gif',
+    });
+    expect(result.isError).toBe(true);
+    expect(readFileSync(victim, 'utf8')).toBe('keep');
+  });
+
+  it('refuses a PNG frame over 1024 pixels on a side from its header, before it decodes the pixels', async () => {
+    // A PNG signature and an IHDR chunk of 1025 by 1 pixels, with no image data after it.
+    const header = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from([0, 0, 0, 13]),
+      Buffer.from('IHDR'),
+      Buffer.from([0, 0, 4, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]),
+    ]);
+    writeFileSync(join(projectRoot, 'wide.png'), header);
+    const result = await makeGifTool.handler({ frames: ['wide.png', 'wide.png'], out: 'x.gif' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('1024');
   });
 });

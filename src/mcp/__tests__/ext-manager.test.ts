@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
-import { configureExtManager } from '../ext-manager.js';
+import { closeAllExtServers, configureExtManager } from '../ext-manager.js';
 import { buildAllTools, buildListToolsResponse, type ToolDef } from '../tool-registry.js';
 
 const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'echo-mcp-server.mjs');
@@ -104,6 +104,32 @@ describe('extension manager', () => {
     await toolNamed('ext_enable').handler({ name: 'echo' });
     const result = await toolNamed('ext__echo__say').handler({ text: 'x'.repeat(100_000) });
     expect(Buffer.byteLength(textOf(result), 'utf8')).toBeLessThanOrEqual(64 * 1024);
+  });
+
+  it('refuses a second ext_enable that comes while the first is still starting, and starts one server', async () => {
+    const results = await Promise.all([
+      toolNamed('ext_enable').handler({ name: 'echo' }),
+      toolNamed('ext_enable').handler({ name: 'echo' }),
+    ]);
+    expect(results.filter((result) => result.isError === true)).toHaveLength(1);
+    expect(onChange).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses to enable a dormant server whose command does not start, and tells the host nothing', async () => {
+    writeFileSync(join(root, 'mcp-registry.json'), JSON.stringify({ ghost: { command: join(root, 'no-such-server'), dormant: true } }));
+    const result = await toolNamed('ext_enable').handler({ name: 'ghost' });
+    expect(result.isError).toBe(true);
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('closeAllExtServers ends an enabled server without telling the host', async () => {
+    await toolNamed('ext_enable').handler({ name: 'echo' });
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    onChange.mockClear();
+    await closeAllExtServers();
+    expect(await waitForExit(pid)).toBe(true);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(buildAllTools(EXT_ENV).some((tool) => tool.name === 'ext__echo__say')).toBe(false);
   });
 
   it('ext_disable removes the tools, tells the host, and ends the server process', async () => {

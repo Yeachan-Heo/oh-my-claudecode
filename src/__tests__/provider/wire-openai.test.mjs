@@ -826,6 +826,57 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     }
   });
 
+  it('tool shim on: a tier without toolShim keeps its tools and its answer text', async () => {
+    const fake = await fakeProvider((rec, res) => json(res, 200, {
+      id: 'chatcmpl-s4',
+      choices: [{ message: { role: 'assistant', content: SHIM_CALL }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1 },
+    }));
+    const c = newCase('shim-plain', { models: SHIM_MODELS });
+    c.env.OMC_PROVIDER_TOOL_SHIM = '1';
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...shimUser, model: 'plain-model' });
+      expect(JSON.parse(fake.requests[0].body).tools[0].function.name).toBe('Read');
+      expect(reply.json().content).toEqual([{ type: 'text', text: SHIM_CALL }]);
+    } finally {
+      await c.stop();
+    }
+  });
+
+  it('tool shim stream: text before the call and a tag split across two chunks give one tool_use block', async () => {
+    const fake = await fakeProvider((rec, res) => {
+      sseHead(res);
+      chunk(res, { id: 'c6', choices: [{ delta: { content: 'Reading now. <tool_' }, finish_reason: null }] });
+      chunk(res, { id: 'c6', choices: [{ delta: { content: 'call>{"name":"Read","arguments":{"file_path":"/a"}}</tool_call>' }, finish_reason: null }] });
+      chunk(res, { id: 'c6', choices: [{ delta: {}, finish_reason: 'stop' }] });
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    const c = newCase('shim-stream-split', { models: SHIM_MODELS });
+    c.env.OMC_PROVIDER_TOOL_SHIM = '1';
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...shimUser, stream: true });
+      expect(reply.status).toBe(200);
+      const events = sseEvents(reply.text);
+      const start = events.find((e) => e.event === 'content_block_start' && e.data.content_block.type === 'tool_use');
+      expect(start.data.content_block).toMatchObject({ name: 'Read' });
+      const text = events
+        .filter((e) => e.event === 'content_block_delta' && e.data.delta.text !== undefined)
+        .map((e) => e.data.delta.text)
+        .join('');
+      expect(text).toBe('Reading now.');
+      const input = events
+        .filter((e) => e.event === 'content_block_delta' && e.data.delta.partial_json !== undefined)
+        .map((e) => e.data.delta.partial_json)
+        .join('');
+      expect(JSON.parse(input)).toEqual({ file_path: '/a' });
+    } finally {
+      await c.stop();
+    }
+  });
+
   it('tool shim off (switch unset): the request keeps its tools and the call stays text', async () => {
     const fake = await fakeProvider((rec, res) => json(res, 200, {
       id: 'chatcmpl-s3',

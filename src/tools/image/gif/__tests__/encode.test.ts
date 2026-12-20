@@ -84,6 +84,36 @@ describe('GIF encoder', () => {
     expect(colours.size).toBeLessThanOrEqual(256);
   });
 
+  it('round-trips every pixel of a frame with many repeats, with 4 and with 256 colours, through the LZW table clear', () => {
+    for (const colours of [4, 256]) {
+      const width = 64;
+      const data = new Uint8Array(width * width * 4);
+      for (let p = 0; p < width * width; p++) {
+        const x = p % width;
+        const y = Math.floor(p / width);
+        const value = ((x * 7 + y * 13) ^ (x * y)) % colours;
+        data.set([value, 255 - value, (value * 3) % 256, 255], p * 4);
+      }
+      const decoded = decodeGif(encodeGif([{ image: { width, height: width, data }, delayMs: 100 }], 0));
+      expect(Array.from(decoded.frames[0].image.data)).toEqual(Array.from(data));
+    }
+  });
+
+  it('round-trips every pixel of a frame with many repeats, with 4 and with 256 colours, through the LZW table clear', () => {
+    for (const colours of [4, 256]) {
+      const width = 64;
+      const data = new Uint8Array(width * width * 4);
+      for (let p = 0; p < width * width; p++) {
+        const x = p % width;
+        const y = Math.floor(p / width);
+        const value = ((x * 7 + y * 13) ^ (x * y)) % colours;
+        data.set([value, 255 - value, (value * 3) % 256, 255], p * 4);
+      }
+      const decoded = decodeGif(encodeGif([{ image: { width, height: width, data }, delayMs: 100 }], 0));
+      expect(Array.from(decoded.frames[0].image.data)).toEqual(Array.from(data));
+    }
+  });
+
   it('writes the loop count of the NETSCAPE extension', () => {
     const bytes = encodeGif([{ image: solid(2, 2, [1, 2, 3]), delayMs: 100 }], 3);
     const at = bytes.indexOf(Buffer.from('NETSCAPE2.0', 'ascii'));
