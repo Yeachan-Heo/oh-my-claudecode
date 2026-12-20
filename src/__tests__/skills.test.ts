@@ -218,6 +218,7 @@ describe('Builtin Skills', () => {
         'technical-writing',
         'trace',
         'typescript-best-practices',
+        'tool-policy-draft',
         'ui-design-qa',
         'ultragoal',
         'verify',
