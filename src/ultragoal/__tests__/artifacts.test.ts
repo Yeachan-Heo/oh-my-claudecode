@@ -954,6 +954,22 @@ describe('ultragoal artifacts', () => {
       });
     });
 
+    it('a planId stored in a root goals.json cannot redirect writes out of the root plan', async () => {
+      await withTempRepo(async (cwd) => {
+        await createUltragoalPlan(cwd, { brief: '- thing' });
+        const rootGoals = join(cwd, '.omc/ultragoal/goals.json');
+        const tampered = JSON.parse(await readFile(rootGoals, 'utf-8'));
+        tampered.planId = 'other';
+        await writeFile(rootGoals, JSON.stringify(tampered, null, 2));
+
+        await addUltragoalGoal(cwd, { title: 'Second', objective: 'Do second work' });
+
+        const rootAfter = JSON.parse(await readFile(rootGoals, 'utf-8'));
+        expect(rootAfter.goals.map((goal: { title: string }) => goal.title)).toContain('Second');
+        expect(existsSync(join(cwd, '.omc/ultragoal/plans/other'))).toBe(false);
+      });
+    });
+
     it('addUltragoalGoal refuses a new goal on a plan already completed by aggregate reconciliation', async () => {
       await withTempRepo(async (cwd) => {
         await createUltragoalPlan(cwd, {
@@ -995,6 +1011,8 @@ describe('ultragoal artifacts', () => {
           qualityGate: cleanQualityGate(),
         });
         expect(reconciled.aggregateCompletion?.status).toBe('complete');
+        const ledgerBefore = await readFile(join(cwd, '.omc/ultragoal/ledger.jsonl'), 'utf-8');
+        const goalsBefore = JSON.stringify((await readUltragoalPlan(cwd)).goals);
 
         await expect(recordFinalReviewBlockers(cwd, {
           goalId: first.goal!.id,
@@ -1005,6 +1023,8 @@ describe('ultragoal artifacts', () => {
         })).rejects.toThrow(/already complete/);
         const plan = await readUltragoalPlan(cwd);
         expect(plan.goals.length).toBe(1);
+        expect(JSON.stringify(plan.goals)).toBe(goalsBefore);
+        expect(await readFile(join(cwd, '.omc/ultragoal/ledger.jsonl'), 'utf-8')).toBe(ledgerBefore);
       });
     });
 
