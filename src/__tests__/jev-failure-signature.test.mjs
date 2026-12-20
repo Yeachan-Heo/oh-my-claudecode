@@ -317,7 +317,9 @@ describe('errorSeriesKey', () => {
     const globParamContinuationDouble = 'unset v; echo banner; a=(@("' + '${v:-"a' + bs + '\n' + 'b"}' + '"))' + globTail;
     expect(exit(globParamContinuationDouble)).toBe(exit('unset v; echo banner; a=(@("' + '${v:-"ab"}' + '"))' + globTail));
     const globParamContinuationSingle = 'unset v; echo banner; a=(@("' + "${v:-'a" + bs + '\n' + "b'}" + '"))' + globTail;
-    expect(exit(globParamContinuationSingle)).not.toBe(exit('unset v; echo banner; a=(@("' + "${v:-'ab'}" + '"))' + globTail));
+    expect(exit(globParamContinuationSingle)).toBe(exit('unset v; echo banner; a=(@("' + "${v:-'ab'}" + '"))' + globTail));
+    const globParamContinuationSingleRaw = 'unset v; echo banner; a=(@(${v:-' + "'a" + bs + '\n' + "b'})); false";
+    expect(exit(globParamContinuationSingleRaw)).not.toBe(exit("unset v; echo banner; a=(@(${v:-'ab'})); false"));
     const globParamAnsi = "unset v; echo banner; a=(@(${v:-$'can\\'t $(printf foo  bar)'})); false";
     expect(exit(globParamAnsi)).not.toBe(exit(globParamAnsi.replace('foo  bar', 'foo bar')));
     const globParamAnsiContinuation = "unset v; echo banner; a=(@(${v:-$'a" + bs + '\n' + "b'})); false";
@@ -337,6 +339,16 @@ describe('errorSeriesKey', () => {
     expect(exit(globParamUnquotedRecursive)).toBe(exit(globParamUnquotedRecursive.replace("printf '%s'", "printf   '%s'")));
     expect(exit(globParamUnquotedRecursive)).not.toBe(exit(globParamUnquotedRecursive.replace("'a  b'", "'a b'")));
     expect(exit(globParamUnquotedRecursive)).toBe(exit(globParamUnquotedRecursive.replace('test -f', 'test  -f')));
+    const globParamEscapesUnquoted = 'unset v; echo banner; a=(@("' + '${v:-a' + bs + '$b' + bs + '"c' + bs + '}d}' + '"))' + globTail;
+    expect(exit(globParamEscapesUnquoted)).not.toBe(exit(globParamEscapesUnquoted.replace(bs + '$b', bs + '$e')));
+    expect(exit(globParamEscapesUnquoted)).toBe(exit(globParamEscapesUnquoted.replace('test -f', 'test  -f')));
+    const globParamEscapesDouble = 'unset v; echo banner; a=(@("' + '${v:-"a' + bs + '$b' + bs + '"c' + bs + '}d"}' + '"))' + globTail;
+    expect(exit(globParamEscapesDouble)).not.toBe(exit(globParamEscapesDouble.replace(bs + '$b', bs + '$e')));
+    expect(exit(globParamEscapesDouble)).toBe(exit(globParamEscapesDouble.replace('test -f', 'test  -f')));
+    const globParamQuotedSingleLiteral = 'unset v; echo banner; a=(@("' + "${v:-'$(printf abc)'}" + '"))' + globTail;
+    expect(exit(globParamQuotedSingleLiteral)).toBe(exit(globParamQuotedSingleLiteral.replace('printf abc', 'printf  abc')));
+    expect(exit(globParamQuotedSingleLiteral)).not.toBe(exit(globParamQuotedSingleLiteral.replace('abc', 'abd')));
+    expect(exit(globParamQuotedSingleLiteral)).toBe(exit(globParamQuotedSingleLiteral.replace('test -f', 'test  -f')));
     // Spaces in Bash regex operands are data.
     const regex = "[[ 'a  b' =~ (a  b) ]] && echo matched || false";
     expect(exit(regex)).not.toBe(exit(regex.replace('(a  b)', '(a b)')));
@@ -364,6 +376,15 @@ describe('errorSeriesKey', () => {
     expect(exit(escapedSpaceRegex)).toBe(exit(escapedSpaceRegex.replace('; false', ';   false')));
     const regexEscapedBracketMember = "echo banner; [[ ' ' =~ [\\ ] ]]; test -f /__omc_review_missing__";
     expect(exit(regexEscapedBracketMember)).toBe(exit(regexEscapedBracketMember.replace('test -f', 'test  -f')));
+    const regexQuotedBracketMember = 'echo banner; [[ " " =~ [" "] ]]; test -f /__omc_review_missing__';
+    expect(exit(regexQuotedBracketMember)).toBe(exit(regexQuotedBracketMember.replace('test -f', 'test  -f')));
+    const regexSingleQuotedBracketMember = 'echo banner; [[ " " =~ [\' \'] ]]; test -f /__omc_review_missing__';
+    expect(exit(regexSingleQuotedBracketMember)).toBe(exit(regexSingleQuotedBracketMember.replace('test -f', 'test  -f')));
+    const regexGroupClosingData = 'echo banner; [[ "a ]] b" =~ (a ]] b) ]]; test -f /__omc_review_missing__';
+    expect(exit(regexGroupClosingData)).toBe(exit(regexGroupClosingData.replace('test -f', 'test  -f')));
+    const paramQuotedSingleLiteral = "unset v; echo banner; echo \"${v:-'$(printf abc)'}\"; false";
+    expect(exit(paramQuotedSingleLiteral)).toBe(exit(paramQuotedSingleLiteral.replace('printf abc', 'printf  abc')));
+    expect(exit(paramQuotedSingleLiteral)).not.toBe(exit(paramQuotedSingleLiteral.replace('abc', 'abd')));
     // A regex operand ends before the next conditional expression.
     const conditionalAnd = '[[ abc =~ a && -f /__omc_missing__ ]]';
     expect(exit(conditionalAnd)).toBe(exit(conditionalAnd.replace('&& -f', '&&   -f')));
@@ -562,6 +583,9 @@ describe('errorSeriesKey', () => {
     expect(exit(coprocRegex)).not.toBe(exit(coprocRegex.replace('(a  b)', '(a b)')));
     const coprocNamed = String.raw`echo banner; coproc MY { [[ "a  b" =~ (a  b) ]]; }; false`;
     expect(exit(coprocNamed)).not.toBe(exit(coprocNamed.replace('(a  b)', '(a b)')));
+    const coprocNamedIf = String.raw`echo banner; coproc NAME if [[ "a  b" =~ (a  b) ]]; then echo yes >&2; else echo no >&2; fi; wait; false`;
+    expect(exit(coprocNamedIf)).not.toBe(exit(coprocNamedIf.replace('(a  b)', '(a b)')));
+    expect(exit(coprocNamedIf)).toBe(exit(coprocNamedIf.replace('; wait', ';   wait')));
     const crHash = "echo banner; [[ $'a\r#one' =~ \"$(printf %s a\r#one)\" ]] && echo matched; false";
     expect(exit(crHash)).not.toBe(exit(crHash.replace('printf %s a\r#one', 'printf %s a\r#two')));
     const regexBacktickLeadingComment = "echo banner; [[ abc =~ `# don't\nprintf abc` ]]; test -f /__omc_review_missing__";
