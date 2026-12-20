@@ -88,6 +88,13 @@ describe('detectWorkContext', () => {
     expect(result.signals.manifests).toEqual(['package.json']);
   });
 
+  it('counts overlapping literature stems only once', () => {
+    const result = detectWorkContext({ prompt: 'literature', files: [], state: 'auto' });
+
+    expect(result.signals.knowledge_terms).toEqual(['literature']);
+    expect(result.confidence).toBe('low');
+  });
+
   it('counts native C/C++ source and header files as code', () => {
     const result = detectWorkContext({
       prompt: 'help me',
@@ -419,6 +426,11 @@ describe('keyword detector work context note (OMC_KNOWLEDGE_MODE=1)', () => {
   it('gives no note for a document project while the switch is off', () => {
     const cwd = projectWith({ 'notes/a.md': '', 'notes/b.docx': '' });
     expect(runKeywordHook(cwd, 'hello there', 'session-docs-off')).not.toContain(NOTE_START);
+  });
+
+  it('does not let overlapping stems activate document guidance on a coding prompt', () => {
+    const cwd = projectWith({ 'package.json': '{}', 'src/main.ts': '' });
+    expect(runKeywordHook(cwd, 'Refactor literature report handling in src/main.ts', 'session-literature', ON)).not.toContain(NOTE_START);
   });
 
   it('does not classify a C/C++ project as knowledge from its documents alone', () => {

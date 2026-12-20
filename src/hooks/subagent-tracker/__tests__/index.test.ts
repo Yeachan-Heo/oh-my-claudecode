@@ -1368,6 +1368,29 @@ describe("subagent-tracker", () => {
       return repoDir;
     }
 
+    it("normalizes a subdirectory cwd to the git root for tracking state", () => {
+      const repoDir = makeGitRepo();
+      const subdir = join(repoDir, "packages", "app");
+      mkdirSync(subdir, { recursive: true });
+
+      processSubagentStart({
+        session_id: "sess-subdir-normalize",
+        transcript_path: join(repoDir, "transcript.jsonl"),
+        cwd: subdir,
+        permission_mode: "default",
+        hook_event_name: "SubagentStart" as const,
+        agent_id: "ag-subdir-normalize",
+        agent_type: "oh-my-claudecode:executor",
+        prompt: "work from a nested directory",
+      });
+      flushPendingWrites();
+
+      const rootState = join(repoDir, ".omc", "state", "sessions", "sess-subdir-normalize", "subagent-tracking-state.json");
+      expect(existsSync(rootState)).toBe(true);
+      expect(existsSync(join(subdir, ".omc"))).toBe(false);
+      expect(readTrackingState(subdir, "sess-subdir-normalize").agents.some((agent) => agent.agent_id === "ag-subdir-normalize")).toBe(true);
+    });
+
     it("records bounded dirty-worktree evidence on abnormal stop", () => {
       const repoDir = makeGitRepo();
       writeFileSync(join(repoDir, "tracked.txt"), "modified\n");
