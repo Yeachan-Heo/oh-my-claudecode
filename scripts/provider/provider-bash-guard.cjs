@@ -379,6 +379,40 @@ const TEAM_API_INPUT_MESSAGE = `this instruction starts like the worker channel 
 const QUOTED_ESC = '\uE1FF'; // escapes whitespace and shell metacharacters inside a quoted or escaped span
 const EMPTY_QUOTE = '\x1e'; // an empty quoted argument: kept as a word so argv positions stay aligned
 const QUOTED_META = /[;&|(){}`$<>]/;
+function commandSubEnd(source, open) {
+  let level = 0;
+  let quote = null;
+  for (let j = open; j < source.length; j++) {
+    const d = source[j];
+    if (quote) {
+      if (quote === '"' && d === '\\') { j++; continue; }
+      if (d === quote) quote = null;
+      continue;
+    }
+    if (d === '\\') { j++; continue; }
+    if (d === "'" || d === '"') { quote = d; continue; }
+    if (d === '(') level++;
+    else if (d === ')') { level--; if (level === 0) return j; }
+  }
+  return source.length;
+}
+function doubleQuoteEnd(source, start) {
+  let end = start + 1;
+  while (end < source.length) {
+    const c = source[end];
+    if (c === '\\') { end += 2; continue; }
+    if (c === '$' && source[end + 1] === '(') { const close = commandSubEnd(source, end + 1); end = close < source.length ? close + 1 : source.length; continue; }
+    if (c === '`') {
+      let j = end + 1;
+      while (j < source.length) { if (source[j] === '\\') { j += 2; continue; } if (source[j] === '`') break; j++; }
+      end = j < source.length ? j + 1 : source.length;
+      continue;
+    }
+    if (c === '"') break;
+    end++;
+  }
+  return end;
+}
 const protectQuoted = (span) => {
   let out = '';
   for (const ch of span) out += (/\s/.test(ch) || ch === QUOTED_ESC || ch === EMPTY_QUOTE || ch === '\x1f' || QUOTED_META.test(ch)) ? `${QUOTED_ESC}${ch.codePointAt(0).toString(16)},` : ch;
@@ -877,17 +911,7 @@ function doubleQuotedText(content, depth) {
       continue;
     }
     if (c === '$' && content[k + 1] === '(') {
-      let level = 0;
-      let quote = null;
-      let j = k + 1;
-      for (; j < content.length; j++) {
-        const d = content[j];
-        if (quote) { if (d === quote) quote = null; continue; }
-        if (d === '\\') { j++; continue; }
-        if (d === "'" || d === '"') { quote = d; continue; }
-        if (d === '(') level++;
-        else if (d === ')') { level--; if (level === 0) break; }
-      }
+      const j = commandSubEnd(content, k + 1);
       const body = content.slice(k + 2, j < content.length ? j : content.length);
       out += ` ; ${writeCheckText(body, depth + 1)} ; `;
       k = j < content.length ? j : content.length - 1;
@@ -908,8 +932,64 @@ function doubleQuotedText(content, depth) {
 function writeCheckText(command, depth = 0) {
   const source = String(command);
   let out = '';
+  const heredocs = [];
   for (let i = 0; i < source.length; i++) {
     const ch = source[i];
+    if (ch === '\n') {
+      out += '\n';
+      let bodyStart = i + 1;
+      while (heredocs.length) {
+        const h = heredocs.shift();
+        let p = bodyStart;
+        let found = false;
+        while (p <= source.length) {
+          const q = source.indexOf('\n', p);
+          const lineEnd = q < 0 ? source.length : q;
+          const line = source.slice(p, lineEnd);
+          if ((h.stripTabs ? line.replace(/^\t+/, '') : line) === h.delim) {
+            const body = source.slice(bodyStart, p);
+            out += h.expand ? doubleQuotedText(body, depth) : protectQuoted(body);
+            out += '\n';
+            i = lineEnd;
+            bodyStart = lineEnd < source.length ? lineEnd + 1 : source.length;
+            found = true;
+            break;
+          }
+          if (q < 0) break;
+          p = q + 1;
+        }
+        if (!found) { const body = source.slice(bodyStart); out += h.expand ? doubleQuotedText(body, depth) : protectQuoted(body); i = source.length; break; }
+      }
+      continue;
+    }
+    if (ch === '<' && source[i + 1] === '<' && source[i + 2] !== '<') {
+      let j = i + 2;
+      let stripTabs = false;
+      if (source[j] === '-') { stripTabs = true; j++; }
+      while (j < source.length && (source[j] === ' ' || source[j] === '\t')) j++;
+      let delim = '';
+      let quoted = false;
+      while (j < source.length && !/[\s;&|<>()]/.test(source[j])) {
+        const c = source[j];
+        if (c === "'" || c === '"') {
+          quoted = true;
+          const qch = c;
+          j++;
+          while (j < source.length && source[j] !== qch) {
+            if (qch === '"' && source[j] === '\\' && j + 1 < source.length) { j++; delim += source[j]; j++; continue; }
+            delim += source[j]; j++;
+          }
+          if (j < source.length) j++;
+          continue;
+        }
+        if (c === '\\' && j + 1 < source.length) { quoted = true; delim += source[j + 1]; j += 2; continue; }
+        delim += c; j++;
+      }
+      if (delim) heredocs.push({ delim, stripTabs, expand: !quoted });
+      out += source.slice(i, j);
+      i = j - 1;
+      continue;
+    }
     if (ch === '$' && source[i + 1] === "'") {
       let end = i + 2;
       while (end < source.length) {
@@ -925,15 +1005,8 @@ function writeCheckText(command, depth = 0) {
     }
     if (ch === "'" || ch === '"') {
       let end = i + 1;
-      if (ch === '"') {
-        while (end < source.length) {
-          if (source[end] === '\\') { end += 2; continue; }
-          if (source[end] === '"') break;
-          end++;
-        }
-      } else {
-        while (end < source.length && source[end] !== "'") end++;
-      }
+      if (ch === '"') end = doubleQuoteEnd(source, i);
+      else while (end < source.length && source[end] !== "'") end++;
       if (end >= source.length) { out += ch; continue; }
       const content = source.slice(i + 1, end);
       out += content.length === 0 ? (standaloneEmptyQuote(i, end + 1, source) ? EMPTY_QUOTE : '') : ch === '"' ? doubleQuotedText(content, depth) : protectQuoted(content);
@@ -1025,8 +1098,25 @@ function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
   for (const segment of segments) {
     const t = segment.replace(/^[ \t]+|[ \t]+$/g, '').split(/[ \t]+/).filter(Boolean).map(restoreQuoted);
     if (!t.length) continue;
-    const name = base(t[0]);
-    const args = t.slice(1);
+    let u = t;
+    for (let n = 0; n < 16 && u.length; n++) {
+      const p = u[0];
+      if (isAssignment(p) || SHELL_WORDS.has(p)) { u = u.slice(1); continue; }
+      if (WRAPPERS.has(base(p))) {
+        const wrapper = base(p);
+        u = u.slice(1);
+        while (u.length && (/^-/.test(u[0]) || /^\d+[smhd]?$/.test(u[0]) || isAssignment(u[0]))) {
+          const o = u[0];
+          u = u.slice(1);
+          if (wrapper !== 'command' && OPTIONS_WITH_ARGUMENT.has(o) && u.length) u = u.slice(1);
+        }
+        continue;
+      }
+      break;
+    }
+    if (!u.length) continue;
+    const name = base(u[0]);
+    const args = u.slice(1);
     const writes = WRITE_COMMANDS.has(name) || (name === 'sed' && args.some((x) => /^-{1,2}i/.test(x)));
     const pathArgs = writeCommandPathOperands(name, args);
     if (writes && pathArgs.some((x) => isProtected(x))) return `write to the supervision configuration (command ${name})`;

@@ -620,6 +620,15 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(sp(`echo "$(cat ${rsyncSource})"`).stdout, 'a permitted command substitution inside double quotes passes').toBe('');
     expect(deniedRun(sp(`bash -ce 'echo x > ${settings}'`)), 'a shell -c bundle with trailing options uses the following script operand').toBe(true);
     expect(sp(`bash -ce 'echo x > ${target}'`).stdout, 'a permitted shell -ce redirect passes').toBe('');
+    expect(deniedRun(sp(`command bash -c 'echo changed > ${gitConfig}'`)), 'a command wrapper is stripped before shell -c recursion').toBe(true);
+    expect(deniedRun(sp(`FOO=1 bash -c 'echo changed > ${gitConfig}'`)), 'a leading assignment is stripped before shell -c recursion').toBe(true);
+    expect(deniedRun(sp(`timeout 5 bash -c 'echo changed > ${gitConfig}'`)), 'a timeout wrapper and duration are stripped before shell -c recursion').toBe(true);
+    expect(sp(`command bash -c 'echo changed > ${target}'`).stdout, 'a permitted wrapped shell -c redirect passes').toBe('');
+    expect(deniedRun(sp(`echo "$(cp ${rsyncSource} "${gitConfig}")"`)), 'a nested-quoted operand inside double-quoted command substitution is inspected').toBe(true);
+    expect(sp(`echo "$(cat "${rsyncSource}")"`).stdout, 'a permitted nested-quoted substitution passes').toBe('');
+    expect(deniedRun(sp(`cat <<EOF\n'$(cp ${rsyncSource} ${gitConfig})'\nEOF`)), 'an unquoted heredoc inspects substitutions despite apostrophes').toBe(true);
+    expect(sp(`cat <<EOF\n'$(cat ${rsyncSource})'\nEOF`).stdout, 'a permitted unquoted heredoc substitution passes').toBe('');
+    expect(sp(`cat <<'EOF'\n'$(cp ${rsyncSource} ${gitConfig})'\nEOF`).stdout, 'a quoted heredoc is literal and passes').toBe('');
     expect(deniedRun(sp(`sed -i'${join(dir, '.git', '*')}' 's/a/b/' ${target}`)), 'a sed in-place backup destination in .git is refused').toBe(true);
     expect(deniedRun(sp(`sed --in-place='${join(dir, '.git', '*')}' 's/a/b/' ${target}`)), 'a long --in-place backup destination in .git is refused').toBe(true);
     expect(sp(`sed -i.bak 's/a/b/' ${target}`).stdout, 'a permitted in-place backup suffix passes').toBe('');
