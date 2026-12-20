@@ -275,6 +275,15 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asText(`helm registry login -p ${SECRET}`)).toBe('helm registry login -p ***');
     expect(asText(`oc login -p ${SECRET}`)).toBe('oc login -p ***');
     expect(asText(`/usr/bin/docker login -p ${SECRET}`)).toBe('/usr/bin/docker login -p ***');
+    expect(asText(`docker 'login' -p ${SECRET}`)).toBe(`docker 'login' -p ***`);
+    expect(asText(`'docker' login -p ${SECRET}`)).toBe(`'docker' login -p ***`);
+    expect(asText(`docker "login" -p ${SECRET}`)).toBe(`docker "login" -p ***`);
+    expect(asText(`"docker" login -p ${SECRET}`)).toBe(`"docker" login -p ***`);
+    expect(asText(`'docker' 'login' -p ${SECRET}`)).toBe(`'docker' 'login' -p ***`);
+    expect(asText(`helm 'registry' login -p ${SECRET}`)).toBe(`helm 'registry' login -p ***`);
+    expect(asText(`'helm' 'registry' 'login' -p ${SECRET}`)).toBe(`'helm' 'registry' 'login' -p ***`);
+    expect(asText(`sh -c "docker 'login' -p ${SECRET}"`)).toBe(`sh -c "docker 'login' -p ***"`);
+    expect(asText(`sh -c "docker \\"login\\" -p ${SECRET}"`)).toBe(`sh -c "docker \\"login\\" -p ***"`);
     expect(asArgv(['docker', 'login', '--password-stdin', '-u', 'me'])).toEqual(['docker', 'login', '--password-stdin', '-u', 'me']);
     expect(asArgv(['docker', 'run', '-p', '8080:80'])).toEqual(['docker', 'run', '-p', '8080:80']);
   });

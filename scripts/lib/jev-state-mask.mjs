@@ -231,12 +231,17 @@ export const PROGRAMS = Object.freeze({
 });
 // The tools whose `login` subcommand takes the password after -p: docker login -p, podman, buildah, nerdctl, skopeo and oc login -p, and
 // helm registry login -p. A `login` word is a program only right after one of them, so `git log -S login -p f` and
-// `docker run --name login -p 80:80` keep their -p. In text the tool and `login` are one program (LOGIN_PHRASES); in an array they are
-// two elements (loginAt). A tool with an option before `login` (`docker --context x login -p`) is not read: the two stand next to each other.
+// `docker run --name login -p 80:80` keep their -p. In text the tool and `login` are adjacent shell words (quoted words included,
+// see maskOptions/lexShell's programSeenAt); in an array they are two elements (loginAt). A tool with an option before `login`
+// (`docker --context x login -p`) is not read: the two stand next to each other.
 const LOGIN_TOOLS = ['docker', 'podman', 'buildah', 'nerdctl', 'skopeo', 'oc'];
-const LOGIN_PHRASES = [...LOGIN_TOOLS.map((tool) => `${tool}(?:\\.exe)?[ \\t]+login`), 'helm(?:\\.exe)?[ \\t]+registry[ \\t]+login'];
 const LOGIN_TOOL_NAME = new RegExp(`^(?:${LOGIN_TOOLS.join('|')})(?![a-z0-9_])`, 'i');
 const HELM_NAME = /^helm(?![a-z0-9_])/i;
+// A login tool is a shell word of its own, possibly with a path before it and an .exe suffix: `'docker' login`, `/usr/bin/docker login`.
+const LOGIN_TOOL_WORD = new RegExp(`(?:^|[^A-Za-z0-9_])(?:${LOGIN_TOOLS.join('|')})(?:\\.exe)?$`, 'i');
+const HELM_WORD = /(?:^|[^A-Za-z0-9_])helm(?:\.exe)?$/i;
+const LOGIN_WORD = /^login$/i;
+const REGISTRY_WORD = /^registry$/i;
 const CURL_FLAGS = '0123469aBfgGhiIjJklLMnNOpqRsSvVZ#';
 const MYSQL_FLAGS = '?ABbCcEfGHiILnNoqrstTUvVwWX';
 export const CREDENTIAL_OPTIONS = Object.freeze([
@@ -252,8 +257,8 @@ export const CREDENTIAL_OPTIONS = Object.freeze([
 const PROGRAM_KINDS = Object.keys(PROGRAMS);
 // What the program of a command looks like: in an array the base name of an argument (see programsOf), in text a word of its own.
 const PROGRAM_NAME = Object.fromEntries(PROGRAM_KINDS.map((kind) => [kind, new RegExp(`^(?:${PROGRAMS[kind].join('|')})(?![a-z0-9_])`, 'i')]));
-// In text: a program of the kind, as a word of its own (what the lexer reports, see lexShell); the password kind also has the login phrases.
-const PROGRAM_EVENTS = Object.fromEntries(PROGRAM_KINDS.map((kind) => [kind, new RegExp(`(?<![A-Za-z0-9_])(?:${[...PROGRAMS[kind], ...(kind === 'password' ? LOGIN_PHRASES : [])].join('|')})(?![A-Za-z0-9_])`, 'gi')]));
+// In text: a program of the kind, as a word of its own (what the lexer reports, see lexShell).
+const PROGRAM_WORD = Object.fromEntries(PROGRAM_KINDS.map((kind) => [kind, new RegExp(`(?<![A-Za-z0-9_])(?:${PROGRAMS[kind].join('|')})(?![A-Za-z0-9_])`, 'i')]));
 const OPTION_RULES = CREDENTIAL_OPTIONS.map((option) => {
   const long = option.names !== undefined;
   const name = long ? `--(?:${option.names.join('|')})` : `-${option.flags ? `[${option.flags}]*` : ''}${option.letter}`;
@@ -431,6 +436,212 @@ function lexShell(text) {
   };
   const limitOf = (region) => (region === -1 || regionClose[region] === -1 ? n : regionClose[region]);
   const programIndexes = new Map();
+  // The index after the region opened at `p`, clamped to `limit` (a region that never closes runs to the end, fail closed).
+  const afterRegion = (p, limit) => {
+    const end = close[p];
+    return end > 0 ? Math.min(end, limit) : limit;
+  };
+  // The value of a double-quoted segment: the outer shell's escapes are resolved, and a command of its own inside it ($( ), backticks)
+  // stays out of the word. A quote or another shell inside it is read as text (the inner words are scanned on their own).
+  const dqText = (a, b) => {
+    let out = '';
+    let j = a;
+    while (j < b) {
+      const c = text[j];
+      if (c === '\\') {
+        if (j + 1 >= b) {
+          out += '\\';
+          j++;
+        } else if (text[j + 1] === '\n') j += 2;
+        else if (text[j + 1] === '$' || text[j + 1] === '`' || text[j + 1] === '"' || text[j + 1] === '\\') {
+          out += text[j + 1];
+          j += 2;
+        } else {
+          out += '\\' + text[j + 1];
+          j += 2;
+        }
+      } else if (c === '$' && j + 1 < b && text[j + 1] === '(' && close[j + 1] !== 0) {
+        j = afterRegion(j + 1, b);
+      } else if (c === '`' && close[j] !== 0) {
+        j = afterRegion(j, b);
+      } else {
+        out += c;
+        j++;
+      }
+    }
+    return out;
+  };
+  // The shell words of a context, as the lexer reads them: quotes and escapes are removed from a word's value, a command of its own
+  // ($( ), backticks, a group) is skipped here and scanned from its own region, and a quote of an outer shell is also scanned on its
+  // own (flat, as the inner shell's text), so `docker 'login' -p x` and `'docker' login -p x` are the same two words.
+  const scanContext = (start, end, flat, onWord) => {
+    let i = start;
+    while (i < end) {
+      const c = text[i];
+      if (WHITE.test(c) || c === ';' || c === '&' || c === '|' || c === '\r' || c === ')') {
+        i++;
+        continue;
+      }
+      if (flat) {
+        if (c === '$' && i + 1 < end && text[i + 1] === '(' && close[i + 1] !== 0) {
+          i = afterRegion(i + 1, end);
+          continue;
+        }
+        if (c === '`' && close[i] !== 0) {
+          i = afterRegion(i, end);
+          continue;
+        }
+      } else {
+        if (c === '$' && i + 1 < end && text[i + 1] === '(' && close[i + 1] !== 0) {
+          i = afterRegion(i + 1, end);
+          continue;
+        }
+        if ((c === '`' || c === '(') && close[i] !== 0) {
+          i = afterRegion(i, end);
+          continue;
+        }
+      }
+      const wordStart = i;
+      let value = '';
+      let has = false;
+      while (i < end) {
+        const ch = text[i];
+        if (WHITE.test(ch) || ch === ';' || ch === '&' || ch === '|' || ch === '\r' || ch === ')') break;
+        if (ch === '$' && i + 1 < end && text[i + 1] === '(' && close[i + 1] !== 0) {
+          i = afterRegion(i + 1, end);
+          has = true;
+          continue;
+        }
+        if (ch === '`' && close[i] !== 0) {
+          i = afterRegion(i, end);
+          has = true;
+          continue;
+        }
+        if (!flat && ch === '$' && i + 1 < end && text[i + 1] === "'" && close[i + 1] !== 0) {
+          const closed = close[i + 1] > 0;
+          const after = closed ? Math.min(close[i + 1], end) : end;
+          value += text.slice(i + 2, closed ? after - 1 : end);
+          has = true;
+          i = after;
+          continue;
+        }
+        if (!flat && ch === "'" && close[i] !== 0) {
+          const closed = close[i] > 0;
+          const after = closed ? Math.min(close[i], end) : end;
+          value += text.slice(i + 1, closed ? after - 1 : end);
+          has = true;
+          i = after;
+          continue;
+        }
+        if (!flat && ch === '"' && close[i] !== 0) {
+          const closed = close[i] > 0;
+          const after = closed ? Math.min(close[i], end) : end;
+          value += dqText(i + 1, closed ? after - 1 : end);
+          has = true;
+          i = after;
+          continue;
+        }
+        if (!flat && ch === '(' && close[i] !== 0) {
+          i = afterRegion(i, end);
+          has = true;
+          continue;
+        }
+        if (ch === "'" || ch === '"') {
+          const quote = ch;
+          let j = i + 1;
+          let inner = '';
+          while (j < end) {
+            if (text[j] === '\\' && j + 1 < end) {
+              inner += text[j + 1];
+              j += 2;
+            } else if (text[j] === quote) break;
+            else {
+              inner += text[j];
+              j++;
+            }
+          }
+          value += inner;
+          has = true;
+          i = j < end ? j + 1 : end;
+          continue;
+        }
+        if (flat && ch === '\\' && i + 1 < end && (text[i + 1] === "'" || text[i + 1] === '"')) {
+          // an escaped quote of the outer shell is a quote of the inner shell: `sh -c "docker \\"login\\" -p x"`
+          const quote = text[i + 1];
+          let j = i + 2;
+          let inner = '';
+          while (j < end) {
+            if (text[j] === '\\' && j + 1 < end && text[j + 1] === quote) {
+              j += 2;
+              break;
+            }
+            if (text[j] === '\\' && j + 1 < end) {
+              inner += text[j + 1];
+              j += 2;
+            } else if (text[j] === quote) {
+              j++;
+              break;
+            } else {
+              inner += text[j];
+              j++;
+            }
+          }
+          value += inner;
+          has = true;
+          i = j;
+          continue;
+        }
+        if (ch === '\\') {
+          if (i + 1 < end) {
+            if (text[i + 1] !== '\n') value += text[i + 1];
+            i += 2;
+          } else {
+            value += '\\';
+            i++;
+          }
+          has = true;
+          continue;
+        }
+        value += ch;
+        i++;
+        has = true;
+      }
+      if (has && value.length > 0) onWord(wordStart, i, value);
+    }
+  };
+  // The program events of a kind, from the lexed shell words of every context: a word that is a program of the kind, and (for the
+  // password kind) a login phrase of adjacent words separated by blanks, so quoted words (`docker 'login'`, `'docker' login`) count too.
+  const programEvents = (kind) => {
+    const events = [];
+    const word = PROGRAM_WORD[kind];
+    const scan = (start, end, flat) => {
+      let prev = null;
+      let prev2 = null;
+      scanContext(start, end, flat, (from, to, value) => {
+        // a word with white space inside it is a quoted string: its own words are scanned from that quote's region; the raw
+        // word is tested too, since a shell escape (C:\\bin\\mysql.exe) removes the separator before the program name
+        if (!WHITE.test(value) && (word.test(value) || word.test(text.slice(from, to)))) events.push(from);
+        if (kind === 'password') {
+          const blank = prev !== null && prev.to <= from && /^[ \t]+$/.test(text.slice(prev.to, from));
+          if (blank && LOGIN_WORD.test(value)) {
+            if (LOGIN_TOOL_WORD.test(prev.value)) events.push(prev.from);
+            else if (REGISTRY_WORD.test(prev.value) && prev2 !== null && prev2.to <= prev.from
+              && /^[ \t]+$/.test(text.slice(prev2.to, prev.from)) && HELM_WORD.test(prev2.value)) events.push(prev2.from);
+          }
+          prev2 = prev;
+          prev = { from, to, value };
+        }
+      });
+    };
+    scan(0, n, false);
+    for (let id = 0; id < regionOpen.length; id++) {
+      const start = regionOpen[id] + 1;
+      const end = regionClose[id] === -1 ? n : regionClose[id];
+      if (start < end) scan(start, end, regionKind[id] <= DQ);
+    }
+    events.sort((a, b) => a - b);
+    return events.filter((at, i) => i === 0 || at !== events[i - 1]);
+  };
 
   return {
     text,
@@ -488,7 +699,7 @@ function lexShell(text) {
     programSeenAt(kind) {
       let programs = programIndexes.get(kind);
       if (programs === undefined) {
-        programs = Array.from(text.matchAll(PROGRAM_EVENTS[kind]), (found) => found.index);
+        programs = programEvents(kind);
         programIndexes.set(kind, programs);
       }
       const seen = [false];
