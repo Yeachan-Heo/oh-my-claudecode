@@ -46,7 +46,7 @@ describe('isToolGroupEnabled', () => {
 });
 
 describe('group names', () => {
-  it('has fourteen opt-in groups, each a category of the registry', () => {
+  it('has sixteen opt-in groups, each a category of the registry', () => {
     // The eleven earlier opt-in groups, plus sandbox, effect, acp, binary and artifact (artifact last).
     expect(OPT_IN_GROUPS).toHaveLength(16);
     expect(OPT_IN_GROUPS).toContain('sandbox');

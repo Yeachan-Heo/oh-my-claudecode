@@ -46,10 +46,54 @@ describe('omc-doctor: the guide command prints one section of the guide file', {
   });
 
   test('every section is printed whole, heading included, with exit code 0 and nothing on stderr', () => {
+    // The host substitutes the plugin variables in the skill's text only, so the printed blocks carry the paths of this script's plugin.
+    const pluginRoot = path.resolve(path.dirname(SCRIPT), '..').split(path.sep).join('/');
     for (const section of sections) {
       const result = run(SCRIPT, 'guide', section.name);
       expect({ name: section.name, status: result.status, stderr: result.stderr }).toEqual({ name: section.name, status: 0, stderr: '' });
-      expect(result.stdout).toBe(section.text + '\n');
+      const printed = section.text.split('${CLAUDE_SKILL_DIR}').join(`${pluginRoot}/skills/omc-doctor`).split('${CLAUDE_PLUGIN_ROOT}').join(pluginRoot);
+      expect(result.stdout).toBe(printed + '\n');
+      expect(result.stdout).not.toContain('${CLAUDE_SKILL_DIR}');
+      expect(result.stdout).not.toContain('${CLAUDE_PLUGIN_ROOT}');
+    }
+  });
+
+  // POSIX only: the blocks run through bash, and on Windows the printed plugin path has forward slashes that the expected path does not.
+  test.skipIf(process.platform === 'win32')('a shell block printed by guide finds the plugin with the host variables unset: its locator sets S, its config line sets C', () => {
+    const base = mkdtempSync(path.join(tmpdir(), 'omc-doctor guide plugin '));
+    try {
+      const root = path.join(base, 'plugin');
+      const skillDir = path.join(root, 'skills', 'omc-doctor');
+      mkdirSync(path.join(root, 'scripts'), { recursive: true });
+      mkdirSync(skillDir, { recursive: true });
+      copyFileSync(SCRIPT, path.join(root, 'scripts', 'omc-doctor.mjs'));
+      copyFileSync(GUIDE_FILE, path.join(root, 'scripts', 'omc-doctor-guide.md'));
+      for (const file of ['locate.sh', 'config-dir.sh']) copyFileSync(path.join(ROOT, 'skills', 'omc-doctor', file), path.join(skillDir, file));
+      const env: NodeJS.ProcessEnv = { ...process.env, HOME: base, CLAUDE_CONFIG_DIR: '' };
+      delete env.CLAUDE_SKILL_DIR;
+      delete env.CLAUDE_PLUGIN_ROOT;
+      delete env.OMC_PLUGIN_ROOT;
+      const firstLine = (name: string) => {
+        const printed = spawnSync(process.execPath, [path.join(root, 'scripts', 'omc-doctor.mjs'), 'guide', name], { encoding: 'utf8', env, timeout: 20_000 });
+        expect({ name, status: printed.status }).toEqual({ name, status: 0 });
+        const block = /```bash\n([\s\S]*?)\n```/.exec(printed.stdout)?.[1] ?? '';
+        return block.split('\n').find((line) => line.startsWith('for H in ')) ?? '';
+      };
+      // fix-stale-cache sources locate.sh (sets S); step-7 and fix-legacy-curl-content source config-dir.sh (sets C).
+      const locator = firstLine('fix-stale-cache');
+      expect(locator).toContain('locate.sh');
+      const found = spawnSync('bash', ['-c', `${locator}\necho "S=$S"`], { encoding: 'utf8', env, cwd: base, timeout: 20_000 });
+      expect({ status: found.status, stderr: found.stderr }).toEqual({ status: 0, stderr: '' });
+      expect(found.stdout).toContain(`S=${path.join(root, 'scripts', 'omc-doctor.mjs')}`);
+      for (const name of ['step-7', 'fix-legacy-curl-content']) {
+        const line = firstLine(name);
+        expect(line).toContain('config-dir.sh');
+        const config = spawnSync('bash', ['-c', `${line}\necho "C=$C"`], { encoding: 'utf8', env, cwd: base, timeout: 20_000 });
+        expect({ name, status: config.status, stderr: config.stderr }).toEqual({ name, status: 0, stderr: '' });
+        expect(config.stdout).toMatch(/^C=.+$/m);
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true });
     }
   });
 

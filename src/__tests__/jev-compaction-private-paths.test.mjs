@@ -557,18 +557,30 @@ describe('a user message that quotes a withheld result in the task of a request'
     expect(all).not.toContain(IDENT);
   }, 20000);
 
-  it('past the quotation limit sends an empty task and the identifier in nothing', async () => {
-    // QUOTE_MAX_CHARS: the bulk result of `cat bulk-0.txt` is withheld alone over it (the empty result of the change of directory adds nothing).
-    const over = [{ ...call('Read', { file_path: '/home/u/vault/bulk-0.txt' }), text: () => 'x'.repeat(501000) }];
+  // The conversation of both cases: the bulk result of `cat bulk-0.txt` is withheld alone, and the user messages quote it (IDENT) or not (PLAIN) and reach the task of a request.
+  const quoteConversation = (text) => handled([...conversation([{ ...call('Read', { file_path: '/home/u/vault/bulk-0.txt' }), text: () => text }]).slice(0, -2),
+    Object.freeze({ role: 'user', text: `The number I meant is ${IDENT}. Go on from there.`, toolUses: [], handle: 'quote' }),
+    Object.freeze({ role: 'user', text: PLAIN, toolUses: [], handle: 'plain' }),
+    ...tail()]);
+
+  it('past the quotation limit no request goes out, so neither the task nor the identifier reaches Jev', async () => {
+    // Beyond the limit every call is held for a copy and nothing is scored, so no request is made at all.
     const s = await host({ score: 1 });
-    const run = await s.compact(handled([...conversation(over).slice(0, -2),
-      Object.freeze({ role: 'user', text: `The number I meant is ${IDENT}. Go on from there.`, toolUses: [], handle: 'quote' }),
-      Object.freeze({ role: 'user', text: PLAIN, toolUses: [], handle: 'plain' }),
-      ...tail()]));
+    const run = await s.compact(quoteConversation('x'.repeat(501000)));
     expect(run.record).toMatchObject({ result: 'jev' });
-    const tasks = s.bodies.map((b) => JSON.parse(b).state?.task).filter(Array.isArray);
-    expect(tasks.length).toBeGreaterThan(0); // a request with the task went out
-    for (const t of tasks) expect(t, JSON.stringify(t)).toEqual([]); // every part counts as quoting one beyond the limit
+    expect(s.bodies).toEqual([]);
+    expect(run.body).not.toContain(IDENT);
+  }, 30000);
+
+  it('below the quotation limit the same messages send the plain part of the task and never the identifier', async () => {
+    // The control of the case above: the same conversation with the bulk result under the limit does send a request, with the plain message in its task.
+    const s = await host({ score: 1 });
+    const run = await s.compact(quoteConversation(`${'x'.repeat(499000)} ${IDENT}`));
+    expect(run.record).toMatchObject({ result: 'jev' });
+    const tasks = s.bodies.map((b) => JSON.parse(b).state?.task).filter((t) => t !== undefined);
+    expect(tasks.length).toBeGreaterThan(0);
+    expect(s.bodies.join('\n')).toContain(PLAIN);
+    expect(s.bodies.join('\n')).not.toContain(IDENT);
     expect(run.body).not.toContain(IDENT);
   }, 30000);
 });
@@ -643,6 +655,39 @@ describe('a chain of calls, each copying what the call before it derived from a 
     const held = new Map([['pending-1', 'a copy of a withheld result'], ['pending-2', '/data/clients']]);
     const found = withheldWithCopies(messages, cfg, { secret: new Map(), held, moves: new Map() }, Date.now() + 60000);
     expect([...found.copyHeld]).toEqual(['pending-1']);
+  });
+});
+
+describe('a copy of a withheld result past the quotation limit', () => {
+  const cfg = { privatePaths: ['/home/u/vault'], notifications: false, blockTraces: false };
+  // A distinctive line of 40 characters, which the Write copies whole: the withheld results hold it, and the copy is held for it.
+  const LINE = 'line-QX7-0c9e3b1a7f2d4e6b8a0c1d3e5f7a9b2c4d6e8f';
+  const writeId = (messages) => messages.flatMap((m) => m.toolUses || []).find((u) => u.tool === 'Write').tool_use_id;
+
+  it.each([
+    // QUOTE_MAX_CHARS of hooks/jev-compaction.mjs, which the module does not export: the withheld text is exactly the length given.
+    ['past the limit', 501000],
+    ['at the limit', 500000],
+    ['just below the limit', 499999],
+  ])('holds a Write that copies a private Read, %s', (_label, length) => {
+    const messages = conversation([
+      { ...call('Read', { file_path: '/home/u/vault/bulk-0.txt' }), text: () => `${'x'.repeat(length - LINE.length - 1)}\n${LINE}` },
+      call('Write', { file_path: '/work/app/copy.txt', content: LINE }),
+    ]);
+    const found = withheldWithCopies(messages, cfg, undefined, Date.now() + 60000);
+    expect(found.copyHeld.has(writeId(messages))).toBe(true);
+  });
+
+  it('holds a Write that copies a line of Bash output past the limit', () => {
+    // Shell output is withheld whole while a private path is set: three results of 200000 characters pass the limit.
+    const messages = conversation([
+      { ...bash('make report'), text: () => `${'b'.repeat(200000)}\n${LINE}` },
+      { ...bash('make logs'), text: () => 'l'.repeat(200000) },
+      { ...bash('make tests'), text: () => 't'.repeat(200000) },
+      call('Write', { file_path: '/work/app/copy.txt', content: LINE }),
+    ]);
+    const found = withheldWithCopies(messages, cfg, undefined, Date.now() + 60000);
+    expect(found.copyHeld.has(writeId(messages))).toBe(true);
   });
 });
 
