@@ -1524,7 +1524,7 @@ Rules change how the PostToolUse hook cuts a tool result before the model reads 
 
 Two files hold rules:
 
-- `<project>/.omc/compress-rules.json` applies only after `omc compress trust`. The trust is the sha256 of the file, so one changed byte needs a new trust. Until then the rules are ignored and the model gets one notice line per session.
+- `<project>/.omc/compress-rules.json` applies only after `omc compress trust`. The project is the nearest directory upward from the working directory that has an `.omc` or `.git` entry, so a call from a subdirectory finds the file of the root. The trust is the sha256 of the file, so one changed byte needs a new trust. Until then the rules are ignored and the model gets one notice line per session (in `on` mode only, not in `shadow`).
 - `~/.config/claude-omc/compress-rules.json` (`$XDG_CONFIG_HOME` is honored) always applies.
 
 User rules come first, and the first matching rule applies to a result. A rule matches a tool and, for Bash, a command regex:

@@ -30,7 +30,7 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
-import { compressToolOutput, compressedMarker, indexOriginal, isCompressedOutput, storeOriginal } from './lib/tool-output-compress.mjs';
+import { COMPRESS_MIN_SAVED_BYTES, COMPRESS_MIN_SAVED_RATIO, compressToolOutput, compressedMarker, indexOriginal, isCompressedOutput, storeOriginal } from './lib/tool-output-compress.mjs';
 import { runCommandFilter } from './lib/command-filters/index.mjs';
 import { applyCompressRules, claimCompressNotice, loadCompressRules, ruleFilePaths } from './lib/compress-rules.mjs';
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
@@ -1264,8 +1264,11 @@ function compressResult(composed, toolName, value, data, mode, stateRoot, rules)
   const session = data.session_id || data.sessionId || 'unknown';
   const before = Buffer.byteLength(shape.text, 'utf8');
   const command = toolName === 'Bash' ? bashCommand(data) : null;
-  const ruled = applyCompressRules(rules, { tool: toolName, command, text: shape.text });
+  let ruled = applyCompressRules(rules, { tool: toolName, command, text: shape.text });
   if (ruled && ruled.passthrough) return;
+  // A rule cut meets the same floor as a filter (1 KiB and 20% saved); a smaller cut leaves the result as it was.
+  if (ruled && (before - Buffer.byteLength(ruled.text, 'utf8') < COMPRESS_MIN_SAVED_BYTES
+    || before - Buffer.byteLength(ruled.text, 'utf8') < before * COMPRESS_MIN_SAVED_RATIO)) ruled = null;
   const filter = toolName === 'Bash' ? runCommandFilter(command, ruled ? ruled.text : shape.text) : null;
   // The generic compressor takes a filtered or rule-cut text as its input; its original is stored below, so it gets no store there.
   const cut = compressToolOutput({
@@ -1360,7 +1363,7 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
       const loaded = loadCompressRules(ruleFilePaths({ projectDir: data.cwd || process.cwd() }));
       rules = loaded.rules;
       const session = data.session_id || data.sessionId || 'unknown';
-      if (loaded.notices.length > 0 && stateRoot && claimCompressNotice(stateRoot, session)) ruleNotice = loaded.notices.join(' ');
+      if (mode === 'on' && loaded.notices.length > 0 && stateRoot && claimCompressNotice(stateRoot, session)) ruleNotice = loaded.notices.join(' ');
     } catch {
       // fail-open: without the rules file the cut runs with the filters and the generic compressor only
     }

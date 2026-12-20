@@ -15,6 +15,8 @@ import { existsSync, mkdirSync, readdirSync, renameSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 
+import { assertNoNestedQuantifier } from './regex-guard.mjs';
+
 const require = createRequire(import.meta.url);
 
 const SCHEMA_VERSION = 1;
@@ -379,6 +381,7 @@ export function fetch(store, sha, { offset = 0, limit = DEFAULT_FETCH_LIMIT, pat
   if (!Number.isInteger(limit) || limit < 1) throw new TypeError('limit must be a positive integer');
   if (!Number.isInteger(contextLines) || contextLines < 0) throw new TypeError('context_lines must be a non-negative integer');
   if (pattern !== null && typeof pattern !== 'string') throw new TypeError('pattern must be a string or null');
+  if (pattern !== null) assertNoNestedQuantifier(pattern);
   const regex = pattern === null ? null : new RegExp(pattern);
   if (!store) return null;
   return run(store, null, (db) => {

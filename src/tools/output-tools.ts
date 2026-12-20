@@ -32,7 +32,7 @@ const outputSearchSchema = {
 };
 
 const outputFetchSchema = {
-  sha: z.string().regex(/^[0-9a-f]{12}$/).describe('The sha of a hit of output_search, or the sha12 named in a compressed result'),
+  sha: z.string().regex(/^(?:output:)?[0-9a-f]{12}$/).describe('The sha of a hit of output_search, the output:<sha> ref of a recall_search hit, or the sha12 named in a compressed result'),
   offset: z.number().int().min(0).optional().describe('Character offset to read from; with pattern, the 0-based line index (default 0)'),
   limit: z.number().int().min(1).max(FETCH_LIMIT_MAX).optional().describe('Characters to return at most (default 3000)'),
   pattern: z.string().min(1).max(200).optional().describe('JavaScript regular expression: return the matching lines instead of a slice'),
@@ -125,7 +125,8 @@ const outputFetchTool = {
   handler: async (args: unknown): Promise<Reply> => {
     const parsed = z.object(outputFetchSchema).safeParse(args ?? {});
     if (!parsed.success) return invalidArguments('output_fetch', parsed.error);
-    const { sha, offset = 0, limit = FETCH_LIMIT_MAX, pattern = null, context_lines: contextLines = 0 } = parsed.data;
+    const { sha: shaRef, offset = 0, limit = FETCH_LIMIT_MAX, pattern = null, context_lines: contextLines = 0 } = parsed.data;
+    const sha = shaRef.replace(/^output:/, '');
     return withOutputIndex((store) => {
       let size = limit;
       let result = fetch(store, sha, { offset, limit: size, pattern, context_lines: contextLines });
