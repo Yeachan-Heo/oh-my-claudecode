@@ -18,24 +18,18 @@ await speakReply(message, process.env);
 `;
 
 /**
- * Reads the last assistant reply aloud while OMC_VOICE=1; the compiled speech
- * modules load only then. The reply goes to a detached process, which makes the
- * speech text (a model call with OMC_VOICE_REWRITE=model) and starts the engine,
- * so the Stop hook returns without waiting for them. Returns true when that
- * process was started.
- *
- * While OMC_VOICE is not 1 the reply is only stored, so `omc voice latest` can
- * read it. The store is synchronous and small; no speech starts.
+ * Reads the last assistant reply aloud. Runs only while OMC_VOICE=1; the
+ * compiled speech modules load only then. The reply goes to a detached process,
+ * which makes the speech text (a model call with OMC_VOICE_REWRITE=model) and
+ * starts the engine, so the Stop hook returns without waiting for them.
+ * Returns true when that process was started.
  */
 export async function speakStopReply(data, env = process.env) {
+  if (env.OMC_VOICE !== '1') return false;
   const message = data?.last_assistant_message;
   if (typeof message !== 'string' || !message.trim()) return false;
   const modulePath = join(__dirname, '..', '..', 'dist', 'voice', 'reply.js');
   if (!existsSync(modulePath)) return false;
-  if (env.OMC_VOICE !== '1') {
-    await storeReply(modulePath, message);
-    return false;
-  }
   let replyPath;
   try {
     const pathsModule = join(__dirname, '..', '..', 'dist', 'utils', 'paths.js');
@@ -64,16 +58,6 @@ export async function speakStopReply(data, env = process.env) {
     // A failing speech engine must not turn the Stop hook into an error.
     console.error(`[voice] speech failed: ${error instanceof Error ? error.message : String(error)}`);
     return false;
-  }
-}
-
-/** Stores the reply as the last reply, for `omc voice latest`. A failure is reported and does not end the hook. */
-async function storeReply(modulePath, message) {
-  try {
-    const { rememberReply } = await import(pathToFileURL(modulePath).href);
-    rememberReply(message);
-  } catch (error) {
-    console.error(`[voice] reply not stored: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
