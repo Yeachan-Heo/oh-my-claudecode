@@ -92,6 +92,29 @@ describe('Sentinel readiness gate', () => {
     expect(result.blockers.some(blocker => blocker.startsWith('[factcheck]'))).toBe(true);
   });
 
+  it('checks claims.cwd against the workspace, not process.cwd', () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'sentinel-gate-ws-'));
+    try {
+      mkdirSync(join(workspace, '.claude'), { recursive: true });
+      writeFileSync(
+        join(workspace, '.claude', 'omc.jsonc'),
+        JSON.stringify({ guards: { factcheck: { enabled: true, mode: 'strict' } } }),
+        'utf-8',
+      );
+
+      // process.cwd() is tempDir (set in beforeEach); claims.cwd matches the workspace.
+      const result = checkSentinelReadiness({
+        workspace,
+        enabled: true,
+        claims: { cwd: workspace },
+      });
+
+      expect(result.blockers.some(blocker => blocker.includes('argv_parity'))).toBe(false);
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
   it('blocks when sentinel stats fail thresholds', () => {
     const logPath = join(tempDir, 'sentinel_stop.jsonl');
     writeJsonl(logPath, [
