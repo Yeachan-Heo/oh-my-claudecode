@@ -15,6 +15,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { quoteForCmd } from "../cli/tmux-utils.js";
+import { killProcessTreeSync } from "../platform/process-utils.js";
 import { childEnv } from "../utils/windows-search.js";
 
 /** Prompt for the model variant. Text from oh-my-pi speech-rewrite.md (MIT). */
@@ -76,13 +77,26 @@ function isFenceClose(line: string, marker: string): boolean {
   return trimmed.length >= marker.length && trimmed === marker[0].repeat(trimmed.length);
 }
 
+function tableCells(line: string): string[] | null {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) return null;
+  const inner = trimmed.replace(/^\|/, "").replace(/\|$/, "");
+  return inner.split("|").map((cell) => cell.trim());
+}
+
 function isTableRow(line: string): boolean {
+  const trimmed = line.trim();
+  return trimmed.length > 1 && trimmed.includes("|");
+}
+
+function isBoundedTableRow(line: string): boolean {
   const trimmed = line.trim();
   return trimmed.length > 1 && trimmed.startsWith("|") && trimmed.endsWith("|");
 }
 
 function isTableSeparator(line: string): boolean {
-  return /^\|[\s:|-]*-[\s:|-]*\|$/.test(line.trim());
+  const cells = tableCells(line);
+  return cells !== null && cells.length > 0 && cells.every((cell) => /^:?-+:?$/.test(cell));
 }
 
 /** Adds the sentence end a line needs before it is joined with the next one. */
@@ -153,7 +167,7 @@ export function toSpeech(text: string, lang: string): string {
       continue;
     }
 
-    if (isTableRow(lines[i])) {
+    if (isTableRow(lines[i]) && (isBoundedTableRow(lines[i]) || (i + 1 < lines.length && isTableSeparator(lines[i + 1])))) {
       let end = i;
       while (end < lines.length && isTableRow(lines[end])) end++;
       const rows = lines.slice(i, end);
@@ -289,23 +303,24 @@ function rewriteWithModel(text: string, env: NodeJS.ProcessEnv, timeoutMs: numbe
       resolve(null);
       return;
     }
+    let stopped = false;
     const stop = (): void => {
-      if (process.platform !== "win32" && child.pid !== undefined) {
-        try {
-          process.kill(-child.pid, "SIGKILL");
-        } catch {
-          // The group has already ended.
-        }
+      if (stopped) return;
+      stopped = true;
+      if (child.pid !== undefined) {
+        killProcessTreeSync(child.pid, "SIGKILL");
       } else {
         child.kill("SIGKILL");
       }
       child.stdout.destroy();
       child.unref();
     };
-    const timer = setTimeout(() => {
+    const abort = (): void => {
+      if (settled) return;
       stop();
       finish(null);
-    }, timeoutMs);
+    };
+    const timer = setTimeout(abort, timeoutMs);
     function finish(value: string | null): void {
       if (settled) return;
       settled = true;
@@ -317,13 +332,12 @@ function rewriteWithModel(text: string, env: NodeJS.ProcessEnv, timeoutMs: numbe
     child.stdout.on("data", (chunk: string) => {
       output += chunk;
       if (output.length > MODEL_OUTPUT_LIMIT) {
-        stop();
-        finish(null);
+        abort();
       }
     });
     child.on("error", () => finish(null));
     child.on("close", (code) => finish(code === 0 ? output.trim() || null : null));
-    child.stdin.on("error", () => finish(null));
+    child.stdin.on("error", abort);
     child.stdin.end(text);
   });
 }

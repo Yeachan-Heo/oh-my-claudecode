@@ -4,6 +4,10 @@ import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { SPEECH_REWRITE_PROMPT, buildClaudeSpawn, speechText, toSpeech } from "../speech-text.js";
 
+// chmod-based failure injection does not restrict UID 0, so that test would
+// assert failure against a deletion that actually succeeds under root.
+const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+
 describe("toSpeech", () => {
   it("turns paths, links, code blocks and list items into spoken sentences", () => {
     expect(
@@ -26,6 +30,14 @@ describe("toSpeech", () => {
 
   it("returns an empty string for a table alone", () => {
     expect(toSpeech("| a | b |\n|---|---|\n| 1 | 2 |", "en")).toBe("");
+  });
+
+  it("describes a table without outer pipes and returns empty for a pure one", () => {
+    expect(toSpeech("Name | Status\n--- | ---\nthing | ok", "en")).toBe("");
+    expect(toSpeech("Results:\nName | Status\n--- | ---\nthing | ok", "en")).toBe(
+      "Results. Table, 1 row.",
+    );
+    expect(toSpeech("Use a | b in the shell", "en")).toBe("Use a | b in the shell.");
   });
 
   it("speaks the label of a Markdown link instead of its target", () => {
@@ -231,7 +243,33 @@ describe("speechText with OMC_VOICE_REWRITE=model", () => {
     expect(out).toBe("Changed c.ts. Code block, 100000 lines.");
   });
 
-  it("returns the reply when the temporary directory cannot be removed", async () => {
+  it("stops the rewrite process when stdin closes early and the reply overflows the pipe", async () => {
+    const pidFile = join(dir, "child-pid");
+    writeFileSync(
+      join(fakeBin, "claude"),
+      `#!/bin/sh\necho $$ > '${pidFile}'\nexec 0<&-\nsleep 30\n`,
+    );
+    chmodSync(join(fakeBin, "claude"), 0o755);
+    const out = await speechText("Changed `src/a/b/c.ts`.\n```\n" + "x\n".repeat(100_000) + "```", "en", {
+      env: modelEnv(),
+      timeoutMs: 10_000,
+    });
+    expect(out).toBe("Changed c.ts. Code block, 100000 lines.");
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    const deadline = Date.now() + 3000;
+    let alive = true;
+    while (alive && Date.now() < deadline) {
+      try {
+        process.kill(pid, 0);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      } catch {
+        alive = false;
+      }
+    }
+    expect(alive).toBe(false);
+  });
+
+  it.skipIf(isRoot)("returns the reply when the temporary directory cannot be removed", async () => {
     // The directory keeps a file and loses write permission, so removing it fails.
     installFakeClaude(`touch keep\npwd > '${join(dir, "cwd")}'\nchmod 500 .\nprintf 'Spoken reply.\\n'`);
     const out = await speechText("Changed `src/a/b/c.ts`.", "en", { env: modelEnv() });
