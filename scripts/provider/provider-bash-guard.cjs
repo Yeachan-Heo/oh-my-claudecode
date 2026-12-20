@@ -802,15 +802,8 @@ function sedExpressionWriteTargets(script) {
       if (!delim || delim === '\\' || delim === '\n' || delim === '\r') { i++; continue; }
       i += 2;
       if (!skipToDelimiter(delim, true) || !skipToDelimiter(delim)) break;
-      const flagsStart = i;
-      while (i < text.length && !space(text[i]) && text[i] !== ';' && text[i] !== '\n' && text[i] !== '\r') i++;
-      const flags = text.slice(flagsStart, i);
-      const wAt = flags.search(/[wW]/);
-      if (wAt >= 0) {
-        const attached = flags.slice(wAt + 1).trim();
-        if (attached) targets.push(attached);
-        else readFilename();
-      }
+      while (i < text.length && !space(text[i]) && text[i] !== ';' && text[i] !== '\n' && text[i] !== '\r' && text[i] !== 'w' && text[i] !== 'W') i++;
+      if (text[i] === 'w' || text[i] === 'W') { i++; readFilename(); } // the filename extends to the end of the command, including spaces
       continue;
     }
     if (cmd === 'y') {
@@ -869,7 +862,50 @@ function sedPathOperands(args) {
 }
 // Convert a Bash command to the text the heuristic scans: quoted whitespace stays in its word, empty quoted spans disappear
 // unless they are the whole word, escaped whitespace stays in its word, and unquoted redirect operators are separated from words.
-function writeCheckText(command) {
+function doubleQuotedText(content, depth) {
+  if (depth >= 8) return protectQuoted(content);
+  let out = '';
+  for (let k = 0; k < content.length; k++) {
+    const c = content[k];
+    if (c === '\\') {
+      const next = content[k + 1];
+      if (next === undefined) { out += protectQuoted('\\'); continue; }
+      if (next === '\n') { k++; continue; }
+      if ('$`"\\'.includes(next)) { out += protectQuoted(next); k++; continue; }
+      out += protectQuoted('\\') + protectQuoted(next); // a backslash before an ordinary character stays literal inside double quotes
+      k++;
+      continue;
+    }
+    if (c === '$' && content[k + 1] === '(') {
+      let level = 0;
+      let quote = null;
+      let j = k + 1;
+      for (; j < content.length; j++) {
+        const d = content[j];
+        if (quote) { if (d === quote) quote = null; continue; }
+        if (d === '\\') { j++; continue; }
+        if (d === "'" || d === '"') { quote = d; continue; }
+        if (d === '(') level++;
+        else if (d === ')') { level--; if (level === 0) break; }
+      }
+      const body = content.slice(k + 2, j < content.length ? j : content.length);
+      out += ` ; ${writeCheckText(body, depth + 1)} ; `;
+      k = j < content.length ? j : content.length - 1;
+      continue;
+    }
+    if (c === '`') {
+      let j = k + 1;
+      for (; j < content.length; j++) { if (content[j] === '\\') { j++; continue; } if (content[j] === '`') break; }
+      const body = content.slice(k + 1, j < content.length ? j : content.length);
+      out += ` ; ${writeCheckText(body, depth + 1)} ; `;
+      k = j < content.length ? j : content.length - 1;
+      continue;
+    }
+    out += protectQuoted(c);
+  }
+  return out;
+}
+function writeCheckText(command, depth = 0) {
   const source = String(command);
   let out = '';
   for (let i = 0; i < source.length; i++) {
@@ -900,8 +936,7 @@ function writeCheckText(command) {
       }
       if (end >= source.length) { out += ch; continue; }
       const content = source.slice(i + 1, end);
-      const value = ch === '"' ? content.replace(/\\(["\\$`])/g, '$1') : content;
-      out += value.length === 0 ? (standaloneEmptyQuote(i, end + 1, source) ? EMPTY_QUOTE : '') : protectQuoted(value);
+      out += content.length === 0 ? (standaloneEmptyQuote(i, end + 1, source) ? EMPTY_QUOTE : '') : ch === '"' ? doubleQuotedText(content, depth) : protectQuoted(content);
       i = end;
       continue;
     }
@@ -999,8 +1034,7 @@ function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
     if (depth < 8 && SHELLS.has(name)) {
       const ci = args.findIndex((x) => /^-[a-z]*c[a-z]*$/.test(x));
       if (ci >= 0) {
-        const flag = args[ci];
-        const script = flag.endsWith('c') ? args[ci + 1] : flag.slice(flag.indexOf('c') + 1);
+        const script = args[ci + 1]; // bundled shell options after c are flags; the command string is the following operand
         if (script) { const nested = bashWritesSupervision(script, config, depth + 1); if (nested) return nested; }
       }
     }

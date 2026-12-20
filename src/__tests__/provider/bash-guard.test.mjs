@@ -612,6 +612,14 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(sp(`sed -i -e 's/false/true/ # > -e' ${target}`).stdout, 'the quoted metacharacter script passes for a permitted target').toBe('');
     expect(deniedRun(sp(`sed -i -e $'s\\x2fa/b/w ${gitConfig}' ${target}`)), 'an ANSI-C quoted sed script decodes to the protected w destination').toBe(true);
     expect(sp(`sed -i -e $'s\\x2fa/b/w ${join(dir, 'ansi-c.txt')}' ${target}`).stdout, 'a permitted ANSI-C quoted sed write passes').toBe('');
+    const spacedGit = join(dir, 'repo space', '.git', 'config');
+    expect(deniedRun(sp(`sed -i -e 's/a/b/w${spacedGit}' ${target}`)), 'an attached sed w flag consumes the full spaced filename').toBe(true);
+    expect(sp(`sed -i -e 's/a/b/w${join(dir, 'repo space', 'out.txt')}' ${target}`).stdout, 'a permitted attached spaced w filename passes').toBe('');
+    expect(deniedRun(sp(`echo "$(cp ${rsyncSource} ${gitConfig})"`)), 'command substitution inside double quotes is inspected').toBe(true);
+    expect(deniedRun(sp(`echo "\`cp ${rsyncSource} ${gitConfig}\`"`)), 'backtick substitution inside double quotes is inspected').toBe(true);
+    expect(sp(`echo "$(cat ${rsyncSource})"`).stdout, 'a permitted command substitution inside double quotes passes').toBe('');
+    expect(deniedRun(sp(`bash -ce 'echo x > ${settings}'`)), 'a shell -c bundle with trailing options uses the following script operand').toBe(true);
+    expect(sp(`bash -ce 'echo x > ${target}'`).stdout, 'a permitted shell -ce redirect passes').toBe('');
     expect(deniedRun(sp(`sed -i'${join(dir, '.git', '*')}' 's/a/b/' ${target}`)), 'a sed in-place backup destination in .git is refused').toBe(true);
     expect(deniedRun(sp(`sed --in-place='${join(dir, '.git', '*')}' 's/a/b/' ${target}`)), 'a long --in-place backup destination in .git is refused').toBe(true);
     expect(sp(`sed -i.bak 's/a/b/' ${target}`).stdout, 'a permitted in-place backup suffix passes').toBe('');
