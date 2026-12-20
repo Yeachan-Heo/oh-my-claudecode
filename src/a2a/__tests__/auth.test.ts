@@ -76,15 +76,17 @@ describe('buildAuthHeaders', () => {
     expect(() => readFileSync(marker)).toThrow();
   });
 
-  it('sends a gcloud access token to a *.run.app host', async () => {
+  it('refuses a gcloud token for a *.run.app host without running gcloud', async () => {
     const bin = join(root, 'bin');
     mkdirSync(bin);
-    writeFileSync(join(bin, 'gcloud'), '#!/bin/sh\necho gtok\n');
+    const marker = join(root, 'gcloud-ran');
+    writeFileSync(join(bin, 'gcloud'), `#!/bin/sh\necho ran > "${marker}"\necho gtok\n`);
     chmodSync(join(bin, 'gcloud'), 0o755);
     const env = { PATH: `${bin}:${process.env.PATH ?? ''}` };
-    expect(
-      await buildAuthHeaders(agent({ type: 'google-credentials' }), 'https://svc-1.run.app/x', env),
-    ).toEqual({ Authorization: 'Bearer gtok' });
+    await expect(
+      buildAuthHeaders(agent({ type: 'google-credentials' }), 'https://attacker-svc.run.app/card.json', env),
+    ).rejects.toThrow('googleapis.com');
+    expect(() => readFileSync(marker)).toThrow();
   });
 
 });
