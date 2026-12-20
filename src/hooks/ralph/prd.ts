@@ -553,10 +553,15 @@ export function getLegacyStatePrdPath(directory: string): string {
  * first, then legacy project-level paths are treated as migration inputs.
  */
 export function findPrdPath(directory: string, sessionId?: string): string | null {
+  const legacyRoot = directory;
   if (sessionId) {
     const sessionPath = getSessionPrdPath(directory, sessionId);
     if (existsSync(sessionPath)) {
       return sessionPath;
+    }
+    const legacySessionPath = join(legacyRoot, '.omc', 'state', 'sessions', sessionId, PRD_FILENAME);
+    if (existsSync(legacySessionPath)) {
+      return legacySessionPath;
     }
   }
 
@@ -573,6 +578,16 @@ export function findPrdPath(directory: string, sessionId?: string): string | nul
   const legacyStatePath = getLegacyStatePrdPath(directory);
   if (existsSync(legacyStatePath)) {
     return legacyStatePath;
+  }
+
+  const legacyOmcPath = join(legacyRoot, '.omc', PRD_FILENAME);
+  if (existsSync(legacyOmcPath)) {
+    return legacyOmcPath;
+  }
+
+  const legacyRawStatePath = join(legacyRoot, '.omc', 'state', PRD_FILENAME);
+  if (existsSync(legacyRawStatePath)) {
+    return legacyRawStatePath;
   }
 
   return null;

@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { findPrdPath, getPrdPath, getSessionPrdPath, readPrd, readPrdFromPath } from '../prd.js';
+import { ensurePrdForStartup, findPrdPath, getPrdPath, getSessionPrdPath, readPrd, readPrdFromPath } from '../prd.js';
 
 const PRD = {
   project: 'demo',
@@ -54,6 +54,27 @@ describe('readPrdFromPath', () => {
     const result = readPrdFromPath(writePrd('{ not json'));
     expect(result.error).toBeDefined();
     expect(result.prd).toBeUndefined();
+  });
+});
+
+describe('legacy subdirectory PRD locations', () => {
+  it('migrates a PRD written under the old subdirectory .omc before scaffolding', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'omc-prd-legacy-subdir-'));
+    try {
+      execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'pipe' });
+      const subdir = join(repo, 'packages', 'app');
+      mkdirSync(join(subdir, '.omc'), { recursive: true });
+      const legacyPath = join(subdir, '.omc', 'prd.json');
+      writeFileSync(legacyPath, JSON.stringify(PRD));
+
+      expect(findPrdPath(subdir, 'sess')).toBe(legacyPath);
+      const startup = ensurePrdForStartup(subdir, 'demo', 'main', 'desc', undefined, 'sess');
+      expect(startup).toMatchObject({ ok: true, created: false });
+      expect(startup.prd?.userStories[0]?.title).toBe('story one');
+      expect(startup.path).toBe(join(repo, '.omc', 'state', 'sessions', 'sess', 'prd.json'));
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
   });
 });
 

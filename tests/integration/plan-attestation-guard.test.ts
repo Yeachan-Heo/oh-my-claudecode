@@ -115,6 +115,15 @@ describe('plan attestation: registry and attest command', () => {
     expect(stored.normalizedSha256).toBe(entry.normalizedSha256);
   });
 
+  it('records attestations from a git subdirectory in the repository-root registry', () => {
+    const fx = makeFixture();
+    const subdir = join(fx.project, 'packages', 'app');
+    mkdirSync(subdir, { recursive: true });
+    const entry = attestPlan(fx.plan, { root: subdir });
+    expect(readRegistry(fx).plans[fx.plan]?.sha256).toBe(entry.sha256);
+    expect(existsSync(join(subdir, '.omc', 'state', 'plan-attest.json'))).toBe(false);
+  });
+
   it('checkbox-only attest accepts a tick and records mode checkbox-only', () => {
     const fx = makeFixture();
     attestPlan(fx.plan, { root: fx.project });

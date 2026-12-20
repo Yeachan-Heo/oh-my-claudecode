@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { atomicWriteFileSync } from '../lib/atomic-write.js';
 import { withFileLockSync } from '../lib/file-lock.js';
-import { resolveOmcPath } from '../lib/worktree-paths.js';
+import { findWorkspaceRoot, getGitTopLevel, getWorktreeRoot, isSensitiveStateLocation, resolveOmcPath } from '../lib/worktree-paths.js';
 
 /**
  * Plan attestation: the registry records the SHA-256 of the plan version a user approved.
@@ -46,8 +46,15 @@ export function normalizePlanCheckboxes(content: string): string {
   return content.replace(/^([ \t]*[-*][ \t]*)\[[xX]\]/gm, '$1[ ]');
 }
 
+function resolveAttestRoot(root: string): string {
+  const workspaceRoot = findWorkspaceRoot(root);
+  if (workspaceRoot && (process.env.OMC_STATE_DIR || !isSensitiveStateLocation(workspaceRoot))) return workspaceRoot;
+  const resolveRoot = process.env.OMC_STATE_DIR ? getGitTopLevel : getWorktreeRoot;
+  return resolveRoot(root) ?? root;
+}
+
 function registryFile(root: string): string {
-  return resolveOmcPath(REGISTRY_PATH, root);
+  return resolveOmcPath(REGISTRY_PATH, resolveAttestRoot(root));
 }
 
 function readRegistry(file: string): PlanAttestationRegistry {
@@ -72,7 +79,7 @@ export function attestPlan(planFile: string, options: AttestPlanOptions = {}): P
   const normalizedSha = sha256Hex(normalizePlanCheckboxes(content));
   mkdirSync(dirname(file), { recursive: true });
   return withFileLockSync(
-    resolveOmcPath(REGISTRY_LOCK_PATH, root),
+    resolveOmcPath(REGISTRY_LOCK_PATH, resolveAttestRoot(root)),
     () => {
       const registry = readRegistry(file);
       const previous = registry.plans[path];
