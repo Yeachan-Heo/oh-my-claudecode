@@ -71,10 +71,8 @@ echo ""
 echo "=== psm review with OMC_PSM_PR_PRECHECK=1 ==="
 
 # 1. The precheck stops the review with exit 3 and no clone or worktree is made.
-set +e
 OMC_PSM_PR_PRECHECK=1 bash "$PSM" review o/r#7 --no-tmux --no-claude > "${TMPDIR_TEST}/out1.txt" 2>&1
 rc=$?
-set -e
 if [[ $rc -eq 3 ]]; then pass "exits 3 on manual_required"; else fail "exits 3 on manual_required" "exit $rc: $(tr '\n' ' ' < "${TMPDIR_TEST}/out1.txt")"; fi
 if grep -q "protected_path:authority_surface" "${TMPDIR_TEST}/out1.txt"; then
     pass "prints the reason code"
@@ -89,10 +87,8 @@ fi
 
 # 2. The precheck cannot run (its script exits 2): the review stops with exit 1 before any clone. psm's own PR fetch still works here.
 : > "$GH_LOG"
-set +e
 PRECHECK_BROKEN=1 OMC_PSM_PR_PRECHECK=1 bash "$PSM" review o/r#7 --no-tmux --no-claude > "${TMPDIR_TEST}/out2.txt" 2>&1
 rc=$?
-set -e
 if [[ $rc -eq 1 ]] && grep -q "PR precheck could not run" "${TMPDIR_TEST}/out2.txt" && ! grep -q "Cloning repository" "${TMPDIR_TEST}/out2.txt"; then
     pass "stops with exit 1 and no clone when the precheck cannot run"
 else
@@ -100,9 +96,7 @@ else
 fi
 
 # 3. Acknowledged: the review goes on past the precheck (it then stops on the clone, which this test does not provide).
-set +e
 OMC_PSM_PR_PRECHECK=1 OMC_PSM_REVIEW_ACK=1 bash "$PSM" review o/r#7 --no-tmux --no-claude > "${TMPDIR_TEST}/out3.txt" 2>&1
-set -e
 if grep -q "reviewing anyway" "${TMPDIR_TEST}/out3.txt"; then
     pass "OMC_PSM_REVIEW_ACK=1 goes past the stop with a warning"
 else
