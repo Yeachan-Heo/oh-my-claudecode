@@ -133,16 +133,20 @@ describe('owner-goals export: owner prompts', () => {
     expect(summary).toMatchObject({ owner_prompts: 0, excluded_agent_written: 1 });
   });
 
-  it('writes new-owner-prompts.md with the prompts from the given local minute on, when --since is set', () => {
+  it('writes new-owner-prompts.md with only the prompts from the given local minute on, when --since is set', () => {
     writeTranscript('main', fixtureTurns());
-    const since = new Date(NOW - 24 * 60 * MINUTE);
+    // Between the prompt typed 250 minutes ago and the one typed 120 minutes ago.
+    const since = new Date(NOW - 180 * MINUTE);
     const pad = (value: number): string => String(value).padStart(2, '0');
     const minute = `${since.getFullYear()}-${pad(since.getMonth() + 1)}-${pad(since.getDate())} ${pad(since.getHours())}:${pad(since.getMinutes())}`;
 
     const summary = JSON.parse(runExport(['--days', '31', '--since', minute]).stdout) as Record<string, unknown>;
 
-    expect(summary).toMatchObject({ owner_prompts: 2, new_prompts: 2 });
-    expect(readFileSync(join(out, 'new-owner-prompts.md'), 'utf-8').match(/^## /gm)).toHaveLength(2);
+    expect(summary).toMatchObject({ owner_prompts: 2, new_prompts: 1 });
+    const fresh = readFileSync(join(out, 'new-owner-prompts.md'), 'utf-8');
+    expect(fresh.match(/^## /gm)).toHaveLength(1);
+    expect(fresh).toContain('Please fix the login bug');
+    expect(fresh).not.toContain('rewrite the login parser');
   });
 
   it('reads Codex interactive sessions and skips non-interactive ones', () => {
@@ -210,8 +214,23 @@ describe('owner-goals export: owner prompts', () => {
     });
 
     const exclude = readFileSync(join(root, 'repo', '.git', 'info', 'exclude'), 'utf-8');
-    expect(exclude).toContain('/.omc/');
+    expect(exclude).toContain('/.omc/owner-goals/');
     expect(existsSync(join(repoOut, 'owner-prompts.md'))).toBe(true);
+  });
+
+  it('excludes only the output folder when it sits inside a tracked directory', () => {
+    execFileSync('git', ['init', '-q', join(root, 'repo')]);
+    writeTranscript('main', fixtureTurns());
+    const repoOut = join(root, 'repo', 'docs', 'owner');
+
+    execFileSync(process.execPath, [EXPORT, '--out', repoOut, '--days', '31'], {
+      encoding: 'utf-8',
+      env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: claudeDir },
+    });
+
+    const exclude = readFileSync(join(root, 'repo', '.git', 'info', 'exclude'), 'utf-8');
+    expect(exclude).toContain('/docs/owner/');
+    expect(exclude).not.toMatch(/^\/docs\/$/m);
   });
 
   it('refuses --start without --end and an unknown --since format', () => {

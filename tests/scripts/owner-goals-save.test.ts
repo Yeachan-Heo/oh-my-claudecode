@@ -124,6 +124,15 @@ describe('owner-goals save-goals: quote coverage', () => {
     expect(existsSync(storeFile())).toBe(false);
   });
 
+  it('refuses a quote shorter than 12 characters, such as a single letter', () => {
+    const goals = writeGoals('goals.json', {
+      asks: [{ text: 'Too short', quotes: [{ text: 'a', at: '2026-12-10 08:00' }] }],
+    });
+
+    expect(runSave(['--goals', goals, '--prompts', prompts], true).status).toBe(1);
+    expect(existsSync(storeFile())).toBe(false);
+  });
+
   it('refuses a quote longer than 240 characters', () => {
     const goals = writeGoals('goals.json', {
       asks: [{ text: 'Too long', quotes: [{ text: 'x'.repeat(241), at: '2026-12-10 08:00' }] }],
