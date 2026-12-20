@@ -110,12 +110,17 @@ describe("synthesizeToFile", () => {
   });
 
   it("ends an engine that runs past 60 seconds and rejects", async () => {
-    fakeEngine(dir, "hang-wav", "exec sleep 30");
+    const started = join(dir, "started");
+    fakeEngine(dir, "hang-wav", `touch ${started}; exec sleep 30`);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       const pending = synthesizeToFile("hi", join(dir, "d.wav"), {
         env: { ...process.env, OMC_VOICE_TTS_WAV_CMD: "hang-wav {text_path} {audio_path}" },
       });
+      pending.catch(() => {}); // handled below; keeps a failed start from becoming an unhandled rejection
+      // The engine must really be running before the clock moves, so the timeout ends the template's own process.
+      for (let i = 0; i < 2000 && !existsSync(started); i++) await new Promise((resolve) => setImmediate(resolve));
+      expect(existsSync(started)).toBe(true);
       vi.advanceTimersByTime(60_000);
       await expect(pending).rejects.toThrow(/time limit of 60000 ms/);
     } finally {
