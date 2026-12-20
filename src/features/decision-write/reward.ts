@@ -253,8 +253,9 @@ export async function readHumanRewards(cwd: string, planId?: string): Promise<Hu
 }
 
 /**
- * Why `reward apply` is refused, or null. An agent cannot record a reward: a Claude Code child session is an agent process,
- * and a stdin that is not a terminal is a pipe or a script. The user runs apply in a terminal.
+ * Why `reward apply` is refused, or null. An agent is refused on the usual routes: a Claude Code child session is an agent
+ * process, and a stdin that is not a terminal is a pipe or a script. The user runs apply in a terminal. The PreToolUse
+ * guard in pre-tool-enforcer.mjs refuses the Bash and file-write routes it can see; it does not stop every possible script.
  */
 export function applyRefusal(env: NodeJS.ProcessEnv, stdinIsTTY: boolean): string | null {
   if (env.CLAUDE_CODE_CHILD_SESSION) return 'CLAUDE_CODE_CHILD_SESSION is set (an agent process); run apply in a terminal yourself.';

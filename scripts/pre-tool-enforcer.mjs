@@ -3580,11 +3580,15 @@ function evaluateConsentLogGuard(toolName, data, directory) {
   } catch { return null; }
 }
 
-// The human reward record (omc ultragoal reward apply) is written by the user, from a terminal, never by an agent. A Bash
-// command that runs `omc ultragoal reward apply`, and a write tool call on a decisions.jsonl of an ultragoal directory
-// (.omc/ultragoal/ or .omc/ultragoal/plans/<id>/), are denied. The write target is resolved as the kernel reaches it.
+// The human reward record (omc ultragoal reward apply) is written by the user, from a terminal, never by an agent. Denied:
+// a write tool call on a decisions.jsonl of an ultragoal directory (.omc/ultragoal/ or .omc/ultragoal/plans/<id>/), with
+// the target resolved as the kernel reaches it; a Bash command that names `reward apply` next to `ultragoal`, whatever
+// options sit between them; and a Bash command that names decisions.jsonl next to a write (redirect, tee, sed -i, cp, mv,
+// dd, install, truncate, ln, or an interpreter's open, writeFile or appendFile). This covers the usual routes. A script that
+// builds the path at run time is not seen.
 const REWARD_DECISIONS_FILE = /[\\/]\.omc[\\/]ultragoal[\\/](?:plans[\\/][^\\/]+[\\/])?decisions\.jsonl$/;
-const REWARD_APPLY_COMMAND = /\bomc\s+ultragoal\s+reward\s+apply\b/;
+const REWARD_APPLY_COMMAND = /\bultragoal\b[\s\S]*\breward\s+apply\b/;
+const REWARD_BASH_WRITE = /(?:^|[^<&\d])>>?|\btee\b|\bsed\b[^|;&\n]*\s-i|\b(?:cp|mv|dd|install|truncate|ln)\b|\bopen\s*\(|\b(?:writeFile|appendFile)\b/;
 function evaluateRewardRecordGuard(toolName, data, directory) {
   try {
     let hit = false;
@@ -3594,7 +3598,7 @@ function evaluateRewardRecordGuard(toolName, data, directory) {
       hit = resolved !== null && REWARD_DECISIONS_FILE.test(resolved);
     } else if (toolName === 'Bash') {
       const command = (data.tool_input ?? data.toolInput)?.command;
-      hit = typeof command === 'string' && REWARD_APPLY_COMMAND.test(command);
+      hit = typeof command === 'string' && (REWARD_APPLY_COMMAND.test(command) || (command.includes('decisions.jsonl') && REWARD_BASH_WRITE.test(command)));
     }
     if (!hit) return null;
     return {
@@ -3685,7 +3689,7 @@ async function main() {
       return;
     }
 
-    // Human reward (omc ultragoal reward apply): an agent cannot record it; the user runs it in a terminal.
+    // Human reward (omc ultragoal reward apply): refused to an agent on the usual routes; the user runs it in a terminal.
     const rewardRecordDeny = evaluateRewardRecordGuard(toolName, data, directory);
     if (rewardRecordDeny) {
       rewardRecordDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('reward-record-guard', rewardRecordDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
