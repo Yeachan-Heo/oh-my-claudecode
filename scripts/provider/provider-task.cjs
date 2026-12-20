@@ -179,14 +179,14 @@ async function listTeamStates(z) {
   try { return { root, entries: readdirSync(root) }; } catch (err) { return err && err.code === 'ENOENT' ? { root, entries: [] } : { unknown: true }; }
 }
 // Free team name: the pattern of resolveAvailableTeamName of src/cli/commands/team.ts over the team state directory;
-// the first free candidate: the base slug, then the base with -2..-99 appended.
-// Mirrors src/cli/commands/team.ts
+// the first free candidate: the base slug, then the base with -2..-99 appended; null when the listing is unknown (no name
+// can be proven free, so the caller starts nothing). Mirrors src/cli/commands/team.ts
 async function freeTeamName(text, cwd) {
   const base = slugifyTask(text);
+  const states = await listTeamStates({ cwd });
+  if (states.unknown) return null;
   const taken = new Set();
-  let entries = [];
-  try { entries = readdirSync(await teamStateDir(cwd)); } catch { entries = []; }
-  for (const name of entries) if (/^[a-z0-9][a-z0-9-]*$/.test(name)) taken.add(name);
+  for (const name of states.entries) if (/^[a-z0-9][a-z0-9-]*$/.test(name)) taken.add(name);
   if (!taken.has(base)) return base;
   for (let s = 2; s <= 99; s++) {
     const ending = `-${s}`;
@@ -232,13 +232,14 @@ const wrongTeamTarget = async (z) => {
   if (other.unknown) return `the team states of this task cannot be listed; the recorded name ${z.team} does not prove this task's ownership`;
   return `the state of this task is ${other.names[0]}; the recorded name ${z.team} does not prove this task's ownership`;
 };
-// A state of this task under another name than the recorded one, for a record that still carries the predicted name
-// whose own state does not prove this task's ownership (`own` is not true): { root, names } when one is there, null when
-// none is (or the record does not fall in that case), with every such name in `names` and the state root in `root`,
+// A state of this task under another name than the recorded one, for a record whose own state does not prove this task's
+// ownership (`own` is not true): { root, names } when one is there, null when none is (or the record has no task text),
+// with every such name in `names` and the state root in `root`,
 // { unknown: true } when the names cannot be listed - the
 // absence of a suffixed state is not proven, so no caller may read it as none (listTeamStates).
 async function suffixedTeamState(z, own) {
-  if (own === true || typeof z.text !== 'string' || z.team !== slugifyTask(z.text)) return null;
+  // A recorded name that already carries a suffix is checked too: its own state may be absent while another suffixed state of this task stands.
+  if (own === true || typeof z.text !== 'string') return null;
   const states = await listTeamStates(z);
   if (states.unknown) return { unknown: true };
   const re = taskTeamPattern(z.id);
@@ -577,6 +578,7 @@ async function startCommand(rest) {
   // The team field is the real team name: start derives it with slugifyTask and a numeric suffix over the team state directory, and _start
   // confirms it from that directory after the start (poll OMC_PROVIDER_TASK_POLL_MS, 2000 ms by default).
   const team = await freeTeamName(fullText, o.cwd);
+  if (!team) fail(EXIT.FAILURE, `start: the team states under ${o.cwd} cannot be listed, so no free team name can be proven; nothing started`);
   const startIso = new Date().toISOString();
   changeTask(id, env, (d) => ({ ...d, id, team, start: startIso, cwd: o.cwd, brief: o.brief, text: fullText, max_tool_calls: maxToolCalls, ...(o.model ? { model: String(o.model) } : {}) }));
   // Detached process: the internal `_start` runs provider-team, confirms the team name and after provider-team ends records start_exit_code and start_error.
@@ -1349,9 +1351,13 @@ async function teamStateGone(z) {
   let root;
   try { root = await teamRootOf(z); } catch { return false; }
   try { statSync(join(root, z.team)); return false; } catch (err) { if (!(err && err.code === 'ENOENT')) return false; }
-  // The recorded name is gone, but that proves the removal only while the names under the state root can be listed: a
-  // late team may hold a suffixed name of this task, and a failed listing cannot rule it out (an unknown is never a removal).
-  return !(await listTeamStates(z)).unknown;
+  // The recorded name is gone, but that proves the removal only while the names under the state root can be listed and
+  // none of them is a suffixed state of this task: a late team may hold such a name, and a failed listing cannot rule it
+  // out (an unknown is never a removal).
+  const states = await listTeamStates(z);
+  if (states.unknown) return false;
+  const re = taskTeamPattern(z.id);
+  return !states.entries.some((w) => re.test(w));
 }
 // Removal of one team. A shutdown whose team state is gone afterwards stamps the task file `cleaned`; anything else
 // (preserved worktrees, unconfirmed panes, a failed cleanup, a zero exit with the state still there) leaves the record
