@@ -178,7 +178,6 @@ export function lintWiki(root: string, config: WikiConfig = DEFAULT_WIKI_CONFIG)
 
 /** low-utility: a page the owner's feedback or the recall outcomes attenuated. It is kept out of automatic recall. */
 function detectUtilityIssues(root: string, issues: WikiLintIssue[]): void {
-  if (!utilityEnabled()) return;
   for (const [id, effect] of utilityEffects(root)) {
     if (!effect.attenuated || !id.startsWith('wiki:')) continue;
     issues.push({
