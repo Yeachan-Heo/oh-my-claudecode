@@ -26,8 +26,10 @@ trust:
 2. **Ledgers and trails**: under OMC's state root — the verification ledger
    (`state/verification-ledger.tsv`, by default the checkout's `.omc/state/`;
    `OMC_STATE_DIR` or a parent `.omc-workspace` moves the root) and every
-   `state/decision-trail-*.tsv` file
-   (what was decided and why); enumerate the glob before reconstructing.
+   decision trail in the project-scoped
+   `<OMC root>/<project scope>/state/decision-trail-*.tsv` plus the legacy
+   `<OMC root>/state/decision-trail-*.tsv` location when present
+   (what was decided and why); enumerate both globs before reconstructing.
 3. **The transcript tail**: the last N messages of this session — what was
    said, what was promised.
 4. **The shared record**: the repo's standing rules (AGENTS.md/CLAUDE.md)
