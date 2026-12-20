@@ -111,18 +111,43 @@ const TRACKED_GH_SCRIPT = [
   "  fs.renameSync(tmp, pidFile);",
   "}",
   "const child = spawn('gh', ghArgs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });",
-  "if (typeof child.pid === 'number') {",
-  "  publish(child.pid, null);",
-  "  const start = startIdentity(child.pid);",
-  "  if (start !== null) publish(child.pid, start);",
-  "}",
   "let timedOut = false;",
-  "const timer = setTimeout(() => { timedOut = true; try { child.kill('SIGKILL'); } catch {} }, timeoutMs);",
+  "let publishFailed = false;",
+  "let timer = null;",
+  "function fail(err) {",
+  "  publishFailed = true;",
+  "  process.stderr.write(String(err && err.message ? err.message : err));",
+  "  if (timer !== null) clearTimeout(timer);",
+  "  try { child.kill('SIGKILL'); } catch {}",
+  "}",
+  "if (typeof child.pid === 'number') {",
+  "  try {",
+  "    publish(child.pid, null);",
+  "    const start = startIdentity(child.pid);",
+  "    if (start !== null) publish(child.pid, start);",
+  "  } catch (err) { fail(err); }",
+  "}",
+  "if (!publishFailed) {",
+  "  timer = setTimeout(() => { timedOut = true; try { child.kill('SIGKILL'); } catch {} }, timeoutMs);",
+  "}",
   "child.stdout.on('data', (chunk) => process.stdout.write(chunk));",
   "child.stderr.on('data', (chunk) => process.stderr.write(chunk));",
-  "child.on('error', (err) => { clearTimeout(timer); process.stderr.write(String(err.message)); process.exitCode = 1; });",
-  "child.on('close', (code) => { clearTimeout(timer); process.exitCode = timedOut ? 1 : (typeof code === 'number' ? code : 1); });",
+  "child.on('error', (err) => { fail(err); });",
+  "child.on('close', (code) => { if (timer !== null) clearTimeout(timer); process.exitCode = (publishFailed || timedOut) ? 1 : (typeof code === 'number' ? code : 1); });",
 ].join('\n');
+
+function isProcessLive(pid: number): boolean {
+  if (!isProcessAlive(pid)) return false;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const closeParen = stat.lastIndexOf(')');
+    const state = closeParen >= 0 ? stat.charAt(closeParen + 2) : '';
+    if (state === 'Z' || state === 'X') return false;
+  } catch {
+    // /proc unavailable (or non-Linux) -- signal 0 result stands.
+  }
+  return true;
+}
 
 /** After the Windows wrapper exits, terminate and wait for its actual gh child if it is still alive. */
 function drainTrackedChild(pidFile: string): void {
@@ -137,7 +162,7 @@ function drainTrackedChild(pidFile: string): void {
   } catch {
     return;
   }
-  if (pid === null || pid === process.pid || !isProcessAlive(pid)) return;
+  if (pid === null || pid === process.pid || !isProcessLive(pid)) return;
   if (start !== null) {
     const current = getProcessStartIdentitySync(pid);
     if (current !== null && current !== start) return;
@@ -148,7 +173,7 @@ function drainTrackedChild(pidFile: string): void {
     return;
   }
   const deadline = Date.now() + 5000;
-  while (isProcessAlive(pid) && Date.now() < deadline) {
+  while (isProcessLive(pid) && Date.now() < deadline) {
     const until = Date.now() + 10;
     while (Date.now() < until) { /* wait for termination */ }
   }

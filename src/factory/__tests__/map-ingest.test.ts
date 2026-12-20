@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { spawn } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -76,6 +77,99 @@ describe('defaultGhRunner tracking', () => {
       const recorded = JSON.parse(readFileSync(pidFile, 'utf8')) as { pid: number };
       expect(recorded.pid).toBe(Number(readFileSync(childPidFile, 'utf8').trim()));
     } finally {
+      Object.defineProperty(process, 'platform', originalPlatform);
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+      if (oldPidFile === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
+      else process.env.OMC_FLEET_GH_PID_FILE = oldPidFile;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('drains the actual gh child when the Windows wrapper is terminated', async () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const root = mkdtempSync(join(tmpdir(), 'gh-tracked-win-kill-'));
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const childPidFile = join(root, 'gh-child.pid');
+    const wrapperPidFile = join(root, 'gh-wrapper.pid');
+    const marker = join(root, 'gh-ran');
+    const script = join(bin, 'gh');
+    writeFileSync(script, [
+      '#!/usr/bin/env node',
+      "const fs = require('fs');",
+      `fs.writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid));`,
+      `fs.writeFileSync(${JSON.stringify(wrapperPidFile)}, String(process.ppid));`,
+      `setTimeout(() => { fs.writeFileSync(${JSON.stringify(marker)}, 'ran'); process.exit(0); }, 30000);`,
+    ].join('\n'));
+    chmodSync(script, 0o755);
+    const pidFile = join(root, 'gh.pid');
+    const oldPath = process.env.PATH;
+    const oldPidFile = process.env.OMC_FLEET_GH_PID_FILE;
+    process.env.PATH = `${bin}:${oldPath ?? ''}`;
+    process.env.OMC_FLEET_GH_PID_FILE = pidFile;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+    const killer = spawn(process.execPath, [
+      '-e',
+      [
+        "const fs = require('fs');",
+        'const pidFile = process.argv[1];',
+        'const deadline = Date.now() + 5000;',
+        'const timer = setInterval(() => {',
+        '  try {',
+        "    const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());",
+        '    if (Number.isInteger(pid) && pid > 0) {',
+        "      process.kill(pid, 'SIGKILL');",
+        '      clearInterval(timer);',
+        '      process.exit(0);',
+        '    }',
+        '  } catch {}',
+        '  if (Date.now() > deadline) { clearInterval(timer); process.exit(1); }',
+        '}, 10);',
+      ].join('\n'),
+      wrapperPidFile,
+    ], { stdio: 'ignore' });
+    let childPid: number | null = null;
+    try {
+      const started = Date.now();
+      const result = defaultGhRunner(['--version'], { timeoutMs: 5000 });
+      expect(Date.now() - started).toBeLessThan(5000);
+      expect(result.status).not.toBe(0);
+      childPid = Number(readFileSync(childPidFile, 'utf8').trim());
+      const wrapperPid = Number(readFileSync(wrapperPidFile, 'utf8').trim());
+      const isRunning = (pid: number): boolean => {
+        if (!isProcessAlive(pid)) return false;
+        try {
+          const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+          const closeParen = stat.lastIndexOf(')');
+          const state = closeParen >= 0 ? stat.charAt(closeParen + 2) : '';
+          return state !== 'Z' && state !== 'X';
+        } catch {
+          return true;
+        }
+      };
+      expect(isRunning(wrapperPid)).toBe(false);
+      expect(isRunning(childPid)).toBe(false);
+      expect(existsSync(marker)).toBe(false);
+      const killerCode = await new Promise<number | null>((resolve) => {
+        if (killer.exitCode !== null) resolve(killer.exitCode);
+        else killer.once('exit', (code) => resolve(code));
+      });
+      expect(killerCode).toBe(0);
+
+      writeFileSync(script, '#!/bin/sh\nprintf retried\n');
+      chmodSync(script, 0o755);
+      const retry = defaultGhRunner(['--version'], { timeoutMs: 2000 });
+      expect(retry).toMatchObject({ status: 0, stdout: 'retried' });
+    } finally {
+      if (childPid !== null) {
+        try { process.kill(childPid, 'SIGKILL'); } catch { /* already gone */ }
+      }
+      if (killer.exitCode === null) killer.kill('SIGKILL');
+      await new Promise<void>((resolve) => {
+        if (killer.exitCode !== null) resolve();
+        else killer.once('exit', () => resolve());
+      });
       Object.defineProperty(process, 'platform', originalPlatform);
       if (oldPath === undefined) delete process.env.PATH;
       else process.env.PATH = oldPath;
