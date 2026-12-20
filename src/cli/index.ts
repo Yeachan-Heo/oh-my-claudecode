@@ -56,6 +56,7 @@ import { crashListCommand, crashReportCommand, crashShowCommand, printCrashRepor
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { runTmpCommand, type TmpAction } from './commands/tmp.js';
+import { advisorCommand } from './commands/advisor.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { publicCheckCommand } from './commands/public-check.js';
 import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
@@ -2144,6 +2145,7 @@ if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
 program.addCommand(factoryCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
+program.addCommand(advisorCommand());
 
 /**
  * Returns the fully-configured commander program.
