@@ -51,6 +51,9 @@ function caps(env) {
 const credentialPatterns = (env = process.env) => guardConfig(env).fileCredentials;
 // Same pattern without case: Windows and macOS file systems open `.CLAUDE.JSON` as `.claude.json`.
 const caseless = (re) => (re.flags.includes('i') ? re : new RegExp(re.source, `${re.flags}i`));
+// On Windows the native realpath expands 8.3 short-name aliases (ENVPRO~1.LOC) to the long on-disk name; the JS realpath
+// resolves symlinks but keeps the short spelling, so sensitive-name checks would miss the long name.
+const realpathFor = (platform) => (platform === 'win32' && typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync);
 // Components refused under the worktree (like the file guard); key files: .env and variants (.env, .env.name),
 // certificates and PEM keys (*.pem), OpenSSH keys (id_rsa and id_rsa.name).
 const FORBIDDEN_COMPONENTS = new Set(['.git', '.claude', '.omc']);
@@ -62,14 +65,15 @@ const MARKER_RESERVE = 64;
 // which must lie under realpath(the base directory); the components .git/.claude/.omc under the base are refused.
 // Fail-closed: a path that cannot be resolved, is inaccessible or is outside the base is a refusal. Returns { real } or
 // { refusal: reason }.
-function verifyPath(raw, base, { realpathFn = realpathSync, env = process.env, platform = process.platform } = {}) {
+function verifyPath(raw, base, { realpathFn, env = process.env, platform = process.platform } = {}) {
   const pathApi = platform === 'win32' ? win32Path : posixPath;
+  const resolveReal = realpathFn || realpathFor(platform);
   if (credentialPatterns(env).some((re) => caseless(re).test(raw))) return { refusal: 'credential pattern (login of the host, copies of the session settings, provider key and profile files)' };
   const absolute = pathApi.isAbsolute(raw) ? raw : pathApi.join(base, raw);
   let real;
-  try { real = realpathFn(absolute); } catch { return { refusal: 'inaccessible (missing file, permissions or a broken symlink)' }; }
+  try { real = resolveReal(absolute); } catch { return { refusal: 'inaccessible (missing file, permissions or a broken symlink)' }; }
   let baseReal;
-  try { baseReal = realpathFn(base); } catch { return { refusal: 'base directory inaccessible' }; }
+  try { baseReal = resolveReal(base); } catch { return { refusal: 'base directory inaccessible' }; }
   // Containment is separator- and case-aware the way the platform names paths (native Windows realpath returns backslashes).
   if (!pathWithin(real, baseReal, platform)) return { refusal: `outside the worktree (${base})` };
   const rel = pathApi.relative(baseReal, real);
@@ -247,7 +251,7 @@ function buildInput({ env, question, planSection, context, token }) {
   // Base of the paths: the worktree of the team worker (OMC_TEAM_WORKTREE_PATH) or OMC_PROVIDER_FILE_ROOT, like the base of the file guard.
   const base = env.OMC_TEAM_WORKTREE_PATH || env.OMC_PROVIDER_FILE_ROOT || '';
   let baseReal = null;
-  try { baseReal = base ? realpathSync(base) : null; } catch { baseReal = null; }
+  try { baseReal = base ? realpathFor(process.platform)(base) : null; } catch { baseReal = null; }
   // Named files (the FILES field): paths separated by a space or a comma; verified before any read (fail-closed).
   const names = String(fields.FILES ?? '').split(/[,\s]+/).filter(Boolean);
   const named = [];

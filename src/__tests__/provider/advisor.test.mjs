@@ -867,4 +867,26 @@ describe('provider advisor verifyPath path handling', () => {
     const plain = verify('notes.txt::$DATA');
     check(plain.real && !plain.refusal, js(plain));
   });
+  it('(P5) Windows 8.3 short-name aliases are resolved through native realpath before key-name checks', () => {
+    const fsLib = require('node:fs');
+    const base = 'C:\\Users\\worker\\worktree';
+    const win = (...parts) => win32Path.join(...parts);
+    const paths = new Map([
+      [base.toLowerCase(), base],
+      [win(base, 'ENVPRO~1.LOC').toLowerCase(), win(base, '.env.production.local')],
+    ]);
+    const fakeNative = (p) => {
+      const hit = paths.get(String(p).toLowerCase());
+      if (hit === undefined) throw new Error(`unexpected realpath input: ${p}`);
+      return hit;
+    };
+    const originalNative = fsLib.realpathSync.native;
+    fsLib.realpathSync.native = fakeNative;
+    try {
+      const r = inputLib.verifyPath('ENVPRO~1.LOC', base, { env: {}, platform: 'win32' });
+      check(r.refusal && r.refusal.includes('key file'), js(r));
+    } finally {
+      fsLib.realpathSync.native = originalNative;
+    }
+  });
 });
