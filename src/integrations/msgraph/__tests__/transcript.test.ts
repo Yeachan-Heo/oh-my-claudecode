@@ -162,7 +162,7 @@ describe('transcript job', () => {
     });
     expect(await handleTranscriptNotification({ id: 'n-9', resource: RESOURCE }, { ...deps, emit, retryDelaysMs: [0] })).toBe('delivered');
     expect(emit).toHaveBeenCalledTimes(2);
-    expect(graph.transcriptContent).toHaveBeenCalledTimes(2);
+    expect(graph.transcriptContent).toHaveBeenCalledTimes(1);
     expect(jobs()['n-9']?.state).toBe('delivered');
   });
 
