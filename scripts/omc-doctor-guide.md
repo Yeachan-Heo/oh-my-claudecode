@@ -144,19 +144,21 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const [configDir, file] = process.argv.slice(2);
-const defaultCompanion = path.resolve(configDir, 'CLAUDE-omc.md');
+let configDirReal = path.resolve(configDir);
+try { configDirReal = fs.realpathSync(configDir); } catch {}
+const defaultCompanion = path.resolve(configDirReal, 'CLAUDE-omc.md');
 const stripCode = (text) => {
   const lines = text.replace(/\r\n|\r/g, '\n').split('\n');
   const kept = [];
   let fence = null;
   for (const line of lines) {
     if (fence) {
-      const close = line.match(/^[ \t]*(`+|~+)[ \t]*$/);
+      const close = line.match(/^ {0,3}(`+|~+) *$/);
       if (close && close[1][0] === fence[0] && close[1].length >= fence.length) fence = null;
       continue;
     }
-    const open = line.match(/^[ \t]*(`{3,}|~{3,})/);
-    if (open) { fence = open[1]; continue; }
+    const open = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (open && (open[1][0] != '`' || !line.slice(open[0].length).includes('`'))) { fence = open[1]; continue; }
     kept.push(line);
   }
   return kept.join('\n').replace(/(`+)[\s\S]*?\1/g, '');
@@ -164,8 +166,10 @@ const stripCode = (text) => {
 const resolveImport = (baseDir, target) => target.startsWith('~')
   ? path.join(process.env.HOME || os.homedir(), target.slice(1))
   : path.resolve(baseDir, target);
-const queue = [{ file: path.resolve(file), baseDir: path.resolve(configDir), depth: 0 }];
+const queue = [{ file: path.resolve(file), depth: 0 }];
 const seen = new Set();
+let rootReal = path.resolve(file);
+try { rootReal = fs.realpathSync(file); } catch {}
 while (queue.length) {
   const item = queue.shift();
   let real = item.file;
@@ -177,11 +181,13 @@ while (queue.length) {
     if (!fs.statSync(item.file).isFile()) continue;
     text = fs.readFileSync(item.file, 'utf8');
   } catch { continue; }
+  const baseDir = path.dirname(real);
+  if (real != rootReal && path.resolve(item.file) != defaultCompanion && /<!--\s*OMC:(?:START|END|VERSION)\b/i.test(text)) process.exit(1);
   const prose = stripCode(text);
   for (const raw of prose.match(/\S+/g) || []) {
     const token = raw.replace(/^[([{]+/, '').replace(/[()[\]{}.,;:!?'"?]+$/, '');
     if (!/CLAUDE-.*\.md$/i.test(token)) continue;
-    if ((token === 'CLAUDE-omc.md' || token === '@CLAUDE-omc.md') && path.resolve(item.baseDir, 'CLAUDE-omc.md') === defaultCompanion) continue;
+    if ((token === 'CLAUDE-omc.md' || token === '@CLAUDE-omc.md') && path.resolve(baseDir, 'CLAUDE-omc.md') === defaultCompanion) continue;
     process.exit(1);
   }
   if (item.depth >= 4) continue;
@@ -192,12 +198,11 @@ while (queue.length) {
     if (!target) continue;
     const base = target.split(/[\\/]/).pop();
     if (/^CLAUDE-.*\.md$/i.test(base)) {
-      if (target === 'CLAUDE-omc.md' && path.resolve(item.baseDir, target) === defaultCompanion) continue;
+      if (target === 'CLAUDE-omc.md' && path.resolve(baseDir, target) === defaultCompanion) continue;
       process.exit(1);
     }
     if (!/\.(?:md|markdown|txt)$/i.test(target)) continue;
-    const targetPath = resolveImport(item.baseDir, target);
-    queue.push({ file: targetPath, baseDir: path.dirname(targetPath), depth: item.depth + 1 });
+    queue.push({ file: resolveImport(baseDir, target), depth: item.depth + 1 });
   }
 }
 NODE

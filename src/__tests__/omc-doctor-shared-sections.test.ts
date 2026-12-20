@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'vitest';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -641,6 +641,22 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '```\n@CLAUDE-custom.md\n````\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '    ```\n\n@CLAUDE-custom.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // An imported document carrying a managed OMC block is refused unless it is the direct companion.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '@omc.md\n');
+        writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        rmSync(path.join(configDir, 'omc.md'));
+        // Nested imports resolve from the real file's directory, including symlinks.
+        if (posix) {
+          writeFileSync(path.join(configDir, 'CLAUDE.md'), '@personal.md\n');
+          mkdirSync(path.join(dir, 'shared'), { recursive: true });
+          writeFileSync(path.join(dir, 'shared', 'personal.md'), '@CLAUDE-omc.md\n');
+          symlinkSync(path.join(dir, 'shared', 'personal.md'), path.join(configDir, 'personal.md'));
+          expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+          rmSync(path.join(configDir, 'personal.md'));
+        }
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
         // Prose that merely mentions a companion file name in a code span or at the end of a sentence is not an import.
