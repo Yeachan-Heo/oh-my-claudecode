@@ -10,10 +10,13 @@
 //
 // Exit codes: 0 success, 1 runtime failure (connection, timeout, CDP error), 2 usage error.
 
-import { writeFileSync } from 'node:fs';
+import { closeSync, openSync, writeFileSync, writeSync } from 'node:fs';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
-const USAGE = `usage: node cdp-break.mjs --port PORT [--host 127.0.0.1] [--timeout SEC]
+const MAX_VALUE_CHARS = 2048;
+// Local variables whose names look like credentials are printed as <redacted> unless --show-secrets.
+const SECRET_NAME = /token|secret|passw|cookie|authorization|key/i;
+const USAGE = `usage: node cdp-break.mjs --port PORT [--host 127.0.0.1] [--timeout SEC] [--show-secrets] [--allow-side-effects]
   (--break URL_REGEX:LINE [--eval EXPR ...] | --heap-snapshot FILE | --cpu-profile MS FILE)`;
 
 function usageError(message) {
@@ -26,7 +29,10 @@ if (Number(process.versions.node.split('.')[0]) < 22) {
 }
 
 function parseArgs(argv) {
-  const opts = { host: '127.0.0.1', port: null, timeout: 30, breakSpec: null, evals: [], heapFile: null, cpuMs: null, cpuFile: null };
+  const opts = {
+    host: '127.0.0.1', port: null, timeout: 30, breakSpec: null, evals: [], heapFile: null, cpuMs: null, cpuFile: null,
+    showSecrets: false, allowSideEffects: false,
+  };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const next = () => {
@@ -39,6 +45,8 @@ function parseArgs(argv) {
       case '--timeout': opts.timeout = Number(next()); break;
       case '--break': opts.breakSpec = next(); break;
       case '--eval': opts.evals.push(next()); break;
+      case '--show-secrets': opts.showSecrets = true; break;
+      case '--allow-side-effects': opts.allowSideEffects = true; break;
       case '--heap-snapshot': opts.heapFile = next(); break;
       case '--cpu-profile':
         opts.cpuMs = Number(next());
@@ -82,7 +90,7 @@ function fail(message) {
 function withTimeout(promise, ms, label) {
   let timer;
   const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${label} timed out after ${opts.timeout}s`)), ms);
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms / 1000}s`)), ms);
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
@@ -124,7 +132,8 @@ class Cdp {
   send(method, params = {}) {
     const id = this.nextId++;
     this.ws.send(JSON.stringify({ id, method, params }));
-    return new Promise((resolve, reject) => this.pending.set(id, { resolve, reject, method }));
+    const reply = new Promise((resolve, reject) => this.pending.set(id, { resolve, reject, method }));
+    return withTimeout(reply, opts.timeout * 1000, method);
   }
 
   on(method, handler) {
@@ -147,17 +156,22 @@ function openSocket(url) {
 
 function describeValue(remote) {
   if (remote === undefined || remote === null) return null;
-  if ('value' in remote) return remote.value;
-  return remote.description ?? remote.type ?? null;
+  const value = 'value' in remote ? remote.value : (remote.description ?? remote.type ?? null);
+  if (typeof value !== 'string' || value.length <= MAX_VALUE_CHARS) return value;
+  return `${value.slice(0, MAX_VALUE_CHARS)}...[truncated, ${value.length} chars]`;
 }
 
+// Reads every scope of the top frame except the global one. Inner scopes come first, so an inner
+// variable hides an outer one with the same name.
 async function readLocals(cdp, frame) {
-  const scope = frame.scopeChain.find((s) => s.type === 'local');
-  if (!scope) return {};
-  const { result } = await cdp.send('Runtime.getProperties', { objectId: scope.object.objectId, ownProperties: true });
   const locals = {};
-  for (const prop of result) {
-    if (prop.value) locals[prop.name] = describeValue(prop.value);
+  for (const scope of frame.scopeChain) {
+    if (scope.type === 'global') continue;
+    const { result } = await cdp.send('Runtime.getProperties', { objectId: scope.object.objectId, ownProperties: true });
+    for (const prop of result) {
+      if (!prop.value || Object.hasOwn(locals, prop.name)) continue;
+      locals[prop.name] = !opts.showSecrets && SECRET_NAME.test(prop.name) ? '<redacted>' : describeValue(prop.value);
+    }
   }
   return locals;
 }
@@ -170,6 +184,7 @@ async function evaluateAll(cdp, frame, expressions) {
       expression,
       returnByValue: true,
       silent: true,
+      throwOnSideEffect: !opts.allowSideEffects,
     });
     if (exceptionDetails) {
       values.push({ error: exceptionDetails.exception?.description ?? exceptionDetails.text });
@@ -220,12 +235,20 @@ async function runBreak(cdp, spec, expressions, timeoutMs) {
   return output;
 }
 
-async function runHeapSnapshot(cdp, file, timeoutMs) {
-  const chunks = [];
-  cdp.on('HeapProfiler.addHeapSnapshotChunk', ({ chunk }) => chunks.push(chunk));
-  await withTimeout(cdp.send('HeapProfiler.takeHeapSnapshot', { reportProgress: false }), timeoutMs, 'heap snapshot');
-  writeFileSync(file, chunks.join(''));
-  return { file, bytes: chunks.reduce((total, chunk) => total + chunk.length, 0) };
+// Each chunk goes to the file as it arrives, so the snapshot is never held in memory as one string.
+async function runHeapSnapshot(cdp, file) {
+  const fd = openSync(file, 'w');
+  let bytes = 0;
+  try {
+    cdp.on('HeapProfiler.addHeapSnapshotChunk', ({ chunk }) => {
+      writeSync(fd, chunk);
+      bytes += Buffer.byteLength(chunk);
+    });
+    await cdp.send('HeapProfiler.takeHeapSnapshot', { reportProgress: false });
+  } finally {
+    closeSync(fd);
+  }
+  return { file, bytes };
 }
 
 async function runCpuProfile(cdp, ms, file) {
@@ -246,7 +269,7 @@ async function main() {
       return await runBreak(cdp, breakTarget, opts.evals, timeoutMs);
     }
     if (opts.heapFile !== null) {
-      return await runHeapSnapshot(cdp, opts.heapFile, timeoutMs);
+      return await runHeapSnapshot(cdp, opts.heapFile);
     }
     return await runCpuProfile(cdp, opts.cpuMs, opts.cpuFile);
   } finally {
@@ -254,8 +277,11 @@ async function main() {
   }
 }
 
+// --timeout bounds each request and the whole run; a CPU profile also waits for its own MS.
+const runDeadlineMs = opts.timeout * 1000 + (opts.cpuMs ?? 0);
+
 try {
-  const output = await main();
+  const output = await withTimeout(main(), runDeadlineMs, 'cdp-break run');
   process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
 } catch (error) {
   fail(error instanceof Error ? error.message : String(error));
