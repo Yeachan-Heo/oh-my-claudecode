@@ -4,7 +4,7 @@
  */
 import { PassThrough } from 'node:stream';
 import { expect } from 'vitest';
-import { runAcpAgent } from '../../protocol.js';
+import { type AcpAgentIo, runAcpAgent } from '../../protocol.js';
 
 export type Message = Record<string, any>;
 
@@ -18,9 +18,9 @@ export class AgentHarness {
   private nextId = 100;
   private readonly handlers = new Map<string, (params: any) => unknown>();
 
-  constructor(env: NodeJS.ProcessEnv = {}) {
+  constructor(env: NodeJS.ProcessEnv = {}, settings: Pick<AcpAgentIo, 'profile' | 'graph'> = {}) {
     this.output.on('data', (chunk: Buffer) => this.onChunk(chunk));
-    this.done = runAcpAgent({ input: this.input, output: this.output, env });
+    this.done = runAcpAgent({ input: this.input, output: this.output, env, ...settings });
     this.done.catch(() => undefined);
   }
 
@@ -98,6 +98,10 @@ export interface QueryControl {
   interruptCalls: number;
   /** Permission modes the agent set with setPermissionMode(). */
   modes: string[];
+  /** Model ids the agent set with setModel(). */
+  models: string[];
+  /** Thinking budgets the agent set with setMaxThinkingTokens(); null restores the SDK default. */
+  thinking: Array<number | null>;
   /** Resolves when interrupt() is called. */
   readonly interrupted: Promise<void>;
   /** Calls the canUseTool the agent registered, as the SDK does for a tool that needs a decision. */
@@ -122,6 +126,8 @@ export function makeQuery(params: { prompt: AsyncIterable<Message>; options: Mes
     options: params.options,
     interruptCalls: 0,
     modes: [],
+    models: [],
+    thinking: [],
     interrupted,
     canUseTool: async (toolName, input, toolUseID) => {
       const canUseTool = params.options.canUseTool as (
@@ -146,6 +152,12 @@ export function makeQuery(params: { prompt: AsyncIterable<Message>; options: Mes
     setPermissionMode: async (mode: string) => {
       control.modes.push(mode);
     },
+    setModel: async (model?: string) => {
+      control.models.push(model ?? '');
+    },
+    setMaxThinkingTokens: async (tokens: number | null) => {
+      control.thinking.push(tokens);
+    },
   });
 }
 
@@ -155,6 +167,11 @@ export function assistantText(sessionId: string, text: string): Message {
 
 export function resultMessage(sessionId: string, subtype: 'success' | 'error_during_execution' | 'error_max_turns' = 'success'): Message {
   return { type: 'result', subtype, session_id: sessionId, is_error: subtype !== 'success', result: '' };
+}
+
+/** The SDK's system/init message: it lists the slash commands the session offers. */
+export function systemInit(sessionId: string, slashCommands: string[]): Message {
+  return { type: 'system', subtype: 'init', session_id: sessionId, slash_commands: slashCommands };
 }
 
 export function expectNoError(response: Message): void {

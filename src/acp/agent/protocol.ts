@@ -10,10 +10,13 @@ import type { McpServerConfig, PermissionMode } from '@anthropic-ai/claude-agent
 import { readTranscript } from '../../../scripts/lib/transcript-reader.mjs';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
+import type { GraphDescriptor } from '../../graph/types.js';
 import { ACP_PROTOCOL_VERSION } from './config.js';
 import { type AgentEvent, AgentSession, type PermissionRequest } from './engine.js';
+import { runGraphPrompt } from './graph.js';
 import { historyUpdates } from './history.js';
-import { type AgentSessionRecord, findAgentSession, saveAgentSession } from './sessions.js';
+import type { SessionProfile } from './profile.js';
+import { type AgentSessionRecord, findAgentSession, listAgentSessions, saveAgentSession } from './sessions.js';
 import { AcpError, JsonRpcError, JsonRpcPeer, maxMessageBytes } from '../jsonrpc.js';
 
 /** Modes an editor can pick (session/set_mode), mapped to the SDK permission modes. */
@@ -23,6 +26,10 @@ export interface AcpAgentIo {
   input: Readable;
   output: Writable;
   env?: NodeJS.ProcessEnv;
+  /** Model, permission mode and role of every session (`omc acp agent --profile`). */
+  profile?: SessionProfile;
+  /** Graph mode (`omc acp agent --graph`): each prompt runs this graph once, with the prompt as its goal. */
+  graph?: GraphDescriptor;
 }
 
 /** The code JsonRpcPeer reports when its input ends. That is a normal stop, not an error. */
@@ -35,7 +42,7 @@ const CLOSED = 'ACP_CLOSED';
 export function runAcpAgent(io: AcpAgentIo): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const limit = maxMessageBytes(io.env ?? process.env);
-    const server = new AcpAgentServer(io.input, io.output, limit, (error) => {
+    const server = new AcpAgentServer(io.input, io.output, limit, { profile: io.profile, graph: io.graph }, (error) => {
       server.closeSessions();
       if (error.code === CLOSED) resolve();
       else reject(error);
@@ -43,17 +50,36 @@ export function runAcpAgent(io: AcpAgentIo): Promise<void> {
   });
 }
 
-/** A session running in this process: its conversation and its saved record. */
+/** The Claude session a saved record continues: resumed, or forked into a new session. */
+interface Conversation {
+  resume: string;
+  forkSession?: boolean;
+}
+
+/** A session running in this process: its conversation, its saved record and its remembered answers. */
 interface LiveSession {
-  session: AgentSession;
+  /** The Claude conversation. Absent in graph mode, where each prompt runs the graph instead. */
+  session: AgentSession | undefined;
   record: AgentSessionRecord;
+  /** allow_always and reject_always answers for this thread, per tool name. */
+  remembered: Map<string, boolean>;
 }
 
 class AcpAgentServer {
   private readonly peer: JsonRpcPeer;
   private readonly sessions = new Map<string, LiveSession>();
+  private readonly settings: { profile?: SessionProfile; graph?: GraphDescriptor };
+  /** Set by initialize: the editor reads files (fs/read_text_file), so sessions get editor_read. */
+  private readsFiles = false;
 
-  constructor(input: Readable, output: Writable, limit: number, onFatal: (error: AcpError) => void) {
+  constructor(
+    input: Readable,
+    output: Writable,
+    limit: number,
+    settings: { profile?: SessionProfile; graph?: GraphDescriptor },
+    onFatal: (error: AcpError) => void,
+  ) {
+    this.settings = settings;
     this.peer = new JsonRpcPeer(
       input,
       output,
@@ -68,21 +94,33 @@ class AcpAgentServer {
 
   /** Ends every conversation: their prompt input closes, so the SDK finishes its turns and exits. */
   closeSessions(): void {
-    for (const { session } of this.sessions.values()) session.close();
+    for (const { session } of this.sessions.values()) session?.close();
   }
 
   private async dispatch(method: string, params: unknown): Promise<unknown> {
     switch (method) {
       case 'initialize':
-        return this.initialize();
+        return this.initialize(params);
       case 'session/new':
         return this.newSession(params);
       case 'session/load':
         return this.loadSession(params);
+      case 'session/resume':
+        return this.resumeSession(params);
+      case 'session/fork':
+        return this.forkSession(params);
+      case 'session/close':
+        return this.closeSession(params);
+      case 'session/list':
+        return this.listSessions(params);
       case 'session/prompt':
         return this.prompt(params);
       case 'session/set_mode':
         return this.setMode(params);
+      case 'session/set_model':
+        return this.setModel(params);
+      case 'session/set_config_option':
+        return this.setConfigOption(params);
       default:
         throw new JsonRpcError(-32601, `method not found: ${method}`);
     }
@@ -92,14 +130,18 @@ class AcpAgentServer {
     if (method !== 'session/cancel') return;
     const sessionId = recordOf(params).sessionId;
     if (typeof sessionId === 'string') {
-      this.sessions.get(sessionId)?.session.cancel().catch((error: unknown) => console.error(`session/cancel failed: ${String(error)}`));
+      this.sessions.get(sessionId)?.session?.cancel().catch((error: unknown) => console.error(`session/cancel failed: ${String(error)}`));
     }
   }
 
-  private initialize(): unknown {
+  private initialize(params: unknown): unknown {
+    this.readsFiles = recordOf(recordOf(recordOf(params).clientCapabilities).fs).readTextFile === true;
     return {
       protocolVersion: ACP_PROTOCOL_VERSION,
-      agentCapabilities: { loadSession: true },
+      agentCapabilities: {
+        loadSession: true,
+        sessionCapabilities: { list: {}, fork: {}, resume: {}, close: {} },
+      },
       authMethods: [],
     };
   }
@@ -118,44 +160,117 @@ class AcpAgentServer {
    * transcript is replayed as session/update; the turns are not run again.
    */
   private async loadSession(params: unknown): Promise<unknown> {
-    const sessionId = requireString(params, 'sessionId');
-    const cwd = absoluteCwd(params);
-    const mcpServers = toSdkMcpServers(recordOf(params).mcpServers);
-    const record = findAgentSession(cwd, sessionId);
-    if (record?.sdkSessionId === undefined) throw new JsonRpcError(-32602, `unknown session: ${sessionId}`);
-    if (record.cwd !== cwd) throw new JsonRpcError(-32602, 'the session was saved for another working directory');
-    this.sessions.get(sessionId)?.session.close();
-    this.start(record, mcpServers, record.sdkSessionId);
+    const { record, resume, mcpServers } = this.savedSession(params);
+    this.reopen(record, mcpServers, resume);
     // Claude Code writes each transcript to projects/<encoded working directory>/<session id>.jsonl.
-    const transcript = join(getClaudeConfigDir(), 'projects', encodeProjectPath(cwd), `${record.sdkSessionId}.jsonl`);
+    const transcript = join(getClaudeConfigDir(), 'projects', encodeProjectPath(record.cwd), `${resume}.jsonl`);
     if (existsSync(transcript)) {
       const { entries } = await readTranscript(transcript);
-      for (const update of historyUpdates(entries)) this.peer.notify('session/update', { sessionId, update });
+      for (const update of historyUpdates(entries)) this.peer.notify('session/update', { sessionId: record.id, update });
     }
     return {};
   }
 
-  /** Starts the conversation of a session and keeps its record current with the Claude session id. */
-  private start(record: AgentSessionRecord, mcpServers: Record<string, McpServerConfig>, resume?: string): void {
-    const session = new AgentSession({
-      cwd: record.cwd,
-      mcpServers,
-      ...(resume !== undefined ? { resume } : {}),
-      onSessionId: (sdkSessionId) => {
-        record.sdkSessionId = sdkSessionId;
-        record.updatedAt = new Date().toISOString();
-        saveAgentSession(record);
-      },
-    });
-    this.sessions.set(record.id, { session, record });
+  /** session/resume: continues the saved Claude session like session/load, without replaying its transcript. */
+  private resumeSession(params: unknown): unknown {
+    const { record, resume, mcpServers } = this.savedSession(params);
+    this.reopen(record, mcpServers, resume);
+    return {};
+  }
+
+  /** session/fork: a new session that starts from the saved Claude session and leaves the original as it is. */
+  private forkSession(params: unknown): unknown {
+    const { record: source, resume, mcpServers } = this.savedSession(params);
+    const now = new Date().toISOString();
+    const record: AgentSessionRecord = { id: randomUUID(), cwd: source.cwd, createdAt: now, updatedAt: now };
+    this.start(record, mcpServers, { resume, forkSession: true });
+    return { sessionId: record.id };
+  }
+
+  /** session/close: cancels a running turn and ends the live session. The saved record stays, so it can be loaded again. */
+  private async closeSession(params: unknown): Promise<unknown> {
+    const sessionId = requireString(params, 'sessionId');
+    const { session } = this.sessionFor(sessionId);
+    this.sessions.delete(sessionId);
+    await session?.cancel();
+    session?.close();
+    return {};
+  }
+
+  /** session/list: the sessions saved for a working directory, most recently updated first. */
+  private listSessions(params: unknown): unknown {
+    const cwd = absoluteCwd(params);
+    const sessions = listAgentSessions(cwd).map((record) => ({ sessionId: record.id, cwd: record.cwd, updatedAt: record.updatedAt }));
+    return { sessions };
+  }
+
+  /** The saved record a session/load, session/resume or session/fork refers to; its Claude session id is required. */
+  private savedSession(params: unknown): { record: AgentSessionRecord; resume: string; mcpServers: Record<string, McpServerConfig> } {
+    const sessionId = requireString(params, 'sessionId');
+    const cwd = absoluteCwd(params);
+    const mcpServers = toSdkMcpServers(recordOf(params).mcpServers);
+    const record = findAgentSession(cwd, sessionId);
+    const resume = record?.sdkSessionId;
+    if (record === undefined || resume === undefined) throw new JsonRpcError(-32602, `unknown session: ${sessionId}`);
+    if (record.cwd !== cwd) throw new JsonRpcError(-32602, 'the session was saved for another working directory');
+    return { record, resume, mcpServers };
+  }
+
+  /** Replaces a live session with a new conversation that continues the saved Claude session. */
+  private reopen(record: AgentSessionRecord, mcpServers: Record<string, McpServerConfig>, resume: string): void {
+    this.sessions.get(record.id)?.session?.close();
+    this.start(record, mcpServers, { resume });
+  }
+
+  /**
+   * Starts the conversation of a session and keeps its record current with the Claude session id. In graph mode a
+   * session has no conversation: each prompt runs the graph.
+   */
+  private start(record: AgentSessionRecord, mcpServers: Record<string, McpServerConfig>, conversation?: Conversation): void {
+    const session =
+      this.settings.graph !== undefined
+        ? undefined
+        : new AgentSession({
+            cwd: record.cwd,
+            mcpServers,
+            ...(conversation ?? {}),
+            ...(this.settings.profile === undefined ? {} : { profile: this.settings.profile }),
+            ...(this.readsFiles ? { readEditorFile: (path: string) => this.readEditorFile(record.id, path) } : {}),
+            onSessionId: (sdkSessionId) => {
+              record.sdkSessionId = sdkSessionId;
+              record.updatedAt = new Date().toISOString();
+              saveAgentSession(record);
+            },
+            onCommands: (names) =>
+              this.peer.notify('session/update', {
+                sessionId: record.id,
+                update: { sessionUpdate: 'available_commands_update', availableCommands: commandsOf(names) },
+              }),
+          });
+    this.sessions.set(record.id, { session, record, remembered: new Map() });
     saveAgentSession(record);
+  }
+
+  /**
+   * Graph mode: the prompt is the goal of one run of the graph, and the response is the output the run recorded for its
+   * last node. A failed run is an error of the prompt.
+   */
+  private async graphPrompt(record: AgentSessionRecord, text: string): Promise<unknown> {
+    const graph = this.settings.graph;
+    if (graph === undefined) throw new JsonRpcError(-32603, 'no graph is configured');
+    const response = await runGraphPrompt({ graph, cwd: record.cwd, prompt: text });
+    if (response !== '') {
+      this.peer.notify('session/update', { sessionId: record.id, update: eventUpdate({ type: 'text', text: response }) });
+    }
+    return { stopReason: 'end_turn' };
   }
 
   private async prompt(params: unknown): Promise<unknown> {
     const sessionId = requireString(params, 'sessionId');
-    const { session } = this.sessionFor(sessionId);
+    const live = this.sessionFor(sessionId);
     const text = promptText(recordOf(params).prompt);
-    const stopReason = await session.prompt(text, {
+    if (live.session === undefined) return this.graphPrompt(live.record, text);
+    const stopReason = await live.session.prompt(text, {
       onEvent: (event) => this.peer.notify('session/update', { sessionId, update: eventUpdate(event) }),
       onPermission: (request) => this.requestPermission(sessionId, request),
     });
@@ -167,12 +282,47 @@ class AcpAgentServer {
     const modeId = requireString(params, 'modeId');
     const mode = MODES.find((candidate) => candidate === modeId);
     if (mode === undefined) throw new JsonRpcError(-32602, `unknown mode: ${modeId}`);
-    await this.sessionFor(sessionId).session.setMode(mode);
+    await this.agentOf(sessionId).setMode(mode);
     return {};
   }
 
-  /** Asks the editor (session/request_permission). Anything but allow_once, or no answer, denies the tool. */
+  /** session/set_model: the model for the following turns (the id the SDK accepts, for example a model alias). */
+  private async setModel(params: unknown): Promise<unknown> {
+    const sessionId = requireString(params, 'sessionId');
+    const modelId = requireString(params, 'modelId');
+    await this.agentOf(sessionId).setModel(modelId);
+    return {};
+  }
+
+  /**
+   * session/set_config_option: `model` selects the model, `thinking` sets the thinking budget in tokens
+   * (a positive integer, or `default` for the SDK default).
+   */
+  private async setConfigOption(params: unknown): Promise<unknown> {
+    const sessionId = requireString(params, 'sessionId');
+    const configId = requireString(params, 'configId');
+    const value = requireString(params, 'value');
+    const session = this.agentOf(sessionId);
+    switch (configId) {
+      case 'model':
+        await session.setModel(value);
+        return {};
+      case 'thinking':
+        await session.setThinkingTokens(thinkingTokens(value));
+        return {};
+      default:
+        throw new JsonRpcError(-32602, `unknown config option: ${configId}`);
+    }
+  }
+
+  /**
+   * Asks the editor (session/request_permission). allow_always and reject_always are kept for the rest
+   * of the thread. A cancelled request, no answer or a closed connection denies the tool.
+   */
   private async requestPermission(sessionId: string, request: PermissionRequest): Promise<boolean> {
+    const live = this.sessions.get(sessionId);
+    const remembered = live?.remembered.get(request.toolName);
+    if (remembered !== undefined) return remembered;
     try {
       const response = await this.peer.request('session/request_permission', {
         sessionId,
@@ -180,13 +330,27 @@ class AcpAgentServer {
         options: [
           { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
           { optionId: 'reject_once', name: 'Reject once', kind: 'reject_once' },
+          { optionId: 'allow_always', name: 'Always allow', kind: 'allow_always' },
+          { optionId: 'reject_always', name: 'Always reject', kind: 'reject_always' },
         ],
       });
       const outcome = recordOf(recordOf(response).outcome);
-      return outcome.outcome === 'selected' && outcome.optionId === 'allow_once';
+      if (outcome.outcome !== 'selected') return false;
+      const allowed = outcome.optionId === 'allow_once' || outcome.optionId === 'allow_always';
+      if (outcome.optionId === 'allow_always' || outcome.optionId === 'reject_always') {
+        live?.remembered.set(request.toolName, allowed);
+      }
+      return allowed;
     } catch {
       return false;
     }
+  }
+
+  /** The text of a file as the editor has it (fs/read_text_file, unsaved changes included). */
+  private async readEditorFile(sessionId: string, path: string): Promise<string> {
+    const content = recordOf(await this.peer.request('fs/read_text_file', { sessionId, path })).content;
+    if (typeof content !== 'string') throw new Error(`the editor returned no text for ${path}`);
+    return content;
   }
 
   private sessionFor(sessionId: string): LiveSession {
@@ -194,6 +358,22 @@ class AcpAgentServer {
     if (!live) throw new JsonRpcError(-32602, `unknown session: ${sessionId}`);
     return live;
   }
+
+  /** The Claude conversation of a session. Graph mode has none, so it has no model or mode to set. */
+  private agentOf(sessionId: string): AgentSession {
+    const session = this.sessionFor(sessionId).session;
+    if (session === undefined) {
+      throw new JsonRpcError(-32601, 'this session runs a graph (omc acp agent --graph) and has no model or mode to set');
+    }
+    return session;
+  }
+}
+
+/** The thinking budget an editor sends: `default` for the SDK default, otherwise a positive token count. */
+function thinkingTokens(value: string): number | null {
+  if (value === 'default') return null;
+  if (!/^[1-9]\d*$/.test(value)) throw new JsonRpcError(-32602, 'thinking must be default or a positive token count');
+  return Number(value);
 }
 
 function recordOf(value: unknown): Record<string, unknown> {
@@ -221,6 +401,35 @@ function promptText(prompt: unknown): string {
     .join('\n');
   if (text === '') throw new JsonRpcError(-32602, 'prompt must contain a text block');
   return text;
+}
+
+/**
+ * Claude Code commands that open a terminal screen (a picker, a settings dialog or a login flow). An
+ * editor cannot show that screen, so these commands are not offered to it.
+ */
+const TERMINAL_COMMANDS: ReadonlySet<string> = new Set([
+  'agents',
+  'bug',
+  'config',
+  'doctor',
+  'help',
+  'hooks',
+  'ide',
+  'login',
+  'logout',
+  'mcp',
+  'memory',
+  'model',
+  'permissions',
+  'resume',
+  'terminal-setup',
+  'theme',
+  'vim',
+]);
+
+/** The commands an editor can offer, in the ACP available_commands shape. */
+function commandsOf(names: readonly string[]): Array<{ name: string; description: string }> {
+  return names.filter((name) => !TERMINAL_COMMANDS.has(name)).map((name) => ({ name, description: '' }));
 }
 
 /** ACP session/update payload for one engine event. */

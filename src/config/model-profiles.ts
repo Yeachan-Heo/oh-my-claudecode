@@ -1,4 +1,24 @@
-import type { ModelProfileConfig, PluginConfig } from "../shared/types.js";
+import type { ModelProfileConfig, PluginConfig, ProfilePermissionMode } from "../shared/types.js";
+
+/** The permission modes a profile may set (ProfilePermissionMode). */
+export const PROFILE_PERMISSION_MODES: readonly ProfilePermissionMode[] = ["default", "acceptEdits", "plan", "dontAsk"];
+
+/**
+ * Checks the fields that a profile sets for an ACP session (permissionMode, role). Throws, naming the profile, when a
+ * value is not allowed. Profiles without these fields pass.
+ */
+export function validateModelProfiles(profiles: Record<string, ModelProfileConfig> | undefined): void {
+  for (const [name, profile] of Object.entries(profiles ?? {})) {
+    if (profile.permissionMode !== undefined && !PROFILE_PERMISSION_MODES.includes(profile.permissionMode)) {
+      throw new Error(
+        `modelProfiles.${name}.permissionMode must be one of ${PROFILE_PERMISSION_MODES.join(", ")} (got ${JSON.stringify(profile.permissionMode)})`,
+      );
+    }
+    if (profile.role !== undefined && (typeof profile.role !== "string" || profile.role.trim() === "")) {
+      throw new Error(`modelProfiles.${name}.role must be a non-empty agent name`);
+    }
+  }
+}
 
 /**
  * Name of the model profile to apply. OMC_MODEL_PROFILE wins over
