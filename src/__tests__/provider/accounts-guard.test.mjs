@@ -181,6 +181,54 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
     expect(refused.filter((c) => !denied(bash(c)))).toEqual([]);
   });
 
+  it('reads env options the way env does: an option with a value takes the next word, in a cluster or as a unique long prefix', () => {
+    const yes = ['env -iu FOO printenv', 'env -iC /tmp printenv', 'env -a x printenv', 'env --argv0 x printenv', 'env --unse FOO printenv', 'env --chd /tmp printenv'];
+    expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
+    const no = ['env -iu FOO make build', 'env --argv0 x node -v'];
+    expect(no.filter((c) => denied(bash(c)))).toEqual([]);
+  });
+
+  it('reads a quoted assignment as one word, so a value with a space does not make its second word the command word', () => {
+    const yes = ['env "A=x y" printenv', "env 'A=1 b' printenv", 'A="x y" printenv', 'A="x y" env'];
+    expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
+    const no = ['A="x y" make build', 'env "A=x y" node -v'];
+    expect(no.filter((c) => denied(bash(c)))).toEqual([]);
+  });
+
+  it('judges the command of each wrapper by the value options of that wrapper', () => {
+    const yes = ['sudo -n printenv', 'sudo -S env', 'sudo -nu root env', 'doas -u root env', 'command -p printenv', 'time -p env', 'timeout -s KILL 5 printenv', 'env command -p printenv', 'nice -n 5 printenv', 'stdbuf -o L printenv', 'xargs -I x printenv'];
+    expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
+    const no = ['sudo -u root make', 'timeout 5 make test', 'nice -n 5 make', 'doas -u root make'];
+    expect(no.filter((c) => denied(bash(c)))).toEqual([]);
+  });
+
+  it('skips a redirection before the command, whether its target is attached or spaced', () => {
+    const yes = ['2>/dev/null printenv', '</dev/null env', '>/tmp/o printenv; cat /tmp/o', 'env 2>/dev/null printenv', '2> /dev/null printenv', '&>/dev/null env'];
+    expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
+    const no = ['2>/dev/null make build', 'cat x 2>/dev/null', '2>/dev/null ls'];
+    expect(no.filter((c) => denied(bash(c)))).toEqual([]);
+  });
+
+  it('reads export, declare and typeset as printing when a cluster that holds -p is among their options', () => {
+    const yes = ['declare -xp ANTHROPIC_CUSTOM_HEADERS', 'typeset -px ANTHROPIC_CUSTOM_HEADERS'];
+    expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
+    const no = ['declare -x FOO=1', 'export FOO=1'];
+    expect(no.filter((c) => denied(bash(c)))).toEqual([]);
+  });
+
+  it('refuses environ reached through a relative word after cd into /proc, and lets an ordinary cd through', () => {
+    const yes = ['cd /proc && cat self/environ', 'cd / && cat proc/self/environ', 'cd /proc; cat $$/environ'];
+    expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
+    expect(denied(bash('cd /tmp && cat notes.txt'))).toBe(false);
+  });
+
+  it('refuses the process listing with an environment option, and the busybox and toybox applets that print the environment', () => {
+    const yes = ['ps eww -p $$', 'ps e', 'busybox printenv', 'busybox env', 'toybox printenv'];
+    expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
+    const no = ['ps -o pid,comm', 'busybox ls -la'];
+    expect(no.filter((c) => denied(bash(c)))).toEqual([]);
+  });
+
   it('the denial of the credential scope is addressed to the user, not to a lead', () => {
     const r = bash('printenv');
     expect(denied(r)).toBe(true);
