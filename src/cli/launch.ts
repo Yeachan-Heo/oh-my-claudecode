@@ -17,6 +17,7 @@ import {
   readlinkSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'fs';
@@ -26,6 +27,7 @@ import { atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../lib/file-lock.js';
 import { resolvePluginDirArg } from '../lib/plugin-dir.js';
 import {
+  getClaudeJsonPathForConfigDir,
   getClaudeMcpConfigPath,
   isDefaultClaudeConfigDirPath,
   stripRetiredTeamMcpServers,
@@ -84,7 +86,7 @@ function ensureMirroredPath(
   if (!existsSync(sourcePath)) return;
 
   try {
-    const sourceStat = lstatSync(sourcePath);
+    const sourceStat = statSync(sourcePath);
     const targetExists = existsSync(targetPath);
     if (targetExists) {
       const targetStat = lstatSync(targetPath);
@@ -105,9 +107,9 @@ function ensureMirroredPath(
       return;
     }
 
-    const sourceStat = lstatSync(sourcePath);
+    const sourceStat = statSync(sourcePath);
     if (sourceStat.isDirectory()) {
-      cpSync(sourcePath, targetPath, { recursive: true });
+      cpSync(sourcePath, targetPath, { recursive: true, dereference: true });
       return;
     }
     copyFileSync(sourcePath, targetPath);
@@ -360,7 +362,7 @@ function compareOnboardingVersion(left: unknown, right: unknown): number | null 
 function refreshRuntimeClaudeJson(
   baseConfigDir: string,
   runtimeClaudeJsonPath: string,
-  sourceClaudeJson = readJsonObject(join(dirname(baseConfigDir), '.claude.json')),
+  sourceClaudeJson = readJsonObject(getClaudeJsonPathForConfigDir(baseConfigDir)),
   mcpServersSourceJson = readJsonObject(getClaudeMcpConfigPath(baseConfigDir)),
 ): void {
   if (!sourceClaudeJson && !mcpServersSourceJson) return;
@@ -404,6 +406,10 @@ function refreshRuntimeClaudeJson(
   const sourceMcpServers = mcpServersSourceJson?.mcpServers;
   if (isJsonObject(sourceMcpServers)) {
     runtimeClaudeJson.mcpServers = sourceMcpServers;
+    changed = true;
+  } else if (mcpServersSourceJson && hasOwn(runtimeClaudeJson, 'mcpServers')) {
+    // The source no longer defines mcpServers, so the runtime copy must not keep them.
+    delete runtimeClaudeJson.mcpServers;
     changed = true;
   }
 
@@ -536,7 +542,7 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
   const nextConfigDir = `${runtimeConfigDir}.next`;
   const runtimeClaudeJsonPath = join(runtimeConfigDir, '.claude.json');
   const runtimeCredentialsPath = join(runtimeConfigDir, '.credentials.json');
-  const sourceClaudeJsonPath = join(dirname(baseConfigDir), '.claude.json');
+  const sourceClaudeJsonPath = getClaudeJsonPathForConfigDir(baseConfigDir);
   // User-scoped MCP servers come from the file `omc setup` syncs the registry
   // into: CLAUDE_MCP_CONFIG_PATH when set, otherwise the .claude.json Claude Code
   // reads for this config dir (a CLAUDE_CONFIG_DIR profile's own file, or for the
@@ -636,13 +642,20 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()):
  * --notify true   → enable notifications (default)
  * This flag must be stripped before passing args to Claude CLI.
  */
-export function extractNotifyFlag(args: string[]): { notifyEnabled: boolean; remainingArgs: string[] } {
+export function extractNotifyFlag(args: string[]): {
+  notifyEnabled: boolean;
+  notifyFlagPresent: boolean;
+  remainingArgs: string[];
+} {
   let notifyEnabled = true;
+  let notifyFlagPresent = false;
   const remainingArgs: string[] = [];
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === NOTIFY_FLAG) {
+      notifyFlagPresent = true;
+      notifyEnabled = true;
       const next = args[i + 1];
       if (next !== undefined) {
         const lowered = next.toLowerCase();
@@ -652,6 +665,7 @@ export function extractNotifyFlag(args: string[]): { notifyEnabled: boolean; rem
         }
       }
     } else if (arg.startsWith(`${NOTIFY_FLAG}=`)) {
+      notifyFlagPresent = true;
       const val = arg.slice(NOTIFY_FLAG.length + 1).toLowerCase();
       notifyEnabled = val !== 'false' && val !== '0';
     } else {
@@ -659,7 +673,7 @@ export function extractNotifyFlag(args: string[]): { notifyEnabled: boolean; rem
     }
   }
 
-  return { notifyEnabled, remainingArgs };
+  return { notifyEnabled, notifyFlagPresent, remainingArgs };
 }
 
 /**
@@ -981,7 +995,12 @@ async function runClaudeInHerdrWorkspace(cwd: string, args: string[]): Promise<v
  * launch also satisfies this requirement (the Herdr server, not this
  * process, owns the Claude pane).
  */
-export async function runClaude(cwd: string, args: string[], sessionId: string): Promise<void> {
+export async function runClaude(
+  cwd: string,
+  args: string[],
+  sessionId: string,
+  options: { madmaxRequested?: boolean } = {},
+): Promise<void> {
   // Print mode must bypass tmux so stdout flows to the parent process (issue #1665)
   if (isPrintMode(args)) {
     runClaudeDirect(cwd, args);
@@ -999,7 +1018,7 @@ export async function runClaude(cwd: string, args: string[], sessionId: string):
     }
   }
 
-  const requireTmux = process.platform === 'darwin' && hasMadmaxFlag(args);
+  const requireTmux = process.platform === 'darwin' && (options.madmaxRequested ?? hasMadmaxFlag(args));
   try {
     if (requireTmux && !process.env.TMUX && !isTmuxAvailable()) {
       abortMadmaxRequiresTmux('missing');
@@ -1172,9 +1191,15 @@ export const TMUX_ENV_FORWARD = [
  * rather than enumerated so a newly supported provider key is contained by
  * default instead of leaking until someone remembers to add it.
  */
-export function isSensitiveTmuxEnvironmentVariable(name: string): boolean {
+export function isSensitiveTmuxEnvironmentVariable(name: string, value?: string): boolean {
   return /(?:_API_KEY|_AUTH_TOKEN|_SESSION_TOKEN|_ACCESS_KEY_ID|SECRET|PASSWORD|PASSWD|_CREDENTIALS?|_TOKEN)$/i.test(name)
-    || /^(?:AWS_SECRET_ACCESS_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)$/i.test(name);
+    // Secret segments may sit mid-name (OMC_WEBHOOK_SECRET_V2, ANTHROPIC_API_KEY_BACKUP).
+    || /(?:^|_)(?:API_KEY|AUTH_TOKEN|SESSION_TOKEN|ACCESS_KEY_ID|SECRET|PASSWORD|PASSWD|CREDENTIALS?|TOKEN)(?:_|$)/i.test(name)
+    // Webhook URLs and custom headers carry credentials in their values.
+    || /_(?:WEBHOOK_URL|CUSTOM_HEADERS)$/i.test(name)
+    || /^(?:AWS_SECRET_ACCESS_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)$/i.test(name)
+    // A proxy URL with userinfo (scheme://user:pass@host) carries credentials.
+    || (/^(?:HTTP|HTTPS|ALL)_PROXY$/.test(name) && value !== undefined && /:\/\/[^/?#\s]*@/.test(value));
 }
 
 function normalizeTmuxEnvironmentName(name: string): string {
@@ -1197,8 +1222,8 @@ function getProcessEnvironmentValue(name: string): string | undefined {
 export function buildEnvExportPrefix(vars: string[]): string {
   const parts: string[] = [];
   for (const name of vars) {
-    if (isSensitiveTmuxEnvironmentVariable(name)) continue;
     const value = getProcessEnvironmentValue(name);
+    if (isSensitiveTmuxEnvironmentVariable(name, value)) continue;
     if (value !== undefined) {
       parts.push(`export ${name}=${quoteShellArg(value)}`);
     }
@@ -1249,9 +1274,10 @@ function removeSensitiveEnvArtifacts(file: string | undefined, dir: string | und
  * values retain the existing percent escaping and NUL/CR/LF rejection.
  */
 export function buildSensitiveEnvFilePrefix(vars: string[]): SensitiveEnvTransport {
-  const sensitive = vars.filter(
-    (name) => isSensitiveTmuxEnvironmentVariable(name) && getProcessEnvironmentValue(name) !== undefined,
-  );
+  const sensitive = vars.filter((name) => {
+    const value = getProcessEnvironmentValue(name);
+    return value !== undefined && isSensitiveTmuxEnvironmentVariable(name, value);
+  });
   if (sensitive.length === 0) return emptySensitiveEnvTransport();
 
   const nativeWindows = isNativeWindowsShell();
@@ -1366,7 +1392,7 @@ interface TmuxClaudeLaunch {
 
 function withoutSensitiveEnv(env: Record<string, string>): Record<string, string> {
   return Object.fromEntries(
-    Object.entries(env).filter(([name]) => !isSensitiveTmuxEnvironmentVariable(name)),
+    Object.entries(env).filter(([name, value]) => !isSensitiveTmuxEnvironmentVariable(name, value)),
   );
 }
 
@@ -1576,9 +1602,12 @@ export async function launchCommand(args: string[]): Promise<void> {
   }
 
   // Extract OMC-specific --notify flag before passing remaining args to Claude CLI
-  const { notifyEnabled, remainingArgs } = extractNotifyFlag(args);
+  const { notifyEnabled, notifyFlagPresent, remainingArgs } = extractNotifyFlag(args);
   if (!notifyEnabled) {
     process.env.OMC_NOTIFY = '0';
+  } else if (notifyFlagPresent) {
+    // An explicit --notify true overrides an inherited OMC_NOTIFY=0.
+    process.env.OMC_NOTIFY = '1';
   }
 
   // Extract OMC-specific --openclaw flag (presence-based, no value consumption)
@@ -1643,6 +1672,8 @@ export async function launchCommand(args: string[]): Promise<void> {
     process.env.CLAUDE_CONFIG_DIR = launchConfigDir;
   }
 
+  // Read the raw flag before normalization maps --madmax/--yolo away.
+  const madmaxRequested = hasMadmaxFlag(argsAfterWebhook);
   const normalizedArgs = normalizeClaudeLaunchArgs(argsAfterWebhook);
   const sessionId = `omc-${Date.now()}-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
 
@@ -1656,7 +1687,7 @@ export async function launchCommand(args: string[]): Promise<void> {
 
   // Phase 2: run
   try {
-    await runClaude(cwd, normalizedArgs, sessionId);
+    await runClaude(cwd, normalizedArgs, sessionId, { madmaxRequested });
   } finally {
     // Phase 3: postLaunch
     await postLaunch(cwd, sessionId);
