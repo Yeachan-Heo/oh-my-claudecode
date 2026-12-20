@@ -194,6 +194,13 @@ describe('graph', () => {
     expect(historyOf(root, db, 'load').data.commits).toHaveLength(1);
   });
 
+  it('history refuses a file with uncommitted edits above the symbol, instead of following shifted lines', async () => {
+    const lines = Array.from({ length: 10 }, (_, index) => `// added line ${index + 1}`).join('\n');
+    write(root, 'uploads/retry.ts', `${lines}\n${RETRY_TS}`);
+    await refreshCodeIndex(root);
+    expect(() => historyOf(root, db, 'retryUpload')).toThrow(/uncommitted/);
+  });
+
   it('diagram is Mermaid source with the symbol as a node', () => {
     const source = diagramOf(db, 'put', 1);
     expect(source.startsWith('graph LR')).toBe(true);
