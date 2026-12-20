@@ -37,7 +37,7 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // - Any other hook: run.cjs spawns the script (Linux: 2 processes in total).
 //   On Windows run.cjs first spawns a supervisor (--generic-child-supervisor) that spawns the script: 3.
 // PreToolUse counts memory-write-guard.mjs (default off, a separate hook process) on top of its two Worker hooks: +2 on Linux, +3 on Windows.
-// PostToolUse counts post-tool-grep-context.mjs (OMC_GREP_CONTEXT=1, default off) on top of its three Worker hooks: +2 on Linux, +3 on Windows.
+// PostToolUse counts post-tool-grep-context.mjs (OMC_GREP_CONTEXT=1, default off) and memory-utility-posttool.mjs (OMC_MEMORY_UTILITY, default off, async) on top of its three Worker hooks: +2 each on Linux, +3 each on Windows.
 // memory-recall.mjs (OMC_MEMORY_RECALL, default off) is a separate hook process on UserPromptSubmit, PreCompact and PostCompact: +2 each on Linux, +3 on Windows.
 // Stop counts memory-capture.mjs (OMC_MEMORY_CAPTURE, default off, async), a separate hook process: +2 on Linux, +3 on Windows.
 // Counts are exact so that a change in hooks.json or in the runner's trusted lists shows up here.
@@ -48,7 +48,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   SessionStart: 6,
   PreToolUse: 4,
   PermissionRequest: 1,
-  PostToolUse: 5,
+  PostToolUse: 7,
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
@@ -64,7 +64,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   SessionStart: 9,
   PreToolUse: 5,
   PermissionRequest: 1,
-  PostToolUse: 6,
+  PostToolUse: 9,
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
