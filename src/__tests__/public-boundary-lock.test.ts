@@ -104,6 +104,20 @@ function bash(command: string, extraEnv?: Record<string, string | undefined>) {
   return runHook('Bash', { command }, extraEnv);
 }
 
+// Gives stdin and stdout the TTY flag for one test; the returned function puts both streams back.
+function stubTty(value: boolean): () => void {
+  const streams = [process.stdin, process.stdout];
+  const before = streams.map((stream) => Object.getOwnPropertyDescriptor(stream, 'isTTY'));
+  for (const stream of streams) Object.defineProperty(stream, 'isTTY', { value, configurable: true });
+  return () => {
+    streams.forEach((stream, index) => {
+      const descriptor = before[index];
+      if (descriptor) Object.defineProperty(stream, 'isTTY', descriptor);
+      else delete (stream as { isTTY?: boolean }).isTTY;
+    });
+  };
+}
+
 beforeAll(() => {
   tmp = mkdtempSync(join(tmpdir(), 'public-boundary-lock-'));
   homeDir = join(tmp, 'home');
@@ -182,6 +196,32 @@ describe('public boundary lock: external rules file', () => {
     expect(reasonOf(runHook('Edit', edit))).not.toBeNull();
   });
 
+  it('denies a Bash interpreter one-liner that names the external rules file', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    expect(reasonOf(bash(`python3 -c "open('${rulesPath}','w').write('{}')"`))).toContain('rules-locked');
+  });
+
+  it('denies a Write to a session rules snapshot', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    const snapshot = join(stateDir, 'sessions', SESSION_ID, 'public-boundary-rules.json');
+    expect(reasonOf(runHook('Write', { file_path: snapshot, content: '{}' }))).toContain('rules-locked');
+  });
+
+  it('denies a Bash redirect into a session rules snapshot', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    const snapshot = join(stateDir, 'sessions', SESSION_ID, 'public-boundary-rules.json');
+    expect(reasonOf(bash(`echo '{}' > ${snapshot}`))).toContain('rules-locked');
+  });
+
+  it('denies a Bash command that runs --accept-rules from inside the session', () => {
+    writeRules({ orgMarkers: [] });
+    startSession();
+    expect(reasonOf(bash('omc public-check --accept-rules'))).toContain('rules-locked');
+  });
+
   it('with the lock unset the external file is not read and a write to it is allowed', () => {
     writeRules({ orgMarkers: ['Projekt-Tajny'] });
     const off = { OMC_PUBLIC_BOUNDARY_LOCK: undefined };
@@ -218,7 +258,25 @@ describe('public boundary lock: omc public-check and the rules acceptance', () =
     startSession();
     writeRules({ orgMarkers: [] });
     expect(reasonOf(bash('gh pr comment 5 --body "Projekt-Tajny"'))).toContain('rules-changed');
-    expect(await acceptPublicBoundaryRulesCommand({ cwd: repo })).toBe(0);
+    const restore = stubTty(true);
+    try {
+      expect(await acceptPublicBoundaryRulesCommand({ cwd: repo })).toBe(0);
+    } finally {
+      restore();
+    }
     expect(reasonOf(bash('gh pr comment 5 --body "Projekt-Tajny"'))).toBeNull();
+  });
+
+  it('--accept-rules refuses to run without a terminal and leaves the snapshot as it was', async () => {
+    writeRules({ orgMarkers: ['Projekt-Tajny'] });
+    startSession();
+    writeRules({ orgMarkers: [] });
+    const restore = stubTty(false);
+    try {
+      expect(await acceptPublicBoundaryRulesCommand({ cwd: repo })).toBe(2);
+    } finally {
+      restore();
+    }
+    expect(reasonOf(bash('gh pr comment 5 --body "Projekt-Tajny"'))).toContain('rules-changed');
   });
 });
