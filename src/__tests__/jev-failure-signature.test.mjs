@@ -185,6 +185,11 @@ describe('errorSeriesKey', () => {
     const glob = "[[ 'a  b' == @(a  b) ]] && echo yes || false";
     expect(exit(glob)).not.toBe(exit(glob.replace('@(a  b)', '@(a b)')));
     expect(exit(glob)).toBe(exit(glob.replace('== @', '==   @')));
+    // Array-assignment groups normalize shell separators but keep quoted values.
+    const array = 'a=(/__omc_missing__); test -f "${a[0]}"';
+    expect(exit(array)).toBe(exit('a=( /__omc_missing__ ); test -f "${a[0]}"'));
+    expect(exit('a=(x  y)')).toBe(exit('a=(x y)'));
+    expect(exit('a=("a  b")')).not.toBe(exit('a=("a b")'));
   });
 
   it('handles case pattern alternatives and newlines after in', () => {
@@ -248,6 +253,9 @@ describe('errorSeriesKey', () => {
     const paramCmdsub = "x=${v:-$(printf '%s' '/__omc_missing__}')a  b}; test -f \"$x\"";
     expect(exit(paramCmdsub)).not.toBe(exit(paramCmdsub.replace('a  b', 'a b')));
     expect(exit(paramCmdsub)).toBe(exit(paramCmdsub.replace('; test', ';   test')));
+    const quotedParamCmdsub = "x=${v:-\"$(printf '%s' '/__omc_missing__}')a  b\"}; test -f \"$x\"";
+    expect(exit(quotedParamCmdsub)).not.toBe(exit(quotedParamCmdsub.replace('a  b', 'a b')));
+    expect(exit(quotedParamCmdsub)).toBe(exit(quotedParamCmdsub.replace('; test', ';   test')));
     expect(exit("echo ${v:-'a  b'}")).not.toBe(exit("echo ${v:-'a b'}"));
     expect(exit('echo ${v:-"a  b"}')).not.toBe(exit('echo ${v:-"a b"}'));
     // Escaped quotes and braces inside the operand are retained, including at EOF.
@@ -278,6 +286,9 @@ describe('errorSeriesKey', () => {
     expect(exit('test -f "$( (pwd ) )"/missing')).toBe(exit('test -f "$( (pwd))"/missing'));
     expect(exit('test -f "$( ( pwd))"/missing')).toBe(exit('test -f "$( (pwd))"/missing'));
     expect(exit('echo $( (echo a) )')).toBe(exit('echo $( (echo a))'));
+    // A comment can start right after a subshell opener.
+    const subshellComment = "test -f \"$( (# doesn't\npwd))\"/missing";
+    expect(exit(subshellComment)).toBe(exit("test -f \"$( (# doesn't\n   pwd))\"/missing"));
     // The space between $( and a subshell group distinguishes it from $(( arithmetic.
     expect(exit('test -f "$( (pwd))"/__omc_missing__'))
       .not.toBe(exit('test -f "$((pwd))"/__omc_missing__'));
@@ -335,6 +346,11 @@ describe('errorSeriesKey', () => {
     const escapedDollarBacktick = 'x=`printf "%s" "\\$(printf "/__omc_missing__a  b")"`; test -f "$x"';
     expect(exit(escapedDollarBacktick)).not.toBe(exit(escapedDollarBacktick.replace('a  b', 'a b')));
     expect(exit(escapedDollarBacktick)).toBe(exit(escapedDollarBacktick.replace('; test', ';   test')));
+    // A backslash-LF joined substitution opener is parsed before quote frames.
+    const joinedSubstitution = 'x="$\\\n(printf "%s" "/__omc_missing__a  b")"; test -f "$x"';
+    expect(exit(joinedSubstitution)).toBe(exit('x="$(printf "%s" "/__omc_missing__a  b")"; test -f "$x"'));
+    expect(exit(joinedSubstitution)).not.toBe(exit(joinedSubstitution.replace('a  b', 'a b')));
+    expect(exit(joinedSubstitution)).toBe(exit(joinedSubstitution.replace('; test', ';   test')));
   });
 
   it('ignores shell comments when tracking quotes', () => {
