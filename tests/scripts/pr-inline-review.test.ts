@@ -46,6 +46,38 @@ const PATCH = [
   '',
 ].join('\n');
 
+// What `gh pr diff --patch` returns: a format-patch mailbox, one patch per commit, hunks relative to that commit's parent.
+// This commit adds lines 10 to 18 of src/a.ts; the combined diff (PATCH) ends at line 17, so line 18 is not in the PR diff.
+const MAILBOX = [
+  'From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001',
+  'From: Author <author@example.com>',
+  'Subject: [PATCH 1/1] add lines 10 to 18',
+  '',
+  '---',
+  ' src/a.ts | 9 +++++++++',
+  ' 1 file changed, 9 insertions(+)',
+  '',
+  'diff --git a/src/a.ts b/src/a.ts',
+  'index 1111111..3333333 100644',
+  '--- a/src/a.ts',
+  '+++ b/src/a.ts',
+  '@@ -8,2 +8,11 @@ export function a() {',
+  ' l8',
+  ' l9',
+  '+m10',
+  '+m11',
+  '+m12',
+  '+m13',
+  '+m14',
+  '+m15',
+  '+m16',
+  '+m17',
+  '+m18',
+  '-- ',
+  '2.43.0',
+  '',
+].join('\n');
+
 const BLOCKER = {
   severity: 'blocker',
   claim: 'Crash on empty input',
@@ -159,6 +191,20 @@ describe('pr-inline-review: payload in trial mode', () => {
     expect(JSON.stringify(report.payload)).not.toContain('src/gen/x.ts');
     expect(report.new).toBe(3);
     expect(report.persistent).toBe(0);
+  });
+
+  it('the line map reads the combined PR diff, not the per-commit mailbox that --patch returns', async () => {
+    const harness = track(setup({ findings: [{ ...BLOCKER, location: 'src/a.ts:18' }] }));
+    const combined = harness.gh;
+    harness.gh = (args: Call): string =>
+      args[0] === 'pr' && args[1] === 'diff' && args.includes('--patch') ? MAILBOX : combined(args);
+    const result = await run(harness, []);
+    expect(result.code, result.stderr).toBe(0);
+
+    const report = JSON.parse(result.stdout) as { payload: { comments: unknown[]; body: string } };
+    expect(report.payload.comments).toEqual([]);
+    expect(report.payload.body).toContain('src/a.ts:18');
+    expect(report.payload.body).toContain('outside the diff');
   });
 
   it('a gate hit stops the trial with exit 1 and prints no payload', async () => {
