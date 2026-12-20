@@ -86,17 +86,21 @@ function callKey(call) {
 }
 
 function normalizePath(text) {
-  // Dot segments, empty segments and repeated slashes collapse, so "/p/./a.md"
-  // and "/p/a.md" name the same saved file. Relative paths stay relative.
-  const absolute = text.startsWith("/");
+  // Dot segments, empty segments and repeated separators collapse, so "/p/./a.md"
+  // and "/p/a.md" name the same saved file. Both "/" and "\" separate segments.
+  // A Windows drive root ("C:\" or "C:/") is kept as the root. Relative paths stay relative.
+  const drive = /^[A-Za-z]:[\\/]/.test(text) ? text.slice(0, 2) : "";
+  const rest = text.slice(drive.length);
+  const absolute = /^[\\/]/.test(rest);
   const out = [];
-  for (const seg of text.split("/")) {
+  for (const seg of rest.split(/[\\/]/)) {
     if (seg === "" || seg === ".") continue;
     if (seg === ".." && out.length > 0 && out[out.length - 1] !== "..") out.pop();
     else if (seg === ".." && absolute) continue;
     else out.push(seg);
   }
   const joined = out.join("/");
+  if (drive) return `${drive}/${joined}`;
   return absolute ? `/${joined}` : (joined || ".");
 }
 function savePaths(input) {
