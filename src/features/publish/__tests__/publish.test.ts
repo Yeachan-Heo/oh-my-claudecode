@@ -1,16 +1,20 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { encodeProjectPath } from '../../../utils/encode-project-path.js';
+import { cloudflarePagesAssetId, createCloudflarePagesProvider } from '../../../tools/artifact/cloudflare-pages.js';
+import { deleteArtifact } from '../../../tools/artifact/core.js';
 import { listProjectTranscripts, type SessionTarget } from '../../session-artifacts.js';
 import { redactSession, renderSessionPage, type PublishSession } from '../render-html.js';
 import { publishSession } from '../publish-session.js';
+import { readSessionFile } from '../session.js';
 
 let root: string;
 let fixtures: string;
 let previousHome: string | undefined;
 let previousUserProfile: string | undefined;
+let previousClaudeConfigDir: string | undefined;
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'publish-project-'));
@@ -18,8 +22,11 @@ beforeEach(() => {
   // Receipts resolve through the canonical state root; a non-git root falls back to home.
   previousHome = process.env.HOME;
   previousUserProfile = process.env.USERPROFILE;
+  previousClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
   process.env.HOME = root;
   process.env.USERPROFILE = root;
+  // The transcript folder honours CLAUDE_CONFIG_DIR; a developer's value must not move the fixtures.
+  delete process.env.CLAUDE_CONFIG_DIR;
 });
 
 afterEach(() => {
@@ -27,6 +34,8 @@ afterEach(() => {
   else process.env.HOME = previousHome;
   if (previousUserProfile === undefined) delete process.env.USERPROFILE;
   else process.env.USERPROFILE = previousUserProfile;
+  if (previousClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+  else process.env.CLAUDE_CONFIG_DIR = previousClaudeConfigDir;
   rmSync(root, { recursive: true, force: true });
   rmSync(fixtures, { recursive: true, force: true });
 });
@@ -101,6 +110,80 @@ const refusedFetch = (): typeof fetch =>
     throw new Error('fetch must not be called');
   }) as unknown as typeof fetch;
 
+interface FakeCall {
+  readonly method: string;
+  readonly path: string;
+  readonly auth?: string;
+  readonly body?: unknown;
+  readonly form?: FormData;
+  readonly signal?: AbortSignal | null;
+}
+
+interface CloudflareFakeOptions {
+  /** Status of the project read; 404 (the default) means the project does not exist yet. */
+  readonly projectStatus?: number;
+  /** check-missing reports every hash as already present. */
+  readonly allPresent?: boolean;
+  /** Status of the deployment delete. */
+  readonly deleteStatus?: number;
+  /** The message of every failed response. */
+  readonly failure?: string;
+}
+
+/** A fake Cloudflare API that records every call. Without `allPresent`, every asset hash comes back as missing. */
+function cloudflareFake(options: CloudflareFakeOptions = {}): { fetchFn: typeof fetch; calls: FakeCall[] } {
+  const calls: FakeCall[] = [];
+  const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const method = init?.method ?? 'GET';
+    const path = url.pathname.replace('/client/v4', '');
+    const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+    const form = init?.body instanceof FormData ? init.body : undefined;
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : undefined;
+    calls.push({ method, path, auth, body: form ?? body, form, signal: init?.signal });
+    const json = (status: number, payload: unknown) =>
+      new Response(JSON.stringify(payload), { status, headers: { 'content-type': 'application/json' } });
+    const failed = (status: number) =>
+      json(status, { success: false, errors: [{ code: 1, message: options.failure ?? `status ${status}` }] });
+    if (method === 'GET' && path === '/accounts/acc/pages/projects/omc-demo') {
+      const status = options.projectStatus ?? 404;
+      return status === 200 ? json(200, { success: true, result: {} }) : failed(status);
+    }
+    if (method === 'POST' && path === '/accounts/acc/pages/projects') return json(200, { success: true, result: {} });
+    if (path === '/accounts/acc/pages/projects/omc-demo/upload-token') return json(200, { success: true, result: { jwt: 'jwt-1' } });
+    if (path === '/pages/assets/check-missing') {
+      const hashes = (body as { hashes: string[] }).hashes;
+      return json(200, { success: true, result: options.allPresent ? [] : hashes });
+    }
+    if (path === '/pages/assets/upload' || path === '/pages/assets/upsert-hashes') return json(200, { success: true, result: {} });
+    if (method === 'POST' && path === '/accounts/acc/pages/projects/omc-demo/deployments') {
+      return json(200, { success: true, result: { id: 'dep-1', url: 'https://omc-demo.pages.dev' } });
+    }
+    if (method === 'DELETE' && path === '/accounts/acc/pages/projects/omc-demo/deployments/dep-1') {
+      const status = options.deleteStatus ?? 200;
+      return status >= 400 ? failed(status) : json(200, { success: true, result: {} });
+    }
+    return json(500, { success: false, errors: [{ message: `unexpected ${method} ${path}` }] });
+  }) as typeof fetch;
+  return { fetchFn, calls };
+}
+
+/** The manifest the deployment request carried. */
+function manifestOf(calls: readonly FakeCall[]): Record<string, string> {
+  return JSON.parse(String(calls.find((call) => call.form)?.form?.get('manifest'))) as Record<string, string>;
+}
+
+/** A publish request for the provider, with every file as HTML. */
+function publishRequest(files: Array<{ path: string; bytes: Buffer }>) {
+  return {
+    id: 'session-abc',
+    entry: 'index.html',
+    files: files.map((file) => ({ ...file, contentType: 'text/html' })),
+    serverFiles: {},
+    manifest: { spa: false, bindings: [], crons: [] },
+  };
+}
+
 describe('T1 render: escaped content, masked keys, strict headers', () => {
   it('escapes the script, masks the key, and sends a CSP that allows only inline styles', () => {
     const session: PublishSession = {
@@ -146,30 +229,7 @@ describe('T2 local record without Cloudflare credentials', () => {
 
 describe('T3 Direct Upload with a fake Cloudflare API', () => {
   it('reads or creates the project, uploads missing assets, then deploys the manifest', async () => {
-    const calls: Array<{ method: string; path: string; auth?: string; body?: unknown }> = [];
-    let manifest: Record<string, string> = {};
-    const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
-      const url = new URL(String(input));
-      const method = init?.method ?? 'GET';
-      const path = url.pathname.replace('/client/v4', '');
-      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
-      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : init?.body;
-      if (body instanceof FormData) manifest = JSON.parse(String(body.get('manifest'))) as Record<string, string>;
-      calls.push({ method, path, auth, body: body instanceof FormData ? 'form' : body });
-      const json = (status: number, payload: unknown) =>
-        new Response(JSON.stringify(payload), { status, headers: { 'content-type': 'application/json' } });
-      if (method === 'GET' && path === '/accounts/acc/pages/projects/omc-demo') {
-        return json(404, { success: false, errors: [{ code: 8000007, message: 'not found' }] });
-      }
-      if (method === 'POST' && path === '/accounts/acc/pages/projects') return json(200, { success: true, result: {} });
-      if (path === '/accounts/acc/pages/projects/omc-demo/upload-token') return json(200, { success: true, result: { jwt: 'jwt-1' } });
-      if (path === '/pages/assets/check-missing') return json(200, { success: true, result: (body as { hashes: string[] }).hashes });
-      if (path === '/pages/assets/upload' || path === '/pages/assets/upsert-hashes') return json(200, { success: true, result: {} });
-      if (path === '/accounts/acc/pages/projects/omc-demo/deployments') {
-        return json(200, { success: true, result: { id: 'dep-1', url: 'https://omc-demo.pages.dev' } });
-      }
-      return json(500, { success: false, errors: [{ message: `unexpected ${method} ${path}` }] });
-    }) as typeof fetch;
+    const { fetchFn, calls } = cloudflareFake();
 
     // The folder the publish renders does not exist yet; the test drives the provider through the orchestrator.
     const result = await publishSession({
@@ -191,6 +251,7 @@ describe('T3 Direct Upload with a fake Cloudflare API', () => {
       'POST /pages/assets/upsert-hashes',
       'POST /accounts/acc/pages/projects/omc-demo/deployments',
     ]);
+    const manifest = manifestOf(calls);
     expect(Object.keys(manifest).sort()).toEqual(['/_headers', '/index.html']);
     expect(Object.values(manifest).every((key) => /^[0-9a-f]{32}$/.test(key))).toBe(true);
     expect(calls[2]?.auth).toBe('Bearer tok-secret');
@@ -200,6 +261,138 @@ describe('T3 Direct Upload with a fake Cloudflare API', () => {
     expect(receipt.url).toBe('https://omc-demo.pages.dev');
     expect(readFileSync(join(root, '.omc', 'artifacts', 'session-abc.json'), 'utf8')).not.toContain('tok-secret');
     expect(result.lines.join('\n')).not.toContain('tok-secret');
+  });
+});
+
+describe('T3b Direct Upload: the requests the provider makes', () => {
+  const index = [{ path: 'index.html', bytes: Buffer.from('hi') }];
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('skips the upload of an asset the account already has', async () => {
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 200, allPresent: true });
+    const result = await createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn }).publish(publishRequest(index));
+    expect(result.status).toBe('published');
+    const paths = calls.map((call) => call.path);
+    expect(paths).not.toContain('/pages/assets/upload');
+    expect(paths).toContain('/pages/assets/upsert-hashes');
+  });
+
+  it('refuses a missing project unless OMC_PUBLISH_CREATE_PROJECT=1, and creates nothing', async () => {
+    const { fetchFn, calls } = cloudflareFake();
+    await expect(createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn }).publish(publishRequest(index))).rejects.toThrow(
+      'OMC_PUBLISH_CREATE_PROJECT=1',
+    );
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual(['GET /accounts/acc/pages/projects/omc-demo']);
+  });
+
+  it('stops at a project read that fails with other than 404, and creates nothing', async () => {
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 403, failure: 'forbidden' });
+    const env = { ...CLOUD_ENV, OMC_PUBLISH_CREATE_PROJECT: '1' };
+    await expect(createCloudflarePagesProvider({ env, fetchFn }).publish(publishRequest(index))).rejects.toThrow('returned 403: forbidden');
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual(['GET /accounts/acc/pages/projects/omc-demo']);
+  });
+
+  it('sends at most 100 assets in one upload request', async () => {
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
+    const files = Array.from({ length: 101 }, (_, number) => ({ path: `file-${number}.txt`, bytes: Buffer.from(String(number)) }));
+    await createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn }).publish(publishRequest(files));
+    const uploads = calls.filter((call) => call.path === '/pages/assets/upload');
+    expect(uploads.map((call) => (call.body as unknown[]).length)).toEqual([100, 1]);
+  });
+
+  it('uploads each missing asset as base64 under its asset key, with its content type, using the upload token', async () => {
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
+    await createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn }).publish(publishRequest(index));
+    const upload = calls.find((call) => call.path === '/pages/assets/upload');
+    const key = cloudflarePagesAssetId(index[0] as { path: string; bytes: Buffer });
+    expect(upload?.body).toEqual([{ key, value: 'aGk=', metadata: { contentType: 'text/html' }, base64: true }]);
+    expect(upload?.auth).toBe('Bearer jwt-1');
+  });
+
+  it('sends CLOUDFLARE_PAGES_BRANCH as the deployment branch and as the production branch of a new project', async () => {
+    const { fetchFn, calls } = cloudflareFake();
+    const env = { ...CLOUD_ENV, CLOUDFLARE_PAGES_BRANCH: 'preview', OMC_PUBLISH_CREATE_PROJECT: '1' };
+    await createCloudflarePagesProvider({ env, fetchFn }).publish(publishRequest(index));
+    const create = calls.find((call) => call.method === 'POST' && call.path === '/accounts/acc/pages/projects');
+    expect(create?.body).toEqual({ name: 'omc-demo', production_branch: 'preview' });
+    expect(calls.find((call) => call.form)?.form?.get('branch')).toBe('preview');
+  });
+
+  it('gives every request a timeout signal, so a stalled request cannot hang the publish', async () => {
+    const timeouts: number[] = [];
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => {
+      timeouts.push(ms);
+      return new AbortController().signal;
+    });
+    const { fetchFn, calls } = cloudflareFake({ projectStatus: 200 });
+    await createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn }).publish(publishRequest(index));
+    expect(calls.every((call) => call.signal instanceof AbortSignal)).toBe(true);
+    expect(timeouts).toHaveLength(calls.length);
+    expect(timeouts).toContain(300_000);
+  });
+
+  it('ends a request that never answers when its timeout fires', async () => {
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => AbortSignal.abort(new Error('timed out')));
+    const stalled = (async (_input: string | URL | Request, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        if (signal?.aborted) reject(signal.reason);
+        else signal?.addEventListener('abort', () => reject(signal?.reason));
+      })) as typeof fetch;
+    await expect(createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn: stalled }).publish(publishRequest(index))).rejects.toThrow(
+      'timed out',
+    );
+  });
+});
+
+describe('T3c delete of the Cloudflare Pages deployment', () => {
+  const receipt = {
+    id: 'session-abc',
+    status: 'published' as const,
+    provider: 'cloudflare-pages',
+    target: 'cloudflare-pages:acc/omc-demo',
+    url: 'https://omc-demo.pages.dev',
+    objects: ['index.html'],
+    state: { project: 'omc-demo', deploymentId: 'dep-1' },
+    updated: '2026-12-20T10:00:00.000Z',
+  };
+
+  it('deletes the deployment the receipt names', async () => {
+    const { fetchFn, calls } = cloudflareFake();
+    await createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn }).remove(receipt);
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual(['DELETE /accounts/acc/pages/projects/omc-demo/deployments/dep-1']);
+    expect(calls[0]?.auth).toBe('Bearer tok-secret');
+  });
+
+  it('keeps the receipt when Cloudflare refuses the delete', async () => {
+    const { fetchFn } = cloudflareFake({ deleteStatus: 400, failure: 'cannot delete the active deployment' });
+    mkdirSync(join(root, '.omc', 'artifacts'), { recursive: true });
+    writeFileSync(join(root, '.omc', 'artifacts', 'session-abc.json'), JSON.stringify(receipt));
+    const deps = { root, providers: { 'cloudflare-pages': createCloudflarePagesProvider({ env: CLOUD_ENV, fetchFn }) } };
+    await expect(deleteArtifact('session-abc', deps)).rejects.toThrow('cannot delete the active deployment');
+    expect(existsSync(join(root, '.omc', 'artifacts', 'session-abc.json'))).toBe(true);
+  });
+});
+
+describe('T6 records that are not what the user typed', () => {
+  it('leaves out sidechain, meta and compact-summary records from the messages', () => {
+    const filePath = join(fixtures, 'flags-abc.jsonl');
+    writeJsonl(filePath, [
+      { type: 'user', sessionId: 'abc', message: { role: 'user', content: 'typed' } },
+      { type: 'user', sessionId: 'abc', isSidechain: true, message: { role: 'user', content: 'subagent prompt' } },
+      { type: 'assistant', sessionId: 'abc', isSidechain: true, message: { role: 'assistant', content: [{ type: 'text', text: 'subagent reply' }] } },
+      { type: 'user', sessionId: 'abc', isMeta: true, message: { role: 'user', content: 'expanded skill prompt' } },
+      { type: 'user', sessionId: 'abc', isCompactSummary: true, message: { role: 'user', content: 'compaction summary' } },
+      { type: 'assistant', sessionId: 'abc', message: { role: 'assistant', content: [{ type: 'text', text: 'answer' }] } },
+    ]);
+    const session = readSessionFile({ filePath, sourceType: 'project-transcript', fileSessionId: 'abc' });
+    expect(session.messages).toEqual([
+      { role: 'user', text: 'typed' },
+      { role: 'assistant', text: 'answer' },
+    ]);
   });
 });
 
@@ -217,9 +410,24 @@ describe('T4 consent', () => {
     const text = result.lines.join('\n');
     expect(text).toContain('3 message(s)');
     expect(text).toContain('1 masked');
-    expect(text).toContain('https://omc-demo.pages.dev');
+    expect(text).toContain('expected https://omc-demo.pages.dev');
     expect(text).toContain('--yes');
     expect(existsSync(join(root, '.omc', 'artifacts'))).toBe(false);
+  });
+
+  it('names the project-name error at the consent step instead of an address', async () => {
+    const result = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: [transcriptTarget()],
+      confirm: false,
+      env: { ...CLOUD_ENV, CLOUDFLARE_PAGES_PROJECT_NAME: 'Bad_Name' },
+      fetchFn: refusedFetch(),
+    });
+    expect(result.exitCode).toBe(2);
+    const text = result.lines.join('\n');
+    expect(text).toContain('CLOUDFLARE_PAGES_PROJECT_NAME must be set');
+    expect(text).not.toContain('https://');
   });
 });
 
@@ -261,6 +469,39 @@ describe('T5 the messages come from the Claude transcript', () => {
     writeFileSync(join(claudeDir, 'notes.txt'), '');
     const targets = listProjectTranscripts(root);
     expect(targets.map((target) => [target.sourceType, target.fileSessionId])).toEqual([['project-transcript', 'abc']]);
+  });
+
+  it('publishes a session that listProjectTranscripts finds in a real transcript file, as the command does', async () => {
+    const claudeDir = join(root, '.claude', 'projects', encodeProjectPath(root));
+    mkdirSync(claudeDir, { recursive: true });
+    writeJsonl(join(claudeDir, 'abc.jsonl'), [
+      { type: 'user', sessionId: 'abc', message: { role: 'user', content: 'hello there' } },
+      { type: 'assistant', sessionId: 'abc', message: { role: 'assistant', content: [{ type: 'text', text: 'hi' }] } },
+    ]);
+    const result = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: listProjectTranscripts(root),
+      confirm: true,
+      env: { OMC_PUBLISH: '1' },
+      fetchFn: refusedFetch(),
+    });
+    expect(result.exitCode).toBe(0);
+    const receipt = JSON.parse(readFileSync(join(root, '.omc', 'artifacts', 'session-abc.json'), 'utf8')) as Record<string, unknown>;
+    expect(receipt.status).toBe('local');
+  });
+
+  it('says that a session started in a subfolder of the project is not found', async () => {
+    const result = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: [],
+      confirm: true,
+      env: { OMC_PUBLISH: '1' },
+      fetchFn: refusedFetch(),
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.lines.join('\n')).toContain('started in a subfolder');
   });
 
   it('refuses a session whose only file is the summary, which has no messages, and sends nothing', async () => {

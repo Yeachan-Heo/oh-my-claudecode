@@ -284,7 +284,20 @@ describe('artifact_publish, artifact_list, artifact_delete', () => {
     target = 'fake:two';
     const moved = await call('artifact_publish', { dir: 'site', provider: 'fake', confirm_public: true, id: 'demo' });
     expect(moved.isError).toBe(false);
-    expect(calls).toContain('previous:yes');
+    // The local record was never sent, so the provider gets no previous receipt to read.
+    expect(calls).toContain('previous:none');
+  });
+
+  it('refuses a local record over a published receipt and keeps the published receipt', async () => {
+    writeFiles(join(root, 'site'), { 'index.html': 'ok' });
+    await call('artifact_publish', { dir: 'site', provider: 'fake', confirm_public: true, id: 'demo' });
+    status = 'local';
+    const local = await call('artifact_publish', { dir: 'site', provider: 'fake', confirm_public: true, id: 'demo' });
+    expect(local.isError).toBe(true);
+    expect(local.text).toContain('published');
+    const receipt = JSON.parse(readFileSync(join(root, '.omc', 'artifacts', 'demo.json'), 'utf8')) as ArtifactReceipt;
+    expect(receipt.status).toBe('published');
+    expect(receipt.url).toBe('https://fake.test/demo/index.html');
   });
 
   it('deletes a local receipt without asking the provider', async () => {
