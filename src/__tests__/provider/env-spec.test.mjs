@@ -128,4 +128,15 @@ describe('stripping helpers', () => {
     expect(env.isForeignProvider({ ANTHROPIC_BASE_URL: 'https://llm.acme.example/anthropic' })).toBe(true);
     expect(env.isForeignProvider({ ANTHROPIC_BASE_URL: 'not a url' })).toBe(true);
   });
+
+  it('isForeignProvider: the loopback gateway of the account pool is Anthropic only with the pool marker, the same port and 127.0.0.1', () => {
+    const pool = { OMC_ACCOUNT_POOL: 'anthropic', OMC_ALLOW_LOOPBACK_PROXY_PORT: '41007' };
+    expect(env.isForeignProvider({ ...pool, ANTHROPIC_BASE_URL: 'http://127.0.0.1:41007' })).toBe(false);
+    expect(env.isForeignProvider({ ...pool, ANTHROPIC_BASE_URL: 'http://127.0.0.1:41008' })).toBe(true);
+    expect(env.isForeignProvider({ ...pool, ANTHROPIC_BASE_URL: 'http://localhost:41007' })).toBe(true);
+    expect(env.isForeignProvider({ ...pool, ANTHROPIC_BASE_URL: 'https://127.0.0.1:41007' })).toBe(true);
+    expect(env.isForeignProvider({ ...pool, OMC_ACCOUNT_POOL: 'other', ANTHROPIC_BASE_URL: 'http://127.0.0.1:41007' })).toBe(true);
+    expect(env.isForeignProvider({ ...pool, OMC_ALLOW_LOOPBACK_PROXY_PORT: 'x41007', ANTHROPIC_BASE_URL: 'http://127.0.0.1:41007' })).toBe(true);
+    expect(env.isForeignProvider({ OMC_ALLOW_LOOPBACK_PROXY_PORT: '41007', ANTHROPIC_BASE_URL: 'http://127.0.0.1:41007' })).toBe(true);
+  });
 });
