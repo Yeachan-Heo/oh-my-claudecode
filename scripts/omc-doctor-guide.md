@@ -529,8 +529,11 @@ while (queue.length) {
   if (real === rootReal && lstatPresent(defaultCompanion)) {
     const drop = analysis.markers.managedRanges.map((range) => [range.start, range.end]);
     for (const match of analysis.exactMatches) drop.push([match.start, match.end]);
-    for (const match of text.matchAll(/<!-- OMC:IMPORT:START -->\r?\n@CLAUDE-omc\.md\r?\n<!-- OMC:IMPORT:END -->[^\n]*\n?/g)) drop.push([match.index, match.index + match[0].length]);
+    const importBlocks = [...text.matchAll(/<!-- OMC:IMPORT:START -->\r?\n@CLAUDE-omc\.md\r?\n<!-- OMC:IMPORT:END -->[^\n]*\n?/g)].map((match) => [match.index, match.index + match[0].length]);
+    for (const match of importBlocks) drop.push([match[0], match[1]]);
     drop.sort((left, right) => left[0] - right[0]);
+    // Every cleaned range is a generated import block, so the coordinator keeps the original bytes.
+    const alreadyOwned = importBlocks.length > 0 && drop.length === importBlocks.length;
     let rest = '';
     let at = 0;
     for (const [start, end] of drop) {
@@ -539,7 +542,7 @@ while (queue.length) {
       at = end;
     }
     rest += text.slice(at);
-    const projected = `${rest}${rest.length ? '\n\n' : ''}<!-- OMC:IMPORT:START -->\n@CLAUDE-omc.md\n<!-- OMC:IMPORT:END -->\n`;
+    const projected = alreadyOwned ? text : `${rest}${rest.length ? '\n\n' : ''}<!-- OMC:IMPORT:START -->\n@CLAUDE-omc.md\n<!-- OMC:IMPORT:END -->\n`;
     const projectedImports = instructions.instructionImports(projected, baseDir, process.env.HOME || os.homedir(), process.platform, null);
     if (!projectedImports.some((importPath) => path.resolve(baseDir, importPath) === defaultCompanion)) refuse('its companion layout removes the managed block and appends the @CLAUDE-omc.md import after content that keeps it from loading; close that block or repair CLAUDE.md by hand, then retry.');
   }
