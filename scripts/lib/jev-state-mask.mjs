@@ -476,11 +476,11 @@ function lexShell(text) {
   // ($( ), backticks, a group) is skipped here and scanned from its own region, and a quote of an outer shell is also scanned on its
   // own (flat, as the inner shell's text), so `docker 'login' -p x` and `'docker' login -p x` are the same two words.
   // The matching `)` of a `$(` or `(` at `open` inside a flat context (the lexer opened no region for it), and the matching back quote.
-  const flatLineEnd = (at, end) => {
+  const flatLineEnd = (at, end, serialized) => {
     let j = at;
     while (j < end) {
       if (text[j] === '\n' || text[j] === '\r') return j;
-      if (text[j] === '\\' && (text[j + 1] === 'n' || text[j + 1] === 'r')) return j;
+      if (serialized && text[j] === '\\' && (text[j + 1] === 'n' || text[j + 1] === 'r')) return j;
       j++;
     }
     return end;
@@ -492,16 +492,16 @@ function lexShell(text) {
     const pendingHeredocs = [];
     let commandStart = true;
     let atWordStart = true;
-    const consumeHeredocs = (at) => {
+    const consumeHeredocs = (at, serialized) => {
       let k = at;
       for (const { delim, stripTabs, quoted } of pendingHeredocs) {
         while (k < end) {
           let line = '';
           for (;;) {
-            const lineEnd = flatLineEnd(k, end);
+            const lineEnd = flatLineEnd(k, end, serialized);
             const rawLine = text.slice(k, lineEnd);
             const atNewline = lineEnd < end;
-            k = atNewline ? lineEnd + (text[lineEnd] === '\\' ? 2 : 1) : end;
+            k = atNewline ? lineEnd + (serialized && text[lineEnd] === '\\' ? 2 : 1) : end;
             if (!quoted && atNewline) {
               let backslashes = 0;
               for (let p = rawLine.length - 1; p >= 0 && rawLine[p] === '\\'; p--) backslashes++;
@@ -557,12 +557,63 @@ function lexShell(text) {
           k = skipArithmetic(k + 3, 2);
           continue;
         }
+        if (b === '$' && text[k + 1] === '{') {
+          k = Math.min(skipParameter(k + 2), end);
+          continue;
+        }
         if (b === '$' && text[k + 1] === '(') {
           k = Math.min(flatCloseParen(k + 1, end, escapedQuotes) + 1, end);
           continue;
         }
         if (b === '(') nesting++;
         else if (b === ')') nesting--;
+        k++;
+      }
+      return k;
+    };
+    const skipParameter = (at) => {
+      let k = at;
+      let braces = 1;
+      while (k < end && braces > 0) {
+        const b = text[k];
+        if (b === '\\') {
+          k += 2;
+          continue;
+        }
+        if (b === '$' && text[k + 1] === "'") {
+          k += 2;
+          while (k < end) {
+            if (text[k] === '\\') k += 2;
+            else if (text[k] === "'") {
+              k++;
+              break;
+            } else k++;
+          }
+          continue;
+        }
+        if (b === "'") {
+          k++;
+          while (k < end && text[k] !== "'") k++;
+          k++;
+          continue;
+        }
+        if (b === '"') {
+          k = Math.min(skipDoubleQuote(k + 1), end);
+          continue;
+        }
+        if (b === '$' && text[k + 1] === '{') {
+          k = Math.min(skipParameter(k + 2), end);
+          continue;
+        }
+        if (b === '$' && text[k + 1] === '(') {
+          k = Math.min(flatCloseParen(k + 1, end, escapedQuotes) + 1, end);
+          continue;
+        }
+        if (b === '`') {
+          k = Math.min(flatCloseBacktick(k, end, escapedQuotes) + 1, end);
+          continue;
+        }
+        if (b === '}') braces--;
         k++;
       }
       return k;
@@ -574,6 +625,10 @@ function lexShell(text) {
         if (b === '\\') {
           if (escapedQuotes && text[k + 1] === '"') return Math.min(k + 2, end);
           k += 2;
+          continue;
+        }
+        if (b === '$' && text[k + 1] === '{') {
+          k = Math.min(skipParameter(k + 2), end);
           continue;
         }
         if (b === '$' && text[k + 1] === '(' && text[k + 2] === '(') {
@@ -605,7 +660,7 @@ function lexShell(text) {
         if (text[j + 1] === 'n' || text[j + 1] === 'r') {
           commandStart = true;
           atWordStart = true;
-          j = pendingHeredocs.length > 0 ? consumeHeredocs(j + 2) : j + 2;
+          j = pendingHeredocs.length > 0 ? consumeHeredocs(j + 2, true) : j + 2;
           continue;
         }
         if (text[j + 1] !== '\n' && text[j + 1] !== '\r') {
@@ -620,7 +675,7 @@ function lexShell(text) {
           commandStart = true;
           if (pendingHeredocs.length > 0) {
             atWordStart = true;
-            j = consumeHeredocs(j + 1);
+            j = consumeHeredocs(j + 1, false);
             continue;
           }
         }
@@ -658,8 +713,9 @@ function lexShell(text) {
       if (c === '#' && atWordStart) {
         j++;
         while (j < end && text[j] !== '\n' && text[j] !== '\r' && !(text[j] === '\\' && (text[j + 1] === 'n' || text[j + 1] === 'r'))) j++;
-        if (j < end) j += text[j] === '\\' ? 2 : 1;
-        if (pendingHeredocs.length > 0) j = consumeHeredocs(j);
+        const serializedNewline = j < end && text[j] === '\\';
+        if (j < end) j += serializedNewline ? 2 : 1;
+        if (pendingHeredocs.length > 0) j = consumeHeredocs(j, serializedNewline);
         commandStart = true;
         atWordStart = true;
         continue;
@@ -667,51 +723,7 @@ function lexShell(text) {
       if (c === '$' && text[j + 1] === '{') {
         atWordStart = false;
         commandStart = false;
-        let braces = 1;
-        j += 2;
-        while (j < end && braces > 0) {
-          const b = text[j];
-          if (b === '\\') {
-            j += 2;
-            continue;
-          }
-          if (b === '$' && text[j + 1] === "'") {
-            j += 2;
-            while (j < end) {
-              if (text[j] === '\\') j += 2;
-              else if (text[j] === "'") {
-                j++;
-                break;
-              } else j++;
-            }
-            continue;
-          }
-          if (b === "'") {
-            j++;
-            while (j < end && text[j] !== "'") j++;
-            j++;
-            continue;
-          }
-          if (b === '"') {
-            j = skipDoubleQuote(j + 1);
-            continue;
-          }
-          if (b === '$' && text[j + 1] === '{') {
-            braces++;
-            j += 2;
-            continue;
-          }
-          if (b === '$' && text[j + 1] === '(') {
-            j = Math.min(flatCloseParen(j + 1, end, escapedQuotes) + 1, end);
-            continue;
-          }
-          if (b === '`') {
-            j = Math.min(flatCloseBacktick(j, end, escapedQuotes) + 1, end);
-            continue;
-          }
-          if (b === '}') braces--;
-          j++;
-        }
+        j = Math.min(skipParameter(j + 2), end);
         continue;
       }
       if ((c === '$' && text[j + 1] === '(' && text[j + 2] === '(') || (c === '(' && text[j + 1] === '(')) {
@@ -737,6 +749,10 @@ function lexShell(text) {
         let quoted = false;
         while (k < end) {
           const d = text[k];
+          if (d === '\\' && (text[k + 1] === '\n' || text[k + 1] === '\r')) {
+            k += 2;
+            continue;
+          }
           if (/\s/.test(d) || /[;&|()<>]/.test(d)) break;
           if (d === '\\' && (text[k + 1] === 'n' || text[k + 1] === 'r')) break;
           hasDelim = true;
@@ -762,6 +778,27 @@ function lexShell(text) {
                 k++;
               }
             }
+            continue;
+          }
+          if (d === '$' && text[k + 1] === '"') {
+            quoted = true;
+            k += 2;
+            while (k < end && text[k] !== '"') {
+              if (text[k] === '\\' && k + 1 < end) {
+                const next = text[k + 1];
+                if (next === '$' || next === '`' || next === '"' || next === '\\') {
+                  delim += next;
+                  k += 2;
+                } else {
+                  delim += '\\';
+                  k++;
+                }
+              } else {
+                delim += text[k];
+                k++;
+              }
+            }
+            if (text[k] === '"') k++;
             continue;
           }
           if (d === '$' && text[k + 1] === "'") {
@@ -863,7 +900,7 @@ function lexShell(text) {
         if (cases.length > 0) {
           const top = cases[cases.length - 1];
           if (top.state === 'start' && token === 'in') top.state = 'pattern';
-          else if (token === 'esac' && top.state !== 'start') cases.pop();
+          else if (token === 'esac' && (top.state === 'pattern' || (top.state === 'body' && commandStart))) cases.pop();
         }
         const wasCommandStart = commandStart;
         if (token === 'case' && wasCommandStart) cases.push({ state: 'start', depth });

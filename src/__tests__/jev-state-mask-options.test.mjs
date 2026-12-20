@@ -384,7 +384,50 @@ describe('maskJevState: the decisions of the table, one by one', () => {
   });
 
   it('ignores literal opening braces when balancing parameter expansions', () => {
-    const input = `bash -c 'curl $(printf https://example.com/\${x:-{}}) -U user:${SECRET}'`;
+    const input = `bash -c 'curl $(printf https://example.com/\${x:-{}) -U user:${SECRET}'`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('skips parameter expansions before closing double-quoted spans', () => {
+    const input = `bash -c 'curl $(printf "%s" "\${x:-"https://example.com/("}") -U user:${SECRET}'`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('keeps case frames until a grammatical esac terminator', () => {
+    const input = `bash -c 'command $(case x in x) echo esac >&2;; y) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('keeps literal backslash-n in multiline heredoc delimiters and bodies', () => {
+    const slash = String.fromCharCode(92);
+    const input = [
+      `bash -c 'curl $(cat <<"E${slash}nOF"`,
+      'https://example.com/',
+      `E${slash}nOF`,
+      `) -U user:${SECRET}'`,
+    ].join(String.fromCharCode(10));
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('removes line continuations from heredoc delimiter words', () => {
+    const slash = String.fromCharCode(92);
+    const input = [
+      `bash -c 'curl $(cat <<EO${slash}`,
+      'F',
+      'https://example.com/',
+      'EOF',
+      `) -U user:${SECRET}'`,
+    ].join(String.fromCharCode(10));
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('decodes locale-quoted heredoc delimiter words', () => {
+    const input = [
+      `bash -c 'curl $(cat <<$"EOF"`,
+      'https://example.com/',
+      'EOF',
+      `) -U user:${SECRET}'`,
+    ].join(String.fromCharCode(10));
     expect(asText(input)).not.toContain(SECRET);
   });
 
