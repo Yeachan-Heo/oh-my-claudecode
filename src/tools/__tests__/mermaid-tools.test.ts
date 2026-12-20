@@ -87,6 +87,34 @@ describe('render_mermaid output', () => {
     expect(artifactOf(ascii.content[0].text)).not.toBe(artifactOf(plain.content[0].text));
   });
 
+  it('caps a large multibyte result, keeps the artifact footer, and saves the full text', async () => {
+    const diagram = 'é'.repeat(20_000);
+    vi.resetModules();
+    const runInWorker = vi.fn(async () => diagram);
+    vi.doMock('../run-in-worker.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../run-in-worker.js')>()),
+      runInWorker,
+    }));
+    try {
+      const { buildOptInTools: buildWithLargeRender } = await import('../opt-in-tools.js');
+      const tool = buildWithLargeRender({ OMC_ENABLE_TOOLS: 'mermaid' }).find((t) => t.name === 'render_mermaid');
+      const result = await tool?.handler({ mermaid: FLOW });
+      const text = result?.content[0].text ?? '';
+      expect(result?.isError).toBeFalsy();
+      expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(16 * 1024);
+      expect(text).not.toContain('\uFFFD');
+      const lines = text.split('\n');
+      expect(lines.at(-2)).toMatch(/^\[\d+ bytes cut\]$/);
+      expect(lines.at(-1)).toMatch(/^Saved artifact: /);
+      const path = artifactOf(text);
+      expect(statSync(path).size).toBe(Buffer.byteLength(diagram, 'utf8'));
+      expect(readFileSync(path, 'utf8')).toBe(diagram);
+    } finally {
+      vi.doUnmock('../run-in-worker.js');
+      vi.resetModules();
+    }
+  });
+
   it('reports a Mermaid syntax error as an error without a stack', async () => {
     const result = await renderTool().handler({ mermaid: 'to nie jest mermaid {{' });
     expect(result.isError).toBe(true);
