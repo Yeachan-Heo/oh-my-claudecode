@@ -4,13 +4,12 @@
  */
 
 import { existsSync, mkdirSync } from 'fs';
-import { dirname, join, resolve, sep } from 'path';
-import { validateWorkingDirectory } from '../../lib/worktree-paths.js';
+import { dirname, resolve, sep } from 'path';
+import { projectOmcRoot, validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { GIT_ENV, glabJson, parseRemote, projectEndpoint, runProcess, type GitlabTarget, type ProcessOptions } from './glab.js';
 
 // Fetches and pushes of a large repository or a slow link may take minutes; they are not held to the glab limit.
 const GIT_TIMEOUT_MS = 300_000;
-const WORKTREE_ROOT = join('.omc', 'state', 'gitlab-worktrees');
 const BRANCH_PATTERN = /^\w[\w./-]*$/;
 
 /** The options of a git call: no terminal prompt, and the longer time limit. */
@@ -25,7 +24,7 @@ const repoRoot = (): string => validateWorkingDirectory();
 
 /** The worktree of a merge request: host, project and number under WORKTREE_ROOT. A path outside that directory is refused. */
 export function worktreePath(target: GitlabTarget, iid: number): string {
-  const base = resolve(repoRoot(), WORKTREE_ROOT);
+  const base = resolve(projectOmcRoot(repoRoot()), 'state', 'gitlab-worktrees');
   const path = resolve(base, target.host, ...target.project.split('/'), String(iid));
   if (!path.startsWith(`${base}${sep}`)) throw new Error('the worktree would lie outside the GitLab worktree directory');
   return path;

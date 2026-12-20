@@ -116,11 +116,11 @@ Fires when the user submits a prompt.
 | Script | Role | Timeout |
 |--------|------|---------|
 | `keyword-detector.mjs` | Detects magic keywords and invokes the corresponding skill | 30s outer host fuse; 8s trusted Worker limit |
-| `skill-injector.mjs` | Injects skill prompts | 30s outer host fuse; 12s trusted Worker limit |
+| `skill-injector.mjs` | Injects skill prompts, and the media context when `OMC_MEDIA_UNDERSTANDING=1` | 120s outer host fuse; 12s trusted Worker limit, lifted to 120s while `OMC_MEDIA_UNDERSTANDING=1` |
 
 Runs on all user input (`matcher: "*"`). When the keyword detector finds keywords like "ralph" or "autopilot", it injects the corresponding skill invocation instruction via `additionalContext`. Parallel work is invoked explicitly with `/oh-my-claudecode:team` and is not auto-detected.
 
-The 30s timeout is a per-command outer host fuse that includes launcher startup before `run.cjs`. Once the runner reaches its exact trusted Worker branch, `keyword-detector.mjs` is limited to 8s and `skill-injector.mjs` to 12s; lower manifest limits are never extended. A command that never reaches `run.cjs` can consume its full 30s outer fuse. The host schedules the two commands externally, so this does not claim an aggregate prompt latency.
+The 30s timeout is a per-command outer host fuse that includes launcher startup before `run.cjs`; `skill-injector.mjs` has 120s, because its media step (`OMC_MEDIA_UNDERSTANDING=1`) runs for up to its own deadline. Once the runner reaches its exact trusted Worker branch, `keyword-detector.mjs` is limited to 8s and `skill-injector.mjs` to 12s, or to its 120s budget while `OMC_MEDIA_UNDERSTANDING=1`; lower manifest limits are never extended. A command that never reaches `run.cjs` can consume its full 30s outer fuse. The host schedules the two commands externally, so this does not claim an aggregate prompt latency.
 
 Plan attestation notice (`OMC_PLAN_ATTEST_GUARD=1`, off by default): `keyword-detector.mjs` runs its check only when the variable is exactly `1`. With the switch off it loads nothing extra, starts no process and writes nothing. With the switch on, it compares every plan in the project's attestation registry (written by `omc plan attest <file>`) with the current file text and adds a `[PLAN CHANGED]` note to `additionalContext`, once per changed version per session. The note is recorded in `state/sessions/<session>/plan-attest-notified.json`; the hook never writes the registry.
 

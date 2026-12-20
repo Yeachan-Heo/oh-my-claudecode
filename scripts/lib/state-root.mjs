@@ -175,6 +175,21 @@ export async function resolveOmcStateRoot(directory) {
 }
 
 /**
+ * The .omc root of a project for the files a hook writes: the resolved state root inside a git repository or a workspace
+ * root, and <project>/.omc outside them. The resolved state root outside git is ~/.omc, which every such project would
+ * share, so it is not used there. Matches projectOmcRoot in src/lib/worktree-paths.ts.
+ *
+ * @param {string} directory - Project directory
+ * @returns {Promise<string>} Absolute path to the .omc root
+ */
+export async function projectOmcRoot(directory) {
+  const workspaceRoot = findWorkspaceRoot(directory);
+  const inWorkspace = workspaceRoot !== null && isSafeWorkspaceRoot(workspaceRoot);
+  if (!inWorkspace && !probeGitRoot(directory)) return join(directory, '.omc');
+  return resolveOmcStateRoot(directory);
+}
+
+/**
  * Resolve session-scoped state paths for a given directory, state name, and session ID.
  * Delegates to resolveSessionStatePaths() in dist/lib/worktree-paths.js.
  *

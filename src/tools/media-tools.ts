@@ -9,7 +9,7 @@
 import { join } from 'path';
 import { z } from 'zod';
 import type { ToolDef } from '../mcp/tool-registry.js';
-import { validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { projectOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { extractFrame, parsePosition } from './media-frames.js';
 import { resolveToolFile } from './tool-output.js';
 
@@ -41,7 +41,7 @@ export const mediaFrameTool: ToolDef = {
       const out = await extractFrame({
         file,
         at: input.data.at,
-        outDir: join(validateWorkingDirectory(), '.omc', 'artifacts', 'media'),
+        outDir: join(projectOmcRoot(validateWorkingDirectory()), 'artifacts', 'media'),
       });
       return ok(`Frame written to ${out}. Read it with the Read tool.`);
     } catch (error) {

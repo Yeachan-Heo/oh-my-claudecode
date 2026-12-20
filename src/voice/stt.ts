@@ -117,6 +117,8 @@ export interface QueueOptions extends TranscribeOptions {
   maxBytes?: number;
   /** Epoch milliseconds: no recognizer starts after it, and a running one is stopped at it. */
   deadlineAt?: number;
+  /** The clock of the deadline, in epoch milliseconds. Tests inject one; the default is Date.now. */
+  now?: () => number;
 }
 
 /**
@@ -128,7 +130,8 @@ export interface QueueOptions extends TranscribeOptions {
 export async function transcribeQueued(audioPath: string, options: QueueOptions = {}): Promise<Transcript> {
   const env = options.env ?? process.env;
   const maxBytes = options.maxBytes ?? Number.POSITIVE_INFINITY;
-  const deadlineAt = options.deadlineAt ?? Date.now() + TRANSCRIBE_TIMEOUT_MS;
+  const now = options.now ?? Date.now;
+  const deadlineAt = options.deadlineAt ?? now() + TRANSCRIBE_TIMEOUT_MS;
   if (statSync(audioPath).size > maxBytes) throw new Error("file is larger than OMC_MEDIA_MAX_BYTES");
 
   const lang = options.lang ?? (env.OMC_VOICE_LANG?.trim() || "en");
@@ -149,7 +152,7 @@ export async function transcribeQueued(audioPath: string, options: QueueOptions 
   const failures: string[] = [];
   let empty = 0;
   for (const attempt of attempts) {
-    const remaining = deadlineAt - Date.now();
+    const remaining = deadlineAt - now();
     if (remaining <= 0) {
       failures.push("deadline reached");
       break;

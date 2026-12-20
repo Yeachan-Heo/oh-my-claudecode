@@ -6,7 +6,7 @@
 import { createHash } from 'crypto';
 import { chmodSync, mkdirSync, writeFileSync } from 'fs';
 import { join, relative } from 'path';
-import { validateWorkingDirectory } from '../../lib/worktree-paths.js';
+import { projectOmcRoot, validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import type { GitlabTarget } from './glab.js';
 
 const cutNote = (cut: number): string => `[${cut} bytes cut from the start]\n`;
@@ -25,7 +25,7 @@ export function keepTail(text: string, maxBytes: number): string {
 /** Stores a trace (already redacted by the caller) in .omc/artifacts/gitlab, mode 0600; returns its path from the project root. */
 export function saveJobTrace(target: GitlabTarget, jobId: number, trace: string): string {
   const root = validateWorkingDirectory();
-  const dir = join(root, '.omc', 'artifacts', 'gitlab');
+  const dir = join(projectOmcRoot(root), 'artifacts', 'gitlab');
   const name = `${createHash('sha256').update(`${target.host}|${target.project}|${jobId}`).digest('hex').slice(0, 32)}.log`;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = join(dir, name);

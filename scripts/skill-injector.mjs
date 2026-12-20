@@ -3,6 +3,7 @@
 /**
  * Skill Injector Hook (UserPromptSubmit)
  * Injects relevant learned skills into context based on prompt triggers.
+ * With OMC_MEDIA_UNDERSTANDING=1 it also adds the media context of the prompt (scripts/lib/media-understanding.mjs).
  *
  * STANDALONE SCRIPT - uses compiled bridge bundle from dist/hooks/skill-bridge.cjs
  * Without the bundle (dist/ missing or broken) it answers continue without injection and reports on stderr.
@@ -183,10 +184,40 @@ function formatSkillsMessage(skills, sanitize = null) {
 
 // Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): the skill descriptors read from skill files are cleaned
 // before they are injected. The module is loaded only when the switch is on; with the switch off the text is unchanged.
-// Main
+// The learned skills that match the prompt, as context text; null when none match or the prompt is empty.
+async function skillContext(data) {
+  const prompt = data.prompt || '';
+  if (!prompt) return null;
+  const directory = data.cwd || process.cwd();
+
+  // Resolve session id: payload wins over env var (hook context)
+  const rawSessionId = resolveHookSessionId(data);
+  const sessionId = validateSessionId(rawSessionId) ?? (data.session_id || data.sessionId || 'unknown');
+
+  const matchingSkills = findMatchingSkills(prompt, directory, sessionId);
+
+  // Record skill activations to flow trace (best-effort)
+  if (matchingSkills.length > 0) {
+    try {
+      const { recordSkillActivated } = await import('../dist/hooks/subagent-tracker/flow-tracer.js');
+      for (const skill of matchingSkills) {
+        recordSkillActivated(directory, sessionId, skill.name, skill.scope || 'learned');
+      }
+    } catch { /* silent - trace is best-effort */ }
+  }
+
+  if (matchingSkills.length === 0) return null;
+  const sanitize = await loadContextText();
+  return formatSkillsMessage(matchingSkills, sanitize);
+}
+
+// Main. The media step (OMC_MEDIA_UNDERSTANDING=1) is a second source of context in this hook. Its module is loaded only
+// while the switch is on, so with the switch off this costs one environment check. Both sources are joined into one
+// additionalContext; a failing source contributes nothing, and the hook still answers.
 async function main() {
   try {
-    if (!bridge) {
+    const mediaOn = process.env.OMC_MEDIA_UNDERSTANDING === '1';
+    if (!bridge && !mediaOn) {
       console.log(JSON.stringify({ continue: true }));
       return;
     }
@@ -199,38 +230,15 @@ async function main() {
     let data = {};
     try { data = JSON.parse(input); } catch { /* ignore parse errors */ }
 
-    const prompt = data.prompt || '';
-    const directory = data.cwd || process.cwd();
-
-    // Resolve session id: payload wins over env var (hook context)
-    const rawSessionId = resolveHookSessionId(data);
-    const sessionId = validateSessionId(rawSessionId) ?? (data.session_id || data.sessionId || 'unknown');
-
-    // Skip if no prompt
-    if (!prompt) {
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
-      return;
-    }
-
-    const matchingSkills = findMatchingSkills(prompt, directory, sessionId);
-
-    // Record skill activations to flow trace (best-effort)
-    if (matchingSkills.length > 0) {
-      try {
-        const { recordSkillActivated } = await import('../dist/hooks/subagent-tracker/flow-tracer.js');
-        for (const skill of matchingSkills) {
-          recordSkillActivated(directory, sessionId, skill.name, skill.scope || 'learned');
-        }
-      } catch { /* silent - trace is best-effort */ }
-    }
-
-    if (matchingSkills.length > 0) {
-      const sanitize = await loadContextText();
+    const skill = bridge ? await skillContext(data).catch(() => null) : null;
+    const media = mediaOn ? await mediaContextOf(data) : null;
+    const additionalContext = [skill, media].filter(Boolean).join('\n\n');
+    if (additionalContext) {
       console.log(JSON.stringify({
         continue: true,
         hookSpecificOutput: {
           hookEventName: 'UserPromptSubmit',
-          additionalContext: formatSkillsMessage(matchingSkills, sanitize)
+          additionalContext
         }
       }));
     } else {
@@ -239,6 +247,15 @@ async function main() {
   } catch (error) {
     // On any error, allow continuation
     console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+  }
+}
+
+async function mediaContextOf(data) {
+  try {
+    const { mediaContext } = await import('./lib/media-understanding.mjs');
+    return await mediaContext(data);
+  } catch {
+    return null;
   }
 }
 

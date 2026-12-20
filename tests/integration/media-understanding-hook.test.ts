@@ -15,8 +15,7 @@ import { extractFrame } from '../../src/tools/media-frames.js';
 import { mediaFrameTool } from '../../src/tools/media-tools.js';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const HOOK = join(REPO, 'scripts', 'media-understanding.mjs');
-const SKILL_INJECTOR = join(REPO, 'scripts', 'skill-injector.mjs');
+const HOOK = join(REPO, 'scripts', 'skill-injector.mjs');
 const SLEEP = ['/bin/sleep', '/usr/bin/sleep'].find((path) => existsSync(path)) ?? 'sleep';
 const CAT = ['/bin/cat', '/usr/bin/cat'].find((path) => existsSync(path)) ?? 'cat';
 
@@ -69,9 +68,9 @@ function fakeRecognizer(name: string, text: string, exit = 0): void {
   fake(name, `echo call >> "${callsFile(name)}"\n${PARSE_OUT}\nprintf '%s' '${text}' > "$out/$stem.txt"\nexit ${exit}`);
 }
 
-function runHook(prompt: string, env: Record<string, string> = {}, cwd = paths.project, hook = HOOK) {
+function runHook(prompt: string, env: Record<string, string> = {}, cwd = paths.project) {
   const started = Date.now();
-  const result = spawnSync(process.execPath, [hook], {
+  const result = spawnSync(process.execPath, [HOOK], {
     cwd,
     input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 'media-test', cwd, prompt }),
     encoding: 'utf8',
@@ -201,7 +200,7 @@ describe('media understanding hook: audio', () => {
       const link = join(paths.project, 'link.mp3');
       symlinkSync(target, link);
       const result = runHook(`przeczytaj ${link}`);
-      expect(result.stdout.trim()).toBe('{"continue":true}');
+      expect(result.stdout.trim()).toBe('{"continue":true,"suppressOutput":true}');
       expect(calls('whisper')).toBe(0);
     } finally {
       rmSync(outsideDir, { recursive: true, force: true });
@@ -213,14 +212,14 @@ describe('media understanding hook: audio', () => {
     const fifo = join(paths.project, 'fifo.mp3');
     expect(spawnSync('mkfifo', [fifo]).status).toBe(0);
     const result = runHook(`przeczytaj ${fifo}`);
-    expect(result.stdout.trim()).toBe('{"continue":true}');
+    expect(result.stdout.trim()).toBe('{"continue":true,"suppressOutput":true}');
     expect(calls('whisper')).toBe(0);
   });
 
   it('returns continue without reading files when the prompt names no media or the switch is off', () => {
     fakeRecognizer('whisper', 'ala ma kota');
-    expect(runHook('brak plikow tutaj').stdout.trim()).toBe('{"continue":true}');
-    expect(runHook(`przeczytaj ${paths.audio}`, { OMC_MEDIA_UNDERSTANDING: '' }).stdout.trim()).toBe('{"continue":true}');
+    expect(runHook('brak plikow tutaj').stdout.trim()).toBe('{"continue":true,"suppressOutput":true}');
+    expect(runHook(`przeczytaj ${paths.audio}`, { OMC_MEDIA_UNDERSTANDING: '' }).stdout.trim()).toBe('{"continue":true,"suppressOutput":true}');
     expect(calls('whisper')).toBe(0);
   });
 });
@@ -289,17 +288,17 @@ describe('media_frame registration', () => {
   });
 });
 
-describe('media understanding step of skill-injector', () => {
+describe('media understanding hook: the switch', () => {
   it('adds the transcript to the context that skill-injector answers with, while the switch is on', () => {
     fakeRecognizer('whisper', 'ala ma kota');
-    const context = contextOf(runHook(`przeczytaj ${paths.audio}`, {}, paths.project, SKILL_INJECTOR).stdout);
+    const context = contextOf(runHook(`przeczytaj ${paths.audio}`).stdout);
     expect(context).toContain('[Audio]');
     expect(context).toContain('ala ma kota');
   });
 
   it('adds no media context and runs no recognizer while the switch is off', () => {
     fakeRecognizer('whisper', 'ala ma kota');
-    const result = runHook(`przeczytaj ${paths.audio}`, { OMC_MEDIA_UNDERSTANDING: '' }, paths.project, SKILL_INJECTOR);
+    const result = runHook(`przeczytaj ${paths.audio}`, { OMC_MEDIA_UNDERSTANDING: '' });
     expect(result.stdout.trim()).toBe('{"continue":true,"suppressOutput":true}');
     expect(calls('whisper')).toBe(0);
   });
