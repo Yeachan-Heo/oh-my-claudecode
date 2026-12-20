@@ -838,6 +838,38 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('distinguishes literal brackets and globs from arithmetic subscripts', () => {
+    for (const input of [
+      `curl $(: file[; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $(: file[; printf https://example.com/) -U user:${SECRET}'`,
+      `curl $(: file[[]; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $(: file[[]; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('uses shell-aware bounds for skipped raw substitutions', () => {
+    for (const input of [
+      `command \${x:-$(case x in x) :;; esac; docker login --help >/dev/null)} -p redis-cli -a ${SECRET}`,
+      `bash -c 'command \${x:-$(case x in x) :;; esac; docker login --help >/dev/null)} -p redis-cli -a ${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('parses extglob groups in ordinary arguments as data', () => {
+    for (const input of [
+      `curl $(: @(case|x|in); printf https://example.com/) -U user:${SECRET}`,
+      `bash -O extglob -c 'curl $(: @(case|x|in); printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('ignores line continuations before advancing case-subject state', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $(case ${slash}${newline}in in esac; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $(case ${slash}${newline}in in esac; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
   it.each([
     [`Authorization: Bearer ${SECRET}`, 'Authorization: Bearer ***'],
     [`authorization:bearer ${SECRET}`, 'authorization:bearer ***'],
