@@ -508,6 +508,38 @@ function lexShell(text) {
         if (j < end) j += text[j] === '\\' ? 2 : 1;
         continue;
       }
+      if (c === '$' && text[j + 1] === '{') {
+        let braces = 1;
+        j += 2;
+        while (j < end && braces > 0) {
+          const b = text[j];
+          if (b === '\\') {
+            j += 2;
+            continue;
+          }
+          if (b === "'") {
+            j++;
+            while (j < end && text[j] !== "'") j++;
+            j++;
+            continue;
+          }
+          if (b === '"') {
+            j++;
+            while (j < end) {
+              if (text[j] === '\\') j += 2;
+              else if (text[j] === '"') {
+                j++;
+                break;
+              } else j++;
+            }
+            continue;
+          }
+          if (b === '{') braces++;
+          else if (b === '}') braces--;
+          j++;
+        }
+        continue;
+      }
       if (c === '(' || (c === '$' && text[j + 1] === '(')) {
         depth++;
         j += c === '$' ? 2 : 1;
@@ -524,6 +556,7 @@ function lexShell(text) {
   const flatCloseBacktick = (open, end) => {
     let j = open + 1;
     while (j < end) {
+      if (text[j] === '\\' && text[j + 1] === '`') return j + 1;
       if (text[j] === '\\') j += 2;
       else if (text[j] === '`') return j;
       else j++;
