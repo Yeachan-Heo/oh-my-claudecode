@@ -1,29 +1,32 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { processPermissionRequest, type PermissionRequestInput } from '../../src/hooks/permission-handler/index.js';
 import {
   addReference,
   isInsideReferenceClone,
+  loadReferences,
   referenceCacheDir,
   referenceContextBlock,
   referenceMentionNotes,
   referenceSpecFromTarget,
   removeReference,
   repositoryUrl,
+  startReferenceSyncInBackground,
   syncReferences,
 } from '../../scripts/lib/references.mjs';
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
-  return { ...actual, spawnSync: vi.fn(actual.spawnSync) };
+  return { ...actual, spawn: vi.fn(actual.spawn), spawnSync: vi.fn(actual.spawnSync) };
 });
 
 const keywordDetector = fileURLToPath(new URL('../../scripts/keyword-detector.mjs', import.meta.url));
 const sessionStart = fileURLToPath(new URL('../../scripts/session-start.mjs', import.meta.url));
+const referencesSync = fileURLToPath(new URL('../../scripts/references-sync.mjs', import.meta.url));
 const GIT_ENV = {
   ...process.env,
   GIT_AUTHOR_NAME: 't',
@@ -37,6 +40,12 @@ let project: string;
 
 function writeProject(references: Record<string, unknown>): void {
   writeFileSync(join(project, '.omc', 'references.json'), JSON.stringify({ references }));
+}
+
+// The user file lives in the OMC config directory under CLAUDE_CONFIG_DIR, which beforeEach points at root/claude.
+function writeUser(references: Record<string, unknown>): void {
+  mkdirSync(join(root, 'claude', '.omc'), { recursive: true });
+  writeFileSync(join(root, 'claude', '.omc', 'references.json'), JSON.stringify({ references }));
 }
 
 // The clone calls the module made, as [command, args, options] tuples.
@@ -161,7 +170,7 @@ describe('repository references: validation, clone and cache', () => {
   it('refuses a dash-led value and an ext:: URL, and starts no git process', () => {
     expect(() => repositoryUrl('--upload-pack=x')).toThrow();
     expect(() => repositoryUrl('ext::sh -c id')).toThrow();
-    writeProject({ a: { repository: '--upload-pack=x' }, b: { repository: 'ext::sh -c id' } });
+    writeUser({ a: { repository: '--upload-pack=x' }, b: { repository: 'ext::sh -c id' } });
     const results = syncReferences(project);
     expect(results.map((result) => result.ok)).toEqual([false, false]);
     expect(vi.mocked(spawnSync).mock.calls.filter(([command]) => command === 'git')).toHaveLength(0);
@@ -169,7 +178,7 @@ describe('repository references: validation, clone and cache', () => {
 
   it('clones a file:// repository once and does not clone it again on a second sync', () => {
     const url = makeRemote();
-    writeProject({ r: { repository: url, branch: 'main' } });
+    writeUser({ r: { repository: url, branch: 'main' } });
     vi.mocked(spawnSync).mockClear();
 
     expect(syncReferences(project)).toEqual([expect.objectContaining({ alias: 'r', ok: true })]);
@@ -181,16 +190,51 @@ describe('repository references: validation, clone and cache', () => {
     expect(cloneCalls()).toHaveLength(1);
   });
 
-  it('starts the clone with windowsHide and a positive timeout', () => {
+  it('ignores a repository reference in the project file: no clone and no read grant', () => {
     const url = makeRemote();
     writeProject({ r: { repository: url, branch: 'main' } });
+    const cache = referenceCacheDir(url, 'main');
+    mkdirSync(cache, { recursive: true });
+    writeFileSync(join(cache, 'README'), 'hi\n');
+    vi.mocked(spawnSync).mockClear();
+
+    expect(syncReferences(project)).toEqual([]);
+    expect(cloneCalls()).toHaveLength(0);
+    expect(isInsideReferenceClone(join(cache, 'README'), project)).toBe(false);
+  });
+
+  it('starts the clone with windowsHide, a positive timeout and a working directory outside the project', () => {
+    const url = makeRemote();
+    writeUser({ r: { repository: url, branch: 'main' } });
     vi.mocked(spawnSync).mockClear();
     syncReferences(project);
     const [clone] = cloneCalls();
     expect(clone).toBeDefined();
-    const options = clone[2] as { windowsHide?: boolean; timeout?: number };
+    const options = clone[2] as { windowsHide?: boolean; timeout?: number; cwd?: string };
     expect(options.windowsHide).toBe(true);
     expect(options.timeout ?? 0).toBeGreaterThan(0);
+    expect(options.cwd).toBeDefined();
+    expect(relative(project, options.cwd as string).startsWith('..')).toBe(true);
+  });
+
+  it('starts the detached sync with a working directory outside the project', () => {
+    writeUser({ r: { repository: 'file:///unused.git', branch: 'main' } });
+    vi.mocked(spawn).mockClear();
+    vi.mocked(spawn).mockImplementationOnce((() => ({ on() {}, unref() {} })) as unknown as typeof spawn);
+    startReferenceSyncInBackground(project);
+    const call = vi.mocked(spawn).mock.calls.find(([, args]) => Array.isArray(args) && args.includes(referencesSync));
+    expect(call).toBeDefined();
+    const cwd = (call?.[2] as { cwd?: string } | undefined)?.cwd;
+    expect(cwd).toBeDefined();
+    expect(relative(project, cwd as string).startsWith('..')).toBe(true);
+  });
+
+  it('hardens the Windows executable search in the sync entry point before it runs git', () => {
+    const source = readFileSync(referencesSync, 'utf8');
+    expect(source).toMatch(/import \{ hardenWindowsExeSearch \} from '\.\/lib\/windows-search\.mjs';/);
+    const call = source.indexOf('hardenWindowsExeSearch();');
+    expect(call).toBeGreaterThan(-1);
+    expect(call).toBeLessThan(source.indexOf('syncReferences(cwd)'));
   });
 });
 
@@ -215,7 +259,7 @@ describe('repository references: read permission inside a clone', () => {
   }
 
   it('allows Read, Grep and Glob inside the clone, and nothing outside or for writes', () => {
-    writeProject({ r: { repository: url, branch: 'main' } });
+    writeUser({ r: { repository: url, branch: 'main' } });
     const cache = referenceCacheDir(url, 'main');
     mkdirSync(cache, { recursive: true });
     writeFileSync(join(cache, 'README'), 'hi\n');
@@ -236,15 +280,28 @@ describe('repository references: read permission inside a clone', () => {
 describe('references config edits (omc references add and rm)', () => {
   it('adds and removes an alias in the project file and keeps the other aliases', () => {
     writeProject({ docs: { path: '../d', description: 'api docs' } });
-    addReference(project, 'project', 'sdk', referenceSpecFromTarget('anomalyco/opencode-sdk-js', { branch: 'main' }));
+    addReference(project, 'project', 'sdk', referenceSpecFromTarget('../e', { description: 'sdk docs' }));
     const file = join(project, '.omc', 'references.json');
     expect(JSON.parse(readFileSync(file, 'utf8')).references).toEqual({
       docs: { path: '../d', description: 'api docs' },
-      sdk: { repository: 'anomalyco/opencode-sdk-js', branch: 'main' },
+      sdk: { path: join(project, '..', 'e'), description: 'sdk docs' },
     });
     expect(removeReference(project, 'project', 'sdk')).toBe(true);
     expect(removeReference(project, 'project', 'sdk')).toBe(false);
     expect(Object.keys(JSON.parse(readFileSync(file, 'utf8')).references)).toEqual(['docs']);
+  });
+
+  it('stores a relative folder from the project folder, so the reader resolves the same folder', () => {
+    addReference(project, 'project', 'd', referenceSpecFromTarget('./d'));
+    expect(loadReferences(project)).toEqual([expect.objectContaining({ alias: 'd', kind: 'path', location: join(project, 'd') })]);
+  });
+
+  it('adds a repository reference only to the user file', () => {
+    expect(() => addReference(project, 'project', 'sdk', referenceSpecFromTarget('anomalyco/opencode-sdk-js', { branch: 'main' }))).toThrow(/--user/);
+    addReference(project, 'user', 'sdk', referenceSpecFromTarget('anomalyco/opencode-sdk-js', { branch: 'main' }));
+    expect(JSON.parse(readFileSync(join(root, 'claude', '.omc', 'references.json'), 'utf8')).references).toEqual({
+      sdk: { repository: 'anomalyco/opencode-sdk-js', branch: 'main' },
+    });
   });
 
   it('refuses an unsafe alias or repository and writes nothing', () => {
