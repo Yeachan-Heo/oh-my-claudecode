@@ -203,6 +203,13 @@ describe('gateway: Chat Completions over loopback', () => {
     expect((await httpCall(gw, { host: 'evil.test', body: chat() })).status).toBe(403);
   });
 
+  it('refuses a wrong client token with 401, also one of the same length, and a good token on an unknown path with 404', async () => {
+    const sameLength = (gw.token[0] === 'x' ? 'y' : 'x') + gw.token.slice(1);
+    expect((await httpCall(gw, { token: 'wrong-token', body: chat() })).status).toBe(401);
+    expect((await httpCall(gw, { token: sameLength, body: chat() })).status).toBe(401);
+    expect((await httpCall(gw, { path: '/v1/unknown', body: chat() })).status).toBe(404);
+  });
+
   it('returns tool calls in Chat Completions shape and sends the declarations without handlers', async () => {
     s.script({
       call: [{ result: { text: '', tool_calls: [{ id: 'c1', name: 'Bash', arguments: { command: 'ls' } }], usage: { input_tokens: 5, output_tokens: 2 }, finish: 'stop' } }],
