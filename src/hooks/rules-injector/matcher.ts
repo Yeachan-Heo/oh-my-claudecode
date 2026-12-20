@@ -139,7 +139,7 @@ function matchExpandedGlob(pattern: string, filePath: string): boolean {
 /**
  * The first glob of `globs` that matches the file, as `glob: <pattern>`, or undefined when none does.
  */
-function matchingGlob(globs: string | string[], currentFilePath: string, projectRoot: string | null): string | undefined {
+export function matchingGlob(globs: string | string[], currentFilePath: string, projectRoot: string | null): string | undefined {
   const patterns = Array.isArray(globs) ? globs : [globs];
   if (patterns.length === 0) return undefined;
 
@@ -160,7 +160,7 @@ function matchingGlob(globs: string | string[], currentFilePath: string, project
 
 /**
  * Check if a rule should apply to the current file based on metadata.
- * With OMC_CONTENT_RULES=1 a rule with a content `condition` is never a path rule: it is matched by matchContentRules.
+ * With OMC_CONTENT_RULES=1 a rule with a content `condition` or a `when` block is never a path rule: it is matched by matchContentRules.
  * With the switch off such a file is a path rule as before, so its globs and alwaysApply still apply.
  */
 export function shouldApplyRule(
@@ -168,7 +168,7 @@ export function shouldApplyRule(
   currentFilePath: string,
   projectRoot: string | null
 ): MatchResult {
-  if (metadata.condition !== undefined && process.env.OMC_CONTENT_RULES === '1') {
+  if ((metadata.condition !== undefined || metadata.when !== undefined) && process.env.OMC_CONTENT_RULES === '1') {
     return { applies: false };
   }
 
@@ -237,7 +237,9 @@ function conditionOutcome(
   sandbox: vm.Context,
   timeoutMs: number,
 ): 'match' | 'no' | 'timeout' {
-  const conditions = Array.isArray(metadata.condition) ? metadata.condition : [metadata.condition ?? ''];
+  // A rule with only a `when` block has no condition on the text: its `when` block decides, after this match.
+  if (metadata.condition === undefined) return 'match';
+  const conditions = Array.isArray(metadata.condition) ? metadata.condition : [metadata.condition];
   const flags = metadata.conditionFlags ?? 'i';
   for (const condition of conditions) {
     let regex: RegExp;

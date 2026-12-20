@@ -11,6 +11,8 @@ import type { PayloadEstimate } from './payload-estimate.js';
 import type { MissionBoardConfig, MissionBoardState } from './mission-board.js';
 import { DEFAULT_MISSION_BOARD_CONFIG } from './mission-board.js';
 import type { JevLiveState } from '../hooks/jev/live-state.js';
+import type { AccountPoolView } from './accounts-pool.js';
+import type { AttentionCache } from '../features/attention/index.js';
 
 // Re-export for convenience
 import type { AgentKind, IncomingAgentMessage } from './agent-kind.js';
@@ -364,6 +366,19 @@ export interface CustomProviderResult {
   error?: string;
 }
 
+/** A report_metric chart as the HUD reads it: a title and its rows. */
+export interface MetricChart {
+  title: string;
+  rows: Array<{ label: string; value: number }>;
+}
+
+/** The charts of one agent of the session ("main" is the main thread). */
+export interface AgentMetricCharts {
+  agent: string;
+  updated_at: number;
+  charts: MetricChart[];
+}
+
 export interface HudRenderContext {
   /** Context window percentage (0-100) */
   contextPercent: number;
@@ -403,6 +418,11 @@ export interface HudRenderContext {
 
   /** Mission-board snapshot (opt-in) */
   missionBoard?: MissionBoardState | null;
+
+  /** report_metric charts of this session, per agent (read only when elements.metrics is on) */
+  metricCharts?: AgentMetricCharts[] | null;
+  /** true in the watch loop: report_metric charts show every row, not one line per chart */
+  metricsDetailed?: boolean;
 
   /** Last activated skill from transcript */
   lastSkill: SkillInvocation | null;
@@ -490,6 +510,13 @@ export interface HudRenderContext {
 
   /** Jev judgment-point states and open breaker; null while no point runs. */
   jevState?: JevLiveState | null;
+
+  /** Account pool view of an account session (OMC_ACCOUNTS_STATE_DIR set); null outside one, and null when the pool line is off. */
+  accountPool?: AccountPoolView | null;
+  /** True in an account session (OMC_ACCOUNTS_STATE_DIR set), whether or not the pool line is shown. */
+  accountSession?: boolean;
+  /** Cached attention queue; null while OMC_ATTENTION is not 1 or no cache exists. */
+  attention?: AttentionCache | null;
 }
 
 // ============================================================================
@@ -660,6 +687,7 @@ export interface HudElementConfig {
   hostname: boolean;           // Show machine hostname (useful for multi-host SSH workflows)
   profile: boolean;            // Show active profile name (from CLAUDE_CONFIG_DIR)
   missionBoard?: boolean;      // Show opt-in mission board above existing HUD detail lines
+  metrics?: boolean;           // Show report_metric charts of the session (opt-in; the PostToolUse hook writes them while OMC_REPORT_METRIC=1)
   promptTime: boolean;        // Show last prompt submission time (HH:MM:SS)
   sessionHealth: boolean;     // Show session health/duration
   sessionDisplay?: 'duration' | 'id';  // Session display mode: 'duration' (default) or 'id' to show first 8 chars of session ID
@@ -674,6 +702,8 @@ export interface HudElementConfig {
   showLastTool?: boolean;      // Show name of last tool called (tool:Read)
   sessionSummary: boolean;    // Show AI-generated session summary (<20 chars) - generated every 10 turns via claude -p
   jev?: boolean;              // Show Jev point states and an open breaker (empty while Jev is off)
+  accountPool?: boolean;      // Account of this session, its mode and last change (account sessions only)
+  attention?: boolean;        // Show sessions and OMC items that wait for you (needs OMC_ATTENTION=1; default off)
   maxOutputLines: number;     // Max total output lines to prevent input field shrinkage
   safeMode: boolean;          // Strip ANSI codes and use ASCII-only output to prevent terminal rendering corruption (Issue #346).
                               // Default true. Set to false to explicitly disable even on Windows (e.g. Windows Terminal with ANSI support).
@@ -724,12 +754,13 @@ export interface LayoutConfig {
 export const DEFAULT_ELEMENT_ORDER: Required<LayoutConfig> = {
   line1: ['hostname', 'cwd', 'gitRepo', 'gitBranch', 'gitStatus', 'apiKeySource', 'account', 'profile'],
   main: [
-    'omcLabel', 'model', 'effort', 'claudeLabel', 'enterpriseCost', 'rateLimits', 'customBuckets', 'permission', 'thinking',
+    'omcLabel', 'model', 'effort', 'claudeLabel', 'accountPool', 'enterpriseCost', 'rateLimits', 'customBuckets', 'permission', 'thinking',
     'promptTime', 'session', 'tokens', 'ralph', 'autopilot', 'prd',
     'skills', 'lastSkill', 'contextBar', 'agents', 'background',
-    'callCounts', 'lastTool', 'sessionSummary', 'jev',
+    'callCounts', 'lastTool', 'sessionSummary', 'jev', 'attention',
   ],
-  detail: ['missionBoard', 'agents', 'contextWarning', 'payloadWarning', 'updateHint', 'todos'],
+  // metrics comes after the warnings: the output is cut from its end, and a warning must not be cut by a chart.
+  detail: ['missionBoard', 'agents', 'contextWarning', 'payloadWarning', 'metrics', 'updateHint', 'todos'],
 };
 
 export interface HudConfig {
@@ -797,6 +828,7 @@ export const DEFAULT_HUD_CONFIG: HudConfig = {
     hostname: false,
     profile: true,  // Show profile name when CLAUDE_CONFIG_DIR is set
     missionBoard: false,  // Opt-in mission board for whole-run progress tracking
+    metrics: false,  // Opt-in report_metric charts
     promptTime: true,  // Show last prompt time by default
     sessionHealth: true,
     showSessionDuration: true,
@@ -808,6 +840,8 @@ export const DEFAULT_HUD_CONFIG: HudConfig = {
     showLastTool: false,
     sessionSummary: false, // Disabled by default - opt-in AI-generated session summary
     jev: true,             // Renders nothing while Jev is off
+    accountPool: true,     // Renders nothing outside an account session
+    attention: false,
     maxOutputLines: 4,
     safeMode: true,  // Enabled by default to prevent terminal rendering corruption (Issue #346)
   },
@@ -855,6 +889,8 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     todos: true,
     permissionStatus: false,
     jev: true,
+    accountPool: true,
+    attention: false,
     thinking: false,
     thinkingFormat: 'text',
     apiKeySource: false,
@@ -862,6 +898,7 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     hostname: false,
     profile: true,
     missionBoard: false,
+    metrics: false,
     promptTime: false,
     sessionHealth: false,
     showSessionDuration: true,
@@ -901,6 +938,8 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     todos: true,
     permissionStatus: false,
     jev: true,
+    accountPool: true,
+    attention: false,
     thinking: true,
     thinkingFormat: 'text',
     apiKeySource: false,
@@ -908,6 +947,7 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     hostname: false,
     profile: true,
     missionBoard: false,
+    metrics: false,
     promptTime: true,
     sessionHealth: true,
     showSessionDuration: true,
@@ -947,6 +987,8 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     todos: true,
     permissionStatus: false,
     jev: true,
+    accountPool: true,
+    attention: false,
     thinking: true,
     thinkingFormat: 'text',
     apiKeySource: true,
@@ -954,6 +996,7 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     hostname: false,
     profile: true,
     missionBoard: false,
+    metrics: false,
     promptTime: true,
     sessionHealth: true,
     showSessionDuration: true,
@@ -993,6 +1036,8 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     todos: true,
     permissionStatus: false,
     jev: true,
+    accountPool: true,
+    attention: false,
     thinking: true,
     thinkingFormat: 'text',
     apiKeySource: false,
@@ -1000,6 +1045,7 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     hostname: false,
     profile: true,
     missionBoard: false,
+    metrics: false,
     promptTime: true,
     sessionHealth: true,
     showSessionDuration: true,
@@ -1039,6 +1085,8 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     todos: true,
     permissionStatus: false,
     jev: true,
+    accountPool: true,
+    attention: false,
     thinking: true,
     thinkingFormat: 'text',
     apiKeySource: true,
@@ -1046,6 +1094,7 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     hostname: false,
     profile: true,
     missionBoard: false,
+    metrics: false,
     promptTime: true,
     sessionHealth: true,
     showSessionDuration: true,

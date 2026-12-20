@@ -122,7 +122,7 @@ Security-sensitive arrivals stop public expansion on first contact: minimal publ
 
 **Language: all tracker artifacts — sheets, dockets, comments, labels — are written in English. Unconditionally.** Never follow the language of the maintainer's chat session, and never mirror the language of the report being handled: quote a reporter's original words verbatim where the evidence requires it, but harbor's own prose is English. Structural tokens (`harbor:` label names, state names) stay byte-stable.
 
-**Pre-post self-check (mandatory):** before posting any tracker artifact, scan the final draft for characters outside the artifact's language. Quotes of a reporter's original words may stay verbatim. A leak → rewrite in English and scan again. Posting a mixed-language artifact is a contract violation, not a style nit; the risk grows with every turn of a conversation held in another language.
+**Pre-post self-check (mandatory):** before posting any tracker artifact, scan the final draft for characters outside the artifact's language. Quotes of a reporter's original words may stay verbatim. A leak → rewrite in English and scan again. Posting a mixed-language artifact is a contract violation, not a style nit; the risk grows with every turn of a conversation held in another language. Before posting, also run `omc public-check --file <draft>` for private text.
 
 **Disclosure and decision status, on every sheet, verbatim and honest:**
 

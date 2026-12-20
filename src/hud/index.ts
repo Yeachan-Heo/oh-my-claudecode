@@ -35,6 +35,7 @@ import {
   readJevStateForHud,
 } from "./omc-state.js";
 import { getUsage, getSubscriptionInfo } from "./usage-api.js";
+import { accountPoolView, accountsStateDir } from "./accounts-pool.js";
 import { executeCustomProvider } from "./custom-rate-provider.js";
 import { render } from "./render.js";
 import { detectApiKeySource } from "./elements/api-key-source.js";
@@ -64,6 +65,8 @@ import { join, basename, dirname } from "path";
 import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 import { getOmcRoot } from "../lib/worktree-paths.js";
+import { offRecordMarkedSync } from "../../scripts/lib/off-record-gate.mjs";
+import { readAttentionForHud } from "../features/attention/index.js";
 import { getClaudeConfigDir, getUpdateCheckCachePath } from "../utils/config-dir.js";
 
 hardenWindowsExeSearch();
@@ -265,6 +268,46 @@ function spawnSessionSummaryScript(
   }
 }
 
+/** The attention cache is refreshed at most this often, by a detached `omc attention --refresh-cache`. */
+const ATTENTION_REFRESH_MS = 10_000;
+let lastAttentionSpawnTimestamp = 0;
+let attentionProcessPid: number | null = null;
+
+/**
+ * Start the attention refresh in the background. Like the session summary, the HUD never waits for it and never starts
+ * a second one while the first is still running.
+ */
+function spawnAttentionRefresh(cwd: string): void {
+  if (attentionProcessPid !== null) {
+    try {
+      process.kill(attentionProcessPid, 0);
+      return;
+    } catch {
+      attentionProcessPid = null;
+    }
+  }
+  const now = Date.now();
+  if (now - lastAttentionSpawnTimestamp < ATTENTION_REFRESH_MS) return;
+  lastAttentionSpawnTimestamp = now;
+
+  // In compiled output: dist/hud/index.js -> ../cli/index.js
+  const cliPath = join(dirname(fileURLToPath(import.meta.url)), "..", "cli", "index.js");
+  if (!existsSync(cliPath)) return;
+
+  try {
+    const child = spawn(process.execPath, [cliPath, "attention", "--refresh-cache"], {
+      cwd,
+      stdio: "ignore",
+      detached: true,
+      env: process.env,
+    });
+    attentionProcessPid = child.pid ?? null;
+    child.unref();
+  } catch {
+    attentionProcessPid = null;
+  }
+}
+
 /**
  * Calculate session health from session start time and context usage.
  */
@@ -433,9 +476,12 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
     // Merge Claude Code stdin generic buckets with API/cache-specific fields.
     // Stdin owns fresher five-hour/seven-day values, while getUsage() may provide
     // Sonnet/Opus weekly, monthly, extra, stale, and error metadata.
-    const stdinRateLimits = getRateLimitsFromStdin(stdin);
+    // In an account session (OMC_ACCOUNTS_STATE_DIR) neither source is used: the usage API and the credential file describe the login of
+    // this config directory, and stdin rate_limits describe the account that answered last. The pool state gives the account view.
+    const accountsDir = accountsStateDir();
+    const stdinRateLimits = accountsDir ? null : getRateLimitsFromStdin(stdin);
     const usageResult =
-      config.elements.rateLimits === false
+      config.elements.rateLimits === false || accountsDir
         ? null
         : await getUsage({ clientVersion: stdin.version });
     const rateLimitsResult =
@@ -519,7 +565,8 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
         !sessionSummary?.generatedAt ||
         Date.now() - new Date(sessionSummary.generatedAt).getTime() > 60_000;
 
-      if (shouldSpawn) {
+      // An off-record session sends nothing, so its summary is not generated (OMC_OFF_RECORD=1 and the session is switched off).
+      if (shouldSpawn && !offRecordMarkedSync(currentSessionId)) {
         spawnSessionSummaryScript(
           resolvedTranscriptPath,
           omcStateDir,
@@ -533,19 +580,31 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
     const missionBoard = missionBoardEnabled
       ? await refreshMissionBoardState(cwd, config.missionBoard, currentSessionId ?? undefined)
       : null;
+    // report_metric charts of this session, read only when the element is on (the hook writes them while OMC_REPORT_METRIC=1).
+    // An agent's charts leave the HUD 10 minutes after the tracker records its completion.
+    // Loaded only when the element is on: the metric charts module imports the subagent tracker, which the HUD does not otherwise need.
+    const metricCharts = config.elements.metrics && currentSessionId
+      ? (await import("./metric-charts.js")).readVisibleMetricCharts(cwd, currentSessionId)
+      : null;
     const jevState = config.elements.jev ? readJevStateForHud(process.env, Date.now(), settings) : null;
+    const attentionOn = config.elements.attention === true;
+    if (attentionOn && process.env.OMC_ATTENTION === "1") spawnAttentionRefresh(cwd);
+    const attention = attentionOn ? readAttentionForHud(process.env) : null;
     const contextPercent = getContextPercent(stdin);
     const payloadEstimate = estimatePayloadFromTranscriptPath(resolvedTranscriptPath);
 
     // Read subscription info for enterprise detection (best-effort).
     // Rate-limit rendering must not depend on this metadata being present.
-    const subscriptionInfo = (() => {
-      try {
-        return getSubscriptionInfo() ?? { subscriptionType: null, rateLimitTier: null };
-      } catch {
-        return { subscriptionType: null, rateLimitTier: null };
-      }
-    })();
+    // getSubscriptionInfo reads the credential file, so an account session does not call it.
+    const subscriptionInfo = accountsDir
+      ? { subscriptionType: null, rateLimitTier: null }
+      : (() => {
+          try {
+            return getSubscriptionInfo() ?? { subscriptionType: null, rateLimitTier: null };
+          } catch {
+            return { subscriptionType: null, rateLimitTier: null };
+          }
+        })();
 
     // Build render context
     const context: HudRenderContext = {
@@ -562,6 +621,8 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       backgroundTasks: getRunningTasks(hudState),
       cwd,
       missionBoard,
+      metricCharts,
+      metricsDetailed: watchMode,
       lastSkill: transcriptData.lastActivatedSkill || null,
       rateLimitsResult,
       customBuckets,
@@ -594,6 +655,10 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       sessionSummary,
       lastToolName: transcriptData.lastToolName,
       jevState,
+      // The journals are read only when the element is shown: a status line with the element off would parse them on every refresh for nothing.
+      accountSession: accountsDir !== null,
+      accountPool: accountsDir && config.elements.accountPool !== false ? accountPoolView(accountsDir, stdin.session_id ?? null, Date.now()) : null,
+      attention,
       payloadEstimate,
       sessionId: stdin.session_id,
     };

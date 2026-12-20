@@ -1,0 +1,81 @@
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute, join, relative, sep } from 'node:path';
+import { appendCoordinatorEvent } from '../../scripts/lib/coordinator-events.mjs';
+import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
+import { getOmcRoot, resolveToWorktreeRoot } from '../lib/worktree-paths.js';
+import { CoordinatorError } from './envelope.js';
+import { readAllEvents } from './events.js';
+import { entryOf } from './turns.js';
+
+/**
+ * Artifacts a session wrote: files under `artifacts` and `plans` of the OMC root of the session's worktree. The directory
+ * is the one the session last reported (its events carry `cwd`), else the one it was started in, because a background
+ * session may move into a worktree before it edits.
+ */
+
+export const ARTIFACT_DIRECTORIES = ['artifacts', 'plans'] as const;
+const MAX_FILE_BYTES = 256 * 1024;
+const MAX_LISTED = 500;
+
+function sessionCwd(key: string, fallback: string): string {
+  const reported = readAllEvents(key).reverse().find((event) => typeof event.cwd === 'string' && event.cwd !== '');
+  return typeof reported?.cwd === 'string' ? reported.cwd : fallback;
+}
+
+function rootOf(key: string, fallback: string): string {
+  return getOmcRoot(resolveToWorktreeRoot(sessionCwd(key, fallback)));
+}
+
+function walk(root: string, relativeDir: string, out: Array<{ path: string; bytes: number }>): void {
+  const dir = join(root, relativeDir);
+  if (!existsSync(dir)) return;
+  for (const name of readdirSync(dir)) {
+    if (out.length >= MAX_LISTED) return;
+    const rel = `${relativeDir}/${name}`;
+    const full = join(root, rel);
+    const info = statSync(full);
+    if (info.isDirectory()) walk(root, rel, out);
+    else if (info.isFile()) out.push({ path: rel, bytes: info.size });
+  }
+}
+
+/** Resolves a relative path inside the OMC root, or refuses it (path_not_allowed). Symbolic links are followed. */
+function resolveInside(root: string, path: string): string {
+  if (isAbsolute(path) || path.split(/[\\/]/).includes('..')) {
+    throw new CoordinatorError('path_not_allowed', 'the path must be relative and may not climb with ..');
+  }
+  const [first] = path.split(/[\\/]/);
+  if (!(ARTIFACT_DIRECTORIES as readonly string[]).includes(first)) {
+    throw new CoordinatorError('path_not_allowed', `only ${ARTIFACT_DIRECTORIES.join(' and ')} can be read`);
+  }
+  const full = join(root, path);
+  if (!existsSync(full)) throw new CoordinatorError('file_not_found', `no file ${path}`);
+  const realRoot = realpathSync(root);
+  const realFile = realpathSync(full);
+  const rel = relative(realRoot, realFile);
+  if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new CoordinatorError('path_not_allowed', 'the file is outside the artifact directories');
+  }
+  return realFile;
+}
+
+export function readArtifacts(session: string, path: string | undefined): Record<string, unknown> {
+  const entry = entryOf(session);
+  const root = rootOf(entry.key, entry.cwd);
+  if (path === undefined) {
+    const files: Array<{ path: string; bytes: number }> = [];
+    for (const dir of ARTIFACT_DIRECTORIES) walk(root, dir, files);
+    return { files };
+  }
+  const file = resolveInside(root, path);
+  const info = statSync(file);
+  if (info.size > MAX_FILE_BYTES) throw new CoordinatorError('file_too_large', `${path} is larger than 256 KiB`);
+  return { path, content: maskSecrets(readFileSync(file, 'utf8')) };
+}
+
+export function reportStatus(session: string, note: unknown): Record<string, unknown> {
+  const entry = entryOf(session);
+  if (typeof note !== 'string' || note.trim() === '') throw new CoordinatorError('note_required', 'note is required');
+  appendCoordinatorEvent(entry.key, { type: 'status', session_id: entry.sessionId ?? entry.key, note: note.slice(0, 4000) });
+  return { recorded: true, key: entry.key };
+}
