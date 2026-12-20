@@ -145,14 +145,30 @@ export function claudeInvocation(
   };
 }
 
-function askClaude(args: string[], cwd: string): Promise<string> {
+/** Build the claude arguments; on Windows the prompt goes through stdin so newlines never enter the cmd.exe line. */
+export function claudeSessionArgs(
+  session: { known: boolean; uuid: string; name: string; prompt: string },
+  platform: NodeJS.Platform = process.platform,
+): { args: string[]; stdin?: string } {
+  const args = session.known
+    ? ['-p', '--resume', session.uuid, '--output-format', 'json']
+    : ['-p', '--session-id', session.uuid, '--name', session.name, '--output-format', 'json'];
+  if (platform === 'win32') return { args, stdin: session.prompt };
+  return { args: [...args, '--', session.prompt] };
+}
+
+function askClaude(args: string[], cwd: string, stdinText?: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const invocation = claudeInvocation(args);
     const child = spawn(invocation.command, invocation.args, {
       cwd,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [stdinText === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
       windowsVerbatimArguments: invocation.windowsVerbatimArguments,
     });
+    if (stdinText !== undefined) {
+      child.stdin?.on('error', () => {});
+      child.stdin?.end(stdinText);
+    }
     let stdout = '';
     let stderr = '';
     child.stdout?.setEncoding('utf8');
@@ -219,11 +235,10 @@ export async function termRun(options: { name?: string; includeHistory?: boolean
   const prompt = promptText(text, options.includeHistory === true);
   const uuid = known?.id ?? randomUUID();
   const cwd = known?.cwd ?? process.cwd();
-  // The prompt follows `--` so that text which starts with `-` is never read as an option.
-  const args = known
-    ? ['-p', '--resume', uuid, '--output-format', 'json', '--', prompt]
-    : ['-p', '--session-id', uuid, '--name', name, '--output-format', 'json', '--', prompt];
-  const answer = parseAnswer(await askClaude(args, cwd));
+  // The prompt follows `--` on POSIX so text that starts with `-` is never read as an option; on Windows it is
+  // sent through stdin so newlines do not have to pass through cmd.exe.
+  const request = claudeSessionArgs({ known: Boolean(known), uuid, name, prompt });
+  const answer = parseAnswer(await askClaude(request.args, cwd, request.stdin));
   process.stdout.write(`${answer.result}\n`);
   try {
     mkdirSync(termDir(), { recursive: true });

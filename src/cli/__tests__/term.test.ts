@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { Command } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { claudeInvocation, registerTermCommand, renderTermSegment, termInitScript } from '../commands/term.js';
+import { claudeInvocation, claudeSessionArgs, registerTermCommand, renderTermSegment, termInitScript } from '../commands/term.js';
 
 vi.mock('../../lib/atomic-write.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../lib/atomic-write.js')>();
@@ -214,6 +214,14 @@ describe.skipIf(process.platform === 'win32')('omc term run', () => {
     stdout = '';
     await omc('info', '--name', 'rev');
     expect(stdout).toBe('rev $0.01\n');
+  });
+
+  it('prints nothing for info before the first successful run', async () => {
+    await omc('info', '--name', 'fresh');
+    expect(process.exitCode).toBeUndefined();
+    expect(stdout).toBe('');
+    expect(calls()).toEqual([]);
+    expect(existsSync(join(root, 'state', 'term'))).toBe(false);
   });
 
   it('prints the answer and records the session when writing the segment fails', async () => {
@@ -607,6 +615,25 @@ describe('omc term init', () => {
       windowsVerbatimArguments: true,
     });
     expect(claudeInvocation(['-p'], 'win32', undefined).command).toBe('cmd.exe');
+  });
+
+  it('passes multiline prompts through stdin on Windows so cmd.exe never sees newlines', () => {
+    const uuid = '11111111-1111-4111-8111-111111111111';
+    const prompt = 'why?\n\nRecent shell commands:\nls -la';
+    const win = claudeSessionArgs({ known: false, uuid, name: 'rev', prompt }, 'win32');
+    expect(win).toEqual({
+      args: ['-p', '--session-id', uuid, '--name', 'rev', '--output-format', 'json'],
+      stdin: prompt,
+    });
+    expect(claudeInvocation(win.args ?? [], 'win32', 'cmd.exe').args).toEqual([
+      '/d',
+      '/s',
+      '/c',
+      `claude -p --session-id ${uuid} --name rev --output-format json`,
+    ]);
+    expect(claudeSessionArgs({ known: true, uuid, name: 'rev', prompt }, 'linux')).toEqual({
+      args: ['-p', '--resume', uuid, '--output-format', 'json', '--', prompt],
+    });
   });
 
   it('prints the script to stdout, and refuses a name that is not a plain file name', async () => {
