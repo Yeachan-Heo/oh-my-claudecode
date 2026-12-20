@@ -35,7 +35,7 @@ class FinalAnswerExecutor implements NodeExecutor {
   constructor(private readonly silentNode: string | undefined = undefined) {}
 
   async execute(context: NodeExecutionContext): Promise<NodeExecutionOutput> {
-    const evidence = [{ kind: "command", ref: `cmd:${context.node.id}` }];
+    const evidence = [{ kind: "command" as const, ref: `cmd:${context.node.id}` }];
     if (context.node.id === this.silentNode) return { outcome: "succeeded", evidence_refs: evidence };
     const summary = context.node.id === "term" ? "final answer" : `ok:${context.node.id}`;
     return { outcome: "succeeded", output_summary: summary, evidence_refs: evidence };
