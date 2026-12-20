@@ -168,6 +168,9 @@ export function recordAssessment(options: RecordOptions): IterationRow & { judge
     if (typeof judge?.ok !== 'boolean' || (judge.ok && (!Array.isArray(judge.criteria) || !Array.isArray(judge.blockers)))) {
       throw invalid('a judge result has no criteria or blockers');
     }
+    if (judge.ok && judge.criteria.some((criterion) => typeof criterion !== 'object' || criterion === null)) {
+      throw invalid('a criterion entry is not an object');
+    }
   }
   // Only a pair that beginPair reserved is scored, once: the call budget and the secret scan were paid for it.
   if (!isPairReserved(runDir, assessment.pairId)) throw new RefineError('invalid-assessment', `pair ${assessment.pairId} was not reserved`);
@@ -225,6 +228,8 @@ export function recordAssessment(options: RecordOptions): IterationRow & { judge
       judges: assessment.judges,
     };
     appendRow(runDir, ITERATIONS_FILE, row);
+    // An incomplete candidate is a round too: the round limit and the no-progress rule apply to it as to any other.
+    applyStopRules(runDir, run.maxRounds, now, false);
     return row;
   }
 
@@ -275,14 +280,19 @@ export function recordAssessment(options: RecordOptions): IterationRow & { judge
   if (kind === 'original' && run.rescoreRequired.includes('original')) clearRescore(runDir, 'original');
   if (kind === 'best' && run.rescoreRequired.includes('best')) clearRescore(runDir, 'best');
 
-  const afterRows = readRows<IterationRow>(runDir, ITERATIONS_FILE);
-  const candidateRows = afterRows.filter((entry) => entry.kind === 'candidate');
-  if (targetMet) stopRun(runDir, 'target_met', now);
-  else {
-    const reason = stopReason(candidateRows, run.maxRounds);
-    if (reason) stopRun(runDir, reason, now);
-  }
+  applyStopRules(runDir, run.maxRounds, now, targetMet);
   return row;
+}
+
+// The stop rules after a row: a kept copy that meets the goal, else the round limit and the no-progress rule over the candidate rows.
+function applyStopRules(runDir: string, maxRounds: number, now: Date, targetMet: boolean): void {
+  if (targetMet) {
+    stopRun(runDir, 'target_met', now);
+    return;
+  }
+  const candidateRows = readRows<IterationRow>(runDir, ITERATIONS_FILE).filter((entry) => entry.kind === 'candidate');
+  const reason = stopReason(candidateRows, maxRounds);
+  if (reason) stopRun(runDir, reason, now);
 }
 
 function scoreRubricOrInvalid(rubric: Rubric, scores: Array<number | null>): RubricResult {
