@@ -12,6 +12,7 @@ import { canClearStateForSession, clearModeStateFile, clearStateFileLockedIf, re
 import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareCoreManifest, readSessionEndJob } from './cleanup-manifest.js';
 import { planChainEnqueue } from './chain-enqueuer.js';
 import { spawnSessionEndWorker } from './worker.js';
+import { replayFileName } from '../subagent-tracker/session-replay.js';
 import {
   AGENT_YIELD_DIRS,
   agentResultRetentionDays,
@@ -394,7 +395,7 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
       const stateFiles = fs.readdirSync(stateDir);
       for (const file of stateFiles) {
         // With an ending session id, only that session's replay log is transient; other sessions' logs stay.
-        if (endingSessionId && file.startsWith('agent-replay-') && file !== `agent-replay-${endingSessionId}.jsonl`) continue;
+        if (endingSessionId && file.startsWith('agent-replay-') && file !== replayFileName(endingSessionId)) continue;
         if (transientPatterns.some(p => p.test(file))) {
           try {
             fs.unlinkSync(path.join(stateDir, file));

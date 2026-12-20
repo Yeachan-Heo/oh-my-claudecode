@@ -229,8 +229,8 @@ describe('processSessionEnd mode state cleanup (issue #1427)', () => {
       JSON.stringify({
         updatedAt: new Date().toISOString(),
         missions: [
-          { id: `ultrawork-${endingSessionId}`, source: 'session', label: 'ending session mission' },
-          { id: `ultrawork-${otherSessionId}`, source: 'session', label: 'other session mission' },
+          { id: `session:${endingSessionId}:ultrawork`, source: 'session', label: 'ending session mission' },
+          { id: `session:${otherSessionId}:ultrawork`, source: 'session', label: 'other session mission' },
           { id: 'team-pipeline-abc', source: 'team', label: 'team mission' },
         ],
       }),

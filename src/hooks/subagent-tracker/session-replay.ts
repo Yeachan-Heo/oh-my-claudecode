@@ -145,6 +145,14 @@ const sessionStartTimes = new Map<string, number>();
 // ============================================================================
 
 /**
+ * Name of a session's replay log. The id is sanitized to prevent path traversal.
+ */
+export function replayFileName(sessionId: string): string {
+  const safeId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return `${REPLAY_PREFIX}${safeId}.jsonl`;
+}
+
+/**
  * Get the replay file path for a session
  */
 export function getReplayFilePath(directory: string, sessionId: string): string {
@@ -152,9 +160,7 @@ export function getReplayFilePath(directory: string, sessionId: string): string 
   if (!existsSync(stateDir)) {
     mkdirSync(stateDir, { recursive: true });
   }
-  // Sanitize sessionId to prevent path traversal
-  const safeId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
-  return join(stateDir, `${REPLAY_PREFIX}${safeId}.jsonl`);
+  return join(stateDir, replayFileName(sessionId));
 }
 
 /**
