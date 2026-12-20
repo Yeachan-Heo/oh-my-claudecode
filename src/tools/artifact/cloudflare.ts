@@ -224,7 +224,7 @@ async function migrate(cloudflare: Cloudflare, database: string, files: readonly
   const applied = new Set((await query('SELECT name FROM d1_migrations'))[0]?.results.map((row) => String(row.name)));
   for (const file of files) {
     if (applied.has(file.name)) continue;
-    await query(`${file.sql}\nINSERT INTO d1_migrations (name) VALUES ('${file.name.replaceAll("'", "''")}');`).catch(
+    await query(`${file.sql}\n;\nINSERT INTO d1_migrations (name) VALUES ('${file.name.replaceAll("'", "''")}');`).catch(
       (error: unknown) => {
         const reason = error instanceof Error ? error.message : String(error);
         throw new Error(`Migration ${file.name} failed, so the new server was not deployed: ${reason}`);
