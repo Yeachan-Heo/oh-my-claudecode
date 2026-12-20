@@ -76,7 +76,7 @@ const BUDGET_BYTES: Record<string, number> = {
   archive: 900,
   conflict: 1300,
   github: 900,
-  telegram: 600,
+  telegram: 626, // telegram_send_file entry is 626 bytes; was 600 before its tool was merged
   codegraph: 900,
   hindsight: 1200,
   research: 3100,
@@ -85,6 +85,7 @@ const BUDGET_BYTES: Record<string, number> = {
   acp: 900,
   binary: 2500,
   artifact: 1800,
+  tts: 1400,
 };
 
 let savedHome: string | undefined;

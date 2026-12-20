@@ -42,6 +42,7 @@
     "./skills/deep-interview/",
     "./skills/deepinit/",
     "./skills/diagram/",
+    "./skills/doc-delivery/",
     "./skills/drydock/",
     "./skills/execute/",
     "./skills/external-context/",
@@ -61,6 +62,7 @@
     "./skills/interrogate/",
     "./skills/ketchup/",
     "./skills/ketchup-video/",
+    "./skills/km/",
     "./skills/launch/",
     "./skills/loft/",
     "./skills/maintain-formal-verification-skill/",
@@ -107,6 +109,7 @@
     "./skills/verify/",
     "./skills/visual-verdict/",
     "./skills/what-did-i-get-done/",
+    "./skills/whats-new/",
     "./skills/why/",
     "./skills/wiki/"
   ],

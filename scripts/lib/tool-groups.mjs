@@ -39,6 +39,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'acp': 'acp',
   'binary': 'binary',
   'artifact': 'artifact',
+  'tts': 'tts',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -57,6 +58,7 @@ const OPT_IN_GROUPS = [
   'acp',
   'binary',
   'artifact',
+  'tts',
 ];
 
 function parseGroupList(value) {
