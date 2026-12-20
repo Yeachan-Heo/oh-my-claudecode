@@ -1256,6 +1256,38 @@ Generates an image from a prompt (subject, scene, style and the other fields of 
 The options `output_format`, `quality`, `background`, `complexity`, `count`, `output_compression`, `frame_count` and `frame_duration_ms` are only for the `openai` provider: another provider refuses a call that sets one of them. The `openai` provider uses the Images API only (no `svg` output).
 
 ---
+## TTS
+
+Speech audio for a text, written to a file in the project. It is registered only when the `tts` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). The providers are tried in the order of `OMC_TTS_CHAIN`. Calls are refused for the cloud providers when `disableExternalLLM` is set in the security configuration.
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_TTS_CHAIN` | `openai,xai` | Providers in the order they are tried: `openai`, `xai`. |
+| `OMC_TTS_API_KEY` | none | Key of the OpenAI-compatible speech endpoint (`openai`). Masked in error text. |
+| `OMC_TTS_MODEL` | none | Speech model id of the OpenAI-compatible endpoint. |
+| `OMC_TTS_BASE_URL` | `https://api.openai.com/v1` | Base URL of the OpenAI-compatible endpoint. `https://` for any host; `http://` only for `localhost`, `127.0.0.1` or `::1`. |
+| `XAI_API_KEY` | none | Key of xAI speech (`xai`, `https://api.x.ai/v1`). Masked in error text. |
+
+A candidate whose setting is missing is skipped without a request and the reason is named in the reply.
+
+### Tools
+
+#### `tts`
+
+Speaks `text` (1 to 15000 characters). `output_path` is resolved from the project root: a `.wav` suffix in any letter case requests WAV, any other suffix requests MP3. The output directory must exist inside the project, and a symbolic link at the file name is refused. The file is written with mode `0600`, and the reply names its path, its size and every candidate tried.
+
+- `openai`: `POST <base>/audio/speech` with the model, the text, the format and `voice_id` when it is given. It does not take `sample_rate` or `bit_rate`, so it is skipped when either is set.
+- `xai`: `POST https://api.x.ai/v1/tts` with the text, `voice_id` (default `eve`) and `language` (default `auto`). `output_format` is sent only for WAV or for a sample rate or MP3 bit rate that is not the default.
+
+Each request has a 60 second limit, and a reply over 32 MB is refused. An HTTP error text is masked and cut to 300 characters.
+
+A speech file can be sent to the Telegram chat with `telegram_send_file` when the `telegram` group is enabled too (see [Telegram](#telegram)). The file must lie inside the project, and the Telegram limit of 50 MiB applies.
+
+A persona names a voice and model per provider. It is read from `voice.personas` in `.omc-config.json` (the file of the voice settings): `{ "label": "...", "provider": "openai", "providers": { "openai": { "voice": "alloy", "model": "..." } } }`. The `persona` argument selects one, else `voice.persona` applies; an undefined name is an error. `provider` is tried first among the candidates of the call, `voice_id` overrides the persona's voice, and the persona's model replaces `OMC_TTS_MODEL` for `openai`.
+
+Spoken replies (`OMC_VOICE=1`) read the directives of the reply: `[[tts:voice=... model=... speed=... language=...]]` sets the speech settings (unknown keys are skipped with a warning), and `[[tts:text]]...[[/tts:text]]` gives the text that is spoken. Directives in a code block stay text. The spoken text is cut to `voice.maxLength` characters (default 1500, 100 to 4096) at a sentence end. `omc voice latest` reads the last reply once; `omc voice say <text>` says a text without storing it.
 
 ## Media
 
@@ -1322,6 +1354,7 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `offload` | `offload_task` |
 | `media` | `video_generate`, `music_generate` (only with a configured provider) |
 | `vision` | `vision_describe` |
+| `tts` | `tts` |
 
 ### Binary analysis (`binary`)
 
@@ -1400,6 +1433,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `acp` | `acp_run` |
 | `binary` | all `binary_*` tools |
+| `tts` | `tts` (opt-in group) |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 

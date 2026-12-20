@@ -1808,6 +1808,18 @@ ${body}
   }
 }
 
+// Notice that switches wait for a decision (dist/features/whats-new). The env check comes first, so the dist module is
+// not loaded while the notice is off. A failure adds nothing.
+async function whatsNewNoticeMessage() {
+  if (process.env.OMC_WHATS_NEW_NOTICE !== '1') return '';
+  try {
+    const { whatsNewNotice } = await import(pathToFileURL(join(__dirname, '..', 'dist', 'features', 'whats-new', 'notice.js')).href);
+    return whatsNewNotice();
+  } catch {
+    return '';
+  }
+}
+
 async function projectMemorySummaryMessage(directory, projectMemoryModules) {
   try {
     const summary = await resolveProjectMemorySummary(directory, projectMemoryModules);
@@ -1866,6 +1878,7 @@ async function main() {
       const additionalContext = buildSessionStartAdditionalContext([
         compaction.context ? cleanBlock(compaction.context) : '',
         ...advisories,
+        await whatsNewNoticeMessage(),
       ].filter(Boolean));
       if (additionalContext || noWorkspaceMessage) {
         console.log(JSON.stringify({
@@ -2411,9 +2424,10 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // context, restore included, still fits, so a slow or failing step drops only its own text.
     // The batch collect runs beside the advisories and reports to the user (systemMessage), not to the model context.
     const batchLine = batchCollectMessage(directory);
-    const { advisories, tree } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    const { advisories: workspaceAdvisories, tree } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
     const batchMessage = await batchLine;
     if (batchMessage) userMessages.push(boundMessages(batchMessage));
+    const advisories = [...workspaceAdvisories, await whatsNewNoticeMessage()].filter(Boolean);
     if (advisories.length > 0) {
       const withAdvisories = [...messages, ...advisories];
       const withAdvisoriesContext = buildSessionStartAdditionalContext(withAdvisories);

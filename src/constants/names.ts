@@ -41,6 +41,7 @@ export const TOOL_CATEGORIES = {
   OFFLOAD: 'offload',
   MEDIA: 'media',
   VISION: 'vision',
+  TTS: 'tts',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 

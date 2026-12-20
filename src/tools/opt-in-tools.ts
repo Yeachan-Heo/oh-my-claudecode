@@ -28,6 +28,7 @@ import { researchCompleteTool, researchExecTool, researchStartTool } from './res
 import { imageTools } from './image/tool.js';
 import { mediaToolsFor } from './media/tool.js';
 import { visionTools } from './vision/index.js';
+import { ttsTools } from './tts/tool.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -92,6 +93,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       ? tagCategory(offloadTools, TOOL_CATEGORIES.OFFLOAD) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.VISION, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(visionTools, TOOL_CATEGORIES.VISION) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.TTS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(ttsTools, TOOL_CATEGORIES.TTS)
+      : []),
   ];
 }
 
