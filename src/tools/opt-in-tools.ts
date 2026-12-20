@@ -42,7 +42,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
   [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent and returns its reply.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra; other binary tools use it.',
-  [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch edits several files in one call; apply_patch_undo reverts it.',
+  [TOOL_CATEGORIES.PATCH]: 'patch: apply_patch edits files in one call; apply_patch_undo reverts it.',
   [TOOL_CATEGORIES.ENCODING]: 'encoding: text_read and text_edit handle files in any text encoding.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
 };
