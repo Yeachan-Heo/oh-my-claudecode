@@ -808,7 +808,7 @@ export async function executeTeamApiOperation(
           };
         }
         const outcome = readRecoverDeadWorkerV2Outcome(cwd, requestId);
-        return outcome
+        return outcome && outcome.team_name === teamName
           ? { ok: true, operation, data: { outcome } }
           : { ok: false, operation, error: { code: 'recovery_result_not_found', message: 'recovery_result_not_found' } };
       }
