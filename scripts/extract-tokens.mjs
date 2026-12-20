@@ -14,10 +14,10 @@
 // .claude/skills/extract-skill/SKILL.md.
 
 import console from 'node:console';
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -368,7 +368,13 @@ function main(argv) {
   console.log(`tokens: ${countLeaves(tree)}, conflicts: ${conflicts.length}`);
 }
 
-const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isMain = (() => {
+  try {
+    return process.argv[1] !== undefined && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+})();
 if (isMain) {
   try {
     main(process.argv.slice(2));
