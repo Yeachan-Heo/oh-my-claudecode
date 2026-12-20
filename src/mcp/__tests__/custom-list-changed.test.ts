@@ -69,4 +69,19 @@ describe('standalone server with the custom group', () => {
     const listed = await server.listTools(2);
     expect(listed.map((tool) => tool.name)).toContain('custom_tools_reload');
   }, 150_000);
+
+  it('loads the custom tools on the SDK 2.x path (OMC_MCP_SDK=2) without the SDK 1.x initialized hook', async () => {
+    const server = new ServerClient({ OMC_MCP_SDK: '2', OMC_ENABLE_TOOLS: 'custom', OMC_CUSTOM_TOOLS_PATHS: toolsDir, OMC_HOME: join(root, 'omc-home'), HOME: root }, root);
+    client = server;
+    const initialized = await server.initialize('2025-11-25');
+    expect(initialized.result?.capabilities?.tools).toEqual({ listChanged: true });
+
+    // The start-up load does not wait for the host, so the list is asked for until the custom tool shows up.
+    let names: string[] = [];
+    for (let id = 2; id < 200 && !names.includes('echo_upper'); id++) {
+      names = (await server.listTools(id)).map((tool) => tool.name);
+      if (!names.includes('echo_upper')) await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    expect(names).toEqual(expect.arrayContaining(['custom_tools_reload', 'echo_upper']));
+  }, 150_000);
 });
