@@ -131,6 +131,13 @@
     "typescript-eslint": "^8.53.0",
     "vitest": "^4.1.11"
   },
+  "optionalDependencies": {
+    "@discordjs/rest": "2.6.3",
+    "@discordjs/voice": "0.18.0",
+    "@discordjs/ws": "2.0.4",
+    "opusscript": "0.1.1",
+    "playwright": "^1.66.1"
+  },
   "engines": {
     "node": "20.x || 22.x || 23.x || 24.x || 25.x || 26.x"
   },

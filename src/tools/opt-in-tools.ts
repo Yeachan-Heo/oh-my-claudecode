@@ -14,6 +14,7 @@ import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 import { conflictTools } from './conflict-tools.js';
+import { meetingsTools } from './meetings-tool.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -35,13 +36,19 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra; the other binary tools work on it.',
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive removes a directive by id.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
+  [TOOL_CATEGORIES.MEETINGS]: 'meetings: meetings adds a line to a meeting transcript and returns its notes.',
 };
+
+/** A group is on when it is named in OMC_ENABLE_TOOLS (and not in OMC_DISABLE_TOOLS); meetings also needs OMC_MEETINGS=1. */
+function groupOn(group: string, env: OptInEnv = process.env): boolean {
+  if (group === TOOL_CATEGORIES.MEETINGS && env.OMC_MEETINGS !== '1') return false;
+  return isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS);
+}
 
 /**
  * Tools of the enabled opt-in groups, each tagged with its category. With the default environment the list is empty.
  * Each group step adds one row, for example:
- *   ...(isToolGroupEnabled(TOOL_CATEGORIES.SQLITE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
- *     ? tagCategory(sqliteTools, TOOL_CATEGORIES.SQLITE) : []),
+ *   ...(groupOn(TOOL_CATEGORIES.SQLITE, env) ? tagCategory(sqliteTools, TOOL_CATEGORIES.SQLITE) : []),
  */
 export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
   return [
@@ -56,6 +63,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.CONFLICT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(conflictTools as unknown as ToolDef[], TOOL_CATEGORIES.CONFLICT)
+      : []),
+    ...(groupOn(TOOL_CATEGORIES.MEETINGS, env)
+      ? tagCategory(meetingsTools as unknown as ToolDef[], TOOL_CATEGORIES.MEETINGS)
       : []),
   ];
 }

@@ -422,7 +422,7 @@ const entries = await readLedger(path);
 
 ## Local Voice Conversation
 
-Read assistant replies aloud and speak requests into a tmux pane. A wake word can start a turn. Everything is off by default. `OMC_VOICE=1` turns on reading replies.
+Read assistant replies aloud, speak requests into a tmux pane, and start a turn with a wake word. Everything is off by default. `OMC_VOICE=1` turns on reading replies and the spoken-request note.
 
 ### Commands
 

@@ -59,6 +59,7 @@ import {
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 
 import type { ReplyConfig } from "./types.js";
+import type { DiscordVoiceSession } from "../meetings/discord-voice.js";
 import { parseMentionAllowedMentions } from "./config.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import {
@@ -902,6 +903,9 @@ async function injectReply(
 /** Track when to back off Discord polling due to rate limits */
 let discordBackoffUntil = 0;
 
+/** Voice channel of the meetings feature; null unless OMC_MEETINGS=1 and OMC_DISCORD_VOICE=1. */
+let discordVoice: DiscordVoiceSession | null = null;
+
 /**
  * Poll Discord for new replies and inject them.
  */
@@ -956,7 +960,7 @@ async function pollDiscord(
 
     const messages = (await response.json()) as Array<{
       id: string;
-      author: { id: string };
+      author: { id: string; bot?: boolean };
       content: string;
       message_reference?: { message_id: string };
     }>;
@@ -967,6 +971,12 @@ async function pollDiscord(
     const sorted = [...messages].reverse();
 
     for (const msg of sorted) {
+      // The session's notifications carry no reference: the first one after an injected reply is spoken (stt-tts mode).
+      // Not awaited: playback lasts until the audio ends and must not hold the poll loop.
+      if (msg.author.bot && !msg.message_reference?.message_id) {
+        void discordVoice?.speakNextReply(msg.content);
+      }
+
       // Filter: message has message_reference (it's a reply)
       if (!msg.message_reference?.message_id) {
         // Still advance the offset
@@ -1049,6 +1059,7 @@ async function pollDiscord(
       );
       if (success) {
         state.messagesInjected++;
+        discordVoice?.expectSpokenReply();
 
         // Send confirmation reaction (non-critical)
         try {
@@ -1599,6 +1610,22 @@ async function pollLoop(): Promise<void> {
   const rateLimiter = new RateLimiter(config.rateLimitPerMinute);
   let lastPruneAt = Date.now();
 
+  // Discord voice channel (/vc, transcript, stt-tts replies) behind OMC_MEETINGS and OMC_DISCORD_VOICE
+  if (config.discordBotToken) {
+    const { discordVoiceEnabled, discordVoiceConfigFromEnv, startDiscordVoice } = await import("../meetings/discord-voice.js");
+    if (discordVoiceEnabled()) {
+      // Not awaited: the gateway connect must not hold the poll loop.
+      startDiscordVoice(discordVoiceConfigFromEnv(process.env, config.authorizedDiscordUserIds, config.discordBotToken))
+        .then((session) => {
+          discordVoice = session;
+          if (session) log("Discord voice channel started");
+        })
+        .catch((e: unknown) => {
+          log(`WARN: Discord voice channel not started: ${redactTokens(e instanceof Error ? e.message : String(e))}`);
+        });
+    }
+  }
+
   // Start Slack Socket Mode listener if configured
   let slackSocket: import("./slack-socket.js").SlackSocketClient | null = null;
   if (config.slackAppToken && config.slackBotToken && config.slackChannelId) {
@@ -1732,6 +1759,8 @@ async function pollLoop(): Promise<void> {
   const shutdown = () => {
     log("Shutdown signal received");
     state.isRunning = false;
+    discordVoice?.stop();
+    discordVoice = null;
     if (slackSocket) {
       slackSocket.stop();
       slackSocket = null;

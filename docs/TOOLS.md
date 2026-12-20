@@ -981,6 +981,15 @@ conflict_resolve(path="src/app.ts", block=2, hash="b04d7e11", content="@ours\n@t
 ```
 
 ---
+## Meetings
+
+### Tool
+
+The `meetings` tool is in the `meetings` opt-in group. It is registered only with `OMC_ENABLE_TOOLS` naming `meetings` and `OMC_MEETINGS=1`. Its actions add a spoken line to a meeting transcript, report the line count and whether the meeting ended, stop the meeting, and return the notes so far.
+
+#### `meetings`
+
+Actions: `add` (speaker, text), `status`, `stop`, `notes`. The meeting id is letters, digits, `-` or `_`. Recording runs in `omc meet transcript start <id>`, which writes the notes every five minutes until `omc meet transcript stop <id>`.
 
 ## Enabling Tool Groups
 
@@ -1009,6 +1018,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
 | `memory-directives` | `project_memory_remove_directive` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
+| `meetings` | `meetings` (also needs `OMC_MEETINGS=1`) |
 
 ### Binary analysis (`binary`)
 
@@ -1085,6 +1095,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `acp` | `acp_run` |
 | `binary` | all `binary_*` tools |
+| `meetings` | `meetings` |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 

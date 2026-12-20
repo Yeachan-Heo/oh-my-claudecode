@@ -59,6 +59,8 @@ import { docsExportCommand } from './commands/docs-export.js';
 import { whatsNewList, whatsNewRecord } from './commands/whats-new.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
+import { registerVoiceCommand } from './commands/voice.js';
+import { registerMeetCommand } from './commands/meet.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { sessionTimelineCommand } from './commands/session-timeline.js';
@@ -228,6 +230,7 @@ Requirements:
   });
 
 registerVoiceCommand(program);
+registerMeetCommand(program);
 
 /**
  * Ask command - Run provider advisor prompt (claude|gemini)

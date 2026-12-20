@@ -1,0 +1,157 @@
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { isolatedClaudeArgs } from '../../lib/isolated-claude.js';
+import {
+  MEETING_ID_PATTERN,
+  appendUtterance,
+  isEnded,
+  markEnded,
+  notesPath,
+  readUtterances,
+  runTranscriptLoop,
+  writeNotes,
+} from '../transcript.js';
+
+const NOTES = [
+  '## Participants',
+  'Ana and Bo.',
+  '',
+  '## Decisions',
+  'Ship on Friday.',
+  '',
+  '## Tasks',
+  '- Bo: write the test.',
+  '',
+  '## Risks',
+  'None named.',
+].join('\n');
+
+let root: string;
+let callsFile: string;
+let argvFile: string;
+let stdinFile: string;
+const saved = { PATH: process.env.PATH, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR };
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'omc-meet-'));
+  const bin = join(root, 'bin');
+  mkdirSync(bin);
+  callsFile = join(root, 'calls.txt');
+  argvFile = join(root, 'argv.txt');
+  stdinFile = join(root, 'stdin.txt');
+  // Fake `claude`: records each run (arguments, stdin) and prints a fixed notes document.
+  const script = [
+    '#!/bin/sh',
+    `printf 'run\\n' >> '${callsFile}'`,
+    `printf '%s\\n' "$@" > '${argvFile}'`,
+    `cat > '${stdinFile}'`,
+    "cat <<'EOF'",
+    NOTES,
+    'EOF',
+    '',
+  ].join('\n');
+  writeFileSync(join(bin, 'claude'), script);
+  chmodSync(join(bin, 'claude'), 0o755);
+  process.env.PATH = `${bin}:${saved.PATH ?? ''}`;
+  process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+});
+
+afterEach(() => {
+  process.env.PATH = saved.PATH;
+  if (saved.CLAUDE_CONFIG_DIR === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+  else process.env.CLAUDE_CONFIG_DIR = saved.CLAUDE_CONFIG_DIR;
+});
+
+const at = (second: number) => new Date(Date.UTC(2026, 11, 19, 10, 0, second));
+
+describe('meeting transcript store', () => {
+  it('appends utterances and reads them back in order', () => {
+    appendUtterance('m1', 'Ana', 'first', at(0));
+    appendUtterance('m1', 'Bo', 'second', at(1));
+    expect(readUtterances('m1')).toEqual([
+      { ts: at(0).toISOString(), speaker: 'Ana', text: 'first' },
+      { ts: at(1).toISOString(), speaker: 'Bo', text: 'second' },
+    ]);
+  });
+
+  it('accepts only plain meeting ids, so an id never names a path', () => {
+    expect(MEETING_ID_PATTERN.test('m1')).toBe(true);
+    expect(MEETING_ID_PATTERN.test('../etc')).toBe(false);
+    expect(() => appendUtterance('../escape', 'Ana', 'x')).toThrow(/meeting id/);
+  });
+
+  it('refuses utterances after stop and keeps the end marker', () => {
+    appendUtterance('m2', 'Ana', 'before stop');
+    markEnded('m2', at(5));
+    expect(isEnded('m2')).toBe(true);
+    expect(() => appendUtterance('m2', 'Ana', 'after stop')).toThrow(/ended/);
+    expect(readUtterances('m2')).toHaveLength(1);
+  });
+});
+
+describe('notes', () => {
+  it('writes nothing when the transcript is empty', async () => {
+    let runs = 0;
+    const written = await writeNotes('empty', async () => {
+      runs++;
+      return NOTES;
+    });
+    expect(written).toBe(false);
+    expect(runs).toBe(0);
+    expect(existsSync(notesPath('empty'))).toBe(false);
+  });
+
+  it('rejects model output without the four sections and keeps no notes file', async () => {
+    appendUtterance('m3', 'Ana', 'only one line');
+    await expect(writeNotes('m3', async () => 'free text, no sections')).rejects.toThrow(/sections/);
+    expect(existsSync(notesPath('m3'))).toBe(false);
+  });
+
+  it('builds the isolated claude argv: print mode, no tools, no MCP, no skipped permissions', () => {
+    const args = isolatedClaudeArgs('system', 'haiku');
+    expect(args).toEqual(expect.arrayContaining(['-p', '--tools', '', '--disallowedTools', 'mcp__*', '--strict-mcp-config']));
+    expect(args).toEqual(expect.arrayContaining(['--no-session-persistence', '--permission-prompts', 'none', '--max-turns']));
+    expect(args).not.toContain('--dangerously-skip-permissions');
+  });
+});
+
+describe('transcript loop with a test clock', () => {
+  it('ten utterances from two speakers and five minutes: notes have four sections, stop writes the end marker', async () => {
+    for (let i = 0; i < 10; i++) {
+      appendUtterance('m1', i % 2 ? 'Bo' : 'Ana', `point ${i}`, at(i));
+    }
+    let clock = 0;
+    await runTranscriptLoop('m1', {
+      notesIntervalMs: 5 * 60_000,
+      pollMs: 1000,
+      wait: async (ms) => {
+        clock += ms;
+        // The stop command arrives at the five-minute mark of the test clock.
+        if (clock >= 5 * 60_000) markEnded('m1', at(0));
+      },
+    });
+
+    expect(readUtterances('m1')).toHaveLength(10);
+    expect(isEnded('m1')).toBe(true);
+    const notes = readFileSync(notesPath('m1'), 'utf8');
+    expect(notes.match(/^## /gm)).toHaveLength(4);
+    expect(notes).toContain('## Participants');
+    expect(notes).toContain('## Decisions');
+    expect(notes).toContain('## Tasks');
+    expect(notes).toContain('## Risks');
+
+    // One run at the five-minute tick, one final run after stop.
+    expect(readFileSync(callsFile, 'utf8').trim().split('\n')).toHaveLength(2);
+    // The transcript reaches the model inside the untrusted-content envelope.
+    const stdin = readFileSync(stdinFile, 'utf8');
+    expect(stdin).toContain('UNTRUSTED CLI RESPONSE');
+    expect(stdin).toContain('point 9');
+    // The isolated run never gets tools, MCP servers or a session.
+    const argv = readFileSync(argvFile, 'utf8').split('\n');
+    expect(argv).toContain('-p');
+    expect(argv).toContain('mcp__*');
+    expect(argv).toContain('--no-session-persistence');
+  });
+});

@@ -14,6 +14,8 @@ import { OPT_IN_GROUPS } from '../../../scripts/lib/tool-groups.mjs';
 
 const PROJECT_ROOT = join(import.meta.dirname, '../../..');
 const ALL_GROUPS = OPT_IN_GROUPS.join(',');
+// Every group and every switch on: the budgets measure the tools that are registered when all of them are enabled.
+const ALL_ENV = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1', OMC_MEETINGS: '1' };
 
 // Registry names before OMC_ENABLE_TOOLS existed: the default surface must not change.
 const BASELINE_REGISTRY_NAMES: string[] = [
@@ -86,6 +88,7 @@ const BUDGET_BYTES: Record<string, number> = {
   binary: 2500,
   'memory-directives': 700,
   artifact: 1800,
+  meetings: 1600,
 };
 
 let savedHome: string | undefined;
@@ -146,7 +149,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   for (const group of OPT_IN_GROUPS) {
     it(`keeps the ListTools entries of group ${group} within ${BUDGET_BYTES[group]} bytes`, () => {
-      const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter((tool) => tool.category === group);
+      const tools = buildAllTools(ALL_ENV).filter((tool) => tool.category === group);
       const entries = buildListToolsResponse('', tools).tools;
       const bytes = entries.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
       expect(bytes).toBeLessThanOrEqual(BUDGET_BYTES[group]);
@@ -154,7 +157,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   }
 
   it('gives every opt-in tool annotations and a description within 4096 characters', () => {
-    const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter(
+    const tools = buildAllTools(ALL_ENV).filter(
       (tool) => tool.category !== undefined && (OPT_IN_GROUPS as string[]).includes(tool.category),
     );
     for (const tool of tools) {
@@ -164,7 +167,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   });
 
   it('keeps the server instructions within 1000 bytes with every group enabled', () => {
-    const instructions = optInInstructions({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' });
+    const instructions = optInInstructions(ALL_ENV);
     expect(instructions).toBeDefined();
     expect(Buffer.byteLength(instructions ?? '')).toBeLessThanOrEqual(1000);
   });

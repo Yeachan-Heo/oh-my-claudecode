@@ -2508,6 +2508,10 @@ async function main() {
     const taskSizeDetectionConfig = loadTaskSizeDetectionConfig(directory);
     const taskSizeNotice = isTaskSizeNoticeEnabled();
     const taskSizeNotes = [];
+    if (process.env.OMC_VOICE === '1') {
+      const spokenRequestNote = await consumeSpokenRequestNote(Date.now());
+      if (spokenRequestNote) taskSizeNotes.push(spokenRequestNote);
+    }
 
     // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
     if (process.env.OMC_KNOWLEDGE_MODE === '1') {

@@ -15,12 +15,15 @@ const doc = readFileSync(join(PROJECT_ROOT, 'docs/TOOLS.md'), 'utf-8');
 
 const SAVED = process.env.OMC_TASK_LIST;
 const SAVED_ENABLE = process.env.OMC_ENABLE_TOOLS;
+const SAVED_MEETINGS = process.env.OMC_MEETINGS;
 
+// OMC_MEETINGS=1 is the switch of the meetings group: documented tools are the registered ones with it on.
 async function loadRegistry(taskList: string | undefined, enableTools?: string) {
   if (taskList === undefined) delete process.env.OMC_TASK_LIST;
   else process.env.OMC_TASK_LIST = taskList;
   if (enableTools === undefined) delete process.env.OMC_ENABLE_TOOLS;
   else process.env.OMC_ENABLE_TOOLS = enableTools;
+  process.env.OMC_MEETINGS = '1';
   vi.resetModules();
   return import('../mcp/tool-registry.js');
 }
@@ -30,6 +33,8 @@ afterEach(() => {
   else process.env.OMC_TASK_LIST = SAVED;
   if (SAVED_ENABLE === undefined) delete process.env.OMC_ENABLE_TOOLS;
   else process.env.OMC_ENABLE_TOOLS = SAVED_ENABLE;
+  if (SAVED_MEETINGS === undefined) delete process.env.OMC_MEETINGS;
+  else process.env.OMC_MEETINGS = SAVED_MEETINGS;
   vi.resetModules();
 });
 
