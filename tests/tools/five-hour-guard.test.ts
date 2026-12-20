@@ -6916,7 +6916,8 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     const target = join(f.dir, 'target-pause.json');
     writeFileSync(target, JSON.stringify({ v: 2, paused: true, since: now() - 5, resume_at: now() + 600, valid_until: now() + 60, exclude: [], percent: 97, pid: 1 }), 'utf8');
     const before = readText(target);
-    const g = startGuard(f);
+    // The first tick can finish before the link is in place; a short interval lets the next one observe it without waiting for the default 30 s.
+    const g = startGuard(f, ['--interval', '0.2']);
     try {
       await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start');
       symlinkSync(target, f.pause);
