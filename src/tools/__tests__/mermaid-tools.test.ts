@@ -284,6 +284,28 @@ describe('render_mermaid without a built worker bundle', () => {
     }
   });
 
+  it('reports a fallback renderer error without a stack or an artifact', async () => {
+    vi.resetModules();
+    vi.doMock('../run-in-worker.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../run-in-worker.js')>()),
+      toolWorkerScriptPath: () => {
+        throw new Error('Tool worker script not found');
+      },
+    }));
+    const before = filesIn(stateRoot);
+    try {
+      const { buildOptInTools: buildFallback } = await import('../opt-in-tools.js');
+      const tool = buildFallback({ OMC_ENABLE_TOOLS: 'mermaid' }).find((t) => t.name === 'render_mermaid');
+      const result = await tool?.handler({ mermaid: 'to nie jest mermaid {{' });
+      expect(result?.isError).toBe(true);
+      expect(result?.content[0].text).not.toMatch(/\n\s+at /);
+      expect(filesIn(stateRoot)).toEqual(before);
+    } finally {
+      vi.doUnmock('../run-in-worker.js');
+      vi.resetModules();
+    }
+  });
+
   it('enforces the time limit on the fallback worker', async () => {
     vi.resetModules();
     vi.doMock('../run-in-worker.js', async (importOriginal) => ({
