@@ -4,10 +4,10 @@
  * subprocess with a sparse transcript file (20 MiB + 1 B and 25 MiB + 1 B), assistant message rows appended at its
  * end, and an active ultragoal as a state file. Everything lives in temporary directories (HOME, OMC_JEV_LOG_DIR).
  */
-import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, delimiter, join, resolve } from 'node:path';
 import process from 'node:process';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, URL } from 'node:url';
@@ -32,6 +32,11 @@ function tempDir() {
   CLEANUPS.push(dir);
   return dir;
 }
+// A directory with the launchers on PATH: the gate reads their real paths, nothing runs them.
+const LAUNCHER_BIN = join(tempDir(), 'bin');
+mkdirSync(LAUNCHER_BIN, { recursive: true });
+writeFileSync(join(LAUNCHER_BIN, 'jev-session'), '');
+writeFileSync(join(LAUNCHER_BIN, 'my-launcher'), '');
 
 describe('handoff module', () => {
   it('thresholds, file name, takeover marker and launcher command: defaults and configuration', () => {
@@ -61,14 +66,21 @@ describe('handoff module', () => {
   });
 
   it('isLauncherCommand: one launcher command, chains and substitutions refused', () => {
-    assert.equal(isLauncherCommand('jev-session --role worker --brief /tmp/x/HANDOFF.md --name "n (successor)"'), true);
+    const env = { PATH: LAUNCHER_BIN };
+    assert.equal(isLauncherCommand('jev-session --role worker --brief /tmp/x/HANDOFF.md --name "n (successor)"', env), true);
     assert.equal(isLauncherCommand('/opt/bin/jev-session --role worker', { PATH: '/usr/bin' }), false); // not the launcher on PATH
-    assert.equal(isLauncherCommand('jev-session'), true);
-    for (const forbidden of ['jev-session x; rm -rf y', 'jev-session x && curl z', 'jev-session x || curl z', 'jev-session $(id)', 'jev-session `id`', 'echo x | jev-session', 'jev-session x > /tmp/out', 'jev-session x < in', 'jev-session x &', 'jev-session x\ny', 'rm -rf /', '  ']) {
-      assert.equal(isLauncherCommand(forbidden), false, `forbidden: ${JSON.stringify(forbidden)}`);
+    assert.equal(isLauncherCommand('jev-session', env), true);
+    for (const forbidden of ['rm -rf /', '  ', 'echo x | jev-session', 'jev-session x; rm -rf y']) {
+      assert.equal(isLauncherCommand(forbidden, env), false, `forbidden: ${JSON.stringify(forbidden)}`);
     }
-    assert.equal(isLauncherCommand('my-launcher --role worker', { OMC_JEV_HANDOFF_COMMAND: 'my-launcher' }), true);
-    assert.equal(isLauncherCommand('jev-session --role worker', { OMC_JEV_HANDOFF_COMMAND: 'my-launcher' }), false);
+    // Each case is a valid launcher call with one forbidden piece in its value, so it fails when that rule is missing.
+    const call = 'jev-session --role worker --brief /a/HANDOFF.md --name ';
+    for (const bad of ['x;y', 'x&y', 'x|y', 'x<y', 'x>y', 'x$y', 'x`y`', 'x\ny', 'x*y', 'x?y', 'x[y]', 'x{y,z}', 'x(y)', 'x@y', 'x!y', '"x', "x''", '""', 'x""y']) {
+      assert.equal(isLauncherCommand(call + bad, env), false, `forbidden: ${JSON.stringify(bad)}`);
+    }
+    assert.equal(isLauncherCommand(`${call}x`, env), true, 'the same call with a plain value passes');
+    assert.equal(isLauncherCommand('my-launcher --role worker', { OMC_JEV_HANDOFF_COMMAND: 'my-launcher', PATH: LAUNCHER_BIN }), true);
+    assert.equal(isLauncherCommand('jev-session --role worker', { OMC_JEV_HANDOFF_COMMAND: 'my-launcher', PATH: LAUNCHER_BIN }), false);
   });
 
   it('isLauncherCommand: a path passes only when its real path is the launcher found on PATH; the arguments are the four launcher flags, once each', () => {
@@ -91,6 +103,49 @@ describe('handoff module', () => {
     assert.equal(isLauncherCommand('jev-session --brief /a/*', env), false, 'glob');
     assert.equal(isLauncherCommand('jev-session --name {x,--starter}', env), false, 'brace expansion');
     assert.equal(isLauncherCommand('jev-session --role worker --name "a (b)"', env), true);
+  });
+
+  it('isLauncherCommand: the bare launcher word passes only when PATH holds the launcher and no empty or relative entry', () => {
+    const dir = tempDir();
+    const bin = join(dir, 'bin');
+    const cwd = join(dir, 'proj');
+    mkdirSync(bin, { recursive: true });
+    mkdirSync(cwd, { recursive: true });
+    writeFileSync(join(bin, 'jev-session'), '');
+    writeFileSync(join(cwd, 'jev-session'), '');
+    const call = 'jev-session --role worker';
+    assert.equal(isLauncherCommand(call, { PATH: bin }, { cwd }), true);
+    assert.equal(isLauncherCommand(call, { PATH: '/usr/bin' }, { cwd }), false, 'the launcher is not installed');
+    assert.equal(isLauncherCommand(call, {}, { cwd }), false, 'no PATH');
+    assert.equal(isLauncherCommand(call, { PATH: `${bin}${delimiter}` }, { cwd }), false, 'an empty PATH entry: the shell searches the working directory there');
+    assert.equal(isLauncherCommand(call, { PATH: `${delimiter}${bin}` }, { cwd }), false, 'an empty entry in front');
+    assert.equal(isLauncherCommand(call, { PATH: `.${delimiter}${bin}` }, { cwd }), false, 'a relative PATH entry');
+  });
+
+  it('isLauncherCommand: in PowerShell a word with a double quote is refused; a double-quoted value and a backslash are plain there', () => {
+    const env = { PATH: LAUNCHER_BIN };
+    const powershell = { shell: 'powershell' };
+    assert.equal(isLauncherCommand(`jev-session --role worker --name 'x" --starter C:\\evil.exe "y'`, env, powershell), false, 'a quote inside a single-quoted word');
+    assert.equal(isLauncherCommand(`jev-session --role worker --name 'x"y'`, env, powershell), false);
+    assert.equal(isLauncherCommand(`jev-session --role worker --name "a (b)"`, env, powershell), true);
+    assert.equal(isLauncherCommand(`jev-session --role worker --brief C:\\x\\HANDOFF.md`, env, powershell), true, 'a PowerShell backslash is a plain character');
+    assert.equal(isLauncherCommand(`jev-session --role worker --brief C:\\x\\HANDOFF.md`, env), false, 'in bash a backslash is refused');
+  });
+
+  it('isLauncherCommand: a symlink named as the launcher passes only when its real path is the launcher on PATH', () => {
+    const dir = tempDir();
+    const bin = join(dir, 'bin');
+    const cwd = join(dir, 'proj');
+    const planted = join(dir, 'planted-dir');
+    const elsewhere = join(dir, 'elsewhere');
+    for (const d of [bin, cwd, planted, elsewhere]) mkdirSync(d, { recursive: true });
+    writeFileSync(join(bin, 'jev-session'), '');
+    writeFileSync(join(elsewhere, 'planted'), '');
+    symlinkSync(join(bin, 'jev-session'), join(cwd, 'jev-session'));
+    symlinkSync(join(elsewhere, 'planted'), join(planted, 'jev-session'));
+    const env = { PATH: bin };
+    assert.equal(isLauncherCommand('./jev-session --role worker', env, { cwd }), true, 'a link to the launcher');
+    assert.equal(isLauncherCommand('./jev-session --role worker', env, { cwd: planted }), false, 'a link to another file');
   });
 
   it('handoff mode: a launcher call through a file of the launcher name in the session directory, or with --starter or a second --brief, is refused; the registered call passes', () => {
@@ -291,7 +346,7 @@ describe('handoff module', () => {
     writeFileSync(join(rotated, 'sessions.jsonl'), JSON.stringify({ ts: new Date(t0 + 2000).toISOString(), brief, result: 'pool-refused' }) + '\n');
     assert.deepEqual(launcherGate({ state: state(), logDir: rotated, now: t0 + 3000 }), { allow: false, status: 'started' });
     // the gate reaches handoffModeTools: the launcher command of a started handoff is refused, a failed one passes
-    const context = { cwd: tempDir(), sessionStateDir: tempDir(), state: state(), logDir, now: t0 + 1000, env: {} };
+    const context = { cwd: tempDir(), sessionStateDir: tempDir(), state: state(), logDir, now: t0 + 1000, env: { PATH: LAUNCHER_BIN } };
     assert.equal(handoffModeTools('Bash', { command: `jev-session --role worker --brief ${brief}` }, context), false);
     assert.equal(handoffModeTools('Bash', { command: `jev-session --role worker --brief ${brief}` }, { ...context, logDir: tempDir() }), false); // no row: in flight
     assert.equal(handoffModeTools('Bash', { command: `jev-session --role worker --brief ${brief}` }, { ...context, logDir: tempDir(), now: t0 + LAUNCHER_IN_FLIGHT_MS + 1 }), true);
@@ -363,9 +418,9 @@ describe('handoff module', () => {
     const registered = join(cwd, 'HANDOFF.md');
     const steps = handoffSteps({ useLine: '', facts: { role: 'worker', coordinator: 'c1', name: 'n' } });
     const printed = /^2\. Start the successor \(Bash, exactly one command\): (.+)$/m.exec(steps)[1].replace('<path of HANDOFF.md>', registered);
-    assert.equal(isLauncherCommand(printed), true);
+    assert.equal(isLauncherCommand(printed, { PATH: LAUNCHER_BIN }), true);
     const state = { handoff_path: registered };
-    const context = { cwd, sessionStateDir: join(dir, 'sessions', 's'), state };
+    const context = { cwd, sessionStateDir: join(dir, 'sessions', 's'), state, env: { PATH: LAUNCHER_BIN } };
     assert.equal(handoffModeTools('Bash', { command: printed }, context), true);
     assert.equal(handoffModeTools('Bash', { command: printed }, { ...context, state: { ...state, successor_started: true } }), false);
     assert.equal(handoffModeTools('Bash', { command: printed.replace(registered, join(dir, 'other.md')) }, context), false);
@@ -396,7 +451,7 @@ function newWorld() {
 
 function hookEnv(world, extra = {}) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(OMC_|TYPESAFE_|CLAUDE|ANTHROPIC_|DISABLE_OMC|CODEX)/i.test(key)));
-  Object.assign(env, { HOME: world.home, USERPROFILE: world.home, CLAUDE_CONFIG_DIR: join(world.home, '.claude'), OMC_JEV_LOG_DIR: world.logs, OMC_JEV_QUIET: '1', OMC_JEV_HANDOFF: '1' });
+  Object.assign(env, { HOME: world.home, USERPROFILE: world.home, CLAUDE_CONFIG_DIR: join(world.home, '.claude'), OMC_JEV_LOG_DIR: world.logs, OMC_JEV_QUIET: '1', OMC_JEV_HANDOFF: '1', PATH: [LAUNCHER_BIN, process.env.PATH].filter(Boolean).join(delimiter) });
   for (const [key, value] of Object.entries(extra)) {
     if (value === undefined) delete env[key];
     else env[key] = value;
@@ -961,7 +1016,7 @@ async function overrideInParallel(count, { handoffFile, stateDir, logs, sessionI
       const out = handoff.overrideUltragoalDenial({
         stateDir: ${JSON.stringify(stateDir)}, handoffFile: ${JSON.stringify(handoffFile)}, sessionId: ${JSON.stringify(sessionId)},
         data: { tool_name: 'Bash', tool_input: { command: ${JSON.stringify(command)} }, cwd: '/' },
-        sizeBytes: ${HANDOFF_BLOCK_BYTES + 1}, overLimit: true, env: { OMC_JEV_LOG_DIR: ${JSON.stringify(logs)} },
+        sizeBytes: ${HANDOFF_BLOCK_BYTES + 1}, overLimit: true, env: { OMC_JEV_LOG_DIR: ${JSON.stringify(logs)}, PATH: ${JSON.stringify(LAUNCHER_BIN)} },
       });
       process.send({ allowed: out?.suppressOutput === true, reason: out?.hookSpecificOutput?.permissionDecisionReason ?? '' }, () => process.disconnect());
     });
@@ -1024,7 +1079,7 @@ describe('handoff launcher admission under concurrency', () => {
         holder.once('message', (message) => (message === 'held' ? resolveHeld() : reject(new Error('the holder did not get the lock'))));
         holder.once('error', reject);
       });
-      const base = { stateDir: world.stateDir, handoffFile, sessionId: SID, sizeBytes: HANDOFF_BLOCK_BYTES + 1, overLimit: true, env: { OMC_JEV_LOG_DIR: world.logs } };
+      const base = { stateDir: world.stateDir, handoffFile, sessionId: SID, sizeBytes: HANDOFF_BLOCK_BYTES + 1, overLimit: true, env: { OMC_JEV_LOG_DIR: world.logs, PATH: LAUNCHER_BIN } };
       const launcher = overrideUltragoalDenial({ ...base, data: { tool_name: 'Bash', tool_input: { command: `jev-session --role worker --brief ${brief} --name "successor"` }, cwd: '/' } });
       assert.equal(launcher.hookSpecificOutput.permissionDecision, 'deny');
       assert.match(launcher.hookSpecificOutput.permissionDecisionReason, /may still be running/);
