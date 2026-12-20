@@ -54,7 +54,13 @@ import { doctorJevCommand } from './commands/doctor-jev.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { runTmpCommand, type TmpAction } from './commands/tmp.js';
-import { compressSimulateCommand, compressStatsCommand } from './commands/compress.js';
+import {
+  compressRulesExplainCommand,
+  compressRulesValidateCommand,
+  compressSimulateCommand,
+  compressStatsCommand,
+  compressTrustCommand,
+} from './commands/compress.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -1534,10 +1540,10 @@ planCmd
     planAttestCommand(file, options);
   });
 
-// Tool-result compression: the savings log of OMC_COMPRESS_OUTPUT, and a dry run of the cut on a file.
+// Tool-result compression: the savings log of OMC_COMPRESS_OUTPUT, a dry run of the cut on a file, and the rules file with its trust gate.
 const compressCmd = program
   .command('compress')
-  .description('Tool-result compression: savings log and dry run of the cut');
+  .description('Tool-result compression: savings log, dry run of the cut and the rules file');
 
 compressCmd
   .command('stats')
@@ -1565,6 +1571,40 @@ Examples:
   $ omc compress simulate page.html --tool WebFetch --json`)
   .action((file, options) => {
     process.exit(compressSimulateCommand(file, options));
+  });
+
+const compressRulesCmd = compressCmd
+  .command('rules')
+  .description('Check the compression rules files or explain the rule of a command');
+
+compressRulesCmd
+  .command('validate')
+  .description('Check the user and project rules files (exit 1 when one does not check)')
+  .addHelpText('after', `
+Examples:
+  $ omc compress rules validate                 Check the rules files of this project and of the user`)
+  .action(() => {
+    process.exit(compressRulesValidateCommand());
+  });
+
+compressRulesCmd
+  .command('explain <command>')
+  .description('Show the rule that a Bash command matches, as the hook applies it')
+  .addHelpText('after', `
+Examples:
+  $ omc compress rules explain "make test"       Show the rule for make test`)
+  .action((command: string) => {
+    process.exit(compressRulesExplainCommand(command));
+  });
+
+compressCmd
+  .command('trust')
+  .description('Trust the project compression rules file as it is now (by its sha256)')
+  .addHelpText('after', `
+Examples:
+  $ omc compress trust                          Trust the rules file of this project`)
+  .action(() => {
+    process.exit(compressTrustCommand());
   });
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
