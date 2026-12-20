@@ -9,9 +9,12 @@ import { resolveSecret, type A2aAgentEntry } from './registry.js';
 
 const GCLOUD_TIMEOUT_MS = 30_000;
 
-/** Hosts that google-credentials may send a token to. Any other host is refused before gcloud runs. */
+/**
+ * Hosts that google-credentials may send an access token to. Any other host is refused before gcloud runs. *.run.app is not
+ * on the list: Cloud Run is multi-tenant, so any account can register a host there and receive the user's token.
+ */
 export function isGoogleOwnedHost(hostname: string): boolean {
-  return hostname.endsWith('.googleapis.com') || hostname.endsWith('.run.app');
+  return hostname.endsWith('.googleapis.com');
 }
 
 function runGcloudAccessToken(env: NodeJS.ProcessEnv): Promise<string> {
@@ -69,7 +72,7 @@ export async function buildAuthHeaders(
     case 'google-credentials': {
       const hostname = new URL(url).hostname;
       if (!isGoogleOwnedHost(hostname)) {
-        throw new Error(`google-credentials is only sent to *.googleapis.com and *.run.app, not to ${hostname}`);
+        throw new Error(`google-credentials is only sent to *.googleapis.com, not to ${hostname}`);
       }
       return { Authorization: `Bearer ${await runGcloudAccessToken(env)}` };
     }
