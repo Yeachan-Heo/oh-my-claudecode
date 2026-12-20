@@ -62,6 +62,7 @@ One table lists every `OMC_PROVIDER_*` variable that the tools read or set. "Def
 |---|---|---|
 | `OMC_PROVIDER_PROFILES_FILE` | `$XDG_CONFIG_HOME/claude-omc/providers.jsonc`, else `$HOME/.config/claude-omc/providers.jsonc` | All tools: path of the profiles file. |
 | `OMC_PROVIDER_PROFILE` | `defaultProfile`, else the only profile | All tools: name of the profile. |
+| `OMC_MOA` | unset (off) | Provider proxy and `omc moa list`: `1` serves the `claude-moa-<preset>` models (see "Mixture of agents"). Read when the proxy starts. |
 | `OMC_PROVIDER` | unset | Set by the session settings: marker that holds the profile name. It enables the guard and the refusals inside a provider process. |
 | `OMC_PROVIDER_SETTINGS_FILE` | unset | Set by the session settings: the `--settings` copy of the session. |
 | `OMC_PROVIDER_STATE_DIR` | `stateDir` of the profile | All tools: state directory. Copied into the settings env block for the hooks. |
@@ -529,3 +530,63 @@ With `accountPool.enabled` set to `true` and the proxy started with `--profile`,
 - It cannot make the provider faster or raise a plan allowance; it only keeps the number of concurrent requests at the configured limit and hides throttling that passes.
 - A provider error that means "no access" or "quota exhausted" is retried forever unless a non-retryable pattern recognizes it. Match the provider error code and not only its wording; a pattern that also matches an unrelated message just returns that answer immediately. An example set of patterns is in the example profile under `examples/provider/`.
 - The quota endpoint of a provider is not proxied specially.
+
+## Mixture of agents
+
+A mixture-of-agents preset answers one request with several models. The proxy asks the reference models for advice, then lets the aggregator model answer with that advice. The feature is off by default. It is on only when the proxy process runs with `OMC_MOA=1`; without it a `claude-moa-*` request gets a 400 that names the switch and nothing reaches the provider.
+
+The switch is read when the proxy starts, and `start` leaves a running proxy alone. After setting `OMC_MOA=1` for the proxy, run `provider-proxy.mjs stop` and then `start`. `omc moa list` reads the same switch from its own environment, so set it there too when you want the listing to show `enabled`.
+
+### Schema
+
+The presets are the `moa` object of a profile in the profile file:
+
+```jsonc
+"moa": {
+  "presets": {
+    "duo": {
+      "reference_models": [
+        { "model": "reference-model-a" },
+        { "model": "reference-model-b", "profile": "other" }
+      ],
+      "aggregator": { "model": "aggregator-model" },
+      "fanout": "user_turn",
+      "reference_temperature": 0.3,
+      "aggregator_temperature": 0.7,
+      "enabled": true
+    }
+  }
+}
+```
+
+- `presets`: object of presets. A preset name is lower case letters, digits and `-`; the request model id is `claude-moa-<name>`.
+- `default_preset` is not a field of this section: a profile that names it is refused as an unknown field, exit code 2.
+- `reference_models`: non-empty array of `{ model, profile? }`. `profile` names another defined profile; that reference is called with the base URL and key of that profile. The name is checked when the profile file's selected profile is loaded: a reference naming a profile the file does not define refuses that selected profile, and only that one. A disabled preset's reference profiles are not read, so they need no key; a missing key of an enabled reference profile stops the proxy at start with exit code 2, and the message names the profile.
+- `aggregator`: `{ model }`, the model that writes the answer.
+- `fanout`: `user_turn` (default), `per_iteration` or `every_n:N` with `N` a whole number of 1 or more. Any other value is read as `user_turn`.
+- `reference_temperature`, `aggregator_temperature`: numbers from 0 to 2, optional.
+- `reference_max_tokens`: whole number of 1 or more, optional. The output limit of the reference calls. Without it a reference call gets the client request's `max_tokens`, which Claude Code sets high; set it for a reference whose provider has a lower limit or when short advice is wanted.
+- `enabled`: `true` (default) or `false`. A disabled preset is listed as disabled and is not offered in the model list.
+- An unknown field inside `moa` is an error that names the field, exit code 2. The warning rule for other profile fields does not apply to it.
+
+### What a request does
+
+- The reference models get the user and assistant messages as text, with no tools, no system prompt and no streaming. A tool call is sent as its name and input, and a tool result as its text; each is cut at 2000 characters. Consecutive messages of one role are joined, and a trailing assistant message is dropped, so every reference call ends on a user message. Their answers are joined into one `<moa-advice>` block.
+- The aggregator gets the client's request with its model replaced, its tools and system prompt unchanged, and the advice block appended to the last user message. A request whose messages are not a list of objects, or whose last user message has content that is neither a string nor a list of blocks, gets 400 before any reference call; the aggregator would refuse such a request too.
+- `user_turn` runs the references on the first request of a user turn, not on the tool-result requests that follow it in that turn. `per_iteration` runs them on every request. `every_n:N` runs them on requests 1, N+1, 2N+1 and so on within a turn.
+- The advice is kept per session (header `x-claude-code-session-id`), per agent (`x-claude-code-agent-id`), per preset and per turn. Two sessions that open with the same text never share advice. A request without a session header shares nothing with other requests, so with `user_turn` its tool-result requests reach the aggregator without advice.
+- A reference that fails is left out and counted in `moa_degraded`. With every reference failing, the aggregator answers without advice.
+- `GET /v1/models` adds one `claude-moa-<name>` entry per enabled preset to the upstream list.
+- The reference calls run inside the gate slot of the request that asked for them. They take no slot of their own: with `accountPool.enabled` they are not counted against the account's `maxConcurrencyPerAccount`, and with a global `maxConcurrency` a request with N references makes N calls while it holds one slot. A reference answered with 401 or 429 is left out, the pool does not bench the account for it, and no retry is made. Each reference call has its own deadline: `responseHeaderTimeoutMs` (300 s by default), counted from the start of the call, so it covers the connect, the upload, the answer and its body. A reference that reaches the deadline is left out with the reason `timeout`, the same timeout a worker attempt gets (a worker client sees 504 upstream timed out); the aggregator waits for the slowest reference, and at most that long.
+
+### Account pool
+
+Without the account pool, the references and the aggregator use the one key of the proxy. With `accountPool.enabled`, the references use the account picked for the session, and the aggregator request goes through the pool like any other request: a quota answer from it moves the request to the next account. The references are not pool traffic: they are not counted against the account's concurrency limit, and their 401 and 429 answers do not bench the account (see "What a request does").
+
+### Billing
+
+Each request to a mixture-of-agents preset is billed by the provider of each model it calls: the aggregator's provider for the aggregator call, and, for each reference, the provider of that reference's profile (the selected profile when the reference names none). A reference with `profile` is sent to that profile's base URL with its key, so its provider bills it and receives the conversation text. Each reference receives the user and assistant text of the conversation, so a reference profile on another provider is a second recipient of that text. A `per_iteration` preset with several references multiplies that cost by the number of requests of the turn.
+
+### Listing
+
+`omc moa list [--json]` prints every preset of the selected profile with its enabled flag, the reference models, the aggregator, the fanout and the billing warning. The same data is in the proxy's model list.
