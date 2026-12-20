@@ -65,6 +65,31 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
     expect(attestation.status === 'attested' && attestation.realpath).toBe(binary);
   });
 
+  it('refuses a symlink that sits in a directory another user can write', () => {
+    const { binary } = fixture();
+    const openDir = mkdtempSync(join(tmpdir(), 'omc-binary-attest-open-'));
+    roots.push(openDir);
+    const link = join(openDir, 'codex');
+    symlinkSync(binary, link);
+    chmodSync(openDir, 0o777);
+    // The target is trusted, but whoever can write the directory of the link can retarget it after the check.
+    expect(refusalCode(() => attestBinary(link))).toBe('ancestor_writable');
+  });
+
+  it('records the directory of a symlink and accepts it when sticky', () => {
+    const { binary } = fixture();
+    const openDir = mkdtempSync(join(tmpdir(), 'omc-binary-attest-sticky-'));
+    roots.push(openDir);
+    const link = join(openDir, 'codex');
+    symlinkSync(binary, link);
+    chmodSync(openDir, 0o1777);
+    const attestation = attestBinary(link);
+    expect(attestation.status === 'attested' && attestation.realpath).toBe(binary);
+    if (attestation.status !== 'attested') return;
+    expect(attestation.chain.some((entry) => entry.path === openDir)).toBe(true);
+    expect(verifyAttestation(attestation)).toBeUndefined();
+  });
+
   it('reports binary_replaced when a new file is renamed onto the same path', () => {
     const { binary } = fixture();
     const attestation = attestBinary(binary);
