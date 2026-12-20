@@ -95,6 +95,18 @@ describe('hashline operations', () => {
     ])).toEqual(['1', 'y', 'x', '3']);
   });
 
+  it('appends large replacement and insert bodies without spreading them into a call', () => {
+    const body = Array.from({ length: 200_000 }, (_, index) => `r${index}`);
+    const out = applyOps(['a'], [
+      { type: 'range', a: 0, b: 1, body },
+      { type: 'insert', gap: 1, body },
+    ]);
+    expect(out).toHaveLength(400_000);
+    expect(out[0]).toBe('r0');
+    expect(out[199_999]).toBe('r199999');
+    expect(out[200_000]).toBe('r0');
+  });
+
   it('parses a block operation but refuses it in applyOps until the caller resolves it', () => {
     expect(parseHashline(['CUT 2*']).ops).toEqual([{ type: 'block', line: 2, cut: true, body: [] }]);
     expect(parseHashline(['PUT 2*:', '+x']).ops).toEqual([{ type: 'block', line: 2, cut: false, body: ['x'] }]);
@@ -139,6 +151,13 @@ describe('find operations', () => {
     expect(findEdit('foo\nfoobar\n', '@@:open a\n@@:find\nfoo\n@@:repn\nbar')).toBe('bar\nfoobar\n');
   });
 
+  it('lets a no-op identifier replacement reach applyOps instead of reporting no_match', () => {
+    expect(errorCode(() => findEdit('foo\n', '@@:open a\n@@:find\nfoo\n@@:repn\nfoo'))).toBe('no_change');
+    expect(
+      findEdit('foo\nbar\n', '@@:open a\n@@:find\nfoo\n@@:repn\nfoo\n@@:find\nbar\n@@:rep\nbaz'),
+    ).toBe('foo\nbaz\n');
+  });
+
   it('replaces every match of a multi-line block with @@:repn', () => {
     expect(findEdit('a\nb\na\nb\n', '@@:open a\n@@:find\na\nb\n@@:repn\nz')).toBe('z\nz\n');
   });
@@ -168,6 +187,25 @@ describe('find operations', () => {
     expect(errorCode(() => compileFind(counted, parseFind(input)))).toBe('no_match');
     // A suffix scan per head reads about n²/2 lines; one tail index reads each line a constant number of times.
     expect(indexReads).toBeLessThan(10 * rows.length);
+  });
+
+  it('keeps ellipsis captures as bounds so an ambiguous edit does not slice one per head', () => {
+    const rows = [...Array.from({ length: 4000 }, () => 'a'), 'b'];
+    let slices = 0;
+    const counted = new Proxy(rows, {
+      get(target, key, receiver) {
+        if (key === 'slice') {
+          return (start?: number, end?: number) => {
+            slices++;
+            return target.slice(start, end);
+          };
+        }
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const input = ['@@:open a', '@@:find', 'a', '…', 'b', '@@:rep', 'x'];
+    expect(errorCode(() => compileFind(counted, parseFind(input)))).toBe('ambiguous_boundary');
+    expect(slices).toBe(0);
   });
 
   it('matches a literal header row that is escaped with a backslash', () => {

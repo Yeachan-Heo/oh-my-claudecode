@@ -228,8 +228,9 @@ function rowsAt(lines, at, rows) {
   return true;
 }
 
-// The matches of a find block: { start, end, captured }. A … row on the old side matches any run of lines between the
-// rows around it; the shortest run is taken. A non-overlapping scan skips the lines of a match.
+// The matches of a find block: { start, end, capture }. A … row on the old side matches any run of lines between the
+// rows around it; the shortest run is taken. A non-overlapping scan skips the lines of a match. The capture is kept as
+// bounds and sliced once the edit is accepted, so an ambiguous edit does not retain a capture per head.
 function matchFind(lines, find, nonOverlapping) {
   const at = find.indexOf(ELLIPSIS);
   const hasGap = at >= 0;
@@ -247,12 +248,12 @@ function matchFind(lines, find, nonOverlapping) {
     if (!rowsAt(lines, i, head)) continue;
     let found = null;
     if (!hasGap) {
-      found = { start: i, end: i + head.length, captured: null };
+      found = { start: i, end: i + head.length, capture: null };
     } else {
       while (nextTail < tails.length && tails[nextTail] < i + head.length) nextTail++;
       if (nextTail < tails.length) {
         const j = tails[nextTail];
-        found = { start: i, end: j + tail.length, captured: lines.slice(i + head.length, j) };
+        found = { start: i, end: j + tail.length, capture: [i + head.length, j] };
       }
     }
     if (!found) continue;
@@ -273,11 +274,17 @@ function bareIdentifierRepn(lines, word, body) {
   if (body.length !== 1) fail('parse', '@@:repn on an identifier takes one replacement line');
   const pattern = new RegExp(`(?<![A-Za-z0-9_$])${escapeRegExp(word)}(?![A-Za-z0-9_$])`, 'g');
   const ops = [];
+  let matched = 0;
   lines.forEach((line, i) => {
-    const next = line.replace(pattern, () => body[0]);
+    const next = line.replace(pattern, () => {
+      matched++;
+      return body[0];
+    });
     if (next !== line) ops.push({ type: 'range', a: i, b: i + 1, body: [next] });
   });
-  if (ops.length === 0) fail('no_match', `no whole-word ${word} in the file`);
+  // A replacement equal to the word still matches: leave the no-op to applyOps, which refuses only a whole edit that
+  // changes nothing. A mixed section keeps its other edits.
+  if (matched === 0) fail('no_match', `no whole-word ${word} in the file`);
   return ops;
 }
 
@@ -300,7 +307,8 @@ function compileEdit(lines, edit) {
     fail('ambiguous_boundary', `${matches.length} matches; @@:${action} needs one`);
   }
   return matches.map((match) => {
-    const rows = substitute(body, match.captured);
+    const captured = match.capture ? lines.slice(match.capture[0], match.capture[1]) : null;
+    const rows = substitute(body, captured);
     if (action === 'before') return { type: 'insert', gap: match.start, body: rows };
     if (action === 'after') return { type: 'insert', gap: match.end, body: rows };
     return { type: 'range', a: match.start, b: match.end, body: rows };
@@ -330,7 +338,7 @@ export function applyOps(lines, ops) {
     } else if (op.type === 'insert') {
       const gap = op.gap === 'end' ? n : op.gap;
       if (!Number.isInteger(gap) || gap < 0 || gap > n) fail('out_of_range', `insert at ${op.gap} is not in the file`);
-      gaps.set(gap, [...(gaps.get(gap) ?? []), ...op.body]);
+      gaps.set(gap, (gaps.get(gap) ?? []).concat(op.body));
     } else {
       fail('parse', 'a block operation must be resolved to lines first');
     }
@@ -346,13 +354,17 @@ export function applyOps(lines, ops) {
   }
   const starts = new Map(ranges.map((range) => [range.a, range]));
   const out = [];
+  // Append rows one by one: push(...rows) passes every row as a call argument and overflows the stack on a large edit.
+  const append = (rows) => {
+    for (const row of rows) out.push(row);
+  };
   let i = 0;
   for (;;) {
-    if (gaps.has(i)) out.push(...gaps.get(i));
+    if (gaps.has(i)) append(gaps.get(i));
     if (i >= n) break;
     const range = starts.get(i);
     if (range) {
-      out.push(...range.body);
+      append(range.body);
       i = range.b;
     } else {
       out.push(lines[i]);
