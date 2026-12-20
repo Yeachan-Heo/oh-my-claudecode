@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { HookGroup, InstallResult } from '../index.js';
@@ -54,8 +54,9 @@ function writeCompletePluginPayload(root: string): void {
 
 describe('installer review regressions', () => {
   beforeEach(() => {
-    testClaudeDir = mkdtempSync(join(tmpdir(), 'omc-index-review-'));
-    testHomeDir = mkdtempSync(join(tmpdir(), 'omc-index-review-home-'));
+    // No "omc" word in these names: isOmcHook's omc-segment rule would otherwise match every test path.
+    testClaudeDir = mkdtempSync(join(tmpdir(), 'review-regr-'));
+    testHomeDir = mkdtempSync(join(tmpdir(), 'review-regr-home-'));
     writeFile(join(testHomeDir, 'CLAUDE.md'), '# test home claude');
     process.env.CLAUDE_CONFIG_DIR = testClaudeDir;
     process.env.HOME = testHomeDir;
@@ -92,6 +93,19 @@ describe('installer review regressions', () => {
     expect(isProjectScopedPlugin()).toBe(true);
 
     process.env.CLAUDE_PLUGIN_ROOT = join(testClaudeDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode');
+    expect(isProjectScopedPlugin()).toBe(false);
+  });
+
+  it('keeps a symlinked plugin root inside the global plugin base global', async () => {
+    const checkout = join(testHomeDir, 'work', 'oh-my-claudecode');
+    const linkedRoot = join(testClaudeDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '4.1.5');
+    mkdirSync(checkout, { recursive: true });
+    mkdirSync(dirname(linkedRoot), { recursive: true });
+    symlinkSync(checkout, linkedRoot, 'dir');
+
+    const { isProjectScopedPlugin } = await loadInstaller();
+    process.env.CLAUDE_PLUGIN_ROOT = linkedRoot;
+
     expect(isProjectScopedPlugin()).toBe(false);
   });
 
@@ -170,14 +184,27 @@ describe('installer review regressions', () => {
     expect(isOmcHook(`node "${join(testClaudeDir, 'hooks', 'pre-tool-use.mjs')}"`)).toBe(true);
   });
 
+  it('recognises a shipped OMC hook file in a config dir whose name has no claude segment', async () => {
+    const { isOmcHook } = await loadInstaller();
+    const customHooksDir = join(testHomeDir, 'cfg', 'hooks');
+    mkdirSync(customHooksDir, { recursive: true });
+    writeFileSync(join(customHooksDir, 'session-start.mjs'), readFileSync(join(process.cwd(), 'templates', 'hooks', 'session-start.mjs')));
+    writeFile(join(testHomeDir, 'other', 'hooks', 'session-start.mjs'), 'console.log("custom");\n');
+
+    expect(isOmcHook(`node "${join(customHooksDir, 'session-start.mjs')}"`)).toBe(true);
+    expect(isOmcHook(`node "${join(testHomeDir, 'other', 'hooks', 'session-start.mjs')}"`)).toBe(false);
+  });
+
   it('configures hooks when a settings event holds a non-array value', async () => {
     writeSettings({ hooks: { PreToolUse: null } });
 
-    const { install } = await loadInstaller();
+    const { install, isOmcHook } = await loadInstaller();
     const result = install({ force: true, skipClaudeCheck: true });
 
+    const commands = readSettingsHookGroups('PreToolUse').flatMap(group => group.hooks.map(h => h.command ?? ''));
     expect(result.success).toBe(true);
     expect(result.hooksConfigured).toBe(true);
+    expect(commands.some(command => isOmcHook(command))).toBe(true);
   });
 
   it('keeps a group with an empty hooks list instead of deleting it as legacy', async () => {
@@ -213,7 +240,20 @@ describe('installer review regressions', () => {
     expect(planShim).toContain('description: "Use $& and $$PID in shell"');
 
     const reviewFrontmatter = readFileSync(join(root, 'skills', 'review', 'SKILL.md'), 'utf-8').split('\n---')[0];
+    expect(reviewFrontmatter).toContain('description: "first line second line"');
     expect(reviewFrontmatter.split('\n').filter(line => /^\s/.test(line))).toEqual([]);
+  });
+
+  it('replaces a block scalar description that holds a blank line without leaving orphaned lines', async () => {
+    const { compactPluginSkillPayload } = await loadInstaller();
+    const root = join(testClaudeDir, 'payload');
+    writeFile(join(root, 'skills', 'ask', 'SKILL.md'), '---\nname: ask\ndescription: |\n  Para one.\n\n  Para two.\n---\n\nBody\n');
+
+    compactPluginSkillPayload(root);
+
+    const frontmatter = readFileSync(join(root, 'skills', 'ask', 'SKILL.md'), 'utf-8').split('\n---')[0];
+    expect(frontmatter).toContain('description: "Para one. Para two."');
+    expect(frontmatter.split('\n').filter(line => /^\s/.test(line))).toEqual([]);
   });
 
   it('treats a v-prefixed installed version as comparable and skips an older install', async () => {
