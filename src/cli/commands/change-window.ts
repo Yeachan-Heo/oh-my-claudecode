@@ -50,6 +50,8 @@ export function changeWindowInstall({ cwd, windows = [], tz, mode, out = console
     }
     installChangeWindow(root, config);
     out(`change window installed in ${config.mode} mode (${config.tz}); commits and pushes are blocked in its windows`);
+    // The blocks apply whatever the switch says; only the SessionStart notice needs OMC_CHANGE_WINDOW=1.
+    if (process.env.OMC_CHANGE_WINDOW !== "1") out("The SessionStart notice is shown only with OMC_CHANGE_WINDOW=1; the blocks apply either way.");
     return 0;
   } catch (error) {
     return failure(out, "install", error);

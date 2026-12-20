@@ -178,7 +178,10 @@ export function formatInstant(ms) {
   return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
-/** Current time for the window. OMC_CHANGE_WINDOW_NOW replaces the clock only under NODE_ENV=test. */
+/**
+ * Current time for the window. OMC_CHANGE_WINDOW_NOW replaces the clock only under NODE_ENV=test. The hooks inherit the
+ * environment of the git command, so under NODE_ENV=test the override also reaches them: a documented test bypass.
+ */
 export function changeWindowNow(env = process.env) {
   const fixed = env.OMC_CHANGE_WINDOW_NOW;
   if (env.NODE_ENV === 'test' && fixed) {
@@ -207,6 +210,7 @@ const SSH_TEMPLATE_NAME = 'ssh.sh';
 const LEDGER_NAME = 'ledger.jsonl';
 const GIT_TIMEOUT_MS = 10_000;
 const ZERO_OID = /^0+$/;
+const OBJECT_ID = /^[0-9a-f]{40,64}$/;
 
 /** The package root that holds scripts/: found from this module in the source tree, dist/ and the CJS bundle alike. */
 function packageRoot() {
@@ -454,19 +458,32 @@ function writeLedger(root, entries) {
   atomicWriteFileSync(ledgerOf(root), entries.map((entry) => `${JSON.stringify(entry)}\n`).join(''));
 }
 
-// The tree is reachable from the branch when one of the commits of the branch has it.
+// The tree is reachable from the branch when one of its recent commits has it. The walk is bounded: a pending change lands
+// on the tip, so its commit is among the newest; a larger walk overflows git's output buffer and the change stays pending.
+const RECENT_TREES = 2000;
+
 function branchHoldsTree(root, branch, tree) {
-  const trees = gitOptional(root, ['log', '--format=%T', `refs/heads/${branch}`, '--']);
+  const trees = gitOptional(root, ['log', `--max-count=${RECENT_TREES}`, '--format=%T', `refs/heads/${branch}`, '--']);
   return trees !== null && trees.split('\n').includes(tree);
+}
+
+// A push is landed when a remote-tracking ref holds the commit that was refused: the branch may hold the same tree already.
+function pushLanded(root, entry) {
+  if (!entry.head) return false;
+  const holders = gitOptional(root, ['for-each-ref', '--contains', entry.head, '--format=%(refname)', 'refs/remotes']);
+  return holders !== null && holders.trim() !== '';
+}
+
+function changeLanded(root, entry) {
+  if (entry.kind === 'push') return pushLanded(root, entry);
+  return Boolean(entry.branch && entry.indexTree) && branchHoldsTree(root, entry.branch, entry.indexTree);
 }
 
 /** Marks each pending change whose index tree a local branch holds as landed. Returns the counts. */
 export function reconcileLedger(root, now) {
   let landed = 0;
   const entries = readLedger(root).map((entry) => {
-    if (entry.state !== 'pending' || !entry.branch || !entry.indexTree || !branchHoldsTree(root, entry.branch, entry.indexTree)) {
-      return entry;
-    }
+    if (entry.state !== 'pending' || !changeLanded(root, entry)) return entry;
     landed += 1;
     return { ...entry, state: 'landed', resolvedAt: formatInstant(now) };
   });
@@ -529,10 +546,12 @@ function changeKind(name, config, args, input, root) {
   return null;
 }
 
-function introducesCommit(root, input) {
+/** True when a ref update of the input (ref lines of reference-transaction) introduces a commit no branch holds yet. */
+export function introducesCommit(root, input) {
   for (const line of input.split('\n')) {
     const [, next, ref] = line.trim().split(' ');
-    if (!ref || !(ref === 'HEAD' || ref.startsWith('refs/heads/')) || ZERO_OID.test(next)) continue;
+    // A symbolic ref update sends `ref:<name>` as its new value: it moves no commit.
+    if (!ref || !(ref === 'HEAD' || ref.startsWith('refs/heads/')) || ZERO_OID.test(next) || !OBJECT_ID.test(next)) continue;
     const holders = gitOptional(root, ['for-each-ref', '--contains', next, '--format=%(refname)', 'refs/heads', 'refs/remotes']);
     // A commit that no branch holds is new. When git cannot tell, the update is treated as new: the window fails closed.
     if (holders === null || holders.trim() === '') return true;
@@ -591,7 +610,11 @@ export function runClientHook({ name, previousDir, args }) {
   if (previous !== 0 || !GUARDED_HOOKS.includes(name)) return previous;
   const root = repoRoot(process.cwd());
   const config = readConfig(root);
-  if (config === null) return 0;
+  if (config === null) {
+    // The hooks path is shared by all worktrees of the repository; a worktree without the config cannot tell the schedule.
+    process.stderr.write('change window: no change window config in this worktree; run omc change-window install here or uninstall\n');
+    return 1;
+  }
   const kind = changeKind(name, config, args, input, root);
   if (kind === null) return 0;
   const now = changeWindowNow();
