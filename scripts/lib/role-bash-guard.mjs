@@ -85,8 +85,9 @@ function optionsAllowed(rule, args) {
   return ALLOW;
 }
 
-// A directory that git -C may enter: the current one or a relative path that stays under it.
-const gitDirAllowed = (dir) => dir === '.' || (dir !== '' && !dir.startsWith('/') && !dir.startsWith('~') && !/[$`]/.test(dir) && !/(^|\/)\.\.(\/|$)/.test(dir));
+// A directory that git -C may enter: the current one or a relative path that stays under it. The shell expands a brace, a glob or a
+// leading ~ before git reads the value (`-C{/etc,.}` becomes `-C/etc -C.`), so those are refused too, and so are $ and backtick.
+const gitDirAllowed = (dir) => dir === '.' || (dir !== '' && !dir.startsWith('/') && !dir.startsWith('~') && !/[$`{}*?[\]]/.test(dir) && !/(^|\/)\.\.(\/|$)/.test(dir));
 
 function gitArgv(args) {
   let i = 0;
