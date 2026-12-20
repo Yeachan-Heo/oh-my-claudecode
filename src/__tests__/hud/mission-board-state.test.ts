@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  discoverTeamMissionBoardState,
   listMissionBoardSessionIds,
   mergeMissionBoardStates,
   readMissionBoardState,
@@ -86,6 +87,24 @@ describe('mission board state tracking', () => {
     expect(readMissionBoardState(subdir, 'sess-subdir')?.missions.some((mission) => mission.agents.some((agent) => agent.ownership === 'agent-subdir'))).toBe(true);
     expect(listMissionBoardSessionIds(subdir)).toContain('sess-subdir');
     expect(refreshMissionBoardState(subdir, { enabled: true }, 'sess-subdir').missions.some((mission) => mission.agents.some((agent) => agent.ownership === 'agent-subdir'))).toBe(true);
+  });
+
+  it('discovers team missions from the launch directory state anchor', () => {
+    const root = makeTempDir();
+    execFileSync('git', ['init', '--quiet'], { cwd: root, stdio: 'pipe' });
+    const subdir = join(root, 'packages', 'app');
+    const teamRoot = join(subdir, '.omc', 'state', 'team', 'team-subdir');
+    mkdirSync(teamRoot, { recursive: true });
+    writeFileSync(join(teamRoot, 'config.json'), JSON.stringify({
+      name: 'team-subdir',
+      task: 'Verify team discovery anchor',
+      created_at: '2026-03-09T06:55:00.000Z',
+      worker_count: 1,
+      workers: [{ name: 'worker-1', role: 'executor', assigned_tasks: [] }],
+    }));
+
+    const state = discoverTeamMissionBoardState(subdir, { enabled: true });
+    expect(state.missions.length).toBeGreaterThan(0);
   });
 
   it('records session-scoped agent starts and completions', () => {

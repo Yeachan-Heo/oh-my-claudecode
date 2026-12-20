@@ -631,6 +631,37 @@ describe('resolveOmcStateRoot plugin delegation', () => {
       rmSync(pluginRoot, { recursive: true, force: true });
     }
   });
+  it('prefers owner-matched HOME legacy session files for standalone workspace roots', async () => {
+    const workspace = mkdtempSync(join(homedir(), 'work-context-workspace-'));
+    const sessionId = `home-legacy-${process.pid}-${Date.now()}`;
+    const homeLegacy = join(homedir(), '.omc', 'state', 'sessions', sessionId, 'ralph-state.json');
+    mkdirSync(dirname(homeLegacy), { recursive: true });
+    writeFileSync(homeLegacy, JSON.stringify({ active: true }));
+    const previousPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+    const previousStateDir = process.env.OMC_STATE_DIR;
+    try {
+      const subdir = join(workspace, 'sub');
+      mkdirSync(join(workspace, '.omc', 'state'), { recursive: true });
+      mkdirSync(subdir, { recursive: true });
+      writeFileSync(join(workspace, '.omc-workspace'), '{}');
+      writeFileSync(join(workspace, '.omc', 'state', 'ralph-state.json'), JSON.stringify({ active: false }));
+      delete process.env.CLAUDE_PLUGIN_ROOT;
+      delete process.env.OMC_STATE_DIR;
+
+      const paths = await resolveSessionStatePathsForHook(subdir, 'ralph', sessionId);
+      expect(paths.readPath).toBe(homeLegacy);
+      expect(paths.sessionScopedPath).toBe(homeLegacy);
+      expect(paths.writePath).toBe(join(workspace, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'));
+    } finally {
+      if (previousPluginRoot === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
+      else process.env.CLAUDE_PLUGIN_ROOT = previousPluginRoot;
+      if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previousStateDir;
+      rmSync(workspace, { recursive: true, force: true });
+      rmSync(join(homedir(), '.omc', 'state', 'sessions', sessionId), { recursive: true, force: true });
+    }
+  });
+
   it('falls back to legacy subdirectory session state while writing to the normalized root', async () => {
     const root = fixtureProject();
     const subdir = join(root, 'packages', 'app');

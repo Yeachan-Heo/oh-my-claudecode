@@ -152,6 +152,23 @@ describe('readAgentList', () => {
     expect(taskListEnv(subdir, processEnv).OMC_TASK_LIST_LOG_DIR).toBe(hookEnv.OMC_TASK_LIST_LOG_DIR);
     expect(taskListEnv(subdir, processEnv).OMC_TASK_LIST_LOG_DIR).toBe(join(CWD, '.omc', 'state', 'task-list'));
   });
+
+  it('migrates task lists saved under a legacy subdirectory state root', async () => {
+    execFileSync('git', ['init', '-q', CWD]);
+    const subdir = join(CWD, 'packages', 'app');
+    mkdirSync(subdir, { recursive: true });
+    const sid = session();
+    L.recordListCall(
+      { session_id: sid, tool_name: LIST_TOOL, tool_input: { items: [{ content: 'Legacy task', status: 'pending' }] } },
+      { OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: join(subdir, '.omc', 'state', 'task-list') },
+    );
+
+    const env = taskListEnv(subdir, { OMC_TASK_LIST: '1' });
+    const record = await readAgentList(subdir, sid, 'main', env);
+    expect(record?.items.map((item) => item.content)).toEqual(['Legacy task']);
+    L.recordListCall({ session_id: sid, tool_name: LIST_TOOL, tool_input: { done: [1] } }, env);
+    expect((await readAgentList(subdir, sid, 'main', env))?.items[0]?.status).toBe('completed');
+  });
 });
 
 describe('hudTodos', () => {

@@ -357,8 +357,14 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
     return { readPath: legacy, writePath: legacy, sessionScopedPath: null, legacyPath: legacy };
   }
   const sessionScoped = join(omcRoot, 'state', 'sessions', sessionId, fileName);
-  // effectiveRead probes the session-scoped file first and falls back to the
-  // legacy path when it does not exist yet (mirrors resolveSessionStatePaths).
-  const readPath = existsSync(sessionScoped) ? sessionScoped : legacy;
-  return { readPath, writePath: sessionScoped, sessionScopedPath: sessionScoped, legacyPath: legacy };
+  const legacyHomeSession = join(resolve(homedir()), '.omc', 'state', 'sessions', sessionId, fileName);
+  // effectiveRead probes the session-scoped file first, then an owner-matched
+  // legacy HOME session file, and only then the unscoped legacy path.
+  const readPath = existsSync(sessionScoped)
+    ? sessionScoped
+    : (existsSync(legacyHomeSession) ? legacyHomeSession : legacy);
+  const sessionScopedPath = existsSync(sessionScoped)
+    ? sessionScoped
+    : (existsSync(legacyHomeSession) ? legacyHomeSession : sessionScoped);
+  return { readPath, writePath: sessionScoped, sessionScopedPath, legacyPath: legacy };
 }

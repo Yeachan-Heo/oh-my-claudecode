@@ -3,8 +3,8 @@
  * reads it through the same library and the same log directory, so the HUD and the hooks agree on where it is.
  * Opt-in: nothing is read unless OMC_TASK_LIST is 1 (process environment, or the env block of settings.json).
  */
-import { readdirSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { checkIncompleteTasks } from '../hooks/todo-continuation/index.js';
 import type { TodoItem } from '../hud/types.js';
 import { readRegularFile } from '../../scripts/lib/regular-file.mjs';
@@ -50,6 +50,37 @@ function resolveTaskListAnchor(cwd: string, env: NodeJS.ProcessEnv): string {
   return resolveRoot(cwd) ?? cwd;
 }
 
+function copyMissingEntries(sourceDir: string, targetDir: string): void {
+  let entries;
+  try {
+    entries = readdirSync(sourceDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  mkdirSync(targetDir, { recursive: true });
+  for (const entry of entries) {
+    const source = join(sourceDir, entry.name);
+    const target = join(targetDir, entry.name);
+    if (entry.isDirectory()) copyMissingEntries(source, target);
+    else if (entry.isFile() && !existsSync(target)) {
+      try {
+        copyFileSync(source, target);
+      } catch {
+        // Migration is best-effort; existing legacy storage remains readable.
+      }
+    }
+  }
+}
+
+function migrateLegacyTaskLists(cwd: string, targetLogDir: string, env: NodeJS.ProcessEnv): void {
+  const rawDirectory = resolve(cwd);
+  const anchor = resolveTaskListAnchor(cwd, env);
+  if (rawDirectory === anchor) return;
+  const legacyLogDir = join(getOmcRoot(rawDirectory, env), 'state', 'task-list');
+  if (resolve(legacyLogDir) === resolve(targetLogDir)) return;
+  copyMissingEntries(legacyLogDir, targetLogDir);
+}
+
 /**
  * The environment the list library reads. OMC_TASK_LIST and OMC_TASK_LIST_LOG_DIR come from the process environment and,
  * when that leaves them empty, from the env block of `settings` (default: settings.json of the Claude Code configuration
@@ -67,7 +98,11 @@ export function taskListEnv(
     const value = block[name];
     if (!env[name] && (typeof value === 'string' || typeof value === 'number')) env[name] = String(value);
   }
-  if (!env.OMC_TASK_LIST_LOG_DIR) env.OMC_TASK_LIST_LOG_DIR = join(getOmcRoot(resolveTaskListAnchor(cwd, env), env), 'state', 'task-list');
+  if (!env.OMC_TASK_LIST_LOG_DIR) {
+    const logDir = join(getOmcRoot(resolveTaskListAnchor(cwd, env), env), 'state', 'task-list');
+    migrateLegacyTaskLists(cwd, logDir, env);
+    env.OMC_TASK_LIST_LOG_DIR = logDir;
+  }
   return env;
 }
 
