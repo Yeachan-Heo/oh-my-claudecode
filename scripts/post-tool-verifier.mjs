@@ -1362,6 +1362,13 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
+    // Opt-in report chart (OMC_REPORT_METRIC=1): saves the chart of a report_metric call for the HUD. Never affects the hook.
+    if (process.env.OMC_REPORT_METRIC === '1') {
+      try {
+        await (await import(pathToFileURL(join(__dirname, 'lib', 'report-metric.mjs')).href)).recordReportMetric(data);
+      } catch { /* never breaks the hook */ }
+    }
+
     // Work-state registry of the opt-in Jev compaction point (changed files, git, open tasks, last error).
     if ((process.env.OMC_JEV || '').includes('compaction')) {
       try {
@@ -1463,6 +1470,7 @@ async function main() {
           sessionId,
           agentId: data.agent_id || data.agentId || '',
           stateDir: join(await resolveOmcStateRoot(directory), 'state'),
+          transcriptPath: data.transcript_path || data.transcriptPath || '',
         });
         if (contentSession) contentRules = postToolContentDecision(contentSession, { toolName, toolInput, toolResponseTexts: toolResponseTexts(rawResponse) });
       } catch { /* the content rules are skipped for this call */ }

@@ -827,6 +827,37 @@ A test run is one test command with no shell operator: a pipe, `||`, `;`, `&` or
 
 The model check (`OMC_TDD_GUARD_MODEL=1`) asks one claude call, with no tools and no user or project settings, whether the change implements more than the failing test requires, implements behaviour without a failing test, or adds more than one new test at once. It has a time limit of 20 seconds. Any failure, timeout or unclear answer lets the write through, and a failure prints one `[tdd-guard] model check skipped` line on stderr. The child gets no provider credentials (`ANTHROPIC_*`, API keys and OAuth tokens are removed), so the check needs a claude login in its home directory; with an API key or token alone every call fails and the check never refuses a write.
 
+##### Call conditions (`when`, `OMC_CONTENT_RULES_WHEN=1`)
+
+With `OMC_CONTENT_RULES_WHEN=1` a rule file may hold a `when` block, an inline flow map of keys that must all hold for the call the rule is matched on, after its `condition` (if it has one) matched the text. A rule with only a `when` block matches every call its `on`, `tools` and `globs` allow. Without the switch the key is ignored and the rule behaves as before.
+
+```yaml
+on: tool-output
+tools: Bash
+when: { exit_code: "!=0", lines: ">3" }
+```
+
+| Key | Holds when |
+|-----|------------|
+| `tool` | the tool name is this one (case-insensitive) |
+| `path` | the file the call names matches this glob (path-rule globs) |
+| `command` | the command of a Bash-like call matches this regular expression (case-insensitive) |
+| `bytes` | the byte length of the text the rule reads (tool input or tool response) is in range |
+| `lines` | the line count of that text is in range (a final line break starts no line) |
+| `exit_code` | the `Exit code N` of a tool response is in range; a response without one does not hold |
+| `intent` | the start of the last user message of the transcript (200 characters) matches this regular expression |
+| `goal` | the objective of the active ultragoal goal matches this regular expression |
+| `recent_calls` | `{ count: "<range>", match: "<regular expression>" }`: the number of the last five tool calls of the transcript whose command, path or pattern matches is in range; `match` may be left out to count all of them |
+| `noul.<name>` | the yes-probability (0 to 1) that the judge of the classifier block `<name>` gives is in range (the block must be `type: noul`) |
+| `score.<name>` | the score (0 to 4) that the judge of the block `<name>` gives is in range (the block must be `type: score`) |
+| `class.<name>` | the choice that the judge of the block `<name>` gives is this one (case-insensitive; the block must be `type: choice` with `choices: [...]`) |
+
+A range is a number with an optional operator: `>`, `>=`, `<`, `<=`, `!=`, `=` (a bare number is equal). A block with an unknown key, or with a value of the wrong kind, skips its rule and writes one `invalid-when` row per session. `intent`, `goal` and `recent_calls` read the transcript or the ultragoal plan only when a loaded rule uses them. A rule file that holds a `condition` and a `when` block is never a path rule. The rule's `action: deny` rules with a `classifier` are skipped (`deny-with-judge`).
+
+##### Judges (`classifier`)
+
+A `classifier.<name>` block, an inline flow map, asks a judge about the call: `type: noul` (yes or no), `type: score` (0 to 4) or `type: choice` with `choices: [...]`, and the `question`. Example: `classifier.risky: { type: noul, question: "Does this call touch production data?" }`. The judge is the judgment point `content-rule-judge` (see the table in [JEV.md](JEV.md)): it is opted in with `OMC_JEV=content-rule-judge` (shadow: sent and recorded, no rule gets a fact) or `OMC_JEV=content-rule-judge:active` (the answer counts), and it needs `TYPESAFE_API_KEY` or a loopback `OMC_JEV_ENDPOINT`, as every point does. The judge sees the tool, the masked input and output (2000 characters each) and the intent; an off-record session sends nothing. An answer that does not come within 3 seconds, has a confidence below 0.5, or is missing gives no fact and writes a `judge-error` row (no text in it).
+
 #### Team Runtime Variables
 
 One opt-in variable of the team runtime (`src/team/`). It leaves behavior unchanged when unset.
@@ -990,6 +1021,17 @@ The hooks share one loader, `scripts/lib/context-text-loader.mjs`, which imports
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_CONTEXT_TEXT_SANITIZE` | (unset) | `1` or `true` enables the cleaning in the hooks listed above. Any other value leaves the messages unchanged. If the module cannot be loaded, the text is written uncleaned (fail-open). |
+| `OMC_CONTEXT_DEDUP` | (unset) | `1` or `true` makes the hooks below skip context that the transcript already holds (see [Context dedup](#context-dedup)). Ignored while `OMC_JEV_COMPACT_HOST_ATTACHMENTS` is `1` or `true`. |
+
+## Context dedup
+
+The host runs `UserPromptSubmit` also on turns it starts itself (scheduled tasks, `/loop`, background subagent reports), so `keyword-detector.mjs` and `skill-injector.mjs` can write the same context again on every such turn. With `OMC_CONTEXT_DEDUP=1` a part of the context is skipped when the transcript (`transcript_path` of the hook payload) holds it byte for byte, as part of a `hook_additional_context` attachment of the same hook event, written after the last `compact_boundary`. When every part is skipped the hook writes `{ "continue": true, "suppressOutput": true }`. Parts shorter than 40 characters are never skipped. The scan reads the transcript backwards and stops at the first boundary, reading at most 8 MiB from the end; a read error, a missing file or a match beyond that budget counts as not held, so the context is written.
+
+`post-tool-rules-injector.mjs` applies the same rule to the rules it has stored as injected in the session. A stored rule whose block (`[Rule: <path>]`, `[Match: ...]` and the body) is not in the transcript after the last boundary is removed from the store, so it is written again after a compaction that pushed it out of the history.
+
+The switch stays off for a session with `OMC_JEV_COMPACT_HOST_ATTACHMENTS=1` or `true`: the Jev module rebuilds the host's attachments, so the transcript on disk does not yet show what the host sent. Known limits: a rule block that the text cleaning (`OMC_CONTEXT_TEXT_SANITIZE`) or the envelope changes is not found, so that rule is written again on each call; and when the host does not record a hook's `additionalContext` as an attachment, the check never finds it and the context is written on every call, so enable the switch only after `scripts/probe-hook-context.mjs` shows that the host records it.
+
+Probe, run on a transcript the host wrote in a session with the hooks on: `node scripts/probe-hook-context.mjs <transcript.jsonl> [<text-file>]` prints the number of `hook_additional_context` attachments per hook event and of `compact_boundary` records, and with a text file whether an attachment holds that text byte for byte.
 
 ### Tool result masking (`post-tool-verifier.mjs`)
 
@@ -1008,6 +1050,18 @@ Set `OMC_REDACT_TOOL_OUTPUT` to `1` to have the PostToolUse hook mask credential
 |----------|---------|-------------|
 | `OMC_REDACT_TOOL_OUTPUT` | (unset, off) | `1` masks credential patterns in tool results and in the hook message, as described above. Any other value leaves the results unchanged. |
 | `OMC_PROBE_TOOL_RESPONSE` | (unset, off) | Set to a file path to have the PostToolUse hook append one JSON line per call to that file: the tool name, the keys of the tool input and the shape of the result (keys and types, and for a string its length and a masked sample of at most 200 characters). At most 20 lines are written per tool. A write error never changes the hook's answer. Used to record which tool results the host accepts as a replacement. |
+
+## Grep context hook (`post-tool-grep-context.mjs`)
+
+A PostToolUse hook on Bash and Grep results. For each search hit it adds the function, method or class that holds the line as extra context. The tool output itself is not changed. A grep line without a line number adds nothing.
+
+- Switch: `OMC_GREP_CONTEXT=1` turns the hook on. Default off: without it no child process is started for these calls.
+- `OMC_GREP_GRAPH=1` adds the callers and callees of those symbols from the CodeGraph index, under the context switch. Default off. The graph is dropped for a file newer than the `.codegraph` index, and when the index or the `codegraph` CLI is missing.
+- Repeat rule: the same search within 10 minutes of an annotated one adds nothing, so a model that repeats it gets the raw result.
+- Requirements: the built `dist/` (`npm run build`) and `@ast-grep/napi`. Without them the hook adds nothing.
+- Budget: the annotation has 2500 ms of the hook's 5 s limit.
+- State: `last.json` and one file per session, in `omc-grep-context-<uid>` under the OS temp directory. The directory is private to the user (mode 0700); files older than a day are removed.
+- `omc doctor grep-context` reports the two switches, whether CodeGraph runs, the index age and the status of the last search.
 
 ## Magic Keywords
 

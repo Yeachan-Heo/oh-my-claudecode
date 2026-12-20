@@ -29,11 +29,15 @@ import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import process from 'node:process';
 import { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencyStateFile, withStateFileLockSync } from './lib/atomic-write.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { checkOwner, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
+import { undeliveredParts } from './lib/hook-context-dedup.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { advanceWishTurn } from './lib/wishlist.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
+import { offRecordCommand, setOffRecord } from './lib/off-record-gate.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
 
@@ -2162,6 +2166,50 @@ const SKILL_TRIGGER_QUESTIONS = JEV_POINTS['skill-trigger'].variants.script.ques
 const TASK_SIZE_QUESTIONS = JEV_POINTS['task-size'].variants.script.questionSets[0];
 
 /**
+ * Session ownership (OMC_SESSION_OWNERSHIP, scripts/lib/session-owner.mjs). Returns what this hook must say:
+ * { block: true, text } for a live other host under enforce; { block: false, text } for a message that goes with the
+ * prompt (a live other host under observe, or an owner that could not be probed); null when nothing is said.
+ */
+function sessionOwnershipNotice(sessionId) {
+  const mode = ownershipMode(process.env);
+  if (mode === 'off' || !sessionId) return null;
+  let verdict;
+  try {
+    verdict = checkOwner(sessionId, resolveHostPid(process.env));
+  } catch {
+    verdict = 'unknown';
+  }
+  if (verdict === 'own' || verdict === 'invalid') return null;
+  if (verdict === 'unknown') {
+    return { block: false, text: `Session ${sessionId} could not be checked for another running host; this prompt goes on.` };
+  }
+  return {
+    block: mode === 'enforce',
+    text: `Session ${sessionId} is in use by another running Claude Code host. Continue it in a new session with: claude --resume ${sessionId} --fork-session`,
+  };
+}
+
+/** Adds `text` as systemMessage to the single JSON this hook prints (once), as attachJevDeliveryGuardMessage does. */
+function attachSystemMessage(text) {
+  const print = console.log.bind(console);
+  let pending = text;
+  console.log = (...args) => {
+    if (pending && typeof args[0] === 'string') {
+      try {
+        const output = JSON.parse(args[0]);
+        if (output && typeof output === 'object' && !Array.isArray(output)) {
+          output.systemMessage = [output.systemMessage, pending].filter(Boolean).join('\n');
+          delete output.suppressOutput;
+          args[0] = JSON.stringify(output);
+          pending = null;
+        }
+      } catch { /* not JSON: printed as it is */ }
+    }
+    print(...args);
+  };
+}
+
+/**
  * Jev delivery guard (scripts/lib/jev-delivery-guard.mjs). Loaded only when OMC_JEV_GUARD is 1 or
  * true. A message for the user joins the single JSON this hook prints, as systemMessage
  * (suppressOutput would hide it, so it is dropped from that output); it counts as shown only once
@@ -2276,6 +2324,16 @@ async function main() {
     const sessionId = data.session_id || data.sessionId || '';
     setJevSessionId(sessionId, data.agent_id || data.agentId);
     const omcRoot = await resolveOmcStateRoot(directory);
+    // One wish turn per user prompt (OMC_WISHLIST=1). Counted before any early return below.
+    if (process.env.OMC_WISHLIST === '1') {
+      try { advanceWishTurn(omcRoot); } catch { /* the counter never breaks the hook */ }
+    }
+    const ownership = sessionOwnershipNotice(sessionId);
+    if (ownership?.block) {
+      console.log(JSON.stringify({ decision: 'block', reason: ownership.text }));
+      return;
+    }
+    if (ownership) attachSystemMessage(ownership.text);
     await attachJevDeliveryGuardMessage(data, omcRoot);
     // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): records the prompt before the early exits below.
     await recordPromptShape(data);
@@ -2285,6 +2343,15 @@ async function main() {
     if (!prompt) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
+    }
+    // The off-record switch is written before the Jev calls below, so they see it. A failed write never breaks the hook.
+    const recordCommand = offRecordCommand(prompt);
+    if (recordCommand) {
+      try {
+        setOffRecord({ sessionId, offRecord: recordCommand === 'off' });
+      } catch {
+        // The switch stays as it was.
+      }
     }
 
     // Named profiles are an explicit command surface. Handle them before generic
@@ -2832,9 +2899,13 @@ async function main() {
       }
     }
 
+    const transcriptPath = data.transcript_path || data.transcriptPath || '';
     if (resolved.length === 0 && additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
-      console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      const fresh = undeliveredParts(additionalContextParts, transcriptPath, 'UserPromptSubmit');
+      console.log(JSON.stringify(fresh.length > 0
+        ? createHookOutput(fresh.join(''))
+        : { continue: true, suppressOutput: true }));
       return;
     }
 
@@ -2844,7 +2915,10 @@ async function main() {
 
     if (additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
-      console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      const fresh = undeliveredParts(additionalContextParts, transcriptPath, 'UserPromptSubmit');
+      console.log(JSON.stringify(fresh.length > 0
+        ? createHookOutput(fresh.join(''))
+        : { continue: true, suppressOutput: true }));
       return;
     }
   } catch (error) {

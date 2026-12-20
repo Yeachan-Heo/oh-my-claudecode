@@ -28,6 +28,7 @@ import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { yieldToDispatcher } from './lib/stop-primary.mjs';
 
 // Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): file names from git are escaped, not cleaned, only when the switch is on.
 let contextText = null;
@@ -124,6 +125,7 @@ function buildMessage(files) {
 }
 
 async function main() {
+  if (yieldToDispatcher()) return;
   try {
     const input = await readStdin();
     let data = {};

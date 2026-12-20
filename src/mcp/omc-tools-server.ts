@@ -17,6 +17,7 @@ export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js
 interface ToolDef {
   name: string;
   description: string;
+  describe?: () => string;
   category?: ToolCategory;
   schema: Record<string, unknown>;
   handler: (args: unknown) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
@@ -43,7 +44,7 @@ const enabledTools: ToolDef[] = filterDisabledTools(allTools);
 const sdkTools = enabledTools.map(t =>
   tool(
     t.name,
-    t.description,
+    t.describe?.() ?? t.description,
     t.schema as Parameters<typeof tool>[2],
     async (args: unknown) => await t.handler(args)
   )
@@ -93,6 +94,8 @@ interface ToolNameFilterOptions {
   includeWiki?: boolean;
   includeTaskList?: boolean;
   includeAgentResult?: boolean;
+  includeReportMetric?: boolean;
+  includeWish?: boolean;
 }
 
 function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategory> {
@@ -111,6 +114,8 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
     includeWiki = true,
     includeTaskList = true,
     includeAgentResult = true,
+    includeReportMetric = true,
+    includeWish = true,
   } = options || {};
 
   const excludedCategories = new Set<ToolCategory>();
@@ -128,6 +133,8 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
   if (!includeWiki) excludedCategories.add(TOOL_CATEGORIES.WIKI);
   if (!includeTaskList) excludedCategories.add(TOOL_CATEGORIES.TASK_LIST);
   if (!includeAgentResult) excludedCategories.add(TOOL_CATEGORIES.AGENT_RESULT);
+  if (!includeReportMetric) excludedCategories.add(TOOL_CATEGORIES.REPORT_METRIC);
+  if (!includeWish) excludedCategories.add(TOOL_CATEGORIES.WISH);
   return excludedCategories;
 }
 

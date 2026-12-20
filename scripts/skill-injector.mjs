@@ -13,6 +13,7 @@
 import { readStdin } from './lib/stdin.mjs';
 import { createRequire } from 'module';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
+import { undeliveredParts } from './lib/hook-context-dedup.mjs';
 
 const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(token => token.trim());
 const isDisabled = process.env.DISABLE_OMC === '1' ||
@@ -248,13 +249,17 @@ async function main() {
     if (matchingSkills.length > 0) {
       const sanitize = await loadContextText();
       const envelope = await loadEnvelope();
-      console.log(JSON.stringify({
-        continue: true,
-        hookSpecificOutput: {
-          hookEventName: 'UserPromptSubmit',
-          additionalContext: formatSkillsMessage(matchingSkills, sanitize, envelope)
+      const message = formatSkillsMessage(matchingSkills, sanitize, envelope);
+      const fresh = undeliveredParts([message], data.transcript_path || data.transcriptPath, 'UserPromptSubmit');
+      console.log(JSON.stringify(fresh.length > 0
+        ? {
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'UserPromptSubmit',
+            additionalContext: message
+          }
         }
-      }));
+        : { continue: true, suppressOutput: true }));
     } else {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
     }

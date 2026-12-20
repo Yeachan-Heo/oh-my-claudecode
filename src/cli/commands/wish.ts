@@ -1,0 +1,45 @@
+/**
+ * `omc wish` - the open wishes of this project, and closing them (opt-in: OMC_WISHLIST=1).
+ */
+import { openWishes, setWishStatus } from '../../../scripts/lib/wishlist.mjs';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
+
+export interface WishOptions {
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface WishCommandResult {
+  code: number;
+  stdout: string;
+}
+
+const OFF_NOTICE = 'omc wish is off: set OMC_WISHLIST=1 to keep and list wishes';
+
+/** The open wishes of the project of `cwd`: one line each, or the JSON list. */
+export function wishListCommand(args: { json?: boolean }, options: WishOptions = {}): WishCommandResult {
+  const env = options.env ?? process.env;
+  if (env.OMC_WISHLIST !== '1') return { code: 1, stdout: OFF_NOTICE };
+
+  const wishes = openWishes(getOmcRoot(options.cwd ?? process.cwd()));
+  if (args.json) return { code: 0, stdout: JSON.stringify(wishes, null, 2) };
+  if (wishes.length === 0) return { code: 0, stdout: '(no open wishes)' };
+  return {
+    code: 0,
+    stdout: wishes.map((wish) => `${wish.wish_key}  ${wish.kind}  ${wish.text}  [${wish.evidence}]`).join('\n'),
+  };
+}
+
+/** Marks the wish of `wishKey` done or dropped. Exits 1 when no wish has that key. */
+export function wishStatusCommand(
+  wishKey: string,
+  status: 'done' | 'dropped',
+  options: WishOptions = {},
+): WishCommandResult {
+  const env = options.env ?? process.env;
+  if (env.OMC_WISHLIST !== '1') return { code: 1, stdout: OFF_NOTICE };
+
+  const updated = setWishStatus(getOmcRoot(options.cwd ?? process.cwd()), wishKey, status);
+  if (!updated) return { code: 1, stdout: `No wish named ${wishKey}.` };
+  return { code: 0, stdout: `Wish ${wishKey} is ${status}.` };
+}
