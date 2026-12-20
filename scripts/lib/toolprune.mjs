@@ -75,6 +75,14 @@ export function toolPruneMode(env = process.env) {
   return value === 'propose' || value === 'apply' ? value : 'off';
 }
 
+/**
+ * The project key that a session's statistics and deny rules belong to. Claude Code names the project in CLAUDE_PROJECT_DIR; the
+ * directory of a hook call moves with a `cd`, so it is the key only when the variable is unset.
+ */
+export function toolPruneProjectKey(directory, env = process.env) {
+  return env.CLAUDE_PROJECT_DIR || directory;
+}
+
 /** Sessions to look back over, calls a session needs to count, and the quiet window before SessionStart writes. */
 export function toolPruneThresholds(env = process.env) {
   return {
@@ -238,12 +246,13 @@ export function restoreTools(projectDir) {
  */
 export function applyToolPruneAtSessionStart(projectDir, { env = process.env, statsFile, nowSec } = {}) {
   if (toolPruneMode(env) !== 'apply') return null;
+  const project = toolPruneProjectKey(projectDir, env);
   const thresholds = toolPruneThresholds(env);
   const stats = readStats(statsFile);
-  if (!quietCheck(stats, projectDir, { quietMinutes: thresholds.quietMinutes, nowSec }).ok) return null;
-  const proposal = proposeTools(stats, projectDir, thresholds);
+  if (!quietCheck(stats, project, { quietMinutes: thresholds.quietMinutes, nowSec }).ok) return null;
+  const proposal = proposeTools(stats, project, thresholds);
   if (proposal.length === 0) return null;
-  const result = applyTools(projectDir, proposal);
+  const result = applyTools(project, proposal);
   if (!result.ok || result.added.length === 0) return null;
   return `[OMC] Tool pruning removed ${result.added.length} unused tool(s) from permissions.deny in .claude/settings.local.json. Undo with: omc toolprune restore (keep it undone by unsetting OMC_TOOLPRUNE)`;
 }

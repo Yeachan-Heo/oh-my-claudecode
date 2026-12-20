@@ -32,6 +32,8 @@ export const TOOLPRUNE_MCP_PREFIX: string;
 /** 'off' unless OMC_TOOLPRUNE is 'propose' or 'apply'. */
 export function toolPruneMode(env?: Record<string, string | undefined>): ToolPruneMode;
 
+export function toolPruneProjectKey(directory: string, env?: Record<string, string | undefined>): string;
+
 export function toolPruneThresholds(env?: Record<string, string | undefined>): ToolPruneThresholds;
 
 /** The statistics written by the PostToolUse verifier; a missing or broken file reads as no sessions. */

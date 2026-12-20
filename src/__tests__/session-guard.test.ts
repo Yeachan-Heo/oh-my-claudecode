@@ -313,10 +313,14 @@ describe('session guard CLI', () => {
 describe('guard skill resolves the CLI', () => {
   const SKILL_PATH = join(process.cwd(), 'skills', 'guard', 'SKILL.md');
 
-  // The first bash block of the skill resolves $cli; its node line runs the CLI and is left out here.
+  // The first bash block of the skill resolves $cli; its node line runs the CLI and is left out here. The block sits in a list item, so its lines are indented.
   function resolverScript(): string {
     const block = /```bash\n([\s\S]*?)```/.exec(readFileSync(SKILL_PATH, 'utf8'))?.[1] ?? '';
-    return block.split('\n').filter((line) => !line.startsWith('node ')).join('\n');
+    return block
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => !line.startsWith('node '))
+      .join('\n');
   }
 
   // Runs the resolver with the given environment and returns the path it sets (empty when it sets none).
