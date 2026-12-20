@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-|- [Skills (85 Total)](#skills-85-total)
+|- [Skills (93 Total)](#skills-93-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -151,9 +151,13 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_LSP_TIMEOUT_MS`       | `15000`              | LSP timeout in positive whole milliseconds (maximum `2147483647`; invalid or out-of-range values use the default). Increase for large repos or slow language servers                                                                                                                                                                                            |
 | `OMC_MIGRATE_LEGACY_STATE` | _(unset)_            | Set to `1` to enable one-shot legacy→session-scoped state migration on next read. See [Legacy state migration](#legacy-state-migration-omc_migrate_legacy_state) below.                                                                                                      |
 | `OMC_DISABLE_MULTIREPO`    | _(unset)_            | Set to `1` to disable workspace-marker resolution and fall back to git-root + cwd resolution order. `OMC_STATE_DIR` is still honoured. See [Rollback / disable multi-repo](#rollback--disable-multi-repo-omc_disable_multirepo) below.                                       |
+| `OMC_JEV_LOCAL_BACKEND` | _(unset)_ | Base URL of the OpenAI-compatible engine for the local Jev server (`node scripts/jev-local-server.mjs --port <N>`). Required to start it. See [Local engine on loopback](JEV.md#local-engine-on-loopback). |
+| `OMC_JEV_LOCAL_MODEL` | `gemma3:1b` | Model the local Jev server asks the engine for. |
 | `DISABLE_OMC`              | _(unset)_            | Set to `1` or `true` to disable all OMC hooks |
 | `OMC_SKIP_HOOKS`           | _(unset)_            | Comma-separated list of hook names to skip                                                                                                                                                                                                                                  |
 | `OMC_GIT_GUARDRAILS`       | _(unset)_            | `1` force-enables the destructive-git PreToolUse guard in any session; `0` always disables it (immediate exit, wins over everything). With the variable unset, the guard is on by default while an active unattended mode (ralph/autopilot/team/ultragoal) is detected.      |
+| `OMC_PRESERVE_DIRTY`       | _(unset)_            | `1` copies a dirty worktree into `<git common dir>/omc-preserve/` before a destructive git command (`reset --hard`, `clean`, `checkout .`, `restore .`, `branch -D` keeps the branch tips) and before `omc teleport remove --force` and team worktree cleanup. The copy keeps tracked changes as a stash commit under `refs/omc/preserve/`, plus the untracked and ignored files. `require` also refuses the destructive step when the copy is incomplete. Snapshots older than 14 days are pruned. Off by default. |
+| `OMC_PRESERVE_MAX_BYTES`   | `104857600`          | Total size in bytes of the file copies in one snapshot (default 100 MB). A file over the limit leaves the snapshot incomplete. Invalid values use the default. |
 | `OMC_RUN_BUDGET_TOKENS`    | _(unset)_            | Opt-in session token budget for unattended modes. Ralph and autopilot compare spend at iteration/phase boundaries (via the `trace_summary` tool): warn at 90%, stop with a resumable budget report at 100%. Advisory today — the model reads the tool output.               |
 | `OMC_STALE_RUN_HOURS`      | `2`                  | Stale-run watchdog threshold in hours. A SessionStart hook reports unattended-mode state files left `active: true` with no mtime progress for this long (the signature of a crashed run). Advisory only — the watchdog never mutates state or resumes runs.                |
 | `OMC_FIVE_HOUR_GUARD_CONFIG` | _(unset)_ | Path of the JSON configuration file of the opt-in five-hour limit guard and its settings tool (`tools/five-hour-guard/`). Nothing reads it unless you run those scripts. See [Five-hour limit guard](HOOKS.md#five-hour-limit-guard-opt-in-not-part-of-the-plugin-hook-set). |
@@ -161,6 +165,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_FREE_MEMORY_THRESHOLD` | `256` | Free memory threshold in MB. Gate blocks operations when free memory falls below this. Zero is valid; empty, malformed, negative, fractional, or unsafe integer values use the default. |
 | `OMC_MAX_SIBLING_SESSIONS` | `8` | Maximum concurrent OMC sessions before gating expensive operations. Zero is valid; empty, malformed, negative, fractional, or unsafe integer values use the default. |
 | `OMC_HOST_LOAD_GATE_DISABLED` | _(unset)_ | Set to any value to disable the host load gate entirely. |
+| `OMC_TEAM_TASK_LEASE_MS` | _(unset: 15 min)_ | Team task claim lease length in milliseconds (claim, renewal, recovery adoption). Non-positive or non-numeric values use 15 min; values above 4 h are capped at 4 h. See [Team Task Claim Lease Length](FEATURES.md#team-task-claim-lease-length). |
 | `OMC_AGENT_EXTRA_DISALLOWED_TOOLS` | _(unset)_ | Comma-separated tool names or patterns appended to every agent's `disallowedTools` list, for example `mcp__server__*`; the value `desktop` expands to the eight desktop-app patterns. Unset or empty changes nothing. Reaches the SDK agent definitions and the legacy `~/.claude/agents/` copy, not agent files that Claude Code reads from the plugin; the bundled agent files already list the desktop patterns themselves. See [Extra disallowed tools](#extra-disallowed-tools-omc_agent_extra_disallowed_tools). |
 
 #### Headless factory and AFK settings
@@ -633,7 +638,7 @@ omc ask codex "review this patch from a security perspective"
 omc ask gemini --prompt "suggest UX improvements"
 omc ask antigravity --prompt "suggest UX improvements"
 omc ask cursor --prompt "apply this implementation plan"
-omc ask muse --agent-prompt critic --prompt "review this plan"
+omc ask codex --agent-prompt critic --prompt "review this plan"
 omc ask claude --agent-prompt executor --prompt "create an implementation plan"
 ```
 
@@ -749,6 +754,33 @@ omc graph run ./my-graph.json --approval-mode remote --checkpoint
 - `omc graph status <run_id> [--runs-root DIR]` prints the derived state of one run as JSON and changes nothing. `--runs-root` defaults to `.omc/graph-runs` relative to the current directory, the same location `omc graph run` writes to; the JSON output reports that default as the relative path `.omc/graph-runs` in `runs_root`. Exit codes: 0 succeeded, 1 failed, 2 missing or usage error, 3 in progress, 4 unreadable. Run ids are 1 to 128 characters.
 - `omc graph gc [--runs-root DIR] [--retention-days N] [--current <run_id>]` removes expired final runs. It is a dry run unless `OMC_GRAPH_GC=1` is set; see the Graph Run Switches in `docs/HOOKS.md`. Exit codes: 0 ok, 1 a removal or repair failed, 2 usage or configuration error.
 
+### Human-ask questions (`OMC_GRAPH_WAITS=1`)
+
+A `human-ask` graph node waits for a person's answer without blocking its sibling branches. The question is sent as a `human-ask` notification, which is not an approval: a reply to it is not recorded as a decision.
+
+```bash
+omc graph approvals answer <runId> <activationId> --input answer.json   # the first answer stands
+omc graph artifacts <runId> --to ./out                                 # list or copy the published files
+omc graph run ./my-graph.json --suspend-when-blocked                   # exit 22 while only questions wait
+```
+
+- `answer.json` holds one value per field of the node; an unknown or missing field, or a value of the wrong type, is refused and the question stays open.
+- A filepath field is recorded with its digest. A field listed in `publish` is copied into the run directory, so it outlives the working tree.
+- Switch: `OMC_GRAPH_WAITS=1`. See the switch table in `docs/HOOKS.md`.
+
+### Scripted cron jobs (`OMC_CRON=1`) and plan inventory (`OMC_PLANS=1`)
+
+```bash
+OMC_CRON=1 omc cron add --name disk --cron "*/5 * * * *" --script .omc/cron-scripts/disk.sh --platform telegram
+OMC_CRON=1 omc cron list
+OMC_CRON=1 omc cron remove disk
+```
+
+- A job runs a `.sh` or `.py` script from `.omc/cron-scripts/` on the host schedule (crontab on Unix, a scheduled task on Windows, where only `*/N * * * *` and `M H * * *` are accepted). No model takes part.
+- The script's stdout goes to the notification platforms named with `--platform` (telegram, discord, slack, webhook), or is kept in `.omc/cron/<name>.last.txt` with `--deliver local`. Empty output and a final `{"wakeAgent": false}` line are silent. `add` refuses `deliver notify` without a platform.
+- The crontab line carries a project id, so the same job name can exist in two projects. Removing a job removes only its own line.
+- `OMC_PLANS=1` registers `omc plans`, which lists saved planner and ultragoal plans and moves them to and from their archive folders.
+
 ### Non-interactive automation and CI/CD
 
 Use OMC's terminal and library surfaces in non-interactive environments:
@@ -762,6 +794,17 @@ Use OMC's terminal and library surfaces in non-interactive environments:
 - Programmatic Agent SDK usage is supported through the exported TypeScript helpers and the in-process MCP server helpers in this package; it is a Node.js library surface, not an interactive plugin installer.
 
 ---
+
+## CLI Commands: plan attest
+
+### `omc plan attest <file> [--checkbox-only]`
+
+Records the file's current text as its attested version in the project's plan attestation registry (`state/plan-attest.json` under the OMC state root). The record is a local hash, not a human approval.
+
+- Without `--checkbox-only`, the current text becomes the attested version.
+- With `--checkbox-only`, the file must already have an attested version and differ from it only in checkbox state (`- [ ]` and `- [x]`). Otherwise the command refuses, prints one line and exits with code 1.
+
+The UserPromptSubmit notice for changed plans is off by default; set `OMC_PLAN_ATTEST_GUARD=1` to enable it (see [HOOKS.md](./HOOKS.md#userpromptsubmit)).
 
 ## Legacy MCP Team Runtime Tools (Deprecated, Opt-In Only)
 
@@ -985,7 +1028,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (85 Total)
+## Skills (93 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -997,6 +1040,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | ------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------- |
 | `ai-slop-cleaner`         | Anti-slop cleanup workflow with optional reviewer-only `--review` pass        | `/oh-my-claudecode:ai-slop-cleaner`         |
 | `agent-doc-discipline`    | Writing-time discipline for agent-facing documents: checkable rules with a why, steps first, one meaning one home | `/oh-my-claudecode:agent-doc-discipline` |
+| `agent-quality`           | Manual checklist for a session that feels less capable: model, context pressure, compaction, memory, skills | `/oh-my-claudecode:agent-quality`           |
 | `architect`               | Parallel design exploration before cross-boundary code; decision with rejected alternatives | `/oh-my-claudecode:architect`             |
 | `architecture-survey`     | Shipyard survey: report ranked architecture-deepening candidates with evidence, never edit code | `/oh-my-claudecode:architecture-survey`     |
 | `arena`                   | N-candidate bakeoff: parallel attempts, cross-judge, pick by rubric, graft the best parts      | `/oh-my-claudecode:arena`                   |
@@ -1007,9 +1051,11 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `babysit`                 | Drive an open PR to merge-ready: watch-pr verdicts, fix CI, address comments; never merges | `/oh-my-claudecode:babysit`       |
 | `benchmark-checklist`     | Vet a measured speedup or regression before reporting or acting on it          | `/oh-my-claudecode:benchmark-checklist`     |
 | `blast-radius`            | Map what a change could break beyond the diff; prove safety by running code     | `/oh-my-claudecode:blast-radius`            |
+| `blue-green-deploy`       | Two-colour deploy procedure: read-only preflight, operator-run swap and rollback | `/oh-my-claudecode:blue-green-deploy`       |
 | `bro`                     | Restate the last message in plain language, keeping every fact                  | `/oh-my-claudecode:bro`                     |
 | `cancel`                  | Unified cancellation for active modes                                          | `/oh-my-claudecode:cancel`                  |
 | `cancel-ralph`            | Deprecated compatibility alias for `cancel`                                   | `/oh-my-claudecode:cancel-ralph`            |
+| `co-change`               | Lists companion files a change must also touch, checked against the diff       | `/oh-my-claudecode:co-change`               |
 | `configure-notifications` | Configure Telegram, Discord, and Slack notification integrations               | `/oh-my-claudecode:configure-notifications` |
 | `correct`                 | Make repeated agent mistakes impossible at the highest enforcing level         | `/oh-my-claudecode:correct`                 |
 | `create-formal-verification-skill` | Generate a project-local skill that formally verifies one high-risk property (TLA+/Lean/Kani) | `/oh-my-claudecode:create-formal-verification-skill` |
@@ -1027,8 +1073,10 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `fix-ci`                  | Classify CI failures (real/flaky/environmental) and fix the real ones          | `/oh-my-claudecode:fix-ci`                  |
 | `fix-merge-conflicts`     | Resolve conflicts preserving both sides' intent, non-interactively             | `/oh-my-claudecode:fix-merge-conflicts`     |
 | `get-pr-comments`         | Fetch and triage review threads: fix / dismiss / ask                           | `/oh-my-claudecode:get-pr-comments`         |
+| `goal-draft`              | Turn a fuzzy intention into a /goal condition the Goal evaluator can judge; writes it for the user to apply | `/oh-my-claudecode:goal-draft`              |
 | `hillclimb`                 | Sustained single-metric climbing loop: hypothesis, measurement, one commit per verified win | `/oh-my-claudecode:hillclimb`               |
 | `harbor`                  | Shipyard intake gate: verify external issues and PRs, hand a signature docket  | `/oh-my-claudecode:harbor`                  |
+| `handoff`                 | Write a handoff file that carries the session into a fresh one, loaded once after `/clear` | `/oh-my-claudecode:handoff`                 |
 | `how`                     | Two-pass subsystem walkthrough: explore, then explain with file:line citations | `/oh-my-claudecode:how`                     |
 | `hud`                     | Configure HUD/statusline                                                        | `/oh-my-claudecode:hud`                     |
 | `intent`                  | Internal requirements intake for non-engineer contributors                      | `/oh-my-claudecode:intent`                  |
@@ -1047,6 +1095,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `omc-review`              | Evaluate finished work for defects, risk, and simplification                   | `/oh-my-claudecode:omc-review`             |
 | `omc-setup`               | Install or refresh OMC for plugin, npm, and local-development setups           | `/oh-my-claudecode:omc-setup`              |
 | `pr`                      | PR body assembly from OMC's paper trail: smallest visual, verify evidence, ADR-test reversibility | `/oh-my-claudecode:pr` |
+| `pr-program`              | Reconcile a PR program across repositories: material changes only, read-only on GitHub, monitor with `/loop` | `/oh-my-claudecode:pr-program` |
 | `personal-mode`            | Draft a cross-project user behavior profile from recent transcripts            | `/oh-my-claudecode:personal-mode`           |
 | `/oh-my-claudecode:personal-mode`                        | Draft a cross-project personal behavior profile                                                |
 | `principles`              | Ten cross-cutting engineering principles for lane delegation and judgment      | `/oh-my-claudecode:principles`              |
@@ -1073,6 +1122,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `team`                    | Coordinated multi-agent workflow                                               | `/oh-my-claudecode:team`                    |
 | `teach`                   | Explain a subsystem by composing how and why, with a landing check             | `/oh-my-claudecode:teach`                   |
 | `technical-writing`       | Layered prose standard for docs, RFCs, PR descriptions, commit messages        | `/oh-my-claudecode:technical-writing`       |
+| `task-list`               | Show or edit the session's task list with omc tasks (done, drop, start, rm, append, export, import) | `/oh-my-claudecode:task-list` |
 | `tdd`                     | Test-first discipline at pre-agreed seams                                     | `/oh-my-claudecode:tdd`                     |
 | `trace`                   | Evidence-driven tracing lane with parallel tracer hypotheses                   | `/oh-my-claudecode:trace`                  |
 | `typescript-best-practices` | TS syntax grounding for type-system discipline                               | `/oh-my-claudecode:typescript-best-practices` |
@@ -1229,7 +1279,7 @@ OMC registers hook scripts across Claude Code lifecycle events. For detailed doc
 | **SubagentStart**      | `subagent-tracker.mjs start`                                                                                      | 3s               |
 | **SubagentStop**       | `subagent-tracker.mjs stop`                                                                                       | 5s               |
 | **PreCompact**         | `pre-compact.mjs`                                                                                                 | 10s trusted Worker |
-| **Stop**               | `context-guard-stop.mjs`, `workflow-drift-guard.mjs`, `persistent-mode.mjs`, `code-simplifier.mjs`                | 5s, 3s, 20s, 10s; trusted Workers for `context-guard-stop`, `workflow-drift-guard`, `code-simplifier` |
+| **Stop**               | `context-guard-stop.mjs`, `workflow-drift-guard.mjs`, `persistent-mode.mjs`, `code-simplifier.mjs`                | 5s, 3s, 20s, 10s; trusted Worker for `context-guard-stop` |
 | **SessionEnd**         | `session-end.mjs`                                                                                                 | 30s              |
 
 For each UserPromptSubmit command, 30s is the outer host fuse, including any launcher delay before `run.cjs`. Exact canonical targets use the trusted Worker branch only when their manifest event matches: the prompt hooks receive the 8s keyword-detector or 12s skill-injector execution caps, while the PreToolUse, PostToolUse, Stop, PreCompact and PermissionRequest hooks retain their manifest-derived inner budgets. Generic targets, untrusted paths, event mismatches, and invocations with extra arguments retain the isolated child-process path. A command that never starts the runner can take the entire 30s per-command fuse, and host scheduling does not imply an aggregate latency.
@@ -1425,9 +1475,10 @@ stopomc
 
 | Tool        | Status                       | Description                                                                                                                             |
 | ----------- | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `task_list` | ✅ Implemented (off by default) | Task list of a subagent: send the whole list as `items`, or `advance`, `done` or `start` as in `update_plan`. The tool checks the shape of the call and confirms it. |
+| `task_list` | ✅ Implemented (off by default) | Task list of this agent: send the whole list as `items`, or `advance`, `done` or `start` as in `update_plan`. The tool checks the shape of the call and confirms it. |
+| `agent_result` | ✅ Implemented (off by default) | Saved final report of a subagent by its `id`: 4000 characters from `offset` (the footer gives the next offset), `query` for one field of the JSON in it, or without `id` a list of the saved results. The results are saved by the `SubagentStop` hook only with `OMC_AGENT_RESULT=1`. |
 
-> **Note**: `task_list` is registered only when `OMC_TASK_LIST=1` is set when the MCP server starts, in the standalone server, in the in-process server (`omcToolsServer`, `getOmcToolNames()` and so `createOmcSession()`) and in the exported `allCustomTools` aggregate (the tool surface `omc capabilities` reports; the aggregate reads the variable when its module loads, and a capabilities lockfile made with the variable set differs from one made without it); without it the tool does not exist and the servers and the aggregate expose the same tools as before. With the variable set, `OMC_DISABLE_TOOLS=task-list` hides the tool again in the two MCP servers; the aggregate, like the LSP, AST and Python tools in it, is not filtered by `OMC_DISABLE_TOOLS`. The list itself is saved per agent by the `PostToolUse` hook `scripts/jev-task-list-state.mjs`, which you register yourself and which writes nothing when `OMC_TASK_LIST` is unset (also turned off by `OMC_SKIP_HOOKS=task-list` or `DISABLE_OMC=1`). Details, storage layout and the log files: [HOOKS.md](./HOOKS.md#task-list-scriptslibjev-task-listmjs).
+> **Note**: `task_list` is registered only when `OMC_TASK_LIST=1` is set when the MCP server starts, in the standalone server, in the in-process server (`omcToolsServer`, `getOmcToolNames()` and so `createOmcSession()`) and in the exported `allCustomTools` aggregate (the tool surface `omc capabilities` reports; the aggregate reads the variable when its module loads, and a capabilities lockfile made with the variable set differs from one made without it); without it the tool does not exist and the servers and the aggregate expose the same tools as before. With the variable set, `OMC_DISABLE_TOOLS=task-list` hides the tool again in the two MCP servers; the aggregate, like the LSP, AST and Python tools in it, is not filtered by `OMC_DISABLE_TOOLS`. The list itself is saved per agent by the `PostToolUse` hook `scripts/post-tool-verifier.mjs`, which is registered for every tool and saves a list call only while `OMC_TASK_LIST=1` is set (also turned off by `OMC_SKIP_HOOKS=task-list` or `DISABLE_OMC=1`). Details, storage layout and the log files: [HOOKS.md](./HOOKS.md#task-list-scriptslibjev-task-listmjs).
 
 ---
 
@@ -1473,6 +1524,31 @@ Enable a supported preset for agent and context visibility in your status line:
 - **[MarginLab.ai](https://marginlab.ai)** - SWE-Bench-Pro performance tracking with statistical significance testing for detecting Claude model degradation
 
 ---
+
+## ACP client (`omc acp`)
+
+Off unless `OMC_ACP=1`. `omc acp run <alias> --cwd <dir> --task <text> [--model <id>] [--timeout <seconds>]` starts the ACP adapter configured under `acp.agents` in `.omc/config.json` (defaults: `claude`, `codex`, `gemini`, `opencode`), runs one prompt, prints the reply, and stops the adapter's process group when the turn ends. Each run writes its `session/update` events to `.omc/state/acp/<id>.jsonl`.
+
+An incoming protocol message larger than `OMC_ACP_MAX_MESSAGE_BYTES` (default 67108864, 64 MiB) fails the run with `ACP_MESSAGE_TOO_LARGE`; `0` removes the limit.
+
+Permission requests (`session/request_permission`) follow `acp.permissions` in `.omc/config.json`:
+
+- `approve-reads` (default): allows tool calls of kind `read`, `search` or `think`; refuses the others.
+- `deny`: refuses every request. `approve-all`: allows every request.
+- `ask`: needs a person. A non-interactive run fails the turn with `PermissionPromptUnavailableError`; with `acp.nonInteractivePermissions: "deny"` the request is refused instead.
+
+The adapter receives only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, `TZ`, `TMPDIR`, `TMP`, `TEMP`, `LC_*`, `XDG_*` and the names listed in the alias's `envAllow`.
+
+Sessions: `omc acp spawn [alias] --cwd <dir> --task <text> [--mode run|session] [--label <name>] [--resume <target>] [--model <id>] [--timeout <seconds>]`. `--mode run` is one-shot; `--mode session` keeps the agent session, so `--resume <target>` continues it in a later turn (`session/load` on a v1 agent that advertises `loadSession`, `session/resume` on protocol v2; any other agent fails with `ACP_RESUME_UNSUPPORTED` instead of starting a new session). There is no daemon: the process that runs a turn listens on `.omc/state/acp/<id>.sock` while the turn runs.
+
+- `omc acp steer [target] --message <text>` queues an instruction; it is sent as the next prompt of the same session when the running turn ends. Without a running turn it fails with `ACP_SESSION_IDLE`.
+- `omc acp cancel [target]` cancels the running turn: `session/cancel`, held permission requests answer `cancelled`, and the turn ends within one second with exit code 130.
+- `omc acp close [target]` marks the session closed; a closed session cannot be resumed.
+- `omc acp status|sessions [target]` read the records in `.omc/state/acp/sessions/<id>.json`. A target is a session id, a label, or, when omitted, the project's most recent record; an unknown target fails with `Unable to resolve session target`.
+- `omc acp doctor [alias]` prints each adapter command with its `--version` and the session the target resolves to.
+- `omc acp doctor --reap` stops the adapters of orphaned records: status running, owner process gone, not updated for 15 minutes. The records are closed. Nothing else is probed.
+
+MCP tool `acp_run {agent, task, cwd?, mode?, resume?}` is in the `acp` group: it is registered only with `OMC_ACP=1` and `OMC_ENABLE_TOOLS=acp`. Its reply is plain text, clipped to 8000 bytes; the full stream stays in `.omc/state/acp/<id>.jsonl`. The PreToolUse hook refuses `acp_run` in plan mode and for an agent type whose definition disallows both `Write` and `Edit`, because an ACP run works with the agent's own permissions.
 
 ## Troubleshooting
 

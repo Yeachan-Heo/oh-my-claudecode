@@ -122,6 +122,14 @@ Without cleanup, the stop hook blocks all subsequent stops with `[RALPLAN - CONS
    d. **Return to Step 4** — Critic evaluates the revised plan
    e. Repeat until Critic approves OR max 5 iterations reached
    f. If max iterations reached without approval, present the best version to user via `AskUserQuestion` with note that expert consensus was not reached
+
+   From round 2 (every iteration after the first), include these four rules verbatim in the Architect and Critic prompts:
+   - review only the delta and the disposition of prior findings; do not re-litigate ground already approved.
+   - a new blocker on previously reviewed ground needs a sentence saying why this was not visible in the prior round; without that sentence it is a non-blocking caveat.
+   - once every blocker from the prior round is resolved, the verdict must not worsen (for example `ITERATE` to `REJECT`) unless a new blocker carries that sentence.
+   - carryover blockers (raised earlier and still unresolved) block in every round.
+
+   When Planner synthesizes the reviews, it applies the second and third rules itself: a new blocker without the sentence is recorded as a caveat and does not reopen the loop, and the verdict is checked against the third and fourth rules before the next round starts.
 6. **Apply improvements**: When reviewers approve with improvement suggestions, merge all accepted improvements into the plan file before proceeding. Final consensus output **MUST** include an **ADR** section with: **Decision**, **Drivers**, **Alternatives considered**, **Why chosen**, **Consequences**, **Follow-ups**. Specifically:
    a. Collect all improvement suggestions from Architect and Critic responses
    b. Deduplicate and categorize the suggestions

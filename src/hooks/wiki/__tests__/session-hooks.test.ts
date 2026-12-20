@@ -9,7 +9,8 @@ import path from 'path';
 import os from 'os';
 import { ensureWikiDir } from '../storage.js';
 import { onSessionEnd, onSessionStart } from '../session-hooks.js';
-import { getWikiDir, readPage } from '../storage.js';
+import { readPage } from '../storage.js';
+import { getWorktreeProjectMemoryPath } from '../../../lib/worktree-paths.js';
 
 describe('Wiki Session Hooks', () => {
   let tempDir: string;
@@ -93,8 +94,9 @@ describe('feedProjectMemory (environment.md)', () => {
   });
 
   function writeProjectMemory(memory: Record<string, unknown>): void {
-    const omcRoot = path.dirname(getWikiDir(tempDir));
-    fs.writeFileSync(path.join(omcRoot, 'project-memory.json'), JSON.stringify(memory));
+    const memoryPath = getWorktreeProjectMemoryPath(tempDir);
+    fs.mkdirSync(path.dirname(memoryPath), { recursive: true });
+    fs.writeFileSync(memoryPath, JSON.stringify(memory));
   }
 
   it('creates environment.md from project-memory.json on session start', () => {

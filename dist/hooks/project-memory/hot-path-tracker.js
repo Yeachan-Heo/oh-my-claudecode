@@ -75,6 +75,8 @@ export function getTopHotPaths(hotPaths, limit = 10, context) {
 }
 /**
  * Decay old hot paths (reduce access count over time)
+ *
+ * @deprecated No production caller in this repository. No replacement; removal in the next major.
  */
 export function decayHotPaths(hotPaths) {
     const now = Date.now();

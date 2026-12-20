@@ -1273,6 +1273,17 @@ export function getOmcRoot(worktreeRoot, env = process.env, warn = console.warn)
     return join(root, OmcPaths.ROOT);
 }
 /**
+ * Project-local `.omc` directory of `dir`, exactly `<dir>/.omc`.
+ *
+ * For data that belongs to the project directory itself, such as cron scripts
+ * the user writes into the project. Unlike getOmcRoot(), it never follows
+ * OMC_STATE_DIR, never climbs to a git toplevel or workspace marker, and never
+ * falls back to the home directory for a non-git project.
+ */
+export function getProjectOmcDir(dir) {
+    return join(dir, OmcPaths.ROOT);
+}
+/**
  * Resolve a relative path under .omc/ to an absolute path.
  * Validates the path is within the omc boundary.
  *
@@ -1341,8 +1352,18 @@ export function getWorktreeNotepadPath(worktreeRoot) {
 }
 /**
  * Get the absolute path to the project memory file.
+ *
+ * A directory outside git with no workspace marker has no repository to key
+ * on. Its memory goes to a per-directory file, so directories that share the
+ * non-git state anchor do not read each other's notes.
  */
 export function getWorktreeProjectMemoryPath(worktreeRoot) {
+    if (worktreeRoot && !getGitTopLevel(worktreeRoot) && !findWorkspaceRoot(worktreeRoot)) {
+        const realRoot = canonicalizeExistingPath(worktreeRoot) ?? resolve(worktreeRoot);
+        const hash = createHash('sha256').update(realRoot).digest('hex').slice(0, 16);
+        const name = basename(realRoot).replace(/[^a-zA-Z0-9_-]/g, '_') || 'root';
+        return join(getOmcRoot(worktreeRoot), 'project-memory', `${name}-${hash}.json`);
+    }
     return join(getOmcRoot(worktreeRoot), 'project-memory.json');
 }
 /**

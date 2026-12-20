@@ -20,7 +20,7 @@ export type ReplayEventType =
   | 'file_touch' | 'intervention' | 'error'
   | 'hook_fire' | 'hook_result'
   | 'keyword_detected' | 'skill_activated' | 'skill_invoked'
-  | 'mode_change';
+  | 'mode_change' | 'tool_error';
 
 export interface ReplayEvent {
   /** Seconds since session start */
@@ -54,6 +54,10 @@ export interface ReplayEvent {
     worktree_root: string;
     truncated: boolean;
   };
+  /** Token usage of a stopped agent, from its transcript. */
+  tokens?: ReplayTokens;
+  /** Set when the token total is above OMC_SUBAGENT_TOKEN_LIMIT. */
+  token_limit_exceeded?: boolean;
   /** Hook name (e.g., "keyword-detector") */
   hook?: string;
   /** Claude Code event (e.g., "UserPromptSubmit") */
@@ -72,6 +76,12 @@ export interface ReplayEvent {
   context_injected?: boolean;
   /** Injected context size (bytes) */
   context_length?: number;
+  /** Class of a failed tool call (tool_error events, scripts/lib/tool-error-class.mjs) */
+  error_class?: string;
+  /** Subclass of a Bash or PowerShell error from shell-checks (tool_error events) */
+  shell_class?: string;
+  /** Masked, one-line excerpt of the error text (tool_error events) */
+  error_excerpt?: string;
 }
 
 export interface AgentBreakdown {
@@ -92,6 +102,14 @@ export interface ReplaySummary {
   agents_untracked_stops?: number;
   /** Number of agent stops that left a dirty worktree behind (#3663). */
   dirty_worktrees?: number;
+  /** Token total of each agent stop that has a transcript total. */
+  agent_tokens?: Array<{
+    agent: string;
+    agent_type: string;
+    total_tokens: number;
+    partial?: boolean;
+    token_limit_exceeded?: boolean;
+  }>;
   tool_summary: Record<string, { count: number; total_ms: number; avg_ms: number; max_ms: number }>;
   bottlenecks: Array<{ tool: string; agent: string; avg_ms: number }>;
   timeline_range: { start: number; end: number };
@@ -104,6 +122,12 @@ export interface ReplaySummary {
   agent_breakdown?: AgentBreakdown[];
   cycle_count?: number;
   cycle_pattern?: string;
+  /** Failed tool calls of the session (tool_error events), counted per class and per tool. */
+  tool_errors?: {
+    total: number;
+    by_class: Record<string, number>;
+    by_tool: Record<string, number>;
+  };
 }
 
 // ============================================================================
@@ -211,6 +235,17 @@ export function recordAgentStart(
   });
 }
 
+export interface ReplayTokens {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  /** Sum of the four buckets. */
+  total_tokens: number;
+  /** The total is a lower bound. */
+  partial?: boolean;
+}
+
 export interface AgentStopReplayMetadata {
   synthetic?: boolean;
   telemetry_status?: "unmatched_stop";
@@ -223,6 +258,8 @@ export interface AgentStopReplayMetadata {
     worktree_root: string;
     truncated: boolean;
   };
+  tokens?: ReplayTokens;
+  token_limit_exceeded?: boolean;
 }
 
 /**
@@ -247,6 +284,8 @@ export function recordAgentStop(
     telemetry_status: metadata?.telemetry_status,
     reason: metadata?.reason,
     dirty_worktree: metadata?.dirty_worktree,
+    tokens: metadata?.tokens,
+    token_limit_exceeded: metadata?.token_limit_exceeded,
   });
 }
 
@@ -387,6 +426,7 @@ export function getReplaySummary(directory: string, sessionId: string): ReplaySu
   summary.duration_seconds = summary.timeline_range.end - summary.timeline_range.start;
 
   const filesSet = new Set<string>();
+  const toolErrors = { total: 0, by_class: {} as Record<string, number>, by_tool: {} as Record<string, number> };
   const agentToolTimings = new Map<string, Map<string, number[]>>();
   // Track agent types for breakdown and cycle detection
   const agentTypeStats = new Map<string, { count: number; total_ms: number; models: Set<string> }>();
@@ -414,6 +454,15 @@ export function getReplaySummary(directory: string, sessionId: string): ReplaySu
         // excluded from completed/failed counters.
         if (event.dirty_worktree) {
           summary.dirty_worktrees = (summary.dirty_worktrees || 0) + 1;
+        }
+        if (event.tokens) {
+          (summary.agent_tokens ??= []).push({
+            agent: event.agent,
+            agent_type: event.agent_type || "unknown",
+            total_tokens: event.tokens.total_tokens,
+            ...(event.tokens.partial ? { partial: true } : {}),
+            ...(event.token_limit_exceeded ? { token_limit_exceeded: true } : {}),
+          });
         }
         if (event.synthetic || event.telemetry_status === 'unmatched_stop') {
           summary.agents_untracked_stops = (summary.agents_untracked_stops || 0) + 1;
@@ -455,6 +504,11 @@ export function getReplaySummary(directory: string, sessionId: string): ReplaySu
       case 'file_touch':
         if (event.file) filesSet.add(event.file);
         break;
+      case 'tool_error':
+        toolErrors.total++;
+        if (event.error_class) toolErrors.by_class[event.error_class] = (toolErrors.by_class[event.error_class] ?? 0) + 1;
+        if (event.tool) toolErrors.by_tool[event.tool] = (toolErrors.by_tool[event.tool] ?? 0) + 1;
+        break;
       case 'hook_fire':
         if (!summary.hooks_fired) summary.hooks_fired = 0;
         summary.hooks_fired++;
@@ -487,6 +541,7 @@ export function getReplaySummary(directory: string, sessionId: string): ReplaySu
   }
 
   summary.files_touched = Array.from(filesSet);
+  if (toolErrors.total > 0) summary.tool_errors = toolErrors;
 
   // Build agent breakdown
   if (agentTypeStats.size > 0) {

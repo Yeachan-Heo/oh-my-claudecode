@@ -173,6 +173,15 @@ export declare function getProjectIdentifier(worktreeRoot?: string, env?: NodeJS
  */
 export declare function getOmcRoot(worktreeRoot?: string, env?: NodeJS.ProcessEnv, warn?: (message: string) => void): string;
 /**
+ * Project-local `.omc` directory of `dir`, exactly `<dir>/.omc`.
+ *
+ * For data that belongs to the project directory itself, such as cron scripts
+ * the user writes into the project. Unlike getOmcRoot(), it never follows
+ * OMC_STATE_DIR, never climbs to a git toplevel or workspace marker, and never
+ * falls back to the home directory for a non-git project.
+ */
+export declare function getProjectOmcDir(dir: string): string;
+/**
  * Resolve a relative path under .omc/ to an absolute path.
  * Validates the path is within the omc boundary.
  *
@@ -211,6 +220,10 @@ export declare function ensureOmcDir(relativePath: string, worktreeRoot?: string
 export declare function getWorktreeNotepadPath(worktreeRoot?: string): string;
 /**
  * Get the absolute path to the project memory file.
+ *
+ * A directory outside git with no workspace marker has no repository to key
+ * on. Its memory goes to a per-directory file, so directories that share the
+ * non-git state anchor do not read each other's notes.
  */
 export declare function getWorktreeProjectMemoryPath(worktreeRoot?: string): string;
 /**

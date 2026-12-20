@@ -105,6 +105,7 @@ import {
   getVerbosity,
   getTmuxTailLines,
   isEventAllowedByVerbosity,
+  isCompactionEventSwitchedOn,
   shouldIncludeTmuxTail,
 } from "./config.js";
 import { formatNotification } from "./formatter.js";
@@ -147,8 +148,12 @@ export async function notify(
     const isExplicitAskUserQuestionEvent =
       event === "ask-user-question" &&
       config.events?.["ask-user-question"]?.enabled === true;
+    // Compaction notices are off by default; their switch (OMC_NOTIFY_COMPACTION=1 or an explicit event
+    // enable) is user intent, like ask-user-question, and no verbosity level turns them on.
+    const isSwitchedCompactEvent = isCompactionEventSwitchedOn(config, event);
     if (
       !isExplicitAskUserQuestionEvent &&
+      !isSwitchedCompactEvent &&
       !isEventAllowedByVerbosity(verbosity, event)
     ) {
       return null;
@@ -187,6 +192,8 @@ export async function notify(
       replyTarget: data.replyTarget ?? process.env.OPENCLAW_REPLY_TARGET ?? undefined,
       replyThread: data.replyThread ?? process.env.OPENCLAW_REPLY_THREAD ?? undefined,
       approval: data.approval,
+      compactTrigger: data.compactTrigger,
+      cronOutput: data.cronOutput,
     };
 
     // Capture tmux tail for events that benefit from it
@@ -244,7 +251,7 @@ export async function notify(
       const hookConfig = getHookConfig();
       if (hookConfig?.enabled) {
         const platforms: NotificationPlatform[] = [
-          "discord", "discord-bot", "telegram", "slack", "slack-bot", "webhook",
+          "discord", "discord-bot", "telegram", "slack", "slack-bot", "feishu", "webhook",
         ];
         const map = new Map<NotificationPlatform, string>();
         for (const platform of platforms) {
@@ -267,9 +274,11 @@ export async function notify(
       config, event, payload, platformMessages,
     );
 
-    // NEW: Register message IDs for reply correlation
+    // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers
+    // a pane: a chat reply to it would otherwise be typed into that shell.
     if (
       result.anySuccess &&
+      payload.event !== "cron-output" &&
       (payload.tmuxPaneId || payload.event === "approval-request")
     ) {
       try {
@@ -278,7 +287,7 @@ export async function notify(
           if (
             r.success &&
             r.messageId &&
-            (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot")
+            (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu")
           ) {
             registerMessage({
               platform: r.platform,

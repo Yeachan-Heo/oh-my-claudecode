@@ -14,7 +14,7 @@
 import { randomUUID } from 'crypto';
 import { existsSync, readFileSync, mkdirSync } from 'fs';
 import { join } from 'path';
-import { resolveSessionStatePath, ensureSessionStateDir, getOmcRoot } from '../../lib/worktree-paths.js';
+import { resolveSessionStatePaths, ensureSessionStateDir, getOmcRoot } from '../../lib/worktree-paths.js';
 import { clearStateFileLocked, clearStateFileLockedIf, writeStateFileLocked, writeStateFileLockedCreateIf, writeStateFileLockedIf } from '../../lib/mode-state-io.js';
 import { formatOmcCliInvocation } from '../../utils/omc-cli-rendering.js';
 import { getPrdGoverningCriteriaRevision, readPrd } from './prd.js';
@@ -62,7 +62,7 @@ function getVerificationAgentStep(mode) {
  */
 function getVerificationStatePath(directory, sessionId) {
     if (sessionId) {
-        return resolveSessionStatePath('ralph-verification', sessionId, directory);
+        return resolveSessionStatePaths('ralph-verification', sessionId, directory).sessionScoped;
     }
     return join(getOmcRoot(directory), 'ralph-verification.json');
 }

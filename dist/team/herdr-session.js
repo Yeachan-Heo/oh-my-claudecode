@@ -358,22 +358,6 @@ export function buildWorkspacePaneListArgs(workspaceId) {
     return ["pane", "list", "--workspace", workspaceId];
 }
 /**
- * Check if a Herdr workspace exists without requiring a specific pane.
- * Used for workspace-level operations like team resume verification.
- *
- *   - 'exists': the workspace query succeeded (panes list, even if empty)
- *   - 'unavailable': the query failed (server/binary/timeout)
- */
-export async function herdrWorkspaceExists(workspaceId, options = {}) {
-    try {
-        await runHerdrResult(buildWorkspacePaneListArgs(workspaceId), { env: options.env, execFn: options.execFn });
-        return "exists";
-    }
-    catch {
-        return "unavailable";
-    }
-}
-/**
  * Prove a pane still exists inside the configured workspace, without
  * requiring a live agent in it. `pane list --workspace` enumerates only live
  * panes of that workspace (a closed pane is absent even though `pane get`
