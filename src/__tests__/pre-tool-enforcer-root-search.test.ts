@@ -375,6 +375,14 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash(`FOO=1 cd ${projectDir}; find . -name needle`, { cwd: homeDir }))).toBe('allow');
   });
 
+  it('unwraps executing command/builtin forms before tracking cd', () => {
+    expect(verdictOf(bash('command cd "$HOME"; find . -name needle', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash('builtin cd "$HOME"; find . -name needle', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash('command -v cd; find . -name needle', { cwd: projectDir }))).toBe('allow');
+    expect(verdictOf(bash(`builtin -v cd ${projectDir}; find . -name needle`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`command --physical cd ${projectDir}; find . -name needle`, { cwd: homeDir }))).toBe('deny');
+  });
+
   it('tracks cd - and ~- after a successful directory change', () => {
     expect(verdictOf(bash(`cd ${projectDir}; find ~- -name x`, { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash(`cd ${projectDir}; cd -; find . -name x`, { cwd: homeDir }))).toBe('deny');
@@ -399,6 +407,19 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash(`cd ${projectDir} & find . -name needle`, { cwd: homeDir }))).toBe('deny');
   });
 
+  it('tracks and isolates cwd inside braced pipeline stages', () => {
+    expect(verdictOf(bash(`printf x | { cd ${homeDir}; find . -name needle; }`, { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash(`printf x | { cd ${projectDir}; find . -name needle; }`, { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash(`{ cd ${projectDir}; } | cat; find . -name needle`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`{ cd ${projectDir}; }; find . -name needle`, { cwd: homeDir }))).toBe('allow');
+  });
+
+  it('preserves inherited stdin across grouped command separators', () => {
+    expect(verdictOf(bash('printf needle | (true; rg needle)', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('printf needle | { true; rg needle; }', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('printf needle | (true; rg needle < /dev/null)', { cwd: homeDir }))).toBe('deny');
+  });
+
   it('does not let function declaration bodies change cwd', () => {
     expect(verdictOf(bash(`f() { cd ${projectDir}; }; find . -name needle`, { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash(`function f { cd ${projectDir}; }; find . -name needle`, { cwd: homeDir }))).toBe('deny');
@@ -415,6 +436,12 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
   it('keeps shell expansion separate from the env child cwd', () => {
     expect(verdictOf(bash(`env -C ${projectDir} find ~+ -name needle`, { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash(`env -C ${projectDir} find ~+ -name needle`, { cwd: projectDir }))).toBe('allow');
+  });
+
+  it('rebases the context for a shell launched by env', () => {
+    expect(verdictOf(bash(`env -C ${homeDir} bash -c 'find ~+ -name needle'`, { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash(`env -C ${projectDir} bash -c 'find ~+ -name needle'`, { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash(`env -C ${projectDir} bash -c 'cd src; find . -name needle'`, { cwd: homeDir }))).toBe('allow');
   });
 
   it('reads the command of a shell -c string, of a control word and of a loop body', () => {

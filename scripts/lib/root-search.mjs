@@ -330,6 +330,9 @@ function bashList(tokens, src, ctx, heredocs = []) {
   let pendingFunctionBody = false;
   const scopeStack = [];
   const functionStack = [];
+  const groupPipes = [];
+  const braceStack = [];
+  const inheritedPipe = () => (groupPipes.length > 0 ? groupPipes[groupPipes.length - 1] : false);
   const sameScope = (a, b) => a.cwd === b.cwd && a.oldpwd === b.oldpwd;
   const addScope = (list, scope) => {
     if (!list.some((existing) => sameScope(existing, scope))) list.push(scope);
@@ -378,7 +381,7 @@ function bashList(tokens, src, ctx, heredocs = []) {
         }
       }
       const redirected = stdinRedirection(tokensInCommand, scope);
-      const stdinInput = redirected === null ? piped : redirected;
+      const stdinInput = redirected === null ? piped || inheritedPipe() : redirected;
       const hit = commandTarget(words, src, scope, stdinInput);
       if (hit) return hit;
     }
@@ -409,13 +412,16 @@ function bashList(tokens, src, ctx, heredocs = []) {
       if (token.value === '(') {
         const hit = flush(false);
         if (hit) return hit;
+        groupPipes.push(inheritedPipe() || piped);
         scopeStack.push({ scopes, blockDepth, listScopes });
         listScopes = scopes;
         // Inside a subshell, commands run sequentially; a pipeline stage's subshell tracks its own cd.
         pipelineStage = false;
+        piped = false;
       } else if (token.value === ')') {
         const hit = flush(false);
         if (hit) return hit;
+        groupPipes.pop();
         const saved = scopeStack.pop();
         if (saved !== undefined) {
           scopes = saved.scopes;
@@ -462,10 +468,10 @@ function bashList(tokens, src, ctx, heredocs = []) {
         pendingFunctionBody = false;
         functionStack.push({ scopes, blockDepth, listScopes, braceDepth: 1 });
         listScopes = scopes;
-      } else if (functionStack.length > 0) {
+      } else if (functionStack.length > 0 && (text === '{' || text === '}')) {
         const top = functionStack[functionStack.length - 1];
         if (text === '{') top.braceDepth += 1;
-        else if (text === '}') {
+        else {
           top.braceDepth -= 1;
           if (top.braceDepth === 0) {
             functionStack.pop();
@@ -474,8 +480,32 @@ function bashList(tokens, src, ctx, heredocs = []) {
             listScopes = top.listScopes;
           }
         }
+        commandTokens.push(token);
+      } else if (text === '{' && atStart) {
+        const stage = pipelineStage || piped;
+        braceStack.push({ scopes, listScopes, blockDepth, stage });
+        groupPipes.push(inheritedPipe() || piped);
+        if (stage) {
+          pipelineStage = false;
+          piped = false;
+        }
+        commandTokens.push(token);
+      } else if (text === '}' && atStart && braceStack.length > 0) {
+        const frame = braceStack.pop();
+        groupPipes.pop();
+        const next = skipNewlines(ti + 1);
+        const trailingPipe = tokens[next]?.type === 'op' && (tokens[next].value === '|' || tokens[next].value === '|&');
+        listScopes = frame.listScopes;
+        if (frame.stage || trailingPipe) {
+          scopes = frame.scopes;
+          blockDepth = frame.blockDepth;
+          piped = false;
+          pipelineStage = false;
+        }
+        commandTokens.push(token);
+      } else {
+        commandTokens.push(token);
       }
-      commandTokens.push(token);
     } else if (token.type === 'redir') {
       commandTokens.push(token);
     }
@@ -1065,7 +1095,10 @@ function commandTarget(words, src, ctx, stdinInput) {
         }
         k += 1;
       }
-      return runsScript && k < values.length ? bashTarget(values[k], ctx) : null;
+      if (!runsScript || k >= values.length) return null;
+      const nested = { ...ctx, cwd: processCwd(ctx) };
+      delete nested.childCwd;
+      return bashTarget(values[k], nested);
     }
     if (name === 'fd' || name === 'fdfind') {
       if (allowed) return null;
@@ -1110,8 +1143,40 @@ function afterCd(words, src, ctx) {
   let k = 0;
   while (k < words.length) {
     const text = wordValue(words[k], src);
-    if (!CONTROL_WORDS.has(text) && !ASSIGNMENT.test(text)) break;
-    k += 1;
+    if (CONTROL_WORDS.has(text) || ASSIGNMENT.test(text)) {
+      k += 1;
+      continue;
+    }
+    if (text === 'command' || text === 'builtin') {
+      let j = k + 1;
+      let query = false;
+      let invalid = false;
+      while (j < words.length) {
+        const option = wordValue(words[j], src);
+        if (option === '--') {
+          j += 1;
+          break;
+        }
+        if (!isOption(option)) break;
+        if (text === 'builtin' || option.startsWith('--')) {
+          invalid = true;
+          break;
+        }
+        for (const letter of option.slice(1)) {
+          if (letter === 'v' || letter === 'V') query = true;
+          else if (letter !== 'p') {
+            invalid = true;
+            break;
+          }
+        }
+        if (invalid) break;
+        j += 1;
+      }
+      if (query || invalid) return undefined;
+      k = j;
+      continue;
+    }
+    break;
   }
   if (k >= words.length || commandName(wordValue(words[k], src)) !== 'cd') return undefined;
   const rest = words.slice(k + 1);
