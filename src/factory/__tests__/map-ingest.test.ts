@@ -55,6 +55,36 @@ describe('defaultGhRunner tracking', () => {
     }
   });
 
+  it.skipIf(process.platform === 'win32')('Windows wrapper branch publishes the actual gh child PID', () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const root = mkdtempSync(join(tmpdir(), 'gh-tracked-win-'));
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const childPidFile = join(root, 'gh-child.pid');
+    const script = join(bin, 'gh');
+    writeFileSync(script, `#!/bin/sh\necho $$ > '${childPidFile}'\nprintf win-ok\n`);
+    chmodSync(script, 0o755);
+    const pidFile = join(root, 'gh.pid');
+    const oldPath = process.env.PATH;
+    const oldPidFile = process.env.OMC_FLEET_GH_PID_FILE;
+    process.env.PATH = `${bin}:${oldPath ?? ''}`;
+    process.env.OMC_FLEET_GH_PID_FILE = pidFile;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+    try {
+      const result = defaultGhRunner(['--version'], { timeoutMs: 2000 });
+      expect(result).toMatchObject({ status: 0, stdout: 'win-ok' });
+      const recorded = JSON.parse(readFileSync(pidFile, 'utf8')) as { pid: number };
+      expect(recorded.pid).toBe(Number(readFileSync(childPidFile, 'utf8').trim()));
+    } finally {
+      Object.defineProperty(process, 'platform', originalPlatform);
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+      if (oldPidFile === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
+      else process.env.OMC_FLEET_GH_PID_FILE = oldPidFile;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(process.platform === 'win32')('returns the failure status and stderr from a tracked gh', () => {
     const root = mkdtempSync(join(tmpdir(), 'gh-tracked-fail-'));
     const bin = join(root, 'bin');

@@ -12,7 +12,8 @@
  */
 
 import { spawnSync } from 'child_process';
-import { writeFileSync } from 'fs';
+import { readFileSync, writeFileSync } from 'fs';
+import { getProcessStartIdentitySync, isProcessAlive } from '../platform/index.js';
 import {
   enumerateFrontier,
   WAYFINDER_AWAITING_HUMAN_LABEL,
@@ -76,26 +77,26 @@ const POSIX_TRACKED_GH_SCRIPT = [
 
 const TRACKED_GH_SCRIPT = [
   "const fs = require('fs');",
-  "const { spawnSync } = require('child_process');",
+  "const { spawn, spawnSync } = require('child_process');",
   "const [pidFile, timeoutArg, ...ghArgs] = process.argv.slice(1);",
   "const timeoutMs = Number(timeoutArg) > 0 ? Number(timeoutArg) : 60000;",
-  "function startIdentity() {",
+  "function startIdentity(pid) {",
   "  try {",
   "    if (process.platform === 'linux') {",
-  "      const stat = fs.readFileSync('/proc/' + process.pid + '/stat', 'utf8');",
+  "      const stat = fs.readFileSync('/proc/' + pid + '/stat', 'utf8');",
   "      const closeParen = stat.lastIndexOf(')');",
   "      if (closeParen === -1) return null;",
   "      const startTime = parseInt(stat.substring(closeParen + 2).split(' ')[19] || '', 10);",
   "      return Number.isNaN(startTime) ? null : String(startTime);",
   "    }",
   "    if (process.platform === 'darwin') {",
-  "      const r = spawnSync('ps', ['-p', String(process.pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 2000, windowsHide: true, env: { ...process.env, LC_ALL: 'C' } });",
+  "      const r = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 2000, windowsHide: true, env: { ...process.env, LC_ALL: 'C' } });",
   "      if (r.status !== 0 || !r.stdout) return null;",
   "      const time = new Date(r.stdout.trim()).getTime();",
   "      return Number.isNaN(time) ? null : String(time);",
   "    }",
   "    if (process.platform === 'win32') {",
-  "      const cmd = '$p = Get-Process -Id ' + process.pid + ' -ErrorAction Stop; if ($p -and $p.StartTime) { $p.StartTime.ToUniversalTime().Ticks }';",
+  "      const cmd = '$p = Get-Process -Id ' + pid + ' -ErrorAction Stop; if ($p -and $p.StartTime) { $p.StartTime.ToUniversalTime().Ticks }';",
   "      const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', cmd], { encoding: 'utf8', timeout: 3000, windowsHide: true });",
   "      if (r.status !== 0 || !r.stdout) return null;",
   "      const m = r.stdout.trim().match(/^(\\d+)$/);",
@@ -104,15 +105,54 @@ const TRACKED_GH_SCRIPT = [
   "  } catch {}",
   "  return null;",
   "}",
-  "const tmp = pidFile + '.' + process.pid + '.tmp';",
-  "fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, start: startIdentity() }));",
-  "fs.renameSync(tmp, pidFile);",
-  "const result = spawnSync('gh', ghArgs, { encoding: 'utf8', windowsHide: true, timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 32 * 1024 * 1024 });",
-  "if (result.error) process.stderr.write(String(result.error.message));",
-  "if (result.stdout) process.stdout.write(result.stdout);",
-  "if (result.stderr) process.stderr.write(result.stderr);",
-  "process.exitCode = typeof result.status === 'number' ? result.status : 1;",
+  "function publish(pid, start) {",
+  "  const tmp = pidFile + '.' + pid + '.tmp';",
+  "  fs.writeFileSync(tmp, JSON.stringify({ pid, start }));",
+  "  fs.renameSync(tmp, pidFile);",
+  "}",
+  "const child = spawn('gh', ghArgs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });",
+  "if (typeof child.pid === 'number') {",
+  "  publish(child.pid, null);",
+  "  const start = startIdentity(child.pid);",
+  "  if (start !== null) publish(child.pid, start);",
+  "}",
+  "let timedOut = false;",
+  "const timer = setTimeout(() => { timedOut = true; try { child.kill('SIGKILL'); } catch {} }, timeoutMs);",
+  "child.stdout.on('data', (chunk) => process.stdout.write(chunk));",
+  "child.stderr.on('data', (chunk) => process.stderr.write(chunk));",
+  "child.on('error', (err) => { clearTimeout(timer); process.stderr.write(String(err.message)); process.exitCode = 1; });",
+  "child.on('close', (code) => { clearTimeout(timer); process.exitCode = timedOut ? 1 : (typeof code === 'number' ? code : 1); });",
 ].join('\n');
+
+/** After the Windows wrapper exits, terminate and wait for its actual gh child if it is still alive. */
+function drainTrackedChild(pidFile: string): void {
+  let pid: number | null = null;
+  let start: string | null = null;
+  try {
+    const parsed = JSON.parse(readFileSync(pidFile, 'utf8')) as { pid?: unknown; start?: unknown } | null;
+    if (parsed && typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+      pid = parsed.pid;
+      if (typeof parsed.start === 'string' && parsed.start.length > 0) start = parsed.start;
+    }
+  } catch {
+    return;
+  }
+  if (pid === null || pid === process.pid || !isProcessAlive(pid)) return;
+  if (start !== null) {
+    const current = getProcessStartIdentitySync(pid);
+    if (current !== null && current !== start) return;
+  }
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch {
+    return;
+  }
+  const deadline = Date.now() + 5000;
+  while (isProcessAlive(pid) && Date.now() < deadline) {
+    const until = Date.now() + 10;
+    while (Date.now() < until) { /* wait for termination */ }
+  }
+}
 
 export const defaultGhRunner: GhRunner = (args, options) => {
   const timeoutMs = options?.timeoutMs ?? 60_000;
@@ -128,6 +168,7 @@ export const defaultGhRunner: GhRunner = (args, options) => {
         timeout: timeoutMs + 10_000,
         maxBuffer: 32 * 1024 * 1024,
       });
+      drainTrackedChild(pidFile);
       return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
     }
     // On POSIX the shell publishes its own identity and then execs gh, so no gh child can outlive it.
