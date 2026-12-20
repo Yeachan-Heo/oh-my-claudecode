@@ -178,8 +178,10 @@ describe('omc mcp servers, tools and call', () => {
 
     it('exits 2 for a remote url under OMC_SECURITY=strict and connects to nothing', async () => {
       let requests = 0;
-      const http = await startHttpServer(() => {
+      const http = await startHttpServer((_req, res) => {
         requests += 1;
+        res.statusCode = 500;
+        res.end();
       });
       servers.push(http);
       writeUserConfig({ remote: { url: `http://127.0.0.1:${http.port}/mcp` } });

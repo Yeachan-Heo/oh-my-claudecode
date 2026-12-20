@@ -21,7 +21,7 @@ Requirements: `OMC_INSTRUCTIONS=1`, a repository with an `origin` remote, and `g
 
 Exit codes: 0 done (nothing to change included), 2 wrong request or configuration, 3 the instruction file cannot be edited safely (over 256 KiB, not UTF-8, or it holds a private key block), 1 anything else. Fix a file that exits 3 by hand; omc never rewrites it.
 
-`node scripts/probe-instructions-gh.mjs` reads the PRs of the branch with gh and checks the JSON shapes that omc parses. It writes nothing.
+`node <omc-repo>/scripts/probe-instructions-gh.mjs` reads the PRs of the branch with gh and checks the JSON shapes that omc parses. It writes nothing.
 
 ## Weekly rhythm
 

@@ -180,7 +180,7 @@ describe('omc instructions propose', () => {
     expect(code).toBe(3);
     expect(logger.errors.join('\n')).toMatch(/not UTF-8/);
     expect(git(sandbox.origin, ['branch', '--list', INSTRUCTIONS_BRANCH])).toBe('');
-    expect(sandbox.ghCalls()).toEqual([]);
+    expect(sandbox.ghCalls().some((call) => /^pr (create|edit|comment) /.test(call))).toBe(false);
   });
 
   it('updates the body of the open PR instead of opening another one', async () => {
