@@ -74,7 +74,7 @@ describe('daemon bootstrap', () => {
     { args: ['daemon', 'start', '-i', '1', '-v'], pollIntervalMs: 1000, cadence: /every 1 second\b/, verbose: true },
   ])('persists and reports the poll interval for wait $args', async ({ args, pollIntervalMs, cadence, verbose }) => {
     const { buildProgram } = await import('../../cli/index.js');
-    mockSpawn.mockReturnValue({ pid: 4242, unref: vi.fn() });
+    mockSpawn.mockReturnValue({ pid: 4242, unref: vi.fn(), on: vi.fn() });
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
 
     await buildProgram().parseAsync(['node', 'omc', 'wait', ...args]);
@@ -103,7 +103,7 @@ describe('daemon bootstrap', () => {
 
   it('uses resolved daemon module path and sanitized child env when starting', () => {
     const unref = vi.fn();
-    mockSpawn.mockReturnValue({ pid: 4242, unref } as any);
+    mockSpawn.mockReturnValue({ pid: 4242, unref, on: vi.fn() } as any);
 
     process.env.PATH = '/usr/bin:/bin';
     process.env.TMUX = '/tmp/tmux-1000/default,100,0';
@@ -165,7 +165,7 @@ describe('daemon bootstrap', () => {
 
   it('uses a file URL in daemon import script so Windows backslashes are not parsed as JS escapes', () => {
     const unref = vi.fn();
-    mockSpawn.mockReturnValue({ pid: 4243, unref } as any);
+    mockSpawn.mockReturnValue({ pid: 4243, unref, on: vi.fn() } as any);
     mockResolveDaemonModulePath.mockReturnValue('C:\\Users\\soung\\AppData\\Roaming\\npm\\node_modules\\oh-my-claude-sisyphus\\dist\\features\\rate-limit-wait\\daemon.js');
 
     const config: DaemonConfig = {
@@ -187,7 +187,7 @@ describe('daemon bootstrap', () => {
 
   it('preserves quota recovery only for the profile that recorded it', () => {
     const unref = vi.fn();
-    mockSpawn.mockReturnValue({ pid: 4244, unref } as any);
+    mockSpawn.mockReturnValue({ pid: 4244, unref, on: vi.fn() } as any);
 
     const config: DaemonConfig = {
       stateFilePath: join(testDir, 'state.json'),
@@ -267,7 +267,7 @@ describe('daemon bootstrap', () => {
         oauthAccount: { uuid: 'profile-b' },
       },
     }));
-    mockSpawn.mockReturnValue({ pid: 4245, unref: vi.fn() } as any);
+    mockSpawn.mockReturnValue({ pid: 4245, unref: vi.fn(), on: vi.fn() } as any);
 
     const switchedProfile = startDaemon(config);
 
