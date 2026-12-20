@@ -32,7 +32,7 @@ import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
-import { detectWorkContext, readWorkContextMode, scanProjectFiles, stageHintNoteFor, workContextNoteFor } from './lib/work-context.mjs';
+import { detectWorkContext, readWorkContextMode, scanProjectFiles, stageHintNoteFor, suggestStageSkill, workContextNoteFor } from './lib/work-context.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
 import { consumeSpokenRequestNote } from './lib/voice-pending.mjs';
@@ -2796,7 +2796,10 @@ async function main() {
       // Stage hint (OMC_STAGE_HINTS=1): one line naming the skill that fits a plain prompt, once per session and skill.
       // It needs a valid session id to record the shown skills. A failure gives no hint and leaves the output as it is.
       const stageSessionId = sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId) ? sessionId : undefined;
-      if (process.env.OMC_STAGE_HINTS === '1' && stageSessionId) {
+      // A prompt that no stage rule of either work context matches gets no hint, so the state path and the work context
+      // (which may scan the project tree) are not needed for it.
+      const stageRuleCouldMatch = ['dev', 'knowledge'].some((context) => suggestStageSkill({ prompt: cleanPrompt, context }) !== null);
+      if (process.env.OMC_STAGE_HINTS === '1' && stageSessionId && stageRuleCouldMatch) {
         try {
           const { writePath } = await resolveSessionStatePathsForHook(directory, 'stage-hints', stageSessionId);
           const stageContext = detectWorkContext({
