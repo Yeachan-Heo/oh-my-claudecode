@@ -1,7 +1,7 @@
 /**
  * A location that comes with a chat message. Telegram sends a pin, a live location or a venue; Slack and Discord
  * messages carry no location field, so only Telegram gives one. The coordinates go on one line, and the metadata
- * goes in the untrusted-data envelope (D2-04, scripts/lib/context-text-sanitize.mjs): a place name is text the
+ * goes in the untrusted-data envelope (scripts/lib/context-text-sanitize.mjs): a place name is text the
  * sender chose. The metadata is only read when OMC_CHANNEL_MEDIA=1.
  */
 
