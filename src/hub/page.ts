@@ -63,6 +63,7 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
   var selected = null;
   var source = null;
   var lastSessions = [];
+  var chosen = {};
 
   function $(id) { return document.getElementById(id); }
   function el(tag, text, className) {
@@ -108,6 +109,8 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
 
   function renderQuestions(data) {
     var box = $('questions');
+    var before = chosen;
+    chosen = {};
     box.textContent = '';
     if (!(data.questions || []).length) box.appendChild(el('p', 'No open questions.'));
     (data.questions || []).forEach(function (item) {
@@ -117,11 +120,16 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
       (item.questions || []).forEach(function (question) {
         card.appendChild(el('p', question.question));
         var choice = el('select');
+        var key = item.question_id + '\n' + question.question;
+        var kept = before[key] ? before[key].value : '';
         (question.options || []).forEach(function (option) {
           var node = el('option', option.label);
           node.value = option.label;
           choice.appendChild(node);
         });
+        // A refresh every 3 s rebuilds this box: keep the option the person picked, when it still exists.
+        if (kept && (question.options || []).some(function (option) { return option.label === kept; })) choice.value = kept;
+        chosen[key] = choice;
         card.appendChild(choice);
         fields.push({ question: question.question, choice: choice, multi: question.multiSelect === true });
       });
