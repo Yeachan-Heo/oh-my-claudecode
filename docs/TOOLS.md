@@ -1256,13 +1256,13 @@ Run Python in the Ghidra worker on the current binary. The script can change the
 binary_script(code="print(currentProgram.getName())")
 ```
 
-## Telegram
+## Session Resources
 
-Opt-in group `telegram`. It uses the Telegram notification settings (`OMC_TELEGRAM_BOT_TOKEN`, `OMC_TELEGRAM_CHAT_ID`), and the tool is not registered without them.
+With `OMC_SESSION_RESOURCES=1` the standalone MCP server lists the 30 newest sessions of the current project as resources `omc-session://<session-uuid>`. The host can attach one after `@` without a model call. Each resource is named by the session's ai-title, or by the start of its first prompt.
 
-#### `telegram_send_file`
+The text of a session keeps user and assistant text and one `[tool] Name: argument` line per tool call. Thinking, tool results and side threads are left out, secrets are redacted, and the text is capped at 32000 characters, keeping the newest turns. Only transcripts of the current project are listed or read. Without the switch the server declares no resources.
 
-Sends a project file to the Telegram chat as a document, without compression. Images are sent as documents too. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Files over 50 MiB are refused. The bot token never appears in the result.
+---
 
 ## Disabling Tool Groups
 

@@ -30,11 +30,13 @@ import process from 'node:process';
 import { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencyStateFile, withStateFileLockSync } from './lib/atomic-write.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { checkOwner, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
+import { offRecordCommand, offRecordMarkedSync, offRecordSwitchOn, parseRecordSwitch, setOffRecord } from './lib/off-record-gate.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
 
@@ -2162,6 +2164,39 @@ const SKILL_TRIGGER_QUESTIONS = JEV_POINTS['skill-trigger'].variants.script.ques
 
 const TASK_SIZE_QUESTIONS = JEV_POINTS['task-size'].variants.script.questionSets[0];
 
+const NO_RECALL_NOTE = 'OMC: no-recall: this prompt runs without memory recall.';
+
+/** The reason of the `omc: help` block: the forms of the record commands and the session's state. */
+function recordHelpReason(offRecord) {
+  return [
+    'OMC record commands (OMC_OFF_RECORD=1). Write one on the first line of a prompt:',
+    '- omc: off-record: this session sends nothing out and writes no memory',
+    '- omc: on-record: this session sends again',
+    '- omc: no-recall <prompt>: this prompt runs without memory recall',
+    '- omc: help: this list',
+    `off-record: ${offRecord ? 'yes' : 'no'}`,
+    'This prompt was not sent to the model. It stays in the host transcript.',
+  ].join('\n');
+}
+
+/**
+ * The no-recall note joins the single JSON this hook prints, as hookSpecificOutput.additionalContext. Output that is
+ * not a JSON object is printed unchanged.
+ */
+function attachNoRecallNote() {
+  const print = console.log.bind(console);
+  console.log = (...args) => {
+    let output;
+    try { output = JSON.parse(args[0]); } catch { output = undefined; }
+    if (args.length !== 1 || !output || typeof output !== 'object' || Array.isArray(output)) return print(...args);
+    const specific = output.hookSpecificOutput ?? { hookEventName: 'UserPromptSubmit' };
+    const existing = specific.additionalContext;
+    specific.additionalContext = existing ? `${NO_RECALL_NOTE}\n\n${existing}` : NO_RECALL_NOTE;
+    output.hookSpecificOutput = specific;
+    return print(JSON.stringify(output));
+  };
+}
+
 /**
  * Session ownership (OMC_SESSION_OWNERSHIP, scripts/lib/session-owner.mjs). Returns what this hook must say:
  * { block: true, text } for a live other host under enforce; { block: false, text } for a message that goes with the
@@ -2326,6 +2361,7 @@ async function main() {
       console.log(JSON.stringify({ decision: 'block', reason: ownership.text }));
       return;
     }
+    clearDeckEntry(sessionId); // a prompt answers the pending permission, question or idle prompt (Stream Deck entry)
     if (ownership) attachSystemMessage(ownership.text);
     await attachJevDeliveryGuardMessage(data, omcRoot);
     // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): records the prompt before the early exits below.
@@ -2336,6 +2372,36 @@ async function main() {
     if (!prompt) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
+    }
+    // The off-record switch is written before the Jev calls below, so they see it. A failed write never breaks the hook.
+    const recordCommand = offRecordCommand(prompt);
+    if (recordCommand) {
+      try {
+        setOffRecord({ sessionId, offRecord: recordCommand === 'off' });
+      } catch {
+        // The switch stays as it was.
+      }
+    }
+
+    // Record commands act only with OMC_OFF_RECORD=1. `omc: help` blocks the prompt with the list of forms; the host
+    // keeps the prompt in its transcript. `omc: no-recall` adds a note to this hook's output and the prompt goes on.
+    const recordSwitch = offRecordSwitchOn() ? parseRecordSwitch(prompt) : { command: null, rest: '' };
+    if (recordSwitch.command === 'help') {
+      const offRecord = offRecordMarkedSync(sessionId);
+      console.log(JSON.stringify({
+        decision: 'block',
+        reason: recordHelpReason(offRecord),
+        hookSpecificOutput: { hookEventName: 'UserPromptSubmit', suppressOriginalPrompt: true },
+      }));
+      return;
+    }
+    if (recordSwitch.command === 'no-recall') attachNoRecallNote();
+
+    // Channel stream (OMC_CHANNEL_STREAM): the turn starts; the reply daemon draws its progress draft from these rows.
+    if (process.env.OMC_CHANNEL_STREAM) {
+      try {
+        (await import(new URL('./lib/progress-draft.mjs', import.meta.url).href)).recordChannelStreamRow('UserPromptSubmit', data, directory);
+      } catch { /* never breaks the hook */ }
     }
 
     // Opt-in automatic checkpoints and turn commits (OMC_AUTO_CHECKPOINT=1, OMC_AUTO_COMMIT=1): start the turn. Fail-open.

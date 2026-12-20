@@ -97,6 +97,14 @@ export OMC_SKIP_HOOKS="keyword-detector,notepad"
 
 Separate hook names with commas to skip only those hooks.
 
+## Record commands (opt-in, OMC_OFF_RECORD=1)
+
+With `OMC_OFF_RECORD=1` (default off), a prompt whose first line is one of these commands is handled by the hooks:
+
+- `omc: off-record` / `omc: on-record`: an off-record session sends nothing out (notifications, Jev) and writes no `<remember>` entry or wiki capture. The state is kept per session.
+- `omc: no-recall <prompt>`: this prompt gets no learned skill, and the hook adds a note that it runs without memory recall. The rest of the prompt is handled as usual.
+- `omc: help`: blocks the prompt with the list of these forms and the session's state. The host keeps the prompt in its transcript.
+
 ## Five-hour limit guard (opt-in, not part of the plugin hook set)
 
 `tools/five-hour-guard/` holds a guard process and a `PreToolUse` hook for people who run many sessions on one Claude subscription. It works only with a Claude subscription (OAuth login) and only while something keeps OMC's usage cache fresh: the OMC status line with rate limits shown (`elements.rateLimits` is not `false`) or a running `omc wait`; without that the guard holds nothing and says so in its log. The guard reads the five-hour usage that OMC already caches (`.usage-cache-anthropic.json` under `plugins/oh-my-claudecode/` in the Claude Code configuration directory). At a threshold (97 % by default) it writes a pause file, and the hook makes every tool call of every session that loads it wait until the window resets plus a margin. Nothing is denied and no signal is sent, so sessions stay alive and keep their id. A dead guard releases the sessions after a heartbeat deadline, and a missing, unreadable or expired pause file means "not paused" (fail-open).
@@ -207,8 +215,19 @@ Fires when a permission request arises during Bash tool execution.
 | Script | Matcher | Role | Timeout |
 |--------|---------|------|---------|
 | `permission-handler.mjs` | `Bash` | Handles Bash command permissions | 5s |
+| `session-events.mjs deck` | `*` | Records the pending permission for the Stream Deck control while `deck.enabled` is true | 5s |
 
-Only processes permission requests for the Bash tool.
+`permission-handler.mjs` only processes permission requests for the Bash tool. `session-events.mjs deck` records the request of every tool and does nothing while `deck.enabled` is off (default). See [docs/STREAMDECK.md](STREAMDECK.md).
+
+### Notification
+
+Fires when Claude Code sends a notification.
+
+| Script | Matcher | Role | Timeout |
+|--------|---------|------|---------|
+| `session-events.mjs deck` | `idle_prompt` | Records the idle prompt for the Stream Deck control while `deck.enabled` is true | 5s |
+
+The host sends an idle notification with a delay, so the idle entry can appear after the prompt it describes.
 
 ### PostToolUse
 
@@ -992,6 +1011,18 @@ Set `OMC_REDACT_TOOL_OUTPUT` to `1` to have the PostToolUse hook mask credential
 |----------|---------|-------------|
 | `OMC_REDACT_TOOL_OUTPUT` | (unset, off) | `1` masks credential patterns in tool results and in the hook message, as described above. Any other value leaves the results unchanged. |
 | `OMC_PROBE_TOOL_RESPONSE` | (unset, off) | Set to a file path to have the PostToolUse hook append one JSON line per call to that file: the tool name, the keys of the tool input and the shape of the result (keys and types, and for a string its length and a masked sample of at most 200 characters). At most 20 lines are written per tool. A write error never changes the hook's answer. Used to record which tool results the host accepts as a replacement. |
+
+## Grep context hook (`post-tool-grep-context.mjs`)
+
+A PostToolUse hook on Bash and Grep results. For each search hit it adds the function, method or class that holds the line as extra context. The tool output itself is not changed. A grep line without a line number adds nothing.
+
+- Switch: `OMC_GREP_CONTEXT=1` turns the hook on. Default off: without it no child process is started for these calls.
+- `OMC_GREP_GRAPH=1` adds the callers and callees of those symbols from the CodeGraph index, under the context switch. Default off. The graph is dropped for a file newer than the `.codegraph` index, and when the index or the `codegraph` CLI is missing.
+- Repeat rule: the same search within 10 minutes of an annotated one adds nothing, so a model that repeats it gets the raw result.
+- Requirements: the built `dist/` (`npm run build`) and `@ast-grep/napi`. Without them the hook adds nothing.
+- Budget: the annotation has 2500 ms of the hook's 5 s limit.
+- State: `last.json` and one file per session, in `omc-grep-context-<uid>` under the OS temp directory. The directory is private to the user (mode 0700); files older than a day are removed.
+- `omc doctor grep-context` reports the two switches, whether CodeGraph runs, the index age and the status of the last search.
 
 ## Magic Keywords
 

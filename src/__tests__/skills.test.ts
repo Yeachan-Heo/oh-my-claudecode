@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (98 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (100 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 100 entries: 98 canonical skills (88 + goal-draft + co-change + blue-green-deploy + pr-program + agent-quality + session-audit + aside + ui-design-qa + import-session + migrate-config) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(100);
+      // 102 entries: 100 canonical skills (88 + goal-draft + co-change + blue-green-deploy + pr-program + agent-quality + session-audit + aside + ui-design-qa + import-session + migrate-config + annotate + streamdeck-cmux) + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(102);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -128,6 +128,7 @@ describe('Builtin Skills', () => {
         'agent-doc-discipline',
         'agent-quality',
         'ai-slop-cleaner',
+        'annotate',
         'architect',
         'architecture-survey',
         'arena',
@@ -209,6 +210,7 @@ describe('Builtin Skills', () => {
         'statechart',
         'show-me-your-work',
         'skill',
+        'streamdeck-cmux',
         'skillify',
         'task-list',
         'tdd',
@@ -969,8 +971,8 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      // 98 canonical skills: 88 + goal-draft + co-change + blue-green-deploy + pr-program + agent-quality (manual skill, disable-model-invocation) + session-audit + aside + ui-design-qa + import-session + migrate-config
-      expect(names).toHaveLength(98);
+      // 100 canonical skills: 88 + goal-draft + co-change + blue-green-deploy + pr-program + agent-quality (manual skill, disable-model-invocation) + session-audit + aside + ui-design-qa + import-session + migrate-config + annotate + streamdeck-cmux
+      expect(names).toHaveLength(100);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -1013,8 +1015,8 @@ describe('Builtin Skills', () => {
     it('should include aliases when explicitly requested', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; goal-draft, co-change, blue-green-deploy, pr-program, agent-quality, session-audit, aside, ui-design-qa, import-session, migrate-config added as real skill directories (98 canonical + 2 aliases)
-      expect(names).toHaveLength(100); // 98 canonical + 2 aliases
+      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; goal-draft, co-change, blue-green-deploy, pr-program, agent-quality, session-audit, aside, ui-design-qa, import-session, migrate-config, annotate, streamdeck-cmux added as real skill directories (100 canonical + 2 aliases)
+      expect(names).toHaveLength(102); // 100 canonical + 2 aliases
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');

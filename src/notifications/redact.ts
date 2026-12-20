@@ -99,7 +99,7 @@ export function redactReplyTokens(input: string, options: { keyShapes?: boolean 
 
 function redactWithRules(
   input: string,
-  rules: ReadonlyArray<readonly [pattern: RegExp, replacement: string]>,
+  rules: ReadonlyArray<TokenRule>,
   options: { keyShapes?: boolean },
 ): string {
   if (!(options.keyShapes ?? keyShapesEnabled())) {
