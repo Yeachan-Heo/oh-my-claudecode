@@ -141,18 +141,24 @@ function runChild(claude, args, env, cleanup) {
 // The variables the process child must not keep: the base URL and the gateway markers of an account session (the account token goes to the
 // Anthropic address only, the child has no gateway).
 const PROCESS_CHILD_DROPS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ALLOW_LOOPBACK_PROXY_PORT', 'OMC_ACCOUNT_POOL', 'OMC_ACCOUNTS_GUARD'];
-// The base URL in the env block of a settings file, when it names an address outside Anthropic: Claude Code applies that block over the environment,
-// so the account token would go there. The value is not printed.
-const foreignBaseUrlIn = (file) => (file && file.env && typeof file.env === 'object' && typeof file.env.ANTHROPIC_BASE_URL === 'string' && !isAnthropicUrl(file.env.ANTHROPIC_BASE_URL)
-  ? file.env.ANTHROPIC_BASE_URL
-  : null);
 
 function startProcessResume(profile) {
   for (const name of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN']) {
     if ((process.env[name] ?? '').trim() !== '') fail(2, `${name} is set and would take precedence over the account token; start aborted`);
   }
-  if (foreignBaseUrlIn(userSettings)) fail(2, 'the user settings file sets ANTHROPIC_BASE_URL to an address outside Anthropic in its env block, which would receive the account token; start aborted');
-  if (foreignBaseUrlIn(settings)) fail(2, 'the --settings file sets ANTHROPIC_BASE_URL to an address outside Anthropic in its env block, which would receive the account token; start aborted');
+  // The child loads these files too: the user settings, the --settings file, the managed settings file of the host (it applies above every other level) and
+  // the project settings of the working directory (the local file of its main checkout included). Claude Code applies their env blocks over the process environment, so a credential or a base URL outside Anthropic in one of them
+  // takes or receives the account token. The names of the settings are printed, the values never.
+  const checked = [
+    ['the user settings file', userSettings],
+    ['the --settings file', settings],
+    ['the managed settings file', readSettingsObject(settingsLib.managedSettingsFile(process.env), 'the managed settings file')],
+    ...settingsLib.projectSettingSources(process.cwd()).map(({ file }) => ['a project settings file of the working directory', readSettingsObject(file, 'a project settings file')]),
+  ];
+  for (const [label, data] of checked) {
+    const found = settingsLib.subscriptionRefusal(data);
+    if (found) fail(2, `${label} has ${found}; the process transport would hand the account token to it; start aborted`);
+  }
   const entry = accountsOf(profile).find((item) => item.id === resume.account);
   const read = obtainKey(keySourcesOf(entry.key), process.env);
   if (!read.key) fail(3, mask(read.error));

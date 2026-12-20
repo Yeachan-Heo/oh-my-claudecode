@@ -84,7 +84,7 @@ function guardConfig(env = process.env) {
     ...list(raw.protectedFiles, []).map((path) => ({ path: realOf(path), inside: false })),
     ...list(raw.protectedDirs, []).map((path) => ({ path: realOf(path), inside: true })),
     ...(env.OMC_ACCOUNTS_STATE_DIR ? [{ path: realOf(env.OMC_ACCOUNTS_STATE_DIR), inside: true }] : []),
-    { path: realOf(env.CLAUDE_CONFIG_DIR?.trim() || join((env.HOME || homedir()).replace(/\/+$/, ''), '.claude')), inside: false },
+    { path: realOf(env.CLAUDE_CONFIG_DIR?.trim() || env.OMC_CLAUDE_CONFIG_DIR?.trim() || join((env.HOME || homedir()).replace(/\/+$/, ''), '.claude')), inside: false },
     { path: realOf(join((env.HOME || homedir()).replace(/\/+$/, ''), '.claude.json')), inside: false },
   ] : [];
   const names = [...blocked].map(ESCAPE_RE).join('|');
@@ -790,7 +790,8 @@ function writesSupervision(path, home = homedir()) {
   let p;
   try { p = resolve(String(path).replace(/^~(?=\/|$)/, home).replace(/\$\{?HOME\}?/g, home)); } catch { return true; } // an unparsable path: denial (fail-closed)
   const configDirs = [join(home, '.claude')];
-  if (process.env.CLAUDE_CONFIG_DIR) configDirs.push(resolve(process.env.CLAUDE_CONFIG_DIR));
+  const configDir = process.env.CLAUDE_CONFIG_DIR || process.env.OMC_CLAUDE_CONFIG_DIR;
+  if (configDir) configDirs.push(resolve(configDir));
   const name = basename(p);
   if (configDirs.some((dir) => dirname(p) === dir) && name.startsWith('settings') && name.endsWith('.json')) return true;
   const protectedDirs = [...configDirs.flatMap((dir) => [join(dir, 'hooks'), join(dir, 'plugins')]), join(homedir(), '.omc', 'state', 'jev')];

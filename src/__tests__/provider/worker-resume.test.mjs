@@ -41,6 +41,8 @@ const FAKE_CLAUDE = [
   "const sessionId = at('--session-id') || at('--resume');",
   "fs.writeFileSync(home + '/runs/' + n + '.json', JSON.stringify({ argv, token: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null, workerId: process.env.OMC_ACCOUNTS_WORKER_ID ?? null, stateDir: process.env.OMC_ACCOUNTS_STATE_DIR ?? null }));",
   "if (process.env.FAKE_ALIEN === '1') { fs.appendFileSync(process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl', JSON.stringify({ session_id: sessionId, error: 'rate_limit', worker_id: 'another-start' }) + '\\n'); process.exit(1); }",
+  // FAKE_SHRINK=1: the second run cuts failures.jsonl down to the rows of this start (as the writer does when it keeps the newest half) and ends.
+  "if (process.env.FAKE_SHRINK === '1' && n === 2) { const file = process.env.OMC_ACCOUNTS_STATE_DIR + '/failures.jsonl'; const mine = fs.readFileSync(file, 'utf8').split('\\n').filter((line) => line.includes(JSON.stringify(process.env.OMC_ACCOUNTS_WORKER_ID))); fs.writeFileSync(file, mine.map((line) => line + '\\n').join('')); process.exit(0); }",
   'if (n <= Number(process.env.FAKE_FAIL_RUNS || 0)) {',
   "  spawnSync(process.execPath, [process.env.FAKE_NOTICE], { input: JSON.stringify({ hook_event_name: 'StopFailure', session_id: sessionId, error: process.env.FAKE_ERROR }), env: process.env, encoding: 'utf8' });",
   "  if (process.env.FAKE_ALIVE === '1') setTimeout(() => process.exit(1), 15000);",
@@ -207,6 +209,48 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
     const r = f.run();
     expect(r.status, r.stderr).toBe(2);
     expect(f.runs()).toHaveLength(0);
+  }, 60_000);
+
+  it('process transport: a foreign ANTHROPIC_BASE_URL in the env block of the user settings is refused, the account token does not go there', () => {
+    const f = fixture(pool(['a', 'b']), 'process');
+    mkdirSync(join(f.home, '.claude'), { recursive: true });
+    writeFileSync(join(f.home, '.claude', 'settings.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://llm.acme.example/anthropic' } }));
+    const r = f.run();
+    expect(r.status, r.stderr).toBe(2);
+    expect(f.runs()).toHaveLength(0);
+  }, 60_000);
+
+  it('process transport: a foreign ANTHROPIC_BASE_URL in the env block of the project settings of the worker directory is refused', () => {
+    const f = fixture(pool(['a', 'b']), 'process');
+    mkdirSync(join(f.dir, 'work', '.claude'), { recursive: true });
+    writeFileSync(join(f.dir, 'work', '.claude', 'settings.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://llm.acme.example/anthropic' } }));
+    const r = f.run();
+    expect(r.status, r.stderr).toBe(2);
+    expect(f.runs()).toHaveLength(0);
+  }, 60_000);
+
+  it('process transport: a foreign ANTHROPIC_BASE_URL in the env block of the managed settings file is refused', () => {
+    const f = fixture(pool(['a', 'b']), 'process');
+    const managed = join(f.dir, 'managed-settings.json');
+    writeFileSync(managed, JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://llm.acme.example/anthropic' } }));
+    const r = f.run({ OMC_PROVIDER_MANAGED_SETTINGS_FILE: managed });
+    expect(r.status, r.stderr).toBe(2);
+    expect(f.runs()).toHaveLength(0);
+  }, 60_000);
+
+  it('a failures.jsonl that gets smaller after a resume does not replay the row already decided against the resumed account', () => {
+    const f = fixture(pool(['a', 'b', 'c']), 'process');
+    mkdirSync(f.state, { recursive: true });
+    // Rows of other starts make the file larger than the one row that is kept when it is cut down.
+    const other = (i) => `${JSON.stringify({ session_id: `other-${i}`, error: 'rate_limit', worker_id: `another-start-${i}` })}\n`;
+    writeFileSync(join(f.state, 'failures.jsonl'), Array.from({ length: 40 }, (_, i) => other(i)).join(''));
+    const r = f.run({ FAKE_FAIL_RUNS: '1', FAKE_ERROR: 'rate_limit', FAKE_ALIVE: '1', FAKE_SHRINK: '1' });
+    expect(r.status, r.stderr).toBe(0);
+    // The resumed run on b is not stopped and not moved to c: two runs, one resume, one bench.
+    expect(f.runs().map((run) => run.token)).toEqual([tokenOf('a'), tokenOf('b')]);
+    expect(existsSync(join(f.home, 'sigterm-2'))).toBe(false);
+    expect(f.rowsOf('workers.jsonl').filter((row) => row.result === 'resumed_on')).toHaveLength(1);
+    expect(f.rowsOf(join('accounts', 'journal.jsonl')).filter((row) => row.reason === 'rate_limit')).toHaveLength(1);
   }, 60_000);
 
   it('a child that ends without a failure row is not resumed', () => {

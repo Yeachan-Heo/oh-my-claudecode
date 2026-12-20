@@ -10,7 +10,6 @@
  * fails open for ambiguous/free-form cases.
  */
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
-import { readPlanTurnState, recordPlanTurnBlock, shouldBlockPlanTurn } from './lib/plan-turn-guard.mjs';
 import { execFileSync } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
 import { extname, join } from 'path';
@@ -1020,11 +1019,17 @@ async function main() {
     return;
   }
 
-  // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): a plan-mode turn ends with AskUserQuestion or ExitPlanMode.
-  const planTurnState = await readPlanTurnState(input);
-  if (shouldBlockPlanTurn(input, planTurnState) && await recordPlanTurnBlock(input, planTurnState)) {
-    console.log(JSON.stringify(makeBlock('[WORKFLOW DRIFT GUARD] This plan-mode turn ended without a question or a plan. Ask the open question with AskUserQuestion, or present the plan with ExitPlanMode.')));
-    return;
+  // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): a plan-mode turn ends with AskUserQuestion or ExitPlanMode. The library is loaded only when the switch
+  // is on (the same test as planTurnGuardEnabled): a missing or broken library then ends this check with a pass and no other check is affected.
+  if (process.env.OMC_PLAN_TURN_GUARD === '1') {
+    const planTurn = await import(new URL('./lib/plan-turn-guard.mjs', import.meta.url)).catch(() => null);
+    if (planTurn) {
+      const planTurnState = await planTurn.readPlanTurnState(input);
+      if (planTurn.shouldBlockPlanTurn(input, planTurnState) && await planTurn.recordPlanTurnBlock(input, planTurnState)) {
+        console.log(JSON.stringify(makeBlock('[WORKFLOW DRIFT GUARD] This plan-mode turn ended without a question or a plan. Ask the open question with AskUserQuestion, or present the plan with ExitPlanMode.')));
+        return;
+      }
+    }
   }
 
   const cwd = typeof input.cwd === 'string' ? input.cwd : (typeof input.directory === 'string' ? input.directory : process.cwd());
