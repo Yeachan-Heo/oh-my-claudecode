@@ -2757,11 +2757,13 @@ async function main() {
         });
 
         if (isTeamFollowup) {
-          console.log(JSON.stringify(createHookOutput(createSkillInvocation('team', prompt, '', directory))));
+          commitWorkContextNote();
+          console.log(JSON.stringify(createHookOutput(taskSizeNotes.join('') + createSkillInvocation('team', prompt, '', directory))));
           return;
         }
         if (isRalphFollowup) {
-          console.log(JSON.stringify(createHookOutput(createSkillInvocation('ralph', prompt, '', directory))));
+          commitWorkContextNote();
+          console.log(JSON.stringify(createHookOutput(taskSizeNotes.join('') + createSkillInvocation('ralph', prompt, '', directory))));
           return;
         }
 

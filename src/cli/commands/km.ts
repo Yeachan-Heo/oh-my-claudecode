@@ -6,7 +6,7 @@
  */
 
 import { readWorkContextMode, writeWorkContextMode, type WorkContextMode } from '../../../scripts/lib/work-context.mjs';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
 
 export type KmAction = 'on' | 'off' | 'auto' | 'status';
 
@@ -26,7 +26,8 @@ export function kmCommand(
   options: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
 ): number {
   const env = options.env ?? process.env;
-  const omcRoot = getOmcRoot(options.cwd ?? process.cwd(), env);
+  const cwd = options.cwd ?? process.cwd();
+  const omcRoot = getOmcRoot(getWorktreeRoot(cwd) ?? cwd, env);
   const switchOn = knowledgeSwitchOn(env);
   try {
     if (action === 'status') {

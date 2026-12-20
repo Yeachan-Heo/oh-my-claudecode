@@ -10,6 +10,7 @@ import {
   workContextNoteFor,
   writeWorkContextMode,
 } from '../../scripts/lib/work-context.mjs';
+import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 
 const REPORT_PROMPT = 'Napisz raport badawczy z podsumowaniem literatury';
 
@@ -451,6 +452,33 @@ describe('keyword detector work context note (OMC_KNOWLEDGE_MODE=1)', () => {
     }
   });
 
+  it.each(['team', 'ralph'] as const)('includes and commits the context note on approved %s execution follow-up', (mode) => {
+    const cwd = fixtureProject();
+    const sessionId = `session-followup-${mode}`;
+    const sessionStateDir = join(cwd, '.omc', 'state', 'sessions', sessionId);
+    const plansDir = join(cwd, '.omx', 'plans');
+    mkdirSync(sessionStateDir, { recursive: true });
+    mkdirSync(plansDir, { recursive: true });
+    writeFileSync(join(sessionStateDir, 'ralplan-state.json'), JSON.stringify({
+      active: false,
+      session_id: sessionId,
+      current_phase: 'complete',
+      completed_at: new Date().toISOString(),
+    }));
+    writeFileSync(join(plansDir, 'prd-approved.md'), [
+      '# PRD', '', '## Acceptance criteria', '- done', '', '## Requirement coverage map', '- req -> impl', '',
+      `omx ${mode} "implement approved plan"`, '',
+    ].join('\n'));
+    writeFileSync(join(plansDir, 'test-spec-approved.md'), [
+      '# Test Spec', '', '## Unit coverage', '- unit', '', '## Verification mapping', '- verify', '',
+    ].join('\n'));
+    writeWorkContextMode(join(cwd, '.omc'), 'knowledge');
+
+    const output = runKeywordHook(cwd, mode, sessionId, ON);
+    expect(output).toContain(NOTE_START);
+    expect(runKeywordHook(cwd, mode, sessionId, ON)).not.toContain(NOTE_START);
+  });
+
   it('includes the context note on an explicit /ralplan invocation', () => {
     const cwd = fixtureProject();
     writeWorkContextMode(join(cwd, '.omc'), 'knowledge');
@@ -475,6 +503,36 @@ describe('keyword detector work context note (OMC_KNOWLEDGE_MODE=1)', () => {
     expect(existsSync(join(cwd, '.omc', 'state', 'sessions', 'session-standalone', 'work-context-seen.json'))).toBe(false);
     expect(runKeywordHook(cwd, 'hello there', 'session-standalone', ON, STANDALONE_KEYWORD_DETECTOR)).toContain(NOTE_START);
     expect(runKeywordHook(cwd, 'hello there', 'session-standalone', ON, STANDALONE_KEYWORD_DETECTOR)).not.toContain(NOTE_START);
+  });
+});
+
+describe('resolveOmcStateRoot plugin delegation', () => {
+  it('normalizes a subdirectory to the git worktree root before delegating', async () => {
+    const root = fixtureProject();
+    const subdir = join(root, 'docs');
+    mkdirSync(subdir);
+    const pluginRoot = mkdtempSync(join(tmpdir(), 'work-context-state-root-'));
+    mkdirSync(join(pluginRoot, 'dist', 'lib'), { recursive: true });
+    writeFileSync(join(pluginRoot, 'package.json'), '{"type":"module"}');
+    writeFileSync(join(pluginRoot, 'dist', 'lib', 'worktree-paths.js'), [
+      'export function getWorktreeRoot(directory) {',
+      `  if (directory !== ${JSON.stringify(subdir)}) throw new Error('expected subdirectory');`,
+      `  return ${JSON.stringify(root)};`,
+      '}',
+      'export function getOmcRoot(directory) {',
+      `  if (directory === ${JSON.stringify(root)}) return ${JSON.stringify(join(root, '.omc'))};`,
+      `  return ${JSON.stringify(join(subdir, '.omc'))};`,
+      '}',
+    ].join('\n'));
+    const previousPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+    process.env.CLAUDE_PLUGIN_ROOT = pluginRoot;
+    try {
+      expect(await resolveOmcStateRoot(subdir)).toBe(join(root, '.omc'));
+    } finally {
+      if (previousPluginRoot === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
+      else process.env.CLAUDE_PLUGIN_ROOT = previousPluginRoot;
+      rmSync(pluginRoot, { recursive: true, force: true });
+    }
   });
 });
 

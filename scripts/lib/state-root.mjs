@@ -215,8 +215,11 @@ export async function resolveOmcStateRoot(directory) {
   if (pluginRoot) {
     const distPath = join(pluginRoot, 'dist', 'lib', 'worktree-paths.js');
     if (existsSync(distPath)) {
-      const { getOmcRoot } = await import(pathToFileURL(distPath).href);
-      return getOmcRoot(directory);
+      const { getOmcRoot, getWorktreeRoot } = await import(pathToFileURL(distPath).href);
+      const normalized = typeof getWorktreeRoot === 'function'
+        ? getWorktreeRoot(resolve(directory)) || resolve(directory)
+        : resolve(directory);
+      return getOmcRoot(normalized);
     }
   }
 
