@@ -110,7 +110,8 @@ export function namedLauncherMode(env = process.env) {
     const colon = token.lastIndexOf(':');
     const name = colon === -1 ? token : token.slice(0, colon);
     if (name !== POINT) continue;
-    const suffix = colon === -1 ? '' : token.slice(colon + 1);
+    const suffix = colon === -1 ? '' : token.slice(colon + 1).trim().toLowerCase();
+    if (colon !== -1 && !['active', 'shadow', 'off'].includes(suffix)) continue; // as parseJevCore: other suffixes are ignored
     mode = suffix === 'active' ? 'active' : suffix === 'off' ? 'off' : 'shadow';
   }
   return mode;

@@ -277,8 +277,11 @@ export function parseJevEnv(point, env = process.env, permissionMode) {
     if (!token) continue;
     const colon = token.lastIndexOf(":");
     const name = colon === -1 ? token : token.slice(0, colon);
-    const isActive = colon !== -1 && token.slice(colon + 1) === "active";
-    const isOff = colon !== -1 && token.slice(colon + 1).trim().toLowerCase() === "off";
+    const modifier = colon === -1 ? "" : token.slice(colon + 1).trim().toLowerCase();
+    // Only active, shadow and off are modifiers: an entry with any other suffix is ignored (as parseJevCore).
+    if (colon !== -1 && !["active", "shadow", "off"].includes(modifier)) continue;
+    const isActive = modifier === "active";
+    const isOff = modifier === "off";
     if (name === "all") {
       if (isOff) {
         // `all:off` withdraws the wildcard instead of enabling it.
@@ -290,7 +293,7 @@ export function parseJevEnv(point, env = process.env, permissionMode) {
         activateAll = isActive;
       }
     } else if (name === point) {
-      explicitShadow = colon !== -1 && token.slice(colon + 1) === "shadow"; // `point:shadow` wins over `all:active` and over an earlier `point:active` (last entry of the name wins)
+      explicitShadow = modifier === "shadow"; // `point:shadow` wins over `all:active` and over an earlier `point:active` (last entry of the name wins)
       // `point:off` turns the point off even under `all`; a later non-off entry for the point turns it back on.
       if (isOff) {
         off = true;
