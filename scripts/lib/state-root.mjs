@@ -185,8 +185,11 @@ export async function resolveOmcStateRoot(directory) {
 export async function projectOmcRoot(directory) {
   const workspaceRoot = findWorkspaceRoot(directory);
   const inWorkspace = workspaceRoot !== null && isSafeWorkspaceRoot(workspaceRoot);
-  if (!inWorkspace && !probeGitRoot(directory)) return join(directory, '.omc');
-  return resolveOmcStateRoot(directory);
+  const gitRoot = probeGitRoot(directory);
+  if (!inWorkspace && !gitRoot) return join(directory, '.omc');
+  // The resolver is called with the repository top level: from a subdirectory, the dist getOmcRoot would otherwise return
+  // <subdirectory>/.omc, which splits the state tree.
+  return resolveOmcStateRoot(inWorkspace ? workspaceRoot : gitRoot);
 }
 
 /**
