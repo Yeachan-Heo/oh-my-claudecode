@@ -70,6 +70,18 @@ describe('research_ledger claim and evidence', () => {
     expect(textOf(result)).toContain('unknown claimId c9');
   });
 
+  it.each([
+    ['claimId', { ...evidenceArgs('run-1', 'c1', 'source a', 'support'), claimId: undefined }],
+    ['confidence', { ...evidenceArgs('run-1', 'c1', 'source a', 'support'), confidence: undefined }],
+  ])('refuses evidence without %s and leaves the ledger unchanged', async (field, args) => {
+    await call(claimArgs('run-1', 'first'));
+    const before = readFileSync(researchLedgerPath('run-1'), 'utf-8');
+    const result = await call(args);
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain(field);
+    expect(readFileSync(researchLedgerPath('run-1'), 'utf-8')).toBe(before);
+  });
+
   it('keeps two parallel evidence calls for the same claim', async () => {
     await call(claimArgs('run-1', 'first'));
     const [a, b] = await Promise.all([

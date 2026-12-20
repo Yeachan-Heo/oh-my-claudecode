@@ -117,4 +117,10 @@ describe('validateResearchEvidenceEntry', () => {
       'verdict must be one of: support, contradict, uncertain',
     ]);
   });
+
+  it('rejects an entry without confidence', () => {
+    const result = validateResearchEvidenceEntry({ source: 'a', verdict: 'support' });
+    expect(result.valid).toBe(false);
+    expect(result.errors).toContain('confidence must be one of: low, medium, high');
+  });
 });
