@@ -209,11 +209,11 @@ describe('finder: symlinks, root comparison and relative paths (review finding G
     rmSync(base, { recursive: true, force: true });
   });
 
-  it('follows a symlinked rule file to a rule file elsewhere', () => {
+  it('follows a symlinked rule file whose target lies inside the project', () => {
     const project = join(base, 'project');
     mkdirSync(join(project, '.git'), { recursive: true });
-    const shared = join(base, 'shared', 'shared-rule.md');
-    mkdirSync(join(base, 'shared'), { recursive: true });
+    const shared = join(project, 'shared', 'shared-rule.md');
+    mkdirSync(join(project, 'shared'), { recursive: true });
     writeFileSync(shared, '# shared rule');
     mkdirSync(join(project, '.claude', 'rules'), { recursive: true });
     const link = join(project, '.claude', 'rules', 'shared-rule.md');
@@ -230,7 +230,7 @@ describe('finder: symlinks, root comparison and relative paths (review finding G
     mkdirSync(join(project, '.git'), { recursive: true });
     const ruleDir = join(project, '.claude', 'rules');
     mkdirSync(ruleDir, { recursive: true });
-    const shared = join(base, 'shared-rules');
+    const shared = join(project, 'shared-rules');
     mkdirSync(shared, { recursive: true });
     writeFileSync(join(shared, 'deep.md'), '# deep rule');
     symlinkSync(shared, join(ruleDir, 'linked'));
@@ -240,6 +240,24 @@ describe('finder: symlinks, root comparison and relative paths (review finding G
     const projectRules = nonGlobal(findRuleFiles(project, currentFile));
 
     expect(projectRules.map((c) => c.path)).toEqual([join(ruleDir, 'linked', 'deep.md')]);
+  });
+
+  it('does not load a symlinked rule file or rule directory whose target lies outside the project', () => {
+    const project = join(base, 'project');
+    mkdirSync(join(project, '.git'), { recursive: true });
+    const ruleDir = join(project, '.claude', 'rules');
+    mkdirSync(ruleDir, { recursive: true });
+    const outside = join(base, 'outside');
+    mkdirSync(join(outside, 'rules-dir'), { recursive: true });
+    writeFileSync(join(outside, 'credentials.md'), '# secret');
+    writeFileSync(join(outside, 'rules-dir', 'deep.md'), '# deep rule');
+    symlinkSync(join(outside, 'credentials.md'), join(ruleDir, 'notes.md'));
+    symlinkSync(join(outside, 'rules-dir'), join(ruleDir, 'linked'));
+
+    const currentFile = addFile(project, 'src/app.ts');
+    const projectRules = nonGlobal(findRuleFiles(project, currentFile));
+
+    expect(projectRules).toEqual([]);
   });
 
   it('does not climb above a project root given with a trailing separator', () => {
