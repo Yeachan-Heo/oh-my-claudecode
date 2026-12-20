@@ -20,6 +20,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 
 import { boundExcerpts, parseJevEnv, pointExcerptChars, readRequestFile, resolveExcerptChars, resolveJevTimeoutMs, resolveRequest, serializeQuestions, validateJevResponse } from '../../scripts/jev-resolve.mjs';
+import { resolveLauncherMode } from '../../scripts/jev-session.mjs';
 import { isJevShadowOptedIn, jevModeFor } from '../../scripts/lib/jev-shadow.mjs';
 import { excerptCharsFor, parseJevConfig, pointState } from '../hooks/jev/config.ts';
 import { JEV_POINT_NAMES } from '../../scripts/lib/jev-points.mjs';
@@ -71,6 +72,16 @@ describe('parseJevEnv tri-state parity', () => {
 
   it('off when OMC_JEV=off', () => {
     expect(parseJevEnv('model-routing', { TYPESAFE_API_KEY: 'k', OMC_JEV: 'off' })).toBe('off');
+  });
+
+  it.each(['OFF', 'Off', ' off '])('off when OMC_JEV=%j withdraws the profile points, as in the TS config', (value) => {
+    const env = { TYPESAFE_API_KEY: 'k', OMC_JEV: value, OMC_JEV_PROFILE: 'all-shadow' };
+    expect(parseJevEnv('task-size', env)).toBe('off');
+    expect(isJevShadowOptedIn('task-size', env)).toBe(false);
+  });
+
+  it('the session launcher reads OMC_JEV=OFF as off, like the script resolver', () => {
+    expect(resolveLauncherMode({ mode: 'active' }, { OMC_JEV: 'OFF', OMC_JEV_SESSION_MODE: 'active' })).toBe('off');
   });
 
   it('shadow for a listed point, off for an unlisted one', () => {
