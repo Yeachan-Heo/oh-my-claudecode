@@ -139,12 +139,21 @@ export function resolveStartDir({ cwdArg, env = process.env, platform = process.
 
 // A linked worktree that its main repository does not list (a forged .git file) adds no trust: the walk keeps to the real ancestors.
 // The common repository lists a worktree as <common>/worktrees/<id>, and that directory's back-link names the worktree's .git file.
-function listsWorktree(gitdirAbs, common, gitEntry) {
+// 'listed': the back-link names this .git file. 'forged': no listing, or the back-link names another path (also a moved worktree): no trust.
+// 'unverified': the listing exists but its back-link file is missing or unreadable: unclear, so the start goes on.
+function worktreeListing(gitdirAbs, common, gitEntry) {
+  let admin;
+  let backLink;
   try {
-    if (dirname(realpathSync(gitdirAbs)) !== realpathSync(join(common, 'worktrees'))) return false;
-    const backLink = resolve(gitdirAbs, readRegularFile(join(gitdirAbs, 'gitdir')).trim());
-    return realpathSync(backLink) === realpathSync(gitEntry);
-  } catch { return false; }
+    admin = realpathSync(gitdirAbs);
+    backLink = readRegularFile(join(admin, 'gitdir')).trim();
+  } catch { return 'unverified'; }
+  let listing = null;
+  try { listing = realpathSync(join(common, 'worktrees')); } catch { /* no listing directory */ }
+  if (dirname(admin) !== listing) return 'forged';
+  let target;
+  try { target = realpathSync(resolve(admin, backLink)); } catch { return 'forged'; } // the back-link names a path that does not exist
+  return target === realpathSync(gitEntry) ? 'listed' : 'forged';
 }
 
 // Trust check before the start. Source of the rule: the Claude Code binary, the trust predicate and its helpers:
@@ -152,7 +161,7 @@ function listsWorktree(gitdirAbs, common, gitEntry) {
 //   when there is no exact hit the ancestors are walked (inside a repository only up to its root; outside one up to /), so trust of a parent covers its subdirectories;
 //   CLAUDE_CODE_SANDBOXED means always trusted, CLAUDE_CODE_IGNORE_PERSISTED_TRUST means no persisted flag counts; the trust of the home directory is session-only in the host.
 // This check is deliberately more permissive than the host: it answers `untrusted` only when the config file is readable AND neither the directory, nor any ancestor, nor the main repository
-// of a linked worktree that its main repository lists has the flag. Anything unclear (no or unreadable file, a legacy .config.json, a custom OAuth config, a worktree whose main repository cannot be resolved) answers `unknown` and the start goes on.
+// of a linked worktree that its main repository lists has the flag. Anything unclear (no or unreadable file, a legacy .config.json, a custom OAuth config, a worktree whose back-link is missing or whose main repository cannot be resolved) answers `unknown` and the start goes on.
 export function checkTrust(dir, env = process.env) {
   try {
     if (env.CLAUDE_CODE_SANDBOXED || env.CLAUDE_CODE_IGNORE_PERSISTED_TRUST || env.CLAUDE_CODE_CUSTOM_OAUTH_URL) return { verdict: 'unknown', reason: 'host-env' };
@@ -163,8 +172,8 @@ export function checkTrust(dir, env = process.env) {
     const config = JSON.parse(readRegularFile(configFile));
     if (!config || typeof config !== 'object' || !config.projects || typeof config.projects !== 'object') return { verdict: 'unknown', reason: 'no-projects', configFile };
     const norm = (p) => String(p).replace(/\\/g, '/');
-    const candidates = new Set();
-    let start = resolve(dir); // the real path only: the session runs in the directory the kernel reports, so a symbolic link is followed (a missing directory keeps its plain path)
+    const candidates = new Set([norm(resolve(dir))]); // the directory as given: a trust key may name a symbolic link's own path
+    let start = resolve(dir); // the walk goes from the real path: the session runs in the directory the kernel reports, so a symbolic link is followed (a missing directory keeps its plain path)
     try { start = realpathSync(dir); } catch { /* no such directory */ }
     for (let current = start; ; current = dirname(current)) {
       candidates.add(norm(current));
@@ -176,7 +185,9 @@ export function checkTrust(dir, env = process.env) {
         if (!gitdir) return { verdict: 'unknown', reason: 'worktree-unresolved', configFile };
         const gitdirAbs = resolve(current, gitdir);
         const common = resolve(gitdirAbs, readRegularFile(join(gitdirAbs, 'commondir')).trim());
-        if (listsWorktree(gitdirAbs, common, gitEntry)) candidates.add(norm(dirname(common)));
+        const listing = worktreeListing(gitdirAbs, common, gitEntry);
+        if (listing === 'unverified') return { verdict: 'unknown', reason: 'worktree-unverified', configFile };
+        if (listing === 'listed') candidates.add(norm(dirname(common)));
       }
       if (dirname(current) === current) break;
     }
