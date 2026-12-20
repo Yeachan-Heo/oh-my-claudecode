@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { decideNextStage, gradeGate, normalizeRouteTable, MAX_VERIFY_COMMANDS } from '../routing.js';
-import type { RouteTable, GateFacts } from '../routing.js';
+import type { RouteTable, GateFacts, GateName } from '../routing.js';
 
 const table: RouteTable = {
   'success:harbor-passed': { stage: 'pr', skill: 'pr' },
@@ -69,6 +69,25 @@ describe('gradeGate — tiered gates', () => {
   it('escalates when mechanical checks fail even with no criterion fired', () => {
     expect(gradeGate('spec-approve', { ...allClear, mechanicalChecksPassed: false })).toEqual({ kind: 'human', criterion: expect.stringContaining('机械验证项') });
     expect(gradeGate('harbor-review', { ...allClear, mechanicalChecksPassed: false })).toEqual({ kind: 'human', criterion: expect.stringContaining('机械验证项') });
+  });
+});
+
+describe('gradeGate — fails closed', () => {
+  it('escalates an unrecognized gate name to human even with every fact clear', () => {
+    // A ledger on disk is parsed without a schema check, so the gate name can be any string.
+    expect(gradeGate('review_approve' as GateName, allClear)).toEqual({ kind: 'human', criterion: expect.stringContaining('未识别') });
+    expect(gradeGate('deploy-prod' as GateName, allClear)).toEqual({ kind: 'human', criterion: expect.stringContaining('未识别') });
+  });
+
+  it('escalates a tiered gate to human when a risk criterion fact is omitted', () => {
+    const omitted = { mechanicalChecksPassed: true } as unknown as GateFacts;
+    expect(gradeGate('spec-approve', omitted)).toEqual({ kind: 'human', criterion: expect.stringContaining('判据') });
+    expect(gradeGate('harbor-review', omitted)).toEqual({ kind: 'human', criterion: expect.stringContaining('判据') });
+  });
+
+  it('escalates a tiered gate to human when mechanical checks are not declared as passed', () => {
+    const omitted = { irreversibleOrExternal: false, precedentSetting: false, valueJudgment: false } as unknown as GateFacts;
+    expect(gradeGate('spec-approve', omitted)).toEqual({ kind: 'human', criterion: expect.stringContaining('机械验证项') });
   });
 });
 
