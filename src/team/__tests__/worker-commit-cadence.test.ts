@@ -588,6 +588,25 @@ describe('user PostToolUse hooks sharing the auto-commit matcher', () => {
 
     expect(postToolUseOf(worktreePath)).toEqual([userGroup]);
   });
+
+  it('drops a legacy auto-commit entry on install and keeps the user hook', async () => {
+    const legacyGroup = {
+      matcher: 'Write|Edit|MultiEdit',
+      hooks: [{ type: 'command', command: "sh -c 'old auto-commit by worker writer at now'" }],
+    };
+    writeFileSync(
+      join(worktreePath, '.claude', 'settings.json'),
+      JSON.stringify({ hooks: { PostToolUse: [userGroup, legacyGroup] } }),
+      'utf-8',
+    );
+
+    await installPostToolUseHook(worktreePath, 'writer');
+
+    const postToolUse = postToolUseOf(worktreePath) as Array<{ hooks: Array<{ command: string }> }>;
+    expect(postToolUse).toHaveLength(2);
+    expect(postToolUse[0]).toEqual(userGroup);
+    expect(postToolUse[1].hooks[0].command).toContain('auto-commit by worker writer');
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -623,6 +642,16 @@ describe('cadence ownership keyed by the normalized worktree path', () => {
     const postToolUse = (readSettings(worktreePath).hooks as Record<string, unknown>)['PostToolUse'] as unknown[];
     expect(postToolUse).toHaveLength(1);
   });
+
+  it('serializes an install and an uninstall that name the same worktree through an alias', async () => {
+    await Promise.all([
+      installCommitCadence(ctx(7, '7:new', worktreePath)),
+      uninstallCommitCadence(ctx(7, '7:new', `${worktreePath}/`)),
+    ]);
+
+    const postToolUse = (readSettings(worktreePath).hooks as Record<string, unknown>)['PostToolUse'] as unknown[];
+    expect(postToolUse).toEqual([]);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -640,7 +669,7 @@ describe('uninstallCommitCadence racing a newer install', () => {
     rmSync(worktreePath, { recursive: true, force: true });
   });
 
-  it('keeps the newer generation hook and ownership when the stale settings read resumes late', async () => {
+  it('keeps the newer generation hook and ownership when the stale uninstall read is still pending', async () => {
     const stale = {
       teamName: 'cadence-race', workerName: 'writer', worktreePath, agentType: 'claude' as const,
       enabled: true, serviceGeneration: 7, attemptId: '7:old',
@@ -656,6 +685,8 @@ describe('uninstallCommitCadence racing a newer install', () => {
 
     const staleUninstall = uninstallCommitCadence(stale, { readFile: gatedReadFile, writeFile: writeFileAsync });
     const newer = installCommitCadence({ ...stale, serviceGeneration: 8, attemptId: '8:new' });
+    // Keep the stale read pending while the newer install is already queued behind it.
+    await new Promise((resolve) => setTimeout(resolve, 20));
     openGate();
     await Promise.all([staleUninstall, newer]);
 
@@ -663,5 +694,45 @@ describe('uninstallCommitCadence racing a newer install', () => {
     expect(postToolUse).toHaveLength(1);
     await expect(installCommitCadence({ ...stale, serviceGeneration: 6, attemptId: '6:older' }))
       .resolves.toEqual({ method: 'none' });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 10. A direct installPostToolUseHook waits behind an uninstall on the same worktree
+// ---------------------------------------------------------------------------
+
+describe('installPostToolUseHook serialized with uninstallCommitCadence', () => {
+  let worktreePath: string;
+
+  beforeEach(() => {
+    worktreePath = mkWorktree();
+  });
+
+  afterEach(() => {
+    rmSync(worktreePath, { recursive: true, force: true });
+  });
+
+  it('does not lose its hook when an uninstall reading the same settings resumes after it', async () => {
+    await installPostToolUseHook(worktreePath, 'writer');
+
+    let openGate!: () => void;
+    const gate = new Promise<void>((open) => { openGate = open; });
+    const gatedReadFile = (async (path: string, options: BufferEncoding) => {
+      await gate;
+      return readFileAsync(path, options);
+    }) as typeof readFileAsync;
+
+    const uninstall = uninstallCommitCadence(
+      { teamName: 'cadence-direct', workerName: 'writer', worktreePath, agentType: 'claude', enabled: true },
+      { readFile: gatedReadFile, writeFile: writeFileAsync },
+    );
+    const install = installPostToolUseHook(worktreePath, 'writer');
+    // Without the queue, the direct install writes its hook while the uninstall is still reading.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    openGate();
+    await Promise.all([uninstall, install]);
+
+    const postToolUse = (readSettings(worktreePath).hooks as Record<string, unknown>)['PostToolUse'] as unknown[];
+    expect(postToolUse).toHaveLength(1);
   });
 });
