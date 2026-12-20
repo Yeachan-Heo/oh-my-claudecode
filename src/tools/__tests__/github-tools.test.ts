@@ -354,8 +354,8 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     await tool.handler({ kind: 'issue', number: 1 });
     expect(callsOf('repo')).toHaveLength(2);
     expect(callsOf('issue')).toEqual([
-      ['issue', 'view', '1', '--repo', 'a/b'],
-      ['issue', 'view', '1', '--repo', 'c/d'],
+      ['issue', 'view', '1', '--repo', 'github.com/a/b'],
+      ['issue', 'view', '1', '--repo', 'github.com/c/d'],
     ]);
     expect(cachedFiles()).toHaveLength(2);
   });
@@ -480,7 +480,7 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     expect(callsOf('issue')).toHaveLength(2);
   });
 
-  it('keeps the resolved enterprise host in gh calls and cache keys', async () => {
+  it('keeps the resolved host in gh calls and cache keys for enterprise and github.com repositories', async () => {
     process.env.FAKE_GH_REPO_HOST = 'ghe.example.com';
     const enterprise = join(root, 'enterprise');
     mkdirSync(enterprise);
@@ -502,7 +502,11 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     process.chdir(github);
     const second = await tool.handler(enterprisePr);
     expect(firstLine(second)).toBe('Fetched live');
-    expect(calls()[5]).toEqual(['api', 'repos/e/r/pulls/2/comments', '--paginate']);
+    expect(calls().slice(3)).toEqual([
+      ['repo', 'view', '--json', 'nameWithOwner,url'],
+      ['pr', 'view', '2', '--repo', 'github.com/e/r', '--comments'],
+      ['api', 'repos/e/r/pulls/2/comments', '--paginate', '--hostname', 'github.com'],
+    ]);
     expect(cachedFiles()).toHaveLength(2);
   });
 

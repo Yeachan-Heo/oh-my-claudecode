@@ -86,8 +86,9 @@ async function resolveRepo(): Promise<string> {
   if (!REPO_PATTERN.test(name) || !/^[\w.-]+$/.test(host)) {
     throw new Error(`gh repo view returned "${String(nameWithOwner)}" at "${String(url)}"`);
   }
-  // A bare owner/name selects github.com in gh --repo, so keep the host of any other repository.
-  const repo = host === 'github.com' ? name : `${host}/${name}`;
+  // gh's default host can differ from the checkout's host (for example with only an Enterprise login in
+  // hosts.yml and a GitHub.com GH_TOKEN), so always keep the resolved host next to owner/name.
+  const repo = `${host}/${name}`;
   resolvedRepos.set(cwd, repo);
   return repo;
 }
