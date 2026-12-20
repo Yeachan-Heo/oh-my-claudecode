@@ -157,6 +157,9 @@ const stripCode = (text) => {
   const kept = [];
   let fence = null;
   let comment = false;
+  let code = 0;
+  let rawTag = null;
+  let rawBlock = false;
   const withoutComments = (line) => {
     let out = '';
     let at = 0;
@@ -168,31 +171,67 @@ const stripCode = (text) => {
         at = end + 3;
         continue;
       }
-      const rest = line.slice(at);
-      const start = rest.indexOf('<!--');
-      const tick = rest.search(/`+/);
-      if (tick >= 0 && (start < 0 || tick < start)) {
-        const run = rest.slice(tick).match(/^`+/)[0];
-        const close = rest.indexOf(run, tick + run.length);
-        const end = close < 0 ? tick + run.length : close + run.length;
-        out += rest.slice(0, end);
-        at += end;
+      if (code) {
+        let close = -1;
+        for (let i = at; i < line.length;) {
+          if (line[i] === '`') {
+            let j = i;
+            while (j < line.length && line[j] === '`') j += 1;
+            if (j - i === code) { close = j; break; }
+            i = j;
+          } else i += 1;
+        }
+        if (close < 0) return out + line.slice(at);
+        out += line.slice(at, close);
+        at = close;
+        code = 0;
         continue;
       }
-      if (start < 0) { out += rest; break; }
-      out += rest.slice(0, start);
-      comment = true;
-      at += start + 4;
+      if (line.startsWith('<!--', at)) {
+        comment = true;
+        at += 4;
+        continue;
+      }
+      if (line[at] === '`') {
+        let slashes = 0;
+        for (let i = at - 1; i >= 0 && line[i] === '\\'; i -= 1) slashes += 1;
+        if (slashes % 2 === 0) {
+          let end = at;
+          while (end < line.length && line[end] === '`') end += 1;
+          code = end - at;
+          out += line.slice(at, end);
+          at = end;
+          continue;
+        }
+      }
+      out += line[at];
+      at += 1;
     }
     return out;
   };
   for (const line of lines) {
+    if (rawTag) {
+      if (new RegExp(`</${rawTag}\\s*>`, 'i').test(line)) rawTag = null;
+      continue;
+    }
+    if (rawBlock) {
+      if (/^[ \t]*$/.test(line)) rawBlock = false;
+      continue;
+    }
     if (fence) {
       const close = line.match(/^ {0,3}(`+|~+) *$/);
       if (close && close[1][0] === fence[0] && close[1].length >= fence.length) fence = null;
       continue;
     }
-    if (!comment) {
+    if (code && /^[ \t]*$/.test(line)) code = 0;
+    if (!comment && !code) {
+      const raw = line.match(/^ {0,3}<(pre|script|style|textarea)(?=[\s/>]|$)/i);
+      if (raw) {
+        rawTag = raw[1].toLowerCase();
+        if (new RegExp(`</${rawTag}\\s*>`, 'i').test(line.slice(raw[0].length))) rawTag = null;
+        continue;
+      }
+      if (/^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?=[\s/>]|$)/i.test(line)) { rawBlock = true; continue; }
       const open = line.match(/^ {0,3}(`{3,}|~{3,})/);
       if (open && (open[1][0] != '`' || !line.slice(open[0].length).includes('`'))) { fence = open[1]; continue; }
     }
@@ -220,9 +259,39 @@ const stripCode = (text) => {
     active.push(line);
     inParagraph = !/^ {0,3}#{1,6}(?:[ \t]|$)/.test(line);
   }
+  const stripInlineCode = (text) => {
+    let out = '';
+    for (let at = 0; at < text.length;) {
+      if (text[at] === '`') {
+        let slashes = 0;
+        for (let i = at - 1; i >= 0 && text[i] === '\\'; i -= 1) slashes += 1;
+        if (slashes % 2 === 0) {
+          let end = at;
+          while (end < text.length && text[end] === '`') end += 1;
+          const len = end - at;
+          let close = -1;
+          for (let i = end; i < text.length;) {
+            if (text[i] === '`') {
+              let j = i;
+              while (j < text.length && text[j] === '`') j += 1;
+              if (j - i === len) { close = j; break; }
+              i = j;
+            } else i += 1;
+          }
+          if (close >= 0) { at = close; continue; }
+          out += text.slice(at, end);
+          at = end;
+          continue;
+        }
+      }
+      out += text[at];
+      at += 1;
+    }
+    return out;
+  };
   return active.join('\n')
     .split(/\n[ \t]*\n/)
-    .map((part) => part.replace(/(`+)[\s\S]*?\1/g, ''))
+    .map(stripInlineCode)
     .join('\n');
 };
 const queue = [{ file: path.resolve(file), depth: 0 }];

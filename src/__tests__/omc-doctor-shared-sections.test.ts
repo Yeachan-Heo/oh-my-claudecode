@@ -681,6 +681,12 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         // An emphasis-wrapped import is still an import candidate hidden from the host scanner.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n\n**@omc.md**\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // Escaped backticks are literal Markdown and do not hide the @token between them.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n\nEscaped ticks: \\` @omc.md \\`.\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // Raw HTML blocks are inactive, so their @tokens do not block repair beside an inactive code example.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '<pre>\n@notes.md\n</pre>\n\nExample: `cat @file.md`.\n');
+        expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
         // An email address is not an import candidate when another paragraph only warns about inline markup.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), 'me@example.com\n\nExample: `cat @notes.md`.\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
