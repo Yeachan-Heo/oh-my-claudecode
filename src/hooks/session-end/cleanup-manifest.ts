@@ -215,7 +215,8 @@ export function prepareCoreManifest(directory: string, sessionId: string, payloa
         }
         const next = { ...existing, producers: { ...existing.producers, core: { state: 'prepared' as const, intentKey: digest(durablePayload), payloadDigest: digest(durablePayload) } }, actions: { ...existing.actions }, revision: existing.revision + 1, updatedAt: nowIso() };
         for (const [name, klass] of missing) next.actions[name] = newAction(name, klass, durablePayload);
-        for (const [name, action] of Object.entries(next.actions)) if (name !== 'wiki-capture') action.payload = durablePayload;
+        // A wiki-first manifest seeded these actions with an empty payload, so their key must follow the merged payload and session.
+        for (const [name, action] of Object.entries(next.actions)) if (name !== 'wiki-capture') { action.payload = durablePayload; action.idempotencyKey = digest([name, sessionId, durablePayload]); }
         atomicWriteJsonSync(jobPath, next); const reread = readPath(jobPath); if (!reread || reread.revision !== next.revision) throw new Error('session-end-manifest-reread-mismatch'); return reread;
       }
       const now = nowIso(); const actions = Object.fromEntries(ACTIONS.map(([name, klass]) => [name, newAction(name, klass, durablePayload)])) as SessionEndJobV1['actions'];
