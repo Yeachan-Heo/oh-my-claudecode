@@ -415,6 +415,9 @@ const currentBranchName = (cwd, env, opts) => {
   return r.code === 0 && r.out ? r.out : null;
 };
 const isLeaderSyncMergeSubject = (subject, leader) => Boolean(leader) && [`merge ${leader}:`, `merge refs/heads/${leader}:`, `merge origin/${leader}:`, `merge remotes/origin/${leader}:`].some((prefix) => subject.startsWith(prefix));
+// A leader import is a merge whose imported parent is the leader state at integration (the tip before the leader moved to
+// mergeSha, or any earlier leader commit) and whose tree adds nothing to that parent: a worker that edits before
+// finalizing a `--no-commit` merge still contributes.
 const isLeaderImportMerge = (sha, mergeSha, leader, cwd, env, opts) => {
   if (!leader || !SHA_RE.test(sha)) return false;
   const r = git(['reflog', 'show', '--format=%H', `refs/heads/${leader}`], cwd, env, opts);
@@ -424,8 +427,9 @@ const isLeaderImportMerge = (sha, mergeSha, leader, cwd, env, opts) => {
   if (idx < 0 || idx + 1 >= shas.length) return false;
   const parents = git(['rev-list', '--parents', '-n', '1', sha], cwd, env, opts);
   if (parents.code !== 0) return false;
-  const parts = parents.out.split(/\s+/).filter(Boolean);
-  return parts[2] === shas[idx + 1];
+  const imported = parents.out.split(/\s+/).filter(Boolean)[2];
+  if (!imported || !isAncestor(imported, shas[idx + 1], cwd, env, opts)) return false;
+  return git(['diff', '--quiet', '--no-relative', '--ignore-submodules=none', imported, sha], cwd, env, opts).code === 0;
 };
 // A worker merge is recorded as `merge <ref>:` or, for `git merge --no-commit` followed by a separate `git commit`, as
 // `commit (merge):`; both are excluded when they only bring the leader state in (a fast-forward, a sync by name, or an
@@ -433,12 +437,18 @@ const isLeaderImportMerge = (sha, mergeSha, leader, cwd, env, opts) => {
 const isWorkerMergeReflogEntry = (sha, subject, leader, mergeSha, cwd, env, opts) => /^(merge |commit \(merge\):)/.test(subject) && !/Fast-forward|Already up to date/i.test(subject) && !isLeaderSyncMergeSubject(subject, leader) && !isLeaderImportMerge(sha, mergeSha, leader, cwd, env, opts);
 const isDirectWorkerReflogEntry = (sha, subject, leader, mergeSha, cwd, env, opts) => /^(commit( \(amend\))?|cherry-pick|revert):/.test(subject) || isWorkerMergeReflogEntry(sha, subject, leader, mergeSha, cwd, env, opts);
 // `rebase (finish)` re-points the branch at a rewritten tip and refers back to the pre-rebase tip, which is another
-// `rebase (finish)` after consecutive rebases: follow the chain to the entry that created the rewritten commits.
+// `rebase (finish)` after consecutive rebases: follow the chain to the entry that created the rewritten commits. A
+// `reset:` before the rewrite keeps the target commit's own provenance (only the commits above it were discarded).
 const isWorkerReflogEntry = (entries, index, leader, mergeSha, cwd, env, opts) => {
   const entry = entries[index];
   if (!entry) return false;
   if (isDirectWorkerReflogEntry(entry.sha, entry.subject, leader, mergeSha, cwd, env, opts)) return true;
-  return /^rebase \(finish\)/.test(entry.subject) && isWorkerReflogEntry(entries, index + 1, leader, mergeSha, cwd, env, opts);
+  if (/^rebase \(finish\)/.test(entry.subject)) return isWorkerReflogEntry(entries, index + 1, leader, mergeSha, cwd, env, opts);
+  if (/^reset: /.test(entry.subject)) {
+    const target = entries.findIndex((e, i) => i > index && e.sha === entry.sha);
+    return target > index && isWorkerReflogEntry(entries, target, leader, mergeSha, cwd, env, opts);
+  }
+  return false;
 };
 const boundaryIncludesWorkerCommits = (boundary, branch, wtBase, cwd, env, opts) => {
   const entries = branchReflogEntries(branch, cwd, env, opts);
@@ -491,7 +501,9 @@ const gitPart = (team, worker, cwd, status, env, opts, startSha) => {
           ? boundary
           : (workerCommits && rebaseTargetBase(branch, wtBase, branchTip, cwd, env, opts)) || wtBase;
       } else if (isAncestor(wtBase, boundary, cwd, env, opts)) {
-        baseSha = boundaryIncludesWorkerCommits(boundary, branch, wtBase, cwd, env, opts) ? wtBase : boundary;
+        baseSha = boundaryIncludesWorkerCommits(boundary, branch, wtBase, cwd, env, opts)
+          ? rebaseTargetBase(branch, wtBase, branchTip, cwd, env, opts) || wtBase
+          : boundary;
       } else if (isAncestor(boundary, wtBase, cwd, env, opts)) baseSha = wtBase;
       else baseSha = boundary;
     } else baseSha = wtBase;
