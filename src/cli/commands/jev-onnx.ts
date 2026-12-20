@@ -269,7 +269,9 @@ export async function jevOnnxServeCommand(options: JevOnnxServeOptions): Promise
   }
   const address = server.address();
   const port = typeof address === 'object' && address !== null ? address.port : options.port;
-  io.out(`serving ${models.join(', ')} at http://${options.host}:${port}${JEV_PATH} (Ctrl+C to stop)`);
+  // An IPv6 literal goes in brackets in a URL: http://[::1]:port.
+  const host = options.host.includes(':') ? `[${options.host}]` : options.host;
+  io.out(`serving ${models.join(', ')} at http://${host}:${port}${JEV_PATH} (Ctrl+C to stop)`);
   return new Promise<number>((resolve) => {
     const stop = (): void => {
       server.close();
