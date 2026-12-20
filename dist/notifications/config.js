@@ -418,6 +418,8 @@ const SESSION_EVENTS = new Set([
     // A scheduled script's output is the reason the job exists; never dropped by verbosity.
     "cron-output",
 ]);
+/** Compaction events: switched on by isCompactionEventSwitchedOn, never by a verbosity level */
+const COMPACTION_EVENTS = new Set(["compact-start"]);
 /**
  * Get the effective verbosity level.
  *
@@ -458,9 +460,12 @@ export function getTmuxTailLines(config) {
  * - minimal: session-start, session-end, session-idle
  * - session: same as minimal (tmux tail handled separately)
  * - agent:   session events + agent-call
- * - verbose: all events
+ * - verbose: all events except compaction events
+ * - compaction events at every level: only when isCompactionEventSwitchedOn is true
  */
 export function isEventAllowedByVerbosity(verbosity, event) {
+    if (COMPACTION_EVENTS.has(event))
+        return false;
     switch (verbosity) {
         case "verbose":
             return true;
@@ -472,6 +477,16 @@ export function isEventAllowedByVerbosity(verbosity, event) {
         default:
             return SESSION_EVENTS.has(event);
     }
+}
+/**
+ * Whether a compaction notice is switched on: OMC_NOTIFY_COMPACTION=1, or events.<event>.enabled in the
+ * notification config. Off by default. Hooks call this before they spawn the notification child, so with
+ * the switch off nothing is spawned.
+ */
+export function isCompactionEventSwitchedOn(config, event) {
+    if (!COMPACTION_EVENTS.has(event) || !config?.enabled)
+        return false;
+    return process.env.OMC_NOTIFY_COMPACTION === "1" || config.events?.[event]?.enabled === true;
 }
 /**
  * Check if tmux tail content should be included at the given verbosity level.
