@@ -746,11 +746,11 @@ function sedPathOperands(args) {
 // A Bash command that writes to the supervision or to a .git component: a write command (or sed -i) with a protected path among the arguments, or a redirect (>, >>) with a protected target.
 // A heuristic like the parser above: interpreters (python -c, node -e), scripts and variables are not seen.
 function bashWritesSupervision(command, config = guardConfig()) {
-  const text = String(command).replace(/"[^"]*"|'[^']*'/g, (q, start, whole) => (q.length === 2 ? (standaloneEmptyQuote(start, start + q.length, whole) ? EMPTY_QUOTE : '') : keepWord(q))).replace(/["'\\]/g, ''); // the same word boundaries as the kill parser above: a quoted write target keeps its name whole (tee '/home/u/.claude/settings local.json')
+  const text = String(command).replace(/"[^"]*"|'[^']*'/g, (q, start, whole) => (q.length === 2 ? (standaloneEmptyQuote(start, start + q.length, whole) ? EMPTY_QUOTE : '') : keepWord(q))).replace(/\\[ \t]/g, GLUE).replace(/["'\\]/g, ''); // the same word boundaries as the kill parser above: a quoted write target keeps its name whole (tee '/home/u/.claude/settings local.json')
   const segments = text.split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   const isProtected = (x) => writesSupervision(x) || inExtraPaths(x, config);
   for (const segment of segments) {
-    const t = segment.trim().split(/\s+/).filter(Boolean);
+    const t = segment.trim().split(/\s+/).filter(Boolean).map((word) => word.split(EMPTY_QUOTE).join('').split(GLUE).join(' '));
     if (!t.length) continue;
     const name = base(t[0]);
     const args = t.slice(1);

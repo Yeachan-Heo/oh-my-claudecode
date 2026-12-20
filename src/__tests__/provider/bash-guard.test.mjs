@@ -482,6 +482,29 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(deniedRun(sp(`cp ${source} ${settings.replace('.claude', ".cla''ude")}`)), 'an empty quote inside the protected path keeps the path').toBe(true);
     expect(sp(`cp ${source} ${target}`).stdout).toBe('');
   });
+  it('(22e-extra-path-error) an extraProtectedPaths entry that cannot be canonicalized denies a permitted Write fail-closed', () => {
+    const work = join(tmp.dir, 'work-extra-error');
+    const extra = join(tmp.dir, 'extra-protected-error');
+    const allowedWrite = join(work, 'allowed.txt');
+    mkdirSync(work, { recursive: true });
+    mkdirSync(extra, { recursive: true });
+    const env = { ...ENV, HOME: tmp.home, OMC_TEAM_WORKTREE_PATH: work, OMC_PROVIDER_GUARD: js({ extraProtectedPaths: [extra] }) };
+    for (const code of ['EACCES', 'EIO']) {
+      const script = `const fs = require('node:fs'); const real = fs.lstatSync; fs.lstatSync = (p, ...r) => { if (String(p) === ${JSON.stringify(extra)}) { const e = new Error(${JSON.stringify(code)}); e.code = ${JSON.stringify(code)}; throw e; } return real(p, ...r); };\nconst guard = require(${JSON.stringify(GUARD)});\nconst out = guard.guardResponse({ tool_name: 'Write', tool_input: { file_path: ${JSON.stringify(allowedWrite)} } }, ${JSON.stringify(env)});\nprocess.stdout.write(JSON.stringify(out));`;
+      const r = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: tmp.home } });
+      expect(r.status, `${code}: ${r.stderr}`).toBe(0);
+      const answer = JSON.parse(r.stdout);
+      expect(denied(answer), `${code} on an extra protected path denies`).toBe(true);
+      expect(reasonOf(answer)).toMatch(/write to the supervision configuration/);
+    }
+    const loop = join(tmp.dir, 'extra-loop');
+    mkdirSync(loop, { recursive: true });
+    symlinkSync(join(loop, 'self'), join(loop, 'self'));
+    const loopEnv = { ...ENV, HOME: tmp.home, OMC_TEAM_WORKTREE_PATH: work, OMC_PROVIDER_GUARD: js({ extraProtectedPaths: [join(loop, 'self')] }) };
+    const r = run({ tool_name: 'Write', tool_input: { file_path: allowedWrite } }, loopEnv);
+    expect(deniedRun(r), 'a symlink loop in an extra protected path denies').toBe(true);
+    expect(JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason).toMatch(/write to the supervision configuration/);
+  });
   it('(22e-forbidden-lexical) a new file under a symlinked .claude or .omc directory is refused by the lexical components', () => {
     const wt = join(tmp.dir, 'wt-forbidden-lexical');
     mkdirSync(join(wt, 'ordinary'), { recursive: true });
@@ -535,6 +558,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(deniedRun(sp(`sed -i --expr=s/false/true/ ${settings}`)), 'an abbreviated long expression keeps the protected target').toBe(true);
     expect(deniedRun(sp(`sed -i ${settings} -e 's/false/true/'`)), 'a target before the script option is still a path operand').toBe(true);
     expect(deniedRun(sp(`sed -i -e 's/false/true/' -e '' ${settings}`)), 'an empty quoted expression keeps the target operand').toBe(true);
+    expect(deniedRun(sp(`sed -i -e 's/false/true/' -e \\  ${settings}`)), 'an escaped-whitespace expression keeps the target operand').toBe(true);
     expect(deniedRun(sp(`sed -i -f ${settings} ${target}`)), 'a protected -f script file is still refused').toBe(true);
     expect(deniedRun(sp(`sed -i --file=${settings} ${target}`)), 'a protected --file script file is still refused').toBe(true);
   });
