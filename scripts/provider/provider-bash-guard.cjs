@@ -462,7 +462,7 @@ function commandSubEnd(source, open) {
       }
       continue;
     }
-    if (d === '\\') { if (source[j + 1] !== '\n') inWord = true; j++; word = ''; continue; }
+    if (d === '\\') { if (source[j + 1] !== '\n') { inWord = true; word = ''; } j++; continue; } // a continuation joins the halves of a word (ca<newline>se is case)
     if (/[A-Za-z0-9_]/.test(d)) { word += d; inWord = true; continue; }
     if (d === ' ' || d === '\t' || d === '\r') { flushWord(); inWord = false; continue; }
     // a word is a reserved word only when it ends at a blank, a newline or an operator: the prefix of `esac-ignored` is no keyword, so a word that continues is dropped
@@ -999,7 +999,7 @@ function shellHeredocBodies(command) {
   const source = String(command);
   const bodies = [];
   const readsScript = (list) => {
-    const words = withoutRedirects(String(list).split(/[\n;&|]/).pop().trim().split(/\s+/).filter(Boolean));
+    const words = withoutRedirects(String(list).split(/[\n;&|]/).pop().trim().split(/\s+/).filter(Boolean)).map((w) => w.replace(/["'\\]/g, ''));
     return { words, shell: SHELLS.has(programWord(words)) && !words.some((w) => /^-[A-Za-z]*c[A-Za-z]*$/.test(w)) };
   };
   // the receiver is the command of the statement, before the operator or, when the redirect leads the statement (<<'EOF' bash), behind its delimiter word
@@ -1007,16 +1007,27 @@ function shellHeredocBodies(command) {
     const head = readsScript(before);
     return programWord(head.words) ? head.shell : readsScript(after).shell;
   };
+  const commented = (index) => {
+    const lineStart = source.lastIndexOf('\n', index - 1) + 1;
+    for (let k = lineStart; k < index; k++) if (source[k] === '#' && (k === lineStart || /[ \t;&|()]/.test(source[k - 1]))) return true; // the # starts a word: the rest of the line is a comment
+    return false;
+  };
   for (let i = 0; i < source.length; i++) {
-    if (source[i] !== '<' || source[i + 1] !== '<') continue;
+    if (source[i] !== '<' || source[i + 1] !== '<' || commented(i)) continue;
     if (source[i + 2] === '<') { // a here-string is literal text: its word (quoted or bare) is the script the shell reads
       let j = i + 3;
       while (source[j] === ' ' || source[j] === '\t') j++;
+      // the operand is the concatenation of its quoted spans and bare characters (<<<'a''b' is the word ab)
       let word = '';
-      const quote = source[j];
-      if (quote === "'") { let k = j + 1; while (k < source.length && source[k] !== "'") { word += source[k]; k++; } j = k; }
-      else if (quote === '"') { let k = j + 1; while (k < source.length) { if (source[k] === '\\' && k + 1 < source.length) { word += source[k + 1]; k += 2; continue; } if (source[k] === '"') break; word += source[k]; k++; } j = k; }
-      else { let k = j; while (k < source.length && !/[ \t\n;&|<>()]/.test(source[k])) { word += source[k]; k++; } j = k; }
+      for (let k = j; k < source.length; k++) {
+        const ch = source[k];
+        if (ch === "'") { k++; while (k < source.length && source[k] !== "'") { word += source[k]; k++; } continue; }
+        if (ch === '"') { k++; while (k < source.length && source[k] !== '"') { if (source[k] === '\\' && k + 1 < source.length) { word += source[k + 1]; k += 2; continue; } word += source[k]; k++; } continue; }
+        if (ch === '\\' && k + 1 < source.length) { word += source[k + 1]; k++; continue; }
+        if (/[ \t\n;&|<>()]/.test(ch)) { j = k; break; }
+        word += ch;
+        j = k + 1;
+      }
       if (word && receives(source.slice(0, i), source.slice(j))) bodies.push(word);
       i = j;
       continue;

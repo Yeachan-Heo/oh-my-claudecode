@@ -1045,6 +1045,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       "bash -c '< /dev/null; echo changed > .git/config'", "bash <<<'echo start; cp src .git/config'", 'eval -- \'bash -c "echo changed > .git/config"\'',
       "find . -maxdepth 0 -exec bash -c 'bash -c \"echo changed > .git/config\"' \\;", "find . -maxdepth 0 -exec bash -c 'bash -c \"claude -p x\"' \\;",
       "command -p bash -c 'echo changed > .git/config'", "bash -c -o pipefail 'echo changed > .git/config'", "<<'EOF' bash\ncp src .git/config\nEOF",
+      "'bash' <<'EOF'\ncp src .git/config\nEOF", "bash <<<'echo start; ''cp src .git/config;'", "# <<'EOF'\nbash <<'EOF'\ncp src .git/config\nEOF",
+      "echo \"$(ca\\\nse x in x) cp src .git/config;; esac)\"",
     ])).toEqual([]);
     expect(passedOf([
       'ls 2>/dev/null', 'ls 2>&1', 'git status 2>&1', 'git status >&2', 'echo hi >&2', 'npm test >&/tmp/out.log', 'cat < /dev/null', '2>/dev/null ls', 'exec 2>/dev/null git status',
@@ -1056,6 +1058,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       "cat <<'EOF'\ncp src .git/config\nEOF", "git commit -F - <<'EOF'\nmessage\nEOF", "bash -c 'ls' 2>/dev/null", 'echo "$(echo ${x:-$(echo hi)})"', "cat <<-'EOF'\n\thi\n\tEOF", 'case x in x) ls;; esac',
       'eval echo hi', "bash <<< 'echo hi'", "bash -c '< /dev/null; ls'", 'find . -maxdepth 0 -exec echo hi \\;',
       'command -p ls', "bash -c -o pipefail 'ls'", "<<'EOF' cat\nhi\nEOF",
+      "'bash' -c 'ls'", '# comment\nls',
     ])).toEqual([]);
   });
 });
