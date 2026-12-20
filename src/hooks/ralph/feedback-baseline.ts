@@ -191,7 +191,7 @@ function exitCodeFailure(command: string, entry: CommandBaseline): string | null
 function unfinishedMarkers(command: string, entry: CommandBaseline): string[] {
   return [
     ...(entry.timedOut ? [`${command}: <command timed out>`] : []),
-    ...(entry.unrunnable ? [`${command}: <command became unrunnable>`] : []),
+    ...(entry.unrunnable ? [`${command}: <command cannot run>`] : []),
   ];
 }
 
