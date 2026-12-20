@@ -50,6 +50,7 @@ import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
 import { acpCommand, reportAcpError } from './commands/acp.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
+import { doctorProvidersCommand } from './commands/doctor-providers.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
@@ -1505,6 +1506,7 @@ const doctorCmd = program
 Examples:
   $ omc doctor conflicts                        Check for plugin conflicts
   $ omc doctor team-routing                     Probe /team role-routing provider CLIs
+  $ omc doctor providers                        Show the health of every provider: login, model, cost, version
   $ omc doctor jev                              Check the Jev key, endpoint and model
   $ omc doctor binary                           Check Ghidra, the JDK and pyghidra for the binary tools
   $ omc doctor --team-routing                   Same as above (flag form)
@@ -1519,6 +1521,19 @@ Examples:
     }
     // Without --team-routing, show help text for the parent command.
     doctorCmd.help();
+  });
+
+doctorCmd
+  .command('providers')
+  .description('Show one table of provider health (CLI login, version floor, model, cost) and the fixes, in order')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor providers                        Show the provider health table
+  $ omc doctor providers --json                 Output the table and the fixes as JSON`)
+  .action(async (_options, command) => {
+    const exitCode = await doctorProvidersCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
   });
 
 doctorCmd
