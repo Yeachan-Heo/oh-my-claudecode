@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { spawnSync } from 'child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { mkdir, writeFile } from 'fs/promises';
-import { tmpdir } from 'os';
+import { homedir, tmpdir } from 'os';
 import { join } from 'path';
 import process from 'process';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
@@ -11,6 +11,7 @@ import {
   PROVIDER_BINARIES,
   buildProviderArgs,
   buildProviderEnv,
+  extractOpenhandsAnswer,
   resolveCopilotModel,
   shouldPipePromptViaStdin,
 } from './lib/provider-args.mjs';
@@ -58,13 +59,19 @@ function parseTimeoutMs(provider, envVarName, defaultMs) {
 
 const ANTIGRAVITY_TIMEOUT_MS = parseTimeoutMs('antigravity', 'OMC_ANTIGRAVITY_TIMEOUT_MS', TIMEOUT_DEFAULT_MS);
 const MUSE_TIMEOUT_MS = parseTimeoutMs('muse', 'OMC_MUSE_TIMEOUT_MS', TIMEOUT_DEFAULT_MS);
+// The three CLIs that can block on a missing answer are bounded the same way: SIGKILL after the limit.
+const BOUNDED_TIMEOUT_MS = {
+  opencode: parseTimeoutMs('opencode', 'OMC_OPENCODE_TIMEOUT_MS', TIMEOUT_DEFAULT_MS),
+  blackbox: parseTimeoutMs('blackbox', 'OMC_BLACKBOX_TIMEOUT_MS', TIMEOUT_DEFAULT_MS),
+  openhands: parseTimeoutMs('openhands', 'OMC_OPENHANDS_TIMEOUT_MS', TIMEOUT_DEFAULT_MS),
+};
 
 const ASK_ORIGINAL_TASK_ENV = 'OMC_ASK_ORIGINAL_TASK';
 const ASK_ORIGINAL_TASK_ENV_ALIAS = 'OMX_ASK_ORIGINAL_TASK';
 
 function usage() {
-  console.error('Usage: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot> "<prompt>"');
-  console.error('Legacy direct usage: node scripts/run-provider-advisor.js <claude|codex|gemini|antigravity|grok|cursor|muse|copilot> <prompt...>');
+  console.error('Usage: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot|opencode|blackbox|openhands> "<prompt>"');
+  console.error('Legacy direct usage: node scripts/run-provider-advisor.js <claude|codex|gemini|antigravity|grok|cursor|muse|copilot|opencode|blackbox|openhands> <prompt...>');
   console.error('                 or: node scripts/run-provider-advisor.js claude --print "<prompt>"');
   console.error('                 or: node scripts/run-provider-advisor.js gemini --prompt "<prompt>"');
 }
@@ -115,6 +122,19 @@ function parseArgs(argv) {
 function guardProviderPlatform(provider) {
   // No platform-specific blocks; all providers are supported.
   // The Windows spawn path uses shell: false for antigravity to pass the prompt safely.
+}
+
+// blackbox hangs without a terminal (Hermes docs: blackbox.md:155), so it runs under script(1):
+// BSD script on macOS, util-linux script on Linux. Windows has no such wrapper here.
+function shellQuote(value) {
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
+function runUnderTerminal(binary, args) {
+  if (process.platform === 'darwin') {
+    return { command: 'script', args: ['-q', '/dev/null', binary, ...args] };
+  }
+  return { command: 'script', args: ['-qfec', [binary, ...args].map(shellQuote).join(' '), '/dev/null'] };
 }
 
 function ensureBinary(provider, binary) {
@@ -250,7 +270,16 @@ async function main() {
   }
 
   guardProviderPlatform(provider);
+  if (provider === 'blackbox' && process.platform === 'win32') {
+    console.error('[ask-blackbox] blackbox needs a terminal wrapper (script), which Windows does not provide here; run omc ask blackbox on Linux or macOS.');
+    process.exit(1);
+  }
   ensureBinary(provider, binary);
+  // openhands waits for input when no model is configured, so refuse before starting it.
+  if (provider === 'openhands' && !process.env.LLM_MODEL && !existsSync(join(homedir(), '.openhands', 'settings.json'))) {
+    console.error('[ask-openhands] openhands needs LLM_MODEL (with LLM_API_KEY) or ~/.openhands/settings.json; without one it waits for input.');
+    process.exit(1);
+  }
 
   const pipePromptViaStdin = shouldPipePromptViaStdin(provider, prompt);
   // Antigravity on Windows: spawn without a shell to avoid cmd.exe prompt parsing.
@@ -271,8 +300,12 @@ async function main() {
       }
     }
     const model = provider === 'copilot' ? resolveCopilotModel() : undefined;
-    const providerArgs = buildProviderArgs(provider, prompt, { pipePromptViaStdin, promptFile, readOnly, model });
-    run = spawnSync(binary, providerArgs, {
+    const overrideWithEnvs = provider === 'openhands' && Boolean(process.env.LLM_MODEL);
+    const providerArgs = buildProviderArgs(provider, prompt, { pipePromptViaStdin, promptFile, readOnly, model, overrideWithEnvs });
+    const target = provider === 'blackbox'
+      ? runUnderTerminal(binary, providerArgs)
+      : { command: binary, args: providerArgs };
+    run = spawnSync(target.command, target.args, {
       encoding: 'utf8',
       maxBuffer: 10 * 1024 * 1024,
       env: buildProviderEnv(provider),
@@ -284,6 +317,7 @@ async function main() {
       // Muse `exec` can also hang indefinitely; apply the same timeout bound.
       ...(provider === 'antigravity' ? { timeout: ANTIGRAVITY_TIMEOUT_MS, killSignal: TIMEOUT_KILL_SIGNAL } : {}),
       ...(provider === 'muse' ? { timeout: MUSE_TIMEOUT_MS, killSignal: TIMEOUT_KILL_SIGNAL } : {}),
+      ...(BOUNDED_TIMEOUT_MS[provider] ? { timeout: BOUNDED_TIMEOUT_MS[provider], killSignal: TIMEOUT_KILL_SIGNAL } : {}),
       ...(pipePromptViaStdin ? { input: prompt } : { stdio: ['ignore', 'pipe', 'pipe'] }),
     });
   } finally {
@@ -294,7 +328,9 @@ async function main() {
 
   const stdout = run.stdout || '';
   const stderr = run.stderr || '';
-  const rawOutput = [stdout, stderr].filter(Boolean).join(stdout && stderr ? '\n\n' : '');
+  // openhands answers in a JSON event stream; the answer is its FinishAction message when there is one.
+  const openhandsAnswer = provider === 'openhands' ? extractOpenhandsAnswer(stdout) : undefined;
+  const rawOutput = openhandsAnswer ?? [stdout, stderr].filter(Boolean).join(stdout && stderr ? '\n\n' : '');
   let exitCode = typeof run.status === 'number' ? run.status : 1;
 
   // Antigravity (#76): the headless non-TTY bug surfaces two ways — a clean
@@ -321,6 +357,11 @@ async function main() {
   // and the artifact is written even after timeout.
   if (provider === 'muse' && (run.error?.code === 'ETIMEDOUT' || run.signal === TIMEOUT_KILL_SIGNAL)) {
     console.error(`[ask-muse] muse timed out after ${MUSE_TIMEOUT_MS}ms with no completed response.`);
+    exitCode = exitCode === 0 ? 1 : exitCode;
+  }
+
+  if (BOUNDED_TIMEOUT_MS[provider] && (run.error?.code === 'ETIMEDOUT' || run.signal === TIMEOUT_KILL_SIGNAL)) {
+    console.error(`[ask-${provider}] ${provider} timed out after ${BOUNDED_TIMEOUT_MS[provider]}ms with no completed response.`);
     exitCode = exitCode === 0 ? 1 : exitCode;
   }
 

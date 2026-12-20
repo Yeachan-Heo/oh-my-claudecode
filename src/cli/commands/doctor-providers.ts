@@ -19,11 +19,11 @@ import { probeCli, probeTeamCli, type CliProbeResult } from '../../team/cli-dete
 import { getCliBinaryName, getContract, resolveDefaultWorkerModel } from '../../team/model-contract.js';
 import { parseJsonc } from '../../utils/jsonc.js';
 import {
-  TEAM_ROLE_PROVIDERS,
   type PluginConfig,
   type TeamRoleAssignmentSpec,
   type TeamRoleProvider,
 } from '../../shared/types.js';
+import { BUILTIN_AGENT_TYPES } from '../../team/providers.js';
 
 export type ProviderStatus = 'ok' | 'missing' | 'below_floor';
 
@@ -282,7 +282,7 @@ export async function doctorProvidersCommand(options: { json?: boolean }): Promi
     return 1;
   }
 
-  const cli = TEAM_ROLE_PROVIDERS.map((provider) => cliRow(provider, cfg));
+  const cli = BUILTIN_AGENT_TYPES.map((provider) => cliRow(provider, cfg));
   const copilot = copilotRow();
   const jev = jevRow();
   const rows = [

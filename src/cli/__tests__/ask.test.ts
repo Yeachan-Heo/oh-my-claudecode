@@ -6,7 +6,12 @@ import { tmpdir } from 'os';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { ASK_READ_ONLY_ROLES, parseAskArgs, resolveAskAdvisorScriptPath } from '../ask.js';
-import { PROVIDER_BINARIES, buildProviderArgs } from '../../../scripts/lib/provider-args.mjs';
+import {
+  PROVIDER_BINARIES,
+  buildProviderArgs,
+  buildProviderEnv,
+  extractOpenhandsAnswer,
+} from '../../../scripts/lib/provider-args.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, '..', '..', '..');
@@ -2012,7 +2017,235 @@ describe('scripts/lib/provider-args.mjs', () => {
       cursor: 'cursor-agent',
       muse: 'muse',
       copilot: 'copilot',
+      opencode: 'opencode',
+      blackbox: 'blackbox',
+      openhands: 'openhands',
     });
+  });
+
+  it('builds the run, prompt and headless arguments of opencode, blackbox and openhands', () => {
+    expect(buildProviderArgs('opencode', 'p')).toEqual(['run', 'p']);
+    expect(buildProviderArgs('opencode', '---\nrole')).toEqual(['run', '--', '---\nrole']);
+    expect(buildProviderArgs('blackbox', 'p')).toEqual(['--yolo', '--prompt', 'p']);
+    expect(buildProviderArgs('openhands', 'p')).toEqual([
+      '--headless', '--json', '--exit-without-confirmation', '-t', 'p',
+    ]);
+    expect(buildProviderArgs('openhands', 'p', { overrideWithEnvs: true })).toEqual([
+      '--headless', '--json', '--exit-without-confirmation', '--override-with-envs', '-t', 'p',
+    ]);
+  });
+
+  it('takes the openhands answer from the FinishAction event and ignores banner and non-JSON lines', () => {
+    const stream = [
+      '+------+',
+      '{"kind":"ActionEvent","action":{"kind":"TerminalAction","command":"ls"}}',
+      '{"kind":"ActionEvent","action":{"kind":"FinishAction","message":"GOTOWE-42"}}',
+      'Goodbye!',
+    ].join('\n');
+    expect(extractOpenhandsAnswer(stream)).toBe('GOTOWE-42');
+    expect(extractOpenhandsAnswer('banner only\nGoodbye!')).toBeUndefined();
+  });
+
+  it('sets OPENHANDS_SUPPRESS_BANNER only for openhands', () => {
+    expect(buildProviderEnv('openhands', { A: '1' })).toEqual({ A: '1', OPENHANDS_SUPPRESS_BANNER: '1' });
+    expect(buildProviderEnv('opencode', { A: '1' })).toEqual({ A: '1' });
+  });
+});
+
+describe('omc ask opencode, blackbox and openhands', () => {
+  function writeFakeBinary(dir: string, name: string, body: string[]): string {
+    const binDir = join(dir, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const binPath = join(binDir, name);
+    writeFileSync(
+      binPath,
+      ['#!/bin/sh', 'if [ "$1" = "--version" ]; then echo "fake"; exit 0; fi', ...body, ''].join('\n'),
+      'utf8',
+    );
+    chmodSync(binPath, 0o755);
+    return binDir;
+  }
+
+  function providerEnv(wd: string, binDir: string, overrides: Record<string, string> = {}): Record<string, string> {
+    return {
+      OMC_ASK_ADVISOR_SCRIPT: ADVISOR_SCRIPT,
+      PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
+      OMC_STATE_DIR: join(wd, 'state'),
+      TMPDIR: wd,
+      HOME: wd,
+      LLM_MODEL: '',
+      ...overrides,
+    };
+  }
+
+  it('accepts the three providers as omc ask providers', () => {
+    expect(parseAskArgs(['opencode', 'ping'])).toEqual({ provider: 'opencode', prompt: 'ping' });
+    expect(parseAskArgs(['blackbox', 'ping'])).toEqual({ provider: 'blackbox', prompt: 'ping' });
+    expect(parseAskArgs(['openhands', 'ping'])).toEqual({ provider: 'openhands', prompt: 'ping' });
+  });
+
+  it('runs opencode with run and the prompt, and keeps its output in the artifact', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-opencode-'));
+    try {
+      const binDir = writeFakeBinary(wd, 'opencode', ['echo "run $*"']);
+      const result = runCli(['ask', 'opencode', 'napisz test'], wd, providerEnv(wd, binDir));
+
+      expect(result.status, result.stderr).toBe(0);
+      const artifactPath = result.stdout.trim().split('\n').pop() ?? '';
+      expect(artifactPath).toMatch(/opencode-napisz-test-.*\.md$/);
+      expect(readFileSync(artifactPath, 'utf8')).toContain('run napisz test');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('ends the options before a role prompt that starts with --- on opencode', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-opencode-role-'));
+    try {
+      const argvPath = join(wd, 'argv.txt');
+      const binDir = writeFakeBinary(wd, 'opencode', [`printf '%s\\n' "$@" > "${argvPath}"`, 'echo OPENCODE_OK']);
+      // critic is a read-only role; opencode has no read-only mode here, so the role needs --allow-write.
+      const result = runCli(
+        ['ask', 'opencode', '--agent-prompt', 'critic', '--allow-write', 'ocen plan'],
+        wd,
+        providerEnv(wd, binDir),
+      );
+
+      expect(result.status, result.stderr).toBe(0);
+      const argv = readFileSync(argvPath, 'utf8').split('\n').filter(Boolean);
+      expect(argv[0]).toBe('run');
+      expect(argv[1]).toBe('--');
+      expect(argv[2].startsWith('---')).toBe(true);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a read-only role on opencode without --allow-write', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-opencode-ro-'));
+    try {
+      const argvPath = join(wd, 'argv.txt');
+      const binDir = writeFakeBinary(wd, 'opencode', [`printf '%s\\n' "$@" > "${argvPath}"`]);
+      const result = runCli(['ask', 'opencode', '--agent-prompt', 'critic', 'ocen plan'], wd, providerEnv(wd, binDir));
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('--read-only is not supported for opencode');
+      expect(existsSync(argvPath)).toBe(false);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('passes --override-with-envs and reads the answer from the FinishAction event when LLM_MODEL is set', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-'));
+    try {
+      const argvPath = join(wd, 'argv.txt');
+      const binDir = writeFakeBinary(wd, 'openhands', [
+        `printf '%s\\n' "$@" > "${argvPath}"`,
+        'echo "+--------------+"',
+        `printf '%s\\n' '{"kind":"ActionEvent","action":{"kind":"FinishAction","message":"GOTOWE-42"}}'`,
+        'echo "Goodbye!"',
+      ]);
+      const result = runCli(['ask', 'openhands', 'ping'], wd, providerEnv(wd, binDir, { LLM_MODEL: 'x' }));
+
+      expect(result.status, result.stderr).toBe(0);
+      const argv = readFileSync(argvPath, 'utf8').split('\n').filter(Boolean);
+      expect(argv).toEqual(['--headless', '--json', '--exit-without-confirmation', '--override-with-envs', '-t', 'ping']);
+      const artifactPath = result.stdout.trim().split('\n').pop() ?? '';
+      expect(readFileSync(artifactPath, 'utf8')).toContain('```text\nGOTOWE-42\n```');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses openhands without LLM_MODEL or settings.json and names both before starting it', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-missing-'));
+    try {
+      const argvPath = join(wd, 'argv.txt');
+      const binDir = writeFakeBinary(wd, 'openhands', [`printf '%s\\n' "$@" > "${argvPath}"`]);
+      const result = runCli(['ask', 'openhands', 'ping'], wd, providerEnv(wd, binDir));
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('LLM_MODEL');
+      expect(result.stderr).toContain('settings.json');
+      expect(existsSync(argvPath)).toBe(false);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('runs openhands from ~/.openhands/settings.json without --override-with-envs when LLM_MODEL is unset', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-settings-'));
+    try {
+      mkdirSync(join(wd, '.openhands'), { recursive: true });
+      writeFileSync(join(wd, '.openhands', 'settings.json'), '{}', 'utf8');
+      const argvPath = join(wd, 'argv.txt');
+      const binDir = writeFakeBinary(wd, 'openhands', [`printf '%s\\n' "$@" > "${argvPath}"`, 'echo OPENHANDS_OK']);
+      const result = runCli(['ask', 'openhands', 'ping'], wd, providerEnv(wd, binDir));
+
+      expect(result.status, result.stderr).toBe(0);
+      const argv = readFileSync(argvPath, 'utf8').split('\n').filter(Boolean);
+      expect(argv).not.toContain('--override-with-envs');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('runs blackbox with --yolo and --prompt under a terminal wrapper', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-blackbox-'));
+    try {
+      const argvPath = join(wd, 'argv.txt');
+      const binDir = writeFakeBinary(wd, 'blackbox', [`printf '%s\\n' "$@" > "${argvPath}"`, 'echo BLACKBOX_OK']);
+      const result = runCli(['ask', 'blackbox', 'ping'], wd, providerEnv(wd, binDir));
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(readFileSync(argvPath, 'utf8').split('\n').filter(Boolean)).toEqual(['--yolo', '--prompt', 'ping']);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it.runIf(process.platform === 'win32')('refuses blackbox on Windows, which has no terminal wrapper here', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-blackbox-win-'));
+    try {
+      const binDir = writeFakeBinary(wd, 'blackbox', ['echo BLACKBOX_OK']);
+      const result = runCli(['ask', 'blackbox', 'ping'], wd, providerEnv(wd, binDir));
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('Windows');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('stops opencode after OMC_OPENCODE_TIMEOUT_MS and reports the timeout', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-opencode-timeout-'));
+    try {
+      const binDir = writeFakeBinary(wd, 'opencode', ['exec sleep 5']);
+      const result = runCli(['ask', 'opencode', 'ping'], wd, providerEnv(wd, binDir, { OMC_OPENCODE_TIMEOUT_MS: '1000' }));
+
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain('[ask-opencode] opencode timed out after 1000ms');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores an invalid OMC_OPENHANDS_TIMEOUT_MS and names it', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-timeout-'));
+    try {
+      const binDir = writeFakeBinary(wd, 'openhands', ['echo OPENHANDS_OK']);
+      const result = runCli(
+        ['ask', 'openhands', 'ping'],
+        wd,
+        providerEnv(wd, binDir, { LLM_MODEL: 'x', OMC_OPENHANDS_TIMEOUT_MS: '-5' }),
+      );
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stderr).toContain('[ask-openhands] Ignoring invalid OMC_OPENHANDS_TIMEOUT_MS');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
   });
 });
 

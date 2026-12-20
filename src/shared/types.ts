@@ -361,6 +361,9 @@ export interface ExternalModelsDefaults {
   grokModel?: string;
   antigravityModel?: string;
   cursorModel?: string;
+  opencodeModel?: string;
+  blackboxModel?: string;
+  openhandsModel?: string;
 }
 
 /**
@@ -480,9 +483,6 @@ export const CANONICAL_TEAM_ROLES = [
 ] as const;
 
 export type CanonicalTeamRole = typeof CANONICAL_TEAM_ROLES[number];
-
-/** Every built-in provider for /team role routing (custom providers come from team.customProviders). The providers doctor reads this list. */
-export const TEAM_ROLE_PROVIDERS = ['claude', 'codex', 'gemini', 'grok', 'cursor', 'antigravity'] as const;
 
 /** Provider for /team role routing. */
 export type TeamRoleProvider = BuiltinAgentType | CustomProviderName;

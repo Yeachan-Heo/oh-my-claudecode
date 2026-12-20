@@ -1,5 +1,8 @@
 // Provider CLI argument builders for scripts/run-provider-advisor.js.
 // Pure functions only: no I/O and no process state, so they can be unit-tested directly.
+// The opencode, blackbox and openhands argument lists and the openhands JSON answer come from the
+// Hermes agent docs (MIT): hermes-agent/apps/docs/content/en/user-guide/skills/optional/autonomous-ai-agents/
+// autonomous-ai-agents-{opencode,blackbox,openhands}.md.
 
 export const PROVIDER_BINARIES = {
   claude: 'claude',
@@ -10,6 +13,9 @@ export const PROVIDER_BINARIES = {
   cursor: 'cursor-agent',
   muse: 'muse',
   copilot: 'copilot',
+  opencode: 'opencode',
+  blackbox: 'blackbox',
+  openhands: 'openhands',
 };
 
 /**
@@ -40,8 +46,12 @@ export function resolveCopilotModel(env = process.env) {
  *   (headless; preserves Muse's configured sandbox behavior)
  * - copilot: `copilot -p <prompt> --no-ask-user`, plus `--model <model>` when a model is set
  *   (GitHub Copilot CLI programmatic mode; no read-only mode)
+ * - opencode: `opencode run <prompt>`; a prompt that starts with `-` follows a `--` end-of-options marker
+ * - blackbox: `blackbox --yolo --prompt <prompt>` (run under a terminal, see run-provider-advisor.js)
+ * - openhands: `openhands --headless --json --exit-without-confirmation [--override-with-envs] -t <prompt>`;
+ *   `--override-with-envs` only when the caller sets `overrideWithEnvs` (LLM_MODEL is set)
  */
-export function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false, promptFile, readOnly = false, model } = {}) {
+export function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false, promptFile, readOnly = false, model, overrideWithEnvs = false } = {}) {
   if (provider === 'codex') {
     if (readOnly) {
       return ['exec', '--sandbox', 'read-only', pipePromptViaStdin ? '-' : prompt];
@@ -72,6 +82,17 @@ export function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false
     // Copilot CLI programmatic mode. --no-ask-user stops it from waiting for input.
     const args = ['-p', prompt, '--no-ask-user'];
     return model ? [...args, '--model', model] : args;
+  }
+  if (provider === 'opencode') {
+    // A role prompt begins with YAML frontmatter (`---`), which the CLI would read as an option.
+    return prompt.startsWith('-') ? ['run', '--', prompt] : ['run', prompt];
+  }
+  if (provider === 'blackbox') {
+    return ['--yolo', '--prompt', prompt];
+  }
+  if (provider === 'openhands') {
+    const envArgs = overrideWithEnvs ? ['--override-with-envs'] : [];
+    return ['--headless', '--json', '--exit-without-confirmation', ...envArgs, '-t', prompt];
   }
   if (provider === 'cursor') {
     // Cursor Agent's print mode takes the prompt as a positional arg. Keep stdin
@@ -136,7 +157,31 @@ export function buildProviderEnv(provider, env = process.env) {
     ? new Set([...CLAUDE_SESSION_STRIPPED_ENV_VARS, ...CODEX_STRIPPED_ENV_VARS])
     : CLAUDE_SESSION_STRIPPED_ENV_VARS;
 
-  return Object.fromEntries(
+  const kept = Object.fromEntries(
     Object.entries(env).filter(([key]) => !strippedEnvVars.has(key)),
   );
+  // openhands prints a multi-line SDK banner on every run; the banner is noise in the answer.
+  return provider === 'openhands' ? { ...kept, OPENHANDS_SUPPRESS_BANNER: '1' } : kept;
+}
+
+/**
+ * The answer of an `openhands --json` run: the message of the last FinishAction event. Only lines that
+ * start with `{` are parsed, so the banner and the farewell line are skipped. Undefined when there is none.
+ */
+export function extractOpenhandsAnswer(stdout) {
+  let answer;
+  for (const line of String(stdout ?? '').split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    let event;
+    try {
+      event = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (event?.action?.kind === 'FinishAction' && typeof event.action.message === 'string') {
+      answer = event.action.message;
+    }
+  }
+  return answer;
 }

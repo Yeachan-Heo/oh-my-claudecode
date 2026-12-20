@@ -162,6 +162,10 @@ function resolveExternalModel(
   if (provider === 'antigravity') {
     return model(defaults?.antigravityModel) ?? BUILTIN_EXTERNAL_MODEL_DEFAULTS.antigravityModel;
   }
+  // No builtin default for these: each CLI picks its model from its own configuration.
+  if (provider === 'opencode') return model(defaults?.opencodeModel) ?? '';
+  if (provider === 'blackbox') return model(defaults?.blackboxModel) ?? '';
+  if (provider === 'openhands') return model(defaults?.openhandsModel) ?? '';
   return model(defaults?.geminiModel) ?? BUILTIN_EXTERNAL_MODEL_DEFAULTS.geminiModel;
 }
 

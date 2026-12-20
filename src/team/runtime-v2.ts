@@ -1742,6 +1742,29 @@ const WORKER_STARTUP_EVIDENCE_POLICIES: Readonly<
     resubmitBudgetMs: 0,
     engagedPaneRecheckBudgetMs: 0,
   },
+  // opencode and blackbox are interactive panes, so they get the same engaged read-only recheck as codex.
+  opencode: {
+    initialBudgetMs: 30_000,
+    finalRecheckBudgetMs: 1_000,
+    resubmitAttempts: 0,
+    resubmitBudgetMs: 0,
+    engagedPaneRecheckBudgetMs: 30_000,
+  },
+  blackbox: {
+    initialBudgetMs: 30_000,
+    finalRecheckBudgetMs: 1_000,
+    resubmitAttempts: 0,
+    resubmitBudgetMs: 0,
+    engagedPaneRecheckBudgetMs: 30_000,
+  },
+  // openhands is a one-shot `-t` run, like antigravity.
+  openhands: {
+    initialBudgetMs: 30_000,
+    finalRecheckBudgetMs: 1_000,
+    resubmitAttempts: 0,
+    resubmitBudgetMs: 0,
+    engagedPaneRecheckBudgetMs: 0,
+  },
 };
 
 const ENGAGED_PANE_RECHECK_TIMEOUT_ENV = "OMC_TEAM_ENGAGED_PANE_RECHECK_MS";
