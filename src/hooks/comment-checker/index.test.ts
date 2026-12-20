@@ -79,4 +79,35 @@ describe('createCommentCheckerHook', () => {
 
     expect(result).not.toBeNull();
   });
+
+  it('checks the newest queued call for a file, not an older one that never posted', () => {
+    const hook = createCommentCheckerHook();
+    const session_id = 'two-queued-same-file';
+
+    // The first Edit is queued, then fails or is denied, so its postToolUse never runs.
+    hook.preToolUse({
+      tool_name: 'Edit',
+      session_id,
+      tool_input: {
+        file_path: 'a.ts',
+        new_string: '// bad comment\nconst a = 1;',
+      },
+    });
+    hook.preToolUse({
+      tool_name: 'Edit',
+      session_id,
+      tool_input: {
+        file_path: 'a.ts',
+        new_string: 'const a = 2;',
+      },
+    });
+
+    const result = hook.postToolUse({
+      tool_name: 'Edit',
+      session_id,
+      tool_input: { file_path: 'a.ts', new_string: 'const a = 2;' },
+    });
+
+    expect(result).toBeNull();
+  });
 });
