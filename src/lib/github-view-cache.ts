@@ -113,6 +113,21 @@ async function activeGhToken(host: string): Promise<string | undefined> {
   }
 }
 
+/**
+ * gh's canonical host: subdomains of github.com and github.localhost use the base host, and a ghe.com tenant keeps
+ * its first tenant label (the last three labels). Ports, trailing dots and other hosts are left as they are.
+ */
+export function normalizeGhHost(host: string): string {
+  const lower = host.toLowerCase();
+  if (lower === 'github.com' || lower.endsWith('.github.com')) return 'github.com';
+  if (lower === 'github.localhost' || lower.endsWith('.github.localhost')) return 'github.localhost';
+  if (lower.endsWith('.ghe.com')) {
+    const labels = lower.split('.');
+    return labels.slice(-3).join('.');
+  }
+  return lower;
+}
+
 /** The host key of a top-level YAML mapping line, with comments and quoted keys handled. */
 function yamlTopLevelKey(line: string): string | undefined {
   if (!line || /^\s/.test(line) || line.startsWith('#') || line === '---' || line === '...') return undefined;
@@ -163,14 +178,14 @@ function configuredHosts(): string[] {
   const names: string[] = [];
   for (const line of hosts.split(/\r?\n/)) {
     const key = yamlTopLevelKey(line);
-    if (key !== undefined) names.push(key);
+    if (key !== undefined) names.push(normalizeGhHost(key));
   }
-  return names;
+  return [...new Set(names)];
 }
 
 /** gh's default host: GH_HOST, else the only configured host in hosts.yml, else github.com. */
 function defaultGhHost(): string {
-  if (process.env.GH_HOST) return process.env.GH_HOST;
+  if (process.env.GH_HOST) return normalizeGhHost(process.env.GH_HOST);
   const hosts = configuredHosts();
   return hosts.length === 1 ? hosts[0] : 'github.com';
 }
@@ -178,14 +193,14 @@ function defaultGhHost(): string {
 /** The host of a `[HOST/]OWNER/REPO` repository, or gh's default host when none is given. */
 function targetHost(repo: string | undefined): string {
   const parts = repo?.split('/') ?? [];
-  if (parts.length === 3 && parts[0]) return parts[0];
+  if (parts.length === 3 && parts[0]) return normalizeGhHost(parts[0]);
   return defaultGhHost();
 }
 
 /** gh treats github.com, its ghe.com subdomains and github.localhost as public hosts; all others are Enterprise. */
 function isPublicHost(host: string): boolean {
-  const lower = host.toLowerCase();
-  return lower === 'github.com' || lower === 'github.localhost' || lower === 'ghe.com' || lower.endsWith('.ghe.com');
+  const normalized = normalizeGhHost(host);
+  return normalized === 'github.com' || normalized === 'github.localhost' || normalized.endsWith('.ghe.com');
 }
 
 /**

@@ -8,7 +8,7 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { z } from 'zod';
-import { formatFreshnessNote, getGithubView, type ViewKind } from '../lib/github-view-cache.js';
+import { formatFreshnessNote, getGithubView, normalizeGhHost, type ViewKind } from '../lib/github-view-cache.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
 interface ToolResult {
@@ -62,8 +62,13 @@ const resolvedRepos = new Map<string, string>();
 function splitRepo(repo: string): { host: string | undefined; nameWithOwner: string } {
   const parts = repo.split('/');
   return parts.length === 3
-    ? { host: parts[0], nameWithOwner: `${parts[1]}/${parts[2]}` }
+    ? { host: normalizeGhHost(parts[0]), nameWithOwner: `${parts[1]}/${parts[2]}` }
     : { host: undefined, nameWithOwner: repo };
+}
+
+function normalizeRepo(repo: string): string {
+  const { host, nameWithOwner } = splitRepo(repo);
+  return host ? `${host}/${nameWithOwner}` : repo;
 }
 
 async function resolveRepo(): Promise<string> {
@@ -79,13 +84,13 @@ async function resolveRepo(): Promise<string> {
     throw new Error(`gh repo view returned invalid JSON: ${output.trim()}`);
   }
   const name = typeof nameWithOwner === 'string' ? nameWithOwner.trim() : '';
-  const host = typeof url === 'string' ? new URL(url).hostname : '';
-  if (!REPO_PATTERN.test(name) || !/^[\w.-]+$/.test(host)) {
+  const rawHost = typeof url === 'string' ? new URL(url).hostname : '';
+  if (!REPO_PATTERN.test(name) || !/^[\w.-]+$/.test(rawHost)) {
     throw new Error(`gh repo view returned "${String(nameWithOwner)}" at "${String(url)}"`);
   }
   // gh's default host can differ from the checkout's host (for example with only an Enterprise login in
   // hosts.yml and a GitHub.com GH_TOKEN), so always keep the resolved host next to owner/name.
-  const repo = `${host}/${name}`;
+  const repo = `${normalizeGhHost(rawHost)}/${name}`;
   resolvedRepos.set(cwd, repo);
   return repo;
 }
@@ -174,7 +179,7 @@ async function githubView(args: unknown): Promise<ToolResult> {
   const { kind, number, comments = false, inlineComments = true, refresh = false } = parsed.data;
   let repo: string;
   try {
-    repo = parsed.data.repo ?? (await resolveRepo());
+    repo = parsed.data.repo ? normalizeRepo(parsed.data.repo) : await resolveRepo();
   } catch {
     return fail('github_view: gh could not resolve the repository of this directory; pass repo as owner/name.');
   }

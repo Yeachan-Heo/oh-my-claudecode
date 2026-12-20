@@ -348,6 +348,25 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     expect(callsOf('issue')).toHaveLength(2);
   });
 
+  it.each(['api.github.com', 'www.github.com', 'foo.github.com'])(
+    'normalizes %s to github.com before credential fingerprinting and gh calls',
+    async (alias) => {
+      process.env.GH_TOKEN = 'public-token-one';
+      process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token-one';
+      const aliased = { kind: 'issue', number: 1, repo: `${alias}/a/b` } as const;
+      expect(firstLine(await tool.handler(aliased))).toBe('Fetched live');
+      expect(callsOf('issue')[0]).toEqual(['issue', 'view', '1', '--repo', 'github.com/a/b']);
+      expect(firstLine(await tool.handler(aliased))).toBe('Cached: 0s ago');
+
+      process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token-two';
+      expect(firstLine(await tool.handler(aliased))).toBe('Cached: 0s ago');
+
+      process.env.GH_TOKEN = 'public-token-two';
+      expect(firstLine(await tool.handler(aliased))).toBe('Fetched live');
+      expect(callsOf('issue')).toHaveLength(2);
+    },
+  );
+
   it('disables the cache when the active token cannot be read', async () => {
     delete process.env.GH_TOKEN;
     process.env.FAKE_GH_AUTH_FAIL = '1';
