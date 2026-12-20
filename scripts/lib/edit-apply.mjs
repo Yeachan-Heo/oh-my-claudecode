@@ -265,7 +265,6 @@ function matchFind(lines, find, nonOverlapping) {
 
 // The replacement rows with the … row replaced by the lines the old side captured.
 function substitute(body, captured) {
-  if (!body.includes(ELLIPSIS)) return body;
   return body.flatMap((row) => (row === ELLIPSIS ? captured : [row]));
 }
 
@@ -308,7 +307,7 @@ function compileEdit(lines, edit) {
   }
   return matches.map((match) => {
     const captured = match.capture ? lines.slice(match.capture[0], match.capture[1]) : null;
-    const rows = substitute(body, captured);
+    const rows = bodyGaps === 0 ? body : substitute(body, captured);
     if (action === 'before') return { type: 'insert', gap: match.start, body: rows };
     if (action === 'after') return { type: 'insert', gap: match.end, body: rows };
     return { type: 'range', a: match.start, b: match.end, body: rows };
@@ -338,7 +337,9 @@ export function applyOps(lines, ops) {
     } else if (op.type === 'insert') {
       const gap = op.gap === 'end' ? n : op.gap;
       if (!Number.isInteger(gap) || gap < 0 || gap > n) fail('out_of_range', `insert at ${op.gap} is not in the file`);
-      gaps.set(gap, (gaps.get(gap) ?? []).concat(op.body));
+      const rows = gaps.get(gap);
+      if (rows) for (const row of op.body) rows.push(row);
+      else gaps.set(gap, op.body.slice());
     } else {
       fail('parse', 'a block operation must be resolved to lines first');
     }

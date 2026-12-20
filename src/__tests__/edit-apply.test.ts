@@ -83,6 +83,12 @@ describe('hashline operations', () => {
     expect(parseHashline(['PUT >1:', '+x']).ops).toEqual([{ type: 'insert', gap: 1, body: ['x'] }]);
   });
 
+  it('refuses zero and reversed hashline coordinates with parse', () => {
+    for (const row of ['PUT 0.=1:', 'PUT 2.=1:', 'PUT 1.=0:', 'PUT <0:', 'CUT 0.=1', 'PUT 0*:', 'CUT 0*']) {
+      expect(errorCode(() => parseHashline([row])), row).toBe('parse');
+    }
+  });
+
   it('refuses an insert that falls inside a changed range with overlap, and allows one at its edge', () => {
     const lines = ['1', '2', '3'];
     expect(errorCode(() => applyOps(lines, [
@@ -105,6 +111,12 @@ describe('hashline operations', () => {
     expect(out[0]).toBe('r0');
     expect(out[199_999]).toBe('r199999');
     expect(out[200_000]).toBe('r0');
+  });
+
+  it('aggregates many inserts at the same gap without copying the accumulated body', () => {
+    const count = 40_000;
+    const ops = Array.from({ length: count }, () => ({ type: 'insert' as const, gap: 0, body: ['x'] }));
+    expect(applyOps(['a'], ops)).toHaveLength(count + 1);
   });
 
   it('validates many insert boundaries without an all-pairs scan', () => {
@@ -191,6 +203,12 @@ describe('find operations', () => {
 
   it('replaces every match of a multi-line block with @@:repn', () => {
     expect(findEdit('a\nb\na\nb\n', '@@:open a\n@@:find\na\nb\n@@:repn\nz')).toBe('z\nz\n');
+  });
+
+  it('advances the tail cursor across repeated ellipsis matches with @@:repn', () => {
+    expect(
+      findEdit('a\nX1\nb\na\nX2\nb\n', '@@:open a\n@@:find\na\n…\nb\n@@:repn\na\n…\nc'),
+    ).toBe('a\nX1\nc\na\nX2\nc\n');
   });
 
   it('deletes the block when the replacement has no body rows', () => {
