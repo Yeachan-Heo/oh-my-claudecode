@@ -346,12 +346,23 @@ describe('pane-fresh-capture', () => {
       expect(getNewPaneTail(PANE_ID, STATE_DIR, 15)).toBe('first line\nsecond line\n');
     });
 
-    it('returns at most the newest delta lines when capture-pane returns scrollback plus screen', () => {
+    it('returns the newest screen tail when history grows by one line', () => {
       fakePane(100, 'earlier\n');
       getNewPaneTail(PANE_ID, STATE_DIR, 15);
 
       fakePane(101, 'older line\nolder line two\nRate limit reached\n\n\n');
-      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15)).toBe('Rate limit reached\n');
+      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15)).toBe(
+        'older line\nolder line two\nRate limit reached\n',
+      );
+    });
+
+    it('returns a five-row limit menu redrawn in place when history grows by one line', () => {
+      const menu = 'Rate limit reached\nOption 1\nOption 2\nOption 3\nEnter to confirm\n';
+      fakePane(40, 'working\n');
+      getNewPaneTail(PANE_ID, STATE_DIR, 15);
+
+      fakePane(41, menu);
+      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15)).toBe(menu);
     });
   });
 });
