@@ -624,4 +624,25 @@ describe("parseTmuxTail with non-Latin and bracketed log lines", () => {
     expect(parseTmuxTail("[FAIL] src/auth.test.ts")).toContain("[FAIL] src/auth.test.ts");
     expect(parseTmuxTail("[vitest] 3 tests failed")).toContain("[vitest] 3 tests failed");
   });
+
+  it("keeps bracketed log lines that also end with a bracketed token", () => {
+    expect(parseTmuxTail("[ERROR] Request failed [code=ECONNREFUSED]")).toContain(
+      "[ERROR] Request failed [code=ECONNREFUSED]",
+    );
+    expect(parseTmuxTail("[FAIL] src/a.test.ts [timeout]")).toContain("[FAIL] src/a.test.ts [timeout]");
+  });
+
+  it("drops wrapped JSON fragments that open with a number, true, null, an unquoted key or a bare bracket", () => {
+    expect(parseTmuxTail('[404, "operation_failed", "claim_conflict"')).toBe("");
+    expect(parseTmuxTail('[true, "claim_conflict"')).toBe("");
+    expect(parseTmuxTail('[null, "worker_notify_failed"')).toBe("");
+    expect(parseTmuxTail('{ id: 7, error: "claim_conflict"')).toBe("");
+  });
+
+  it("still drops complete JSON literals with alert words", () => {
+    expect(parseTmuxTail('[{"error":"claim_conflict"}]')).toBe("");
+    expect(parseTmuxTail('[404, "operation_failed"]')).toBe("");
+    expect(parseTmuxTail('[true, "claim_conflict"]')).toBe("");
+    expect(parseTmuxTail("{ id: 7, error: \"claim_conflict\" }")).toBe("");
+  });
 });
