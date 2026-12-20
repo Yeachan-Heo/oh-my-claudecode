@@ -576,9 +576,9 @@ const rearmed = rearmFleetPr(ctx, 'owner/repo', 12);
 ```
 
 - `FleetVerdict` is one of `progress`, `waiting`, `ready`, `blocked`, `failed`; `blocked` and `failed` count toward the failure streak.
-- `FleetEntry` records `rounds`, `lastRound`, `lastVerdict`, `consecutiveFailures`, `takeover`, `armId`, `armedAt`, `needsHumanAt` and `escalationPendingAt`.
-- `recordFleetRound(ctx, input)` validates the `RoundInput` with Zod before any `gh` call or state write (invalid values such as negative/non-integer rounds throw `FleetError`), takes the PR over on the first record (creates `omc:takeover` and `omc:needs-human` labels as needed, then adds `omc:takeover`), persists the round, and escalates once thresholds are met.
-- `rearmFleetPr(ctx, repo, pr)` clears an escalation after a person has looked at the PR: removes `omc:needs-human` (a 404 is tolerated), restores `omc:takeover`, resets `rounds` and `consecutiveFailures` to 0, clears `needsHumanAt`/`escalationPendingAt`, and sets `armedAt` to the current time.
+- `FleetEntry` records `rounds`, `lastRound`, `lastVerdict`, `consecutiveFailures`, `takeover`, `armId`, `armedAt`, `needsHumanAt`, `escalationPendingAt` and `rearmPendingAt`.
+- `recordFleetRound(ctx, input)` validates the `RoundInput` with Zod before any `gh` call or state write (invalid values such as negative/non-integer rounds throw `FleetError`), finishes any persisted rearm intent first, takes the PR over on the first record (creates `omc:takeover` and `omc:needs-human` labels as needed, then adds `omc:takeover`), persists the round, and escalates once thresholds are met.
+- `rearmFleetPr(ctx, repo, pr)` clears an escalation after a person has looked at the PR: persists `rearmPendingAt` before editing labels, removes `omc:needs-human` (a 404 is tolerated), restores `omc:takeover`, resets `rounds` and `consecutiveFailures` to 0, clears `needsHumanAt`/`escalationPendingAt`/`rearmPendingAt`, and sets a new `armId` and `armedAt`. If a label edit fails or the process exits mid-rearm, a later `rearmFleetPr` or `recordFleetRound` finishes the pending rearm.
 
 ### Escalation rules
 

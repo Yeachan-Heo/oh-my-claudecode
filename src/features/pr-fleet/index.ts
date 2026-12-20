@@ -91,6 +91,8 @@ export interface FleetEntry {
   needsHumanAt: string | null;
   /** When an escalation became due; stays set until its label and comment effects complete. */
   escalationPendingAt: string | null;
+  /** When a rearm began; stays set until its label edits and state reset complete. */
+  rearmPendingAt: string | null;
 }
 
 export interface FleetState {
@@ -111,6 +113,7 @@ const FleetEntrySchema: z.ZodType<FleetEntry> = z.object({
   armedAt: z.string().datetime(),
   needsHumanAt: z.string().datetime().nullable(),
   escalationPendingAt: z.string().datetime().nullable(),
+  rearmPendingAt: z.string().datetime().nullable(),
 });
 const FleetStateSchema: z.ZodType<FleetState> = z.object({
   version: z.literal(1),
@@ -241,7 +244,7 @@ function escalateIfPending(ctx: FleetContext, key: string): FleetEntry | null {
   if (!handle) return null;
   try {
     const current = readFleetState(ctx.stateDir).prs[key];
-    if (!current || current.needsHumanAt !== null || current.escalationPendingAt === null) return null;
+    if (!current || current.needsHumanAt !== null || current.escalationPendingAt === null || current.rearmPendingAt !== null) return null;
     escalate(ctx, current);
     const completedAt = iso(ctx.now);
     return updateFleetState(ctx, (state) => {
@@ -289,6 +292,17 @@ export function recordFleetRound(ctx: FleetContext, rawInput: RoundInput): Fleet
   }
   const input = parsed.data;
   const key = prKey(input.repo, input.pr);
+  const existing = readFleetState(ctx.stateDir).prs[key];
+  if (existing && existing.rearmPendingAt !== null) {
+    withFileLockSync(
+      effectsLockPath(ctx.stateDir, key),
+      () => {
+        const current = readFleetState(ctx.stateDir).prs[key];
+        if (current && current.rearmPendingAt !== null) applyRearm(ctx, input.repo, input.pr, key);
+      },
+      { timeoutMs: ctx.stateLockTimeoutMs ?? STATE_LOCK_TIMEOUT_MS, ...EFFECTS_LOCK_OPTIONS },
+    );
+  }
   if (!readFleetState(ctx.stateDir).prs[key]) {
     ensureFleetLabels(ctx, input.repo);
     editLabel(ctx, input.repo, input.pr, '--add-label', FLEET_TAKEOVER_LABEL);
@@ -306,6 +320,7 @@ export function recordFleetRound(ctx: FleetContext, rawInput: RoundInput): Fleet
       armedAt: iso(ctx.now),
       needsHumanAt: null,
       escalationPendingAt: null,
+      rearmPendingAt: null,
     };
     const next: FleetEntry = {
       ...previous,
@@ -332,35 +347,54 @@ export function recordFleetRound(ctx: FleetContext, rawInput: RoundInput): Fleet
  * omc:takeover and starts the round counts again. The marker comments written
  * before the rearm no longer count, so the next escalation comments again.
  */
+/** Finish a rearm whose intent is already persisted. The caller must hold the per-PR effects lock. */
+function applyRearm(ctx: FleetContext, repo: string, pr: number, key: string): FleetEntry {
+  const removed = ctx.gh(['pr', 'edit', String(pr), '--repo', repo, '--remove-label', FLEET_NEEDS_HUMAN_LABEL]);
+  if (removed.status !== 0 && !/404|not found/i.test(removed.stderr)) {
+    throw new FleetError(`gh pr edit failed:\n${removed.stderr.trim().slice(0, 400)}`);
+  }
+  editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
+
+  return updateFleetState(ctx, (state) => {
+    const current = state.prs[key];
+    if (!current) throw new FleetError(`no fleet record for ${key}`);
+    const rearmed: FleetEntry = {
+      ...current,
+      rounds: 0,
+      consecutiveFailures: 0,
+      takeover: true,
+      armId: randomUUID(),
+      armedAt: iso(ctx.now),
+      needsHumanAt: null,
+      escalationPendingAt: null,
+      rearmPendingAt: null,
+    };
+    state.prs[key] = rearmed;
+    return rearmed;
+  });
+}
+
+/**
+ * Clears an escalation after a person has looked at the PR: persists the rearm intent, removes
+ * omc:needs-human (a 404 is fine, the label is already gone), restores omc:takeover and starts the
+ * round counts again. A failed or interrupted rearm leaves the intent in the registry so a later
+ * rearm or record finishes it. The marker comments written before the rearm no longer count, so the
+ * next escalation comments again.
+ */
 export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): FleetEntry {
   assertFleetEnabled(ctx);
   const key = prKey(repo, pr);
   return withFileLockSync(
     effectsLockPath(ctx.stateDir, key),
     () => {
-      const entry = readFleetState(ctx.stateDir).prs[key];
-      if (!entry) throw new FleetError(`no fleet record for ${key}`);
-
-      const removed = ctx.gh(['pr', 'edit', String(pr), '--repo', repo, '--remove-label', FLEET_NEEDS_HUMAN_LABEL]);
-      if (removed.status !== 0 && !/404|not found/i.test(removed.stderr)) {
-        throw new FleetError(`gh pr edit failed:\n${removed.stderr.trim().slice(0, 400)}`);
-      }
-      editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
-
-      return updateFleetState(ctx, (state) => {
-        const rearmed: FleetEntry = {
-          ...(state.prs[key] ?? entry),
-          rounds: 0,
-          consecutiveFailures: 0,
-          takeover: true,
-          armId: randomUUID(),
-          armedAt: iso(ctx.now),
-          needsHumanAt: null,
-          escalationPendingAt: null,
-        };
-        state.prs[key] = rearmed;
-        return rearmed;
+      updateFleetState(ctx, (state) => {
+        const current = state.prs[key];
+        if (!current) throw new FleetError(`no fleet record for ${key}`);
+        if (current.rearmPendingAt === null) {
+          state.prs[key] = { ...current, rearmPendingAt: iso(ctx.now) };
+        }
       });
+      return applyRearm(ctx, repo, pr, key);
     },
     { timeoutMs: ctx.stateLockTimeoutMs ?? STATE_LOCK_TIMEOUT_MS, ...EFFECTS_LOCK_OPTIONS },
   );

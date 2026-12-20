@@ -436,6 +436,33 @@ describe('PR fleet rearm', () => {
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
   });
 
+  it('persists rearm intent before label edits so a later record finishes a partial rearm', () => {
+    const fake = fakeGh();
+    escalate(fake.runner, Date.now());
+    const failing: GhRunner = (args) =>
+      args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label') && args.includes(FLEET_TAKEOVER_LABEL)
+        ? { status: 1, stdout: '', stderr: 'forbidden' }
+        : fake.runner(args);
+
+    expect(() => rearmFleetPr(ctxWith(failing), 'o/r', 12)).toThrow(/forbidden/);
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+      rounds: 8,
+      needsHumanAt: expect.any(String),
+      rearmPendingAt: expect.any(String),
+    });
+
+    recordFleetRound(ctxWith(fake.runner), { repo: 'o/r', pr: 12, round: 9, verdict: 'progress' });
+    expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+      rounds: 1,
+      lastRound: 9,
+      needsHumanAt: null,
+      escalationPendingAt: null,
+      rearmPendingAt: null,
+    });
+  });
+
   it('refuses a PR with no fleet record', () => {
     expect(() => rearmFleetPr(ctxWith(fakeGh().runner), 'o/r', 99)).toThrow(/no fleet record for o\/r#99/);
   });
@@ -490,7 +517,7 @@ describe('PR fleet registry under concurrent writers', () => {
     const state: FleetState = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) as FleetState : { version: 1, prs: {} };
     state.prs['o/r#9'] = {
       repo: 'o/r', pr: 9, rounds: 1, lastRound: 1, lastVerdict: 'progress', consecutiveFailures: 0,
-      takeover: true, armId: 'arm-9', armedAt: new Date(NOW).toISOString(), needsHumanAt: null, escalationPendingAt: null,
+      takeover: true, armId: 'arm-9', armedAt: new Date(NOW).toISOString(), needsHumanAt: null, escalationPendingAt: null, rearmPendingAt: null,
     };
     mkdirSync(stateDir, { recursive: true });
     writeFileSync(path, JSON.stringify(state));
