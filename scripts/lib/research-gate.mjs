@@ -3,7 +3,8 @@
  * when a research_* tool runs for a run that is still open, and removes it when the run is closed or incomplete. The
  * Stop hook reads the marker (checkResearchGate) and keeps the session from ending while the run is open. Both sides do
  * nothing unless the switch is on. The Stop decision lives here, once, for scripts/persistent-mode.mjs, the installed
- * template and checkPersistentModes (src/hooks/persistent-mode/index.ts) through research-gate.d.mts.
+ * template and checkPersistentModes (src/hooks/persistent-mode/index.ts) through research-gate.d.mts. A Stop blocks once
+ * per turn: the re-entry of a continuation (stop_hook_active) is released before this check runs.
  */
 
 import { existsSync, readFileSync, unlinkSync } from 'fs';
@@ -16,7 +17,7 @@ import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './state-ro
 export const RESEARCH_GATE_STATE = 'research-gate';
 const RESEARCH_TOOL_SUFFIXES = ['__research_start', '__research_exec', '__research_ledger', '__research_complete'];
 const SESSION_ID_ALLOWLIST = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
-// A Stop blocks at most this many times without progress (a new notebook cell or ledger entry); the next Stop is released.
+// Across turns, a Stop blocks at most this many times without progress (a new notebook cell or ledger entry); the next Stop is released.
 const MAX_BLOCKS_WITHOUT_PROGRESS = 3;
 const MARKER_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const REASON_MAX_BYTES = 500;
@@ -125,8 +126,9 @@ function blockReason(runId, status, unverdicted) {
 
 /**
  * The Stop decision of the research gate. null lets the Stop through. {decision: 'block', reason} keeps it open. Each block
- * is counted in the marker; after three blocks without progress the Stop is released with a systemMessage. Every read
- * error releases the Stop.
+ * is counted in the marker; across turns, three blocks without progress release the Stop with a systemMessage. A run
+ * that is not active (closed by research_complete, or incomplete) lets the Stop through: its closing call already removed
+ * the marker, and research_complete refuses final=true while a claim is uncertain. Every read error releases the Stop.
  */
 export async function checkResearchGate(directory, sessionId, env = process.env) {
   if (env.OMC_RESEARCH_GATE !== '1') return null;
@@ -140,13 +142,12 @@ export async function checkResearchGate(directory, sessionId, env = process.env)
     const omcRoot = await resolveOmcStateRoot(directory);
     const runDir = join(omcRoot, 'research', 'runs', runId);
     const run = readJsonOrNull(join(runDir, 'run.json'));
-    if (run?.status !== 'active' && run?.status !== 'closed') return null;
+    if (run?.status !== 'active') return null;
     const notebook = readJsonOrNull(join(runDir, 'notebook.ipynb'));
     if (!Array.isArray(notebook?.cells)) return null;
     const ledger = readJsonOrNull(join(runDir, 'ledger.json')) ?? { claims: [], evidence: [] };
     if (!Array.isArray(ledger.claims) || !Array.isArray(ledger.evidence)) return null;
     const unverdicted = ledger.claims.filter((claim) => !hasFinalVerdict(claim, ledger.evidence)).map((claim) => claim.id);
-    if (run.status === 'closed' && unverdicted.length === 0) return null;
 
     const progress = notebook.cells.length + ledger.claims.length + ledger.evidence.length;
     const progressAtLastBlock = Number.isInteger(marker.progressAtLastBlock) ? marker.progressAtLastBlock : 0;

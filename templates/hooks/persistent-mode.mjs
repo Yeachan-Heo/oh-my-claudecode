@@ -20,7 +20,6 @@ import {
   closeSync,
 } from "fs";
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
-import { checkResearchGate } from "./lib/research-gate.mjs";
 import { createHash } from 'node:crypto';
 import { spawnSync } from "child_process";
 import { join, dirname, resolve, normalize, sep } from "path";
@@ -1855,10 +1854,17 @@ async function main() {
     }
 
     // Research gate (OMC_RESEARCH_GATE=1): the last check, after every mode, so an open research run keeps the session
-    // from ending. Not run on the re-entry of a continuation (stop_hook_active): one block per turn.
-    const researchGate = data.stop_hook_active === true
-      ? null
-      : await checkResearchGate(directory, hasValidSessionId ? sessionId : undefined, process.env);
+    // from ending. Not run on the re-entry of a continuation (stop_hook_active): one block per turn. The module is loaded
+    // only with the switch on; a failed load releases the Stop.
+    let researchGate = null;
+    if (process.env.OMC_RESEARCH_GATE === "1" && data.stop_hook_active !== true) {
+      try {
+        const { checkResearchGate } = await import(pathToFileURL(join(__dirname, "lib", "research-gate.mjs")).href);
+        researchGate = await checkResearchGate(directory, hasValidSessionId ? sessionId : undefined, process.env);
+      } catch (error) {
+        process.stderr.write(`[research-gate] Stop released: ${error?.message || error}\n`);
+      }
+    }
     if (researchGate?.decision === "block") {
       console.log(JSON.stringify({ decision: "block", reason: researchGate.reason }));
       return;

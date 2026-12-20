@@ -223,7 +223,7 @@ describe.each(['registered', 'template', 'TypeScript'])('research gate at Stop (
     await writeRun('active');
     await writeMarker(sessionId);
     await writeLedger([{ id: 'c1', verdict: 'accepted' }]);
-    expect(((await stop()).message ?? '')).not.toContain('verdict for c1');
+    expect((await stop()).message ?? '').not.toContain('verdict for c1');
     await writeLedger([{ id: 'c1', verdict: 'accepted' }], true);
     expect((await stop()).message).toContain('verdict for c1');
   });

@@ -34,7 +34,6 @@ import { isYesProbability } from "./lib/jev-answers.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isAuthenticationError, isContextLimitStop, isUserAbort } from './lib/stop-reasons.mjs';
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
-import { checkResearchGate } from "./lib/research-gate.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -2698,10 +2697,17 @@ async function main() {
     }
 
     // Research gate (OMC_RESEARCH_GATE=1): the last check, after every mode, so an open research run keeps the session
-    // from ending. A block returns before the child Ralph release below, as a mode block does.
-    const researchGate = data.stop_hook_active === true
-      ? null
-      : await checkResearchGate(directory, hasValidSessionId ? sessionId : undefined, process.env);
+    // from ending. A Stop blocks once per turn: the re-entry of a continuation was released above. A block returns before
+    // the child Ralph release below, as a mode block does. The module is loaded only with the switch on; a failed load releases the Stop.
+    let researchGate = null;
+    if (process.env.OMC_RESEARCH_GATE === "1" && data.stop_hook_active !== true) {
+      try {
+        const { checkResearchGate } = await import(pathToFileURL(join(__dirname, "lib", "research-gate.mjs")).href);
+        researchGate = await checkResearchGate(directory, hasValidSessionId ? sessionId : undefined, process.env);
+      } catch (error) {
+        process.stderr.write(`[research-gate] Stop released: ${error?.message || error}\n`);
+      }
+    }
     if (researchGate?.decision === "block") {
       emit({ decision: "block", reason: researchGate.reason });
       return;

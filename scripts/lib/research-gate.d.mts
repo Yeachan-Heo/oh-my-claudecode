@@ -5,7 +5,7 @@ export type ResearchGateDecision =
 
 /**
  * The research gate decision for a Stop. Returns null when the Stop goes on without a research message (the switch is
- * off, no marker of this session, the run is incomplete or its claims have verdicts, or a read failed).
+ * off, no marker of this session, the run is not active, or a read failed).
  */
 export function checkResearchGate(
   directory: string,
