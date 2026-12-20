@@ -21,7 +21,7 @@ const LEADING_RESERVED = new Set(['then', 'do', 'else', 'elif', '{', '!', 'if', 
 // git options that take a value in the next word, before the subcommand.
 const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env']);
 const SQL_DROP = /\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE)\b/i;
-const SQL_DELETE = /\bDELETE\s+FROM\b/i;
+const SQL_DELETE = /\bDELETE\s+(?:(?:LOW_PRIORITY|QUICK|IGNORE)\s+)*FROM\b/i;
 const SQL_WHERE = /\bWHERE\b/i;
 
 // The label of a command the guard cannot read: a tokenizer error, or a command name whose value is not known before it runs (an
@@ -211,10 +211,66 @@ function gitLabel(args) {
   return null;
 }
 
+// The SQL text with comments replaced by a space and the contents of quoted strings and identifiers emptied, so a keyword in a
+// comment or a literal is not read as statement syntax. Handles -- and # line comments, /* */ block comments (nested too),
+// '...' strings (a doubled '' is a quote), and "..." / `...` quoted identifiers.
+function sqlCode(text) {
+  let code = '';
+  let index = 0;
+  while (index < text.length) {
+    const char = text[index];
+    const next = text[index + 1];
+    if (char === "'" || char === '"' || char === '`') {
+      code += `${char}${char}`;
+      index += 1;
+      while (index < text.length) {
+        if (text[index] === char) {
+          if (text[index + 1] === char) {
+            index += 2;
+            continue;
+          }
+          index += 1;
+          break;
+        }
+        index += 1;
+      }
+      continue;
+    }
+    if ((char === '-' && next === '-') || char === '#') {
+      code += ' ';
+      index += char === '#' ? 1 : 2;
+      while (index < text.length && text[index] !== '\n' && text[index] !== '\r') index += 1;
+      continue;
+    }
+    if (char === '/' && next === '*') {
+      code += ' ';
+      index += 2;
+      let depth = 1;
+      while (index < text.length && depth > 0) {
+        if (text[index] === '/' && text[index + 1] === '*') {
+          depth += 1;
+          index += 2;
+        } else if (text[index] === '*' && text[index + 1] === '/') {
+          depth -= 1;
+          index += 2;
+        } else {
+          index += 1;
+        }
+      }
+      continue;
+    }
+    code += char;
+    index += 1;
+  }
+  return code;
+}
+
 // True when one SQL text (an argument, or a here-document body) holds a DROP, a TRUNCATE, or a DELETE FROM whose own statement has no
 // WHERE. The statements are the parts split at ';', so a WHERE of a later statement does not make an earlier DELETE FROM safe.
+// Comments and quoted literals are ignored: SQLite runs `DELETE FROM users -- WHERE omitted` without a filter.
 function sqlDestructive(text) {
-  return SQL_DROP.test(text) || text.split(';').some((statement) => SQL_DELETE.test(statement) && !SQL_WHERE.test(statement));
+  const code = sqlCode(text);
+  return SQL_DROP.test(code) || code.split(';').some((statement) => SQL_DELETE.test(statement) && !SQL_WHERE.test(statement));
 }
 
 // The label of the first simple command of `words` that the careful mode asks before, or null. `heredocs`: the bodies of the here-documents.
