@@ -653,6 +653,10 @@ function lexShell(text) {
       }
       return end;
     };
+    if (open > 0 && text[open - 1] === '$' && text[open + 1] === '(') {
+      // Arithmetic expansion `$((...))` is not a command substitution: skip its content without shell parsing.
+      return Math.min(Math.max(open + 1, skipArithmetic(open + 2, 2) - 1), end);
+    }
     while (j < end) {
       const c = text[j];
       if (c === '-' && commandStart && timePrefix && text[j + 1] === 'p' && (j + 2 >= end || /[\s;&|()<>]/.test(text[j + 2]))) {
@@ -976,22 +980,26 @@ function lexShell(text) {
         continue;
       }
       if (c === '(' || (c === '$' && text[j + 1] === '(')) {
-        parenStates.push({ commandStart, atWordStart });
+        const substitution = c === '$';
+        parenStates.push({ commandStart, atWordStart, substitution });
         depth++;
-        pendingHeredocs.push([]);
+        // Only a command substitution opens its own heredoc parsing level; an ordinary `(` group consumes
+        // pending heredocs at a newline in the enclosing level.
+        if (substitution) pendingHeredocs.push([]);
         commandStart = true;
         atWordStart = true;
-        j += c === '$' ? 2 : 1;
+        j += substitution ? 2 : 1;
         continue;
       }
       if (c === ')') {
         depth--;
-        if (pendingHeredocs.length > 1) pendingHeredocs.pop();
         const saved = parenStates.pop();
+        if (saved?.substitution && pendingHeredocs.length > 1) pendingHeredocs.pop();
         if (depth === 0) return j;
         if (saved) {
-          commandStart = saved.commandStart;
-          atWordStart = saved.atWordStart;
+          // A word in command position (a substitution or group used as the executable) consumes command position.
+          commandStart = saved.commandStart && !saved.atWordStart;
+          atWordStart = false;
         } else {
           commandStart = true;
           atWordStart = true;

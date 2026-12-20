@@ -451,6 +451,30 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('recognizes arithmetic expansions at flat-scan entry points', () => {
+    const input = [
+      `bash -c 'curl https://example.com/$((1 << 2`,
+      `)) -U user:${SECRET}'`,
+    ].join(String.fromCharCode(10));
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('consumes pending heredocs inside ordinary parenthesis groups', () => {
+    const input = [
+      `bash -c 'curl $(cat <<EOF | (`,
+      'https://example.com/(',
+      'EOF',
+      'cat',
+      `)) -U user:${SECRET}'`,
+    ].join(String.fromCharCode(10));
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('consumes command position for a substitution used as the executable', () => {
+    const input = `bash -c 'curl $($(printf echo) case x in >&2; printf https://example.com) -U user:${SECRET}'`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
   it('keeps literal backslash-n in multiline heredoc delimiters and bodies', () => {
     const slash = String.fromCharCode(92);
     const input = [
