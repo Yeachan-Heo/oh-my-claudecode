@@ -103,7 +103,11 @@ function readUsageCacheSnapshot(now) {
  * Both are read without the network. A source older than 15 minutes is no source.
  */
 export function readUsageSnapshot({ omcRoot, sessionId = sessionIdFromEnv(), now = Date.now() }) {
-  return readHudSnapshot(omcRoot, sessionId, now) ?? readUsageCacheSnapshot(now);
+  const hud = readHudSnapshot(omcRoot, sessionId, now);
+  // A HUD reading with the five-hour figure wins. One with only the week figure yields to a fresh usage cache, which holds both figures,
+  // and is kept when there is no usage cache to read.
+  if (hud !== null && hud.fiveHourPct !== null) return hud;
+  return readUsageCacheSnapshot(now) ?? hud;
 }
 
 /** The ultragoal goals of the legacy layout, `.omc/ultragoal/goals.json`. A missing or unreadable file has no goals. */

@@ -54,7 +54,7 @@ refuses every candidate with `no-baseline`.
 
 ## Stop here if
 
-- `omc refine record` refuses with `rubric-changed` (exit 4) or `invalid-assessment`. Report the message and stop.
+- `omc refine judge` refuses with `rubric-changed` (exit 4). `omc refine record` refuses with `rubric-changed` (exit 4) or `invalid-assessment`. Report the message and stop.
   Do not edit `rubrics.json` or the assessment to make the run pass.
 - `omc refine status <run-id>` shows a stop reason. A stopped run is not resumed by this phase.
 

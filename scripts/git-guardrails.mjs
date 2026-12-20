@@ -624,10 +624,13 @@ function gitInvocation(tokens) {
   const chdirs = [];
   // --git-dir names a repository apart from the directory: the directory read for the target is not the repository that runs.
   let gitDir = false;
+  // --work-tree names the tree that reset --hard, clean and checkout . act on, which the directory does not show.
+  let workTree = false;
 
   while (index < tokens.length && tokens[index].startsWith('-')) {
     if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
     if (tokens[index] === '--git-dir' || tokens[index].startsWith('--git-dir=')) gitDir = true;
+    if (tokens[index] === '--work-tree' || tokens[index].startsWith('--work-tree=')) workTree = true;
     if (GIT_GLOBAL_VALUE_OPTIONS.has(tokens[index])) {
       // Under xargs the value and the subcommand after it can be the input: `git -C` with the input `. push` is `git -C . push`.
       if (index + 1 >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
@@ -642,7 +645,7 @@ function gitInvocation(tokens) {
   if (index >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
   if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
   if (command.xargs && isReplaced(tokens[index], command.replace)) return { label: XARGS_LABEL };
-  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs, gitDir };
+  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs, gitDir, workTree };
 }
 
 // The omc command discards work in three forms: `checkpoint rollback --force` (it restores the tree and the index and removes the files made after the
@@ -1082,6 +1085,8 @@ function destructiveTarget(label, tokens, location) {
   let dir = location.dir;
   // Under xargs the input can add words to the command (its arguments, a clean option): the arguments read here may not be the ones that run.
   let uncertain = location.uncertain || invocation.xargs === true || invocation.gitDir === true;
+  // A push reads the repository, not the work tree, so --work-tree leaves its target certain (see gitInvocation).
+  if (invocation.workTree === true && label !== LABELS.push) uncertain = true;
   if (setsGitLocation(tokens, command)) uncertain = true;
   for (const value of invocation.chdirs) {
     if (LITERAL_PATH.test(value)) dir = resolve(dir, value);

@@ -28,8 +28,8 @@ export function deliveryCheckTimeoutMs(env = process.env) {
   const raw = env.OMC_DELIVERY_CHECK_TIMEOUT_S;
   const seconds = raw === undefined || raw === '' ? NaN : Number(raw);
   if (!Number.isFinite(seconds) || seconds <= 0) return DEFAULT_TIMEOUT_S * 1000;
-  // spawnSync accepts only a whole number of milliseconds, and 16.1 * 1000 is 16100.000000000002.
-  return Math.round(Math.min(seconds, MAX_TIMEOUT_S) * 1000);
+  // spawnSync accepts only a whole number of milliseconds, and 16.1 * 1000 is 16100.000000000002. At least 1 ms: spawnSync reads 0 as no timeout.
+  return Math.max(1, Math.round(Math.min(seconds, MAX_TIMEOUT_S) * 1000));
 }
 
 // The time one check may run: its configured timeout, cut to the time the hook's budget has left. Null when less than MIN_CHECK_MS is left.

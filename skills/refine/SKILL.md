@@ -48,7 +48,7 @@ The first rule that matches ends the loop:
 2. `--max-rounds` reached (default 5);
 3. the aggregate did not rise in two consecutive rounds.
 
-The script's verdict: `fail` when any scored criterion is below 3; `unverified` when any criterion is `null`; `pass` only when every criterion is at least 3 and the aggregate is at least 95. A `null` never gives `pass`.
+The script's verdict: `unverified` when any criterion is `null`, even beside a scored criterion below 3 (that one is still listed in `failingCriteria`); otherwise `fail` when any scored criterion is below 3; otherwise `pass` only when the aggregate is at least 95. A `null` never gives `pass`.
 
 ## Report
 
