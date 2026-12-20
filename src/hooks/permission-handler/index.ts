@@ -184,7 +184,16 @@ function commandMatchesPermissionPattern(command: string, pattern: string): bool
 
   const normalizedPrefix = trimmedPattern.replace(/[\s:]*\*+$/, '').trimEnd();
   if (!normalizedPrefix) {
-    return false;
+    return true;
+  }
+
+  // A wildcard inside the pattern (for example "cat *.ts" or "gh * view*") is a glob over the whole command.
+  if (normalizedPrefix.includes('*')) {
+    const expression = trimmedPattern
+      .split('*')
+      .map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+      .join('[\\s\\S]*');
+    return new RegExp(`^${expression}$`).test(command);
   }
 
   if (!command.startsWith(normalizedPrefix)) {
@@ -211,6 +220,14 @@ export function hasClaudePermissionAsk(
     return false;
   }
 
+  // The shell runs the words, not the raw text: "cat" src/a.ts runs cat, and ls  -la runs ls -la. Match the rules against
+  // the words joined by one space as well, so that a quoted command name or extra spaces cannot slip past an ask rule.
+  const commandForms = [trimmedCommand];
+  const words = tokenizeShellCommand(trimmedCommand);
+  if (words) {
+    commandForms.push(words.join(' '));
+  }
+
   return askEntries.some(entry => {
     if (entry === 'Bash') {
       return true;
@@ -220,7 +237,8 @@ export function hasClaudePermissionAsk(
       return false;
     }
 
-    return commandMatchesPermissionPattern(trimmedCommand, entry.slice(5, -1));
+    const pattern = entry.slice(5, -1);
+    return commandForms.some(form => commandMatchesPermissionPattern(form, pattern));
   });
 }
 
@@ -325,19 +343,23 @@ function isSensitiveRepoRelativePath(repoRelativePath: string): boolean {
     normalized === '.git' ||
     normalized.startsWith('.git/') ||
     normalized.includes('/.git/') ||
+    normalized.endsWith('/.git') ||
     normalized === '.ssh' ||
     normalized.startsWith('.ssh/') ||
     normalized.includes('/.ssh/') ||
+    normalized.endsWith('/.ssh') ||
     normalized === 'secrets' ||
     normalized.startsWith('secrets/') ||
     normalized.includes('/secrets/') ||
+    normalized.endsWith('/secrets') ||
     normalized === '.env' ||
     normalized.startsWith('.env.') ||
     normalized.includes('/.env') ||
     normalized.includes('/.env.') ||
     normalized === 'node_modules/.cache' ||
     normalized.startsWith('node_modules/.cache/') ||
-    normalized.includes('/node_modules/.cache/')
+    normalized.includes('/node_modules/.cache/') ||
+    normalized.endsWith('/node_modules/.cache')
   );
 }
 
