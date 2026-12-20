@@ -42,6 +42,10 @@ export const TOOL_CATEGORIES = {
   ENCODING: 'encoding',
   MEMORY_DIRECTIVES: 'memory-directives',
   ARTIFACT: 'artifact',
+  CUSTOM: 'custom',
+  DOCUMENT: 'document',
+  INFO: 'info',
+  EXT: 'ext',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 

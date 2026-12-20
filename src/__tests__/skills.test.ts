@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (113 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (116 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 115 entries: 113 canonical skills (88 + goal-draft + co-change + blue-green-deploy + pr-program + blocked-page-recovery + perf-diagnosis + integration-branch + browser + actions-audit + repo-health + data-analysis + bot-webhook-ui + curate-skills + eval-integrity + moonshot + km + doc-delivery + whats-new + session-audit + aside + ui-design-qa + import-session + api-debug + attach-debugger + visual-qa) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(115);
+      // 118 entries: 116 canonical skills, one per skill directory, + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(118);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -150,6 +150,8 @@ describe('Builtin Skills', () => {
         'cancel',
         'cancel-ralph',
         'co-change',
+        'compress-file',
+        'computer-use',
         'configure-notifications',
         'correct',
         'create-formal-verification-skill',
@@ -216,7 +218,6 @@ describe('Builtin Skills', () => {
         'research',
         'sdd',
         'self-improve',
-        'session-audit',
         'session-flow',
         'sharpen',
         'stacked-delivery',
@@ -985,8 +986,8 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      // 88 + goal-draft + co-change + blue-green-deploy + pr-program + blocked-page-recovery + perf-diagnosis + integration-branch + browser + actions-audit + repo-health + data-analysis + bot-webhook-ui + curate-skills + eval-integrity + moonshot + km + doc-delivery + whats-new + session-audit + aside + ui-design-qa + import-session + api-debug + attach-debugger + visual-qa = 113 canonical
-      expect(names).toHaveLength(113);
+      // 116 canonical skills, one per skill directory (computer-use, compress-file and agent-quality among them)
+      expect(names).toHaveLength(116);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -1002,7 +1003,6 @@ describe('Builtin Skills', () => {
       expect(names).toContain('configure-notifications');
       expect(names).toContain('execute');
       expect(names).toContain('self-improve');
-      expect(names).toContain('session-audit');
       expect(names).toContain('session-flow');
       expect(names).toContain('ultragoal');
       expect(names).toContain('omc-plan');
@@ -1029,8 +1029,8 @@ describe('Builtin Skills', () => {
     it('should include aliases when explicitly requested', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; goal-draft, co-change, blue-green-deploy, pr-program, the eleven layer-1 skills, km, doc-delivery, whats-new, session-audit, aside, ui-design-qa, import-session, api-debug, attach-debugger and visual-qa added as real skill directories (113 canonical + 2 aliases)
-      expect(names).toHaveLength(115);
+      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; one canonical entry per skill directory, the 116 directories including computer-use and compress-file (116 canonical + 2 aliases)
+      expect(names).toHaveLength(118); // 116 canonical + 2 aliases
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');

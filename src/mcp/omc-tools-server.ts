@@ -1,7 +1,7 @@
 /**
  * OMC Tools Server - In-process MCP server for custom tools
  *
- * Exposes the tools of the standalone registry (tool-registry.ts), plus the interop tools when
+ * Exposes the tools of the standalone registry (tool-registry.ts) except the custom group, plus the interop tools when
  * OMC_INTEROP_TOOLS_ENABLED=1, via the Claude Agent SDK's createSdkMcpServer helper for local
  * Node.js Agent SDK integrations. This is not a VS Code extension host or CI runner by itself.
  */
@@ -17,6 +17,7 @@ export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js
 interface ToolDef {
   name: string;
   description: string;
+  describe?: () => string;
   category?: ToolCategory;
   schema: Record<string, unknown>;
   handler: (args: unknown) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
@@ -29,9 +30,12 @@ const interopTools: ToolDef[] = interopToolsEnabled
   ? tagCategory(getInteropTools() as unknown as ToolDef[], TOOL_CATEGORIES.INTEROP)
   : [];
 
-// The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first.
+// The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first. The custom group and the extension
+// manager are left out: only the standalone server loads custom tools and runs the extension manager, which announces the list changes it makes.
 const allTools: ToolDef[] = [
-  ...(registryTools as unknown as ToolDef[]),
+  ...(registryTools as unknown as ToolDef[]).filter(
+    (tool) => tool.category !== TOOL_CATEGORIES.CUSTOM && tool.category !== TOOL_CATEGORIES.EXT,
+  ),
   ...interopTools,
 ];
 
@@ -43,7 +47,7 @@ const enabledTools: ToolDef[] = filterDisabledTools(allTools);
 const sdkTools = enabledTools.map(t =>
   tool(
     t.name,
-    t.description,
+    t.describe?.() ?? t.description,
     t.schema as Parameters<typeof tool>[2],
     async (args: unknown) => await t.handler(args)
   )

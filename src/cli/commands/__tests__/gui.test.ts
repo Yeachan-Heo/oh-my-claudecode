@@ -1,0 +1,91 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { runGuiInstall } from '../gui.js';
+
+const DRIVER_ENTRY = {
+  command: 'qwen-cua-driver',
+  args: ['mcp'],
+  env: { CUA_DRIVER_PERMISSION_MODE: 'standard' },
+};
+
+describe('omc gui install', () => {
+  let root: string;
+  let registryPath: string;
+  let claudeConfigPath: string;
+  let logSpy: ReturnType<typeof vi.spyOn>;
+  let errorSpy: ReturnType<typeof vi.spyOn>;
+
+  function readJson(path: string): Record<string, unknown> {
+    return JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
+  }
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-gui-install-'));
+    registryPath = join(root, 'mcp-registry.json');
+    claudeConfigPath = join(root, '.claude.json');
+
+    vi.stubEnv('OMC_COMPUTER', undefined);
+    vi.stubEnv('OMC_MCP_REGISTRY_PATH', registryPath);
+    vi.stubEnv('CLAUDE_MCP_CONFIG_PATH', claudeConfigPath);
+    vi.stubEnv('CLAUDE_CONFIG_DIR', join(root, '.claude'));
+    vi.stubEnv('CODEX_HOME', join(root, '.codex'));
+    vi.stubEnv('OMC_HOME', join(root, '.omc'));
+
+    logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('refuses without OMC_COMPUTER=1, names the switch, and writes nothing', () => {
+    const code = runGuiInstall();
+
+    expect(code).toBe(1);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('OMC_COMPUTER=1'));
+    expect(existsSync(registryPath)).toBe(false);
+    expect(existsSync(claudeConfigPath)).toBe(false);
+  });
+
+  it.each(['0', 'true', ''])('refuses when OMC_COMPUTER is %j, only the value 1 enables it', (value) => {
+    vi.stubEnv('OMC_COMPUTER', value);
+
+    expect(runGuiInstall()).toBe(1);
+    expect(existsSync(registryPath)).toBe(false);
+  });
+
+  it('adds the driver to the OMC registry with the standard permission mode and syncs Claude', () => {
+    vi.stubEnv('OMC_COMPUTER', '1');
+
+    const code = runGuiInstall();
+
+    expect(code).toBe(0);
+    expect(readJson(registryPath)).toEqual({ 'qwen-cua-driver': DRIVER_ENTRY });
+    expect(readJson(claudeConfigPath)).toEqual({ mcpServers: { 'qwen-cua-driver': DRIVER_ENTRY } });
+    expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('qwen-cua-driver'));
+  });
+
+  it('leaves one entry when run twice', () => {
+    vi.stubEnv('OMC_COMPUTER', '1');
+
+    expect(runGuiInstall()).toBe(0);
+    expect(runGuiInstall()).toBe(0);
+
+    expect(readJson(registryPath)).toEqual({ 'qwen-cua-driver': DRIVER_ENTRY });
+  });
+
+  it('is registered in the omc command tree with only the install subcommand', async () => {
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    vi.resetModules();
+    const { buildProgram } = await import('../../index.js');
+
+    const gui = buildProgram().commands.find((command) => command.name() === 'gui');
+
+    expect(gui?.commands.map((command) => command.name())).toEqual(['install']);
+  });
+});
