@@ -27,6 +27,16 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
+// Windows executable search (the same as hardenWindowsExeSearch in src/utils/windows-search.ts, inline so that the doctor
+// does not depend on plugin files): cmd.exe, which runs the shell:true spawns below, searches the current directory before PATH
+// unless this variable is set. It is set here, before the first spawn of the script.
+if (process.platform === 'win32') {
+  for (const key of Object.keys(process.env)) {
+    if (key.toUpperCase() === 'NODEFAULTCURRENTDIRECTORYINEXEPATH') delete process.env[key];
+  }
+  process.env.NoDefaultCurrentDirectoryInExePath = '1';
+}
+
 // == config dir ==
 // CLAUDE_CONFIG_DIR expanded like getClaudeConfigDir() in scripts/lib/config-dir.mjs: surrounding spaces are
 // ignored, an empty value means the .claude directory of the home directory, a value that is ~ or starts with ~/ or

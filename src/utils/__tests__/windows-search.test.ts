@@ -157,3 +157,15 @@ describe('every Node entry point hardens the Windows executable search', () => {
   });
 
 });
+
+describe('scripts/omc-doctor.mjs sets the variable before its first spawn', () => {
+  // The doctor imports no plugin files, so it sets the variable inline. Every spawn it makes after that line, npm-latest included, inherits it.
+  it('sets NoDefaultCurrentDirectoryInExePath above the first spawn call', () => {
+    const lines = readFileSync(join(ROOT, 'scripts', 'omc-doctor.mjs'), 'utf8').split('\n');
+    const isCode = (line: string) => !/^\s*\/\//.test(line);
+    const setAt = lines.findIndex((line) => isCode(line) && /process\.env\.NoDefaultCurrentDirectoryInExePath\s*=\s*'1'/.test(line));
+    const spawnAt = lines.findIndex((line) => isCode(line) && /\b(spawnSync|spawn|execSync|execFileSync|execFile|exec)\(/.test(line));
+    expect(setAt).toBeGreaterThanOrEqual(0);
+    expect(spawnAt).toBeGreaterThan(setAt);
+  });
+});
