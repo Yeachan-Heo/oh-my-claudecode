@@ -1695,9 +1695,12 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   const repoMapEnabled = repoMapStartEnabled();
   // The background refresh writes the cache the block reads, so the next session has the map. It starts on every session that
   // finds no refresh of the folder running; the block module loads only with the switch on.
+  // A copy without the block modules skips only the refresh: the rest of the start context does not depend on them.
   if (repoMapEnabled) {
-    const { refreshRepoMapInBackground } = await import('./lib/repo-map-start.mjs');
-    refreshRepoMapInBackground(directory, getRuntimeBaseDir(), { stateRoot: omcRoot });
+    try {
+      const { refreshRepoMapInBackground } = await import('./lib/repo-map-start.mjs');
+      refreshRepoMapInBackground(directory, getRuntimeBaseDir(), { stateRoot: omcRoot });
+    } catch { /* best-effort: the refresh never breaks SessionStart */ }
   }
   const [wiki, summary, tree, repoMap] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
