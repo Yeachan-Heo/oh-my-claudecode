@@ -65,7 +65,10 @@ async function speakMessage(message: string, env: NodeJS.ProcessEnv): Promise<bo
 export async function speakReply(message: string, env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
   rememberReply(message);
   const started = await speakMessage(message, env);
-  if (started) writeLatest({ text: message, hash: hashOf(message), spokenHash: hashOf(message) });
+  // Marked read only while it is still the stored reply: a newer reply may have been stored during the speech.
+  if (started && readLatest()?.hash === hashOf(message)) {
+    writeLatest({ text: message, hash: hashOf(message), spokenHash: hashOf(message) });
+  }
   return started;
 }
 
@@ -81,7 +84,8 @@ export async function speakLatest(env: NodeJS.ProcessEnv = process.env): Promise
   if (latest.spokenHash === latest.hash) return "already-read";
   const started = await speakMessage(latest.text, env);
   if (!started) return "empty";
-  writeLatest({ ...latest, spokenHash: latest.hash });
+  // Marked read only while it is still the stored reply, as in speakReply.
+  if (readLatest()?.hash === latest.hash) writeLatest({ ...latest, spokenHash: latest.hash });
   return "spoken";
 }
 
