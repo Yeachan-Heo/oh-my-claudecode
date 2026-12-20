@@ -119,6 +119,14 @@ export function runCodegraphCli(
           resolve({ code: error.code, stdout, stderr });
           return;
         }
+        // A signal termination carries its diagnostics in the error message, so it is routed through the same bounded,
+        // untrusted diagnostic path as a nonzero exit (a crash must not escape the frame or the output cap).
+        if (error.signal) {
+          const signal = `codegraph was terminated by signal ${error.signal}.`;
+          // The signal note comes first, so the cap cannot cut it away from the diagnostics.
+          resolve({ code: 1, stdout, stderr: [signal, stderr.trim()].filter(Boolean).join('\n') });
+          return;
+        }
         reject(error);
       },
     );
@@ -273,7 +281,8 @@ async function codegraphHandler(args: unknown): Promise<CodegraphResult> {
         return fail(INIT_ADVICE);
       }
       const diagnostic = run.stderr.trim() || 'no diagnostic output';
-      return fail(`codegraph ${op} exited with code ${run.code}.\n${framed(diagnostic, op)}`);
+      // The prefix goes inside the frame, so the whole error stays under the output cap.
+      return fail(framed(`codegraph ${op} exited with code ${run.code}.\n${diagnostic}`, op));
     }
     return { content: [{ type: 'text', text: framed(render(op, target, run.stdout, input.limit), op) }] };
   } catch (error) {

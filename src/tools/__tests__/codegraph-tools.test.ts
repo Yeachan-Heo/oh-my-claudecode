@@ -332,4 +332,30 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     chmodSync(file, 0o755);
     await expect(runCodegraphCli(file, [], dir, 200)).rejects.toThrow(/timed out/);
   });
+
+  it('resolves a signal termination as a diagnostic run, not as a raw error', async () => {
+    if (!POSIX) return;
+    const file = join(dir, 'signal-cli');
+    writeFileSync(file, '#!/usr/bin/env node\nprocess.stderr.write("boom");\nprocess.kill(process.pid, "SIGKILL");\n');
+    chmodSync(file, 0o755);
+    const runResult = await runCodegraphCli(file, [], dir);
+    expect(runResult.code).not.toBe(0);
+    expect(runResult.stderr).toContain('terminated by signal SIGKILL');
+  });
+
+  it('frames and caps the diagnostics of a CLI killed by a signal, so a crash cannot escape the trust boundary', async () => {
+    if (!POSIX) return;
+    const file = join(dir, 'crashing-cli');
+    writeFileSync(
+      file,
+      '#!/usr/bin/env node\nprocess.stderr.write("boom" + "x".repeat(200 * 1024));\nprocess.kill(process.pid, "SIGKILL");\n',
+    );
+    chmodSync(file, 0o755);
+    process.env.OMC_CODEGRAPH_BIN = file;
+    const result = await run({ op: 'status' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('terminated by signal SIGKILL');
+    expect(result.content[0].text).toContain('--- UNTRUSTED CLI RESPONSE (codegraph:status) ---');
+    expect(Buffer.byteLength(result.content[0].text)).toBeLessThanOrEqual(24 * 1024);
+  });
 });
