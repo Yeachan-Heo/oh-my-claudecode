@@ -56,6 +56,84 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
   const conditionalCloseEnds = new Map();
   const arithmeticSpans = new Map();
   const arithmeticBaseDepths = new Map();
+  const skipSubstitution = (start, limit) => {
+    if (command[start] === '`') {
+      let j = start + 1;
+      while (j < limit) {
+        if (command[j] === '\\') {
+          j += 2;
+          continue;
+        }
+        if (command[j] === '`') return j + 1;
+        j++;
+      }
+      return limit;
+    }
+    const opener = command[start + 1];
+    const closer = opener === '(' ? ')' : '}';
+    let j = start + 2;
+    let depth = 1;
+    while (j < limit) {
+      const c = command[j];
+      if (c === '\\') {
+        j += 2;
+        continue;
+      }
+      if (c === "'") {
+        j++;
+        while (j < limit && command[j] !== "'") j++;
+        j++;
+        continue;
+      }
+      if (c === '"') {
+        j++;
+        while (j < limit) {
+          if (command[j] === '\\') {
+            j += 2;
+            continue;
+          }
+          if (command[j] === '"') {
+            j++;
+            break;
+          }
+          j++;
+        }
+        continue;
+      }
+      if (c === '$' && command[j + 1] === "'") {
+        j += 2;
+        while (j < limit) {
+          if (command[j] === '\\') {
+            j += 2;
+            continue;
+          }
+          if (command[j] === "'") {
+            j++;
+            break;
+          }
+          j++;
+        }
+        continue;
+      }
+      if (c === '`' || (c === '$' && (command[j + 1] === '(' || command[j + 1] === '{'))) {
+        j = skipSubstitution(j, limit);
+        continue;
+      }
+      if (c === opener) {
+        depth++;
+        j++;
+        continue;
+      }
+      if (c === closer) {
+        depth--;
+        j++;
+        if (depth === 0) return j;
+        continue;
+      }
+      j++;
+    }
+    return limit;
+  };
   const markAssignmentSubscripts = (start, end) => {
     for (let k = start + 1; k < end - 1; k++) {
       const c = command[k];
@@ -73,6 +151,10 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           if (command[k] === "'") break;
           k++;
         }
+        continue;
+      }
+      if (c === '`' || (c === '$' && (command[k + 1] === '(' || command[k + 1] === '{'))) {
+        k = skipSubstitution(k, end) - 1;
         continue;
       }
       if (c === "'" || c === '`') {
@@ -114,6 +196,10 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
             if (command[j] === "'") break;
             j++;
           }
+          continue;
+        }
+        if (d === '`' || (d === '$' && (command[j + 1] === '(' || command[j + 1] === '{'))) {
+          j = skipSubstitution(j, end) - 1;
           continue;
         }
         if (d === "'") {
@@ -1051,8 +1137,10 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
             const hasNormalizingAncestor = top.regexSubShells
               .slice(0, -1)
               .some((ancestor) => ancestor.kind === 'paren' || ancestor.kind === 'backtick');
-            const normalized = sub.arithmetic ? normalizeArithmeticChild(raw) : normalizeChild(raw);
-            top.buf = top.buf.slice(0, sub.childStart) + (hasNormalizingAncestor ? raw : normalized) + ')';
+            const child = hasNormalizingAncestor
+              ? raw
+              : (sub.arithmetic ? normalizeArithmeticChild(raw) : normalizeChild(raw));
+            top.buf = top.buf.slice(0, sub.childStart) + child + ')';
             top.regexSubShells.pop();
           }
         } else if (ch === '}' && sub.kind === 'brace') {

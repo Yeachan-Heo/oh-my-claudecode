@@ -398,6 +398,23 @@ describe('errorSeriesKey', () => {
     const ansiArrayElement = "echo banner; declare -A a=($'v\\'q' [foo  bar]=x); declare -p a; false";
     expect(exit(ansiArrayElement)).not.toBe(exit(ansiArrayElement.replace('[foo  bar]', '[foo bar]')));
     expect(exit(ansiArrayElement)).toBe(exit(ansiArrayElement.replace('; declare -p', ';   declare -p')));
+    const substArrayKey = 'echo banner; declare -A a=([$(printf ])  key]=x); declare -p a; false';
+    expect(exit(substArrayKey)).not.toBe(exit(substArrayKey.replace(')  key]=', ') key]=')));
+    expect(exit(substArrayKey)).toBe(exit(substArrayKey.replace('; declare -p', ';   declare -p')));
+    const subscriptSubstitutions = [
+      "echo banner; declare -A a=([$(printf ']')  key]=x); declare -p a; false",
+      'echo banner; declare -A a=([$(printf "]")  key]=x); declare -p a; false',
+      "echo banner; declare -A a=([$(printf $']')  key]=x); declare -p a; false",
+      "echo banner; declare -A a=([$(printf \\]])  key]=x); declare -p a; false",
+      'echo banner; declare -A a=([$(echo $(printf ]))  key]=x); declare -p a; false',
+      'echo banner; declare -A a=([$((1 + 2))  key]=x); declare -p a; false',
+      'echo banner; declare -A a=([$(`printf ]`)  key]=x); declare -p a; false',
+      'echo banner; declare -A a=([${x:-]}  key]=x); declare -p a; false',
+    ];
+    for (const command of subscriptSubstitutions) {
+      expect(exit(command)).not.toBe(exit(command.replace('  key]=', ' key]=')));
+      expect(exit(command)).toBe(exit(command.replace('; declare -p', ';   declare -p')));
+    }
     // Spaces in Bash regex operands are data.
     const regex = "[[ 'a  b' =~ (a  b) ]] && echo matched || false";
     expect(exit(regex)).not.toBe(exit(regex.replace('(a  b)', '(a b)')));
@@ -643,6 +660,10 @@ describe('errorSeriesKey', () => {
     const timeTerminatorRegex = String.raw`echo banner; time -- [[ 'a  b' =~ (a  b) ]] && echo matched; false`;
     expect(exit(timeTerminatorRegex)).not.toBe(exit(timeTerminatorRegex.replace('(a  b)', '(a b)')));
     expect(exit(timeTerminatorRegex)).toBe(exit(timeTerminatorRegex.replace(']] && echo', ']]   &&   echo')));
+    let nestedRegexChain = 'printf x';
+    for (let depth = 0; depth < 20; depth++) nestedRegexChain = '[[ x =~ "$(' + nestedRegexChain + ')" ]]';
+    const nestedRegexChainCommand = 'echo banner; ' + nestedRegexChain + '; false';
+    expect(exit(nestedRegexChainCommand)).toBe(exit(nestedRegexChainCommand.replace('; false', ';   false')));
     const nonArrayGlob = 'echo banner; [[ abc == @("$(printf abc)") ]]; false';
     expect(exit(nonArrayGlob)).toBe(exit(nonArrayGlob.replace('printf abc', 'printf  abc')));
     const conditionalNewline = 'echo banner; [[\nabc =~ abc ]]; false';
@@ -678,6 +699,12 @@ describe('errorSeriesKey', () => {
     const coprocNamedSubshell = String.raw`echo banner; coproc NAME ( [[ "a  b" =~ (a  b) ]] && echo matched ); wait; false`;
     expect(exit(coprocNamedSubshell)).not.toBe(exit(coprocNamedSubshell.replace('(a  b)', '(a b)')));
     expect(exit(coprocNamedSubshell)).toBe(exit(coprocNamedSubshell.replace('; wait', ';   wait')));
+    const coprocNamedWhile = String.raw`echo banner; coproc NAME while [[ "a  b" =~ (a  b) ]]; do echo yes >&2; break; done; wait; false`;
+    expect(exit(coprocNamedWhile)).not.toBe(exit(coprocNamedWhile.replace('(a  b)', '(a b)')));
+    expect(exit(coprocNamedWhile)).toBe(exit(coprocNamedWhile.replace('; wait', ';   wait')));
+    const coprocNamedUntil = String.raw`echo banner; coproc NAME until [[ "a  b" =~ (a  b) ]]; do echo yes >&2; break; done; wait; false`;
+    expect(exit(coprocNamedUntil)).not.toBe(exit(coprocNamedUntil.replace('(a  b)', '(a b)')));
+    expect(exit(coprocNamedUntil)).toBe(exit(coprocNamedUntil.replace('; wait', ';   wait')));
     const crHash = "echo banner; [[ $'a\r#one' =~ \"$(printf %s a\r#one)\" ]] && echo matched; false";
     expect(exit(crHash)).not.toBe(exit(crHash.replace('printf %s a\r#one', 'printf %s a\r#two')));
     const regexBacktickLeadingComment = "echo banner; [[ abc =~ `# don't\nprintf abc` ]]; test -f /__omc_review_missing__";
