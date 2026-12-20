@@ -58,7 +58,7 @@ function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
 
-function robotFrame(messageId: string, content: string, expiresAt = Date.now() + 60_000): string {
+function robotFrame(messageId: string, content: string, expiresAt = Date.now() + 60_000, senderId = "staff-1"): string {
   return JSON.stringify({
     specVersion: "1.0",
     type: "CALLBACK",
@@ -68,7 +68,7 @@ function robotFrame(messageId: string, content: string, expiresAt = Date.now() +
       msgtype: "text",
       text: { content },
       conversationId: "cid-1",
-      senderStaffId: "staff-1",
+      senderStaffId: senderId,
       senderNick: "Ann",
       sessionWebhook: SESSION_WEBHOOK,
       sessionWebhookExpiredTime: expiresAt,
@@ -180,6 +180,31 @@ describe("DingTalk Stream adapter", () => {
     const result = await adapter.send(payload);
     expect(result.success).toBe(false);
     expect(calls.some((call) => call.url === SESSION_WEBHOOK)).toBe(false);
+
+    controller.abort();
+    await running;
+  });
+
+  it("does not reply to a conversation opened by a sender outside OMC_DINGTALK_ALLOWED_USERS", async () => {
+    sockets.length = 0;
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const adapter = createDingtalkAdapter({
+      env,
+      fetchImpl: fakeFetch(calls),
+      webSocketImpl: FakeSocket as never,
+      sleep: async () => {},
+    });
+    const controller = new AbortController();
+    const received: InboundMessage[] = [];
+    const running = adapter.startInbound!((message) => received.push(message), controller.signal, () => {});
+    await until(() => sockets.length === 1);
+    sockets[0].emit("message", { data: robotFrame("m4", "from a stranger", Date.now() + 60_000, "staff-2") });
+    await until(() => sockets[0].sent.length === 1);
+
+    const result = await adapter.send(payload);
+    expect(result.success).toBe(false);
+    expect(calls.some((call) => call.url === SESSION_WEBHOOK)).toBe(false);
+    expect(received.map((message) => message.senderId)).toEqual(["staff-2"]);
 
     controller.abort();
     await running;

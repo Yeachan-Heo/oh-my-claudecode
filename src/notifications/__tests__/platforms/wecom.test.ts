@@ -1,4 +1,6 @@
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
+import { request as httpRequest } from "node:http";
+import { createServer as createTcpServer, type AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createWecomAdapter,
@@ -273,5 +275,63 @@ describe("WeCom send", () => {
     const parts = splitUtf8("é".repeat(1500), 2048);
     expect(parts.every((part) => Buffer.byteLength(part, "utf8") <= 2048)).toBe(true);
     expect(parts.join("")).toBe("é".repeat(1500));
+  });
+});
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createTcpServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as AddressInfo;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+/** Status of one raw request; the request target is sent as given. */
+function requestStatus(port: number, target: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const request = httpRequest({ host: "127.0.0.1", port, path: target, method: "GET" }, (response) => {
+      response.resume();
+      resolve(response.statusCode ?? 0);
+    });
+    request.setTimeout(3000, () => request.destroy(new Error("no response")));
+    request.on("error", reject);
+    request.end();
+  });
+}
+
+/** Retries while the listener is still starting; any other error ends the wait. */
+async function requestWhenListening(port: number, target: string): Promise<number> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await requestStatus(port, target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ECONNREFUSED" || attempt >= 100) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+}
+
+describe("WeCom callback listener", () => {
+  it("answers an absolute-form request target with an invalid port 400 and keeps listening", async () => {
+    const port = await freePort();
+    const controller = new AbortController();
+    const adapter = createWecomAdapter({
+      env: {
+        OMC_WECOM_CORP_ID: CORP_ID,
+        OMC_WECOM_AGENT_ID: "1000002",
+        OMC_WECOM_SECRET: "secret",
+        OMC_WECOM_TOKEN: TOKEN,
+        OMC_WECOM_ENCODING_AES_KEY: AES_KEY,
+        OMC_WECOM_PORT: String(port),
+      },
+    });
+    const running = adapter.startInbound!(() => {}, controller.signal, () => {});
+    expect(await requestWhenListening(port, "http://x:70000/")).toBe(400);
+    expect(await requestStatus(port, "/")).toBeGreaterThanOrEqual(200);
+    controller.abort();
+    await running;
   });
 });

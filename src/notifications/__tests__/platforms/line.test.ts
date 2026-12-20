@@ -16,6 +16,7 @@ import {
 import type { NotificationPayload } from "../../types.js";
 
 const SECRET = "channel-secret";
+const EXPIRED_TEXT = "That request has expired. Send your message again.";
 const TOKEN = "tk_line";
 const OWNER = "Uowner";
 
@@ -232,13 +233,29 @@ describe("LINE webhook", () => {
   });
 
   it("does not answer a postback from another chat", async () => {
-    const { line, received, post } = await start({ senderAllowed: (senderId) => senderId === OWNER });
+    const { line, received, stateFile, post } = await start({ tickMs: 60000 });
     await post([userMessage("m4", "rt4")]);
     await until(() => received.length === 1);
+    await sendLine(answer, env, line.fetchImpl, stateFile);
     await post([postback("m4", "rt5", "Uother")]);
     await until(() => line.calls.some((call) => call.body.replyToken === "rt5"));
-    expect(line.calls.find((call) => call.body.replyToken === "rt5")?.path).toBe("/v2/bot/message/reply");
-    expect(textOf(line.calls.find((call) => call.body.replyToken === "rt5")!)).not.toBe("the answer");
+    const reply = line.calls.find((call) => call.body.replyToken === "rt5");
+    expect(reply?.path).toBe("/v2/bot/message/reply");
+    expect(textOf(reply!)).toBe(EXPIRED_TEXT);
+    expect(line.calls.some((call) => textOf(call) === "the answer")).toBe(false);
+    expect(JSON.parse(readFileSync(stateFile, "utf-8")).entries.m4.state).toBe("READY");
+  });
+
+  it("does not answer a postback from a sender the allow check rejects, even in the same group", async () => {
+    const { line, received, stateFile, post } = await start({ tickMs: 60000 });
+    await post([{ type: "message", replyToken: "rt6", source: { type: "group", groupId: "C1", userId: OWNER }, message: { id: "g6", type: "text", text: "hi" } }]);
+    await until(() => received.length === 1);
+    await sendLine(answer, env, line.fetchImpl, stateFile);
+    await post([{ type: "postback", replyToken: "rt7", source: { type: "group", groupId: "C1", userId: "Ustranger" }, postback: { data: "omc-line:g6" } }]);
+    await until(() => line.calls.some((call) => call.body.replyToken === "rt7"));
+    expect(textOf(line.calls.find((call) => call.body.replyToken === "rt7")!)).toBe(EXPIRED_TEXT);
+    expect(line.calls.some((call) => textOf(call) === "the answer")).toBe(false);
+    expect(JSON.parse(readFileSync(stateFile, "utf-8")).entries.g6.state).toBe("READY");
   });
 });
 

@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { runSignalInbound, sendSignal, splitForSignal, SIGNAL_MAX_MESSAGE_CHARS, type SignalSettings } from "../../platforms/signal.js";
 import type { NotificationPayload } from "../../types.js";
@@ -199,6 +202,7 @@ describe("signal inbound", () => {
   it("a message this account sent is not injected back, while a new note to self is", async () => {
     const controller = new AbortController();
     const received: { text: string; senderId: string }[] = [];
+    const sentFile = join(mkdtempSync(join(tmpdir(), "omc-signal-sent-")), "sent.json");
     const fetchImpl = vi.fn(async (input: string | URL | Request) => {
       const url = String(input);
       if (url.endsWith("/api/v1/rpc")) return rpcResponse({ timestamp: 4242 });
@@ -212,6 +216,7 @@ describe("signal inbound", () => {
       payload("our notification"),
       { ...selfChatEnv, OMC_SIGNAL_RECIPIENT: ACCOUNT },
       fetchImpl as unknown as typeof fetch,
+      sentFile,
     );
     expect(sent.success).toBe(true);
     await runSignalInbound({
@@ -220,12 +225,35 @@ describe("signal inbound", () => {
       log: () => {},
       fetchImpl: fetchImpl as unknown as typeof fetch,
       sleep: async () => {},
+      sentFile,
       onMessage: (message) => {
         received.push({ text: message.text, senderId: message.senderId });
         controller.abort();
       },
     });
     expect(received).toEqual([{ text: "note to self", senderId: ACCOUNT }]);
+  });
+
+  it("an echo of a send made by another module instance is not injected back", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omc-signal-echo-"));
+    const sentFile = join(dir, "sent.json");
+    try {
+      const fetchImpl = vi.fn(async () => rpcResponse({ timestamp: 5151 }));
+      const sent = await sendSignal(
+        payload("our notification"),
+        { ...selfChatEnv, OMC_SIGNAL_RECIPIENT: ACCOUNT },
+        fetchImpl as unknown as typeof fetch,
+        sentFile,
+      );
+      expect(sent.success).toBe(true);
+      // A fresh module instance stands in for the listener process, which never saw the send.
+      vi.resetModules();
+      const listener = await import("../../platforms/signal.js");
+      const echo = listener.signalMessageFromEvent(JSON.stringify(noteToSelf(5151, "our notification")), selfChatSettings, Date.now(), sentFile);
+      expect(echo).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("self-chat drops direct messages from other numbers and keeps the note to self", async () => {

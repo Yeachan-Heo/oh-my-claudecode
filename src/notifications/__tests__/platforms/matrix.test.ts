@@ -86,7 +86,13 @@ function syncBody(nextBatch: string, rooms: Record<string, unknown[]> = {}, dire
 async function drive(
   syncs: object[],
   store: MatrixSyncStore,
-  options: { settings?: MatrixSettings; isApprovalTarget?: (eventId: string) => boolean; sleep?: () => Promise<void> } = {},
+  options: {
+    settings?: MatrixSettings;
+    isApprovalTarget?: (eventId: string) => boolean;
+    sleep?: () => Promise<void>;
+    /** Content of the m.direct account data; omit to answer 404, as a server does when there is none. */
+    directAccount?: Record<string, string[]>;
+  } = {},
 ) {
   const controller = new AbortController();
   const received: InboundMessage[] = [];
@@ -94,6 +100,9 @@ async function drive(
   let syncIndex = 0;
   const fetchImpl = fakeFetch((url) => {
     if (url.pathname === "/_matrix/client/v3/account/whoami") return jsonResponse({ user_id: BOT });
+    if (url.pathname === `/_matrix/client/v3/user/${encodeURIComponent(BOT)}/account_data/m.direct`) {
+      return options.directAccount ? jsonResponse(options.directAccount) : jsonResponse({ errcode: "M_NOT_FOUND" }, 404);
+    }
     if (url.pathname === "/_matrix/client/v3/sync") {
       const body = syncs[syncIndex];
       syncIndex++;
@@ -232,6 +241,13 @@ describe("matrix inbound", () => {
     );
     const { received } = await drive([body], store);
     expect(received.map((message) => message.messageId)).toEqual(["$r2", "$r3", "$d1"]);
+  });
+
+  it("reads m.direct once at start, so a direct message after a restart still counts", async () => {
+    const store = memoryStore("s0");
+    const incremental = syncBody("s1", { [DM]: [roomMessage("$d2", ALICE, "hi again")] });
+    const { received } = await drive([incremental], store, { directAccount: { [ALICE]: [DM] } });
+    expect(received.map((message) => message.messageId)).toEqual(["$d2"]);
   });
 
   it("reports the replied-to event as replyTo", async () => {

@@ -21,6 +21,8 @@ interface SocketScript {
   frames?: Frame[];
   /** Answer each command that carries a corrId, as the daemon does for /_send. */
   replies?: boolean;
+  /** resp.type of those answers; newChatItems when omitted. */
+  replyType?: string;
   /** Refuse the connection: the socket reports an error and closes before it opens. */
   refuse?: boolean;
 }
@@ -56,7 +58,7 @@ function installFakeSocket(script: SocketScript): { url: string; sent: string[] 
       queueMicrotask(() => {
         this.dispatchEvent(
           new MessageEvent("message", {
-            data: JSON.stringify({ corrId, resp: { type: "newChatItems", chatItems: [] } }),
+            data: JSON.stringify({ corrId, resp: { type: script.replyType ?? "newChatItems", chatItems: [] } }),
           }),
         );
       });
@@ -307,6 +309,16 @@ describe("SimpleX send", () => {
     );
     expect(result.success).toBe(false);
     expect(sockets).toHaveLength(0);
+  });
+
+  it("reports a failure when the daemon answers the send with chatCmdError", async () => {
+    installFakeSocket({ replies: true, replyType: "chatCmdError" });
+    const result = await sendSimplex(
+      { event: "session-idle", sessionId: "s1", message: "x", timestamp: "t" },
+      { OMC_SIMPLEX_ALLOWED_USERS: "4" },
+    );
+    expect(result.success).toBe(false);
+    expect(result.platform).toBe("simplex");
   });
 
   it("reports a failure when the daemon refuses the connection", async () => {
