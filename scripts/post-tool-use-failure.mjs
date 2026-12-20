@@ -370,13 +370,17 @@ async function runAgentPool(data) {
 function isBashTestExecutionFailure(failure) {
   const text = typeof failure === 'string' ? failure : failure && typeof failure === 'object' ? JSON.stringify(failure) : '';
   if (!text.trim()) return false;
-  if (/\b(?:EACCES|EPERM|ENOENT|ENOEXEC|ENOTDIR|EISDIR|ETXTBSY)\b/i.test(text)
-    || /\b(?:command not found|permission denied|access denied|failed to spawn|cannot execute)\b/i.test(text)
-    || /^(?:Error: )?Exit code (?:126|127)\s*$/m.test(text)) return false;
-  return /^(?:Error: )?Exit code [1-9]\d*\s*$/m.test(text)
-    || /\bexit\s+(?:code|status)\s*[:=]?\s*[1-9]\d*\b/i.test(text)
-    || /\b(?:Test Files|Tests?|Spec Files|Test Suites?|Suites?)\s*:?\s*\d+\s+failed\b/i.test(text)
+  const hasTestFailure = /\b(?:Test Files|Tests?|Spec Files|Test Suites?|Suites?)\s*:?\s*\d+\s+failed\b/i.test(text)
     || /^\s*(?:FAIL|FAILED)\b/m.test(text);
+  const hasExitFailure = /^(?:Error: )?Exit code [1-9]\d*\s*$/m.test(text)
+    || /\bexit\s+(?:code|status)\s*[:=]?\s*[1-9]\d*\b/i.test(text);
+  // Explicit test evidence wins even when assertion output mentions EACCES/ENOENT/permission denied.
+  if (hasTestFailure) return true;
+  if (hasExitFailure) {
+    // Shell exit 126/127 without a test failure summary is a launch error (not executable / not found).
+    return !/^(?:Error: )?Exit code (?:126|127)\s*$/m.test(text);
+  }
+  return false;
 }
 
 function exitAfterAgentPoolTimeout() {
@@ -461,8 +465,7 @@ async function main() {
           // A failed poll (for example an unreadable output file) is not a failed test result: keep the mapping for a later poll.
           if (taskId && tddTaskOutputTerminal(status) && tddTaskOutputFailed(error, status)) {
             const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
-            const taskFields = tddFieldsOfTaskOutput(writePath, taskId, { failed: true });
-            if (taskFields.length > 0) recordTddFields(writePath, taskFields, { background: true });
+            tddFieldsOfTaskOutput(writePath, taskId, { failed: true });
           }
         }
       } catch { /* never breaks the hook */ }

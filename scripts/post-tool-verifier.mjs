@@ -533,6 +533,8 @@ function tddBashOutcome(rawResponse, fallbackText) {
 const TDD_BACKGROUND_READ_FAILURE_PATTERNS = [
   /\b(?:Test Files|Tests?|Spec Files|Test Suites?|Suites?)\s*:?\s*\d+\s+failed\b/i,
   /^\s*(?:FAIL|FAILED)\b/m,
+  /^\s*not ok\b/m,
+  /#\s+fail\s+[1-9]\d*\b/i,
 ];
 const TDD_BACKGROUND_READ_SUCCESS_PATTERNS = [
   /\b(?:Test Files|Tests?|Spec Files|Test Suites?|Suites?)\s*:?\s*\d+\s+passed\b/i,
@@ -544,7 +546,7 @@ const TDD_BACKGROUND_READ_SUCCESS_PATTERNS = [
   /\bAll tests passed\b/i,
   /\bBUILD SUCCESS\b/,
   /\bPassed!\b/,
-  /#\s+pass\s+\d+/,
+  /#\s+pass\s+[1-9]\d*\b/i,
   /^(?:Error: )?Exit code:?\s*0\s*$/m,
 ];
 
@@ -1548,7 +1550,6 @@ async function main() {
         const isTaskOutputTool = /^taskoutput$/i.test(toolName);
         const isReadTool = /^read$/i.test(toolName);
         let fields = [];
-        let backgroundFields = [];
         let backgroundLaunch = null;
         let backgroundResult = null;
         let backgroundRead = null;
@@ -1584,10 +1585,9 @@ async function main() {
         if (fields.length > 0 || backgroundLaunch || backgroundResult || backgroundRead) {
           const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
           if (backgroundLaunch) recordTddBackgroundTest(writePath, backgroundLaunch.taskId, backgroundLaunch.command, backgroundLaunch.outputPath);
-          if (backgroundResult) backgroundFields = tddFieldsOfTaskOutput(writePath, backgroundResult.taskId, { failed: backgroundResult.failed });
-          if (backgroundRead) backgroundFields = tddFieldsOfBackgroundRead(writePath, backgroundRead.filePath, { failed: backgroundRead.failed, cwd: directory });
+          if (backgroundResult) tddFieldsOfTaskOutput(writePath, backgroundResult.taskId, { failed: backgroundResult.failed });
+          if (backgroundRead) tddFieldsOfBackgroundRead(writePath, backgroundRead.filePath, { failed: backgroundRead.failed, cwd: directory });
           if (fields.length > 0) recordTddFields(writePath, fields);
-          if (backgroundFields.length > 0) recordTddFields(writePath, backgroundFields, { background: true });
         }
       } catch { /* never breaks the hook */ }
     }

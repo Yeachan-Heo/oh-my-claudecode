@@ -409,6 +409,36 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'the later failed background run supersedes green').toBe(false);
   });
 
+  it('records red when a real test failure mentions filesystem errors', () => {
+    editTest();
+    runHook('post-tool-use-failure.mjs', {
+      hook_event_name: 'PostToolUseFailure',
+      tool_name: 'Bash',
+      tool_input: { command: 'npm test' },
+      error: 'Error: Exit code 1\nFAIL src/a.test.ts\nError: EACCES: permission denied\nTests 1 failed (1)',
+      is_interrupt: false,
+    }, STRICT);
+    expect(preEditSource().denied, 'the explicit failed test summary records red').toBe(false);
+  });
+
+  it('classifies TAP failures before accepting a pass-count summary', () => {
+    editTest();
+    START_BACKGROUND_BASH('node --test', 'bg-tap-fail', STRICT);
+    runHook('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Read',
+      tool_input: { file_path: '/tmp/bg-tap-fail.output' },
+      tool_response: {
+        type: 'text',
+        file: {
+          filePath: '/tmp/bg-tap-fail.output',
+          content: 'TAP version 13\nnot ok 1 - failing test\n1..1\n# pass 0\n# fail 1',
+        },
+      },
+    }, STRICT);
+    expect(preEditSource().denied, 'the TAP failure records red rather than green').toBe(false);
+  });
+
   it('does not record red for a Bash test command that failed before execution', () => {
     editTest();
     runHook('post-tool-use-failure.mjs', {

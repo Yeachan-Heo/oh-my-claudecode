@@ -323,38 +323,43 @@ function backgroundEntryIsFresh(entry, state) {
   return entry.testRevision === currentTestRevision && entry.foregroundRevision === foregroundRevisionOf(state);
 }
 
-/** The state fields of a terminal TaskOutput call for a mapped background test, and consumes the mapping. */
+function stampTddFields(state, fields) {
+  const floor = Math.max(0, ...TDD_FIELDS.map((key) => (isStamp(state[key]) ? state[key] : 0)));
+  const stamp = Math.max(Date.now(), floor + 1);
+  for (const key of fields) state[key] = stamp;
+}
+
+/** Applies a terminal TaskOutput result for a mapped background test in one locked transaction. */
 export function tddFieldsOfTaskOutput(path, taskId, { failed }) {
   if (!taskId) return [];
   try {
-    let command = null;
-    let fresh = false;
+    let applied = [];
     const locked = withStateFileLockSync(path, () => {
       const state = readTddState(path);
       const tests = state[BACKGROUND_TESTS_FIELD];
       if (!tests || typeof tests !== 'object' || Array.isArray(tests) || !(taskId in tests)) return;
       const entry = backgroundEntry(tests[taskId]);
       if (!entry) return;
-      command = entry.command;
-      fresh = backgroundEntryIsFresh(entry, state);
+      const fields = backgroundEntryIsFresh(entry, state) ? tddFieldsOfBash(entry.command, { failed }) : [];
       const rest = { ...tests };
       delete rest[taskId];
       if (Object.keys(rest).length === 0) delete state[BACKGROUND_TESTS_FIELD];
       else state[BACKGROUND_TESTS_FIELD] = rest;
+      if (fields.length > 0) stampTddFields(state, fields);
       atomicWriteFileSync(path, JSON.stringify(state, null, 2));
+      applied = fields;
     });
-    return locked.acquired && command && fresh ? tddFieldsOfBash(command, { failed }) : [];
+    return locked.acquired && applied ? applied : [];
   } catch {
     return [];
   }
 }
 
-/** The state fields of a Read of a tracked background test's output file, and consumes the matching mapping. */
+/** Applies a Read of a tracked background output file in one locked transaction. */
 export function tddFieldsOfBackgroundRead(path, filePath, { failed, cwd = process.cwd() }) {
   if (!filePath) return [];
   try {
-    let command = null;
-    let fresh = false;
+    let applied = [];
     const locked = withStateFileLockSync(path, () => {
       const state = readTddState(path);
       const tests = state[BACKGROUND_TESTS_FIELD];
@@ -374,15 +379,16 @@ export function tddFieldsOfBackgroundRead(path, filePath, { failed, cwd = proces
         break;
       }
       if (!matchedId || !matchedEntry) return;
-      command = matchedEntry.command;
-      fresh = backgroundEntryIsFresh(matchedEntry, state);
+      const fields = backgroundEntryIsFresh(matchedEntry, state) ? tddFieldsOfBash(matchedEntry.command, { failed }) : [];
       const rest = { ...tests };
       delete rest[matchedId];
       if (Object.keys(rest).length === 0) delete state[BACKGROUND_TESTS_FIELD];
       else state[BACKGROUND_TESTS_FIELD] = rest;
+      if (fields.length > 0) stampTddFields(state, fields);
       atomicWriteFileSync(path, JSON.stringify(state, null, 2));
+      applied = fields;
     });
-    return locked.acquired && command && fresh ? tddFieldsOfBash(command, { failed }) : [];
+    return locked.acquired && applied ? applied : [];
   } catch {
     return [];
   }
@@ -399,16 +405,14 @@ export function readTddState(path) {
 }
 
 /** Sets `fields` to one new stamp under the state lock. Returns true when the write happened. Never throws. */
-export function recordTddFields(path, fields, { background = false } = {}) {
+export function recordTddFields(path, fields) {
   if (fields.length === 0) return false;
   try {
     mkdirSync(dirname(path), { recursive: true });
     const locked = withStateFileLockSync(path, () => {
       const state = readTddState(path);
-      const floor = Math.max(0, ...TDD_FIELDS.map((key) => (isStamp(state[key]) ? state[key] : 0)));
-      const stamp = Math.max(Date.now(), floor + 1);
-      for (const key of fields) state[key] = stamp;
-      if (!background && fields.some((key) => FOREGROUND_REVISION_FIELDS.has(key))) {
+      stampTddFields(state, fields);
+      if (fields.some((key) => FOREGROUND_REVISION_FIELDS.has(key))) {
         state.foregroundRevision = foregroundRevisionOf(state) + 1;
       }
       atomicWriteFileSync(path, JSON.stringify(state, null, 2));
