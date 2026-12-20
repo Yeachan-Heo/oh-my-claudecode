@@ -25,16 +25,6 @@ const __dirname = dirname(__filename);
 const { readStdin } = await import(pathToFileURL(path.join(__dirname, 'lib', 'stdin.mjs')).href);
 const { resolveOmcStateRoot } = await import(pathToFileURL(path.join(__dirname, 'lib', 'state-root.mjs')).href);
 
-// The plan turn guard loads only with OMC_PLAN_TURN_GUARD=1; a lib copy that fails to load fails open.
-async function loadPlanTurnGuard() {
-  if (process.env.OMC_PLAN_TURN_GUARD !== '1') return null;
-  try {
-    return await import(pathToFileURL(path.join(__dirname, 'lib', 'plan-turn-guard.mjs')).href);
-  } catch {
-    return null;
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Skill Active State (issue #1033)
 // Writes skill-active-state.json so the persistent-mode Stop hook can prevent
@@ -1719,10 +1709,6 @@ async function main() {
     emitPreToolUseOutput({ continue: true, suppressOutput: true }, null);
     return;
   }
-
-  // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): the last main-thread tool of a plan-mode turn.
-  const planTurnGuard = await loadPlanTurnGuard();
-  await planTurnGuard?.recordTurnTool(data);
 
   // Extract tool name (handle both cases)
   const toolName = data.tool_name || data.toolName || '';
