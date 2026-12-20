@@ -162,6 +162,23 @@ describe('pathfinder check-citations.mjs', () => {
     expect(report).toEqual({ ok: true, problems: [] });
   });
 
+  it('accepts extensionless repository paths as citations and validates their line ranges', () => {
+    mkdirSync(join(repo, 'bin'), { recursive: true });
+    writeFileSync(join(repo, 'bin', 'omc'), '#!/usr/bin/env node\nconsole.log(1);\n');
+    writeArtifacts({
+      features: '# Features\n\n- CLI: `bin/omc:2`\n',
+      flowchart: '```mermaid\nflowchart TD\n  A["CLI<br/>bin/omc:2"]\n```\n',
+    });
+    const accepted = run();
+    expect(accepted.status).toBe(0);
+    expect(accepted.report).toEqual({ ok: true, problems: [] });
+
+    writeArtifacts({ features: '# Features\n\n- CLI: `bin/omc:5`\n' });
+    const outOfRange = run();
+    expect(outOfRange.status).toBe(1);
+    expect(outOfRange.report.problems).toContainEqual(expect.objectContaining({ kind: 'line-out-of-range' }));
+  });
+
   it('counts differently spelled paths to the same line as one duplication location', () => {
     writeArtifacts({
       duplication: '# Duplication\n\n### Config readers\n\n- `src/a.ts:1` reads the config\n- `./src/a.ts:1` reads the config again\n',
@@ -273,6 +290,14 @@ describe('pathfinder check-citations.mjs', () => {
       name: 'an asymmetric Mermaid node without a citation',
       overrides: {
         flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] --> B>Uncited]\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'a whitespace-free edge whose target definition hides an uncited source node',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  A-->B["Target<br/>src/a.ts:1"]\n```\n',
       },
       file: join('01-flowcharts', 'main.md'),
       kind: 'node-no-citation',

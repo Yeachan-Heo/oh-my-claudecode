@@ -16,14 +16,16 @@ import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs'
 
 hardenWindowsExeSearch();
 
-// `path:line` or `path:from-to`. A file extension is required so prose such as `e.g.:3` does not match.
-const CITATION = /(?<![\w./-])(\/?[A-Za-z0-9_.][\w./()\[\]-]*\.[A-Za-z0-9]+):(\d+)(?:-(\d+))?/g;
+// `path:line` or `path:from-to`. Extensionless paths are accepted when they look like repository paths
+// (contain `/`) or resolve to an existing root-level file; prose such as `e.g.:3` is filtered out.
+const CITATION = /(?<![\w./-])(\/?[A-Za-z0-9_.][\w./()\[\]-]*):(\d+)(?:-(\d+))?/g;
 const MERMAID_OPEN = /^\s*```mermaid\s*$/;
 const FENCE = /^\s*```/;
 const HEADING = /^#{1,3}\s/;
 const MERMAID_KEYWORD = /^(flowchart|graph|subgraph|end|classDef|class|style|linkStyle|click|direction)\b/;
 // `ID["label"]`, `ID[label]`, `ID("label")`, `ID(label)`, `ID{label}` and quoted variants.
-const NODE_DEF = /([A-Za-z0-9_][\w-]*)\s*(\["[^"]*"\]|\[[^\]]*\]|\("[^"]*"\)|\([^)]*\)|\{"[^"]*"\}|\{[^}]*\}|>[^\]]*\])/g;
+const NODE_DEF = /([A-Za-z0-9_][\w-]*)\s*(\["[^"]*"\]|\[[^\]]*\]|\("[^"]*"\)|\([^)]*\)|\{"[^"]*"\}|\{[^}]*\})/g;
+const ASYMMETRIC_NODE_DEF = /([A-Za-z0-9_](?:[\w-]*[\w])?)\s*(>[^\]]*\])/g;
 const NODE_ID = /^[A-Za-z0-9_][\w-]*$/;
 const ARROW = /(?:<|(?<![\w-])[ox])?(?:--+|==+|-[.]-?)(?:>|o|x)?|~{3,}|&/g;
 
@@ -68,8 +70,12 @@ function canonicalCitationPath(root, citationPath) {
   return relative(root, resolve(root, citationPath)).split(sep).join('/');
 }
 
-function citations(text) {
-  return [...text.matchAll(CITATION)];
+function citations(text, ctx = null) {
+  return [...text.matchAll(CITATION)].filter((match) => {
+    const path = match[1];
+    if (/\.[A-Za-z0-9]+$/.test(path) || path.includes('/')) return true;
+    return ctx !== null && isFile(resolve(ctx.root, path));
+  });
 }
 
 function citationKind(ctx, path, fromText, toText) {
@@ -88,7 +94,7 @@ function citationKind(ctx, path, fromText, toText) {
 function checkCitations(ctx, file, lines, problems) {
   let valid = 0;
   lines.forEach((text, index) => {
-    for (const match of citations(text)) {
+    for (const match of citations(text, ctx)) {
       const kind = citationKind(ctx, match[1], match[2], match[3]);
       if (kind === null) valid += 1;
       else problems.push({ file, line: index + 1, kind });
@@ -182,18 +188,22 @@ function stripEdgeLabels(text) {
     .replace(/-[.]\s+[^.>-]+?\s+[.]->/g, ' -.-> ');
 }
 
-function parseMermaidLine(text, lineNo, block) {
+function parseMermaidLine(text, lineNo, block, ctx) {
   if (text.trim().startsWith('%%')) return;
   for (const statement of splitMermaidStatements(text)) {
     const trimmed = statement.trim();
     if (trimmed === '' || trimmed.startsWith('%%') || MERMAID_KEYWORD.test(trimmed)) continue;
     const withoutClasses = stripEdgeLabels(trimmed.replace(/:::[\w-]+/g, ''));
     for (const match of withoutClasses.matchAll(NODE_DEF)) {
-      block.defs.push({ id: match[1], line: lineNo, cited: citations(match[2]).length > 0 });
+      block.defs.push({ id: match[1], line: lineNo, cited: citations(match[2], ctx).length > 0 });
+    }
+    for (const match of withoutClasses.matchAll(ASYMMETRIC_NODE_DEF)) {
+      block.defs.push({ id: match[1], line: lineNo, cited: citations(match[2], ctx).length > 0 });
     }
     // Drop node labels and edge operators, then read the remaining node ids.
     const edges = withoutClasses
       .replace(NODE_DEF, ' ')
+      .replace(ASYMMETRIC_NODE_DEF, ' ')
       .replace(/\|[^|]*\|/g, ' ')
       .replace(ARROW, ' ');
     for (const part of edges.split(/\s+/)) {
@@ -217,7 +227,7 @@ function closeMermaidBlock(file, block, problems) {
   }
 }
 
-function checkFlowchartLabels(file, lines, problems) {
+function checkFlowchartLabels(file, lines, problems, ctx) {
   let block = null;
   lines.forEach((text, index) => {
     if (block === null) {
@@ -229,7 +239,7 @@ function checkFlowchartLabels(file, lines, problems) {
       block = null;
       return;
     }
-    parseMermaidLine(text, index + 1, block);
+    parseMermaidLine(text, index + 1, block, ctx);
   });
   if (block !== null) closeMermaidBlock(file, block, problems);
 }
@@ -254,7 +264,7 @@ function checkDuplicationSections(file, lines, problems, ctx) {
       return;
     }
     if (heading === null) return;
-    for (const match of citations(text)) {
+    for (const match of citations(text, ctx)) {
       keys.add(`${canonicalCitationPath(ctx.root, match[1])}:${match[2]}-${match[3] ?? match[2]}`);
     }
   });
@@ -292,7 +302,7 @@ function main(argv) {
     if (checkCitations(ctx, file, lines, problems) === 0) problems.push({ file, line: 0, kind: 'no-citation' });
     if (file.startsWith('01-flowcharts/')) {
       if (!lines.some((text) => MERMAID_OPEN.test(text))) problems.push({ file, line: 0, kind: 'no-flowchart' });
-      checkFlowchartLabels(file, lines, problems);
+      checkFlowchartLabels(file, lines, problems, ctx);
     }
     if (file === '02-duplication-report.md') checkDuplicationSections(file, lines, problems, ctx);
   }

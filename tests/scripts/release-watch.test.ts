@@ -700,6 +700,20 @@ describe.skipIf(!POSIX)('sweep', () => {
     expect(surfaceOf(JSON.parse(r.stdout) as SweepOutput, 'source-ci').status).toBe('ok');
   });
 
+  it('keeps the watch open and checks other surfaces when fetching CI runs fails after tag resolution', () => {
+    fakeGh({ runsError: 'gh: HTTP 500', issues: JSON.stringify([]) });
+    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200 });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    expect(surfaceOf(out, 'source-ci')).toMatchObject({ status: 'unavailable' });
+    expect(surfaceOf(out, 'source-ci').evidence).toContain('gh api actions/runs failed');
+    expect(surfaceOf(out, 'new-issues')).toMatchObject({ status: 'ok' });
+    expect(out.done).toBe(false);
+    expect(out.coverage_gaps).toEqual(['source-ci']);
+  });
+
   it('a tag moved after start is a failed source-ci that names both commits', () => {
     fakeGh({ runs: GREEN_RUNS });
     writeState({ commit: 'b'.repeat(40), started_at: hoursAgo(1) });
