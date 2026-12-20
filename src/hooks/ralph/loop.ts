@@ -224,7 +224,7 @@ export function normalizeRalphCriticMode(value: string | null | undefined): Ralp
 const CRITIC_MODE_FLAG_PATTERN = /(?:^|\s)--critic(?:=(\S+)|\s+(architect|critic|codex)(?=\s|$))/gi;
 // Strip removes the flag word and, when present, its value. A space-form word that is
 // not a mode stays in the task text ("--critic fix login bug" -> "fix login bug").
-const CRITIC_FLAG_STRIP_PATTERN = /(?:^|\s)--critic(?:=\S+|\s+(?:architect|critic|codex))?(?=\s|$)/gi;
+const CRITIC_FLAG_STRIP_PATTERN = /(?:^|\s)--critic(?:=\S+|\s+(?:architect|critic|codex))?/gi;
 
 /**
  * Detect --critic=<mode> flag (case-insensitive).

@@ -147,6 +147,34 @@ describe('Ralph PRD-Mandatory', () => {
     it('detects a valid --critic=<mode> that follows an invalid one', () => {
       expect(detectCriticModeFlag('ralph --critic=invalid --critic=codex fix bug')).toBe('codex');
     });
+
+    it('strips a space-form --critic whose word after it is a task word', () => {
+      expect(stripCriticModeFlag('ralph --critic gemini fix')).toBe('ralph gemini fix');
+    });
+
+    it('strips a bare --critic at the end of the prompt', () => {
+      expect(stripCriticModeFlag('ralph fix --critic')).toBe('ralph fix');
+    });
+
+    it('strips a repeated space-form --critic mode', () => {
+      expect(stripCriticModeFlag('ralph --critic codex fix --critic codex')).toBe('ralph fix');
+    });
+
+    it('finds a valid space-form mode after an invalid space-form word', () => {
+      expect(detectCriticModeFlag('ralph --critic fix --critic codex go')).toBe('codex');
+      expect(stripCriticModeFlag('ralph --critic fix --critic codex go')).toBe('ralph fix go');
+    });
+
+    it('keeps a task word that starts with a mode name after a space-form --critic', () => {
+      expect(detectCriticModeFlag('ralph --critic architect-x')).toBeNull();
+      expect(stripCriticModeFlag('ralph --critic architect-x')).toBe('ralph architect-x');
+    });
+
+    it('strips --no-prd when it is the only token or the last word', () => {
+      expect(detectNoPrdFlag('--no-prd')).toBe(true);
+      expect(stripNoPrdFlag('--no-prd')).toBe('');
+      expect(stripNoPrdFlag('ralph fix --no-prd')).toBe('ralph fix');
+    });
   });
 
   // ==========================================================================
