@@ -68,6 +68,9 @@ function parseEndpoint(raw: string): URL {
   } catch {
     throw new Error('OMC_EMBED_URL is not a URL');
   }
+  if (url.username || url.password) {
+    throw new Error('OMC_EMBED_URL must not contain a username or password; put the key in the variable named by OMC_EMBED_KEY_ENV');
+  }
   const loopback = LOOPBACK_HOSTS.has(url.hostname);
   if (url.protocol === 'https:' || (url.protocol === 'http:' && loopback)) return url;
   throw new Error('OMC_EMBED_URL must use https, or http with 127.0.0.1 or [::1]');
