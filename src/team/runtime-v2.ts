@@ -2020,6 +2020,18 @@ export function promptModeRecoveryRequiresProgressEvidence(
   return promptMode && continuationCount > 0;
 }
 
+/** Kill an owned pane a launch would have used, and report whether its termination is proven. */
+async function settleOwnedPaneTermination(
+  ownership: WorkerPaneOwnership,
+): Promise<boolean> {
+  try {
+    await killOwnedWorkerPane(ownership);
+    return (await getOwnedWorkerLiveness(ownership)) === "dead";
+  } catch {
+    return false;
+  }
+}
+
 async function applyRequiredLayoutBeforeOwnedLaunch(
   sessionName: string,
   ownership: WorkerPaneOwnership,
@@ -2033,14 +2045,8 @@ async function applyRequiredLayoutBeforeOwnedLaunch(
         : {}),
     });
   } catch (error) {
-    let cleaned = false;
-    try {
-      await killOwnedWorkerPane(ownership);
-      cleaned = (await getOwnedWorkerLiveness(ownership)) === "dead";
-    } catch {
-      // Preserve the layout failure unless pane cleanup cannot be verified.
-    }
-    if (!cleaned) {
+    // Preserve the layout failure unless pane cleanup cannot be verified.
+    if (!(await settleOwnedPaneTermination(ownership))) {
       const cleanupError = new Error(
         `worker_layout_cleanup_unverified:${workerName}:${ownership.paneId}`,
       );
@@ -2048,6 +2054,33 @@ async function applyRequiredLayoutBeforeOwnedLaunch(
       throw cleanupError;
     }
     throw error;
+  }
+}
+
+/**
+ * Refuse a launch whose stored binary attestation no longer holds. The split
+ * already allocated the pane and the launch has not started, so no launch
+ * receipt exists and startup rollback cannot find the pane: reclaim it here.
+ * When its termination cannot be proven, report the cleanup gap in the code
+ * startup rollback treats as an unresolved launch, so the state is kept.
+ */
+async function assertLaunchBinaryAttested(
+  opts: SpawnV2WorkerOptions,
+  ownership: WorkerPaneOwnership,
+  paneId: string,
+): Promise<void> {
+  try {
+    assertWorkerBinaryAttested(
+      opts.agentType,
+      opts.launchDescriptor.binary_attestation,
+    );
+  } catch (error) {
+    if (await settleOwnedPaneTermination(ownership)) throw error;
+    const cleanupError = new Error(
+      `worker_launch_cleanup_unverified:${opts.workerName}:${paneId}`,
+    );
+    (cleanupError as Error & { cause?: unknown }).cause = error;
+    throw cleanupError;
   }
 }
 
@@ -2296,7 +2329,7 @@ async function spawnV2Worker(
   };
   let startupContext: StartupPaneContext;
   try {
-    assertWorkerBinaryAttested(opts.agentType, launchDescriptor.binary_attestation);
+    await assertLaunchBinaryAttested(opts, ownership, paneId);
     startupContext = await spawnOwnedWorkerInPane(
       opts.sessionName,
       ownership,

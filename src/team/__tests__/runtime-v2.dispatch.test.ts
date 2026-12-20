@@ -5983,6 +5983,42 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
+    it('reclaims the allocated pane when the binary recheck refuses the spawn', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const error = await startWithBinaryReplacedAfterPreflight();
+        expect(error?.message).toContain('worker_binary_attestation_failed:codex:binary_replaced');
+        // The split already allocated the pane and no launch started, so the refusal reclaims it here.
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(
+          expect.objectContaining({ paneId: '%2' }),
+        );
+        expect(existsSync(absPath(cwd, TeamPaths.config('dispatch-team')))).toBe(false);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('keeps the state when the refused pane cannot be proven gone', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      mocks.getOwnedWorkerLiveness.mockResolvedValue('alive');
+      try {
+        const error = await startWithBinaryReplacedAfterPreflight();
+        expect(error?.message).toContain('worker_cleanup_incomplete');
+        expect(existsSync(absPath(cwd, TeamPaths.config('dispatch-team')))).toBe(true);
+        const marker = JSON.parse(await readFile(
+          absPath(cwd, `${TeamPaths.root('dispatch-team')}/startup-failure.json`),
+          'utf8',
+        )) as { cleanup_incomplete?: boolean; launch_attempts?: Array<Record<string, unknown>> };
+        expect(marker.cleanup_incomplete).toBe(true);
+        expect(marker.launch_attempts).toContainEqual(expect.objectContaining({
+          worker: 'worker-1',
+          pane_id: '%2',
+        }));
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('re-checks the binary under the lifecycle lock before any state is reserved', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       try {

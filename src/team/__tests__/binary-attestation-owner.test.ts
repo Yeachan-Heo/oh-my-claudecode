@@ -1,0 +1,92 @@
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync, type BigIntStats } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { attestBinary, BinaryAttestationRefusedError } from '../binary-attestation.js';
+
+// Another user owns the selected path: a fabricated owner keeps the refusal testable without root, on any host.
+const otherUid = BigInt((process.getuid?.() ?? 0) + 4242);
+const ownerOverride = vi.hoisted(() => ({ path: '', uid: 0n }));
+
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  const asOwner = (path: string, stat: BigIntStats): BigIntStats => {
+    if (ownerOverride.path === '' || path !== ownerOverride.path) return stat;
+    return Object.assign(
+      Object.create(Object.getPrototypeOf(stat)) as BigIntStats,
+      stat,
+      { uid: ownerOverride.uid },
+    );
+  };
+  return {
+    ...actual,
+    statSync: (path: string, options: { bigint: true }) => asOwner(path, actual.statSync(path, options)),
+    lstatSync: (path: string, options: { bigint: true }) => asOwner(path, actual.lstatSync(path, options)),
+  };
+});
+
+const roots: string[] = [];
+
+function fixture(): { root: string; dir: string; binary: string } {
+  const root = mkdtempSync(join(tmpdir(), 'omc-binary-attest-owner-'));
+  roots.push(root);
+  const dir = join(root, 'bin');
+  mkdirSync(dir);
+  const binary = join(dir, 'codex');
+  writeFileSync(binary, '#!/bin/sh\nexit 0\n');
+  chmodSync(binary, 0o755);
+  chmodSync(dir, 0o755);
+  chmodSync(root, 0o755);
+  return { root, dir, binary };
+}
+
+function refusalCode(run: () => unknown): string | undefined {
+  try {
+    run();
+    return undefined;
+  } catch (error) {
+    return error instanceof BinaryAttestationRefusedError ? error.code : `unexpected:${String(error)}`;
+  }
+}
+
+afterEach(() => {
+  ownerOverride.path = '';
+  ownerOverride.uid = 0n;
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+describe.skipIf(process.platform === 'win32')('attestBinary owner refusals', () => {
+  it('refuses an executable owned by neither root nor the current user', () => {
+    const { binary } = fixture();
+    ownerOverride.path = realpathSync(binary);
+    ownerOverride.uid = otherUid;
+    expect(refusalCode(() => attestBinary(binary))).toBe('owner_untrusted');
+  });
+
+  it('refuses a real ancestor directory owned by neither root nor the current user', () => {
+    const { dir, binary } = fixture();
+    ownerOverride.path = dir;
+    ownerOverride.uid = otherUid;
+    expect(refusalCode(() => attestBinary(binary))).toBe('owner_untrusted');
+  });
+
+  it('refuses a directory that holds a link of the path as written and is owned by another user', () => {
+    const { root, binary } = fixture();
+    const linkDir = join(root, 'links');
+    mkdirSync(linkDir);
+    chmodSync(linkDir, 0o755);
+    const link = join(linkDir, 'codex');
+    symlinkSync(binary, link);
+    // `links` is not an ancestor of the target, so only the path as written sees it.
+    ownerOverride.path = linkDir;
+    ownerOverride.uid = otherUid;
+    expect(refusalCode(() => attestBinary(link))).toBe('owner_untrusted');
+  });
+
+  it('attests the same fixture when no owner is overridden', () => {
+    const { binary } = fixture();
+    const attestation = attestBinary(binary);
+    expect(attestation.status).toBe('attested');
+    expect(otherUid).not.toBe(0n);
+  });
+});
