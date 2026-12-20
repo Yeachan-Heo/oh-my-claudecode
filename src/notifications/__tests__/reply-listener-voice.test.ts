@@ -278,14 +278,15 @@ describe("Telegram voice messages", () => {
     expect(telegram.offsetSeenAtFirstDownload).toBe(10);
   });
 
-  it("keeps the voice origin mark after an injected voice message", async () => {
+  it("keeps the voice origin mark, with the session it went to, after an injected voice message", async () => {
     telegram.batches.push([voiceUpdate(10, { file_id: "f1", duration: 5, file_size: 1000 })]);
     const before = Date.now();
 
     await reply.pollTelegram(daemonConfig(), daemonState(), new reply.RateLimiter(60));
 
     const saved = JSON.parse(readFileSync(telegram.stateFile, "utf-8"));
-    expect(Date.parse(saved.voiceOriginAt)).toBeGreaterThanOrEqual(before);
+    expect(Date.parse(saved.voiceOrigin.at)).toBeGreaterThanOrEqual(before);
+    expect(saved.voiceOrigin.sessionId).toBe("s1");
   });
 
   it("drops a voice message longer than 120 seconds without downloading it", async () => {

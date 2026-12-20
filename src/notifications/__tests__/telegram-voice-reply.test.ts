@@ -65,6 +65,7 @@ import { sendTelegramVoice } from "../dispatcher.js";
 
 // Loaded in beforeAll: the reply listener reads its state directory when it is first imported, so OMC_HOME must be set first.
 let notify: typeof import("../index.js").notify;
+let registry: typeof import("../session-registry.js");
 
 let home: string;
 let binDir: string;
@@ -72,7 +73,7 @@ let emptyDir: string;
 let oldPath: string | undefined;
 let consoleError: ReturnType<typeof vi.spyOn>;
 
-const SAVED_KEYS = ["OMC_HOME", "HOME", "USERPROFILE", "OMC_NOTIFY_VERBOSITY", "OMC_NOTIFY_LAST_REPLY", "OMC_VOICE_TELEGRAM_REPLY", "OMC_VOICE_TTS_CMD", "FAKE_FFMPEG_LOG"];
+const SAVED_KEYS = ["OMC_HOME", "HOME", "USERPROFILE", "OMC_NOTIFY_VERBOSITY", "OMC_NOTIFY_LAST_REPLY", "OMC_VOICE_TELEGRAM_REPLY", "OMC_VOICE_TTS_CMD", "FAKE_FFMPEG_LOG", "FAKE_TTS_LOG", "CLAUDE_CONFIG_DIR"];
 const oldEnv: Record<string, string | undefined> = {};
 
 /** A tiny executable run by the same Node binary: no shell, no PATH lookup of node. */
@@ -87,9 +88,9 @@ function bodyOf(path: string): string[] {
   return telegram.requests.filter((request) => request.path.endsWith(path)).map((request) => request.body.toString("latin1"));
 }
 
-function writeVoiceOrigin(voiceOriginAt: string): void {
+function writeVoiceOrigin(at: string, sessionId = "s"): void {
   mkdirSync(join(home, "state"), { recursive: true });
-  writeFileSync(join(home, "state", "reply-listener-state.json"), JSON.stringify({ voiceOriginAt }));
+  writeFileSync(join(home, "state", "reply-listener-state.json"), JSON.stringify({ voiceOrigin: { at, sessionId } }));
 }
 
 beforeAll(async () => {
@@ -104,11 +105,13 @@ beforeAll(async () => {
   process.env.HOME = home;
   process.env.USERPROFILE = home;
   ({ notify } = await import("../index.js"));
-  // Text-to-speech: copies the text file to the audio path.
+  registry = await import("../session-registry.js");
+  // Text-to-speech: copies the text file to the audio path, and logs its arguments (the voice is the third).
   writeExecutable(
     "tts",
     `const fs = require("fs");
 const [text, audio] = process.argv.slice(2);
+fs.appendFileSync(process.env.FAKE_TTS_LOG, JSON.stringify(process.argv.slice(2)) + "\n");
 fs.copyFileSync(text, audio);
 `,
   );
@@ -129,14 +132,19 @@ beforeEach(() => {
   telegram.requests.length = 0;
   rmSync(join(home, "state"), { recursive: true, force: true });
   rmSync(join(home, "ffmpeg.log"), { force: true });
+  rmSync(join(home, "tts.log"), { force: true });
+  rmSync(join(home, "claude"), { recursive: true, force: true });
+  mkdirSync(join(home, "claude"), { recursive: true });
   process.env.FAKE_FFMPEG_LOG = join(home, "ffmpeg.log");
+  process.env.FAKE_TTS_LOG = join(home, "tts.log");
+  process.env.CLAUDE_CONFIG_DIR = join(home, "claude");
   process.env.OMC_HOME = home;
   process.env.HOME = home;
   process.env.USERPROFILE = home;
   process.env.OMC_NOTIFY_VERBOSITY = "session";
   process.env.OMC_VOICE_TELEGRAM_REPLY = "1";
   process.env.OMC_NOTIFY_LAST_REPLY = "1";
-  process.env.OMC_VOICE_TTS_CMD = `${join(binDir, "tts")} {text_path} {audio_path}`;
+  process.env.OMC_VOICE_TTS_CMD = `${join(binDir, "tts")} {text_path} {audio_path} {voice}`;
   process.env.PATH = `${binDir}${delimiter}${oldPath ?? ""}`;
   consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
 });
@@ -235,5 +243,60 @@ describe("session-idle reply as a voice note", () => {
     expect(bodyOf("/sendVoice")).toHaveLength(0);
     expect(bodyOf("/sendMessage")).toHaveLength(1);
     expect(consoleError.mock.calls.map((call: unknown[]) => String(call[0] ?? "")).join("\n")).toContain("ffmpeg is not installed");
+  });
+
+  it("registers the voice note's message id, so a reply to the voice note reaches the session", async () => {
+    writeVoiceOrigin(new Date().toISOString());
+
+    await notify("session-idle", { sessionId: "s", lastAssistantMessage: "Done." });
+
+    expect(bodyOf("/sendVoice")).toHaveLength(1);
+    expect(registry.lookupByMessageId("telegram", "556")).toMatchObject({ sessionId: "s", tmuxPaneId: "%42" });
+  });
+
+  it("sends nothing by voice when the last voice message went to another session", async () => {
+    writeVoiceOrigin(new Date().toISOString(), "other-session");
+
+    await notify("session-idle", { sessionId: "s", lastAssistantMessage: "Done." });
+
+    expect(bodyOf("/sendVoice")).toHaveLength(0);
+    expect(bodyOf("/sendMessage")).toHaveLength(1);
+  });
+
+  it("renders the voice note in the voice chosen with omc voice set", async () => {
+    writeFileSync(join(home, "claude", ".omc-config.json"), JSON.stringify({ voice: { voiceId: "pl-voice" } }));
+    writeVoiceOrigin(new Date().toISOString());
+
+    await notify("session-idle", { sessionId: "s", lastAssistantMessage: "Done." });
+
+    expect(bodyOf("/sendVoice")).toHaveLength(1);
+    const calls = readFileSync(join(home, "tts.log"), "utf-8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
+    expect(calls[calls.length - 1]?.[2]).toBe("pl-voice");
+  });
+
+  it("sends no voice note when the event config turns Telegram off for session-idle", async () => {
+    mockGetNotificationConfig.mockReturnValueOnce({
+      enabled: true,
+      telegram: telegramConfig,
+      events: { "session-idle": { enabled: true, telegram: { enabled: false } } },
+    });
+    writeVoiceOrigin(new Date().toISOString());
+
+    await notify("session-idle", { sessionId: "s", lastAssistantMessage: "Done." });
+
+    expect(bodyOf("/sendVoice")).toHaveLength(0);
+  });
+
+  it("sends the voice note to the chat that the event config names, as the text message", async () => {
+    mockGetNotificationConfig.mockReturnValueOnce({
+      enabled: true,
+      telegram: telegramConfig,
+      events: { "session-idle": { enabled: true, telegram: { enabled: true, chatId: "-2002" } } },
+    });
+    writeVoiceOrigin(new Date().toISOString());
+
+    await notify("session-idle", { sessionId: "s", lastAssistantMessage: "Done." });
+
+    expect(bodyOf("/sendVoice")[0]).toContain('name="chat_id"\r\n\r\n-2002\r\n');
   });
 });

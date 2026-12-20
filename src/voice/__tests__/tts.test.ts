@@ -79,6 +79,29 @@ describe("synthesizeToFile", () => {
       synthesizeToFile("hi", join(dir, "b.wav"), { env: { ...process.env, OMC_VOICE_TTS_CMD: "fail-wav {text_path} {audio_path}" } }),
     ).rejects.toThrow(/exit code 3/);
   });
+
+  it("refuses a template without {audio_path} before it runs the engine, so nothing is played", async () => {
+    fakeEngine(dir, "play-only", `touch ${join(dir, "ran")}`);
+
+    await expect(
+      synthesizeToFile("hi", join(dir, "c.wav"), { env: { ...process.env, OMC_VOICE_TTS_CMD: "play-only {text_path}" } }),
+    ).rejects.toThrow(/\{audio_path\}/);
+    expect(existsSync(join(dir, "ran"))).toBe(false);
+  });
+
+  it("ends an engine that runs past 60 seconds and rejects", async () => {
+    fakeEngine(dir, "hang-wav", "exec sleep 30");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const pending = synthesizeToFile("hi", join(dir, "d.wav"), {
+        env: { ...process.env, OMC_VOICE_TTS_CMD: "hang-wav {text_path} {audio_path}" },
+      });
+      vi.advanceTimersByTime(60_000);
+      await expect(pending).rejects.toThrow(/time limit of 60000 ms/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("speak", () => {

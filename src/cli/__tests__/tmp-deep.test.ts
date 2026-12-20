@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   truncateSync,
@@ -13,8 +14,12 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { listTempTracked, TEMP_CLEANUP_LOG } from '../../../scripts/lib/temp-tracker.mjs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  deleteDeepCandidates,
+  listTempTracked,
+  TEMP_CLEANUP_LOG,
+} from '../../../scripts/lib/temp-tracker.mjs';
 import { runTmpCommand } from '../commands/tmp.js';
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -137,6 +142,53 @@ describe('omc tmp deep', () => {
 
     expect(result.exitCode).toBe(0);
     expect(result.output).toBe('Nothing to delete.');
+  });
+
+  it('with --yes drops the row of a tracked large file that was replaced by a new inode, and keeps the new file', () => {
+    const big = join(tmp, 'tmp_big.bin');
+    writeFileSync(big, '');
+    truncateSync(big, LARGE_BYTES);
+    runTmpCommand('track', { cwd: project, filePath: big, category: 'temp' });
+    // The replacement is created while the old file still exists, so it cannot reuse the old inode number.
+    const replacement = join(tmp, 'tmp_big.new');
+    writeFileSync(replacement, '');
+    truncateSync(replacement, LARGE_BYTES);
+    renameSync(replacement, big);
+
+    const done = runTmpCommand('deep', { cwd: project, yes: true });
+
+    expect(done.exitCode).toBe(1);
+    expect(existsSync(big)).toBe(true);
+    expect(listTempTracked(stateDir)).toEqual([]);
+    expect(readFileSync(join(stateDir, TEMP_CLEANUP_LOG), 'utf8')).toContain(`DROPPED ${big} inode changed`);
+  });
+
+  it('keeps a tracked file that shrank below 500 MB after it was listed', () => {
+    const big = join(tmp, 'tmp_shrunk.bin');
+    writeFileSync(big, '');
+    truncateSync(big, LARGE_BYTES);
+    runTmpCommand('track', { cwd: project, filePath: big, category: 'temp' });
+    truncateSync(big, 10);
+
+    const deleted = deleteDeepCandidates({ stateDir, dirs: [], files: [big] });
+
+    expect(deleted).toEqual([]);
+    expect(existsSync(big)).toBe(true);
+    expect(listTempTracked(stateDir)).toHaveLength(1);
+  });
+
+  it.skipIf(process.platform === 'win32')('lists no stale OMC directory that another user owns', () => {
+    const jev = makeDir('omc-jev-abc', 30);
+    const uid = process.getuid?.() ?? 0;
+    const spy = vi.spyOn(process, 'getuid').mockReturnValue(uid + 1);
+    try {
+      const result = runTmpCommand('deep', { cwd: project });
+
+      expect(result.output).toBe('Nothing to delete.');
+      expect(existsSync(jev)).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 

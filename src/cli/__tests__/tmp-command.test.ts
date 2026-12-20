@@ -64,6 +64,41 @@ describe('omc tmp', () => {
     expect(existsSync(fresh)).toBe(true);
   });
 
+  it('track refuses a file inside the project directory with the project-dir rule', () => {
+    // A plain directory under the temp root, not a git project: only the project-dir rule can refuse it.
+    const app = join(root, 'app');
+    mkdirSync(app, { recursive: true });
+    const file = join(app, 'test_main.py');
+    writeFileSync(file, 'x');
+
+    const result = runTmpCommand('track', { cwd: app, filePath: file, category: 'test' });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain('project-dir');
+    expect(runTmpCommand('status', { cwd: app }).output).toBe('No tracked temp files.');
+  });
+
+  it('track refuses a file inside a git tree with the git-tree rule', () => {
+    const repo = join(root, 'other-repo');
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    const file = join(repo, 'src', 'notes.md');
+    writeFileSync(file, 'x');
+
+    const result = runTmpCommand('track', { cwd: project, filePath: file, category: 'temp' });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain('git-tree');
+  });
+
+  it('clean never collects a file tracked by hand as test, because no session ends under the manual id', () => {
+    const file = makeFile('test_manual.py');
+    expect(runTmpCommand('track', { cwd: project, filePath: file, category: 'test' }).exitCode).toBe(0);
+
+    expect(runTmpCommand('clean', { cwd: project }).output).toBe('Nothing to delete.');
+    expect(existsSync(file)).toBe(true);
+  });
+
   it('forget removes the row and keeps the file', () => {
     const file = makeFile('test_f.py');
     trackTempFile({ stateDir, sessionId: 'sA', filePath: file });
