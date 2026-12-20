@@ -534,6 +534,28 @@ process.exit(code);
     check(f.task(id).verdict && f.task(id).verdict.status === 'success', js(f.task(id).verdict));
     check(typeof w.header === 'string' && w.header.includes('changes: 1 file(s), +1/-1 lines'), `header: ${js(w.header)}`);
   });
+  it('(L8d) start_sha is captured after the start lock is acquired: while a task waits in the start-lock queue, a new HEAD commit is the recorded base', async () => {
+    const f = fixture();
+    const git = (...args) => spawnSync('git', ['-C', f.cwd, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+    check(git('init', '-q').status === 0, 'git init failed');
+    writeFileSync(join(f.cwd, 'a.txt'), 'base\n');
+    check(git('add', 'a.txt').status === 0, 'git add failed');
+    check(git('commit', '-q', '-m', 'base').status === 0, 'git commit base failed');
+    const firstSha = git('rev-parse', 'HEAD').stdout.trim();
+    const lockDir = join(f.state, 'locks');
+    mkdirSync(lockDir, { recursive: true });
+    const lockPath = join(lockDir, `start-${createHash('sha1').update(realpathSync(f.cwd)).digest('hex')}.lock`);
+    writeFileSync(lockPath, js({ pid: process.pid, ts: Date.now() }));
+    const r = await f.start(['Test start lock base']);
+    check(r.status === 0, `start exit code ${r.status}, err ${r.stderr.slice(0, 200)}`);
+    writeFileSync(join(f.cwd, 'a.txt'), 'lead commit\n');
+    check(git('commit', '-q', '-am', 'lead').status === 0, 'git commit lead failed');
+    const secondSha = git('rev-parse', 'HEAD').stdout.trim();
+    check(secondSha !== firstSha, 'the lead commit did not move HEAD');
+    unlinkSync(lockPath);
+    check(await waitFor(() => (f.task(r.id) || {}).start_exit_code === 0), `the launcher did not end: ${js(f.task(r.id))}`);
+    check(f.task(r.id).start_sha === secondSha, `start_sha was not captured after the lock: ${js(f.task(r.id))}`);
+  });
   it('(L9) kill: killed (ISO) written to the task file BEFORE shutdown --force (the fake omc confirms from the file); the argv of shutdown exactly; exit code 0', async () => {
     const f = fixture();
     const stop = join(f.dir, 'stop-z9');
