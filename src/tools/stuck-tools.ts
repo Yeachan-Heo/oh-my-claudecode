@@ -22,6 +22,9 @@ const STUCK_CATEGORIES = [
 
 const STUCK_DETAIL_MAX = 300;
 
+// Sessions that already got an owner notice in this server process, as `<session>\n<category>`.
+const notifiedStuck = new Set<string>();
+
 type StuckToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
 const stuckReportInput = z.object({
@@ -64,19 +67,24 @@ export const stuckReportTool = {
     try {
       const dir = sessionId ? getSessionStateDir(sessionId) : join(getOmcRoot(), 'state');
       mkdirSync(dir, { recursive: true });
-      const row = { ts: new Date().toISOString(), category, detail };
+      // The global file has no session id, so the row names the process that started the server (the Claude Code session).
+      const row = sessionId
+        ? { ts: new Date().toISOString(), category, detail }
+        : { ts: new Date().toISOString(), category, detail, ppid: process.ppid };
       appendFileSync(join(dir, 'stuck-reports.jsonl'), `${JSON.stringify(row)}\n`);
     } catch (error) {
       return fail(`Not recorded: ${error instanceof Error ? error.message : String(error)}`);
     }
     // The owner hears about the report only when the agent-stuck event is enabled explicitly in the notification config.
-    // The report is already recorded, so a notification failure never changes the answer. The notice needs a session id:
-    // without one the row is recorded and no notice is sent.
+    // The report is already recorded, so a notification failure never changes the answer. Without a session id the notice
+    // names the session 'unknown'. At most one notice per session and category per server process; later rows are still recorded.
     try {
       const { getNotificationConfig } = await import('../notifications/config.js');
-      if (sessionId && getNotificationConfig()?.events?.['agent-stuck']?.enabled === true) {
+      const key = `${sessionId ?? 'unknown'}\n${category}`;
+      if (!notifiedStuck.has(key) && getNotificationConfig()?.events?.['agent-stuck']?.enabled === true) {
+        notifiedStuck.add(key);
         const { notify } = await import('../notifications/index.js');
-        await notify('agent-stuck', { sessionId, stuckReport: { category, detail } });
+        await notify('agent-stuck', { sessionId: sessionId ?? 'unknown', stuckReport: { category, detail } });
       }
     } catch {
       // fail-open: see above
