@@ -1022,6 +1022,7 @@ Set `OMC_COMPRESS_OUTPUT` to `1` to have the PostToolUse hook cut a long tool re
 | `OMC_COMPRESS_TOOLS` | (unset) | Comma-separated tool names cut in addition to the default tools (`mcp__` tools only by this list). |
 | `OMC_COMPRESS_POINTERS` | (unset, off) | `1` adds after a compaction (SessionStart `source: compact`) one block of at most 800 bytes that names the 8 newest outputs saved in the output index with their `output_fetch {sha}` call. Needs `OMC_OUTPUT_INDEX=1`. |
 | `OMC_OUTPUT_INDEX` | (unset, off) | `1` indexes the original of each cut result in the `output` index (7 days) and names its `sha` in the marker as `output_fetch {sha: <sha12>}`; the tools `output_search` and `output_fetch` read it (see [Output Index](TOOLS.md#output-index)). A JSON result is indexed, but its marker names no sha. |
+| `OMC_RECALL_SEARCH` | (unset, off) | `1` registers the `recall_search` tool, which searches the notepad, project memory, wiki, shared memory, the output index and session history with one query (see [Recall](TOOLS.md#recall)). |
 
 ### Read skeleton (`read-budget-preflight.mjs`)
 

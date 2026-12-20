@@ -23,6 +23,7 @@ export const TOOL_CATEGORIES = {
   AGENT_RESULT: 'agent-result',
   REPO_MAP: 'repo-map',
   OUTPUT: 'output',
+  RECALL: 'recall',
   SQLITE: 'sqlite',
   MERMAID: 'mermaid',
   ARCHIVE: 'archive',
