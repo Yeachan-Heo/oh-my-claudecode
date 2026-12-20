@@ -1114,6 +1114,7 @@ export const EXECUTION_GATE_KEYWORDS = new Set([
     'ralph',
     'autopilot',
     'team',
+    'ultragoal',
 ]);
 /**
  * Escape hatch prefixes that bypass the ralplan gate.
@@ -1145,8 +1146,8 @@ const WELL_SPECIFIED_SIGNALS = [
     // Has specific error or issue reference
     /\b(?:error:|bug\s*#?\d+|issue\s*#\d+|stack\s*trace|exception|TypeError|ReferenceError|SyntaxError)\b/i,
     // Has a code block with substantial content.
-    // NOTE: In the bridge.ts integration, cleanedText has code blocks pre-stripped by
-    // removeCodeBlocks(), so this regex will not match there. It remains useful for
+    // NOTE: In the bridge.ts integration, the text has code blocks pre-stripped by
+    // sanitizeForRalplanGate(), so this regex will not match there. It remains useful for
     // direct callers of isUnderspecifiedForExecution() that pass raw prompt text.
     /```[\s\S]{20,}?```/,
     // PR or commit reference
@@ -1183,6 +1184,17 @@ export function isUnderspecifiedForExecution(text) {
     if (effectiveWords <= 15)
         return true;
     return false;
+}
+/**
+ * Text the ralplan gate's specificity check reads. Fenced blocks are removed, but
+ * single-backtick spans keep their inner text, so a path or symbol quoted in
+ * inline code still counts as an anchor. Keyword detection uses removeCodeBlocks.
+ */
+export function sanitizeForRalplanGate(text) {
+    return text
+        .replace(/```[\s\S]*?```/g, '')
+        .replace(/~~~[\s\S]*?~~~/g, '')
+        .replace(/`([^`]+)`/g, '$1');
 }
 /**
  * Apply the ralplan-first gate (issue #997): if execution keywords are present

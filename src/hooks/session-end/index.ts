@@ -12,9 +12,15 @@ import { canClearStateForSession, clearModeStateFile, clearStateFileLockedIf, re
 import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareCoreManifest, readSessionEndJob } from './cleanup-manifest.js';
 import { planChainEnqueue } from './chain-enqueuer.js';
 import { spawnSessionEndWorker } from './worker.js';
-import { agentResultRetentionDays, sweepAgentResults } from './agent-result-retention.js';
+import {
+  AGENT_YIELD_DIRS,
+  agentResultRetentionDays,
+  removeEndingSessionAgentState,
+  sweepAgentResults,
+} from './agent-result-retention.js';
 import { getSessionEndStalePrdWarning } from '../ralph/stale-prd.js';
 import { isValidTeamInstanceId, isValidLeaderSessionId } from '../../team/types.js';
+import { sweepTempCleanup } from '../../../scripts/lib/temp-tracker.mjs';
 
 export interface SessionEndInput {
   session_id: string;
@@ -407,6 +413,11 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
       // Saved subagent results past their retention, in every session (OMC_AGENT_RESULT=1 only, the switch the results are written under).
       const agentResultDays = process.env.OMC_AGENT_RESULT === '1' ? agentResultRetentionDays() : 0;
       if (agentResultDays > 0) filesRemoved += sweepAgentResults(sessionsDir, agentResultDays);
+      // Yields, pending declarations and owned jobs: the same retention, in every session, whatever the switch (a record of an old run is
+      // not read again). The directories of the session that ends go at once.
+      const agentStateDays = agentResultRetentionDays();
+      if (agentStateDays > 0) filesRemoved += sweepAgentResults(sessionsDir, agentStateDays, Date.now(), AGENT_YIELD_DIRS);
+      if (endingSessionId) removeEndingSessionAgentState(sessionsDir, endingSessionId);
       // Patterns that are safe to delete across every session dir:
       // these are short-lived markers/breakers that do not represent
       // live per-session state an active concurrent session is reading.
@@ -962,13 +973,28 @@ export async function runSessionEndOpenClaw(directory: string, sessionId: string
   if (strict && outcome.status !== 'completed' && outcome.status !== 'skipped') throw new Error(`openclaw-wake-${outcome.status}`);
 }
 
+/**
+ * OMC_TEMP_CLEANUP=clean: delete this session's tracked test files and temp files older than seven days
+ * (scripts/lib/temp-tracker.mjs). Best-effort: a failure here never fails the session end.
+ */
+function cleanupTrackedTempFiles(directory: string, sessionId: string): { deleted: number } | null {
+  try {
+    const result = sweepTempCleanup({ stateDir: path.join(getOmcRoot(directory), 'state'), endingSessionId: sessionId });
+    return { deleted: result.deleted.length };
+  } catch {
+    return null;
+  }
+}
+
 /** Foreground cleanup has no network/process waits and records its result before the core producer is sealed. */
 export async function runForegroundSessionEndCleanup(directory: string, sessionId: string, persistResult = true): Promise<Record<string, unknown>> {
   const removed = cleanupTransientState(directory, sessionId);
   cleanupModeStates(directory, sessionId);
   cleanupMissionState(directory, sessionId);
   cleanupSessionStartedMarker(directory, sessionId);
-  const outcome = { removedTransientFiles: removed, completedAt: new Date().toISOString() };
+  const outcome: Record<string, unknown> = { removedTransientFiles: removed, completedAt: new Date().toISOString() };
+  // Only mode clean adds the key: with the switch off the outcome keeps the shape it had before temp tracking.
+  if (process.env.OMC_TEMP_CLEANUP === 'clean') outcome.tempCleanup = cleanupTrackedTempFiles(directory, sessionId);
   if (persistResult) {
     const completed = completeForegroundCleanup(directory, sessionId, outcome);
     if (!completed) throw new Error('foreground-cleanup-result-not-durable');
