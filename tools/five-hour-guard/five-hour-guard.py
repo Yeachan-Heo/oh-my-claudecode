@@ -565,7 +565,7 @@ def sets_by_name(words, run, assigned):
         return False
     options = []
     for word in words[index + 1:]:
-        if not word.startswith('-') or word in ('-', '--'):
+        if word in ('-', '--') or not (word.startswith('-') or word.startswith('+')):
             break
         options.append(word)
     return names_one_of(names, NAME_SETTERS) or (names_one_of(names, {'printf'}) and any(o.startswith('-v') for o in options)) or (
@@ -587,12 +587,46 @@ def transforms_declared_value(words, assigned):
     for word in words[index + 1:]:
         if word == '--' or word == '-':
             break
+        if word.startswith('+'):
+            if not re.fullmatch(r'\+[A-Za-z]+', word) or PARAMETER.search(word):
+                return True
+            continue
         if word.startswith('-'):
             if re.fullmatch(r'-[A-Za-z]*[lui][A-Za-z]*', word) or not re.fullmatch(r'-[A-Za-z]+', word) or PARAMETER.search(word):
                 return True
             continue
         if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.DOTALL) and (PARAMETER.search(word) or any(c in word for c in '$`{}*?[')):
             return True
+        break
+    return False
+
+
+def display_declaration(words, assigned):
+    """Whether a declaration builtin is in a display-only mode (-p, -f, -F), so its operands do not assign variables."""
+    index = effective_builtin_index(words)
+    if index is None:
+        return False
+    try:
+        names = program_names(words[index], assigned)
+    except ScanIncomplete:
+        return False
+    if not names_one_of(names, {'declare', 'typeset', 'local', 'export', 'readonly'}):
+        return False
+    for word in words[index + 1:]:
+        if word == '--' or word == '-':
+            break
+        if word.startswith('+'):
+            if not re.fullmatch(r'\+[A-Za-z]+', word):
+                return True
+            if any(c in word[1:] for c in 'pfF'):
+                return True
+            continue
+        if word.startswith('-'):
+            if not re.fullmatch(r'-[A-Za-z]+', word):
+                return True
+            if any(c in word[1:] for c in 'pfF'):
+                return True
+            continue
         break
     return False
 
@@ -1533,6 +1567,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     for k, words in enumerate(simple):
         run = command_word(words)
         assignment_builtin = assignment_builtin_index(words)
+        display_only = display_declaration(words, assigned)
         branch = branch or next((w for w in words if not is_operator(w)), None) in BRANCH_WORDS
         join = (words[0] if words and is_operator(words[0]) else '').strip('\n')   # the operator in front of this simple command, and in front of the next one: an assignment is the shell's own only where the command stands first or after `;` or a new line and no pipe or `&` follows it (not after `&&` or `||`, in a subshell, in a pipeline or in the background)
         following = simple[k + 1][0] if k + 1 < len(simple) and simple[k + 1] and is_operator(simple[k + 1][0]) else ''
@@ -1544,10 +1579,10 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         for word in words:
             row.append(frozenset(settled))
             name, equals, _value = word.partition('=')
-            if own and equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) and (run is None or assignment_builtin is not None):
+            if own and equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) and (run is None or (assignment_builtin is not None and not display_only)):
                 if not (name == 'PATH' and 'PATH' not in settled and any((m.group(1) or m.group(2) or m.group(5)) == 'PATH' for m in PARAMETER.finditer(_value))):   # a $PATH in the value is the PATH that the session has before this assignment: where no PATH is given before it, no PATH is known after it
                     settled.add(name)
-            if own:
+            if own and not display_only:
                 settled.update(m.group(2) for m in PARAMETER.finditer(word) if m.group(3) in (':=', '='))
         if run is not None and words[run] == 'unset':
             settled.difference_update(w for w in words[run + 1:] if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', w))   # (`unset -v NAME`: the option is no name)
