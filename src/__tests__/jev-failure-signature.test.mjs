@@ -218,6 +218,9 @@ describe('errorSeriesKey', () => {
     expect(exit(escapedBackslashArrayGlob)).toBe(exit(escapedBackslashArrayGlob.replace('test -f', 'test  -f')));
     const escapedAtArrayGlob = 'a=(\\@(a  b)); test -f /__omc_missing__';
     expect(exit(escapedAtArrayGlob)).toBe(exit(escapedAtArrayGlob.replace('test -f', 'test  -f')));
+    const joinedArrayGlob = 'a=(/__omc_missing__/@\\' + '\n' + '(a  b)); test -f "${a[0]}"';
+    expect(exit(joinedArrayGlob)).not.toBe(exit(joinedArrayGlob.replace('a  b', 'a b')));
+    expect(exit(joinedArrayGlob)).toBe(exit(joinedArrayGlob.replace('; test -f', ';   test   -f')));
     // Spaces in Bash regex operands are data.
     const regex = "[[ 'a  b' =~ (a  b) ]] && echo matched || false";
     expect(exit(regex)).not.toBe(exit(regex.replace('(a  b)', '(a b)')));
@@ -264,6 +267,9 @@ describe('errorSeriesKey', () => {
     const literalBracketRegex = String.raw`echo banner; [[ '[' =~ [[] ]]; test -f /__omc_missing_one__`;
     expect(exit(literalBracketRegex)).not.toBe(exit(literalBracketRegex.replace('__omc_missing_one__', '__omc_missing_two__')));
     expect(exit(literalBracketRegex)).toBe(exit(literalBracketRegex.replace('; test -f', ';   test   -f')));
+    const bracketWordRegex = String.raw`echo banner; [[ 'a]]a  b' =~ a]](a  b) ]] && echo matched; false`;
+    expect(exit(bracketWordRegex)).not.toBe(exit(bracketWordRegex.replace('(a  b)', '(a b)')));
+    expect(exit(bracketWordRegex)).toBe(exit(bracketWordRegex.replace(']] && echo', ']]   &&   echo')));
     // A continuation inside =~ is the regex operator, and a group closer ends the operand.
     const joinedRegexOperator = `echo banner; [[ 'a  b' =\\\n~ (a  b) ]] && echo matched; false`;
     expect(exit(joinedRegexOperator)).not.toBe(exit(joinedRegexOperator.replace('(a  b)', '(a b)')));
@@ -287,6 +293,9 @@ describe('errorSeriesKey', () => {
     const escapedBacktick = 'x=`printf "%s" "\\`printf "/__omc_missing__a  b"\\`"`; test -f "$x"';
     expect(exit(escapedBacktick)).not.toBe(exit(escapedBacktick.replace('a  b', 'a b')));
     expect(exit(escapedBacktick)).toBe(exit(escapedBacktick.replace('; test -f', ';   test   -f')));
+    const doubledBackslashBacktick = 'x=`printf "%s" "/__omc_missing__a\\\\"  b"`; test -f "$x"';
+    expect(exit(doubledBackslashBacktick)).not.toBe(exit(doubledBackslashBacktick.replace('  b', ' b')));
+    expect(exit(doubledBackslashBacktick)).toBe(exit(doubledBackslashBacktick.replace('; test -f', ';   test   -f')));
     const joinedAnsiQuote = "x=$\\\n'can\\'t  stop'; test -f \"$x\"";
     expect(exit(joinedAnsiQuote)).not.toBe(exit(joinedAnsiQuote.replace('t  stop', 't stop')));
     expect(exit(joinedAnsiQuote)).toBe(exit(joinedAnsiQuote.replace('; test -f', ';   test   -f')));

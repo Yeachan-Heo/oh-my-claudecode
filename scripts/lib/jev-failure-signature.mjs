@@ -247,6 +247,22 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     const j = skipContinuations(start);
     return command[j] === '(' || command[j] === '{' ? { ch: command[j], index: j } : null;
   };
+  const previousEffectiveIndex = (index) => {
+    let j = index - 1;
+    while (j >= 0) {
+      if (command[j] === '\n' && j >= 1 && command[j - 1] === '\\') {
+        j -= 2;
+        continue;
+      }
+      if (shell === 'PowerShell' && command[j] === '\n' && j >= 2
+        && command[j - 1] === '\r' && command[j - 2] === escapeChar) {
+        j -= 3;
+        continue;
+      }
+      break;
+    }
+    return j;
+  };
   for (let i = 0; i < command.length; i++) {
     const top = stack[stack.length - 1];
     const ch = command[i];
@@ -305,7 +321,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     if (top.quote === 'regex') {
       const regexParens = top.regexParenDepth ?? 0;
       const regexBoundary = !top.regexQuote && !top.regexBracket && (
-        ((ch === ']' && command[i + 1] === ']')
+        ((ch === ']' && command[i + 1] === ']' && conditionalClosePositions.has(i))
           || (ch === '&' && command[i + 1] === '&')
           || (ch === '|' && command[i + 1] === '|')) && regexParens === 0
         || (ch === ')' && regexParens === 0 && (top.conditionalGroups ?? 0) > 0)
@@ -316,6 +332,11 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         if (ch === ']') {
           out += ']]';
           i++;
+          const parent = stack[stack.length - 1];
+          if (parent) {
+            parent.conditional = false;
+            parent.conditionalGroupDepth = 0;
+          }
           wordStart = false;
           afterListOperator = false;
         } else {
@@ -526,6 +547,24 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         i += next === '\r' ? 2 : 1;
         continue;
       }
+      if (backtickDepth > 0 && shell === 'Bash' && next === '\\') {
+        let run = 1;
+        while (command[i + run] === '\\') run++;
+        const childBackslashes = Math.floor((run + 1) / 2);
+        const after = command[i + run];
+        flushSpace();
+        if (childBackslashes % 2 === 1
+          && (after === '"' || after === "'" || after === '`' || after === '$')) {
+          out += command.slice(i, i + run + 1);
+          i += run;
+          wordStart = false;
+          continue;
+        }
+        out += command.slice(i, i + run);
+        i += run - 1;
+        wordStart = false;
+        continue;
+      }
       if (backtickDepth > 0 && shell === 'Bash' && next === '$') {
         flushSpace();
         out += ch; // the child shell removes this backslash; let $ open its context
@@ -671,8 +710,9 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       wordStart = false;
       afterListOperator = false;
     } else if (ch === '(' && top.paren) {
-      if (shell === 'Bash' && top.arrayGroup && top.depth === 0 && i > 0
-        && /[?*+@!]/.test(command[i - 1]) && !isEscapedIndex(i - 1)) {
+      const prefix = previousEffectiveIndex(i);
+      if (shell === 'Bash' && top.arrayGroup && top.depth === 0 && prefix >= 0
+        && /[?*+@!]/.test(command[prefix]) && !isEscapedIndex(prefix)) {
         flushSpace();
         out += ch;
         stack.push({ quote: 'glob', depth: 1, globQuote: null });
