@@ -209,6 +209,11 @@ describe('session guard: careful mode for Bash', () => {
     "git $'\\x70ush' --force origin main",
     "git push $'\\x2df' origin main",
     "bash -c $'\\x72m -rf dir'",
+    "rm $'\\055rf' dir",
+    "git push $'\\055'f origin main",
+    "rm -$'r'f dir",
+    "rm $'-'rf dir",
+    'rm $"-rf" dir',
   ])('asks before an ANSI-C argument that decodes to a destructive command: %j', (command) => {
     setState(SESSION, { careful: true, freeze: null });
     expect(decisionOf(callTool('Bash', { command }))).toBe('ask');
@@ -219,6 +224,8 @@ describe('session guard: careful mode for Bash', () => {
     "git $'\\x73tatus' --short",
     "git commit -m $'first\\nsecond'",
     "echo $'\\x2drf'",
+    "rm $'\\055v' dir",
+    'rm $"-v" dir',
   ])('gives no decision for an ANSI-C argument that is harmless: %j', (command) => {
     setState(SESSION, { careful: true, freeze: null });
     expect(decisionOf(callTool('Bash', { command }))).toBe('allow');
@@ -230,6 +237,29 @@ describe('session guard: careful mode for Bash', () => {
   ])('asks before an ANSI-C argument it cannot decode where it could be a flag: %j', (command) => {
     setState(SESSION, { careful: true, freeze: null });
     expect(decisionOf(callTool('Bash', { command }))).toBe('ask');
+  });
+
+  // The SQL text of a client is read where its value is known: a $'...' text with an escape the guard does not decode (\n here) is asked.
+  it.each(["psql -c $'DROP\\nTABLE users'", "sqlite3 db $'DELETE\\nFROM t'"])(
+    'asks before an ANSI-C SQL text it cannot decode: %j',
+    (command) => {
+      setState(SESSION, { careful: true, freeze: null });
+      expect(decisionOf(callTool('Bash', { command }))).toBe('ask');
+    },
+  );
+
+  // sudo -s, -i, --login and --shell run the words after their options as a shell text, as git-guardrails.mjs reads them.
+  it.each(["sudo -s 'rm -rf build'", "sudo -i 'git push --force'", "sudo -u root --login 'rm -rf dir'"])(
+    'asks before the shell text that sudo -s, -i or --login runs: %j',
+    (command) => {
+      setState(SESSION, { careful: true, freeze: null });
+      expect(decisionOf(callTool('Bash', { command }))).toBe('ask');
+    },
+  );
+
+  it("gives no decision for a harmless sudo -s text", () => {
+    setState(SESSION, { careful: true, freeze: null });
+    expect(decisionOf(callTool('Bash', { command: "sudo -s 'echo hi'" }))).toBe('allow');
   });
 
   it.each([
