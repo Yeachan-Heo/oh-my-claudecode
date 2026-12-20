@@ -24,6 +24,14 @@ describe('detectDirectivesFromMessage', () => {
     expect(directives.map(d => d.directive)).toEqual(['Out of scope: billing service']);
   });
 
+  it('keeps the length check on the captured text, not on the whole clause', () => {
+    expect(detectDirectivesFromMessage('Focus on tests')).toEqual([]);
+
+    const directives = detectDirectivesFromMessage('Focus on the parser');
+
+    expect(directives.map(d => d.directive)).toEqual(['Focus on the parser']);
+  });
+
   it('keeps the condition and the action of a conditional directive', () => {
     const directives = detectDirectivesFromMessage('When editing hooks, never use console.log');
 
