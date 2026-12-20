@@ -79,7 +79,7 @@ describe('global recovery request store', () => {
   it('publishes a deterministic alias to an active compatible recovery and refuses a hash/team mismatch', () => {
     const active = reserveRecoveryRequest(cwd, 'request-a', payload, 'recovery-a').reservation;
     expect(aliasActiveRecoveryRequest(cwd, 'request-b', payload, active)).toMatchObject({ kind: 'aliased', reservation: { kind: 'alias', recovery_id: 'recovery-a', alias_of_request_id: 'request-a' } });
-    expect(aliasActiveRecoveryRequest(cwd, 'request-c', { ...payload, workspaceHash: 'other' }, active)).toMatchObject({ kind: 'conflict' });
+    expect(aliasActiveRecoveryRequest(cwd, 'request-c', { ...payload, workspaceHash: 'b'.repeat(64) }, active)).toMatchObject({ kind: 'conflict' });
     expect(aliasActiveRecoveryRequest(cwd, 'request-d', {
       ...payload,
       instanceId: '44444444-4444-4444-8444-444444444444',
