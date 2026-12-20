@@ -5,7 +5,7 @@
 
 import { execFileSync } from 'child_process';
 import { randomUUID } from 'crypto';
-import { linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'fs';
+import { closeSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { isAbsolute, join, relative, sep } from 'path';
 
@@ -13,6 +13,8 @@ import { isAbsolute, join, relative, sep } from 'path';
 export const REMOTE_SLOT_LIMIT = 16;
 /** A slot file that does not parse and is younger than this is a write in progress; an older one was left by a crash. */
 const PENDING_SLOT_MS = 60_000;
+/** A takeover lock older than this was left by a crashed taker and is removed. The lock is held for a few file operations. */
+const TAKEOVER_LOCK_STALE_MS = 10_000;
 export const GRANT_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
 /** Permission modes, least permissive first. A request above the ceiling is lowered to it. */
@@ -227,8 +229,36 @@ function removeIfUnchanged(path, text) {
 }
 
 /**
+ * Takes the takeover lock of a grant, an exclusive file created with `wx`. Returns false when another taker holds it.
+ * A lock older than TAKEOVER_LOCK_STALE_MS is removed first, since its taker crashed.
+ */
+function takeTakeoverLock(dir) {
+  const lock = join(dir, 'takeover.lock');
+  for (let tries = 0; tries < 2; tries += 1) {
+    try {
+      closeSync(openSync(lock, 'wx'));
+      return true;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      let age;
+      try {
+        age = Date.now() - statSync(lock).mtimeMs;
+      } catch (statError) {
+        if (statError.code === 'ENOENT') continue;
+        throw statError;
+      }
+      if (age < TAKEOVER_LOCK_STALE_MS) return false;
+      removeQuietly(lock);
+    }
+  }
+  return false;
+}
+
+/**
  * Takes the first free slot of the grant and writes `record` into it, with the start time of its pid. Returns the slot
- * path, or undefined when every slot is held by a live run. A slot whose run has died is taken over.
+ * path, or undefined when every slot is held by a live run. A slot whose run has died is taken over under the grant's
+ * takeover lock: the read, the check, the removal and the new link happen while no other taker can take the same slot.
+ * A slot whose lock is held by another taker is skipped.
  */
 export function acquireSlot(grant, record) {
   const dir = runsDir(grant);
@@ -236,11 +266,18 @@ export function acquireSlot(grant, record) {
   const text = JSON.stringify({ ...record, pidStart: processStart(record.pid) });
   for (let index = 0; index < REMOTE_SLOT_LIMIT; index += 1) {
     const path = join(dir, `slot-${index}.json`);
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      if (createSlot(path, text)) return path;
-      const currentText = readSlotText(path);
-      if (slotHeld(slotRecord(path, currentText))) break;
-      removeIfUnchanged(path, currentText);
+    if (createSlot(path, text)) return path;
+    if (slotHeld(readSlot(path))) continue;
+    if (!takeTakeoverLock(dir)) continue;
+    try {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const currentText = readSlotText(path);
+        if (slotHeld(slotRecord(path, currentText))) break;
+        removeIfUnchanged(path, currentText);
+        if (createSlot(path, text)) return path;
+      }
+    } finally {
+      removeQuietly(join(dir, 'takeover.lock'));
     }
   }
   return undefined;
