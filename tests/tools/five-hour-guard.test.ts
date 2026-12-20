@@ -2946,6 +2946,57 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it('recovers known trimming parameter expansions when /tmp makes the scan incomplete and refuses to append to the empty log_file', () => {
+    const f = fixture('incomplete-trim-recovery');
+    const script = join(f.dir, 'audit.py');
+    writeFileSync(script, '', 'utf8');
+    const winDir = f.dir.replace(/\\/g, '/');
+    const command = 'C:/Python/python.exe "${SCRIPT%.disabled}" /tmp';
+    writeFileSync(f.settings, JSON.stringify({ env: { SCRIPT: `${winDir}/audit.py.disabled` }, statusLine: { type: 'command', command } }), 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ pause_file: f.pause, state_file: f.state, log_file: script }), 'utf8');
+    const result = runPyCode([
+      'import os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name = "nt"',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'expected = os.path.normcase(os.path.realpath(os.path.join(os.path.dirname(settings), "audit.py")))',
+      'assert any(role == guard["OTHER_PROGRAM"] and os.path.normcase(os.path.realpath(p)) == expected for role, p in files), files',
+      'assert guard["log_is_program"]()',
+      'guard["log"]("must not be appended")',
+      'assert open(os.path.join(os.path.dirname(settings), "audit.py"), encoding="utf-8").read() == ""',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(script, 'utf8'), 'the empty script is not appended to').toBe('');
+  });
+
+  it('expands the trailing known parameter path before spending the recovery budget on filter operands', () => {
+    const f = fixture('output-parameter-recovery');
+    const assignments = Array.from({ length: 65 }, (_, i) => `P=v${i}`).join('; ') + ';';
+    const filters = Array.from({ length: 65 }, (_, i) => `-W "ignore:$P-q${i}:DeprecationWarning"`).join(' ');
+    const command = `${assignments} C:/Python/python.exe ${filters} "$SCRIPT"`;
+    writeFileSync(f.settings, JSON.stringify({ env: { SCRIPT: 'C:/hooks/audit.py' }, statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('retains unread records and the Windows interpreter after an unresolved gettext retry', () => {
     const f = fixture('gettext-retry');
     const result = runPyCode([

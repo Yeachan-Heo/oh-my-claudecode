@@ -1774,30 +1774,15 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
     pieces = []
     seen_pieces = set()
     literal_paths = set()
-    param_budget = MAX_COMMAND_PROGRAMS
+    param_candidates = []
     for token in tokens:
         for piece in literal_pieces(token):
             if piece not in seen_pieces:
                 seen_pieces.add(piece)
                 pieces.append(piece)
                 literal_paths.add(piece)
-            if '$' in piece and param_budget > 0:
-                for variant in literal_parameter_variants(piece, assigned, expand_operators):
-                    if param_budget <= 0:
-                        break
-                    if variant != piece and variant not in seen_pieces:
-                        seen_pieces.add(variant)
-                        pieces.append(variant)
-                        param_budget -= 1
-                    if variant == piece or param_budget <= 0:
-                        continue
-                    for word in variant.split():
-                        if word not in seen_pieces:
-                            seen_pieces.add(word)
-                            pieces.append(word)
-                            param_budget -= 1
-                            if param_budget <= 0:
-                                break
+            if '$' in piece:
+                param_candidates.append(piece)
         name, equals, value = token.partition('=')
         if equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
             try:
@@ -1807,6 +1792,35 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                     values.append(own)
             except Exception:
                 pass
+
+    def param_rank(piece):
+        template = PARAMETER.sub('', piece).strip('\'"')
+        if not template:
+            return 0
+        if '/' in template or '\\' in template or template.startswith('~') or re.match(r'^[A-Za-z]:', template):
+            return 1
+        return 2
+
+    param_budget = MAX_COMMAND_PROGRAMS
+    for piece in sorted(dict.fromkeys(param_candidates), key=param_rank):
+        if param_budget <= 0:
+            break
+        for variant in literal_parameter_variants(piece, assigned, expand_operators):
+            if param_budget <= 0:
+                break
+            if variant != piece and variant not in seen_pieces:
+                seen_pieces.add(variant)
+                pieces.append(variant)
+                param_budget -= 1
+            if variant == piece or param_budget <= 0:
+                continue
+            for word in variant.split():
+                if word not in seen_pieces:
+                    seen_pieces.add(word)
+                    pieces.append(word)
+                    param_budget -= 1
+                    if param_budget <= 0:
+                        break
     expanded = list(pieces)
     seen = set(expanded)
     brace_budget = MAX_COMMAND_PROGRAMS
@@ -1957,7 +1971,8 @@ def registered_runtime_files():
                     found += unread_entries(f'{e}: {handler["command"][:60]}', own_text(handler["command"]))
                     if os.name == 'nt':
                         expand_globs = 'too many files to scan' not in str(e) and not any(m in handler['command'] for m in GLOB_MODES) and not any(s in handler['command'] for s in EXTGLOB_STARTS)
-                        words = [path for _role, path in windows_literal_entries(handler['command'], env, set(), cwd=e.cwd, exclude=handler_exclude, expand_globs=expand_globs, expand_operators=False)]
+                        expand_operators = 'trimming expression' not in str(e)
+                        words = [path for _role, path in windows_literal_entries(handler['command'], env, set(), cwd=e.cwd, exclude=handler_exclude, expand_globs=expand_globs, expand_operators=expand_operators)]
                 found += [(ENTRY_FILE, t) for t in words]
                 if marked and id(handler) not in recorded_handlers:   # also where the command is not read to its end: its hook, interpreter and log stay protected
                     recorded_handlers.add(id(handler))
@@ -2009,7 +2024,8 @@ def registered_runtime_files():
                 found += unread_entries(f'{e}: {command[:60]}', command)
                 if os.name == 'nt':
                     expand_globs = 'too many files to scan' not in str(e) and not any(m in command for m in GLOB_MODES) and not any(s in command for s in EXTGLOB_STARTS)
-                    found.extend(windows_literal_entries(scan_text, env, recovered, cwd=e.cwd, expand_globs=expand_globs, expand_operators=False))
+                    expand_operators = 'trimming expression' not in str(e)
+                    found.extend(windows_literal_entries(scan_text, env, recovered, cwd=e.cwd, expand_globs=expand_globs, expand_operators=expand_operators))
             except Exception:
                 continue   # one command that cannot be read must not hide the others
     except Exception as e:
