@@ -277,4 +277,121 @@ describe('tracked gh cleanup', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it.skipIf(process.platform !== 'linux')('drains an unpublished Windows child after a numeric nonzero wrapper exit', async () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const root = mkdtempSync(join(tmpdir(), 'gh-win-numeric-'));
+    const marker = join(root, 'gh-ran');
+    const pidFile = join(root, 'gh.pid');
+    const oldPidFile = process.env.OMC_FLEET_GH_PID_FILE;
+    process.env.OMC_FLEET_GH_PID_FILE = pidFile;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+    const readdirMock = fsModule.readdirSync as unknown as ReturnType<typeof vi.fn>;
+    const actualReaddir = readdirMock.getMockImplementation() as (...args: unknown[]) => unknown;
+    const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;
+    const actualSpawnSync = spawnSyncMock.getMockImplementation() as (...args: unknown[]) => unknown;
+    readdirMock.mockImplementation((...args: unknown[]) => {
+      if (args[0] === '/proc') throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      return actualReaddir(...args);
+    });
+    let child: ReturnType<typeof spawn> | null = null;
+    let powershellCalled = false;
+    spawnSyncMock.mockImplementation((...args: unknown[]) => {
+      if (args[0] === 'powershell') {
+        powershellCalled = true;
+        if (child?.pid) { try { process.kill(child.pid, 'SIGKILL'); } catch { /* gone */ } }
+        return { status: 0, stdout: '', stderr: '', output: [], pid: 1, signal: null };
+      }
+      if (args[0] === process.execPath && Array.isArray(args[1]) && args[1][0] === '-e' && String(args[1][1]).includes('OMC_FLEET_GH_TOKEN')) {
+        const targetPidFile = String(args[1][2]);
+        const token = (args[2] as { env?: NodeJS.ProcessEnv } | undefined)?.env?.OMC_FLEET_GH_TOKEN;
+        child = spawn(process.execPath, [
+          '-e',
+          `setTimeout(() => require('fs').writeFileSync(${JSON.stringify(marker)}, 'ran'), 700)`,
+        ], { stdio: 'ignore' });
+        writeFileSync(targetPidFile, JSON.stringify({ pid: 999999999, start: 'dead', token }));
+        return { status: 7, stdout: '', stderr: 'wrapper failed', output: [], pid: 1, signal: null };
+      }
+      return actualSpawnSync(...args);
+    });
+    try {
+      const result = defaultGhRunner(['--version'], { timeoutMs: 2000 });
+      expect(result.status).toBe(7);
+      expect(powershellCalled).toBe(true);
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      expect(child?.pid).toBeGreaterThan(0);
+      expect(isProcessAlive(child!.pid!)).toBe(false);
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      if (child?.pid) {
+        try { process.kill(child.pid, 'SIGKILL'); } catch { /* gone */ }
+        if (child.exitCode === null && child.signalCode === null) {
+          await new Promise<void>((resolve) => child!.once('exit', () => resolve()));
+        }
+      }
+      readdirMock.mockImplementation(actualReaddir);
+      spawnSyncMock.mockImplementation(actualSpawnSync);
+      Object.defineProperty(process, 'platform', originalPlatform);
+      if (oldPidFile === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
+      else process.env.OMC_FLEET_GH_PID_FILE = oldPidFile;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('retains the fence when numeric nonzero wrapper exit orphan cleanup is unconfirmed', async () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const root = mkdtempSync(join(tmpdir(), 'gh-win-numeric-fence-'));
+    const marker = join(root, 'gh-ran');
+    const pidFile = join(root, 'gh.pid');
+    const oldPidFile = process.env.OMC_FLEET_GH_PID_FILE;
+    process.env.OMC_FLEET_GH_PID_FILE = pidFile;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+    const readdirMock = fsModule.readdirSync as unknown as ReturnType<typeof vi.fn>;
+    const actualReaddir = readdirMock.getMockImplementation() as (...args: unknown[]) => unknown;
+    const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;
+    const actualSpawnSync = spawnSyncMock.getMockImplementation() as (...args: unknown[]) => unknown;
+    readdirMock.mockImplementation((...args: unknown[]) => {
+      if (args[0] === '/proc') throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      return actualReaddir(...args);
+    });
+    let child: ReturnType<typeof spawn> | null = null;
+    spawnSyncMock.mockImplementation((...args: unknown[]) => {
+      if (args[0] === 'powershell') {
+        return { status: 1, stdout: '', stderr: 'cleanup failed', output: [], pid: 1, signal: null };
+      }
+      if (args[0] === process.execPath && Array.isArray(args[1]) && args[1][0] === '-e' && String(args[1][1]).includes('OMC_FLEET_GH_TOKEN')) {
+        const targetPidFile = String(args[1][2]);
+        const token = (args[2] as { env?: NodeJS.ProcessEnv } | undefined)?.env?.OMC_FLEET_GH_TOKEN;
+        child = spawn(process.execPath, [
+          '-e',
+          `setTimeout(() => require('fs').writeFileSync(${JSON.stringify(marker)}, 'ran'), 10000)`,
+        ], { stdio: 'ignore' });
+        writeFileSync(targetPidFile, JSON.stringify({ pid: 999999999, start: 'dead', token }));
+        return { status: 7, stdout: '', stderr: 'wrapper failed', output: [], pid: 1, signal: null };
+      }
+      return actualSpawnSync(...args);
+    });
+    try {
+      const result = defaultGhRunner(['--version'], { timeoutMs: 2000 });
+      expect(result.status).toBe(7);
+      expect(result.stderr).toContain('cleanup could not be confirmed');
+      const sidecar = JSON.parse(readFileSync(pidFile, 'utf8')) as { cleanupPending?: boolean };
+      expect(sidecar.cleanupPending).toBe(true);
+      expect(child?.pid).toBeGreaterThan(0);
+      expect(isProcessAlive(child!.pid!)).toBe(true);
+    } finally {
+      if (child?.pid) {
+        try { process.kill(child.pid, 'SIGKILL'); } catch { /* gone */ }
+        if (child.exitCode === null && child.signalCode === null) {
+          await new Promise<void>((resolve) => child!.once('exit', () => resolve()));
+        }
+      }
+      readdirMock.mockImplementation(actualReaddir);
+      spawnSyncMock.mockImplementation(actualSpawnSync);
+      Object.defineProperty(process, 'platform', originalPlatform);
+      if (oldPidFile === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
+      else process.env.OMC_FLEET_GH_PID_FILE = oldPidFile;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

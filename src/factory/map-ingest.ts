@@ -326,7 +326,7 @@ export const defaultGhRunner: GhRunner = (args, options) => {
         maxBuffer: 32 * 1024 * 1024,
         env: { ...process.env, OMC_FLEET_GH_TOKEN: token },
       });
-      const drained = drainTrackedChild(pidFile, token, result.status === null || Boolean(result.signal));
+      const drained = drainTrackedChild(pidFile, token, result.status !== 0 || Boolean(result.signal));
       markSidecarCleanupState(pidFile, !drained);
       if (!drained) {
         const stderr = `${result.stderr ?? ''}${result.stderr ? '\n' : ''}gh child cleanup could not be confirmed`;
