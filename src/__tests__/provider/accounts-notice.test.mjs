@@ -413,14 +413,15 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
     it('a session whose account left the profile still gets the next free account in its notice', () => {
       const p = pool(fixture());
       ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
-      const stateFile = join(p.accounts, 'state.json');
-      const state = JSON.parse(readFileSync(stateFile, 'utf8'));
-      state.sessions.s1.account = 'gone';
-      writeFileSync(stateFile, json(state), { mode: 0o600 });
+      // The session is on main; main is then removed from the profile (the profile file, not the state).
+      const providers = join(p.dir, 'providers.jsonc');
+      const config = JSON.parse(readFileSync(providers, 'utf8'));
+      config.profiles.acme.accounts = config.profiles.acme.accounts.filter((entry) => entry.id !== 'main');
+      writeFileSync(providers, json(config), { mode: 0o600 });
       const r = p.run(rateLimit('s1'), p.hookEnv);
       expect(r.status).toBe(0);
       const notice = JSON.parse(readFileSync(join(p.accounts, 'notices', 's1.json'), 'utf8'));
-      expect(notice).toMatchObject({ account: 'gone', next: 'spare' });
+      expect(notice).toMatchObject({ account: 'main', next: 'spare' });
       expect(notice.command).toContain('--resume-on spare --session s1');
     });
 
