@@ -973,7 +973,11 @@ export async function scaleUpOwned(
                 }
               }
               if (cleaned) cleanedWorktrees.add(worker.name);
-              if (!cleaned || existsSync(worker.worktree_path))
+              if (
+                !cleaned ||
+                (worker.worktree_created === true &&
+                  existsSync(worker.worktree_path))
+              )
                 cleanupFailures.push(
                   `${worker.name}:worktree:${worker.worktree_path}`,
                 );
