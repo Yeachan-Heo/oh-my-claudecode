@@ -804,6 +804,51 @@ describe("sendTelegram parse failures", () => {
     expect(result).toEqual({ platform: "telegram", success: false, error: "HTTP 400" });
     expect(calls).toBe(1);
   });
+
+  it("shares one SEND_TIMEOUT_MS deadline across the Markdown refusal and its plain-text retry", async () => {
+    const { request } = await import("https");
+    const EventEmitter = require("events");
+    const timeouts: Array<number | undefined> = [];
+    const nowSpy = vi.spyOn(Date, "now");
+    let clock = 1_000_000;
+    nowSpy.mockImplementation(() => clock);
+    const answer = (status: number, body: unknown) => {
+      vi.mocked(request).mockImplementationOnce((...args: any[]) => {
+        timeouts.push((args[0] as { timeout?: number }).timeout);
+        const callback = args[args.length - 1] as (res: unknown) => void;
+        const req = new EventEmitter();
+        (req as any).write = vi.fn();
+        (req as any).end = vi.fn(() => {
+          const res = new EventEmitter();
+          (res as any).statusCode = status;
+          callback(res);
+          setImmediate(() => {
+            res.emit("data", Buffer.from(JSON.stringify(body)));
+            res.emit("end");
+          });
+        });
+        (req as any).destroy = vi.fn();
+        return req as any;
+      });
+    };
+    answer(400, { ok: false, description: "Bad Request: can't parse entities: Can't find end of the entity" });
+    answer(200, { ok: true, result: { message_id: 7 } });
+    try {
+      const pending = sendTelegram(
+        { enabled: true, botToken: "123456:ABCdef", chatId: "999" },
+        { ...basePayload, message: "CI red on feature_x_" },
+      );
+      clock += 9_000;
+      const result = await pending;
+      expect(result).toMatchObject({ platform: "telegram", success: true, messageId: "7" });
+      expect(timeouts).toHaveLength(2);
+      expect(timeouts[0]).toBe(10_000);
+      expect(timeouts[1]).toBeLessThanOrEqual(1_000);
+      expect(timeouts[1]).toBeGreaterThan(0);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });
 
 describe("sendSlack", () => {

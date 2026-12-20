@@ -10,6 +10,7 @@ import http from 'node:http';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import { makeTmp, fakeKeyFile, writeProfile } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
@@ -133,7 +134,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
   // with { status, body, headers } instead.
   function makeFake() {
     const requests = [];
-    const fake = { requests, failing: new Set(), list: [{ id: 'claude-x' }], listFields: {}, url: '', close: null, override: null };
+    const fake = { requests, failing: new Set(), list: [{ id: 'claude-x' }], listFields: {}, listGzip: false, url: '', close: null, override: null };
     const server = http.createServer((req, res) => {
       const chunks = [];
       req.on('data', (c) => chunks.push(c));
@@ -147,7 +148,13 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
         };
         if (req.method === 'GET') {
           if (fake.list === 'fail') return reply(500, { type: 'error' });
-          return reply(200, { data: fake.list, ...fake.listFields });
+          const listed = { data: fake.list, ...fake.listFields };
+          if (fake.listGzip) {
+            res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' });
+            res.end(gzipSync(Buffer.from(JSON.stringify(listed))));
+            return;
+          }
+          return reply(200, listed);
         }
         const override = fake.override ? fake.override(req, json) : null;
         if (override) return reply(override.status, override.body, override.headers);
@@ -334,6 +341,15 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(paged.json.data.map((m) => m.id)).toEqual(['claude-x', 'claude-moa-duo', 'claude-moa-trio']);
     c.fake.listFields = {};
 
+    c.fake.list = Array.from({ length: 1000 }, (_, i) => ({ id: `claude-model-${i}`, display_name: `Model ${i}`, description: 'd'.repeat(1200) }));
+    c.fake.listGzip = true;
+    const large = await request(c, { method: 'GET', path: '/v1/models?limit=1000' });
+    expect(large.status).toBe(200);
+    expect(large.json.data.filter((m) => m.id.startsWith('claude-model-'))).toHaveLength(1000);
+    expect(large.json.data.map((m) => m.id)).toContain('claude-moa-duo');
+    c.fake.list = [{ id: 'claude-x' }];
+    c.fake.listGzip = false;
+
     c.fake.list = 'fail';
     const degraded = await request(c, { method: 'GET', path: '/v1/models?limit=1000' });
     expect(degraded.status).toBe(200);
@@ -355,6 +371,27 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(disabled.status).toBe(400);
     expect(disabled.json.error.message).toContain('no enabled mixture-of-agents preset');
     expect(c.fake.requests.filter((r) => r.method === 'POST')).toHaveLength(1);
+  });
+
+  it('(28) per_iteration runs fresh reference calls on tool-result iterations and gives each iteration fresh advice', async () => {
+    const moa = { presets: { ...PRESETS, iter: { reference_models: [{ model: 'ref-a' }], aggregator: { model: 'agg' }, fanout: 'per_iteration' } } };
+    const c = await startMoa('m28', { moa });
+    let answers = 0;
+    c.fake.override = (req, json) => (json.model === 'ref-a'
+      ? { status: 200, body: { ...message('ref-a'), content: [{ type: 'text', text: `ref answer ${++answers}` }] } }
+      : null);
+    const first = await request(c, { headers: SESSION, body: moaBody('claude-moa-iter', [user('plan X')]) });
+    expect(first.status).toBe(200);
+    expect(c.fake.requests.filter(isRef)).toHaveLength(1);
+    const firstBlock = c.fake.requests.filter(isAgg)[0].json.messages.at(-1).content.at(-1).text;
+    expect(firstBlock).toContain('ref answer 1');
+    const toolTurn = [user('plan X'), toolUse('t1'), toolResult('t1')];
+    const second = await request(c, { headers: SESSION, body: moaBody('claude-moa-iter', toolTurn) });
+    expect(second.status).toBe(200);
+    expect(c.fake.requests.filter(isRef)).toHaveLength(2);
+    const secondBlock = c.fake.requests.filter(isAgg).at(-1).json.messages.at(-1).content.at(-1).text;
+    expect(secondBlock).toContain('ref answer 2');
+    expect(secondBlock).not.toContain('ref answer 1');
   });
 
   it('(7) a model without the claude-moa- prefix is passed through unchanged, one upstream request', async () => {

@@ -171,6 +171,19 @@ describe('standup skill: worktrees and prs', () => {
     for (const call of statusCalls) expect(call.startsWith('--no-optional-locks ')).toBe(true);
   });
 
+  posixIt('--since includes a worktree whose only recent edit has a non-ASCII filename under core.quotePath', () => {
+    const { repo, wtA } = makeWorktreeRepo();
+    git(wtA, ['config', 'core.quotePath', 'true']);
+    writeFileSync(join(wtA, 'café.txt'), 'x\n');
+
+    const result = standup(repo, ['worktrees', '--since', '30m', '--json']);
+
+    expect(result.status, result.stderr).toBe(0);
+    const rows = JSON.parse(result.stdout) as Array<{ branch: string; lastActivityMs: number }>;
+    expect(rows.map((row) => row.branch)).toEqual(['feat-a']);
+    expect(rows[0].lastActivityMs).toBeGreaterThan(Date.now() - 60_000);
+  });
+
   posixIt('returns open PRs from gh in PATH, and an empty list with a warning without gh', () => {
     const { repo } = makeWorktreeRepo();
     const bin = join(tempRoot(), 'bin');

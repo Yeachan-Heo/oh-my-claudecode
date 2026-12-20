@@ -120,6 +120,7 @@ function getTelegramProxyUrl(): URL | undefined {
 
 function createTelegramProxyConnection(
   proxyUrl: URL,
+  timeoutMs: number = SEND_TIMEOUT_MS,
 ): RequestOptions["createConnection"] {
   return ((
     _options: unknown,
@@ -137,7 +138,7 @@ function createTelegramProxyConnection(
     let settled = false;
     const handshakeTimer = setTimeout(() => {
       fail(new Error("Proxy CONNECT timeout"));
-    }, SEND_TIMEOUT_MS);
+    }, timeoutMs);
     const fail = (error: Error) => {
       if (settled) return;
       settled = true;
@@ -197,6 +198,7 @@ function createTelegramProxyConnection(
 function telegramRequestOptions(
   bodyLength: number,
   botToken: string,
+  timeoutMs: number = SEND_TIMEOUT_MS,
 ): RequestOptions {
   const options: RequestOptions = {
     hostname: TELEGRAM_API_HOST,
@@ -207,12 +209,12 @@ function telegramRequestOptions(
       "Content-Type": "application/json",
       "Content-Length": bodyLength,
     },
-    timeout: SEND_TIMEOUT_MS,
+    timeout: timeoutMs,
   };
 
   const proxyUrl = getTelegramProxyUrl();
   if (proxyUrl) {
-    options.createConnection = createTelegramProxyConnection(proxyUrl);
+    options.createConnection = createTelegramProxyConnection(proxyUrl, timeoutMs);
   }
 
   return options;
@@ -440,11 +442,11 @@ interface TelegramPost {
 }
 
 // One sendMessage call. The answer carries the HTTP status and Telegram's error description, for the caller to decide on a retry.
-function postTelegram(botToken: string, message: Record<string, unknown>): Promise<TelegramPost> {
+function postTelegram(botToken: string, message: Record<string, unknown>, timeoutMs: number = SEND_TIMEOUT_MS): Promise<TelegramPost> {
   const body = JSON.stringify(message);
   return new Promise<TelegramPost>((resolve) => {
     const req = httpsRequest(
-      telegramRequestOptions(Buffer.byteLength(body), botToken),
+      telegramRequestOptions(Buffer.byteLength(body), botToken, timeoutMs),
       (res) => {
         // Collect response chunks to parse message_id
         const chunks: Buffer[] = [];
@@ -519,11 +521,21 @@ export async function sendTelegram(
   try {
     const parseMode = config.parseMode || "Markdown";
     const message = { chat_id: config.chatId, text: payload.message };
-    let sent = await postTelegram(config.botToken, { ...message, parse_mode: parseMode });
+    // Both attempts share one SEND_TIMEOUT_MS budget, so a Markdown refusal followed by a plain-text retry cannot outlive
+    // the overall dispatch deadline and discard deliveries that already succeeded on other platforms.
+    const deadline = Date.now() + SEND_TIMEOUT_MS;
+    const sendWithinDeadline = (body: Record<string, unknown>): Promise<TelegramPost> => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        return Promise.resolve<TelegramPost>({ result: { platform: "telegram", success: false, error: "Request timeout" } });
+      }
+      return postTelegram(config.botToken, body, remaining);
+    };
+    let sent = await sendWithinDeadline({ ...message, parse_mode: parseMode });
     // Telegram refuses Markdown it cannot parse (an unpaired _, * or backtick) with HTTP 400. The same text is then sent once
     // as plain text, so the user still gets the message.
     if (sent.status === 400 && /can't parse entities/i.test(sent.description ?? "")) {
-      sent = await postTelegram(config.botToken, message);
+      sent = await sendWithinDeadline(message);
     }
     return sent.result;
   } catch (error) {

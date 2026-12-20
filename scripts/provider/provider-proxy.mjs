@@ -233,24 +233,25 @@ export function retryAfterSecondsUntil(resetAt, nowMs = Date.now()) {
 }
 
 // Text of a held provider body for pattern matching, or null when it cannot be decoded.
-// Truncated compressed bodies are decoded as far as possible.
-export function decodeBody(buffer, contentEncoding) {
+// Truncated compressed bodies are decoded as far as possible. maxOutputLength bounds the decoded body:
+// the diagnostic-preview limit by default, or the caller's body limit for a full response.
+export function decodeBody(buffer, contentEncoding, maxOutputLength = DECODE_LIMIT_BYTES) {
   const encodings = connectionTokens(contentEncoding).filter((e) => e !== 'identity').reverse();
   let data = buffer;
   for (const encoding of encodings) {
     try {
       if (encoding === 'gzip' || encoding === 'x-gzip') {
-        data = zlib.gunzipSync(data, { finishFlush: zlib.constants.Z_SYNC_FLUSH, maxOutputLength: DECODE_LIMIT_BYTES });
+        data = zlib.gunzipSync(data, { finishFlush: zlib.constants.Z_SYNC_FLUSH, maxOutputLength });
       } else if (encoding === 'deflate') {
         try {
-          data = zlib.inflateSync(data, { finishFlush: zlib.constants.Z_SYNC_FLUSH, maxOutputLength: DECODE_LIMIT_BYTES });
+          data = zlib.inflateSync(data, { finishFlush: zlib.constants.Z_SYNC_FLUSH, maxOutputLength });
         } catch {
-          data = zlib.inflateRawSync(data, { finishFlush: zlib.constants.Z_SYNC_FLUSH, maxOutputLength: DECODE_LIMIT_BYTES });
+          data = zlib.inflateRawSync(data, { finishFlush: zlib.constants.Z_SYNC_FLUSH, maxOutputLength });
         }
       } else if (encoding === 'br') {
         data = zlib.brotliDecompressSync(data, {
           finishFlush: zlib.constants.BROTLI_OPERATION_FLUSH,
-          maxOutputLength: DECODE_LIMIT_BYTES,
+          maxOutputLength,
         });
       } else {
         return null;
@@ -1105,7 +1106,7 @@ function startServer(opts, auth, clientToken, onReady) {
       return null;
     }
     try {
-      const json = JSON.parse(decodeBody(Buffer.concat(read.chunks), result.res.headers['content-encoding']) ?? '');
+      const json = JSON.parse(decodeBody(Buffer.concat(read.chunks), result.res.headers['content-encoding'], opts.maxBufferedBodyBytes) ?? '');
       return json !== null && typeof json === 'object' && !Array.isArray(json) && Array.isArray(json.data) ? json : null;
     } catch {
       return null;

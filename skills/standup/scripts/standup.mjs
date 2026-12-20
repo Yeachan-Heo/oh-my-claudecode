@@ -362,15 +362,16 @@ function worktreeActivityMs(path) {
   const sec = run("git", ["-C", path, "log", "-1", "--format=%ct"]);
   if (sec && sec.trim()) last = Math.max(last, Number(sec.trim()) * 1000);
   // --no-optional-locks: the status refresh would take the worktree's index.lock, which a branch agent's git add or commit needs.
-  const out = run("git", ["--no-optional-locks", "-C", path, "status", "--porcelain"]);
+  // -z prints paths verbatim (no quotePath C-escaping), NUL-delimited; a rename or copy entry is followed by its original path.
+  const out = run("git", ["--no-optional-locks", "-C", path, "status", "--porcelain", "-z"]);
   if (out === null) return last;
-  for (const line of out.split("\n")) {
-    if (!line.trim()) continue;
-    // porcelain rows are "XY <path>" or, for renames, "XY old -> new".
-    let p = line.slice(3).trim();
-    const arrow = p.indexOf(" -> ");
-    if (arrow >= 0) p = p.slice(arrow + 4);
-    p = p.replace(/^"|"$/g, "");
+  const entries = out.split("\0");
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (!entry) continue;
+    const xy = entry.slice(0, 2);
+    const p = entry.slice(3);
+    if (xy.includes("R") || xy.includes("C")) i++;
     try {
       const mt = statSync(join(path, p)).mtimeMs;
       if (mt > last) last = mt;
