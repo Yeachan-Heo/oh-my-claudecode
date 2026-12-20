@@ -1779,7 +1779,9 @@ export async function terminateWorkerLaunchProvider(
     attempt,
     started.kind === 'value' ? started.value as Partial<WorkerLaunchProviderStarted> : undefined,
   );
-  if (started.kind === 'absent') return terminalCleanupVerified;
+  if (started.kind === 'absent') {
+    return terminalCleanupVerified || await readWorkerLaunchBinaryAttestationFailure(attempt) !== null;
+  }
   if (started.kind !== 'value') return false;
   const record = started.value as Partial<WorkerLaunchProviderStarted>;
   if (!identityMatches(record, attempt)
@@ -2108,6 +2110,7 @@ export function buildWindowsSupervisorInvocation(
     provider_argv: [...spec.provider_argv],
     provider_env: authorityEnv,
     cwd: resolve(spec.cwd),
+    ...(spec.binary_attestation ? { binary_attestation: spec.binary_attestation } : {}),
   });
   const payload = Buffer.from(JSON.stringify({
     canonical_json,
@@ -2434,6 +2437,7 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
             ...identityOf(spec),
             kind: 'worker_launch_binary_attestation_failed',
             error: message,
+            authority_digest: spec.authority_digest,
             written_at: new Date().toISOString(),
           }).catch(() => undefined);
           return { outcome: 'binary_attestation_failed' as const, error: message };

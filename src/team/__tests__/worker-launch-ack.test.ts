@@ -2251,6 +2251,10 @@ describe('worker launch acknowledgement', () => {
     });
     expect(existsSync(launchAttempt.startedPath)).toBe(false);
     await expect(readWorkerLaunchBinaryAttestationFailure(launchAttempt)).resolves.toContain('worker_binary_attestation_failed:codex:binary_replaced');
+    const cleanup = vi.fn(async () => true);
+    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launchAttempt, 'launch_failed', cleanup)).resolves.toBe(true);
+    expect(cleanup).toHaveBeenCalledOnce();
+    expect(existsSync(launchAttempt.currentPath)).toBe(false);
   });
 
   it('reloads an accepted attempt only for the exact pane and provider identity', async () => {
@@ -2668,6 +2672,31 @@ describe('worker launch acknowledgement', () => {
     expect(Object.keys(payload.provider_env).filter(key => key.toUpperCase() === 'SYSTEMROOT'))
       .toEqual(['SystemRoot']);
     await expect(cleanupWorkerLaunchTransport(launchAttempt, 'windows_descriptor_round_trip')).resolves.toBe(true);
+  });
+
+  it('keeps the Windows supervisor digest in sync for a skipped-platform attestation', async () => {
+    const launchAttempt = await attempt();
+    const baselineEnv = {
+      PATH: 'C:\\Windows\\System32',
+      TEMP: 'C:\\Temp',
+      TMP: 'C:\\Temp',
+      SystemRoot: 'C:\\Windows',
+      USERPROFILE: 'C:\\Users\\provider',
+    };
+    const materialized = await materializeWorkerLaunchTransport({
+      attempt: launchAttempt,
+      providerArgv: ['codex'],
+      cwd,
+      platform: 'win32',
+      binaryAttestation: { status: 'skipped_platform' },
+    });
+    const consumed = await readAndConsumeWorkerLaunchDescriptor(materialized.bootstrapDescriptorPath, 'win32') as WorkerLaunchBootstrapSpec;
+    const invocation = buildWindowsSupervisorInvocation(consumed, baselineEnv);
+    if (!invocation.stdinPayload) throw new Error('worker_launch_test_supervisor_payload_missing');
+    const payload = JSON.parse(invocation.stdinPayload) as { canonical_json: string; authority_digest: string };
+    expect(JSON.parse(payload.canonical_json)).toMatchObject({ binary_attestation: { status: 'skipped_platform' } });
+    expect(createHash('sha256').update(payload.canonical_json, 'utf8').digest('hex')).toBe(payload.authority_digest);
+    await expect(cleanupWorkerLaunchTransport(launchAttempt, 'windows_attested_descriptor_round_trip')).resolves.toBe(true);
   });
 
   it('propagates only the canonical identity variables for each platform', () => {
