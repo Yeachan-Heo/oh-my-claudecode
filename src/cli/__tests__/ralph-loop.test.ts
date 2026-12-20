@@ -107,13 +107,13 @@ function stdinIsTty(value: boolean): () => void {
   };
 }
 
-const verify = vi.fn((_sessionId: string, _directory: string) => 0);
+const verify = vi.fn((_sessionId: string, _directory: string, _commands: string[]) => 0);
 
 function deps(): RalphLoopDeps {
   return {
     workerArgv: (task, sessionId) => ralphAfkArgv(task, [], sessionId),
     prepareSkill: prepareRalphSkill,
-    gateCommands: () => ({ commands: [] }),
+    gateCommands: () => ({ commands: ['npm test'] }),
     verify,
     feedbackEnv: RALPH_AFK_FEEDBACK_ENV,
   };
@@ -343,6 +343,67 @@ describe('omc ralph loop', () => {
     expect(existsSync(trustedMarker)).toBe(true);
     expect(existsSync(workerMarker)).toBe(false);
   }, 20_000);
+
+  it('refuses to start when the PRD holds no gate commands, and never falls back to package scripts', async () => {
+    writeFileSync(join(project, 'package.json'), JSON.stringify({ scripts: { test: 'echo ok', build: 'echo ok' } }));
+    writeFakeClaude(bin, PRD_WRITER + ALWAYS_SHIP);
+    const program = new Command();
+    program.exitOverride();
+    process.env.OMC_RALPH_LOOP = '1';
+    ralphCommand(program);
+    await program.parseAsync(['ralph', 'loop', 'add tests', '--yes', '--max-iterations', '1', '--claude', join(bin, 'fake-claude')], { from: 'user' });
+
+    expect(process.exitCode).toBe(1);
+    expect(readCalls(logPath)).toEqual([]);
+  }, 20_000);
+
+  it('refuses to start on a malformed PRD before any session runs', async () => {
+    writeFileSync(getPrdPath(project), '{ "userStories": [');
+    writeFakeClaude(bin, ALWAYS_SHIP);
+    const program = new Command();
+    program.exitOverride();
+    process.env.OMC_RALPH_LOOP = '1';
+    ralphCommand(program);
+    await program.parseAsync(['ralph', 'loop', 'add tests', '--yes', '--max-iterations', '1', '--claude', join(bin, 'fake-claude')], { from: 'user' });
+
+    expect(process.exitCode).toBe(1);
+    expect(readCalls(logPath)).toEqual([]);
+  }, 20_000);
+
+  it('hands the gate commands read before the loop to omc ralph verify', async () => {
+    writeFakeClaude(bin, PRD_WRITER + ALWAYS_SHIP);
+    await runLoop(['add tests', '--yes', '--max-iterations', '1'], { ...deps(), gateCommands: () => ({ commands: ['npm run lint'] }) });
+
+    expect(process.exitCode).toBe(0);
+    expect(verify).toHaveBeenCalledWith(expect.any(String), expect.any(String), ['npm run lint']);
+  }, 20_000);
+
+  it('refuses with exit 1 and no session when reading the gate commands throws', async () => {
+    writeFakeClaude(bin, PRD_WRITER + ALWAYS_SHIP);
+    await runLoop(['add tests', '--yes'], {
+      ...deps(),
+      gateCommands: () => {
+        throw new Error('EACCES: permission denied, open prd.json');
+      },
+    });
+
+    expect(process.exitCode).toBe(1);
+    expect(readCalls(logPath)).toEqual([]);
+  });
+
+  it('ends a worker session that outlives OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS with exit 1 and starts no reviewer', async () => {
+    writeFakeClaude(bin, `if (role === 'worker') { const started = Date.now(); while (Date.now() - started < 10000) { /* busy */ } }\n` + ALWAYS_SHIP);
+    vi.stubEnv('OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS', '1');
+    await runLoop(['add tests', '--yes', '--max-iterations', '1']);
+
+    expect(process.exitCode).toBe(1);
+    expect(splitCalls(logPath).reviewers).toHaveLength(0);
+  }, 30_000);
+
+  it('reads a VERDICT line the reviewer wrapped in markdown', () => {
+    expect(parseReviewVerdict('looks right\n`VERDICT: SHIP`')).toEqual({ verdict: 'SHIP', notes: 'looks right' });
+    expect(parseReviewVerdict('- brak testu\n**VERDICT: REVISE**')).toEqual({ verdict: 'REVISE', notes: '- brak testu' });
+  });
 
   it('reads the reviewer verdict from the VERDICT line and treats a missing line as REVISE', () => {
     expect(parseReviewVerdict('VERDICT: REVISE\n- brak testu\n')).toEqual({ verdict: 'REVISE', notes: '- brak testu' });

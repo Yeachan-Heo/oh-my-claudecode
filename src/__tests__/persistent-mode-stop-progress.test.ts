@@ -805,6 +805,16 @@ describe("persistent-mode cadence hint (OMC_CADENCE_HINT=1)", () => {
     expect(cadenceLine(last)).toMatch(/^\[CADENCE\] 2 continuations/);
   });
 
+  it("adds nothing to the ultragoal stop with the cadence switch alone (the window also needs OMC_JEV_STOP_PROGRESS=1)", async () => {
+    const sid = "cadence-ultragoal-alone";
+    await writeState(sid);
+    let last = "";
+    for (let i = 0; i < 3; i++) {
+      last = String(json(runHook(CADENCE, sid, { transcript_path: writeCallsTranscript(sid, [READ]) })).reason ?? "");
+    }
+    expect(last).not.toContain("[CADENCE]");
+  });
+
   it("holds the cadence line while a tracked subagent runs and says so with a wait note", async () => {
     const sid = "cadence-subagent";
     await writeRalphState(sid);
