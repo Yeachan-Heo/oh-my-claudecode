@@ -76,7 +76,10 @@ function dedupe(values: string[]): string[] {
   return [...new Set(values)];
 }
 
-const FENCE_LINE_PATTERN = /^\s*(`{3,}|~{3,})/;
+// CommonMark: a backtick fence's info string holds no backtick, and a closing
+// fence holds only fence characters.
+const FENCE_OPEN_PATTERN = /^\s*(?:(`{3,})[^`]*$|(~{3,}))/;
+const FENCE_CLOSE_PATTERN = /^\s*(`{3,}|~{3,})\s*$/;
 
 // Blanks out fenced code blocks, keeping every line length so match offsets
 // still point into the original prompt text.
@@ -85,14 +88,17 @@ function maskFencedCodeBlocks(text: string): string {
   return text
     .split("\n")
     .map((line) => {
-      const fence = FENCE_LINE_PATTERN.exec(line)?.[1];
-      if (openFence === null && fence === undefined) {
-        return line;
-      }
       if (openFence === null) {
-        openFence = fence ?? null;
-      } else if (fence !== undefined && fence[0] === openFence[0] && fence.length >= openFence.length) {
-        openFence = null;
+        const opening = FENCE_OPEN_PATTERN.exec(line);
+        if (opening === null) {
+          return line;
+        }
+        openFence = opening[1] ?? opening[2] ?? null;
+      } else {
+        const closing = FENCE_CLOSE_PATTERN.exec(line)?.[1];
+        if (closing !== undefined && closing[0] === openFence[0] && closing.length >= openFence.length) {
+          openFence = null;
+        }
       }
       return " ".repeat(line.length);
     })
@@ -374,7 +380,7 @@ export function recordPromptPrerequisiteProgress(
 
   const readPath = extractReadFilePath(toolName, toolInput);
   if (readPath) {
-    const canonicalRead = canonicalizeFilePath(directory, normalizePath(readPath));
+    const canonicalRead = canonicalizeFilePath(directory, readPath);
     for (const requiredPath of state.required_file_paths) {
       if (!state.completed_file_paths.includes(requiredPath) && canonicalRead === canonicalizeFilePath(directory, requiredPath)) {
         state.completed_file_paths = dedupe([...state.completed_file_paths, requiredPath]);
