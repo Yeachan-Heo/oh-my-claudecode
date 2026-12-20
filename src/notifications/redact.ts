@@ -10,8 +10,9 @@
 type TokenRule = readonly [pattern: RegExp, replacement: string];
 
 // The regex rules, in the order they run, each with its replacement: the captured head stays visible and the
-// rest of the match becomes ****.
-const TOKEN_RULES_BEFORE_SCHEME: ReadonlyArray<TokenRule> = [
+// rest of the match becomes ****. The rules run in three groups: the group before the Bearer/Bot rules, those rules, and the
+// group after them. A reply (redactReplyTokens) swaps the Bearer/Bot rules for a token-shaped one and keeps the other groups.
+const TOKEN_RULES_BEFORE_AUTH: ReadonlyArray<TokenRule> = [
   // Slack tokens: xoxb-..., xapp-..., xoxp-..., xoxa-...
   [/\b(xox[bpae]-)[A-Za-z0-9-]+/g, '$1****'],
   [/\b(xapp-)[A-Za-z0-9-]+/g, '$1****'],
@@ -21,8 +22,8 @@ const TOKEN_RULES_BEFORE_SCHEME: ReadonlyArray<TokenRule> = [
   [/\b(\d{8,12}):[A-Za-z0-9_-]{20,}\b/g, '$1:****'],
 ];
 
-// Bearer/Bot authorization values in error strings: the scheme word and the value that follows it.
-const SCHEME_RULES: ReadonlyArray<TokenRule> = [
+// Bearer/Bot authorization values in error strings: any word after the name.
+const AUTH_VALUE_RULES: ReadonlyArray<TokenRule> = [
   [/(Bearer\s+)\S+/gi, '$1****'],
   [/(Bot\s+)\S+/gi, '$1****'],
 ];
@@ -31,11 +32,16 @@ const SCHEME_RULES: ReadonlyArray<TokenRule> = [
 // (`Authorization: Bot <token>`). Elsewhere `bot comment` or `robot arm` in text is not a credential. The standalone
 // Bearer rule is not run in prose mode; a caller that also runs maskSecrets still has `bearer <8+ chars>` masked anywhere
 // (see features/session-import/redact.ts).
-const PROSE_SCHEME_RULES: ReadonlyArray<TokenRule> = [
+const PROSE_AUTH_VALUE_RULES: ReadonlyArray<TokenRule> = [
   [/(authorization["']?\s*[:=]\s*["']?(?:bearer|bot)\s+)\S+/gi, '$1****'],
 ];
 
-const TOKEN_RULES_AFTER_SCHEME: ReadonlyArray<TokenRule> = [
+// The same in a reply (prose): the value must have the shape of a token, so `chatbot framework` or `telegram bot handler` stay as they are.
+const REPLY_AUTH_VALUE_RULES: ReadonlyArray<TokenRule> = [
+  [/\b((?:Bearer|Bot)\s+)[A-Za-z0-9._+/=~-]{20,}/gi, '$1****'],
+];
+
+const TOKEN_RULES_AFTER_AUTH: ReadonlyArray<TokenRule> = [
   // Anthropic API keys: sk-ant-api...
   [/\b(sk-ant-api)[A-Za-z0-9_-]+/g, '$1****'],
   // GitHub tokens: ghp_, gho_, ghs_, github_pat_
@@ -47,12 +53,9 @@ const TOKEN_RULES_AFTER_SCHEME: ReadonlyArray<TokenRule> = [
   [/\b(AKIA|ASIA)[A-Z0-9]{16}\b/g, '$1****'],
 ];
 
-const TOKEN_RULES: ReadonlyArray<TokenRule> = [...TOKEN_RULES_BEFORE_SCHEME, ...SCHEME_RULES, ...TOKEN_RULES_AFTER_SCHEME];
-const PROSE_TOKEN_RULES: ReadonlyArray<TokenRule> = [
-  ...TOKEN_RULES_BEFORE_SCHEME,
-  ...PROSE_SCHEME_RULES,
-  ...TOKEN_RULES_AFTER_SCHEME,
-];
+const TOKEN_RULES: ReadonlyArray<TokenRule> = [...TOKEN_RULES_BEFORE_AUTH, ...AUTH_VALUE_RULES, ...TOKEN_RULES_AFTER_AUTH];
+const PROSE_TOKEN_RULES: ReadonlyArray<TokenRule> = [...TOKEN_RULES_BEFORE_AUTH, ...PROSE_AUTH_VALUE_RULES, ...TOKEN_RULES_AFTER_AUTH];
+const REPLY_TOKEN_RULES: ReadonlyArray<TokenRule> = [...TOKEN_RULES_BEFORE_AUTH, ...REPLY_AUTH_VALUE_RULES, ...TOKEN_RULES_AFTER_AUTH];
 
 const MASK = '****';
 
@@ -84,7 +87,23 @@ type MaskRange = [start: number, end: number, mask: string];
  * an assignment whatever the `ghp_` rule does to its name). Every range they find is masked in one pass.
  */
 export function redactTokens(input: string, options: { keyShapes?: boolean; prose?: boolean } = {}): string {
-  const rules = options.prose ? PROSE_TOKEN_RULES : TOKEN_RULES;
+  return redactWithRules(input, options.prose ? PROSE_TOKEN_RULES : TOKEN_RULES, options);
+}
+
+/**
+ * Redact a reply of the assistant (prose) for a notification: the same rules as redactTokens, except that the Bearer and Bot
+ * values must have the shape of a token (20 or more token characters). The always-on rules of the text outside a reply keep
+ * their loose Bearer/Bot form.
+ */
+export function redactReplyTokens(input: string, options: { keyShapes?: boolean } = {}): string {
+  return redactWithRules(input, REPLY_TOKEN_RULES, options);
+}
+
+function redactWithRules(
+  input: string,
+  rules: ReadonlyArray<TokenRule>,
+  options: { keyShapes?: boolean },
+): string {
   if (!(options.keyShapes ?? keyShapesEnabled())) {
     return rules.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), input);
   }

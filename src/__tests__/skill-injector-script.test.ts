@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { provisionStandaloneStateLockBridge } from '../installer/index.js';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 const SCRIPT_PATH = join(process.cwd(), 'scripts', 'skill-injector.mjs');
 const PACKAGE_ROOT = process.cwd();
@@ -162,7 +162,7 @@ Write concise release notes.`);
     mkdirSync(join(pluginRoot, 'dist', 'hooks'), { recursive: true });
     writeFileSync(join(pluginRoot, 'dist', 'hooks', 'skill-bridge.cjs'), readFileSync(join(PACKAGE_ROOT, 'dist', 'hooks', 'skill-bridge.cjs')));
     provisionStandaloneStateLockBridge(PACKAGE_ROOT, join(libDir, 'state-lock.mjs'));
-    for (const file of ['config-dir.mjs', 'stdin.mjs', 'atomic-write.mjs', 'utf8-bom.mjs', 'context-text-loader.mjs', 'windows-search.mjs', 'windows-search.cjs', 'hook-timeout.cjs']) {
+    for (const file of ['config-dir.mjs', 'stdin.mjs', 'atomic-write.mjs', 'utf8-bom.mjs', 'context-text-loader.mjs', 'off-record-gate.mjs', 'windows-search.mjs', 'windows-search.cjs', 'hook-timeout.cjs']) {
       writeFileSync(join(libDir, file), readFileSync(join(process.cwd(), 'scripts', 'lib', file)));
     }
     writeFileSync(join(scriptsDir, 'run.cjs'), readFileSync(join(process.cwd(), 'scripts', 'run.cjs')));
@@ -193,5 +193,58 @@ Write concise release notes.`);
 
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout).hookSpecificOutput.additionalContext).toContain('### Release Notes (project)');
+  });
+});
+
+describe('skill-injector.mjs OMC_TRUST_PROJECT_SKILLS', () => {
+  beforeAll(() => {
+    // The hook loads dist/hooks/skill-bridge.cjs, which is not in the repository: build it from the current source.
+    execFileSync(NODE, [join(PACKAGE_ROOT, 'scripts', 'build-skill-bridge.mjs')], {
+      cwd: PACKAGE_ROOT,
+      stdio: 'ignore',
+      timeout: 120000,
+    });
+  });
+
+  function writeSkill(file: string, name: string, trigger: string) {
+    mkdirSync(join(file, '..'), { recursive: true });
+    writeFileSync(file, `---\nname: ${name}\ntriggers:\n  - ${trigger}\n---\nWrite ${name}.`);
+  }
+
+  function injectedContext(projectSubdir: string, trust: string | undefined): string {
+    const projectDir = makeTempDir('skill-trust-project-');
+    const home = makeTempDir('skill-trust-home-');
+    writeSkill(join(projectDir, projectSubdir, 'project-skill.md'), 'Project Skill', 'zzz-trigger');
+    writeSkill(join(home, '.claude', 'skills', 'omc-learned', 'user-skill.md'), 'User Skill', 'yyy-trigger');
+    const output = runSkillInjector({
+      HOME: home,
+      ...(trust === undefined ? {} : { OMC_TRUST_PROJECT_SKILLS: trust }),
+    }, {
+      cwd: projectDir,
+      session_id: `trust-${projectSubdir.replaceAll('/', '-')}-${trust ?? 'unset'}`,
+      prompt: 'zzz-trigger yyy-trigger',
+    });
+    return output.hookSpecificOutput?.additionalContext ?? '';
+  }
+
+  it.each(['.omc/skills', '.agents/skills'])('injects project skills from %s when the switch is unset', (projectSubdir) => {
+    const context = injectedContext(projectSubdir, undefined);
+
+    expect(context).toContain('Project Skill');
+    expect(context).toContain('User Skill');
+  });
+
+  it.each(['.omc/skills', '.agents/skills'])('injects only the user skill from %s when the switch is 0', (projectSubdir) => {
+    const context = injectedContext(projectSubdir, '0');
+
+    expect(context).not.toContain('Project Skill');
+    expect(context).toContain('User Skill');
+  });
+
+  it('injects only the user skill when the switch is false', () => {
+    const context = injectedContext('.omc/skills', 'false');
+
+    expect(context).not.toContain('Project Skill');
+    expect(context).toContain('User Skill');
   });
 });
