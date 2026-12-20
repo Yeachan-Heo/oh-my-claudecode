@@ -2010,6 +2010,86 @@ function magicKeywordRowsOf(reference: string): Array<{ phrase: string; pluginOn
     .map((match) => ({ phrase: match[1], pluginOnly: match[2] === '†' }));
 }
 
+describe('keyword-detector script: review findings on dev (pasted blocks, typography, questions)', () => {
+  function contextOf(prompt: string, sessionId: string): string {
+    const cwd = mkdtempSync(join(tmpdir(), 'keyword-detector-review-'));
+    try {
+      return runKeywordDetector(prompt, cwd, sessionId).hookSpecificOutput?.additionalContext ?? '';
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  }
+
+  it('redirects ralph to ralplan when a declaration word is followed by an ordinary word', () => {
+    const context = contextOf('/ralph let me tidy the buttons a bit', 'session-review-ralph-declaration');
+
+    expect(context).toContain('[MAGIC KEYWORD: RALPLAN]');
+    expect(context).not.toContain('[MAGIC KEYWORD: RALPH]');
+  });
+
+  it('keeps the magic-keyword footer after a pasted block from re-arming ralph', () => {
+    const context = contextOf(
+      '[MAGIC KEYWORD: RALPH]\n\nUser request (compact echo; original prompt remains authoritative):\nPlease look at the login screen.\n\nIMPORTANT: Start the ralph workflow immediately.',
+      'session-review-pasted-footer',
+    );
+
+    expect(context).not.toContain('[MAGIC KEYWORD: RALPH]');
+  });
+
+  it('keeps user text after a blank line under a pasted block visible', () => {
+    const context = contextOf(
+      '[MAGIC KEYWORD: RALPH]\nUser request:\nPlease look at the login screen.\n\nralph fix src/auth.ts',
+      'session-review-pasted-user-text',
+    );
+
+    expect(context).toContain('[MAGIC KEYWORD: RALPH]');
+  });
+
+  it('keeps a cancelomc line typed under a pasted block without a blank line', () => {
+    const context = contextOf(
+      '[MAGIC KEYWORD: RALPH]\nSkill: oh-my-claudecode:ralph\nUser request:\nralph fix parser\ncancelomc',
+      'session-review-pasted-cancel-payload',
+    );
+
+    expect(context).toContain('[MAGIC KEYWORD: CANCEL]');
+  });
+
+  it('keeps a cancelomc line typed under a pasted block with no request line', () => {
+    const context = contextOf('[MAGIC KEYWORD: RALPH]\nthe loop is stuck\ncancelomc', 'session-review-pasted-cancel-bare');
+
+    expect(context).toContain('[MAGIC KEYWORD: CANCEL]');
+  });
+
+  it('drops the code-editing skills for a typographic apostrophe or hyphen in "do not implement" or "read-only"', () => {
+    const context = contextOf('don’t implement, ralph fix src/auth.ts', 'session-review-typography-apostrophe');
+    const readOnly = contextOf('read‑only review, ralph fix src/auth.ts', 'session-review-typography-hyphen');
+
+    expect(context).not.toContain('[MAGIC KEYWORD: RALPH]');
+    expect(readOnly).not.toContain('[MAGIC KEYWORD: RALPH]');
+  });
+
+  it('still drops the code-editing skills for the ASCII form of the same request', () => {
+    const context = contextOf('don\'t implement anything, ralph fix the auth bug in src/auth.ts', 'session-review-typography-ascii');
+
+    expect(context).not.toContain('[MAGIC KEYWORD: RALPH]');
+  });
+
+  it('still starts ralph for a plain request without a negation', () => {
+    expect(contextOf('ralph fix the auth bug in src/auth.ts', 'session-review-typography-control')).toContain('[MAGIC KEYWORD: RALPH]');
+  });
+
+  it.each([
+    ['should I use tdd?', '<tdd-mode>'],
+    ['how do I search the codebase?', '<search-mode>'],
+  ])('does not start a mode for the question "%s"', (prompt, marker) => {
+    expect(contextOf(prompt, 'session-review-question')).not.toContain(marker);
+  });
+
+  it('still starts tdd for an imperative that uses the same keyword', () => {
+    expect(contextOf('use tdd for the parser change', 'session-review-question-control')).toContain('<tdd-mode>');
+  });
+});
+
 describe('Magic Keywords table in docs/REFERENCE.md', () => {
   const reference = readFileSync(join(root, 'docs', 'REFERENCE.md'), 'utf-8');
   const claudeMd = readFileSync(join(root, 'docs', 'CLAUDE.md'), 'utf-8');
