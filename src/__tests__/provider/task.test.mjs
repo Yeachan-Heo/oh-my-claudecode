@@ -7,7 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PLACEHOLDER_KEY, fakeQuotaServer, makeTmp, waitProcessGone, writeProfile } from './_helpers.mjs';
 
@@ -978,6 +978,95 @@ process.exit(code);
     check(typeof w.header === 'string' && w.header.includes(`base ${baseSha.slice(0, 12)}`), `base: ${js(w.header)}`);
     check(w.header.includes('changes: 1 file(s), +1/-1 lines'), `changes: ${js(w.header)}`);
     check(f.task(id).verdict && f.task(id).verdict.status === 'success', js(f.task(id).verdict));
+  });
+  const extraRootResult = async ({ id, kind }) => {
+    const f = fixture();
+    const team = `ptask-${id}-x`;
+    const branch = `omc-team/${team}/executor`;
+    let repo;
+    let taskCwd;
+    let ws = null;
+    if (kind === 'linked') {
+      const primary = join(f.dir, 'primary');
+      repo = primary;
+      taskCwd = join(f.dir, 'linked');
+    } else if (kind === 'relative') {
+      repo = join(f.dir, 'repo');
+      taskCwd = repo;
+    } else {
+      ws = join(f.dir, kind === 'hidden' ? '.hidden-ws' : 'ws');
+      repo = join(ws, 'repo');
+      taskCwd = repo;
+      mkdirSync(ws, { recursive: true });
+      if (kind === 'fifo') {
+        const marker = join(ws, '.omc-workspace');
+        if (spawnSync('mkfifo', [marker]).status !== 0) return;
+      } else {
+        writeFileSync(join(ws, '.omc-workspace'), '{}\n');
+      }
+    }
+    mkdirSync(repo, { recursive: true });
+    const git = (cwd, ...args) => spawnSync('git', ['-C', cwd, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+    check(spawnSync('git', ['init', '-q', repo], { encoding: 'utf8' }).status === 0, 'git init failed');
+    writeFileSync(join(repo, 'a.txt'), 'base\n');
+    check(git(repo, 'add', 'a.txt').status === 0, 'git add failed');
+    check(git(repo, 'commit', '-q', '-m', 'base').status === 0, 'git commit base failed');
+    const baseSha = git(repo, 'rev-parse', 'HEAD').stdout.trim();
+    if (kind === 'linked') check(git(repo, 'worktree', 'add', '-q', '-b', 'anchor', taskCwd).status === 0, 'worktree add failed');
+    const main = git(taskCwd, 'rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+    check(git(taskCwd, 'checkout', '-q', '-b', branch).status === 0, 'git checkout branch failed');
+    writeFileSync(join(taskCwd, 'a.txt'), 'worker\n');
+    check(git(taskCwd, 'commit', '-q', '-am', 'worker').status === 0, 'git commit worker failed');
+    check(git(taskCwd, 'checkout', '-q', main).status === 0, 'git checkout main failed');
+    check(git(taskCwd, 'merge', '-q', '--ff-only', branch).status === 0, 'git merge failed');
+    f.put(id, { id, team, start: '2026-11-14T10:00:00.000Z', cwd: taskCwd, start_exit_code: 0 });
+    let extraEnv = {};
+    if (kind === 'linked') {
+      const metaDir = join(await teamDirOf(f, taskCwd), team);
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(join(metaDir, 'worktrees.json'), js([{ workerName: 'executor', baseCommit: baseSha }]));
+    } else if (kind === 'relative') {
+      const repoReal = realpathSync(repo);
+      const projectId = `${basename(repoReal).replace(/[^a-zA-Z0-9_-]/g, '_')}-${createHash('sha256').update(repoReal).digest('hex').slice(0, 16)}`;
+      const metaDir = join(repo, 'rel-state', projectId, 'state', 'team', team);
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(join(metaDir, 'worktrees.json'), js([{ workerName: 'executor', baseCommit: baseSha }]));
+      extraEnv = { OMC_STATE_DIR: 'rel-state' };
+    } else if (kind === 'fifo') {
+      const wsReal = realpathSync(ws);
+      const projectId = `${basename(wsReal).replace(/[^a-zA-Z0-9_-]/g, '_')}-${createHash('sha256').update(wsReal).digest('hex').slice(0, 16)}`;
+      const metaDir = join(f.dir, 'central', projectId, 'state', 'team', team);
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(join(metaDir, 'worktrees.json'), js([{ workerName: 'executor', baseCommit: baseSha }]));
+      extraEnv = { OMC_STATE_DIR: join(f.dir, 'central') };
+    } else {
+      const metaDir = join(repo, '.omc', 'state', 'team', team);
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(join(metaDir, 'worktrees.json'), js([{ workerName: 'executor', baseCommit: baseSha }]));
+      extraEnv = { OMC_STATE_DIR: '', TMPDIR: join(f.dir, 'not-tmp'), ...(kind === 'disable' ? { OMC_DISABLE_MULTIREPO: '1' } : {}) };
+    }
+    const rr = runSuccessResult(f, id, team, extraEnv);
+    check(rr.status === 0, `result exit code ${rr.status}, err ${rr.stderr.slice(0, 300)}`);
+    const w = JSON.parse(rr.stdout);
+    check(w.status === 'success' && w.handoff === false && !w.errors.some((b) => b.startsWith('success_without_changes')), js(w));
+    check(typeof w.header === 'string' && w.header.includes(`base ${baseSha.slice(0, 12)}`), `base: ${js(w.header)}`);
+    check(w.header.includes('changes: 1 file(s), +1/-1 lines'), `changes: ${js(w.header)}`);
+    check(f.task(id).verdict && f.task(id).verdict.status === 'success', js(f.task(id).verdict));
+  };
+  it('(L8u) result with centralized metadata from a linked worktree: primary-root identity selected, counts and success verdict', async () => {
+    await extraRootResult({ id: 'e0000058', kind: 'linked' });
+  });
+  it('(L8v) result with OMC_DISABLE_MULTIREPO=1 beneath a marker: repository-local metadata selected and success verdict', async () => {
+    await extraRootResult({ id: 'e0000059', kind: 'disable' });
+  });
+  it('(L8w) result with a hidden workspace marker directory: marker rejected, repository-local metadata selected and success verdict', async () => {
+    await extraRootResult({ id: 'e0000060', kind: 'hidden' });
+  });
+  it('(L8x) result with a relative OMC_STATE_DIR: anchored to the task cwd, counts and success verdict', async () => {
+    await extraRootResult({ id: 'e0000061', kind: 'relative' });
+  });
+  it('(L8y) result with a non-regular workspace marker: rejected without blocking, centralized metadata selected and success verdict', async () => {
+    await extraRootResult({ id: 'e0000062', kind: 'fifo' });
   });
   it('(L9) kill: killed (ISO) written to the task file BEFORE shutdown --force (the fake omc confirms from the file); the argv of shutdown exactly; exit code 0', async () => {
     const f = fixture();

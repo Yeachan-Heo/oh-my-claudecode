@@ -33,7 +33,7 @@
 // without a transcript file; bash_last_code is unchanged (null = no Bash results in the transcript).
 // With require the module exports { taskRow, writeRow, resultHeader } and does nothing else (main runs only with require.main === module).
 'use strict';
-const { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync } = require('node:fs');
+const { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { homedir, tmpdir } = require('node:os');
@@ -224,9 +224,23 @@ const findWorkspaceRoot = (startDir, env) => {
   }
   return null;
 };
+// Mirror readRegularFile in src/lib/worktree-paths.ts: a FIFO/device/directory marker is refused without blocking.
+const readRegularText = (path) => {
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0));
+  try {
+    if (!fstatSync(fd).isFile()) {
+      const error = new Error(`${path} is not a regular file`);
+      error.code = 'ENOTREG';
+      throw error;
+    }
+    return readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+};
 const workspaceId = (workspaceRoot) => {
   try {
-    const raw = readFileSync(join(workspaceRoot, '.omc-workspace'), 'utf8').trim();
+    const raw = readRegularText(join(workspaceRoot, '.omc-workspace')).trim();
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.id === 'string' && parsed.id.trim()) return parsed.id.trim();
@@ -325,7 +339,8 @@ const omcRootFor = (cwd, env, opts) => {
       if (top.code === 0 && top.out) gitTop = top.out;
     }
     const id = !gitTop && !workspaceRoot ? 'non-git' : projectIdentifier(root, workspaceRoot, env, opts);
-    return join(env.OMC_STATE_DIR, id);
+    const customDir = isAbsolute(env.OMC_STATE_DIR) ? env.OMC_STATE_DIR : join(root, env.OMC_STATE_DIR);
+    return join(customDir, id);
   }
   const workspaceRoot = findWorkspaceRoot(root, env);
   if (workspaceRoot && !isSensitiveStateLocation(workspaceRoot, env)) return join(workspaceRoot, '.omc');

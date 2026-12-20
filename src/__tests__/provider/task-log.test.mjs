@@ -1163,4 +1163,144 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
     runCase('centralized workspace without id', 'workspace-noid');
     runCase('centralized repository with origin URL', 'origin');
   });
+
+  it('(36) centralized identity from a linked worktree uses the primary repository root', () => {
+    const f = fixture();
+    const { taskRow } = logModule();
+    const primary = join(f.dir, 'primary');
+    const linked = join(f.dir, 'linked');
+    const git = (cwd, ...args) => spawnSync('git', ['-C', cwd, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+    assert.equal(spawnSync('git', ['init', '-q', primary], { encoding: 'utf8' }).status, 0, 'git init');
+    writeFileSync(join(primary, 'a.txt'), 'base\n');
+    assert.equal(git(primary, 'add', 'a.txt').status, 0, 'git add');
+    assert.equal(git(primary, 'commit', '-q', '-m', 'base').status, 0, 'git commit base');
+    const baseSha = git(primary, 'rev-parse', 'HEAD').stdout.trim();
+    assert.equal(git(primary, 'worktree', 'add', '-q', '-b', 'anchor', linked).status, 0, 'worktree add');
+    const z = buildTask(f, {});
+    const branch = `omc-team/${z.team}/executor`;
+    assert.equal(git(linked, 'checkout', '-q', '-b', branch).status, 0, 'checkout branch');
+    writeFileSync(join(linked, 'a.txt'), 'worker\n');
+    assert.equal(git(linked, 'commit', '-q', '-am', 'worker').status, 0, 'worker commit');
+    const taskPath = join(f.state, 'tasks', `${z.id}.json`);
+    writeFileSync(taskPath, JSON.stringify({ ...JSON.parse(readFileSync(taskPath, 'utf8')), cwd: linked }));
+    const primaryReal = realpathSync(primary);
+    const projectId = `${basename(primaryReal).replace(/[^a-zA-Z0-9_-]/g, '_')}-${createHash('sha256').update(primaryReal).digest('hex').slice(0, 16)}`;
+    const central = join(f.dir, 'central');
+    const metaDir = join(central, projectId, 'state', 'team', z.team);
+    mkdirSync(metaDir, { recursive: true });
+    writeFileSync(join(metaDir, 'worktrees.json'), JSON.stringify([{ workerName: 'executor', baseCommit: baseSha }]));
+    const w = taskRow(z.id, { env: { ...f.env, OMC_STATE_DIR: central } });
+    assert.equal(w.branch, branch, 'branch');
+    assert.equal(w.base_sha, baseSha.slice(0, 12), 'primary-root centralized identity metadata base');
+    assert.equal(w.files_changed, 1, 'change count');
+    assert.equal(w.added, 1, 'added');
+    assert.equal(w.removed, 1, 'removed');
+    assert.ok(!w.warnings.includes('success_without_changes'), 'worker work is not downgraded');
+  });
+
+  it('(37) OMC_DISABLE_MULTIREPO=1 ignores an accepted marker, and markers under hidden names are rejected', () => {
+    const { taskRow } = logModule();
+    const runCase = (label, kind) => {
+      const f = fixture();
+      const ws = join(f.dir, kind === 'hidden' ? '.hidden-ws' : 'ws');
+      const repo = join(ws, 'repo');
+      mkdirSync(repo, { recursive: true });
+      writeFileSync(join(ws, '.omc-workspace'), '{}\n');
+      const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+      assert.equal(spawnSync('git', ['init', '-q', repo], { encoding: 'utf8' }).status, 0, `${label}: git init`);
+      writeFileSync(join(repo, 'a.txt'), 'base\n');
+      assert.equal(git('add', 'a.txt').status, 0, `${label}: git add`);
+      assert.equal(git('commit', '-q', '-m', 'base').status, 0, `${label}: git commit base`);
+      const baseSha = git('rev-parse', 'HEAD').stdout.trim();
+      const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+      const z = buildTask(f, {});
+      const branch = `omc-team/${z.team}/executor`;
+      assert.equal(git('checkout', '-q', '-b', branch).status, 0, `${label}: checkout branch`);
+      writeFileSync(join(repo, 'a.txt'), 'worker\n');
+      assert.equal(git('commit', '-q', '-am', 'worker').status, 0, `${label}: worker commit`);
+      assert.equal(git('checkout', '-q', main).status, 0, `${label}: back to main`);
+      assert.equal(git('merge', '-q', '--ff-only', branch).status, 0, `${label}: fast-forward merge`);
+      const taskPath = join(f.state, 'tasks', `${z.id}.json`);
+      writeFileSync(taskPath, JSON.stringify({ ...JSON.parse(readFileSync(taskPath, 'utf8')), cwd: repo }));
+      const metaDir = join(repo, '.omc', 'state', 'team', z.team);
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(join(metaDir, 'worktrees.json'), JSON.stringify([{ workerName: 'executor', baseCommit: baseSha }]));
+      const previousTmp = process.env.TMPDIR;
+      process.env.TMPDIR = join(f.dir, 'not-tmp');
+      let w;
+      try {
+        w = taskRow(z.id, { env: { ...f.env, ...(kind === 'disable' ? { OMC_DISABLE_MULTIREPO: '1' } : {}) } });
+      } finally {
+        if (previousTmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previousTmp;
+      }
+      assert.equal(w.branch, branch, `${label}: branch`);
+      assert.equal(w.base_sha, baseSha.slice(0, 12), `${label}: repository-local metadata is used`);
+      assert.equal(w.files_changed, 1, `${label}: change count`);
+      assert.ok(!w.warnings.includes('success_without_changes'), `${label}: not downgraded`);
+    };
+    runCase('OMC_DISABLE_MULTIREPO=1', 'disable');
+    runCase('hidden workspace marker directory', 'hidden');
+  });
+
+  it('(38) relative OMC_STATE_DIR is anchored to the task cwd, and a non-regular workspace marker is rejected without blocking', () => {
+    const { taskRow } = logModule();
+    const setup = (label, f, repo, ws, marker) => {
+      if (ws) { mkdirSync(ws, { recursive: true }); }
+      mkdirSync(repo, { recursive: true });
+      if (marker) writeFileSync(marker, '{}\n');
+      const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+      assert.equal(spawnSync('git', ['init', '-q', repo], { encoding: 'utf8' }).status, 0, `${label}: git init`);
+      writeFileSync(join(repo, 'a.txt'), 'base\n');
+      assert.equal(git('add', 'a.txt').status, 0, `${label}: git add`);
+      assert.equal(git('commit', '-q', '-m', 'base').status, 0, `${label}: git commit base`);
+      const baseSha = git('rev-parse', 'HEAD').stdout.trim();
+      const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+      const z = buildTask(f, {});
+      const branch = `omc-team/${z.team}/executor`;
+      assert.equal(git('checkout', '-q', '-b', branch).status, 0, `${label}: checkout branch`);
+      writeFileSync(join(repo, 'a.txt'), 'worker\n');
+      assert.equal(git('commit', '-q', '-am', 'worker').status, 0, `${label}: worker commit`);
+      assert.equal(git('checkout', '-q', main).status, 0, `${label}: back to main`);
+      assert.equal(git('merge', '-q', '--ff-only', branch).status, 0, `${label}: fast-forward merge`);
+      const taskPath = join(f.state, 'tasks', `${z.id}.json`);
+      writeFileSync(taskPath, JSON.stringify({ ...JSON.parse(readFileSync(taskPath, 'utf8')), cwd: repo }));
+      return { z, branch, baseSha };
+    };
+    {
+      const f = fixture();
+      const repo = join(f.dir, 'repo');
+      const { z, branch, baseSha } = setup('relative state', f, repo, null, null);
+      const repoReal = realpathSync(repo);
+      const projectId = `${basename(repoReal).replace(/[^a-zA-Z0-9_-]/g, '_')}-${createHash('sha256').update(repoReal).digest('hex').slice(0, 16)}`;
+      const metaDir = join(repo, 'rel-state', projectId, 'state', 'team', z.team);
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(join(metaDir, 'worktrees.json'), JSON.stringify([{ workerName: 'executor', baseCommit: baseSha }]));
+      const w = taskRow(z.id, { env: { ...f.env, OMC_STATE_DIR: 'rel-state' } });
+      assert.equal(w.branch, branch, 'relative state: branch');
+      assert.equal(w.base_sha, baseSha.slice(0, 12), 'relative state: anchored to task cwd');
+      assert.equal(w.files_changed, 1, 'relative state: change count');
+      assert.ok(!w.warnings.includes('success_without_changes'), 'relative state: not downgraded');
+    }
+    {
+      const f = fixture();
+      const ws = join(f.dir, 'ws');
+      const repo = join(ws, 'repo');
+      mkdirSync(ws, { recursive: true });
+      const marker = join(ws, '.omc-workspace');
+      const made = spawnSync('mkfifo', [marker]);
+      if (made.status !== 0) return;
+      const { z, branch, baseSha } = setup('fifo', f, repo, null, null);
+      const wsReal = realpathSync(ws);
+      const projectId = `${basename(wsReal).replace(/[^a-zA-Z0-9_-]/g, '_')}-${createHash('sha256').update(wsReal).digest('hex').slice(0, 16)}`;
+      const central = join(f.dir, 'central');
+      const metaDir = join(central, projectId, 'state', 'team', z.team);
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(join(metaDir, 'worktrees.json'), JSON.stringify([{ workerName: 'executor', baseCommit: baseSha }]));
+      const w = taskRow(z.id, { env: { ...f.env, OMC_STATE_DIR: central } });
+      assert.equal(w.branch, branch, 'fifo: branch');
+      assert.equal(w.base_sha, baseSha.slice(0, 12), 'fifo: workspace path identity used');
+      assert.equal(w.files_changed, 1, 'fifo: change count');
+      assert.ok(!w.warnings.includes('success_without_changes'), 'fifo: not downgraded');
+    }
+  });
 });
