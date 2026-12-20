@@ -96,16 +96,18 @@ function findGitRootFs(directory) {
   }
 }
 
-// The top level git reports for a directory, or null when git cannot be spawned or says it is not a repository.
+// The top level git reports for a directory ({ top }, top null when git says none), and absent: true only when git cannot be
+// spawned (ENOENT). A timeout or a non-zero exit leaves absent false.
 function gitTopLevelBySpawn(directory) {
   try {
-    return execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: directory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim() || null;
-  } catch {
-    return null;
+    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: directory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim() || null;
+    return { top, absent: false };
+  } catch (error) {
+    return { top: null, absent: error?.code === 'ENOENT' };
   }
 }
 
-// Returns { root, fromGit }: the git root (or the filesystem root when git gave no top level) and whether git gave one.
+// Returns { root, gitAbsent }: the git root (or the filesystem root when git gave no top level) and whether git cannot be spawned.
 function probeGitRoot(directory) {
   // The filesystem walk is the primary probe. The git spawn is a refinement
   // for exotic layouts only, and its failure must NEVER degrade the answer
@@ -114,8 +116,8 @@ function probeGitRoot(directory) {
   // consumer (guardrails, watchdog, session restore) at ~/.omc.
   const fsRoot = findGitRootFs(directory);
   if (!fsRoot) return null;
-  const top = gitTopLevelBySpawn(directory);
-  return { root: top || fsRoot, fromGit: top !== null };
+  const { top, absent } = gitTopLevelBySpawn(directory);
+  return { root: top || fsRoot, gitAbsent: absent };
 }
 
 function isSafeWorkspaceRoot(workspaceRoot) {
@@ -199,9 +201,10 @@ export async function projectOmcRoot(directory) {
   // <subdirectory>/.omc, which splits the state tree.
   const root = inWorkspace ? workspaceRoot : probe.root;
   // The built resolver finds a repository by running git. When git is not on PATH it sees none, and answers with the home
-  // directory for a repository the filesystem walk above found; the inline resolver works from that walk. The probe above
-  // already asked git, so its answer decides here and git is not asked a second time.
-  return resolveOmcStateRoot(root, !inWorkspace && !probe.fromGit);
+  // directory for a repository the filesystem walk above found; the inline resolver works from that walk. Only that case
+  // (git cannot be spawned) uses the inline resolver. A timeout or a non-zero exit keeps the built resolver, so the state of
+  // one repository stays in one tree.
+  return resolveOmcStateRoot(root, !inWorkspace && probe.gitAbsent);
 }
 
 /**
