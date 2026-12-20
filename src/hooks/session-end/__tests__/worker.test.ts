@@ -552,7 +552,49 @@ describe('SessionEnd durable worker', () => {
     });
   });
 
+  it('retries once a bounded runner deadline passes when a dead owner it left behind is not yet reaped', async () => {
+    vi.useFakeTimers();
+    actionRunner.runSessionEndAction.mockResolvedValue({ code: 'completed', completed: true });
+    const directory = project();
+    const sessionId = 'dead-owner-bounded-retry';
+    expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: [] })).not.toBeNull();
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    // A worker died while its bounded runner was started: its 750 ms lease lapses, but the 5 s runner deadline has not.
+    expect(claimSessionEndJob(directory, sessionId, 'dead-owner', 'dead-identity', Date.now() + 5_000)).not.toBeNull();
+    const claimed = claimSessionEndAction(directory, sessionId, 'dead-owner', 'team-cleanup', Date.now() + 5_000)!;
+    expect(markSessionEndActionRunner(directory, sessionId, 'dead-owner', 'team-cleanup', claimed.actions['team-cleanup'].runner!.runnerNonce, 'started')).not.toBeNull();
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    await processSessionEndWorker({ directory, sessionId });
+    expect(readSessionEndJob(directory, sessionId)).toMatchObject({ owner: { nonce: 'dead-owner' }, actions: { 'team-cleanup': { status: 'claimed' } } });
+
+    await vi.advanceTimersByTimeAsync(4_001);
+    await vi.runAllTimersAsync();
+
+    expect(readSessionEndJob(directory, sessionId)).toMatchObject({
+      phase: 'complete',
+      owner: null,
+      actions: { 'team-cleanup': { status: 'completed', attempts: 2 }, callback: { status: 'completed' } },
+    });
+  });
+
   describe('workerEnvironment()', () => {
+    it('passes through the notifier target variables the action runner reads', () => {
+      vi.stubEnv('OMC_DISCORD_WEBHOOK_URL', 'https://discord.com/api/webhooks/1/tok');
+      vi.stubEnv('OMC_DISCORD_NOTIFIER_CHANNEL', '123456');
+      vi.stubEnv('OMC_TELEGRAM_NOTIFIER_CHAT_ID', '987654');
+      vi.stubEnv('PATH', '/usr/bin');
+
+      const env = workerEnvironment();
+
+      expect(env).toMatchObject({
+        OMC_DISCORD_WEBHOOK_URL: 'https://discord.com/api/webhooks/1/tok',
+        OMC_DISCORD_NOTIFIER_CHANNEL: '123456',
+        OMC_TELEGRAM_NOTIFIER_CHAT_ID: '987654',
+      });
+    });
+
     it('passes through OMC_HOME, XDG_STATE_HOME, and XDG_CONFIG_HOME', () => {
       const omcHome = '/custom/omc/home';
       const xdgStateHome = '/custom/state';
