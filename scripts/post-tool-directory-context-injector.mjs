@@ -72,7 +72,7 @@ export async function directoryContextFor({ toolName, filePath, sessionId, cwd }
       }
       cleaned = sanitize.cleanTextBlockKeeping(text, paths);
     }
-    return envelope ? envelope.untrustedEnvelopeAround(cleaned, 'file-content') : cleaned;
+    return cleaned;
   };
   const contextText = hook.processToolExecution(toolName, filePath, sessionId, maxChars, text => render(text).length);
   return contextText ? render(contextText) : null;
