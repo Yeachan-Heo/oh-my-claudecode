@@ -313,11 +313,11 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
         const id = directiveId(newDirective);
 
         memory.userDirectives = addDirective(memory.userDirectives, newDirective);
-        // A duplicate directive is not added, so there is nothing to judge then.
-        const id = `directive:${newDirective.timestamp}`;
-        const stored = findMemoryItem(memory, id);
-        const decision = stored ? await judgeMemoryWrite(root, inputOf(stored), memory, id) : null;
-        settleMemoryWrite(root, memory, id, decision);
+        // The memory guard keys a directive by its timestamp.
+        const guardId = `directive:${newDirective.timestamp}`;
+        const stored = findMemoryItem(memory, guardId);
+        const decision = stored ? await judgeMemoryWrite(root, inputOf(stored), memory, guardId) : null;
+        settleMemoryWrite(root, memory, guardId, decision);
         await saveProjectMemory(root, memory);
 
         return {

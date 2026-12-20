@@ -25,7 +25,7 @@ import {
 } from '../lib/memory-guard/items.js';
 import { deletePage, readAllPages } from '../hooks/wiki/storage.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../hooks/project-memory/storage.js';
-import { resolveWikiRoot } from './wiki-tools.js';
+import { resolveWikiRoot } from './wiki-root.js';
 import { ToolDefinition } from './types.js';
 
 interface MemoryConflictsArgs {
