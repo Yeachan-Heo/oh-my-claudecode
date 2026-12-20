@@ -7,6 +7,7 @@
 const { existsSync, readFileSync } = require('node:fs');
 const { homedir } = require('node:os');
 const { join, resolve } = require('node:path');
+const { catalogEnabled, hasOneMillionMarker, limitsFor, loadModelCatalog, promptWindowOf } = require('./model-catalog.cjs');
 
 class ProfileError extends Error {
   constructor(code, message) {
@@ -98,6 +99,7 @@ const PROFILE_DEFAULTS = Object.freeze({
   accountPool: Object.freeze({
     enabled: false,
     transport: 'gateway',
+    ranking: 'balanced',
     quotaRetryAfterSeconds: 60,
     quotaBodyPatterns: Object.freeze([]),
     throttleBenchAfter: 3,
@@ -211,7 +213,10 @@ const TIER = {
   id: rule.str,
   name: rule.str,
   description: rule.str,
+  contextWindow: rule.int(1),
+  wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses'),
 };
+const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
 
 // Schema tree: a function validates a leaf; a nested object describes an object section.
 const SCHEMA = {
@@ -328,7 +333,8 @@ const SCHEMA = {
   },
   accountPool: {
     enabled: rule.bool,
-    transport: rule.oneOf('gateway'),
+    transport: rule.oneOf('gateway', 'process'),
+    ranking: rule.oneOf('balanced', 'earliest-reset'),
     quotaRetryAfterSeconds: rule.int(0),
     quotaBodyPatterns: rule.regexes,
     throttleBenchAfter: rule.int(1),
@@ -461,6 +467,14 @@ function requireFields(profile, name) {
   for (const tier of ['opus', 'sonnet', 'haiku']) {
     if (profile.models[tier] !== undefined) need(typeof profile.models[tier].id === 'string' && profile.models[tier].id.trim() !== '', `models.${tier}.id`);
   }
+  // A profile translates all of its tiers or none: a mix would send one tier to the translated route and another to <baseUrl>/v1/messages.
+  const wireOf = (tier) => (profile.models[tier] ?? profile.models.sonnet).wireApi ?? 'anthropic';
+  for (const tier of TIERS) {
+    const translatedTier = wireOf(tier) !== 'anthropic';
+    if (translatedTier !== (wireOf('opus') !== 'anthropic')) {
+      throw new ProfileError('bad_field', `provider profile "${name}" mixes wireApi values: models.${tier}.wireApi is "${wireOf(tier)}" but models.opus.wireApi is "${wireOf('opus')}"; set one value on every tier, or none`);
+    }
+  }
 }
 
 // The fallback profile serves the requests that the pool of this profile cannot serve. It needs the pool switched on, must be
@@ -505,6 +519,8 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   const warnings = [];
   const base = JSON.parse(JSON.stringify(PROFILE_DEFAULTS));
   const profile = applyShape(SCHEMA, input, base, `profiles.${chosen}`, warnings);
+  // The defaults are copied before the file is applied, so only the file says whether contextWindow was set.
+  profile.contextWindowExplicit = input.contextWindow !== undefined;
   // The old single key source becomes a pool of 1 account; from here on the code reads only `accounts`.
   if (profile.apiKey !== undefined) {
     profile.accounts = [singleAccount(profile.apiKey)];
@@ -530,6 +546,10 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   profile.quota.pool.dir = profile.quota.pool.dir ? resolve(expandHome(profile.quota.pool.dir)) : null;
   profile.worker.ruleFile = expandHome(profile.worker.ruleFile);
   profile.accounts = profile.accounts.map((entry) => (entry.key.file ? { ...entry, key: { file: resolve(expandHome(entry.key.file)) } } : entry));
+  if (catalogEnabled(env)) {
+    profile.windows = resolveWindows(profile, loadModelCatalog(stateDirOf(profile, env)));
+    profile.contextWindow = profile.windows[profile.models.default].contextWindow;
+  }
   return { name: chosen, file: path, profile, fromFile: true };
 }
 
@@ -547,6 +567,23 @@ function accountsOf(profile) {
 // copied into a settings file, so the start is refused. With the pool off the profile starts as before (no refusal).
 function subscriptionNeedsGateway(profile) {
   return profile.accountPool.enabled === true && accountsOf(profile).some((entry) => entry.type === 'oauth-token');
+}
+
+// Context window of each tier, used only with the catalog switch on. A tier's own value, then the profile's contextWindow when the file sets it,
+// then a one-million id marker ("[1m]"), then the catalog's prompt window of the tier's model id, then the profile default. A tier without its own
+// entry (haiku) follows the sonnet entry. `fallback` is true when the window is only the profile default.
+const ONE_MILLION_WINDOW = 1000000;
+function resolveWindows(profile, catalogDoc) {
+  const windows = {};
+  for (const tier of TIERS) {
+    const entry = profile.models[tier] ?? profile.models.sonnet;
+    const known = promptWindowOf(limitsFor(catalogDoc, entry.id));
+    const explicit = entry.contextWindow
+      ?? (profile.contextWindowExplicit ? profile.contextWindow : undefined)
+      ?? (hasOneMillionMarker(entry.id) ? ONE_MILLION_WINDOW : undefined);
+    windows[tier] = { contextWindow: explicit ?? known ?? profile.contextWindow, fallback: explicit === undefined && known === undefined };
+  }
+  return windows;
 }
 
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with

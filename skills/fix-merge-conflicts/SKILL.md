@@ -19,6 +19,8 @@ either intent is a bug with a clean git status.
 
 ## Workflow
 
+When the `conflict` tool group is on (`OMC_ENABLE_TOOLS=conflict`), `conflict_list` numbers the conflict blocks of a file and `conflict_resolve` replaces one block; use them instead of editing the markers by hand. The choice of side is still step 4.
+
 1. **Establish ownership**: you resolve conflicts on a branch you own, against
    a base others own. Conflicts on a shared branch get reported to the
    owner, not resolved unilaterally.
