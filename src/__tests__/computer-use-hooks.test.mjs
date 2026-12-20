@@ -286,7 +286,8 @@ describe('computer observation (PostToolUse, opt-in OMC_COMPUTER=1)', () => {
 
   it('keeps the budget when the focused rows have no quoted text to shorten, and when the marker alone is over the room', () => {
     const lines = ['window_id=7 pid=42 elements=60', ''];
-    for (let i = 0; i < 60; i++) lines.push(`  [${i}] group ${'g'.repeat(250)}${i % 2 === 0 ? ' focused' : ''}`);
+    // Every row is focused, so the focused rows alone are over the room and the head of the tree is not kept.
+    for (let i = 0; i < 60; i++) lines.push(`  [${i}] group ${'g'.repeat(250)} focused`);
     const tree = lines.join('\n');
 
     const cut = trimTree(tree, TREE_BUDGET_BYTES);
