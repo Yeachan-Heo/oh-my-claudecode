@@ -45,6 +45,11 @@ const LABELS = {
   restore: 'git restore . (working-tree discard)',
 };
 
+// The cap on candidate shell text a command may expand to while its shell options are read. Text beyond it is refused, not parsed.
+const MAX_SHELL_TEXT = 20_000_000;
+// A shell text that exceeds MAX_SHELL_TEXT: refused rather than allocated unboundedly.
+const OVERSIZED = '\u0003';
+const OVERSIZED_LABEL = 'shell text too large to inspect';
 // The mark of a $'...' part whose escapes do not decode (ansiValue gives null): bash may read any text there, so the value of the word
 // is unknown. The checks that need such a word refuse it with UNDECODED_LABEL; a NUL in the source text is refused the same way.
 const UNDECODED = '\u0000';
@@ -700,6 +705,7 @@ function parallelLabel(tokens, from) {
 
 // The label of a shell text read by a wrapper or a shell: the input decides it, an undecoded word cannot be read again, or it is read.
 function textLabel(text, seen) {
+  if (text.includes(OVERSIZED)) return OVERSIZED_LABEL;
   if (text.includes(INPUT_TEXT)) return INPUT_LABEL;
   if (text.includes(UNDECODED)) return UNDECODED_LABEL;
   return parsedDestructiveLabel(text, seen);
@@ -727,10 +733,12 @@ function shellCommand(tokens) {
   const command = commandStart(tokens);
   if (!command) return null;
   const texts = command.text === undefined ? [] : [command.text];
+  const budget = { remaining: MAX_SHELL_TEXT };
   if (SHELL_NAMES.has(command.executable)) {
     const spec = SHELL_OPTIONS.get(command.executable) ?? POSIX_SHELL_OPTIONS;
-    const readings = spec.readings.map((nextValue) => readShellOptions(command, tokens, spec, nextValue));
+    const readings = spec.readings.map((nextValue) => readShellOptions(command, tokens, spec, nextValue, budget));
     for (const reading of readings) appendAll(texts, reading.texts);
+    if (budget.remaining < 0) return OVERSIZED;
     // Under xargs a shell with no script in any reading runs the input: its script, or the files it names (xargs sh, xargs bash -x, xargs bash file).
     if (command.xargs && !readings.some((reading) => reading.scripted)) texts.push(INPUT_TEXT);
   }
@@ -740,14 +748,21 @@ function shellCommand(tokens) {
 // Reads the options of a shell command from the words after its name: the script (the value of -c or --command), the text fish runs first (the value
 // of -C or --init-command), and the values of the options that are skipped. nextValue: a value letter takes the next word even when more letters follow
 // in its word (-oc pipefail); otherwise it takes the rest of its word, or the next word when the rest is empty. Returns the texts it found and whether a script decided them.
-function readShellOptions(command, tokens, spec, nextValue) {
+function readShellOptions(command, tokens, spec, nextValue, budget = { remaining: MAX_SHELL_TEXT }) {
   const texts = [];
   let scripted = false; // the script has decided the text, or an undecoded word may stand for it
   let afterScript = false; // the words are the options after a -c, so the first word that is no option is the script (bash -c -- 'git push')
   const add = (text) => {
-    if (text !== null) texts.push(text);
+    if (text === null || budget.remaining < 0) return;
+    if (text.length > budget.remaining) {
+      budget.remaining = -1;
+      return;
+    }
+    budget.remaining -= text.length;
+    texts.push(text);
   };
   for (let index = command.index + 1; index < tokens.length; index += 1) {
+    if (budget.remaining < 0) break;
     const option = tokens[index];
     if (option.includes(UNDECODED)) {
       texts.push(UNDECODED); // this word may be -c, or the script: the text that runs is not known
@@ -797,6 +812,10 @@ function readShellOptions(command, tokens, spec, nextValue) {
     let ended = false; // a letter took the rest of the cluster as its value
     const letters = option.slice(1);
     for (let k = 0; k < letters.length && !ended; k += 1) {
+      if (budget.remaining < 0) {
+        ended = true;
+        break;
+      }
       const letter = letters[k];
       const rest = letters.slice(k + 1);
       if (letter === spec.init || (spec.textRest && letter === spec.script)) {
@@ -975,10 +994,14 @@ function destructiveCommandLabel(command, cwd) {
   // subshell, which this reading does not follow: a cd in such a text makes the directory uncertain.
   const grouped = /[()|]/.test(command);
   let location = { dir: cwd, uncertain: false };
+  let oversized = false;
   for (let index = 0; index < commands.length; index += 1) {
     const tokens = commands[index];
     const nestedCommand = shellCommand(tokens);
-    if (nestedCommand !== null) appendAll(commands, shellCommands(nestedCommand));
+    if (nestedCommand !== null) {
+      if (nestedCommand.includes(OVERSIZED)) oversized = true;
+      else appendAll(commands, shellCommands(nestedCommand));
+    }
     const label = destructiveLabel(tokens);
     if (label) {
       return index < topLevel
@@ -988,7 +1011,8 @@ function destructiveCommandLabel(command, cwd) {
     if (index < topLevel) location = moveLocation(location, tokens, grouped);
   }
   const label = parsedDestructiveLabel(command);
-  return label ? { label, dir: cwd, gitArgs: null, targetUncertain: true } : null;
+  if (label) return { label, dir: cwd, gitArgs: null, targetUncertain: true };
+  return oversized ? { label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true } : null;
 }
 
 // A path that is read as written: no expansion, no home, no glob, not empty, and not an option of cd (cd -P, cd -).
