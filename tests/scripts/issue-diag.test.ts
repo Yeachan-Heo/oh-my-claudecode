@@ -80,7 +80,7 @@ describe('issue-create diagnostics: collect', () => {
 });
 
 describe('issue-create diagnostics: --log --around excerpt', () => {
-  it('cuts 40 lines around the match and redacts the token and the home directory', async () => {
+  it('cuts 40 lines around the match and redacts the token and the home path', async () => {
     const { excerpt } = await loadDiag();
     const token = `ghp_${'a1'.repeat(18)}`;
     const lines = Array.from({ length: 200 }, (_, i) => `line ${i + 1}`);
@@ -90,7 +90,7 @@ describe('issue-create diagnostics: --log --around excerpt', () => {
     expect(out.split('\n')).toHaveLength(40);
     expect(out).toContain('ERROR boom');
     expect(out).not.toContain(token);
-    expect(out).toContain('~/work/app.log');
+    expect(out).toContain('token ghp_*** read [path]');
     expect(out).not.toContain(homedir());
   });
 
