@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import * as nodeFs from 'node:fs';
 import { exportCookies, readCookies } from '../../scripts/cookie-export.mjs';
-import { buildPlaywrightArgs, loadBrowserProfiles } from '../../scripts/lib/browser-profiles.mjs';
+import { buildPlaywrightArgs, loadBrowserProfiles, readBrowserProfiles } from '../../scripts/lib/browser-profiles.mjs';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SCRIPT = join(REPO, 'scripts', 'cookie-export.mjs');
@@ -218,8 +218,10 @@ describe('storage state and executable path in a browser profile', () => {
   });
 
   it('adds no storage state or executable path arguments by default', async () => {
-    const profiles = await loadBrowserProfiles('{}');
-    const args = buildPlaywrightArgs({ profile: profiles.get('omc'), wsEndpoint: WS });
+    // With no config the only profile is the managed default that readBrowserProfiles always adds.
+    const dir = mkdtempSync(join(tmpdir(), 'omc-cookie-default-'));
+    const [profile] = (await readBrowserProfiles(dir, { XDG_CONFIG_HOME: dir })).values();
+    const args = buildPlaywrightArgs({ profile, wsEndpoint: WS });
     expect(args).not.toContain('--isolated');
     expect(args).not.toContain('--storage-state');
     expect(args).not.toContain('--executable-path');
