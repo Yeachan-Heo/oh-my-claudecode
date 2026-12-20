@@ -468,4 +468,14 @@ describe('omc skills command (src/cli/commands/skill-states.ts)', () => {
     const warnings = log.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith('warning:'));
     expect(warnings).toEqual([`warning: tdd stays off (disabled in ${userConfig()}, enabled in ${join(project, '.omc', 'config.json')})`]);
   });
+
+  it('exits 0 when the other file is malformed: the change is written and the warning step does not fail the command', async () => {
+    mkdirSync(join(project, '.omc'), { recursive: true });
+    writeFileSync(join(project, '.omc', 'config.json'), '{"skills": {');
+    await skillStatesCommand(['disable', 'tdd'], { cwd: project });
+
+    expect(readUserSkills().disabled).toEqual(['tdd']);
+    expect(process.exitCode).toBeUndefined();
+    expect(errorLog).not.toHaveBeenCalled();
+  });
 });
