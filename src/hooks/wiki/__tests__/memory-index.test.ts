@@ -302,9 +302,9 @@ describe('memory index: match modes, wiki_lookup and aliases', () => {
     expect(found.indexOf('Pair page')).toBeGreaterThan(0);
   });
 
-  it('weights the title above the body: a page titled with the query word beats one repeating it three times in its body', async () => {
+  it('weights the title above the body: a page titled with the query word beats one repeating it six times in its body', async () => {
     await wikiAddIndexTool.handler({ title: 'Deploy', content: 'Steps.', workingDirectory: root });
-    await wikiAddIndexTool.handler({ title: 'Release log', content: 'deploy deploy deploy', workingDirectory: root });
+    await wikiAddIndexTool.handler({ title: 'Release log', content: 'deploy deploy deploy deploy deploy deploy', workingDirectory: root });
     for (let i = 0; i < 3; i++) {
       await wikiAddIndexTool.handler({ title: `Lunch ${i}`, content: 'Soup.', workingDirectory: root });
     }
@@ -314,9 +314,9 @@ describe('memory index: match modes, wiki_lookup and aliases', () => {
     expect(found).toEqual(['Deploy', 'Release log']);
   });
 
-  it('weights an alias above the body: a page with the query word as its alias beats one repeating it three times in its body', async () => {
+  it('weights an alias above the body: a page with the query word as its alias beats one repeating it six times in its body', async () => {
     await wikiAddIndexTool.handler({ title: 'Ship', content: 'Steps.', aliases: ['deploy'], workingDirectory: root });
-    await wikiAddIndexTool.handler({ title: 'Release log', content: 'deploy deploy deploy', workingDirectory: root });
+    await wikiAddIndexTool.handler({ title: 'Release log', content: 'deploy deploy deploy deploy deploy deploy', workingDirectory: root });
     for (let i = 0; i < 3; i++) {
       await wikiAddIndexTool.handler({ title: `Lunch ${i}`, content: 'Soup.', workingDirectory: root });
     }
