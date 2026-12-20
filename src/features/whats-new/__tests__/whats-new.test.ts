@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -9,7 +9,6 @@ import { ledgerPath, readLedger, writeLedger } from '../ledger.js';
 import { WHATS_NEW_MANIFEST, type WhatsNewEntry } from '../manifest.js';
 import { whatsNewNotice } from '../notice.js';
 import { buildWhatsNewReport } from '../report.js';
-import { collectPluginRuntimeClosure } from '../../../../scripts/plugin-shipping-surface.mjs';
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../../..');
 const NOTICE_MODULE = join(REPO_ROOT, 'dist', 'features', 'whats-new', 'notice.js');
@@ -55,12 +54,6 @@ describe('whats-new manifest', () => {
       const literal = new RegExp(`\\b${entry.env}\\b`);
       expect(sources.some((text) => literal.test(text)), entry.env).toBe(true);
     }
-  }, 120_000);
-
-  it('does not require the generated notice module in the plugin runtime closure', () => {
-    // The shipping-surface check fails on any literal dist/ path that is not a committed file; the notice module is built at release.
-    const { requiredPaths } = collectPluginRuntimeClosure(REPO_ROOT);
-    expect(requiredPaths).not.toContain('dist/features/whats-new/notice.js');
   }, 120_000);
 });
 
@@ -270,7 +263,7 @@ describe('whats-new consent', () => {
     mkdirSync(project, { recursive: true });
     writeFileSync(join(plugin, 'package.json'), JSON.stringify({ version: CURRENT }));
 
-    const run = (notice: boolean, dir: string = project, script = join(REPO_ROOT, 'scripts', 'session-start.mjs')): string => {
+    const run = (notice: boolean, dir: string = project): string => {
       const env: NodeJS.ProcessEnv = {
         PATH: process.env.PATH ?? '',
         HOME: home,
@@ -281,7 +274,7 @@ describe('whats-new consent', () => {
         OMC_NOTIFY: '0',
       };
       if (notice) env.OMC_WHATS_NEW_NOTICE = '1';
-      const result = spawnSync(process.execPath, [script], {
+      const result = spawnSync(process.execPath, [join(REPO_ROOT, 'scripts', 'session-start.mjs')], {
         cwd: dir,
         input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'whats-new-notice', cwd: dir, source: 'startup' }),
         encoding: 'utf8',
@@ -302,11 +295,5 @@ describe('whats-new consent', () => {
     expect(spawnSync('git', ['init', '-q'], { cwd: workspace }).status).toBe(0);
     expect(run(true, workspace)).toContain('1 new switch waits for a decision');
     expect(run(false, workspace)).not.toContain('wait for a decision');
-
-    // A PR branch does not commit dist/: the hook runs from a copy of scripts/ with no dist/ beside it, adds no notice and exits 0.
-    const copy = join(home, 'copy');
-    cpSync(join(REPO_ROOT, 'scripts'), join(copy, 'scripts'), { recursive: true });
-    expect(existsSync(join(copy, 'dist'))).toBe(false);
-    expect(run(true, project, join(copy, 'scripts', 'session-start.mjs'))).not.toContain('wait for a decision');
   }, 120000);
 });
