@@ -381,4 +381,35 @@ describe('keyword detector stage hints (OMC_STAGE_HINTS=1)', () => {
     writeFileSync(join(cwd, 'package.json'), '{}\n');
     expect(runKeywordHook(cwd, STACK_PROMPT, 'session-stage-skip', { ...ON, OMC_SKIP_HOOKS: 'keyword-detector' })).toBe('');
   });
+
+  it('resolves the stage state path only for a prompt that a stage rule can match', () => {
+    const cwd = fixtureProject();
+    writeFileSync(join(cwd, 'package.json'), '{}\n');
+    const plugin = mkdtempSync(join(tmpdir(), 'work-context-plugin-'));
+    cwds.push(plugin);
+    const log = join(plugin, 'stage-path-calls.log');
+    mkdirSync(join(plugin, 'dist', 'lib'), { recursive: true });
+    writeFileSync(join(plugin, 'package.json'), '{"type":"module"}\n');
+    writeFileSync(join(plugin, 'dist', 'lib', 'worktree-paths.js'), [
+      "import { appendFileSync, mkdirSync } from 'node:fs';",
+      "import { join } from 'node:path';",
+      'export function getOmcRoot(directory) {',
+      "  return join(directory, '.omc');",
+      '}',
+      'export function resolveSessionStatePaths(stateName, sessionId, directory) {',
+      "  const path = join(directory, '.omc', 'state', 'sessions', sessionId, stateName + '.json');",
+      "  if (stateName === 'stage-hints') {",
+      `    appendFileSync(${JSON.stringify(log)}, 'call\\n');`,
+      '    mkdirSync(join(directory, \'.omc\', \'state\', \'sessions\', sessionId), { recursive: true });',
+      '  }',
+      '  return { effectiveRead: path, effectiveWrite: path, sessionScoped: path, legacy: path };',
+      '}',
+      '',
+    ].join('\n'));
+    const env = { ...ON, CLAUDE_PLUGIN_ROOT: plugin };
+    expect(runKeywordHook(cwd, 'thanks, continue', 'session-stage-plain', env)).toBe('');
+    expect(existsSync(log)).toBe(false);
+    expect(runKeywordHook(cwd, STACK_PROMPT, 'session-stage-path', env)).toContain('oh-my-claudecode:debug');
+    expect(existsSync(log)).toBe(true);
+  });
 });
