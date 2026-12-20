@@ -79,9 +79,10 @@ export interface Sandbox {
 
 /**
  * A repository with a local origin on `main`, a fake `gh` first on PATH, a temporary HOME and the
- * instruction switch on. Restores the process environment in cleanup().
+ * instruction switch on. Restores the process environment in cleanup(). The sandbox lies under `parentDir`: omc
+ * ignores a workspace marker inside the temporary directory, so a workspace test needs another parent.
  */
-export function createSandbox(): Sandbox {
+export function createSandbox(parentDir: string = tmpdir()): Sandbox {
   const saved = {
     HOME: process.env.HOME,
     USERPROFILE: process.env.USERPROFILE,
@@ -91,7 +92,7 @@ export function createSandbox(): Sandbox {
     OMC_STATE_DIR: process.env.OMC_STATE_DIR,
     FAKE_GH_DIR: process.env.FAKE_GH_DIR,
   };
-  const base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-instructions-')));
+  const base = realpathSync(mkdtempSync(join(parentDir, 'omc-instructions-')));
   const home = join(base, 'home');
   const bin = join(base, 'bin');
   const ghDir = join(base, 'gh');

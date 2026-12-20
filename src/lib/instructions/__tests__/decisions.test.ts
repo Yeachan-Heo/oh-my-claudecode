@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { instructionsPlanCommand, instructionsProposeCommand } from '../../../cli/commands/instructions.js';
 import { addDeclined, decisionsPath, readInstructionsDecisions, updateRemoved } from '../decisions.js';
@@ -175,31 +175,39 @@ describe('omc instructions decisions from the PR', () => {
   });
 
   it('keeps the declines of each repository of a workspace apart', async () => {
-    // The marker makes the parent directory the workspace: both repositories share its .omc.
-    writeFileSync(join(sandbox.base, '.omc-workspace'), '{}\n');
-    await writeMemory(sandbox.root, [directiveFixture(RULE_PNPM, PNPM_ID), directiveFixture(RULE_TESTS, TESTS_ID)]);
-    expect(await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
-    humanCommit(sandbox, (text) => withoutLine(text, PNPM_ID), 'Remove the pnpm rule');
-    expect(await instructionsPlanCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
-    expect(readInstructionsDecisions(sandbox.root).declined).toEqual([PNPM_ID]);
+    // omc ignores a workspace marker inside the temporary directory, so the workspace lies under the working directory.
+    const parent = mkdtempSync(join(process.cwd(), 'omc-instructions-workspace-'));
+    try {
+      sandbox.cleanup();
+      sandbox = createSandbox(parent);
+      // The marker makes the parent directory the workspace: both repositories share its .omc.
+      writeFileSync(join(sandbox.base, '.omc-workspace'), '{}\n');
+      await writeMemory(sandbox.root, [directiveFixture(RULE_PNPM, PNPM_ID), directiveFixture(RULE_TESTS, TESTS_ID)]);
+      expect(await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
+      humanCommit(sandbox, (text) => withoutLine(text, PNPM_ID), 'Remove the pnpm rule');
+      expect(await instructionsPlanCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
+      expect(readInstructionsDecisions(sandbox.root).declined).toEqual([PNPM_ID]);
 
-    // A second repository of the same workspace: its own origin, no branch and no closed PR, the same memory.
-    const sibling = join(sandbox.base, 'sibling');
-    const siblingOrigin = join(sandbox.base, 'sibling-origin.git');
-    git(sandbox.base, ['init', '--bare', '--quiet', '-b', 'main', siblingOrigin]);
-    git(sandbox.base, ['init', '--quiet', '-b', 'main', sibling]);
-    git(sibling, ['remote', 'add', 'origin', siblingOrigin]);
-    writeFileSync(join(sibling, 'AGENTS.md'), '# Sibling\n\nKeep the build green.\n');
-    git(sibling, ['add', 'AGENTS.md']);
-    git(sibling, ['commit', '--quiet', '-m', 'Initial commit']);
-    git(sibling, ['push', '--quiet', '-u', 'origin', 'main']);
-    await writeMemory(sibling, [directiveFixture(RULE_PNPM, PNPM_ID), directiveFixture(RULE_TESTS, TESTS_ID)]);
-    const logger = captureLogger();
+      // A second repository of the same workspace: its own origin, no branch and no closed PR, the same memory.
+      const sibling = join(sandbox.base, 'sibling');
+      const siblingOrigin = join(sandbox.base, 'sibling-origin.git');
+      git(sandbox.base, ['init', '--bare', '--quiet', '-b', 'main', siblingOrigin]);
+      git(sandbox.base, ['init', '--quiet', '-b', 'main', sibling]);
+      git(sibling, ['remote', 'add', 'origin', siblingOrigin]);
+      writeFileSync(join(sibling, 'AGENTS.md'), '# Sibling\n\nKeep the build green.\n');
+      git(sibling, ['add', 'AGENTS.md']);
+      git(sibling, ['commit', '--quiet', '-m', 'Initial commit']);
+      git(sibling, ['push', '--quiet', '-u', 'origin', 'main']);
+      await writeMemory(sibling, [directiveFixture(RULE_PNPM, PNPM_ID), directiveFixture(RULE_TESTS, TESTS_ID)]);
+      const logger = captureLogger();
 
-    expect(await instructionsPlanCommand({ cwd: sibling }, logger)).toBe(0);
+      expect(await instructionsPlanCommand({ cwd: sibling }, logger)).toBe(0);
 
-    expect(logger.logs.filter((line) => line.startsWith('+- ')).join('\n')).toContain(RULE_PNPM);
-    expect(readInstructionsDecisions(sibling).declined).toEqual([]);
+      expect(logger.logs.filter((line) => line.startsWith('+- ')).join('\n')).toContain(RULE_PNPM);
+      expect(readInstructionsDecisions(sibling).declined).toEqual([]);
+    } finally {
+      rmSync(parent, { recursive: true, force: true });
+    }
   });
 
   it('exits 1 and proposes nothing when the decisions file is not valid JSON', async () => {
