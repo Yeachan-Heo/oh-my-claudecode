@@ -4,20 +4,22 @@ import type { ModelProfileConfig, PluginConfig, ProfilePermissionMode } from "..
 export const PROFILE_PERMISSION_MODES: readonly ProfilePermissionMode[] = ["default", "acceptEdits", "plan", "dontAsk"];
 
 /**
- * Checks the fields that a profile sets for an ACP session (permissionMode, role). Throws, naming the profile, when a
- * value is not allowed. Profiles without these fields pass.
+ * Checks one profile, selected by an ACP session, for the fields it sets there (permissionMode, role). Returns the
+ * problem, naming the profile, or undefined when the profile passes. Profiles without these fields pass.
+ * The config loader does not run this check: an unselected profile never blocks a load.
  */
-export function validateModelProfiles(profiles: Record<string, ModelProfileConfig> | undefined): void {
-  for (const [name, profile] of Object.entries(profiles ?? {})) {
-    if (profile.permissionMode !== undefined && !PROFILE_PERMISSION_MODES.includes(profile.permissionMode)) {
-      throw new Error(
-        `modelProfiles.${name}.permissionMode must be one of ${PROFILE_PERMISSION_MODES.join(", ")} (got ${JSON.stringify(profile.permissionMode)})`,
-      );
-    }
-    if (profile.role !== undefined && (typeof profile.role !== "string" || profile.role.trim() === "")) {
-      throw new Error(`modelProfiles.${name}.role must be a non-empty agent name`);
-    }
+export function modelProfileProblem(name: string, profile: unknown): string | undefined {
+  if (typeof profile !== "object" || profile === null || Array.isArray(profile)) {
+    return `modelProfiles.${name} must be an object`;
   }
+  const { permissionMode, role } = profile as ModelProfileConfig;
+  if (permissionMode !== undefined && !PROFILE_PERMISSION_MODES.includes(permissionMode)) {
+    return `modelProfiles.${name}.permissionMode must be one of ${PROFILE_PERMISSION_MODES.join(", ")} (got ${JSON.stringify(permissionMode)})`;
+  }
+  if (role !== undefined && (typeof role !== "string" || role.trim() === "")) {
+    return `modelProfiles.${name}.role must be a non-empty agent name`;
+  }
+  return undefined;
 }
 
 /**

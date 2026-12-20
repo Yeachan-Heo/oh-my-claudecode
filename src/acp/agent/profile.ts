@@ -3,6 +3,7 @@
  * keeps the default of the session.
  */
 import { getAgentDefinitions } from '../../agents/definitions.js';
+import { modelProfileProblem } from '../../config/model-profiles.js';
 import type { PluginConfig, ProfilePermissionMode } from '../../shared/types.js';
 import { AcpError } from '../jsonrpc.js';
 
@@ -20,6 +21,8 @@ export function resolveSessionProfile(config: PluginConfig, name: string): Sessi
     const known = Object.keys(config.modelProfiles ?? {}).join(', ') || 'none defined';
     throw new AcpError('ACP_PROFILE_UNKNOWN', `no model profile named "${name}" (defined: ${known})`);
   }
+  const problem = modelProfileProblem(name, profile);
+  if (problem !== undefined) throw new AcpError('ACP_PROFILE_INVALID', problem);
   let rolePrompt: string | undefined;
   if (profile.role !== undefined) {
     const agent = getAgentDefinitions({ config })[profile.role];

@@ -34,7 +34,6 @@ import {
   listModelProfileNames,
   pickModelProfileOverlay,
   selectModelProfileName,
-  validateModelProfiles,
 } from "./model-profiles.js";
 
 /**
@@ -892,7 +891,6 @@ export function loadConfig(workingDirectory?: string): PluginConfig {
   config = composeAutopilotWorkflows(config, userConfig, projectConfig);
 
   // Named model profile: layered over the files, under the environment overrides.
-  validateModelProfiles(config.modelProfiles);
   config = applyModelProfile(config, process.env.OMC_MODEL_PROFILE);
 
   // Merge environment variables (highest precedence); environment has no workflow
