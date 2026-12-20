@@ -552,4 +552,53 @@ describe("persistent-mode Stop progress with tool errors", () => {
     expect(r.status).toBe(0);
     expect(json(r).decision).toBe("block");
   });
+
+  it("blocks from a legacy HOME session under a standalone workspace marker", () => {
+    const workspace = fs.mkdtempSync(path.join(os.homedir(), "omc-stop-workspace-"));
+    const subdir = path.join(workspace, "sub");
+    const sessionDir = path.join(HOME_DIR, ".omc", "state", "sessions", "legacy-standalone");
+    try {
+      fs.mkdirSync(subdir, { recursive: true });
+      fs.writeFileSync(path.join(workspace, ".omc-workspace"), "{}");
+      fs.mkdirSync(sessionDir, { recursive: true });
+      const now = new Date().toISOString();
+      fs.writeFileSync(path.join(sessionDir, "ralph-state.json"), JSON.stringify({
+        active: true,
+        session_id: "legacy-standalone",
+        project_path: subdir,
+        started_at: now,
+        updated_at: now,
+        current_phase: "executing",
+        prompt: "continue the task",
+      }));
+      fs.mkdirSync(path.join(HOME_DIR, ".omc", "state"), { recursive: true });
+      fs.writeFileSync(path.join(HOME_DIR, ".omc", "state", "ralph-state.json"), JSON.stringify({
+        active: false,
+        session_id: "other-session",
+      }));
+      const r = spawnSync(process.execPath, [path.join(WORKTREE, "scripts", "persistent-mode.mjs")], {
+        input: JSON.stringify({
+          hook_event_name: "Stop",
+          cwd: subdir,
+          session_id: "legacy-standalone",
+          stop_hook_active: false,
+          last_assistant_message: "",
+          transcript_path: writeTranscript("legacy-standalone"),
+        }),
+        env: {
+          PATH: process.env.PATH ?? "",
+          HOME: HOME_DIR,
+          USERPROFILE: HOME_DIR,
+          CLAUDE_CONFIG_DIR: path.join(HOME_DIR, ".claude"),
+        },
+        encoding: "utf8",
+        timeout: 120000,
+      });
+      expect(r.status).toBe(0);
+      expect(json(r).decision).toBe("block");
+    } finally {
+      fs.rmSync(workspace, { recursive: true, force: true });
+      fs.rmSync(sessionDir, { recursive: true, force: true });
+    }
+  });
 });

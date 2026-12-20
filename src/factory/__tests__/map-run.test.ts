@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach, beforeEach } from 'vitest';
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { readMapRunSidecar, composeMapPrd, criteriaItems, finalizeMapRun, launchGate, mapRunTaskPrompt, questionOf, storiesFromPlan } from '../map-run.js';
@@ -117,6 +117,16 @@ describe('composeMapPrd', () => {
     expect(readMapRunSidecar(subdir, 'sess-subdir-map')?.stories).toHaveLength(1);
     expect(existsSync(join(subdir, '.omc'))).toBe(false);
     expect(readPrd(subdir, 'sess-subdir-map')?.userStories).toHaveLength(1);
+  });
+
+  it('reads a legacy subdirectory map-run sidecar before switching to the normalized root', () => {
+    const subdir = join(dir, 'packages', 'app');
+    const legacyDir = join(subdir, '.omc', 'state', 'sessions', 'sess-legacy-map');
+    mkdirSync(legacyDir, { recursive: true });
+    const sidecar = { map: MAP, stories: [{ ticket: 70, id: 'US-001' }] };
+    writeFileSync(join(legacyDir, 'map-run.json'), JSON.stringify(sidecar));
+
+    expect(readMapRunSidecar(subdir, 'sess-legacy-map')).toEqual(sidecar);
   });
 
   it('refuses when the frontier has no ingestible story', () => {

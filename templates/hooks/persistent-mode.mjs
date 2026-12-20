@@ -833,7 +833,7 @@ function isValidSessionId(sessionId) {
  * session directories and legacy state for matching ownership.
  */
 
-function readStateFileWithSession(stateDir, globalStateDir, filename, sessionId) {
+async function readStateFileWithSession(stateDir, globalStateDir, filename, sessionId, directory) {
   const safeSessionId = sanitizeSessionId(sessionId);
   if (safeSessionId) {
     const sessionsDir = join(stateDir, "sessions", safeSessionId);
@@ -841,6 +841,20 @@ function readStateFileWithSession(stateDir, globalStateDir, filename, sessionId)
     const state = readJsonFile(sessionPath);
     if (state) {
       return { state, path: sessionPath, isGlobal: false };
+    }
+
+    if (directory) {
+      let legacySessionPath = null;
+      try {
+        const paths = await resolveSessionStatePathsForHook(directory, "legacy", safeSessionId, { fileName: filename });
+        legacySessionPath = paths.sessionScopedPath;
+      } catch {
+        legacySessionPath = null;
+      }
+      const legacyState = legacySessionPath ? readJsonFile(legacySessionPath) : null;
+      if (legacyState) {
+        return { state: legacyState, path: legacySessionPath, isGlobal: false };
+      }
     }
 
     try {
@@ -1433,11 +1447,12 @@ async function main() {
     }
 
     // Read all mode states (session-scoped when sessionId provided)
-    const ralph = readStateFileWithSession(
+    const ralph = await readStateFileWithSession(
       stateDir,
       globalStateDir,
       "ralph-state.json",
       sessionId,
+      directory,
     );
 
     // Consume reviewer results on re-entry without issuing another block.
@@ -1456,11 +1471,12 @@ async function main() {
           const beforeStoryId = ralph.state.current_story_id;
           const delegated = delegateToBridge(data);
           const after = await reviewerWorkState({ directory, sessionId, omcRoot, stateDir });
-          const afterRalph = readStateFileWithSession(
+          const afterRalph = await readStateFileWithSession(
             stateDir,
             globalStateDir,
             "ralph-state.json",
             sessionId,
+            directory,
           );
           const ralphProgressed = afterRalph.state?.active === true
             && ((beforeIteration !== null
@@ -1478,11 +1494,12 @@ async function main() {
       // Process named workflow advancement/completion on re-entry without re-blocking.
       // The initial Stop already emitted a block; this re-entry must consume completion
       // or advancement without triggering safety overrides for repeated blocks.
-      const autopilotForReentry = readStateFileWithSession(
+      const autopilotForReentry = await readStateFileWithSession(
         stateDir,
         globalStateDir,
         "autopilot-state.json",
         sessionId,
+        directory,
       );
       const currentAutopilotReentry = isCurrentAutopilotState(autopilotForReentry.state, directory, autopilotForReentry.isGlobal, hasValidSessionId, sessionId)
         ? autopilotForReentry.state
@@ -1521,17 +1538,19 @@ async function main() {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
     }
-    const autopilot = readStateFileWithSession(
+    const autopilot = await readStateFileWithSession(
       stateDir,
       globalStateDir,
       "autopilot-state.json",
       sessionId,
+      directory,
     );
-    const team = readStateFileWithSession(
+    const team = await readStateFileWithSession(
       stateDir,
       globalStateDir,
       "team-state.json",
       sessionId,
+      directory,
     );
 
     const currentAutopilot = isCurrentAutopilotState(autopilot.state, directory, autopilot.isGlobal, hasValidSessionId, sessionId)
@@ -1802,11 +1821,12 @@ async function main() {
 
     // Skills like code-review, plan, tdd, etc. write skill-active-state.json
     // when invoked via the Skill tool. This prevents premature stops mid-skill.
-    const skillState = readStateFileWithSession(
+    const skillState = await readStateFileWithSession(
       stateDir,
       globalStateDir,
       "skill-active-state.json",
       sessionId,
+      directory,
     );
     if (
       skillState.state?.active &&

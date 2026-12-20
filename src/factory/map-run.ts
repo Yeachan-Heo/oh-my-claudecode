@@ -11,7 +11,7 @@
 import { execFileSync } from 'child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { join, resolve } from 'path';
 import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getWorktreeRoot, isSensitiveStateLocation } from '../lib/worktree-paths.js';
 import {
   defaultCommentRunner,
@@ -193,17 +193,30 @@ function writeMapRunSidecar(directory: string, sessionId: string, map: MapRef, s
   }
 }
 
+function legacySessionDir(directory: string, sessionId: string): string | null {
+  const rawDirectory = resolve(directory);
+  const anchor = resolveMapStateDirectory(directory);
+  if (rawDirectory === anchor) return null;
+  return join(getOmcRoot(rawDirectory), 'state', 'sessions', sessionId);
+}
+
 /** Read the compose-time ticket↔story mapping; null when absent. */
 export function readMapRunSidecar(directory: string, sessionId: string): MapRunSidecar | null {
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(join(sessionDir(directory, sessionId), 'map-run.json'), 'utf8'));
-    if (!parsed || typeof parsed !== 'object') return null;
-    const doc = parsed as MapRunSidecar;
-    if (!doc.map || !Array.isArray(doc.stories)) return null;
-    return doc;
-  } catch {
-    return null;
+  const candidates = [sessionDir(directory, sessionId)];
+  const legacy = legacySessionDir(directory, sessionId);
+  if (legacy && legacy !== candidates[0]) candidates.push(legacy);
+  for (const dir of candidates) {
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(join(dir, 'map-run.json'), 'utf8'));
+      if (!parsed || typeof parsed !== 'object') continue;
+      const doc = parsed as MapRunSidecar;
+      if (!doc.map || !Array.isArray(doc.stories)) continue;
+      return doc;
+    } catch {
+      // Try the next candidate.
+    }
   }
+  return null;
 }
 
 /** The task prompt a launched map run receives. */

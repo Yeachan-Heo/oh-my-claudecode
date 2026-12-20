@@ -1034,7 +1034,7 @@ async function readStateFileWithSession(stateDir, globalStateDir, filename, sess
       return { state, path: sessionPath, isGlobal: false };
     }
 
-    if (legacyStateDir && directory) {
+    if (directory) {
       let legacySessionPath = null;
       try {
         const paths = await resolveSessionStatePathsForHook(directory, "legacy", safeSessionId, { fileName: filename });
