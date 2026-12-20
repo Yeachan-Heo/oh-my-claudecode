@@ -55,6 +55,10 @@ export interface WikiPageFrontmatter {
   lifecycle_at?: string;
   /** Why the page was superseded or withdrawn */
   lifecycle_reason?: string;
+  /** Set by the memory write guard when a write conflicts with this page */
+  conflicted?: boolean;
+  /** Ids of the memory items this page conflicts with (wiki:<slug>, note:<timestamp>, directive:<timestamp>) */
+  conflict_with?: string[];
   /** Raw frontmatter lines of keys this version does not know, written back unchanged */
   extra?: string[];
 }

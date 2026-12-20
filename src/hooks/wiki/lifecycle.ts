@@ -15,6 +15,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
 import { historyEnabled, readSnapshotBytes, removeSnapshotUnsafe, sha256Hex } from './history.js';
 import {
   appendLogUnsafe,
@@ -289,6 +290,7 @@ function merge(
   requireRevision(survivor, expectedRevision);
   const other = loadPage(root, otherName);
   requireActive(other);
+  assertNotBlacklisted(root, [survivor.content, other.content]);
 
   for (const page of readAllPages(root)) {
     if (page.filename === other.filename) continue;
@@ -329,6 +331,7 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
         throw new Error(`${effect.filename} in the archive changed since ${targetId}; undo refused`);
       }
       if (existsSync(restored)) throw new Error(`a page named ${effect.filename} exists; undo refused`);
+      assertNotBlacklisted(root, [readFileSync(archived, 'utf-8')]);
       renameSync(archived, restored);
       continue;
     }
@@ -343,6 +346,7 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
     }
     const bytes = readSnapshotBytes(wikiDir, effect.filename, effect.revisionBefore);
     if (!bytes) throw new Error(`stored version ${effect.revisionBefore} of ${effect.filename} is gone; undo refused`);
+    assertNotBlacklisted(root, [bytes.toString('utf-8')]);
     atomicWriteFileSync(current, bytes);
     removeSnapshotUnsafe(wikiDir, effect.filename, effect.revisionBefore);
   }

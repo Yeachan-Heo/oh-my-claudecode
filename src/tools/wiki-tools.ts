@@ -24,6 +24,7 @@ import {
   resolveStoredLinks,
 } from '../hooks/wiki/index.js';
 import { ingestKnowledge } from '../hooks/wiki/ingest.js';
+import { guardLine, judgeMemoryWrite, settleWikiWrite } from '../lib/memory-guard/guard.js';
 import { queryWiki } from '../hooks/wiki/query.js';
 import {
   findMemoryDoc,
@@ -157,6 +158,13 @@ export const wikiIngestTool: ToolDefinition<{
       }
       const root = resolved.root;
 
+      const decision = await judgeMemoryWrite(root, {
+        kind: 'wiki',
+        title: args.title,
+        text: args.content,
+        tags: args.tags,
+        category: args.category,
+      });
       const result = ingestKnowledge(root, {
         title: args.title,
         content: args.content,
@@ -167,11 +175,12 @@ export const wikiIngestTool: ToolDefinition<{
         relations: args.relations,
         aliases: args.aliases,
       });
+      await settleWikiWrite(root, result.created[0] ?? result.updated[0], decision);
 
       return {
         content: [{
           type: 'text' as const,
-          text: `Wiki ingest complete.\n- Created: ${result.created.join(', ') || 'none'}\n- Updated: ${result.updated.join(', ') || 'none'}\n- Total affected: ${result.totalAffected}${formatRelationOutcome(result)}`,
+          text: `Wiki ingest complete.\n- Created: ${result.created.join(', ') || 'none'}\n- Updated: ${result.updated.join(', ') || 'none'}\n- Total affected: ${result.totalAffected}${formatRelationOutcome(result)}${guardLine(decision)}`,
         }],
       };
     } catch (error) {
@@ -514,6 +523,13 @@ export const wikiAddTool: ToolDefinition<{
         };
       }
 
+      const decision = await judgeMemoryWrite(root, {
+        kind: 'wiki',
+        title: args.title,
+        text: args.content,
+        tags: args.tags || [],
+        category: args.category || 'reference',
+      });
       // Delegate to ingest for consistent page creation
       const result = ingestKnowledge(root, {
         title: args.title,
@@ -522,11 +538,12 @@ export const wikiAddTool: ToolDefinition<{
         category: (args.category || 'reference') as WikiCategory,
         aliases: args.aliases,
       });
+      await settleWikiWrite(root, result.created[0], decision);
 
       return {
         content: [{
           type: 'text' as const,
-          text: `Wiki page created: ${result.created[0]}\nPath: .omc/wiki/${result.created[0]}`,
+          text: `Wiki page created: ${result.created[0]}\nPath: .omc/wiki/${result.created[0]}${guardLine(decision)}`,
         }],
       };
     } catch (error) {
