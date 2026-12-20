@@ -126,6 +126,35 @@ describe("subagent-tracker lifecycle review fixes", () => {
     expect(state.total_failed).toBe(1);
   });
 
+  it("keeps a normal final report that quotes an API error mid-text as completed", () => {
+    const sessionId = "sess-quoted-error";
+    processSubagentStart({
+      session_id: sessionId,
+      transcript_path: "",
+      cwd: testDir,
+      permission_mode: "default",
+      hook_event_name: "SubagentStart",
+      agent_id: "agent-quote",
+      agent_type: EXECUTOR,
+    });
+    flushPendingWrites();
+
+    processSubagentStop({
+      session_id: sessionId,
+      transcript_path: "",
+      cwd: testDir,
+      permission_mode: "default",
+      hook_event_name: "SubagentStop",
+      agent_id: "agent-quote",
+      agent_type: EXECUTOR,
+      last_assistant_message: "Done. The log had this line:\nAPI Error: Response stalled mid-stream\nso I retried the step.",
+    });
+
+    const state = readDiskState(testDir, sessionId);
+    expect(state.agents.find((a) => a.agent_id === "agent-quote")?.status).toBe("completed");
+    expect(state.total_failed).toBe(0);
+  });
+
   it("does not bring back a cleared state from a pending debounced write", async () => {
     const sessionId = "sess-clear";
     processSubagentStart({
@@ -176,6 +205,34 @@ describe("subagent-tracker lifecycle review fixes", () => {
       const perf = getAgentPerformance(testDir, "a1");
 
       expect(perf?.tool_timings.Bash).toMatchObject({ count: 2, total_ms: 1000, avg_ms: 1000 });
+    });
+
+    it("names a bottleneck only for a tool with two timed calls", () => {
+      writeFileSync(
+        getStateFilePath(testDir),
+        JSON.stringify(
+          makeState([
+            makeAgent({
+              agent_id: "a1",
+              // One call recorded as an untimed Pre entry plus a timed Post entry.
+              tool_usage: [
+                { tool_name: "Bash", timestamp: "2026-01-01T00:00:00.000Z" },
+                { tool_name: "Bash", timestamp: "2026-01-01T00:00:08.000Z", duration_ms: 8000, success: true },
+              ],
+            }),
+            makeAgent({
+              agent_id: "a2",
+              tool_usage: [
+                { tool_name: "Bash", timestamp: "2026-01-01T00:00:00.000Z", duration_ms: 3000, success: true },
+                { tool_name: "Bash", timestamp: "2026-01-01T00:00:03.000Z", duration_ms: 5000, success: true },
+              ],
+            }),
+          ]),
+        ),
+      );
+
+      expect(getAgentPerformance(testDir, "a1")?.bottleneck).toBeUndefined();
+      expect(getAgentPerformance(testDir, "a2")?.bottleneck).toBe("Bash (4.0s avg)");
     });
 
     it("does not write a tool named constructor onto Object", () => {
