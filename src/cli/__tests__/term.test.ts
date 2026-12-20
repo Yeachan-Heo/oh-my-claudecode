@@ -352,6 +352,33 @@ describe.skipIf(process.platform === 'win32')('omc term run', () => {
     expect(prompt).not.toContain('echo from-bash');
   });
 
+  it('reads fish history from XDG_DATA_HOME instead of the home default', async () => {
+    vi.stubEnv('HISTFILE', undefined);
+    vi.stubEnv('HOME', root);
+    vi.stubEnv('SHELL', '/usr/bin/fish');
+    const xdg = join(root, 'xdg');
+    vi.stubEnv('XDG_DATA_HOME', xdg);
+    mkdirSync(join(root, '.local', 'share', 'fish'), { recursive: true });
+    writeFileSync(join(root, '.local', 'share', 'fish', 'fish_history'), '- cmd: echo from-default-fish\n  when: 1\n');
+    mkdirSync(join(xdg, 'fish'), { recursive: true });
+    writeFileSync(join(xdg, 'fish', 'fish_history'), '- cmd: echo from-xdg-fish\n  when: 2\n');
+    await omc('run', '--name', 'fish', '--include-history', '--', 'why?');
+    const prompt = calls()[0].prompt;
+    expect(prompt).toContain('echo from-xdg-fish');
+    expect(prompt).not.toContain('echo from-default-fish');
+  });
+
+  it('adds no history when fish is active and the configured XDG history file is missing', async () => {
+    vi.stubEnv('HISTFILE', undefined);
+    vi.stubEnv('HOME', root);
+    vi.stubEnv('SHELL', '/usr/bin/fish');
+    vi.stubEnv('XDG_DATA_HOME', join(root, 'empty-xdg'));
+    mkdirSync(join(root, '.local', 'share', 'fish'), { recursive: true });
+    writeFileSync(join(root, '.local', 'share', 'fish', 'fish_history'), '- cmd: echo from-default-fish\n  when: 1\n');
+    await omc('run', '--name', 'fish', '--include-history', '--', 'why?');
+    expect(calls()[0].prompt).toBe('why?');
+  });
+
   it.each(['missing', 'empty'])('does not fall back to default history when HISTFILE is %s', async (kind) => {
     vi.stubEnv('HOME', root);
     vi.stubEnv('SHELL', '/bin/bash');
