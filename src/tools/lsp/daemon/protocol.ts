@@ -34,12 +34,17 @@ export class LineReader {
   push(chunk: Buffer): string[] {
     this.buffered += this.decoder.write(chunk);
     const lines: string[] = [];
+    let start = 0;
     let newline = this.buffered.indexOf('\n');
     while (newline !== -1) {
-      lines.push(this.buffered.slice(0, newline));
-      this.buffered = this.buffered.slice(newline + 1);
-      newline = this.buffered.indexOf('\n');
+      if (newline - start > LSP_DAEMON_MAX_LINE_LENGTH) {
+        throw new Error(`LSP daemon message exceeds ${LSP_DAEMON_MAX_LINE_LENGTH} characters`);
+      }
+      lines.push(this.buffered.slice(start, newline));
+      start = newline + 1;
+      newline = this.buffered.indexOf('\n', start);
     }
+    if (start > 0) this.buffered = this.buffered.slice(start);
     if (this.buffered.length > LSP_DAEMON_MAX_LINE_LENGTH) {
       throw new Error(`LSP daemon message exceeds ${LSP_DAEMON_MAX_LINE_LENGTH} characters`);
     }
@@ -64,8 +69,11 @@ export function parseResponse(line: string): LspDaemonResponse | null {
     return null;
   }
   if (!isRecord(value) || typeof value.id !== 'string') return null;
-  if ('result' in value || 'error' in value) return value as LspDaemonResponse;
-  return null;
+  const hasResult = 'result' in value;
+  const hasError = 'error' in value;
+  if (hasResult === hasError) return null;
+  if (hasError && typeof value.error !== 'string') return null;
+  return value as LspDaemonResponse;
 }
 
 /** Parses one line into a request, or null when it is not a well-formed request. */

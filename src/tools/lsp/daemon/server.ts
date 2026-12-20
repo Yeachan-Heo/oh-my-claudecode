@@ -7,6 +7,7 @@ import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
 import { getCurrentProcessStartTime, isProcessAlive } from '../../python-repl/session-lock.js';
+import { withProcessIdentityFileLock } from '../../../team/process-identity-lock.js';
 import {
   LSP_DAEMON_PROTOCOL_VERSION,
   LineReader,
@@ -81,21 +82,24 @@ function readPidRecord(pidPath: string): PidRecord | null {
 
 /**
  * Creates the pid file exclusively. A file left by a daemon that is no longer running (after a crash or SIGKILL) is stale: it is
- * replaced once. A file that names a live daemon fails the start.
+ * replaced once. A file that names a live daemon fails the start. A short-lived process-identity lock serializes stale takeover,
+ * so two processes recovering the same stale pid file cannot remove each other's claim.
  */
 async function claimPidFile(pidPath: string, content: string): Promise<void> {
-  try {
+  await withProcessIdentityFileLock(`${pidPath}.claim`, async () => {
+    try {
+      fs.writeFileSync(pidPath, content, { mode: 0o600, flag: 'wx' });
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    const stale = readPidRecord(pidPath);
+    if (stale && (await isProcessAlive(stale.pid, stale.startTime))) {
+      throw new Error(`an LSP daemon is already running as pid ${stale.pid}`);
+    }
+    fs.rmSync(pidPath, { force: true });
     fs.writeFileSync(pidPath, content, { mode: 0o600, flag: 'wx' });
-    return;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-  }
-  const stale = readPidRecord(pidPath);
-  if (stale && (await isProcessAlive(stale.pid, stale.startTime))) {
-    throw new Error(`an LSP daemon is already running as pid ${stale.pid}`);
-  }
-  fs.rmSync(pidPath, { force: true });
-  fs.writeFileSync(pidPath, content, { mode: 0o600, flag: 'wx' });
+  });
 }
 
 /**
@@ -107,7 +111,12 @@ function encodeCallReply(id: string, outcome: { result: unknown } | { error: str
     return encodeMessage({ id, error: 'LSP tool returned no result' });
   }
   try {
-    return encodeMessage({ id, ...outcome });
+    const line = JSON.stringify({ id, ...outcome });
+    // JSON.stringify drops function and symbol values (and objects whose toJSON returns one), leaving a reply without a result.
+    if ('result' in outcome && !('result' in (JSON.parse(line) as Record<string, unknown>))) {
+      throw new Error('the result is not JSON-serializable');
+    }
+    return line + '\n';
   } catch (error) {
     return encodeMessage({ id, error: `LSP tool result cannot be encoded: ${errorMessage(error)}` });
   }

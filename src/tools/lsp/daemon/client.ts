@@ -6,6 +6,7 @@ import * as net from 'net';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
 import {
+  LSP_DAEMON_PROTOCOL_VERSION,
   LineReader,
   encodeMessage,
   parseResponse,
@@ -128,7 +129,20 @@ export class LspDaemonConnection {
           fail(new LspDaemonUnavailableError(`LSP daemon refused the attach: ${response.error}`));
           return;
         }
-        const pid = (response.result as { pid?: unknown } | null)?.pid;
+        const result = response.result;
+        if (typeof result !== 'object' || result === null || Array.isArray(result)) {
+          fail(new LspDaemonUnavailableError('LSP daemon sent an invalid attach response'));
+          return;
+        }
+        const { pid, protocol } = result as { pid?: unknown; protocol?: unknown };
+        if (protocol !== LSP_DAEMON_PROTOCOL_VERSION) {
+          fail(
+            new LspDaemonUnavailableError(
+              `LSP daemon speaks protocol version ${String(protocol)}; expected ${LSP_DAEMON_PROTOCOL_VERSION}`,
+            ),
+          );
+          return;
+        }
         if (typeof pid !== 'number') {
           fail(new LspDaemonUnavailableError('LSP daemon attach response has no pid'));
           return;
@@ -182,7 +196,11 @@ export class LspDaemonConnection {
 
       this.pending.set(id, settle);
       options.signal?.addEventListener('abort', onAbort, { once: true });
-      this.send({ id, method: 'call', tool, args: resolvePathArguments(args, options.cwd) });
+      try {
+        this.send({ id, method: 'call', tool, args: resolvePathArguments(args, options.cwd) });
+      } catch (error) {
+        settle(new LspDaemonUnavailableError(`cannot send LSP call: ${toError(error).message}`));
+      }
     });
   }
 
@@ -198,7 +216,7 @@ export class LspDaemonConnection {
       lines = this.reader.push(chunk);
     } catch (error) {
       this.socket.destroy();
-      this.failAll(toError(error));
+      this.failAll(new LspDaemonUnavailableError(`LSP daemon sent a malformed message: ${toError(error).message}`));
       return;
     }
     this.handleLines(lines);
