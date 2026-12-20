@@ -9,7 +9,8 @@ export const MAX_DOCUMENT_UNITS = 200_000;
 export type Unit = { kind: 'text'; text: string } | { kind: 'row'; sheet: number; header: boolean; cells: string[] };
 
 export interface Sheet {
-  name: string;
+  /** The name under which the table is headed. A table without a name (a docx table) has no heading. */
+  name?: string;
   /** The first row of the sheet, the header of its table. */
   header: string[];
 }
@@ -51,6 +52,17 @@ export function addSheet(doc: Document, name: string, rows: string[][]): void {
   rows.forEach((cells, index) => pushUnit(doc, { kind: 'row', sheet, header: index === 0, cells }));
 }
 
+/**
+ * Adds a table without a name, such as a docx table: its rows become row units like the rows of a sheet, so that a page
+ * ends between two rows. A table without rows adds nothing.
+ */
+export function addTable(doc: Document, rows: string[][]): void {
+  if (rows.length === 0) return;
+  const sheet = doc.sheets.length;
+  doc.sheets.push({ header: rows[0] });
+  rows.forEach((cells, index) => pushUnit(doc, { kind: 'row', sheet, header: index === 0, cells }));
+}
+
 /** The Markdown of the units from `from` up to `to` (exclusive). Units are joined by a blank line. */
 export function renderUnits(doc: Document, from: number, to: number): string {
   const parts: string[] = [];
@@ -70,7 +82,8 @@ export function renderUnits(doc: Document, from: number, to: number): string {
       if (!row.header) body.push(row.cells);
       index++;
     }
-    parts.push(`## ${sheet.name}\n\n${markdownTable(body)}`);
+    const heading = sheet.name === undefined ? '' : `## ${sheet.name}\n\n`;
+    parts.push(`${heading}${markdownTable(body)}`);
   }
   return parts.join('\n\n');
 }

@@ -4,8 +4,8 @@
  */
 
 import { execFileSync } from 'child_process';
-import { statSync } from 'fs';
-import { join } from 'path';
+import { realpathSync, statSync } from 'fs';
+import { join, sep } from 'path';
 
 export const CODE_INDEX_MAX_BYTES = 1024 * 1024;
 
@@ -24,13 +24,17 @@ export function listCodeFiles(root: string): ListedFile[] {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const files: ListedFile[] = [];
+  const realRoot = realpathSync(root);
   for (const path of output.split('\0')) {
     if (path === '' || path.startsWith('.omc/')) continue;
     let stats;
     try {
-      stats = statSync(join(root, path));
+      // A symlink counts only when its target stays inside the repository: the content of the target is read later.
+      const target = realpathSync(join(root, path));
+      if (!target.startsWith(realRoot + sep)) continue;
+      stats = statSync(target);
     } catch {
-      // Listed but deleted in the working tree.
+      // Listed but deleted in the working tree, or a link that does not resolve.
       continue;
     }
     if (!stats.isFile() || stats.size > CODE_INDEX_MAX_BYTES) continue;

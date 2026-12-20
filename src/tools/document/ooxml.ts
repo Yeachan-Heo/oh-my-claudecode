@@ -7,7 +7,7 @@
  */
 import type { OpenArchive } from '../archive-reader.js';
 import { partLoader, relationshipsOf, requirePart, type PartLoader } from './package.js';
-import { addSheet, addText, newDocument, markdownTable, type Document } from './units.js';
+import { addSheet, addTable, addText, newDocument, type Document } from './units.js';
 import { descendants, elements, plainText, textOf, type XmlElement } from './xml.js';
 
 /** The most columns of a worksheet (column XFD). */
@@ -49,7 +49,7 @@ async function readDocx(load: PartLoader): Promise<Document> {
 function docxBlocks(container: XmlElement, headings: ReadonlyMap<string, number>, out: Document): void {
   for (const child of elements(container)) {
     if (child.name === 'p') addText(out, paragraphMarkdown(child, headings));
-    else if (child.name === 'tbl') addText(out, tableMarkdown(child));
+    else if (child.name === 'tbl') addTable(out, tableRows(child));
     else if (child.name === 'sdt' || child.name === 'sdtContent') docxBlocks(child, headings, out);
   }
 }
@@ -88,8 +88,9 @@ function outlineLevelOf(el: XmlElement): number | undefined {
   return value !== undefined && /^[0-5]$/.test(value) ? Number(value) + 1 : undefined;
 }
 
-function tableMarkdown(tbl: XmlElement): string {
-  const rows = elements(tbl, 'tr').map((tr) =>
+/** The rows of a table, each a list of its cell texts. */
+function tableRows(tbl: XmlElement): string[][] {
+  return elements(tbl, 'tr').map((tr) =>
     elements(tr, 'tc').map((tc) =>
       descendants(tc, 'p')
         .map((p) => textOf(p, 't').trim())
@@ -97,7 +98,6 @@ function tableMarkdown(tbl: XmlElement): string {
         .join(' '),
     ),
   );
-  return markdownTable(rows);
 }
 
 // ---------------------------------------------------------------------------

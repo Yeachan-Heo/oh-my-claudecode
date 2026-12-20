@@ -308,11 +308,17 @@ export function historyOf(root: string, db: Database, name: string): GraphAnswer
 }> {
   const def = defsNamed(db, name)[0];
   if (def === undefined) throw new Error(`No definition named ${name} in the index`);
-  const output = execFileSync(
-    'git',
-    ['-C', root, 'log', `-L:${name}:${def.path}`, '--no-color', '--date=short', '--format=OMC_COMMIT%x09%h%x09%ad%x09%s'],
-    { encoding: 'utf-8', maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
-  );
+  let output: string;
+  try {
+    // The lines of the index, not a funcname regex: git cannot match an indented method or a name inside another one.
+    output = execFileSync(
+      'git',
+      ['-C', root, 'log', `-L${def.startLine},${def.endLine}:${def.path}`, '--no-color', '--date=short', '--format=OMC_COMMIT%x09%h%x09%ad%x09%s'],
+      { encoding: 'utf-8', maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+  } catch {
+    throw new Error(`git log cannot follow ${name} at ${def.path}:${def.startLine}-${def.endLine}: the file may be untracked or have no history`);
+  }
   const commits = output
     .split('\n')
     .filter((line) => line.startsWith('OMC_COMMIT\t'))
