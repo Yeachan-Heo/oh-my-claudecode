@@ -11,8 +11,8 @@
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundHandler, PlatformAdapter } from "./registry.js";
 
-/** ntfy caps one message at 4096 characters; longer text is published as several messages. */
-export const NTFY_MAX_MESSAGE_CHARS = 4096;
+/** ntfy caps one message at 4096 bytes; longer text is published as several messages. */
+export const NTFY_MAX_MESSAGE_BYTES = 4096;
 /** Tag on every publication; inbound messages carrying it were published by this adapter and are dropped. */
 const OWN_TAG = "omc";
 const DEFAULT_SERVER_URL = "https://ntfy.sh";
@@ -48,14 +48,23 @@ export function ntfyAuthorization(token: string | undefined): string | undefined
   return `Bearer ${token}`;
 }
 
-/** Split text into publications of at most NTFY_MAX_MESSAGE_CHARS characters, never inside a code point. */
+/** Split text into publications of at most NTFY_MAX_MESSAGE_BYTES UTF-8 bytes, never inside a character. */
 export function splitForNtfy(text: string): string[] {
-  const characters = Array.from(text);
   const parts: string[] = [];
-  for (let i = 0; i < characters.length; i += NTFY_MAX_MESSAGE_CHARS) {
-    parts.push(characters.slice(i, i + NTFY_MAX_MESSAGE_CHARS).join(""));
+  let current = "";
+  let bytes = 0;
+  for (const character of text) {
+    const size = Buffer.byteLength(character, "utf8");
+    if (bytes + size > NTFY_MAX_MESSAGE_BYTES && current !== "") {
+      parts.push(current);
+      current = "";
+      bytes = 0;
+    }
+    current += character;
+    bytes += size;
   }
-  return parts.length > 0 ? parts : [""];
+  parts.push(current);
+  return parts;
 }
 
 function requestHeaders(settings: NtfySettings): Record<string, string> {
@@ -118,7 +127,13 @@ export interface NtfyInboundOptions {
 }
 
 /** Read newline-delimited JSON from the stream and hand each "message" event to onMessage. */
-async function readEvents(body: ReadableStream<Uint8Array>, settings: NtfySettings, onMessage: InboundHandler): Promise<void> {
+/** Read the JSON lines of a subscription; cursor.since follows the id of each event, so a reconnect resumes after it. */
+async function readEvents(
+  body: ReadableStream<Uint8Array>,
+  settings: NtfySettings,
+  onMessage: InboundHandler,
+  cursor: { since: string },
+): Promise<void> {
   const decoder = new TextDecoder();
   const reader = body.getReader();
   let buffered = "";
@@ -138,6 +153,7 @@ async function readEvents(body: ReadableStream<Uint8Array>, settings: NtfySettin
       } catch {
         continue;
       }
+      if (typeof event.id === "string") cursor.since = event.id;
       if (event.event !== "message" || typeof event.message !== "string" || typeof event.id !== "string") continue;
       if (Array.isArray(event.tags) && event.tags.includes(OWN_TAG)) continue;
       onMessage({
@@ -165,11 +181,13 @@ export async function runNtfyInbound(options: NtfyInboundOptions): Promise<void>
   const fetchImpl = options.fetchImpl ?? fetch;
   const sleep = options.sleep ?? delay;
   const url = `${settings.serverUrl}/${encodeURIComponent(settings.topic)}/json`;
+  // Start from now: messages published before the adapter started are not wanted; later reconnects resume after the last id.
+  const cursor = { since: String(Math.floor(Date.now() / 1000)) };
   let failures = 0;
   while (!signal.aborted) {
     let response: Response;
     try {
-      response = await fetchImpl(url, { headers: requestHeaders(settings), signal });
+      response = await fetchImpl(`${url}?since=${encodeURIComponent(cursor.since)}`, { headers: requestHeaders(settings), signal });
     } catch (error) {
       if (signal.aborted) return;
       log(`WARN: ntfy subscribe failed: ${String(error)}`);
@@ -187,7 +205,7 @@ export async function runNtfyInbound(options: NtfyInboundOptions): Promise<void>
     }
     failures = 0;
     try {
-      await readEvents(response.body, settings, onMessage);
+      await readEvents(response.body, settings, onMessage, cursor);
     } catch (error) {
       if (signal.aborted) return;
       log(`WARN: ntfy stream interrupted: ${String(error)}`);

@@ -282,6 +282,8 @@ export function createWecomAdapter(options: { env?: NodeJS.ProcessEnv; fetchImpl
           });
           const body = (await response.json().catch(() => ({}))) as { errcode?: number; errmsg?: string };
           if (!response.ok || body.errcode !== 0) {
+            // WeCom refused the token itself: the next send fetches a new one instead of reusing it until it expires.
+            if (body.errcode === 40014 || body.errcode === 42001) cachedToken = undefined;
             return { platform: "wecom", success: false, error: `WeCom send failed: errcode ${String(body.errcode)} ${body.errmsg ?? ""}`.trim() };
           }
         }
@@ -305,20 +307,18 @@ export function createWecomAdapter(options: { env?: NodeJS.ProcessEnv; fetchImpl
               response.writeHead(413).end();
               return;
             }
+            let query: URLSearchParams;
             try {
-              const url = new URL(request.url ?? "/", "http://callback.invalid");
-              const result = handleWecomCallback(
-                { method: request.method ?? "", query: url.searchParams, body },
-                crypto,
-                onMessage,
-                log,
-              );
-              response.writeHead(result.status, { "Content-Type": "text/plain; charset=utf-8" }).end(result.body);
+              query = new URL(request.url ?? "/", "http://callback.invalid").searchParams;
             } catch (error) {
               // An unparsable request target must not reject the promise: the listener shares the daemon process.
               log(`WARN: WeCom callback request rejected: ${String(error)}`);
               response.writeHead(400).end();
+              return;
             }
+            // Outside the target check: a handler error is not a bad request, so it reaches the catch below.
+            const result = handleWecomCallback({ method: request.method ?? "", query, body }, crypto, onMessage, log);
+            response.writeHead(result.status, { "Content-Type": "text/plain; charset=utf-8" }).end(result.body);
           })
           .catch((error) => {
             log(`WARN: WeCom callback request failed: ${String(error)}`);

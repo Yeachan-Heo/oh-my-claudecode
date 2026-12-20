@@ -124,24 +124,37 @@ export function approvePairing(
   const entry = Object.hasOwn(pending.codes, key) ? pending.codes[key] : undefined;
   if (entry === undefined) return { ok: false, error: `no pending pairing code ${key} for ${platform}, or it expired` };
 
-  const allowed = readAllowedSenders(paths.allowFile);
+  // A file that exists but does not parse is refused, not replaced: its senders and other keys are kept.
+  const allow = readAllowFile(paths.allowFile);
+  if (allow === undefined) {
+    return { ok: false, error: `${paths.allowFile} does not parse; fix or remove it, then approve again` };
+  }
+  const allowed = [...allow.senders];
   if (!allowed.includes(entry.senderId)) allowed.push(entry.senderId);
-  writeSecureJson(paths.allowFile, { senders: allowed });
+  writeSecureJson(paths.allowFile, { ...allow.rest, senders: allowed });
 
   delete pending.codes[key];
   writeSecureJson(paths.pendingFile, pending);
   return { ok: true, senderId: entry.senderId };
 }
 
-function readAllowedSenders(file: string): string[] {
-  if (!existsSync(file)) return [];
+/** The allow file's senders and its other keys; undefined when the file exists but does not parse. */
+function readAllowFile(file: string): { senders: string[]; rest: Record<string, unknown> } | undefined {
+  if (!existsSync(file)) return { senders: [], rest: {} };
   try {
-    const parsed: unknown = JSON.parse(readFileSync(file, "utf-8"));
-    const senders = typeof parsed === "object" && parsed !== null ? (parsed as { senders?: unknown }).senders : undefined;
-    return Array.isArray(senders) ? senders.filter((item): item is string => typeof item === "string") : [];
+    const { senders, ...rest } = recordOf(JSON.parse(readFileSync(file, "utf-8")));
+    return { senders: Array.isArray(senders) ? senders.filter((item): item is string => typeof item === "string") : [], rest };
   } catch {
-    return [];
+    return undefined;
   }
+}
+
+/** Forget a code that was not delivered, and the sender's last-sent mark, so the sender can ask again. */
+function discardPairingCode(paths: PairingPaths, code: string, senderId: string, now: number): void {
+  const pending = readPending(paths.pendingFile, now);
+  delete pending.codes[code];
+  delete pending.lastSent[senderId];
+  writeSecureJson(paths.pendingFile, pending);
 }
 
 /**
@@ -157,10 +170,18 @@ export async function requestPairing(
   const issued = issuePairingCode(adapter.id, senderId, paths, now);
   if (issued === null || !issued.created) return null;
   const { code } = issued;
-  return adapter.send({
-    event: "ask-user-question",
-    sessionId: "pairing",
-    message: `Pairing code for ${adapter.id} sender ${displaySenderId(senderId)}: ${code}. Approve with: omc notify pair approve ${adapter.id} ${code}`,
-    timestamp: new Date().toISOString(),
-  });
+  let result: NotificationResult;
+  try {
+    result = await adapter.send({
+      event: "ask-user-question",
+      sessionId: "pairing",
+      message: `Pairing code for ${adapter.id} sender ${displaySenderId(senderId)}: ${code}. Approve with: omc notify pair approve ${adapter.id} ${code}`,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    discardPairingCode(paths, code, senderId, now);
+    throw error;
+  }
+  if (!result.success) discardPairingCode(paths, code, senderId, now);
+  return result;
 }

@@ -271,9 +271,13 @@ describe("DingTalk Stream adapter", () => {
         this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
       }
 
-      send(): void {}
+      send(): void {
+        // Frames sent by the adapter are not checked here.
+      }
 
-      close(): void {}
+      close(): void {
+        // The scripted socket closes on its own.
+      }
 
       private fire(type: string, event: FakeEvent): void {
         for (const listener of this.listeners.get(type) ?? []) listener(event);

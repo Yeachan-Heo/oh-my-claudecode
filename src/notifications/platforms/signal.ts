@@ -8,7 +8,8 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
 import { getGlobalOmcStatePath } from "../../utils/paths.js";
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
@@ -18,6 +19,8 @@ import { writeSecureJson } from "./secure-json.js";
 /** Signal accepts one message of this size; longer text is sent as several messages. */
 export const SIGNAL_MAX_MESSAGE_CHARS = 8000;
 const DEFAULT_BASE_URL = "http://127.0.0.1:8080";
+/** A signal-cli request that gets no answer is abandoned after this long, so the hook process can exit. */
+const RPC_TIMEOUT_MS = 10_000;
 /** Reconnect pauses after a failed subscribe, in milliseconds; the last value repeats. */
 const RETRY_DELAYS_MS = [2000, 5000, 10000, 30000, 60000];
 /** A message this account sent is recognised as an echo for this long. */
@@ -53,36 +56,59 @@ export function splitForSignal(text: string): string[] {
 }
 
 /**
- * Timestamps of messages sent, so their echoes are not injected back. The file is shared by the hook process that sends
- * and the listener process that receives the echoes, so it cannot be kept in memory.
+ * Timestamps of messages sent, so their echoes are not injected back. The records are shared by the hook process that
+ * sends and the listener process that receives the echoes, so they cannot be kept in memory.
  */
 function signalSentPath(): string {
   return getGlobalOmcStatePath("notify", "signal-sent.json");
 }
 
-/** Sent timestamps and the time each was sent; a broken file reads as empty. */
-function readSent(file: string): Record<string, number> {
-  if (!existsSync(file)) return {};
+/**
+ * One record file per sent timestamp, in the directory named after the sent file. Each send writes only its own file
+ * (atomically), so two processes never rewrite each other's entries.
+ */
+function sentDirOf(file: string): string {
+  return `${file}.d`;
+}
+
+function sentRecordOf(file: string, timestamp: string): string {
+  return join(sentDirOf(file), `${timestamp}.json`);
+}
+
+/** The time a message was sent, or undefined when there is no readable record. */
+function readSentAt(file: string): number | undefined {
   try {
-    const sent = asRecord(asRecord(JSON.parse(readFileSync(file, "utf-8")))?.sent) ?? {};
-    return Object.fromEntries(Object.entries(sent).filter((entry): entry is [string, number] => typeof entry[1] === "number"));
+    const sentAt = asRecord(JSON.parse(readFileSync(file, "utf-8")))?.sentAt;
+    return typeof sentAt === "number" ? sentAt : undefined;
   } catch {
-    return {};
+    return undefined;
   }
 }
 
+/** Removes records older than the echo window, then the oldest ones beyond ECHO_LIMIT. */
+function pruneSent(dir: string, now: number): void {
+  const kept: { path: string; sentAt: number }[] = [];
+  for (const name of readdirSync(dir)) {
+    const path = join(dir, name);
+    const modified = statSync(path).mtimeMs;
+    if (now - modified >= ECHO_TTL_MS) {
+      unlinkSync(path);
+    } else {
+      kept.push({ path, sentAt: modified });
+    }
+  }
+  kept.sort((a, b) => b.sentAt - a.sentAt);
+  for (const stale of kept.slice(ECHO_LIMIT)) unlinkSync(stale.path);
+}
+
 function rememberSent(file: string, timestamp: string, now: number): void {
-  const sent = readSent(file);
-  sent[timestamp] = now;
-  const kept = Object.entries(sent)
-    .filter(([, sentAt]) => now - sentAt < ECHO_TTL_MS)
-    .sort(([, a], [, b]) => b - a)
-    .slice(0, ECHO_LIMIT);
-  writeSecureJson(file, { sent: Object.fromEntries(kept) });
+  // The record is written after the send returns: a sync event that reaches the listener first is not recognised.
+  writeSecureJson(sentRecordOf(file, timestamp), { sentAt: now });
+  pruneSent(sentDirOf(file), now);
 }
 
 function isRecentlySent(file: string, timestamp: string, now: number): boolean {
-  const sentAt = readSent(file)[timestamp];
+  const sentAt = readSentAt(sentRecordOf(file, timestamp));
   return sentAt !== undefined && now - sentAt < ECHO_TTL_MS;
 }
 
@@ -109,6 +135,7 @@ async function rpcCall(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", method, params: { account: settings.account, ...params }, id: randomUUID() }),
+    signal: AbortSignal.timeout(RPC_TIMEOUT_MS),
   });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const body = asRecord(await response.json());
@@ -144,13 +171,19 @@ export async function sendSignal(
   }
   let messageId: string | undefined;
   for (const part of splitForSignal(payload.message)) {
+    let sent: string;
     try {
-      const sent = sentTimestampOf(await rpcCall(settings, "send", { recipient: [settings.recipient], message: part }, fetchImpl));
-      rememberSent(sentFile, sent, Date.now());
-      if (messageId === undefined) messageId = sent;
+      sent = sentTimestampOf(await rpcCall(settings, "send", { recipient: [settings.recipient], message: part }, fetchImpl));
     } catch (error) {
       return { platform: "signal", success: false, error: `signal send failed: ${String(error)}` };
     }
+    // The echo record is bookkeeping: a failed write must not fail a delivered part or cut the remaining parts.
+    try {
+      rememberSent(sentFile, sent, Date.now());
+    } catch {
+      // Without the record the echo of this part may be injected back once; the send result stands.
+    }
+    if (messageId === undefined) messageId = sent;
   }
   return { platform: "signal", success: true, messageId };
 }

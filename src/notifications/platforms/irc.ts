@@ -21,6 +21,8 @@ import type { InboundHandler, PlatformAdapter } from "./registry.js";
 
 /** Text bytes in one PRIVMSG line; the rest of the 512 byte IRC line is protocol overhead. */
 export const IRC_MAX_PRIVMSG_BYTES = 450;
+/** A send posts at most this many lines; a longer text ends in a marker line, so the server's flood limit cannot cut it silently. */
+export const IRC_MAX_PRIVMSG_LINES = 8;
 const TLS_PORT = 6697;
 const PLAIN_PORT = 6667;
 const SEND_TIMEOUT_MS = 10_000;
@@ -28,6 +30,9 @@ const SEND_TIMEOUT_MS = 10_000;
 const RETRY_DELAYS_MS = [2000, 5000, 10000, 30000, 60000];
 /** Appended to the nick of a send connection; the inbound connection holds the plain nick. */
 const SEND_NICK_SUFFIX = "-tx";
+/** A connection that stayed up this long was healthy: when it ends, the reconnect pauses start again. */
+const HEALTHY_SESSION_MS = 60_000;
+const JOIN_REFUSED_CODES = new Set(["471", "473", "474", "475", "476", "477"]);
 const SETTINGS_ERROR =
   "OMC_IRC_SERVER, OMC_IRC_CHANNEL and OMC_IRC_NICK must be set; OMC_IRC_PORT must be a port number from 1 to 65535";
 
@@ -120,8 +125,14 @@ function sameName(a: string | undefined, b: string): boolean {
   return a !== undefined && a.toLowerCase() === b.toLowerCase();
 }
 
-function sendNick(nick: string): string {
-  return `${nick}${SEND_NICK_SUFFIX}`;
+/** The nick a send connects with; attempt 1 is the retry after the first send nick was taken. */
+function sendNick(nick: string, attempt = 0): string {
+  return `${nick}${SEND_NICK_SUFFIX}${attempt > 0 ? String(attempt + 1) : ""}`;
+}
+
+/** True for the send nick of this OMC nick, with or without a retry number. */
+function isOwnSendNick(name: string, nick: string): boolean {
+  return new RegExp(`^${nick.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}${SEND_NICK_SUFFIX}\\d*$`, "i").test(name);
 }
 
 interface IrcSession {
@@ -242,7 +253,7 @@ function inboundMessage(settings: IrcSettings, message: IrcMessage): InboundMess
   const text = message.params[1];
   if (sender === undefined || target === undefined || text === undefined) return null;
   if (text.startsWith("\u0001")) return null; // CTCP
-  if (sameName(sender, settings.nick) || sameName(sender, sendNick(settings.nick))) return null;
+  if (sameName(sender, settings.nick) || isOwnSendNick(sender, settings.nick)) return null;
   const chat = settings.channels.find((channel) => sameName(target, channel));
   if (chat === undefined) return null;
   return { platform: "irc", chat, senderId: sender, sender, messageId: ircMessageId(chat, sender, text), text };
@@ -254,7 +265,7 @@ export async function runIrcInbound(options: IrcInboundOptions): Promise<void> {
   const sleep = options.sleep ?? delay;
   let failures = 0;
   while (!signal.aborted) {
-    let pause: number;
+    const started = Date.now();
     try {
       await runIrcSession(
         settings,
@@ -267,15 +278,13 @@ export async function runIrcInbound(options: IrcInboundOptions): Promise<void> {
       );
       if (signal.aborted) return;
       log("WARN: irc connection closed by the server; reconnecting");
-      failures = 0;
-      pause = RETRY_DELAYS_MS[0];
     } catch (error) {
       if (signal.aborted) return;
       log(`WARN: irc connection failed: ${String(error)}`);
-      pause = RETRY_DELAYS_MS[Math.min(failures, RETRY_DELAYS_MS.length - 1)];
-      failures++;
     }
-    await sleep(pause, signal);
+    // A quick close or failure keeps the growing pauses, so a server that drops every connection is not hammered.
+    if (Date.now() - started >= HEALTHY_SESSION_MS) failures = 0;
+    await sleep(RETRY_DELAYS_MS[Math.min(failures++, RETRY_DELAYS_MS.length - 1)], signal);
   }
 }
 
@@ -290,29 +299,46 @@ export async function sendIrc(
 ): Promise<NotificationResult> {
   const settings = ircSettings(env);
   if (!settings) return { platform: "irc", success: false, error: SETTINGS_ERROR };
-  const nick = sendNick(settings.nick);
   const channel = settings.channels[0];
-  const lines = splitForIrc(payload.message);
+  const text = splitForIrc(payload.message);
+  const lines = text.length > IRC_MAX_PRIVMSG_LINES ? [...text.slice(0, IRC_MAX_PRIVMSG_LINES - 1), "[message truncated]"] : text;
+  // The send connection never gives the main nick's password to NickServ: its own nick is not the one that owns it.
+  const sendSettings: IrcSettings = { ...settings, nickservPassword: undefined };
   const timeout = AbortSignal.timeout(options.timeoutMs ?? SEND_TIMEOUT_MS);
-  let posted = false;
-  try {
-    await runIrcSession(
-      settings,
-      nick,
-      (message, session) => {
-        if (posted || message.command !== "JOIN") return;
-        if (!sameName(nickOf(message.prefix), nick) || !sameName(message.params[0], channel)) return;
-        posted = true;
-        for (const line of lines) session.write(`PRIVMSG ${channel} :${line}`);
-        session.quit("sent");
-      },
-      timeout,
-    );
-  } catch (error) {
-    return { platform: "irc", success: false, error: `irc send failed: ${String(error)}` };
+  for (let attempt = 0; ; attempt++) {
+    const nick = sendNick(settings.nick, attempt);
+    let posted = false;
+    let refused: string | undefined;
+    try {
+      await runIrcSession(
+        sendSettings,
+        nick,
+        (message, session) => {
+          if (posted || refused !== undefined) return;
+          if (JOIN_REFUSED_CODES.has(message.command) && sameName(message.params[1], channel)) {
+            refused = message.command;
+            session.quit("join refused");
+            return;
+          }
+          if (message.command !== "JOIN") return;
+          if (!sameName(nickOf(message.prefix), nick) || !sameName(message.params[0], channel)) return;
+          posted = true;
+          for (const line of lines) session.write(`PRIVMSG ${channel} :${line}`);
+          session.quit("sent");
+        },
+        timeout,
+      );
+    } catch (error) {
+      // The send nick is taken, most likely by a send still in progress: one retry under the next send nick.
+      if (attempt === 0 && String(error).includes("(433)")) continue;
+      return { platform: "irc", success: false, error: `irc send failed: ${String(error)}` };
+    }
+    if (refused !== undefined) {
+      return { platform: "irc", success: false, error: `irc send failed: the channel refused the join (${refused})` };
+    }
+    if (!posted) return { platform: "irc", success: false, error: "irc send timed out waiting for the channel join" };
+    return { platform: "irc", success: true };
   }
-  if (!posted) return { platform: "irc", success: false, error: "irc send timed out waiting for the channel join" };
-  return { platform: "irc", success: true };
 }
 
 export const ircAdapter: PlatformAdapter = {

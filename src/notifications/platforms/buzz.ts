@@ -137,7 +137,11 @@ function runBuzz(settings: BuzzSettings, args: string[], env: NodeJS.ProcessEnv,
       clearTimeout(timer);
       resolve({ code, stdout, stderr });
     });
-    if (stdin !== undefined) child.stdin?.end(stdin);
+    if (stdin !== undefined) {
+      // A CLI that exits before reading its input makes the write fail with EPIPE; the close handler reports the result.
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(stdin);
+    }
   });
 }
 

@@ -8,7 +8,8 @@
  * A message is answered with its reply token, which is single-use and lasts about a minute. A slow answer shows a
  * button instead; tapping it delivers the answer with the token of the postback. The Push API is the fallback when no
  * token is left. Each waiting message is an entry in a state file shared by the hook process (sendLine) and the
- * listener (runLineInbound): PENDING -> READY -> DELIVERED, or ERROR when no delivery succeeded. Reply tokens are kept
+ * listener (runLineInbound): PENDING -> READY -> DELIVERED, or ERROR when no delivery succeeded. A hook that pushes
+ * the answer itself marks it DELIVERING first, so the listener does not deliver the same answer again. Reply tokens are kept
  * in the listener's memory only.
  */
 
@@ -103,7 +104,7 @@ export function splitForLine(text: string): LineTextMessage[] {
   return bubbles;
 }
 
-type EntryState = "PENDING" | "READY" | "DELIVERED" | "ERROR";
+type EntryState = "PENDING" | "READY" | "DELIVERING" | "DELIVERED" | "ERROR";
 
 interface LineEntry {
   /** Chat the message came from: the answer goes back there. */
@@ -261,6 +262,9 @@ export async function sendLine(
       current.answer = payload.message;
     });
     if (entry.buttonShown || at - entry.createdAt <= REPLY_TOKEN_MAX_AGE_MS) return { platform: "line", success: true };
+    updateEntry(stateFile, id, at, (current) => {
+      current.state = "DELIVERING";
+    });
     const error = await deliverAnswer(ctx, id, { ...entry, answer: payload.message }, undefined);
     return error === undefined ? { platform: "line", success: true } : { platform: "line", success: false, error };
   }
@@ -343,6 +347,7 @@ async function handlePostback(ctx: ListenerContext, event: LineEvent): Promise<v
     case "PENDING":
       await replyText(ctx, replyToken, STILL_THINKING_TEXT);
       return;
+    case "DELIVERING":
     case "DELIVERED":
       await replyText(ctx, replyToken, ALREADY_REPLIED_TEXT);
       return;

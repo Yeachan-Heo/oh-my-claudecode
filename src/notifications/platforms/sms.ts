@@ -18,7 +18,10 @@ import type { InboundHandler, PlatformAdapter } from "./registry.js";
 /** One SMS carries at most 1600 characters; longer text is sent as several messages. */
 export const SMS_MAX_MESSAGE_CHARS = 1600;
 const DEFAULT_WEBHOOK_HOST = "127.0.0.1";
+// The default port is the signal-cli daemon's default too: with OMC_SIGNAL and OMC_SMS both on, one of the two cannot bind.
 const DEFAULT_WEBHOOK_PORT = 8080;
+/** A Twilio request that gets no answer is abandoned after this long, so the hook process can exit. */
+const SEND_TIMEOUT_MS = 10_000;
 const WEBHOOK_PATH = "/webhooks/twilio";
 /** Twilio payloads are small; larger bodies are refused before parsing. */
 const MAX_WEBHOOK_BODY_BYTES = 64 * 1024;
@@ -63,13 +66,14 @@ export function redactPhone(phone: string): string {
 /** Plain-text rules: SMS shows markdown as literal characters. Underscore emphasis needs word boundaries. */
 const MARKDOWN_SUBSTITUTIONS: ReadonlyArray<readonly [RegExp, string]> = [
   [/\*\*(.+?)\*\*/gs, "$1"],
-  [/\*(.+?)\*/gs, "$1"],
+  // Emphasis only: an asterisk that touches a path or a word character is part of a file name, not a delimiter.
+  [/(?<![\w/.])\*(.+?)\*(?![\w/.])/gs, "$1"],
   [/(?<!\w)__(.+?)__(?!\w)/gs, "$1"],
   [/(?<!\w)_(.+?)_(?!\w)/gs, "$1"],
   [/```[a-z]*\n?/g, ""],
   [/`(.+?)`/g, "$1"],
   [/^#{1,6}\s+/gm, ""],
-  [/\[([^\]]+)\]\([^)]+\)/g, "$1"],
+  [/\[([^\]]+)\]\(([^)]+)\)/g, "$1 ($2)"],
   [/\n{3,}/g, "\n\n"],
 ];
 
@@ -156,7 +160,7 @@ export async function sendSms(
   for (const part of splitForSms(stripMarkdownForSms(payload.message))) {
     const body = new URLSearchParams({ From: phoneNumber, To: homeChannel, Body: part }).toString();
     try {
-      const response = await fetchImpl(url, { method: "POST", headers, body });
+      const response = await fetchImpl(url, { method: "POST", headers, body, signal: AbortSignal.timeout(SEND_TIMEOUT_MS) });
       if (!response.ok) {
         return { platform: "sms", success: false, error: `Twilio send failed: HTTP ${response.status}` };
       }

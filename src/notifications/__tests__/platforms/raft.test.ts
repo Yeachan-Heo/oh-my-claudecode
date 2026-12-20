@@ -243,7 +243,7 @@ describe("Raft bridge log", () => {
       log: (message) => logs.push(message),
     });
 
-    const token = (await waitFor(() => (existsSync(tokenFile) ? readFileSync(tokenFile, "utf-8").trim() : undefined))) as string;
+    const token = await waitFor(() => (existsSync(tokenFile) ? readFileSync(tokenFile, "utf-8").trim() : undefined));
     const masked = await waitFor(() => logs.find((line) => line.startsWith("raft bridge:")));
     controller.abort();
     await running;

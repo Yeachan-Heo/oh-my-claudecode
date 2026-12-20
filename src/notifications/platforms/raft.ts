@@ -4,6 +4,8 @@
  * and the agent read and reply to messages through the raft CLI; this adapter holds no Raft credentials.
  *
  * Settings come from the environment: OMC_RAFT_PROFILE (the agent profile slug, required), and the switch OMC_RAFT=1.
+ * Wakes arrive as the sender "raft-bridge", which the sender gate refuses by default: the owner allows it with
+ * OMC_RAFT_ALLOWED_USERS=raft-bridge, otherwise no wake reaches a pane.
  * The wake protocol and the bridge invocation follow plugins/platforms/raft/adapter.py in hermes-agent (MIT).
  */
 

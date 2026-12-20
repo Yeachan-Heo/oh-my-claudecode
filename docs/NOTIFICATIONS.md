@@ -29,7 +29,8 @@ Behaviour:
 - Inbound messages are polled every 4 seconds with `buzz messages get`. Messages from the identity itself are ignored.
 - In channels, only messages that p-tag the identity are delivered, plus replies to messages OMC posted. Direct
   messages are always delivered.
-- A message is delivered once, by event id. Only messages newer than the adapter's start are delivered.
+- A message is delivered once, by event id. The adapter asks the CLI for messages since its start (`--since`) and does not
+  filter them again, so a CLI that ignores `--since` also returns older messages.
 - `OMC_BUZZ_ALLOWED_USERS` holds hex pubkeys only. An npub entry never matches a sender.
 - The private key never appears in command arguments or logs.
 

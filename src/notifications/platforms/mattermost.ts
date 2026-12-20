@@ -16,6 +16,12 @@ const RECONNECT_BASE_MS = 2000;
 const RECONNECT_MAX_MS = 60000;
 /** A rejected token ends the connection loop: retrying cannot succeed. */
 const STOP_STATUSES = new Set([401]);
+/** Mattermost refuses a post above its MaxPostSize (16383 characters by default); longer text is posted in parts. */
+export const MATTERMOST_MAX_POST_CHARS = 16000;
+/** A connection with no frame for this long is closed and reopened: a half-open socket never reports its end. */
+const MATTERMOST_IDLE_MS = 90_000;
+/** The identity lookup gives up after this long, so a stalled request cannot hold the loop. */
+const USERS_ME_TIMEOUT_MS = 15_000;
 
 export interface MattermostSettings {
   serverUrl: string;
@@ -56,6 +62,8 @@ export interface MattermostInboundOptions {
   webSocketImpl?: MattermostSocketConstructor;
   /** Waits between reconnects; injected by tests. */
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  /** Silence after which a connection is closed; injected by tests. */
+  idleMs?: number;
 }
 
 function errorMessage(error: unknown): string {
@@ -97,6 +105,16 @@ function authHeaders(token: string): Record<string, string> {
 }
 
 /** Publish the payload as one post to the notification channel. */
+/** Split text into parts of at most MATTERMOST_MAX_POST_CHARS characters, never inside a code point. */
+function splitForMattermost(text: string): string[] {
+  const characters = Array.from(text);
+  const parts: string[] = [];
+  for (let i = 0; i < characters.length; i += MATTERMOST_MAX_POST_CHARS) {
+    parts.push(characters.slice(i, i + MATTERMOST_MAX_POST_CHARS).join(""));
+  }
+  return parts.length > 0 ? parts : [""];
+}
+
 export async function sendMattermost(
   payload: NotificationPayload,
   env: NodeJS.ProcessEnv = process.env,
@@ -115,13 +133,15 @@ export async function sendMattermost(
     return { platform: "mattermost", success: false, error: "OMC_MATTERMOST_CHANNEL is not set" };
   }
   try {
-    const response = await fetchImpl(`${settings.serverUrl}/api/v4/posts`, {
-      method: "POST",
-      headers: { ...authHeaders(settings.token), "Content-Type": "application/json" },
-      body: JSON.stringify({ channel_id: settings.channelId, message: payload.message }),
-    });
-    if (!response.ok) {
-      return { platform: "mattermost", success: false, error: `mattermost post failed: HTTP ${response.status}` };
+    for (const message of splitForMattermost(payload.message)) {
+      const response = await fetchImpl(`${settings.serverUrl}/api/v4/posts`, {
+        method: "POST",
+        headers: { ...authHeaders(settings.token), "Content-Type": "application/json" },
+        body: JSON.stringify({ channel_id: settings.channelId, message }),
+      });
+      if (!response.ok) {
+        return { platform: "mattermost", success: false, error: `mattermost post failed: HTTP ${response.status}` };
+      }
     }
   } catch (error) {
     return { platform: "mattermost", success: false, error: `mattermost post failed: ${errorMessage(error)}` };
@@ -226,7 +246,7 @@ async function runSession(
   try {
     const response = await fetchImpl(`${settings.serverUrl}/api/v4/users/me`, {
       headers: authHeaders(settings.token),
-      signal,
+      signal: AbortSignal.timeout(USERS_ME_TIMEOUT_MS),
     });
     if (STOP_STATUSES.has(response.status)) {
       log(`ERROR: Mattermost authentication failed: HTTP ${response.status}`);
@@ -256,9 +276,18 @@ async function runSession(
     const ws = new socketImpl(websocketUrl(settings.serverUrl));
     let connected = false;
     let settled = false;
+    let idle: ReturnType<typeof setTimeout> | undefined;
+    const armIdle = (): void => {
+      clearTimeout(idle);
+      idle = setTimeout(() => {
+        log("WARN: Mattermost WebSocket silent too long; reconnecting");
+        ws.close();
+      }, options.idleMs ?? MATTERMOST_IDLE_MS);
+    };
     const finish = (outcome: SessionOutcome): void => {
       if (settled) return;
       settled = true;
+      clearTimeout(idle);
       signal.removeEventListener("abort", onAbort);
       resolve(outcome);
     };
@@ -268,10 +297,13 @@ async function runSession(
     };
     signal.addEventListener("abort", onAbort, { once: true });
 
+    armIdle();
     ws.addEventListener("open", () => {
+      armIdle();
       ws.send(JSON.stringify({ seq: 1, action: "authentication_challenge", data: { token: settings.token } }));
     });
     ws.addEventListener("message", (event) => {
+      armIdle();
       let frame: unknown;
       try {
         frame = JSON.parse(String(event.data));

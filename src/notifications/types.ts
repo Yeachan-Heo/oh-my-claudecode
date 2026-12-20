@@ -21,7 +21,6 @@ export type NotificationEvent =
   | "human-ask"
   | "cron-output";
 
-/** Supported notification platforms */
 /** Notification platform id: a built-in platform or an adapter registered under platforms/ */
 export type NotificationPlatform = string;
 

@@ -150,7 +150,8 @@ function handleFrame(
   const senderId = typeof robot.senderStaffId === "string" ? robot.senderStaffId : "";
   const conversationId = typeof robot.conversationId === "string" ? robot.conversationId : "";
   if (typeof text === "string" && text !== "" && senderId !== "" && conversationId !== "") {
-    if (typeof robot.sessionWebhook === "string" && typeof robot.sessionWebhookExpiredTime === "number") {
+    // Only a one-to-one conversation becomes the reply target ("1" is a single chat): a group's webhook would post to all members.
+    if (robot.conversationType === "1" && typeof robot.sessionWebhook === "string" && typeof robot.sessionWebhookExpiredTime === "number") {
       setReplyTarget({ url: robot.sessionWebhook, expiresAt: robot.sessionWebhookExpiredTime }, senderId);
     }
     onMessage({
@@ -173,11 +174,13 @@ function runSocket(
   onMessage: InboundHandler,
   setReplyTarget: (target: ReplyTarget, senderId: string) => void,
   log: (message: string) => void,
+  onOpen: () => void,
 ): Promise<void> {
   return new Promise((resolve) => {
     const socket = new webSocketImpl(url);
     const onAbort = () => socket.close();
     signal.addEventListener("abort", onAbort, { once: true });
+    socket.addEventListener("open", () => onOpen());
     socket.addEventListener("message", (event) => {
       handleFrame(socket, String(event.data), onMessage, setReplyTarget, log);
     });
@@ -233,6 +236,10 @@ export function createDingtalkAdapter(options: DingtalkAdapterOptions = {}): Pla
       const settings = dingtalkSettings(env());
       if (!settings) return;
       // Loaded here, not at the top: inbound.ts imports the registry, which imports this module.
+      if (typeof webSocketImpl() !== "function") {
+        log("ERROR: DingTalk inbound needs a WebSocket global (Node 22 or later); inbound is not started");
+        return;
+      }
       const { senderAllowed } = await import("./inbound.js");
       // Only an allowed sender's conversation becomes the reply target, so notifications never reach a stranger.
       const setTarget = (target: ReplyTarget, senderId: string) => {
@@ -242,7 +249,12 @@ export function createDingtalkAdapter(options: DingtalkAdapterOptions = {}): Pla
       while (!signal.aborted) {
         try {
           const url = await openStreamUrl(settings, fetchImpl());
-          await runSocket(url, signal, webSocketImpl(), onMessage, setTarget, log);
+          const connection = { opened: false };
+          await runSocket(url, signal, webSocketImpl(), onMessage, setTarget, log, () => {
+            connection.opened = true;
+          });
+          // A connection that opened was healthy: the next pause starts from the shortest again.
+          if (connection.opened) failures = 0;
         } catch (error) {
           if (signal.aborted) return;
           log(`WARN: DingTalk stream connect failed: ${String(error)}`);

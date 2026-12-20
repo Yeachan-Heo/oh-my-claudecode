@@ -203,31 +203,38 @@ function directRoomIds(accountData: SyncBody["account_data"]): Set<string> | und
 
 /**
  * The direct-message rooms, read once at start: an incremental sync carries account data only when it changed, so a
- * restart that resumes from a stored position would otherwise miss them. A failed read leaves the set empty and logs it.
+ * restart that resumes from a stored position would otherwise miss them. A 404 means no direct rooms; any other failure
+ * returns undefined and is logged, so the caller reads it again.
  */
 async function readDirectRooms(
   get: (path: string) => Promise<Response>,
   userId: string,
   log: (message: string) => void,
-): Promise<Set<string>> {
+): Promise<Set<string> | undefined> {
   try {
     const response = await get(`/user/${encodeURIComponent(userId)}/account_data/m.direct`);
     if (response.status === 404) return new Set();
     if (!response.ok) {
       log(`WARN: matrix m.direct returned HTTP ${response.status}`);
-      return new Set();
+      return undefined;
     }
     return directRoomIds({ events: [{ type: "m.direct", content: await readJson(response) }] }) ?? new Set();
   } catch (error) {
     log(`WARN: matrix m.direct request failed: ${String(error)}`);
-    return new Set();
+    return undefined;
   }
+}
+
+/** True when the body names the user id as a whole token: not as the start of a longer id or of a longer domain. */
+function bodyNamesId(body: string, selfId: string): boolean {
+  const escaped = selfId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`${escaped}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_-]|:[A-Za-z0-9])`).test(body);
 }
 
 function mentions(body: string, content: MatrixContent, selfId: string): boolean {
   const userIds = content["m.mentions"]?.user_ids;
   if (Array.isArray(userIds) && userIds.includes(selfId)) return true;
-  return body.includes(selfId);
+  return bodyNamesId(body, selfId);
 }
 
 /** One sync event as an inbound message, or undefined when the event is not a decision or a message to take. */
@@ -329,8 +336,14 @@ export async function runMatrixInbound(options: MatrixInboundOptions): Promise<v
         await pause();
         continue;
       }
+      // The identity is kept only once m.direct has been read: a failed read is retried with the next whoami.
+      const direct = await readDirectRooms(get, userId, log);
+      if (direct === undefined) {
+        await pause();
+        continue;
+      }
       selfId = userId;
-      directRooms = await readDirectRooms(get, userId, log);
+      directRooms = direct;
       continue;
     }
     const sync = (body ?? {}) as SyncBody;

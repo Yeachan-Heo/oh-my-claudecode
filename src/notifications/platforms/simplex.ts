@@ -303,10 +303,12 @@ function awaitReply(socket: WebSocket, corrId: string): Promise<void> {
     const onMessage = (event: MessageEvent): void => {
       const frame = parseFrame(String(event.data));
       if (frame.corrId !== corrId) return;
-      const type = record(frame.resp).type;
+      // Read the same way as handleFrame: inside resp when there is one, otherwise the frame itself.
+      const resp = typeof frame.resp === "object" && frame.resp !== null ? record(frame.resp) : frame;
+      const type = resp.type;
       if (type === "chatCmdError" || type === "chatError") {
         finish(new Error(`the SimpleX daemon refused the message (${type})`));
-      } else if (type === "newChatItems") {
+      } else if (type === "newChatItems" || type === "newChatItem") {
         finish();
       }
     };
