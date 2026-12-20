@@ -29,6 +29,7 @@ import { wikiToolsFor } from '../tools/wiki-tools.js';
 import { wikiGraphTools } from '../tools/wiki-graph-tools.js';
 import { memoryGuardTools } from '../tools/memory-guard-tools.js';
 import { memoryUtilityTools } from '../tools/memory-utility-tools.js';
+import { externalMemoryToolsFor } from '../tools/external-memory-tools.js';
 import { skillsTools } from '../tools/skills-tools.js';
 import { taskListTool } from '../tools/task-list-tools.js';
 import { agentResultTool } from '../tools/agent-result-tools.js';
@@ -40,6 +41,7 @@ import { filterDisabledTools, tagCategory } from './disable-tools.js';
 import { buildOptInTools, type OptInEnv } from '../tools/opt-in-tools.js';
 import { z } from 'zod';
 import { zodToJsonSchema } from '../tools/zod-json-schema.js';
+import type { ToolMeta } from '../tools/types.js';
 
 /** Minimal tool definition shape shared across all tool families. */
 export interface ToolDef {
@@ -57,6 +59,7 @@ export interface ToolDef {
     idempotentHint?: boolean;
     openWorldHint?: boolean;
   };
+  _meta?: ToolMeta;
   schema: z.ZodRawShape | z.ZodObject<z.ZodRawShape>;
   handler: (
     args: unknown,
@@ -83,6 +86,8 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     ...(env.OMC_MEMORY_UTILITY === '1'
       ? tagCategory(memoryUtilityTools as unknown as ToolDef[], TOOL_CATEGORIES.MEMORY)
       : []),
+    // Opt-in: the external memory tools exist only when OMC_MEMORY_EXTERNAL_CONFIG names a valid configuration.
+    ...tagCategory(externalMemoryToolsFor(env) as unknown as ToolDef[], TOOL_CATEGORIES.MEMORY),
     ...tagCategory(traceTools as unknown as ToolDef[], TOOL_CATEGORIES.TRACE),
     // Opt-out: agents.sharedMemory.enabled=false in the OMC config leaves the shared_memory_* tools out when the server starts.
     ...(isSharedMemoryEnabled()
@@ -133,6 +138,7 @@ export interface ListToolsEntry {
   description: string;
   inputSchema: { type: 'object'; properties: Record<string, unknown>; required: string[] };
   annotations?: ToolDef['annotations'];
+  _meta?: ToolMeta;
 }
 
 /**
@@ -146,6 +152,7 @@ export function buildListToolsResponse(envValue?: string, tools: ToolDef[] = all
       description: tool.describe?.() ?? tool.description,
       inputSchema: zodToJsonSchema(tool.schema),
       ...(tool.annotations ? { annotations: tool.annotations } : {}),
+      ...(tool._meta ? { _meta: tool._meta } : {}),
     })),
   };
 }
