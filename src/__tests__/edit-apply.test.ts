@@ -3,6 +3,7 @@ import {
   applyOps,
   compileFind,
   joinLines,
+  moveDestination,
   parseFind,
   parseHashline,
   parseInput,
@@ -169,6 +170,11 @@ describe('hashline operations', () => {
     expect(errorCode(() => parseHashline(['MV a.txt', 'MV b.txt']))).toBe('parse');
   });
 
+  it('trims and unquotes the destination of MV through moveDestination', () => {
+    expect(moveDestination('  "a b.txt"  ')).toBe('a b.txt');
+    expect(moveDestination('plain.txt')).toBe('plain.txt');
+  });
+
   it('refuses an empty PUT, an unknown line and a body row outside a PUT with parse', () => {
     expect(errorCode(() => hashlineOps('1\n', ['PUT 1.=1:']))).toBe('parse');
     expect(errorCode(() => hashlineOps('1\n', ['FOO']))).toBe('parse');
@@ -298,6 +304,7 @@ describe('find operations', () => {
 
   it('refuses malformed find sections with parse', () => {
     const cases = [
+      [],
       ['@@:open', '@@:find', 'x', '@@:rep', 'y'],
       ['@@:open ', '@@:find', 'x', '@@:rep', 'y'],
       ['@@:open a', 'text'],
@@ -320,6 +327,17 @@ describe('find operations', () => {
     expect(
       errorCode(() => findEdit('a\nX\nb\n', '@@:open a\n@@:find\na\n…\nb\n@@:rep\nx\n…\n…')),
     ).toBe('parse');
+    expect(errorCode(() => findEdit('a\nb\n', '@@:open a\n@@:find\na\n…\n@@:rep\nx'))).toBe('parse');
+  });
+
+  it('reuses an ellipsis capture in the body of @@:after', () => {
+    expect(findEdit('X\na\nY\nb\n', '@@:open a\n@@:find\na\n…\nb\n@@:after\na\n…\nc')).toBe(
+      'X\na\nY\nb\na\nY\nc\n',
+    );
+  });
+
+  it('keeps a [ row without a # as find text', () => {
+    expect(findEdit('a\n[b]\nc\n', '@@:open a\n@@:find\n[b]\n@@:rep\nz')).toBe('a\nz\nc\n');
   });
 
   it('ends a find section at a hashline header, and keeps an escaped header row as text', () => {
