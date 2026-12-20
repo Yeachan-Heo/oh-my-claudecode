@@ -1457,7 +1457,7 @@ stopomc
 
 ## Shell Sessions (`omc term`)
 
-Named Claude Code sessions from your shell. `omc term run -- <text>` sends the text with `claude -p` and prints the answer. The first run for a `--name` starts a session in the current directory; later runs resume it in that directory. If that directory no longer exists, the run stops with an error: remove the name's entry from `sessions.json` in the `term` folder of the OMC state directory to start a new conversation. `--include-history` also sends the recent shell commands, which go to the model provider.
+Named Claude Code sessions from your shell. `omc term run -- <text>` sends the text with `claude -p` and prints the answer. The first run for a `--name` starts a session in the current directory; later runs resume it in that directory. If that directory no longer exists, the run stops with an error: remove the name's entry from `sessions.json` in the `term` folder of the OMC state directory to start a new conversation. `--include-history` also sends the recent shell commands, which go to the model provider. It reads the active shell's history file (`$HISTFILE` when set, otherwise `~/.bash_history`, `~/.zsh_history`, or fish's `fish_history`); bash and zsh history that is still only in shell memory is not visible until flushed, and the generated `omc term init` code exports `HISTFILE` and runs `history -a` (bash) or `fc -W` (zsh) before sending.
 
 ```bash
 eval "$(omc term init bash --name rev)"   # defines @omc and @o, exports OMC_TERM_SESSION

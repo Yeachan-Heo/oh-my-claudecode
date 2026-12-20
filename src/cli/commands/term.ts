@@ -85,20 +85,31 @@ function readSessions(file: string): Record<string, SessionEntry> {
 
 /** The last lines of the shell history, without the zsh extended-history prefix. */
 function shellHistory(): string {
-  const candidates: string[] = [];
-  if (process.env.HISTFILE) candidates.push(process.env.HISTFILE);
   const home = homedir();
   const shell = basename(process.env.SHELL ?? '');
-  if (shell === 'zsh') {
-    candidates.push(join(home, '.zsh_history'), join(home, '.bash_history'));
-  } else {
-    candidates.push(join(home, '.bash_history'), join(home, '.zsh_history'));
-  }
+  const fishHistory = join(
+    process.env.XDG_DATA_HOME || join(home, '.local', 'share'),
+    'fish',
+    'fish_history',
+  );
+  const candidates: string[] = [];
+  if (process.env.HISTFILE) candidates.push(process.env.HISTFILE);
+  if (shell === 'zsh') candidates.push(join(home, '.zsh_history'));
+  else if (shell === 'bash') candidates.push(join(home, '.bash_history'));
+  else if (shell === 'fish') candidates.push(fishHistory);
+  else candidates.push(join(home, '.bash_history'), join(home, '.zsh_history'), fishHistory);
   const file = candidates.find((candidate) => existsSync(candidate));
   if (!file) return '';
-  return readFileSync(file, 'utf8')
-    .split('\n')
-    .map((line) => line.replace(/^: \d+:\d+;/, '').trim())
+  const raw = readFileSync(file, 'utf8');
+  const isFish = basename(file) === 'fish_history';
+  const lines = isFish
+    ? raw
+        .split('\n')
+        .filter((line) => line.startsWith('- cmd: '))
+        .map((line) => line.slice('- cmd: '.length).replace(/\\n/g, '\n'))
+    : raw.split('\n').map((line) => line.replace(/^: \d+:\d+;/, ''));
+  return lines
+    .map((line) => line.trim())
     .filter((line) => line.length > 0)
     .slice(-HISTORY_LINES)
     .join('\n');
@@ -265,17 +276,22 @@ const fishQuote = (value: string): string => `'${value.replace(/[\\']/g, '\\$&')
 
 // The unknown-command handlers return 127 when omc itself is not on PATH (for example after a directory change that
 // removes it). Without that guard, running `omc` would fall back into the same handler and recurse.
-function posixInit(name: string, seg: string, handler: string | null): string {
+function posixInit(shell: 'bash' | 'zsh', name: string, seg: string, handler: string | null): string {
+  const historyFile = shell === 'bash' ? '$HOME/.bash_history' : '$HOME/.zsh_history';
+  const flushHistory = shell === 'bash' ? 'history -a 2>/dev/null || true' : 'fc -W 2>/dev/null || true';
   const lines = [
     `export OMC_TERM_SESSION=${posixQuote(name)}`,
+    `export HISTFILE="\${HISTFILE:-${historyFile}}"`,
     `omc_term_seg() { cat ${posixQuote(seg)} 2>/dev/null; }`,
-    '@omc() { omc term run -- "$*"; }',
+    `omc_term_flush_history() { ${flushHistory}; }`,
+    '@omc() { omc_term_flush_history; omc term run -- "$*"; }',
     '@o() { @omc "$@"; }',
   ];
   if (handler) {
     lines.push(
       `${handler}() {`,
       '  command -v omc >/dev/null 2>&1 || { echo "$1: command not found" >&2; return 127; }',
+      '  omc_term_flush_history',
       `  echo ${posixQuote(NOTICE)} >&2`,
       '  omc term run -- "$*"',
       '}',
@@ -311,9 +327,9 @@ export function termInitScript(shell: TermShell, options: { name: string; defaul
   const seg = join(termDir(), `${options.name}.seg`);
   switch (shell) {
     case 'bash':
-      return posixInit(options.name, seg, options.default ? 'command_not_found_handle' : null);
+      return posixInit('bash', options.name, seg, options.default ? 'command_not_found_handle' : null);
     case 'zsh':
-      return posixInit(options.name, seg, options.default ? 'command_not_found_handler' : null);
+      return posixInit('zsh', options.name, seg, options.default ? 'command_not_found_handler' : null);
     case 'fish':
       return fishInit(options.name, seg, options.default);
   }

@@ -223,6 +223,22 @@ describe.skipIf(process.platform === 'win32')('omc term run', () => {
     expect(existsSync(join(root, 'state', 'term', 'err.seg'))).toBe(false);
   });
 
+  it.each([
+    ['empty object', '{}'],
+    ['non-string result', JSON.stringify({ result: 1 })],
+    ['non-boolean is_error', JSON.stringify({ result: 'ok', is_error: 'yes' })],
+    ['malformed usage', JSON.stringify({ result: 'ok', usage: { input_tokens: 'many' } })],
+    ['malformed cost', JSON.stringify({ result: 'ok', total_cost_usd: 'free' })],
+  ])('exits 1 without printing or recording for schema-invalid output (%s)', async (_label, output) => {
+    vi.stubEnv('TERM_TEST_CLAUDE_OUTPUT', output);
+    await omc('run', '--name', 'bad', '--', 'x');
+    expect(process.exitCode).toBe(1);
+    expect(stdout).toBe('');
+    expect(stderr).toContain('claude did not answer with a JSON object that has a result');
+    expect(existsSync(join(root, 'state', 'term', 'sessions.json'))).toBe(false);
+    expect(existsSync(join(root, 'state', 'term', 'bad.seg'))).toBe(false);
+  });
+
   it('decodes a UTF-8 answer split across stdout chunks', async () => {
     vi.stubEnv('TERM_TEST_CLAUDE_SPLIT_UTF8', '1');
     await omc('run', '--name', 'utf8', '--', 'x');
@@ -243,6 +259,24 @@ describe.skipIf(process.platform === 'win32')('omc term run', () => {
     const prompt = calls()[0].argv.at(-1) ?? '';
     expect(prompt).toContain(expected);
     expect(prompt).not.toContain(other);
+  });
+
+  it('reads fish history when the active shell is fish', async () => {
+    vi.stubEnv('HISTFILE', '');
+    vi.stubEnv('HOME', root);
+    vi.stubEnv('SHELL', '/usr/bin/fish');
+    vi.stubEnv('XDG_DATA_HOME', '');
+    mkdirSync(join(root, '.local', 'share', 'fish'), { recursive: true });
+    writeFileSync(
+      join(root, '.local', 'share', 'fish', 'fish_history'),
+      '- cmd: echo from-fish\n  when: 123\n- cmd: echo multi\\nline\n  when: 124\n',
+    );
+    writeFileSync(join(root, '.bash_history'), 'echo from-bash\n');
+    await omc('run', '--name', 'fish', '--include-history', '--', 'why?');
+    const prompt = calls()[0].argv.at(-1) ?? '';
+    expect(prompt).toContain('echo from-fish');
+    expect(prompt).toContain('echo multi');
+    expect(prompt).not.toContain('echo from-bash');
   });
 
   it('records the directory of the first run and resumes the session in that directory', async () => {
@@ -355,6 +389,15 @@ describe('omc term init', () => {
     expect(script).toContain('@o');
   });
 
+  it.each([
+    ['bash', 'history -a'],
+    ['zsh', 'fc -W'],
+  ] as const)('%s init exports HISTFILE and flushes history before sending', (shell, flush) => {
+    const script = termInitScript(shell, { name: 'rev', default: true });
+    expect(script).toContain('export HISTFILE=');
+    expect(script).toContain(flush);
+  });
+
   it.skipIf(!hasShell('bash'))('bash --default parses with bash -n', () => {
     checkSyntax('bash', termInitScript('bash', { name: 'rev', default: true }));
   });
@@ -382,7 +425,7 @@ describe('omc term init', () => {
       const answered = spawnSync(shellPath, ['-c', script], {
         encoding: 'utf8',
         timeout: 15_000,
-        env: { ...process.env, PATH: `${bin}:/usr/bin:/bin` },
+        env: { ...process.env, PATH: `${bin}:/usr/bin:/bin`, HOME: root },
       });
       expect(answered.stdout).toContain('omc term run -- missing-cmd-x arg');
 
@@ -391,7 +434,7 @@ describe('omc term init', () => {
       const missing = spawnSync(shellPath, ['-c', script], {
         encoding: 'utf8',
         timeout: 15_000,
-        env: { ...process.env, PATH: absent },
+        env: { ...process.env, PATH: absent, HOME: root },
       });
       expect(missing.status).toBe(127);
       expect(missing.stderr).toContain('missing-cmd-x: command not found');
