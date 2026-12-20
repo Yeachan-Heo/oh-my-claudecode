@@ -216,6 +216,44 @@ describe('doc-sync scan', () => {
     expect(readme?.stale).toContainEqual({ kind: 'version', old: '1.2.3', new: '1.2.4' });
   });
 
+  it('reads the Cargo package version even when a dependency table declares a version first', () => {
+    const cwd = tempDir();
+    git(cwd, ['init', '-q', '-b', 'main']);
+    write(cwd, 'README.md', '# Demo\n\nCurrent version v1.2.3.\n');
+    write(
+      cwd,
+      'Cargo.toml',
+      '[dependencies.serde]\nversion = "1.0"\n\n[package]\nname = "demo"\nversion = "1.2.3"\n',
+    );
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'base']);
+    git(cwd, ['checkout', '-q', '-b', 'feature']);
+    write(
+      cwd,
+      'Cargo.toml',
+      '[dependencies.serde]\nversion = "1.0"\n\n[package]\nname = "demo"\nversion = "1.2.4"\n',
+    );
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'bump']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.stale).toContainEqual({ kind: 'version', old: '1.2.3', new: '1.2.4' });
+  });
+
+  it('resolves relative Markdown links from each document before matching renamed paths', () => {
+    const cwd = makeRepo();
+    write(cwd, 'README.md', '# Demo\n\nSee [source](./src/old.ts).\n');
+    write(cwd, 'docs/usage.md', '# Usage\n\nSee [source](../src/old.ts).\n');
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'relative links']);
+
+    const result = scan(cwd);
+    const readme = result.docs.find((d) => d.path === 'README.md');
+    const usage = result.docs.find((d) => d.path === 'docs/usage.md');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+    expect(usage?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
   it('adds a warning when the diff against the base is empty, because the base is HEAD', () => {
     const cwd = makeRepo();
     git(cwd, ['checkout', '-q', 'main']);

@@ -18,7 +18,7 @@
  */
 
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -168,52 +168,72 @@ async function resolveStatePath(repo, tag) {
   return matches[0];
 }
 
-async function writeState(repo, tag, state) {
-  const path = await statePath(repo, tag);
+const LOCK_RETRY_MS = 25;
+const LOCK_ORPHAN_MS = 30_000;
+const LOCK_WAIT_MAX_MS = 30 * 60_000;
+
+function pidIsAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code !== 'ESRCH';
+  }
+}
+
+/** Serializes read-modify-write state changes for one watch across concurrent sweep and triage processes. */
+async function withWatchLock(filePath, callback) {
+  const lockDir = `${filePath}.lock`;
+  const ownerFile = join(lockDir, 'owner.json');
+  mkdirSync(dirname(lockDir), { recursive: true });
+  const waitStarted = Date.now();
+  while (true) {
+    try {
+      mkdirSync(lockDir);
+      break;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      let owner = null;
+      try {
+        owner = JSON.parse(readFileSync(ownerFile, 'utf8'));
+      } catch {}
+      const ownerGone = owner !== null && Number.isSafeInteger(owner?.pid) && owner.pid > 0 && !pidIsAlive(owner.pid);
+      let ownerMissingTooLong = false;
+      if (owner === null) {
+        try {
+          ownerMissingTooLong = Date.now() - statSync(lockDir).mtimeMs > LOCK_ORPHAN_MS;
+        } catch {}
+      }
+      if (ownerGone || ownerMissingTooLong) {
+        try {
+          rmSync(lockDir, { recursive: true, force: true });
+          continue;
+        } catch {}
+      }
+      if (Date.now() - waitStarted > LOCK_WAIT_MAX_MS) {
+        throw new Error(`timed out waiting for release-watch lock: ${lockDir}`);
+      }
+      await new Promise((resolveWait) => setTimeout(resolveWait, LOCK_RETRY_MS));
+    }
+  }
+  try {
+    try {
+      writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }));
+    } catch {}
+    return await callback();
+  } finally {
+    rmSync(lockDir, { recursive: true, force: true });
+  }
+}
+
+async function writeStateAt(path, state) {
   mkdirSync(dirname(path), { recursive: true });
   const temporary = `${path}.${process.pid}.tmp`;
   writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`);
   renameSync(temporary, path);
 }
 
-async function start(options) {
-  if (existsSync(await statePath(options.repo, options.tag))) {
-    throw new Error(`release watch for ${options.tag} on ${options.repo} already exists; sweep it instead of starting again`);
-  }
-  const commit = await resolveTagCommit(options.repo, options.tag);
-  const now = Date.now();
-  const nextCheckAt = iso(now + UNSETTLED_DELAY_S * 1000);
-  const state = {
-    schema_version: SCHEMA_VERSION,
-    repo: options.repo,
-    tag: options.tag,
-    version: options.version,
-    commit,
-    package: options.packageName,
-    window_hours: options.windowHours,
-    probes: options.probes,
-    started_at: iso(now),
-    next_check_at: nextCheckAt,
-    last_delay_seconds: UNSETTLED_DELAY_S,
-    missed_checks: 0,
-    unsettled: false,
-    done: false,
-    history: [],
-    triaged_issues: [],
-  };
-  await writeState(options.repo, options.tag, state);
-  return {
-    tag: options.tag,
-    repo: options.repo,
-    commit,
-    started_at: state.started_at,
-    window_open_until: iso(now + options.windowHours * HOUR_S * 1000),
-    next_check_at: nextCheckAt,
-  };
-}
-
-async function readState(repo, tag) {
-  const path = await resolveStatePath(repo, tag);
+async function readStateAt(path, tag) {
   if (!existsSync(path)) throw new Error(`no release watch for ${tag} here; run start first`);
   let state;
   try {
@@ -225,6 +245,45 @@ async function readState(repo, tag) {
     throw new Error(`${path} has an unknown schema version`);
   }
   return state;
+}
+
+async function start(options) {
+  const path = await statePath(options.repo, options.tag);
+  return withWatchLock(path, async () => {
+    if (existsSync(path)) {
+      throw new Error(`release watch for ${options.tag} on ${options.repo} already exists; sweep it instead of starting again`);
+    }
+    const commit = await resolveTagCommit(options.repo, options.tag);
+    const now = Date.now();
+    const nextCheckAt = iso(now + UNSETTLED_DELAY_S * 1000);
+    const state = {
+      schema_version: SCHEMA_VERSION,
+      repo: options.repo,
+      tag: options.tag,
+      version: options.version,
+      commit,
+      package: options.packageName,
+      window_hours: options.windowHours,
+      probes: options.probes,
+      started_at: iso(now),
+      next_check_at: nextCheckAt,
+      last_delay_seconds: UNSETTLED_DELAY_S,
+      missed_checks: 0,
+      unsettled: false,
+      done: false,
+      history: [],
+      triaged_issues: [],
+    };
+    await writeStateAt(path, state);
+    return {
+      tag: options.tag,
+      repo: options.repo,
+      commit,
+      started_at: state.started_at,
+      window_open_until: iso(now + options.windowHours * HOUR_S * 1000),
+      next_check_at: nextCheckAt,
+    };
+  });
 }
 
 function parseSweep(args) {
@@ -460,53 +519,59 @@ function countMissed(state, nowMs) {
  * the count is cleared, so a finished window can be done. Without it the count is kept and the window stays open.
  */
 async function sweep({ repo, tag, acknowledgeGaps }) {
-  const state = await readState(repo, tag);
-  const startedMs = Date.parse(state.started_at);
-  const windowEndMs = startedMs + state.window_hours * HOUR_S * 1000;
-  const sweepStartedMs = Date.now();
-  const gaps = state.missed_checks + countMissed(state, sweepStartedMs);
-  const acknowledged = acknowledgeGaps ? gaps : 0;
-  const missedChecks = acknowledgeGaps ? 0 : gaps;
-  const surfaces = await probeSurfaces(state);
-  const completedMs = Date.now();
-  const unsettled = surfaces.some((item) => item.status === 'fail' || item.status === 'pending');
-  const clean = surfaces.every((item) => item.status === 'ok');
-  const done = completedMs >= windowEndMs && clean && missedChecks === 0;
-  const delaySeconds = done ? 0 : nextDelay((completedMs - startedMs) / 1000, { unsettled });
-  const nextCheckAt = done ? null : iso(completedMs + delaySeconds * 1000);
-  const statuses = Object.fromEntries(surfaces.map((item) => [item.name, item.status]));
-  await writeState(state.repo, state.tag, {
-    ...state,
-    next_check_at: nextCheckAt,
-    last_delay_seconds: done ? state.last_delay_seconds : delaySeconds,
-    missed_checks: missedChecks,
-    unsettled,
-    done,
-    history: [
-      ...state.history,
-      { at: iso(completedMs), statuses, ...(acknowledged > 0 ? { acknowledged_gaps: acknowledged } : {}) },
-    ].slice(-HISTORY_LIMIT),
+  const path = await resolveStatePath(repo, tag);
+  return withWatchLock(path, async () => {
+    const state = await readStateAt(path, tag);
+    const startedMs = Date.parse(state.started_at);
+    const windowEndMs = startedMs + state.window_hours * HOUR_S * 1000;
+    const sweepStartedMs = Date.now();
+    const gaps = state.missed_checks + countMissed(state, sweepStartedMs);
+    const acknowledged = acknowledgeGaps ? gaps : 0;
+    const missedChecks = acknowledgeGaps ? 0 : gaps;
+    const surfaces = await probeSurfaces(state);
+    const completedMs = Date.now();
+    const unsettled = surfaces.some((item) => item.status === 'fail' || item.status === 'pending');
+    const clean = surfaces.every((item) => item.status === 'ok');
+    const done = completedMs >= windowEndMs && clean && missedChecks === 0;
+    const delaySeconds = done ? 0 : nextDelay((completedMs - startedMs) / 1000, { unsettled });
+    const nextCheckAt = done ? null : iso(completedMs + delaySeconds * 1000);
+    const statuses = Object.fromEntries(surfaces.map((item) => [item.name, item.status]));
+    await writeStateAt(path, {
+      ...state,
+      next_check_at: nextCheckAt,
+      last_delay_seconds: done ? state.last_delay_seconds : delaySeconds,
+      missed_checks: missedChecks,
+      unsettled,
+      done,
+      history: [
+        ...state.history,
+        { at: iso(completedMs), statuses, ...(acknowledged > 0 ? { acknowledged_gaps: acknowledged } : {}) },
+      ].slice(-HISTORY_LIMIT),
+    });
+    return {
+      tag,
+      repo: state.repo,
+      swept_at: iso(completedMs),
+      surfaces,
+      coverage_gaps: surfaces.filter((item) => item.status === 'unavailable').map((item) => item.name),
+      next_delay_seconds: delaySeconds,
+      next_check_at: nextCheckAt,
+      window_open_until: iso(windowEndMs),
+      done,
+      missed_checks: missedChecks,
+    };
   });
-  return {
-    tag,
-    repo: state.repo,
-    swept_at: iso(completedMs),
-    surfaces,
-    coverage_gaps: surfaces.filter((item) => item.status === 'unavailable').map((item) => item.name),
-    next_delay_seconds: delaySeconds,
-    next_check_at: nextCheckAt,
-    window_open_until: iso(windowEndMs),
-    done,
-    missed_checks: missedChecks,
-  };
 }
 
 /** Records issues as triaged, so they no longer hold the new-issues surface pending. */
 async function triage({ repo, tag, issues }) {
-  const state = await readState(repo, tag);
-  const triaged = [...new Set([...state.triaged_issues, ...issues])].sort((a, b) => a - b);
-  await writeState(state.repo, state.tag, { ...state, triaged_issues: triaged });
-  return { tag, triaged_issues: triaged };
+  const path = await resolveStatePath(repo, tag);
+  return withWatchLock(path, async () => {
+    const state = await readStateAt(path, tag);
+    const triaged = [...new Set([...state.triaged_issues, ...issues])].sort((a, b) => a - b);
+    await writeStateAt(path, { ...state, triaged_issues: triaged });
+    return { tag, triaged_issues: triaged };
+  });
 }
 
 function writeJson(value) {

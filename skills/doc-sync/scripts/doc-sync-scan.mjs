@@ -5,6 +5,7 @@
 // list, and the path and version staleness checks. Node built-ins only.
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
+import { posix } from 'node:path';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -118,6 +119,27 @@ function diffFacts(base) {
   return { paths, versions };
 }
 
+function readTomlVersion(text, tables) {
+  const versions = new Map();
+  let currentTable = null;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === '' || line.startsWith('#')) continue;
+    const header = line.match(/^\[([^\]]+)\]\s*(?:#.*)?$/);
+    if (header) {
+      currentTable = header[1].trim();
+      continue;
+    }
+    if (currentTable === null || !tables.includes(currentTable) || versions.has(currentTable)) continue;
+    const match = line.match(/^version\s*=\s*(?:"([^"]+)"|'([^']+)')/);
+    if (match) versions.set(currentTable, match[1] ?? match[2]);
+  }
+  for (const table of tables) {
+    if (versions.has(table)) return versions.get(table);
+  }
+  return null;
+}
+
 function readVersion(file, text) {
   if (file === 'package.json') {
     try {
@@ -128,8 +150,9 @@ function readVersion(file, text) {
     }
   }
   if (file === 'VERSION') return text.trim() || null;
-  const match = text.match(/^[ \t]*version\s*=\s*(?:"([^"]+)"|'([^']+)')/m);
-  return match ? (match[1] ?? match[2]) : null;
+  if (file === 'Cargo.toml') return readTomlVersion(text, ['package', 'workspace.package']);
+  if (file === 'pyproject.toml') return readTomlVersion(text, ['project', 'tool.poetry']);
+  return null;
 }
 
 function dirtyDocs() {
@@ -172,12 +195,45 @@ function riskyHeadings(text) {
   return risky;
 }
 
-function staleFindings(text, facts) {
+function markdownLinkTargets(text) {
+  const targets = [];
+  for (const match of text.matchAll(/!?\[[^\]]*\]\(\s*(<[^>]*>|[^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g)) {
+    let target = match[1];
+    if (target.startsWith('<') && target.endsWith('>')) target = target.slice(1, -1);
+    targets.push(target);
+  }
+  return targets;
+}
+
+function normalizeLocalLink(docPath, rawTarget) {
+  let target = rawTarget.trim();
+  if (target === '' || target.startsWith('#') || target.startsWith('//')) return null;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(target)) return null;
+  const suffix = target.search(/[?#]/);
+  if (suffix !== -1) target = target.slice(0, suffix);
+  if (target === '') return null;
+  try {
+    target = decodeURIComponent(target);
+  } catch {
+    return null;
+  }
+  const resolved = target.startsWith('/')
+    ? posix.normalize(target.slice(1))
+    : posix.normalize(posix.join(posix.dirname(docPath), target));
+  return resolved === '' ? null : resolved;
+}
+
+function staleFindings(text, facts, docPath) {
   const stale = [];
+  const linkedPaths = new Set(
+    markdownLinkTargets(text)
+      .map((target) => normalizeLocalLink(docPath, target))
+      .filter((target) => target !== null),
+  );
   for (const { old, new: replacement } of facts.paths) {
     // Only a backticked, quoted, or link-target mention counts; a bare word in prose is not a reference.
     const mention = new RegExp(`(?<=[\`'"(<])${escapeRegExp(old)}(?=[\`'")>#])`);
-    if (mention.test(text)) stale.push({ kind: 'path', old, new: replacement });
+    if (mention.test(text) || linkedPaths.has(old)) stale.push({ kind: 'path', old, new: replacement });
   }
   for (const { old, new: replacement } of facts.versions) {
     const mention = new RegExp(`(?<![\\d.])${escapeRegExp(old)}(?![\\d]|\\.\\d)`);
@@ -209,7 +265,7 @@ function scan(args) {
       path,
       dirty: dirty.has(path),
       risky_sections: riskyHeadings(text),
-      stale: staleFindings(text, facts),
+      stale: staleFindings(text, facts, path),
     };
   });
   const diffStat = git(['diff', '--stat', '-M', base, 'HEAD']);

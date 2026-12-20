@@ -1,6 +1,6 @@
 // Tests of skills/release-watch/scripts/release-watch.mjs. The script runs in a child process whose PATH holds only fake
 // git, gh and npm scripts, so no network and no account is used. nextDelay is a pure function and is imported directly.
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -417,6 +417,37 @@ describe.skipIf(!POSIX)('sweep', () => {
     expect(surfaceOf(out, 'probe-1')).toMatchObject({ status: 'unavailable', evidence: 'timed out or output limit reached' });
     expect(out.coverage_gaps).toEqual(['probe-1']);
     expect(out.done).toBe(false);
+  });
+
+  it('serializes triage with an in-flight sweep so triage updates are not overwritten', async () => {
+    fakeGh({ runs: GREEN_RUNS });
+    const probeStarted = join(work, 'probe-started.txt');
+    const probeScript = `require('node:fs').writeFileSync(${JSON.stringify(probeStarted)}, '1'); setTimeout(() => {}, 1000)`;
+    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200, probes: [[process.execPath, '-e', probeScript]] });
+
+    const sweepProcess = spawn(process.execPath, [SCRIPT, 'sweep', TAG], {
+      cwd: work,
+      env: { PATH: bin, OMC_STATE_DIR: join(work, 'omc-state') },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let sweepStdout = '';
+    let sweepStderr = '';
+    sweepProcess.stdout.on('data', (chunk) => { sweepStdout += chunk; });
+    sweepProcess.stderr.on('data', (chunk) => { sweepStderr += chunk; });
+    const sweepExitPromise = new Promise<number | null>((resolveExit) => sweepProcess.once('close', resolveExit));
+    for (let attempt = 0; attempt < 100 && !existsSync(probeStarted); attempt += 1) {
+      await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+    }
+    expect(existsSync(probeStarted)).toBe(true);
+
+    const triage = runScript(['triage', TAG, '7']);
+    expect(triage.status, triage.stderr).toBe(0);
+    const sweepExit = await sweepExitPromise;
+    expect(sweepExit, sweepStderr).toBe(0);
+    expect(JSON.parse(sweepStdout) as SweepOutput).toMatchObject({ done: true });
+    const stored = JSON.parse(readFileSync(statePathOf(TAG), 'utf8')) as { triaged_issues: number[]; history: unknown[] };
+    expect(stored.triaged_issues).toEqual([7]);
+    expect(stored.history).toHaveLength(1);
   });
 
   it('bases swept_at and the next deadline on probe completion', () => {

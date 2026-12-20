@@ -38,6 +38,14 @@ if ((cmd === 'issue' || cmd === 'pr') && sub === 'view') {
   process.stdout.write(JSON.stringify({ comments: fixture.comments[args[2]] ?? [] }));
   process.exit(0);
 }
+if (cmd === 'repo' && sub === 'view') {
+  if (fixture.repo_error) {
+    process.stderr.write(fixture.repo_error + '\\n');
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify({ nameWithOwner: fixture.repo ?? 'octo/demo' }));
+  process.exit(0);
+}
 process.stderr.write('fake gh: unexpected call ' + JSON.stringify(args) + '\\n');
 process.exit(2);
 `;
@@ -67,6 +75,8 @@ interface Fixture {
   total_count?: number;
   incomplete_results?: boolean;
   comments: Record<string, ReturnType<typeof comment>[]>;
+  repo?: string;
+  repo_error?: string;
 }
 
 const dirs: string[] = [];
@@ -149,6 +159,40 @@ describe('plan-clusters issues-snapshot: complete snapshot', () => {
 
     expect(r.status, r.stderr).toBe(0);
     expect(r.calls.filter((c) => WRITE_VERBS.includes(c[1]))).toEqual([]);
+  });
+});
+
+describe('plan-clusters issues-snapshot: repository discovery', () => {
+  it('discovers the current repository with gh repo view when --repo is omitted', () => {
+    const fixture: Fixture = {
+      repo: 'octo/discovered',
+      items: [issue(1)],
+      comments: { '1': [] },
+    };
+    const r = run([], fixture);
+
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.calls[0]).toEqual(['repo', 'view', '--json', 'nameWithOwner']);
+    expect(searchQueries(r.calls).every((q) => q.startsWith('repo:octo/discovered '))).toBe(true);
+    const dateDirs = readdirSync(join(r.stateRoot, 'plan-clusters', 'octo', 'discovered'));
+    expect(dateDirs).toHaveLength(1);
+    const data = JSON.parse(readFileSync(join(r.stateRoot, 'plan-clusters', 'octo', 'discovered', dateDirs[0], 'issues.json'), 'utf8'));
+    expect(data).toMatchObject({ repo: 'octo/discovered' });
+    expect(data.items.map((item: { number: number }) => item.number)).toEqual([1]);
+  });
+
+  it('exits 1 and writes no snapshot when repository discovery fails', () => {
+    const fixture: Fixture = {
+      repo_error: 'not a git repository',
+      items: [],
+      comments: {},
+    };
+    const r = run([], fixture);
+
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('gh repo view failed');
+    expect(r.calls).toEqual([['repo', 'view', '--json', 'nameWithOwner']]);
+    expect(existsSync(join(r.stateRoot, 'plan-clusters'))).toBe(false);
   });
 });
 
