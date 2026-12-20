@@ -290,6 +290,15 @@ describe('TDD guard, green and red runs recorded by the PostToolUse hooks (order
     expect(PRE_EDIT('src/a.ts').denied, 'no green run: the source file is still allowed').toBe(false);
   });
 
+  it('a progress read retains the mapping until a terminal passing read records green', () => {
+    editTest();
+    START_BACKGROUND_BASH('npx vitest run', 'bg-progress-pass', TDD_ALWAYS);
+    READ_FILE('/tmp/bg-progress-pass.output', 'RUN  v4.1.11\ncollecting tests...', TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'a progress read is not a green result').toBe(false);
+    READ_FILE('/tmp/bg-progress-pass.output', PASS, TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'the terminal passing read records green').toBe(true);
+  });
+
   it('a passing background result read from its output file records green over an earlier red', () => {
     editTest();
     FAIL_BASH('npx vitest run', TDD_ALWAYS);
@@ -420,6 +429,38 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     START_BACKGROUND_BASH('npx vitest run', 'bg-read-fail', STRICT);
     READ_FILE('/tmp/bg-read-fail.output', 'Error: Exit code 1\n FAIL  src/a.test.ts', STRICT);
     expect(preEditSource().denied, 'the failure from the output file records red').toBe(false);
+  });
+
+  it('extracts file.content from a native Read response envelope', () => {
+    editTest();
+    START_BACKGROUND_BASH('npx vitest run', 'bg-native-read', STRICT);
+    runHook('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Read',
+      tool_input: { file_path: '/tmp/bg-native-read.output' },
+      tool_response: {
+        type: 'text',
+        file: {
+          filePath: '/tmp/bg-native-read.output',
+          content: 'Error: Exit code 1\n FAIL  src/a.test.ts',
+          numLines: 2,
+          startLine: 1,
+          totalLines: 2,
+        },
+      },
+    }, STRICT);
+    expect(preEditSource().denied, 'the failure inside the native Read envelope records red').toBe(false);
+  });
+
+  it('keeps the mapping after a non-terminal progress read until the terminal failure is read', () => {
+    editTest();
+    FAIL_BASH('npx vitest run', STRICT);
+    expect(preEditSource().denied, 'red allows the source edit').toBe(false);
+    START_BACKGROUND_BASH('npx vitest run', 'bg-progress-read', STRICT);
+    READ_FILE('/tmp/bg-progress-read.output', 'RUN  v4.1.11\ncollecting tests...', STRICT);
+    expect(preEditSource().denied, 'a progress read records no green and keeps the mapping').toBe(false);
+    READ_FILE('/tmp/bg-progress-read.output', 'Error: Exit code 1\n FAIL  src/a.test.ts', STRICT);
+    expect(preEditSource().denied, 'the eventual terminal failure is still recorded').toBe(false);
   });
 
   it('an unrelated Read does not consume the background mapping', () => {

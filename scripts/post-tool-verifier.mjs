@@ -475,13 +475,30 @@ export function detectBashFailure(output) {
 }
 
 function tddResponseText(rawResponse, fallbackText) {
-  const object = rawResponse && typeof rawResponse === 'object' && !Array.isArray(rawResponse) ? rawResponse : null;
-  if (!object) return typeof rawResponse === 'string' ? rawResponse : fallbackText;
+  if (typeof rawResponse === 'string') return rawResponse;
+  if (!rawResponse || typeof rawResponse !== 'object' || Array.isArray(rawResponse)) return fallbackText;
   const parts = [];
-  if (typeof object.stderr === 'string' && object.stderr) parts.push(object.stderr);
-  if (typeof object.error === 'string' && object.error) parts.push(object.error);
-  parts.push(...extractTextFromKnownToolResponseField(object));
-  if (typeof object.content === 'string' && object.content) parts.push(object.content);
+  const visit = (value, depth = 0) => {
+    if (typeof value === 'string') {
+      if (value) parts.push(value);
+      return;
+    }
+    if (!value || typeof value !== 'object' || depth > 5) return;
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item, depth + 1);
+      return;
+    }
+    for (const key of ['stderr', 'error', 'stdout', 'output', 'text', 'message', 'result', 'content', 'file', 'files']) {
+      if (!(key in value)) continue;
+      const field = value[key];
+      if (typeof field === 'string') {
+        if (field) parts.push(field);
+      } else if (field && typeof field === 'object') {
+        visit(field, depth + 1);
+      }
+    }
+  };
+  visit(rawResponse);
   return parts.length > 0 ? parts.join('\n') : fallbackText;
 }
 
@@ -505,6 +522,39 @@ function tddBashOutcome(rawResponse, fallbackText) {
     || CLAUDE_FAILED_EXIT_LINE.test(failureText)
     || /^(?:Error: )?Exit code [1-9]\d*\s*$/m.test(failureText);
   return { interrupted: false, failed, text };
+}
+
+// A Read of a background output file is only a completion when the content carries a terminal test result:
+// a failure marker or a test-runner completion summary. A progress/header read keeps the mapping for a later read.
+const TDD_BACKGROUND_READ_FAILURE_PATTERNS = [
+  /\b(?:Test Files|Tests?|Spec Files|Test Suites?|Suites?)\s*:?\s*\d+\s+failed\b/i,
+  /^\s*(?:FAIL|FAILED)\b/m,
+];
+const TDD_BACKGROUND_READ_SUCCESS_PATTERNS = [
+  /\b(?:Test Files|Tests?|Spec Files|Test Suites?|Suites?)\s*:?\s*\d+\s+passed\b/i,
+  /\b\d+\s+(?:passed|passing)\s+in\b/i,
+  /\b\d+\s+passing\b/i,
+  /^\s*PASS\b/m,
+  /^\s*ok\s+\d+/m,
+  /\bTest result: ok\./i,
+  /\bAll tests passed\b/i,
+  /\bBUILD SUCCESS\b/,
+  /\bPassed!\b/,
+  /#\s+pass\s+\d+/,
+  /^(?:Error: )?Exit code:?\s*0\s*$/m,
+];
+
+function tddBackgroundReadOutcome(rawResponse, fallbackText) {
+  const outcome = tddBashOutcome(rawResponse, fallbackText);
+  if (outcome.interrupted) return { ...outcome, failed: false, terminal: false };
+  const failureText = outcome.text.replace(/^\s*\d+→/gm, '');
+  if (outcome.failed || TDD_BACKGROUND_READ_FAILURE_PATTERNS.some((pattern) => pattern.test(failureText))) {
+    return { ...outcome, failed: true, terminal: true };
+  }
+  if (TDD_BACKGROUND_READ_SUCCESS_PATTERNS.some((pattern) => pattern.test(failureText))) {
+    return { ...outcome, failed: false, terminal: true };
+  }
+  return { ...outcome, failed: false, terminal: false };
 }
 
 // Detect whether a tool call was actually backgrounded.
@@ -1519,8 +1569,8 @@ async function main() {
           const filePath = [toolInput.file_path, toolInput.filePath, toolInput.path]
             .find((value) => typeof value === 'string' && value.trim() !== '');
           if (filePath) {
-            const outcome = tddBashOutcome(rawResponse, clippedToolOutput);
-            if (!outcome.interrupted && outcome.text.trim()) backgroundRead = { filePath, failed: outcome.failed };
+            const outcome = tddBackgroundReadOutcome(rawResponse, clippedToolOutput);
+            if (outcome.terminal) backgroundRead = { filePath, failed: outcome.failed };
           }
         } else if (TDD_WRITE_TOOLS.has(toolName) && !hasStructuredWriteFailure(rawResponse)) {
           fields = tddFieldsOfWrite(data, directory);
