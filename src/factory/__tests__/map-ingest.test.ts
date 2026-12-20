@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { defaultGhRunner, executePlanActions, loadMapRecords, parseMapRef, planFromMap, renderMapPlan, type GhRunner } from '../map-ingest.js';
+import { isProcessAlive } from '../../platform/index.js';
 import { WAYFINDER_TASK_AFK_LABEL, WAYFINDER_AWAITING_HUMAN_LABEL, type TicketRecord } from '../map-frontier.js';
 
 const MAP = { repo: 'o/r', number: 46 };
@@ -45,6 +46,65 @@ describe('defaultGhRunner tracking', () => {
       expect(Number.isInteger(recorded.pid)).toBe(true);
       expect(recorded.pid).not.toBe(process.pid);
       expect(typeof recorded.start).toBe('string');
+    } finally {
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+      if (oldPidFile === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
+      else process.env.OMC_FLEET_GH_PID_FILE = oldPidFile;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('returns the failure status and stderr from a tracked gh', () => {
+    const root = mkdtempSync(join(tmpdir(), 'gh-tracked-fail-'));
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const script = join(bin, 'gh');
+    writeFileSync(script, '#!/bin/sh\necho boom >&2\nexit 3\n');
+    chmodSync(script, 0o755);
+    const pidFile = join(root, 'gh.pid');
+    const oldPath = process.env.PATH;
+    const oldPidFile = process.env.OMC_FLEET_GH_PID_FILE;
+    process.env.PATH = `${bin}:${oldPath ?? ''}`;
+    process.env.OMC_FLEET_GH_PID_FILE = pidFile;
+    try {
+      const result = defaultGhRunner(['--version'], { timeoutMs: 2000 });
+      expect(result.status).toBe(3);
+      expect(result.stderr).toContain('boom');
+      const recorded = JSON.parse(readFileSync(pidFile, 'utf8')) as { pid: number };
+      expect(isProcessAlive(recorded.pid)).toBe(false);
+    } finally {
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+      if (oldPidFile === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
+      else process.env.OMC_FLEET_GH_PID_FILE = oldPidFile;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('kills the tracked gh child at the deadline before returning', () => {
+    const root = mkdtempSync(join(tmpdir(), 'gh-tracked-timeout-'));
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const childPidFile = join(root, 'gh-child.pid');
+    const script = join(bin, 'gh');
+    writeFileSync(script, `#!/bin/sh\necho $$ > '${childPidFile}'\nexec sleep 30\n`);
+    chmodSync(script, 0o755);
+    const pidFile = join(root, 'gh.pid');
+    const oldPath = process.env.PATH;
+    const oldPidFile = process.env.OMC_FLEET_GH_PID_FILE;
+    process.env.PATH = `${bin}:${oldPath ?? ''}`;
+    process.env.OMC_FLEET_GH_PID_FILE = pidFile;
+    try {
+      const started = Date.now();
+      const result = defaultGhRunner(['--version'], { timeoutMs: 1000 });
+      expect(Date.now() - started).toBeLessThan(5000);
+      expect(result.status).toBe(1);
+      const childPid = Number(readFileSync(childPidFile, 'utf8').trim());
+      expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
+      expect(isProcessAlive(childPid)).toBe(false);
+      const recorded = JSON.parse(readFileSync(pidFile, 'utf8')) as { pid: number };
+      expect(isProcessAlive(recorded.pid)).toBe(false);
     } finally {
       if (oldPath === undefined) delete process.env.PATH;
       else process.env.PATH = oldPath;

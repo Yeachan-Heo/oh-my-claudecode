@@ -21,14 +21,19 @@ import {
   type TicketRecord,
 } from './map-frontier.js';
 
+export interface GhRunnerOptions {
+  timeoutMs?: number;
+}
+
 export interface GhRunner {
-  (args: string[]): { status: number | null; stdout: string; stderr: string };
+  (args: string[], options?: GhRunnerOptions): { status: number | null; stdout: string; stderr: string };
 }
 
 const TRACKED_GH_SCRIPT = [
   "const fs = require('fs');",
   "const { spawnSync } = require('child_process');",
-  "const [pidFile, ...ghArgs] = process.argv.slice(1);",
+  "const [pidFile, timeoutArg, ...ghArgs] = process.argv.slice(1);",
+  "const timeoutMs = Number(timeoutArg) > 0 ? Number(timeoutArg) : 60000;",
   "function startIdentity() {",
   "  try {",
   "    if (process.platform === 'linux') {",
@@ -57,28 +62,34 @@ const TRACKED_GH_SCRIPT = [
   "const tmp = pidFile + '.' + process.pid + '.tmp';",
   "fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, start: startIdentity() }));",
   "fs.renameSync(tmp, pidFile);",
-  "const result = spawnSync('gh', ghArgs, { encoding: 'utf8', windowsHide: true, timeout: 60_000, killSignal: 'SIGKILL', maxBuffer: 32 * 1024 * 1024 });",
+  "const result = spawnSync('gh', ghArgs, { encoding: 'utf8', windowsHide: true, timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 32 * 1024 * 1024 });",
   "if (result.error) process.stderr.write(String(result.error.message));",
   "if (result.stdout) process.stdout.write(result.stdout);",
   "if (result.stderr) process.stderr.write(result.stderr);",
   "process.exitCode = typeof result.status === 'number' ? result.status : 1;",
 ].join('\n');
 
-export const defaultGhRunner: GhRunner = (args) => {
+export const defaultGhRunner: GhRunner = (args, options) => {
+  const timeoutMs = options?.timeoutMs ?? 60_000;
   const pidFile = process.env.OMC_FLEET_GH_PID_FILE;
   if (pidFile) {
     // Publish an in-flight marker before spawning the wrapper, which replaces it atomically with its own PID.
     writeFileSync(pidFile, 'pending');
-    // The wrapper enforces the 60 s deadline itself so it never exits before its gh child is killed.
-    const result = spawnSync(process.execPath, ['-e', TRACKED_GH_SCRIPT, pidFile, ...args], {
+    // The wrapper enforces the deadline itself so it never exits before its gh child is killed.
+    const result = spawnSync(process.execPath, ['-e', TRACKED_GH_SCRIPT, pidFile, String(timeoutMs), ...args], {
       encoding: 'utf8',
       windowsHide: true,
-      timeout: 70_000,
+      timeout: timeoutMs + 10_000,
       maxBuffer: 32 * 1024 * 1024,
     });
     return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
   }
-  const result = spawnSync('gh', args, { encoding: 'utf8', windowsHide: true, timeout: 60_000, maxBuffer: 32 * 1024 * 1024 });
+  const result = spawnSync('gh', args, {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: timeoutMs,
+    maxBuffer: 32 * 1024 * 1024,
+  });
   return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
 };
 
