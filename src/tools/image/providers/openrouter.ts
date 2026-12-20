@@ -15,6 +15,7 @@ interface OpenRouterMessage {
 
 interface OpenRouterReply {
   choices?: Array<{ message?: OpenRouterMessage }>;
+  error?: { message?: string };
 }
 
 /** The image URLs of a reply message, in the order they appear. */
@@ -61,7 +62,13 @@ export const openrouterImageProvider: ImageProvider = {
         image_url: { url: `data:${image.mimeType};base64,${image.data}` },
       })),
     ];
-    const body = { model: openRouterModel(call.model), messages: [{ role: 'user', content }] };
+    const body = {
+      model: openRouterModel(call.model),
+      messages: [{ role: 'user', content }],
+      // Without the modality the model answers with text only. Gemini image models take text and image output.
+      modalities: ['image', 'text'],
+      ...(call.options.aspectRatio ? { image_config: { aspect_ratio: call.options.aspectRatio } } : {}),
+    };
 
     const rawText = await postRequest(
       `${call.baseUrl}/chat/completions`,
@@ -72,10 +79,12 @@ export const openrouterImageProvider: ImageProvider = {
       call.apiKey,
     );
     const reply = parseJsonReply<OpenRouterReply>(rawText, 'OpenRouter');
+    if (reply.error) throw new Error(`OpenRouter image request failed: ${reply.error.message ?? 'no message'}`);
     const message = reply.choices?.[0]?.message ?? {};
 
     const images: InlineImage[] = [];
     for (const url of imageUrlsOf(message)) images.push(await imageFromUrl(url, { signal }));
+    if (images.length === 0) throw new Error('OpenRouter returned no image.');
     const text = proseOf(message);
     return { images, ...(text ? { text } : {}) };
   },

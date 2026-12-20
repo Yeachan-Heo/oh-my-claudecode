@@ -172,8 +172,8 @@ export function executeInResearchRunner(
   return new Promise<RunnerReply>((resolve, reject) => {
     const timer = setTimeout(() => {
       active.pending.delete(id);
-      void terminate(researchSessionID, active);
-      reject(new ResearchRunnerTimeoutError(timeoutMs));
+      // Rejects once the killed process has exited, so the caller never sees a process that is still alive.
+      void terminate(researchSessionID, active).finally(() => reject(new ResearchRunnerTimeoutError(timeoutMs)));
     }, timeoutMs);
     active.pending.set(id, {
       resolve: (reply) => {
@@ -192,8 +192,9 @@ export function executeInResearchRunner(
 async function terminate(researchSessionID: string, runner: Runner): Promise<void> {
   detach(runner);
   const { child } = runner;
+  // A process that never started (no pid: the interpreter was not found) has no exit event to wait for.
   const exited =
-    child.exitCode !== null || child.signalCode !== null
+    child.pid === undefined || child.exitCode !== null || child.signalCode !== null
       ? Promise.resolve()
       : new Promise<void>((resolve) => child.once('exit', () => resolve()));
   child.kill('SIGKILL');

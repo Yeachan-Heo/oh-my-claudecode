@@ -22,6 +22,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Agent Result](#agent-result) — Saved final report of a subagent (opt-in with `OMC_AGENT_RESULT=1`)
 - [CodeGraph](#codegraph) — Code graph questions through the CodeGraph CLI (opt-in with `OMC_ENABLE_TOOLS=codegraph`)
 - [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
+- [Research Notebook](#research-notebook) — Research runs with a notebook and Python execution (opt-in with `OMC_ENABLE_TOOLS=research`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
 - [SQLite](#sqlite) — Read-only SQLite database access (opt-in with `OMC_ENABLE_TOOLS=sqlite`)
@@ -31,6 +32,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Telegram](#telegram) — Sends a project file to the Telegram chat (opt-in with `OMC_ENABLE_TOOLS=telegram`)
 - [Hindsight](#hindsight) — Memory server tools (opt-in, `OMC_ENABLE_TOOLS=hindsight`)
 - [SSH](#ssh) — Runs commands on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh`)
+- [Image](#image) — Generates and edits images with a provider (opt-in with `OMC_ENABLE_TOOLS=image`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
 ---
@@ -1070,7 +1072,7 @@ Starts a run with `researchSessionID`, `title` and `goal`. The optional `dataPat
 
 Runs Python code (`code`) in the run, with an optional `timeout` in seconds (1 to 600, default 60). The code runs outside the `python_repl` sandbox: it can read files in the project and import modules. The project root is the working directory. Each run has one interpreter, so variables persist between calls of the same run. Each call adds one notebook cell: stdout is a stream output, and an exception is an error output. stderr of a successful call stays in the cell metadata. The result is capped at 16 KB.
 
-A call past its time limit stops the interpreter, and the state of the run is lost. The next call starts a new interpreter. Without an interpreter (no `.venv` in the project and no `python3` on PATH) the call is refused with advice.
+A call past its time limit stops the interpreter, and the state of the run is lost. The next call starts a new interpreter. A cell keeps at most 1 MiB of stdout and of stderr; the rest is cut with a `[truncated N characters]` marker. Without an interpreter (no `.venv` in the project and no `python3` on PATH) the call is refused with advice.
 
 `research_exec` is refused while the Python sandbox is on (the `pythonSandbox` setting, or `OMC_SECURITY=strict`), and the refusal names the setting. A run then uses `python_repl` only.
 
@@ -1186,7 +1188,11 @@ Image generation through an image provider. It is registered only when the `imag
 
 Generates an image from a prompt (subject, scene, style and the other fields of the schema). With `input_images` it edits: each source is a file inside the project (a relative path is taken from the project root) or an `https://` URL, up to 35 MiB each. A file outside the project and an `http://` URL are refused. The image is saved under `.omc/artifacts/images/` with mode `0600`, named by its content hash, and the path is returned. The image itself does not go into the model context. Each call has a 3 minute limit; a provider reply over 64 MB is refused. Provider text in errors is redacted, and the key is masked. The prose a provider writes with its images is returned inside an untrusted frame, cut to 4096 characters.
 
-The options `output_format`, `quality`, `background`, `complexity`, `count`, `output_compression`, `frame_count` and `frame_duration_ms` are only for the `openai` provider: another provider refuses a call that sets one of them. The `openai` provider uses the Images API only (no `svg` output).
+The options `output_format`, `quality`, `background`, `complexity`, `count`, `output_compression`, `frame_count` and `frame_duration_ms` are only for the `openai` provider: another provider refuses a call that sets one of them. `input_images` takes at most 16 images per call. The `openai` provider uses the Images API only.
+
+Each provider takes only some of the size options, and a call that sets one it does not take is refused before any request: `aspect_ratio` is refused by `alibaba`, and `image_size` by `gemini` and `openrouter`. `image_size` is `1024x1024`, `1536x1024` or `1024x1536` for `openai`; `alibaba` takes `1024x1024` only, because its 2K size class does not keep the orientation of the other two. `openrouter` sends `aspect_ratio` as `image_config.aspect_ratio`, and asks for image output with `modalities: ["image", "text"]`, so the model must return images together with text: Gemini image models do. An image-only model is not supported by this provider.
+
+The default base URL of `alibaba` is the Alibaba Token Plan host. Its keys are not interchangeable with other DashScope keys: with a key of another plan, set `OMC_IMAGE_BASE_URL` to the API host of that plan.
 
 ---
 
@@ -1210,7 +1216,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `telegram` | `telegram_send_file` |
 | `codegraph` | `codegraph` |
 | `hindsight` | `hindsight_recall`, `hindsight_retain`, `hindsight_reflect` |
-| `research` | `research_ledger` |
+| `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |

@@ -102,11 +102,20 @@ export interface ExecutionRecord {
   error: { name: string; message: string; traceback: string } | null;
 }
 
+/** Output kept in one cell. Longer stdout or stderr is cut: every later call rewrites the whole notebook. */
+const CELL_OUTPUT_MAX_CHARS = 1024 * 1024;
+
+function capCellOutput(text: string): string {
+  if (text.length <= CELL_OUTPUT_MAX_CHARS) return text;
+  return `${text.slice(0, CELL_OUTPUT_MAX_CHARS)}\n[truncated ${text.length - CELL_OUTPUT_MAX_CHARS} characters]`;
+}
+
 /**
  * The cell of one execution. stdout is a stream output. A failed run adds an error output. stderr of a successful run
  * is not a stream output (it would count as a failure); it stays in the cell metadata.
  */
-export function executionCell(record: ExecutionRecord): NotebookCell {
+export function executionCell(input: ExecutionRecord): NotebookCell {
+  const record = { ...input, stdout: capCellOutput(input.stdout), stderr: capCellOutput(input.stderr) };
   const outputs: NotebookOutput[] = [];
   if (record.stdout.length > 0) outputs.push({ output_type: 'stream', name: 'stdout', text: record.stdout });
   if (!record.success) {

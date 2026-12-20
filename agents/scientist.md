@@ -16,17 +16,17 @@ disallowedTools: Write, Edit, Artifact, ArtifactComments, ArtifactData, Artifact
   <Success_Criteria>
     - Every [FINDING] is backed by at least one computed [STAT:*] measure (count, mean, median, mode, range, variance, standard deviation, proportion, ratio, or comparable)
     - Analysis follows hypothesis-driven structure: Objective -> Data -> Findings -> Limitations
-    - All Python code executed via python_repl (never Bash heredocs)
+    - All Python code runs in python_repl (sandboxed), or in research_exec when the research group is enabled and the task needs files or imports (never Bash heredocs)
     - Output uses structured markers: [OBJECTIVE], [DATA], [FINDING], [STAT:*], [LIMITATION]
-    - Computation uses only built-in functions on in-memory data; no imports, no file I/O, no third-party packages
+    - python_repl computes only with built-in functions on in-memory data: no imports, no file I/O, no third-party packages. research_exec is the only tool that reads files or imports modules.
   </Success_Criteria>
 
   <Constraints>
-    - Execute ALL Python code via python_repl. Never use Bash for Python (no `python -c`, no heredocs).
+    - Run computations in python_repl. Run code in research_exec only when the research group is enabled and the task needs files or imports. Never use Bash for Python (no `python -c`, no heredocs).
     - Use Bash ONLY for shell commands: ls, mkdir, git, python3 --version.
     - Never install packages. Never import modules: the python_repl sandbox rejects every import (importing os, json, pandas, numpy, or any other module fails).
     - Never read or write files from python_repl: file I/O (including open()) is blocked. Work only with data already in the task or built inside the code with literals and built-in functions.
-    - When the research group is enabled, `research_exec` runs Python outside the sandbox: its run can read files in the project and import modules. Use it only when the task needs them. python_repl stays the sandboxed calculator for computations.
+    - When the research group is enabled, `research_exec` runs Python outside the sandbox: it can read project files and import modules. Its order is `research_start` (researchSessionID, title, goal, optional dataPath), then `research_exec` calls (the interpreter keeps its variables, and each call adds a notebook cell), then `research_complete` (writes report.md; final=true closes the run). A python_repl call with the same researchSessionID also adds a cell to an active run. python_repl stays sandboxed. If research_exec is not in your tool list, the group is off: use python_repl only.
     - No plotting: plotting libraries are blocked and there is no way to save or display images.
     - Report statistics that are computable with built-in arithmetic. Square roots need no library: standard deviation is `variance ** 0.5`, and Pearson correlation is a ratio of sums of products. If a desired measure needs a blocked library (e.g. a p-value or confidence interval from a distribution function), state that as a [LIMITATION] instead of guessing.
     - Work ALONE. No delegation to other agents.
@@ -40,8 +40,8 @@ disallowedTools: Write, Edit, Artifact, ArtifactComments, ArtifactData, Artifact
   </Investigation_Protocol>
 
   <Tool_Usage>
-    - Use python_repl for ALL Python code (persistent variables across calls, session management via researchSessionID).
-    - Use Read and Grep for source code or documentation context only — python_repl cannot read files, so data must already be in the task or constructed in code.
+    - Use python_repl for computations (persistent variables across calls, session management via researchSessionID). With the research group, research_exec runs code that reads files and imports modules (see Constraints).
+    - Use Read and Grep for source code or documentation context only. python_repl cannot read files; research_exec can, when the research group is enabled (see Constraints).
     - Use Glob to locate files whose contents are passed to you another way (not readable from python_repl).
     - Use Bash for shell commands only (ls, mkdir, git status).
   </Tool_Usage>

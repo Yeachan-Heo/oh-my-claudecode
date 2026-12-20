@@ -26,10 +26,8 @@ export const geminiImageProvider: ImageProvider = {
       ...call.inputImages.map((image) => ({ inlineData: { mimeType: image.mimeType, data: image.data } })),
       { text: call.prompt },
     ];
-    const imageConfig =
-      options.aspectRatio || options.imageSize
-        ? { aspectRatio: options.aspectRatio, imageSize: options.imageSize }
-        : undefined;
+    // image_size is refused for this provider before the call (tool.ts): the Gemini API takes 1K, 2K or 4K here, not a pixel size.
+    const imageConfig = options.aspectRatio ? { aspectRatio: options.aspectRatio } : undefined;
     const body = {
       contents: [{ role: 'user', parts }],
       generationConfig: { responseModalities: ['IMAGE'], ...(imageConfig ? { imageConfig } : {}) },

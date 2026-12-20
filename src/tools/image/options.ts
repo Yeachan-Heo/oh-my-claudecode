@@ -45,7 +45,6 @@ export function resolveImageOptions(args: ImageArgs): ImageOptions {
   const outputFormat = args.output_format ?? 'webp';
   const count = args.count ?? 1;
   if (!Number.isInteger(count) || count < 1 || count > 10) throw new Error('count must be an integer from 1 to 10.');
-  if (outputFormat === 'svg' && count !== 1) throw new Error('SVG output requires one image.');
   if (
     args.output_compression !== undefined &&
     (!Number.isInteger(args.output_compression) ||

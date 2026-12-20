@@ -7,7 +7,7 @@ import { z } from 'zod';
 
 export const ASPECT_RATIOS = ['1:1', '3:4', '4:3', '9:16', '16:9'] as const;
 export const IMAGE_SIZES = ['1024x1024', '1536x1024', '1024x1536'] as const;
-export const OUTPUT_FORMATS = ['png', 'jpeg', 'webp', 'gif', 'svg'] as const;
+export const OUTPUT_FORMATS = ['png', 'jpeg', 'webp', 'gif'] as const;
 export const QUALITIES = ['low', 'medium', 'high', 'auto'] as const;
 export const BACKGROUNDS = ['transparent', 'opaque', 'auto'] as const;
 export const COMPLEXITIES = ['low', 'medium', 'high'] as const;
@@ -23,11 +23,11 @@ export const imageShape = {
   input_images: z
     .array(z.string())
     .optional()
-    .describe('Source images to edit: project file paths or https URLs, up to 35 MiB each'),
+    .describe('Source images to edit: project file paths or https URLs, up to 35 MiB each and 16 per call'),
   changes: z.array(z.string()).optional().describe('Changes to make to the input images'),
   aspect_ratio: z.enum(ASPECT_RATIOS).optional().describe('1:1, 3:4, 4:3, 9:16 or 16:9'),
   image_size: z.enum(IMAGE_SIZES).optional().describe('1024x1024, 1536x1024 or 1024x1536; wins over aspect_ratio'),
-  output_format: z.enum(OUTPUT_FORMATS).optional().describe('png, jpeg, webp (default), gif or svg'),
+  output_format: z.enum(OUTPUT_FORMATS).optional().describe('png, jpeg, webp (default) or gif'),
   quality: z.enum(QUALITIES).optional().describe('low, medium, high or auto'),
   background: z.enum(BACKGROUNDS).optional().describe('transparent (png or webp only), opaque or auto'),
   complexity: z.enum(COMPLEXITIES).optional().describe('low, medium or high'),
