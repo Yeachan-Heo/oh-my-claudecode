@@ -1,6 +1,6 @@
 /**
  * The sessions an editor can load again. The store lives in the working directory's OMC state and
- * is separate from the client registry of the ACP client (E14-10), so the two never share a file.
+ * is separate from the client registry of the ACP client, so the two never share a file.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
