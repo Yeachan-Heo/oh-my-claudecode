@@ -292,6 +292,7 @@ describe('pane-fresh-capture', () => {
   describe('getNewPaneTail — fresh output that leaves history_size unchanged', () => {
     // In-memory state file, so consecutive scans see what the previous scan saved.
     let stateFile: string | undefined;
+    const VIEWPORT = { detectViewportChanges: true };
 
     /** Route tmux calls: display-message reports history_size, capture-pane returns the screen. */
     function fakePane(historySize: number, screen: string): void {
@@ -311,33 +312,56 @@ describe('pane-fresh-capture', () => {
 
     it('returns a rate-limit prompt drawn in the viewport while history_size stays at 0', () => {
       fakePane(0, 'line one\nline two\n');
-      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15)).toContain('line two');
+      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15, VIEWPORT)).toContain('line two');
 
       fakePane(0, 'line one\nline two\nRate limit reached\n');
-      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15)).toContain('Rate limit reached');
+      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15, VIEWPORT)).toContain('Rate limit reached');
     });
 
     it('returns new output after the scrollback saturates at history-limit', () => {
       fakePane(2000, 'old one\nold two\n');
-      getNewPaneTail(PANE_ID, STATE_DIR, 15);
+      getNewPaneTail(PANE_ID, STATE_DIR, 15, VIEWPORT);
 
       fakePane(2000, 'old two\nold three\nRate limit reached\n');
-      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15)).toContain('Rate limit reached');
+      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15, VIEWPORT)).toContain('Rate limit reached');
     });
 
     it('returns new output after clear-history lowers history_size', () => {
       fakePane(500, 'old one\nold two\n');
-      getNewPaneTail(PANE_ID, STATE_DIR, 15);
+      getNewPaneTail(PANE_ID, STATE_DIR, 15, VIEWPORT);
 
       fakePane(5, 'fresh prompt\n');
-      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15)).toContain('fresh prompt');
+      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15, VIEWPORT)).toContain('fresh prompt');
+    });
+
+    it('stays silent by default when only the visible tail changed', () => {
+      fakePane(40, 'Rate limit reached\nsession:80m\n');
+      getNewPaneTail(PANE_ID, STATE_DIR, 15);
+
+      fakePane(40, 'Rate limit reached\nsession:81m\n');
+      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15)).toBe('');
+    });
+
+    it('keeps the last good fingerprint when a capture fails, so an unchanged screen is not re-emitted', () => {
+      const screen = 'Rate limit reached\nEnter to confirm\n';
+      fakePane(40, screen);
+      getNewPaneTail(PANE_ID, STATE_DIR, 15, VIEWPORT);
+
+      vi.mocked(tmuxExec).mockImplementation((args: string[]) => {
+        if (args[0] === 'display-message') return '0 40\n';
+        throw new Error('capture-pane timed out');
+      });
+      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15, VIEWPORT)).toBe('');
+
+      fakePane(40, screen);
+      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15, VIEWPORT)).toBe('');
     });
 
     it('stays silent when neither history_size nor the visible tail changed', () => {
       fakePane(40, 'same screen\n');
-      getNewPaneTail(PANE_ID, STATE_DIR, 15);
+      getNewPaneTail(PANE_ID, STATE_DIR, 15, VIEWPORT);
 
-      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15)).toBe('');
+      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15, VIEWPORT)).toBe('');
     });
 
     it('drops trailing blank rows of the screen from the returned tail', () => {
@@ -363,6 +387,18 @@ describe('pane-fresh-capture', () => {
 
       fakePane(41, menu);
       expect(getNewPaneTail(PANE_ID, STATE_DIR, 15)).toBe(menu);
+    });
+
+    it('returns the bounded tail after unrelated growth, including an older limit line still in view', () => {
+      // Chosen behaviour: growth returns the whole bounded tail, so a limit line within
+      // the newest 15 rows comes back. Only the tail text can tell a redrawn menu apart.
+      fakePane(100, 'Rate limit reached\nold line\n');
+      getNewPaneTail(PANE_ID, STATE_DIR, 15);
+
+      fakePane(101, 'Rate limit reached\nold line\nnew line\n');
+      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15)).toBe(
+        'Rate limit reached\nold line\nnew line\n',
+      );
     });
   });
 });
