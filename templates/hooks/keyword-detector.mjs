@@ -34,6 +34,16 @@ const __dirname = dirname(__filename);
 
 // Dynamic import for the shared stdin module (use pathToFileURL for Windows compatibility, #524)
 const { readStdin } = await import(pathToFileURL(join(__dirname, 'lib', 'stdin.mjs')).href);
+
+// The plan turn guard loads only with OMC_PLAN_TURN_GUARD=1; a lib copy that fails to load fails open.
+async function loadPlanTurnGuard() {
+  if (process.env.OMC_PLAN_TURN_GUARD !== '1') return null;
+  try {
+    return await import(pathToFileURL(join(__dirname, 'lib', 'plan-turn-guard.mjs')).href);
+  } catch {
+    return null;
+  }
+}
 const { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencyStateFile, withStateFileLockSync } = await import(pathToFileURL(join(__dirname, 'lib', 'atomic-write.mjs')).href);
 const { getClaudeConfigDir } = await import(pathToFileURL(join(__dirname, 'lib', 'config-dir.mjs')).href);
 const { resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
@@ -1834,6 +1844,9 @@ async function main() {
 
     let data = {};
     try { data = JSON.parse(input); } catch {}
+    // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): records the prompt before the early exits below.
+    const planTurnGuard = await loadPlanTurnGuard();
+    await planTurnGuard?.recordPromptShape(data);
     const directory = data.cwd || data.directory || process.cwd();
 
     const prompt = extractPrompt(input);
