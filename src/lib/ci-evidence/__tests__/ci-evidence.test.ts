@@ -5,6 +5,8 @@ import { delimiter, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { finalizeRun } from '../../../cli/commands/finalize.js';
+// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
+import { repoState } from '../../../../scripts/lib/finalize-receipts.mjs';
 import { getOmcRoot } from '../../worktree-paths.js';
 import { readBundle, sealBundle, type CiBundleBody } from '../bundle.js';
 import { canonicalJson, CiEvidenceError, sha256Hex } from '../canonical.js';
@@ -478,6 +480,7 @@ describe('finalize with CI evidence', () => {
     GIT_COMMITTER_EMAIL: 'test@example.invalid',
   };
   let dir: string;
+  let artifacts: string;
   let head: string;
   let omcRoot: string;
   let signedPath: string;
@@ -494,29 +497,31 @@ describe('finalize with CI evidence', () => {
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'ci-evidence-finalize-'));
+    artifacts = mkdtempSync(join(tmpdir(), 'ci-evidence-artifacts-'));
     execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
-    head = commitEmpty('init');
     mkdirSync(join(dir, '.claude'), { recursive: true });
     writeFileSync(join(dir, '.claude', 'omc.jsonc'), JSON.stringify({
       finalize: { commands: [{ name: 'test', run: 'exit 1' }, { name: 'lint', run: 'exit 0' }] },
     }));
+    execFileSync('git', ['add', '.claude/omc.jsonc'], { cwd: dir });
+    head = commitEmpty('init');
     restoreGh = installFakeGh();
     originalSwitch = process.env.OMC_CI_EVIDENCE;
     originalFixtures = process.env.FAKE_GH_FIXTURES;
-    writeFileSync(join(dir, 'fixtures.json'), JSON.stringify(successFixtures(head)));
-    process.env.FAKE_GH_FIXTURES = join(dir, 'fixtures.json');
+    writeFileSync(join(artifacts, 'fixtures.json'), JSON.stringify(successFixtures(head)));
+    process.env.FAKE_GH_FIXTURES = join(artifacts, 'fixtures.json');
     omcRoot = getOmcRoot(dir);
-    const policyPath = join(dir, 'ci-policy.json');
+    const policyPath = join(artifacts, 'ci-policy.json');
     writeFileSync(policyPath, JSON.stringify(policyFor({ commit: head })));
     const pair = generateKeyPairSync('ed25519');
-    const keyPath = join(dir, 'key.pem');
+    const keyPath = join(artifacts, 'key.pem');
     writeFileSync(keyPath, pair.privateKey.export({ type: 'pkcs8', format: 'pem' }) as string, { mode: 0o600 });
     chmodSync(keyPath, 0o600);
-    publicKeyPath = join(dir, 'pub.pem');
+    publicKeyPath = join(artifacts, 'pub.pem');
     writeFileSync(publicKeyPath, pair.publicKey.export({ type: 'spki', format: 'pem' }) as string);
-    bundlePath = join(dir, 'b.json');
-    const challengePath = join(dir, 'c.json');
-    signedPath = join(dir, 's.json');
+    bundlePath = join(artifacts, 'b.json');
+    const challengePath = join(artifacts, 'c.json');
+    signedPath = join(artifacts, 's.json');
     expect(ciEvidenceCollect({ policyPath, run: '123', attempt: '1', outPath: bundlePath, now: NOW, ghBinary: fakeGh, log: throwLog })).toBe(0);
     expect(ciEvidenceChallenge({ bundlePath, outPath: challengePath, omcRoot, now: NOW, log: throwLog })).toBe(0);
     expect(ciEvidenceSign({ bundlePath, challengePath, keyPath, policyPath, omcRoot, outPath: signedPath, now: NOW, ghBinary: fakeGh, log: throwLog })).toBe(0);
@@ -529,6 +534,7 @@ describe('finalize with CI evidence', () => {
     if (originalFixtures === undefined) delete process.env.FAKE_GH_FIXTURES;
     else process.env.FAKE_GH_FIXTURES = originalFixtures;
     rmSync(dir, { recursive: true, force: true });
+    rmSync(artifacts, { recursive: true, force: true });
   });
 
   function finalize(): Promise<number> {
@@ -540,7 +546,7 @@ describe('finalize with CI evidence', () => {
   }
 
   function receipt(name: string): Record<string, unknown> | undefined {
-    const file = join(omcRoot, 'finalize', 'receipts', `${name}.json`);
+    const file = join(repoState(dir, omcRoot).dir, 'receipts', `${name}.json`);
     return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined;
   }
 
