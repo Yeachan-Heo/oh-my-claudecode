@@ -32,6 +32,9 @@ export function verifyTreeCommand(): Command {
           : undefined;
         const result = evaluateTree(tree, report);
         for (const line of formatTreeResult(result)) console.log(line);
+        if (options.strict !== true && result.verdict === 'evidence_unavailable') {
+          console.error('[verify-tree] warning: some transitions have no test evidence in the report; CI should pass --report and --strict');
+        }
         process.exitCode = exitCodeFor(result, options.strict === true);
       } catch (error) {
         console.error(`[verify-tree] ${error instanceof Error ? error.message : String(error)}`);
