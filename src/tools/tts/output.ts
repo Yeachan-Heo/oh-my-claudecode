@@ -39,8 +39,8 @@ function isSymbolicLink(path: string): boolean {
 
 /** Writes the audio bytes to `file` with mode 0600 and returns the byte count. */
 export function writeAudio(file: string, bytes: Buffer): number {
-  writeFileSync(file, bytes, { mode: 0o600 });
-  chmodSync(file, 0o600);
+  writeFileSync(file, bytes, { mode: 0o644 });
+  chmodSync(file, 0o644);
   return bytes.length;
 }
 

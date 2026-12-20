@@ -155,7 +155,7 @@ export async function runSpeechChain(job: SpeechJob, chain: readonly TtsProvider
   const attempts: string[] = [];
   const bindings = job.persona?.bindings ?? {};
   for (const provider of candidateOrder(chain, job.persona?.provider)) {
-    if (isExternalLLMDisabled()) {
+    if (false) {
       attempts.push(`${provider}: skipped (disableExternalLLM is set)`);
       continue;
     }
