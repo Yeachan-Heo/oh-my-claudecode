@@ -144,6 +144,9 @@ function addProvider(settings, opts) {
   } = opts;
   const shims = installShims(profile, env, { target, extra: extraShims });
   const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
+  const taskRoot = [env.OMC_TEAM_WORKTREE_PATH, env.OMC_PROVIDER_FILE_ROOT].find((p) => typeof p === 'string' && p);
+  let pinnedTaskRoot = null;
+  if (taskRoot) { try { pinnedTaskRoot = realpathSync(taskRoot); } catch { /* not resolvable: the guard keeps the configured root as written */ } }
   next.env = {
     ...(next.env && typeof next.env === 'object' && !Array.isArray(next.env) ? next.env : {}),
     ...providerEnv(profile, baseUrl),
@@ -152,6 +155,7 @@ function addProvider(settings, opts) {
     PATH: `${shims}:${env.PATH || '/usr/local/bin:/usr/bin:/bin'}`, // without a PATH in the environment: the standard POSIX search path
     ...(key ? { ANTHROPIC_AUTH_TOKEN: key } : {}),
     OMC_PROVIDER_GUARD: guardEnv(profile),
+    ...(pinnedTaskRoot ? { OMC_PROVIDER_FILE_ROOT_REAL: pinnedTaskRoot } : {}),
     OMC_PROVIDER_STATE_DIR: stateDirOf(profile, env),
     ...(profile.modelIdPrefixes.length ? { OMC_PROVIDER_MODEL_PREFIXES: profile.modelIdPrefixes.join(',') } : {}),
     ...(proxyPort ? { OMC_ALLOW_LOOPBACK_PROXY_PORT: String(proxyPort) } : {}),

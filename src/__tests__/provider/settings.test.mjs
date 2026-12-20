@@ -3,7 +3,7 @@
 // compaction switch.
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { makeTmp, writeProfile, PLACEHOLDER_KEY } from './_helpers.mjs';
@@ -173,6 +173,19 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     expect('apiKeyHelper' in withKey).toBe(false);
   });
 
+  it('addProvider pins the canonical task root of the session when the task directory is configured', () => {
+    const dir = join(tmp.dir, 'add-provider-pin');
+    const real = join(dir, 'real-wt');
+    const alias = join(dir, 'alias-wt');
+    mkdirSync(real, { recursive: true });
+    symlinkSync(real, alias);
+    const target = join(dir, 'worker-target');
+    writeFileSync(target, '#!/bin/sh\n', { mode: 0o755 });
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
+    const env = { PATH: '/fixture/bin', HOME: tmp.home, OMC_PROVIDER_SHIM_DIR: join(dir, 'shims'), OMC_TEAM_WORKTREE_PATH: alias };
+    const out = settings.addProvider({}, { profile, env, file: join(dir, 'copy.json'), target, guardPath: join(dir, 'guard'), executor: true });
+    expect(out.env.OMC_PROVIDER_FILE_ROOT_REAL).toBe(realpathSync(real));
+  });
   it('(13) jevWithoutCompaction: compaction:active becomes off; bare compaction becomes off; a missing entry is appended; off and empty stay; the rest keeps its order', () => {
     const cases = [
       ['all:active,compaction:active,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active', 'all:active,compaction:off,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active'],
