@@ -118,13 +118,11 @@ const ANNOUNCEMENT_PATTERNS = [
   /\bi\s+(?:just\s+)?still\s+(?:need\s+to|have\s+to|must|will\s+(?:fix|do|add))\b/i,
 ];
 
-// The last non-empty line of a result (the end of the worker's message); '' for an empty result.
-const lastLine = (text) => text.split('\n').map((line) => line.trim()).filter(Boolean).pop() ?? '';
-
-// Heuristic for an announcement or a permission question; returns a description of the match or null.
-function matchedPattern(text) {
+// Heuristic for an announcement or a permission question; returns a description of the match or null. With
+// announcements false, only the permission questions are checked.
+function matchedPattern(text, announcements = true) {
   for (const p of QUESTION_PATTERNS) if (p.test(text)) return `permission question (${p})`;
-  for (const p of ANNOUNCEMENT_PATTERNS) if (p.test(text)) return `announcement instead of execution (${p})`;
+  if (announcements) for (const p of ANNOUNCEMENT_PATTERNS) if (p.test(text)) return `announcement instead of execution (${p})`;
   return null;
 }
 
@@ -238,11 +236,9 @@ function evaluateCompleted(evaluation, task, facts, warnings) {
   const { fields, errors } = parseDoneClaim(result);
   validateValues(fields, errors);
   evaluation.errors.push(...errors);
-  // The announcement heuristic runs on the whole result, also when the document is invalid (the status is
-  // unknown anyway; the entry refines the cause). A valid document is judged on its last line only: the end of the
-  // worker's message, not a promise inside a finished summary.
+  // The heuristic runs on the whole result, also when the document is invalid (the status is unknown anyway; the
+  // entry refines the cause).
   const pattern = matchedPattern(result);
-  const tailPattern = matchedPattern(lastLine(result));
   if (errors.length > 0) {
     evaluation.status = vocab.STATUSES.UNKNOWN; // an invalid document goes to review
     evaluation.handoff = true;
@@ -275,10 +271,14 @@ function evaluateCompleted(evaluation, task, facts, warnings) {
     evaluation.status = vocab.STATUSES.UNKNOWN;
     evaluation.errors.push('success_without_changes: Status success with no changes and no execution (journal warning or files_changed 0)');
   }
-  // An announcement instead of execution or a permission question is an unfinished task, not success.
-  if (tailPattern && evaluation.status === vocab.STATUSES.SUCCESS) {
+  // An announcement instead of execution or a permission question is an unfinished task, not success. A question counts
+  // anywhere in a valid document; an announcement counts in every value but Summary, where a finished summary may
+  // mention an earlier promise.
+  const outsideSummary = Object.entries(fields).filter(([key]) => key !== K.SUMMARY).map(([, value]) => value).join('\n');
+  const claimPattern = matchedPattern(result, false) ?? matchedPattern(outsideSummary);
+  if (claimPattern && evaluation.status === vocab.STATUSES.SUCCESS) {
     evaluation.status = vocab.STATUSES.UNKNOWN;
-    evaluation.errors.push(`the result ends with a promise or a question: ${tailPattern}`);
+    evaluation.errors.push(`the result has a promise or a question: ${claimPattern}`);
   }
 
   // Cause from the failure-class map (facts.class from the journal) when the payload gave none and the result is not success.
