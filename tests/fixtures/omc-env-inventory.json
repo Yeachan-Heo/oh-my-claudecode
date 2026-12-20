@@ -410,6 +410,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_KNOWLEDGE_MODE",
+      "class": "public"
+    },
+    {
       "name": "OMC_LOCK_DEBUG",
       "class": "internal"
     },
@@ -492,6 +496,10 @@
     {
       "name": "OMC_NOTIFY",
       "class": "internal"
+    },
+    {
+      "name": "OMC_NOTIFY_LAST_REPLY",
+      "class": "public"
     },
     {
       "name": "OMC_NOTIFY_PROFILE",
@@ -770,6 +778,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SPARKSHELL",
+      "class": "public"
+    },
+    {
       "name": "OMC_STATE_DIR",
       "class": "public"
     },
@@ -918,6 +930,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TERM_CONTEXT_WINDOW",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TERM_SESSION",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE",
       "class": "internal"
     },
@@ -1010,6 +1030,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TRUST_PROJECT_SKILLS",
+      "class": "public"
+    },
+    {
       "name": "OMC_ULTRAGOAL_GOAL_MAX_TURNS",
       "class": "internal"
     },
@@ -1030,8 +1054,52 @@
       "class": "internal"
     },
     {
+      "name": "OMC_VOICE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_LANG",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_LIST_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_REC_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_REWRITE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_STT_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_STT_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_STT_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TTS_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_WAKE_CMD",
+      "class": "public"
+    },
+    {
       "name": "OMC_WEBHOOK",
       "class": "internal"
+    },
+    {
+      "name": "OMC_WHATS_NEW_NOTICE",
+      "class": "public"
     },
     {
       "name": "OMC_WORKER_LAUNCH_ATTEMPT_ID",

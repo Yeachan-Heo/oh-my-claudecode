@@ -40,6 +40,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'debug': 'debug',
   'patch': 'patch',
   'encoding': 'encoding',
+  'memory-directives': 'memory-directives',
   'artifact': 'artifact',
 };
 
@@ -62,6 +63,7 @@ const OPT_IN_GROUPS = [
   'debug',
   'patch',
   'encoding',
+  'memory-directives',
   'artifact',
 ];
 
