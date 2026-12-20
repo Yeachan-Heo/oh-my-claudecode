@@ -122,6 +122,18 @@
       "class": "public"
     },
     {
+      "name": "OMC_COORDINATOR_MCP_MUTATIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_COORDINATOR_MCP_ROOTS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_COORDINATOR_MCP_WEBHOOK_URL",
+      "class": "public"
+    },
+    {
       "name": "OMC_CRON",
       "class": "public"
     },
@@ -382,11 +394,19 @@
       "class": "public"
     },
     {
+      "name": "OMC_JEV_POOL_SESSION_COUNTER",
+      "class": "public"
+    },
+    {
       "name": "OMC_JEV_PROFILE",
       "class": "public"
     },
     {
       "name": "OMC_JEV_QUIET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_SESSION_STARTER",
       "class": "public"
     },
     {
@@ -476,6 +496,10 @@
     {
       "name": "OMC_MODEL_MEDIUM",
       "class": "internal"
+    },
+    {
+      "name": "OMC_MODEL_PROFILE",
+      "class": "public"
     },
     {
       "name": "OMC_NETWORK_ACCESS",

@@ -64,7 +64,7 @@ describe('alias-retirement registry', () => {
     }
   });
 
-  it('built-in loader exposes 95 entries (93 canonical + 2 aliases) after the 5.0.0 retirement', () => {
+  it('built-in loader exposes 100 entries (98 canonical + 2 aliases) after the 5.0.0 retirement', () => {
     // This is the baseline that retirement must not silently change without an eligibility receipt.
     // Raised 37 -> 40 canonical when execute/review/research shipped as real
     // skill directories; this is an addition, not an alias retirement.
@@ -102,6 +102,18 @@ describe('alias-retirement registry', () => {
     // Raised 87 -> 88 canonical when accounts (r2/kd-07) and task-list (#5629)
     // shipped as real skill directories; additions, not alias retirements.
     // Raised 88 -> 89 canonical when goal-draft shipped as a real skill
+    // directory; this is an addition, not an alias retirement.
+    // Raised 88 -> 89 canonical when aside shipped as a real skill
+    // directory; this is an addition, not an alias retirement.
+    // Raised 89 -> 90 canonical when ui-design-qa shipped as a real skill
+    // directory; this is an addition, not an alias retirement.
+    // Raised 90 -> 91 canonical when import-session shipped as a real skill
+    // directory; this is an addition, not an alias retirement.
+    // Raised 91 -> 93 canonical when co-change and blue-green-deploy shipped as
+    // real skill directories; additions, not alias retirements.
+    // Raised 93 -> 94 canonical when pr-program shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 95 -> 96 canonical when streamdeck-cmux shipped as a real skill
     // directory; an addition, not an alias retirement.
     // Raised 89 -> 91 canonical when co-change and blue-green-deploy shipped as
     // real skill directories; additions, not alias retirements.
@@ -109,10 +121,10 @@ describe('alias-retirement registry', () => {
     // directory; an addition, not an alias retirement.
     // Raised 92 -> 93 canonical when agent-quality (manual skill) shipped as a real skill directory; an addition, not an alias retirement.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(95);
+    expect(all).toHaveLength(100);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(93);
+    expect(canonical).toHaveLength(98);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });
