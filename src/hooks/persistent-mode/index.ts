@@ -795,6 +795,9 @@ export function recordIdleNotificationSent(
 
 /** Max bytes to read from the tail of a transcript for architect approval detection. */
 const TRANSCRIPT_TAIL_BYTES = 32 * 1024; // 32 KB
+// The thinking-only classifier reads a wider tail, so a turn with a large tool_result or long
+// thinking blocks still reaches its user record. Only a window that ends before that record counts as truncated.
+const TURN_CLASSIFY_TAIL_BYTES = 1024 * 1024; // 1 MB
 /**
  * Max bytes to scan when looking for a reviewer-authored approval marker.
  *
@@ -1133,14 +1136,12 @@ function checkReviewerAuthoredApprovalInMessages(
 type TranscriptUsage = {
   context_window?: unknown;
   input_tokens?: unknown;
-  cache_read_input_tokens?: unknown;
-  cache_creation_input_tokens?: unknown;
 };
 
 type TranscriptUsageEntry = {
   context_window?: unknown;
   usage?: TranscriptUsage;
-  message?: { usage?: TranscriptUsage };
+  message?: { context_window?: unknown; usage?: TranscriptUsage };
 } | null;
 
 function finiteNumber(value: unknown): number | undefined {
@@ -1153,9 +1154,12 @@ function estimateTranscriptContextPercent(transcriptPath?: string): number {
   }
 
   try {
-    // Newest record with usage wins. Its context window and token counts must come
-    // from that same record, so keys inside tool arguments cannot decide the stop.
+    // Newest value wins for each field, taken separately: the window and the input count may
+    // sit on different records. Only JSON fields of a record count, so keys inside tool
+    // arguments cannot decide the stop.
     const lines = readTranscriptTailLines(transcriptPath);
+    let contextWindow: number | undefined;
+    let inputTokens: number | undefined;
     for (let index = lines.length - 1; index >= 0; index -= 1) {
       const line = lines[index]?.trim();
       if (!line) continue;
@@ -1168,18 +1172,17 @@ function estimateTranscriptContextPercent(transcriptPath?: string): number {
       }
 
       const usage = entry?.message?.usage ?? entry?.usage;
-      const contextWindow = finiteNumber(usage?.context_window) ?? finiteNumber(entry?.context_window);
-      const inputTokens = finiteNumber(usage?.input_tokens);
-      if (contextWindow === undefined || contextWindow <= 0 || inputTokens === undefined) {
-        continue;
-      }
-
-      const totalTokens = inputTokens
-        + (finiteNumber(usage?.cache_read_input_tokens) ?? 0)
-        + (finiteNumber(usage?.cache_creation_input_tokens) ?? 0);
-      return Math.round((totalTokens / contextWindow) * 100);
+      contextWindow ??= finiteNumber(usage?.context_window)
+        ?? finiteNumber(entry?.message?.context_window)
+        ?? finiteNumber(entry?.context_window);
+      inputTokens ??= finiteNumber(usage?.input_tokens);
+      if (contextWindow !== undefined && inputTokens !== undefined) break;
     }
-    return 0;
+
+    if (contextWindow === undefined || contextWindow <= 0 || inputTokens === undefined) {
+      return 0;
+    }
+    return Math.round((inputTokens / contextWindow) * 100);
   } catch {
     return 0;
   }
@@ -1882,8 +1885,8 @@ function classifyLastAssistantTurn(transcriptPath: string): ThinkingOnlyClassifi
   let lines: string[];
   let truncated: boolean;
   try {
-    lines = readTranscriptTailLines(transcriptPath);
-    truncated = statSync(transcriptPath).size > TRANSCRIPT_TAIL_BYTES;
+    lines = readTranscriptTailLines(transcriptPath, TURN_CLASSIFY_TAIL_BYTES);
+    truncated = statSync(transcriptPath).size > TURN_CLASSIFY_TAIL_BYTES;
   } catch {
     return 'indeterminate';
   }
@@ -1943,6 +1946,7 @@ function classifyLastAssistantTurn(transcriptPath: string): ThinkingOnlyClassifi
   if (!sawAssistant) return 'indeterminate';
   // A truncated window that never reached a user record may have cut off the rest of
   // this turn (for example a large tool_result), so it cannot be confirmed thinking-only.
+  if (truncated && !sawUserBoundary) return 'indeterminate';
   return hasThinking ? 'thinking_only' : 'indeterminate';
 }
 
@@ -2041,15 +2045,6 @@ async function checkTeamPipeline(
     };
     inactiveModeResults.add(inactive);
     return inactive;
-  }
-
-  // An abandoned team state must not keep blocking Stop. States without timestamps keep enforcing, as before.
-  const teamRecord = teamState as unknown as Record<string, unknown>;
-  const hasTeamTimestamps = ['last_checked_at', 'updated_at', 'started_at'].some((key) =>
-    typeof teamRecord[key] === 'string' && String(teamRecord[key]).length > 0,
-  );
-  if (hasTeamTimestamps && isStaleState(teamState)) {
-    return null;
   }
 
 
