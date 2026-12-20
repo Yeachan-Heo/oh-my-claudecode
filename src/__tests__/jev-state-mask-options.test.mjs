@@ -992,6 +992,8 @@ describe('maskJevState: the decisions of the table, one by one', () => {
       `bash -c 'curl $(cat <<$'EOF${slash}0junk'${newline}https://example.com/${newline}EOF${newline}) -U user:${SECRET}'`,
       `curl $(cat <<$'EOF${slash}x00junk'${newline}https://example.com/${newline}EOF${newline}) -U user:${SECRET}`,
       `curl $(cat <<$'EOF${slash}c@junk'${newline}https://example.com/${newline}EOF${newline}) -U user:${SECRET}`,
+      `curl $(cat <<$'EOF${slash}400junk'${newline}https://example.com/${newline}EOF${newline}) -U user:${SECRET}`,
+      `bash -c 'curl $(cat <<$'EOF${slash}400junk'${newline}https://example.com/${newline}EOF${newline}) -U user:${SECRET}'`,
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
@@ -1066,6 +1068,29 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     for (const input of [
       `curl $(cat <<$(printf EOF)${newline}https://example.com/${newline}$(printf EOF)${newline}) -U user:${SECRET}`,
       `bash -c 'curl $(cat <<$(printf EOF)${newline}https://example.com/${newline}$(printf EOF)${newline}) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('keeps extglob operands intact before accepting conditional closers', () => {
+    for (const input of [
+      `curl $([[ a == @(]]|x) ]]; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $([[ a == @(]]|x) ]]; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('accepts conditional commands after an optional coprocess name', () => {
+    for (const input of [
+      `curl $(coproc NAME [[ a == a || case == case && in == in ]]; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $(coproc NAME [[ a == a || case == case && in == in ]]; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('reads continued function names as complete logical words', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `command $(function NA${slash}${newline}ME case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $(function NA${slash}${newline}ME case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 

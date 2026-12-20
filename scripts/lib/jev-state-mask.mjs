@@ -691,6 +691,10 @@ function lexShell(text) {
         k++;
         continue;
       }
+      if ((ch === '@' || ch === '?' || ch === '*' || ch === '+' || ch === '!') && text[k + 1] === '(') {
+        k = skipRawParen(k + 2, limit, record);
+        continue;
+      }
       if (ch === '=' && text[k + 1] === '~'
         && conditionalBoundary(at, k)
         && (k + 2 >= limit || /[\s;&|()<>]/.test(text[k + 2]))) {
@@ -833,6 +837,18 @@ function lexShell(text) {
     }
     return { token, end: k };
   };
+  const wordWithContinuationsEnd = (at, limit = n) => {
+    let k = at;
+    while (k < limit) {
+      if (text[k] === '\\' && (text[k + 1] === '\n' || text[k + 1] === '\r')) {
+        k += text[k + 1] === '\r' && text[k + 2] === '\n' ? 3 : 2;
+        continue;
+      }
+      if (/[\s;&|()<>]/.test(text[k])) break;
+      k++;
+    }
+    return k;
+  };
   const timeOptionAt = (at, limit = n) => {
     if (text[at] !== '-') return null;
     let p = at + 1;
@@ -882,7 +898,7 @@ function lexShell(text) {
     if (!name || /^(?:if|case|for|while|until|select|time|coproc|function|then|do|else|elif|fi|done|esac)$/.test(name)) return -1;
     const r = skipSpace(q);
     if (r >= limit) return -1;
-    if (/[{(<!]/.test(text[r])) return q;
+    if (/[{(<!]/.test(text[r]) || text[r] === '[') return q;
     if (/^(?:if|case|for|while|until|select|time|function)\b/.test(text.slice(r))) return q;
     return -1;
   };
@@ -997,7 +1013,7 @@ function lexShell(text) {
               let p = k + 1;
               let oct = '';
               while (p < n && oct.length < 3 && text[p] >= '0' && text[p] <= '7') oct += text[p++];
-              const code = parseInt(oct, 8);
+              const code = parseInt(oct, 8) & 0xff;
               if (code === 0) truncated = true;
               else delim += String.fromCharCode(code);
               k = p;
@@ -1194,9 +1210,7 @@ function lexShell(text) {
       if (!/[\s;&|()<>]/.test(c)) {
         state.commandStart = true;
         state.atWordStart = false;
-        let k = i;
-        while (k < n && !/[\s;&|()<>]/.test(text[k])) k++;
-        i = k;
+        i = wordWithContinuationsEnd(i, n);
         continue;
       }
     }
@@ -1753,9 +1767,7 @@ function lexShell(text) {
         if (!/[\s;&|()<>]/.test(c)) {
           commandStart = true;
           atWordStart = false;
-          let k = j;
-          while (k < end && !/[\s;&|()<>]/.test(text[k])) k++;
-          j = k;
+          j = wordWithContinuationsEnd(j, end);
           continue;
         }
       }
@@ -1985,7 +1997,7 @@ function lexShell(text) {
                   let p = k + 1;
                   let oct = '';
                   while (p < end && oct.length < 3 && text[p] >= '0' && text[p] <= '7') oct += text[p++];
-                  const code = parseInt(oct, 8);
+                  const code = parseInt(oct, 8) & 0xff;
                   if (code === 0) truncated = true;
                   else delim += String.fromCharCode(code);
                   k = p;
