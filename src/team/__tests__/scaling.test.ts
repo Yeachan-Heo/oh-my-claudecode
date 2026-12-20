@@ -2165,6 +2165,8 @@ describe('scaleUp duplicate worker guard', () => {
     });
     tmuxSessionMocks.getWorkerLiveness.mockReset();
     tmuxSessionMocks.getWorkerLiveness.mockResolvedValue('dead');
+    // The default kill mock runs tmuxExec, which an earlier test leaves throwing (vi.clearAllMocks keeps implementations): the pane kill is stated here.
+    tmuxSessionMocks.killOwnedWorkerPane.mockImplementationOnce(async () => {});
     workerLaunchMocks.loadWorkerLaunchAttempt.mockReset();
     workerLaunchMocks.loadWorkerLaunchAttempt.mockResolvedValue({
       attempt_id: 'attempt-loaded', currentPath: '/tmp/current', decisionPath: '/tmp/decision', startedPath: '/tmp/started',
