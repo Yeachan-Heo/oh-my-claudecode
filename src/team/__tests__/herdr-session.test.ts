@@ -6,7 +6,7 @@
  * Live integration lives in herdr-session-realherdr.test.ts.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   HerdrError,
   HERDR_TEAM_WORKSPACE_LABEL_PREFIX,
@@ -33,6 +33,15 @@ import {
   providerForTeamTarget,
   resolveTeamMultiplexer,
 } from "../tmux-session.js";
+
+const { spawnCalls } = vi.hoisted(() => ({ spawnCalls: [] as unknown[][] }));
+vi.mock("node:child_process", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:child_process")>()),
+  spawn: (...args: unknown[]) => {
+    spawnCalls.push(args);
+    return { on: () => undefined, unref: () => undefined };
+  },
+}));
 
 function envelope(id: string, result: unknown): string {
   return JSON.stringify({ id, result });
@@ -150,22 +159,65 @@ describe("herdr envelope handling", () => {
     ).rejects.toMatchObject({ code: "server_not_running" });
   });
 
-  it("probes and spawns through the explicit bin passed to ensureHerdrServer", async () => {
-    const { ensureHerdrServer } = await import("../herdr-session.js");
+  it("keeps spawn_failed when stderr is empty and stdout is plain text", async () => {
+    const { runHerdr } = await import("../herdr-session.js");
+    const fail = Object.assign(new Error("Command failed"), {
+      stderr: "",
+      stdout: "plain text from a crash",
+    });
+    const fake = fakeExec(() => ({ fail }));
+    await expect(
+      runHerdr(["agent", "list"], { env: {}, execFn: fake.fn }),
+    ).rejects.toThrow("herdr_spawn_failed: Command failed");
+  });
+
+  it("keeps spawn_failed when stderr and stdout are both empty", async () => {
+    const { runHerdr } = await import("../herdr-session.js");
+    const fail = Object.assign(new Error("Command failed"), { stderr: "", stdout: "" });
+    const fake = fakeExec(() => ({ fail }));
+    await expect(
+      runHerdr(["agent", "list"], { env: {}, execFn: fake.fn }),
+    ).rejects.toThrow("herdr_spawn_failed: Command failed");
+  });
+
+  it("runs the explicit bin in runHerdr instead of resolving one from env", async () => {
+    const { runHerdr } = await import("../herdr-session.js");
     const bins: string[] = [];
     const execFn = (bin: string) => {
       bins.push(bin);
-      if (bin !== "/opt/custom/herdr") {
+      return Promise.resolve({ stdout: envelope("x", { agents: [] }), stderr: "" });
+    };
+    await runHerdr(["agent", "list"], {
+      bin: "/opt/custom/herdr",
+      env: {},
+      execFn: execFn as never,
+    });
+    expect(bins).toEqual(["/opt/custom/herdr"]);
+  });
+
+  it("probes, spawns and polls through the explicit bin passed to ensureHerdrServer", async () => {
+    const { ensureHerdrServer } = await import("../herdr-session.js");
+    spawnCalls.length = 0;
+    const bins: string[] = [];
+    const execFn = (bin: string) => {
+      bins.push(bin);
+      if (bins.length === 1) {
         return Promise.reject(
-          Object.assign(new Error("spawn herdr ENOENT"), { code: "ENOENT", stderr: "" }),
+          Object.assign(new Error("Command failed"), {
+            stderr: "",
+            stdout: JSON.stringify({
+              error: { code: "server_not_running", message: "herdr server is not running" },
+            }),
+          }),
         );
       }
       return Promise.resolve({ stdout: envelope("x", { agents: [] }), stderr: "" });
     };
     await expect(
       ensureHerdrServer({ bin: "/opt/custom/herdr", env: {}, execFn: execFn as never }),
-    ).resolves.toBe("running");
-    expect(bins).toEqual(["/opt/custom/herdr"]);
+    ).resolves.toBe("started");
+    expect(bins).toEqual(["/opt/custom/herdr", "/opt/custom/herdr"]);
+    expect(spawnCalls).toEqual([["/opt/custom/herdr", ["server"], expect.anything()]]);
   });
 });
 
