@@ -10,6 +10,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { join } from 'path';
 import {
   processOrchestratorPreTool,
+  processOrchestratorPostTool,
   isAllowedPath,
   isTempOrScratchpadPath,
   isSourceFile,
@@ -310,6 +311,21 @@ describe('delegation-enforcement-levels', () => {
         expect(result.message).toContain('src/app.ts');
         expect(result.message).toContain('Suggested agent:');
       });
+
+      it.each([
+        { toolName: 'NotebookEdit', toolInput: { notebook_path: 'src/analysis.ipynb' } },
+        { toolName: 'MultiEdit', toolInput: { file_path: 'src/app.ts', edits: [] } },
+      ])('$toolName outside allowed paths continues with no message', ({ toolName, toolInput }) => {
+        setEnforcement('warn');
+        const result = processOrchestratorPreTool({
+          toolName,
+          toolInput,
+          directory: '/tmp/test-project',
+        });
+        expect(result.continue).toBe(true);
+        expect(result.message).toBeUndefined();
+        expect(result.reason).toBeUndefined();
+      });
     });
 
     describe('enforcement=strict', () => {
@@ -340,6 +356,20 @@ describe('delegation-enforcement-levels', () => {
         expect(result.continue).toBe(false);
         expect(result.reason).toBe('DELEGATION_REQUIRED');
         expect(result.message).toContain(path);
+      });
+
+      it.each([
+        { toolName: 'NotebookEdit', toolInput: { notebook_path: '.omc/plans/x.ipynb' } },
+        { toolName: 'MultiEdit', toolInput: { file_path: '.omc/plans/x.md', edits: [] } },
+      ])('$toolName to an allowed path continues', ({ toolName, toolInput }) => {
+        setEnforcement('strict');
+        const result = processOrchestratorPreTool({
+          toolName,
+          toolInput,
+          directory: '/tmp/test-project',
+        });
+        expect(result.continue).toBe(true);
+        expect(result.reason).toBeUndefined();
       });
     });
 
@@ -774,6 +804,39 @@ describe('delegation-enforcement-levels', () => {
 
     it('returns false for empty path', () => {
       expect(isSourceFile('')).toBe(false);
+    });
+  });
+
+  describe('processOrchestratorPostTool for NotebookEdit and MultiEdit', () => {
+    const postInput = {
+      toolName: 'MultiEdit',
+      toolInput: { file_path: 'src/app.ts', edits: [] },
+      directory: '/tmp/test-project',
+    };
+
+    it('appends no reminder at the default warn level', () => {
+      mockExistsSync.mockReturnValue(false);
+      const result = processOrchestratorPostTool(postInput, 'done');
+      expect(result.continue).toBe(true);
+      expect(result.modifiedOutput).toBeUndefined();
+    });
+
+    it('appends the delegation reminder under strict enforcement', () => {
+      mockExistsSync.mockImplementation((p: unknown) => /[\\/]\.omc[\\/]config\.json$/.test(String(p)));
+      mockReadFileSync.mockReturnValue(JSON.stringify({ delegationEnforcementLevel: 'strict' }));
+      const result = processOrchestratorPostTool(postInput, 'done');
+      expect(result.modifiedOutput).toContain('done');
+      expect(result.modifiedOutput).toContain('SYSTEM REMINDER - DELEGATION REQUIRED');
+    });
+
+    it('appends no reminder for an allowed path under strict enforcement', () => {
+      mockExistsSync.mockImplementation((p: unknown) => /[\\/]\.omc[\\/]config\.json$/.test(String(p)));
+      mockReadFileSync.mockReturnValue(JSON.stringify({ delegationEnforcementLevel: 'strict' }));
+      const result = processOrchestratorPostTool(
+        { ...postInput, toolInput: { file_path: '.omc/plans/x.md', edits: [] } },
+        'done'
+      );
+      expect(result.modifiedOutput).toBeUndefined();
     });
   });
 
