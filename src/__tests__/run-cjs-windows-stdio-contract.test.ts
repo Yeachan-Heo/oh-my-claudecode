@@ -186,6 +186,7 @@ describe('run.cjs Windows/protocol stdio contract (#3920)', () => {
     expect(commands).toEqual([
       'instructions-loaded-journal.mjs',
       'memory-utility-posttool.mjs',
+      'memory-utility-posttool.mjs',
       'post-tool-rules-injector.mjs',
       'post-tool-use-failure.mjs',
       'project-memory-posttool.mjs',
