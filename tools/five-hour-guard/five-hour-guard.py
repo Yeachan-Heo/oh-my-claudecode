@@ -574,9 +574,10 @@ def compound_prefix_has_coproc(words):
 
 
 def group_redirection_hazards(simple):
-    """The simple commands inside a brace group whose own redirection (`{ ...; } 1>&9`) may fail before the group runs; a failure leaves no
-    assignment of the group standing, including one in a nested group."""
-    group_stack = []
+    """The simple commands inside a compound command whose own redirection (`{ ...; } 1>&9`, `if ...; fi 1>&9`, `while ...; done 1>&9`) may
+    fail before it runs; a failure leaves no assignment of the compound command standing, including one in a nested compound command."""
+    scopes = []   # (closing token, group id) of each open compound command
+    closer_for = {'{': '}', 'if': 'fi', 'while': 'done', 'until': 'done', 'for': 'done', 'select': 'done', 'case': 'esac'}
     parents = {}
     redirected = set()
     simple_groups = [set() for _ in simple]
@@ -587,15 +588,17 @@ def group_redirection_hazards(simple):
         for wi, word in enumerate(words):
             if not is_operator(word):
                 quoted = isinstance(word, QuotedWord)
-                if not quoted and word == '{' and at_command_start:
-                    parent = group_stack[-1] if group_stack else None
+                if not quoted and at_command_start and word in closer_for:
+                    parent = scopes[-1][1] if scopes else None
                     gid = next_gid
                     next_gid += 1
                     parents[gid] = parent
-                    group_stack.append(gid)
+                    scopes.append((closer_for[word], gid))
+                    if word not in SHELL_KEYWORDS:
+                        at_command_start = False
                     prefix_mode = None
-                elif not quoted and word == '}' and at_command_start and group_stack:
-                    gid = group_stack.pop()
+                elif not quoted and at_command_start and scopes and scopes[-1][0] == word:
+                    _, gid = scopes.pop()
                     if redirect_words(words[wi + 1:]):
                         redirected.add(gid)
                     at_command_start = False
@@ -616,7 +619,7 @@ def group_redirection_hazards(simple):
                     else:
                         at_command_start = False
                         prefix_mode = None
-            simple_groups[k].update(group_stack)
+            simple_groups[k].update(gid for _, gid in scopes)
     def under_redirect(gid):
         while gid is not None:
             if gid in redirected:
@@ -2004,11 +2007,37 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 prefix_mode = None
     subshell_events = {}
     arith_parens = 0
+    case_stack = []   # state of each open case: `word` before `in`, `pattern` expecting a pattern `)`, `body` in the commands
+    at_command_start = True
+    prefix_mode = None
     for ti, token in enumerate(tokens):
         if heredoc_at is not None and ti >= heredoc_at:
             break
         if not is_operator(token):
+            quoted = isinstance(token, QuotedWord)
+            if not quoted:
+                if token == 'case' and at_command_start:
+                    case_stack.append('word')
+                elif token == 'in' and case_stack and case_stack[-1] == 'word':
+                    case_stack[-1] = 'pattern'
+                elif token == 'esac' and case_stack and case_stack[-1] != 'body':
+                    case_stack.pop()
+            if quoted:
+                at_command_start = False
+                prefix_mode = None
+            elif at_command_start:
+                if token in SHELL_KEYWORDS:
+                    pass
+                elif token in ('time', 'coproc'):
+                    prefix_mode = token
+                elif prefix_mode == 'time' and token.startswith('-'):
+                    pass
+                else:
+                    at_command_start = False
+                    prefix_mode = None
             continue
+        if case_stack and case_stack[-1] == 'body' and (';;' in token or ';&' in token):
+            case_stack[-1] = 'pattern'
         events = []
         j = 0
         while j < len(token):
@@ -2021,11 +2050,14 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     arith_parens += 2
                     j += 2
                 else:
-                    events.append('open')   # a subshell or a process substitution `<(` / `>(`: the commands in it run in a shell of their own, so what they settle is gone at its `)`
+                    if not (case_stack and case_stack[-1] == 'pattern'):
+                        events.append('open')   # a subshell or a process substitution `<(` / `>(`: the commands in it run in a shell of their own, so what they settle is gone at its `)`
                     j += 1
             elif ch == ')':
                 if arith_parens:
                     arith_parens -= 1
+                elif case_stack and case_stack[-1] == 'pattern':
+                    case_stack[-1] = 'body'   # a case pattern terminator, not a subshell close
                 else:
                     events.append('close')
                 j += 1
@@ -2033,6 +2065,9 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 j += 1
         if events:
             subshell_events[ti] = events
+        if '<' not in token and '>' not in token:
+            at_command_start = True
+            prefix_mode = None
     settled_at = []   # for each simple command, for each word and once more after the last: the names that have a value for the whole command at that place, in the order of the words (the settings, an assignment that stands alone or after export, declare, typeset, readonly or local, and ${NAME:=word} count from the word after theirs on, but only in a simple command that stands first or after `;` or a new line, that no pipe or `&` follows and that no `then`, `else`, `elif`, `do` or `case` has come before in the command, `unset NAME` takes the name away from the next command on): `"$A"; A=/x` runs the A of the session, `A=/x; "$A"` does not, and neither does `false && A=/x; "$A"` or `if false; then A=/x; fi; "$A"`. The operators around the simple command and those five words are read, no other word of control flow and no reachability: from the first of them on nothing settles a name (the branch or the body may not run, and the command does not tell where it ends), so an assignment after the `fi` or `done` that closes it counts as not made too
     branch = False   # set at the first `then`, `else`, `elif`, `do` or `case` that starts a simple command, and for the rest of the command: it does not tell where the branch ends
     groups = []   # for each `{` group that is not closed yet: the names that have a value before it (a group that a pipe or `&` follows runs in a subshell, so what it sets is gone after it)
@@ -2127,9 +2162,14 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             builtins_disabled = True
         if defines_alias(words, assigned, functions, bash):
             alias_seen = True
-        if effective_run is not None and words[effective_run] in ('eval', 'source', '.', 'trap'):   # what they run may mark a variable readonly or disable a declaration builtin: no later declaration settles a name
-            builtins_disabled = True
-            unmodeled_effects = True
+        if effective_run is not None:
+            try:
+                run_names = program_names(words[effective_run], assigned)
+            except ScanIncomplete:
+                run_names = [words[effective_run]]
+            if names_one_of(run_names, {'eval', 'source', '.', 'trap', 'enable', 'builtin', 'command'}):   # a parameterized dispatcher may run code or switch a builtin/declaration off: no later declaration settles a name
+                builtins_disabled = True
+                unmodeled_effects = True
     code_later = defined or heredoc or any(token in ('while', 'until', 'for', 'select') for token in tokens) or any('()' in token or token in ('function', 'trap', 'alias') for token in tokens) or any(a == '(' and b == ')' for a, b in zip(tokens, tokens[1:]))   # code that the shell runs at a later point than its place in the text (a function body, a trap, an alias, a here-document's text): a bare name in such a command is looked up on a PATH that the text does not show; a loop (`while`, `until`, `for`, `select`) runs its text again, where a PATH or a directory that one pass changes is not the one of the next
     defines = code_later or any(token in DEFINERS for token in tokens) or any(unknown_run(words) for words in simple)   # a function, a trap, an alias, eval or source of the command (a `()` in a word too, `( )` as two words), or a program that the scan cannot read: one of them may cd or define a function that cds at any later point, so no cd of the command counts
     # The cd rule is an allow-list. A cd moves the directory of the scan as a known one only when every word before it is a plain simple
