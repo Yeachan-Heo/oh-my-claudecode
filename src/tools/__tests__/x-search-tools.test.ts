@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { callXSearch } from '../x-read/client.js';
 import { buildOptInTools } from '../opt-in-tools.js';
 import { xSearchPayload, xSearchTools } from '../x-search-tools.js';
+import { checkXSearchArgs } from '../x-search/params.js';
 import { TOOL_CATEGORIES } from '../../constants/index.js';
 
 vi.mock('../x-read/client.js', async (importOriginal) => {
@@ -194,5 +195,23 @@ describe('xSearchPayload', () => {
       { url: 'https://x.com/a/status/1', title: 't', start_index: 0, end_index: 1 },
     ]);
     expect(payload.degraded).toBe(false);
+  });
+});
+
+describe('x_search argument checks', () => {
+  it('refuses a handle that is not an X username', () => {
+    const check = checkXSearchArgs({ query: 'news', allowed_x_handles: ['foo bar'] });
+    expect(check.ok).toBe(false);
+    expect(check.ok ? '' : check.error).toContain('not a valid handle');
+  });
+
+  it('keeps one copy of a handle given twice, with and without @', () => {
+    const check = checkXSearchArgs({ query: 'news', allowed_x_handles: ['alpha', '@alpha'] });
+    expect(check.ok).toBe(true);
+    expect(check.ok ? check.filters.allowed_x_handles : undefined).toEqual(['alpha']);
+  });
+
+  it('does not tell the model to put from:handle into the query', () => {
+    expect(xSearchTools[0].description).not.toContain('from:handle');
   });
 });

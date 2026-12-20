@@ -7,7 +7,15 @@ import type { Database } from 'better-sqlite3';
 import { openCodeIndex, refreshCodeIndex } from '../refresh.js';
 import { enclosingAt, lexicalSearch, searchCode } from '../graph.js';
 import { calleesOf, callersOf, diagramOf, historyOf, impactOf, testGate, testsFor } from '../edges.js';
-import { pointerBlock, POINTER_HEADER, promptQuery, codePointersEnabled, codePointersAgentsEnabled } from '../pointers.js';
+import {
+  pointerBlock,
+  pointerBlockWithin,
+  POINTER_DEADLINE_MS,
+  POINTER_HEADER,
+  promptQuery,
+  codePointersEnabled,
+  codePointersAgentsEnabled,
+} from '../pointers.js';
 import { parseFileBatch } from '../parse.js';
 import { listCodeFiles } from '../files.js';
 
@@ -125,6 +133,34 @@ describe('index contents', () => {
     expect(listed).not.toContain('docs-notes.txt');
     expect(listed).toContain('uploads/alias.ts');
   });
+
+  it('does not list a symlink whose target is ignored by git', () => {
+    write(root, '.gitignore', 'private/\n');
+    write(root, 'private/key.txt', 'ignored marker\n');
+    symlinkSync(join(root, 'private/key.txt'), join(root, 'key-alias.txt'));
+    expect(listCodeFiles(root).map((file) => file.path)).not.toContain('key-alias.txt');
+  });
+
+  it('does not list a tracked symlink to a file outside the repository', () => {
+    const outside = mkdtempSync(join(tmpdir(), 'omc-code-index-outside-'));
+    roots.push(outside);
+    writeFileSync(join(outside, 'x.txt'), 'outside marker\n');
+    symlinkSync(join(outside, 'x.txt'), join(root, 'tracked-out.txt'));
+    git(root, ['add', '-A']);
+    git(root, ['commit', '-q', '-m', 'add link']);
+    expect(listCodeFiles(root).map((file) => file.path)).not.toContain('tracked-out.txt');
+  });
+
+  it('lists a file with a merge conflict once', () => {
+    git(root, ['checkout', '-q', '-b', 'other']);
+    write(root, 'uploads/client.ts', `${CLIENT_TS}// other side\n`);
+    git(root, ['commit', '-q', '-am', 'other side']);
+    git(root, ['checkout', '-q', 'main']);
+    write(root, 'uploads/client.ts', `${CLIENT_TS}// main side\n`);
+    git(root, ['commit', '-q', '-am', 'main side']);
+    expect(() => git(root, ['merge', '-q', 'other'])).toThrow();
+    expect(listCodeFiles(root).map((file) => file.path).filter((path) => path === 'uploads/client.ts')).toHaveLength(1);
+  });
 });
 
 describe('code_search and code_enclosing', () => {
@@ -184,6 +220,10 @@ describe('graph', () => {
     expect(historyOf(root, db, 'save').data.commits).toHaveLength(1);
   });
 
+  it('history of an untracked definition says that it has no committed history', () => {
+    expect(() => historyOf(root, db, 'freshUpload')).toThrow(/untracked/);
+  });
+
   it('history of a short name follows its own definition, not an earlier name that contains it', async () => {
     write(root, 'uploads/cache.ts', 'export function reloadAll(): number {\n  return 1;\n}\n\nexport function load(): number {\n  return 2;\n}\n');
     git(root, ['add', '-A']);
@@ -224,6 +264,31 @@ describe('test gate', () => {
     write(root, 'coverage/lcov.info', 'SF:uploads/retry.ts\nDA:3,1\nDA:6,4\nend_of_record\n');
     const gate = testGate(root, db, ['uploads/retry.ts']);
     expect(gate.data.evidence).toContainEqual(expect.objectContaining({ kind: 'coverage', file: 'uploads/retry.ts' }));
+  });
+
+  it('takes the changed files from git when no list is given, and maps them to their tests', () => {
+    write(root, 'uploads/retry.ts', `${RETRY_TS}// local edit\n`);
+    const gate = testGate(root, db);
+    expect(gate.data.changed).toContain('uploads/retry.ts');
+    expect(gate.data.tests).toContain('uploads/retry.test.ts');
+  });
+
+  it('reads coverage when the report names the file by its absolute path', () => {
+    write(root, 'coverage/lcov.info', `SF:${join(root, 'uploads/retry.ts')}\nDA:3,1\nDA:6,4\nend_of_record\n`);
+    const gate = testGate(root, db, ['uploads/retry.ts']);
+    expect(gate.data.evidence).toContainEqual(expect.objectContaining({ kind: 'coverage', file: 'uploads/retry.ts' }));
+  });
+
+  it('reports changed files relative to a repository folder that is the index root', async () => {
+    write(root, 'uploads/retry.ts', `${RETRY_TS}// local edit\n`);
+    const sub = join(root, 'uploads');
+    await refreshCodeIndex(sub);
+    const subDb = openCodeIndex(sub);
+    try {
+      expect(testGate(sub, subDb).data.changed).toContain('retry.ts');
+    } finally {
+      subDb.close();
+    }
   });
 });
 
@@ -282,6 +347,12 @@ describe('prompt pointers', () => {
     expect(await pointerBlock(root, 'thanks')).toBe('');
   });
 
+  it('gives no block when the repository lists more files than the pointer limit, and a block below it', async () => {
+    const prompt = 'Fix the retry upload backoff in the uploader';
+    expect(await pointerBlockWithin(root, prompt, POINTER_DEADLINE_MS)).toContain(POINTER_HEADER);
+    expect(await pointerBlockWithin(root, prompt, POINTER_DEADLINE_MS, 1)).toBe('');
+  });
+
   it('reads the switches from the environment', () => {
     expect(codePointersEnabled({})).toBe(false);
     expect(codePointersEnabled({ OMC_CODE_POINTERS: '1' })).toBe(true);
@@ -296,5 +367,10 @@ describe('parse batch', () => {
     expect(parsed.lang).toBeNull();
     expect(parsed.windows[0]).toMatchObject({ startLine: 1, endLine: 1 });
     expect(parsed.sha256).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('keeps the other files of a batch when one of them cannot be read', async () => {
+    const parsed = await parseFileBatch(root, ['uploads/missing.ts', 'uploads/client.ts']);
+    expect(parsed.map((file) => file.path)).toEqual(['uploads/client.ts']);
   });
 });

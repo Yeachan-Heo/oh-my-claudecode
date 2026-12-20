@@ -183,12 +183,17 @@ describe('document_read on docx files', () => {
       'long-table.docx',
       buildZip([{ name: 'word/document.xml', data: docxDocument(docxTable(rows)) }]),
     );
-    const first = await readTool(path);
-    expect(first.isError).toBe(false);
-    expect(first.text).toContain('next_offset: ');
-    const last = await readTool(path, { offset: 300, limit: 1 });
-    expect(last.isError).toBe(false);
-    expect(last.text).toContain('| row-300 |');
+    const seen: string[] = [];
+    let offset = 0;
+    for (let page = 0; page < 400; page++) {
+      const result = await readTool(path, { offset });
+      expect(result.isError).toBe(false);
+      seen.push(...[...result.text.matchAll(/\| (row-\d+) \|/g)].map((match) => match[1]));
+      const next = /next_offset: (\d+)/.exec(result.text);
+      if (next === null) break;
+      offset = Number(next[1]);
+    }
+    expect(seen).toEqual(rows.slice(1).map((row) => row[0]));
   });
 
   it('refuses a .docx file that has no word/document.xml part', async () => {
@@ -209,7 +214,7 @@ describe('document_read on docx files', () => {
     );
     const first = await readTool(path);
     expect(first.isError).toBe(false);
-    expect(Buffer.byteLength(first.text)).toBeLessThan(44 * 1024);
+    expect(Buffer.byteLength(first.text)).toBeLessThan(40 * 1024);
     const next = /next_offset: (\d+)/.exec(first.text);
     expect(next).not.toBeNull();
     const second = await readTool(path, { offset: Number(next?.[1]) });
@@ -518,6 +523,25 @@ describe('document_read on OpenDocument files', () => {
     expect(result.text).not.toContain('トウキョウ');
   });
 
+  it('leaves the paragraphs of a tracked deletion out', async () => {
+    const content = odfContent(
+      '<office:text><text:tracked-changes><text:changed-region><text:deletion><text:p>Deleted clause</text:p></text:deletion></text:changed-region></text:tracked-changes><text:p>Kept clause</text:p></office:text>',
+    );
+    const path = writeFile('tracked.odt', buildZip([{ name: 'content.xml', data: content }]));
+    const result = await readTool(path);
+    expect(result.text).toContain('Kept clause');
+    expect(result.text).not.toContain('Deleted clause');
+  });
+
+  it('refuses an odt table with more cells than the document limit, instead of building it', async () => {
+    const content = odfContent(
+      '<office:text><table:table table:name="T"><table:table-row table:number-rows-repeated="2000"><table:table-cell table:number-columns-repeated="1000"><text:p>x</text:p></table:table-cell></table:table-row></table:table></office:text>',
+    );
+    const path = writeFile('wide.odt', buildZip([{ name: 'content.xml', data: content }]));
+    const result = await readTool(path);
+    expect(result.isError).toBe(true);
+  });
+
   it('writes each sheet of an ods file as a table under its name', async () => {
     const content = odfContent(
       '<office:spreadsheet><table:table table:name="Dane"><table:table-row><table:table-cell><text:p>Nazwa</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type="float" office:value="3.5"><text:p>3.5</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet>',
@@ -582,6 +606,21 @@ describe('document_read on rtf files', () => {
     const path = writeFile('ansi.rtf', Buffer.from("{\\rtf1\\ansi\\ansicpg1252 Za\\'e6}", 'latin1'));
     const result = await readTool(path);
     expect(result.text).toContain('Zaæ');
+  });
+
+  it('separates the cells and the rows of a table', async () => {
+    const path = writeFile('table.rtf', Buffer.from('{\\rtf1 \\trowd Imie\\cell Wiek\\cell\\row Anna\\cell 4\\cell\\row}', 'latin1'));
+    const result = await readTool(path);
+    expect(result.text).not.toContain('ImieWiek');
+    expect(result.text).toContain('Imie');
+    expect(result.text).toContain('Wiek');
+  });
+
+  it('reads the rest of the text when the code page of \\ansicpg is not known', async () => {
+    const path = writeFile('dos.rtf', Buffer.from("{\\rtf1\\ansi\\ansicpg850 Zolw\\'e6 zolw}", 'latin1'));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('zolw');
   });
 
   it('drops control words, the font table and the fallback of a \\u escape', async () => {

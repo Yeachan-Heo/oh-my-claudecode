@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -49,6 +49,12 @@ afterAll(() => {
 });
 
 describe('code-pointers hook', () => {
+  beforeAll(() => {
+    if (!existsSync(join(REPO_ROOT, 'dist', 'lib', 'code-index', 'pointers.js'))) {
+      throw new Error('dist/lib/code-index/pointers.js is missing: run the build before this test');
+    }
+  });
+
   it('adds the pointer block to a task prompt when OMC_CODE_POINTERS=1', () => {
     const { stdout, status } = runHook({ hook_event_name: 'UserPromptSubmit', prompt: PROMPT }, { OMC_CODE_POINTERS: '1' });
     expect(status).toBe(0);
@@ -81,5 +87,15 @@ describe('code-pointers hook', () => {
 describe('pointer deadline', () => {
   it('gives no block when the work does not finish within the deadline', async () => {
     expect(await pointerBlockWithin(repo, PROMPT, 1)).toBe('');
+  });
+});
+
+describe('code-pointers script', () => {
+  const source = readFileSync(HOOK, 'utf-8');
+
+  it('hardens the Windows executable search before the pointer module is loaded', () => {
+    expect(source).toMatch(/^import \{ hardenWindowsExeSearch \} from '\.\/lib\/windows-search\.mjs';$/m);
+    expect(source).toMatch(/^hardenWindowsExeSearch\(\);$/m);
+    expect(source.indexOf('hardenWindowsExeSearch();')).toBeLessThan(source.indexOf("import('../dist/"));
   });
 });
