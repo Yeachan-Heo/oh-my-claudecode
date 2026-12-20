@@ -29,12 +29,16 @@ const INTERPRETERS: Record<SandboxLanguage, { command: string; args: string[] }>
   bash: { command: 'bash', args: ['-s'] },
 };
 
-/** Runs `code` in the project directory and resolves with its output, or rejects when the process cannot start. */
-export function runProgram(language: SandboxLanguage, code: string): Promise<RunResult> {
+/**
+ * Runs `code` in the project directory and resolves with its output, or rejects when the process cannot start. `extraEnv` is added
+ * to the environment of the child.
+ */
+export function runProgram(language: SandboxLanguage, code: string, extraEnv: Record<string, string> = {}): Promise<RunResult> {
   const { command, args } = INTERPRETERS[language];
   return new Promise((resolve, reject) => {
     const cwd = validateWorkingDirectory();
-    const child = spawn(command, args, { cwd, env: process.env, detached: true, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const env = { ...process.env, ...extraEnv };
+    const child = spawn(command, args, { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     const out: Buffer[] = [];
     const err: Buffer[] = [];
     let outSize = 0;
