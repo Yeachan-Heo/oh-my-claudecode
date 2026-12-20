@@ -138,6 +138,16 @@ describe('runtime-cli v2 terminal decision', () => {
     expect(stderr).toContain('Sentinel gate blocked');
   });
 
+  it('completes without the sentinel gate when the gate is disabled (default)', async () => {
+    await writeTeam();
+    const actualGate = await vi.importActual<typeof import('../sentinel-gate.js')>('../sentinel-gate.js');
+    vi.mocked(waitForSentinelReadiness).mockImplementation(actualGate.waitForSentinelReadiness);
+    vi.mocked(monitorTeamV2).mockResolvedValue(snapshot({ pending: 0, blocked: 0, in_progress: 0, completed: 2, failed: 0 }, 'completed'));
+
+    expect(await runMain()).toBe(0);
+    expect(stderr).not.toContain('Sentinel gate blocked');
+  });
+
   it('counts blocked tasks as outstanding instead of failing fast on a task-count mismatch', async () => {
     await writeTeam();
     const blocked = snapshot({ pending: 0, blocked: 1, in_progress: 1, completed: 0, failed: 0 }, 'executing');
