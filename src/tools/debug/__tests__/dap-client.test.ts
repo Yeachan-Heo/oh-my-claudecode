@@ -6,6 +6,7 @@ import {
   DapTimeoutError,
   PORT_PLACEHOLDER,
   SOCKET_PLACEHOLDER,
+  adapterInvocation,
   spawnDapClient,
   type ConnectMode,
   type DapClient,
@@ -146,7 +147,14 @@ describe('DAP client over stdio', () => {
   it('does not drop a response that the adapter wrote just before it exited', async () => {
     const client = await startFake();
 
-    await expect(client.request('x-exit', {})).resolves.toEqual({});
+    await expect(client.request('x-exit')).resolves.toEqual({});
+  });
+
+  it('skips a framed JSON null and keeps the connection alive', async () => {
+    const client = await startFake();
+
+    await expect(client.request('x-invalid-frame')).resolves.toEqual({});
+    expect(client.isClosed).toBe(false);
   });
 
   it('rejects a pending request with the exit code and the stderr tail of the adapter', async () => {
@@ -215,6 +223,55 @@ describe('DAP client over stdio', () => {
 
     await expect(pending).rejects.toThrow('was disposed');
     expect(client.isClosed).toBe(true);
+  });
+});
+
+describe('starting an adapter command', () => {
+  // Switches process.platform for one call. adapterInvocation reads the platform at call time.
+  function asPlatform<T>(platform: string, run: () => T): T {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: platform });
+    try {
+      return run();
+    } finally {
+      if (original) Object.defineProperty(process, 'platform', original);
+    }
+  }
+
+  it('starts a command directly off Windows, even one with a .cmd name', () => {
+    const invocation = asPlatform('linux', () => adapterInvocation('/tools/fake.cmd', ['--port', '1']));
+
+    expect(invocation).toEqual({ command: '/tools/fake.cmd', args: ['--port', '1'], windowsVerbatimArguments: false });
+  });
+
+  it('starts a Windows .exe directly', () => {
+    const invocation = asPlatform('win32', () => adapterInvocation('C:\\tools\\fake.exe', ['--port', '1']));
+
+    expect(invocation).toEqual({
+      command: 'C:\\tools\\fake.exe',
+      args: ['--port', '1'],
+      windowsVerbatimArguments: false,
+    });
+  });
+
+  it('starts a Windows .cmd or .bat through cmd.exe with its values quoted', () => {
+    const savedComspec = process.env.ComSpec;
+    process.env.ComSpec = 'C:\\Windows\\System32\\cmd.exe';
+    try {
+      expect(asPlatform('win32', () => adapterInvocation('C:\\tools\\fake.cmd', ['--port', '1']))).toEqual({
+        command: 'C:\\Windows\\System32\\cmd.exe',
+        args: ['/d', '/v:off', '/s', '/c', '"C:\\tools\\fake.cmd --port 1"'],
+        windowsVerbatimArguments: true,
+      });
+      expect(
+        asPlatform('win32', () =>
+          adapterInvocation('C:\\Program Files\\fake.bat', ['--x', 'a b', '100%']),
+        ).args,
+      ).toEqual(['/d', '/v:off', '/s', '/c', '""C:\\Program Files\\fake.bat" --x "a b" "100%%""']);
+    } finally {
+      if (savedComspec === undefined) delete process.env.ComSpec;
+      else process.env.ComSpec = savedComspec;
+    }
   });
 });
 

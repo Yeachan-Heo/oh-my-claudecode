@@ -12,6 +12,7 @@ import { connect, createServer, type Socket } from 'net';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import type { Readable, Writable } from 'stream';
+import { quoteForCmd } from '../../cli/tmux-utils.js';
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 /** How long a socket-mode or tcp-mode adapter has to accept a connection. */
@@ -235,7 +236,11 @@ export class DapClient {
       this.buffer = this.buffer.subarray(end);
       let message: DapMessage;
       try {
-        message = JSON.parse(json) as DapMessage;
+        const parsed: unknown = JSON.parse(json);
+        // A frame that is not a JSON object is not a DAP message. A buggy adapter can send `null`, which would throw
+        // out of this stream listener when handleMessage reads its type; skip such a frame like a malformed one.
+        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) continue;
+        message = parsed as DapMessage;
       } catch {
         continue;
       }
@@ -337,8 +342,41 @@ export async function spawnDapClient(spec: DapSpawnSpec, options: DapClientOptio
   return new DapClient(spec.name, child.stdout, child.stdin, child, null, options);
 }
 
+/**
+ * How to start an adapter command. Windows cannot start a `.cmd` or `.bat` file without a shell, so those go through
+ * cmd.exe with every value quoted for it; other commands start directly.
+ */
+export function adapterInvocation(
+  command: string,
+  args: readonly string[],
+): { command: string; args: string[]; windowsVerbatimArguments: boolean } {
+  if (process.platform !== 'win32' || !/\.(cmd|bat)$/i.test(command)) {
+    return { command, args: [...args], windowsVerbatimArguments: false };
+  }
+  const line = [command, ...args].map(quoteAdapterValue).join(' ');
+  return {
+    command: process.env.ComSpec || process.env.COMSPEC || 'cmd.exe',
+    args: ['/d', '/v:off', '/s', '/c', `"${line}"`],
+    windowsVerbatimArguments: true,
+  };
+}
+
+/** quoteForCmd refuses these too; the check here gives a debug adapter message rather than the tmux one. */
+function quoteAdapterValue(value: string): string {
+  if (/[\0\r\n]/.test(value)) {
+    throw new Error('A DAP adapter command and its arguments cannot contain NUL, CR or LF characters');
+  }
+  return quoteForCmd(value);
+}
+
 function startChild(command: string, args: string[], cwd: string): ChildProcess {
-  const child = spawn(command, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  const invocation = adapterInvocation(command, args);
+  const child = spawn(invocation.command, invocation.args, {
+    cwd,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+  });
   // A spawn that fails emits 'error' on the next tick. Until a DapClient takes the child over, nothing else listens, and an
   // unlistened 'error' event is thrown out of the process. connectWithRetry reports the failure from the missing pid.
   child.once('error', () => undefined);

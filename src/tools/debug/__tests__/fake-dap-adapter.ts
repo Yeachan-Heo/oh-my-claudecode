@@ -3,8 +3,8 @@
 // `--listen-after-ms <n>`. Tests write it to a file and start it with node.
 //
 // Requests it handles: initialize (answers, then emits initialized), disconnect (answers, then exits), x-exit (answers,
-// then exits at once), x-reverse (answers, sends a reverse request, and emits reverse-answered with the success of its
-// answer). Any other request is answered with an error.
+// then exits at once), x-invalid-frame (writes a framed JSON null, then answers), x-reverse (answers, sends a reverse
+// request, and emits reverse-answered with the success of its answer). Any other request is answered with an error.
 
 export const FAKE_ADAPTER = String.raw`
 import { createServer } from 'node:net';
@@ -44,6 +44,10 @@ function serve(input, output) {
       case 'x-exit':
         respond(request, {});
         process.exit(0);
+        return;
+      case 'x-invalid-frame':
+        output.write('Content-Length: 4\r\n\r\nnull');
+        respond(request, {});
         return;
       case 'x-reverse':
         respond(request, {});
