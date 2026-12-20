@@ -433,7 +433,8 @@ describe('hook integrity baseline of a standalone hooks directory', () => {
     expect(await hookIntegrityStoreCommand({ root: hooks })).toBe(0);
     expect(Object.keys(readBaseline(sr, hooks)?.files ?? {}).sort()).toEqual(['keyword-detector.mjs', 'lib/atomic-write.mjs']);
     expect(verifyHookIntegrity(hooks, sr).map((e) => e.state)).toEqual(['Verified', 'Verified']);
-    expect(errors).not.toHaveBeenCalled();
+    // Only the refused first store (no baseline to take the list from) reports an error.
+    expect(errors).toHaveBeenCalledTimes(1);
     expect(log).toHaveBeenCalled();
   });
 
