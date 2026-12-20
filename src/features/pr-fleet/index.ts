@@ -12,7 +12,7 @@
  * counts that decide escalation).
  */
 
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { z } from 'zod';
@@ -23,6 +23,7 @@ import { type GhRunner } from '../../factory/map-ingest.js';
 export const FLEET_TAKEOVER_LABEL = 'omc:takeover';
 export const FLEET_NEEDS_HUMAN_LABEL = 'omc:needs-human';
 export const NEEDS_HUMAN_MARKER = '<!-- omc-fleet needs-human -->';
+const ARM_MARKER_PREFIX = '<!-- omc-fleet arm:';
 
 const DEFAULT_MAX_ROUNDS = 8;
 const CONSECUTIVE_FAILURE_LIMIT = 3;
@@ -82,7 +83,9 @@ export interface FleetEntry {
   lastVerdict: FleetVerdict;
   consecutiveFailures: number;
   takeover: boolean;
-  /** When the takeover began or was last re-armed; comments older than this do not count. */
+  /** Unique id of this takeover arm; ties the once-per-arm marker comment to the arm. */
+  armId: string;
+  /** When the takeover began or was last re-armed; legacy marker comments older than this do not count. */
   armedAt: string;
   /** When the PR was escalated to a human; null while babysit still works on it. */
   needsHumanAt: string | null;
@@ -104,6 +107,7 @@ const FleetEntrySchema: z.ZodType<FleetEntry> = z.object({
   lastVerdict: FleetVerdictSchema,
   consecutiveFailures: z.number().int().nonnegative(),
   takeover: z.boolean(),
+  armId: z.string().min(1),
   armedAt: z.string().datetime(),
   needsHumanAt: z.string().datetime().nullable(),
   escalationPendingAt: z.string().datetime().nullable(),
@@ -197,21 +201,29 @@ function editLabel(ctx: FleetContext, repo: string, pr: number, flag: '--add-lab
   run(ctx, ['pr', 'edit', String(pr), '--repo', repo, flag, label]);
 }
 
-/** True when a comment carrying the marker was written since `since` (the marker is the once-per-escalation key). */
-function markerCommentSince(ctx: FleetContext, repo: string, pr: number, marker: string, since: string): boolean {
+/** True when this arm's marker comment exists (legacy marker comments without an arm key fall back to the timestamp). */
+function markerCommentSince(ctx: FleetContext, repo: string, pr: number, marker: string, armId: string, since: string): boolean {
   const view = parseJson<{ comments?: Array<{ body?: string; createdAt?: string }> }>(
     run(ctx, ['pr', 'view', String(pr), '--repo', repo, '--json', 'comments']),
     `pr view ${repo}#${pr}`,
   );
   const sinceMs = Date.parse(since);
-  return (view.comments ?? []).some((c) => (c.body ?? '').includes(marker) && Date.parse(c.createdAt ?? '') >= sinceMs);
+  const armTag = `${ARM_MARKER_PREFIX}${armId} -->`;
+  return (view.comments ?? []).some((c) => {
+    const body = c.body ?? '';
+    if (!body.includes(marker)) return false;
+    if (body.includes(armTag)) return true;
+    if (body.includes(ARM_MARKER_PREFIX)) return false;
+    return Date.parse(c.createdAt ?? '') >= sinceMs;
+  });
 }
 
 function escalate(ctx: FleetContext, entry: FleetEntry): void {
   editLabel(ctx, entry.repo, entry.pr, '--add-label', FLEET_NEEDS_HUMAN_LABEL);
-  if (!markerCommentSince(ctx, entry.repo, entry.pr, NEEDS_HUMAN_MARKER, entry.armedAt)) {
+  if (!markerCommentSince(ctx, entry.repo, entry.pr, NEEDS_HUMAN_MARKER, entry.armId, entry.armedAt)) {
     const body = [
       NEEDS_HUMAN_MARKER,
+      `${ARM_MARKER_PREFIX}${entry.armId} -->`,
       '',
       `Automated babysit stopped on this PR after ${entry.rounds} rounds, with ${entry.consecutiveFailures} failed rounds in a row. It is labelled \`${FLEET_NEEDS_HUMAN_LABEL}\` for a person to look at.`,
     ].join('\n');
@@ -290,6 +302,7 @@ export function recordFleetRound(ctx: FleetContext, rawInput: RoundInput): Fleet
       lastVerdict: input.verdict,
       consecutiveFailures: 0,
       takeover: true,
+      armId: randomUUID(),
       armedAt: iso(ctx.now),
       needsHumanAt: null,
       escalationPendingAt: null,
@@ -340,6 +353,7 @@ export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): Fleet
           rounds: 0,
           consecutiveFailures: 0,
           takeover: true,
+          armId: randomUUID(),
           armedAt: iso(ctx.now),
           needsHumanAt: null,
           escalationPendingAt: null,

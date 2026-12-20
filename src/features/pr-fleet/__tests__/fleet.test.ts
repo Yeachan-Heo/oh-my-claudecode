@@ -424,6 +424,18 @@ describe('PR fleet rearm', () => {
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
   });
 
+  it('posts a fresh comment even when rearm time predates the old comment', () => {
+    const at = Date.now();
+    const fake = fakeGh(() => at);
+    escalate(fake.runner, at);
+    // A rearm that waited for the old escalation carries an earlier ctx.now than the old marker comment.
+    rearmFleetPr(ctxWith(fake.runner, at - 1000), 'o/r', 12);
+    escalate(fake.runner, at);
+
+    expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(2);
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+  });
+
   it('refuses a PR with no fleet record', () => {
     expect(() => rearmFleetPr(ctxWith(fakeGh().runner), 'o/r', 99)).toThrow(/no fleet record for o\/r#99/);
   });
@@ -478,7 +490,7 @@ describe('PR fleet registry under concurrent writers', () => {
     const state: FleetState = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) as FleetState : { version: 1, prs: {} };
     state.prs['o/r#9'] = {
       repo: 'o/r', pr: 9, rounds: 1, lastRound: 1, lastVerdict: 'progress', consecutiveFailures: 0,
-      takeover: true, armedAt: new Date(NOW).toISOString(), needsHumanAt: null, escalationPendingAt: null,
+      takeover: true, armId: 'arm-9', armedAt: new Date(NOW).toISOString(), needsHumanAt: null, escalationPendingAt: null,
     };
     mkdirSync(stateDir, { recursive: true });
     writeFileSync(path, JSON.stringify(state));

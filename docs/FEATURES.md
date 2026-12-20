@@ -576,14 +576,14 @@ const rearmed = rearmFleetPr(ctx, 'owner/repo', 12);
 ```
 
 - `FleetVerdict` is one of `progress`, `waiting`, `ready`, `blocked`, `failed`; `blocked` and `failed` count toward the failure streak.
-- `FleetEntry` records `rounds`, `lastRound`, `lastVerdict`, `consecutiveFailures`, `takeover`, `armedAt`, `needsHumanAt` and `escalationPendingAt`.
+- `FleetEntry` records `rounds`, `lastRound`, `lastVerdict`, `consecutiveFailures`, `takeover`, `armId`, `armedAt`, `needsHumanAt` and `escalationPendingAt`.
 - `recordFleetRound(ctx, input)` validates the `RoundInput` with Zod before any `gh` call or state write (invalid values such as negative/non-integer rounds throw `FleetError`), takes the PR over on the first record (creates `omc:takeover` and `omc:needs-human` labels as needed, then adds `omc:takeover`), persists the round, and escalates once thresholds are met.
 - `rearmFleetPr(ctx, repo, pr)` clears an escalation after a person has looked at the PR: removes `omc:needs-human` (a 404 is tolerated), restores `omc:takeover`, resets `rounds` and `consecutiveFailures` to 0, clears `needsHumanAt`/`escalationPendingAt`, and sets `armedAt` to the current time.
 
 ### Escalation rules
 
 - Thresholds: after `OMC_FLEET_MAX_ROUNDS` records (default 8), or 3 consecutive `blocked`/`failed` rounds in a row; a non-failure verdict resets the streak.
-- Escalation adds `omc:needs-human` and posts one comment carrying `<!-- omc-fleet needs-human -->`, only when no marker comment exists since `armedAt`.
+- Escalation adds `omc:needs-human` and posts one comment carrying `<!-- omc-fleet needs-human -->` plus an arm key (`<!-- omc-fleet arm:<armId> -->`), only when this arm has no marker comment yet (legacy marker comments without an arm key fall back to the `armedAt` timestamp).
 - The round and a pending escalation marker (`escalationPendingAt`) are persisted under the registry lock before the `gh` calls and stay set independently of later verdicts, so a failed or interrupted escalation retries on the next record even if the failure streak resets. `needsHumanAt` is set only once the label and comment effects complete.
 - A per-PR effects lock serializes escalation and rearm GitHub calls across processes; concurrent records leave pending work to the lock holder, and a lock holding a complete payload from a dead owner is reaped immediately so the next process resumes the pending escalation, while an incomplete payload keeps a grace period so a paused publisher is not preempted. `rearmFleetPr` waits for the same lock so an in-flight escalation cannot re-apply `omc:needs-human` after a rearm.
-- After a rearm, marker comments written before the new `armedAt` no longer count, so the next escalation posts a fresh comment.
+- After a rearm, the new `armId` makes marker comments from the old arm no longer count even if timestamps overlap, so the next escalation posts a fresh comment.
