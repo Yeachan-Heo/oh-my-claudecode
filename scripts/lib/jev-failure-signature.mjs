@@ -53,6 +53,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
   }
   let out = '';
   let pendingSpace = false;
+  let wordStart = true; // whether the next character begins a new shell word
   const flushSpace = () => {
     if (pendingSpace) {
       out += ' ';
@@ -68,6 +69,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       i = end - 1;
       pendingSpace = false;
       top.start = out.length; // the delimiter line starts a fresh line
+      wordStart = true;
       continue;
     }
     if (top.quote === 'single') {
@@ -86,13 +88,16 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     }
     if (ch === escapeChar) {
       const next = command[i + 1];
-      if (next === '\n' || (next === '\r' && command[i + 2] === '\n')) { // line continuation
+      const continuation = next === '\n'
+        || (shell === 'PowerShell' && next === '\r' && command[i + 2] === '\n');
+      if (continuation) { // line continuation
         i += next === '\r' ? 2 : 1;
         continue;
       }
       flushSpace();
       out += ch;
       if (i + 1 < command.length) out += command[++i];
+      wordStart = false;
       continue;
     }
     if (top.quote === 'double') {
@@ -103,9 +108,11 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         out += '$(';
         i++;
         stack.push({ quote: 'none', paren: true, depth: 0, start: out.length });
+        wordStart = true;
       } else if (ch === '`' && escapeChar === '\\') {
         out += ch;
         stack.push({ quote: 'none', paren: false, backtick: true, start: out.length });
+        wordStart = true;
       } else {
         out += ch;
       }
@@ -115,15 +122,19 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       flushSpace();
       stack.push({ quote: ch === "'" ? 'single' : 'double', paren: false });
       out += ch;
+      wordStart = false;
     } else if (ch === '`' && escapeChar === '\\') {
-      pendingSpace = false;
       out += ch;
       if (top.backtick) {
+        pendingSpace = false;
         stack.pop();
+        wordStart = false;
       } else {
+        flushSpace();
         stack.push({ quote: 'none', paren: false, backtick: true, start: out.length });
+        wordStart = true;
       }
-    } else if (ch === '#' && escapeChar === '\\' && (i === 0 || /[\s;|&()<>]/.test(command[i - 1]))) {
+    } else if (ch === '#' && escapeChar === '\\' && wordStart) {
       pendingSpace = false; // a comment ends at the newline and has no effect on the command
       const newline = command.indexOf('\n', i);
       i = newline === -1 ? command.length : newline - 1;
@@ -132,15 +143,18 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       out += '$(';
       i++;
       stack.push({ quote: 'none', paren: true, depth: 0, start: out.length });
+      wordStart = true;
     } else if (ch === '$' && command[i + 1] === "'" && escapeChar === '\\') {
       flushSpace();
       stack.push({ quote: 'ansi', paren: false });
       out += "$'";
       i++;
+      wordStart = false;
     } else if (ch === '(' && top.paren) {
       flushSpace();
       top.depth++;
       out += ch;
+      wordStart = false;
     } else if (ch === ')' && top.paren) {
       pendingSpace = false; // trailing whitespace before a closing parenthesis is insignificant
       if (top.depth > 0) {
@@ -149,16 +163,20 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         stack.pop();
       }
       out += ch;
+      wordStart = false;
     } else if (ch === '\n' || (ch === '\r' && command[i + 1] === '\n')) {
       if (ch === '\r') i++;
       pendingSpace = false;
       if (out.length > 0 && !out.endsWith('\n')) out += '\n'; // a command separator, not a space
       top.start = out.length;
+      wordStart = true;
     } else if (/\s/.test(ch)) {
       pendingSpace = out.length > top.start;
+      wordStart = true;
     } else {
       flushSpace();
       out += ch;
+      wordStart = /[;|&()<>]/.test(ch);
     }
   }
   const finalTop = stack[stack.length - 1];

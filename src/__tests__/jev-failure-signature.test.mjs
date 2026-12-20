@@ -178,6 +178,9 @@ describe('errorSeriesKey', () => {
     expect(exit('test -f "`pwd`"/missing')).toBe(exit('test -f "`pwd `"/missing'));
     expect(exit('test -f `pwd`/missing')).toBe(exit('test -f `pwd `/missing'));
     expect(exit('echo "`pwd`"')).toBe(exit('echo "`pwd `"'));
+    // An unquoted opening backtick still has the argument separator before it.
+    expect(exit('grep -q -- absent `printf /dev/null` </dev/null'))
+      .not.toBe(exit('grep -q -- absent`printf /dev/null` </dev/null'));
   });
 
   it('ignores shell comments when tracking quotes', () => {
@@ -185,8 +188,9 @@ describe('errorSeriesKey', () => {
     expect(exit("# the file doesn't exist\ntest -f /missing")).toBe(exit('test -f /missing'));
     expect(exit("# the file doesn't exist\ntest -f /missing")).toBe(exit("# the file doesn't exist\ntest  -f /missing"));
     expect(exit("test -f /missing # don't\n")).toBe(exit('test -f /missing'));
-    // A hash inside a word is not a comment.
+    // A hash inside a word, including after an escaped space, is not a comment.
     expect(exit('echo foo#bar')).not.toBe(exit('echo foo'));
+    expect(exit('test -f /__omc_missing__\\ #one')).not.toBe(exit('test -f /__omc_missing__\\ #two'));
   });
 
   it('keeps heredoc bodies out of shell-whitespace normalization', () => {
@@ -212,8 +216,9 @@ describe('errorSeriesKey', () => {
   it('normalizes backslash-newline continuations in Bash commands', () => {
     const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
     expect(exit('grep foo \\\nbar file')).toBe(exit('grep foo bar file'));
-    expect(exit('grep foo \\\r\nbar file')).toBe(exit('grep foo bar file'));
     expect(exit('echo "foo \\\nbar"')).toBe(exit('echo "foo bar"'));
+    // Bash does not treat a backslash-CRLF as a continuation: it escapes the CR and the LF separates commands.
+    expect(exit('printf one \\\r\nprintf two')).not.toBe(exit('printf one printf two'));
     // A backslash not followed by a line break still escapes the next character.
     expect(exit('echo \\ foo')).not.toBe(exit('echo foo'));
   });
