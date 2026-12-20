@@ -3,7 +3,7 @@
  * stored unless OMC_OBSERVATIONS=1, and nothing for an off-record session. Every failure is swallowed by the caller, so the
  * hook always exits 0.
  */
-import { isOffRecord } from './off-record-gate.mjs';
+import { offRecordMarkedSync } from './off-record-gate.mjs';
 import {
   appendEvent,
   closeEvents,
@@ -41,12 +41,12 @@ export function eventFromPayload(payload, now = Date.now()) {
  * Stores the event of one payload in the queue of `omcRoot`. Resolves true when a row was written. Off-record sessions are
  * checked before the store is opened. A failure (an unwritable state directory, a broken database) resolves false.
  */
-export async function captureObservation(payload, { env = process.env, directory, omcRoot, isOff = isOffRecord } = {}) {
+export async function captureObservation(payload, { env = process.env, directory, omcRoot, isOff = offRecordMarkedSync } = {}) {
   try {
     if (!observationsOn(env)) return false;
     const event = eventFromPayload(payload);
     if (!event) return false;
-    if (await isOff(event.session, directory)) return false;
+    if (await isOff(event.session)) return false;
     const db = openEvents(omcRoot);
     if (!db) return false;
     try {

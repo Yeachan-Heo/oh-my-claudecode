@@ -9,7 +9,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { acquireLease, newLeaseOwner, releaseLease } from './auto-memory-store.mjs';
 import { closeStore, openStore, upsert } from './fts-store.mjs';
-import { isOffRecord } from './off-record-gate.mjs';
+import { offRecordMarkedSync } from './off-record-gate.mjs';
 import {
   addCall,
   BATCH_EVENTS,
@@ -160,7 +160,7 @@ export async function runObserver({
   env = process.env,
   now = Date.now(),
   runModel = defaultRunModel,
-  isOff = isOffRecord,
+  isOff = offRecordMarkedSync,
 }) {
   if (!observationsOn(env)) return { status: 'off' };
   const reason = observationStoreUnavailableReason();
@@ -179,7 +179,7 @@ export async function runObserver({
   const reference = eventsDbPath(omcRoot);
   try {
     for (const session of pendingSessions(db, exclude)) {
-      if (await isOff(session, directory)) continue;
+      if (await isOff(session)) continue;
       report.sessions += 1;
       for (;;) {
         if (callsUsed(db, session) >= maxCalls) break;
