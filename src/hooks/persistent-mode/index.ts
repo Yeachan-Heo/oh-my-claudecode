@@ -926,8 +926,10 @@ function normalizeReviewerPath(subagentType: unknown): ReviewerApprovalPath | nu
 
 /**
  * True only for one simple `omc ask codex ... --agent-prompt critic` command (or the
- * bridge form `node .../cli.cjs ask codex ...`). Echoed text, comments, redirections
- * and compound commands do not count as a Codex critic run.
+ * bridge form `node .../cli.cjs ask codex ...`), optionally behind env assignments,
+ * a `timeout` or `npx` wrapper, redirections and a trailing comment. Echoed text and
+ * compound commands (`&&`, `;`, `|`, `&`, newline) do not count as a Codex critic run:
+ * a compound would put whatever follows the critic run into the same tool result.
  */
 function isCodexReviewerCommand(command: unknown): boolean {
   if (typeof command !== 'string') {
@@ -940,27 +942,62 @@ function isCodexReviewerCommand(command: unknown): boolean {
   }
 
   const words: string[] = [];
+  let redirectTarget = false;
   for (const token of parsed.tokens) {
+    if (token.type === 'comment') {
+      continue;
+    }
+    if (token.type === 'redir') {
+      // A here-document delimiter is part of the operator token; other redirections take the next word.
+      redirectTarget = token.value !== '<<' && token.value !== '<<-';
+      continue;
+    }
     if (token.type !== 'word') {
       return false;
+    }
+    if (redirectTarget) {
+      redirectTarget = false;
+      continue;
     }
     words.push(wordValue(token, command));
   }
 
+  let start = 0;
+  while (start < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[start] ?? '')) {
+    start++;
+  }
+  if (words[start] === 'timeout') {
+    start++;
+    while (words[start]?.startsWith('-')) {
+      start++;
+    }
+    start++;
+  } else if (words[start] === 'npx') {
+    start++;
+    while (words[start]?.startsWith('-')) {
+      start++;
+    }
+  }
+
+  const argv = words.slice(start);
+  const executable = argv[0]?.split(/[\\/]/).pop()?.toLowerCase();
   let askIndex = -1;
-  if (words[0] === 'omc') {
+  if (executable === 'omc' || executable === 'omc.cmd' || executable === 'omc.exe') {
     askIndex = 1;
-  } else if (words[0] === 'node' && words[1]?.endsWith('cli.cjs')) {
+  } else if (argv[0] === 'node' && argv[1]?.endsWith('cli.cjs')) {
     askIndex = 2;
   }
-  if (askIndex < 0 || words[askIndex] !== 'ask' || words[askIndex + 1] !== 'codex') {
+  if (askIndex < 0 || argv[askIndex] !== 'ask' || argv[askIndex + 1] !== 'codex') {
     return false;
   }
 
-  const args = words.slice(askIndex + 2);
-  return args.some((word, index) =>
-    (word === '--agent-prompt' && args[index + 1] === 'critic') || word === '--agent-prompt=critic',
-  );
+  const args = argv.slice(askIndex + 2);
+  return args.some((word, index) => {
+    if (word === '--agent-prompt') {
+      return args[index + 1]?.toLowerCase() === 'critic';
+    }
+    return word.toLowerCase() === '--agent-prompt=critic';
+  });
 }
 
 function extractTranscriptText(content: unknown): string {
