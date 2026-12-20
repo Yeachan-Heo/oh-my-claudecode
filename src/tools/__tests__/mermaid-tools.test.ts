@@ -43,7 +43,7 @@ describe('render_mermaid registration', () => {
     expect(buildOptInTools({ OMC_ENABLE_TOOLS: 'mermaid' }).map((t) => t.name)).toEqual(['render_mermaid']);
   });
 
-  it('is read-only and tagged with the mermaid category', () => {
+  it('is not read-only and tagged with the mermaid category', () => {
     // Every successful render writes an artifact file, so the tool is not read-only.
     expect(renderTool().annotations?.readOnlyHint).toBe(false);
     expect(renderTool().category).toBe('mermaid');
@@ -138,6 +138,29 @@ describe('render_mermaid without a built worker bundle', () => {
       const { buildOptInTools: buildWithoutWorker } = await import('../opt-in-tools.js');
       const tool = buildWithoutWorker({ OMC_ENABLE_TOOLS: 'mermaid' }).find((t) => t.name === 'render_mermaid');
       const result = await tool?.handler({ mermaid: FLOW });
+      expect(result?.isError).toBeFalsy();
+      expect(result?.content[0].text).toContain('A');
+      artifactOf(result?.content[0].text ?? '');
+    } finally {
+      vi.doUnmock('../run-in-worker.js');
+      vi.resetModules();
+    }
+  });
+
+  it('loads the package in this process when the worker bundle lacks the mermaid task', async () => {
+    vi.resetModules();
+    const runInWorker = vi.fn(async () => {
+      throw new Error('Unknown tool task: mermaid');
+    });
+    vi.doMock('../run-in-worker.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../run-in-worker.js')>()),
+      runInWorker,
+    }));
+    try {
+      const { buildOptInTools: buildWithStaleWorker } = await import('../opt-in-tools.js');
+      const tool = buildWithStaleWorker({ OMC_ENABLE_TOOLS: 'mermaid' }).find((t) => t.name === 'render_mermaid');
+      const result = await tool?.handler({ mermaid: FLOW });
+      expect(runInWorker).toHaveBeenCalledWith('mermaid', expect.anything(), expect.any(Number));
       expect(result?.isError).toBeFalsy();
       expect(result?.content[0].text).toContain('A');
       artifactOf(result?.content[0].text ?? '');

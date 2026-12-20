@@ -53,7 +53,12 @@ async function renderDiagram(mermaid: string, options: RenderOptions, timeoutMs:
     workerBuilt = false;
   }
   if (workerBuilt) {
-    return (await runInWorker('mermaid', { mermaid, options }, timeoutMs)) as string;
+    try {
+      return (await runInWorker('mermaid', { mermaid, options }, timeoutMs)) as string;
+    } catch (error) {
+      // A worker bundle built before the mermaid task existed cannot run it: use the package in this process instead.
+      if (!(error instanceof Error) || error.message !== 'Unknown tool task: mermaid') throw error;
+    }
   }
   const name = 'beautiful-' + 'mermaid';
   let renderer: typeof import('beautiful-mermaid');
