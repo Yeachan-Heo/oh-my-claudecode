@@ -12,6 +12,14 @@ import { makeTmp, writeProfile, waitProcessGone, PLACEHOLDER_KEY } from './_help
 
 const WORKER_SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-worker.cjs', import.meta.url));
 const PROVIDER_DIR = fileURLToPath(new URL('../../../scripts/provider/', import.meta.url));
+const LIB_DIR = fileURLToPath(new URL('../../../scripts/lib/', import.meta.url));
+
+// Copy the worker scripts to a scratch directory together with the shared helper they load as ../lib/windows-search.cjs.
+function copyProviderScripts(dir) {
+  cpSync(PROVIDER_DIR, dir, { recursive: true });
+  mkdirSync(join(dir, '..', 'lib'), { recursive: true });
+  cpSync(join(LIB_DIR, 'windows-search.cjs'), join(dir, '..', 'lib', 'windows-search.cjs'));
+}
 const RULE_FILE = fileURLToPath(new URL('../../../templates/provider/worker-rule.md', import.meta.url));
 const vocab = createRequire(import.meta.url)(join(PROVIDER_DIR, 'lib', 'vocab.cjs'));
 const json = JSON.stringify;
@@ -603,7 +611,7 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
       expect(text.indexOf('RESULT (format)')).toBeLessThan(text.indexOf('CONSULTING THE ADVISOR'));
       const f = fixture({ worker: { ruleFile: RULE_FILE } });
       const dir = join(tmp.dir, `scripts-copy-rule-${++counter}`);
-      cpSync(PROVIDER_DIR, dir, { recursive: true });
+      copyProviderScripts(dir);
       writeFileSync(join(dir, 'provider-advisor.cjs'), "'use strict';\nprocess.exit(0);\n");
       const e = f.run({ ...TEAM }, ['--model', 'sonnet'], { script: join(dir, 'provider-worker.cjs') });
       expect(readFileSync(e.argv[e.argv.indexOf('--append-system-prompt-file') + 1], 'utf8').endsWith(text.trim())).toBe(true);
@@ -838,10 +846,10 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     let bareDir;
     beforeAll(() => {
       copyDir = join(tmp.dir, 'scripts-copy');
-      cpSync(PROVIDER_DIR, copyDir, { recursive: true });
+      copyProviderScripts(copyDir);
       writeFileSync(join(copyDir, 'provider-advisor.cjs'), "'use strict';\nprocess.exit(0);\n");
       bareDir = join(tmp.dir, 'scripts-bare', 'a', 'b');
-      cpSync(PROVIDER_DIR, bareDir, { recursive: true });
+      copyProviderScripts(bareDir);
       rmSync(join(bareDir, 'provider-advisor.cjs'), { force: true }); // the real tree has the advisor script now; the bare copy must not
     });
     const withRule = (overrides = {}) => fixture({ worker: { ruleFile: RULE_FILE }, ...overrides });
@@ -1248,7 +1256,7 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
   // Registration of the hooks of a provider worker: the AskUserQuestion denial and the call counter.
   describe('worker hooks', () => {
     const needEntries = (u) => u.hooks.PreToolUse.filter((h) => h.hooks?.[0]?.command.includes('provider-hook-need'));
-    const copyScripts = () => { const dir = join(tmp.dir, `scripts-copy-hooks-${++counter}`); cpSync(PROVIDER_DIR, dir, { recursive: true }); writeFileSync(join(dir, 'provider-advisor.cjs'), "'use strict';\nprocess.exit(0);\n"); return dir; };
+    const copyScripts = () => { const dir = join(tmp.dir, `scripts-copy-hooks-${++counter}`); copyProviderScripts(dir); writeFileSync(join(dir, 'provider-advisor.cjs'), "'use strict';\nprocess.exit(0);\n"); return dir; };
 
     it('(worker-hooks-5) a provider worker: --disallowedTools AskUserQuestion once and before --, the tool list stays, the settings carry the need hook with the AskUserQuestion matcher (always) and the Bash guard, and --append-system-prompt contains the paragraph with NEED:', () => {
       const f = fixture({ worker: { ruleFile: RULE_FILE } });
