@@ -205,6 +205,16 @@ function isSafeWorkspaceRoot(workspaceRoot) {
 }
 
 /**
+ * Resolve the project anchor shared by state-root and session-path resolution.
+ */
+function resolveStateAnchor(directory, resolveRoot) {
+  const target = resolve(directory);
+  const workspaceRoot = findWorkspaceRoot(target);
+  if (workspaceRoot && (process.env.OMC_STATE_DIR || isSafeWorkspaceRoot(workspaceRoot))) return workspaceRoot;
+  return typeof resolveRoot === 'function' ? resolveRoot(target) || target : target;
+}
+
+/**
  * Resolve the .omc root directory, respecting OMC_STATE_DIR.
  *
  * @param {string} directory - Worktree root directory
@@ -216,14 +226,8 @@ export async function resolveOmcStateRoot(directory) {
     const distPath = join(pluginRoot, 'dist', 'lib', 'worktree-paths.js');
     if (existsSync(distPath)) {
       const { getOmcRoot, getWorktreeRoot, getGitTopLevel } = await import(pathToFileURL(distPath).href);
-      const workspaceRoot = findWorkspaceRoot(resolve(directory));
       const resolveRoot = process.env.OMC_STATE_DIR ? getGitTopLevel : getWorktreeRoot;
-      const normalized = workspaceRoot && (process.env.OMC_STATE_DIR || isSafeWorkspaceRoot(workspaceRoot))
-        ? workspaceRoot
-        : typeof resolveRoot === 'function'
-          ? resolveRoot(resolve(directory)) || resolve(directory)
-          : resolve(directory);
-      return getOmcRoot(normalized);
+      return getOmcRoot(resolveStateAnchor(directory, resolveRoot));
     }
   }
 
@@ -274,10 +278,16 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   if (pluginRoot) {
     try {
-      const { resolveSessionStatePaths } = await import(
+      const { resolveSessionStatePaths, getWorktreeRoot, getGitTopLevel } = await import(
         pathToFileURL(join(pluginRoot, 'dist', 'lib', 'worktree-paths.js')).href
       );
-      const result = resolveSessionStatePaths(stateName, sessionId, directory, options);
+      const resolveRoot = process.env.OMC_STATE_DIR ? getGitTopLevel : getWorktreeRoot;
+      const result = resolveSessionStatePaths(
+        stateName,
+        sessionId,
+        resolveStateAnchor(directory, resolveRoot),
+        options
+      );
       return {
         readPath: result.effectiveRead,
         writePath: result.effectiveWrite,

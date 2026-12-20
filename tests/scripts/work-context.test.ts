@@ -10,7 +10,7 @@ import {
   workContextNoteFor,
   writeWorkContextMode,
 } from '../../scripts/lib/work-context.mjs';
-import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
+import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from '../../scripts/lib/state-root.mjs';
 
 const REPORT_PROMPT = 'Napisz raport badawczy z podsumowaniem literatury';
 
@@ -562,6 +562,36 @@ describe('resolveOmcStateRoot plugin delegation', () => {
       if (previousPluginRoot === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
       else process.env.CLAUDE_PLUGIN_ROOT = previousPluginRoot;
       rmSync(base, { recursive: true, force: true });
+      rmSync(pluginRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('passes the normalized anchor to canonical session path resolution', async () => {
+    const root = fixtureProject();
+    const subdir = join(root, 'docs');
+    mkdirSync(subdir);
+    const pluginRoot = mkdtempSync(join(tmpdir(), 'work-context-session-root-'));
+    mkdirSync(join(pluginRoot, 'dist', 'lib'), { recursive: true });
+    writeFileSync(join(pluginRoot, 'package.json'), '{"type":"module"}');
+    writeFileSync(join(pluginRoot, 'dist', 'lib', 'worktree-paths.js'), [
+      `export function getWorktreeRoot() { return ${JSON.stringify(root)}; }`,
+      'export function resolveSessionStatePaths(stateName, sessionId, directory, options) {',
+      `  if (directory !== ${JSON.stringify(root)}) throw new Error('expected normalized root');`,
+      `  return { effectiveRead: ${JSON.stringify(join(root, 'read.json'))}, effectiveWrite: ${JSON.stringify(join(root, 'write.json'))}, sessionScoped: ${JSON.stringify(join(root, 'session.json'))}, legacy: ${JSON.stringify(join(root, 'legacy.json'))} };`,
+      '}',
+    ].join('\n'));
+    const previousPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+    process.env.CLAUDE_PLUGIN_ROOT = pluginRoot;
+    try {
+      await expect(resolveSessionStatePathsForHook(subdir, 'ralph', 'session-x')).resolves.toEqual({
+        readPath: join(root, 'read.json'),
+        writePath: join(root, 'write.json'),
+        sessionScopedPath: join(root, 'session.json'),
+        legacyPath: join(root, 'legacy.json'),
+      });
+    } finally {
+      if (previousPluginRoot === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
+      else process.env.CLAUDE_PLUGIN_ROOT = previousPluginRoot;
       rmSync(pluginRoot, { recursive: true, force: true });
     }
   });
