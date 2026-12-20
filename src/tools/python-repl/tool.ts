@@ -684,9 +684,6 @@ export async function pythonReplHandler(input: PythonReplInput): Promise<string>
           return formatGeneralError(error as Error, sessionId, action);
         }
 
-      case 'interrupt':
-        return await handleInterrupt(sessionId, meta.socketPath);
-
       default:
         return [
           '=== Unknown Action ===',
