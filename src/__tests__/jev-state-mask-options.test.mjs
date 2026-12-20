@@ -304,6 +304,35 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     }
   });
 
+  it('honors escaped quotes in a double-quoted wrapper around an escaped substitution', () => {
+    const slash = String.fromCharCode(92);
+    const input = `bash -c "curl ${slash}$(printf ${slash}"https://example.com/(${slash}") -U user:${SECRET}"`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('keeps literal backslashes in a double-quoted heredoc delimiter', () => {
+    const slash = String.fromCharCode(92);
+    const input = [
+      `bash -c 'curl $(cat <<"E${slash}OF"`,
+      'https://example.com/',
+      `E${slash}OF`,
+      `) -U user:${SECRET}'`,
+    ].join(String.fromCharCode(10));
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('matches heredoc terminators across backslash-newline continuations', () => {
+    const slash = String.fromCharCode(92);
+    const input = [
+      "bash -c 'curl $(cat <<EOF",
+      'https://example.com/',
+      `E${slash}`,
+      'OF',
+      `) -U user:${SECRET}'`,
+    ].join(String.fromCharCode(10));
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
   it.each([
     [`Authorization: Bearer ${SECRET}`, 'Authorization: Bearer ***'],
     [`authorization:bearer ${SECRET}`, 'authorization:bearer ***'],

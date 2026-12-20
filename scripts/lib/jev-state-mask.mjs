@@ -485,7 +485,7 @@ function lexShell(text) {
     }
     return end;
   };
-  const flatCloseParen = (open, end) => {
+  const flatCloseParen = (open, end, escapedQuotes = false) => {
     let depth = 1;
     let j = open + 1;
     const cases = [];
@@ -494,13 +494,23 @@ function lexShell(text) {
     let atWordStart = true;
     const consumeHeredocs = (at) => {
       let k = at;
-      for (const { delim, stripTabs } of pendingHeredocs) {
+      for (const { delim, stripTabs, quoted } of pendingHeredocs) {
         while (k < end) {
-          const lineEnd = flatLineEnd(k, end);
-          const rawLine = text.slice(k, lineEnd);
-          const line = stripTabs ? rawLine.replace(/^\t+/, '') : rawLine;
-          k = lineEnd < end ? lineEnd + (text[lineEnd] === '\\' ? 2 : 1) : end;
-          if (line === delim) break;
+          let line = '';
+          for (;;) {
+            const lineEnd = flatLineEnd(k, end);
+            const rawLine = text.slice(k, lineEnd);
+            const atNewline = lineEnd < end;
+            k = atNewline ? lineEnd + (text[lineEnd] === '\\' ? 2 : 1) : end;
+            if (!quoted && atNewline && rawLine.endsWith('\\')) {
+              line += rawLine.slice(0, -1);
+              if (k >= end) break;
+              continue;
+            }
+            line += rawLine;
+            break;
+          }
+          if ((stripTabs ? line.replace(/^\t+/, '') : line) === delim) break;
         }
       }
       pendingHeredocs.length = 0;
@@ -551,7 +561,7 @@ function lexShell(text) {
           continue;
         }
         if (b === '$' && text[k + 1] === '(') {
-          k = Math.min(flatCloseParen(k + 1, end) + 1, end);
+          k = Math.min(flatCloseParen(k + 1, end, escapedQuotes) + 1, end);
           continue;
         }
         if (b === '(') nesting++;
@@ -560,9 +570,40 @@ function lexShell(text) {
       }
       return k;
     };
+    const skipDoubleQuote = (at) => {
+      let k = at;
+      while (k < end) {
+        const b = text[k];
+        if (b === '\\') {
+          if (escapedQuotes && text[k + 1] === '"') return Math.min(k + 2, end);
+          k += 2;
+          continue;
+        }
+        if (b === '$' && text[k + 1] === '(' && text[k + 2] === '(') {
+          k = skipArithmetic(k + 3, 2);
+          continue;
+        }
+        if (b === '$' && text[k + 1] === '(') {
+          k = Math.min(flatCloseParen(k + 1, end, escapedQuotes) + 1, end);
+          continue;
+        }
+        if (b === '`') {
+          k = Math.min(flatCloseBacktick(k, end, escapedQuotes) + 1, end);
+          continue;
+        }
+        if (b === '"') return Math.min(k + 1, end);
+        k++;
+      }
+      return end;
+    };
     while (j < end) {
       const c = text[j];
       if (c === '\\') {
+        if (escapedQuotes && text[j + 1] === '"') {
+          atWordStart = false;
+          j = skipDoubleQuote(j + 2);
+          continue;
+        }
         if (text[j + 1] === 'n' || text[j + 1] === 'r') {
           commandStart = true;
           atWordStart = true;
@@ -607,17 +648,7 @@ function lexShell(text) {
       }
       if (c === '"') {
         atWordStart = false;
-        j++;
-        while (j < end) {
-          if (text[j] === '\\') j += 2;
-          else if (text[j] === '$' && text[j + 1] === '(' && text[j + 2] === '(') j = skipArithmetic(j + 3, 2);
-          else if (text[j] === '$' && text[j + 1] === '(') j = Math.min(flatCloseParen(j + 1, end) + 1, end);
-          else if (text[j] === '`') j = Math.min(flatCloseBacktick(j, end, false) + 1, end);
-          else if (text[j] === '"') {
-            j++;
-            break;
-          } else j++;
-        }
+        j = skipDoubleQuote(j + 1);
         continue;
       }
       if (c === '#' && atWordStart) {
@@ -681,19 +712,32 @@ function lexShell(text) {
         while (k < end && (text[k] === ' ' || text[k] === '\t')) k++;
         let delim = '';
         let hasDelim = false;
+        let quoted = false;
         while (k < end) {
           const d = text[k];
           if (/\s/.test(d) || /[;&|()<>]/.test(d)) break;
           if (d === '\\' && (text[k + 1] === 'n' || text[k + 1] === 'r')) break;
           hasDelim = true;
           if (d === '\\' && k + 1 < end) {
+            quoted = true;
             delim += text[k + 1];
             k += 2;
           } else if (d === "'" || d === '"') {
+            quoted = true;
             const q = d;
             k++;
             while (k < end && text[k] !== q) {
-              if (text[k] === '\\' && q === '"') k++;
+              if (q === '"' && text[k] === '\\' && k + 1 < end) {
+                const next = text[k + 1];
+                if (next === '$' || next === '`' || next === '"' || next === '\\') {
+                  delim += next;
+                  k += 2;
+                } else {
+                  delim += '\\';
+                  k++;
+                }
+                continue;
+              }
               delim += text[k];
               k++;
             }
@@ -704,7 +748,7 @@ function lexShell(text) {
           }
         }
         if (hasDelim) {
-          pendingHeredocs.push({ delim, stripTabs });
+          pendingHeredocs.push({ delim, stripTabs, quoted });
           j = k;
           atWordStart = false;
           continue;
@@ -878,7 +922,7 @@ function lexShell(text) {
           continue;
         }
         if (flat && ch === '\\' && i + 2 < end && text[i + 1] === '$' && text[i + 2] === '(') {
-          const closeParen = flatCloseParen(i + 2, end);
+          const closeParen = flatCloseParen(i + 2, end, true);
           onSub?.(i + 2, i + 3, closeParen, closeParen);
           i = Math.min(closeParen + 1, end);
           has = true;
