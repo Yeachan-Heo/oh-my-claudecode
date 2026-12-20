@@ -185,6 +185,24 @@ describe('repo map in the SessionStart context', () => {
     expect(context).not.toContain('<repo-map>');
   }, 20_000);
 
+  it('says once, with the install command, that the refresh is off when the plugin has no dependencies', async () => {
+    const built = await fixture(false);
+
+    const context = runSessionStart('startup', built, { OMC_REPO_MAP_START: '1' });
+
+    expect(context.split('the repo map refresh is off').length - 1).toBe(1);
+    expect(context).toContain(`cd "${built.root}" && npm install`);
+  }, 20_000);
+
+  it('says nothing about the refresh when the plugin resolves its dependencies', async () => {
+    const built = await fixture(false);
+    installRefreshStub(built.root, join(built.root, 'refreshed.txt'));
+
+    const context = runSessionStart('startup', built, { OMC_REPO_MAP_START: '1' });
+
+    expect(context).not.toContain('the repo map refresh is off');
+  }, 20_000);
+
   it('refreshes the cache in a detached child when the switch is on', async () => {
     const built = await fixture(false);
     const marker = join(built.root, 'refreshed.txt');
