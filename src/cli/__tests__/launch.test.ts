@@ -1467,7 +1467,7 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
       const configDir = join(tempRoot!, '.claude');
       mkdirSync(configDir, { recursive: true });
       writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
-      writeFileSync(join(tempRoot!, '.claude.json'), JSON.stringify({
+      writeFileSync(join(configDir, '.claude.json'), JSON.stringify({
         oauthAccount: { accountUuid: 'same-account' },
       }));
       const credentialsPath = join(configDir, '.credentials.json');
@@ -1691,7 +1691,7 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
     const configDir = join(tempRoot!, '.claude');
     mkdirSync(configDir, { recursive: true });
     writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
-    writeFileSync(join(tempRoot!, '.claude.json'), JSON.stringify({
+    writeFileSync(join(configDir, '.claude.json'), JSON.stringify({
       hasCompletedOnboarding: true,
       lastOnboardingVersion: '2.1',
     }));
@@ -1707,7 +1707,7 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
     const configDir = join(tempRoot!, '.claude');
     mkdirSync(configDir, { recursive: true });
     writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
-    writeFileSync(join(tempRoot!, '.claude.json'), JSON.stringify({ hasCompletedOnboarding: true }));
+    writeFileSync(join(configDir, '.claude.json'), JSON.stringify({ hasCompletedOnboarding: true }));
 
     const runtimeDir = prepareOmcLaunchConfigDir(configDir);
     writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify({
@@ -1728,7 +1728,7 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
     const configDir = join(tempRoot!, '.claude');
     mkdirSync(configDir, { recursive: true });
     writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
-    const sourceClaudeJsonPath = join(tempRoot!, '.claude.json');
+    const sourceClaudeJsonPath = join(configDir, '.claude.json');
     writeFileSync(sourceClaudeJsonPath, JSON.stringify({ oauthAccount: { accountUuid: 'source-account' } }));
 
     const runtimeDir = prepareOmcLaunchConfigDir(configDir);
@@ -1750,7 +1750,7 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
     const configDir = join(tempRoot!, '.claude');
     mkdirSync(configDir, { recursive: true });
     writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
-    writeFileSync(join(tempRoot!, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'same-account' } }));
+    writeFileSync(join(configDir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'same-account' } }));
     const credentialsPath = join(configDir, '.credentials.json');
     writeFileSync(credentialsPath, JSON.stringify({
       claudeAiOauth: { accessToken: 'base-token', expiresAt: 100, refreshToken: 'base-refresh' },
@@ -1778,7 +1778,7 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
     const configDir = join(tempRoot!, '.claude');
     mkdirSync(configDir, { recursive: true });
     writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
-    writeFileSync(join(tempRoot!, '.claude.json'), JSON.stringify({
+    writeFileSync(join(configDir, '.claude.json'), JSON.stringify({
       oauthAccount: { accountUuid: 'same-account', emailAddress: 'Current@Example.com' },
     }));
     const credentialsPath = join(configDir, '.credentials.json');
@@ -1804,7 +1804,7 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
     const configDir = join(tempRoot!, '.claude');
     mkdirSync(configDir, { recursive: true });
     writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
-    writeFileSync(join(tempRoot!, '.claude.json'), JSON.stringify({
+    writeFileSync(join(configDir, '.claude.json'), JSON.stringify({
       oauthAccount: { emailAddress: 'User@Example.com' },
     }));
     const credentialsPath = join(configDir, '.credentials.json');
@@ -1830,7 +1830,7 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
     const configDir = join(tempRoot!, '.claude');
     mkdirSync(configDir, { recursive: true });
     writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
-    writeFileSync(join(tempRoot!, '.claude.json'), JSON.stringify({
+    writeFileSync(join(configDir, '.claude.json'), JSON.stringify({
       oauthAccount: { emailAddress: 'same@example.com' },
     }));
     const credentialsPath = join(configDir, '.credentials.json');
@@ -1892,7 +1892,7 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
     const configDir = join(tempRoot!, '.claude');
     mkdirSync(configDir, { recursive: true });
     writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
-    writeFileSync(join(tempRoot!, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'source-account' } }));
+    writeFileSync(join(configDir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'source-account' } }));
     const credentialsPath = join(configDir, '.credentials.json');
     writeFileSync(credentialsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'base-token', expiresAt: 100 } }));
 
@@ -1913,7 +1913,7 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
     const configDir = join(tempRoot!, '.claude');
     mkdirSync(configDir, { recursive: true });
     writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
-    writeFileSync(join(tempRoot!, '.claude.json'), JSON.stringify({
+    writeFileSync(join(configDir, '.claude.json'), JSON.stringify({
       oauthAccount: { accountUuid: 'same-account' },
     }));
     const credentialsPath = join(configDir, '.credentials.json');
@@ -1940,7 +1940,7 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
     const configDir = join(tempRoot!, '.claude');
     mkdirSync(configDir, { recursive: true });
     writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
-    writeFileSync(join(tempRoot!, '.claude.json'), JSON.stringify({
+    writeFileSync(join(configDir, '.claude.json'), JSON.stringify({
       oauthAccount: { accountUuid: 'same-account' },
     }));
     const credentialsPath = join(configDir, '.credentials.json');
@@ -1975,7 +1975,7 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
     const configDir = join(tempRoot!, '.claude');
     mkdirSync(configDir, { recursive: true });
     writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
-    writeFileSync(join(tempRoot!, '.claude.json'), JSON.stringify({
+    writeFileSync(join(configDir, '.claude.json'), JSON.stringify({
       oauthAccount: { accountUuid: 'stale-account' },
     }));
     const credentialsPath = join(configDir, '.credentials.json');
@@ -2007,7 +2007,7 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
     const configDir = join(tempRoot!, '.claude');
     mkdirSync(configDir, { recursive: true });
     writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
-    writeFileSync(join(tempRoot!, '.claude.json'), JSON.stringify({
+    writeFileSync(join(configDir, '.claude.json'), JSON.stringify({
       oauthAccount: { accountUuid: 'same-account' },
     }));
     const credentialsPath = join(configDir, '.credentials.json');
@@ -2043,7 +2043,7 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
     const configDir = join(tempRoot!, '.claude');
     mkdirSync(configDir, { recursive: true });
     writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
-    writeFileSync(join(tempRoot!, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'source-account' } }));
+    writeFileSync(join(configDir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'source-account' } }));
     const credentialsPath = join(configDir, '.credentials.json');
     writeFileSync(credentialsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'base-token', expiresAt: 100 } }));
 
@@ -2065,7 +2065,7 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
     const configDir = join(tempRoot!, '.claude');
     mkdirSync(configDir, { recursive: true });
     writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
-    writeFileSync(join(tempRoot!, '.claude.json'), JSON.stringify({ lastOnboardingVersion: '2.10.0' }));
+    writeFileSync(join(configDir, '.claude.json'), JSON.stringify({ lastOnboardingVersion: '2.10.0' }));
 
     const runtimeDir = prepareOmcLaunchConfigDir(configDir);
     writeFileSync(join(runtimeDir, '.claude.json'), JSON.stringify({ lastOnboardingVersion: '2.9.0' }));
@@ -2079,7 +2079,7 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
     const configDir = join(tempRoot!, '.claude');
     mkdirSync(configDir, { recursive: true });
     writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
-    writeFileSync(join(tempRoot!, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'same-account' } }));
+    writeFileSync(join(configDir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'same-account' } }));
     const targetCredentialsPath = join(tempRoot!, 'credentials-target.json');
     const credentialsPath = join(configDir, '.credentials.json');
     writeFileSync(targetCredentialsPath, JSON.stringify({
@@ -2107,7 +2107,7 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
     const configDir = join(tempRoot!, '.claude');
     mkdirSync(configDir, { recursive: true });
     writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
-    writeFileSync(join(tempRoot!, '.claude.json'), JSON.stringify({
+    writeFileSync(join(configDir, '.claude.json'), JSON.stringify({
       oauthAccount: { accountUuid: 'same-account' },
     }));
     const finalCredentialsPath = join(tempRoot!, 'credentials-final.json');
@@ -2149,7 +2149,7 @@ describe('prepareOmcLaunchConfigDir / launchCommand OMC companion loading', () =
     const configDir = join(tempRoot!, '.claude');
     mkdirSync(configDir, { recursive: true });
     writeFileSync(join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n# OMC\n<!-- OMC:END -->\n');
-    writeFileSync(join(tempRoot!, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'same-account' } }));
+    writeFileSync(join(configDir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'same-account' } }));
     const first = join(tempRoot!, 'cycle-a.json');
     const second = join(tempRoot!, 'cycle-b.json');
     const credentialsPath = join(configDir, '.credentials.json');
@@ -2942,6 +2942,8 @@ describe('launch review findings', () => {
     exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
     errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     vi.mocked(execFileSync).mockReturnValue(Buffer.from(''));
+    // Earlier tests in this file launch claude directly; drop their recorded calls.
+    vi.mocked(execFileSync).mockClear();
     vi.mocked(isClaudeAvailable).mockReturnValue(true);
     vi.mocked(isTmuxAvailable).mockReturnValue(true);
     vi.mocked(resolveLaunchPolicy).mockReturnValue('direct');
