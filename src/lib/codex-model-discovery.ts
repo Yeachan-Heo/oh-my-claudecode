@@ -109,8 +109,10 @@ async function listModels(client: AppServerClient): Promise<CodexModelDiscovery>
   });
   client.notify('initialized', {});
 
-  const account = (await client.request('account/read', {})) as { account?: unknown } | null | undefined;
-  if (!account || account.account == null) {
+  const account = (await client.request('account/read', {})) as { account?: unknown; requiresOpenaiAuth?: unknown } | null | undefined;
+  const signedOut = !account || account.account == null;
+  // A custom model provider answers account null with requiresOpenaiAuth false: its model list is still valid.
+  if (signedOut && account?.requiresOpenaiAuth !== false) {
     return { models: [], entitlement: 'unverified', reason: 'unauthorized', message: 'codex reports no signed-in account' };
   }
 

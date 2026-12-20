@@ -3,8 +3,9 @@
  * the profiles of providers.jsonc, the copilot CLI when OMC_COPILOT_CLI=1 and Jev when it is enabled.
  *
  * Only an explicit call runs it. It reads files, runs each provider CLI with `--version`, and runs
- * `claude auth status` (3 s limit, its output is not printed). For codex it asks the codex app-server for
- * its model list and account state (no model call; see codex-model-discovery). It sends no model request.
+ * `claude auth status` (3 s limit, its output is not printed). With OMC_CODEX_DISCOVERY=1 it asks the codex
+ * app-server for its model list and account state (3 s limit; no model call; see codex-model-discovery).
+ * It sends no model request.
  * It never reads a key value: a profile shows only which key source it names. The table exits 0
  * whatever it finds; a config that cannot be loaded exits 1, as `omc doctor team-routing` does.
  */
@@ -16,7 +17,7 @@ import { basename, join, resolve } from 'node:path';
 import { colors } from '../utils/formatting.js';
 import { loadConfig } from '../../config/loader.js';
 import { parseJevCore, isJevEnabled } from '../../hooks/jev/config.js';
-import { codexDefaultModel, codexModelListed, discoverCodexModels } from '../../lib/codex-model-discovery.js';
+import { codexDiscoveryTimeoutMs, codexModelListed, discoverCodexModels } from '../../lib/codex-model-discovery.js';
 import { probeCli, probeTeamCli, type CliProbeResult } from '../../team/cli-detection.js';
 import { getCliBinaryName, getContract, resolveDefaultWorkerModel } from '../../team/model-contract.js';
 import { parseJsonc } from '../../utils/jsonc.js';
@@ -38,7 +39,10 @@ export interface ProviderRow {
   cost: 'included' | 'paid' | 'unknown';
   version: string;
   gateway?: 'running' | 'stopped';
-  /** codex only: whether the codex model OMC uses by default is in the account's list. Null when no list was obtained. */
+  /**
+   * codex only, set when OMC_CODEX_DISCOVERY=1: whether the row's model is in the account's list. Null when no list
+   * was obtained; absent when codex was not asked.
+   */
   modelListed?: boolean | null;
 }
 
@@ -49,6 +53,7 @@ export interface Fix {
 }
 
 const AUTH_TIMEOUT_MS = 3000;
+const CODEX_DISCOVERY_MAX_MS = 3000;
 const VERSION_PATTERN = /(\d+)\.(\d+)(?:\.(\d+))?/;
 const MAX_FIXES = 3;
 
@@ -143,10 +148,9 @@ async function cliRow(provider: TeamRoleProvider, cfg: PluginConfig): Promise<{ 
     cost: cfg.team?.providerBilling?.[provider] ?? 'unknown',
     version: version || '-',
   };
-  if (provider === 'codex') {
-    row.modelListed = probe.found
-      ? codexModelListed(await discoverCodexModels({ binary: probe.path }), codexDefaultModel(cfg.externalModels?.defaults))
-      : null;
+  if (provider === 'codex' && process.env.OMC_CODEX_DISCOVERY === '1') {
+    const timeoutMs = Math.min(codexDiscoveryTimeoutMs(), CODEX_DISCOVERY_MAX_MS);
+    row.modelListed = probe.found ? codexModelListed(await discoverCodexModels({ binary: probe.path, timeoutMs }), row.model) : null;
   }
   return { row, fixes };
 }
@@ -263,12 +267,18 @@ export function rankFixes(fixes: Fix[]): string[] {
   return [...fixes].sort((a, b) => a.rank - b.rank).slice(0, MAX_FIXES).map((fix) => fix.text);
 }
 
+function listedNote(listed: boolean | null | undefined): string {
+  if (listed === undefined) return '';
+  if (listed === null) return ' (no list)';
+  return listed ? ' (listed)' : ' (not listed)';
+}
+
 function printTable(rows: ProviderRow[]): void {
   const cellsOf = (row: ProviderRow): string[] => [
     row.provider,
     row.status,
     row.gateway ? `${row.auth} (gateway ${row.gateway})` : row.auth,
-    row.model,
+    `${row.model}${listedNote(row.modelListed)}`,
     row.cost,
     row.version,
   ];
