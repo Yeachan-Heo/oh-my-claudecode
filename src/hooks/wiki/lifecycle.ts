@@ -15,7 +15,15 @@
 import { existsSync, mkdirSync, readFileSync, renameSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
-import { historyEnabled, readSnapshotBytes, removeSnapshotUnsafe, sha256Hex } from './history.js';
+import {
+  appendSnapshotUnsafe,
+  historyEnabled,
+  readHistoryRows,
+  readSnapshotBytes,
+  recordedSince,
+  removeSnapshotUnsafe,
+  sha256Hex,
+} from './history.js';
 import {
   appendLogUnsafe,
   deletePageUnsafe,
@@ -59,7 +67,7 @@ export type WikiLifecycleInput =
 export type WikiLifecycleEffect =
   | { kind: 'write'; filename: string; revisionBefore: number; revisionAfter: number; sha256After: string }
   | { kind: 'create'; filename: string; sha256After: string }
-  | { kind: 'archive'; filename: string; sha256: string };
+  | { kind: 'archive'; filename: string; sha256: string; revision?: number };
 
 export interface WikiLifecycleReceipt {
   requestId: string;
@@ -103,6 +111,9 @@ function normalizeRequest(input: WikiLifecycleInput): WikiLifecycleInput {
   }
   switch (input.action) {
     case 'undo':
+      if (!REQUEST_ID_PATTERN.test(input.target)) {
+        throw new Error('target: use 1 to 128 letters, digits, dots, dashes or underscores');
+      }
       return input;
     case 'supersede':
       return { ...input, page: toFilename(input.page), replaces: input.replaces.map(toFilename) };
@@ -290,6 +301,13 @@ function merge(
   const other = loadPage(root, otherName);
   requireActive(other);
 
+  // Check everything that can refuse before the first write.
+  const wikiDir = ensureWikiDir(root);
+  const archiveDir = join(wikiDir, ARCHIVE_DIR);
+  const from = join(wikiDir, other.filename);
+  const to = join(archiveDir, other.filename);
+  if (existsSync(to)) throw new Error(`archive already holds ${other.filename}`);
+
   for (const page of readAllPages(root)) {
     if (page.filename === other.filename) continue;
     const isSurvivor = page.filename === survivor.filename;
@@ -302,15 +320,20 @@ function merge(
     writeTracked(root, updated, requestId, 'merge', effects);
   }
 
-  const wikiDir = ensureWikiDir(root);
-  const archiveDir = join(wikiDir, ARCHIVE_DIR);
+  // The archived page keeps its current version in its history, so reads at earlier times still find it.
   mkdirSync(archiveDir, { recursive: true });
-  const from = join(wikiDir, other.filename);
-  const to = join(archiveDir, other.filename);
-  if (existsSync(to)) throw new Error(`archive already holds ${other.filename}`);
-  const sha256 = sha256Hex(readFileSync(from));
+  const bytes = readFileSync(from);
+  const revision = other.frontmatter.revision ?? 1;
+  appendSnapshotUnsafe(wikiDir, other.filename, {
+    revision,
+    recordedAt: recordedSince(readHistoryRows(wikiDir, other.filename), other.frontmatter.created),
+    supersededAt: nowIso(),
+    op: 'merge',
+    requestId,
+    bytes,
+  });
   renameSync(from, to);
-  effects.push({ kind: 'archive', filename: other.filename, sha256 });
+  effects.push({ kind: 'archive', filename: other.filename, sha256: sha256Hex(bytes), revision });
 }
 
 /** Revert the effects of an earlier operation. Refuses when a page changed since that operation. */
@@ -321,6 +344,7 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
   if (target.undoneBy) throw new Error(`${targetId} was already undone by ${target.undoneBy}`);
 
   // Check every effect before the first change, so a refusal on a later effect leaves the wiki as it was.
+  // An I/O error while the steps run is not rolled back.
   const wikiDir = getWikiDir(root);
   const steps: Array<() => void> = [];
   for (const effect of [...target.effects].reverse()) {
@@ -331,7 +355,10 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
         throw new Error(`${effect.filename} in the archive changed since ${targetId}; undo refused`);
       }
       if (existsSync(restored)) throw new Error(`a page named ${effect.filename} exists; undo refused`);
-      steps.push(() => renameSync(archived, restored));
+      steps.push(() => {
+        renameSync(archived, restored);
+        if (effect.revision !== undefined) removeSnapshotUnsafe(wikiDir, effect.filename, effect.revision);
+      });
       continue;
     }
 

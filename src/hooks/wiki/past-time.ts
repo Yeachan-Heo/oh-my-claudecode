@@ -14,6 +14,7 @@ import {
   filenameFromHistorySlug,
   readHistoryRows,
   readSnapshotBytes,
+  recordedSince,
   sha256Hex,
 } from './history.js';
 import type { WikiPage } from './types.js';
@@ -69,6 +70,12 @@ interface Version {
   load: () => WikiPage | null;
 }
 
+/** True for an ISO date or date-time, the only time text the time arguments take. */
+export function isTimeText(value: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/.test(value)
+    && !Number.isNaN(Date.parse(value));
+}
+
 function snapshotPage(wikiDir: string, filename: string, revision: number): WikiPage {
   const bytes = readSnapshotBytes(wikiDir, filename, revision);
   if (!bytes) throw new Error(`history file missing for revision ${revision} of ${filename}`);
@@ -115,7 +122,7 @@ function loadVersions(root: string, filename: string): Version[] {
   const current = readPage(root, filename);
   if (current) {
     // The current version was recorded when the last replaced version was superseded.
-    const recordedAt = rows.length > 0 ? rows[rows.length - 1].supersededAt : current.frontmatter.created;
+    const recordedAt = recordedSince(rows, current.frontmatter.created);
     versions.push({
       info: {
         revision: current.frontmatter.revision ?? 1,
@@ -153,7 +160,12 @@ function buildCoverage(knownAsOf: string, verdict: WikiVerdict, gaps: WikiGapRea
  * Answer a read of one page. Returns null when the page is not in the wiki and has no history.
  * Only the value verdict carries the page; the others say why no text is returned.
  */
-export function readPastPage(root: string, filename: string, options: WikiTimeOptions): WikiPastRead | null {
+export function readPastPage(
+  root: string,
+  filename: string,
+  options: WikiTimeOptions,
+  keepWithdrawn = false,
+): WikiPastRead | null {
   const versions = loadVersions(root, filename);
   if (versions.length === 0) return null;
 
@@ -194,7 +206,7 @@ export function readPastPage(root: string, filename: string, options: WikiTimeOp
   if (selected.info.folded !== null) return finish('not_retained', selected, null, ['retention_window']);
   const page = selected.load();
   if (!page) return null;
-  if (page.frontmatter.lifecycle === 'withdrawn') return finish('withdrawn', selected, null, []);
+  if (page.frontmatter.lifecycle === 'withdrawn') return finish('withdrawn', selected, keepWithdrawn ? page : null, []);
 
   const asOf = options.asOf !== undefined ? Date.parse(options.asOf) : null;
   if (asOf !== null && page.frontmatter.valid_until && asOf >= Date.parse(page.frontmatter.valid_until)) {
@@ -216,12 +228,12 @@ export function allPageFilenames(root: string): string[] {
   return [...names].sort();
 }
 
-/** The pages that answer a value verdict at the given times. */
-export function pagesAt(root: string, options: WikiTimeOptions): WikiPage[] {
+/** The pages that answer a value verdict at the given times; with includeInactive, withdrawn ones too. */
+export function pagesAt(root: string, options: WikiTimeOptions, includeInactive = false): WikiPage[] {
   const pages: WikiPage[] = [];
   for (const filename of allPageFilenames(root)) {
-    const read = readPastPage(root, filename, options);
-    if (read?.verdict === 'value' && read.page) pages.push(read.page);
+    const read = readPastPage(root, filename, options, includeInactive);
+    if ((read?.verdict === 'value' || read?.verdict === 'withdrawn') && read.page) pages.push(read.page);
   }
   return pages;
 }

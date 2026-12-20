@@ -2,14 +2,15 @@
  * Wiki Merge
  *
  * Alias merging for graph mode. `propose` lists likely duplicate pages with their evidence;
- * `apply` merges only pairs the user approved explicitly, and needs OMC_WIKI_HISTORY=1.
+ * `apply` merges the pairs listed in `approved`, and needs OMC_WIKI_HISTORY=1.
  * Merges are never automatic.
  */
 
 import { randomUUID } from 'crypto';
 import { readGraphSchema } from './relations.js';
 import { runWikiLifecycle } from './lifecycle.js';
-import { readAllPages, resolveStoredLinks } from './storage.js';
+import { listPages, readAllPages, resolveStoredLinks } from './storage.js';
+import { historyEnabled } from './history.js';
 import type { WikiPage } from './types.js';
 
 /** Aliases up to this length may be matched as an acronym (e.g. SEU for Southeast University). */
@@ -148,20 +149,44 @@ function linkedFilenames(page: WikiPage, byFilename: Map<string, WikiPage>): Set
 }
 
 /**
- * apply: merges each approved pair with the wiki lifecycle merge. The first page of a pair
- * survives and the second is archived. Only with OMC_WIKI_HISTORY=1.
+ * apply: merges each pair listed in `approved`, in order. The first page of a pair survives and the second is
+ * archived. Only with OMC_WIKI_HISTORY=1. Every pair is checked before the first merge.
  */
 function applyApproved(root: string, approved: WikiMergePair[]): string {
   if (approved.length === 0) throw new Error('not approved: list the pairs to merge in approved');
-  if (process.env.OMC_WIKI_HISTORY !== '1') throw new Error('requires OMC_WIKI_HISTORY=1');
-  return approved.map(pair => {
-    const receipt = runWikiLifecycle(root, {
-      action: 'merge',
-      page: pair.a,
-      other: pair.b,
-      requestId: `merge-${randomUUID()}`,
-      reason: 'approved merge',
-    });
-    return `merged ${pair.b} into ${pair.a} (receipt ${receipt.requestId})`;
-  }).join('\n');
+  if (!historyEnabled()) throw new Error('requires OMC_WIKI_HISTORY=1');
+  const existing = new Set(listPages(root));
+  const used = new Set<string>();
+  for (const pair of approved) {
+    const a = toPageFilename(pair.a);
+    const b = toPageFilename(pair.b);
+    if (a === b) throw new Error(`a pair needs two different pages: ${a}`);
+    for (const filename of [a, b]) {
+      if (!existing.has(filename)) throw new Error(`wiki page not found: ${filename}`);
+      if (used.has(filename)) throw new Error(`${filename} is in more than one approved pair`);
+      used.add(filename);
+    }
+  }
+
+  const merged: string[] = [];
+  for (const pair of approved) {
+    try {
+      const receipt = runWikiLifecycle(root, {
+        action: 'merge',
+        page: pair.a,
+        other: pair.b,
+        requestId: `merge-${randomUUID()}`,
+        reason: 'approved merge',
+      });
+      merged.push(`merged ${pair.b} into ${pair.a} (receipt ${receipt.requestId})`);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(merged.length === 0 ? reason : `${reason}\nmerged before the failure:\n${merged.join('\n')}`);
+    }
+  }
+  return merged.join('\n');
+}
+
+function toPageFilename(name: string): string {
+  return name.endsWith('.md') ? name : `${name}.md`;
 }

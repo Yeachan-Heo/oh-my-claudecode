@@ -116,14 +116,14 @@ export const wikiRelationAuditTool: ToolDefinition<{
 // ============================================================================
 
 export const wikiMergeTool: ToolDefinition<{
-  op: z.ZodEnum<['propose', 'apply']>;
+  op: z.ZodOptional<z.ZodEnum<['propose', 'apply']>>;
   approved: z.ZodOptional<z.ZodArray<z.ZodObject<{ a: z.ZodString; b: z.ZodString }>>>;
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'wiki_merge',
   description: 'Find and merge duplicate wiki pages (graph mode). op "propose" lists candidate pairs with evidence and a confidence; nothing is changed. op "apply" merges only pairs listed in approved, and needs OMC_WIKI_HISTORY=1.',
   schema: {
-    op: z.enum(['propose', 'apply']).describe('propose lists candidates; apply merges approved pairs'),
+    op: z.enum(['propose', 'apply']).optional().describe('propose (the default) lists candidates; apply merges approved pairs'),
     approved: z.array(z.object({
       a: z.string().describe('First page filename'),
       b: z.string().describe('Second page filename'),
@@ -139,9 +139,9 @@ export const wikiMergeTool: ToolDefinition<{
           isError: true,
         };
       }
-      const text = args.op === 'propose'
-        ? runWikiMerge(resolved.root, { op: 'propose' })
-        : runWikiMerge(resolved.root, { op: 'apply', approved: args.approved ?? [] });
+      const text = args.op === 'apply'
+        ? runWikiMerge(resolved.root, { op: 'apply', approved: args.approved ?? [] })
+        : runWikiMerge(resolved.root, { op: 'propose' });
       return { content: [{ type: 'text' as const, text }] };
     } catch (error) {
       return {

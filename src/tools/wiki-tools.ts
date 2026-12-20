@@ -40,6 +40,7 @@ import {
 import { historyEnabled } from '../hooks/wiki/history.js';
 import {
   formatPageHistory,
+  isTimeText,
   listPageVersions,
   pagesAt,
   readPastPage,
@@ -110,7 +111,7 @@ function timeArgsError(args: WikiTimeArgs): string | null {
     return 'revision cannot be combined with knownAsOf or asOf.';
   }
   for (const value of [args.knownAsOf, args.asOf]) {
-    if (value !== undefined && Number.isNaN(Date.parse(value))) return `Not a date: ${value}`;
+    if (value !== undefined && !isTimeText(value)) return `Not a date: ${value}`;
   }
   return null;
 }
@@ -582,9 +583,11 @@ export const wikiListTool: ToolDefinition<{
       if (hasTimeArgs(args) || args.includeInactive) {
         // index.md lists the active pages now. A list at another time, or one with inactive pages, renders them here.
         const asOf = args.knownAsOf ?? new Date().toISOString();
-        const pages = hasTimeArgs(args) ? pagesAt(root, args) : readAllPages(root);
+        const pages = hasTimeArgs(args) ? pagesAt(root, args, Boolean(args.includeInactive)) : readAllPages(root);
         const visible = args.includeInactive ? pages : pages.filter(isActivePage);
-        const heading = hasTimeArgs(args) ? `Pages as known at ${asOf}:\n` : '';
+        const recordText = args.knownAsOf !== undefined ? `as known at ${args.knownAsOf}` : 'as known now';
+        const worldText = args.asOf !== undefined ? `, valid at ${args.asOf}` : '';
+        const heading = hasTimeArgs(args) ? `Pages ${recordText}${worldText}:\n` : '';
         return {
           content: [{ type: 'text' as const, text: `${heading}${renderIndex(visible, asOf)}` }],
         };
@@ -1005,7 +1008,10 @@ export const wikiHistoryTool: ToolDefinition<{
           isError: true,
         };
       }
-      const filename = args.page.endsWith('.md') ? args.page : `${args.page}.md`;
+      const filename = resolvePageReference(resolved.root, args.page);
+      if (/[\\/]|\.\./.test(filename)) {
+        return { content: [{ type: 'text' as const, text: `Wiki page not found: ${args.page}` }], isError: true };
+      }
       const versions = listPageVersions(resolved.root, filename);
       if (versions.length === 0) {
         return {

@@ -70,6 +70,16 @@ export function sha256Hex(bytes: Uint8Array | string): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+/**
+ * When the current version of a page was recorded: the time the last stored version was replaced, or the page's
+ * creation time when that is later. A name reused after its page was archived starts after the archived page.
+ */
+export function recordedSince(rows: HistoryRow[], created: string): string {
+  const last = rows[rows.length - 1];
+  if (!last) return created;
+  return Date.parse(created) > Date.parse(last.supersededAt) ? created : last.supersededAt;
+}
+
 /** Rows of a page's history, oldest first. Empty when the page has no history. */
 export function readHistoryRows(wikiDir: string, filename: string): HistoryRow[] {
   const indexPath = join(historyDirFor(wikiDir, filename), INDEX_FILE);
