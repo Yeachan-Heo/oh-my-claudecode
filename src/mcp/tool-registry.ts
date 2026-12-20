@@ -35,7 +35,11 @@ import { outputTools } from '../tools/output-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
-import { buildOptInTools, type OptInEnv } from '../tools/opt-in-tools.js';
+import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
+import { getCustomTools } from '../tools/custom/state.js';
+import { buildCustomTools, buildOptInTools, type OptInEnv } from '../tools/opt-in-tools.js';
+import { extManagerTools, getExtTools, isExtManagerEnabled } from './ext-manager.js';
+import { skillMcpTools } from './skill-mcp.js';
 import { z } from 'zod';
 import { zodToJsonSchema } from '../tools/zod-json-schema.js';
 
@@ -56,6 +60,8 @@ export interface ToolDef {
     openWorldHint?: boolean;
   };
   schema: z.ZodRawShape | z.ZodObject<z.ZodRawShape>;
+  /** A raw JSON Schema for a tool proxied from another server. ListTools sends it instead of schema. */
+  inputSchema?: Record<string, unknown>;
   handler: (
     args: unknown,
   ) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
@@ -101,13 +107,33 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     ...(env.OMC_OUTPUT_INDEX === '1'
       ? tagCategory(outputTools as unknown as ToolDef[], TOOL_CATEGORIES.OUTPUT)
       : []),
+    // Opt-in: the extension manager and the tools it has enabled are registered only when OMC_EXT_MANAGER=1 is set when the server starts.
+    ...(isExtManagerEnabled(env)
+      ? tagCategory([...extManagerTools, ...getExtTools()], TOOL_CATEGORIES.EXT)
+      : []),
+    // Opt-in: the skill MCP tools are registered only when OMC_SKILL_MCP=1 is set when the server starts.
+    ...(env.OMC_SKILL_MCP === '1' ? tagCategory(skillMcpTools, TOOL_CATEGORIES.SKILL_MCP) : []),
     // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
     ...buildOptInTools(env),
+    // The custom group is standalone-only: omc-tools-server.ts leaves it out of the in-process server.
+    ...buildCustomTools(env),
   ];
 }
 
 /** All tools of the standalone server, read from process.env when the module loads. */
 export const allTools: ToolDef[] = buildAllTools();
+
+/**
+ * Names of the built-in tools: every opt-in group, the task list and the agent-result tool included, the loaded custom tools
+ * left out. A custom tool may not take one of these names. The shared-memory tools are reserved whatever the config says:
+ * agents.sharedMemory.enabled leaves them out of the list, not their names out of the reserved set.
+ */
+export function builtinToolNames(): Set<string> {
+  const env = { OMC_ENABLE_TOOLS: OPT_IN_GROUPS.join(','), OMC_TASK_LIST: '1', OMC_AGENT_RESULT: '1', OMC_SKILL_MCP: '1' };
+  const custom = new Set(getCustomTools().map((tool) => tool.name));
+  const names = [...buildAllTools(env), ...(sharedMemoryTools as unknown as ToolDef[])].map((tool) => tool.name);
+  return new Set(names.filter((name) => !custom.has(name)));
+}
 
 /** Tools currently enabled for standalone ListTools after OMC_DISABLE_TOOLS filtering. */
 export function getEnabledTools(envValue?: string, tools: ToolDef[] = allTools): ToolDef[] {
@@ -131,7 +157,7 @@ export function buildListToolsResponse(envValue?: string, tools: ToolDef[] = all
     tools: getEnabledTools(envValue, tools).map((tool) => ({
       name: tool.name,
       description: tool.describe?.() ?? tool.description,
-      inputSchema: zodToJsonSchema(tool.schema),
+      inputSchema: (tool.inputSchema ?? zodToJsonSchema(tool.schema)) as ListToolsEntry['inputSchema'],
       ...(tool.annotations ? { annotations: tool.annotations } : {}),
     })),
   };

@@ -158,6 +158,7 @@ Runs on all tool calls (`matcher: "*"`). Enforces agent permission restrictions 
 Denies Task/Agent calls whose `subagent_type` names a bundled skill (issue #3667): instead of Claude Code's generic native "Agent type not found", the hook returns a precise error naming the Skill tool and the correct identifier, and forbids closest-match agent substitution.
 The exact canonical shipped script runs in the trusted Worker path; untrusted paths, event mismatches, and extra arguments retain the isolated child-process fallback.
 With `OMC_SHELL_CHECKS=1` it also checks Bash and PowerShell commands, and `Write`, `Edit`, `MultiEdit` and `NotebookEdit` calls aimed at a path under `/dev`, before they run (see [Shell Checks](#shell-checks-scriptslibshell-checksmjs)).
+With `OMC_ROOT_SEARCH_GUARD=1` it refuses `Grep`, `Glob` and `Bash` searches that read the filesystem root, the home directory or a directory above it (`scripts/lib/root-search.mjs`; the rule for broad directories is in `scripts/lib/broad-directory.mjs`). A refused Bash command can run once with the prefix `OMC_ALLOW_ROOT_SEARCH=1`. Limits: a search that `find -exec`, `xargs` or `env -S` runs, a script run by file name, and a search after a `cd` to a directory the guard cannot name are not read.
 
 The agent-spawn preflight context gate (`evaluateAgentHeavyPreflight` in `scripts/lib/pre-tool-enforcer-preflight.mjs`) was removed. `Agent` calls were never blocked by it, and a `Task` call is no longer blocked from the transcript context percentage. `OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD` is retired and has no effect; a SessionStart with it set prints a notice. To guard context near the end of a session, set `OMC_CONTEXT_GUARD_THRESHOLD` for `context-guard-stop.mjs` (see [Stop](#stop)).
 
@@ -240,6 +241,7 @@ Fires after a tool use completes.
 | `post-tool-rules-injector.mjs` | Injects matching project rules and the README.md and AGENTS.md files from the file's directory up to the working directory, for Read, Write, Edit, and MultiEdit (both parts together within 9000 characters; a rule or context file that does not fit is named in a notice, not injected, and is injected by a later call that has room) | 3s |
 
 Injects additional guidance based on Read, Write, Edit, and Bash results. For example, after reading a file it may hint "consider using parallel reads."
+With `OMC_HASHLINE=1` the hook context of a Read (appended after the Read result) starts with `[PATH#TAG]`, where TAG is the first 4 hex characters of the file's SHA-256 (CRLF read as LF, UTF-8 BOM removed); the tag line comes before the rules and directory context (`scripts/lib/hashline-state.mjs`). A file over 4 MB, a directory and an unreadable file get no tag line, and neither does a file whose tag line would pass 120 characters (the path is never cut). The switch is off by default. Nothing reads the tag yet. The `edit_file` tool that checks it arrives in p3/w0-e17-s5, which is planned to refuse an anchor on a line longer than 2000 characters; until that PR lands, the switch only changes the hook output.
 These exact canonical shipped scripts use the trusted Worker path without changing their manifest timeout budgets. The verifier retains statistics for the current session and the 99 most recently updated historical sessions so per-tool writes stay bounded. With `OMC_SHELL_CHECKS=1`, `post-tool-verifier.mjs` also records known shell error classes of Bash and PowerShell results (see [Shell Checks](#shell-checks-scriptslibshell-checksmjs)). Disable all four with `DISABLE_OMC=1` (or `DISABLE_OMC=true`) or `OMC_SKIP_HOOKS=post-tool-use`; `project-memory-posttool` also accepts its script-specific token.
 
 #### Task List (`scripts/lib/jev-task-list.mjs`)
@@ -410,6 +412,7 @@ Fires when Claude finishes a response.
 |--------|------|---------|
 | `context-guard-stop.mjs` | Blocks Stop to suggest `/compact` at `OMC_CONTEXT_GUARD_THRESHOLD` (default 75%) | 5s |
 | `workflow-drift-guard.mjs` | Blocks narrow structured-question and fake-completion drift, and with `OMC_PLAN_TURN_GUARD=1` a plan-mode turn that ends with neither AskUserQuestion nor ExitPlanMode | 10s |
+| `text-toolcall-guard.mjs` | Opt-in (`OMC_TEXT_TOOLCALL_GUARD=1`): blocks a tool call written as text in the final answer (`<tool_call>`, `<function_calls>`, `<invoke name=`, `[TOOL_CALLS]`, a bare call object line), outside code | 3s |
 | `persistent-mode.mjs` | Maintains active mode state (ralph, team, etc.) | 20s |
 | `code-simplifier.mjs` | Auto-simplifies modified files (opt-in) | 10s |
 
@@ -1061,6 +1064,18 @@ A PostToolUse hook on Bash and Grep results. For each search hit it adds the fun
 - Budget: the annotation has 2500 ms of the hook's 5 s limit.
 - State: `last.json` and one file per session, in `omc-grep-context-<uid>` under the OS temp directory. The directory is private to the user (mode 0700); files older than a day are removed.
 - `omc doctor grep-context` reports the two switches, whether CodeGraph runs, the index age and the status of the last search.
+
+### Computer use over qwen-cua-driver (`OMC_COMPUTER=1`)
+
+Set `OMC_COMPUTER` to `1` to add three checks for the MCP tools whose server name contains `cua` (for example `mcp__qwen-cua-driver__type_text`; a tool such as `mcp__ops__evacuate_nodes` is not matched). Without it, each hook answers as before. The switch is off by default. The matcher is `^mcp__(?:(?!__).)*cua`, the same rule the scripts apply.
+
+- `computer-guard.mjs` (PreToolUse, a trusted Worker in `run.cjs`) denies `launch_app` of a terminal or a password manager (by the `name`, `launch_path` or `bundle_id` field, matched against the display name, path or bundle id) and a text-entry tool (`type_text`, `paste`, `set_value`) whose text holds a credential by its form (the `maskHighConfidenceSecrets` profile). The reason never repeats the text. It is a best-effort advisory guard, not a boundary: the terminal and password-manager lists are not exhaustive, and key chords (`press_key`, `hotkey`) are not checked.
+- `computer-observe.mjs` (PostToolUse, through `composeToolOutput`): the text block of a snapshot that holds an element tree (`[N]` rows) is cut to 12000 bytes. The rows that carry the bare word `focused` (the driver's focus field) are kept, and a line says how many rows were cut and that `get_window_state` with `query` or `max_elements` reads the rest. Image blocks (screenshots) are not changed. The replacement follows the MCP rule of the masking above.
+- `post-tool-use-failure.mjs` (PostToolUseFailure): after a window-not-found error (`window_target_not_found`, `window_id_not_found`, `px_window_not_found`, or the stale-window text "is stale or no longer running") the guidance says the window was not found; after a `permission_denied` error (also its `accessibility_`, `screen_recording_` and `tcc_` forms) it says permission was denied.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_COMPUTER` | (unset, off) | `1` enables the three checks above. Any other value leaves the hooks unchanged. |
 
 ## Magic Keywords
 

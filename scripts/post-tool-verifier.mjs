@@ -30,13 +30,16 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
-import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
+import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse, replacementValue } from './lib/tool-output-redact.mjs';
 import { compressToolOutput, compressedMarker, indexOriginal, isCompressedOutput, storeOriginal } from './lib/tool-output-compress.mjs';
 import { runCommandFilter } from './lib/command-filters/index.mjs';
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
+import { computerUseEnabled } from './lib/computer-use.mjs';
+import { observeComputerResult } from './computer-observe.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 import { toolPruneMode } from './lib/toolprune.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
+import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1305,13 +1308,14 @@ function compressResult(composed, toolName, value, data, mode, stateRoot) {
 }
 
 /**
- * Composes what the hook returns beside its analysis, in a fixed order. (1) The text of the content rules (OMC_CONTENT_RULES) is
- * added to the message; the rules read the original result, which the caller passes in `contentRules` already matched. (2) With
- * OMC_REDACT_TOOL_OUTPUT=1 the message, now with that text, is masked with the profile of the result. (3) The replacement of the
- * tool result is present only when masking changed something. (4) With OMC_COMPRESS_OUTPUT the masked result is cut (see
+ * Composes what the hook returns beside its analysis, in a fixed order. (1) With OMC_COMPUTER=1 the element tree of a computer-use
+ * result is cut first (computer-observe.mjs). (2) The text of the content rules (OMC_CONTENT_RULES) is added to the message; the
+ * rules read the original result, which the caller passes in `contentRules` already matched. (3) With OMC_REDACT_TOOL_OUTPUT=1 the
+ * message, now with that text, is masked with the profile of the result. (4) With OMC_COMPRESS_OUTPUT the masked result is cut (see
  * compressResult) after masking. Each part is skipped on its own failure, with a notice and a log row, and the other parts still
  * apply: a failed cut keeps the result as it was. Returns `{ message, updatedToolOutput, rows, savings }`; `rows` are the redaction
- * log rows and `savings` the savings log rows, both written by the caller. A tool in NO_REPLACE keeps its result and gets a notice
+ * log rows and `savings` the savings log rows, both written by the caller. The replacement of the tool result is present only when
+ * the computer cut, the masking or the cut changed something. A tool in NO_REPLACE keeps its result and gets a notice
  * instead. `contentRules` is `{ text, commit }` or null; commit runs once the text is part of the message. `stateRoot` is the OMC
  * state root, needed by `on` mode.
  */
@@ -1319,17 +1323,23 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   const text = contentRules?.text ? combineMessages(message, contentRules.text) : message;
   if (contentRules?.text) contentRules.commit();
   const composed = { message: text, updatedToolOutput: undefined, rows: [], savings: [] };
-  const redactOn = process.env.OMC_REDACT_TOOL_OUTPUT === '1';
-  const mode = compressMode();
-  if (!redactOn && !mode) return composed;
-
   const toolName = data.tool_name || data.toolName || '';
   const rawResponse = data.tool_response || data.toolOutput || '';
+  const observed = computerUseEnabled()
+    ? observeComputerResult(toolName, rawResponse)
+    : { changed: false, value: rawResponse };
+  const redactOn = process.env.OMC_REDACT_TOOL_OUTPUT === '1';
+  const mode = compressMode();
+  if (!redactOn && !mode) {
+    if (observed.changed && !NO_REPLACE.has(toolName)) composed.updatedToolOutput = replacementValue(toolName, observed.value);
+    return composed;
+  }
+
   const notices = [];
   // Masking serves the replacement and the cut: the cut text and its stored original hold only masked text.
   let masked = null;
   try {
-    masked = redactToolResponse(toolName, rawResponse, { budgetMs });
+    masked = redactToolResponse(toolName, observed.value, { budgetMs });
     if (redactOn && NO_REPLACE.has(toolName)) {
       if (masked.changed) {
         notices.push(`[REDACT] ${toolName} output contains a credential pattern and could not be masked`);
@@ -1337,7 +1347,9 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
       }
     } else if (redactOn) {
       if (masked.unscanned > 0) composed.rows.push({ tool_name: toolName, size: masked.unscanned, reason: 'budget' });
-      if (masked.changed) composed.updatedToolOutput = masked.value;
+      if (masked.changed || observed.changed) composed.updatedToolOutput = masked.value;
+    } else if (observed.changed && !NO_REPLACE.has(toolName)) {
+      composed.updatedToolOutput = replacementValue(toolName, observed.value);
     }
   } catch {
     masked = null;
@@ -1591,6 +1603,7 @@ async function main() {
 
     // Generate contextual message, then compose it with the tool result (masking and cutting, see composeToolOutput)
     const stateRootForCompose = compressMode() ? await resolveOmcStateRoot(directory).catch(() => null) : null;
+    const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedOutputHint(toolName, toolInput, rawResponse) : null;
     const composed = composeToolOutput(
       data,
       combineMessages(
@@ -1601,6 +1614,7 @@ async function main() {
           structuredWriteFailure,
           toolInput,
         }),
+        pageRecoveryHint,
         await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
       ),
       { contentRules, stateRoot: stateRootForCompose },

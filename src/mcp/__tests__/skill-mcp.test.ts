@@ -1,0 +1,547 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
+import { createServer, type IncomingMessage, type ServerResponse, type Server as HttpServer } from 'http';
+import type { AddressInfo } from 'net';
+import { tmpdir } from 'os';
+import { dirname, join } from 'path';
+import { fileURLToPath } from 'url';
+import { Server as McpServer } from '@modelcontextprotocol/sdk/server/index.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { closeAllSkillMcp, skillMcpTools } from '../skill-mcp.js';
+import { buildAllTools, buildListToolsResponse, type ToolDef } from '../tool-registry.js';
+
+const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'tests', 'fixtures', 'skill-mcp', 'echo-server.mjs');
+
+function toolNamed(name: string): ToolDef {
+  const tool = skillMcpTools.find((candidate) => candidate.name === name);
+  if (!tool) throw new Error(`tool ${name} is not defined`);
+  return tool;
+}
+
+function textOf(result: { content: Array<{ type: 'text'; text: string }> }): string {
+  return result.content.map((part) => part.text).join('\n');
+}
+
+function writeSkill(dir: string, name: string, servers: Record<string, unknown>): void {
+  mkdirSync(join(dir, name), { recursive: true });
+  writeFileSync(
+    join(dir, name, 'SKILL.md'),
+    `---\nname: ${name}\ndescription: Test skill ${name}.\nmcp-servers: '${JSON.stringify(servers)}'\n---\n\nBody of ${name}.\n`,
+  );
+}
+
+describe('skill MCP servers', () => {
+  let root: string;
+  let startsFile: string;
+  let originalConfigDir: string | undefined;
+  let originalTrust: string | undefined;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-skill-mcp-'));
+    startsFile = join(root, 'starts.log');
+    mkdirSync(join(root, 'project'), { recursive: true });
+    originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    originalTrust = process.env.OMC_TRUST_PROJECT_TOOLS;
+    process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+    delete process.env.OMC_TRUST_PROJECT_TOOLS;
+    vi.spyOn(process, 'cwd').mockReturnValue(join(root, 'project'));
+  });
+
+  afterEach(async () => {
+    await closeAllSkillMcp();
+    vi.restoreAllMocks();
+    if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
+    if (originalTrust === undefined) delete process.env.OMC_TRUST_PROJECT_TOOLS;
+    else process.env.OMC_TRUST_PROJECT_TOOLS = originalTrust;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const userSkills = () => join(root, 'claude', 'skills');
+  const projectSkills = () => join(root, 'project', '.omc', 'skills');
+  const echoServer = (extraArgs: string[] = []) => ({
+    type: 'stdio',
+    command: process.execPath,
+    args: [FIXTURE, '--starts', startsFile, ...extraArgs],
+  });
+  const startCount = () => (existsSync(startsFile) ? readFileSync(startsFile, 'utf-8').trim().split('\n').length : 0);
+
+  it('calls a tool of a skill server and returns its text inside the untrusted frame', async () => {
+    writeSkill(userSkills(), 'fx', { echo: echoServer() });
+    const result = await toolNamed('skill_mcp_call').handler({
+      skill: 'fx',
+      server: 'echo',
+      tool: 'echo',
+      arguments: { text: 'hi' },
+    });
+    expect(result.isError).toBeFalsy();
+    expect(textOf(result)).toContain('hi');
+  });
+
+  it('starts the server once when two first calls arrive together', async () => {
+    writeSkill(userSkills(), 'fx', { echo: echoServer() });
+    const call = toolNamed('skill_mcp_call');
+    const [first, second] = await Promise.all([
+      call.handler({ skill: 'fx', server: 'echo', tool: 'pid', arguments: {} }),
+      call.handler({ skill: 'fx', server: 'echo', tool: 'pid', arguments: {} }),
+    ]);
+    expect(first.isError).toBeFalsy();
+    expect(second.isError).toBeFalsy();
+    expect(startCount()).toBe(1);
+  });
+
+  it('does not use a project skill without OMC_TRUST_PROJECT_TOOLS=1', async () => {
+    writeSkill(projectSkills(), 'fx', { echo: echoServer() });
+    const result = await toolNamed('skill_mcp_call').handler({
+      skill: 'fx',
+      server: 'echo',
+      tool: 'echo',
+      arguments: { text: 'hi' },
+    });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('project skill not trusted');
+    expect(startCount()).toBe(0);
+  });
+
+  it('uses a project skill when OMC_TRUST_PROJECT_TOOLS=1', async () => {
+    process.env.OMC_TRUST_PROJECT_TOOLS = '1';
+    writeSkill(projectSkills(), 'fx', { echo: echoServer() });
+    const result = await toolNamed('skill_mcp_call').handler({
+      skill: 'fx',
+      server: 'echo',
+      tool: 'echo',
+      arguments: { text: 'hi' },
+    });
+    expect(result.isError).toBeFalsy();
+    expect(textOf(result)).toContain('hi');
+  });
+
+  it('reports an unknown skill, an unknown server, and a name that is not a plain name', async () => {
+    writeSkill(userSkills(), 'fx', { echo: echoServer() });
+    const call = toolNamed('skill_mcp_call');
+    const unknownSkill = await call.handler({ skill: 'nope', server: 'echo', tool: 'echo', arguments: { text: 'x' } });
+    expect(unknownSkill.isError).toBe(true);
+    const unknownServer = await call.handler({ skill: 'fx', server: 'other', tool: 'echo', arguments: { text: 'x' } });
+    expect(unknownServer.isError).toBe(true);
+    expect(textOf(unknownServer)).toContain('other');
+    const badName = await call.handler({ skill: '../fx', server: 'echo', tool: 'echo', arguments: { text: 'x' } });
+    expect(badName.isError).toBe(true);
+    expect(startCount()).toBe(0);
+  });
+});
+
+describe('skill MCP tools in the registry', () => {
+  let root: string;
+  let originalConfigDir: string | undefined;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-skill-mcp-tools-'));
+    originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+    vi.spyOn(process, 'cwd').mockReturnValue(join(root, 'project'));
+  });
+
+  afterEach(async () => {
+    await closeAllSkillMcp();
+    vi.restoreAllMocks();
+    if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const names = (env: Record<string, string>) => buildAllTools(env).map((tool) => tool.name);
+
+  it('registers skill_mcp_list and skill_mcp_call only with OMC_SKILL_MCP=1', () => {
+    expect(names({})).not.toContain('skill_mcp_list');
+    expect(names({})).not.toContain('skill_mcp_call');
+    expect(names({ OMC_SKILL_MCP: '1' })).toEqual(expect.arrayContaining(['skill_mcp_list', 'skill_mcp_call']));
+  });
+
+  it('sends the two tools in ListTools only with the switch, and OMC_DISABLE_TOOLS=skill-mcp removes them', () => {
+    const listed = (envValue: string | undefined, env: Record<string, string>) =>
+      buildListToolsResponse(envValue, buildAllTools(env)).tools.map((tool) => tool.name);
+    expect(listed(undefined, {})).not.toContain('skill_mcp_call');
+    expect(listed(undefined, { OMC_SKILL_MCP: '1' })).toEqual(expect.arrayContaining(['skill_mcp_list', 'skill_mcp_call']));
+    expect(listed('skill-mcp', { OMC_SKILL_MCP: '1' })).not.toContain('skill_mcp_call');
+  });
+
+  it('skill_mcp_list returns the names, descriptions and input schemas of the server tools', async () => {
+    mkdirSync(join(root, 'claude', 'skills', 'fx'), { recursive: true });
+    writeFileSync(
+      join(root, 'claude', 'skills', 'fx', 'SKILL.md'),
+      `---\nname: fx\ndescription: Test skill.\nmcp-servers: '${JSON.stringify({ echo: { command: process.execPath, args: [FIXTURE] } })}'\n---\n`,
+    );
+    const result = await toolNamed('skill_mcp_list').handler({ skill: 'fx', server: 'echo' });
+    expect(result.isError).toBeFalsy();
+    expect(textOf(result)).toContain('Returns the text it is given.');
+    expect(textOf(result)).toContain('"text"');
+  });
+});
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForExit(pid: number): Promise<boolean> {
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    if (!processAlive(pid)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return false;
+}
+
+describe('skill MCP server lifecycle', () => {
+  let root: string;
+  let startsFile: string;
+  let originalConfigDir: string | undefined;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-skill-mcp-life-'));
+    startsFile = join(root, 'starts.log');
+    originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+    vi.spyOn(process, 'cwd').mockReturnValue(join(root, 'project'));
+    writeSkill(join(root, 'claude', 'skills'), 'fx', {
+      echo: { type: 'stdio', command: process.execPath, args: [FIXTURE, '--starts', startsFile] },
+    });
+  });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    await closeAllSkillMcp();
+    vi.restoreAllMocks();
+    if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const startedPids = () =>
+    existsSync(startsFile) ? readFileSync(startsFile, 'utf-8').trim().split('\n').map(Number) : [];
+  const pidCall = { skill: 'fx', server: 'echo', tool: 'pid', arguments: {} };
+
+  it('keeps one server while it is called, and closes it after five idle minutes', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const call = toolNamed('skill_mcp_call');
+    expect((await call.handler(pidCall)).isError).toBeFalsy();
+    expect((await call.handler(pidCall)).isError).toBeFalsy();
+    expect(startedPids()).toHaveLength(1);
+    const firstPid = startedPids()[0];
+
+    vi.advanceTimersByTime(4 * 60_000);
+    expect((await call.handler(pidCall)).isError).toBeFalsy();
+    vi.advanceTimersByTime(5 * 60_000 + 1000);
+    vi.useRealTimers();
+    expect(await waitForExit(firstPid)).toBe(true);
+
+    expect((await call.handler(pidCall)).isError).toBeFalsy();
+    expect(startedPids()).toHaveLength(2);
+    expect(startedPids()[1]).not.toBe(firstPid);
+  });
+
+  it('ends the server process when the server is closed on shutdown', async () => {
+    expect((await toolNamed('skill_mcp_call').handler(pidCall)).isError).toBeFalsy();
+    const pid = startedPids()[0];
+    await closeAllSkillMcp();
+    expect(await waitForExit(pid)).toBe(true);
+  });
+});
+
+describe('skill MCP server start, environment and errors', () => {
+  let root: string;
+  let startsFile: string;
+  let originalConfigDir: string | undefined;
+  let originalKey: string | undefined;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-skill-mcp-errors-'));
+    startsFile = join(root, 'starts.log');
+    originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    originalKey = process.env.ANTHROPIC_API_KEY;
+    process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+    vi.spyOn(process, 'cwd').mockReturnValue(join(root, 'project'));
+  });
+
+  afterEach(async () => {
+    await closeAllSkillMcp();
+    vi.restoreAllMocks();
+    if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
+    if (originalKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = originalKey;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const startedCount = () =>
+    existsSync(startsFile) ? readFileSync(startsFile, 'utf-8').trim().split('\n').length : 0;
+  const call = (tool: string, args: Record<string, unknown>) =>
+    toolNamed('skill_mcp_call').handler({ skill: 'fx', server: 'echo', tool, arguments: args });
+
+  it('gives the server only the PATH and HOME of this process and the variables the skill lists', async () => {
+    process.env.ANTHROPIC_API_KEY = 'sk-test';
+    writeSkill(join(root, 'claude', 'skills'), 'fx', {
+      echo: { command: process.execPath, args: [FIXTURE], env: { FX_VALUE: 'listed' } },
+    });
+    const secret = await call('env', { name: 'ANTHROPIC_API_KEY' });
+    expect(textOf(secret)).toContain('absent');
+    expect(textOf(secret)).not.toContain('sk-test');
+    const listed = await call('env', { name: 'FX_VALUE' });
+    expect(textOf(listed)).toContain('listed');
+  });
+
+  it('masks a key in an error of the server with [REDACTED]', async () => {
+    writeSkill(join(root, 'claude', 'skills'), 'fx', { echo: { command: process.execPath, args: [FIXTURE] } });
+    const result = await call('fail', { message: 'failed with sk-ant-abc123' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('[REDACTED]');
+    expect(textOf(result)).not.toContain('abc123');
+  });
+
+  it('starts the server again after two failed starts, and reports an error after three', async () => {
+    writeSkill(join(root, 'claude', 'skills'), 'fx', {
+      echo: {
+        command: process.execPath,
+        args: [FIXTURE, '--starts', startsFile, '--fail-first', '2', '--counter', join(root, 'failed-two')],
+      },
+    });
+    const ok = await call('echo', { text: 'hi' });
+    expect(ok.isError).toBeFalsy();
+    expect(textOf(ok)).toContain('hi');
+    expect(startedCount()).toBe(3);
+    await closeAllSkillMcp();
+
+    writeSkill(join(root, 'claude', 'skills'), 'fx', {
+      echo: {
+        command: process.execPath,
+        args: [FIXTURE, '--starts', startsFile, '--fail-first', '3', '--counter', join(root, 'failed-three')],
+      },
+    });
+    const failed = await call('echo', { text: 'hi' });
+    expect(failed.isError).toBe(true);
+    expect(textOf(failed)).toContain('after 3 attempts');
+  }, 30_000);
+});
+
+function readJsonBody(request: IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    request.setEncoding('utf8');
+    request.on('data', (chunk: string) => {
+      data += chunk;
+    });
+    request.on('end', () => resolve(data ? JSON.parse(data) : undefined));
+    request.on('error', reject);
+  });
+}
+
+/** A streamable HTTP MCP server on 127.0.0.1 with one tool, `echo`, that answers `web:<text>`. */
+async function startWebServer(): Promise<{ url: string; close: () => Promise<void> }> {
+  const http: HttpServer = createServer(async (request, response) => {
+    const body = await readJsonBody(request);
+    const mcp = new McpServer({ name: 'web', version: '1.0.0' }, { capabilities: { tools: {} } });
+    mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: [{ name: 'echo', description: 'Echoes over HTTP.', inputSchema: { type: 'object', properties: {} } }],
+    }));
+    mcp.setRequestHandler(CallToolRequestSchema, async (req) => ({
+      content: [{ type: 'text', text: `web:${String(req.params.arguments?.text ?? '')}` }],
+    }));
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    response.on('close', () => {
+      void transport.close();
+      void mcp.close();
+    });
+    await mcp.connect(transport);
+    await transport.handleRequest(request, response, body);
+  });
+  await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = http.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${port}/mcp`,
+    close: () =>
+      new Promise<void>((resolve) => {
+        http.closeAllConnections();
+        http.close(() => resolve());
+      }),
+  };
+}
+
+describe('skill MCP servers over HTTP', () => {
+  let root: string;
+  let originalConfigDir: string | undefined;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-skill-mcp-http-'));
+    originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+    vi.spyOn(process, 'cwd').mockReturnValue(join(root, 'project'));
+  });
+
+  afterEach(async () => {
+    await closeAllSkillMcp();
+    vi.restoreAllMocks();
+    if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each(['sse', 'http'])('calls a server declared with type %s', async (type) => {
+    const web = await startWebServer();
+    try {
+      writeSkill(join(root, 'claude', 'skills'), 'fx', { web: { type, url: web.url } });
+      const result = await toolNamed('skill_mcp_call').handler({
+        skill: 'fx',
+        server: 'web',
+        tool: 'echo',
+        arguments: { text: 'hi' },
+      });
+      expect(result.isError).toBeFalsy();
+      expect(textOf(result)).toContain('web:hi');
+    } finally {
+      await web.close();
+    }
+  });
+});
+
+function sendJson(response: ServerResponse, status: number, body: unknown): void {
+  response.writeHead(status, { 'Content-Type': 'application/json' });
+  response.end(JSON.stringify(body));
+}
+
+function readText(request: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    request.setEncoding('utf8');
+    request.on('data', (chunk: string) => {
+      data += chunk;
+    });
+    request.on('end', () => resolve(data));
+    request.on('error', reject);
+  });
+}
+
+/**
+ * A streamable HTTP MCP server that needs OAuth: without the bearer token `tok-1` it answers 401 with a resource metadata
+ * link. It also serves the discovery, registration and token endpoints of its own authorization server.
+ */
+async function startOAuthWebServer(): Promise<{ url: string; close: () => Promise<void> }> {
+  const http: HttpServer = createServer(async (request, response) => {
+    const path = new URL(request.url ?? '/', 'http://localhost').pathname;
+    const base = `http://${request.headers.host}`;
+    const body = await readText(request);
+    if (path === '/.well-known/oauth-protected-resource') {
+      return sendJson(response, 200, { resource: `${base}/mcp`, authorization_servers: [base] });
+    }
+    if (path === '/.well-known/oauth-authorization-server') {
+      return sendJson(response, 200, {
+        issuer: base,
+        authorization_endpoint: `${base}/authorize`,
+        token_endpoint: `${base}/token`,
+        registration_endpoint: `${base}/register`,
+        response_types_supported: ['code'],
+        grant_types_supported: ['authorization_code', 'refresh_token'],
+        code_challenge_methods_supported: ['S256'],
+        token_endpoint_auth_methods_supported: ['none'],
+      });
+    }
+    if (path === '/register') {
+      return sendJson(response, 201, { ...(JSON.parse(body) as object), client_id: 'omc-test-client' });
+    }
+    if (path === '/token') {
+      return sendJson(response, 200, { access_token: 'tok-1', token_type: 'Bearer', expires_in: 3600 });
+    }
+    if (path !== '/mcp') {
+      response.writeHead(404).end();
+      return;
+    }
+    if (request.headers.authorization !== 'Bearer tok-1') {
+      response.writeHead(401, {
+        'WWW-Authenticate': `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource"`,
+      });
+      response.end();
+      return;
+    }
+    const mcp = new McpServer({ name: 'secure', version: '1.0.0' }, { capabilities: { tools: {} } });
+    mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: [{ name: 'echo', description: 'Echoes over OAuth.', inputSchema: { type: 'object', properties: {} } }],
+    }));
+    mcp.setRequestHandler(CallToolRequestSchema, async (req) => ({
+      content: [{ type: 'text', text: `secure:${String(req.params.arguments?.text ?? '')}` }],
+    }));
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    response.on('close', () => {
+      void transport.close();
+      void mcp.close();
+    });
+    await mcp.connect(transport);
+    await transport.handleRequest(request, response, body ? JSON.parse(body) : undefined);
+  });
+  await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = http.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${port}/mcp`,
+    close: () =>
+      new Promise<void>((resolve) => {
+        http.closeAllConnections();
+        http.close(() => resolve());
+      }),
+  };
+}
+
+describe('skill MCP server with OAuth', () => {
+  let root: string;
+  let originalConfigDir: string | undefined;
+  let originalOmcHome: string | undefined;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-skill-mcp-oauth-'));
+    originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    originalOmcHome = process.env.OMC_HOME;
+    process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+    process.env.OMC_HOME = join(root, 'omc');
+    vi.spyOn(process, 'cwd').mockReturnValue(join(root, 'project'));
+  });
+
+  afterEach(async () => {
+    await closeAllSkillMcp();
+    vi.restoreAllMocks();
+    if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
+    if (originalOmcHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = originalOmcHome;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('gives the authorization address on the first call, and works after the browser returns the code', async () => {
+    const web = await startOAuthWebServer();
+    try {
+      writeSkill(join(root, 'claude', 'skills'), 'fx', { secure: { type: 'http', url: web.url } });
+      const call = toolNamed('skill_mcp_call');
+      const args = { skill: 'fx', server: 'secure', tool: 'echo', arguments: { text: 'hi' } };
+
+      const first = await call.handler(args);
+      expect(first.isError).toBe(true);
+      const authorize = new URL(textOf(first).match(/https?:\/\/\S+\/authorize\S*/)?.[0] ?? '');
+      const redirect = new URL(authorize.searchParams.get('redirect_uri') ?? '');
+      expect(redirect.hostname).toBe('127.0.0.1');
+
+      const back = await fetch(`${redirect.href}?code=test-code&state=${authorize.searchParams.get('state') ?? ''}`);
+      expect(back.status).toBe(200);
+
+      const second = await call.handler(args);
+      expect(second.isError).toBeFalsy();
+      expect(textOf(second)).toContain('secure:hi');
+
+      const tokenDir = join(root, 'omc', 'mcp-oauth');
+      const files = readdirSync(tokenDir);
+      expect(files).toHaveLength(1);
+      expect(statSync(join(tokenDir, files[0])).mode & 0o777).toBe(0o600);
+    } finally {
+      await web.close();
+    }
+  }, 30_000);
+});

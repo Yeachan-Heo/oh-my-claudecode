@@ -49,7 +49,7 @@ export const allCustomTools: GenericToolDefinition[] = [
   ...(process.env.OMC_AGENT_YIELD === '1' ? [agentYieldTool as unknown as GenericToolDefinition] : []),
   // Opt-in: the output tools are part of this aggregate only when OMC_OUTPUT_INDEX=1 is set when the module loads.
   ...(process.env.OMC_OUTPUT_INDEX === '1' ? outputTools as unknown as GenericToolDefinition[] : []),
-  // Opt-in groups (OMC_ENABLE_TOOLS): empty unless a group is named.
+  // Opt-in groups (OMC_ENABLE_TOOLS): empty unless a group is named. The custom group is standalone-only (buildCustomTools).
   ...(buildOptInTools(process.env) as unknown as GenericToolDefinition[]),
 ];
 

@@ -42,6 +42,15 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'artifact': 'artifact',
   'mem': 'mem',
   'sandbox': 'sandbox',
+  'edit': 'edit',
+  'debug': 'debug',
+  'patch': 'patch',
+  'encoding': 'encoding',
+  'custom': 'custom',
+  'document': 'document',
+  'info': 'info',
+  'ext': 'ext',
+  'skill-mcp': 'skill-mcp',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -63,6 +72,13 @@ const OPT_IN_GROUPS = [
   'artifact',
   'mem',
   'sandbox',
+  'edit',
+  'debug',
+  'patch',
+  'encoding',
+  'custom',
+  'document',
+  'info',
 ];
 
 function parseGroupList(value) {

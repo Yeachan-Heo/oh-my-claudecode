@@ -19,6 +19,8 @@ export interface UnifiedMcpRegistryEntry {
   url?: string;
   type?: string;
   timeout?: number;
+  /** A dormant server is kept in the registry but not written to the host configs (Claude, Codex). */
+  dormant?: boolean;
 }
 
 export type UnifiedMcpRegistry = Record<string, UnifiedMcpRegistryEntry>;
@@ -190,6 +192,7 @@ function normalizeRegistryEntry(value: unknown): UnifiedMcpRegistryEntry | null 
     ...(url ? { url } : {}),
     ...(type ? { type } : {}),
     ...(effectiveTimeout ? { timeout: effectiveTimeout } : {}),
+    ...(raw.dormant === true ? { dormant: true } : {}),
   };
 }
 
@@ -397,6 +400,22 @@ function bootstrapRegistryFromClaude(settings: Record<string, unknown>, registry
   ensureParentDir(registryPath);
   writeMcpFileSync(registryPath, JSON.stringify(registry, null, 2), true);
   return registry;
+}
+
+/**
+ * The servers the host configs (Claude, Codex) receive. Dormant servers are left out, so the `dormant` flag is never
+ * written to them.
+ */
+function hostRegistry(registry: UnifiedMcpRegistry): UnifiedMcpRegistry {
+  return Object.fromEntries(Object.entries(registry).filter(([, entry]) => entry.dormant !== true));
+}
+
+/** The unified registry as it is on disk, without bootstrapping from the Claude config. Empty when there is no file. */
+export function loadUnifiedMcpRegistry(): UnifiedMcpRegistry {
+  for (const registryPath of getUnifiedMcpRegistryPathCandidates()) {
+    if (existsSync(registryPath)) return loadRegistryFromDisk(registryPath);
+  }
+  return {};
 }
 
 function loadOrBootstrapRegistry(settings: Record<string, unknown>): {
@@ -1238,7 +1257,7 @@ export function syncUnifiedMcpRegistryTargets(
     ? currentClaudeConfig
     : settings;
   const registryState = loadOrBootstrapRegistry(claudeConfigForBootstrap);
-  const registry = registryState.registry;
+  const registry = hostRegistry(registryState.registry);
   const serverNames = Object.keys(registry);
 
   const cleanedSettings = applyRegistryToClaudeSettings(settings);
@@ -1359,7 +1378,7 @@ export function inspectUnifiedMcpRegistrySync(): UnifiedMcpRegistryStatus {
     };
   }
 
-  const registry = loadRegistryFromDisk(registryPath);
+  const registry = hostRegistry(loadRegistryFromDisk(registryPath));
   const serverNames = Object.keys(registry);
   const claudeSettings = readJsonObject(claudeConfigPath);
   const claudeEntries = extractClaudeMcpRegistry(claudeSettings);

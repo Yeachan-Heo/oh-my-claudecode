@@ -41,6 +41,15 @@ export const TOOL_CATEGORIES = {
   ARTIFACT: 'artifact',
   MEM: 'mem',
   SANDBOX: 'sandbox',
+  EDIT: 'edit',
+  DEBUG: 'debug',
+  PATCH: 'patch',
+  ENCODING: 'encoding',
+  CUSTOM: 'custom',
+  DOCUMENT: 'document',
+  INFO: 'info',
+  EXT: 'ext',
+  SKILL_MCP: 'skill-mcp',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 

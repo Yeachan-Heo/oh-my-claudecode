@@ -7,10 +7,22 @@ const ROOT = join(import.meta.dirname, '..', '..');
 // Manually invoked skills (`disable-model-invocation: true`), one per line,
 // sorted by name. `maxBytes` caps the SKILL.md size.
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
+  { name: 'actions-audit', maxBytes: 7000 },
+  { name: 'api-debug', maxBytes: 7000 },
+  { name: 'attach-debugger', maxBytes: 7000 },
   { name: 'blue-green-deploy', maxBytes: 6000 },
+  { name: 'bot-webhook-ui', maxBytes: 4000 },
   { name: 'co-change', maxBytes: 6000 },
+  { name: 'compress-file', maxBytes: 6000 },
+  { name: 'curate-skills', maxBytes: 3000 },
+  { name: 'data-analysis', maxBytes: 4500 },
+  { name: 'eval-integrity', maxBytes: 5000 },
   { name: 'goal-draft', maxBytes: 9500 },
+  { name: 'instructions-promote', maxBytes: 3072 },
+  { name: 'moonshot', maxBytes: 3000 },
   { name: 'pr-program', maxBytes: 8192 },
+  { name: 'repo-health', maxBytes: 6000 },
+  { name: 'visual-qa', maxBytes: 8000 },
 ];
 
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
@@ -21,9 +33,10 @@ function linksIn(text: string): string[] {
 }
 
 describe('manual skill contract', () => {
-  it('lists skills sorted by name', () => {
+  it('lists skills sorted by name with unique names', () => {
     const names = MANUAL_SKILLS.map((skill) => skill.name);
     expect(names).toEqual([...names].sort());
+    expect(new Set(names).size).toBe(names.length);
   });
 
   for (const { name, maxBytes } of MANUAL_SKILLS) {
@@ -45,4 +58,32 @@ describe('manual skill contract', () => {
       expect(Buffer.byteLength(text, 'utf8')).toBeLessThan(maxBytes);
     });
   }
+
+  it('compress-file is a manual skill, so the contract checks apply to it', () => {
+    expect(MANUAL_SKILLS.map((skill) => skill.name)).toContain('compress-file');
+  });
+
+  it('compress-file is routed from the skill map', () => {
+    expect(readFileSync(join(ROOT, 'skills', 'map', 'SKILL.md'), 'utf8')).toContain('compress-file');
+  });
+});
+
+describe('actions-audit --report-only and decision log', () => {
+  const text = readFileSync(join(ROOT, 'skills', 'actions-audit', 'SKILL.md'), 'utf8');
+
+  it('writes the decision log under the OMC state root, only when .omc/ is ignored', () => {
+    expect(text).toContain('.omc/state/actions-audit/decisions.md');
+    expect(text).toContain('git check-ignore -q .omc/');
+    expect(text).not.toContain('.omc/actions-audit/decisions.md');
+  });
+
+  it('skips the unstage and log steps under --report-only', () => {
+    expect(text).toContain('Without `--report-only`, unstage');
+    expect(text).toContain('Without `--report-only`, append');
+  });
+
+  it('rejects under --report-only when an item fails, and names no claude -p consumer', () => {
+    expect(text).toContain('when `--report-only` is set and any item fails');
+    expect(text).not.toContain('claude -p');
+  });
 });

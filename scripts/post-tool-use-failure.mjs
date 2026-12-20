@@ -14,6 +14,10 @@ import { recordTddFields, tddFieldsOfBash, tddStateOn, TDD_STATE_FILE, TDD_STATE
 // Opt-in repeated-failure series helpers (OMC_JEV_FAILURE_SERIES=1): the series key, the nudge
 // and final thresholds. Unused while the switch is off.
 import { errorSeriesKey, finalThreshold, nudgeThreshold } from './lib/jev-failure-signature.mjs';
+import { blockedErrorHint } from './lib/page-recovery-hint.mjs';
+// Opt-in computer use (OMC_COMPUTER=1): the note after a failed call of the qwen-cua-driver tools.
+import { computerUseEnabled } from './lib/computer-use.mjs';
+import { computerFailureNote } from './computer-observe.mjs';
 
 // ============================================================================
 // Session ID resolution (mirrors src/lib/session-id.ts — inlined for .mjs)
@@ -554,6 +558,9 @@ async function main() {
       console.error('[omc-tool-failure] state write skipped because the exclusive lock was unavailable');
     }
 
+    // Opt-in (OMC_PAGE_RECOVERY=1): a WebFetch error that names a block points at the recovery skill.
+    const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedErrorHint(toolName, toolInput, error) : null;
+
     // Inject continuation guidance so the model analyzes the error instead of stopping.
     // Without this, PostToolUseFailure returns silently and the model may end its turn.
     // The PostToolUse hook (post-tool-verifier.mjs) provides similar guidance for
@@ -568,6 +575,10 @@ async function main() {
     } else {
       guidance = `Tool "${toolName}" failed. Analyze the error, fix the issue, and continue working.`;
     }
+    if (pageRecoveryHint) guidance = `${guidance} ${pageRecoveryHint}`;
+
+    const computerNote = computerUseEnabled() ? computerFailureNote(toolName, error) : '';
+    if (computerNote) guidance = `${guidance} ${computerNote}`;
 
     console.log(JSON.stringify({
       continue: true,
