@@ -56,7 +56,11 @@ function resolvePathArguments(args: Record<string, unknown>, cwd: string): Recor
 }
 
 function toError(error: unknown): Error {
-  return error instanceof Error ? error : new Error(String(error));
+  try {
+    return error instanceof Error ? error : new Error(String(error));
+  } catch {
+    return new Error('Unknown error');
+  }
 }
 
 export class LspDaemonConnection {

@@ -477,6 +477,40 @@ describe('LSP daemon server and client', () => {
     });
   });
 
+  it.each([
+    ['null-prototype object', () => Object.create(null) as object],
+    ['object with null toString', () => ({ toString: null })],
+  ])('a tool rejecting with a non-stringifiable %s is answered as an error', async (_name, makeError) => {
+    const paths = pathsIn('non-stringifiable-error');
+    await serve(paths, [
+      {
+        name: 'lsp_bad_rejection',
+        handler: async (): Promise<LspToolResult> => {
+          throw makeError();
+        },
+      },
+      hoverTool(),
+    ]);
+    const connection = await connect(paths);
+
+    const [failed, good] = await Promise.allSettled([
+      connection.call('lsp_bad_rejection', {}, { cwd: '/work', timeoutMs: 2_000 }),
+      connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' }),
+    ]);
+
+    expect(failed.status).toBe('rejected');
+    if (failed.status === 'rejected') {
+      expect((failed.reason as Error).message).toBe('Unknown error');
+    }
+    expect(good).toEqual({
+      status: 'fulfilled',
+      value: { content: [{ type: 'text', text: 'hover /work/a.ts' }] },
+    });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: 'hover /work/a.ts' }],
+    });
+  });
+
   it('a tool result that JSON omits is answered with an error, and the connection stays usable', async () => {
     const paths = pathsIn('omitted-result');
     const omitted = { toJSON: () => undefined } as unknown as LspToolResult;
@@ -678,21 +712,29 @@ describe('LSP daemon server and client', () => {
     const connection = await connect(paths);
     const circular: Record<string, unknown> = {};
     circular.self = circular;
+    const nonStringifiable = Object.create(null) as object;
+    const throwingToJson = {
+      file: 'a.ts',
+      toJSON: () => {
+        throw nonStringifiable;
+      },
+    };
 
-    const [circularResult, bigintResult, small] = await Promise.allSettled([
+    const results = await Promise.allSettled([
       connection.call('lsp_hover', { file: 'a.ts', extra: circular }, { cwd: '/work' }),
       connection.call('lsp_hover', { file: 'a.ts', line: 1n }, { cwd: '/work' }),
+      connection.call('lsp_hover', throwingToJson, { cwd: '/work' }),
       connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' }),
     ]);
 
-    for (const result of [circularResult, bigintResult]) {
+    for (const result of results.slice(0, 3)) {
       expect(result.status).toBe('rejected');
       if (result.status === 'rejected') {
         expect((result.reason as Error).message).toContain('cannot be encoded');
         expect(result.reason).not.toBeInstanceOf(LspDaemonUnavailableError);
       }
     }
-    expect(small).toEqual({
+    expect(results[3]).toEqual({
       status: 'fulfilled',
       value: { content: [{ type: 'text', text: 'hover /work/a.ts' }] },
     });
@@ -910,6 +952,40 @@ describe('LSP daemon start and attach failures', () => {
       expect(vi.getTimerCount()).toBe(0);
     },
   );
+
+  it('an oversized attach reply is refused as unavailable and clears the attach deadline', async () => {
+    const paths = pathsIn('oversized-attach');
+    let markDetached!: () => void;
+    const detached = new Promise<void>((resolve) => {
+      markDetached = resolve;
+    });
+    const peerSockets = new Set<net.Socket>();
+    const server = net.createServer({ allowHalfOpen: true }, (socket) => {
+      peerSockets.add(socket);
+      socket.on('error', () => undefined);
+      socket.on('end', () => markDetached());
+      socket.on('close', () => {
+        peerSockets.delete(socket);
+        markDetached();
+      });
+      let replied = false;
+      socket.on('data', () => {
+        if (replied) return;
+        replied = true;
+        socket.write(Buffer.alloc(LSP_DAEMON_MAX_LINE_LENGTH + 1, 'a'));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(paths.socketPath, resolve));
+    try {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      await expect(LspDaemonConnection.attach(paths.socketPath)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+      expect(vi.getTimerCount()).toBe(0);
+      await detached;
+    } finally {
+      for (const socket of peerSockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 30_000);
 
   it('an attach response with another protocol version is refused as unavailable', async () => {
     const paths = pathsIn('protocol-version');

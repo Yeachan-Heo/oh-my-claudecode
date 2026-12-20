@@ -42,7 +42,11 @@ export interface LspDaemonServer {
 }
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  try {
+    return error instanceof Error ? error.message : String(error);
+  } catch {
+    return 'Unknown error';
+  }
 }
 
 /** Whether something accepts connections on socketPath. A socket that refuses or is missing is stale. */
