@@ -4063,6 +4063,77 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it('ignores redirection operands in nested cd recovery', () => {
+    const f = fixture('nested-redirected-cd-recovery');
+    const command = 'echo 12:30; C:/Git/bash.exe -c "cd C:/hooks >/dev/null; C:/Python/python.exe audit.py"';
+    writeFileSync(f.settings, JSON.stringify({ env: { PATH: 'C:/Python' }, statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'os.path.isdir = lambda p: ntpath.normcase(ntpath.normpath(p)) == ntpath.normcase(ntpath.normpath("C:/hooks"))',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/audit.py")]',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('passes inherited search directories to generic recovery', () => {
+    const f = fixture('generic-inherited-path-recovery');
+    const command = 'echo /tmp; audit.sh';
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'os.environ["PATH"] = "C:/hooks"',
+      'os.path.isdir = lambda p: False',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/audit.sh")]',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.sh") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('prioritizes supplied inherited search directories before the recovery cap', () => {
+    const f = fixture('inherited-path-output-cap');
+    const operands = Array.from({ length: 2050 }, (_, i) => `/c/x${i}`).join(' ');
+    const command = `echo 12:30 ${operands} ; audit.sh`;
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'os.environ["PATH"] = "C:/hooks"',
+      'real_isabs = ntpath.isabs',
+      'ntpath.isabs = lambda p: bool(ntpath.splitdrive(str(p))[0]) or str(p).startswith(("/", "\\\\")) or real_isabs(p)',
+      'os.path.isdir = lambda p: False',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/audit.sh")]',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.sh") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('recurses into a nested Windows command reclaimed from the trailing token budget', () => {
     const f = fixture('nested-reclaimed-budget');
     const args = Array.from({ length: 3900 }, (_, i) => `arg${i}`).join(' ');

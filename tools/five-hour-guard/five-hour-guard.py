@@ -1539,15 +1539,14 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             before = run if run is not None else 0
             if run is not None and words[run] in ('cd', 'pushd'):
                 after = run + 1
-                while after < len(words) and re.fullmatch(r'-[LP]+', words[after]):
+                while after < len(words) and (after in redirected or re.fullmatch(r'-[LP]+', words[after])):
                     after += 1
-                if after < len(words) and words[after] == '--':
+                if after < len(words) and after not in redirected and words[after] == '--':
                     after += 1
-                bad = after < len(words) and words[after].startswith('-') and len(words[after]) > 1
-                operands = [after] if after < len(words) and not bad else []
-                if after + 1 < len(words) and operands:
-                    operands = [after, after + 1]
-                if len(operands) == 1 and not (words[run] == 'pushd' and any(w.startswith('-') and not w.startswith('--') and 'n' in w for w in words[run + 1:])):
+                bad = after < len(words) and after not in redirected and words[after].startswith('-') and len(words[after]) > 1
+                operands = [] if bad else [i for i in range(after, len(words)) if i not in redirected and not is_operator(words[i])]
+                pushd_n = words[run] == 'pushd' and any(words[i].startswith('-') and not words[i].startswith('--') and 'n' in words[i] for i in range(run + 1, len(words)) if i not in redirected)
+                if len(operands) == 1 and not pushd_n:
                     target = words[operands[0]]
                     if is_directory(target, current):
                         for variant in parameter_variants(target, current):
@@ -1854,6 +1853,7 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
     not recovered as programs of another hook. `expand_globs=False` and `expand_operators=False` keep an unread refusal from being
     turned into a collision by guessing shell pattern or trimming semantics; plain known parameters and paths still recover."""
     excluded = set(exclude)
+    search = list(search) if search else process_search_dirs()
 
     def collect(text, depth, budget):
         """The words of text (in order) followed by those of its nested commands, at most `budget` in all. At the top level,
@@ -2118,6 +2118,13 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         if isinstance(value, str):
             for variant in literal_parameter_variants(value, assigned):
                 early_path_dirs.extend(resolved_path_entries(variant))
+    for directory in search:
+        if isinstance(directory, str) and directory:
+            if os.path.isabs(directory):
+                early_path_dirs.append(directory)
+            else:
+                for c in cwd_dirs:
+                    early_path_dirs.append(os.path.join(c, directory))
     early_path_dirs = list(dict.fromkeys(early_path_dirs))
     outputs = {}
     for _label, out in written_files():
@@ -2413,7 +2420,7 @@ def registered_runtime_files():
                 if os.name == 'nt':
                     expand_globs = 'too many files to scan' not in str(e) and not any(m in command for m in GLOB_MODES) and not any(s in command for s in EXTGLOB_STARTS)
                     expand_operators = 'trimming expression' not in str(e)
-                    found.extend(windows_literal_entries(scan_text, env, recovered, cwd=e.cwd, expand_globs=expand_globs, expand_operators=expand_operators))
+                    found.extend(windows_literal_entries(scan_text, env, recovered, process_search_dirs(), cwd=e.cwd, expand_globs=expand_globs, expand_operators=expand_operators))
             except Exception:
                 continue   # one command that cannot be read must not hide the others
     except Exception as e:
