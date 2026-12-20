@@ -3279,8 +3279,9 @@ async function recordAgentFileOwnership(directory, agentId, target, sessionId) {
   try {
     const distPath = join(pluginRoot, 'dist', 'hooks', 'subagent-tracker', 'index.js');
     if (!existsSync(distPath)) return;
-    const { recordFileOwnership } = await import(pathToFileURL(distPath).href);
-    recordFileOwnership(directory, agentId, target, sessionId);
+    const tracker = await import(pathToFileURL(distPath).href);
+    tracker.recordFileOwnership(directory, agentId, target, sessionId);
+    tracker.flushPendingWrites(); // the tracker writes are debounced, and this hook process exits before a timer would fire
   } catch { /* the claim record is the gate; the tracker entry is best-effort */ }
 }
 

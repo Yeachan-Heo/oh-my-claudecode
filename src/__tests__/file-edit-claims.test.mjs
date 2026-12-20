@@ -284,6 +284,7 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
   it('does not record the ownership again for a renewed claim, so the tracker is not loaded for every write', () => {
     trackerState('s1', { a1: 'running' });
     hook(editOf('a1', 'src/x.ts'), PLUGIN);
+    expect(ownershipOf('s1', 'a1')).toEqual(['src/x.ts']); // the tracker does record a new claim, so the next check means something
     trackerState('s1', { a1: 'running' }); // the entry is gone; a renewal by the same owner must not write it back
     hook(editOf('a1', 'src/x.ts'), PLUGIN);
     expect(ownershipOf('s1', 'a1') ?? []).toEqual([]);
