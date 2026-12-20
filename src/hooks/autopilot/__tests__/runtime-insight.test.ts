@@ -111,4 +111,56 @@ describe('formatAutopilotRuntimeInsight', () => {
     expect(insight).toContain('[team-a] task-1 depends on missing task ids [2]');
     expect(insight).toContain('[team-b] worker-2 is failed: global failure');
   });
+
+  it('redacts quoted, parenthesized, key-value, URI and forward-slash paths and the dependency and agent fields', () => {
+    writeJson(join(cwd, '.omc/state/team/session-a-team/manifest.json'), {
+      schema_version: 2,
+      name: 'session-a-team',
+      task: 'session-a task',
+      leader: { session_id: 'session-A', worker_id: 'leader-a', role: 'leader' },
+      created_at: new Date().toISOString(),
+    });
+    writeJson(join(cwd, '.omc/state/team/session-a-team/tasks/task-1.json'), {
+      id: '1',
+      subject: 'task 1',
+      description: 'missing dependency under a private path',
+      status: 'pending',
+      depends_on: ['/home/alice/dep-id'],
+      created_at: new Date().toISOString(),
+    });
+    writeJson(join(cwd, '.omc/state/team/session-a-team/workers/worker-1/status.json'), {
+      state: 'failed',
+      reason: "ENOENT: no such file or directory, open '/home/alice/.claude/projects/sess-1.jsonl'",
+      updated_at: new Date().toISOString(),
+    });
+    writeJson(join(cwd, '.omc/state/team/session-a-team/workers/worker-2/status.json'), {
+      state: 'blocked',
+      reason: 'config error path=/root/.ssh/id_rsa (file:///home/alice/secret.env)',
+      updated_at: new Date().toISOString(),
+    });
+
+    writeHudState(
+      {
+        timestamp: new Date().toISOString(),
+        backgroundTasks: [
+          {
+            id: 'bg-1',
+            description: 'failed reading C:/Users/alice/secrets.env',
+            status: 'failed',
+            startedAt: new Date().toISOString(),
+            agentType: '/home/alice/transcript-agent',
+          },
+        ],
+      },
+      cwd,
+      'session-A',
+    );
+
+    const insight = formatAutopilotRuntimeInsight(cwd, 'session-A');
+
+    expect(insight).toContain('[redacted-path]');
+    expect(insight).not.toContain('alice');
+    expect(insight).not.toContain('/root/.ssh');
+    expect(insight).not.toContain('secret.env');
+  });
 });
