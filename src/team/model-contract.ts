@@ -340,7 +340,7 @@ const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
   opencode: {
     agentType: 'opencode',
     binary: 'opencode',
-    installInstructions: 'Install the opencode CLI and configure its model, then verify with `opencode --version`.',
+    installInstructions: 'Install the opencode CLI, configure its model, and set its permission rules in its own config (the launch passes no permission flag); then verify with `opencode --version`.',
     supportsPromptMode: false,
     buildLaunchArgs(_model?: string, _reasoningEffort?: string, extraFlags: string[] = []): string[] {
       return [...extraFlags];
@@ -485,7 +485,10 @@ function assertOpenhandsSettings(): void {
 
 export function resolveValidatedBinaryPath(agentType: CliAgentType): string {
   const contract = getContract(agentType);
-  return resolveCliBinaryPath(contract.binary);
+  const binaryPath = resolveCliBinaryPath(contract.binary);
+  // Scale-up and the fresh-launch preflight reach openhands here, not through validateCliAvailable.
+  if (agentType === 'openhands') assertOpenhandsSettings();
+  return binaryPath;
 }
 
 export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {

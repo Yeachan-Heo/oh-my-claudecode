@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { spawnSync } from 'child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { mkdir, writeFile } from 'fs/promises';
 import { homedir, tmpdir } from 'os';
 import { join } from 'path';
@@ -130,11 +130,29 @@ function shellQuote(value) {
   return `'${String(value).replace(/'/g, "'\\''")}'`;
 }
 
-function runUnderTerminal(binary, args) {
+// script(1) runs its command in a new session, so the shell's pid is also its process group id. The shell writes
+// that pid to pidFile before exec-ing blackbox, so a timeout can kill blackbox and its children, not only script.
+function runUnderTerminal(binary, args, pidFile) {
+  const command = `echo $$ > ${shellQuote(pidFile)}; exec ${[binary, ...args].map(shellQuote).join(' ')}`;
   if (process.platform === 'darwin') {
-    return { command: 'script', args: ['-q', '/dev/null', binary, ...args] };
+    return { command: 'script', args: ['-q', '/dev/null', 'sh', '-c', command] };
   }
-  return { command: 'script', args: ['-qfec', [binary, ...args].map(shellQuote).join(' '), '/dev/null'] };
+  return { command: 'script', args: ['-qfec', command, '/dev/null'] };
+}
+function killProcessGroup(pidFile) {
+  let pid;
+  try {
+    pid = Number(readFileSync(pidFile, 'utf8').trim());
+  } catch {
+    return;
+  }
+  if (Number.isInteger(pid) && pid > 0) {
+    try {
+      process.kill(-pid, TIMEOUT_KILL_SIGNAL);
+    } catch {
+      // The group has already exited.
+    }
+  }
 }
 
 function ensureBinary(provider, binary) {
@@ -275,6 +293,10 @@ async function main() {
     process.exit(1);
   }
   ensureBinary(provider, binary);
+  if (provider === 'blackbox' && spawnSync('script', ['--version'], { stdio: 'ignore' }).error?.code === 'ENOENT') {
+    console.error('[ask-blackbox] script(1) is required to run blackbox under a terminal; install it and retry.');
+    process.exit(1);
+  }
   // openhands waits for input when no model is configured, so refuse before starting it.
   if (provider === 'openhands' && !process.env.LLM_MODEL && !existsSync(join(homedir(), '.openhands', 'settings.json'))) {
     console.error('[ask-openhands] openhands needs LLM_MODEL (with LLM_API_KEY) or ~/.openhands/settings.json; without one it waits for input.');
@@ -287,6 +309,7 @@ async function main() {
   // shell preprocessing (agy is a real executable, not a shell function or alias).
   const useShell = provider === 'antigravity' ? false : SHOULD_USE_WINDOWS_SHELL;
   const promptDir = PROMPT_FILE_PROVIDERS.has(provider) ? mkdtempSync(join(tmpdir(), 'omc-ask-')) : null;
+  const pidDir = provider === 'blackbox' ? mkdtempSync(join(tmpdir(), 'omc-ask-pid-')) : null;
   let run;
   try {
     let promptFile;
@@ -303,7 +326,7 @@ async function main() {
     const overrideWithEnvs = provider === 'openhands' && Boolean(process.env.LLM_MODEL);
     const providerArgs = buildProviderArgs(provider, prompt, { pipePromptViaStdin, promptFile, readOnly, model, overrideWithEnvs });
     const target = provider === 'blackbox'
-      ? runUnderTerminal(binary, providerArgs)
+      ? runUnderTerminal(binary, providerArgs, join(pidDir, 'pid'))
       : { command: binary, args: providerArgs };
     run = spawnSync(target.command, target.args, {
       encoding: 'utf8',
@@ -320,9 +343,15 @@ async function main() {
       ...(BOUNDED_TIMEOUT_MS[provider] ? { timeout: BOUNDED_TIMEOUT_MS[provider], killSignal: TIMEOUT_KILL_SIGNAL } : {}),
       ...(pipePromptViaStdin ? { input: prompt } : { stdio: ['ignore', 'pipe', 'pipe'] }),
     });
+    if (pidDir && (run.error?.code === 'ETIMEDOUT' || run.signal === TIMEOUT_KILL_SIGNAL)) {
+      killProcessGroup(join(pidDir, 'pid'));
+    }
   } finally {
     if (promptDir) {
       rmSync(promptDir, { recursive: true, force: true });
+    }
+    if (pidDir) {
+      rmSync(pidDir, { recursive: true, force: true });
     }
   }
 
