@@ -27,6 +27,9 @@ export const NEEDS_HUMAN_MARKER = '<!-- omc-fleet needs-human -->';
 const DEFAULT_MAX_ROUNDS = 8;
 const CONSECUTIVE_FAILURE_LIMIT = 3;
 const STATE_LOCK_TIMEOUT_MS = 10_000;
+// Dead owners are reaped immediately; an incomplete payload gets the same 30 s grace as a normal stale lock so a
+// pause between creating the lock file and writing its PID cannot let another process steal a live lock.
+const EFFECTS_LOCK_OPTIONS = { staleLockMs: 0, incompleteGraceMs: 30_000 };
 
 export const FLEET_VERDICTS = ['progress', 'waiting', 'ready', 'blocked', 'failed'] as const;
 export type FleetVerdict = (typeof FLEET_VERDICTS)[number];
@@ -222,7 +225,7 @@ function escalate(ctx: FleetContext, entry: FleetEntry): void {
  * holds the lock, this process leaves the pending work to it and returns null.
  */
 function escalateIfPending(ctx: FleetContext, key: string): FleetEntry | null {
-  const handle = acquireFileLockSync(effectsLockPath(ctx.stateDir, key), { staleLockMs: 0 });
+  const handle = acquireFileLockSync(effectsLockPath(ctx.stateDir, key), EFFECTS_LOCK_OPTIONS);
   if (!handle) return null;
   try {
     const current = readFleetState(ctx.stateDir).prs[key];
@@ -248,6 +251,13 @@ export interface RoundInput {
   verdict: FleetVerdict;
 }
 
+const RoundInputSchema: z.ZodType<RoundInput> = z.object({
+  repo: z.string().min(1),
+  pr: z.number().int().positive(),
+  round: z.number().int().nonnegative(),
+  verdict: FleetVerdictSchema,
+});
+
 /**
  * Records one babysit round. The first record takes the PR over (`omc:takeover`).
  * Escalation happens once per PR: after `maxRounds` records, or after three
@@ -258,8 +268,14 @@ export interface RoundInput {
  * A per-PR effects lock keeps concurrent records and rearm from duplicating or
  * invalidating the GitHub effects.
  */
-export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEntry {
+export function recordFleetRound(ctx: FleetContext, rawInput: RoundInput): FleetEntry {
   assertFleetEnabled(ctx);
+  const parsed = RoundInputSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    const details = parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ');
+    throw new FleetError(`invalid fleet round input: ${details}`);
+  }
+  const input = parsed.data;
   const key = prKey(input.repo, input.pr);
   if (!readFleetState(ctx.stateDir).prs[key]) {
     ensureFleetLabels(ctx, input.repo);
@@ -332,6 +348,6 @@ export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): Fleet
         return rearmed;
       });
     },
-    { timeoutMs: ctx.stateLockTimeoutMs ?? STATE_LOCK_TIMEOUT_MS, staleLockMs: 0 },
+    { timeoutMs: ctx.stateLockTimeoutMs ?? STATE_LOCK_TIMEOUT_MS, ...EFFECTS_LOCK_OPTIONS },
   );
 }

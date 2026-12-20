@@ -41,6 +41,8 @@ export interface FileLockOptions {
   retryDelayMs?: number;
   /** Age (ms) after which a lock held by a dead PID is considered stale. Default: 30000 */
   staleLockMs?: number;
+  /** Age (ms) an incomplete or unreadable lock payload must reach before it is reaped. Default: staleLockMs */
+  incompleteGraceMs?: number;
 }
 
 // ============================================================================
@@ -58,21 +60,23 @@ const DEFAULT_RETRY_DELAY_MS = 50;
  * Check if an existing lock file is stale.
  * A lock is stale if older than staleLockMs AND the owning PID is dead.
  */
-function isLockStale(lockPath: string, staleLockMs: number): boolean {
+function isLockStale(lockPath: string, staleLockMs: number, incompleteGraceMs: number): boolean {
   try {
     const stat = statSync(lockPath);
     const ageMs = Date.now() - stat.mtimeMs;
     if (ageMs < staleLockMs) return false;
 
-    // Try to read PID from the lock payload
+    // A complete payload with a PID is judged by whether that owner is alive.
     try {
       const raw = readFileSync(lockPath, "utf-8");
-      const payload = JSON.parse(raw) as { pid?: number };
-      if (payload.pid && isProcessAlive(payload.pid)) return false;
+      const payload = JSON.parse(raw) as { pid?: number } | null;
+      if (payload && typeof payload.pid === "number" && payload.pid > 0) {
+        return !isProcessAlive(payload.pid);
+      }
     } catch {
-      // Malformed or unreadable -- treat as stale if old enough
+      // Incomplete or unreadable payload -- fall through to the grace period.
     }
-    return true;
+    return ageMs >= incompleteGraceMs;
   } catch {
     // Lock file disappeared -- not stale, just gone
     return false;
@@ -102,6 +106,7 @@ export function lockPathFor(filePath: string): string {
 function tryAcquireSync(
   lockPath: string,
   staleLockMs: number,
+  incompleteGraceMs: number,
 ): FileLockHandle | null {
   ensureDirSync(path.dirname(lockPath));
 
@@ -128,7 +133,7 @@ function tryAcquireSync(
       (err as { code: string }).code === "EEXIST"
     ) {
       // Lock file exists — check if stale
-      if (isLockStale(lockPath, staleLockMs)) {
+      if (isLockStale(lockPath, staleLockMs, incompleteGraceMs)) {
         try {
           unlinkSync(lockPath);
         } catch {
@@ -173,10 +178,11 @@ export function acquireFileLockSync(
   opts?: FileLockOptions,
 ): FileLockHandle | null {
   const staleLockMs = opts?.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
+  const incompleteGraceMs = opts?.incompleteGraceMs ?? staleLockMs;
   const timeoutMs = opts?.timeoutMs ?? 0;
   const retryDelayMs = opts?.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
 
-  const handle = tryAcquireSync(lockPath, staleLockMs);
+  const handle = tryAcquireSync(lockPath, staleLockMs, incompleteGraceMs);
   if (handle || timeoutMs <= 0) return handle;
 
   // Retry loop — try Atomics.wait (works in Workers), fall back to spin for main thread
@@ -193,7 +199,7 @@ export function acquireFileLockSync(
       const waitUntil = Date.now() + waitMs;
       while (Date.now() < waitUntil) { /* spin */ }
     }
-    const retryHandle = tryAcquireSync(lockPath, staleLockMs);
+    const retryHandle = tryAcquireSync(lockPath, staleLockMs, incompleteGraceMs);
     if (retryHandle) return retryHandle;
   }
 
@@ -264,17 +270,18 @@ export async function acquireFileLock(
   opts?: FileLockOptions,
 ): Promise<FileLockHandle | null> {
   const staleLockMs = opts?.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
+  const incompleteGraceMs = opts?.incompleteGraceMs ?? staleLockMs;
   const timeoutMs = opts?.timeoutMs ?? 0;
   const retryDelayMs = opts?.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
 
-  const handle = tryAcquireSync(lockPath, staleLockMs);
+  const handle = tryAcquireSync(lockPath, staleLockMs, incompleteGraceMs);
   if (handle || timeoutMs <= 0) return handle;
 
   const deadline = Date.now() + timeoutMs;
 
   while (Date.now() < deadline) {
     await sleep(Math.min(retryDelayMs, deadline - Date.now()));
-    const retryHandle = tryAcquireSync(lockPath, staleLockMs);
+    const retryHandle = tryAcquireSync(lockPath, staleLockMs, incompleteGraceMs);
     if (retryHandle) return retryHandle;
   }
 

@@ -101,6 +101,28 @@ describe('file-lock', () => {
       rmSync(lockPath, { force: true });
     });
 
+    it('should keep a fresh incomplete payload during grace but reap a proven dead PID immediately', () => {
+      const lockPath = join(testDir, 'test.lock');
+      const opts = { staleLockMs: 0, incompleteGraceMs: 1000 };
+
+      // An empty payload inside the publication window is not stale.
+      writeFileSync(lockPath, '');
+      expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+
+      // The same incomplete payload is reaped once past the grace period.
+      const oldTime = new Date(Date.now() - 5000);
+      utimesSync(lockPath, oldTime, oldTime);
+      const reaped = acquireFileLockSync(lockPath, opts);
+      expect(reaped).not.toBeNull();
+      releaseFileLockSync(reaped!);
+
+      // A complete payload naming a dead PID is reaped without waiting for the grace period.
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+      const dead = acquireFileLockSync(lockPath, opts);
+      expect(dead).not.toBeNull();
+      releaseFileLockSync(dead!);
+    });
+
     it('should retry with timeout and acquire stale lock', () => {
       const lockPath = join(testDir, 'test.lock');
 

@@ -228,6 +228,18 @@ describe('PR fleet record', () => {
     expect(readFileSync(path, 'utf8')).toBe(raw);
   });
 
+  it('refuses invalid round inputs before gh calls or state writes', () => {
+    const fake = fakeGh();
+    expect(() => recordFleetRound(ctxWith(fake.runner), {
+      repo: 'o/r', pr: 12, round: -1, verdict: 'progress',
+    })).toThrow(/invalid fleet round input/);
+    expect(() => recordFleetRound(ctxWith(fake.runner), {
+      repo: 'o/r', pr: 12, round: Number.NaN, verdict: 'progress',
+    })).toThrow(/invalid fleet round input/);
+    expect(fake.calls).toEqual([]);
+    expect(existsSync(join(stateDir, 'pr-fleet.json'))).toBe(false);
+  });
+
   it('marks escalation pending before its gh calls so a concurrent record cannot comment twice', () => {
     const fake = fakeGh();
     for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
@@ -249,6 +261,29 @@ describe('PR fleet record', () => {
     expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
     expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
       rounds: 9,
+      needsHumanAt: expect.any(String),
+      escalationPendingAt: null,
+    });
+  });
+
+  it('does not reap a freshly created incomplete effects lock payload', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
+    const lockPath = effectsLockPath(stateDir, 'o/r#12');
+    mkdirSync(join(stateDir, 'pr-fleet-locks'), { recursive: true });
+    writeFileSync(lockPath, '');
+
+    record(fake.runner, 8, 'progress');
+    expect(fake.calls.filter((c) => c[0] === 'pr' && c[1] === 'edit' && c.includes(FLEET_NEEDS_HUMAN_LABEL))).toHaveLength(0);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+      needsHumanAt: null,
+      escalationPendingAt: expect.any(String),
+    });
+
+    rmSync(lockPath);
+    record(fake.runner, 9, 'waiting');
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
       needsHumanAt: expect.any(String),
       escalationPendingAt: null,
     });
