@@ -101,6 +101,12 @@ describe("readPresence", () => {
     expect(headless).not.toHaveBeenCalled();
   });
 
+  it("runs PowerShell by its System32 path when SystemRoot is set", async () => {
+    const run = vi.fn<PresenceCommandRunner>(async () => "5000\r\n");
+    await readPresence({ env: { SystemRoot: "C:\\Windows" }, platform: "win32", run });
+    expect(run.mock.calls[0][0]).toBe("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  });
+
   it("reads Windows idle time through PowerShell with an encoded script", async () => {
     const run = vi.fn<PresenceCommandRunner>(async () => "5000\r\n");
     const reading = await readPresence({ env: {}, platform: "win32", run });
@@ -172,14 +178,29 @@ describe("presenceHint", () => {
   });
 
   it("returns the line once per state change, and always when forced", async () => {
+    let nowMs = 1_000_000;
     const hint = (cmd: string, force = false) =>
-      presenceHint({ stateDir, sessionId: "s1", env: env(cmd), platform: LINUX, force });
+      presenceHint({ stateDir, sessionId: "s1", env: env(cmd), platform: LINUX, force, nowMs });
 
     expect(await hint("echo 900")).toBe("user_presence=away");
     expect(await hint("echo 900")).toBe("");
     expect(await hint("echo 900", true)).toBe("user_presence=away");
+    // The reading is reused for 30 s, so the next change is seen once it is older than that.
+    nowMs += 31_000;
     expect(await hint("echo 3")).toBe("user_presence=active");
     expect(await hint("echo 3")).toBe("");
+  });
+
+  it("reuses a reading for 30 seconds before asking the source again", async () => {
+    const run = vi.fn<PresenceCommandRunner>(async () => "900\n");
+    const hint = (nowMs: number) =>
+      presenceHint({ stateDir, sessionId: "s2", env: env("echo 900"), platform: LINUX, run, nowMs });
+
+    expect(await hint(1_000_000)).toBe("user_presence=away");
+    expect(await hint(1_010_000)).toBe("");
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(await hint(1_031_000)).toBe("");
+    expect(run).toHaveBeenCalledTimes(2);
   });
 
   it("rejects session ids that are not safe file name parts", async () => {
