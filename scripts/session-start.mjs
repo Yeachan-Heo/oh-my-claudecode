@@ -11,6 +11,7 @@ import { fork, spawn } from 'child_process';
 import { performance } from 'node:perf_hooks';
 import { join, dirname, basename, resolve, relative, isAbsolute } from 'path';
 import { homedir } from 'os';
+import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
@@ -565,11 +566,12 @@ function sessionStartedMarkerPath(omcRoot, sessionId) {
   return join(sessionStateDir(omcRoot, sessionId), SESSION_STARTED_MARKER_FILE);
 }
 
-function writeSessionStartedMarker(omcRoot, directory, sessionId) {
+function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath) {
   if (!sessionId || !SAFE_SESSION_ID_PATTERN.test(sessionId)) return;
   try {
     const dir = sessionStateDir(omcRoot, sessionId);
     mkdirSync(dir, { recursive: true });
+    const tmuxPane = process.env.TMUX_PANE ?? '';
     writeFileSync(
       sessionStartedMarkerPath(omcRoot, sessionId),
       JSON.stringify({
@@ -582,6 +584,9 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId) {
         // hook returns. Treating that runner PID as owner liveness caused
         // later SessionStart hooks to falsely clean live session state.
         boot_id: readLinuxBootId(),
+        // Lets `omc operate` find the session behind a tmux pane and read its transcript.
+        ...(typeof transcriptPath === 'string' && transcriptPath ? { transcript_path: transcriptPath } : {}),
+        ...(TMUX_PANE_PATTERN.test(tmuxPane) ? { tmux_pane: tmuxPane } : {}),
       }, null, 2),
       { encoding: 'utf-8', mode: 0o600 },
     );
@@ -883,6 +888,7 @@ function sessionStartOmissionNotice(budget) {
 
 const SESSION_STARTED_MARKER_FILE = 'session-started.json';
 const SAFE_SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
+const TMUX_PANE_PATTERN = /^%\d+$/;
 const LINUX_BOOT_ID_PATH = '/proc/sys/kernel/random/boot_id';
 const SESSION_END_MODE_STATE_FILES = [
   'autopilot-state.json',
@@ -1892,7 +1898,7 @@ async function main() {
     // Issue #3995: single occupancy resolution per session start; assigned in
     // the plugin-root branch below, consumed by the stale-cache GC scan below.
     let occupancyResolution = null;
-    writeSessionStartedMarker(omcRoot, directory, sessionId);
+    writeSessionStartedMarker(omcRoot, directory, sessionId, data.transcript_path);
     if (process.env.CLAUDE_PLUGIN_ROOT) {
       // Issue #3995: resolve plugin-cache occupancy ONCE per session start.
       // The win32 batched identity host (the only PowerShell spawn on this
@@ -1929,6 +1935,20 @@ async function main() {
     // Check npm registry for available updates (with 24h cache)
     const updateNotice = await runUpdateChecks();
     if (updateNotice) userMessages.push(cleanBlock(updateNotice));
+
+    // Crash journal (opt-in, OMC_CRASH_LOG=1). Loaded only with the switch on; a failure here never drops the SessionStart output.
+    if (process.env.OMC_CRASH_LOG === '1') {
+      try {
+        // One line for the user when a signature has no issue, at most once a day.
+        const crashNudge = createRequire(import.meta.url)('./lib/crash-log.cjs').crashNudgeMessage();
+        if (crashNudge) userMessages.push(crashNudge);
+      } catch { /* best-effort */ }
+      try {
+        // Sends the unsent crash signatures to the configured Sentry project, in a detached process (no DSN: nothing starts).
+        const { startCrashRelayInBackground } = await import(pathToFileURL(join(__dirname, 'lib', 'crash-relay.mjs')).href);
+        startCrashRelayInBackground();
+      } catch { /* best-effort */ }
+    }
 
     // Warn if silentAutoUpdate is enabled but running in plugin mode (#1773)
     if (process.env.CLAUDE_PLUGIN_ROOT) {
