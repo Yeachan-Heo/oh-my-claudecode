@@ -176,4 +176,29 @@ describe('skill tuner', () => {
     await tuneSkills({ directory: box.project, now: NOW });
     expect(readTunerState(box.project).skillTunedAt.flaky).toBe(NOW);
   });
+
+  it('refuses a skill whose name is not a file name: no model call and no backup outside the skill folder', async () => {
+    setTunerMode(box.project, 'on');
+    writeSkill('escape', skillText('../escape', 'Old body.'));
+    activate('../escape', 'sess1', 'Reset the fake timers instead.');
+    setAnswer(box, skillText('../escape', 'New body.'));
+
+    const report = await tuneSkills({ directory: box.project, now: NOW });
+
+    expect(report.lines.join('\n')).toMatch(/not a file name/);
+    expect(readCalls(box)).toHaveLength(0);
+    expect(existsSync(join(getOmcRoot(box.project), 'tuner', 'escape'))).toBe(false);
+  });
+
+  it('refuses a proposal that changes the triggers of the skill and leaves the file as it was', async () => {
+    setTunerMode(box.project, 'on');
+    const file = writeSkill('flaky', OLD_BODY);
+    activate('flaky', 'sess1', 'Reset the fake timers instead.');
+    setAnswer(box, '---\nname: flaky\ndescription: flaky skill\ntriggers:\n  - test\n---\n\nReset the fake timers.\n');
+
+    const report = await tuneSkills({ directory: box.project, now: NOW });
+
+    expect(report.lines.join('\n')).toMatch(/triggers/);
+    expect(readFileSync(file, 'utf8')).toBe(OLD_BODY);
+  });
 });

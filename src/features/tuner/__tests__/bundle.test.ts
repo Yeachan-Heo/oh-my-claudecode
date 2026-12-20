@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,8 +37,17 @@ afterEach(() => {
 
 describe('bundled CLI', () => {
   it('loads the tuner module from a bundle built from the sources and answers `tune status`', () => {
-    const out = execFileSync(process.execPath, [bundle, 'tune', 'status'], { cwd: box.project, encoding: 'utf8' });
+    const result = spawnSync(process.execPath, [bundle, 'tune', 'status'], {
+      cwd: box.project,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 20_000,
+      killSignal: 'SIGKILL',
+    });
 
-    expect(out).toContain('tuner: off');
-  });
+    expect(result.error).toBeUndefined();
+    expect(result.stderr).toBe('');
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('tuner: off');
+  }, 30_000);
 });

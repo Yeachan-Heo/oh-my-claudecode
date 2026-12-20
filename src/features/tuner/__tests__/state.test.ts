@@ -1,10 +1,11 @@
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { runTuneCommand } from '../../../cli/commands/tune.js';
 import { acquireFileLockSync, releaseFileLockSync } from '../../../lib/file-lock.js';
 import { askTunerModel } from '../model.js';
 import { readTunerState, tunerLockPath } from '../state.js';
-import { HOUR, readCalls, sandbox, setAnswer, type Sandbox } from './helpers.js';
+import { HOUR, readCalls, sandbox, setAnswer, skillText, type Sandbox } from './helpers.js';
 
 const NOW = Date.parse('2026-12-18T12:00:00.000Z');
 
@@ -88,6 +89,28 @@ describe('tuner switch and model gate', () => {
     expect(await call(NOW + 60_000)).toEqual({ ok: false, reason: 'limit' });
     expect((await call(NOW + 25 * HOUR)).ok).toBe(true);
     expect(readCalls(box)).toHaveLength(2);
+  });
+
+  it('the tune commands exit with 2 on usage errors and with 1 on a failed action', async () => {
+    await cli(['on']);
+    expect((await cli(['run', 'bogus'])).code).toBe(2);
+    expect((await cli(['review', 'abc'])).code).toBe(2);
+    expect((await cli(['revert'])).code).toBe(2);
+
+    const unknown = await cli(['confirm', 'prv-00000000']);
+    expect(unknown.code).toBe(1);
+    expect(unknown.err).toMatch(/no correction with id prv-00000000/);
+    expect((await cli(['reject', 'prv-00000000'])).code).toBe(1);
+  });
+
+  it('revert of a skill without a backup exits with 1 and says so', async () => {
+    mkdirSync(join(box.project, '.omc', 'skills'), { recursive: true });
+    writeFileSync(join(box.project, '.omc', 'skills', 'flaky.md'), skillText('flaky', 'Body.'));
+
+    const result = await cli(['revert', 'flaky']);
+
+    expect(result.code).toBe(1);
+    expect(result.err).toMatch(/no backup of skill flaky/);
   });
 
   it('one call at a time: a held lock refuses the call', async () => {

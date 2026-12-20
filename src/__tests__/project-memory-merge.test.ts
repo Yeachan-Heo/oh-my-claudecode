@@ -276,6 +276,24 @@ describe('mergeProjectMemory', () => {
     expect(merged.userDirectives.find(d => d.directive === 'use bun')).toBeTruthy();
   });
 
+  it('keeps the tuner fields of a directive when a newer copy without them wins the merge', () => {
+    const existing = baseMemory({
+      userDirectives: [
+        { timestamp: 100, directive: 'Use tabs', context: '', source: 'explicit', priority: 'normal', checkedAt: 150, rejected: ['Use spaces'] },
+      ],
+    });
+
+    const merged = mergeProjectMemory(existing, {
+      userDirectives: [
+        { timestamp: 200, directive: 'Use tabs', context: 'updated', source: 'explicit', priority: 'normal' },
+      ],
+    } as Partial<ProjectMemory>);
+
+    const [directive] = merged.userDirectives;
+    expect(directive.checkedAt).toBe(150);
+    expect(directive.rejected).toEqual(['Use spaces']);
+  });
+
   // -------------------------------------------------------------------------
   // hotPaths merge
   // -------------------------------------------------------------------------

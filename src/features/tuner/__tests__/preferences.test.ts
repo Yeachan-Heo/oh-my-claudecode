@@ -116,6 +116,15 @@ describe('preference tuner', () => {
     expect((await directives())[0].provisional).toBeUndefined();
   });
 
+  it('a quote of fewer than 12 characters is not a proposal, even when a later message contains it', async () => {
+    await setUpCorrection('we use spaces now');
+    setAnswer(box, JSON.stringify({ correction: 'Use spaces', evidence: 'use' }));
+
+    await tunePreferences({ directory: box.project, now: NOW });
+
+    expect((await directives())[0].provisional).toBeUndefined();
+  });
+
   it('does nothing while the tuner is off, with no model call', async () => {
     await memoryWithDirective('Use tabs', NOW - 2 * HOUR);
     writeTranscript(box, 'sess-later', [{ role: 'user', text: 'we use spaces now', ts: new Date(NOW - HOUR).toISOString() }]);
@@ -148,6 +157,20 @@ describe('preference tuner', () => {
     await rejectCorrection({ directory: box.project, id });
 
     writeTranscript(box, 'sess-next', [{ role: 'user', text: 'we use spaces now', ts: new Date(NOW + HOUR / 2).toISOString() }]);
+    const report = await tunePreferences({ directory: box.project, now: NOW + HOUR });
+
+    expect(report.lines.join('\n')).toContain('rejected before');
+    expect((await directives())[0].provisional).toBeUndefined();
+  });
+
+  it('a rejected correction worded with another case and a final period is not proposed again', async () => {
+    await setUpCorrection('we use spaces now');
+    await tunePreferences({ directory: box.project, now: NOW });
+    const id = (await directives())[0].provisional!.id;
+    await rejectCorrection({ directory: box.project, id });
+
+    writeTranscript(box, 'sess-next', [{ role: 'user', text: 'we use spaces now', ts: new Date(NOW + HOUR / 2).toISOString() }]);
+    setAnswer(box, JSON.stringify({ correction: 'use spaces.', evidence: 'we use spaces now' }));
     const report = await tunePreferences({ directory: box.project, now: NOW + HOUR });
 
     expect(report.lines.join('\n')).toContain('rejected before');
