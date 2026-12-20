@@ -15,6 +15,8 @@ describe.runIf(existsSync(bundle))('bundled CLI does not run the rubric CLI', ()
       encoding: 'utf8',
       timeout: 120_000,
     });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(0);
     expect(result.stderr).not.toContain('rubric-score');
     expect(result.stdout).not.toContain('rubric-score');
   });

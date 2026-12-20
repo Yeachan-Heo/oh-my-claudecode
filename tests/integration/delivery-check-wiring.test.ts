@@ -1,12 +1,12 @@
 // The wiring of the delivery check: the hooks.json entries reach the hook for the spellings of git and gh that the guard reads, the check runs in the
 // directory the push or merge targets, and the hook has no onFailure of its own (with the switch off a failing hook must not block).
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { commandLabels, deliveryTargets, MERGE_LABEL } from '../../scripts/git-guardrails.mjs';
-import { checkTimeoutMs, GIT_TIMEOUT_MS, MAX_TIMEOUT_S } from '../../scripts/lib/delivery-check.mjs';
+import { checkTimeoutMs, GIT_TIMEOUT_MS, MAX_TIMEOUT_S, runDeliveryCheck } from '../../scripts/lib/delivery-check.mjs';
 
 const root = process.cwd();
 const hookScript = join(root, 'scripts', 'delivery-check-hook.mjs');
@@ -146,6 +146,14 @@ describe('deliveryTargets', () => {
     ]);
   });
 
+  it.each([
+    'GIT_DIR=../B/.git gh pr merge 7 --squash',
+    'env GIT_WORK_TREE=../B gh pr merge 7',
+    'env GIT_DIR=../B/.git gh -R owner/repo pr merge 7',
+  ])('marks the merge of %s as uncertain: gh reads the repository the variable names', (command) => {
+    expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'merge', dir: '/here', targetUncertain: true }]);
+  });
+
   it('marks a push nested in a shell text as uncertain', () => {
     expect(deliveryTargets("bash -c 'git push origin main'", '/here')[0]?.targetUncertain).toBe(true);
   });
@@ -197,6 +205,29 @@ describe('delivery check budget', () => {
 
   it('refuses to start a check when less than the minimum is left of the hook budget', () => {
     expect(checkTimeoutMs({}, now + 5_000, now)).toBeNull();
+  });
+
+  it('refuses a check, and does not run it, when the hook budget has no time left', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck('accepted');
+    const result = runDeliveryCheck({
+      stage: 'push',
+      cwd: repo,
+      args: ['git push origin main'],
+      env: { OMC_DELIVERY_CHECK_COMMAND: script },
+      deadlineMs: Date.now() + 5_000,
+    });
+    expect(result).toEqual({ verdict: 'refused', reason: 'the hook budget has no time left for the check' });
+    expect(existsSync(record)).toBe(false);
+  });
+
+  it('creates the hook budget once, before the checks, and passes it to every check', () => {
+    const source = readFileSync(hookScript, 'utf8');
+    expect(source.match(/const deadlineMs = /g)).toHaveLength(1);
+    const loop = source.indexOf('for (const { stage, dir, targetUncertain } of checksFor(');
+    expect(loop).toBeGreaterThan(-1);
+    expect(source.indexOf('const deadlineMs = ')).toBeLessThan(loop);
+    expect(source).toMatch(/runDeliveryCheck\(\{[^}]*\bdeadlineMs\b[^}]*\}\)/);
   });
 });
 

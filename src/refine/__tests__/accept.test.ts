@@ -171,6 +171,7 @@ describe('recording an assessment', () => {
     const row = record({ runDir, round: 1, candidatePath: delivered, assessment: two, guardsPassed: true });
     expect(row.targetMet).toBe(true);
     expect(row.kept).toBe(true);
+    expect(loadRun(runDir).stop?.reason).toBe('target_met');
   });
 
   it('treats a judge that returned no score as incomplete, not as a score', () => {
@@ -259,6 +260,23 @@ describe('recording an assessment', () => {
     // A rescored best is a baseline, not a round: the round count stays at the one candidate that was tried.
     expect(runStatus(runDir).rounds).toBe(1);
     expect(() => record({ runDir, round: 2, candidatePath: next, assessment: { ...nextAssessment, pairId: 'next-5' }, guardsPassed: true })).not.toThrow(/rescore/);
+  });
+
+  it('clears the rescore of the best before the original when the best is rescored first', () => {
+    const kept = writeDraft('kept-first.md', 'kept first text\n');
+    record({ runDir, round: 1, candidatePath: kept, assessment: { pairId: 'kept-first-1', sha256: sha(kept), judges: mixedPair() }, guardsPassed: true });
+    correctRubric(runDir, {
+      prevSha256: loadRun(runDir).rubricSha256,
+      reason: 'a criterion was misnamed',
+      rubric: { ...loadRunRubric(runDir), profile: 'plan-revised' },
+    });
+    expect(loadRun(runDir).rescoreRequired).toEqual(['original', 'best']);
+
+    record({ runDir, round: 1, kind: 'best', candidatePath: kept, assessment: { pairId: 'best-first', sha256: sha(kept), judges: mixedPair() }, guardsPassed: true });
+    expect(loadRun(runDir).rescoreRequired).toEqual(['original']);
+
+    record({ runDir, round: 0, candidatePath: candidate, assessment: { pairId: 'orig-first', sha256: sha(candidate), judges: okPair(3) }, guardsPassed: true });
+    expect(loadRun(runDir).rescoreRequired).toEqual([]);
   });
 
   it('refuses an assessment whose criterion entry is not an object', () => {
