@@ -1,0 +1,36 @@
+/**
+ * The omc CLI matcher (scripts/lib/omc-cli-match.mjs) lets a subcommand through by its text only for one indivisible shell command.
+ * A redirection (> >> 2> <) is shell syntax too: it must not pass the bootstrap check of the goal guard.
+ */
+import { describe, expect, it } from 'vitest';
+import { matchesOmcCliSubcommand } from '../../scripts/lib/omc-cli-match.mjs';
+
+// The same subcommand patterns that scripts/pre-tool-enforcer.mjs passes for cancel and ultragoal.
+const CANCEL_CLI_SUBCOMMAND_PATTERN = /^(?:state\s+(?:clear|read|write|list-active|get-status)|cancel)(?:\s|$)/;
+const ULTRAGOAL_CLI_SUBCOMMAND_PATTERN = /^ultragoal\s+(?:status|checkpoint)(?:\s|$)/;
+
+describe('matchesOmcCliSubcommand with a redirection', () => {
+  it('still matches a plain omc cancel', () => {
+    expect(matchesOmcCliSubcommand('omc cancel', CANCEL_CLI_SUBCOMMAND_PATTERN)).toBe(true);
+  });
+
+  it.each([
+    'omc cancel > /tmp/out',
+    'omc cancel >> /tmp/out',
+    'omc cancel 2>/tmp/out',
+    'omc cancel < /etc/hostname',
+    'gjc cancel >/tmp/out',
+    'node /opt/omc/oh-my-claudecode.js cancel > /tmp/out',
+  ])('refuses %s', (command) => {
+    expect(matchesOmcCliSubcommand(command, CANCEL_CLI_SUBCOMMAND_PATTERN)).toBe(false);
+  });
+
+  it('refuses an ultragoal subcommand with a redirection', () => {
+    expect(matchesOmcCliSubcommand('omc ultragoal status > /tmp/out', ULTRAGOAL_CLI_SUBCOMMAND_PATTERN)).toBe(false);
+    expect(matchesOmcCliSubcommand('omc ultragoal status', ULTRAGOAL_CLI_SUBCOMMAND_PATTERN)).toBe(true);
+  });
+
+  it('refuses a chained command', () => {
+    expect(matchesOmcCliSubcommand('omc cancel && echo hi', CANCEL_CLI_SUBCOMMAND_PATTERN)).toBe(false);
+  });
+});
