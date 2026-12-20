@@ -513,7 +513,7 @@ describe("sendTelegram", () => {
   });
 
   it.each<["Markdown" | "HTML", string]>([
-    ["Markdown", "[fix\\_auth] Test notification message"],
+    ["Markdown", "\\[fix\\_auth] Test notification message"],
     ["HTML", "[fix_auth] Test notification message"],
   ])("escapes a task label with an underscore for parse mode %s", async (parseMode, expected) => {
     vi.stubEnv("OMC_CHAT_SESSIONS", "1");
