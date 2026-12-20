@@ -1246,9 +1246,8 @@ describe('scaleUp duplicate worker guard', () => {
       splitTarget: string,
       direction: 'right' | 'down',
       _cwd: string,
-      provider: 'tmux' | 'cmux',
     ) => ({
-      commandSucceeded: false as const, provider, splitTarget, direction, rawOutput: '', stderr: 'split refused', paneId: null,
+      commandSucceeded: false as const, provider: 'tmux' as const, splitTarget, direction, rawOutput: '', stderr: 'split refused', paneId: null,
     }));
 
     const result = await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
