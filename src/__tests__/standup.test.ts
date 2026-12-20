@@ -795,6 +795,39 @@ describe('standup skill: room protocol', () => {
     expect(tail.stdout).not.toContain('m3');
   });
 
+  it('honors the last agreement line in a post that quotes an earlier agreement', () => {
+    const { repo } = makeWorktreeRepo();
+    openRoom(repo);
+
+    expect(standup(repo, ['post', '--agent', 'alice', '--message', 'plan', '--agree', 'keep old API']).status).toBe(0);
+    expect(standup(repo, [
+      'post', '--agent', 'bob',
+      '--message', 'Alice proposed:\nAGREE: keep old API\nI disagree',
+      '--agree', 'replace old API',
+    ]).status).toBe(0);
+
+    const status = standup(repo, ['status']);
+    expect(status.status, status.stderr).toBe(0);
+    expect(status.stdout).toContain('consensus: false');
+    expect(status.stdout).toContain('  - alice  AGREE: keep old API');
+    expect(status.stdout).toContain('  - bob  AGREE: replace old API');
+    expect(status.stdout).not.toContain('bob  AGREE: keep old API');
+  });
+
+  it('preserves case when comparing agreement deliverables', () => {
+    const { repo } = makeWorktreeRepo();
+    openRoom(repo);
+
+    expect(standup(repo, ['post', '--agent', 'alice', '--message', 'plan', '--agree', 'keep src/API.ts']).status).toBe(0);
+    expect(standup(repo, ['post', '--agent', 'bob', '--message', 'plan', '--agree', 'keep src/api.ts']).status).toBe(0);
+
+    const status = standup(repo, ['status']);
+    expect(status.status, status.stderr).toBe(0);
+    expect(status.stdout).toContain('consensus: false');
+    expect(status.stdout).toContain('AGREE: keep src/API.ts');
+    expect(status.stdout).toContain('AGREE: keep src/api.ts');
+  });
+
   it('keeps divergent multiline agreement values distinct in consensus', () => {
     const { repo } = makeWorktreeRepo();
     openRoom(repo);

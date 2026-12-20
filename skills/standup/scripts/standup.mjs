@@ -800,10 +800,10 @@ async function cmdStatus() {
   // latest AGREE per agent
   const agreeByAgent = new Map();
   for (const t of turns) {
-    const m = t.text.match(/^AGREE:\s*(.+)$/m);
-    if (m) agreeByAgent.set(t.agent, m[1].trim());
+    const matches = [...t.text.matchAll(/^AGREE:\s*(.+)$/gm)];
+    if (matches.length > 0) agreeByAgent.set(t.agent, matches.at(-1)[1].trim());
   }
-  const norm = (s) => s.toLowerCase().replace(/\s+/g, " ").trim();
+  const norm = (s) => s.replace(/\s+/g, " ").trim();
   const agreedValues = participants.map((p) => agreeByAgent.get(p) || null);
   const allAgreed =
     participants.length > 0 &&
