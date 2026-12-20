@@ -27,8 +27,17 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
+  setTerminal(false);
+  process.exitCode = undefined;
   rmSync(home, { recursive: true, force: true });
 });
+
+/** `omc secret op` and `omc secret approve` run only on a terminal: stdin and stdout both report a TTY. */
+function setTerminal(on: boolean): void {
+  for (const stream of [process.stdin, process.stdout]) {
+    Object.defineProperty(stream, 'isTTY', { value: on, configurable: true, writable: true });
+  }
+}
 
 /** A fake `op` on PATH that prints 123:ABC for op://V/I/f, and the service token file (mode 0600). */
 function fakeOpOnPath(): void {
@@ -108,11 +117,24 @@ describe('1Password items in the secrets store', () => {
     expect(store.redeemNonceTarget(dir, 'DEPLOY', nonce, T0)).toEqual({ source: 'op', ref: REF });
   });
 
-  it('omc secret op and omc secret approve store and grant the item from the command line', async () => {
+  it('omc secret op and omc secret approve store and grant the item from a terminal', async () => {
+    setTerminal(true);
     await secretCommand().parseAsync(['node', 'secret', 'op', 'DEPLOY', '--ref', REF, '--policy', 'approve', '--grant-ttl-hours', '1'], { from: 'node' });
     await secretCommand().parseAsync(['node', 'secret', 'approve', 'DEPLOY'], { from: 'node' });
     expect(store.listSecrets(dir)).toEqual([expect.objectContaining({ name: 'DEPLOY', kind: 'op', policy: 'approve' })]);
     expect(rewriteSecretCommand('echo {{omc-secret:DEPLOY}}', { dir })?.deny).toBeUndefined();
+  });
+
+  it('omc secret op and omc secret approve refuse a process without a terminal, and the item keeps its policy', async () => {
+    store.setOpItem(dir, { name: 'DEPLOY', ref: REF, policy: 'deny' }, T0);
+    const errors: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.join(' ')); });
+    setTerminal(false);
+    await secretCommand().parseAsync(['node', 'secret', 'op', 'DEPLOY', '--ref', REF, '--policy', 'auto'], { from: 'node' });
+    await secretCommand().parseAsync(['node', 'secret', 'approve', 'DEPLOY'], { from: 'node' });
+    expect(errors.join('\n')).toMatch(/terminal/);
+    expect(process.exitCode).toBe(1);
+    expect(store.listSecrets(dir)).toEqual([expect.objectContaining({ name: 'DEPLOY', policy: 'deny' })]);
   });
 
   it('omc secret get reads the item with opRead when the nonce is valid, and audits the read', async () => {

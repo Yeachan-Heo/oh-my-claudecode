@@ -16,9 +16,9 @@ interface OpSandbox {
 /**
  * A fake `op` program on PATH: a real child process, not a stub in the feature code. It accepts only
  * `op read op://V/I/f`, appends one line to `counter`, dumps its environment to `envDump` and prints 123:ABC.
- * The service token file is written with `tokenMode`.
+ * The service token file is written with `tokenMode`; the program sleeps `delayMs` before it prints.
  */
-function opSandbox(tokenMode = 0o600): OpSandbox {
+function opSandbox(tokenMode = 0o600, delayMs = 0): OpSandbox {
   const root = mkdtempSync(join(tmpdir(), "omc-secrets-op-"));
   directories.push(root);
   const bin = join(root, "bin");
@@ -37,6 +37,7 @@ function opSandbox(tokenMode = 0o600): OpSandbox {
       'if (process.argv[2] !== "read" || process.argv[3] !== "op://V/I/f") process.exit(2);',
       `fs.appendFileSync(${JSON.stringify(counter)}, "run\\n");`,
       `fs.writeFileSync(${JSON.stringify(envDump)}, JSON.stringify(process.env));`,
+      `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${delayMs});`,
       'process.stdout.write("123:ABC\\n");',
       "",
     ].join("\n"),
@@ -112,6 +113,22 @@ describe("notification secrets from 1Password (secrets.op)", () => {
     getNotificationConfig();
     vi.setSystemTime(new Date("2026-12-19T10:05:01Z"));
     getNotificationConfig();
+    expect(runs(sb.counter)).toBe(2);
+  });
+
+  it("keeps the whole helper call within one budget: a read that runs past it leaves the next names unread", async () => {
+    const sb = opSandbox(0o600, 500);
+    writeConfig(sb, {
+      op: {
+        OMC_TELEGRAM_BOT_TOKEN: "op://V/I/f",
+        OMC_DISCORD_WEBHOOK_URL: "op://V/I/f",
+        OMC_SLACK_BOT_TOKEN: "op://V/I/f",
+      },
+    });
+    enter(sb);
+    const { loadSecretsHelper } = await loadModules();
+    const result = loadSecretsHelper(1000);
+    expect(result.opAttempts.map((attempt) => attempt.status)).toEqual(["ok", "timeout", "timeout"]);
     expect(runs(sb.counter)).toBe(2);
   });
 

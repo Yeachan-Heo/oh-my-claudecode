@@ -75,4 +75,11 @@ describe('PreToolUse with 1Password items', () => {
     expect(JSON.stringify(auditRows())).not.toContain('123:ABC');
     expect(auditRows()).toEqual([expect.objectContaining({ name: 'DEPLOY', decision: 'allow' })]);
   });
+
+  it('refuses a model-written omc secret approve or op, and the item keeps its deny policy', () => {
+    store.setOpItem(secrets, { name: 'DEPLOY', ref: REF, policy: 'deny' });
+    expect(hookSpecific(hookFor('omc secret approve DEPLOY && echo done').out).permissionDecision).toBe('deny');
+    expect(hookSpecific(hookFor('omc secret op DEPLOY --ref op://V/I/f --policy auto').out).permissionDecision).toBe('deny');
+    expect(store.listSecrets(secrets)).toEqual([expect.objectContaining({ name: 'DEPLOY', policy: 'deny' })]);
+  });
 });
