@@ -34,6 +34,7 @@ beforeAll(() => {
   writeFileSync(join(homeDir, 'input.txt'), 'needle\n', 'utf8');
   writeFileSync(join(homeDir, 'empty.txt'), '', 'utf8');
   symlinkSync(join(homeDir, 'projekty'), join(projectDir, 'alias'), 'dir');
+  symlinkSync(join(projectDir, 'src'), join(homeDir, 'alias'), 'dir');
 });
 
 afterAll(() => {
@@ -290,6 +291,8 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
       expect(verdictOf(bash(`${name} needle /`)), name).toBe('deny');
       expect(verdictOf(bash(`${name} needle ~`)), name).toBe('deny');
       expect(verdictOf(bash(`${name} --base-directory ${homeDir} needle /`)), name).toBe('deny');
+      expect(verdictOf(bash(`${name} --and needle needle`, { cwd: homeDir })), name).toBe('deny');
+      expect(verdictOf(bash(`${name} --or needle needle`, { cwd: homeDir })), name).toBe('deny');
       expect(verdictOf(bash(`${name} needle src`)), name).toBe('allow');
     }
   });
@@ -334,6 +337,28 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash(`cd ${join(homeDir, 'input.txt')}; find . -name needle`, { cwd: projectDir }))).toBe('allow');
   });
 
+  it('tracks cd - and ~- after a successful directory change', () => {
+    expect(verdictOf(bash(`cd ${projectDir}; find ~- -name x`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`cd ${projectDir}; cd -; find . -name x`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`cd ${projectDir}; cd -; find ~- -name x`, { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash(`cd ${projectDir}; cd ${homeDir}; find ~- -name x`, { cwd: homeDir }))).toBe('allow');
+  });
+
+  it('models logical cd resolution and physical cd -P', () => {
+    expect(verdictOf(bash('cd alias/..; find . -name needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('cd -P alias/..; find . -name needle', { cwd: homeDir }))).toBe('allow');
+  });
+
+  it('does not leak a cd out of asynchronous lists', () => {
+    expect(verdictOf(bash(`cd ${projectDir} && true & wait; find . -name needle`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`cd ${projectDir} & find . -name needle`, { cwd: homeDir }))).toBe('deny');
+  });
+
+  it('does not let function declaration bodies change cwd', () => {
+    expect(verdictOf(bash(`f() { cd ${projectDir}; }; find . -name needle`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`function f { cd ${projectDir}; }; find . -name needle`, { cwd: homeDir }))).toBe('deny');
+  });
+
   it('applies env directory changes to the wrapped command only', () => {
     expect(verdictOf(bash('env -C / find . -name x'))).toBe('deny');
     expect(verdictOf(bash('env --chdir=/ find . -name x'))).toBe('deny');
@@ -347,6 +372,8 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash("sh -lc 'grep -r foo ~'"))).toBe('deny');
     expect(verdictOf(bash("bash -o pipefail -c 'find / -name x'"))).toBe('deny');
     expect(verdictOf(bash("bash --rcfile /dev/null -c 'find / -name x'"))).toBe('deny');
+    expect(verdictOf(bash("bash -c -e 'find / -name x'"))).toBe('deny');
+    expect(verdictOf(bash("bash -c -o pipefail 'find / -name x'"))).toBe('deny');
     expect(verdictOf(bash('if true; then find / -name x; fi'))).toBe('deny');
     expect(verdictOf(bash('for f in a b; do find / -name "$f"; done'))).toBe('deny');
     expect(verdictOf(bash("OMC_ALLOW_ROOT_SEARCH=1 bash -c 'find / -name x'"))).toBe('allow');

@@ -275,8 +275,8 @@ function partsTarget(parts, src, ctx, heredocs) {
 }
 
 // Whether the command's effective stdin redirection supplies input to search. A here-string or here-document does; a file
-// redirection does unless its target is a non-regular file (such as /dev/null) or an empty regular file, where rg/ag/ack fall back
-// to searching the working directory.
+// redirection does unless its target is a non-regular file (such as /dev/null), where rg/ag/ack fall back to searching the
+// working directory.
 function stdinRedirection(tokens, ctx) {
   let seen = false;
   let supplied = false;
@@ -312,14 +312,18 @@ function stdinRedirection(tokens, ctx) {
 
 // The root a token list searches, following cd between simple commands and substitutions in the scope they run in. heredocs:
 // the here-documents of this text, matched to their redirection tokens so unquoted body expansions run in the command's scope.
-// A conditional cd keeps the incoming working directory as a possible scope.
+// A conditional cd keeps the incoming working directory as a possible scope; subshells, pipelines, async lists and function
+// declaration bodies do not leak their directory changes to the parent.
 function bashList(tokens, src, ctx, heredocs = []) {
   let scopes = [ctx];
+  let listScopes = scopes;
   let piped = false;
   let conditionalNext = false;
   let blockDepth = 0;
   let commandTokens = [];
+  let pendingFunctionBody = false;
   const scopeStack = [];
+  const functionStack = [];
   const sameScope = (a, b) => a.cwd === b.cwd && a.oldpwd === b.oldpwd;
   const addScope = (list, scope) => {
     if (!list.some((existing) => sameScope(existing, scope))) list.push(scope);
@@ -388,12 +392,19 @@ function bashList(tokens, src, ctx, heredocs = []) {
     for (const text of leading) if (BLOCK_ENDS.has(text)) blockDepth = Math.max(0, blockDepth - 1);
     return null;
   };
-  for (const token of tokens) {
+  const skipNewlines = (from) => {
+    let j = from;
+    while (tokens[j]?.type === 'op' && tokens[j].value === '\n') j += 1;
+    return j;
+  };
+  for (let ti = 0; ti < tokens.length; ti += 1) {
+    const token = tokens[ti];
     if (token.type === 'op') {
       if (token.value === '(') {
         const hit = flush(false);
         if (hit) return hit;
-        scopeStack.push({ scopes, blockDepth });
+        scopeStack.push({ scopes, blockDepth, listScopes });
+        listScopes = scopes;
       } else if (token.value === ')') {
         const hit = flush(false);
         if (hit) return hit;
@@ -401,6 +412,7 @@ function bashList(tokens, src, ctx, heredocs = []) {
         if (saved !== undefined) {
           scopes = saved.scopes;
           blockDepth = saved.blockDepth;
+          listScopes = saved.listScopes;
         }
         piped = false;
         conditionalNext = false;
@@ -410,8 +422,51 @@ function bashList(tokens, src, ctx, heredocs = []) {
         if (hit) return hit;
         piped = pipe;
         conditionalNext = token.value === '&&' || token.value === '||';
+        if (token.value === '&') {
+          // An asynchronous AND-OR list runs in a subshell: its cd does not change the parent's directory.
+          scopes = listScopes;
+          listScopes = scopes;
+        } else if (token.value === ';' || token.value === '\n') {
+          listScopes = scopes;
+        }
       }
-    } else if (token.type === 'word' || token.type === 'redir') {
+    } else if (token.type === 'word') {
+      const text = wordValue(token, src);
+      const atStart = commandTokens.every((part) => part.type === 'word' && CONTROL_WORDS.has(wordValue(part, src)));
+      if (atStart) {
+        if (text === 'function') pendingFunctionBody = true;
+        else {
+          const a = skipNewlines(ti + 1);
+          const b = skipNewlines(a + 1);
+          const c = skipNewlines(b + 1);
+          if (
+            tokens[a]?.type === 'op' && tokens[a].value === '(' &&
+            tokens[b]?.type === 'op' && tokens[b].value === ')' &&
+            tokens[c]?.type === 'word' && wordValue(tokens[c], src) === '{'
+          ) {
+            pendingFunctionBody = true;
+          }
+        }
+      }
+      if (pendingFunctionBody && text === '{') {
+        pendingFunctionBody = false;
+        functionStack.push({ scopes, blockDepth, listScopes, braceDepth: 1 });
+        listScopes = scopes;
+      } else if (functionStack.length > 0) {
+        const top = functionStack[functionStack.length - 1];
+        if (text === '{') top.braceDepth += 1;
+        else if (text === '}') {
+          top.braceDepth -= 1;
+          if (top.braceDepth === 0) {
+            functionStack.pop();
+            scopes = top.scopes;
+            blockDepth = top.blockDepth;
+            listScopes = top.listScopes;
+          }
+        }
+      }
+      commandTokens.push(token);
+    } else if (token.type === 'redir') {
       commandTokens.push(token);
     }
   }
@@ -607,8 +662,8 @@ const recursiveLs = (arg) => arg.text === '--recursive' || (isShortCluster(arg.t
 const FD_VALUES = {
   short: 'CdtEeSojc',
   long: [
-    '--base-directory', '--changed-before', '--changed-within', '--color', '--exclude', '--extension', '--format',
-    '--ignore-file', '--max-buffer-time', '--max-depth', '--max-results', '--min-depth', '--owner', '--path-separator',
+    '--and', '--base-directory', '--changed-before', '--changed-within', '--color', '--exclude', '--extension', '--format',
+    '--ignore-file', '--max-buffer-time', '--max-depth', '--max-results', '--min-depth', '--or', '--owner', '--path-separator',
     '--search-path', '--size', '--threads', '--type',
   ],
 };
@@ -864,9 +919,10 @@ function commandTarget(words, src, ctx, stdinInput) {
     const name = commandName(text);
     if (SHELLS.has(name)) {
       // bash -c 'script' (and -lc, -xc...) runs the script as a command line of its own. Options that take a value (-o pipefail,
-      // --rcfile file...) consume the word after them before -c is located.
+      // --rcfile file...) consume the word after them; Bash keeps reading invocation options after -c, before the script word.
       if (allowed) return null;
       let k = i + 1;
+      let runsScript = false;
       while (k < values.length) {
         const option = values[k];
         if (!option.startsWith('-') && !option.startsWith('+')) break;
@@ -874,15 +930,14 @@ function commandTarget(words, src, ctx, stdinInput) {
           k += 1;
           break;
         }
-        if (isShortCluster(option) && option.includes('c')) break;
+        if (isShortCluster(option) && option.includes('c')) runsScript = true;
         if (option === '-o' || option === '+o' || option === '-O' || option === '+O' || option === '--rcfile' || option === '--init-file') {
           k += 2;
           continue;
         }
         k += 1;
       }
-      const runsScript = k + 1 < values.length && isShortCluster(values[k]) && values[k].includes('c');
-      return runsScript ? bashTarget(values[k + 1], ctx) : null;
+      return runsScript && k < values.length ? bashTarget(values[k], ctx) : null;
     }
     if (name === 'fd' || name === 'fdfind') {
       if (allowed) return null;
@@ -924,7 +979,21 @@ function afterCd(words, src, ctx) {
   let k = 0;
   while (k < words.length && CONTROL_WORDS.has(wordValue(words[k], src))) k += 1;
   if (k >= words.length || commandName(wordValue(words[k], src)) !== 'cd') return undefined;
-  const args = words.slice(k + 1).filter((word) => !isOption(wordValue(word, src)));
+  const rest = words.slice(k + 1);
+  const options = rest.filter((word) => isOption(wordValue(word, src))).map((word) => wordValue(word, src));
+  const args = rest.filter((word) => !isOption(wordValue(word, src)));
+  if (args.length > 1) return ctx;
+  let physical = false;
+  for (const option of options) {
+    if (option === '--physical') physical = true;
+    else if (option === '--logical') physical = false;
+    else if (isShortCluster(option)) {
+      for (const letter of option.slice(1)) {
+        if (letter === 'P') physical = true;
+        else if (letter === 'L') physical = false;
+      }
+    }
+  }
   if (args.length === 0) {
     if (ctx.home === null) return { ...ctx, oldpwd: ctx.cwd, cwd: null };
     if (!isDirectoryPath(ctx.home)) return ctx;
@@ -935,8 +1004,10 @@ function afterCd(words, src, ctx) {
     if (!isDirectoryPath(ctx.oldpwd)) return ctx;
     return { ...ctx, oldpwd: ctx.cwd, cwd: ctx.oldpwd };
   }
-  const target = bashOperand(args[0], ctx);
-  if (typeof target !== 'string') return { ...ctx, oldpwd: ctx.cwd, cwd: null };
+  const rawTarget = bashOperand(args[0], ctx);
+  if (typeof rawTarget !== 'string') return { ...ctx, oldpwd: ctx.cwd, cwd: null };
+  // Bash's cd defaults to logical resolution (-L): .. is processed before resolving symlinks. -P resolves physically.
+  const target = physical ? realOf(rawTarget) : resolve(rawTarget);
   // A failed cd leaves the shell in its incoming directory.
   if (!isDirectoryPath(target)) return ctx;
   return { ...ctx, oldpwd: ctx.cwd, cwd: target };
