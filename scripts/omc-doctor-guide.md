@@ -156,15 +156,37 @@ const stripCode = (text) => {
   const lines = text.replace(/\r\n|\r/g, '\n').split('\n');
   const kept = [];
   let fence = null;
+  let comment = false;
+  const withoutComments = (line) => {
+    let out = '';
+    let at = 0;
+    while (at < line.length) {
+      if (comment) {
+        const end = line.indexOf('-->', at);
+        if (end < 0) return out;
+        comment = false;
+        at = end + 3;
+        continue;
+      }
+      const start = line.indexOf('<!--', at);
+      if (start < 0) { out += line.slice(at); break; }
+      out += line.slice(at, start);
+      comment = true;
+      at = start + 4;
+    }
+    return out;
+  };
   for (const line of lines) {
     if (fence) {
       const close = line.match(/^ {0,3}(`+|~+) *$/);
       if (close && close[1][0] === fence[0] && close[1].length >= fence.length) fence = null;
       continue;
     }
-    const open = line.match(/^ {0,3}(`{3,}|~{3,})/);
-    if (open && (open[1][0] != '`' || !line.slice(open[0].length).includes('`'))) { fence = open[1]; continue; }
-    kept.push(line);
+    if (!comment) {
+      const open = line.match(/^ {0,3}(`{3,}|~{3,})/);
+      if (open && (open[1][0] != '`' || !line.slice(open[0].length).includes('`'))) { fence = open[1]; continue; }
+    }
+    kept.push(withoutComments(line));
   }
   const active = [];
   let inParagraph = false;
@@ -189,7 +211,6 @@ const stripCode = (text) => {
     inParagraph = !/^ {0,3}#{1,6}(?:[ \t]|$)/.test(line);
   }
   return active.join('\n')
-    .replace(/<!--[\s\S]*?-->/g, '')
     .split(/\n[ \t]*\n/)
     .map((part) => part.replace(/(`+)[\s\S]*?\1/g, ''))
     .join('\n');
@@ -205,15 +226,17 @@ while (queue.length) {
   if (seen.has(real)) continue;
   seen.add(real);
   let text = '';
+  let hadBom = false;
   try {
     if (!fs.statSync(item.file).isFile()) continue;
     text = fs.readFileSync(item.file, 'utf8');
+    if (text.charCodeAt(0) === 0xFEFF) { hadBom = true; text = text.slice(1); }
   } catch { continue; }
   const baseDir = path.dirname(real);
   const analysis = analyzeLegacyClaudeMd(text);
   const hasLegacy = analysis.exactMatches.length > 0 || analysis.manualFindings.length > 0;
   if (real === rootReal) {
-    if (analysis.manualFindings.length > 0) process.exit(1);
+    if (analysis.manualFindings.length > 0 || (hadBom && hasLegacy)) process.exit(1);
   } else if (path.resolve(item.file) != defaultCompanion && (/<!--\s*OMC:(?:START|END|VERSION)\b/i.test(text) || hasLegacy)) {
     process.exit(1);
   }
@@ -229,10 +252,9 @@ while (queue.length) {
   const imports = instructions.instructionImports(text, baseDir, process.env.HOME || os.homedir(), process.platform, notes);
   if (notes.length) {
     if (!notes.every((note) => note.includes('inline markup'))) process.exit(1);
-    for (const raw of prose.match(/\S+/g) || []) {
-      const at = raw.indexOf('@');
-      if (at < 0) continue;
-      const token = raw.slice(at).replace(/[()[\]{}.,;:!?'"*_~`]+$/, '');
+    const normalized = prose.split('\n').map((line) => line.replace(/^(?: {0,3}>[ \t]?)+/, '')).join('\n');
+    for (const match of normalized.matchAll(/(?:^|(?<=[\s(]))@(\S+)/g)) {
+      const token = `@${match[1]}`.replace(/[()[\]{}.,;:!?'"*_~`]+$/, '');
       if (token === '@CLAUDE-omc.md' && path.resolve(baseDir, 'CLAUDE-omc.md') === defaultCompanion) continue;
       process.exit(1);
     }

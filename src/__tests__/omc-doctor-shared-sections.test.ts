@@ -656,11 +656,28 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         // A locally edited unmarked legacy guide in the root is not an exact corpus match and must be refused.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '# oh-my-claudecode - Intelligent Multi-Agent Orchestration\nYou really are an assistant.\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A BOM-prefixed legacy guide is refused in the root and through imports: the host strips the BOM and loads it.
+        const legacyFixture = JSON.parse(readFileSync(path.join(ROOT, 'src', 'installer', '__tests__', 'fixtures', 'legacy-guides.json'), 'utf-8')) as { variants: Array<{ lineCount: number; dataBase64: string }> };
+        const legacyGuide = Buffer.from(legacyFixture.variants.find((variant) => variant.lineCount === 583)!.dataBase64, 'base64').toString('utf-8');
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), legacyGuide);
+        expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), `\uFEFF${legacyGuide}`);
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '@omc.md\n');
+        writeFileSync(path.join(configDir, 'omc.md'), `\uFEFF${legacyGuide}`);
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        rmSync(path.join(configDir, 'omc.md'));
         // An inline-markup paragraph can hide an import from the host scanner, so the guard refuses it.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n**OMC rules** @omc.md\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n>@omc.md **instructions**\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A fence delimiter inside an HTML comment does not hide a live import after the comment.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n\n<!--\n```\n-->\n**OMC rules** @omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // An email address is not an import candidate when another paragraph only warns about inline markup.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), 'me@example.com\n\nExample: `cat @notes.md`.\n');
+        expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
         // Indented code cannot interrupt a paragraph, so this is a live import.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n**instructions**\n    @omc.md\n');
         writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
