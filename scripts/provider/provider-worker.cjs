@@ -43,6 +43,7 @@ const { addNeed } = require('./lib/hook-need.cjs');
 const { addRescue } = require('./lib/hook-rescue.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 
+hardenWindowsExeSearch();
 const { FAILURE_CLASSES, TASK_TEAM_RE, WORKER_EVENT_RESULTS: RESULT } = require('./lib/vocab.cjs');
 
 const POINT = 'team-worker';

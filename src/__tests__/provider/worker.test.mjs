@@ -14,11 +14,10 @@ const WORKER_SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-
 const PROVIDER_DIR = fileURLToPath(new URL('../../../scripts/provider/', import.meta.url));
 const LIB_DIR = fileURLToPath(new URL('../../../scripts/lib/', import.meta.url));
 
-// Copy the worker scripts to a scratch directory together with the shared helper they load as ../lib/windows-search.cjs.
+// Copy the worker scripts to a scratch directory together with the whole shared lib folder they load from ../lib, as in the tree.
 function copyProviderScripts(dir) {
   cpSync(PROVIDER_DIR, dir, { recursive: true });
-  mkdirSync(join(dir, '..', 'lib'), { recursive: true });
-  cpSync(join(LIB_DIR, 'windows-search.cjs'), join(dir, '..', 'lib', 'windows-search.cjs'));
+  cpSync(LIB_DIR, join(dir, '..', 'lib'), { recursive: true });
 }
 const RULE_FILE = fileURLToPath(new URL('../../../templates/provider/worker-rule.md', import.meta.url));
 const vocab = createRequire(import.meta.url)(join(PROVIDER_DIR, 'lib', 'vocab.cjs'));
