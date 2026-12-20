@@ -172,6 +172,39 @@ export function getClaudePermissionAskEntries(directory: string): string[] {
   return [...askEntries];
 }
 
+// Matches a glob in which each "*" stands for any run of characters. The literal pieces are found with indexOf,
+// leftmost first, so the cost stays linear in the command length; a backtracking regex grows with every "*".
+// With prefixOnly, the last piece may end the command or be followed by a word boundary, as a legacy ":*" suffix means.
+function globMatchesCommand(command: string, glob: string, prefixOnly: boolean): boolean {
+  const pieces = glob.split('*');
+  const first = pieces[0];
+  const last = pieces[pieces.length - 1];
+  if (!command.startsWith(first)) {
+    return false;
+  }
+
+  let position = first.length;
+  for (const piece of pieces.slice(1, -1)) {
+    const found = command.indexOf(piece, position);
+    if (found === -1) {
+      return false;
+    }
+    position = found + piece.length;
+  }
+
+  if (!prefixOnly) {
+    return command.length - last.length >= position && command.endsWith(last);
+  }
+
+  for (let found = command.indexOf(last, position); found !== -1; found = command.indexOf(last, found + 1)) {
+    const end = found + last.length;
+    if (end === command.length || /[\s:=(["']/.test(command.charAt(end))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function commandMatchesPermissionPattern(command: string, pattern: string): boolean {
   const trimmedPattern = pattern.trim();
   if (!trimmedPattern) {
@@ -188,12 +221,11 @@ function commandMatchesPermissionPattern(command: string, pattern: string): bool
   }
 
   // A wildcard inside the pattern (for example "cat *.ts" or "gh * view*") is a glob over the whole command.
+  // A legacy ":*" suffix on such a pattern still marks a prefix match, so the glob is built from the prefix.
   if (normalizedPrefix.includes('*')) {
-    const expression = trimmedPattern
-      .split('*')
-      .map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-      .join('[\\s\\S]*');
-    return new RegExp(`^${expression}$`).test(command);
+    return /:\*+$/.test(trimmedPattern)
+      ? globMatchesCommand(command, normalizedPrefix, true)
+      : globMatchesCommand(command, trimmedPattern, false);
   }
 
   if (!command.startsWith(normalizedPrefix)) {
