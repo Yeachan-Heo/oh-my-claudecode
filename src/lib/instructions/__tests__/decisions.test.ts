@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdirSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { instructionsPlanCommand, instructionsProposeCommand } from '../../../cli/commands/instructions.js';
-import { addDeclined, readInstructionsDecisions, updateDeclinedFromReview } from '../decisions.js';
+import { addDeclined, decisionsPath, readInstructionsDecisions, updateDeclinedFromReview } from '../decisions.js';
 import {
   captureLogger,
   createSandbox,
@@ -85,9 +85,43 @@ describe('omc instructions decisions from the PR', () => {
 
     expect(code).toBe(0);
     expect(readInstructionsDecisions(sandbox.root).declined).toEqual(['dir-1a2b3c4d', 'note-deadbeef']);
+    expect(existsSync(decisionsPath(sandbox.root))).toBe(true);
     const added = logger.logs.filter((line) => line.startsWith('+- '));
     expect(added.join('\n')).toContain('Run the tests');
     expect(added.join('\n')).not.toContain('Use pnpm');
+  });
+
+  it('accepts a rule again when its line is back on the branch, even though a closed PR declined it', async () => {
+    await writeMemory(sandbox.root, [directiveFixture(RULE_TESTS, 'dir-aaaaaaaa')]);
+    expect(await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
+    sandbox.setGh('closed.json', '[{"number":7}]');
+    sandbox.setGh(
+      'view-7.json',
+      JSON.stringify({ comments: [{ author: { login: 'github-actions' }, body: '<!-- omc-instructions:declined dir-aaaaaaaa -->' }] }),
+    );
+    const logger = captureLogger();
+
+    expect(await instructionsPlanCommand({ cwd: sandbox.root }, logger)).toBe(0);
+
+    expect(readInstructionsDecisions(sandbox.root).declined).toEqual([]);
+    expect(logger.logs.filter((line) => line.startsWith('+- ')).join('\n')).toContain('Run the tests');
+  });
+
+  it('keeps the decisions in the omc state dir when OMC_STATE_DIR is set, not in the repository', async () => {
+    const stateDir = join(sandbox.base, 'central-state');
+    process.env.OMC_STATE_DIR = stateDir;
+    await writeMemory(sandbox.root, [directiveFixture(RULE_PNPM, 'dir-1a2b3c4d')]);
+    sandbox.setGh('closed.json', '[{"number":7}]');
+    sandbox.setGh(
+      'view-7.json',
+      JSON.stringify({ comments: [{ author: { login: 'github-actions' }, body: '<!-- omc-instructions:declined dir-1a2b3c4d -->' }] }),
+    );
+
+    expect(await instructionsPlanCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
+
+    expect(decisionsPath(sandbox.root).startsWith(stateDir)).toBe(true);
+    expect(existsSync(join(sandbox.root, '.omc', 'instructions-decisions.json'))).toBe(false);
+    expect(readInstructionsDecisions(sandbox.root).declined).toEqual(['dir-1a2b3c4d']);
   });
 
   it('exits 1 and proposes nothing when the decisions file is not valid JSON', async () => {

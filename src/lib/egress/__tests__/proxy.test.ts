@@ -97,6 +97,41 @@ describe('egress proxy', () => {
     expect(dial).not.toHaveBeenCalled();
   });
 
+  it.each(['127.0.0.1', '10.1.2.3'])(
+    'refuses a name that resolves to %s with the default filter, without dialing',
+    async (address) => {
+      const dial = vi.fn(neverDial);
+      proxy = await startEgressProxy({ port: 0, resolve: async () => [{ address, family: 4 }], dial });
+      const refused = await connectVia(proxy.port, 'internal.corp:443');
+      refused.socket.destroy();
+      expect(refused.status).toBe(502);
+      expect(dial).not.toHaveBeenCalled();
+    },
+  );
+
+  it('dials only the public address when a name resolves to a mixed answer', async () => {
+    const echoPort = await echoServer();
+    const attempts: string[] = [];
+    const dial = vi.fn(async (address: string): Promise<Socket> => {
+      attempts.push(address);
+      return dialLoopback(echoPort);
+    });
+    proxy = await startEgressProxy({
+      port: 0,
+      resolve: async () => [
+        { address: '10.1.2.3', family: 4 },
+        { address: '1.1.1.1', family: 4 },
+      ],
+      dial,
+    });
+
+    const { status, socket } = await connectVia(proxy.port, 'mixed.example:443');
+    socket.destroy();
+
+    expect(status).toBe(200);
+    expect(attempts).toEqual(['1.1.1.1']);
+  });
+
   it('tunnels a CONNECT host:443 through the injected resolver, filter and dialer', async () => {
     const echoPort = await echoServer();
     const resolve = vi.fn(async (): Promise<ResolvedAddress[]> => [{ address: '127.0.0.1', family: 4 }]);
