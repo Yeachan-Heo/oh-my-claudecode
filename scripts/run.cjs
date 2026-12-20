@@ -1107,7 +1107,11 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || codePointersPreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0) {
+    process.exitCode = 0;
+  } else if (codePointersPreCheck(target) === 0) {
+    // The line code-pointers.mjs prints when it has nothing to say, so the output matches direct execution.
+    process.stdout.write(`${JSON.stringify({ continue: true, suppressOutput: true })}\n`);
     process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
