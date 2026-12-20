@@ -21,10 +21,10 @@ Audit the staged scripts and GitHub Actions workflows before they are committed.
 
 1. Read `git diff --staged` in full.
 2. Check every item in the checklist below against the staged change.
-3. For each failing item, fix the file in place. Without `--report-only`, stage that file with `git add <file>`.
+3. For each failing item, fix the file in place. Without `--report-only`, stage only the hunks you changed, for example with `git add -p <file>`. Staging a whole file would carry unrelated unstaged hunks into the next commit; if you cannot separate your fix from those hunks, leave the file unstaged and report the conflict.
 4. Without `--report-only`, unstage bot state and generated files with `git reset <file>` (item 12). With `--report-only`, list the files you would unstage instead.
 5. Decide the verdict (see Verdict).
-6. Without `--report-only`, append the decision to `.omc/state/actions-audit/decisions.md` under the OMC state root (see `docs/REFERENCE.md`): date, files reviewed, items that failed, the fixes, and the verdict with its reason. Write it only when `git check-ignore -q .omc/` succeeds; otherwise give the decision in the response only.
+6. Without `--report-only`, append the decision to `.omc/state/actions-audit/decisions.md` under the OMC state root (see `docs/REFERENCE.md`): date, files reviewed, items that failed, the fixes, and the verdict with its reason. Write it only when `git check-ignore -q .omc/state/actions-audit/decisions.md` succeeds; otherwise give the decision in the response only.
 7. End the response with the verdict on the last line.
 
 ## Checklist

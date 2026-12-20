@@ -10,6 +10,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'actions-audit', maxBytes: 7000 },
   { name: 'blue-green-deploy', maxBytes: 6000 },
   { name: 'co-change', maxBytes: 6000 },
+  { name: 'goal-draft', maxBytes: 9500 },
   { name: 'pr-program', maxBytes: 8192 },
 ];
 
@@ -50,9 +51,11 @@ describe('manual skill contract', () => {
 describe('actions-audit --report-only and decision log', () => {
   const text = readFileSync(join(ROOT, 'skills', 'actions-audit', 'SKILL.md'), 'utf8');
 
-  it('writes the decision log under the OMC state root, only when .omc/ is ignored', () => {
+  it('writes the decision log under the OMC state root, only when the decision file is ignored', () => {
     expect(text).toContain('.omc/state/actions-audit/decisions.md');
-    expect(text).toContain('git check-ignore -q .omc/');
+    expect(text).toContain('git check-ignore -q .omc/state/actions-audit/decisions.md');
+    expect(text).toContain('git add -p <file>');
+    expect(text).not.toContain('git add <file>`');
     expect(text).not.toContain('.omc/actions-audit/decisions.md');
   });
 
