@@ -405,17 +405,28 @@ function worktreeActivityMs(path) {
     if (!entry) continue;
     const xy = entry.slice(0, 2);
     const p = entry.slice(3);
-    if (xy.includes("R") || xy.includes("C")) i++;
-    const full = join(path, p);
-    try {
-      // lstat measures a modified symlink itself instead of the target it points at.
-      const mt = lstatSync(full).mtimeMs;
-      if (mt > last) last = mt;
-    } catch {
+    const renamed = xy.includes("R") || xy.includes("C");
+    const changedPaths = [p];
+    if (renamed && i + 1 < entries.length) changedPaths.push(entries[++i]);
+    for (const changed of changedPaths) {
+      const full = join(path, changed);
       try {
-        const mt = statSync(dirname(full)).mtimeMs;
+        // lstat measures a modified symlink itself instead of the target it points at.
+        const mt = lstatSync(full).mtimeMs;
         if (mt > last) last = mt;
-      } catch {}
+      } catch {
+        try {
+          const mt = statSync(dirname(full)).mtimeMs;
+          if (mt > last) last = mt;
+        } catch {}
+      }
+      if (renamed) {
+        // A rename preserves the file's mtime, so its own timestamp can be old even when the rename just happened.
+        try {
+          const mt = statSync(dirname(full)).mtimeMs;
+          if (mt > last) last = mt;
+        } catch {}
+      }
     }
   }
   return last;

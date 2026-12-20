@@ -212,6 +212,20 @@ describe('standup skill: worktrees and prs', () => {
     expect(rows.map((row) => row.branch)).toEqual(['feat-a']);
   });
 
+  posixIt('--since counts a staged rename whose destination keeps its old file mtime', () => {
+    const { repo, wtA } = makeWorktreeRepo();
+    const old = new Date(Date.now() - 7_200_000);
+    utimesSync(join(wtA, 'a.txt'), old, old);
+    utimesSync(wtA, old, old);
+    git(wtA, ['mv', 'a.txt', 'renamed.txt']);
+
+    const result = standup(repo, ['worktrees', '--since', '30m', '--json']);
+
+    expect(result.status, result.stderr).toBe(0);
+    const rows = JSON.parse(result.stdout) as Array<{ branch: string }>;
+    expect(rows.map((row) => row.branch)).toEqual(['feat-a']);
+  });
+
   posixIt('--since measures a modified symlink own mtime instead of its old target mtime', () => {
     const { repo, wtA } = makeWorktreeRepo();
     const link = join(wtA, 'link');
