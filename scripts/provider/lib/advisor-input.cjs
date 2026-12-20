@@ -391,7 +391,10 @@ function buildInput({ env, question, planSection, context, token }) {
     // a symbolic link in the worktree is not embedded, its target is never read.
     const w = verifyPath(name, base, { env });
     if (w.refusal) { skippedUntracked.push(`${name} (${w.refusal})`); continue; }
-    if (lstatSync(join(base, name), { throwIfNoEntry: false })?.isSymbolicLink()) { skippedUntracked.push(`${name} (symbolic link)`); continue; }
+    let entry = null;
+    try { entry = lstatSync(join(base, name), { throwIfNoEntry: false }); } catch { entry = null; }
+    if (!entry) { skippedUntracked.push(`${name} (inaccessible at read time)`); continue; }
+    if (entry.isSymbolicLink()) { skippedUntracked.push(`${name} (symbolic link)`); continue; }
     const real = w.real;
     let st = null;
     try { st = statSync(real); } catch { st = null; }
