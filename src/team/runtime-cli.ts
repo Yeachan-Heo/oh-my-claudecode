@@ -969,7 +969,7 @@ export function createRuntimeStartupShutdownBarrier(): RuntimeStartupShutdownBar
   };
 }
 
-async function main(): Promise<void> {
+export async function main(): Promise<void> {
   const startTime = Date.now();
   const logLeaderNudgeEventFailure = createSwallowedErrorLogger(
     'team.runtime-cli main appendTeamEvent failed',

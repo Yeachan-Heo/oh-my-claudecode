@@ -1,0 +1,195 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { Readable } from 'stream';
+import { main, runPersistentRecoveryOwnerLoop } from '../runtime-cli.js';
+import { monitorTeamV2, shutdownTeamV2, startTeamV2, type TeamSnapshotV2 } from '../runtime-v2.js';
+import { waitForSentinelReadiness } from '../sentinel-gate.js';
+import { absPath, TeamPaths } from '../state-paths.js';
+import { reserveTeamInstance } from '../team-instance.js';
+
+vi.mock('../runtime-v2.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../runtime-v2.js')>()),
+  startTeamV2: vi.fn(),
+  monitorTeamV2: vi.fn(),
+  shutdownTeamV2: vi.fn(),
+}));
+
+vi.mock('../sentinel-gate.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../sentinel-gate.js')>()),
+  waitForSentinelReadiness: vi.fn(),
+}));
+
+const TEAM = 'terminal-team';
+const INSTANCE_ID = '33333333-3333-4333-8333-333333333333';
+
+class ExitSignal extends Error {
+  constructor(readonly code: string | number | null | undefined) {
+    super(`exit:${code}`);
+  }
+}
+
+let cwd: string;
+let previousHome: string | undefined;
+let stderr: string;
+
+beforeEach(() => {
+  cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-terminal-'));
+  previousHome = process.env.HOME;
+  process.env.HOME = cwd;
+  stderr = '';
+  vi.spyOn(process, 'exit').mockImplementation(((code?: string | number | null) => {
+    throw new ExitSignal(code);
+  }) as never);
+  vi.spyOn(process.stderr, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+    stderr += String(chunk);
+    return true;
+  }) as never);
+  vi.spyOn(process.stdout, 'write').mockImplementation((() => true) as never);
+  vi.mocked(startTeamV2).mockResolvedValue({
+    teamName: TEAM,
+    sessionName: 'terminal-session',
+    instanceId: INSTANCE_ID,
+    ownsWindow: false,
+    config: { leader_pane_id: '', workers: [] },
+  } as unknown as Awaited<ReturnType<typeof startTeamV2>>);
+  vi.mocked(shutdownTeamV2).mockResolvedValue({ outcome: 'cleaned', reason: 'test' } as never);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  if (previousHome === undefined) delete process.env.HOME;
+  else process.env.HOME = previousHome;
+  rmSync(cwd, { recursive: true, force: true });
+});
+
+function ownerConfig(revision: number): string {
+  const owner = {
+    epoch: 2, nonce: 'successor', pid: process.pid, process_started_at: 'linux:1', created_at: new Date().toISOString(),
+  };
+  return JSON.stringify({
+    name: TEAM, instance_id: INSTANCE_ID, task: 'terminal test', agent_type: 'claude', worker_launch_mode: 'interactive',
+    worker_count: 0, max_workers: 20, workers: [], created_at: new Date().toISOString(), tmux_session: `${TEAM}:0`,
+    next_task_id: 1, lifecycle_state: 'active', state_revision: revision, runtime_owner_epoch: owner,
+    active_recovery: {
+      request_id: 'bootstrap-intent', recovery_id: 'bootstrap-recovery', worker_name: 'worker-1', owner_epoch: 2,
+      owner_nonce: 'successor', phase: 'reserved', state_revision: revision,
+      created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+    },
+  });
+}
+
+async function writeTeam(): Promise<void> {
+  await reserveTeamInstance({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
+  const configPath = absPath(cwd, TeamPaths.config(TEAM));
+  mkdirSync(join(configPath, '..'), { recursive: true });
+  writeFileSync(configPath, ownerConfig(1));
+}
+
+function snapshot(
+  counts: { pending: number; blocked: number; in_progress: number; completed: number; failed: number },
+  phase: string,
+): TeamSnapshotV2 {
+  const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
+  return {
+    teamName: TEAM,
+    phase,
+    workers: [],
+    tasks: { total, ...counts, items: [] },
+    allTasksTerminal: counts.pending === 0 && counts.blocked === 0 && counts.in_progress === 0,
+    deadWorkers: [],
+    nonReportingWorkers: [],
+    recommendations: [],
+    performance: { total_ms: 1 },
+  } as unknown as TeamSnapshotV2;
+}
+
+/** Runs the real main() loop and returns the exit code it requested, or 'returned'. */
+async function runMain(): Promise<unknown> {
+  const input = JSON.stringify({
+    teamName: TEAM,
+    agentTypes: ['claude'],
+    tasks: [{ subject: 'first' }, { subject: 'second' }],
+    cwd,
+    instanceId: INSTANCE_ID,
+    pollIntervalMs: 1,
+    sentinelGateTimeoutMs: 1,
+    sentinelGatePollIntervalMs: 1,
+  });
+  vi.spyOn(process, 'stdin', 'get').mockReturnValue(Readable.from([Buffer.from(input)]) as unknown as typeof process.stdin);
+  try {
+    await main();
+    return 'returned';
+  } catch (error) {
+    if (error instanceof ExitSignal) return error.code;
+    throw error;
+  }
+}
+
+describe('runtime-cli v2 terminal decision', () => {
+  it('runs the sentinel gate before completing when task counts report completion', async () => {
+    await writeTeam();
+    vi.mocked(monitorTeamV2).mockResolvedValue(snapshot({ pending: 0, blocked: 0, in_progress: 0, completed: 2, failed: 0 }, 'completed'));
+    vi.mocked(waitForSentinelReadiness).mockResolvedValue({ ready: false, blockers: ['sentinel: test blocker'], skipped: false, timedOut: false, elapsedMs: 0 });
+
+    expect(await runMain()).toBe(1);
+    expect(waitForSentinelReadiness).toHaveBeenCalledTimes(1);
+    expect(stderr).toContain('Sentinel gate blocked');
+  });
+
+  it('counts blocked tasks as outstanding instead of failing fast on a task-count mismatch', async () => {
+    await writeTeam();
+    const blocked = snapshot({ pending: 0, blocked: 1, in_progress: 1, completed: 0, failed: 0 }, 'executing');
+    vi.mocked(monitorTeamV2)
+      .mockResolvedValueOnce(blocked)
+      .mockResolvedValueOnce(blocked)
+      .mockResolvedValue(snapshot({ pending: 0, blocked: 0, in_progress: 0, completed: 2, failed: 0 }, 'completed'));
+    vi.mocked(waitForSentinelReadiness).mockResolvedValue({ ready: true, blockers: [], skipped: false, timedOut: false, elapsedMs: 0 });
+
+    expect(await runMain()).toBe(0);
+    expect(stderr).not.toContain('Persistent task-count mismatch');
+  });
+});
+
+describe('runtime-cli persistent owner bootstrap', () => {
+  it('reconciles services from the config committed by the bootstrap effect', async () => {
+    await reserveTeamInstance({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
+    const configPath = absPath(cwd, TeamPaths.config(TEAM));
+    mkdirSync(join(configPath, '..'), { recursive: true });
+    writeFileSync(configPath, ownerConfig(1));
+    const reconciled: unknown[] = [];
+    const services = async (config: unknown): Promise<'synced'> => {
+      reconciled.push(config);
+      return 'synced';
+    };
+
+    await runPersistentRecoveryOwnerLoop({
+      teamName: TEAM, cwd, workerName: 'worker-1', requestId: 'bootstrap-intent', instanceId: INSTANCE_ID,
+      bootstrap: {
+        expectedEpoch: 2, predecessorEpoch: 1, predecessorNonce: 'dead-owner', predecessorPid: 99,
+        predecessorProcessStartedAt: 'linux:99', pid: process.pid, processStartedAt: 'linux:1',
+        nonce: 'successor', recoveryId: 'bootstrap-recovery',
+      },
+    }, {
+      expectedEpoch: 2,
+      execute: async input => {
+        writeFileSync(configPath, ownerConfig(2));
+        return {
+          outcome: 'failed', committed: false, error: 'team_mutation_busy', requestId: input.requestId,
+          recoveryId: 'bootstrap-recovery', teamName: TEAM, workerName: input.workerName,
+          updatedAt: new Date().toISOString(), message: 'Transient owner contention.',
+        };
+      },
+      processIntents: async () => undefined,
+      reconcileServices: services,
+      monitor: async () => null,
+      verifyFence: (_input, fence, expectedEpoch) => fence.epoch === expectedEpoch && fence.nonce === 'successor',
+      shouldContinue: iteration => iteration < 1,
+      sleep: async () => undefined,
+    });
+
+    expect(reconciled).toHaveLength(1);
+    expect(reconciled[0]).toMatchObject({ state_revision: 2 });
+  });
+});
