@@ -343,3 +343,66 @@ describe('omc observe slack add', () => {
     expect(errors.join('\n')).toContain('not_a_bot_token');
   });
 });
+
+describe('Slack delivery guards (06.6)', () => {
+  it('an event whose delivery fails is read again on the next poll', async () => {
+    const api = slackApi({
+      'conversations.history': {
+        body: { ok: true, messages: [
+          { ts: '1767000003.000100', user: 'U1', text: 'three' },
+          { ts: '1767000002.000100', user: 'U1', text: 'two' },
+          { ts: '1767000001.000100', user: 'U1', text: 'one' },
+        ] },
+      },
+    });
+    const channel = { id: 'C1', name: 'general' };
+    const seen = new Set<string>();
+    const delivered: string[] = [];
+    let failOnce = true;
+    const deliver = (event: ChatEvent): void => {
+      if (event.text === 'two' && failOnce) {
+        failOnce = false;
+        throw new Error('handler fault');
+      }
+      delivered.push(event.text);
+    };
+
+    await expect(collectThreadEvents({ token: BOT_TOKEN, channel, windowStart: 0, fetch: api.fetch, seen, deliver })).rejects.toThrow('handler fault');
+    expect(delivered).toEqual(['one']);
+    await collectThreadEvents({ token: BOT_TOKEN, channel, windowStart: 0, fetch: api.fetch, seen, deliver });
+    expect(delivered).toEqual(['one', 'two', 'three']);
+  });
+
+  it('a file share with text is a message, and a channel join is not', async () => {
+    const api = slackApi({
+      'conversations.history': {
+        body: { ok: true, messages: [
+          { ts: '1767000002.000100', user: 'U1', text: 'the plan is attached', subtype: 'file_share' },
+          { ts: '1767000001.000100', user: 'U2', text: 'has joined the channel', subtype: 'channel_join' },
+        ] },
+      },
+    });
+    const events = await collect({ token: BOT_TOKEN, channel: { id: 'C1', name: 'general' }, windowStart: 0, fetch: api.fetch, seen: new Set() });
+    expect(events.map((event) => event.text)).toEqual(['the plan is attached']);
+  });
+
+  it('a question read before its first reply is delivered again in the thread, with its answer', async () => {
+    const root = { ts: '1767000001.000100', user: 'U1', text: 'can we ship on friday?', reply_count: 0 };
+    const first = slackApi({ 'conversations.history': { body: { ok: true, messages: [root] } } });
+    const seen = new Set<string>();
+    const channel = { id: 'C1', name: 'general' };
+    await collectThreadEvents({ token: BOT_TOKEN, channel, windowStart: 0, fetch: first.fetch, seen, deliver: () => undefined });
+
+    const rootThreaded = { ...root, reply_count: 1, thread_ts: root.ts };
+    const reply = { ts: '1767000002.000100', thread_ts: root.ts, user: 'U2', text: 'yes, after the migration' };
+    const later = slackApi({
+      'conversations.history': { body: { ok: true, messages: [rootThreaded] } },
+      'conversations.replies': { body: { ok: true, messages: [rootThreaded, reply] } },
+    });
+    const events = await collect({ token: BOT_TOKEN, channel, windowStart: 0, fetch: later.fetch, seen });
+    expect(events.filter((event) => event.thread === root.ts).map((event) => event.text)).toEqual([
+      'can we ship on friday?',
+      'yes, after the migration',
+    ]);
+  });
+});
