@@ -84,7 +84,13 @@ describe('classifyTempFile', () => {
     const inScratch = makeFile('test_s.py', scratch);
     expect(classifyTempFile(inScratch, { scratchpadDir: scratch })).toBeNull();
 
-    expect(classifyTempFile(makeFile('test_d.py'), { tmpRoot: join(root, 'elsewhere') })).toBeNull();
+    // The alternative root exists and the file is real and outside it, so only the isInside rule refuses it.
+    const elsewhere = join(root, 'elsewhere');
+    mkdirSync(elsewhere);
+    const outside = makeFile('test_d.py');
+    expect(classifyTempFile(outside, { tmpRoot: elsewhere })).toBeNull();
+    // Control: the same file is tracked when its real parent is the temp root.
+    expect(classifyTempFile(outside, { tmpRoot: join(root, 'work') })?.category).toBe('test');
   });
 
   it('rejects a file in the project directory under the temp root, and a file below a .git directory', () => {

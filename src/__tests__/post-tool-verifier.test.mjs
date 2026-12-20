@@ -198,6 +198,24 @@ describe('session statistics keyed by payload ids (plain keys)', () => {
     });
   });
 
+  it('keeps the project of a session from its first call when a later call runs in a subdirectory', () => {
+    withTempDir((tempDir) => {
+      const configDir = join(tempDir, '.claude');
+      const subdir = join(tempDir, 'src');
+      mkdirSync(configDir, { recursive: true });
+      mkdirSync(subdir, { recursive: true });
+      const env = { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: configDir, OMC_TOOLPRUNE: 'propose' };
+      const call = (cwd) => runPostToolVerifier(
+        { session_id: 'session-after-cd', cwd, tool_name: 'Read', tool_input: { file_path: join(tempDir, 'README.md') }, tool_response: 'ok' },
+        env,
+      );
+      call(tempDir);
+      call(subdir);
+      const saved = JSON.parse(readFileSync(join(configDir, '.session-stats.json'), 'utf8'));
+      expect(saved.sessions['session-after-cd']).toMatchObject({ project: tempDir, total_calls: 2 });
+    });
+  });
+
   it('writes no project path into the statistics with OMC_TOOLPRUNE unset', () => {
     withTempDir((tempDir) => {
       const saved = recordCalls(tempDir, 'session-no-project', ['Read']);
