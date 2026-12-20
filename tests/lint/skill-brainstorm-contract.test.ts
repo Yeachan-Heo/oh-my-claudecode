@@ -47,9 +47,15 @@ describe('brainstorm skill core', () => {
     expect(core.toLowerCase()).toContain('one question at a time');
   });
 
-  it('points to both reference files', () => {
-    expect(core).toContain('references/techniques.md');
-    expect(core).toContain('references/export-template.md');
+  it('points to both reference files through the skill directory', () => {
+    expect(core).toContain('${CLAUDE_SKILL_DIR}/references/techniques.md');
+    expect(core).toContain('${CLAUDE_SKILL_DIR}/references/export-template.md');
+  });
+
+  it('names the omc ask provider for each binary', () => {
+    expect(core).toContain('`agy` is `antigravity`');
+    expect(core).toContain('`cursor-agent` is `cursor`');
+    expect(core).not.toMatch(/omc ask (agy|cursor-agent)\b/);
   });
 
   it('documents the --team flag', () => {
@@ -61,11 +67,13 @@ describe('brainstorm skill core', () => {
   });
 
   it('calls omc ask only inside the --team section, and that section requires at least two providers', () => {
-    const withAsk = sectionsOf(core).filter((section) => section.body.includes('omc ask'));
-    expect(withAsk, 'omc ask must appear in exactly one section').toHaveLength(1);
-    const [teamSection] = withAsk;
-    expect(teamSection.heading).toContain('--team');
-    expect(teamSection.body).toContain('at least two providers');
+    // Counted over the whole file, so a mention in the intro, the frontmatter or a fenced block also counts.
+    const team = sectionsOf(core).find((section) => section.heading.includes('--team'));
+    expect(team, 'a --team section').toBeDefined();
+    const askInTeam = (team?.body ?? '').split('omc ask').length - 1;
+    expect(askInTeam, 'omc ask appears in the --team section').toBeGreaterThan(0);
+    expect(askInTeam, 'every omc ask call lies in the --team section').toBe(core.split('omc ask').length - 1);
+    expect(team?.body).toContain('at least two providers');
   });
 });
 

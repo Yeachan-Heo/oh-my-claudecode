@@ -73,4 +73,36 @@ describe('omc jq', () => {
     expect(result.code).toBe(2);
     expect(result.stderr).toMatch(/Unknown option/);
   });
+
+  it('exits with jq\'s code 5 when the filter fails while it runs', async () => {
+    const result = await jqCommand(['.a.b'], { readStdin: stdin('"x"') });
+    expect(result.code).toBe(5);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toMatch(/Cannot index/);
+  }, 30_000);
+
+  it('exits with 2 for a --timeout outside 1 to 60000, not a whole number, or without a value', async () => {
+    for (const timeout of ['0', '60001', 'abc', '1e3', ' 5']) {
+      const result = await jqCommand(['--timeout', timeout, '.'], { readStdin: noStdin });
+      expect(result.code, `--timeout ${JSON.stringify(timeout)}`).toBe(2);
+    }
+    const missing = await jqCommand(['.', '--timeout'], { readStdin: noStdin });
+    expect(missing.code).toBe(2);
+  });
+
+  it('slurps all the JSON documents of stdin into one array with -s', async () => {
+    const result = await jqCommand(['-s', '-c', '.'], { readStdin: stdin('1 2') });
+    expect(result).toEqual({ code: 0, stdout: '[1,2]\n', stderr: '' });
+  }, 30_000);
+
+  it('reads the filter after -- even when it starts with a dash', async () => {
+    const result = await jqCommand(['-c', '--', '.a'], { readStdin: stdin('{"a":1}') });
+    expect(result).toEqual({ code: 0, stdout: '1\n', stderr: '' });
+  }, 30_000);
+
+  it('exits with 2 for --arg without a value', async () => {
+    const result = await jqCommand(['--arg', 'x'], { readStdin: noStdin });
+    expect(result.code).toBe(2);
+    expect(result.stderr).toMatch(/needs a name and a value/);
+  });
 });
