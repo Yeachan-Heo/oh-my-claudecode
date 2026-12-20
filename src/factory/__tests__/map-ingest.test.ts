@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { defaultGhRunner, executePlanActions, loadMapRecords, parseMapRef, planFromMap, renderMapPlan, type GhRunner } from '../map-ingest.js';
@@ -73,6 +73,40 @@ describe('defaultGhRunner tracking', () => {
       expect(result.stderr).toContain('boom');
       const recorded = JSON.parse(readFileSync(pidFile, 'utf8')) as { pid: number };
       expect(isProcessAlive(recorded.pid)).toBe(false);
+    } finally {
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+      if (oldPidFile === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
+      else process.env.OMC_FLEET_GH_PID_FILE = oldPidFile;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('aborts without running gh when identity publication fails, then retries', () => {
+    const root = mkdtempSync(join(tmpdir(), 'gh-tracked-identity-fail-'));
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const executed = join(root, 'gh-ran');
+    const script = join(bin, 'gh');
+    writeFileSync(script, `#!/bin/sh\necho ran > '${executed}'\nprintf ok\n`);
+    chmodSync(script, 0o755);
+    const oldPath = process.env.PATH;
+    const oldPidFile = process.env.OMC_FLEET_GH_PID_FILE;
+    process.env.PATH = `${bin}:${oldPath ?? ''}`;
+    try {
+      // The sidecar filename fits, but the helper's temp filename exceeds NAME_MAX and fails to publish.
+      process.env.OMC_FLEET_GH_PID_FILE = join(root, 'p'.repeat(255));
+      const failed = defaultGhRunner(['--version'], { timeoutMs: 2000 });
+      expect(failed.status).not.toBe(0);
+      expect(existsSync(executed)).toBe(false);
+
+      const pidFile = join(root, 'gh.pid');
+      process.env.OMC_FLEET_GH_PID_FILE = pidFile;
+      const ok = defaultGhRunner(['--version'], { timeoutMs: 2000 });
+      expect(ok).toMatchObject({ status: 0, stdout: 'ok' });
+      expect(existsSync(executed)).toBe(true);
+      const recorded = JSON.parse(readFileSync(pidFile, 'utf8')) as { pid: number; start: string | null };
+      expect(Number.isInteger(recorded.pid)).toBe(true);
     } finally {
       if (oldPath === undefined) delete process.env.PATH;
       else process.env.PATH = oldPath;
