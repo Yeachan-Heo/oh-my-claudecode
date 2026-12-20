@@ -58,8 +58,11 @@ export interface HookNotificationConfig {
     "session-end"?: HookEventConfig;
     "session-idle"?: HookEventConfig;
     "approval-request"?: HookEventConfig;
+    "human-ask"?: HookEventConfig;
     "ask-user-question"?: HookEventConfig;
     "agent-call"?: HookEventConfig;
+    "compact-start"?: HookEventConfig;
+    "cron-output"?: HookEventConfig;
   };
   /** Global default template (fallback when event has no template) */
   defaultTemplate?: string;
