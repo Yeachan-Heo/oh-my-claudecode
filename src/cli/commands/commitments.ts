@@ -223,6 +223,9 @@ export function commitmentsCommand(overrides: Partial<CommitmentsDeps> = {}): Co
       guarded(() => {
         const path = deps.storePath();
         const store = loadStore(path);
+        if (store.intakePaused) {
+          throw new CommitmentError("intake is paused; run `omc commitments resume --all`", EXIT_INTAKE_PAUSED);
+        }
         const inbox = deps.inbox();
         const batch = readBatch(inbox, deps.config(), store.inboxCursor);
         if (batch.messages.length > 0) {
