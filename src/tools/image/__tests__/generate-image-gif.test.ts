@@ -100,7 +100,7 @@ describe('generate_image: gif', () => {
         { status: 200, headers: { 'content-type': 'application/json' } },
       ),
     );
-    const result = await generateImageTool.handler({ prompt: 'a bouncing ball', gif: {} });
+    const result = await generateImageTool.handler({ subject: 'a bouncing ball', gif: {} });
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('gemini');
     expect(textOf(result)).toContain('image/jpeg');
