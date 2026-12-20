@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { approveContextBaselines, bumpContextEpoch, deliverContext } from '../../scripts/lib/context-delivery.mjs';
@@ -103,5 +105,104 @@ describe('deliverContext', () => {
     bumpContextEpoch({ stateRoot, session, source: 'compact' });
     deliver(STAGE_PROMPT);
     expect(measureRows().map((row) => row.epoch)).toEqual([0, 1, 2]);
+  });
+});
+
+/* The Stop and SessionStart hooks as subprocesses: the wiring of the delta delivery, not only the module. */
+
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const RALPH_FIXED = 'Work is NOT done. Continue working.\nWhen FULLY complete (after Architect verification), run /oh-my-claudecode:cancel to cleanly exit ralph mode and clean up all state files. If cancel fails, retry with /oh-my-claudecode:cancel --force.';
+const RALPH_PROMPT = 'finish the phase';
+const ON = { OMC_CONTEXT_DELTA: '1' };
+const OFF = {};
+
+describe('OMC_CONTEXT_DELTA wiring in the Stop and SessionStart hooks', () => {
+  let fixtureRoot = '';
+  let projectDir = '';
+  let homeDir = '';
+  let omcStateDir = '';
+
+  beforeEach(() => {
+    fixtureRoot = mkdtempSync(join(tmpdir(), 'omc-context-delta-hooks-'));
+    projectDir = join(fixtureRoot, 'project');
+    homeDir = join(fixtureRoot, 'home');
+    omcStateDir = join(fixtureRoot, 'state');
+    for (const dir of [projectDir, homeDir, join(omcStateDir, 'non-git')]) mkdirSync(dir, { recursive: true });
+  });
+
+  afterEach(() => {
+    rmSync(fixtureRoot, { recursive: true, force: true });
+  });
+
+  // Same layout as the context-text hook tests: a non-git project keeps its state under <state dir>/non-git.
+  function runHook(script: string, input: Record<string, unknown>, extraEnv: Record<string, string>): Record<string, unknown> {
+    const env: Record<string, string> = Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => !/^(OMC_|CLAUDE|ANTHROPIC_|CODEX|DISABLE_OMC)/i.test(key)),
+    ) as Record<string, string>;
+    Object.assign(env, {
+      HOME: homeDir,
+      USERPROFILE: homeDir,
+      CLAUDE_CONFIG_DIR: join(homeDir, '.claude'),
+      OMC_STATE_DIR: omcStateDir,
+      OMC_JEV_LOG_DIR: join(omcStateDir, 'jev-log'),
+    }, extraEnv);
+    const result = spawnSync(process.execPath, [join(REPO_ROOT, 'scripts', script)], {
+      encoding: 'utf8',
+      env,
+      cwd: projectDir,
+      input: JSON.stringify({ cwd: projectDir, ...input }),
+      timeout: 55000,
+    });
+    expect(result.status, `exit status of ${script}, stderr: ${result.stderr}`).toBe(0);
+    return JSON.parse(result.stdout.trim()) as Record<string, unknown>;
+  }
+
+  function writeRalphState(sessionId: string): void {
+    const dir = join(omcStateDir, 'non-git', 'state', 'sessions', sessionId);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'ralph-state.json'), JSON.stringify({
+      active: true,
+      prompt: RALPH_PROMPT,
+      iteration: 1,
+      max_iterations: 100,
+      session_id: sessionId,
+      last_checked_at: new Date().toISOString(),
+    }));
+  }
+
+  const stopReason = (sessionId: string, env: Record<string, string>): string => {
+    const out = runHook('persistent-mode.mjs', { hook_event_name: 'Stop', session_id: sessionId, stop_hook_active: false }, env);
+    expect(out.decision).toBe('block');
+    return String(out.reason ?? '');
+  };
+
+  const sessionStart = (sessionId: string, source: string, env: Record<string, string>): void => {
+    runHook('session-start.mjs', { hook_event_name: 'SessionStart', session_id: sessionId, source }, env);
+  };
+
+  const reminderOf = (fixed: string) => new RegExp(
+    `^\\[RALPH LOOP - ITERATION \\d+/100\\] \\[ralph unchanged since the last turn, sha ${sha256(fixed).slice(0, 8)}; full text: [^\\]]+\\]\\nTask: ${RALPH_PROMPT}$`,
+  );
+
+  it('keeps the ralph Stop text byte for byte with the switch unset', () => {
+    writeRalphState('delta-off');
+    expect(stopReason('delta-off', OFF)).toBe(`[RALPH LOOP - ITERATION 2/100] ${RALPH_FIXED}\nTask: ${RALPH_PROMPT}`);
+    expect(stopReason('delta-off', OFF)).toBe(`[RALPH LOOP - ITERATION 3/100] ${RALPH_FIXED}\nTask: ${RALPH_PROMPT}`);
+  });
+
+  it('sends the ralph text in full first and a reminder on the next Stop, with the switch on', () => {
+    writeRalphState('delta-on');
+    expect(stopReason('delta-on', ON)).toBe(`[RALPH LOOP - ITERATION 2/100] ${RALPH_FIXED}\nTask: ${RALPH_PROMPT}`);
+    expect(stopReason('delta-on', ON)).toMatch(reminderOf(RALPH_FIXED));
+  });
+
+  it('sends the ralph text in full again after a SessionStart compact, and keeps the reminder after startup', () => {
+    writeRalphState('delta-epoch');
+    stopReason('delta-epoch', ON);
+    expect(stopReason('delta-epoch', ON)).toMatch(reminderOf(RALPH_FIXED));
+    sessionStart('delta-epoch', 'startup', ON);
+    expect(stopReason('delta-epoch', ON)).toMatch(reminderOf(RALPH_FIXED));
+    sessionStart('delta-epoch', 'compact', ON);
+    expect(stopReason('delta-epoch', ON)).toBe(`[RALPH LOOP - ITERATION 5/100] ${RALPH_FIXED}\nTask: ${RALPH_PROMPT}`);
   });
 });
