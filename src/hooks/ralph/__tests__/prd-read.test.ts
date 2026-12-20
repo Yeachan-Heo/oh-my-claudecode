@@ -1,8 +1,9 @@
 import { describe, it, expect } from 'vitest';
-import { mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readPrdFromPath } from '../prd.js';
+import { findPrdPath, getPrdPath, getSessionPrdPath, readPrd, readPrdFromPath } from '../prd.js';
 
 const PRD = {
   project: 'demo',
@@ -53,5 +54,25 @@ describe('readPrdFromPath', () => {
     const result = readPrdFromPath(writePrd('{ not json'));
     expect(result.error).toBeDefined();
     expect(result.prd).toBeUndefined();
+  });
+});
+
+describe('PRD project paths with a parent workspace marker', () => {
+  it('keeps project-level PRD discovery on the repository while state stays anchored to the workspace', () => {
+    const workspace = mkdtempSync(join(homedir(), 'omc-prd-workspace-'));
+    try {
+      const repo = join(workspace, 'repo');
+      mkdirSync(repo, { recursive: true });
+      execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'pipe' });
+      writeFileSync(join(workspace, '.omc-workspace'), '{}');
+      writeFileSync(join(repo, 'prd.json'), JSON.stringify(PRD));
+
+      expect(getPrdPath(repo)).toBe(join(repo, 'prd.json'));
+      expect(findPrdPath(repo, 'sess')).toBe(join(repo, 'prd.json'));
+      expect(readPrd(repo, 'sess')?.userStories).toHaveLength(1);
+      expect(getSessionPrdPath(repo, 'sess')).toBe(join(workspace, '.omc', 'state', 'sessions', 'sess', 'prd.json'));
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
   });
 });

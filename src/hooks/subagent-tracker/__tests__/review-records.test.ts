@@ -225,6 +225,36 @@ describe("review records written by SubagentStop", () => {
     }
   });
 
+  it("reads review records from the original git subdirectory after normalized writes", () => {
+    const subdir = join(repo, "src");
+    mkdirSync(subdir, { recursive: true });
+    processSubagentStart({
+      session_id: SESSION,
+      transcript_path: "",
+      cwd: subdir,
+      permission_mode: "default",
+      hook_event_name: "SubagentStart",
+      agent_id: "ag-subdir-review",
+      agent_type: ARCHITECT,
+      prompt: "review the change",
+    });
+    flushPendingWrites();
+    processSubagentStop({
+      session_id: SESSION,
+      transcript_path: "",
+      cwd: subdir,
+      permission_mode: "default",
+      hook_event_name: "SubagentStop",
+      agent_id: "ag-subdir-review",
+      agent_type: ARCHITECT,
+      last_assistant_message: ARCHITECT_BLOCK,
+    });
+
+    const record = readReviewRecords(subdir).find((entry) => entry.agent_id === "ag-subdir-review");
+    expect(record).toMatchObject({ valid: true, invalidReason: null });
+    expect(readReviewRecords(repo).some((entry) => entry.agent_id === "ag-subdir-review")).toBe(true);
+  });
+
   it("takes the agent type from the tracked state when the stop carries none", () => {
     start("ag-arch", ARCHITECT);
     stop("ag-arch", "", ARCHITECT_BLOCK);

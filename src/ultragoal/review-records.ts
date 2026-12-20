@@ -6,7 +6,7 @@
 
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { getOmcRoot } from '../lib/worktree-paths.js';
+import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getWorktreeRoot, isSensitiveStateLocation } from '../lib/worktree-paths.js';
 
 export const REVIEW_RECORDS_FILE = 'review-records.jsonl';
 
@@ -24,14 +24,21 @@ export interface ReviewRecord {
   invalidReason: 'tree_changed_during_review' | 'no_binding' | null;
 }
 
+function resolveReviewDirectory(cwd: string): string {
+  const workspaceRoot = findWorkspaceRoot(cwd);
+  if (workspaceRoot && (process.env.OMC_STATE_DIR || !isSensitiveStateLocation(workspaceRoot))) return workspaceRoot;
+  const resolveRoot = process.env.OMC_STATE_DIR ? getGitTopLevel : getWorktreeRoot;
+  return resolveRoot(cwd) ?? cwd;
+}
+
 /** Same directory as ultragoalDir(cwd) without a plan id; computed here to keep this module free of an import cycle with artifacts.ts. */
 function reviewRecordsPath(cwd: string): string {
-  return join(getOmcRoot(cwd), 'ultragoal', REVIEW_RECORDS_FILE);
+  return join(getOmcRoot(resolveReviewDirectory(cwd)), 'ultragoal', REVIEW_RECORDS_FILE);
 }
 
 export function appendReviewRecord(cwd: string, record: ReviewRecord): void {
   const path = reviewRecordsPath(cwd);
-  mkdirSync(join(getOmcRoot(cwd), 'ultragoal'), { recursive: true });
+  mkdirSync(join(getOmcRoot(resolveReviewDirectory(cwd)), 'ultragoal'), { recursive: true });
   appendFileSync(path, `${JSON.stringify(record)}\n`);
 }
 

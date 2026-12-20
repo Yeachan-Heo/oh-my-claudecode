@@ -522,7 +522,7 @@ function resolvePrdDirectory(directory: string): string {
  * Get the path to the prd.json file in a directory
  */
 export function getPrdPath(directory: string): string {
-  return join(resolvePrdDirectory(directory), PRD_FILENAME);
+  return join(directory, PRD_FILENAME);
 }
 
 /**
