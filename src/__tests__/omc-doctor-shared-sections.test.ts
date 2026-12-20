@@ -886,6 +886,11 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         // A comment that opens inside a paragraph does not persist past the paragraph.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), 'An HTML comment starts with <!--\n\n**Rules** @omc.md\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A comment delimiter inside an inline HTML attribute opens no comment, so the import after it is live.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '<span title="<!--">Rules</span> @omc.md\n');
+        writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        rmSync(path.join(configDir, 'omc.md'));
         // An extensionless import is still inspected for OMC instructions.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '@rules\n');
         writeFileSync(path.join(configDir, 'rules'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');

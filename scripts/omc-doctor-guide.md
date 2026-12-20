@@ -296,6 +296,17 @@ const stripCode = (text) => {
         at += 2;
         continue;
       }
+      if (line[at] === '<' && /^<\/?[a-z][\w:-]*/i.test(line.slice(at))) {
+        let end = at + 1;
+        let quote = '';
+        while (end < line.length && !(line[end] === '>' && !quote)) {
+          const character = line[end];
+          if (quote) { if (character === quote) quote = ''; }
+          else if (character === '"' || character === "'") quote = character;
+          end += 1;
+        }
+        if (line[end] === '>') { out += line.slice(at, end + 1); at = end + 1; continue; }
+      }
       if (line.startsWith('<!-->', at)) { at += 5; continue; }
       if (line.startsWith('<!--->', at)) { at += 6; continue; }
       if (line.startsWith('<!--', at)) {
@@ -517,6 +528,7 @@ while (queue.length) {
   if (real === rootReal && endsHidden && lstatPresent(defaultCompanion)) refuse('its content ends inside an open code fence, HTML comment, or raw HTML block, and the companion layout appends the @CLAUDE-omc.md import after that block, where it would not load; close the block in CLAUDE.md, then retry.');
   if (real === rootReal && lstatPresent(defaultCompanion)) {
     const drop = analysis.markers.managedRanges.map((range) => [range.start, range.end]);
+    for (const match of analysis.exactMatches) drop.push([match.start, match.end]);
     for (const match of text.matchAll(/<!-- OMC:IMPORT:START -->\r?\n@CLAUDE-omc\.md\r?\n<!-- OMC:IMPORT:END -->[^\n]*\n?/g)) drop.push([match.index, match.index + match[0].length]);
     drop.sort((left, right) => left[0] - right[0]);
     let rest = '';
