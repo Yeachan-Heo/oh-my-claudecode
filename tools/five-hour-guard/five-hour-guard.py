@@ -1575,11 +1575,10 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 moves.extend(nested_cwd_moves(word, depth + 1, nested_current))
             plain_words = [w for w in words if not is_operator(w)]
             if run is not None and words[run] in ASSIGNMENT_BUILTINS:
-                assignment_words = [w for w in words[run + 1:] if not is_operator(w)]
-            elif plain_words and all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL) for w in plain_words):
-                assignment_words = plain_words
+                assignment_words = [w for w in words[run + 1:] if not is_operator(w) and w not in SHELL_KEYWORDS]
             else:
-                assignment_words = []
+                candidates = [w for w in plain_words if w not in SHELL_KEYWORDS]
+                assignment_words = candidates if candidates and all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL) for w in candidates) else []
             for w in assignment_words:
                 name, equals, value = w.partition('=')
                 if equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
@@ -1637,6 +1636,11 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             src_dir = msys_drive(words[operands[0]]) if counted and known and os.path.isabs(msys_drive(words[operands[0]])) and not re.search(r'[$`~{}*?[\]]', words[operands[0]]) else None   # the literal absolute directory that this cd names: the shell is in it for the next simple command (a directory that a parameter, a `~` or a glob gives is not known)
             if chain and src_dir:
                 cmd_moves.append(src_dir)
+            if counted and len(operands) == 1 and is_directory(words[operands[0]], assigned) and not (words[run] == 'pushd' and any(w.startswith('-') and not w.startswith('--') and 'n' in w for w in words[run + 1:])):
+                for variant in parameter_variants(words[operands[0]], assigned):
+                    target = msys_drive(variant)
+                    if os.path.isabs(target) and not re.search(r'[$`~{}*?[\]]', target) and target not in cmd_moves:
+                        cmd_moves.append(target)
         else:
             prev_known = False   # any other simple command: a `&&` after it does not make a cd known
             src_dir = None
@@ -1928,11 +1932,10 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             plain_words = [w for w in words if not is_operator(w)]
             run = command_word(words)
             if run is not None and words[run] in ASSIGNMENT_BUILTINS:
-                assignment_words = [w for w in words[run + 1:] if not is_operator(w)]
-            elif plain_words and all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL) for w in plain_words):
-                assignment_words = plain_words
+                assignment_words = [w for w in words[run + 1:] if not is_operator(w) and w not in SHELL_KEYWORDS]
             else:
-                assignment_words = []
+                candidates = [w for w in plain_words if w not in SHELL_KEYWORDS]
+                assignment_words = candidates if candidates and all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL) for w in candidates) else []
             for w in assignment_words:
                 name, equals, value = w.partition('=')
                 if equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
@@ -2202,14 +2205,25 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                         if len(recovered) >= MAX_COMMAND_PROGRAMS:
                             return
     directories = dict.fromkeys(search)
+
+    def resolved_path_entries(value):
+        out = []
+        for d in path_entries(value):
+            if os.path.isabs(d):
+                out.append(d)
+            elif d:
+                for c in cwd_dirs:
+                    out.append(os.path.join(c, d))
+        return out
+
     path_values = env.get('PATH', [])
     for value in ([path_values] if isinstance(path_values, str) else path_values if isinstance(path_values, (list, tuple)) else []):
         if isinstance(value, str):
-            directories.update(dict.fromkeys(d for d in path_entries(value) if os.path.isabs(d)))
+            directories.update(dict.fromkeys(resolved_path_entries(value)))
     for value in assigned.get('PATH', []):
         if isinstance(value, str):
             for variant in literal_parameter_variants(value, assigned):
-                directories.update(dict.fromkeys(d for d in path_entries(variant) if os.path.isabs(d)))
+                directories.update(dict.fromkeys(resolved_path_entries(variant)))
     directories.update(dict.fromkeys(cwd_dirs))
     # Check output joins directly: unrelated arguments can consume the entire
     # budget before the script name is reached in the Cartesian product.

@@ -3312,6 +3312,29 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(readFileSync(script, 'utf8'), 'the empty script is not appended to').toBe('');
   });
 
+  it('resolves a relative recovery PATH entry against a known cwd after an earlier stream refusal', () => {
+    const f = fixture('relative-path-cwd-recovery');
+    const command = 'echo 12:30; cd C:/work && PATH=privatehooks audit.sh';
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'real_isdir = os.path.isdir',
+      'os.path.isdir = lambda p: ntpath.normcase(ntpath.normpath(p)) == ntpath.normcase(ntpath.normpath("C:/work")) or real_isdir(p)',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/work/privatehooks/audit.sh")]',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/work/privatehooks/audit.sh") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('recovers a relative Windows script from a later command PATH assignment after an earlier stream refusal', () => {
     const f = fixture('later-path-stream-recovery');
     const command = 'echo 12:30; PATH=//server/share/hooks . audit.py';
@@ -3380,6 +3403,28 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
   it('retains a sourced-file candidate after applying a preceding inline assignment', () => {
     const f = fixture('inline-source-stream-recovery');
     const command = 'echo 12:30; SCRIPT=audit.sh; PATH=. . "$SCRIPT"';
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'os.path.isdir = lambda p: False',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/audit.sh")]',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.sh") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('retains a sourced-file candidate after a grouped assignment-only command', () => {
+    const f = fixture('grouped-assignment-source-recovery');
+    const command = 'echo 12:30; { SCRIPT=audit.sh; }; PATH=. . "$SCRIPT"';
     writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
     const result = runPyCode([
       'import ntpath, os, runpy, sys',
@@ -3505,6 +3550,29 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       'files = scan()',
       'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
       'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.sh") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('recovers a bare script through a known parameter-expanded top-level cd after an earlier stream refusal', () => {
+    const f = fixture('param-cd-stream-recovery');
+    const command = 'echo 12:30; cd "$DIR"; C:/Python/python.exe audit.py';
+    writeFileSync(f.settings, JSON.stringify({ env: { DIR: 'C:/hooks', PATH: 'C:/Python' }, statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'real_isdir = os.path.isdir',
+      'os.path.isdir = lambda p: ntpath.normcase(ntpath.normpath(p)) == ntpath.normcase(ntpath.normpath("C:/hooks")) or real_isdir(p)',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/audit.py")]',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
     ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
     expect(result.status, result.stderr).toBe(0);
   });
