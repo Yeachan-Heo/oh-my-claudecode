@@ -55,6 +55,7 @@ import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
+import { verifyPrCommand } from './commands/verify-pr.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -1484,6 +1485,9 @@ Examples:
   .action(async (pr: string, options: { repo?: string; json?: boolean }) => {
     process.exit(await prPrecheckCommand({ pr, repo: options.repo, json: options.json }));
   });
+
+// Deep PR verification in a container (switch: OMC_ENABLE_VERIFY_PR=1).
+verifyPrCommand(program);
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
 ralphCommand(program);

@@ -1,0 +1,86 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import { renderEvidence, renderTerminalDetails, resolveAssetsTarget } from '../evidence.js';
+import { installFakeTools, prependPath, readGhCalls, setGhRules } from './fakes.js';
+
+let root: string;
+let binDir: string;
+let restorePath: () => void;
+let savedXdg: string | undefined;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'verify-evidence-'));
+  binDir = join(root, 'bin');
+  installFakeTools(binDir, join(root, 'home'));
+  restorePath = prependPath(binDir);
+  setGhRules(binDir, [{ match: 'contents/', stdout: '{}' }]);
+  savedXdg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = join(root, 'xdg');
+});
+
+afterEach(() => {
+  restorePath();
+  if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+  else process.env.XDG_CONFIG_HOME = savedXdg;
+  vi.restoreAllMocks();
+  rmSync(root, { recursive: true, force: true });
+});
+
+function writeUserConfig(body: unknown): void {
+  mkdirSync(join(root, 'xdg', 'claude-omc'), { recursive: true });
+  writeFileSync(join(root, 'xdg', 'claude-omc', 'config.jsonc'), JSON.stringify(body));
+}
+
+describe('verify-pr evidence', () => {
+  it('reads the assets target from the user config and ignores a project config in the working directory', () => {
+    writeUserConfig({ verifyPr: { assetsRepo: 'dobry/repo', assetsBranch: 'assets' } });
+    const project = join(root, 'project');
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    writeFileSync(join(project, '.claude', 'omc.jsonc'), JSON.stringify({ verifyPr: { assetsRepo: 'zly/repo', assetsBranch: 'evil' } }));
+    vi.spyOn(process, 'cwd').mockReturnValue(project);
+    expect(resolveAssetsTarget({})).toEqual({ repo: 'dobry/repo', branch: 'assets' });
+  });
+
+  it('lets the OMC_VERIFY_ASSETS_* variables win over the user config', () => {
+    writeUserConfig({ verifyPr: { assetsRepo: 'dobry/repo', assetsBranch: 'assets' } });
+    expect(resolveAssetsTarget({
+      OMC_VERIFY_ASSETS_REPO: 'env/repo',
+      OMC_VERIFY_ASSETS_BRANCH: 'env-branch',
+    })).toEqual({ repo: 'env/repo', branch: 'env-branch' });
+  });
+
+  it('has no assets target when nothing is configured', () => {
+    expect(resolveAssetsTarget({})).toBeUndefined();
+  });
+
+  it('puts terminal output in a details block as plain text without ANSI sequences', () => {
+    const block = renderTerminalDetails('exec-1.log', '\u001b[31mFAIL\u001b[0m case one\n');
+    expect(block).toContain('<details>');
+    expect(block).toContain('FAIL case one');
+    expect(block).not.toContain('\u001b');
+  });
+
+  it('uploads PNG evidence to the configured assets repo and links it', () => {
+    const roundDir = join(root, 'pr7-verify-20261218-000000');
+    mkdirSync(join(roundDir, 'evidence'), { recursive: true });
+    writeFileSync(join(roundDir, 'evidence', '01-ab.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    const markdown = renderEvidence({ roundDir, pr: 7, target: { repo: 'dobry/repo', branch: 'assets' } });
+    const upload = readGhCalls(binDir).find((call) => call.args.some((arg) => arg.startsWith('repos/dobry/repo/contents/')));
+    expect(upload).toBeDefined();
+    expect(upload!.args).toContain(`repos/dobry/repo/contents/verify-pr/pr7/${basename(roundDir)}/evidence/01-ab.png`);
+    expect(JSON.parse(upload!.input).branch).toBe('assets');
+    expect(markdown).toContain('raw.githubusercontent.com/dobry/repo/assets/');
+  });
+
+  it('lists PNG names only and uploads nothing without an assets repo', () => {
+    const roundDir = join(root, 'pr7-verify-20261218-000001');
+    mkdirSync(join(roundDir, 'evidence'), { recursive: true });
+    writeFileSync(join(roundDir, 'evidence', '01-ab.png'), Buffer.from([0x89]));
+    const markdown = renderEvidence({ roundDir, pr: 7, target: undefined });
+    expect(readGhCalls(binDir)).toEqual([]);
+    expect(markdown).toContain('01-ab.png');
+    expect(markdown).not.toContain('![');
+  });
+});

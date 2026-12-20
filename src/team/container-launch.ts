@@ -110,6 +110,8 @@ export interface ContainerRunOptions {
   network?: string;
   uid: number;
   gid: number;
+  /** Literal `NAME=value` variables set inside the container (not forwarded from the host). */
+  env?: Readonly<Record<string, string>>;
   /** Provider argv inside the container; the first word is the provider name from its contract, not a host path. */
   providerArgv: readonly string[];
 }
@@ -135,6 +137,7 @@ export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
   }
   for (const mount of options.mounts) argv.push('-v', `${mount}:${mount}:ro`);
   for (const name of options.envNames) argv.push('-e', name);
+  for (const [name, value] of Object.entries(options.env ?? {})) argv.push('-e', `${name}=${value}`);
   if (options.network) argv.push('--network', options.network);
   argv.push(options.image, ...options.providerArgv);
   return argv;

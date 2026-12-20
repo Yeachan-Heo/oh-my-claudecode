@@ -108,12 +108,13 @@ describe('alias-retirement registry', () => {
     // directory; Raised 89 -> 90 when session-audit shipped. Raised 90 -> 92 when co-change and blue-green-deploy shipped;
     // Raised 92 -> 93 when pr-program shipped; Raised 93 -> 94 when instructions-promote shipped; Raised 94 -> 95 when mcp-call shipped.
     // Raised 95 -> 96 when agent-quality (manual skill) shipped; Raised 96 -> 97 when guard shipped.
+    // Raised 97 -> 98 when verify-pr (manual skill) shipped.
     // All additions, not alias retirements.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(99);
+    expect(all).toHaveLength(100);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(97);
+    expect(canonical).toHaveLength(98);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });
