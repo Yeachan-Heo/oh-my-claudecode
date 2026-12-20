@@ -117,6 +117,17 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
     expect(r.env).toContain('ANTHROPIC_API_KEY');
   });
 
+  it('the scratch copy of the worker scripts has every ../lib file they require, at the same place as in the tree', () => {
+    const dir = join(tmp.dir, 'copy-check', 'provider');
+    copyProviderScripts(dir);
+    const required = new Set();
+    for (const name of readdirSync(PROVIDER_DIR).filter((n) => /\.[cm]?js$/.test(n))) {
+      for (const m of readFileSync(join(PROVIDER_DIR, name), 'utf8').matchAll(/['"]\.\.\/lib\/([\w.-]+)['"]/g)) required.add(m[1]);
+    }
+    expect(required.has('windows-search.cjs')).toBe(true);
+    expect([...required].filter((file) => !existsSync(join(dir, '..', 'lib', file)))).toEqual([]);
+  });
+
   it('(2) executor worker: --settings with the provider env, marker, PATH with the shims, Bash guard, --session-id, an event row with the provider, the key only in the process env (not in the file, the log or the output)', () => {
     const f = fixture();
     const r = f.run({ ...TEAM, ANTHROPIC_API_KEY: 'a', ANTHROPIC_AUTH_TOKEN: 'b', CLAUDE_CODE_OAUTH_TOKEN: 'c' });
