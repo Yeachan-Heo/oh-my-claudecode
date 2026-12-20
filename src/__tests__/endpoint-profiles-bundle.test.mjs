@@ -35,7 +35,7 @@ describe('bridge/cli.cjs with the endpoint profile module in its graph', () => {
       });
       expect(run.error).toBeUndefined();
       expect(run.stderr).not.toMatch(/MODULE_NOT_FOUND|ERR_INVALID_ARG_VALUE|Cannot find module/);
-      expect(run.status).toBe(0);
+      expect({ status: run.status, signal: run.signal, stderr: run.stderr }).toMatchObject({ status: 0, signal: null });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

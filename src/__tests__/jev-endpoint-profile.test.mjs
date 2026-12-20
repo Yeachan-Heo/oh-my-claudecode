@@ -9,6 +9,7 @@ import { breakerSettings } from '../../scripts/lib/jev-breaker.mjs';
 import { jevEnvWithProfile, resolveJevProfile } from '../../scripts/lib/jev-profile.mjs';
 import { jevMayAsk, resolveRequest } from '../../scripts/jev-resolve.mjs';
 import { resolveJevProfile as hookResolveJevProfile } from '../../hooks/jev-compaction.mjs';
+import { parseJevCore } from '../hooks/jev/config.js';
 
 const boxes = [];
 afterAll(() => {
@@ -59,8 +60,22 @@ describe('Jev profile resolution', () => {
     expect(resolveJevProfile({ OMC_JEV_ENDPOINT_PROFILE: 'fast' }, undefined, false)).toMatchObject({ endpoint: DEFAULT_ENDPOINT, reason: 'no_registry' });
   });
 
-  it('a remote profile without keySlots is refused as ambiguous when two keys are set: no key is used', () => {
-    expect(resolveJevProfile({ OMC_JEV_ENDPOINT_PROFILE: 'amb', ...KEYS }, REGISTRY, false)).toMatchObject({ key: undefined, reason: 'key_pool_ambiguous' });
+  it('a remote profile without keySlots is refused as ambiguous when two keys are set: no key is used, the default endpoint stays', () => {
+    expect(resolveJevProfile({ OMC_JEV_ENDPOINT_PROFILE: 'amb', TYPESAFE_API_KEY: 'tk', ...KEYS }, REGISTRY, false))
+      .toMatchObject({ endpoint: DEFAULT_ENDPOINT, key: undefined, reason: 'key_pool_ambiguous' });
+  });
+
+  it('a named profile that cannot be used sends no TYPESAFE_API_KEY to the default endpoint, in the library and in the hook copy', () => {
+    const env = { OMC_JEV_ENDPOINT_PROFILE: 'nope', TYPESAFE_API_KEY: 'tk' };
+    expect(resolveJevProfile(env, REGISTRY, false)).toMatchObject({ endpoint: DEFAULT_ENDPOINT, key: undefined, reason: 'profile_missing' });
+    expect(hookResolveJevProfile(env, REGISTRY, false)).toMatchObject({ key: undefined, reason: 'profile_missing' });
+  });
+
+  it('the TypeScript configuration turns Jev off when a named profile cannot be used, even with TYPESAFE_API_KEY set', () => {
+    const root = box();
+    const file = join(root, 'endpoints.jsonc');
+    writeFileSync(file, REGISTRY);
+    expect(parseJevCore({ OMC_JEV_ENDPOINT_PROFILE: 'nope', TYPESAFE_API_KEY: 'tk', OMC_ENDPOINT_PROFILES_FILE: file }).apiKey).toBeNull();
   });
 
   it('a profile without a key on a loopback address keeps Jev open; jevMayAsk follows the chosen profile', () => {

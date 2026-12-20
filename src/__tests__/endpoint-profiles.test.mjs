@@ -76,6 +76,11 @@ describe('endpoint profile file', () => {
     expect(parseEndpointRegistry(doc({ a: { ...local, extraBody: { temperature: 0 } } })).profiles.a.extraBody).toEqual({ temperature: 0 });
   });
 
+  it('a loopback primary without keySlots takes no key, even with two keys set', () => {
+    const registry = parseEndpointRegistry(doc({ a: local }), {});
+    expect(keysFor(registry.profiles.a, KEYS, 'primary')).toEqual([]);
+  });
+
   it('with two keys set, a primary profile without keySlots is refused as key_pool_ambiguous', () => {
     const registry = parseEndpointRegistry(doc({ a: { ...remote(), keySlots: undefined } }), {});
     const profile = registry.profiles.a;

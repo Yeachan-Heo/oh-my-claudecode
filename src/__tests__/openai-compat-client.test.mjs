@@ -158,6 +158,29 @@ describe('chat client: failover and holds', () => {
     }
   });
 
+  it('a 503 from the primary is retriable and the fallback gets no request', async () => {
+    const b = box();
+    const srv = await server((entry, res) => reply(res, 503, { error: 'down' }));
+    const now = { t: 1 };
+    try {
+      await expect(complete(callOf(srv.port, KEYS, now, b.hold, { fallback: { baseUrl: `http://localhost:${srv.port}/fb/v1` } }))).rejects.toMatchObject({ kind: 'retriable' });
+      expect(srv.hits.map((hit) => hit.url)).toEqual(['/v1/chat/completions']);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('a 401 holds the rejected key for 30 minutes, so a pool that rejects every key says when to retry', async () => {
+    const b = box();
+    const srv = await server((entry, res) => reply(res, 401, { error: 'bad key' }));
+    const now = { t: 1 };
+    try {
+      await expect(complete(callOf(srv.port, KEYS, now, b.hold, { fallback: { baseUrl: `http://localhost:${srv.port}/fb/v1` } }))).rejects.toMatchObject({ kind: 'exhausted', retryAt: 1 + 30 * 60 * 1000 });
+    } finally {
+      await srv.close();
+    }
+  });
+
   it('when every profile is held the call throws exhausted with the earliest release time', async () => {
     const b = box();
     const srv = await server((entry, res) => reply(res, 429, { error: 'busy' }, { 'retry-after': '60' }));

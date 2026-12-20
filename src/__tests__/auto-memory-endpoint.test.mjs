@@ -3,7 +3,7 @@
 // The endpoint is a loopback HTTP server in this process; the pipeline runs as a child process (async, so the server answers).
 import { execFile } from 'node:child_process';
 import http from 'node:http';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { URL, fileURLToPath } from 'node:url';
@@ -62,7 +62,8 @@ function storeOf(box) {
   return join(box.home, '.omc', 'auto-memory', `${basename(box.project)}-${hash}`);
 }
 
-// Endpoint stand-in: a batch answers every `[[SESSION id]]` header of the request with its own extract; a summary answers plainly.
+// Endpoint stand-in: a batch answers every `[[SESSION id]]` header of the request with its own extract (except the ids in
+// omitFromBatch); a summary answers plainly. `rejectIf(raw, ids)` may return a status that refuses one request.
 function endpoint(options = {}) {
   const hits = [];
   const srv = http.createServer((req, res) => {
@@ -70,17 +71,21 @@ function endpoint(options = {}) {
     req.on('data', (chunk) => { raw += chunk; });
     req.on('end', () => {
       hits.push({ raw, auth: req.headers.authorization ?? null });
-      if (options.status) {
-        res.writeHead(options.status, { 'content-type': 'application/json', 'retry-after': '60' });
-        res.end('{"error":"busy"}');
-        return;
-      }
       const body = JSON.parse(raw);
       const user = body.messages.find((m) => m.role === 'user').content;
       const ids = [...user.matchAll(/^\[\[SESSION ([A-Za-z0-9_-]+)\]\]$/gm)].map((match) => match[1]);
+      const status = options.status ?? options.rejectIf?.(raw, ids);
+      if (status) {
+        res.writeHead(status, { 'content-type': 'application/json', 'retry-after': '60' });
+        res.end('{"error":"busy"}');
+        return;
+      }
       let content = 'Single extract.';
       if (user.startsWith(SUMMARY_LINE)) content = 'Summary of the sessions.';
-      else if (ids.length > 0) content = ids.map((id) => `[[SESSION ${id}]]\nExtract of ${id}.`).join('\n');
+      else if (ids.length > 0) {
+        const answered = ids.filter((id) => ids.length === 1 || !(options.omitFromBatch ?? []).includes(id));
+        content = answered.map((id) => `[[SESSION ${id}]]\nExtract of ${id}.`).join('\n');
+      }
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ choices: [{ message: { content } }], model: 'm1' }));
     });
@@ -177,6 +182,65 @@ describe('auto memory with the endpoint backend', () => {
       const jobs = JSON.parse(readFileSync(join(storeOf(box), 'jobs.json'), 'utf8'));
       expect(jobs.busy.state).toBe('pending');
       expect(existsSync(join(storeOf(box), 'raw', 'busy.md'))).toBe(false);
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('a batch whose answer lacks one session keeps the others when that session is asked alone and refused', async () => {
+    const box = sandbox();
+    writeSession(box, 's1', 20 * HOUR);
+    writeSession(box, 's2', 20 * HOUR, 'Done: MARK-S2 built.');
+    writeSession(box, 's3', 20 * HOUR);
+    const refuseSingleS2 = (raw, ids) => (ids.length === 0 && raw.includes('MARK-S2') && !raw.includes(SUMMARY_LINE) ? 400 : undefined);
+    const srv = await endpoint({ omitFromBatch: ['s2'], rejectIf: refuseSingleS2 });
+    try {
+      const file = profilesFile(box, { baseUrl: `http://localhost:${srv.port}/v1`, model: 'm1', keySlots: [1], batchSize: 3 });
+      expect((await rebuild(box, [], { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file })).status).toBe(0);
+      expect(readFileSync(join(storeOf(box), 'raw', 's1.md'), 'utf8')).toContain('Extract of s1.');
+      expect(readFileSync(join(storeOf(box), 'raw', 's3.md'), 'utf8')).toContain('Extract of s3.');
+      expect(JSON.parse(readFileSync(join(storeOf(box), 'jobs.json'), 'utf8')).s2.state).toBe('pending');
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('a batch the endpoint refuses as too large is asked session by session', async () => {
+    const box = sandbox();
+    for (const sid of ['s1', 's2', 's3']) writeSession(box, sid, 20 * HOUR);
+    const srv = await endpoint({ rejectIf: (raw, ids) => (ids.length > 1 ? 413 : undefined) });
+    try {
+      const file = profilesFile(box, { baseUrl: `http://localhost:${srv.port}/v1`, model: 'm1', keySlots: [1], batchSize: 3 });
+      expect((await rebuild(box, [], { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file })).status).toBe(0);
+      for (const sid of ['s1', 's2', 's3']) expect(readFileSync(join(storeOf(box), 'raw', `${sid}.md`), 'utf8')).toContain('Single extract.');
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('a refusal of the endpoint (400) leaves the session pending, not failed', async () => {
+    const box = sandbox();
+    writeSession(box, 'busy', 20 * HOUR);
+    const srv = await endpoint({ status: 400 });
+    try {
+      const file = profilesFile(box, { baseUrl: `http://localhost:${srv.port}/v1`, model: 'm1', keySlots: [1] });
+      expect((await rebuild(box, [], { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file })).status).toBe(0);
+      expect(JSON.parse(readFileSync(join(storeOf(box), 'jobs.json'), 'utf8')).busy.state).toBe('pending');
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('a session still pending after three attempts is marked failed', async () => {
+    const box = sandbox();
+    const file = writeSession(box, 'slow', 20 * HOUR);
+    mkdirSync(storeOf(box), { recursive: true });
+    writeFileSync(join(storeOf(box), 'jobs.json'), JSON.stringify({ slow: { mtimeMs: statSync(file).mtimeMs, state: 'pending', attempts: 2, at: 1 } }));
+    const srv = await endpoint({ status: 503 });
+    try {
+      const profile = profilesFile(box, { baseUrl: `http://localhost:${srv.port}/v1`, model: 'm1', keySlots: [1] });
+      expect((await rebuild(box, [], { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: profile })).status).toBe(0);
+      expect(JSON.parse(readFileSync(join(storeOf(box), 'jobs.json'), 'utf8')).slow.state).toBe('failed');
     } finally {
       await srv.close();
     }
