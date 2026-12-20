@@ -135,7 +135,7 @@ node "$S" cache-stale
 
 The fix for a missing or outdated CLAUDE.md (the rule of "Fix: Missing/Outdated CLAUDE.md" in the skill, whose condition the skill keeps):
 
-Write `${CLAUDE_CONFIG_DIR:-~/.claude}/CLAUDE.md` through the coordinator script of the active plugin, never from a download. If CLAUDE.md is a link that leads into `plugins/cache` or `plugins/marketplaces` of the configuration directory, write nothing and say where it leads: the cache cleanup and the marketplace update remove or replace what lies there. The script writes the plugin's own `docs/CLAUDE.md` block: in `preserve` style when a `CLAUDE-omc.md` companion exists (the file-split layout that Step 4 accepts), so the companion is updated and `CLAUDE.md` keeps its import; otherwise in `overwrite` style (`global`), so the text of the file outside the OMC block stays and the OMC block is written inline in CLAUDE.md. It runs with `CLAUDE_CONFIG_DIR` set to the normalized configuration directory (`$C`), so it reads the same profile as the diagnostics. If a `CLAUDE-omc.md` companion has content outside its OMC block or no single managed block at all, the block refuses and writes nothing rather than replace that content. If `CLAUDE.md` names a `CLAUDE-*.md` companion other than a direct `CLAUDE-omc.md` (a different name, case variant, or path-qualified import), the block refuses and writes nothing: the coordinator can only keep the `CLAUDE-omc.md` split, and an inline OMC block beside that import would load both versions. The block also binds the script to the plugin root the diagnostics read (`CLAUDE_PLUGIN_ROOT` when it exists or is a managed-cache path, otherwise an existing `OMC_PLUGIN_ROOT`; if neither is usable, setup keeps its cache resolution and also prefers a newer complete version of the current profile's cache over its own package); when that root lies outside the managed plugin cache, setup repairs with it instead of a registered cache installation, and a missing managed-cache root keeps the current profile's cache policy, so the version written is the one the diagnostics compare. The script backs up an existing file before it changes it, and its `Coordinator backup:` lines give each path. The script refuses a symlinked target. The script refuses a symlinked target. It does not install the optional `wiki` skill, so an existing skill in the configuration directory is left untouched. Run this block whole, in one Bash call:
+Write `${CLAUDE_CONFIG_DIR:-~/.claude}/CLAUDE.md` through the coordinator script of the active plugin, never from a download. If CLAUDE.md is a link that leads into `plugins/cache` or `plugins/marketplaces` of the configuration directory, write nothing and say where it leads: the cache cleanup and the marketplace update remove or replace what lies there. The script writes the plugin's own `docs/CLAUDE.md` block: in `preserve` style when a `CLAUDE-omc.md` companion exists (the file-split layout that Step 4 accepts), so the companion is updated and `CLAUDE.md` keeps its import; otherwise in `overwrite` style (`global`), so the text of the file outside the OMC block stays and the OMC block is written inline in CLAUDE.md. It runs with `CLAUDE_CONFIG_DIR` set to the normalized configuration directory (`$C`), so it reads the same profile as the diagnostics. If a `CLAUDE-omc.md` companion has content outside its OMC block or no single managed block at all, the block refuses and writes nothing rather than replace that content. If `CLAUDE.md` ends inside an open code fence, HTML comment, or raw HTML block while a companion exists, the block refuses as well: the coordinator appends the companion import after that block, where it would not load. If `CLAUDE.md` names a `CLAUDE-*.md` companion other than a direct `CLAUDE-omc.md` (a different name, case variant, or path-qualified import), the block refuses and writes nothing: the coordinator can only keep the `CLAUDE-omc.md` split, and an inline OMC block beside that import would load both versions. The block also binds the script to the plugin root the diagnostics read (`CLAUDE_PLUGIN_ROOT` when it exists or is a managed-cache path, otherwise an existing `OMC_PLUGIN_ROOT`; if neither is usable, setup keeps its cache resolution and also prefers a newer complete version of the current profile's cache over its own package); when that root lies outside the managed plugin cache, setup repairs with it instead of a registered cache installation, and a missing managed-cache root keeps the current profile's cache policy, so the version written is the one the diagnostics compare. The script backs up an existing file before it changes it, and its `Coordinator backup:` lines give each path. The script refuses a symlinked target. The script refuses a symlinked target. It does not install the optional `wiki` skill, so an existing skill in the configuration directory is left untouched. Run this block whole, in one Bash call:
 ```bash
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/config-dir.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/config-dir.sh" || exit 1
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/locate.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/locate.sh" "${CLAUDE_PLUGIN_ROOT}" || exit 1
@@ -152,14 +152,24 @@ const { analyzeLegacyClaudeMd } = await import(pathToFileURL(path.join(pluginRoo
 let configDirReal = path.resolve(configDir);
 try { configDirReal = fs.realpathSync(configDir); } catch {}
 const defaultCompanion = path.resolve(configDirReal, 'CLAUDE-omc.md');
+const IMPORT_REFUSAL = 'it imports a CLAUDE-*.md companion other than the direct CLAUDE-omc.md of this directory or contains unmigrated legacy OMC instructions, which this repair cannot migrate safely; an inline OMC block would load beside that content. Move or remove the import or migrate the legacy guide to a managed OMC block, then retry.';
+const refuse = (reason) => { process.stderr.write(`Refusing CLAUDE.md: ${reason}\n`); process.exit(1); };
+const lstatPresent = (target) => { try { fs.lstatSync(target); return true; } catch { return false; } };
+let endsHidden = false;
 const stripCode = (text) => {
   const lines = text.replace(/\r\n|\r/g, '\n').split('\n');
   const active = [];
   const breakBlock = () => { if (active.length && active[active.length - 1] != '') active.push(''); };
   const defRe = /^ {0,3}\[(?!\s*\])(?:\\.|[^[\]\\])+\]: *(?:<[^>\n]*>|[^<\s][^\s]*)(?: +(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\([^()]*\)))? *$/;
+  const defOpenRe = /^ {0,3}\[(?!\s*\])(?:\\.|[^[\]\\])+\]:[ \t]*$/;
+  const defDestinationRe = /^ {0,3}(?:<[^>\n]*>|[^<\s][^\s]*)[ \t]*$/;
+  const defDestinationWithTitleRe = /^ {0,3}(?:<[^>\n]*>|[^<\s][^\s]*)[ \t]+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\([^()]*\))[ \t]*$/;
+  const defTitleRe = /^ {0,3}(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\([^()]*\))[ \t]*$/;
   const fenceSource = (line) => line.replace(/^(?: {0,3}(?:>|[*+-]|\d{1,9}[.)])[ \t]?)+/, '');
+  const fenceCloser = (line, container) => (container ? fenceSource(line) : line).match(/^ {0,3}(`+|~+) *$/);
   let inParagraph = false;
   let inIndented = false;
+  let defLines = 0;
   let fence = null;
   let comment = false;
   let code = 0;
@@ -235,9 +245,16 @@ const stripCode = (text) => {
       continue;
     }
     if (fence) {
-      const close = line.match(/^ {0,3}(`+|~+) *$/);
-      if (close && close[1][0] === fence[0] && close[1].length >= fence.length) fence = null;
+      const close = fenceCloser(line, fence.container);
+      if (close && close[1][0] === fence.marker[0] && close[1].length >= fence.marker.length) fence = null;
       continue;
+    }
+    if (defLines) {
+      const definition = defLines === 2
+        ? defDestinationRe.test(line) || defDestinationWithTitleRe.test(line)
+        : defTitleRe.test(line);
+      defLines = !definition ? 0 : defLines === 2 && !defDestinationWithTitleRe.test(line) ? 1 : 0;
+      if (definition) continue;
     }
     if (code && /^[ \t]*$/.test(line)) code = 0;
     const rawBlank = /^[ \t]*$/.test(line);
@@ -252,6 +269,7 @@ const stripCode = (text) => {
         breakBlock();
         continue;
       }
+      if (!inParagraph && defOpenRe.test(line)) { breakBlock(); defLines = 2; continue; }
       if (!inParagraph && defRe.test(line)) { breakBlock(); continue; }
       const raw = line.match(/^ {0,3}<(pre|script|style|textarea)(?=[\s>])/i);
       if (raw) {
@@ -292,7 +310,7 @@ const stripCode = (text) => {
       if (!inParagraph && (/^ {0,3}<(?!script|pre|style|textarea)[a-z][\w-]*(?: +[a-zA-Z:_][\w.:-]*(?: *= *"[^"\n]*"| *= *'[^'\n]*'| *= *[^\s"'=<>`]+)?)*? *\/?>[ \t]*$/i.test(line) || /^ {0,3}<\/(?!script|pre|style|textarea)[a-z][\w-]*\s*>[ \t]*$/i.test(line))) { inParagraph = false; rawBlock = true; breakBlock(); continue; }
       const fenceLine = fenceSource(line);
       const open = fenceLine.match(/^ {0,3}(`{3,}|~{3,})/);
-      if (open && (open[1][0] != '`' || !fenceLine.slice(open[0].length).includes('`'))) { inParagraph = false; fence = open[1]; breakBlock(); continue; }
+      if (open && (open[1][0] != '`' || !fenceLine.slice(open[0].length).includes('`'))) { inParagraph = false; fence = { marker: open[1], container: fenceLine != line }; breakBlock(); continue; }
     }
     const stripped = withoutComments(line);
     const blank = /^[ \t]*$/.test(stripped);
@@ -357,6 +375,7 @@ const stripCode = (text) => {
     block.push(line);
   }
   flushBlock();
+  endsHidden = Boolean(fence || comment || rawTag || rawUntil);
   return blocks.map(stripInlineCode).join('\n');
 };
 const queue = [{ file: path.resolve(file), depth: 0 }];
@@ -380,27 +399,28 @@ while (queue.length) {
   const analysis = analyzeLegacyClaudeMd(text);
   const hasLegacy = analysis.exactMatches.length > 0 || analysis.manualFindings.length > 0;
   if (real === rootReal) {
-    if (analysis.manualFindings.length > 0 || (hadBom && hasLegacy)) process.exit(1);
+    if (analysis.manualFindings.length > 0 || (hadBom && hasLegacy)) refuse(IMPORT_REFUSAL);
   } else if (path.resolve(item.file) != defaultCompanion && (/<!--\s*OMC:(?:START|END|VERSION)\b/i.test(text) || hasLegacy)) {
-    process.exit(1);
+    refuse(IMPORT_REFUSAL);
   }
   const prose = stripCode(text);
+  if (real === rootReal && endsHidden && lstatPresent(defaultCompanion)) refuse('its content ends inside an open code fence, HTML comment, or raw HTML block, and the companion layout appends the @CLAUDE-omc.md import after that block, where it would not load; close the block in CLAUDE.md, then retry.');
   for (const raw of prose.match(/\S+/g) || []) {
     const token = raw.replace(/^[([{]+/, '').replace(/[()[\]{}.,;:!?'"?]+$/, '');
     if (token.startsWith('@') || !/CLAUDE-.*\.md$/i.test(token)) continue;
     if ((token === 'CLAUDE-omc.md' || token === '@CLAUDE-omc.md') && path.resolve(baseDir, 'CLAUDE-omc.md') === defaultCompanion) continue;
-    process.exit(1);
+    refuse(IMPORT_REFUSAL);
   }
   if (item.depth >= 4) continue;
   const notes = [];
   const imports = instructions.instructionImports(text, baseDir, process.env.HOME || os.homedir(), process.platform, notes);
   if (notes.length) {
-    if (!notes.every((note) => note.includes('inline markup'))) process.exit(1);
+    if (!notes.every((note) => note.includes('inline markup'))) refuse(IMPORT_REFUSAL);
     const normalized = prose.split('\n').map((line) => line.replace(/^(?: {0,3}>[ \t]?)+/, '')).join('\n');
     for (const match of normalized.matchAll(/(?:^|(?<=[\s(*_\[]))@(\S+)/g)) {
       const token = `@${match[1]}`.replace(/[()[\]{}.,;:!?'"*_~`]+$/, '');
       if (token === '@CLAUDE-omc.md' && path.resolve(baseDir, 'CLAUDE-omc.md') === defaultCompanion) continue;
-      process.exit(1);
+      refuse(IMPORT_REFUSAL);
     }
   }
   for (const importPath of imports) {
@@ -413,15 +433,15 @@ while (queue.length) {
         queue.push({ file: targetPath, depth: item.depth + 1 });
         continue;
       }
-      process.exit(1);
+      refuse(IMPORT_REFUSAL);
     }
     if (!/\.(?:md|markdown|txt)$/i.test(resolvedTarget)) continue;
     queue.push({ file: targetPath, depth: item.depth + 1 });
   }
 }
-})().catch(() => process.exit(1));
+})().catch((error) => refuse(`the guard could not finish reading it${error && error.message ? `: ${error.message}` : ''}; fix that and retry.`));
 NODE
-then echo "Refusing CLAUDE.md: it imports a CLAUDE-*.md companion other than the direct CLAUDE-omc.md of this directory or contains unmigrated legacy OMC instructions, which this repair cannot migrate safely; an inline OMC block would load beside that content. Move or remove the import or migrate the legacy guide to a managed OMC block, then retry." >&2; exit 1; fi
+then exit 1; fi
 STYLE=overwrite; if [ -e "$C/CLAUDE-omc.md" ] || [ -L "$C/CLAUDE-omc.md" ]; then STYLE=preserve; fi
 if [ -f "$C/CLAUDE-omc.md" ] && [ ! -L "$C/CLAUDE-omc.md" ] && ! awk '{ sub(/\r$/, ""); if ($0 ~ /^<!-- OMC:START -->$/) { if (inblock || seen) bad = 1; inblock = 1; seen = 1; next } if ($0 ~ /^<!-- OMC:END -->$/) { if (!inblock) bad = 1; inblock = 0; next } if (!inblock && $0 !~ /^[[:space:]]*$/) bad = 1 } END { if (inblock) bad = 1; exit bad ? 1 : 0 }' "$C/CLAUDE-omc.md"; then echo "Refusing CLAUDE-omc.md: it has content outside its OMC block (or no single managed block), so preserve mode would replace it; merge that content into CLAUDE.md or remove it, then retry." >&2; exit 1; fi
 export OMC_SETUP_DOCTOR_REPAIR=1

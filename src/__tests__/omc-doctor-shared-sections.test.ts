@@ -613,6 +613,16 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
         writeFileSync(path.join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n<!-- OMC:END -->\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global preserve`, err: '' });
+        // Preserve style appends the companion import at the end, so a file that ends inside an open fence or comment would
+        // hide it: the guard refuses that layout before the coordinator removes the inline block.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '<!-- OMC:START -->\n<!-- OMC:END -->\n\n```\nopen example\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '<!-- OMC:START -->\n<!-- OMC:END -->\n\n<!-- keep\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A block closed at the end hides nothing, so the preserve repair proceeds.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '<!-- OMC:START -->\n<!-- OMC:END -->\n\n```\nexample\n```\n');
+        expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global preserve`, err: '' });
+        rmSync(path.join(configDir, 'CLAUDE.md'));
         // User content outside the managed block, or a companion with no block, is refused before any mutation.
         writeFileSync(path.join(configDir, 'CLAUDE-omc.md'), '# mine\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE-omc.md') });
@@ -708,6 +718,16 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         // A link reference definition is not prose and its destination is not an import candidate.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '[notes]: @notes.md\n\nExample: `cat @file.md`.\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
+        // A definition may put its destination on the next line, and a title on the line after it; neither is prose.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '[notes]:\n  @notes.md\n\nExample: `cat @file.md`.\n');
+        expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '[notes]:\n  <@notes.md>\n  "a @notes.md title"\n\nExample: `cat @file.md`.\n');
+        expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
+        // A row after the definition that is not a destination is prose again, and a live import there still blocks it.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '[notes]:\n  @notes.md\n\nRules: @omc.md\n');
+        writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        rmSync(path.join(configDir, 'omc.md'));
         // A rejected reference-definition line is prose and its import candidate still blocks repair.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '[notes]: invalid reference text @omc.md\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
@@ -725,6 +745,16 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         // A fence inside a list item is still a fence and its blank line cannot activate a comment opener.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '- ```\n  code\n\n  <!--\n  ```\n\n**Rules** @omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A fence inside a blockquote closes with its container prefix, so the import after it is live.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '> ```\n> code\n> ```\n\n@CLAUDE-custom.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '> ```\n> @CLAUDE-custom.md\n> ```\n');
+        expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
+        // A top-level fence has no container, so a prefixed delimiter line inside it is code and cannot close it.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '```\n> ```\n@CLAUDE-custom.md\n```\n');
+        expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '```\n> ```\n```\n\n@CLAUDE-custom.md\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         // Prose after a raw-HTML terminator on the same line remains live.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '<?xml\n?> **Rules** @omc.md\n');
