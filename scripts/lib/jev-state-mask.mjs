@@ -380,6 +380,45 @@ function lexShell(text) {
     const frame = state.cases[state.cases.length - 1];
     if (frame && frame.state === 'pattern') frame.start = false;
   };
+  const skipRawArithmetic = (at) => {
+    let k = at;
+    let depth = 2;
+    while (k < n && depth > 0) {
+      const ch = text[k];
+      if (ch === '\\') k += 2;
+      else if (ch === "'") {
+        k++;
+        while (k < n && text[k] !== "'") k++;
+        k++;
+      } else if (ch === '"') {
+        k++;
+        while (k < n && text[k] !== '"') {
+          if (text[k] === '\\') k++;
+          k++;
+        }
+        k++;
+      } else if (ch === '`') {
+        k++;
+        while (k < n && text[k] !== '`') {
+          if (text[k] === '\\') k++;
+          k++;
+        }
+        k++;
+      } else if (ch === '(') {
+        depth++;
+        k++;
+      } else if (ch === ')') {
+        depth--;
+        k++;
+      } else k++;
+    }
+    return k;
+  };
+  const beforeParenIsWord = (openAt) => {
+    let p = openAt - 1;
+    while (p >= 0 && (text[p] === ' ' || text[p] === '\t')) p--;
+    return p >= 0 && !/[\s;&|()<>{}]/.test(text[p]);
+  };
   const readRawHeredoc = (at) => {
     let k = at;
     let stripTabs = false;
@@ -419,13 +458,65 @@ function lexShell(text) {
             else if (e === 'e' || e === 'E') { delim += String.fromCharCode(27); k += 2; }
             else if (e === 'f') { delim += '\f'; k += 2; }
             else if (e === 'v') { delim += '\v'; k += 2; }
-            else { delim += e; k += 2; }
+            else if (e === 'x') {
+              let p = k + 2;
+              let hex = '';
+              while (p < n && hex.length < 2 && /[0-9A-Fa-f]/.test(text[p])) hex += text[p++];
+              if (hex.length > 0) {
+                delim += String.fromCharCode(parseInt(hex, 16));
+                k = p;
+              } else {
+                delim += 'x';
+                k += 2;
+              }
+            } else if (e === 'u' || e === 'U') {
+              const max = e === 'u' ? 4 : 8;
+              let p = k + 2;
+              let hex = '';
+              while (p < n && hex.length < max && /[0-9A-Fa-f]/.test(text[p])) hex += text[p++];
+              if (hex.length > 0) {
+                const codePoint = parseInt(hex, 16);
+                delim += codePoint <= 0x10FFFF ? String.fromCodePoint(codePoint) : String.fromCharCode(codePoint & 0xFFFF);
+                k = p;
+              } else {
+                delim += e;
+                k += 2;
+              }
+            } else if (e >= '0' && e <= '7') {
+              let p = k + 1;
+              let oct = '';
+              while (p < n && oct.length < 3 && text[p] >= '0' && text[p] <= '7') oct += text[p++];
+              delim += String.fromCharCode(parseInt(oct, 8));
+              k = p;
+            } else { delim += e; k += 2; }
           } else {
             delim += text[k];
             k++;
           }
         }
         if (text[k] === "'") k++;
+        continue;
+      }
+      if (d === '$' && text[k + 1] === '"') {
+        quoted = true;
+        k += 2;
+        while (k < n && text[k] !== '"') {
+          if (text[k] === '\\' && k + 1 < n) {
+            const next = text[k + 1];
+            if (next === '\n' || next === '\r') k += 2;
+            else if (next === '$' || next === '`' || next === '"' || next === '\\') {
+              delim += next;
+              k += 2;
+            } else {
+              delim += '\\';
+              k++;
+            }
+          } else {
+            delim += text[k];
+            k++;
+          }
+        }
+        if (text[k] === '"') k++;
         continue;
       }
       if (d === "'" || d === '"') {
@@ -537,7 +628,11 @@ function lexShell(text) {
         state.atWordStart = true;
         state.timePrefix = false;
         i++;
-        if (lineBreak && state.pendingHeredocs.length > 0) i = consumeRawHeredocs(i, state.pendingHeredocs);
+        if (lineBreak && state.pendingHeredocs.length > 0) {
+          const after = consumeRawHeredocs(i, state.pendingHeredocs);
+          if (after > i) marks.push(after - 1, 0);
+          i = after;
+        }
       } else {
         state.atWordStart = true;
         i++;
@@ -575,7 +670,10 @@ function lexShell(text) {
     }
     if (c === '$') {
       dollar = i;
-      if (text[i + 1] === '(') {
+      if (text[i + 1] === '(' && text[i + 2] === '(') {
+        consumeWord(state);
+        i = skipRawArithmetic(i + 3);
+      } else if (text[i + 1] === '(') {
         open(SUB, i + 1);
         pushShellState(true);
         i += 2;
@@ -626,7 +724,7 @@ function lexShell(text) {
         state.atWordStart = true;
       } else if (kind === SUB || kind === GROUP) {
         const isFunction = kind === GROUP && state.groupOpen >= 0 && /^\s*$/.test(text.slice(state.groupOpen + 1, i))
-          && state.groupOpen > 0 && !/[\s;&|()<>{}]/.test(text[state.groupOpen - 1]);
+          && beforeParenIsWord(state.groupOpen);
         shut(i);
         if (shellStates.length > 1) shellStates.pop();
         if (isFunction) {
@@ -648,6 +746,11 @@ function lexShell(text) {
       continue;
     }
     if (c === ';' || c === '&' || c === '|') {
+      if (c === '|' && topCase && topCase.state === 'pattern') {
+        state.atWordStart = true;
+        i++;
+        continue;
+      }
       marks.push(i, 0);
       state.commandStart = true;
       state.atWordStart = true;
@@ -1244,6 +1347,7 @@ function lexShell(text) {
       if ((c === ';' && (text[j + 1] === ';' || text[j + 1] === '&')) && cases.length > 0 && cases[cases.length - 1].state === 'body') {
         cases[cases.length - 1].state = 'pattern';
         cases[cases.length - 1].patternStart = true;
+        commandStart = false;
         atWordStart = true;
         j += 2;
         continue;
@@ -1286,7 +1390,7 @@ function lexShell(text) {
         if (saved?.substitution && pendingHeredocs.length > 1) pendingHeredocs.pop();
         if (depth === 0) return j;
         const isFunction = saved && !saved.substitution && saved.openAt > 0 && /^[ \t]*$/.test(text.slice(saved.openAt + 1, j))
-          && !/[\s;&|()<>{}]/.test(text[saved.openAt - 1]);
+          && beforeParenIsWord(saved.openAt);
         if (isFunction) {
           commandStart = true;
           atWordStart = true;
@@ -1302,6 +1406,11 @@ function lexShell(text) {
         continue;
       }
       if (c === ';' || c === '&' || c === '|' || c === '\n' || c === '\r') {
+        if (c === '|' && cases.length > 0 && cases[cases.length - 1].state === 'pattern' && cases[cases.length - 1].depth === depth) {
+          atWordStart = true;
+          j++;
+          continue;
+        }
         commandStart = true;
         atWordStart = true;
         j++;

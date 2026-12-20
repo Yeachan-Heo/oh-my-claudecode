@@ -533,6 +533,51 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('preserves command boundaries after consuming raw heredocs', () => {
+    const input = [
+      "cat <<'EOF'",
+      'docker login',
+      'EOF',
+      `command -p redis-cli -a ${SECRET}`,
+    ].join(String.fromCharCode(10));
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('skips arithmetic expansions before recognizing raw heredocs', () => {
+    const input = [
+      `curl https://example.com/$((1 << 2`,
+      `)) -U user:${SECRET}`,
+    ].join(String.fromCharCode(10));
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('allows whitespace before function-definition parentheses', () => {
+    const input = `bash -c 'command $(f () { case x in x) :;; esac; }; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('keeps case-pattern alternatives out of keyword recognition', () => {
+    const input = `bash -c 'command $(case x in x|case) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('decodes ANSI-C and locale-quoted raw heredoc delimiters', () => {
+    const ansi = [
+      `curl $(cat <<$'\\x45OF'`,
+      'https://example.com/',
+      'EOF',
+      `) -U user:${SECRET}`,
+    ].join(String.fromCharCode(10));
+    const locale = [
+      `curl $(cat <<$"EOF"`,
+      'https://example.com/',
+      'EOF',
+      `) -U user:${SECRET}`,
+    ].join(String.fromCharCode(10));
+    expect(asText(ansi)).not.toContain(SECRET);
+    expect(asText(locale)).not.toContain(SECRET);
+  });
+
   it('keeps literal backslash-n in multiline heredoc delimiters and bodies', () => {
     const slash = String.fromCharCode(92);
     const input = [
