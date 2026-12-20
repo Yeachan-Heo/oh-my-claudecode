@@ -433,6 +433,19 @@ describe.skipIf(process.platform === 'win32')('provider worker wrapper', () => {
       }
     });
 
+    it('(failure-class-6) an error record without the flag still sets the class: "error": "billing_error" gives quota, "error": "authentication_failed" gives auth', () => {
+      const f = classed();
+      const cases = [
+        ['{"type":"assistant","error":"billing_error","text":"Credit balance is too low"}', 'quota'],
+        ['{"type":"assistant","error":"authentication_failed","text":"key rejected"}', 'auth'],
+      ];
+      for (const [transcript, expected] of cases) {
+        const r = f.run({ ...TEAM, CLAUDE_CONFIG_DIR: join(f.home, '.claude'), OMC_PROVIDER_QUOTA_URL: 'http://127.0.0.1:1' }, ['--model', 'sonnet'], { fake: { exit: 1, transcript } });
+        expect(r.status, transcript).toBe(1);
+        expect(f.rows().at(-1), transcript).toMatchObject({ result: 'end', class: expected });
+      }
+    });
+
     it('(failure-class-5) only an API error record of the transcript sets the class: an ordinary line that names an API error phrase after the newest error record does not', () => {
       const f = classed();
       const transcript = '{"isApiErrorMessage":true,"text":"API Error: 500"}\n{"type":"user","text":"see API Error: 429 in the client docs"}';
