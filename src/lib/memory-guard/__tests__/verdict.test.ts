@@ -123,4 +123,20 @@ describe('selectCandidates', () => {
     );
     expect(selected).toEqual([]);
   });
+
+  it('compares a directive with a wiki page that shares a word', () => {
+    const judgement = judgeWrite(
+      input({ kind: 'directive', title: 'Deploy', text: 'Deploy only on friday', tags: [], category: null }),
+      [candidate({ id: 'wiki:deploy', title: 'Deploy', text: 'Deploy only on thursday' })],
+    );
+    expect(judgement.verdict).not.toBe('clear');
+  });
+
+  it('does not treat a change of preposition as a conflict', () => {
+    const judgement = judgeWrite(
+      input({ title: 'Deploy', text: 'Deploy runs on friday at noon' }),
+      [candidate({ id: 'wiki:deploy', title: 'Deploy', text: 'Deploy runs at friday at noon' })],
+    );
+    expect(judgement.verdict).not.toBe('conflict');
+  });
 });

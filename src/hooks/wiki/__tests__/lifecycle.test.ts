@@ -198,6 +198,38 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(fs.existsSync(archive) ? fs.readdirSync(archive).filter(name => name.endsWith('.md')) : []).toEqual([]);
   });
 
+  it('refuses an undo whose restored text is blacklisted before any page is restored', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      expectedRevision: 1,
+      requestId: 'req-merge-blk',
+      reason: 'same university',
+    });
+    fs.mkdirSync(path.join(tempDir, '.omc', 'memory'), { recursive: true });
+    fs.writeFileSync(path.join(tempDir, '.omc', 'memory', 'blacklist.json'), JSON.stringify([{
+      id: 'bl-undo0001', pattern: 'The same university', kind: 'substring', reason: 'test', createdAt: new Date().toISOString(),
+    }]));
+    const previous = process.env.OMC_MEMORY_GUARD;
+    process.env.OMC_MEMORY_GUARD = '1';
+    try {
+      expect(() => runWikiLifecycle(tempDir, {
+        action: 'undo',
+        target: 'req-merge-blk',
+        requestId: 'req-undo-blk',
+        reason: 'merged by mistake',
+      })).toThrow(/BLACKLISTED:bl-undo0001/);
+    } finally {
+      if (previous === undefined) delete process.env.OMC_MEMORY_GUARD;
+      else process.env.OMC_MEMORY_GUARD = previous;
+    }
+    expect(fs.existsSync(wikiPath('southeast-university.md'))).toBe(false);
+    expect(fs.existsSync(path.join(tempDir, '.omc', 'wiki', 'archive', 'southeast-university.md'))).toBe(true);
+  });
+
   it('refuses to run with the switch off', () => {
     seed('auth.md', 'Auth', 'old text');
     delete process.env.OMC_WIKI_HISTORY;

@@ -209,6 +209,10 @@ describe('wiki claims (OMC_WIKI_CLAIMS=1)', () => {
     }))).toThrow(/ontology_fingerprint_mismatch/);
     expect(() => runClaimWrite(tempDir, addInput({ claimKind: 'incident' })))
       .toThrow(/ontology_fingerprint_required/);
+    expect(() => runClaimWrite(tempDir, addInput({
+      claimKind: 'fact',
+      expectedOntologyFingerprint: fingerprint ?? '',
+    }))).toThrow();
     const outcome = runClaimWrite(tempDir, addInput({
       claimKind: 'incident',
       expectedOntologyFingerprint: fingerprint ?? '',
@@ -298,5 +302,56 @@ describe('wiki claims (OMC_WIKI_CLAIMS=1)', () => {
     });
     const [updatedId] = claimIds(updated);
     expect(readClaim(tempDir, id)?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: [updatedId] });
+  });
+
+  it('refuses a correct, a withdraw or an annotate of a claim that is no longer active', () => {
+    const [oldId] = claimIds(runClaimWrite(tempDir, addInput()));
+    runClaimWrite(tempDir, {
+      action: 'correct',
+      requestId: rid(),
+      id: oldId,
+      text: 'The login limit is 500 requests per minute.',
+      expectedRevision: 1,
+      reason: 'wrong number',
+    });
+    expect(() => runClaimWrite(tempDir, {
+      action: 'correct', requestId: rid(), id: oldId, text: 'Again.', expectedRevision: 2, reason: 'second correct',
+    })).toThrow();
+    expect(() => runClaimWrite(tempDir, {
+      action: 'withdraw', requestId: rid(), id: oldId, expectedRevision: 2, reason: 'withdraw superseded',
+    })).toThrow();
+
+    const [id] = claimIds(runClaimWrite(tempDir, addInput({ text: 'The export format is CSV.' })));
+    runClaimWrite(tempDir, { action: 'withdraw', requestId: rid(), id, expectedRevision: 1, reason: 'gone' });
+    expect(() => runClaimWrite(tempDir, {
+      action: 'annotate', requestId: rid(), id, relation: 'contradicts', text: 'JSON.', evidence: [evidenceId()],
+    })).toThrow();
+  });
+
+  it('a reaffirms annotation adds an active claim that annotates the original', () => {
+    const [id] = claimIds(runClaimWrite(tempDir, addInput()));
+    const [reaffirmId] = claimIds(runClaimWrite(tempDir, {
+      action: 'annotate', requestId: rid(), id, relation: 'reaffirms', evidence: [evidenceId()],
+    }));
+    expect(readClaim(tempDir, id)?.frontmatter.lifecycle).toBe('active');
+    expect(readClaim(tempDir, reaffirmId)?.frontmatter).toMatchObject({ lifecycle: 'active', annotates: id, relation: 'reaffirms' });
+  });
+
+  it('refuses a claim whose text is blacklisted while the guard is on, and writes nothing', () => {
+    const blacklist = path.join(tempDir, '.omc', 'memory', 'blacklist.json');
+    fs.mkdirSync(path.dirname(blacklist), { recursive: true });
+    fs.writeFileSync(blacklist, JSON.stringify([{
+      id: 'bl-claim001', pattern: 'api_key=', kind: 'substring', reason: 'secret', createdAt: new Date().toISOString(),
+    }]));
+    const previous = process.env.OMC_MEMORY_GUARD;
+    process.env.OMC_MEMORY_GUARD = '1';
+    try {
+      expect(() => runClaimWrite(tempDir, addInput({ text: 'The deploy uses api_key=abc.' })))
+        .toThrow(/BLACKLISTED:bl-claim001/);
+      expect(listClaims(tempDir)).toEqual([]);
+    } finally {
+      if (previous === undefined) delete process.env.OMC_MEMORY_GUARD;
+      else process.env.OMC_MEMORY_GUARD = previous;
+    }
   });
 });

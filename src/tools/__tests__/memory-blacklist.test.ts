@@ -188,7 +188,28 @@ describe('memory_blacklist', () => {
       workingDirectory: root,
     });
 
-    expect(result.content[0].text).toContain('Error writing project memory');
+    // The refusal is the duplicate-id one: the write is stopped before any item is settled, and nothing is saved.
+    expect(result.content[0].text).toContain('share the id');
+    expect(savedMemory().customNotes ?? []).toEqual([]);
+  });
+
+  it('refuses the duplicate-timestamp write in either order, with the secret note first too', async () => {
+    await add('api_key=');
+    writeMemory();
+
+    const result = await projectMemoryWriteTool.handler({
+      memory: {
+        version: '1.0.0',
+        projectRoot: root,
+        customNotes: [
+          { timestamp: 2, source: 'manual', category: 'deploy', content: SECRET_TEXT },
+          { timestamp: 2, source: 'manual', category: 'deploy', content: 'ok' },
+        ],
+      },
+      workingDirectory: root,
+    });
+
+    expect(result.content[0].text).toContain('share the id');
     expect(savedMemory().customNotes ?? []).toEqual([]);
   });
 });

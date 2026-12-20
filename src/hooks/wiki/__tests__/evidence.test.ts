@@ -58,7 +58,21 @@ describe('wiki evidence (OMC_WIKI_CLAIMS=1)', () => {
     fs.writeFileSync(path.join(tempDir, 'docs', 'big.bin'), Buffer.alloc(ONE_MIB + 1, 7));
     const descriptor = attachEvidence(tempDir, { kind: 'file', path: 'docs/big.bin', privacyTier: 'internal' });
     expect(descriptor.copied).toBeUndefined();
-    expect(descriptor.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(descriptor.sha256).toBe(sha256Hex(Buffer.alloc(ONE_MIB + 1, 7)));
+  });
+
+  it('hashes but does not copy a file with a secret-looking name', () => {
+    fs.writeFileSync(path.join(tempDir, 'docs', '.env'), 'TOKEN=abc\n');
+    const descriptor = attachEvidence(tempDir, { kind: 'file', path: 'docs/.env', privacyTier: 'internal' });
+    expect(descriptor.sha256).toBe(sha256Hex('TOKEN=abc\n'));
+    expect(descriptor.copied).toBeUndefined();
+    expect(fs.existsSync(path.join(tempDir, '.omc', 'wiki', 'evidence', 'files', descriptor.id))).toBe(false);
+  });
+
+  it('hashes but does not copy a file whose privacy tier is private', () => {
+    const descriptor = attachEvidence(tempDir, { kind: 'file', path: 'docs/a.md', privacyTier: 'private' });
+    expect(descriptor.sha256).toBe(sha256Hex('alpha\nbeta\ngamma\n'));
+    expect(descriptor.copied).toBeUndefined();
   });
 
   it('refuses paths outside the project', () => {

@@ -5,7 +5,7 @@ import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { wikiAddTool, wikiIngestTool } from '../wiki-tools.js';
 import { projectMemoryAddDirectiveTool, projectMemoryAddNoteTool } from '../memory-tools.js';
-import { notepadWritePriorityTool } from '../notepad-tools.js';
+import { notepadWritePriorityTool, notepadWriteWorkingTool } from '../notepad-tools.js';
 import { clearWorktreeCache, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
 
 const DEPLOY_SCHEDULE = 'Deploy runs every week on thursday at noon in production.';
@@ -133,5 +133,40 @@ describe('memory guard on the write paths', () => {
     expect(update.isError).toBeUndefined();
     expect(update.content[0].text).not.toContain('Memory guard');
     expect(wikiPage('deploy.md')).not.toContain('conflicted');
+  });
+
+  it('still judges a wiki_ingest of a new page against an existing page with another title', async () => {
+    process.env.OMC_MEMORY_GUARD = '1';
+    await wikiIngestTool.handler({ title: 'Deploy schedule', content: DEPLOY_SCHEDULE, tags: ['deploy'], category: 'reference', workingDirectory: root });
+    const plan = await wikiIngestTool.handler({ title: 'Deploy plan', content: DEPLOY_PLAN, tags: ['deploy'], category: 'reference', workingDirectory: root });
+
+    expect(plan.isError).toBeUndefined();
+    expect(plan.content[0].text).toContain('Memory guard: conflict with wiki:deploy-schedule');
+  });
+
+  it('writes a directive and a note with the guard off, with no guard line', async () => {
+    writeMemory();
+    const directive = await projectMemoryAddDirectiveTool.handler({ directive: 'Use pnpm for installs', workingDirectory: root });
+    await tick();
+    const note = await projectMemoryAddNoteTool.handler({ category: 'deploy', content: DEPLOY_PLAN, workingDirectory: root });
+
+    expect(directive.content[0].text).not.toContain('Memory guard');
+    expect(note.content[0].text).not.toContain('Memory guard');
+    expect(savedMemory().userDirectives).toHaveLength(1);
+    expect(savedMemory().customNotes).toHaveLength(1);
+    expect(savedMemory().userDirectives[0].conflicted).toBeUndefined();
+  });
+
+  it('a notepad write with a blacklisted word only in its synthetic section title is not refused', async () => {
+    process.env.OMC_MEMORY_GUARD = '1';
+    const blacklist = join(root, '.omc', 'memory', 'blacklist.json');
+    mkdirSync(dirname(blacklist), { recursive: true });
+    writeFileSync(blacklist, JSON.stringify([{
+      id: 'bl-notepad1', pattern: 'memory', kind: 'substring', reason: 'test', createdAt: new Date().toISOString(),
+    }]));
+    const result = await notepadWriteWorkingTool.handler({ content: 'hello', workingDirectory: root });
+
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0].text).not.toContain('BLACKLISTED');
   });
 });
