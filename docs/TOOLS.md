@@ -979,6 +979,24 @@ conflict_resolve(path="src/app.ts", block=1, hash="3f9a1c2e", take="ours")
 conflict_resolve(path="src/app.ts", block=2, hash="b04d7e11", content="@ours\n@theirs")
 ```
 
+## jq
+
+Jq with the program built in: no jq binary is needed. Registered only when `OMC_ENABLE_TOOLS` names `jq`. The filter runs in a tool worker under a time limit, so a filter that does not end is stopped.
+
+### Tool
+
+#### `jq_query`
+
+Runs a jq filter on JSON text (`input`) or on a JSON file inside the project (`file`, at most 10 MB). `raw`, `compact`, and `slurp` set the jq options `-r`, `-c`, and `-s`; `args` and `argjson` set named variables (`--arg`, `--argjson`). `timeoutMs` sets the time limit (default 5000). The output is capped at 64 KB. A jq error comes back as an error result with jq's message.
+
+```
+jq_query(filter=".a | map(. * 2)", input='{"a":[1,2,3]}', compact=true)
+jq_query(filter=".name", input='{"name":"x"}', raw=true)
+jq_query(filter="$n", argjson={"n": 7}, input="null")
+```
+
+For a jq pipeline in Bash, use `omc jq` (see [REFERENCE.md](REFERENCE.md#omc-jq)).
+
 ---
 
 ## Enabling Tool Groups
@@ -1007,6 +1025,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
 | `memory-directives` | `project_memory_remove_directive` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
+| `jq` | `jq_query` |
 
 ### Binary analysis (`binary`)
 

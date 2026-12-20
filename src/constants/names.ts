@@ -21,6 +21,7 @@ export const TOOL_CATEGORIES = {
   WIKI: 'wiki',
   TASK_LIST: 'task-list',
   AGENT_RESULT: 'agent-result',
+  JQ: 'jq',
   SQLITE: 'sqlite',
   MERMAID: 'mermaid',
   ARCHIVE: 'archive',
