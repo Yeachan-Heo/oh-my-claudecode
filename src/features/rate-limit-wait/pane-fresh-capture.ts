@@ -1,18 +1,24 @@
 /**
  * Pane Fresh Capture
  *
- * Tracks per-pane scrollback position (history_size) in a state file.
- * Returns only newly appended pane lines since the last scan,
- * preventing stale pane history from re-alerting after blockers are resolved.
+ * Tracks per-pane scrollback position (history_size) and a fingerprint of the
+ * visible pane tail in a state file. Returns only pane lines that are new since
+ * the last scan, preventing stale pane history from re-alerting after blockers
+ * are resolved. Output that does not move history_size (viewport redraws, a
+ * saturated scrollback, clear-history) is detected through the tail fingerprint.
  *
  * Security: pane IDs are validated before use in shell commands.
  */
 
+import { createHash } from 'crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmuxExec } from '../../cli/tmux-utils.js';
 
 const STATE_FILE = 'pane-tail-positions.json';
+
+/** State key suffix that stores the tail fingerprint next to a pane's history_size. */
+const TAIL_KEY_SUFFIX = ':tail';
 
 /** Default maximum new lines to surface per capture. */
 const DEFAULT_MAX_LINES = 15;
@@ -55,9 +61,13 @@ export function resetPaneTailPositions(stateDir: string): void {
 
 /**
  * Get the current scrollback history size for a tmux pane.
- * Returns null when the pane is dead, does not exist, or tmux is unavailable.
+ * Returns null when the pane is dead, does not exist, the ID is not a pane ID,
+ * or tmux is unavailable.
  */
 export function getPaneHistorySize(paneId: string): number | null {
+  if (!isValidPaneId(paneId)) {
+    return null;
+  }
   try {
     const raw = tmuxExec(
       ['display-message', '-t', paneId, '-p', '#{pane_dead} #{history_size}'],
@@ -83,7 +93,7 @@ export function getPaneHistorySize(paneId: string): number | null {
 }
 
 /**
- * Capture the last `lines` lines of pane content.
+ * Capture the pane content, including `lines` lines of scrollback above the screen.
  */
 function capturePaneLines(paneId: string, lines: number): string {
   try {
@@ -91,10 +101,26 @@ function capturePaneLines(paneId: string, lines: number): string {
     return tmuxExec(
       ['capture-pane', '-t', paneId, '-p', '-S', `-${safeLines}`],
       { stripTmux: true, timeout: 5000 },
-    );
+    ) ?? '';
   } catch {
     return '';
   }
+}
+
+/**
+ * Keep the newest `count` non-blank lines of captured pane content.
+ * Each returned line ends with a newline. Blank rows that tmux pads below the
+ * cursor are dropped, and the result never exceeds `count` lines.
+ */
+function newestLines(captured: string, count: number): string {
+  const keep = Math.max(1, Math.floor(count));
+  const lines = captured.split('\n').filter((line) => line.trim() !== '');
+  return lines.slice(-keep).map((line) => `${line}\n`).join('');
+}
+
+/** Short numeric fingerprint of pane text, so the state file keeps one numeric shape. */
+function fingerprint(text: string): number {
+  return parseInt(createHash('sha256').update(text).digest('hex').slice(0, 12), 16);
 }
 
 /**
@@ -102,12 +128,14 @@ function capturePaneLines(paneId: string, lines: number): string {
  *
  * Returns an empty string when:
  * - The pane no longer exists (terminated / superseded session)
- * - No new lines have been written since the last scan (stale)
+ * - No new lines have been written since the last scan (stale): history_size
+ *   did not grow and the visible tail did not change
  * - The pane ID format is invalid
  *
  * On the very first scan for a pane, returns the recent tail (up to
  * `maxLines`) so the first stop-event notification always carries context.
- * Subsequent scans return only the delta, preventing stale re-alerts.
+ * When history_size grew, returns the appended lines. When it did not grow but
+ * the visible tail changed, returns the newest `maxLines` lines of that tail.
  *
  * @param paneId   tmux pane ID (e.g. "%3")
  * @param stateDir directory for persisting per-pane positions
@@ -130,23 +158,35 @@ export function getNewPaneTail(
 
   const state = readPaneTailState(stateDir);
   const lastSize = state[paneId] ?? -1;
+  const lastFingerprint = state[paneId + TAIL_KEY_SUFFIX];
 
-  // Update stored position before capturing so that a capture error does not
+  const captured = capturePaneLines(paneId, maxLines);
+  const tail = newestLines(captured, maxLines);
+  const tailFingerprint = fingerprint(tail);
+
+  // Update stored positions before returning so that a later capture error does not
   // cause the same lines to be re-emitted on the next call.
   state[paneId] = currentSize;
+  state[paneId + TAIL_KEY_SUFFIX] = tailFingerprint;
   writePaneTailState(stateDir, state);
 
   if (lastSize < 0) {
     // First scan for this pane — emit a bounded recent tail for initial context.
-    return capturePaneLines(paneId, maxLines);
+    return tail;
   }
 
   const newLines = currentSize - lastSize;
-  if (newLines <= 0) {
-    // No new output since last scan — stale, suppress.
-    return '';
+  if (newLines > 0) {
+    // Emit only the delta, capped at maxLines to bound payload size.
+    return newestLines(captured, Math.min(newLines, maxLines));
   }
 
-  // Emit only the delta, capped at maxLines to bound payload size.
-  return capturePaneLines(paneId, Math.min(newLines, maxLines));
+  // history_size did not grow, yet output can still reach the screen: the
+  // scrollback sits at history-limit, or clear-history lowered it.
+  if (lastFingerprint !== undefined && lastFingerprint !== tailFingerprint) {
+    return tail;
+  }
+
+  // No new output since last scan — stale, suppress.
+  return '';
 }
