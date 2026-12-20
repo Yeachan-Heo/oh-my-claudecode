@@ -35,11 +35,15 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-/** Tracker state of a session with the given agents: { agent_id: status }. */
+/**
+ * Tracker state of a session with the given agents: { agent_id: status }. started_at is set because the tracker merges a
+ * pending write with the disk state by the agents' timestamps, and an agent without one would keep the disk copy.
+ */
 function trackerState(sessionId, agents) {
   const dir = join(stateDir, 'sessions', sessionId);
   mkdirSync(dir, { recursive: true });
-  const list = Object.entries(agents).map(([agent_id, status]) => ({ agent_id, agent_type: 'executor', status }));
+  const started_at = new Date().toISOString();
+  const list = Object.entries(agents).map(([agent_id, status]) => ({ agent_id, agent_type: 'executor', status, started_at }));
   writeFileSync(join(dir, 'subagent-tracking-state.json'), JSON.stringify({ agents: list }));
 }
 
