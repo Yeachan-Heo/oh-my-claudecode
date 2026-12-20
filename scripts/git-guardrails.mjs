@@ -340,7 +340,7 @@ function shellCommands(source) {
 
   flushCommand();
   for (const nestedSource of nestedSources) {
-    commands.push(...shellCommands(nestedSource));
+    appendAll(commands, shellCommands(nestedSource));
   }
   return commands;
 }
@@ -730,7 +730,7 @@ function shellCommand(tokens) {
   if (SHELL_NAMES.has(command.executable)) {
     const spec = SHELL_OPTIONS.get(command.executable) ?? POSIX_SHELL_OPTIONS;
     const readings = spec.readings.map((nextValue) => readShellOptions(command, tokens, spec, nextValue));
-    for (const reading of readings) texts.push(...reading.texts);
+    for (const reading of readings) appendAll(texts, reading.texts);
     // Under xargs a shell with no script in any reading runs the input: its script, or the files it names (xargs sh, xargs bash -x, xargs bash file).
     if (command.xargs && !readings.some((reading) => reading.scripted)) texts.push(INPUT_TEXT);
   }
@@ -954,6 +954,10 @@ function destructiveLabel(tokens) {
   return null;
 }
 
+function appendAll(target, source) {
+  for (const item of source) target.push(item);
+}
+
 // The splitter above stays the first detector. The shared parser (scripts/lib/shell-parse.mjs) is the second one and
 // feeds the same destructiveLabel check. A command the splitter misses (a redirection glued to a word, a redirection
 // before the command word, an ANSI-C word, a substitution after an apostrophe in an unquoted here-document body, a
@@ -974,7 +978,7 @@ function destructiveCommandLabel(command, cwd) {
   for (let index = 0; index < commands.length; index += 1) {
     const tokens = commands[index];
     const nestedCommand = shellCommand(tokens);
-    if (nestedCommand !== null) commands.push(...shellCommands(nestedCommand));
+    if (nestedCommand !== null) appendAll(commands, shellCommands(nestedCommand));
     const label = destructiveLabel(tokens);
     if (label) {
       return index < topLevel
@@ -1050,7 +1054,7 @@ function parsedSubcommands(source, tokens, heredocs = []) {
         // A backtick text is a command text of its own, with the here-documents read inside it.
         const backtick = part.kind === 'backtick';
         const text = backtick ? part.text.replace(/\\([`\\$])/g, '$1') : source;
-        pending.push(...parsedSubcommands(text, part.tokens, backtick ? part.heredocs : []));
+        appendAll(pending, parsedSubcommands(text, part.tokens, backtick ? part.heredocs : []));
       }
       if (part.parts) nested(part.parts);
     }
@@ -1072,19 +1076,19 @@ function parsedSubcommands(source, tokens, heredocs = []) {
       target = token.value !== '<<' && token.value !== '<<-';
     } else if (token.type === 'op') {
       if (current.length) subs.push(current);
-      subs.push(...pending);
+      appendAll(subs, pending);
       current = [];
       pending = [];
       target = false;
     }
   }
   if (current.length) subs.push(current);
-  subs.push(...pending);
+  appendAll(subs, pending);
   pending = [];
   for (const doc of heredocs) {
     if (!doc.quoted && doc.parts) nested(doc.parts);
   }
-  subs.push(...pending);
+  appendAll(subs, pending);
   return subs;
 }
 

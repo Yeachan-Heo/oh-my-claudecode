@@ -412,6 +412,8 @@ describe('git-guardrails hook', () => {
     ['xargs -n1 sh', 'command from input to inspect'],
     ['xargs bash -x', 'command from input to inspect'],
     ['xargs bash -o pipefail', 'command from input to inspect'],
+    ["xargs bash -- -c 'git push -f'", 'command from input to inspect'],
+    ["xargs bash - -c 'git push -f'", 'command from input to inspect'],
     ['xargs -- sh', 'command from input to inspect'],
     ['xargs env bash', 'command from input to inspect'],
     ['xargs zsh', 'command from input to inspect'],
@@ -736,6 +738,9 @@ describe('git-guardrails hook', () => {
     // The options after -c end with --, or are read as options: the script after them is echo ok.
     "bash -c -- 'echo ok'",
     "bash -c -e 'echo ok'",
+    // A separator before any -c ends the options: the next word is a script file named -c, and the git text is its positional parameter.
+    "bash -- -c 'git push -f'",
+    "bash - -c 'git push -f'",
     // After -- the next word is the script even when it is an option word: the -c after it is a positional parameter, not a script.
     "bash -c -- --login -c 'git push -f'",
     // A bare - ends the options too: the script is the function definition, and the -c after it is a positional parameter.
@@ -911,6 +916,13 @@ describe('git-guardrails hook', () => {
 
   it('allows a long tail of -c options without recursing', async () => {
     const command = `bash ${'-c '.repeat(3000)}'echo ok'`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe('');
+  });
+
+  it('allows a long tail of -c clusters without exceeding the argument limit', async () => {
+    const command = `bash ${Array(500).fill(`-${'c'.repeat(255)}`).join(' ')} 'echo ok'`;
     const result = await runHook(command, enabled);
     expect(result.code).toBe(0);
     expect(result.stderr).toBe('');
