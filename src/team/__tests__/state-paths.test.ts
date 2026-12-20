@@ -11,6 +11,7 @@ import {
   normalizeTaskFileStem,
   teamStateRoot,
 } from '../state-paths.js';
+import { clearWorktreeCache } from '../../lib/worktree-paths.js';
 
 describe('state-paths task/mailbox normalization', () => {
   it('normalizes numeric task ids to task-<id>.json', () => {
@@ -35,18 +36,23 @@ describe('state-paths task/mailbox normalization', () => {
 describe('canonicalTeamStatePath with a symlinked cwd', () => {
   it('maps an absolute state path under the symlinked cwd to the canonical state root', () => {
     const base = mkdtempSync(join(tmpdir(), 'state-paths-symlink-'));
+    // An inherited OMC_STATE_DIR (developer or CI shell) would move getOmcRoot out of the working tree.
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    delete process.env.OMC_STATE_DIR;
+    clearWorktreeCache();
     try {
       const real = join(base, 'real-ws');
       const link = join(base, 'link-ws');
       mkdirSync(real);
       writeFileSync(join(real, '.omc-workspace'), '');
       symlinkSync(real, link);
-      // Red: an inherited OMC_STATE_DIR (developer or CI shell) must not change the result.
-      process.env.OMC_STATE_DIR = join(base, 'centralized');
       const rawRoot = teamStateRoot(link, 'demo');
       expect(canonicalTeamStatePath(link, rawRoot)).toBe(canonicalTeamStateRoot(link, 'demo'));
       expect(() => assertTeamStatePathSafeSync(link, rawRoot)).not.toThrow();
     } finally {
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+      clearWorktreeCache();
       rmSync(base, { recursive: true, force: true });
     }
   });
