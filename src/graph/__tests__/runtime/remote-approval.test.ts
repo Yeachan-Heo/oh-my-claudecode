@@ -259,6 +259,41 @@ describe("writeApprovalDecision fail-closed", () => {
   });
 });
 
+describe("approval decisions: the first decision stands, and approved and denied are logged alike", () => {
+  const approvalLog = (runsRoot: string): Array<Record<string, unknown>> => {
+    const path = join(runsRoot, "run-1", "approvals", "answers.log");
+    return existsSync(path)
+      ? readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>)
+      : [];
+  };
+
+  it("refuses a second decision, keeps the first, and logs both", () => {
+    const runsRoot = makeRunsRoot();
+    mkdirSync(join(runsRoot, "run-1"), { recursive: true });
+    writeApprovalDecision(runsRoot, "run-1", "act-1", "approved", "alice");
+    expect(() => writeApprovalDecision(runsRoot, "run-1", "act-1", "denied", "bob")).toThrow(/already decided/);
+    const kept = JSON.parse(readFileSync(join(runsRoot, "run-1", "approvals", "decisions", "act-1.json"), "utf8")) as { decision: string };
+    expect(kept.decision).toBe("approved");
+    expect(approvalLog(runsRoot)).toEqual([
+      expect.objectContaining({ event: "recorded", activation_id: "act-1", decision: "approved" }),
+      expect.objectContaining({ event: "refused", activation_id: "act-1", decision: "denied", reason: "already decided" }),
+    ]);
+  });
+
+  it("logs a denied decision that the gate returns, as it logs an approved one", async () => {
+    const runsRoot = makeRunsRoot();
+    const gate = createRemoteApprovalGate({
+      runsRoot,
+      runId: "run-1",
+      sleep: decisionAfter(runsRoot, { decision: "denied", decided_at: "2026-01-01T00:00:00Z" }, 1),
+    });
+    expect(await gate.prompt(REQUEST)).toBe("denied");
+    expect(approvalLog(runsRoot)).toEqual([
+      expect.objectContaining({ event: "accepted", activation_id: "act-1", decision: "denied" }),
+    ]);
+  });
+});
+
 describe("createRemoteApprovalGate abort", () => {
   it("resolves denied when the signal is already aborted", async () => {
     const runsRoot = makeRunsRoot();
