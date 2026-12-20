@@ -50,16 +50,18 @@ export function syncInstructionDecisions(root: string, target: string): Instruct
   const stored = readInstructionsDecisions(root);
   if (!hasOrigin(root)) return stored;
 
+  // Closed PRs first, then the branch review: a closed PR's marker is permanent, so a line a person put back on the
+  // branch must win over it. Reversing the order would decline that rule again on every sync.
   let declined = stored.declined;
-  if (fetchInstructionBranch(root)) {
-    const branchRef = `origin/${INSTRUCTIONS_BRANCH}`;
-    const tipIds = instructionBlockIds(showFile(root, branchRef, target) ?? '');
-    const botCommit = lastBotCommit(root, branchRef);
-    const botIds = botCommit ? instructionBlockIds(showFile(root, botCommit, target) ?? '') : [];
-    declined = updateDeclinedFromReview(declined, botIds, tipIds);
-  }
   for (const number of listPrNumbers(root, 'closed')) {
     declined = addDeclined(declined, declinedIdsFromComments(listPrComments(root, number), trustedBotLogin()));
+  }
+  if (fetchInstructionBranch(root)) {
+    const branchRef = `origin/${INSTRUCTIONS_BRANCH}`;
+    const tipIds = instructionBlockIds(showFile(root, branchRef, target)?.toString('utf8') ?? '');
+    const botCommit = lastBotCommit(root, branchRef);
+    const botIds = botCommit ? instructionBlockIds(showFile(root, botCommit, target)?.toString('utf8') ?? '') : [];
+    declined = updateDeclinedFromReview(declined, botIds, tipIds);
   }
 
   const next: InstructionsDecisions = { declined };

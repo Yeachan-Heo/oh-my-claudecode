@@ -1,11 +1,13 @@
 /**
- * Reviewer decisions: the rule ids a person declined in the PR. Kept in .omc/instructions-decisions.json
- * on this machine; plan and propose never offer a declined rule again.
+ * Reviewer decisions: the rule ids a person declined in the PR. Kept in instructions-decisions.json in the omc
+ * state of the repository on this machine (.omc/, or OMC_STATE_DIR when it is set), so they outlive a worktree.
+ * plan and propose never offer a declined rule again.
  */
 
 import { existsSync, mkdirSync, readFileSync } from 'fs';
-import { join } from 'path';
+import { dirname } from 'path';
 import { atomicWriteJsonSync } from '../atomic-write.js';
+import { resolveOmcPath } from '../worktree-paths.js';
 import { InstructionsError } from './file.js';
 
 export interface InstructionsDecisions {
@@ -13,7 +15,7 @@ export interface InstructionsDecisions {
 }
 
 export function decisionsPath(root: string): string {
-  return join(root, '.omc', 'instructions-decisions.json');
+  return resolveOmcPath('instructions-decisions.json', root);
 }
 
 function sortedUnique(ids: readonly string[]): string[] {
@@ -37,8 +39,9 @@ export function readInstructionsDecisions(root: string): InstructionsDecisions {
 }
 
 export function writeInstructionsDecisions(root: string, decisions: InstructionsDecisions): void {
-  mkdirSync(join(root, '.omc'), { recursive: true });
-  atomicWriteJsonSync(decisionsPath(root), { version: 1, declined: sortedUnique(decisions.declined) });
+  const path = decisionsPath(root);
+  mkdirSync(dirname(path), { recursive: true });
+  atomicWriteJsonSync(path, { version: 1, declined: sortedUnique(decisions.declined) });
 }
 
 /**

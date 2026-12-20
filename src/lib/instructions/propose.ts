@@ -2,7 +2,7 @@
  * Push the rules to the instruction branch and open or refresh its PR.
  *
  * The branch is written only by this module, as the bot identity. It never force-pushes. When a person
- * committed to it, the branch is left as it is and the PR gets one comment.
+ * committed to it, the branch is left as it is; an open PR of the branch gets one comment.
  */
 
 import { mkdtempSync, rmSync, writeFileSync } from 'fs';
@@ -35,13 +35,14 @@ const HANDS_OFF_NOTE = `Edited by a person, so omc instructions will not rewrite
 const PR_TITLE = 'chore(instructions): sync rules from project memory';
 const COMMIT_SUBJECT = 'chore(instructions): sync rules from project memory';
 
-function prBody(ids: string[]): string {
-  return [
+/** The PR body. The marker lists only the ids this PR adds to the base, so closing the PR declines just those rules. */
+function prBody(addedIds: string[]): string {
+  const lines = [
     'Rules from the project memory of the machine that ran `omc instructions propose`.',
     'Delete a rule line to decline that rule. Closing this PR declines the rules it added.',
-    '',
-    `<!-- omc-instructions:rules ${ids.join(',')} -->`,
-  ].join('\n');
+  ];
+  if (addedIds.length > 0) lines.push('', `<!-- omc-instructions:rules ${addedIds.join(',')} -->`);
+  return lines.join('\n');
 }
 
 /** Whether a person (not the bot) committed to the branch since the base. Merge commits are not a person's. */
@@ -50,11 +51,22 @@ function personCommitted(root: string, baseRef: string, branchRef: string): bool
   return emails.split('\n').some((email) => email.trim() !== '' && email.trim() !== BOT_EMAIL);
 }
 
-function noteHandsOff(root: string): void {
+/**
+ * The branch has a person's commit. With an open PR, the PR gets one comment. Without one, the branch is finished
+ * (closed or merged, possibly squashed), so the message names the one remedy that omc does not take by itself.
+ */
+function handsOff(root: string): ProposeResult {
   const [number] = listPrNumbers(root, 'open');
-  if (number === undefined) return;
-  if (listPrComments(root, number).some((comment) => comment.body.includes(HANDS_OFF_MARKER))) return;
-  commentOnPr(root, number, HANDS_OFF_NOTE);
+  if (number === undefined) {
+    return {
+      status: 'hands-off',
+      message: `${INSTRUCTIONS_BRANCH} has a commit by someone else and no open PR; left it as it is. Delete ${INSTRUCTIONS_BRANCH} on origin to let omc start again.`,
+    };
+  }
+  if (!listPrComments(root, number).some((comment) => comment.body.includes(HANDS_OFF_MARKER))) {
+    commentOnPr(root, number, HANDS_OFF_NOTE);
+  }
+  return { status: 'hands-off', message: `${INSTRUCTIONS_BRANCH} has a commit by someone else; left it as it is.` };
 }
 
 /**
@@ -93,27 +105,31 @@ export function proposeInstructions(root: string, target: string, rules: Instruc
   const baseRef = `origin/${base}`;
   fetchBranch(root, base);
   const baseSha = runGit(root, ['rev-parse', baseRef]).stdout.trim();
-  const baseContent = showFile(root, baseRef, target) ?? '';
+  const baseContent = checkInstructionBytes(showFile(root, baseRef, target) ?? Buffer.alloc(0));
 
   const branchExists = fetchInstructionBranch(root);
   const branchRef = `origin/${INSTRUCTIONS_BRANCH}`;
-  if (branchExists && personCommitted(root, baseRef, branchRef)) {
-    noteHandsOff(root);
-    return { status: 'hands-off', message: `${INSTRUCTIONS_BRANCH} has a commit by someone else; left it as it is.` };
-  }
+  if (branchExists && personCommitted(root, baseRef, branchRef)) return handsOff(root);
 
   const merged = branchExists && isAncestor(root, branchRef, baseRef);
   const startRef = branchExists && !merged ? branchRef : baseRef;
   const plan = planInstructionFile(baseContent, rules);
   checkInstructionBytes(Buffer.from(plan.after));
-  if (plan.after === (showFile(root, startRef, target) ?? '')) {
+  if (plan.after === (showFile(root, startRef, target)?.toString('utf8') ?? '')) {
+    return { status: 'unchanged', message: `Nothing to change in ${target}.` };
+  }
+
+  // Without an open PR, a branch that would end up with the base text has nothing to propose: a PR for it would
+  // hold an empty diff (an old, closed proposal that the rules no longer produce).
+  const open = listPrNumbers(root, 'open');
+  if (open.length === 0 && plan.after === baseContent) {
     return { status: 'unchanged', message: `Nothing to change in ${target}.` };
   }
 
   const sha = commitAndPush(root, startRef, target, plan.after, baseSha);
 
-  const body = prBody(instructionBlockIds(plan.after));
-  const open = listPrNumbers(root, 'open');
+  const baseIds = new Set(instructionBlockIds(baseContent));
+  const body = prBody(instructionBlockIds(plan.after).filter((id) => !baseIds.has(id)));
   if (open.length === 0) {
     createPr(root, base, PR_TITLE, body);
     return { status: 'pushed', message: `Pushed ${INSTRUCTIONS_BRANCH} (${sha}) and opened a PR.` };

@@ -62,9 +62,18 @@ export function fetchInstructionBranch(root: string): boolean {
   return true;
 }
 
-/** The content of `path` at `rev`, or null when the path does not exist there. */
-export function showFile(root: string, rev: string, path: string): string | null {
-  const result = runGit(root, ['cat-file', '-p', `${rev}:${path}`], { allowFailure: true });
+/**
+ * The bytes of `path` at `rev`, or null when the path does not exist there. Bytes, not text: a file that is not
+ * UTF-8 must reach the caller as it is, so it can be refused instead of being rewritten with replacement characters.
+ */
+export function showFile(root: string, rev: string, path: string): Buffer | null {
+  const result = spawnSync('git', ['cat-file', '-p', `${rev}:${path}`], {
+    cwd: root,
+    env: process.env,
+    windowsHide: true,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (result.error) throw new InstructionsError(1, `git could not run: ${result.error.message}`);
   return result.status === 0 ? result.stdout : null;
 }
 

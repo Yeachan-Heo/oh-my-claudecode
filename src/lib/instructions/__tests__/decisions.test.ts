@@ -66,7 +66,7 @@ describe('omc instructions decisions from the PR', () => {
 
   it('declines only the marker ids that a trusted login wrote on a closed PR', async () => {
     await writeMemory(sandbox.root, [directiveFixture(RULE_TESTS, 'dir-aaaaaaaa'), directiveFixture(RULE_PNPM, 'dir-1a2b3c4d')]);
-    sandbox.setGh('closed.json', '[{"number":7}]');
+    sandbox.setGh('closed.json', '[{"number":7,"isCrossRepository":false}]');
     sandbox.setGh(
       'view-7.json',
       JSON.stringify({
@@ -94,7 +94,7 @@ describe('omc instructions decisions from the PR', () => {
   it('accepts a rule again when its line is back on the branch, even though a closed PR declined it', async () => {
     await writeMemory(sandbox.root, [directiveFixture(RULE_TESTS, 'dir-aaaaaaaa')]);
     expect(await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
-    sandbox.setGh('closed.json', '[{"number":7}]');
+    sandbox.setGh('closed.json', '[{"number":7,"isCrossRepository":false}]');
     sandbox.setGh(
       'view-7.json',
       JSON.stringify({ comments: [{ author: { login: 'github-actions' }, body: '<!-- omc-instructions:declined dir-aaaaaaaa -->' }] }),
@@ -111,7 +111,7 @@ describe('omc instructions decisions from the PR', () => {
     const stateDir = join(sandbox.base, 'central-state');
     process.env.OMC_STATE_DIR = stateDir;
     await writeMemory(sandbox.root, [directiveFixture(RULE_PNPM, 'dir-1a2b3c4d')]);
-    sandbox.setGh('closed.json', '[{"number":7}]');
+    sandbox.setGh('closed.json', '[{"number":7,"isCrossRepository":false}]');
     sandbox.setGh(
       'view-7.json',
       JSON.stringify({ comments: [{ author: { login: 'github-actions' }, body: '<!-- omc-instructions:declined dir-1a2b3c4d -->' }] }),

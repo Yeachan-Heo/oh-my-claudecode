@@ -84,7 +84,7 @@ describe('omc instructions propose', () => {
     await seedMemory(sandbox);
     await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger());
     humanCommit(sandbox, (text) => text.split('\n').filter((line) => !line.includes('Use pnpm')).join('\n'), 'Drop a rule');
-    sandbox.setGh('open.json', '[{"number":1}]');
+    sandbox.setGh('open.json', '[{"number":1,"isCrossRepository":false}]');
     const tipAfterPerson = git(sandbox.origin, ['rev-parse', INSTRUCTIONS_BRANCH]);
     const logger = captureLogger();
 
@@ -132,7 +132,7 @@ describe('omc instructions propose', () => {
     await seedMemory(sandbox);
     expect(await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
     const tip = git(sandbox.origin, ['rev-parse', INSTRUCTIONS_BRANCH]);
-    sandbox.setGh('closed.json', '[{"number":1}]');
+    sandbox.setGh('closed.json', '[{"number":1,"isCrossRepository":false}]');
     await writeMemory(sandbox.root, []);
     const logger = captureLogger();
 
@@ -148,7 +148,7 @@ describe('omc instructions propose', () => {
     await seedMemory(sandbox);
     expect(await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
     humanCommit(sandbox, (text) => text.split('\n').filter((line) => !line.includes('Use pnpm')).join('\n'), 'Drop a rule');
-    sandbox.setGh('closed.json', '[{"number":1}]');
+    sandbox.setGh('closed.json', '[{"number":1,"isCrossRepository":false}]');
     const logger = captureLogger();
 
     const code = await instructionsProposeCommand({ cwd: sandbox.root }, logger);

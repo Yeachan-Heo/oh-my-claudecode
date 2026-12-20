@@ -1,6 +1,7 @@
 /**
  * `omc mcp servers`, `omc mcp tools` and `omc mcp call` - list the MCP servers of
- * the Claude config and the project .mcp.json, and call their tools from the shell.
+ * the Claude config (user scope) and the project .mcp.json (project scope), and call their tools from the shell.
+ * Servers that Claude Code stores with local scope are not read.
  *
  * The client is the MCP TypeScript SDK. OMC keeps no OAuth tokens here: a server
  * that answers 401 is reported with the Claude Code command that logs in.
@@ -19,6 +20,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { getClaudeMcpConfigPath } from '../../installer/mcp-registry.js';
+import { isRemoteMcpDisabled } from '../../lib/security-config.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
 
 /** A usage error: printed as is, the command exits 2 and connects to nothing. */
@@ -133,6 +135,10 @@ function createTransport(name: string, entry: ServerEntry): Transport {
       env: { ...getDefaultEnvironment(), ...env },
     });
   }
+  // The same switch that stops `omc mcp add`: a remote url is a connection out, so it is refused before any dial.
+  if (isRemoteMcpDisabled()) {
+    throw new McpUsageError(`Server ${name} is a remote url, and remote MCP servers are disabled (disableRemoteMcp); nothing was connected.`);
+  }
   const address = expand(target.url);
   let url: URL;
   try {
@@ -163,7 +169,9 @@ function resolveTarget(name: string, options: McpTargetOptions): ServerTarget {
   if (adHoc) return adHoc;
   const configured = configuredServers(process.cwd()).get(name);
   if (!configured) {
-    throw new McpUsageError(`No MCP server named ${name} in the Claude config or .mcp.json; run omc mcp servers, or pass --stdio or --url`);
+    throw new McpUsageError(
+      `No MCP server named ${name} in the Claude config (user scope) or .mcp.json (project scope). Servers that claude mcp add stored with local scope are not read. Run omc mcp servers, or pass --stdio or --url`,
+    );
   }
   if (configured.source === 'project' && !options.allowProjectServers) {
     throw new McpUsageError(`Server ${name} is defined in the project .mcp.json; pass --allow-project-servers to run it`);

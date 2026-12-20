@@ -38,15 +38,20 @@ function parseJson(text: string): unknown {
   }
 }
 
-/** Numbers of the instruction branch's PRs in `state`. */
+/**
+ * Numbers of the instruction branch's PRs in `state`, from this repository only. `--head` matches the branch name
+ * in every fork too, so a fork PR with the same branch name is left out.
+ */
 export function listPrNumbers(root: string, state: 'open' | 'closed'): number[] {
-  const parsed = parseJson(runGh(root, ['pr', 'list', '--head', INSTRUCTIONS_BRANCH, '--state', state, '--json', 'number']));
+  const parsed = parseJson(
+    runGh(root, ['pr', 'list', '--head', INSTRUCTIONS_BRANCH, '--state', state, '--json', 'number,isCrossRepository']),
+  );
   if (!Array.isArray(parsed)) throw new InstructionsError(1, 'gh pr list returned an unexpected shape');
-  return parsed.map((item: { number?: unknown }) => {
-    if (typeof item.number !== 'number' || !Number.isInteger(item.number)) {
+  return parsed.flatMap((item: { number?: unknown; isCrossRepository?: unknown }) => {
+    if (typeof item.number !== 'number' || !Number.isInteger(item.number) || typeof item.isCrossRepository !== 'boolean') {
       throw new InstructionsError(1, 'gh pr list returned an unexpected shape');
     }
-    return item.number;
+    return item.isCrossRepository ? [] : [item.number];
   });
 }
 
