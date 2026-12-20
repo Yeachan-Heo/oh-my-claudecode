@@ -3,6 +3,7 @@ import { homedir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { isDeepStrictEqual } from 'util';
 
+import { isExtManagerEnabled } from '../mcp/ext-manager.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import {
   getGlobalOmcConfigPath,
@@ -407,6 +408,8 @@ function bootstrapRegistryFromClaude(settings: Record<string, unknown>, registry
  * written to them.
  */
 function hostRegistry(registry: UnifiedMcpRegistry): UnifiedMcpRegistry {
+  // Without OMC_EXT_MANAGER=1 nothing can enable a dormant server, so every entry goes to the host configs, as before.
+  if (!isExtManagerEnabled(process.env)) return registry;
   return Object.fromEntries(Object.entries(registry).filter(([, entry]) => entry.dormant !== true));
 }
 

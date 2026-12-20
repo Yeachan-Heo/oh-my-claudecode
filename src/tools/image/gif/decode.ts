@@ -1,7 +1,7 @@
 /**
  * GIF decoder for gif_frames. It reads GIF87a and GIF89a. Each frame is drawn on a canvas that starts clear: a frame's
  * sub-rectangle is placed at its offset, a pixel with the transparent index keeps what was drawn before, and interlaced
- * rows are put back in order. The disposal method is not applied: every frame is drawn over the one before it.
+ * rows are put back in order. Disposal method 2 clears the frame's area and 3 restores the canvas from before the frame; 0 and 1 leave the canvas as it is.
  */
 
 import { GIF_MAX_FRAMES, checkSide } from './limits.js';
@@ -151,6 +151,23 @@ function interlaceOrder(height: number): number[] {
   return order;
 }
 
+interface FrameArea {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/** Sets the pixels of an area of the canvas to transparent black. */
+function clearArea(canvas: Uint8Array, width: number, area: FrameArea): void {
+  const height = canvas.length / 4 / width;
+  for (let y = area.top; y < Math.min(area.top + area.height, height); y++) {
+    for (let x = area.left; x < Math.min(area.left + area.width, width); x++) {
+      canvas.fill(0, (y * width + x) * 4, (y * width + x) * 4 + 4);
+    }
+  }
+}
+
 /**
  * Decodes every frame of a GIF to RGBA on the logical screen. The side and frame limits of the GIF tools are checked
  * while decoding, before the canvas and the frames are allocated from sizes the file gives.
@@ -173,6 +190,10 @@ export function decodeGif(bytes: Uint8Array): DecodedGif {
   const frames: DecodedGifFrame[] = [];
   let delayMs = 0;
   let transparent = -1;
+  let disposal = 0;
+  let previousDisposal = 0;
+  let previousArea: FrameArea = { left: 0, top: 0, width: 0, height: 0 };
+  let restoreTo: Uint8Array | null = null;
   for (;;) {
     const block = reader.byte();
     if (block === 0x3b) break;
@@ -182,6 +203,7 @@ export function decodeGif(bytes: Uint8Array): DecodedGif {
       if (label === 0xf9 && data.length >= 4) {
         delayMs = (data[1] | (data[2] << 8)) * 10;
         transparent = data[0] & 1 ? data[3] : -1;
+        disposal = (data[0] >> 2) & 7;
       }
       continue;
     }
@@ -200,6 +222,12 @@ export function decodeGif(bytes: Uint8Array): DecodedGif {
     if (!table) throw new Error('GIF frame has no colour table.');
     const minCodeSize = reader.byte();
     const indices = lzwDecode(reader.subBlocks(), minCodeSize, frameWidth * frameHeight);
+    // The previous frame's disposal comes first: 2 clears its area, 3 restores the canvas from before it.
+    if (previousDisposal === 2) clearArea(canvas, width, previousArea);
+    if (previousDisposal === 3 && restoreTo !== null) canvas.set(restoreTo);
+    restoreTo = disposal === 3 ? canvas.slice() : null;
+    previousDisposal = disposal;
+    previousArea = { left, top, width: frameWidth, height: frameHeight };
     const rowOrder = framePacked & 0x40 ? interlaceOrder(frameHeight) : null;
     for (let row = 0; row < frameHeight; row++) {
       const y = top + (rowOrder ? rowOrder[row] : row);
@@ -216,6 +244,7 @@ export function decodeGif(bytes: Uint8Array): DecodedGif {
     frames.push({ image: { width, height, data: canvas.slice() }, delayMs });
     delayMs = 0;
     transparent = -1;
+    disposal = 0;
   }
   return { width, height, frames };
 }

@@ -378,7 +378,7 @@ Fires when Claude finishes a response.
 |--------|------|---------|
 | `context-guard-stop.mjs` | Blocks Stop to suggest `/compact` at `OMC_CONTEXT_GUARD_THRESHOLD` (default 75%) | 5s |
 | `workflow-drift-guard.mjs` | Blocks narrow structured-question and fake-completion drift, and with `OMC_PLAN_TURN_GUARD=1` a plan-mode turn that ends with neither AskUserQuestion nor ExitPlanMode | 3s |
-| `text-toolcall-guard.mjs` | Opt-in (`OMC_TEXT_TOOLCALL_GUARD=1`): blocks a tool call written as text in the final answer (`<tool_call>`, `<function_calls>`, `<invoke name=`, `[TOOL_CALLS]`, a bare call object line), outside code | 3s |
+| `text-toolcall-guard.mjs` | Opt-in (`OMC_TEXT_TOOLCALL_GUARD=1`): blocks a tool call written as text in the final answer (`<tool_call>`, `<function_calls>`, `<invoke name=`, `[TOOL_CALLS]`, a bare call object line), outside code. A Stop that continues another Stop hook (`stop_hook_active` is true) is let through, so the guard checks the first Stop of a turn only | 3s |
 | `persistent-mode.mjs` | Maintains active mode state (ralph, team, etc.) | 20s |
 | `code-simplifier.mjs` | Auto-simplifies modified files (opt-in) | 10s |
 

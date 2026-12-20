@@ -131,6 +131,13 @@ export const generateImageTool: ToolDef = {
       if (gif) {
         const sheet = result.images[0];
         if (!sheet) throw new Error('The provider returned no sprite sheet.');
+        if (sheet.mimeType !== 'image/png') {
+          // The request was paid for, so the sheet is kept and its path is named in the error.
+          const kept = saveImage(sheet);
+          throw new Error(
+            `${config.provider} returned a ${sheet.mimeType} sprite sheet, not a PNG, so no GIF was made. The sheet is saved at ${kept}.`,
+          );
+        }
         const bytes = gifFromSpriteSheet(Buffer.from(sheet.data, 'base64'), gif.frame_count, gif.frame_duration_ms);
         const path = saveArtifact(bytes, 'gif');
         return ok(`Generated an animated GIF with ${config.provider} (${config.model}), ${gif.frame_count} frames:\n${path}${prose}`);

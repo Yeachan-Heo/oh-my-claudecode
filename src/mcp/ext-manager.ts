@@ -28,6 +28,7 @@ const TOOL_NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 interface ActiveServer {
   client: Client;
   tools: ToolDef[];
+  skipped: string[];
 }
 
 interface ExtConfig {
@@ -37,6 +38,8 @@ interface ExtConfig {
 }
 
 const active = new Map<string, ActiveServer>();
+/** Names whose server is starting: a second enable of the same name is refused until the first one ends. */
+const starting = new Set<string>();
 let config: ExtConfig = { onChange: () => undefined, log: () => undefined };
 
 export function isExtManagerEnabled(env: ExtEnv = process.env): boolean {
@@ -133,16 +136,18 @@ async function startServer(name: string, entry: UnifiedMcpRegistryEntry): Promis
     const listed = await client.listTools(undefined, { timeout: START_LIMIT_MS });
     const taken = new Set(getExtTools().map((tool) => tool.name));
     const tools: ToolDef[] = [];
+    const skipped: string[] = [];
     for (const remote of listed.tools) {
       const hostName = `ext__${name}__${remote.name}`;
       if (!TOOL_NAME_PATTERN.test(hostName) || taken.has(hostName)) {
         config.log(`${name}: tool ${remote.name} skipped: name ${hostName} is not usable`);
+        skipped.push(remote.name);
         continue;
       }
       taken.add(hostName);
       tools.push(proxiedTool(client, remote, hostName));
     }
-    return { client, tools };
+    return { client, tools, skipped };
   } catch (error) {
     await client.close();
     throw error;
@@ -190,18 +195,23 @@ const extEnableTool: ToolDef = {
     const entry = loadUnifiedMcpRegistry()[name];
     if (!entry || entry.dormant !== true) return errorResult(`no dormant server named ${name} in the MCP registry`);
     if (!entry.command) return errorResult(`${name} has no command: only stdio servers can be enabled`);
+    if (starting.has(name)) return errorResult(`${name} is already starting`);
     let server: ActiveServer;
+    starting.add(name);
     try {
       server = await startServer(name, entry);
     } catch (error) {
       return errorResult(`Error: ${name} did not start: ${errorMessage(error)}`);
+    } finally {
+      starting.delete(name);
     }
     active.set(name, server);
     config.onChange();
     const toolNames = server.tools.map((tool) => tool.name);
-    const text = toolNames.length > 0
+    const skippedNote = server.skipped.length > 0 ? `\nSkipped (name not usable): ${server.skipped.join(', ')}` : '';
+    const text = (toolNames.length > 0
       ? `Enabled ${name}: ${toolNames.join(', ')}`
-      : `Enabled ${name}: the server offers no usable tools`;
+      : `Enabled ${name}: the server offers no usable tools`) + skippedNote;
     return { content: [{ type: 'text', text }] };
   },
 };
@@ -223,6 +233,13 @@ const extDisableTool: ToolDef = {
     return { content: [{ type: 'text', text: `Disabled ${name}` }] };
   },
 };
+
+/** Closes every enabled extension server. The standalone server calls it on shutdown; the host is not told. */
+export async function closeAllExtServers(): Promise<void> {
+  const servers = [...active.values()];
+  active.clear();
+  await Promise.all(servers.map((server) => server.client.close().catch(() => undefined)));
+}
 
 /** The tools that manage the extension servers. Registered only when OMC_EXT_MANAGER=1. */
 export const extManagerTools: ToolDef[] = [extSearchTool, extEnableTool, extDisableTool];

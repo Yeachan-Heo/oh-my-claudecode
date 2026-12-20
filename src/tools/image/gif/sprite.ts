@@ -4,6 +4,7 @@
  */
 
 import { encodeGif } from './encode.js';
+import { checkSide } from './limits.js';
 import { decodePng } from './png.js';
 import { gridFor, splitSheet } from './rgba.js';
 
@@ -21,6 +22,7 @@ export function gifFromSpriteSheet(sheet: Uint8Array, frameCount: number, frameD
   const image = decodePng(sheet);
   if (image.width < cols || image.height < rows) throw new Error('The sprite sheet is smaller than its grid.');
   const cells = splitSheet(image, cols, rows);
+  checkSide(cells[0].width, cells[0].height);
   return encodeGif(
     cells.map((cell) => ({ image: cell, delayMs: frameDurationMs })),
     0,
