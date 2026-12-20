@@ -146,6 +146,16 @@ Why did this happen?`);
         .find((r) => r.type === 'cancel')).toBeDefined();
     });
 
+    it('should not detect keywords inside a multi-line closed system-reminder', () => {
+      const text = '<system-reminder>\nhook context\ncancelomc\n</system-reminder>\nreview the draft';
+      expect(detectKeywordsWithType(text).find((r) => r.type === 'cancel')).toBeUndefined();
+    });
+
+    it('should not detect keywords in an unclosed system-reminder (truncated context)', () => {
+      expect(detectKeywordsWithType('<system-reminder>\nhook context\ncancelomc')
+        .find((r) => r.type === 'cancel')).toBeUndefined();
+    });
+
     it('should keep diff context lines that start with one space inside the diff block', () => {
       const text = 'Review this change:\ndiff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,3 +1,4 @@\n const x = 1;\n+ralph: fix auth bug\n const y = 2;';
       expect(detectKeywordsWithType(text).find((r) => r.type === 'ralph')).toBeUndefined();
