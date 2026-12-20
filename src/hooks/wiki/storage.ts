@@ -287,7 +287,7 @@ export function writePageUnsafe(root: string, page: WikiPage): void {
 /** Delete a wiki page. MUST be called inside withWikiLock. */
 export function deletePageUnsafe(root: string, filename: string): boolean {
   // Case-insensitive: on Windows and macOS "LOG.md" opens log.md.
-  if (RESERVED_FILES.has(filename) || !filename.endsWith('.md')) return false;
+  if (RESERVED_FILES.has(filename.toLowerCase()) || !filename.endsWith('.md')) return false;
   const wikiDir = getWikiDir(root);
   const filePath = safeWikiPath(wikiDir, filename);
   if (!filePath) return false;
