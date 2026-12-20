@@ -362,7 +362,12 @@ function select(profile, env, { session = null, model = null, avoid = [], now = 
   if (role !== null) return pickByRole(profile, env, { session: name, model, skip, now, role });
   return transact(profile, env, now, (state, at) => {
     const pick = choose(profile, state, { session: name, model, now: at, avoid: skip });
-    if (pick.account === null) return { result: exhaustedOf(pick), rows: strictExhaustion(at, { session: name, model, pick }) };
+    if (pick.account === null) {
+      // The session was asked for, so it is kept by the prune of this write.
+      const asked = name === null ? undefined : own(state.sessions, name);
+      if (asked) touch(asked, at);
+      return { result: exhaustedOf(pick), rows: strictExhaustion(at, { session: name, model, pick }) };
+    }
     if (name === null) return { result: { ok: true, account: pick.account, reason: pick.reason }, rows: [] };
     const entry = ensureSession(state, name, at);
     const rows = [];
@@ -448,10 +453,11 @@ function refuse(profile, env, { session = null, account, reason, now = Date.now(
 function recordFallback(profile, env, { session = null, now = Date.now() } = {}) {
   const name = session === null ? null : checkName(session, 'session');
   checkNow(now);
-  transact(profile, env, now, (state, at) => ({
-    result: null,
-    rows: [journalRow(at, { session: name, reason: ACCOUNT_REASONS.FALLBACK_PROFILE, source: 'fallback' })],
-  }));
+  transact(profile, env, now, (state, at) => {
+    const asked = name === null ? undefined : own(state.sessions, name);
+    if (asked) touch(asked, at);
+    return { result: null, rows: [journalRow(at, { session: name, reason: ACCOUNT_REASONS.FALLBACK_PROFILE, source: 'fallback' })] };
+  });
 }
 
 // Body-pattern quota answers of an account since its last success (they lengthen the next quota bench).
@@ -597,6 +603,7 @@ function pin(profile, env, { session = null, account, strict = false, source = '
     const key = session === null ? 'globalPin' : 'pin';
     const previous = holder[key] ?? null;
     if (previous !== null && previous.account === account && previous.strict === strict) return { result: null, rows: [] };
+    if (session !== null) touch(holder, at);
     holder[key] = { account, strict };
     return { result: null, rows: [journalRow(at, { session, from: previous ? previous.account : null, to: account, reason: 'pin', source })] };
   });
