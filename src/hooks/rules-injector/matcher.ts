@@ -139,7 +139,12 @@ function matchExpandedGlob(pattern: string, filePath: string): boolean {
 /**
  * The first glob of `globs` that matches the file, as `glob: <pattern>`, or undefined when none does.
  */
-function matchingGlob(globs: string | string[], currentFilePath: string, projectRoot: string | null): string | undefined {
+function matchingGlob(
+  globs: string | string[],
+  currentFilePath: string,
+  projectRoot: string | null,
+  excludeOutsideRoot: boolean
+): string | undefined {
   const patterns = Array.isArray(globs) ? globs : [globs];
   if (patterns.length === 0) return undefined;
 
@@ -150,8 +155,9 @@ function matchingGlob(globs: string | string[], currentFilePath: string, project
   // Normalize path separators to forward slashes for matching
   const normalizedPath = relativePath.replace(/\\/g, '/');
 
-  // A file outside the project root is not matched by its globs: its relative path starts with `..` or is absolute.
-  if (projectRoot && (normalizedPath === '..' || normalizedPath.startsWith('../') || isAbsolute(relativePath))) return undefined;
+  // A project rule's globs do not match a file outside its project root (its relative path starts with `..` or is absolute).
+  // A user-level rule keeps the relative path it always had.
+  if (excludeOutsideRoot && projectRoot && (normalizedPath === '..' || normalizedPath.startsWith('../') || isAbsolute(relativePath))) return undefined;
 
   for (const pattern of patterns) {
     if (matchGlob(pattern, normalizedPath)) {
@@ -184,7 +190,7 @@ export function shouldApplyRule(
     return { applies: false };
   }
 
-  const reason = matchingGlob(globs, currentFilePath, projectRoot);
+  const reason = matchingGlob(globs, currentFilePath, projectRoot, true);
   return reason ? { applies: true, reason } : { applies: false };
 }
 
@@ -282,7 +288,7 @@ export function matchContentRules(rules: ContentRule[], input: ContentMatchInput
     if (!toolListMatches(metadata.tools, input.toolName)) continue;
     // Globs filter only a call that names a file: a call without one (Bash, final-text) is not filtered by them.
     const { globs } = metadata;
-    if (globs !== undefined && hasGlobPatterns(globs) && input.filePath && !matchingGlob(globs, input.filePath, rule.projectRoot)) continue;
+    if (globs !== undefined && hasGlobPatterns(globs) && input.filePath && !matchingGlob(globs, input.filePath, rule.projectRoot, !rule.userLevel)) continue;
 
     const budgetMs = Math.min(CONTENT_RULE_TIMEOUT_MS, CONTENT_CALL_TIMEOUT_MS - spentMs);
     if (budgetMs < 1) {

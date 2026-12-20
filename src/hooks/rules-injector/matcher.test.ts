@@ -123,7 +123,7 @@ describe('shouldApplyRule glob matching', () => {
 });
 
 function contentRule(metadata: RuleMetadata, relativePath = 'rules/x.md'): ContentRule {
-  return { path: `${ROOT}/.omc/${relativePath}`, relativePath, content: 'body', contentHash: relativePath, metadata, projectRoot: ROOT };
+  return { path: `${ROOT}/.omc/${relativePath}`, relativePath, content: 'body', contentHash: relativePath, metadata, projectRoot: ROOT, userLevel: false };
 }
 
 describe('content conditions in path matching', () => {
