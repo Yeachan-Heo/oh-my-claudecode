@@ -384,7 +384,14 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
 
   it('models logical cd resolution and physical cd -P', () => {
     expect(verdictOf(bash('cd alias/..; find . -name needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('cd -L alias/..; find . -name needle', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('cd -P alias/..; find . -name needle', { cwd: homeDir }))).toBe('allow');
+  });
+
+  it('rejects invalid cd options and keeps the incoming cwd', () => {
+    expect(verdictOf(bash(`cd --physical ${projectDir}; find . -name needle`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`cd --logical ${projectDir}; find . -name needle`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`cd -Q ${projectDir}; find . -name needle`, { cwd: homeDir }))).toBe('deny');
   });
 
   it('does not leak a cd out of asynchronous lists', () => {
@@ -405,6 +412,11 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('env -C / true; find . -name x', { cwd: projectDir }))).toBe('allow');
   });
 
+  it('keeps shell expansion separate from the env child cwd', () => {
+    expect(verdictOf(bash(`env -C ${projectDir} find ~+ -name needle`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`env -C ${projectDir} find ~+ -name needle`, { cwd: projectDir }))).toBe('allow');
+  });
+
   it('reads the command of a shell -c string, of a control word and of a loop body', () => {
     expect(verdictOf(bash("bash -c 'find / -name x'"))).toBe('deny');
     expect(verdictOf(bash("sh -lc 'grep -r foo ~'"))).toBe('deny');
@@ -423,9 +435,23 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('command -p rg needle /', { cwd: homeDir }))).toBe('deny');
   });
 
+  it('allows informational help and version modes before falling back to cwd', () => {
+    for (const command of ['rg --help', 'rg --version', 'rg -i --help', 'find --help', 'find --version', 'find -L --help', 'fd --help', 'ls --help']) {
+      expect(verdictOf(bash(command, { cwd: homeDir })), command).toBe('allow');
+    }
+    expect(verdictOf(bash('rg -e --help', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('find -name --help', { cwd: homeDir }))).toBe('deny');
+  });
+
   it('consumes find debug options before collecting starting paths', () => {
     expect(verdictOf(bash('find -D search / -name x'))).toBe('deny');
     expect(verdictOf(bash('find -D search src -name x'))).toBe('allow');
+  });
+
+  it('excludes find execution-command arguments from depth-limit detection', () => {
+    expect(verdictOf(bash(`find ${homeDir} -exec printf '%s' -maxdepth 1 {} +`))).toBe('deny');
+    expect(verdictOf(bash(`find ${homeDir} -exec printf '%s' -maxdepth 1 {} \\;`))).toBe('deny');
+    expect(verdictOf(bash(`find ${projectDir} -exec printf '%s' -maxdepth 1 {} +`))).toBe('allow');
   });
 
   it('reads recursive tree roots and ANSI-C quoted literal paths', () => {

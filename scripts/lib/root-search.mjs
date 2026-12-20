@@ -38,6 +38,11 @@ function joinPath(base, text) {
   return base.endsWith(sep) ? base + text : `${base}${sep}${text}`;
 }
 
+// The cwd child processes run in: env -C changes it, while the shell's own cwd stays the expansion context.
+function processCwd(ctx) {
+  return Object.hasOwn(ctx, 'childCwd') ? ctx.childCwd : ctx.cwd;
+}
+
 // Resolve a pathname component by component, following symbolic links before applying ".." (POSIX physical resolution).
 // Returns null when any component is missing or links loop.
 function physicalPath(path) {
@@ -145,7 +150,7 @@ function rootAt(path, ctx) {
 
 // The path field of Grep and Glob: the working directory when it is missing.
 function searchPath(path, ctx) {
-  if (typeof path !== 'string' || path.trim() === '') return ctx.cwd;
+  if (typeof path !== 'string' || path.trim() === '') return processCwd(ctx);
   return absolutePath(path, ctx, true);
 }
 
@@ -240,7 +245,7 @@ function bashWordText(word, ctx) {
 // The path a Bash word names. A word the shell expands is known only as $HOME or ${HOME}; any other expansion is unknown. A word
 // with an unquoted glob is judged by the directory its expansion starts in, so ~/* and /* are broad directories too. Relative
 // paths resolve against cwd (the hook working directory, or fd's --base-directory); tilde expansion still uses the shell's.
-function bashOperand(word, ctx, cwd = ctx.cwd) {
+function bashOperand(word, ctx, cwd = processCwd(ctx)) {
   const expanded = bashWordText(word, ctx);
   if (expanded === null) return null;
   const text = expanded.glob ? globPrefix(expanded.text) : expanded.text;
@@ -760,6 +765,12 @@ function isShallow(name, args) {
   let depth = null;
   for (let i = 0; i < options.length; i += 1) {
     const text = options[i].text;
+    if (name === 'find' && findExecOption(text)) {
+      let j = i + 1;
+      while (j < options.length && options[j].text !== ';' && options[j].text !== '+') j += 1;
+      i = j;
+      continue;
+    }
     if ((name === 'fd' || name === 'fdfind') && fdExecOption(text, valued)) {
       let j = i + 1;
       while (j < options.length && options[j].text !== ';') j += 1;
@@ -800,6 +811,11 @@ function isShallow(name, args) {
     }
   }
   return depth !== null && depth <= SHALLOW_DEPTH;
+}
+
+// True when an option starts find's execution action argument span (-exec COMMAND ; or ... +, and the *dir/-ok forms).
+function findExecOption(text) {
+  return text === '-exec' || text === '-execdir' || text === '-ok' || text === '-okdir';
 }
 
 // True when an option starts fd's -x/--exec or -X/--exec-batch argument span.
@@ -917,10 +933,10 @@ function fdTarget(args, valued, ctx) {
   if (base === null) {
     const roots = words.slice(1);
     if (roots.length > 0) return roots.map((entry) => rootAt(bashOperand(entry.word, ctx), ctx)).find(Boolean) ?? null;
-    if (searchPaths.length > 0) return searchPaths.map((entry) => rootAt(optionPath(entry, ctx, ctx.cwd), ctx)).find(Boolean) ?? null;
-    return rootAt(ctx.cwd, ctx);
+    if (searchPaths.length > 0) return searchPaths.map((entry) => rootAt(optionPath(entry, ctx, processCwd(ctx)), ctx)).find(Boolean) ?? null;
+    return rootAt(processCwd(ctx), ctx);
   }
-  const basePath = optionPath(base, ctx, ctx.cwd);
+  const basePath = optionPath(base, ctx, processCwd(ctx));
   if (basePath === null) return null;
   const roots = words.slice(1);
   if (roots.length > 0) return roots.map((entry) => rootAt(bashOperand(entry.word, ctx, basePath), ctx)).find(Boolean) ?? null;
@@ -944,29 +960,70 @@ function wrapperEnd(values, at, spec) {
   return i + (spec.skip ?? 0);
 }
 
-// The context after env's directory options (-C DIR, --chdir=DIR) for the wrapped command only.
+// The context after env's directory options (-C DIR, --chdir=DIR) for the wrapped command only. The shell still expands
+// the wrapped command's words in its own cwd (so ~+ stays the shell PWD); env only changes the child process's cwd.
 function envContext(words, values, from, to, ctx) {
   let scope = ctx;
+  const base = () => processCwd(scope);
   for (let j = from + 1; j < to; j += 1) {
     const text = values[j];
     let target;
     if (text === '-C' || text === '--chdir') {
       if (j + 1 >= to) break;
       j += 1;
-      target = bashOperand(words[j], scope);
+      target = bashOperand(words[j], scope, base());
     } else if (text.startsWith('--chdir=') || (text.startsWith('-C') && text.length > 2)) {
       const expanded = bashWordText(words[j], scope);
       if (expanded === null) target = null;
       else {
         const value = text.startsWith('--chdir=') ? expanded.text.slice('--chdir='.length) : expanded.text.slice(2);
-        target = isAbsolute(value) ? value : scope.cwd === null ? null : joinPath(scope.cwd, value);
+        target = isAbsolute(value) ? value : base() === null ? null : joinPath(base(), value);
       }
     } else {
       continue;
     }
-    scope = { ...scope, oldpwd: scope.cwd, cwd: typeof target === 'string' ? target : null };
+    scope = { ...scope, childCwd: typeof target === 'string' ? target : null };
   }
   return scope;
+}
+
+// Informational modes of the search tools print help or a version and exit without traversing cwd.
+function isInfoMode(name, args, valued = { short: '', long: [] }) {
+  const options = optionArgs(args, valued);
+  if (options.length === 0) return false;
+  if (name === 'find') {
+    for (let i = 0; i < options.length; i += 1) {
+      const text = options[i].text;
+      if (text === '--help' || text === '--version') return true;
+      if (/^-(H|L|P|O\d*)$/.test(text)) continue;
+      if (text === '-D') {
+        i += 1;
+        continue;
+      }
+      if (text.startsWith('-D') && text.length > 2) continue;
+      return false;
+    }
+    return false;
+  }
+  for (let i = 0; i < options.length; i += 1) {
+    const text = options[i].text;
+    if ((name === 'fd' || name === 'fdfind') && fdExecOption(text, valued)) {
+      let j = i + 1;
+      while (j < options.length && options[j].text !== ';') j += 1;
+      i = j;
+      continue;
+    }
+    if (text === '--help' || text === '--version') return true;
+    if (text.startsWith('--')) {
+      if (!text.includes('=') && valued.long.includes(text)) i += 1;
+      continue;
+    }
+    if (isShortCluster(text)) {
+      const letter = valueLetter(text, valued);
+      if (letter !== undefined && text.indexOf(letter) === text.length - 1) i += 1;
+    }
+  }
+  return false;
 }
 
 // The root a Bash simple command searches, or null. A leading OMC_ALLOW_ROOT_SEARCH=1 assignment lets this one command run.
@@ -1013,15 +1070,16 @@ function commandTarget(words, src, ctx, stdinInput) {
     if (name === 'fd' || name === 'fdfind') {
       if (allowed) return null;
       const args = words.slice(i + 1).map((word, k) => ({ word, text: values[i + 1 + k] }));
+      if (isInfoMode(name, args, VALUE_OPTIONS[name])) return null;
       if (isShallow(name, args)) return null;
       return fdTarget(args, VALUE_OPTIONS[name], ctx);
     }
     if (Object.hasOwn(SEARCHERS, name)) {
       const args = words.slice(i + 1).map((word, k) => ({ word, text: values[i + 1 + k] }));
-      if (allowed || isShallow(name, args)) return null;
+      if (allowed || isInfoMode(name, args, VALUE_OPTIONS[name]) || isShallow(name, args)) return null;
       const operands = SEARCHERS[name](args, VALUE_OPTIONS[name]);
       if (operands === null) return null;
-      if (operands.length === 0) return stdinInput && stdinSearchesInput(name, args, VALUE_OPTIONS[name]) ? null : rootAt(ctx.cwd, ctx);
+      if (operands.length === 0) return stdinInput && stdinSearchesInput(name, args, VALUE_OPTIONS[name]) ? null : rootAt(processCwd(ctx), ctx);
       return operands.map((arg) => rootAt(bashOperand(arg.word, ctx), ctx)).find(Boolean) ?? null;
     }
     const spec = Object.hasOwn(GIT_WRAPPERS, name) ? GIT_WRAPPERS[name] : null;
@@ -1057,20 +1115,31 @@ function afterCd(words, src, ctx) {
   }
   if (k >= words.length || commandName(wordValue(words[k], src)) !== 'cd') return undefined;
   const rest = words.slice(k + 1);
-  const options = rest.filter((word) => isOption(wordValue(word, src))).map((word) => wordValue(word, src));
-  const args = rest.filter((word) => !isOption(wordValue(word, src)));
-  if (args.length > 1) return ctx;
+  const args = [];
   let physical = false;
-  for (const option of options) {
-    if (option === '--physical') physical = true;
-    else if (option === '--logical') physical = false;
-    else if (isShortCluster(option)) {
-      for (const letter of option.slice(1)) {
-        if (letter === 'P') physical = true;
-        else if (letter === 'L') physical = false;
+  let optionsDone = false;
+  for (const word of rest) {
+    const text = wordValue(word, src);
+    if (!optionsDone) {
+      if (text === '--') {
+        optionsDone = true;
+        continue;
       }
+      if (isOption(text)) {
+        // Bash cd accepts only -L, -P and -e (and --); any other option fails and leaves the cwd unchanged.
+        if (text.startsWith('--')) return ctx;
+        for (const letter of text.slice(1)) {
+          if (letter === 'P') physical = true;
+          else if (letter === 'L') physical = false;
+          else if (letter !== 'e') return ctx;
+        }
+        continue;
+      }
+      optionsDone = true;
     }
+    args.push(word);
   }
+  if (args.length > 1) return ctx;
   if (args.length === 0) {
     if (ctx.home === null) return { ...ctx, oldpwd: ctx.cwd, cwd: null };
     if (!isDirectoryPath(ctx.home)) return ctx;
