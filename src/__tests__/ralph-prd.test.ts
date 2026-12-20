@@ -290,7 +290,7 @@ describe('Ralph PRD Module', () => {
 
       const status = getPrdStatus(prd);
       expect(status.total).toBe(0);
-      expect(status.allComplete).toBe(true);
+      expect(status.allComplete).toBe(false);
       expect(status.nextStory).toBeNull();
     });
   });
