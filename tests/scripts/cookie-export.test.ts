@@ -8,8 +8,8 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { createCipheriv, pbkdf2Sync, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { createCipheriv, createHash, pbkdf2Sync, randomBytes } from 'node:crypto';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -43,21 +43,30 @@ function chromiumEncrypt(plain: Buffer, key: Buffer, prefix = 'v10'): Buffer {
   return Buffer.concat([Buffer.from(prefix, 'latin1'), cipher.update(plain), cipher.final()]);
 }
 
-function makeFirefoxProfile(dir: string, rows: Array<{ host: string; name: string; value: string }>): void {
+interface FirefoxRow { host: string; name: string; value: string; expiry?: number; sameSite?: number }
+
+function makeFirefoxProfile(dir: string, rows: FirefoxRow[]): void {
   mkdirSync(dir, { recursive: true });
   const db = new Database(join(dir, 'cookies.sqlite'));
   db.exec('CREATE TABLE moz_cookies (name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER, isSecure INTEGER, isHttpOnly INTEGER, sameSite INTEGER)');
   const insert = db.prepare('INSERT INTO moz_cookies VALUES (?,?,?,?,?,?,?,?)');
-  for (const row of rows) insert.run(row.name, row.value, row.host, '/', 0, 1, 1, 0);
+  for (const row of rows) insert.run(row.name, row.value, row.host, '/', row.expiry ?? 0, 1, 1, row.sameSite ?? 0);
   db.close();
 }
 
-function makeChromiumProfile(dir: string, rows: Array<{ host: string; name: string; encrypted: Buffer }>): void {
+interface ChromiumRow { host: string; name: string; encrypted: Buffer; expiresUtc?: number; sameSite?: number }
+
+// `version` writes the meta table with the schema version; without it the database has no meta table, as before version 24.
+function makeChromiumProfile(dir: string, rows: ChromiumRow[], version?: number): void {
   mkdirSync(dir, { recursive: true });
   const db = new Database(join(dir, 'Cookies'));
   db.exec('CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, path TEXT, expires_utc INTEGER, is_secure INTEGER, is_httponly INTEGER, samesite INTEGER)');
+  if (version !== undefined) {
+    db.exec('CREATE TABLE meta (key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR)');
+    db.prepare('INSERT INTO meta VALUES (?,?)').run('version', String(version));
+  }
   const insert = db.prepare('INSERT INTO cookies VALUES (?,?,?,?,?,?,?,?,?)');
-  for (const row of rows) insert.run(row.host, row.name, '', row.encrypted, '/', 0, 1, 1, -1);
+  for (const row of rows) insert.run(row.host, row.name, '', row.encrypted, '/', row.expiresUtc ?? 0, 1, 1, row.sameSite ?? -1);
   db.close();
 }
 
@@ -108,6 +117,20 @@ describe('cookie export from a dedicated browser profile', () => {
     makeChromiumProfile(profile, [{ host: '.ex.com', name: 'sid', encrypted: chromiumEncrypt(Buffer.from('abc'), V10_KEY) }]);
     const cookies = readCookies({ browser: 'chromium', profileDir: profile, domain: 'ex.com', env, platform: 'linux' });
     expect(cookies).toEqual([expect.objectContaining({ name: 'sid', value: 'abc', domain: '.ex.com', secure: true, httpOnly: true })]);
+  });
+
+  it('reads a Chromium v10 cookie from schema version 24, whose plaintext starts with the SHA-256 of its host', () => {
+    const profile = join(root, 'profiles', 'cr-hash');
+    const hostHash = createHash('sha256').update('.ex.com').digest();
+    makeChromiumProfile(profile, [{ host: '.ex.com', name: 'sid', encrypted: chromiumEncrypt(Buffer.concat([hostHash, Buffer.from('abc')]), V10_KEY) }], 24);
+    const cookies = readCookies({ browser: 'chromium', profileDir: profile, domain: 'ex.com', env, platform: 'linux' });
+    expect(cookies).toEqual([expect.objectContaining({ name: 'sid', value: 'abc', domain: '.ex.com' })]);
+  });
+
+  it('refuses a version 24 cookie whose 32-byte prefix is not the SHA-256 of its host', () => {
+    const profile = join(root, 'profiles', 'cr-hash-mismatch');
+    makeChromiumProfile(profile, [{ host: '.ex.com', name: 'sid', encrypted: chromiumEncrypt(Buffer.concat([randomBytes(32), Buffer.from('abc')]), V10_KEY) }], 24);
+    expect(refusalCode(() => readCookies({ browser: 'chromium', profileDir: profile, domain: 'ex.com', env, platform: 'linux' }))).toBe('unsupported_encryption');
   });
 
   it('reads a Chromium v11 cookie with the key from the system keyring', () => {
@@ -170,6 +193,32 @@ describe('cookie export from a dedicated browser profile', () => {
     }
   });
 
+  it('refuses a live profile reached through a link, a non-normalised path, a snap or Flatpak root, or another browser of the user', () => {
+    const live = join(home, '.mozilla', 'firefox', 'abc.default');
+    makeFirefoxProfile(live, [{ host: '.ex.com', name: 'sid', value: 'abc' }]);
+    const links = join(root, 'links');
+    mkdirSync(links, { recursive: true });
+    symlinkSync(live, join(links, 'ff-link'));
+    const cases: Array<['firefox' | 'chromium', string]> = [
+      ['firefox', `${live}/`],
+      ['firefox', join(home, '.mozilla', 'firefox', 'abc.default', '..', 'abc.default')],
+      ['firefox', join(links, 'ff-link')],
+      ['firefox', join(home, 'snap', 'firefox', 'common', '.mozilla', 'firefox', 'abc.default')],
+      ['firefox', join(home, '.var', 'app', 'org.mozilla.firefox', '.mozilla', 'firefox', 'abc.default')],
+      ['chromium', join(home, '.config', 'google-chrome', 'Default')],
+      ['chromium', join(home, '.config', 'chromium-browser', 'Default')],
+      ['chromium', join(home, '.config', 'BraveSoftware', 'Brave-Browser', 'Default')],
+      ['chromium', join(home, '.config', 'microsoft-edge', 'Default')],
+      ['chromium', join(home, '.config', 'vivaldi', 'Default')],
+      ['chromium', join(home, 'snap', 'chromium', 'common', 'chromium', 'Default')],
+    ];
+    for (const [browser, profileDir] of cases) {
+      expect(refusalCode(() => readCookies({ browser, profileDir, domain: 'ex.com', env, platform: 'linux' })), profileDir).toBe('live_profile');
+    }
+    const xdg = { ...env, XDG_CONFIG_HOME: join(root, 'xdg') };
+    expect(refusalCode(() => readCookies({ browser: 'chromium', profileDir: join(root, 'xdg', 'google-chrome', 'Default'), domain: 'ex.com', env: xdg, platform: 'linux' }))).toBe('live_profile');
+  });
+
   it('refuses every export without OMC_COOKIE_EXPORT=1 and reads nothing', () => {
     const profile = join(root, 'profiles', 'ff-disabled');
     makeFirefoxProfile(profile, [{ host: '.ex.com', name: 'sid', value: 'abc' }]);
@@ -182,6 +231,88 @@ describe('cookie export from a dedicated browser profile', () => {
     const profile = join(root, 'profiles', 'ff-domain');
     makeFirefoxProfile(profile, [{ host: '.ex.com', name: 'sid', value: 'abc' }]);
     expect(refusalCode(() => exportCookies({ browser: 'firefox', profileDir: profile, domain: 'ex.com/../../x', env }))).toBe('invalid_domain');
+  });
+
+  it('refuses each invalid domain name and accepts plain host names', () => {
+    const profile = join(root, 'profiles', 'ff-domain-table');
+    makeFirefoxProfile(profile, [{ host: '.ex.com', name: 'sid', value: 'abc' }]);
+    const invalid = ['', '.', '..', '..ex.com', 'ex..com', 'ex.com.', 'ex com', ' ex.com', 'ex.com\\..\\x', 'ex.com\u0000', 'ex.com/..', 'a\\b.com', 'ünicode.com'];
+    for (const domain of invalid) {
+      expect(refusalCode(() => readCookies({ browser: 'firefox', profileDir: profile, domain, env })), JSON.stringify(domain)).toBe('invalid_domain');
+    }
+    for (const domain of ['ex.com', 'a.b.ex.com', 'EX.com']) {
+      expect(refusalCode(() => readCookies({ browser: 'firefox', profileDir: profile, domain, env })), domain).toBeUndefined();
+    }
+  });
+
+  it('exports the cookies of the domain and its subdomains, not of hosts that only contain its name', () => {
+    const profile = join(root, 'profiles', 'ff-hosts');
+    makeFirefoxProfile(profile, [
+      { host: '.ex.com', name: 'apex', value: '1' },
+      { host: 'a.ex.com', name: 'sub', value: '2' },
+      { host: 'evilex.com', name: 'suffix', value: '3' },
+      { host: 'ex.com.evil.org', name: 'prefix', value: '4' },
+      { host: 'notex.com', name: 'other', value: '5' },
+    ]);
+    const names = readCookies({ browser: 'firefox', profileDir: profile, domain: 'ex.com', env }).map((cookie) => cookie.name);
+    expect(names).toEqual(['apex', 'sub']);
+  });
+
+  it('converts a real expiry and maps SameSite Lax and Strict for both browsers', () => {
+    const expiry = 2000000000;
+    const expected = [
+      expect.objectContaining({ name: 'lax', expires: expiry, sameSite: 'Lax' }),
+      expect.objectContaining({ name: 'strict', expires: expiry, sameSite: 'Strict' }),
+    ];
+    const firefoxProfile = join(root, 'profiles', 'ff-expiry');
+    makeFirefoxProfile(firefoxProfile, [
+      { host: '.ex.com', name: 'lax', value: 'a', expiry, sameSite: 1 },
+      { host: '.ex.com', name: 'strict', value: 'b', expiry, sameSite: 2 },
+    ]);
+    expect(readCookies({ browser: 'firefox', profileDir: firefoxProfile, domain: 'ex.com', env })).toEqual(expected);
+    const expiresUtc = (expiry + 11644473600) * 1e6;
+    const chromiumProfile = join(root, 'profiles', 'cr-expiry');
+    makeChromiumProfile(chromiumProfile, [
+      { host: '.ex.com', name: 'lax', encrypted: chromiumEncrypt(Buffer.from('a'), V10_KEY), expiresUtc, sameSite: 1 },
+      { host: '.ex.com', name: 'strict', encrypted: chromiumEncrypt(Buffer.from('b'), V10_KEY), expiresUtc, sameSite: 2 },
+    ]);
+    expect(readCookies({ browser: 'chromium', profileDir: chromiumProfile, domain: 'ex.com', env, platform: 'linux' })).toEqual(expected);
+  });
+
+  it('tightens the mode of an existing export file and of its directory', () => {
+    const modesEnv = { HOME: join(root, 'home-modes'), OMC_COOKIE_EXPORT: '1' };
+    const profile = join(root, 'profiles', 'ff-modes');
+    makeFirefoxProfile(profile, [{ host: '.ex.com', name: 'sid', value: 'abc' }]);
+    const dir = join(modesEnv.HOME, '.local', 'state', 'omc', 'cookies');
+    mkdirSync(dir, { recursive: true });
+    chmodSync(dir, 0o755);
+    const old = join(dir, 'ex.com.json');
+    writeFileSync(old, '{}');
+    chmodSync(old, 0o644);
+    const file = exportCookies({ browser: 'firefox', profileDir: profile, domain: 'ex.com', env: modesEnv });
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+  });
+
+  it('reports a missing better-sqlite3 as a clean failure, and the switch check does not need it', () => {
+    // A copy outside the repository has no node_modules, as in a plugin install.
+    const copy = join(root, 'no-modules');
+    mkdirSync(join(copy, 'lib'), { recursive: true });
+    copyFileSync(SCRIPT, join(copy, 'cookie-export.mjs'));
+    copyFileSync(join(REPO, 'scripts', 'lib', 'windows-search.mjs'), join(copy, 'lib', 'windows-search.mjs'));
+    const profile = join(root, 'profiles', 'ff-no-modules');
+    makeFirefoxProfile(profile, [{ host: '.ex.com', name: 'sid', value: 'abc' }]);
+    const cli = (args: string[], cliEnv: Record<string, string>) => spawnSync(process.execPath, [join(copy, 'cookie-export.mjs'), ...args], {
+      env: cliEnv,
+      encoding: 'utf8',
+      timeout: 60_000,
+    });
+    const disabled = cli(['--browser', 'firefox', '--profile', profile, '--domain', 'ex.com'], { HOME: home });
+    expect(disabled.status, disabled.stderr).toBe(3);
+    expect(disabled.stderr).toContain('disabled');
+    const failed = cli(['--browser', 'firefox', '--profile', profile, '--domain', 'ex.com'], env);
+    expect(failed.status, failed.stderr).toBe(1);
+    expect(failed.stderr).toContain('better-sqlite3');
   });
 
   it('runs from the command line: refusal exits 3, a missing --profile exits 2, an allowed export exits 0', () => {

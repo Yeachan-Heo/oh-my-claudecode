@@ -1084,6 +1084,34 @@ setInterval(() => {}, 1000);
     await waitFor(() => !isAlive(pid));
   }, 60_000);
 
+  it('starts the browser that the profile executablePath names, not the one on CHROME_PATH', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const marked = (name: string) => `
+const fs = require('fs');
+const path = require('path');
+fs.writeFileSync(path.join(process.env.FAKE_ROOT, '${name}-started.txt'), String(process.pid));
+setInterval(() => {}, 1000);
+`;
+    writeExecutable(join(sb.bin, 'env-chrome'), marked('env'));
+    writeExecutable(join(sb.bin, 'profile-chrome'), marked('profile'));
+    const env = sandboxEnv(sb, { CHROME_PATH: join(sb.bin, 'env-chrome') });
+    const profile = { ...managedProfile('picked'), executablePath: join(sb.bin, 'profile-chrome') };
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    try {
+      await expect(
+        acquireBrowser({ profile, ownerPid: process.pid, env, startTimeoutMs: 500 }),
+      ).rejects.toThrow(/DevTools endpoint/);
+    } finally {
+      process.env.HOME = savedHome;
+    }
+    const pidFile = join(sb.root, 'profile-started.txt');
+    await waitFor(() => existsSync(pidFile));
+    expect(existsSync(join(sb.root, 'env-started.txt'))).toBe(false);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    await waitFor(() => !isAlive(pid));
+  }, 60_000);
+
   it('does not stop a Chrome that other live sessions use when its endpoint does not answer', async () => {
     const sb = makeSandbox({ chrome: false });
     const victim = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
