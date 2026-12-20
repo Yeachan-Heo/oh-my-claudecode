@@ -23,6 +23,7 @@ import {
 } from "fs";
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { recordTurnCompleted } from './lib/coordinator-events.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "child_process";
 import { join, dirname, resolve, normalize, sep } from "path";
@@ -583,17 +584,21 @@ function recordIdleNotificationSent(stateDir) {
   writeJsonFile(cooldownPath, { lastSentAt: new Date().toISOString() });
 }
 
-function dispatchIdleNotificationInBackground(sessionId, directory) {
+function dispatchIdleNotificationInBackground(sessionId, directory, lastMessage) {
   if (process.env.OMC_NOTIFY === "0") return false;
 
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   if (!pluginRoot) return false;
 
   const notificationsModuleUrl = pathToFileURL(join(pluginRoot, "dist", "notifications", "index.js")).href;
+  // The reply is sent only when OMC_NOTIFY_LAST_REPLY=1; otherwise the field is left out of the payload.
   const payload = {
     sessionId,
     projectPath: directory,
     profileName: process.env.OMC_NOTIFY_PROFILE,
+    lastAssistantMessage: process.env.OMC_NOTIFY_LAST_REPLY === "1"
+      ? boundLastAssistantMessage(lastMessage) ?? undefined
+      : undefined,
   };
   const childSource = `import(${JSON.stringify(notificationsModuleUrl)})\n` +
     `  .then(({ notify }) => notify("session-idle", ${JSON.stringify(payload)}))\n` +
@@ -2763,12 +2768,19 @@ async function main() {
     }
 
     // No blocking needed
+    // Channel stream (OMC_CHANNEL_STREAM): the turn ends here, before the cooldown, so every end reaches the reply daemon.
+    if (process.env.OMC_CHANNEL_STREAM) {
+      try {
+        (await import(new URL("./lib/progress-draft.mjs", import.meta.url).href)).recordChannelStreamRow("Stop", data, directory);
+      } catch { /* never breaks the hook */ }
+    }
     if (sessionId && shouldSendIdleNotification(stateDir)) {
-      if (dispatchIdleNotificationInBackground(sessionId, directory)) {
+      if (dispatchIdleNotificationInBackground(sessionId, directory, data.last_assistant_message)) {
         recordIdleNotificationSent(stateDir);
       }
     }
     // No mode blocked: a child Ralph that Jev released was what let this Stop through.
+    clearDeckEntry(data.session_id || data.sessionId); // the turn ended without a block: no action is pending (Stream Deck entry)
     writeChildRalphRelease();
     emit(await releaseOutput(directory, sessionId, hasValidSessionId));
   } catch (error) {

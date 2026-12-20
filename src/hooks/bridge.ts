@@ -134,6 +134,8 @@ import type { SessionEndInput } from "./session-end/index.js";
 import type { StopContext } from "./todo-continuation/index.js";
 // Security: wrap untrusted file content to prevent prompt injection
 import { wrapUntrustedFileContent } from "../agents/prompt-helpers.js";
+import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
+import { setJudgmentSessionId } from "./jev/resolver.js";
 import {
   isHookShadowEnabled,
   runShadowObservation,
@@ -2346,6 +2348,8 @@ export const _openclaw = {
     context: import("../openclaw/types.js").OpenClawContext,
   ) => {
     if (process.env.OMC_OPENCLAW !== "1") return;
+    // An off-record session sends nothing to the gateway, whatever the event (OMC_OFF_RECORD=1 and the session is switched off).
+    if (isOffRecordEgress({ sessionId: context.sessionId })) return;
     const logOpenClawWakeFailure = createSwallowedErrorLogger(
       `hooks.bridge openclaw wake failed for ${event}`,
     );
@@ -3143,6 +3147,7 @@ async function processHookImpl(
 
   // Normalize snake_case fields from Claude Code to camelCase
   const input = normalizeHookInput(rawInput, hookType) as HookInput;
+  setJudgmentSessionId(input.sessionId);
 
   try {
     switch (hookType) {

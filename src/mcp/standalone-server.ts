@@ -26,6 +26,8 @@ import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
 import { recordClientCapabilities } from '../secrets/probe.js';
+import { resolveToWorktreeRoot } from '../lib/worktree-paths.js';
+import { registerSessionResources, serverCapabilities, sessionResourcesEnabled } from './session-resources.js';
 
 hardenWindowsExeSearch();
 installCrashHandlers('mcp');
@@ -49,6 +51,7 @@ const sshGroupEnabled = isToolGroupEnabled(
 );
 
 // Create the MCP server
+const sessionResources = sessionResourcesEnabled();
 const server = new Server(
   {
     name: 't',
@@ -56,11 +59,17 @@ const server = new Server(
   },
   {
     capabilities: {
+      ...serverCapabilities(sessionResources),
       tools: sshGroupEnabled ? { listChanged: true } : {},
     },
     ...(instructions ? { instructions } : {}),
   }
 );
+
+// Session transcripts of the current project as resources (OMC_SESSION_RESOURCES=1).
+if (sessionResources) {
+  registerSessionResources(server, resolveToWorktreeRoot(process.env.CLAUDE_PROJECT_DIR));
+}
 
 // List available tools — delegates to tool-registry so tests exercise the same path.
 server.setRequestHandler(ListToolsRequestSchema, async () => buildListToolsResponse());
