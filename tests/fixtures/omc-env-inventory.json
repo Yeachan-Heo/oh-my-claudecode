@@ -6,6 +6,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_ACP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACP_MAX_MESSAGE_BYTES",
+      "class": "public"
+    },
+    {
       "name": "OMC_AFK_INCLUDE_USER_SETTINGS",
       "class": "public"
     },
@@ -19,6 +27,10 @@
     },
     {
       "name": "OMC_AGENT_RESULT_RETENTION_DAYS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_AGENT_YIELD",
       "class": "public"
     },
     {
@@ -83,6 +95,10 @@
     },
     {
       "name": "OMC_ASK_ADVISOR_SCRIPT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_BG_JOBS_GATE",
       "class": "public"
     },
     {
@@ -470,6 +486,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_NOTIFY_COMPACTION",
+      "class": "public"
+    },
+    {
       "name": "OMC_NOTIFY_PROFILE",
       "class": "internal"
     },
@@ -664,6 +684,10 @@
     {
       "name": "OMC_REPLY_SLACK_USER_IDS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_REPO_MAP",
+      "class": "public"
     },
     {
       "name": "OMC_ROUTING_DEFAULT_TIER",
