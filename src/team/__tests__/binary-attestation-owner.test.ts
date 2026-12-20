@@ -28,7 +28,8 @@ vi.mock('fs', async (importOriginal) => {
 const roots: string[] = [];
 
 function fixture(): { root: string; dir: string; binary: string } {
-  const root = mkdtempSync(join(tmpdir(), 'omc-binary-attest-owner-'));
+  // A symlinked TMPDIR (macOS /var -> /private/var) would otherwise leave lexical paths against resolved ones.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'omc-binary-attest-owner-')));
   roots.push(root);
   const dir = join(root, 'bin');
   mkdirSync(dir);
@@ -85,7 +86,7 @@ describe.skipIf(process.platform === 'win32')('attestBinary owner refusals', () 
 
   it('refuses a link owned by another user even in a sticky directory', () => {
     const { binary } = fixture();
-    const stickyDir = mkdtempSync(join(tmpdir(), 'omc-binary-attest-sticky-owner-'));
+    const stickyDir = realpathSync(mkdtempSync(join(tmpdir(), 'omc-binary-attest-sticky-owner-')));
     roots.push(stickyDir);
     chmodSync(stickyDir, 0o1777);
     const link = join(stickyDir, 'codex');

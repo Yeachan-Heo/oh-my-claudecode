@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { chmodSync, chownSync, linkSync, mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { chmodSync, chownSync, linkSync, mkdtempSync, mkdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import {
@@ -8,6 +8,7 @@ import {
   attestWorkerBinary,
   BinaryAttestationRefusedError,
   isWritableAncestor,
+  SYMLINK_HOP_LIMIT,
   verifyAttestation,
   type WorkerBinaryAttestation,
 } from '../binary-attestation.js';
@@ -20,7 +21,8 @@ const ownUid = process.getuid?.();
 const canChownToSharedGroup = (process.getgroups?.() ?? []).find((gid) => gid !== ownUid);
 
 function fixture(): { root: string; dir: string; binary: string } {
-  const root = mkdtempSync(join(tmpdir(), 'omc-binary-attest-'));
+  // A symlinked TMPDIR (macOS /var -> /private/var) would otherwise leave lexical paths against a resolved binary.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'omc-binary-attest-')));
   roots.push(root);
   const dir = join(root, 'bin');
   mkdirSync(dir);
@@ -67,7 +69,7 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
 
   it('refuses a symlink that sits in a directory another user can write', () => {
     const { binary } = fixture();
-    const openDir = mkdtempSync(join(tmpdir(), 'omc-binary-attest-open-'));
+    const openDir = realpathSync(mkdtempSync(join(tmpdir(), 'omc-binary-attest-open-')));
     roots.push(openDir);
     const link = join(openDir, 'codex');
     symlinkSync(binary, link);
@@ -78,7 +80,7 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
 
   it('records the directory of a symlink and accepts it when sticky', () => {
     const { binary } = fixture();
-    const openDir = mkdtempSync(join(tmpdir(), 'omc-binary-attest-sticky-'));
+    const openDir = realpathSync(mkdtempSync(join(tmpdir(), 'omc-binary-attest-sticky-')));
     roots.push(openDir);
     const link = join(openDir, 'codex');
     symlinkSync(binary, link);
@@ -92,7 +94,7 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
 
   it('refuses a directory reached at an intermediate link that another user can write', () => {
     const { root, binary } = fixture();
-    const shared = mkdtempSync(join(tmpdir(), 'omc-binary-attest-shared-'));
+    const shared = realpathSync(mkdtempSync(join(tmpdir(), 'omc-binary-attest-shared-')));
     roots.push(shared);
     const hop = join(shared, 'hop');
     symlinkSync(binary, hop);
@@ -104,6 +106,37 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
     symlinkSync(hop, link);
     chmodSync(shared, 0o777);
     expect(refusalCode(() => attestBinary(link))).toBe('ancestor_writable');
+  });
+
+  it('accepts a chain of SYMLINK_HOP_LIMIT links and refuses one link more', () => {
+    const { root, binary } = fixture();
+    const linksDir = join(root, 'links');
+    mkdirSync(linksDir);
+    chmodSync(linksDir, 0o755);
+    const links: string[] = [];
+    let target = binary;
+    for (let hop = 1; hop <= SYMLINK_HOP_LIMIT + 1; hop += 1) {
+      const link = join(linksDir, `hop-${hop}`);
+      symlinkSync(target, link);
+      links.push(link);
+      target = link;
+    }
+    // links[i] reaches the binary through i + 1 links.
+    expect(refusalCode(() => attestBinary(links[SYMLINK_HOP_LIMIT - 1]!))).toBeUndefined();
+    expect(refusalCode(() => attestBinary(links[SYMLINK_HOP_LIMIT]!))).toBe('symlink_limit');
+  });
+
+  it('refuses a cycle of links instead of following it', () => {
+    const { root } = fixture();
+    const self = join(root, 'self');
+    symlinkSync(self, self);
+    expect(refusalCode(() => attestBinary(self))).toBe('symlink_limit');
+
+    const loopA = join(root, 'loop-a');
+    const loopB = join(root, 'loop-b');
+    symlinkSync(loopB, loopA);
+    symlinkSync(loopA, loopB);
+    expect(refusalCode(() => attestBinary(loopB))).toBe('symlink_limit');
   });
 
   it('reports binary_replaced when only an ancestor directory is replaced', () => {

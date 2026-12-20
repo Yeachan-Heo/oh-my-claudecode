@@ -79,7 +79,7 @@ export function isWritableAncestor(stat: Pick<BigIntStats, 'mode' | 'gid'>, uid:
 }
 
 /** The kernel's own limit (Linux MAXSYMLINKS); a longer chain is refused instead of followed. */
-const SYMLINK_HOP_LIMIT = 40;
+export const SYMLINK_HOP_LIMIT = 40;
 
 /**
  * Resolve `launchPath` one component at a time and check everything the resolution passes through. A real directory
