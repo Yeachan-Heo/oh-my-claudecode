@@ -11,6 +11,7 @@
 6. [Team Task Escalation Marker](#team-task-escalation-marker)
 7. [Provider Session Slots and the Pool Hold](#provider-session-slots-and-the-pool-hold)
 8. [PR Fleet](#pr-fleet)
+9. [Effect Journal](#effect-journal)
 
 ---
 
@@ -587,3 +588,66 @@ const rearmed = rearmFleetPr(ctx, 'owner/repo', 12);
 - The round and a pending escalation marker (`escalationPendingAt`) are persisted under the registry lock before the `gh` calls and stay set independently of later verdicts, so a failed or interrupted escalation retries on the next record even if the failure streak resets. `needsHumanAt` is set only once the label and comment effects complete.
 - A per-PR effects lock serializes escalation and rearm GitHub calls across processes; concurrent records leave pending work to the lock holder, and a lock holding a complete payload from a dead owner is reaped immediately only once its tracked `gh` child process (published by `defaultGhRunner` to the lock's `.child` file with its PID and process-start identity) is also gone, is not a zombie, and does not have a confirmed mismatched start identity (an unavailable identity falls back to PID liveness), so a surviving child finishes before another process resumes and a reused PID cannot hold the lock. Incomplete payloads and in-flight child markers keep a 30 s grace period so a paused publisher is not preempted. `rearmFleetPr` waits for the same lock so an in-flight escalation cannot re-apply `omc:needs-human` after a rearm.
 - After a rearm, the new `armId` makes marker comments from the old arm no longer count even if timestamps overlap, so the next escalation posts a fresh comment.
+
+---
+
+## Effect Journal
+
+One record per protected effect key under `<stateDir>/effects/<scope>/<sha256(key)>.json`, written under a cross-process
+file lock before the provider is called. A record stores the scope, the key, its binding hash, the state and the
+provider's receipt only; argument payloads are never written, and a terminal record is never changed again.
+
+### API
+
+```ts
+import { beginEffect, transitionEffect, readEffectRecord, findEffectRecordsByKey, effectRecordPath } from './features/effect-journal/index.js';
+
+beginEffect({ stateDir, scope, key, bindingSha256 }): BeginResult;
+transitionEffect({ stateDir, scope, key, bindingSha256?, to, receipt? }): TransitionResult;
+readEffectRecord(stateDir, scope, key): EffectRecord | undefined;
+findEffectRecordsByKey(stateDir, key): EffectRecord[];
+effectRecordPath(stateDir, scope, key): string;
+```
+
+- `BeginResult.status` is `created`, `existing` or `binding_conflict`; `TransitionResult.status` is `updated`,
+  `unchanged` or `binding_conflict`.
+- `beginEffect` writes the `intent` record or returns the record that already holds the key. The same key with another
+  binding is reported as `binding_conflict` and nothing is written.
+- The owner command (which has no binding) omits `bindingSha256` on `transitionEffect`. A record with another binding is
+  left alone and reported as `binding_conflict`.
+
+### States and transitions
+
+`intent → dispatched → accepted | rejected | no_change | outcome_unknown`, and `outcome_unknown → accepted | rejected |
+no_change`. `intent` is written only by `beginEffect`. A terminal transition needs a receipt whose `decision` is that
+state, and a non-terminal state takes no receipt; `accepted`, `rejected` and `no_change` never change again, so a replay
+returns the stored decision and receipt.
+
+A scope is canonical lower case, matches `[a-z0-9][a-z0-9_-]*` (no dots, which Windows would strip) and is not a Win32
+device name (`con`, `nul`, `com1` and so on), so two scopes cannot share a directory on a case-insensitive filesystem.
+A key is a string without unpaired UTF-16 surrogates: a lone surrogate would encode as U+FFFD and alias another key's
+record, so it is refused.
+
+### Usage example
+
+```ts
+const begun = beginEffect({ stateDir, scope: 'release', key: 'tag-v1', bindingSha256 });
+if (begun.status === 'binding_conflict') throw new Error('the key is bound to another effect');
+
+// A retry may find the record left at any earlier step of this same effect.
+const state = begun.record.state;
+if (state === 'intent') {
+  transitionEffect({ stateDir, scope: 'release', key: 'tag-v1', bindingSha256, to: 'dispatched' });
+}
+if (state === 'intent' || state === 'dispatched' || state === 'outcome_unknown') {
+  transitionEffect({
+    stateDir,
+    scope: 'release',
+    key: 'tag-v1',
+    bindingSha256,
+    to: 'accepted',
+    receipt: { decision: 'accepted', receipt_id, projection, source: 'provider' },
+  });
+}
+// accepted, rejected and no_change are terminal: read the stored receipt instead of moving the record again.
+```

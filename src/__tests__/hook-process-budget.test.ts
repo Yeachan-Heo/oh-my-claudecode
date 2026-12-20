@@ -104,6 +104,10 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(nodeProcessesPerEvent('win32')).toEqual(EXPECTED_WINDOWS);
   });
 
+  it('registers no PostCompact hook: it would start node on every compaction with the switch off', () => {
+    expect(HOOKS.hooks).not.toHaveProperty('PostCompact');
+  });
+
   it('registers only the state-checkpoint script on PreCompact', () => {
     // Claude Code discards PreCompact systemMessage/continue and feeds stdout to the summarizer,
     // so the memory and wiki scripts (which print that JSON) must stay out of this event.
