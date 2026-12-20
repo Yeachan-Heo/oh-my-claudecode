@@ -364,6 +364,7 @@ describe('SessionEnd action runner', () => {
       for (const name of ['callback', 'notification', 'openclaw', 'spawn-next'] as const) {
         const ctx = context(directory, 'foreground-cleanup');
         ctx.actionName = name;
+        ctx.action.payload = {};
         expect(runnerEnvironment(ctx)).not.toHaveProperty('OMC_TEMP_CLEANUP');
       }
       expect(runnerEnvironment(context(directory, 'foreground-cleanup'))).toHaveProperty('OMC_TEMP_CLEANUP', 'clean');
