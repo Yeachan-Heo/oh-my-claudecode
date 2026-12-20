@@ -61,6 +61,8 @@ describe('session/list, close, resume and fork (E26b-07 step 2)', () => {
     await new Promise((resolve) => setTimeout(resolve, 5));
     expectNoError(await agent.request('session/prompt', { sessionId: first, prompt: [{ type: 'text', text: 'one' }] }));
 
+    expect(findAgentSession(cwd, second)?.sdkSessionId).toBe('s1');
+    expect(findAgentSession(cwd, first)?.sdkSessionId).toBe('s1');
     const listed = await agent.request('session/list', { cwd });
     expectNoError(listed);
     const sessions = listed.result.sessions as Message[];
