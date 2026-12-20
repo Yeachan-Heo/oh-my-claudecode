@@ -263,7 +263,7 @@ export function jevProfilePoints(env = process.env) {
  */
 export function parseJevEnv(point, env = process.env, permissionMode) {
   const raw = (env.OMC_JEV || "").trim();
-  if (!jevMayAsk(env) || raw === "off") return "off";
+  if (!jevMayAsk(env) || raw.toLowerCase() === "off") return "off";
   // The profile lists its points (shadow) before the OMC_JEV entries, which decide the points they name.
   const profile = jevProfilePoints(env);
   let sawAll = false;

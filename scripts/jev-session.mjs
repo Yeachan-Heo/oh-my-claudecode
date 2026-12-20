@@ -117,7 +117,7 @@ export function namedLauncherMode(env = process.env) {
 }
 
 export function resolveLauncherMode({ mode: modeArg }, env = process.env) {
-  if (String(env.OMC_JEV || '').trim() === 'off') return 'off'; // the global switch (as parseJevEnv); --mode does not break it
+  if (String(env.OMC_JEV || '').trim().toLowerCase() === 'off') return 'off'; // the global switch (as parseJevEnv); --mode does not break it
   const wanted = modeArg || env.OMC_JEV_SESSION_MODE || namedLauncherMode(env) || 'shadow';
   return MODES.includes(wanted) ? wanted : 'shadow'; // a bad value never turns active on
 }
