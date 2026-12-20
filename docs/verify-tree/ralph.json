@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "root": "The ralph loop state after a Stop matches the decision the Stop hook emits.",
+  "nodes": [
+    {
+      "id": "hard-limit",
+      "from": "active",
+      "to": "inactive",
+      "owner": "scripts/persistent-mode.mjs#main",
+      "evidence": [
+        { "type": "test", "ref": "src/hooks/persistent-mode/__tests__/ralph-hard-max.test.ts::auto-disables ralph when hard max is reached (OMC_SECURITY=strict)" }
+      ],
+      "note": "scripts/persistent-mode.mjs mirrors the rule of src/hooks/persistent-mode/index.ts; the named test runs the TypeScript mirror."
+    },
+    {
+      "id": "iterate",
+      "from": "active",
+      "to": "active",
+      "owner": "scripts/persistent-mode.mjs#main",
+      "evidence": [
+        { "type": "test", "ref": "tests/integration/jev-advisory-points.test.ts::keeps blocking when the Ralph state changes while Jev is answering" }
+      ]
+    },
+    {
+      "id": "extend",
+      "from": "active",
+      "to": "active",
+      "owner": "scripts/persistent-mode.mjs#main",
+      "evidence": [
+        { "type": "test", "ref": "tests/integration/jev-active-mode-repro.test.ts::persistent-mode.mjs: Ralph extends at max iterations and still honors Jev completion" }
+      ]
+    }
+  ]
+}
