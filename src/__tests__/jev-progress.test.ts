@@ -193,6 +193,15 @@ describe("jev-progress module", () => {
     expect(p.state().tests.failingMin).toBe(1);
   });
 
+  it("treats Windows separators and a drive root as the same saved file", () => {
+    const p = new ProgressState();
+    expect(add(p, { tool: "Write", input: { file_path: "C:\\p\\a.md" }, ok: true })).toEqual({ progress: true, reason: "new-path" });
+    expect(add(p, { tool: "Write", input: { file_path: "C:\\p\\.\\a.md" }, ok: true })).toEqual({ progress: false, reason: "same-path" });
+    expect(add(p, { tool: "Write", input: { file_path: "C:/../p/a.md" }, ok: true })).toEqual({ progress: false, reason: "same-path" });
+    expect(add(p, { tool: "Write", input: { file_path: "D:\\p\\a.md" }, ok: true })).toEqual({ progress: true, reason: "new-path" });
+    expect(p.state().paths).toEqual(["C:/p/a.md", "D:/p/a.md"]);
+  });
+
   it("releases the Stop only past the threshold of six blocks without progress", () => {
     expect(MAX_BLOCKS_WITHOUT_PROGRESS).toBe(6);
   });
