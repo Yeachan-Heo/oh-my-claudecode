@@ -94,6 +94,7 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.CONFLICT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(conflictTools as unknown as ToolDef[], TOOL_CATEGORIES.CONFLICT)
+      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.SSH_FILES, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(sshFileTools as unknown as ToolDef[], TOOL_CATEGORIES.SSH_FILES)
       : []),
