@@ -645,7 +645,7 @@ function inExtraPaths(path, config, home = homedir()) {
 // A Bash command that writes to the supervision or to a .git component: a write command (or sed -i) with a protected path among the arguments, or a redirect (>, >>) with a protected target.
 // A heuristic like the parser above: interpreters (python -c, node -e), scripts and variables are not seen.
 // A redirect operator (>, >>, >|, >&, &>, &>>, <>, with an optional fd number) and the word that follows it as its target.
-const REDIRECT_TARGET = /(?:&>>|&>|\d*<>|\d*>>|\d*>[|&]?)\s*([^\s;&|()<>{}`]+)/g;
+const REDIRECT_TARGET = /(?:&>>|&>|(?<!\d)(?:\d*<>|\d*>>|\d*>[|&]?))\s*([^\s;&|()<>{}`]+)/g;
 function bashWritesSupervision(command, config = guardConfig()) {
   const text = String(command).replace(/"[^"]*"|'[^']*'/g, (q) => keepWord(q)).replace(/["'\\]/g, ''); // the same word boundaries as the kill parser above: a quoted write target keeps its name whole (tee '/home/u/.claude/settings local.json')
   const isProtected = (x) => writesSupervision(x) || inExtraPaths(x, config);
