@@ -9,6 +9,7 @@ import * as path from 'path';
 import { getCurrentProcessStartTime, isProcessAlive } from '../../python-repl/session-lock.js';
 import { withProcessIdentityFileLock } from '../../../team/process-identity-lock.js';
 import {
+  LSP_DAEMON_MAX_LINE_LENGTH,
   LSP_DAEMON_PROTOCOL_VERSION,
   LineReader,
   encodeMessage,
@@ -112,6 +113,9 @@ function encodeCallReply(id: string, outcome: { result: unknown } | { error: str
   }
   try {
     const line = JSON.stringify({ id, ...outcome });
+    if (line.length > LSP_DAEMON_MAX_LINE_LENGTH) {
+      return encodeMessage({ id, error: `LSP tool reply exceeds ${LSP_DAEMON_MAX_LINE_LENGTH} characters` });
+    }
     // JSON.stringify drops function and symbol values (and objects whose toJSON returns one), leaving a reply without a result.
     if ('result' in outcome && !('result' in (JSON.parse(line) as Record<string, unknown>))) {
       throw new Error('the result is not JSON-serializable');
@@ -128,6 +132,7 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
   const leases = new Set<net.Socket>();
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
+  let closePromise: Promise<void> | undefined;
 
   const clearIdle = (): void => {
     if (idleTimer !== undefined) {
@@ -243,18 +248,22 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
   server.on('error', (error: Error) => console.error(`LSP daemon server error: ${error.message}`));
   if (process.platform !== 'win32') fs.chmodSync(options.socketPath, 0o600);
 
-  const close = async (): Promise<void> => {
-    if (stopped) return;
-    stopped = true;
-    clearIdle();
-    for (const socket of sockets) socket.destroy();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    // Only the files that this daemon wrote are removed: a daemon that replaced this one's pid file is left alone.
-    if (ownsPidFile(options.pidPath)) {
-      if (process.platform !== 'win32') fs.rmSync(options.socketPath, { force: true });
-      fs.rmSync(options.pidPath, { force: true });
+  const close = (): Promise<void> => {
+    if (!closePromise) {
+      stopped = true;
+      closePromise = (async () => {
+        clearIdle();
+        for (const socket of sockets) socket.destroy();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        // Only the files that this daemon wrote are removed: a daemon that replaced this one's pid file is left alone.
+        if (ownsPidFile(options.pidPath)) {
+          if (process.platform !== 'win32') fs.rmSync(options.socketPath, { force: true });
+          fs.rmSync(options.pidPath, { force: true });
+        }
+        await options.onExit?.();
+      })();
     }
-    await options.onExit?.();
+    return closePromise;
   };
 
   scheduleIdle();

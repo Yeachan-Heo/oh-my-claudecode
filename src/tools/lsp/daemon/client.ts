@@ -206,8 +206,8 @@ export class LspDaemonConnection {
 
   close(): void {
     if (this.closed) return;
-    this.socket.end();
     this.failAll(new LspDaemonUnavailableError('LSP daemon connection closed'));
+    this.socket.destroy();
   }
 
   private onData(chunk: Buffer): void {
