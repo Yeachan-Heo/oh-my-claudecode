@@ -23,6 +23,7 @@ import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 import { conflictTools } from './conflict-tools.js';
+import { homeassistantTools } from './homeassistant-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -44,6 +45,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary in Ghidra; others use it.',
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive removes a directive by id.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list, _delete publish files to public URLs.',
+  [TOOL_CATEGORIES.HOMEASSISTANT]: 'homeassistant: ha_list_entities, ha_get_state, ha_list_services and ha_call_service control Home Assistant.',
 };
 
 /**
@@ -93,12 +95,22 @@ export function buildOptInTools(env: NodeJS.ProcessEnv = process.env): ToolDef[]
     ...(isToolGroupEnabled(TOOL_CATEGORIES.CONFLICT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(conflictTools as unknown as ToolDef[], TOOL_CATEGORIES.CONFLICT)
       : []),
+    ...(groupOn(TOOL_CATEGORIES.HOMEASSISTANT, env)
+      ? tagCategory(homeassistantTools, TOOL_CATEGORIES.HOMEASSISTANT)
+      : []),
   ];
 }
 
-/** Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1. */
+/**
+ * Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1. The homeassistant
+ * group is also switched on by OMC_HOMEASSISTANT=1.
+ */
 function groupOn(group: string, env: NodeJS.ProcessEnv = process.env): boolean {
-  if (!isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)) return false;
+  const enableList =
+    group === TOOL_CATEGORIES.HOMEASSISTANT && env.OMC_HOMEASSISTANT === '1'
+      ? `${env.OMC_ENABLE_TOOLS ?? ''},${group}`
+      : env.OMC_ENABLE_TOOLS;
+  if (!isToolGroupEnabled(group, enableList, env.OMC_DISABLE_TOOLS)) return false;
   return group !== TOOL_CATEGORIES.ACP || isAcpEnabled(env);
 }
 

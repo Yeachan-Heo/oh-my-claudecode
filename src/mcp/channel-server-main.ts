@@ -9,6 +9,7 @@ import { parseAllowedSenders } from './channel-gate.js';
 import { type ChannelRuntime, planChannelSources, sourceInstructions, startChannelSources } from './channel-runtime.js';
 import { parseChannelSourceList, registerChannelSource } from './channel-sources.js';
 import { createChannelServer, pollChannelInbox, registerChannelTool, runChannelServer } from './channel-server.js';
+import './sources/homeassistant.js';
 
 hardenWindowsExeSearch();
 
