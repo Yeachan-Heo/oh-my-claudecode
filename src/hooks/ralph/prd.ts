@@ -16,7 +16,7 @@ import { createHash } from 'crypto';
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { stripLeadingUtf8Bom } from '../../../scripts/lib/utf8-bom.mjs';
-import { getOmcRoot, getSessionStateDir } from '../../lib/worktree-paths.js';
+import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getSessionStateDir, getWorktreeRoot, isSensitiveStateLocation } from '../../lib/worktree-paths.js';
 import { withStateFileMutationLock } from '../../lib/mode-state-io.js';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import type { ObservableCheck, PrdReconciliationConfig } from './stale-prd.js';
@@ -511,32 +511,39 @@ function isStoryComplete(story: UserStory): boolean {
 // File Operations
 // ============================================================================
 
+function resolvePrdDirectory(directory: string): string {
+  const workspaceRoot = findWorkspaceRoot(directory);
+  if (workspaceRoot && (process.env.OMC_STATE_DIR || !isSensitiveStateLocation(workspaceRoot))) return workspaceRoot;
+  const resolveRoot = process.env.OMC_STATE_DIR ? getGitTopLevel : getWorktreeRoot;
+  return resolveRoot(directory) ?? directory;
+}
+
 /**
  * Get the path to the prd.json file in a directory
  */
 export function getPrdPath(directory: string): string {
-  return join(directory, PRD_FILENAME);
+  return join(resolvePrdDirectory(directory), PRD_FILENAME);
 }
 
 /**
  * Get the path to the prd.json in .omc subdirectory
  */
 export function getOmcPrdPath(directory: string): string {
-  return join(getOmcRoot(directory), PRD_FILENAME);
+  return join(getOmcRoot(resolvePrdDirectory(directory)), PRD_FILENAME);
 }
 
 /**
  * Get the session-scoped transient PRD path.
  */
 export function getSessionPrdPath(directory: string, sessionId: string): string {
-  return join(getSessionStateDir(sessionId, directory), PRD_FILENAME);
+  return join(getSessionStateDir(sessionId, resolvePrdDirectory(directory)), PRD_FILENAME);
 }
 
 /**
  * Get the legacy state-manager PRD path used by older builds.
  */
 export function getLegacyStatePrdPath(directory: string): string {
-  return join(getOmcRoot(directory), 'state', PRD_FILENAME);
+  return join(getOmcRoot(resolvePrdDirectory(directory)), 'state', PRD_FILENAME);
 }
 
 /**

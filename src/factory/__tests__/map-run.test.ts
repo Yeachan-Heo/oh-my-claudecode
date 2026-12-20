@@ -1,9 +1,9 @@
 import { describe, it, expect, afterEach, beforeEach } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdtempSync, rmSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { composeMapPrd, criteriaItems, finalizeMapRun, launchGate, mapRunTaskPrompt, questionOf, storiesFromPlan } from '../map-run.js';
+import { readMapRunSidecar, composeMapPrd, criteriaItems, finalizeMapRun, launchGate, mapRunTaskPrompt, questionOf, storiesFromPlan } from '../map-run.js';
 import type { GhRunner } from '../map-ingest.js';
 import type { TicketRecord } from '../map-frontier.js';
 import { readPrd } from '../../hooks/ralph/prd.js';
@@ -103,6 +103,20 @@ describe('composeMapPrd', () => {
     expect(prd?.userStories[0]?.notes).toContain('source-ticket: o/r#70');
     expect(prd?.userStories[0]?.passes).toBe(false);
     expect(prd?.feedbackCommands).toEqual(['npm test']);
+  });
+
+  it('writes a session PRD at the repository root when launched from a subdirectory', () => {
+    const subdir = join(dir, 'packages', 'app');
+    mkdirSync(subdir, { recursive: true });
+    const records = [childRecord(70, '## Question\n\nAdd the widget\n\n## Acceptance criteria\n\n- [ ] widget exists', { title: 'T70' })];
+
+    const result = composeMapPrd(subdir, 'sess-subdir-map', plan, records, { feedbackCommands: ['npm test'] });
+
+    expect(result.written).toBe(true);
+    expect(existsSync(join(dir, '.omc', 'state', 'sessions', 'sess-subdir-map', 'prd.json'))).toBe(true);
+    expect(readMapRunSidecar(subdir, 'sess-subdir-map')?.stories).toHaveLength(1);
+    expect(existsSync(join(subdir, '.omc'))).toBe(false);
+    expect(readPrd(subdir, 'sess-subdir-map')?.userStories).toHaveLength(1);
   });
 
   it('refuses when the frontier has no ingestible story', () => {

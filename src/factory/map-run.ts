@@ -12,7 +12,7 @@ import { execFileSync } from 'child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { getOmcRoot } from '../lib/worktree-paths.js';
+import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getWorktreeRoot, isSensitiveStateLocation } from '../lib/worktree-paths.js';
 import {
   defaultCommentRunner,
   defaultGhRunner,
@@ -170,8 +170,15 @@ export interface MapRunSidecar {
   stories: Array<{ ticket: number; id: string }>;
 }
 
+function resolveMapStateDirectory(directory: string): string {
+  const workspaceRoot = findWorkspaceRoot(directory);
+  if (workspaceRoot && (process.env.OMC_STATE_DIR || !isSensitiveStateLocation(workspaceRoot))) return workspaceRoot;
+  const resolveRoot = process.env.OMC_STATE_DIR ? getGitTopLevel : getWorktreeRoot;
+  return resolveRoot(directory) ?? directory;
+}
+
 function sessionDir(directory: string, sessionId: string): string {
-  return join(getOmcRoot(directory), 'state', 'sessions', sessionId);
+  return join(getOmcRoot(resolveMapStateDirectory(directory)), 'state', 'sessions', sessionId);
 }
 
 function writeMapRunSidecar(directory: string, sessionId: string, map: MapRef, stories: readonly MapStory[]): void {

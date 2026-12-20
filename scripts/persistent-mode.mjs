@@ -200,7 +200,7 @@ const { getClaudeConfigDir } = await import(pathToFileURL(join(__dirname, "lib",
 const { readStdin } = await import(
   pathToFileURL(join(__dirname, "lib", "stdin.mjs")).href
 );
-const { resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, "lib", "state-root.mjs")).href);
+const { resolveOmcStateRoot, resolveProjectRoot, resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, "lib", "state-root.mjs")).href);
 
 function readJsonFile(path) {
   try {
@@ -1608,7 +1608,7 @@ async function resolvePrdPath(stateDir, omcRoot, directory, sessionId) {
     if (sessionScopedPath) candidates.push(sessionScopedPath);
   }
   if (directory) {
-    candidates.push(join(directory, PRD_FILENAME));
+    candidates.push(join(resolveProjectRoot(directory), PRD_FILENAME));
   }
   candidates.push(join(omcRoot, PRD_FILENAME));
   candidates.push(join(stateDir, PRD_FILENAME));
