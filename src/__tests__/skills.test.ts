@@ -174,6 +174,7 @@ describe('Builtin Skills', () => {
         'loft',
         'maintain-formal-verification-skill',
         'maintain-verification-skill',
+        'mcp-call',
         'map',
         'minimal-code-discipline',
         'minimal-prose-discipline',
