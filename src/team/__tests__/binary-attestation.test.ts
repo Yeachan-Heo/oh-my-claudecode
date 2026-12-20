@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { chmodSync, chownSync, mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { chmodSync, chownSync, linkSync, mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import {
@@ -88,6 +88,17 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
     if (attestation.status !== 'attested') return;
     expect(attestation.chain.some((entry) => entry.path === openDir)).toBe(true);
     expect(verifyAttestation(attestation)).toBeUndefined();
+  });
+
+  it('reports binary_replaced when only an ancestor directory is replaced', () => {
+    const { dir, binary } = fixture();
+    const attestation = attestBinary(binary);
+    // The executable keeps its identity (same inode through a hard link); only the directory above it is new.
+    renameSync(dir, `${dir}.old`);
+    mkdirSync(dir);
+    chmodSync(dir, 0o755);
+    linkSync(join(`${dir}.old`, 'codex'), binary);
+    expect(refusalCode(() => verifyAttestation(attestation))).toBe('binary_replaced');
   });
 
   it('reports binary_replaced when a new file is renamed onto the same path', () => {
