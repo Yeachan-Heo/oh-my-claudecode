@@ -560,6 +560,35 @@ describe('LSP daemon server and client', () => {
     });
   }, 30_000);
 
+  it('locally rejects unencodable call arguments without disrupting the connection', async () => {
+    const paths = pathsIn('unencodable-args');
+    await serve(paths, [hoverTool()]);
+    const connection = await connect(paths);
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+
+    const [circularResult, bigintResult, small] = await Promise.allSettled([
+      connection.call('lsp_hover', { file: 'a.ts', extra: circular }, { cwd: '/work' }),
+      connection.call('lsp_hover', { file: 'a.ts', line: 1n }, { cwd: '/work' }),
+      connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' }),
+    ]);
+
+    for (const result of [circularResult, bigintResult]) {
+      expect(result.status).toBe('rejected');
+      if (result.status === 'rejected') {
+        expect((result.reason as Error).message).toContain('cannot be encoded');
+        expect(result.reason).not.toBeInstanceOf(LspDaemonUnavailableError);
+      }
+    }
+    expect(small).toEqual({
+      status: 'fulfilled',
+      value: { content: [{ type: 'text', text: 'hover /work/a.ts' }] },
+    });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: 'hover /work/a.ts' }],
+    });
+  });
+
   it.each([
     ['invalid JSON', '{not json}\n'],
     ['invalid request envelope', `${JSON.stringify({ id: 'bad-call', method: 'call', tool: 'lsp_hover' })}\n`],
@@ -723,6 +752,82 @@ describe('LSP daemon start and attach failures', () => {
     });
     try {
       await expect(LspDaemonConnection.attach(paths.socketPath)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    } finally {
+      await stop();
+    }
+  });
+
+  const invalidAttachReplies: Array<[string, (id: string) => string]> = [
+    ['malformed JSON', (_id: string) => 'not-json\n'],
+    ['refused attach', (id: string) => encodeMessage({ id, error: 'busy' })],
+    ['non-object result', (id: string) => encodeMessage({ id, result: 'nope' })],
+    ['missing pid', (id: string) => encodeMessage({ id, result: { protocol: LSP_DAEMON_PROTOCOL_VERSION } })],
+  ];
+
+  it.each(invalidAttachReplies)('an attach response with %s is refused as unavailable', async (_name, makeReply) => {
+    const paths = pathsIn('attach-invalid');
+    const stop = await listenWith(paths.socketPath, (socket) => {
+      const reader = new LineReader();
+      socket.on('data', (chunk: Buffer) => {
+        for (const line of reader.push(chunk)) {
+          const request = JSON.parse(line) as { id?: unknown };
+          if (typeof request.id === 'string') socket.write(makeReply(request.id));
+        }
+      });
+    });
+    try {
+      await expect(LspDaemonConnection.attach(paths.socketPath)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    } finally {
+      await stop();
+    }
+  });
+
+  it.each([
+    ['invalid JSON', 'not-json\n'],
+    ['invalid response envelope', `${JSON.stringify({ id: 'wrong', result: null, error: 'both' })}\n`],
+  ])('a malformed daemon reply (%s) rejects all pending calls and closes the connection', async (_name, malformed) => {
+    const paths = pathsIn('malformed-reply');
+    const stop = await listenWith(paths.socketPath, (socket) => {
+      const reader = new LineReader();
+      let attached = false;
+      socket.on('data', (chunk: Buffer) => {
+        for (const line of reader.push(chunk)) {
+          const request = JSON.parse(line) as { id?: unknown; method?: unknown };
+          if (typeof request.id !== 'string') continue;
+          if (request.method === 'attach') {
+            attached = true;
+            socket.write(
+              encodeMessage({
+                id: request.id,
+                result: { pid: process.pid, protocol: LSP_DAEMON_PROTOCOL_VERSION },
+              }),
+            );
+          } else if (request.method === 'call' && attached) {
+            socket.write(malformed.replace('wrong', request.id));
+          }
+        }
+      });
+    });
+    try {
+      const connection = await connect(paths);
+      const clientSocket = (connection as unknown as { socket: net.Socket }).socket;
+      const pending = [
+        connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' }),
+        connection.call('lsp_hover', { file: 'b.ts' }, { cwd: '/work' }),
+      ];
+      const results = await Promise.allSettled(pending);
+
+      for (const result of results) {
+        expect(result.status).toBe('rejected');
+        if (result.status === 'rejected') {
+          expect(result.reason).toBeInstanceOf(LspDaemonUnavailableError);
+        }
+      }
+      expect(connection.isClosed).toBe(true);
+      expect(clientSocket.destroyed).toBe(true);
+      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).rejects.toBeInstanceOf(
+        LspDaemonUnavailableError,
+      );
     } finally {
       await stop();
     }
