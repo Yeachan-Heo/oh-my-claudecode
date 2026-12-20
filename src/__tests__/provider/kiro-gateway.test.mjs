@@ -9,6 +9,7 @@ import http from 'node:http';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { setTimeout } from 'node:timers';
 import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
@@ -16,6 +17,16 @@ const PROVIDER_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '
 const SCRIPT = join(PROVIDER_DIR, 'provider-proxy.mjs');
 const kiro = require(join(PROVIDER_DIR, 'lib', 'kiro-wire.cjs'));
 const PLACEHOLDER_KEY = 'ksk_test_placeholder_key';
+const POOL_KEYS = { alpha: 'ksk_test_alpha_key', beta: 'ksk_test_beta_key' };
+const TARGET = 'AmazonCodeWhispererStreamingService.GenerateAssistantResponse';
+
+// The bytes of a buffer cut into pieces of `size` bytes.
+const slices = (buffer, size) => Array.from({ length: Math.ceil(buffer.length / size) }, (_, i) => buffer.subarray(i * size, (i + 1) * size));
+
+// The parsed data of each Server-Sent event of a text answer.
+function sseEvents(text) {
+  return text.split('\n\n').map((block) => block.split('\n').find((line) => line.startsWith('data: '))).filter(Boolean).map((line) => JSON.parse(line.slice('data: '.length)));
+}
 
 // One AWS event stream frame with string headers.
 function frame(headers, payload = Buffer.alloc(0)) {
@@ -83,7 +94,18 @@ describe('Kiro through the gateway', () => {
         seen.push({ target: req.headers['x-amz-target'], auth: req.headers.authorization, body: Buffer.concat(chunks).toString('utf8') });
         const next = answers.shift() ?? { status: 500, body: Buffer.alloc(0) };
         res.writeHead(next.status, { 'content-type': 'application/vnd.amazon.eventstream' });
-        res.end(next.body);
+        // An array body goes out in pieces, so the proxy reads frames that span two reads.
+        const pieces = Array.isArray(next.body) ? next.body : [next.body];
+        let sent = 0;
+        const send = () => {
+          if (sent === pieces.length) {
+            res.end();
+            return;
+          }
+          res.write(pieces[sent++]);
+          setTimeout(send, 5);
+        };
+        send();
       });
     });
     await new Promise((done) => upstream.listen(0, '127.0.0.1', done));
@@ -115,6 +137,20 @@ describe('Kiro through the gateway', () => {
     });
   }
 
+  // The status and the raw body of an answer, for streamed answers (stream: true) that postMessage cannot parse.
+  function postRaw(body, dir = stateDir) {
+    const port = Number(readFileSync(join(dir, 'proxy.port'), 'utf8').trim());
+    return new Promise((done, fail) => {
+      const req = http.request({ host: '127.0.0.1', port, path: '/v1/messages', method: 'POST', headers: { 'content-type': 'application/json' } }, (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => done({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
+      });
+      req.on('error', fail);
+      req.end(JSON.stringify(body));
+    });
+  }
+
   const request = { model: 'auto', max_tokens: 64, messages: [{ role: 'user', content: 'Say hello' }] };
 
   it('retries a throttling exception that arrives behind a 200 and answers the retry', async () => {
@@ -138,5 +174,74 @@ describe('Kiro through the gateway', () => {
     expect(answer.json.error.type).toBe('invalid_request_error');
     expect(answer.json.error.message).toContain('capability_rejected: prompt_too_long');
     expect(seen).toHaveLength(1);
+  });
+
+  it('streams a text answer and a tool call that come in pieces, as Anthropic events', async () => {
+    seen.length = 0;
+    const body = Buffer.concat([
+      eventFrame('assistantResponseEvent', { content: 'Hel' }),
+      eventFrame('assistantResponseEvent', { content: 'lo' }),
+      eventFrame('toolUseEvent', { toolUseId: 'tu_1', name: 'Read', input: '{"file_path":' }),
+      eventFrame('toolUseEvent', { toolUseId: 'tu_1', input: '"a"}', stop: true }),
+      eventFrame('metadataEvent', { tokenUsage: { uncachedInputTokens: 10, outputTokens: 4 } }),
+    ]);
+    answers.push({ status: 200, body: slices(body, 7) });
+    const answer = await postRaw({ ...request, stream: true });
+    expect(answer.status).toBe(200);
+    const events = sseEvents(answer.text);
+    const text = events.filter((event) => event.type === 'content_block_delta' && event.delta.type === 'text_delta').map((event) => event.delta.text).join('');
+    expect(text).toBe('Hello');
+    const tool = events.find((event) => event.type === 'content_block_start' && event.content_block.type === 'tool_use');
+    expect(tool.content_block.name).toBe('Read');
+    const input = events.filter((event) => event.type === 'content_block_delta' && event.delta.type === 'input_json_delta').map((event) => event.delta.partial_json).join('');
+    expect(JSON.parse(input)).toEqual({ file_path: 'a' });
+    expect(events.find((event) => event.type === 'message_delta').delta.stop_reason).toBe('tool_use');
+    expect(seen).toHaveLength(1);
+  });
+
+  it('ends a stream whose exception comes after text with an error event, and does not retry', async () => {
+    seen.length = 0;
+    answers.push({ status: 200, body: Buffer.concat([eventFrame('assistantResponseEvent', { content: 'Hel' }), exceptionFrame('throttlingException', 'slow down')]) });
+    const answer = await postRaw({ ...request, stream: true });
+    expect(answer.status).toBe(200);
+    const text = sseEvents(answer.text).filter((event) => event.type === 'content_block_delta' && event.delta.type === 'text_delta').map((event) => event.delta.text).join('');
+    expect(text).toBe('Hel');
+    expect(answer.text).toContain('event: error');
+    expect(answer.text).toContain('throttlingException: slow down');
+    expect(seen).toHaveLength(1);
+  });
+
+  describe('through the account pool', () => {
+    let poolState;
+
+    beforeAll(async () => {
+      poolState = join(dir, 'pool');
+      mkdirSync(poolState, { recursive: true });
+      const accountList = Object.entries(POOL_KEYS).map(([id, key]) => {
+        const file = join(dir, `key-${id}`);
+        writeFileSync(file, `${key}\n`, { mode: 0o600 });
+        return { id, label: `${id} label`, type: 'api-key', key: { file } };
+      });
+      const model = { id: 'auto', wireApi: 'kiro' };
+      const profilesFile = join(dir, 'pool-providers.json');
+      writeFileSync(profilesFile, JSON.stringify({ defaultProfile: 'kiro', profiles: { kiro: { baseUrl: upstreamUrl, stateDir: poolState, models: { opus: model, sonnet: model, haiku: model, default: 'sonnet' }, accounts: accountList, accountPool: { enabled: true } } } }), { mode: 0o600 });
+      const started = await runProxy(['start', '--profile', 'kiro', '--state-dir', poolState, '--port', '0', '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'], { OMC_KIRO: '1', OMC_PROVIDER_PROFILES_FILE: profilesFile });
+      expect(started.code, started.err).toBe(0);
+    });
+
+    afterAll(async () => {
+      await runProxy(['stop', '--state-dir', poolState], {});
+    });
+
+    it('retries a throttling exception behind a 200 on the other account, signed with that account key', async () => {
+      seen.length = 0;
+      answers.push({ status: 200, body: exceptionFrame('throttlingException', 'slow down') }, { status: 200, body: answerText('Hello') });
+      const answer = await postRaw(request, poolState);
+      expect(answer.status).toBe(200);
+      expect(JSON.parse(answer.text).content[0]).toEqual({ type: 'text', text: 'Hello' });
+      expect(seen).toHaveLength(2);
+      expect(seen.map((entry) => entry.target)).toEqual([TARGET, TARGET]);
+      expect(seen.map((entry) => entry.auth).sort()).toEqual([`Bearer ${POOL_KEYS.alpha}`, `Bearer ${POOL_KEYS.beta}`]);
+    });
   });
 });
