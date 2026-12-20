@@ -37,9 +37,12 @@ async function startIrcStub(
   options: { echoJoin?: boolean; closeAtOnce?: boolean; takenNick?: string; refuseJoin?: boolean } = {},
 ): Promise<IrcStub> {
   const lines: string[] = [];
+  const sockets: Socket[] = [];
   let current: Socket | undefined;
   const server = createServer((socket) => {
     current = socket;
+    sockets.push(socket);
+    socket.on("error", () => {});
     if (options.closeAtOnce) {
       socket.end();
       return;
@@ -75,7 +78,8 @@ async function startIrcStub(
     push: (line) => current?.write(`${line}\r\n`),
     close: () =>
       new Promise<void>((resolve) => {
-        current?.destroy();
+        // Every connection is destroyed: server.close() waits for all of them, not only the latest.
+        for (const socket of sockets) socket.destroy();
         server.close(() => resolve());
       }),
   };
