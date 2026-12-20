@@ -444,6 +444,31 @@ function commandSubEnd(source, open) {
     if (/[A-Za-z0-9_]/.test(d)) { word += d; inWord = true; continue; }
     if (d === ' ' || d === '\t' || d === '\r') { flushWord(); inWord = false; continue; }
     flushWord();
+    // `$'...'` is its own quoting: an escaped apostrophe (\') continues the span, so the single quotes of ANSI-C are not the ordinary ones here. An unquoted
+    // single quote inside the span would otherwise close the quote state and let a literal `)` end the substitution (echo "$(echo $'\')'; cp src .git/config)").
+    if (d === '$' && source[j + 1] === "'") {
+      let k = j + 2;
+      while (k < source.length) { if (source[k] === '\\') { k += 2; continue; } if (source[k] === "'") break; k++; }
+      j = k < source.length ? k : source.length - 1;
+      inWord = true;
+      continue;
+    }
+    // The word of a parameter expansion holds `)` and `}` as data (${x:-)}): its end is the matching `}`, so a substitution boundary is not read there.
+    if (d === '$' && source[j + 1] === '{') {
+      let brackets = 0;
+      let k = j + 1;
+      for (; k < source.length; k++) {
+        const e = source[k];
+        if (e === '\\') { k++; continue; }
+        if (e === "'") { let m = k + 1; while (m < source.length && source[m] !== "'") m++; k = m; continue; }
+        if (e === '"') { let m = k + 1; while (m < source.length) { if (source[m] === '\\') { m += 2; continue; } if (source[m] === '"') break; m++; } k = m; continue; }
+        if (e === '{') brackets++;
+        else if (e === '}') { brackets--; if (brackets === 0) break; }
+      }
+      j = k < source.length ? k : source.length - 1;
+      inWord = true;
+      continue;
+    }
     if (d === "'" || d === '"') { quote = d; inWord = true; continue; }
     if (!inWord && d === '#') { const nl = source.indexOf('\n', j); if (nl < 0) return source.length; j = nl - 1; continue; }
     if (d === '<' && source[j + 1] === '<' && source[j + 2] === '<') { j += 2; inWord = false; continue; }
@@ -1197,6 +1222,17 @@ function writeCheckText(command, depth = 0) {
       inWord = true;
       continue;
     }
+    if (ch === '`') {
+      let end = i + 1;
+      for (; end < source.length; end++) { if (source[end] === '\\') { end++; continue; } if (source[end] === '`') break; }
+      if (end >= source.length) { out += escapeMarkers(ch); inWord = true; continue; }
+      // unquoted backticks run what they name, after Bash removes one backslash before a backslash, a dollar or a backtick (\` starts a nested substitution)
+      const body = source.slice(i + 1, end).replace(/\\([\\`$])/g, '$1');
+      out += ` ; ${writeCheckText(body, depth + 1)} ; `;
+      i = end;
+      inWord = true;
+      continue;
+    }
     if (ch === "'" || ch === '"') {
       let end = i + 1;
       if (ch === '"') end = doubleQuoteEnd(source, i);
@@ -1286,6 +1322,7 @@ function rsyncPathOperands(args, depth = 0) {
 function writeCommandPathOperands(name, args) {
   if (name === 'sed') return sedPathOperands(args);
   if (name === 'rsync') return rsyncPathOperands(args);
+  if (name === 'dd') return [...args, ...args.filter((x) => /^of=/.test(x)).map((x) => x.slice(3))]; // dd names its destination of=FILE, so the word alone carries no path
   return args;
 }
 // The command string operand of a shell invoked with -c, after its option arguments (-o option, -O shopt, --rcfile file).
