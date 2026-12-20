@@ -27,6 +27,9 @@ const SILENCE_END_MS = 1_000;
 /** Discord voice is 48 kHz stereo. */
 const SAMPLE_RATE = 48_000;
 const CHANNELS = 2;
+/** One utterance is cut and recognised when it reaches this length, so a long monologue neither grows without bound nor waits for a pause. */
+const MAX_UTTERANCE_SECONDS = 60;
+const MAX_UTTERANCE_BYTES = MAX_UTTERANCE_SECONDS * SAMPLE_RATE * CHANNELS * 2;
 
 const INTERACTION_APPLICATION_COMMAND = 2;
 const RESPONSE_CHANNEL_MESSAGE = 4;
@@ -228,6 +231,10 @@ export async function startDiscordVoice(
   const connections = new Map<string, { channelId: string; conn: VoiceConn }>();
   /** guild id -> user id -> voice channel id, from VOICE_STATE_UPDATE. */
   const voiceStates = new Map<string, Map<string, string>>();
+  /** guild id -> the join in flight for it: its channel, and the promise the next join for the guild waits on. */
+  const pendingJoins = new Map<string, { channelId: string; done: Promise<void> }>();
+  /** Recognitions run one at a time, in the order the utterances ended. */
+  let recognitions: Promise<void> = Promise.resolve();
   let botUserId: string | null = null;
   let applicationId: string | null = null;
 
@@ -246,19 +253,24 @@ export async function startDiscordVoice(
     };
   }
 
-  async function recognise(channelId: string, speaker: string, pcm: Buffer): Promise<void> {
+  async function recognise(channelId: string, speaker: string, pcm: Buffer, startedAt: Date): Promise<void> {
     if (pcm.length === 0) return;
     const dir = mkdtempSync(join(tmpdir(), 'omc-discord-voice-'));
     try {
       const wavPath = join(dir, 'utterance.wav');
       writeFileSync(wavPath, wavFile(pcm));
       const text = (await deps.transcribe(wavPath)).trim();
-      if (text) appendUtterance(meetingIdFor(channelId), speaker, text);
+      // The line is stamped with the time the speech started, not the time the recognizer answered.
+      if (text) appendUtterance(meetingIdFor(channelId), speaker, text, startedAt);
     } catch (error) {
       deps.log(`discord voice utterance not recognised: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  }
+
+  function queueRecognition(channelId: string, speaker: string, pcm: Buffer, startedAt: Date): void {
+    recognitions = recognitions.then(() => recognise(channelId, speaker, pcm, startedAt));
   }
 
   function listenForSpeech(conn: VoiceConn, channelId: string): void {
@@ -267,27 +279,53 @@ export async function startDiscordVoice(
       if (!followed.has(userId) || active.has(userId)) return;
       active.add(userId);
       const decode = libs.createDecoder();
-      const pcm: Buffer[] = [];
+      let pcm: Buffer[] = [];
+      let bytes = 0;
+      let startedAt = new Date();
+      const cut = (): void => {
+        queueRecognition(channelId, userId, Buffer.concat(pcm), startedAt);
+        pcm = [];
+        bytes = 0;
+        startedAt = new Date();
+      };
       conn.listen(
         userId,
         (packet) => {
           try {
-            pcm.push(decode(packet));
+            const decoded = decode(packet);
+            pcm.push(decoded);
+            bytes += decoded.length;
+            if (bytes >= MAX_UTTERANCE_BYTES) cut();
           } catch (error) {
             deps.log(`discord voice packet dropped: ${error instanceof Error ? error.message : String(error)}`);
           }
         },
         () => {
           active.delete(userId);
-          void recognise(channelId, userId, Buffer.concat(pcm));
+          cut();
         },
       );
     });
   }
 
-  async function joinChannel(guildId: string, channelId: string): Promise<JoinResult> {
-    if (botUserId === null) return { status: 'refused', reason: 'gateway-not-ready' };
-    if (!allowed.has(channelId)) return { status: 'refused', reason: 'channel-not-allowed' };
+  /** Joins are queued per guild: each one leaves the connection the guild still holds, so none is left running. */
+  function joinChannel(guildId: string, channelId: string): Promise<JoinResult> {
+    if (botUserId === null) return Promise.resolve<JoinResult>({ status: 'refused', reason: 'gateway-not-ready' });
+    if (!allowed.has(channelId)) return Promise.resolve<JoinResult>({ status: 'refused', reason: 'channel-not-allowed' });
+    const previous = pendingJoins.get(guildId)?.done ?? Promise.resolve();
+    const result = previous.then(() => joinConnection(guildId, channelId));
+    const done = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    pendingJoins.set(guildId, { channelId, done });
+    void done.then(() => {
+      if (pendingJoins.get(guildId)?.done === done) pendingJoins.delete(guildId);
+    });
+    return result;
+  }
+
+  async function joinConnection(guildId: string, channelId: string): Promise<JoinResult> {
     leaveChannel(guildId);
     try {
       const conn = await libs.voice.join({
@@ -306,12 +344,21 @@ export async function startDiscordVoice(
     }
   }
 
+  /** Forgets the guild's connection and destroys it. A connection the library already dropped throws; that is logged. */
+  function destroyConnection(guildId: string, entry: { channelId: string; conn: VoiceConn }): void {
+    connections.delete(guildId);
+    adapters.delete(guildId);
+    try {
+      entry.conn.destroy();
+    } catch (error) {
+      deps.log(`discord voice connection in guild ${guildId} was already gone: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   function leaveChannel(guildId: string): boolean {
     const entry = connections.get(guildId);
     if (!entry) return false;
-    connections.delete(guildId);
-    adapters.delete(guildId);
-    entry.conn.destroy();
+    destroyConnection(guildId, entry);
     return true;
   }
 
@@ -322,9 +369,13 @@ export async function startDiscordVoice(
     voiceStates.set(guildId, states);
   }
 
+  /**
+   * Creates or overwrites this one command by name. A bulk PUT would replace every command of the application in the
+   * guild, so other commands registered there would be deleted at each start.
+   */
   async function registerVcCommand(appId: string, guildId: string): Promise<void> {
     try {
-      await rest.put(`/applications/${appId}/guilds/${guildId}/commands`, [VC_COMMAND]);
+      await rest.post(`/applications/${appId}/guilds/${guildId}/commands`, VC_COMMAND);
     } catch (error) {
       deps.log(`discord voice command not registered in guild ${guildId}: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -362,14 +413,35 @@ export async function startDiscordVoice(
     return answer('Unknown /vc subcommand.');
   }
 
+  /** Joins the channel when a followed user has just entered an allowed channel that the bot is not in or joining. */
+  function autoJoinIfEntered(guildId: string, userId: string, channelId: string | null, previous: string | undefined): void {
+    if (
+      config.autoJoin &&
+      followed.has(userId) &&
+      channelId &&
+      channelId !== previous &&
+      allowed.has(channelId) &&
+      connections.get(guildId)?.channelId !== channelId &&
+      pendingJoins.get(guildId)?.channelId !== channelId
+    ) {
+      void joinChannel(guildId, channelId);
+    }
+  }
+
   shard.onDispatch((event) => {
     if (event.t === 'READY') {
       const ready = event.d as { user: { id: string }; application: { id: string } };
       botUserId = ready.user.id;
       applicationId = ready.application.id;
     } else if (event.t === 'GUILD_CREATE') {
-      const guild = event.d as { id: string };
+      // The guild carries the voice states of its members already in a channel: remember them, as later updates do.
+      const guild = event.d as { id: string; voice_states?: Array<{ user_id: string; channel_id: string | null }> };
       if (applicationId !== null) void registerVcCommand(applicationId, guild.id);
+      for (const state of guild.voice_states ?? []) {
+        const previous = voiceStates.get(guild.id)?.get(state.user_id);
+        rememberVoiceState(guild.id, state.user_id, state.channel_id);
+        autoJoinIfEntered(guild.id, state.user_id, state.channel_id, previous);
+      }
     } else if (event.t === 'INTERACTION_CREATE') {
       handleInteraction(event.d as InteractionPayload).catch((error: unknown) => {
         deps.log(`discord voice command failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -383,16 +455,11 @@ export async function startDiscordVoice(
       if (data.guild_id) rememberVoiceState(data.guild_id, data.user_id, data.channel_id);
       if (data.user_id === botUserId) {
         adapters.get(data.guild_id ?? '')?.onVoiceStateUpdate(data);
-      } else if (
-        config.autoJoin &&
-        followed.has(data.user_id) &&
-        data.guild_id &&
-        data.channel_id &&
-        data.channel_id !== previous &&
-        allowed.has(data.channel_id) &&
-        connections.get(data.guild_id)?.channelId !== data.channel_id
-      ) {
-        void joinChannel(data.guild_id, data.channel_id);
+        // The bot was disconnected or moved by someone else: the connection held for the guild is no longer in that channel.
+        const entry = data.guild_id ? connections.get(data.guild_id) : undefined;
+        if (data.guild_id && entry && entry.channelId !== data.channel_id) destroyConnection(data.guild_id, entry);
+      } else if (data.guild_id) {
+        autoJoinIfEntered(data.guild_id, data.user_id, data.channel_id, previous);
       }
     }
   });
@@ -403,8 +470,11 @@ export async function startDiscordVoice(
     leaveChannel,
     connections: () => [...connections].map(([guildId, entry]) => ({ guildId, channelId: entry.channelId })),
     stop: () => {
-      for (const guildId of [...connections.keys()]) leaveChannel(guildId);
-      shard.destroy();
+      try {
+        for (const guildId of [...connections.keys()]) leaveChannel(guildId);
+      } finally {
+        shard.destroy();
+      }
     },
   };
 }
@@ -487,6 +557,7 @@ async function loadDiscordLibs(): Promise<DiscordLibs> {
             };
             stream.on('data', (packet: Buffer) => onPacket(packet));
             stream.once('end', finish);
+            stream.once('close', finish);
             stream.on('error', (error: Error) => {
               process.stderr.write(`discord voice receive failed: ${error.message}\n`);
               finish();

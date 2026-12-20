@@ -109,13 +109,16 @@ async function confirmJoin(
   selectors: GuestSelectors,
   timeoutMs: number,
 ): Promise<JoinResult> {
-  const deadline = Date.now() + timeoutMs;
+  // A NaN or infinite timeout would never reach the deadline, so the default applies instead.
+  const waitMs = Number.isFinite(timeoutMs) && timeoutMs >= 0 ? timeoutMs : JOIN_CONFIRM_TIMEOUT_MS;
+  const deadline = Date.now() + waitMs;
   let gone = 0;
   for (;;) {
     if (ADMISSION_TEXT.test(await driver.text())) return { status: 'manual', manualAction: 'admission-required' };
     const blocked = await blockingState(driver, selectors);
     if (blocked) return { status: 'manual', manualAction: blocked };
-    if (await driver.exists(selectors.join)) {
+    // A hidden button left in the page does not count as on the page.
+    if (await driver.visible(selectors.join)) {
       gone = 0;
       if (Date.now() >= deadline) throw new Error(`${provider} join not confirmed: the join button is still on the page`);
     } else {

@@ -461,6 +461,32 @@ Speech stops when a spoken request arrives, or on the stop phrase.
 - Speech and wake need a built `dist/` (`npx tsc -p tsconfig.build.json`).
 - The model variant runs `claude` with no tools, no settings, no MCP servers, in an empty directory, and kills its whole process group on timeout or on an over-long reply.
 
+## Meetings
+
+Off by default. A meeting keeps a transcript of spoken lines and running notes, and can be joined from the terminal or from Discord. Everything needs `OMC_MEETINGS=1`.
+
+### Switches
+
+- `OMC_MEETINGS=1`: turns the meetings commands on. The `meetings` MCP tool is registered only with this switch and with `OMC_ENABLE_TOOLS` naming `meetings`.
+- `OMC_DISCORD_VOICE=1` (with `OMC_MEETINGS=1`): starts the Discord voice channel with the bot token of the notification config. Nothing of the Discord libraries loads with either switch unset.
+- `OMC_DISCORD_VOICE_CHANNELS`: comma-separated Discord channel ids the bot may join. Unset means none.
+- `OMC_DISCORD_VOICE_FOLLOW`: comma-separated Discord user ids whose speech is transcribed. Unset means none.
+- `OMC_DISCORD_VOICE_AUTOJOIN=1`: joins an allowed channel when a followed user enters it. Off unless set.
+
+### Commands
+
+- `omc meet transcript start <id> [--notes-interval <minutes>]`: records the meeting and writes notes every interval (5 minutes by default) until stopped.
+- `omc meet transcript add <id> <speaker> <text...>`: appends one spoken line.
+- `omc meet transcript status <id>`: the number of lines and whether the meeting ended.
+- `omc meet transcript stop <id>`: ends the meeting. A last notes pass runs, and no more lines are accepted.
+- `omc meet join <provider> <url> --name <name> [--mic on|off]`: joins a Teams or Zoom meeting as a guest in the browser profile. The flow stops at a login, a verification code, a passcode, a CAPTCHA or an admission by the organiser and reports it for the person to handle.
+- `omc meet slack-huddle <url>`: joins a Slack huddle in the browser profile of a dedicated account, with the microphone muted.
+- In Discord, `/vc join`, `/vc leave` and `/vc status` act on the voice channel of the server. Only the users in the Discord allow-list of the notification config may run them.
+
+### Where the data is
+
+Transcripts, notes and the browser profiles (with their logins) are in `<config dir>/.omc/meetings`. The directory is created owner-only (mode 0700) and the transcript files are written owner-only (0600). Nothing deletes them: remove the files of a meeting by hand when they are no longer needed.
+
 ## Jev Task-Size Configuration
 
 Optional environment variables to customize heavy-mode suppression in active task-size mode (`OMC_JEV=task-size:active`). By default, `keyword-detector.mjs` drops heavy modes (`ralph`, `autopilot`, `ralplan`) when Jev answers `small` with confidence ≥ 0.9 AND the classifier agrees or a size prefix is found. Slash commands at prompt start are never suppressed.

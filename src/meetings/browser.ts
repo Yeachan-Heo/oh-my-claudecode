@@ -9,8 +9,10 @@ export interface PageDriver {
   /** Whether an element matches the selector now. */
   exists(selector: string): Promise<boolean>;
   fill(selector: string, value: string): Promise<void>;
-  /** Whether the element's aria-pressed is "true". */
-  pressed(selector: string): Promise<boolean>;
+  /** The element's aria-pressed: true or false, or null when the element has no aria-pressed attribute. */
+  pressed(selector: string): Promise<boolean | null>;
+  /** Whether the element is on the page and shown. A present but hidden element is not visible. */
+  visible(selector: string): Promise<boolean>;
   click(selector: string): Promise<void>;
   /** The visible text of the page. */
   text(): Promise<string>;
@@ -23,16 +25,42 @@ export interface Toggle {
   pressedWhenOn: boolean;
 }
 
+const PRESSED_POLLS = 5;
+const PRESSED_POLL_MS = 200;
+
+/** One read of a toggle: true when it is on, false when off, null when the page does not say. */
+async function readToggle(driver: PageDriver, toggle: Toggle): Promise<boolean | null> {
+  const pressed = await driver.pressed(toggle.selector);
+  return pressed === null ? null : pressed === toggle.pressedWhenOn;
+}
+
 /**
- * Sets a toggle to `on` with one click at most, and checks the result. A missing control or a click that does not
- * change the state is an error: the flow does not go on with the wrong setting.
+ * Reads a toggle after a click, polling briefly while the page has not shown the new state yet. Returns as soon as the
+ * state is `on`, otherwise the last read.
+ */
+export async function awaitToggle(driver: PageDriver, toggle: Toggle, on: boolean): Promise<boolean | null> {
+  let state: boolean | null = null;
+  for (let poll = 0; poll < PRESSED_POLLS; poll++) {
+    state = await readToggle(driver, toggle);
+    if (state === on) return state;
+    await new Promise((resolve) => setTimeout(resolve, PRESSED_POLL_MS));
+  }
+  return state;
+}
+
+/**
+ * Sets a toggle to `on` with one click at most, and checks the result. A missing control, a state the page does not
+ * show, or a click that does not change the state is an error: the flow does not go on with the wrong setting.
  */
 export async function setToggle(driver: PageDriver, name: string, toggle: Toggle, on: boolean): Promise<void> {
   if (!(await driver.exists(toggle.selector))) throw new Error(`${name} control not found`);
-  const isOn = async (): Promise<boolean> => (await driver.pressed(toggle.selector)) === toggle.pressedWhenOn;
-  if ((await isOn()) === on) return;
+  const before = await readToggle(driver, toggle);
+  if (before === null) throw new Error(`${name} state is not readable`);
+  if (before === on) return;
   await driver.click(toggle.selector);
-  if ((await isOn()) !== on) throw new Error(`${name} did not change`);
+  const after = await awaitToggle(driver, toggle, on);
+  if (after === null) throw new Error(`${name} state is not readable`);
+  if (after !== on) throw new Error(`${name} did not change`);
 }
 
 /** Opens the profile's browser window and returns its first page. Visible: a meeting needs the person to see it. */
@@ -55,7 +83,11 @@ export async function openProfilePage(profileDir: string): Promise<PageDriver> {
     fill: async (selector, value) => {
       await page.locator(selector).first().fill(value);
     },
-    pressed: async (selector) => (await page.locator(selector).first().getAttribute('aria-pressed')) === 'true',
+    pressed: async (selector) => {
+      const value = await page.locator(selector).first().getAttribute('aria-pressed');
+      return value === null ? null : value === 'true';
+    },
+    visible: async (selector) => page.locator(selector).first().isVisible(),
     click: async (selector) => {
       await page.locator(selector).first().click();
     },

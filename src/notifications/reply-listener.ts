@@ -1604,18 +1604,23 @@ async function pollLoop(): Promise<void> {
   let lastPruneAt = Date.now();
 
   // Discord voice channel (/vc, transcript) behind OMC_MEETINGS and OMC_DISCORD_VOICE
-  if (config.discordBotToken) {
-    const { discordVoiceEnabled, discordVoiceConfigFromEnv, startDiscordVoice } = await import("../meetings/discord-voice.js");
-    if (discordVoiceEnabled()) {
-      // Not awaited: the gateway connect must not hold the poll loop.
-      startDiscordVoice(discordVoiceConfigFromEnv(process.env, config.authorizedDiscordUserIds, config.discordBotToken))
-        .then((session) => {
-          discordVoice = session;
-          if (session) log("Discord voice channel started");
-        })
-        .catch((e: unknown) => {
-          log(`WARN: Discord voice channel not started: ${redactTokens(e instanceof Error ? e.message : String(e))}`);
-        });
+  // The switches are checked before the import, and a failure here is logged: it must not end the poll loop.
+  if (config.discordBotToken && process.env.OMC_MEETINGS === "1" && process.env.OMC_DISCORD_VOICE === "1") {
+    try {
+      const { discordVoiceEnabled, discordVoiceConfigFromEnv, startDiscordVoice } = await import("../meetings/discord-voice.js");
+      if (discordVoiceEnabled()) {
+        // Not awaited: the gateway connect must not hold the poll loop.
+        startDiscordVoice(discordVoiceConfigFromEnv(process.env, config.authorizedDiscordUserIds, config.discordBotToken))
+          .then((session) => {
+            discordVoice = session;
+            if (session) log("Discord voice channel started");
+          })
+          .catch((e: unknown) => {
+            log(`WARN: Discord voice channel not started: ${redactTokens(e instanceof Error ? e.message : String(e))}`);
+          });
+      }
+    } catch (e: unknown) {
+      log(`WARN: Discord voice channel not started: ${redactTokens(e instanceof Error ? e.message : String(e))}`);
     }
   }
 

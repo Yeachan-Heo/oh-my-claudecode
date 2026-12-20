@@ -19,6 +19,9 @@ const TRANSCRIPT_INPUT_MAX_BYTES = 60_000;
 const POLL_MS = 2000;
 const NOTES_MODEL = 'haiku';
 const NOTES_TIMEOUT_MS = 120_000;
+/** The meetings directory holds the transcripts and the browser profile with its logins: owner only. */
+const PRIVATE_DIR_MODE = 0o700;
+const PRIVATE_FILE_MODE = 0o600;
 
 export const NOTES_SECTIONS = ['Participants', 'Decisions', 'Tasks', 'Risks'] as const;
 
@@ -77,19 +80,28 @@ export function appendUtterance(id: string, speaker: string, text: string, now: 
   };
   if (utterance.speaker === '') throw new Error('speaker is empty');
   if (utterance.text === '') throw new Error('text is empty');
-  mkdirSync(meetingsDir(), { recursive: true });
-  appendFileSync(path, `${JSON.stringify(utterance)}\n`);
+  mkdirSync(meetingsDir(), { recursive: true, mode: PRIVATE_DIR_MODE });
+  appendFileSync(path, `${JSON.stringify(utterance)}\n`, { mode: PRIVATE_FILE_MODE });
   return utterance;
 }
 
-/** The lines of a meeting in order. A meeting with no lines yet reads as empty. */
+/**
+ * The lines of a meeting in order. A meeting with no lines yet reads as empty. A line that does not parse (a torn
+ * append after a crash) is skipped, so the lines around it still reach the notes.
+ */
 export function readUtterances(id: string): Utterance[] {
   const path = transcriptPath(id);
   if (!existsSync(path)) return [];
-  return readFileSync(path, 'utf8')
-    .split('\n')
-    .filter((line) => line.trim() !== '')
-    .map((line) => JSON.parse(line) as Utterance);
+  const utterances: Utterance[] = [];
+  for (const line of readFileSync(path, 'utf8').split('\n')) {
+    if (line.trim() === '') continue;
+    try {
+      utterances.push(JSON.parse(line) as Utterance);
+    } catch {
+      // Skipped: see the comment above.
+    }
+  }
+  return utterances;
 }
 
 export function isEnded(id: string): boolean {
@@ -99,7 +111,7 @@ export function isEnded(id: string): boolean {
 /** Writes the end marker of a meeting. Stopping a stopped meeting changes nothing. */
 export function markEnded(id: string, now: Date = new Date()): void {
   if (isEnded(id)) return;
-  mkdirSync(meetingsDir(), { recursive: true });
+  mkdirSync(meetingsDir(), { recursive: true, mode: PRIVATE_DIR_MODE });
   atomicWriteFileSync(endedPath(id), `${now.toISOString()}\n`);
 }
 
@@ -137,7 +149,7 @@ export async function writeNotes(id: string, runner: NotesRunner = defaultNotesR
   const notes = (await runner(input)).trim();
   const missing = NOTES_SECTIONS.filter((section) => !new RegExp(`^##\\s+${section}\\s*$`, 'm').test(notes));
   if (missing.length > 0) throw new Error(`notes have no sections: ${missing.join(', ')}`);
-  mkdirSync(meetingsDir(), { recursive: true });
+  mkdirSync(meetingsDir(), { recursive: true, mode: PRIVATE_DIR_MODE });
   atomicWriteFileSync(notesPath(id), `${notes}\n`);
   return true;
 }
@@ -159,9 +171,13 @@ export async function runTranscriptLoop(id: string, options: TranscriptLoopOptio
   const pollMs = options.pollMs ?? POLL_MS;
   const wait = options.wait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const runner = options.runner ?? defaultNotesRunner;
-  const pass = async (): Promise<void> => {
+  // The line count of the last notes pass that wrote notes. A pass with no new lines is skipped, except the last one.
+  let notedLines = 0;
+  const pass = async (last: boolean): Promise<void> => {
     try {
-      await writeNotes(id, runner);
+      const lines = readUtterances(id).length;
+      if (!last && lines === notedLines) return;
+      if (await writeNotes(id, runner)) notedLines = lines;
     } catch (error) {
       process.stderr.write(`omc meet: notes not written: ${error instanceof Error ? error.message : String(error)}\n`);
     }
@@ -169,14 +185,14 @@ export async function runTranscriptLoop(id: string, options: TranscriptLoopOptio
   let sinceNotes = 0;
   for (;;) {
     if (isEnded(id)) {
-      await pass();
+      await pass(true);
       return;
     }
     await wait(pollMs);
     sinceNotes += pollMs;
     if (sinceNotes >= options.notesIntervalMs) {
       sinceNotes = 0;
-      await pass();
+      await pass(false);
     }
   }
 }

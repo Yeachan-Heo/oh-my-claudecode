@@ -1,13 +1,18 @@
 /**
  * One isolated `claude -p` run: a single prompt on stdin, the answer on stdout, no tools, no MCP servers, no saved
  * session. Used where a background step turns outside text into a document (meeting notes), so the model that reads
- * that text cannot act on the machine. The text it reads goes in the untrusted-content envelope (frameUntrusted).
+ * that text cannot call tools or MCP servers. The run starts in a neutral directory, not the caller's. User and project
+ * hooks and settings still load, so this is not a sandbox. The text it reads goes in the untrusted-content envelope
+ * (frameUntrusted).
  */
 
 import { spawn } from 'child_process';
+import { tmpdir } from 'os';
 
 const OUTPUT_MAX_BYTES = 64 * 1024;
 const DEFAULT_TIMEOUT_MS = 120_000;
+/** After SIGTERM, a run that is still alive is killed with SIGKILL this long later. */
+const KILL_GRACE_MS = 5_000;
 
 export interface IsolatedClaudeOptions {
   systemPrompt: string;
@@ -46,9 +51,14 @@ export function runIsolatedClaude(options: IsolatedClaudeOptions): Promise<strin
   const args = isolatedClaudeArgs(options.systemPrompt, options.model, options.maxTurns);
   return new Promise<string>((resolve, reject) => {
     const child = spawn('claude', args, {
+      cwd: tmpdir(),
       env: { ...(options.env ?? process.env), DISABLE_OMC: '1' },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    const stop = (): void => {
+      child.kill('SIGTERM');
+      setTimeout(() => child.kill('SIGKILL'), KILL_GRACE_MS).unref();
+    };
     const chunks: Buffer[] = [];
     let size = 0;
     let stderr = '';
@@ -61,13 +71,13 @@ export function runIsolatedClaude(options: IsolatedClaudeOptions): Promise<strin
       else resolve(value ?? '');
     };
     const timer = setTimeout(() => {
-      child.kill('SIGTERM');
+      stop();
       finish(new Error(`claude run timed out after ${timeoutMs} ms`));
     }, timeoutMs);
     child.stdout.on('data', (chunk: Buffer) => {
       size += chunk.length;
       if (size > OUTPUT_MAX_BYTES) {
-        child.kill('SIGTERM');
+        stop();
         finish(new Error('claude output is over the size limit'));
         return;
       }

@@ -7,7 +7,7 @@
  * client, and a page that differs fails with the name of the missing control.
  */
 
-import { setToggle, type PageDriver, type Toggle } from './browser.js';
+import { awaitToggle, setToggle, type PageDriver, type Toggle } from './browser.js';
 
 export interface SlackHuddleSelectors {
   login: string;
@@ -36,5 +36,9 @@ export async function joinSlackHuddle(driver: PageDriver, url: string): Promise<
   if (!(await driver.exists(SLACK_HUDDLE_SELECTORS.join))) throw new Error('slack huddle join button not found');
   await driver.click(SLACK_HUDDLE_SELECTORS.join);
   if (ADMISSION_TEXT.test(await driver.text())) return { status: 'manual', manualAction: 'slack-admission-required' };
+  // The microphone is read again after the join: a huddle that turns it on is refused, not reported as muted.
+  if ((await awaitToggle(driver, SLACK_HUDDLE_SELECTORS.mic, false)) !== false) {
+    throw new Error('microphone is not muted after joining the huddle');
+  }
   return { status: 'joined', muted: true };
 }
