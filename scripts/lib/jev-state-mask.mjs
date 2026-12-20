@@ -388,6 +388,16 @@ function lexShell(text) {
     }
     return p;
   };
+  const caseTerminatorEnd = (at, limit = n) => {
+    if (text[at] !== ';') return -1;
+    const p = skipContinuations(at + 1, limit);
+    if (p >= limit) return -1;
+    if (text[p] === '&') return p + 1;
+    if (text[p] !== ';') return -1;
+    const q = skipContinuations(p + 1, limit);
+    if (q < limit && text[q] === '&') return q + 1;
+    return p + 1;
+  };
   const previousLogicalIndex = (at, idx) => {
     let p = idx - 1;
     while (p >= at) {
@@ -1055,23 +1065,49 @@ function lexShell(text) {
       return p;
     };
     const p = skipSpace(at);
-    if (p >= limit || !/[A-Za-z_]/.test(text[p])) return -1;
+    if (p >= limit) return -1;
     let q = p;
     let name = '';
+    let quote = 0;
     while (q < limit) {
       const ch = text[q];
-      if (/[A-Za-z0-9_]/.test(ch)) {
-        name += ch;
-        q++;
+      if (quote === 1) {
+        if (ch === "'") { quote = 0; q++; } else { name += ch; q++; }
         continue;
       }
-      if (ch === '\\' && (text[q + 1] === '\n' || text[q + 1] === '\r')) {
-        q += text[q + 1] === '\r' && text[q + 2] === '\n' ? 3 : 2;
+      if (quote === 2) {
+        if (ch === '"') { quote = 0; q++; } else if (ch === '\\' && q + 1 < limit) {
+          if (text[q + 1] === '\n' || text[q + 1] === '\r') {
+            q += text[q + 1] === '\r' && text[q + 2] === '\n' ? 3 : 2;
+          } else { name += text[q + 1]; q += 2; }
+        } else { name += ch; q++; }
         continue;
       }
-      break;
+      if (quote === 3) {
+        if (ch === "'") { quote = 0; q++; } else if (ch === '\\' && q + 1 < limit) {
+          if (text[q + 1] === '\n' || text[q + 1] === '\r') {
+            q += text[q + 1] === '\r' && text[q + 2] === '\n' ? 3 : 2;
+          } else { name += text[q + 1]; q += 2; }
+        } else { name += ch; q++; }
+        continue;
+      }
+      if (ch === '\\') {
+        if (text[q + 1] === '\n' || text[q + 1] === '\r') {
+          q += text[q + 1] === '\r' && text[q + 2] === '\n' ? 3 : 2;
+          continue;
+        }
+        if (q + 1 < limit) { name += text[q + 1]; q += 2; continue; }
+        return -1;
+      }
+      if (ch === "'") { quote = 1; q++; continue; }
+      if (ch === '"') { quote = 2; q++; continue; }
+      if (ch === '$' && text[q + 1] === "'") { quote = 3; q += 2; continue; }
+      if (/[\s;&|()<>]/.test(ch)) break;
+      name += ch;
+      q++;
     }
-    if (!name || /^(?:if|case|for|while|until|select|time|coproc|function|then|do|else|elif|fi|done|esac)$/.test(name)) return -1;
+    if (quote !== 0 || !name || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return -1;
+    if (/^(?:if|case|for|while|until|select|time|coproc|function|then|do|else|elif|fi|done|esac)$/.test(name)) return -1;
     const r = skipSpace(q);
     if (r >= limit) return -1;
     if (/[{(<!]/.test(text[r]) || text[r] === '[') return q;
@@ -1415,7 +1451,9 @@ function lexShell(text) {
     const subscriptPrev = c === '[' ? previousLogicalIndex(0, i) : -1;
     if (c === '[' && subscriptPrev >= 0 && /[A-Za-z0-9_\]}]/.test(text[subscriptPrev])) {
       const after = skipRawSubscript(i + 1, n, false);
-      if (after < n && (text[after] === '=' || (text[after] === '+' && text[after + 1] === '='))) {
+      const assignAt = skipContinuations(after, n);
+      const plusAt = assignAt < n && text[assignAt] === '+' ? skipContinuations(assignAt + 1, n) : assignAt;
+      if (assignAt < n && (text[assignAt] === '=' || (text[assignAt] === '+' && plusAt < n && text[plusAt] === '='))) {
         state.atWordStart = false;
         i = skipRawSubscript(i + 1);
         continue;
@@ -1566,17 +1604,19 @@ function lexShell(text) {
       i++;
       continue;
     }
-    if (c === ';' && (text[i + 1] === ';' || text[i + 1] === '&') && topCase && topCase.state === 'body') {
-      const terminatorLength = text[i + 1] === ';' && text[i + 2] === '&' ? 3 : 2;
-      topCase.state = 'pattern';
-      topCase.start = true;
-      state.commandStart = false;
-      state.atWordStart = true;
-      marks.push(i, 0);
-      marks.push(i + 1, 0);
-      if (terminatorLength === 3) marks.push(i + 2, 0);
-      i += terminatorLength;
-      continue;
+    if (c === ';' && topCase && topCase.state === 'body') {
+      const termEnd = caseTerminatorEnd(i, n);
+      if (termEnd > i) {
+        topCase.state = 'pattern';
+        topCase.start = true;
+        state.commandStart = false;
+        state.atWordStart = true;
+        for (let p = i; p < termEnd; p++) {
+          if (text[p] === ';' || text[p] === '&') marks.push(p, 0);
+        }
+        i = termEnd;
+        continue;
+      }
     }
     if (c === '&' && !state.arrayData) {
       const p = skipContinuations(i + 1, n);
@@ -1908,18 +1948,17 @@ function lexShell(text) {
       }
       return end;
     };
-    let localDepth = 0;
     const withLocalDepth = (at, run) => {
       if (tooDeep >= 0) return end;
-      if (localDepth >= LEX_MAX_DEPTH) {
+      if (flatDepth >= LEX_MAX_DEPTH * 2) {
         tooDeep = at;
         return end;
       }
-      localDepth++;
+      flatDepth++;
       try {
         return run();
       } finally {
-        localDepth--;
+        flatDepth--;
       }
     };
     const skipArithmetic = (start, nesting) => withLocalDepth(start, () => skipArithmeticImpl(start, nesting));
@@ -2020,7 +2059,9 @@ function lexShell(text) {
       const flatSubscriptPrev = c === '[' ? previousLogicalIndex(open + 1, j) : -1;
       if (c === '[' && flatSubscriptPrev >= 0 && /[A-Za-z0-9_\]}]/.test(text[flatSubscriptPrev])) {
         const after = skipRawSubscript(j + 1, end, false);
-        if (after < end && (text[after] === '=' || (text[after] === '+' && text[after + 1] === '='))) {
+        const assignAt = skipContinuations(after, end);
+        const plusAt = assignAt < end && text[assignAt] === '+' ? skipContinuations(assignAt + 1, end) : assignAt;
+        if (assignAt < end && (text[assignAt] === '=' || (text[assignAt] === '+' && plusAt < end && text[plusAt] === '='))) {
           atWordStart = false;
           commandStart = false;
           j = Math.min(skipRawSubscript(j + 1, end, false), end);
@@ -2391,14 +2432,16 @@ function lexShell(text) {
         j++;
         continue;
       }
-      if ((c === ';' && (text[j + 1] === ';' || text[j + 1] === '&')) && cases.length > 0 && cases[cases.length - 1].state === 'body' && cases[cases.length - 1].depth === depth) {
-        const terminatorLength = text[j + 1] === ';' && text[j + 2] === '&' ? 3 : 2;
-        cases[cases.length - 1].state = 'pattern';
-        cases[cases.length - 1].patternStart = true;
-        commandStart = false;
-        atWordStart = true;
-        j += terminatorLength;
-        continue;
+      if (c === ';' && cases.length > 0 && cases[cases.length - 1].state === 'body' && cases[cases.length - 1].depth === depth) {
+        const termEnd = caseTerminatorEnd(j, end);
+        if (termEnd > j) {
+          cases[cases.length - 1].state = 'pattern';
+          cases[cases.length - 1].patternStart = true;
+          commandStart = false;
+          atWordStart = true;
+          j = termEnd;
+          continue;
+        }
       }
       if (c === '{' && commandStart) {
         const p = skipContinuations(j + 1, end);

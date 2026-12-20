@@ -1236,9 +1236,35 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asText(input)).not.toContain(SECRET);
   });
 
-  it('bounds recursion inside flat parameter scanning', () => {
-    const n = 8000;
-    const text = `echo \${x:-$(echo ${'${y:-'.repeat(n)}z${'}'.repeat(n)})}; redis-cli -a ${SECRET}`;
+  it('reads quoted coprocess names as complete shell words', () => {
+    for (const input of [
+      `command $(coproc "NAME" case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $(coproc "NAME" case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('normalizes assignment operators after array subscripts', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $(a[1<<2]${slash}${newline}=4${newline}printf https://example.com/) -U user:${SECRET}`,
+      `curl $(a[1<<2]+${slash}${newline}=4${newline}printf https://example.com/) -U user:${SECRET}`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('recognizes case terminators across line continuations', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `command $(case x in x) :;${slash}${newline}; y) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $(case x in x) :;${slash}${newline}; y) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('shares a cumulative depth budget across flat scanner calls', () => {
+    const repeated = 'echo ' + '${y:-'.repeat(30) + '$(';
+    const closed = ')' + '}'.repeat(30);
+    const text = 'echo ${x:-$(' + repeated.repeat(128) + 'true' + closed.repeat(128) + ')}; redis-cli -a ' + SECRET;
     expect(asText(text)).not.toContain(SECRET);
   });
 
