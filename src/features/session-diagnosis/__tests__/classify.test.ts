@@ -216,7 +216,7 @@ describe('session stuck: classification', () => {
     fx.cleanup();
   });
 
-  it('flags a child that ran for at least ten minutes as long-child', async () => {
+  it('sets no class for a child that ran for ten minutes or more, and lists it with its age', async () => {
     // Uptime 100000 s: a child started at tick 0 is 100000 s old, one started at 99990 s is 10 s old.
     const fx = makeProcRoot(
       [
@@ -231,9 +231,10 @@ describe('session stuck: classification', () => {
     const evidence = await collectProcessEvidence(400, { procRoot: fx.root, runner, sleep: fx.sleep, sampleMs: SAMPLE_MS });
 
     expect(evidence!.children.map((child) => child.pid).sort()).toEqual([401, 402]);
-    expect(classifyProcess(evidence!).classes).toContain('long-child');
-    const youngOnly = evidence!.children.filter((child) => child.pid === 402);
-    expect(youngOnly[0].ageSeconds).toBeLessThan(600);
+    expect(evidence!.children.find((child) => child.pid === 401)!.ageSeconds).toBe(100_000);
+    expect(evidence!.children.find((child) => child.pid === 402)!.ageSeconds).toBe(10);
+    // A session that has run for a while always has long-lived helper children: their age alone is no finding.
+    expect(classifyProcess(evidence!).classes).not.toContain('long-child');
     fx.cleanup();
   });
 });
