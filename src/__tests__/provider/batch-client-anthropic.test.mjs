@@ -62,6 +62,19 @@ async function refusedOrigin() {
   return `http://127.0.0.1:${port}`;
 }
 
+// Answers every request with the status and headers, then never sends a body: the connection stays open.
+async function serveStalledBody(status) {
+  const server = createServer((req, res) => {
+    res.on('error', () => {});
+    req.socket.on('error', () => {});
+    res.writeHead(status, { 'content-type': 'application/json' });
+    res.flushHeaders();
+  });
+  await new Promise((done) => server.listen(0, '127.0.0.1', done));
+  servers.push(server);
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
 afterAll(async () => {
   for (const server of servers) {
     server.closeAllConnections?.();
@@ -220,5 +233,28 @@ describe('anthropic wire: definite refusals, retry limits and the list page cap'
     const { origin } = await serveQueue([{ status: 200, body: { id: 'msgbatch_3', processing_status: 'in_progress', created_at: '2026-12-19T10:00:00Z', request_counts: {}, results_url: null } }]);
     const got = await client.status({ baseUrl: origin, apiKey: 'k', remoteId: 'msgbatch_3' });
     expect(got.createdAt).toBe('2026-12-19T10:00:00Z');
+  });
+});
+
+describe('anthropic wire: a JSON body that never arrives is bounded by the deadline', () => {
+  it('check on a 200 whose body stalls gives up at the deadline as a transient error, instead of hanging', async () => {
+    const origin = await serveStalledBody(200);
+    const outcome = await Promise.race([
+      client.probe({ baseUrl: origin, apiKey: 'k', deadline: Date.now() + 500 }).then(() => null, (error) => error),
+      sleep(4000).then(() => 'still hung'),
+    ]);
+    expect(outcome).toBeInstanceOf(client.WireError);
+    expect(outcome.transient).toBe(true);
+  });
+
+  it('a 500 whose body stalls gives up at the deadline and keeps its HTTP status', async () => {
+    const origin = await serveStalledBody(500);
+    const outcome = await Promise.race([
+      client.status({ baseUrl: origin, apiKey: 'k', remoteId: 'msgbatch_1', deadline: Date.now() + 500 }).then(() => null, (error) => error),
+      sleep(4000).then(() => 'still hung'),
+    ]);
+    expect(outcome).toBeInstanceOf(client.WireError);
+    expect(outcome.status).toBe(500);
+    expect(outcome.transient).toBe(true);
   });
 });
