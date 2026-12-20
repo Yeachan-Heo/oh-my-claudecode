@@ -33,6 +33,7 @@ import {
   renewLease,
   writeJobs,
 } from './lib/auto-memory-store.mjs';
+import { stripPrivate } from './lib/private-tags.mjs';
 
 hardenWindowsExeSearch();
 
@@ -70,7 +71,9 @@ export function condense(entries) {
     else if (entry.kind === 'tool_result') lines.push(`${tag}RESULT: ${clip(entry.text, 300)}`);
     else if (entry.kind === 'compaction') lines.push('[context compacted]');
   }
-  const text = lines.join('\n');
+  // With OMC_PRIVATE_TAGS=1 the private blocks are removed before the cut, so a block that starts before the kept part is not left open in it.
+  const joined = lines.join('\n');
+  const text = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(joined) : joined;
   return mask(text.length > CONDENSED_CHARS ? text.slice(text.length - CONDENSED_CHARS) : text);
 }
 

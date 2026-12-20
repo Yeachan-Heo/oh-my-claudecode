@@ -79,6 +79,19 @@ Handle code quality, permissions, and subagent tracking.
 | code-simplifier | Auto-simplifies recently modified files on Stop (opt-in) |
 | workflow-drift-guard | Blocks only closed, local Stop-hook selection forks with two known-live alternatives and unchanged fake-completion blockers |
 
+## Hook integrity (opt-in)
+
+With `OMC_HOOK_INTEGRITY` set to `warn` or `enforce` (any other value leaves the check off, and it is off by default), OMC keeps a SHA-256 baseline of the hook scripts of the plugin. The baseline is written at the first SessionStart of each plugin version, in the OMC state directory, read-only (0444). Before a hook runs, `scripts/run.cjs` compares its script with the baseline:
+
+- `warn`: a tampered script runs, and stderr names it.
+- `enforce`: a tampered `PreToolUse` hook is refused with a permission decision (`deny`); any other tampered hook is skipped with a system message. The hook does not run in either case.
+
+The model cannot write the baseline directory while the check is on: a write tool call or a Bash command that targets it is refused.
+
+`omc hook-integrity verify [--json] [--root <dir>]` prints `PASS`, `FAIL`, `WARN` or `SKIP` for each script and exits 1 when one is tampered. `omc hook-integrity store` replaces the baseline; use it after a deliberate change of a script within the same version.
+
+Limits: the check protects a script changed after the first start of a version. It does not stop a malicious package, nor a process that also rewrites the baseline outside a session. A standalone install (`~/.claude/hooks`) has no `hooks.json`. With the switch on, the installer stores a baseline of the files it copies there, and `omc hook-integrity verify --root ~/.claude/hooks` checks them against that baseline. Those hooks do not go through `scripts/run.cjs`, so a tampered standalone hook is reported but not blocked. The baseline is stored for the state root of the directory the installer runs in, so verify must run from the same directory.
+
 ## Disabling Hooks
 
 ### Disable All Hooks
@@ -515,6 +528,10 @@ Enforces continuation when an execution mode is active. This is the hook that ke
 
 > **Note**: autopilot, ralph, and team are **skills** (invoked through their current skill surfaces), not hooks. Legacy/retired `ultrawork` and `pipeline` state is cleanup-only and must never be invoked or reactivated. The persistent-mode hook enforces continuation by blocking the Stop event.
 
+#### accounts-notice (`accounts-notice.mjs`)
+
+Runs on `Stop`, `UserPromptSubmit` and `StopFailure`. Only in an account session (`OMC_ACCOUNTS_STATE_DIR` set; otherwise no output): shows each account change of the session once as a `systemMessage`, restarts a stopped account gateway on `UserPromptSubmit`, and on `StopFailure` records the error in `accounts/failures.jsonl` and returns a `terminalSequence` (the only output that event shows); the row's `worker_id` is `OMC_ACCOUNTS_WORKER_ID`, which a Claude worker of the account pool gets for each start. A `rate_limit` in a session without the gateway (no `OMC_ACCOUNT_POOL`) also writes `accounts/notices/<session>.json` (the account that hit the limit, the next free account and the `--resume-on` command) and puts that command in the terminal's window title; `Stop` removes the notice. `failures.jsonl` rotates at 1 MB, keeping its newest half; `omc provider-accounts status` lists the last three failures of each account. A cursor write removes the cursors of sessions untouched for 30 days. See `docs/PROVIDER-WORKERS.md`.
+
 #### budget-guard (`budget-guard.mjs`)
 
 Enforces `OMC_RUN_BUDGET_TOKENS` for unattended sessions: when an active unattended mode (ralph, autopilot, team, ultragoal) is running and the session's token spend crosses the budget, the hook blocks the Stop event and sends the model back to finish with a resumable budget report.
@@ -819,13 +836,14 @@ Limits: the guard checks only the four write tools, so a `Bash` command can stil
 
 #### TDD Guard (`pre-tool-enforcer.mjs`, `post-tool-verifier.mjs`, `post-tool-use-failure.mjs`)
 
-Opt-in guard for test-first work (`scripts/lib/tdd-guard.mjs`). A write to a source file is refused until the session shows the test step that comes first. Source files are the common source extensions (`.ts`, `.js`, `.py`, `.go`, `.rs`, and so on); test files (a `.test.` or `.spec.` name, or a `test`, `tests`, `__tests__`, `spec`, `e2e`, `__mocks__` or `fixtures` directory), configuration files (`*.config.*`), declaration files (`*.d.ts`), Markdown and files under `.omc/` are never refused. A file outside the project directory is not refused.
+Opt-in guard for test-first work (`scripts/lib/tdd-guard.mjs`). A write to a source file is refused until the session shows the test step that comes first. Source files are the common source extensions (`.ts`, `.js`, `.py`, `.go`, `.rs`, and so on); test files (a `.test.` or `.spec.` name, or a `test`, `tests`, `__tests__`, `spec`, `e2e`, `__mocks__` or `fixtures` directory), configuration files (`*.config.*`), declaration files (`*.d.ts`), Markdown and files under `.omc/` are never refused. A file outside the project directory is not refused. The project's rules file replaces these lists field by field (see Rules below).
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_TDD_GUARD` | (unset) | `1` (order) and `strict` apply only after the session invoked the `tdd` skill through a model Skill-tool call. A skill started with a slash command is not that call and does not arm them; use `always` or `always-strict` for that case. `always` (order) and `always-strict` apply from the start of the session. Any other value leaves the guard off. |
 | `OMC_TDD_GUARD_MODEL` | (unset) | Only `1` turns on the model check after the rule check. It runs only after the `tdd` skill was invoked. |
 | `OMC_TDD_GUARD_CLAUDE_BIN` | `claude` on `PATH` | The claude executable of the model check. Set by the test suite to a stub; use it to point the check at another binary. |
+| `OMC_TDD_GUARD_HARDEN` | (unset) | Only `1` refuses writes to the guard state (`tdd-guard*.json` in the session state directory) and to the project's guard files (`.omc/tdd-guard/**`), by a write tool or by a Bash command. Needs the guard on. Reads stay allowed. |
 
 Order mode (`1`, `always`): a source write passes only when a test file was edited after the last green test run. With no green run on record, a test edit alone is enough; with neither a test edit nor a green run, the write is refused and the refusal says no test file was edited yet.
 
@@ -834,6 +852,16 @@ Strict mode (`strict`, `always-strict`): a source write passes when a red test r
 A test run is one test command with no shell operator: a pipe, `||`, `;`, `&` or a subshell records nothing. A leading `cd <dir> &&` is allowed. The accepted forms are `npm test`, `npm run test[:x]`, `pnpm`/`yarn`/`bun` `test` or `run test[:x]`, `npx`/`bunx` or `pnpm exec` with a runner (`vitest`, `jest`), `vitest`, `jest`, `pytest`, `python -m pytest`, `uv run pytest`, `go test`, `cargo test`, `make test`, `mvn test`, `./gradlew test`, `dotnet test`, `deno test`, `node --test`, `phpunit`, `rspec`. A failed run records red when the event is `PostToolUseFailure`, or when the output carries Claude Code's `Error: Exit code N` line (a text such as `exit code: 1` inside a passing run does not count). Other test runners are not recognized: their runs record nothing. A run without a failure marker records green. The test edits are the successful `Write`, `Edit`, `MultiEdit` and `NotebookEdit` calls to test files, the same tools that the guard refuses. The guard records the skill arming, the test edits and the runs per session in `tdd-guard.json`; a refused write is counted by the denial counter under the guard name `tdd-guard`.
 
 The model check (`OMC_TDD_GUARD_MODEL=1`) asks one claude call, with no tools and no user or project settings, whether the change implements more than the failing test requires, implements behaviour without a failing test, or adds more than one new test at once. It has a time limit of 20 seconds. Any failure, timeout or unclear answer lets the write through, and a failure prints one `[tdd-guard] model check skipped` line on stderr. The child gets no provider credentials (`ANTHROPIC_*`, API keys and OAuth tokens are removed), so the check needs a claude login in its home directory; with an API key or token alone every call fails and the check never refuses a write.
+
+Bash writes: a Bash command is judged by the paths its write targets name, in the same order as the guard reads them: redirects, `tee`, `dd of=`, `cp`, `install`, `ln`, `rsync`, `mv`, `sed -i`, `perl -i`, `find -delete` and `find -exec`, `tar` and `unzip` extraction, and the nested shells (`bash -c`, `sh -c`, `eval`, `ssh`, here-documents, `find -exec`) to a depth of 6. A target under a source file pattern is refused like an Edit. A text the scanner cannot read to its end passes. The scanner reads no interpreter code: `python3 -c "open('src/a.ts','w')"` or `node -e` writes are not detected. This is a guard against mistakes, not against the model.
+
+Rules (`<project>/.omc/tdd-guard/rules.json`): a JSON object with the lists `testPaths` (test files), `sourceExt` (source extensions) and `ignore` (never guarded). A field that the file has replaces the default field of the same name. The paths are globs over the path relative to the project; `*` is one segment and `**` any number of segments. The file is read by every decision. A file that is not valid JSON, is not an object, has an unknown field or a field that is not a list of strings gives the defaults, and each decision writes one row to `tdd-guard.jsonl` in the JEV log directory (`OMC_JEV_LOG_DIR`, else the state directory's `jev`).
+
+Model rules (`<project>/.omc/tdd-guard/instructions.md`): when the file exists and is not empty, its text replaces the three rules of the model check (the implementation beyond the test, the behaviour without a failing test, and more than one new test). The answer format stays as it is.
+
+`omc tdd-guard init` writes `rules.json` and `instructions.md` with the defaults under `.omc/tdd-guard` of the current directory. A file that exists is kept, so the command can run again without changing anything.
+
+Hardening (`OMC_TDD_GUARD_HARDEN=1`): a write to the guard state and to the project's guard files is refused with the text `tdd-guard state and rules are changed by hooks and by omc tdd-guard only`. The state file is `tdd-guard*.json` in the session state directory; the project files are everything under `.omc/tdd-guard`. The same applies to a Bash command whose write target is one of these files. Reads stay allowed, so the model can see the rule. Like the other rules, the hardening stops mistakes; a command that runs a script or an interpreter is not inspected.
 
 #### Team Runtime Variables
 
@@ -1062,6 +1090,12 @@ A PostToolUse hook on Bash and Grep results. For each search hit it adds the fun
 - State: `last.json` and one file per session, in `omc-grep-context-<uid>` under the OS temp directory. The directory is private to the user (mode 0700); files older than a day are removed.
 - `omc doctor grep-context` reports the two switches, whether CodeGraph runs, the index age and the status of the last search.
 
+## Private tags (`OMC_PRIVATE_TAGS`)
+
+Set `OMC_PRIVATE_TAGS=1` to remove text wrapped in `<private>...</private>` before OMC stores or sends text it captured automatically. Tags are case-insensitive, may span lines and may nest. An opening tag without a closing one removes the rest of the text; a closing tag without an opening one stays. Without the variable nothing changes.
+
+The filter covers the prompt that the mode state files keep (`keyword-detector`), the project memory (tool paths, tool output and user directives), the session audit bundle and the autonomous memory extraction. Explicit saves (`remember`, the notepad and custom notes) are not filtered. The filter does not touch the Claude Code transcript on disk, which keeps the full text; it only affects the copies that OMC writes.
+
 ## Magic Keywords
 
 Magic keywords automatically activate OMC skills or execution modes when specific words or patterns are detected in the user's natural language prompt. No slash command is needed — include a keyword in your prompt and the feature activates automatically.
@@ -1239,7 +1273,7 @@ Five opt-in additions around the Jev hooks; each is off unless its variable is s
 | `OMC_JEV_LOOP_WARNING_STATE_DAYS` | `2` | Age in days after which a state file in `OMC_JEV_LOOP_WARNING_STATE_DIR` is swept (every 100th call; the session state files are not swept). |
 | `OMC_JEV_LOOP_WARNING_MCP_SUFFIXES` | `__state_list_active,__state_get_status,__state_read` | Comma-separated name suffixes of MCP tools treated as status polling. |
 | `OMC_JEV_LOOP_WARNING_STATE_DIR` | (unset) | Directory for the state files, named by the digest of the context, instead of the session state path; the warnings journal `tool-loop-warnings.jsonl` sits in its parent (with the variable unset, in `~/.omc/state`). Unset, each context's state is `<state root>/state/sessions/<session>/tool-loop-<main or agent id>.json`, resolved by the canonical session path helper like the other session files, and stays in the session directory (it is not swept); a session id the helper does not accept has no state (the hook passes and writes an error row). |
-| `OMC_JEV_STOP_FAILURE` | (unset) | Set to `1` to make `scripts/stop-failure-record.mjs` record the error code and class of a session's last API failure (an `error.json` in the session's state directory, `<state root>/state/sessions/<session>/error.json` from the canonical session path helper, and a line in `errors.jsonl`). The script is **not registered** in `hooks/hooks.json`: this repository does not document a `StopFailure` hook event, so register the script yourself under that event if your Claude Code version sends it. |
+| `OMC_JEV_STOP_FAILURE` | (unset) | Set to `1` to make `scripts/stop-failure-record.mjs` record the error code and class of a session's last API failure (an `error.json` in the session's state directory, `<state root>/state/sessions/<session>/error.json` from the canonical session path helper, and a line in `errors.jsonl`). `StopFailure` is registered in `hooks/hooks.json`, where it runs `accounts-notice.mjs` (see the accounts-notice section). The script `stop-failure-record.mjs` is **not registered** by default: register it yourself under `StopFailure` only if you want this record; it then runs next to the plugin's `StopFailure` hook. |
 | `OMC_JEV_STOP_FAILURE_DIR` | (unset) | Directory for both records, the files `<session>.error.json` and `errors.jsonl`, instead of the session state path and the Jev log directory. |
 | `OMC_JEV_STOP_FAILURE_MAX_B` | `1048576` | Size at which `errors.jsonl` is rotated to `errors.jsonl.1`. |
 | `OMC_JEV_BREAKER_TIMEOUT_LOW` | (unset) | Set to `1` (with `OMC_JEV_BREAKER=1`) to count requests without a response by the priority of their point: three within a minute of medium- or high-priority points hold back every point as before, three within a minute of any points hold back only the low-priority points (the breaker file then carries `scope: "low"`), every opening of the breaker is logged as a file in `<breaker dir>/openings/`, and the one-time outage notice is shown for a no-response outage only when it holds back every point and lasts more than 10 minutes (an outage of low-priority points only never shows it). |

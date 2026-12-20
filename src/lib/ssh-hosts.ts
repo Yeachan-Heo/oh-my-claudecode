@@ -25,6 +25,8 @@ export interface SshHostEntry {
   user?: string;
   port?: number;
   key?: string;
+  /** Absolute remote directory the file tools work in. The path is canonical: the add command resolves it on the host. */
+  root?: string;
 }
 
 /** A valid entry together with the registry file it came from. */
@@ -42,6 +44,10 @@ function isAddress(value: unknown): value is string {
   return typeof value === 'string' && ADDRESS_PATTERN.test(value) && !value.startsWith('-');
 }
 
+function isRemoteRoot(value: unknown): value is string {
+  return typeof value === 'string' && value.startsWith('/') && value.length <= 4096 && !value.includes('\0');
+}
+
 function isKeyFile(value: unknown): value is string {
   if (typeof value !== 'string' || !isAbsolute(value)) return false;
   try {
@@ -56,7 +62,7 @@ export function validateSshHostEntry(value: unknown): SshEntryCheck {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return { ok: false, reason: 'the entry is not an object' };
   }
-  const { name, host, user, port, key } = value as Record<string, unknown>;
+  const { name, host, user, port, key, root } = value as Record<string, unknown>;
   if (typeof name !== 'string' || !NAME_PATTERN.test(name)) {
     return { ok: false, reason: 'name must be 1 to 64 characters: letters, digits, "_" or "-"' };
   }
@@ -80,6 +86,12 @@ export function validateSshHostEntry(value: unknown): SshEntryCheck {
   if (key !== undefined) {
     if (!isKeyFile(key)) return { ok: false, reason: 'key must be an absolute path to an existing file' };
     entry.key = key;
+  }
+  if (root !== undefined) {
+    if (!isRemoteRoot(root)) {
+      return { ok: false, reason: 'root must be an absolute path of at most 4096 characters, without a NUL character' };
+    }
+    entry.root = root;
   }
   return { ok: true, entry };
 }

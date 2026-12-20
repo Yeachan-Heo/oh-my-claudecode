@@ -252,7 +252,31 @@ function resolveTrustedSessionEndTarget(resolution, extraArgs) {
 }
 
 
+// Crash journal (opt-in, OMC_CRASH_LOG=1). The module is loaded only when the switch is on; a failure to record never changes
+// the hook outcome. A run.cjs exit with code 2 is the legal block of the hook protocol and is not a crash.
+function recordHookCrash(entry) {
+  if (process.env.OMC_CRASH_LOG !== '1') return;
+  try {
+    require('./lib/crash-log.cjs').recordCrash(entry);
+  } catch { /* fail-open */ }
+}
+
+// A hook killed by a signal has no exit code: exitCode is null and the message names the signal.
+function recordExitNonzero(targetPath, exitCode, error, stderrTail, signal) {
+  if (process.env.OMC_CRASH_LOG !== '1') return;
+  if (exitCode === 0 || exitCode === 2) return;
+  const stack = (error && error.stack) || stderrTail || '';
+  recordHookCrash({
+    hook: basename(targetPath),
+    kind: 'exit-nonzero',
+    exitCode,
+    message: error ? error.message : signal ? `killed by ${signal}` : '',
+    stack: String(stack),
+  });
+}
+
 function writeTimeoutDiagnostic(targetPath, manifestHook, timeoutMs, sink) {
+  recordHookCrash({ hook: basename(targetPath), kind: 'timeout', exitCode: 0, message: `timed out after ${timeoutMs}ms` });
   const message = `[run.cjs] Hook ${basename(targetPath)} timed out after ${timeoutMs}ms; exiting fail-open.\n`;
   if (manifestHook?.event !== 'UserPromptSubmit' || isDebugHooksEnabled()) {
     if (sink) return sink.write(process.stderr, Buffer.from(message));
@@ -780,6 +804,10 @@ function runGenericChild(targetPath, extraArgs, timeoutMs, manifestHook, options
       detached: true,
     });
     sink.attachChild(child);
+    let stderrTail = Buffer.alloc(0);
+    if (process.env.OMC_CRASH_LOG === '1') {
+      child.stderr?.on('data', (chunk) => { stderrTail = Buffer.concat([stderrTail, chunk]).subarray(-4096); });
+    }
     childIdentity = child.pid ? captureProcessStartIdentity(child.pid) : null;
 
     // The generic child is detached into its own process group (POSIX). If the
@@ -827,7 +855,7 @@ function runGenericChild(targetPath, extraArgs, timeoutMs, manifestHook, options
       });
     }, timeoutMs);
 
-    child.once('exit', (code) => {
+    child.once('exit', (code, signal) => {
       if (terminal) return;
       if (destinationClosed) return;
       settling = true;
@@ -853,6 +881,9 @@ function runGenericChild(targetPath, extraArgs, timeoutMs, manifestHook, options
         }
         releaseGenericChild(child);
         const childStatus = typeof code === 'number' ? code : 0;
+        if (complete && !sink.hasClosedDestination()) {
+          recordExitNonzero(targetPath, typeof code === 'number' ? code : null, null, stderrTail.toString('utf8'), signal);
+        }
         finish(complete ? (sink.hasClosedDestination() ? 0 : childStatus) : 1);
       });
     });
@@ -956,6 +987,13 @@ function gitGuardrailsPreCheck() {
 // while OMC_JEV_POOL=1 (their own skip guards then skip everything but the release).
 // Returns 0 to exit without starting the hook, or null to run it.
 const JEV_POOL_RELEASE_HOOKS = new Set(['subagent-tracker.mjs', 'post-tool-use-failure.mjs']);
+// The account notice prints only inside an account session. Outside one (OMC_ACCOUNTS_STATE_DIR unset or blank) it exits here, so the notice's own node process does not start.
+// The runner's node process has already started for these hooks in every session: that process is the cost the registration in hooks/hooks.json adds for every user.
+function accountsNoticePreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'accounts-notice.mjs') return null;
+  return String(env.OMC_ACCOUNTS_STATE_DIR ?? '').trim() === '' ? 0 : null;
+}
+
 function disableOmcPreCheck(targetPath, env = process.env) {
   if (env.DISABLE_OMC !== '1' && env.DISABLE_OMC !== 'true') return null;
   const name = basename(targetPath);
@@ -1007,6 +1045,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
       const finish = async (status, workerError) => {
         if (terminal) return;
         terminal = true;
+        if (process.env.OMC_CRASH_LOG === '1') recordExitNonzero(targetPath, status, workerError, Buffer.concat(stderr).subarray(-4096).toString('utf8'));
         clearTimeout(timer);
         cleanupInput();
         if (worker) await waitForWorkerOutput();
@@ -1096,6 +1135,30 @@ function startHookTiming(targetPath, args) {
   });
 }
 
+// Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the target is compared with its baseline by scripts/lib/hook-integrity.mjs in a
+// child process, since that module is ESM. Returns null when the hook runs. A tampered hook gives one of two outcomes: under warn a
+// stderr line and the hook still runs; under enforce a PreToolUse hook is refused with a permission decision, and any other hook is
+// skipped with a systemMessage. A failed check runs the hook (fail-open).
+const HOOK_INTEGRITY_GATE = join(__dirname, 'lib', 'hook-integrity.mjs');
+function hookIntegrityOutcome(targetPath) {
+  const mode = String(process.env.OMC_HOOK_INTEGRITY ?? '').trim();
+  if (mode !== 'warn' && mode !== 'enforce') return null;
+  const pluginRoot = dirname(dirname(targetPath));
+  const gate = spawnSync(process.execPath, [HOOK_INTEGRITY_GATE, pluginRoot, targetPath], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000, windowsHide: true,
+  });
+  if (gate.status !== 0) return null;
+  let verdict;
+  try { verdict = JSON.parse(gate.stdout); } catch { return null; }
+  if (verdict?.state !== 'Tampered') return null;
+  const name = basename(targetPath);
+  if (mode === 'warn') return { stderr: `[run.cjs] hook ${name} differs from its baseline (hook-integrity)\n` };
+  if (verdict.event === 'PreToolUse') {
+    return { stdout: `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `hook-integrity: ${name} differs from its baseline; run omc hook-integrity verify` } })}\n` };
+  }
+  return { stdout: `${JSON.stringify({ continue: true, systemMessage: `hook-integrity: ${name} skipped` })}\n` };
+}
+
 if (require.main === module) {
   const hookTiming = process.env.OMC_HOOK_TIMING === '1';
   ensureProcessDestGuards();
@@ -1106,7 +1169,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0) {
     process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
@@ -1114,6 +1177,13 @@ if (require.main === module) {
       process.exitCode = 0;
     } else {
       const extraArgs = process.argv.slice(3);
+      const integrity = hookIntegrityOutcome(resolution.targetPath);
+      if (integrity?.stdout) {
+        process.stdout.write(integrity.stdout);
+        process.exitCode = 0;
+        return;
+      }
+      if (integrity?.stderr) process.stderr.write(integrity.stderr);
       const workerManifestHook = resolveWorkerTarget(resolution, extraArgs);
       if (workerManifestHook) {
         // Pre-check for git-guardrails: exit immediately if guard is disabled
@@ -1170,10 +1240,12 @@ module.exports = {
   desiredTimeoutCushionMs,
   platformTimeoutCushionMs,
   runGenericChild,
+  runWorker,
   resolveGenericChildCommand,
   resolveGenericChildStdio,
   disableOmcPreCheck,
   grepContextPreCheck,
+  accountsNoticePreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,

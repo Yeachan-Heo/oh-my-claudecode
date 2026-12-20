@@ -8,8 +8,25 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { URL, fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
+import { condense } from '../../scripts/auto-memory.mjs';
 
 const PIPELINE = fileURLToPath(new URL('../../scripts/auto-memory.mjs', import.meta.url));
+
+describe('auto memory transcript and private tags', () => {
+  it('leaves a private block out of the condensed transcript only with OMC_PRIVATE_TAGS=1', () => {
+    const entries = [{ kind: 'user', text: 'Deploy <private>secret plan</private> now.' }];
+    const previous = process.env.OMC_PRIVATE_TAGS;
+    try {
+      delete process.env.OMC_PRIVATE_TAGS;
+      expect(condense(entries)).toContain('secret plan');
+      process.env.OMC_PRIVATE_TAGS = '1';
+      expect(condense(entries)).not.toContain('secret plan');
+    } finally {
+      if (previous === undefined) delete process.env.OMC_PRIVATE_TAGS;
+      else process.env.OMC_PRIVATE_TAGS = previous;
+    }
+  });
+});
 const HOUR = 60 * 60 * 1000;
 
 const FAKE = `#!${process.execPath}

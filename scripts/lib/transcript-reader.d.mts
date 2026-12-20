@@ -8,8 +8,10 @@ export interface TranscriptEntry {
   tool: string | null;
   toolUseId: string | null;
   target: string | null;
+  command: string | null;
   text: string | null;
   chars: number;
+  isError: boolean;
   usage: Record<string, unknown> | null;
   messageId: string | null;
   isSidechain: boolean;
@@ -33,5 +35,14 @@ export interface TranscriptStats {
   usageKeys: string[];
 }
 
+export interface BashCall {
+  command: string;
+  resultBytes: number;
+  isError: boolean;
+  agent: string | null;
+  ts: string | null;
+}
+
 export function readTranscript(file: string, options?: { agent?: string | null }): Promise<TranscriptRead>;
+export function readBashCalls(file: string, options?: { agent?: string | null }): Promise<BashCall[]>;
 export function transcriptStats(file: string): Promise<TranscriptStats>;
