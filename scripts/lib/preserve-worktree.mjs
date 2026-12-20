@@ -28,6 +28,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { TextDecoder } from 'node:util';
 import { BOUNDED_GIT_TIMEOUT_MS } from './bounded-git-timeout.mjs';
 
 const SNAPSHOT_ROOT = 'omc-preserve';
@@ -264,19 +265,25 @@ function manifestEntries(entries) {
 const C_ESCAPES = { a: 0x07, b: 0x08, t: 0x09, n: 0x0a, v: 0x0b, f: 0x0c, r: 0x0d, '"': 0x22, '\\': 0x5c };
 
 // git quotes a path with control characters, quotes, backslashes or non-ASCII bytes as a C string: "a\"b", "nl\nname", "\303\251".
-// The text is latin1 (one character per byte), so the escapes give back the exact bytes of the name.
+// The text is latin1 (one character per byte), so the escapes give back the exact bytes of the name. A name that is not valid
+// UTF-8 throws instead of being decoded to another name, so the snapshot fails closed.
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
 export function unquoteGitPath(text) {
   const raw = Buffer.from(text, 'latin1');
-  if (raw[0] !== 0x22) return raw.toString('utf8');
+  if (raw[0] !== 0x22) return strictUtf8.decode(raw);
   const bytes = [];
-  for (let i = 1; i < raw.length - 1; i += 1) {
+  let i = 1;
+  for (; i < raw.length && raw[i] !== 0x22; i += 1) {
     if (raw[i] !== 0x5c) {
       bytes.push(raw[i]);
       continue;
     }
     const next = raw[i + 1];
     if (next >= 0x30 && next <= 0x37) {
-      bytes.push(parseInt(raw.toString('latin1', i + 1, i + 4), 8));
+      const digits = raw.toString('latin1', i + 1, i + 4);
+      if (!/^[0-3][0-7]{2}$/.test(digits)) throw new Error('malformed octal escape in quoted git clean path');
+      bytes.push(parseInt(digits, 8));
       i += 3;
     } else {
       const escaped = C_ESCAPES[String.fromCharCode(next)];
@@ -285,7 +292,8 @@ export function unquoteGitPath(text) {
       i += 1;
     }
   }
-  return Buffer.from(bytes).toString('utf8');
+  if (i !== raw.length - 1) throw new Error('quoted git clean path does not end at its closing quote');
+  return strictUtf8.decode(Uint8Array.from(bytes));
 }
 
 // Lists of paths the clean would remove, as git clean -n prints them, without the paths under .omc (the OMC state of the work tree).
