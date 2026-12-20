@@ -5,8 +5,8 @@
  * returns a list of mismatches. Ported from factcheck.py.
  */
 
-import { existsSync } from 'fs';
-import { resolve } from 'path';
+import { existsSync, realpathSync } from 'fs';
+import { resolve, sep } from 'path';
 import type {
   FactcheckPolicy,
   Mismatch,
@@ -32,10 +32,21 @@ export function checkMissingFields(claims: Record<string, unknown>): string[] {
 }
 
 /**
+ * The gates object; any other shape (missing, primitive, array) counts as no gates.
+ */
+function gatesOf(claims: Record<string, unknown>): Record<string, unknown> {
+  const gates = claims.gates;
+  if (typeof gates === 'object' && gates !== null && !Array.isArray(gates)) {
+    return gates as Record<string, unknown>;
+  }
+  return {};
+}
+
+/**
  * Check for missing required gates.
  */
 export function checkMissingGates(claims: Record<string, unknown>): string[] {
-  const gates = (claims.gates ?? {}) as Record<string, unknown>;
+  const gates = gatesOf(claims);
   const missing: string[] = [];
   for (const gate of REQUIRED_GATES) {
     if (!(gate in gates)) {
@@ -53,10 +64,10 @@ export function checkMissingGates(claims: Record<string, unknown>): string[] {
  * Get required gates that are false.
  */
 export function getFalseGates(claims: Record<string, unknown>): string[] {
-  const gates = (claims.gates ?? {}) as Record<string, boolean>;
+  const gates = gatesOf(claims);
   const falseGates: string[] = [];
   for (const gate of REQUIRED_GATES) {
-    if (gate in gates && !gates[gate]) {
+    if (gate in gates && gates[gate] !== true) {
       falseGates.push(gate);
     }
   }
@@ -77,43 +88,65 @@ export function sourceFileCount(claims: Record<string, unknown>): number {
 // ---------------------------------------------------------------------------
 
 /**
+ * Forms a claimed path is matched in: as written, resolved against the runtime
+ * cwd, and (when it exists) with symlinks followed.
+ */
+function pathForms(pathStr: string, baseDir: string): string[] {
+  const resolved = resolve(baseDir, pathStr);
+  const forms = [pathStr, resolved];
+  if (existsSync(resolved)) {
+    forms.push(realpathSync(resolved));
+  }
+  return forms;
+}
+
+/**
+ * Prefix match on the resolved prefix. A prefix written with a trailing slash
+ * also matches the directory itself.
+ */
+function matchesPrefix(candidate: string, prefix: string): boolean {
+  const base = resolve(prefix);
+  const dirForm = /[\\/]$/.test(prefix) ? `${base}${sep}` : base;
+  return candidate === base || candidate.startsWith(dirForm);
+}
+
+/**
  * Check file paths for forbidden prefixes/substrings and existence.
+ * Relative paths are resolved against runtimeCwd (default: process.cwd()).
+ * Deleted paths get the forbidden checks but no existence check.
  */
 export function checkPaths(
   claims: Record<string, unknown>,
   policy: FactcheckPolicy,
+  runtimeCwd?: string,
 ): Mismatch[] {
   const out: Mismatch[] = [];
+  const baseDir = runtimeCwd ?? process.cwd();
 
-  const allPaths: string[] = [
+  const deletedPaths = (claims.files_deleted as string[]) ?? [];
+  const deleted = new Set(deletedPaths);
+  const allPaths = new Set<string>([
     ...((claims.files_modified as string[]) ?? []),
     ...((claims.files_created as string[]) ?? []),
     ...((claims.artifacts_expected as string[]) ?? []),
-  ];
-  const deleted = new Set((claims.files_deleted as string[]) ?? []);
+    ...deletedPaths,
+  ]);
 
   for (const pathStr of allPaths) {
-    if (deleted.has(pathStr)) continue;
+    const forms = pathForms(pathStr, baseDir);
 
-    let prefixBlocked = false;
-    for (const prefix of policy.forbidden_path_prefixes) {
-      if (pathStr.startsWith(prefix)) {
-        out.push({ check: 'H', severity: 'FAIL', detail: `Forbidden path prefix: ${pathStr}` });
-        prefixBlocked = true;
-        break;
-      }
+    const prefixBlocked = policy.forbidden_path_prefixes.some(prefix =>
+      forms.some(form => matchesPrefix(form, prefix)),
+    );
+    if (prefixBlocked) {
+      out.push({ check: 'H', severity: 'FAIL', detail: `Forbidden path prefix: ${pathStr}` });
+    } else if (policy.forbidden_path_substrings.some(fragment =>
+      forms.some(form => form.includes(fragment)),
+    )) {
+      out.push({ check: 'H', severity: 'FAIL', detail: `Forbidden path fragment: ${pathStr}` });
     }
 
-    if (!prefixBlocked) {
-      for (const fragment of policy.forbidden_path_substrings) {
-        if (pathStr.includes(fragment)) {
-          out.push({ check: 'H', severity: 'FAIL', detail: `Forbidden path fragment: ${pathStr}` });
-          break;
-        }
-      }
-    }
-
-    if (!existsSync(pathStr)) {
+    if (!deleted.has(pathStr) && !existsSync(resolve(baseDir, pathStr))) {
       out.push({ check: 'C', severity: 'FAIL', detail: `File not found: ${pathStr}` });
     }
   }
@@ -124,6 +157,44 @@ export function checkPaths(
 // ---------------------------------------------------------------------------
 // Command checks
 // ---------------------------------------------------------------------------
+
+/** Shell control, redirection and substitution: such a command is not one simple read. */
+const SHELL_CONTROL = /[;&|<>`\r\n]|\$\(/;
+
+/** `find` actions that delete, run a command or write a file. */
+const FIND_MUTATING_ACTIONS = new Set([
+  '-delete', '-exec', '-execdir', '-ok', '-okdir', '-fprint', '-fprint0', '-fprintf', '-fls',
+]);
+
+/**
+ * Whether a command names a forbidden prefix or fragment. Matching is textual;
+ * the command is also tried with repeated and `/./` separators collapsed.
+ */
+function referencesForbiddenPath(cmd: string, policy: FactcheckPolicy): boolean {
+  const forms = [cmd, cmd.replace(/\/{2,}/g, '/').replace(/\/\.\//g, '/')];
+  return forms.some(form =>
+    policy.forbidden_path_prefixes.some(prefix =>
+      form.includes(prefix.replace(/[\\/]+$/, '')),
+    ) ||
+    policy.forbidden_path_substrings.some(fragment => form.includes(fragment)),
+  );
+}
+
+/**
+ * Whether a command is a single readonly command: no shell control or
+ * redirection, a readonly prefix, and no mutating `find` action.
+ */
+function isReadOnlyCommand(cmd: string, policy: FactcheckPolicy): boolean {
+  const stripped = cmd.trim().replace(/^\(/, '');
+  if (SHELL_CONTROL.test(stripped)) return false;
+  if (!policy.readonly_command_prefixes.some(prefix => stripped.startsWith(prefix))) {
+    return false;
+  }
+  if (/^find\s/.test(stripped) && stripped.split(/\s+/).some(t => FIND_MUTATING_ACTIONS.has(t))) {
+    return false;
+  }
+  return true;
+}
 
 /**
  * Check executed commands for forbidden mutating operations.
@@ -136,16 +207,9 @@ export function checkCommands(
   const commands = ((claims.commands_executed as string[]) ?? []).map(String);
 
   for (const cmd of commands) {
-    const hitPrefix = policy.forbidden_path_prefixes.some(
-      forbidden => cmd.includes(forbidden),
-    );
-    if (!hitPrefix) continue;
+    if (!referencesForbiddenPath(cmd, policy)) continue;
 
-    const stripped = cmd.trim().replace(/^\(/, '');
-    const isReadOnly = policy.readonly_command_prefixes.some(
-      prefix => stripped.startsWith(prefix),
-    );
-    if (!isReadOnly) {
+    if (!isReadOnlyCommand(cmd, policy)) {
       out.push({ check: 'H', severity: 'FAIL', detail: `Forbidden mutating command: ${cmd}` });
     }
   }
@@ -170,7 +234,14 @@ export function checkCwdParity(
     mode !== 'quick' || policy.enforce_cwd_parity_in_quick
   );
 
-  if (!enforceCwd || !claimsCwd) return null;
+  if (!enforceCwd) return null;
+
+  if (!claimsCwd) {
+    // An empty cwd cannot match the runtime cwd; strict mode refuses it.
+    return mode === 'strict'
+      ? { check: 'argv_parity', severity: 'FAIL', detail: 'claims.cwd is empty' }
+      : null;
+  }
 
   const claimsCwdCanonical = resolve(claimsCwd);
   const runtimeCwdCanonical = resolve(runtimeCwd);
