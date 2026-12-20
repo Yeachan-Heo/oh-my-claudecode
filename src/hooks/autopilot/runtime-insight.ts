@@ -29,10 +29,11 @@ interface RuntimeInsightSnapshot {
 const RUNTIME_INSIGHT_MAX_FIELD_LENGTH = 160;
 const RUNTIME_INSIGHT_MAX_LENGTH = 2_000;
 // A path starts at the beginning of the text or after whitespace, a quote,
-// '=', '(', '[', '{' or ','. It may be a file:// URI, a POSIX path or a Windows
-// drive path with either slash.
+// '=', '(', '[', '{', ',', ':', ';' or '|'. It may be a file:// URI, a ~/ path,
+// a UNC path, a POSIX path or a Windows drive path with either slash. The path
+// runs to the next whitespace, so quotes and brackets inside it do not cut it.
 const RUNTIME_INSIGHT_PATH_PATTERN =
-  /(^|[\s'"`=([{,])(?:file:\/\/)?(?:\/[^\s'"`()[\]{}<>]+|[A-Za-z]:[\\/][^\s'"`()[\]{}<>]+)/g;
+  /(^|[\s'"`=([{,:;|])(?:file:\/\/)?(?:~[\\/]\S*|\\\\\S+|\/\S+|[A-Za-z]:[\\/]\S+)/g;
 
 function redactRuntimeInsightText(value: string): string {
   return value
