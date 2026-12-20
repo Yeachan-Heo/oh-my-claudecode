@@ -33,6 +33,8 @@ export const TOOL_CATEGORIES = {
   SSH: 'ssh',
   IMAGE: 'image',
   REPORT_METRIC: 'report-metric',
+  AGENT: 'agent',
+  ACP: 'acp',
   BINARY: 'binary',
   ARTIFACT: 'artifact',
 } as const;
