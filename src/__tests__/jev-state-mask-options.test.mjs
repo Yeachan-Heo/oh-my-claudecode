@@ -183,6 +183,10 @@ describe('maskJevState: the decisions of the table, one by one', () => {
   it.each([
     // the exact input of the finding
     [`curl -uuser:${SECRET}`, 'curl -uuser:***'],
+    // a program path with escaped whitespace keeps its program event
+    [`/opt/my\\ tools/curl -U user:${SECRET}`, '/opt/my\\ tools/curl -U user:***'],
+    [`/opt/my\\ tools/mysql -p ${SECRET} db`, '/opt/my\\ tools/mysql -p *** db'],
+    [`/opt/my\\ tools/redis-cli -a ${SECRET} ping`, '/opt/my\\ tools/redis-cli -a *** ping'],
     [`curl -u user:${SECRET}`, 'curl -u user:***'],
     [`curl -sSu user:${SECRET} https://h/`, 'curl -sSu user:*** https://h/'],
     [`curl -sSuuser:${SECRET} https://h/`, 'curl -sSuuser:*** https://h/'],

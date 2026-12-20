@@ -618,9 +618,9 @@ function lexShell(text) {
       let prev = null;
       let prev2 = null;
       scanContext(start, end, flat, (from, to, value) => {
-        // a word with white space inside it is a quoted string: its own words are scanned from that quote's region; the raw
-        // word is tested too, since a shell escape (C:\\bin\\mysql.exe) removes the separator before the program name
-        if (!WHITE.test(value) && (word.test(value) || word.test(text.slice(from, to)))) events.push(from);
+        // a program of the kind in the unescaped word, or in the raw word, since a shell escape (C:\\bin\\mysql.exe,
+        // /opt/my\\ tools/curl) changes the separators around the program name; a quoted word is scanned from its region too
+        if (word.test(value) || word.test(text.slice(from, to))) events.push(from);
         if (kind === 'password') {
           const blank = prev !== null && prev.to <= from && /^[ \t]+$/.test(text.slice(prev.to, from));
           if (blank && LOGIN_WORD.test(value)) {
