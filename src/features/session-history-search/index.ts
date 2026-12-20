@@ -719,6 +719,7 @@ export async function searchSessionHistory(
 }
 
 export {
+  buildCurrentProjectTargets,
   encodeProjectPath,
   isWithinProject as __testingIsWithinProject,
   parseSinceSpec,
