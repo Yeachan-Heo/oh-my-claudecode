@@ -1774,7 +1774,24 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
     pieces = []
     seen_pieces = set()
     literal_paths = set()
+    def parameter_snapshot(piece):
+        """The values of the parameters that the piece (and the values they expand to) names, as they stand now."""
+        names, seen_names, pending = [], set(), [piece]
+        while pending:
+            text = pending.pop()
+            for m in PARAMETER.finditer(text):
+                name = m.group(1) or m.group(2) or m.group(5)
+                if name and name not in seen_names:
+                    seen_names.add(name)
+                    names.append(name)
+                    values = assigned.get(name, []) + ([os.environ[name]] if name in os.environ else [])
+                    pending.extend(v for v in values if '$' in v)
+                if m.group(4) and '$' in m.group(4):
+                    pending.append(m.group(4))
+        return {n: list(assigned[n]) for n in names if n in assigned}
+
     param_candidates = []
+    seen_param_keys = set()
     for token in tokens:
         for piece in literal_pieces(token):
             if piece not in seen_pieces:
@@ -1782,7 +1799,13 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                 pieces.append(piece)
                 literal_paths.add(piece)
             if '$' in piece:
-                param_candidates.append(piece)
+                # A parameter sees only the assignments that stand before it in the shell (and the environment): a
+                # value assigned after its use is not what the command runs, so it stays as written (unread).
+                snapshot = parameter_snapshot(piece)
+                key = (piece, tuple((n, tuple(v)) for n, v in sorted(snapshot.items())))
+                if key not in seen_param_keys:
+                    seen_param_keys.add(key)
+                    param_candidates.append((piece, snapshot))
         name, equals, value = token.partition('=')
         if equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
             try:
@@ -1802,10 +1825,10 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         return 2
 
     param_budget = MAX_COMMAND_PROGRAMS
-    for piece in sorted(dict.fromkeys(param_candidates), key=param_rank):
+    for piece, at in sorted(param_candidates, key=lambda candidate: param_rank(candidate[0])):
         if param_budget <= 0:
             break
-        for variant in literal_parameter_variants(piece, assigned, expand_operators):
+        for variant in literal_parameter_variants(piece, at, expand_operators):
             if param_budget <= 0:
                 break
             if variant != piece and variant not in seen_pieces:
