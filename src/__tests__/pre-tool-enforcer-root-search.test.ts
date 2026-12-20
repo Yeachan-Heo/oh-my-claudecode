@@ -207,6 +207,35 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash("OMC_ALLOW_ROOT_SEARCH=1 bash -c 'find / -name x'"))).toBe('allow');
   });
 
+  it('handles the Bash tilde aliases for the working directory', () => {
+    expect(verdictOf(bash('find ~+ -name x', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('find ~+/ -name x', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('find ~+ -name x', { cwd: join(homeDir, 'projekty') }))).toBe('allow');
+    expect(verdictOf(bash('cd / && find ~+ -name x', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('find ~- -name x', { cwd: projectDir }))).toBe('deny');
+  });
+
+  it('judges Bash glob operands by the directory the shell expands them from', () => {
+    expect(verdictOf(bash('grep -R foo ~/*', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('grep -R foo ~/projekty/*', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('grep -R foo /*', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash('grep -R foo "$HOME"/*', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash('grep -R foo *', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('grep -R foo "~/*"', { cwd: homeDir }))).toBe('allow');
+  });
+
+  it('visits command substitutions in unquoted here-document bodies', () => {
+    expect(verdictOf(bash('cat <<EOF\n$(find / -name x)\nEOF'))).toBe('deny');
+    expect(verdictOf(bash('cat <<EOF\n`grep -r foo ~`\nEOF'))).toBe('deny');
+    expect(verdictOf(bash("cat <<'EOF'\n$(find / -name x)\nEOF"))).toBe('allow');
+  });
+
+  it('recognizes the long recursive option of ls', () => {
+    expect(verdictOf(bash('ls --recursive /'))).toBe('deny');
+    expect(verdictOf(bash('ls --recursive ~'))).toBe('deny');
+    expect(verdictOf(bash('ls --recursive ~/projekty'))).toBe('allow');
+  });
+
   it('has no effect without the variable and with DISABLE_OMC=1', () => {
     const off = { OMC_ROOT_SEARCH_GUARD: undefined };
     expect(verdictOf(callTool('Grep', { pattern: 'foo', path: '/' }, { env: off }))).toBe('allow');

@@ -6,7 +6,7 @@ import { realpathSync } from 'fs';
 import { homedir } from 'os';
 import { isAbsolute, parse, resolve } from 'path';
 import { isBroadDirectory } from './broad-directory.mjs';
-import { tokenizeBash, walkBashParts, wordValue } from './shell-parse.mjs';
+import { tokenizeBash, wordValue } from './shell-parse.mjs';
 import { GIT_WRAPPERS, wrapperTakesValue } from './shell-wrappers.mjs';
 
 const ALLOW_PREFIX = 'OMC_ALLOW_ROOT_SEARCH=1';
@@ -20,14 +20,14 @@ const CONTROL_WORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'unt
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
 // These read standard input when they get no path, so a command fed by a pipe does not search the working directory.
 const STDIN_SEARCHERS = new Set(['rg', 'ag', 'ack']);
-// $HOME and ${HOME}, bare or in double quotes, with an optional slash: the home directory in a word the shell expands.
-const HOME_VARIABLE = /^"?\$\{?HOME\}?\/?"?$/;
 // A short option cluster (-r, -rn, -R) or a long one written with its dashes.
 const isShortCluster = (text) => /^-[^-]/.test(text);
 const isOption = (text) => text.startsWith('-') && text !== '-';
 const commandName = (text) => text.split(/[\\/]/).pop().toLowerCase();
-const literalPart = (part) =>
-  part.kind === 'lit' || part.kind === 'single' || (part.kind === 'double' && part.parts.every((p) => p.kind === 'lit'));
+// A tilde prefix the guard cannot resolve (~-, ~user...): rejecting it is safer than reading the literal path.
+const unknownTilde = (prefix) => ({ unknownTilde: prefix });
+const isUnknownTilde = (value) => value !== null && typeof value === 'object' && typeof value.unknownTilde === 'string';
+const HOME_PARAMETER = /^\$\{?HOME\}?$/;
 
 function realOf(path) {
   try {
@@ -44,10 +44,19 @@ function homeOf(home) {
   return realOf(resolved) ?? resolved;
 }
 
-// The absolute path a text names, or null when it names the home directory and there is none. A leading ~ means the home directory
-// when tilde is true (a Bash word that starts with an unquoted ~, and the path fields of the tools).
+// The absolute path a text names, or null when the path depends on a variable the guard cannot resolve. A leading ~ means tilde
+// expansion when tilde is true (a Bash word that starts with an unquoted ~, and the path fields of the tools): ~ and ~/ name the
+// home directory, ~+ names the working directory, and ~- or another alias is refused because its target is unknown.
 function absolutePath(text, ctx, tilde) {
-  if (tilde && (text === '~' || text.startsWith('~/'))) return ctx.home === null ? null : resolve(ctx.home, text.slice(2));
+  if (tilde && text.startsWith('~')) {
+    const slash = text.indexOf('/');
+    const prefix = slash === -1 ? text : text.slice(0, slash);
+    const rest = slash === -1 ? '' : text.slice(slash + 1);
+    if (prefix === '~') return ctx.home === null ? null : resolve(ctx.home, rest);
+    if (prefix === '~+') return ctx.cwd === null ? null : resolve(ctx.cwd, rest);
+    if (prefix === '~-') return typeof ctx.oldpwd === 'string' ? resolve(ctx.oldpwd, rest) : unknownTilde(prefix);
+    return unknownTilde(prefix);
+  }
   if (isAbsolute(text)) return text;
   return ctx.cwd === null ? null : resolve(ctx.cwd, text);
 }
@@ -62,9 +71,18 @@ function refusalText(root, home) {
   ].join('\n');
 }
 
+function unknownTildeRefusal(prefix) {
+  return [
+    `Refusing to search the directory \`${prefix}\` names: the shell expands \`${prefix}\` to a directory this guard cannot resolve, and searching it can take hours to days.`,
+    'Search the directory you actually need instead: the workspace (omit `path` or pass `.`), the project root, or a specific subdirectory.',
+    `Only when the user explicitly asked for such a search, run it in Bash with the prefix ${ALLOW_PREFIX}.`,
+  ].join('\n');
+}
+
 // { root, reason } when the path (absolute, or null when unknown) is a broad directory, null otherwise.
 function rootAt(path, ctx) {
-  const real = path === null ? null : realOf(path);
+  if (isUnknownTilde(path)) return { root: path.unknownTilde, reason: unknownTildeRefusal(path.unknownTilde) };
+  const real = typeof path === 'string' ? realOf(path) : null;
   if (real === null || !isBroadDirectory(real, ctx.home)) return null;
   return { root: real, reason: refusalText(real, ctx.home) };
 }
@@ -92,20 +110,80 @@ function globTarget(input, ctx) {
   if (typeof input.pattern !== 'string') return rootAt(searchPath(input.path, ctx), ctx);
   if (!input.pattern.split('/').includes('**')) return null;
   const literal = globLiteralOf(input.pattern);
-  if (isAbsolute(input.pattern) || input.pattern === '~' || input.pattern.startsWith('~/')) {
+  if (isAbsolute(input.pattern) || input.pattern.startsWith('~')) {
     return rootAt(absolutePath(literal || '/', ctx, true), ctx);
   }
   const base = searchPath(input.path, ctx);
+  if (typeof base !== 'string') return base === null ? null : rootAt(base, ctx);
   return rootAt(literal === '' ? base : resolve(base, literal), ctx);
 }
 
-// The path a Bash word names. A word the shell expands is known only as $HOME or ${HOME} (with the quotes and the slash it may have);
-// any other expansion is unknown, and so is a word with a $ in it.
-function bashOperand(word, src, ctx) {
-  if (!word.parts.every(literalPart)) return HOME_VARIABLE.test(src.slice(word.start, word.end)) ? ctx.home : null;
-  const first = word.parts[0];
-  const tilde = first?.kind === 'lit' && first.text.startsWith('~');
-  return absolutePath(wordValue(word, src), ctx, tilde);
+// The literal directory a shell word starts from before its first glob segment: /home/u/* gives /home/u, /* gives /, ~/* gives ~.
+function globPrefix(text) {
+  const segments = text.split('/');
+  const kept = [];
+  for (const segment of segments) {
+    if (GLOB_CHARACTER.test(segment)) break;
+    kept.push(segment);
+  }
+  const prefix = kept.join('/');
+  return isAbsolute(text) && prefix === '' ? '/' : prefix;
+}
+
+// The text of a Bash word after removing quote and escape syntax, expanding $HOME and ${HOME}, and noting an unquoted glob. null when
+// the word holds an expansion the guard cannot name.
+function bashWordText(word, ctx) {
+  let text = '';
+  let glob = false;
+  let unknown = false;
+  const appendLit = (value, unquoted) => {
+    if (!unquoted) {
+      text += value;
+      return;
+    }
+    let out = '';
+    for (let i = 0; i < value.length; i += 1) {
+      const c = value[i];
+      if (c === '\\' && i + 1 < value.length) {
+        out += value[++i];
+        continue;
+      }
+      if (GLOB_CHARACTER.test(c)) glob = true;
+      out += c;
+    }
+    text += out;
+  };
+  const appendHome = (value) => {
+    if (!HOME_PARAMETER.test(value)) return false;
+    if (ctx.home === null) unknown = true;
+    else text += ctx.home;
+    return true;
+  };
+  for (const part of word.parts) {
+    if (part.kind === 'lit') appendLit(part.text, true);
+    else if (part.kind === 'single') text += part.text;
+    else if (part.kind === 'double') {
+      for (const inner of part.parts) {
+        if (inner.kind === 'lit') appendLit(inner.text.replace(/\\([$`"\\\n])/g, '$1'), false);
+        else if (inner.kind === 'param') {
+          if (!appendHome(inner.text)) unknown = true;
+        } else unknown = true;
+      }
+    } else if (part.kind === 'param') {
+      if (!appendHome(part.text)) unknown = true;
+    } else unknown = true;
+    if (unknown) return null;
+  }
+  return { text, glob, tilde: word.parts[0]?.kind === 'lit' && word.parts[0].text.startsWith('~') };
+}
+
+// The path a Bash word names. A word the shell expands is known only as $HOME or ${HOME}; any other expansion is unknown. A word
+// with an unquoted glob is judged by the directory its expansion starts in, so ~/* and /* are broad directories too.
+function bashOperand(word, ctx) {
+  const expanded = bashWordText(word, ctx);
+  if (expanded === null) return null;
+  const text = expanded.glob ? globPrefix(expanded.text) : expanded.text;
+  return absolutePath(text, ctx, expanded.tilde);
 }
 
 // The simple commands of a token list, each as its word tokens and whether a pipe feeds it. A redirection leaves out its target word,
@@ -133,12 +211,32 @@ function simpleCommands(tokens) {
 }
 
 // The token lists of a Bash text, each with the text its offsets refer to: the text itself, then the lists of every substitution
-// in it (the text of a backtick is the one its tokens were read from).
-function tokenLists(tokens, src) {
+// in it (the text of a backtick is the one its tokens were read from), including the expansions of unquoted here-document bodies.
+function tokenLists(tokens, src, heredocs = []) {
   const lists = [{ tokens, src }];
-  walkBashParts(tokens, (part) => {
-    if (part.tokens) lists.push({ tokens: part.tokens, src: part.kind === 'backtick' ? part.text : src });
-  });
+  const visitParts = (parts, text) => {
+    for (const part of parts) {
+      if (part.tokens) {
+        const source = part.kind === 'backtick' ? part.text : text;
+        lists.push({ tokens: part.tokens, src: source });
+        visitTokens(part.tokens, source);
+      }
+      for (const doc of part.heredocs ?? []) {
+        if (doc.parts) visitParts(doc.parts, part.kind === 'backtick' ? part.text : text);
+      }
+      if (part.parts) visitParts(part.parts, text);
+    }
+  };
+  const visitTokens = (tokenList, text) => {
+    for (const token of tokenList) {
+      if (token.type === 'word') visitParts(token.parts, text);
+      else if (token.type === 'redir' && token.target) visitParts(token.target.parts, text);
+    }
+  };
+  for (const doc of heredocs) {
+    if (doc.parts) visitParts(doc.parts, src);
+  }
+  visitTokens(tokens, src);
   return lists;
 }
 
@@ -187,7 +285,7 @@ function patternOperands(args, valued) {
 
 const recursiveGrep = (arg) =>
   arg.text === '--recursive' || arg.text === '--dereference-recursive' || (isShortCluster(arg.text) && /[rR]/.test(arg.text));
-const recursiveLs = (arg) => isShortCluster(arg.text) && arg.text.includes('R');
+const recursiveLs = (arg) => arg.text === '--recursive' || (isShortCluster(arg.text) && arg.text.includes('R'));
 
 // The options that take a value, per searcher (see withoutOptionValues). Their values are not operands. Long names take the value
 // as the next word unless written with =.
@@ -323,7 +421,7 @@ function commandTarget(words, src, ctx, piped) {
       const operands = SEARCHERS[name](args, VALUE_OPTIONS[name]);
       if (operands === null) return null;
       if (operands.length === 0) return piped && STDIN_SEARCHERS.has(name) ? null : rootAt(ctx.cwd, ctx);
-      return operands.map((arg) => rootAt(bashOperand(arg.word, src, ctx), ctx)).find(Boolean) ?? null;
+      return operands.map((arg) => rootAt(bashOperand(arg.word, ctx), ctx)).find(Boolean) ?? null;
     }
     const spec = Object.hasOwn(GIT_WRAPPERS, name) ? GIT_WRAPPERS[name] : null;
     // A wrapper whose options are scanned (su, sg, strace...) is not read here: the command it runs is unknown.
@@ -339,15 +437,16 @@ function afterCd(words, src, ctx) {
   while (k < words.length && CONTROL_WORDS.has(wordValue(words[k], src))) k += 1;
   if (k >= words.length || commandName(wordValue(words[k], src)) !== 'cd') return undefined;
   const args = words.slice(k + 1).filter((word) => !isOption(wordValue(word, src)));
-  if (args.length === 0) return { ...ctx, cwd: ctx.home };
-  if (wordValue(args[0], src) === '-') return { ...ctx, cwd: null };
-  return { ...ctx, cwd: bashOperand(args[0], src, ctx) };
+  if (args.length === 0) return { ...ctx, oldpwd: ctx.cwd, cwd: ctx.home };
+  if (wordValue(args[0], src) === '-') return { ...ctx, oldpwd: ctx.cwd, cwd: typeof ctx.oldpwd === 'string' ? ctx.oldpwd : null };
+  const target = bashOperand(args[0], ctx);
+  return { ...ctx, oldpwd: ctx.cwd, cwd: typeof target === 'string' ? target : null };
 }
 
 function bashTarget(command, ctx) {
   if (typeof command !== 'string') return null;
-  const { tokens } = tokenizeBash(command);
-  for (const list of tokenLists(tokens, command)) {
+  const { tokens, heredocs } = tokenizeBash(command);
+  for (const list of tokenLists(tokens, command, heredocs)) {
     let scope = ctx;
     for (const { words, piped } of simpleCommands(list.tokens)) {
       const hit = commandTarget(words, list.src, scope, piped);
@@ -364,6 +463,7 @@ export function rootSearchTarget(toolName, toolInput, { cwd, home = homedir() } 
   const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
   const ctx = {
     cwd: typeof cwd === 'string' && cwd !== '' ? resolve(cwd) : process.cwd(),
+    oldpwd: null,
     home: homeOf(home),
   };
   if (toolName === 'Bash') return bashTarget(input.command, ctx);
