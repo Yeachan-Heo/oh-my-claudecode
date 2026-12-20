@@ -128,6 +128,17 @@ describe('errorSeriesKey', () => {
     expect(exit('cd /repo && grep -q foo x')).toBe(cdGrep);
   });
 
+  it('keeps whitespace inside quoted and escaped shell arguments distinct', () => {
+    const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
+    expect(exit("grep -F 'foo  bar' file")).not.toBe(exit("grep -F 'foo bar' file"));
+    expect(exit('grep -F "foo  bar" file')).not.toBe(exit('grep -F "foo bar" file'));
+    expect(exit('echo a\\ b')).not.toBe(exit('echo a b'));
+    // Whitespace outside quotes is still collapsed, so formatting does not split a series.
+    expect(exit("grep   -F  'foo  bar'   file")).toBe(exit("grep -F 'foo  bar' file"));
+    // A command substitution inside double quotes parses its own quoting.
+    expect(exit('echo "$(grep -F "foo  bar" file)"')).not.toBe(exit('echo "$(grep -F "foo bar" file)"'));
+  });
+
   it('keys a non-bare Exit code failure by the command too, so a shared banner does not join commands', () => {
     // pytest prints the same first line for every run; the command tells the runs apart.
     const banner = 'Exit code 1\n============ test session starts ============';

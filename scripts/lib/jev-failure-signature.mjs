@@ -33,9 +33,77 @@ const commandText = (toolInput) => {
   return toolInput && typeof toolInput === 'object' && typeof toolInput.command === 'string' ? toolInput.command : '';
 };
 
-// The whole command with its whitespace collapsed: `cd x && grep a` and `grep b` differ, and so
-// do two `python -m` or `bash -c` calls to different tools. Only its hash reaches the state file.
-const commandHash = (toolInput) => hash16(commandText(toolInput).trim().split(/\s+/).join(' '));
+// Collapse runs of whitespace the shell ignores (outside quotes and not escaped by a backslash),
+// while keeping quoted or escaped whitespace verbatim, so `grep -F 'foo  bar' file` and
+// `grep -F 'foo bar' file` stay different commands.
+const collapseShellWhitespace = (command) => {
+  const stack = [{ quote: 'none', paren: false }]; // `$(` opens a plain shell context until `)`
+  let out = '';
+  let pendingSpace = false;
+  const flushSpace = () => {
+    if (pendingSpace) {
+      out += ' ';
+      pendingSpace = false;
+    }
+  };
+  for (let i = 0; i < command.length; i++) {
+    const top = stack[stack.length - 1];
+    const ch = command[i];
+    if (top.quote === 'single') {
+      out += ch;
+      if (ch === "'") stack.pop();
+      continue;
+    }
+    if (ch === '\\') {
+      const next = command[i + 1];
+      if (next === '\n' || (next === '\r' && command[i + 2] === '\n')) { // line continuation
+        i += next === '\r' ? 2 : 1;
+        continue;
+      }
+      flushSpace();
+      out += ch;
+      if (i + 1 < command.length) out += command[++i];
+      continue;
+    }
+    if (top.quote === 'double') {
+      if (ch === '"') {
+        stack.pop();
+        out += ch;
+      } else if (ch === '$' && command[i + 1] === '(') {
+        stack.push({ quote: 'none', paren: true });
+        out += '$(';
+        i++;
+      } else {
+        out += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      flushSpace();
+      stack.push({ quote: ch === "'" ? 'single' : 'double', paren: false });
+      out += ch;
+    } else if (ch === '$' && command[i + 1] === '(') {
+      flushSpace();
+      stack.push({ quote: 'none', paren: true });
+      out += '$(';
+      i++;
+    } else if (ch === ')' && top.paren) {
+      stack.pop();
+      out += ch;
+    } else if (/\s/.test(ch)) {
+      pendingSpace = out.length > 0;
+    } else {
+      flushSpace();
+      out += ch;
+    }
+  }
+  return out;
+};
+
+// The whole command with insignificant whitespace collapsed: `cd x && grep a` and `grep b`
+// differ, and so do two `python -m` or `bash -c` calls to different tools. Quoted and escaped
+// whitespace is significant and stays as written. Only its hash reaches the state file.
+const commandHash = (toolInput) => hash16(collapseShellWhitespace(commandText(toolInput)));
 
 // Positive-integer threshold override from the environment, or the default.
 function thresholdFromEnv(value, fallback) {
