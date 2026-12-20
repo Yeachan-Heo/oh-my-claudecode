@@ -18,6 +18,20 @@ const IMAGE_NAME = /^[A-Za-z0-9][A-Za-z0-9._/:@-]*$/;
 const NETWORK_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 const NAME_PART = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 
+/**
+ * Team variables the host pane gives a worker (worker identity and paths). The container does not
+ * inherit the client environment, so they are forwarded by name, like the variables of OMC_TEAM_CONTAINER_ENV.
+ */
+const WORKER_ENV_NAMES = [
+  'OMC_TEAM_WORKER',
+  'OMC_TEAM_NAME',
+  'OMC_TEAM_ROLE',
+  'OMC_TEAM_STATE_ROOT',
+  'OMC_TEAM_LEADER_CWD',
+  'OMC_TEAM_WORKTREE_PATH',
+  'OMC_TEAM_WORKER_CWD',
+] as const;
+
 /** The backend an operator selects in the environment of the launch. Unset means host. */
 export function resolveExecutionBackend(env: NodeJS.ProcessEnv = process.env): ExecutionBackend {
   const raw = env.OMC_TEAM_EXECUTION_BACKEND?.trim();
@@ -134,7 +148,7 @@ export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
     else argv.push('-v', `${options.gitCommonDir}:${options.gitCommonDir}:rw`);
   }
   for (const mount of options.mounts) argv.push('-v', `${mount}:${mount}:ro`);
-  for (const name of options.envNames) argv.push('-e', name);
+  for (const name of new Set([...WORKER_ENV_NAMES, ...options.envNames])) argv.push('-e', name);
   if (options.network) argv.push('--network', options.network);
   argv.push(options.image, ...options.providerArgv);
   return argv;
