@@ -10,6 +10,7 @@ import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildOptInTools } from '../opt-in-tools.js';
 import { gitlabView } from '../gitlab-tools.js';
+import { configHosts, runProcess } from '../gitlab/glab.js';
 
 interface ToolResult {
   content: Array<{ type: 'text'; text: string }>;
@@ -85,6 +86,7 @@ const fs = require('fs');
 const { spawnSync } = require('child_process');
 let args = process.argv.slice(2);
 fs.appendFileSync(process.env.FAKE_GIT_LOG, JSON.stringify(args) + '\\n');
+fs.appendFileSync(process.env.FAKE_GIT_LOG + '.env', String(process.env.GIT_TERMINAL_PROMPT ?? '') + '\\n');
 if (args[0] === '-C') args = args.slice(2);
 if (args[0] === 'remote' && args[1] === 'get-url') { process.stdout.write((process.env.FAKE_GIT_REMOTE || '') + '\\n'); process.exit(0); }
 if (args[0] === 'worktree' && args[1] === 'add') { fs.mkdirSync(args[4], { recursive: true }); process.exit(0); }
@@ -227,9 +229,34 @@ describe.skipIf(IS_WINDOWS)('gitlab_view', () => {
     await tool.handler({ op: 'mr', project: 'g/s/p', iid: 5 });
     await tool.handler({ op: 'mr', project: 'g/s/p', iid: 5, refresh: true });
     expect(glabArgs()).toHaveLength(2);
+    setRoutes([{ re: `^projects/${PROJECT}/merge_requests/5$`, out: json({ ...MR, title: 'Fix login, refreshed' }) }]);
     vi.setSystemTime(T0 + 301_000);
     const stale = await tool.handler({ op: 'mr', project: 'g/s/p', iid: 5 });
     expect(firstLine(stale)).toBe('Cached: 5m ago (refreshing in background)');
+    expect(textOf(stale)).toContain('Fix login');
+    // The background refresh replaces the stored view, so the next read is fresh and carries the new title.
+    await vi.waitFor(async () => {
+      const again = await tool.handler({ op: 'mr', project: 'g/s/p', iid: 5 });
+      expect(firstLine(again)).toBe('Cached: 0s ago');
+      expect(textOf(again)).toContain('Fix login, refreshed');
+    });
+  });
+
+  it('fetches live again when GITLAB_TOKEN changes between two reads', async () => {
+    await tool.handler({ op: 'mr', project: 'g/s/p', iid: 5 });
+    process.env.GITLAB_TOKEN = 'token-two';
+    const second = await tool.handler({ op: 'mr', project: 'g/s/p', iid: 5 });
+    expect(glabArgs()).toHaveLength(2);
+    expect(firstLine(second)).toBe('Fetched live');
+  });
+
+  it('caches nothing when there are no credentials', async () => {
+    delete process.env.GITLAB_TOKEN;
+    process.env.GLAB_CONFIG_DIR = join(root, 'empty-glab');
+    await tool.handler({ op: 'mr', project: 'g/s/p', iid: 5 });
+    const second = await tool.handler({ op: 'mr', project: 'g/s/p', iid: 5 });
+    expect(glabArgs()).toHaveLength(2);
+    expect(firstLine(second)).toBe('Cache disabled; fetched live');
   });
 
   it('refuses a project path with shell characters before glab runs', async () => {
@@ -315,6 +342,31 @@ describe.skipIf(IS_WINDOWS)('gitlab_view', () => {
     expect(files).toHaveLength(1);
     expect(statSync(join(dir, files[0])).mode & 0o777).toBe(0o600);
     expect(readFileSync(join(dir, files[0]), 'utf8')).toBe(trace);
+  });
+
+  it('redacts a GitLab access token in a job trace, in the answer and in the saved file', async () => {
+    // Built at run time, so the source holds no token-shaped literal that secret scanning rejects.
+    const token = ['glpat', 'a1B2c3D4e5F6g7H8i9J0'].join('-');
+    setRoutes([
+      ...baseRoutes(),
+      { re: `^projects/${PROJECT}/jobs/9/trace$`, out: `clone https://oauth2:${token}@gitlab.com/g/s/p.git\n` },
+    ]);
+    const result = await tool.handler({ op: 'job_log', project: 'g/s/p', job_id: 9 });
+    expect(textOf(result)).not.toContain(token);
+    const dir = join(work, '.omc', 'artifacts', 'gitlab');
+    const [file] = readdirSync(dir);
+    expect(readFileSync(join(dir, file), 'utf8')).not.toContain(token);
+  });
+
+  it('keeps a job trace out of the project tree when OMC_STATE_DIR is set', async () => {
+    process.env.OMC_STATE_DIR = join(root, 'state');
+    try {
+      setRoutes([...baseRoutes(), { re: `^projects/${PROJECT}/jobs/9/trace$`, out: 'line\n' }]);
+      await tool.handler({ op: 'job_log', project: 'g/s/p', job_id: 9 });
+      expect(existsSync(join(work, '.omc'))).toBe(false);
+    } finally {
+      delete process.env.OMC_STATE_DIR;
+    }
   });
 
   it('hides system notes of a merge request discussion unless include_system is true', async () => {
@@ -417,9 +469,47 @@ describe.skipIf(IS_WINDOWS)('gitlab_write', () => {
     expect(push).not.toContain('--force');
   });
 
+  it('fetches a merge request again after gitlab_write changed it', async () => {
+    const view = await loadTool();
+    await view.handler({ op: 'mr', project: 'g/s/p', iid: 5 });
+    setRoutes([
+      { re: '^mr update', out: 'merge request 5 updated' },
+      { re: `^projects/${PROJECT}/merge_requests/5$`, out: json({ ...MR, title: 'Fix login, now ready' }) },
+    ]);
+    await tool.handler({ op: 'mr_update', project: 'g/s/p', iid: 5, title: 'Fix login, now ready' });
+    const after = await view.handler({ op: 'mr', project: 'g/s/p', iid: 5 });
+    expect(firstLine(after)).toBe('Fetched live');
+    expect(textOf(after)).toContain('Fix login, now ready');
+  });
+
+  it('refuses to check out a merge request when origin is not its project, before any fetch', async () => {
+    process.env.FAKE_GIT_REMOTE = 'git@gitlab.com:other/repo.git';
+    const result = await tool.handler({ op: 'mr_checkout', project: 'g/s/p', iid: 5 });
+    expect(result.isError).toBe(true);
+    expect(gitCalls().some((args) => args.includes('fetch'))).toBe(false);
+  });
+
+  it('runs git without a credential prompt, so a fetch cannot wait on the terminal', async () => {
+    await tool.handler({ op: 'mr_checkout', project: 'g/s/p', iid: 5 });
+    expect(readFileSync(`${gitLog}.env`, 'utf8').split('\n')).toContain('0');
+  });
+
+  it('returns an error instead of crashing when glab exits before it reads the body', async () => {
+    const early = join(root, 'early-glab');
+    writeFileSync(early, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    await expect(runProcess(early, ['api', 'x'], 'b'.repeat(1024 * 1024))).rejects.toThrow();
+  });
+
   it('is a destructive tool and has no read-only hint', () => {
     expect(tool.annotations?.destructiveHint).toBe(true);
     expect(tool.annotations?.readOnlyHint).toBeFalsy();
+  });
+});
+
+describe('glab config hosts', () => {
+  it('reads the hosts of a config.yml written with four-space indentation', () => {
+    const config = 'git_protocol: https\nhosts:\n    gitlab.corp.example:\n        token: x\n    gitlab.com:\n        token: y\n';
+    expect(configHosts(config)).toEqual(['gitlab.corp.example', 'gitlab.com']);
   });
 });
 
