@@ -46,9 +46,10 @@ const isPlainObject = (x) => x !== null && typeof x === 'object' && !Array.isArr
 
 // Names of settings that may carry a credential or a webhook URL. Used for stdout redaction only; deliberately broad.
 const SECRET_KEY = /key|token|secret|pass|auth|credential|webhook/i;
-// Env names kept out of the template: the name ends in a secret word. Whole-word suffixes only, so
-// OMC_RUN_BUDGET_TOKENS or OMC_REDACT_KEY_SHAPES still reach the template.
-const SECRET_ENV_NAME = /(^|_)(token|key|secret|pass|password|auth|credentials?|webhook(_url)?)$/i;
+// Env names kept out of the template: the name ends in a secret word or a webhook URL. Whole-word
+// suffixes only, so OMC_RUN_BUDGET_TOKENS or OMC_REDACT_KEY_SHAPES still reach the template, and
+// OMC_WEBHOOK stays because it is the webhook feature toggle, not a credential.
+const SECRET_ENV_NAME = /(^|_)(token|key|secret|pass|password|auth|credentials?|webhook_url)$/i;
 
 const hasSecretKey = (value) => {
   if (Array.isArray(value)) return value.some(hasSecretKey);

@@ -249,8 +249,10 @@ describe('settings-merge script', () => {
     const settings = writeJson('settings.json', {
       env: {
         OMC_A: 'a',
+        OMC_WEBHOOK: '1',
         OMC_TELEGRAM_BOT_TOKEN: 't',
         OMC_SLACK_WEBHOOK_URL: 'https://hooks.slack.com/x',
+        OMC_DISCORD_WEBHOOK_URL: 'https://discord.com/api/webhooks/x',
         OMC_FEISHU_APP_SECRET: 's',
       },
     });
@@ -263,10 +265,11 @@ describe('settings-merge script', () => {
       '--template-out', templateOut, '--template', template,
     ]);
     expect(r.status).toBe(0);
-    expect(JSON.parse(readFileSync(templateOut, 'utf8')).env).toEqual({ OMC_A: 'a' });
+    expect(JSON.parse(readFileSync(templateOut, 'utf8')).env).toEqual({ OMC_A: 'a', OMC_WEBHOOK: '1' });
     expect(r.stdout).toContain('env.OMC_SLACK_WEBHOOK_URL: <redacted> -> <redacted>');
     expect(r.stdout).not.toContain('hooks.slack.com');
-    expect(r.stdout).toContain('template: skipped secret-named OMC_* keys: OMC_TELEGRAM_BOT_TOKEN, OMC_SLACK_WEBHOOK_URL, OMC_FEISHU_APP_SECRET');
+    expect(r.stdout).not.toContain('discord.com/api/webhooks');
+    expect(r.stdout).toContain('template: skipped secret-named OMC_* keys: OMC_TELEGRAM_BOT_TOKEN, OMC_SLACK_WEBHOOK_URL, OMC_DISCORD_WEBHOOK_URL, OMC_FEISHU_APP_SECRET');
   });
 
   it('keeps non-secret OMC_* env keys whose names contain key, token or pass in the template', () => {
