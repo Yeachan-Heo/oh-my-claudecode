@@ -1146,9 +1146,11 @@ expect(existsSync(claimPath)).toBe(false);
         // A directory at the primary path: it exists, but cannot be read as a state file.
         rmSync(path, { force: true });
         mkdirSync(path);
-        const before = readdirSync(dirname(path)).sort();
+        // The state-root lock database is not a state artifact: taking the lock may create it.
+        const listing = () => readdirSync(dirname(path)).filter((name) => name !== '.state-mutation-locks.db').sort();
+        const before = listing();
         expect(recover(path)).toBe(false);
-        expect(readdirSync(dirname(path)).sort()).toEqual(before);
+        expect(listing()).toEqual(before);
         expect(statSync(path).isDirectory()).toBe(true);
         expect(existsSync(`${path}.emergency-journal.json`)).toBe(true);
       }
