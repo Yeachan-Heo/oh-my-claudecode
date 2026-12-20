@@ -32,7 +32,7 @@ import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
-import { detectWorkContext, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
+import { detectWorkContext, readWorkContextMode, scanProjectFiles, stageHintNoteFor, workContextNoteFor } from './lib/work-context.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
 import { consumeSpokenRequestNote } from './lib/voice-pending.mjs';
@@ -2793,6 +2793,23 @@ async function main() {
     // prompts like "team" can launch the approved execution path even
     // though generic team keyword auto-detection is disabled.
     if (resolved.length === 0) {
+      // Stage hint (OMC_STAGE_HINTS=1): one line naming the skill that fits a plain prompt, once per session and skill.
+      // It needs a valid session id to record the shown skills. A failure gives no hint and leaves the output as it is.
+      const stageSessionId = sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId) ? sessionId : undefined;
+      if (process.env.OMC_STAGE_HINTS === '1' && stageSessionId) {
+        try {
+          const { writePath } = await resolveSessionStatePathsForHook(directory, 'stage-hints', stageSessionId);
+          const stageContext = detectWorkContext({
+            prompt: cleanPrompt,
+            files: () => scanProjectFiles(directory),
+            state: readWorkContextMode(omcRoot),
+          }).context;
+          const stageNote = stageHintNoteFor(writePath, { prompt: cleanPrompt, context: stageContext });
+          if (stageNote) taskSizeNotes.push(stageNote);
+        } catch {
+          // Fail open: the prompt gets no stage hint.
+        }
+      }
       const notes = [listNotes.text, ...taskSizeNotes].filter(Boolean);
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(notes.length > 0
