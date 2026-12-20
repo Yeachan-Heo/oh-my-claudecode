@@ -148,9 +148,10 @@ async function main() {
   const loopMode = process.env.OMC_LOOP_ACTION === 'ask' || process.env.OMC_LOOP_ACTION === 'deny' ? process.env.OMC_LOOP_ACTION : null;
   // A budget plan (omc budget) is enforced under hard even without a token or USD budget.
   const budgetCapable = enforce !== 'off' && (tokenBudget !== null || usdBudget !== null || enforce === 'hard');
-  // A hard spend ceiling with a launch bound stops a subagent by its own spend (without it, the launch was refused).
+  // A hard token ceiling with a launch bound stops a subagent by its own spend (without it, the launch was refused).
+  // A USD ceiling has no token bound and refuses every hard launch instead, so it never stops a subagent.
   const ceiling = spendPolicy(process.env);
-  const spendLaunch = ceiling !== null && ceiling.mode === 'hard' && ceiling.bound !== null ? ceiling : null;
+  const spendLaunch = ceiling !== null && ceiling.unit === 'tokens' && ceiling.mode === 'hard' && ceiling.bound !== null ? ceiling : null;
   if (!budgetCapable && maxSteps === null && loopMode === null && spendLaunch === null) process.exit(0);
 
   const raw = await readStdin(3000);

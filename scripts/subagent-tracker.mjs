@@ -4,7 +4,6 @@ import { createRequire } from 'module';
 import { join } from 'path';
 const require = createRequire(import.meta.url);
 import { readStdin } from './lib/stdin.mjs';
-import { spendPolicy } from './lib/spend-admission.mjs';
 const { roleOf, writeAgentRole } = require('./provider/lib/agent-role.cjs');
 
 function shouldSkipSubagentTracker(action) {
@@ -21,10 +20,16 @@ function shouldSkipSubagentTracker(action) {
   return skipHooks.includes(hookName) || skipHooks.includes('subagent-tracker');
 }
 
-// Opt-in agent pool (OMC_JEV_POOL=1, or a spend ceiling, whose reservations the stop releases): the pool module is imported only
-// when one of them is set, so with both unset this hook does no extra work. The pool is independent of the tracker skip
-// switches and fails open.
-const agentPoolEnabled = () => String(process.env.OMC_JEV_POOL ?? '').trim() === '1' || spendPolicy(process.env) !== null;
+// Opt-in agent pool (OMC_JEV_POOL=1, or a spend ceiling, whose reservations the stop releases): the pool module and the spend
+// policy are imported only when one of them is set, so with both unset this hook does no extra work. The pool is independent of
+// the tracker skip switches and fails open.
+async function agentPoolEnabled() {
+  if (String(process.env.OMC_JEV_POOL ?? '').trim() === '1') return true;
+  // spendPolicy is null unless a ceiling variable is non-empty, so without one the module is not loaded.
+  if (!String(process.env.OMC_SPEND_CEILING_TOKENS ?? '').trim() && !String(process.env.OMC_SPEND_CEILING_USD ?? '').trim()) return false;
+  const { spendPolicy } = await import('./lib/spend-admission.mjs');
+  return spendPolicy(process.env) !== null;
+}
 
 // Time cap of the agent pool step (ms). SubagentStart and PostToolUseFailure have the shortest
 // manifest timeout of the hooks that run this step, 3 s. run.cjs stops a hook 1.5 s before its
@@ -45,7 +50,7 @@ function recordAgentRole(data) {
 }
 
 async function runAgentPool(data) {
-  if (!agentPoolEnabled()) return;
+  if (!(await agentPoolEnabled())) return;
   let timer;
   try {
     const step = import('./lib/jev-pool.mjs').then(({ handlePoolHookEvent }) => handlePoolHookEvent(data));
@@ -165,7 +170,7 @@ async function main() {
   const action = process.argv[2]; // 'start' or 'stop'
 
   if (shouldSkipSubagentTracker(action)) {
-    if (agentPoolEnabled() || (action === 'start' && process.env.OMC_PROVIDER_STATE_DIR)) {
+    if ((await agentPoolEnabled()) || (action === 'start' && process.env.OMC_PROVIDER_STATE_DIR)) {
       try {
         const data = JSON.parse(await readStdin());
         if (action === 'start') recordAgentRole(data);

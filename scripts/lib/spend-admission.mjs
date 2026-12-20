@@ -12,7 +12,8 @@
  *
  * The spend of a session counts its subagents too: the transcripts under `<session>/subagents/` are read with the session's own.
  * Unmeasured spend is not zero: a transcript or a ledger row that cannot be read refuses the launch.
- * A USD ceiling has no token bound, so it never reserves tokens and cannot be enforced on a subagent.
+ * A USD ceiling has no token bound, so it never reserves tokens and cannot be enforced on a subagent; in hard mode
+ * a USD ceiling refuses every launch (spend_usd_hard_unsupported), because nothing can stop a launch by dollars.
  *
  * In hard mode the only executable bound on a subagent is its own stop: budget-gate.mjs calls
  * subagentLaunchStop for each tool call of a subagent and stops it once its spend reached the bound.
@@ -39,6 +40,8 @@ const MESSAGES = {
   spend_measurement_unreadable: () => 'the usage ledger or the transcript cannot be read',
   spend_measurement_incomplete: () => 'workers of this CLI are not measured by the usage ledger',
   spend_price_unknown: () => 'a model has no price: set OMC_PRICING_FILE with a price for every model',
+  spend_usd_hard_unsupported: () => 'a USD ceiling cannot be enforced in hard mode: use OMC_SPEND_CEILING_TOKENS',
+  spend_pool_lock_busy: () => 'the agent pool is busy with another launch: retry this one',
 };
 
 function capBytes(text, limit) {
@@ -106,12 +109,15 @@ export function formatSpendReason(result, unit = 'tokens') {
  * launches that still hold a slot. The reservation is `bound`, plus the margin in hard mode.
  * Returns {decision: 'allow'|'deny', code, warning, reserve, spent, ceiling}; `warning` is true when a
  * soft-mode launch without a bound is admitted, and `code` then names that warning.
+ * The reservations are not reduced by the spend their agents already show in `observed`: a running agent counts
+ * twice (its spend, then its full bound). That is the conservative side, and it is kept on purpose.
  */
 export function admit({ ceiling, unit, mode, observed, reservations = [], bound = null, margin = 0 }) {
   if (observed !== null && typeof observed === 'object') return verdict('deny', observed.error);
   const launchBound = unit === 'tokens' ? bound : null;
   const reserved = unit === 'tokens' ? reservations.reduce((sum, value) => sum + value, 0) : 0;
   const spent = observed + reserved;
+  if (unit === 'usd' && mode === 'hard') return verdict('deny', 'spend_usd_hard_unsupported', { spent, ceiling });
   if (launchBound === null) {
     if (mode === 'hard') return verdict('deny', 'spend_launch_bound_unavailable', { spent, ceiling });
     if (spent >= ceiling) return verdict('deny', 'spend_ceiling_exceeded', { spent, ceiling });

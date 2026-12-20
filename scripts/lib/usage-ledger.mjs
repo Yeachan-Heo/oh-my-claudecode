@@ -160,6 +160,8 @@ export function scanTranscript({ stateRoot, key, transcriptPath, agent = 'main' 
     && Number.isInteger(previous.offset)
     && previous.offset >= 0
     && previous.offset <= info.size;
+  // A transcript that has not grown since the last scan has nothing new: no read, no cursor write.
+  if (reusable && previous.offset === info.size) return { appended: 0, offset: previous.offset };
   let scanned;
   try {
     scanned = readFrom(transcriptPath, reusable ? previous.offset : 0, info.size, agent);
@@ -193,13 +195,17 @@ export function readUsageRows(stateRoot, { key, strict = false } = {}) {
     const session = name.slice(0, -'.jsonl'.length);
     if (key !== undefined && session !== key) continue;
     const perMessage = new Map();
-    for (const line of readFileSync(join(dir, name), 'utf8').split('\n')) {
+    const text = readFileSync(join(dir, name), 'utf8');
+    const lines = text.split('\n');
+    for (const [index, line] of lines.entries()) {
       if (!line.trim()) continue;
       let row;
       try {
         row = JSON.parse(line);
       } catch {
-        if (strict) throw new Error(`usage ledger row is not JSON: ${name}`);
+        // A last line without its newline may be a row still being written: it is skipped, not taken as corrupt.
+        const unterminatedTail = index === lines.length - 1 && !text.endsWith('\n');
+        if (strict && !unterminatedTail) throw new Error(`usage ledger row is not JSON: ${name}`);
         continue;
       }
       if (strict && (!row || typeof row !== 'object' || typeof row.id !== 'string')) throw new Error(`usage ledger row is malformed: ${name}`);

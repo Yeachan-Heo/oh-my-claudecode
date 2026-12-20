@@ -215,7 +215,8 @@ export function reserveAgent({ dir, sessionId, toolUseId, subagentType, label, n
     result = { ok: true, file, alive, occupied, limit, warning: decision?.warning ? decision.code : null };
   }, lockBudgetMs);
   if (!ran || !result) {
-    if (spend !== null) return { ok: false, alive: 0, occupied: 0, limit, spend: { decision: 'deny', code: 'spend_measurement_unreadable', warning: false, reserve: 0, spent: 0, ceiling: spend.ceiling } };
+    // A lock that is busy is not an unreadable ledger: it refuses under its own code, in soft mode too (the ceiling cannot be checked without it).
+    if (spend !== null) return { ok: false, alive: 0, occupied: 0, limit, spend: { decision: 'deny', code: 'spend_pool_lock_busy', warning: false, reserve: 0, spent: 0, ceiling: spend.ceiling } };
     return { ok: true, file: null, alive: 0, occupied: 0, limit, untracked: true };
   }
   return result;

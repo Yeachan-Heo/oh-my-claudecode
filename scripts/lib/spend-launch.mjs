@@ -35,6 +35,7 @@ export function admitTeamStart({ stateRoot, env = process.env, agentTypes, teamN
     return refusal('spend_measurement_incomplete', reason);
   }
   const workers = agentTypes.length;
+  // No transcript is given here: the figure is the ledger as of its last scan (see the ceiling docs in docs/REFERENCE.md).
   const measured = measureSpend({ stateRoot, policy, env, nowMs });
   const token = `team-${nowMs}-${Math.random().toString(36).slice(2, 10)}`;
   const dir = poolDir(env, join(stateRoot, 'state'));

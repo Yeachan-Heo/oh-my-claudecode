@@ -201,9 +201,14 @@ function isExplicitRalplanSlashInvocation(prompt) {
 // The [REPLAN HINTS] block for a ralplan start, followed by a blank line; empty unless OMC_REPLAN_HINTS=1 and a hint is active.
 function replanHintsBlockFor(directory) {
   if (process.env.OMC_REPLAN_HINTS !== '1') return '';
-  const thresholds = replanThresholdsFrom(process.env.OMC_REPLAN_PREFER_MIN, process.env.OMC_REPLAN_AVOID_MAX);
-  const block = replanHintsContext(directory, thresholds);
-  return block ? `${block}\n\n` : '';
+  try {
+    const thresholds = replanThresholdsFrom(process.env.OMC_REPLAN_PREFER_MIN, process.env.OMC_REPLAN_AVOID_MAX);
+    const block = replanHintsContext(directory, thresholds);
+    return block ? `${block}\n\n` : '';
+  } catch {
+    // The block is advisory: an unreadable hint store adds nothing and never stops the start.
+    return '';
+  }
 }
 
 function isExplicitRalphSlashInvocation(prompt) {
