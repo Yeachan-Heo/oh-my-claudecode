@@ -2,41 +2,46 @@ import { readFileSync } from 'fs';
 import type { SessionTarget } from '../session-artifacts.js';
 import type { PublishMessage, PublishSession } from './render-html.js';
 
-/** The message of a record in the Claude transcript shape: `{role, content}` or `{message: {role, content}}`. */
-function messageOf(record: unknown): PublishMessage | undefined {
-  if (!record || typeof record !== 'object' || Array.isArray(record)) return undefined;
-  const outer = record as Record<string, unknown>;
-  const inner = (outer.message && typeof outer.message === 'object' ? outer.message : outer) as Record<string, unknown>;
-  if (typeof inner.role !== 'string') return undefined;
-  if (typeof inner.content === 'string') return { role: inner.role, text: inner.content };
-  if (!Array.isArray(inner.content)) return undefined;
-  const parts = inner.content.flatMap((part: unknown) => {
+/** The text of a message `content`: a string, or the text blocks of a content array. */
+function textOf(content: unknown): string | undefined {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return undefined;
+  return content.flatMap((part: unknown) => {
     if (!part || typeof part !== 'object') return [];
     const block = part as Record<string, unknown>;
     return block.type === 'text' && typeof block.text === 'string' ? [block.text] : [];
-  });
-  return { role: inner.role, text: parts.join('\n') };
+  }).join('\n');
 }
 
+/**
+ * The message of a record in the Claude transcript shape: `{type, message: {role, content}}`. A record with no text,
+ * such as a tool call or a tool result, is not a message.
+ */
+function messageOf(record: unknown): PublishMessage | undefined {
+  if (!record || typeof record !== 'object') return undefined;
+  const message = (record as Record<string, unknown>).message;
+  if (!message || typeof message !== 'object') return undefined;
+  const { role, content } = message as Record<string, unknown>;
+  if (typeof role !== 'string') return undefined;
+  const text = textOf(content);
+  return text === undefined || text.trim() === '' ? undefined : { role, text };
+}
+
+/** The records of a Claude transcript (JSONL). A SessionMetrics summary holds no messages, so it yields none. */
 function parseRecords(target: SessionTarget): unknown[] {
+  if (!target.filePath.endsWith('.jsonl')) return [];
   const text = readFileSync(target.filePath, 'utf8');
-  if (target.filePath.endsWith('.jsonl')) {
-    return text.split('\n').flatMap((line) => {
-      if (!line.trim()) return [];
-      try {
-        return [JSON.parse(line) as unknown];
-      } catch {
-        return []; // a torn line from an interrupted write is not a message
-      }
-    });
-  }
-  const parsed = JSON.parse(text) as unknown;
-  if (Array.isArray(parsed)) return parsed;
-  const messages = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>).messages : undefined;
-  return Array.isArray(messages) ? messages : [];
+  return text.split('\n').flatMap((line) => {
+    if (!line.trim()) return [];
+    try {
+      return [JSON.parse(line) as unknown];
+    } catch {
+      return []; // a torn line from an interrupted write is not a message
+    }
+  });
 }
 
-/** The messages of one session file from `listSessionArtifacts`, in file order. */
+/** The messages of one session transcript from `listProjectTranscripts`, in file order. */
 export function readSessionFile(target: SessionTarget): PublishSession {
   const id = target.fileSessionId ?? '';
   const messages = parseRecords(target).flatMap((record) => {

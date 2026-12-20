@@ -205,8 +205,11 @@ export function requiredCapabilities(manifest: ArtifactManifest): ArtifactCapabi
 /** What a publish saved: where it went, and the provider's own state for the next update or delete. */
 export const artifactReceiptSchema = z.object({
   id: z.string(),
-  /** `published` when the provider sent the files; `local` when no credentials let it send anything. */
-  status: z.enum(['published', 'local']),
+  /**
+   * `published` when the provider sent the files; `local` when no credentials let it send anything. A receipt written
+   * before this field existed came from a provider that sent the files, so it reads as `published`.
+   */
+  status: z.enum(['published', 'local']).default('published'),
   provider: z.string(),
   /** The pinned destination. An update or delete against another destination is refused. */
   target: z.string(),

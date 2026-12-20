@@ -10,7 +10,7 @@ import { readSessionFile } from './session.js';
 export interface PublishSessionInput {
   readonly projectRoot: string;
   readonly sessionId: string;
-  /** The session files of the project, as `listSessionArtifacts` returns them. */
+  /** The Claude transcripts of the project, as `listProjectTranscripts` returns them. */
   readonly targets: readonly SessionTarget[];
   /** `--yes`: the user accepts that the session becomes public. Without it nothing is sent. */
   readonly confirm: boolean;
@@ -47,16 +47,20 @@ export async function publishSession(input: PublishSessionInput): Promise<Publis
   if (!publishEnabled(input.env)) {
     return { exitCode: 1, lines: ['Publishing is off. Set OMC_PUBLISH=1 to enable omc publish.'] };
   }
-  const target = input.targets.find((item) => item.fileSessionId === input.sessionId);
-  if (target === undefined) {
+  // The transcript holds the messages; a SessionMetrics summary does not, so it is not enough to publish.
+  const transcript = input.targets.find((item) => item.sourceType === 'project-transcript' && item.fileSessionId === input.sessionId);
+  if (transcript === undefined) {
     return { exitCode: 1, lines: [`No session ${input.sessionId} is recorded in this project.`] };
   }
 
   let session: PublishSession;
   try {
-    session = readSessionFile(target);
+    session = readSessionFile(transcript);
   } catch (error) {
     return { exitCode: 1, lines: [`Session ${input.sessionId} cannot be read: ${error instanceof Error ? error.message : String(error)}`] };
+  }
+  if (session.messages.length === 0) {
+    return { exitCode: 1, lines: [`Session ${input.sessionId} has no messages to publish.`] };
   }
   const masked = redactSession(session);
   const settings = cloudflarePagesSettings(input.env);

@@ -1,5 +1,5 @@
 import { publishSession } from '../../features/publish/publish-session.js';
-import { listSessionArtifacts } from '../../features/session-artifacts.js';
+import { listProjectTranscripts } from '../../features/session-artifacts.js';
 import { resolveToWorktreeRoot, validateSessionId } from '../../lib/worktree-paths.js';
 
 /** `omc publish <session-id> [--yes]`: prints the outcome and returns the exit code (see publishSession). */
@@ -14,7 +14,7 @@ export async function publishCommand(sessionId: string, options: { yes?: boolean
   const result = await publishSession({
     projectRoot,
     sessionId,
-    targets: listSessionArtifacts(projectRoot),
+    targets: listProjectTranscripts(projectRoot),
     confirm: options.yes === true,
     env: process.env,
     fetchFn: fetch,
