@@ -199,13 +199,18 @@ export async function resolveHudCacheContextPercent(data, directory) {
 /**
  * The anchor of the pressure stage: the input tokens of this session from the HUD stdin cache, and the window size the user sets in
  * OMC_PRESSURE_WINDOW_TOKENS. The window is not derived from used_percentage: whether that field is the share of the auto-compaction
- * window is an owner probe, so until it passes only the window the user sets counts. Null when either is missing.
+ * window is an owner probe, so until it passes only the window the user sets counts. The input tokens are the current usage, as the
+ * HUD's getContextPercent takes them; total_input_tokens counts only when the current usage is zero. Null when either is missing.
  */
 export async function resolveAutoCompactAnchor(data, directory) {
   const windowTokens = Number(process.env.OMC_PRESSURE_WINDOW_TOKENS);
   if (!Number.isInteger(windowTokens) || windowTokens <= 0) return null;
   const hud = await readHudStdinCache(data, directory);
-  const totalInputTokens = hud?.cached?.context_window?.total_input_tokens;
+  const contextWindow = hud?.cached?.context_window;
+  const usage = contextWindow?.current_usage ?? {};
+  const currentTokens = [usage.input_tokens, usage.cache_creation_input_tokens, usage.cache_read_input_tokens]
+    .reduce((sum, value) => sum + (Number.isFinite(value) ? value : 0), 0);
+  const totalInputTokens = currentTokens > 0 ? currentTokens : contextWindow?.total_input_tokens;
   if (!Number.isFinite(totalInputTokens) || totalInputTokens < 0) return null;
   return { totalInputTokens, windowTokens };
 }

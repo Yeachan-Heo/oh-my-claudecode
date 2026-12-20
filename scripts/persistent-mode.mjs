@@ -2074,6 +2074,13 @@ async function main() {
     const stateSessionId = hasValidSessionId ? sessionId : undefined;
     const toolErrorPath = await resolveToolErrorStatePath(directory, stateSessionId);
     // Opt-in delta delivery (OMC_CONTEXT_DELTA=1): this Stop follows the turn whose blocks it approves as their baseline.
+    if (process.env.OMC_CONTEXT_DELTA === "1" && hasValidSessionId) {
+      try {
+        (await import(pathToFileURL(join(__dirname, "lib", "context-delivery.mjs")).href)).approveContextBaselines({ stateRoot: omcRoot, session: sessionId });
+      } catch {
+        // never breaks the Stop
+      }
+    }
     const { readPath: subagentTrackingPath } = await resolveSessionStatePathsForHook(directory, "subagent-tracking", stateSessionId);
 
     // CRITICAL: Never block context-limit stops.
