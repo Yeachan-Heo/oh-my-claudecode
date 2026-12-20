@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { withFileLock, lockPathFor } from '../../lib/file-lock.js';
-import { getGitTopLevel, getOmcRoot, getProjectIdentifier } from '../../lib/worktree-paths.js';
+import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getProjectIdentifier, isSensitiveStateLocation } from '../../lib/worktree-paths.js';
 import { renderLedgerCell } from '../verification-ledger/ledger.js';
 
 export const DECISION_TRAIL_HEADER = 'ts\ttask\tdecision\trejected\tevidence';
@@ -65,7 +65,11 @@ export function defaultDecisionTrailPath(
   const projectId = getProjectIdentifier(root, { ...env, OMC_DISABLE_MULTIREPO: '1' });
   const stateRoot = getOmcRoot(worktreeRoot, env);
   const scoped = join(stateRoot, projectId, 'state', `decision-trail-${taskSlug}.tsv`);
-  if (!existsSync(scoped)) {
+  // A workspace state root is shared by sibling projects, and legacy rows do
+  // not record project identity, so reopening that file would mix projects.
+  const workspaceAnchor = findWorkspaceRoot(root, env);
+  const sharedStateRoot = workspaceAnchor !== null && !isSensitiveStateLocation(workspaceAnchor);
+  if (!sharedStateRoot && !existsSync(scoped)) {
     const legacy = join(stateRoot, 'state', `decision-trail-${taskSlug}.tsv`);
     if (existsSync(legacy)) return legacy;
   }

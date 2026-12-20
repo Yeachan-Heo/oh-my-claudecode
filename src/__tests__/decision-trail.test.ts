@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -403,5 +403,37 @@ describe('native decision trail', () => {
     expect(redirected.paths[0]).not.toBe(redirected.paths[1]);
     expect(redirected.paths[0]).not.toBe(local.paths[0]);
     expect(redirected.rows.map((rows: { identity: { runId: string } }[]) => rows[0].identity.runId)).toEqual(['workspace-0', 'workspace-1']);
+  });
+
+  it('does not reuse a shared workspace legacy trail as a sibling write target', async () => {
+    // The isolated test home is outside the OS temp root, which native state guarding rejects.
+    const workspace = tempDir(homedir());
+    const first = join(workspace, 'first');
+    const second = join(workspace, 'second');
+    mkdirSync(first);
+    mkdirSync(second);
+    writeFileSync(join(workspace, '.omc-workspace'), '{"id":"trail-workspace"}');
+    const legacyPath = join(workspace, '.omc', 'state', 'decision-trail-locked-trail.tsv');
+    mkdirSync(dirname(legacyPath), { recursive: true });
+    writeFileSync(legacyPath, `${DECISION_TRAIL_HEADER}\n2026-12-12T00:00:00Z\told\tLegacy choice\tNone considered\told evidence\n`);
+    const code = `
+      const { defaultDecisionTrailPath, legacyDecisionTrailPath, appendDecisionTrail, readDecisionTrail } = await import(process.argv[1]);
+      const [first, second] = process.argv.slice(2);
+      const paths = [first, second].map(root => defaultDecisionTrailPath('locked-trail', root));
+      for (const [i, path] of paths.entries()) {
+        await appendDecisionTrail(path, { taskSlug: 'locked-trail', runId: 'workspace-' + i,
+          event: 'run-start', decision: 'Begin', rejected: 'None considered', evidence: 'workspace fixture' });
+      }
+      const legacy = legacyDecisionTrailPath('locked-trail', first);
+      console.log(JSON.stringify({ paths, legacy, legacyRows: await readDecisionTrail(legacy) }));
+    `;
+    const result = JSON.parse(await runSource(code, [sourceUrl, first, second], {
+      OMC_STATE_DIR: '', OMC_DISABLE_MULTIREPO: '', GIT_CEILING_DIRECTORIES: resolve(workspace),
+    }));
+    expect(result.legacy).toBe(legacyPath);
+    expect(result.paths[0]).not.toBe(legacyPath);
+    expect(result.paths[1]).not.toBe(legacyPath);
+    expect(result.paths[0]).not.toBe(result.paths[1]);
+    expect(result.legacyRows.map((row: { decision: string }) => row.decision)).toEqual(['Legacy choice']);
   });
 });
