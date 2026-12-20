@@ -16,11 +16,16 @@ describe('editor setup for omc-acp (06.5)', () => {
     }
   });
 
-  it('package.json exposes omc-acp, and the shim runs with --version and exits 0', () => {
+  it('package.json exposes omc-acp, and the shim starts the ACP agent: --status --json prints only the envelope', () => {
     const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as { bin: Record<string, string> };
     expect(pkg.bin['omc-acp']).toBe('bin/omc-acp.js');
 
-    const stdout = execFileSync(process.execPath, [join(ROOT, 'bin', 'omc-acp.js'), '--version'], { encoding: 'utf8' });
-    expect(stdout.trim()).toMatch(/^\d+\.\d+\.\d+/);
+    // Without the shim's `acp agent` prefix, the root command would start Claude Code instead of printing this envelope.
+    const stdout = execFileSync(process.execPath, [join(ROOT, 'bin', 'omc-acp.js'), '--status', '--json'], {
+      encoding: 'utf8',
+      env: { ...process.env, OMC_ACP_AGENT: '1' },
+      timeout: 60_000,
+    });
+    expect(JSON.parse(stdout)).toMatchObject({ kind: 'acp', enabled: true, protocol: { name: 'ACP', json_rpc: true } });
   });
 });

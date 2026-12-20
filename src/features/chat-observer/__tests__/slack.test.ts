@@ -3,10 +3,11 @@ import { mkdtempSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { collectThreadEvents, checkSlackSource, SlackError, type SlackFetch, type SlackResponse } from '../sources/slack.js';
+import { collectThreadEvents, checkSlackSource, SlackError, SlackSource, type SlackFetch, type SlackResponse } from '../sources/slack.js';
 import { runSlackAdd, slackNotice } from '../sources/slack-add.js';
 import { ChatObserver } from '../observer.js';
 import { DEFAULT_WINDOW_OPTIONS, type ChatWindow } from '../windows.js';
+import type { ChatEvent } from '../types.js';
 
 const BOT_TOKEN = 'xoxb-1-test-token';
 const READ_SCOPES = 'channels:history,channels:read,users:read';
@@ -164,6 +165,78 @@ describe('Slack threads', () => {
     observer.drain();
     await observer.settle();
     expect(windows).toHaveLength(2);
+  });
+
+  it('keeps every page of the history, not only the newest 200 messages', async () => {
+    const page1 = [{ ts: '1734516300.000100', user: 'U1', text: 'Newest' }, { ts: '1734516200.000100', user: 'U1', text: 'Middle' }];
+    const page2 = [{ ts: '1734516100.000100', user: 'U2', text: 'Oldest' }];
+    const { fetch, calls } = slackApi({
+      'conversations.history': (url) => (url.searchParams.get('cursor') === 'next-1'
+        ? { body: { ok: true, messages: page2, has_more: false, response_metadata: { next_cursor: '' } } }
+        : { body: { ok: true, messages: page1, has_more: true, response_metadata: { next_cursor: 'next-1' } } }),
+    });
+    const events = await collectThreadEvents({ token: BOT_TOKEN, channel: { id: 'C1', name: 'general' }, windowStart: 1_734_510_000_000, fetch, seen: new Set() });
+    expect(events.map(event => event.text)).toEqual(['Oldest', 'Middle', 'Newest']);
+    expect(calls.filter(call => call.startsWith('conversations.history'))).toHaveLength(2);
+  });
+
+  it('stops at the page cap and logs that older messages are not read', async () => {
+    const { fetch, calls } = slackApi({
+      'conversations.history': { body: { ok: true, messages: [], has_more: true, response_metadata: { next_cursor: 'more' } } },
+    });
+    const logs: string[] = [];
+    await collectThreadEvents({
+      token: BOT_TOKEN, channel: { id: 'C1', name: 'general' }, windowStart: 1_734_510_000_000, fetch, seen: new Set(), log: message => logs.push(message),
+    });
+    // 50 is the page cap of the history reader.
+    expect(calls.filter(call => call.startsWith('conversations.history'))).toHaveLength(50);
+    expect(logs.join('\n')).toContain('stopped after 50 pages');
+  });
+
+  it('marks nothing as seen when a later call of the same poll fails, so the next poll reads those threads', async () => {
+    const channel = { id: 'C1', name: 'general' };
+    const windowStart = 1_734_510_000_000;
+    const first = { ts: '1734516000.000100', thread_ts: '1734516000.000100', reply_count: 1, user: 'U1', text: 'First thread' };
+    const second = { ts: '1734517000.000100', thread_ts: '1734517000.000100', reply_count: 1, user: 'U2', text: 'Second thread' };
+    // Slack lists the newest first; the reader works from the oldest.
+    const history = { body: { ok: true, messages: [second, first] } };
+    const replies = (url: URL) => ({ body: { ok: true, messages: [url.searchParams.get('ts') === first.ts ? first : second] } });
+    const seen = new Set<string>();
+
+    const limited = slackApi({
+      'conversations.history': history,
+      'conversations.replies': (url) => (url.searchParams.get('ts') === second.ts ? { status: 429, body: {}, retryAfter: '1' } : replies(url)),
+    });
+    await expect(collectThreadEvents({ token: BOT_TOKEN, channel, windowStart, fetch: limited.fetch, seen })).rejects.toBeInstanceOf(SlackError);
+
+    const healthy = slackApi({ 'conversations.history': history, 'conversations.replies': replies });
+    const events = await collectThreadEvents({ token: BOT_TOKEN, channel, windowStart, fetch: healthy.fetch, seen });
+    expect(events.map(event => event.text)).toEqual(['First thread', 'Second thread']);
+  });
+
+  it('keeps polling after a network error, which is not a Slack error', async () => {
+    let calls = 0;
+    const fetch: SlackFetch = async (): Promise<SlackResponse> => {
+      calls += 1;
+      if (calls === 1) throw new TypeError('fetch failed');
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({ ok: true, messages: [{ ts: '1734516000.000100', user: 'U1', text: 'Still here' }] }),
+      };
+    };
+    const logs: string[] = [];
+    const events: ChatEvent[] = [];
+    const source = new SlackSource({
+      token: BOT_TOKEN, channels: [{ id: 'C1', name: 'general' }], windowStart: 1_734_510_000_000, pollMs: 1, fetch, log: message => logs.push(message),
+    });
+    await source.start(event => {
+      events.push(event);
+      void source.stop();
+    });
+    expect(events.map(event => event.text)).toEqual(['Still here']);
+    expect(logs.some(message => message.includes('fetch failed'))).toBe(true);
   });
 
   it('waits for the time Slack asks for when it limits the requests', async () => {

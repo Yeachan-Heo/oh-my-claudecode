@@ -144,6 +144,13 @@ describe('omc serve (06.6)', () => {
     const body = (await response.json()) as Message;
     expect(body.choices[0].message.content).toBe('Hello');
   });
+
+  it('POST /v1/chat/completions denies a Bash tool_use that needs approval', async () => {
+    const response = await post('/v1/chat/completions', { messages: [{ role: 'user', content: 'ask' }] });
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as Message;
+    expect(body.choices[0].message.content).toBe('deny');
+  });
 });
 
 describe('omc serve start-up gates (06.6)', () => {
