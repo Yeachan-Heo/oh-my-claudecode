@@ -126,7 +126,7 @@ describe('omc model-cost', () => {
     expect(printed()).toBe(['Provider: codex', 'Models:', '- gpt-5.5: $3.75', '- gpt-5.5-mini: $0.10'].join('\n'));
   });
 
-  it('runs codexbar with the default cost arguments when no --input is given', async () => {
+  it.skipIf(process.platform === 'win32')('runs codexbar with the default cost arguments when no --input is given', async () => {
     const argsFile = fakeCodexbar([FIXTURE]);
 
     await expect(modelCostCommand({ format: 'json' })).resolves.toBe(0);
@@ -141,7 +141,7 @@ describe('omc model-cost', () => {
     expect(JSON.parse(printed()).model).toBe('gpt-5.5');
   });
 
-  it('passes --days to codexbar and keeps only the rows of the last N days', async () => {
+  it.skipIf(process.platform === 'win32')('passes --days to codexbar and keeps only the rows of the last N days', async () => {
     const today = new Date();
     const tenDaysAgo = new Date(today);
     tenDaysAgo.setDate(today.getDate() - 10);
@@ -168,7 +168,32 @@ describe('omc model-cost', () => {
     expect(JSON.parse(printed()).models).toEqual([{ model: 'new', totalCostUSD: 1 }]);
   });
 
-  it('exits 1 with the install hint when codexbar is not on PATH', async () => {
+  it.skipIf(process.platform === 'win32')('--days 1 keeps only today', async () => {
+    const today = new Date();
+    const yesterday = new Date(today);
+    yesterday.setDate(today.getDate() - 1);
+    fakeCodexbar([{
+      provider: 'codex',
+      daily: [
+        { date: isoDay(yesterday), modelBreakdowns: [{ modelName: 'yesterday', cost: 5 }] },
+        { date: isoDay(today), modelBreakdowns: [{ modelName: 'today', cost: 1 }] },
+      ],
+    }]);
+
+    await expect(modelCostCommand({ mode: 'all', days: 1, format: 'json' })).resolves.toBe(0);
+
+    expect(JSON.parse(printed()).models).toEqual([{ model: 'today', totalCostUSD: 1 }]);
+  });
+
+  it.skipIf(process.platform === 'win32')('reads a codexbar answer of 2 MiB (execFileSync alone stops at 1 MiB)', async () => {
+    fakeCodexbar([{ ...FIXTURE, padding: 'x'.repeat(2 * 1024 * 1024) }]);
+
+    await expect(modelCostCommand({ format: 'json' })).resolves.toBe(0);
+
+    expect(JSON.parse(printed()).model).toBe('gpt-5.5');
+  });
+
+  it.skipIf(process.platform === 'win32')('exits 1 with the install hint when codexbar is not on PATH', async () => {
     const empty = join(dir, 'empty');
     mkdirSync(empty);
     process.env.PATH = empty;

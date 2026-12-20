@@ -86,6 +86,7 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
         const account = Object.keys(KEYS).find((id) => auth === `Bearer ${KEYS[id]}`) ?? 'unknown';
         const record = {
           account,
+          url: req.url,
           session: req.headers['x-claude-code-session-id'] ?? null,
           agent: req.headers['x-claude-code-agent-id'] ?? null,
           headers: req.headers,
@@ -702,11 +703,16 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
       body: JSON.stringify({ id: 'c1', object: 'chat.completion', model: 'acme-large', choices: [{ index: 0, message: { role: 'assistant', content: 'hi there' }, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 2 } }),
     });
     expect((await start(c)).code).toBe(0);
-    const response = await call(c);
+    const response = await call(c, { body: '{"model":"acme-large","messages":[{"role":"user","content":"hi"}]}' });
     expect(response.status).toBe(200);
     expect(JSON.parse(response.text).content).toEqual([{ type: 'text', text: 'hi there' }]);
     expect(fake.seen[0].account).toBe('alpha');
-    expect(JSON.parse(fake.seen[0].body).model).toBe('acme-large');
-    expect(Array.isArray(JSON.parse(fake.seen[0].body).messages)).toBe(true);
+    const sent = JSON.parse(fake.seen[0].body);
+    expect(sent.model).toBe('acme-large');
+    expect(fake.seen[0].url).toMatch(/\/chat\/completions$/);
+    expect(Array.isArray(sent.messages)).toBe(true);
+    expect(sent.messages.every((message) => typeof message.role === 'string' && typeof message.content === 'string')).toBe(true);
+    expect(sent).not.toHaveProperty('system');
+    expect(JSON.parse(response.text).usage).toMatchObject({ input_tokens: 3, output_tokens: 2 });
   });
 });

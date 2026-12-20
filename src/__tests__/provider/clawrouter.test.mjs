@@ -113,6 +113,24 @@ describe.skipIf(process.platform === 'win32')('ClawRouter provider', () => {
     }
   }, 60_000);
 
+  it('resetAt as an ISO date, as epoch seconds or as epoch milliseconds: the BUDGET limit carries the same reset time in ms', async () => {
+    const iso = '2027-01-15T00:00:00Z';
+    const seconds = 1800000000;
+    const forms = [[iso, Date.parse(iso)], [seconds, seconds * 1000], [RESET, RESET]];
+    for (const [index, [resetAt, expected]] of forms.entries()) {
+      const srv = await serve((req, res) => answer(res, 200, { budget: { usedUsd: 80, limitUsd: 100, resetAt } }));
+      try {
+        const p = clawProfile(`cr-reset-${index}`);
+        const env = { ...p.env, OMC_PROVIDER_QUOTA_URL: srv.origin };
+        const profile = loadProfile(env).profile;
+        const read = await readQuota(profile, env, PLACEHOLDER_KEY, { fresh: true });
+        expect(read.data.data.limits[0].nextResetTime, String(resetAt)).toBe(expected);
+      } finally {
+        await srv.close();
+      }
+    }
+  }, 60_000);
+
   it('no budget on the key: no percentage is read and the gate lets the start through', async () => {
     const srv = await serve((req, res) => answer(res, 200, budget(5, null)));
     try {
