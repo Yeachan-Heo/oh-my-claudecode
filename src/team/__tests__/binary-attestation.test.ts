@@ -148,6 +148,17 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
     expect(refusalCode(() => attestBinary(second.binary))).toBe('owner_untrusted');
   });
 
+  it('reports binary_replaced when an ancestor is replaced while the executable inode is unchanged', () => {
+    const { dir, binary } = fixture();
+    const attestation = attestBinary(binary);
+    const oldDir = `${dir}.old`;
+    renameSync(dir, oldDir);
+    mkdirSync(dir);
+    chmodSync(dir, 0o755);
+    renameSync(join(oldDir, 'codex'), binary);
+    expect(refusalCode(() => verifyAttestation(attestation))).toBe('binary_replaced');
+  });
+
   it('reports binary_replaced when privilege bits are added after attestation', () => {
     const { binary } = fixture();
     const attestation = attestBinary(binary);

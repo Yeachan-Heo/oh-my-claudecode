@@ -31,6 +31,7 @@ import {
   writeFile,
 } from "fs/promises";
 import { performance } from "perf_hooks";
+import { z } from "zod";
 import {
   TeamPaths,
   absPath,
@@ -2971,10 +2972,12 @@ async function paneProvenDead(ownership: WorkerPaneOwnership | null): Promise<bo
  * The split markers of a recovery: each pane attempt id, and the pane id its split proved, or null when the marker
  * names none. Null when the markers cannot be read, which keeps the caller's failure transient.
  */
+const recoveryPaneSplitSchema = z.object({ pane_id: z.string().min(1) });
+
 async function readRecoveryPaneSplits(
   input: RecoverDeadWorkerOwnerInput,
   recoveryId: string,
-): Promise<Array<{ paneAttemptId: string; paneId: string | null }> | null> {
+): Promise<Array<{ paneAttemptId: string; paneId: string }> | null> {
   if (!isSafeRecoveryRequestId(recoveryId)) return null;
   const dir = absPath(
     input.cwd,
@@ -2985,22 +2988,21 @@ async function readRecoveryPaneSplits(
     (error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? [] : null),
   );
   if (!names) return null;
-  const splits: Array<{ paneAttemptId: string; paneId: string | null }> = [];
+  const splits: Array<{ paneAttemptId: string; paneId: string }> = [];
   for (const name of names) {
-    const record: unknown = await readFile(join(dir, name), "utf8").then(
-      (text) => JSON.parse(text) as unknown,
-      () => null,
-    );
-    const paneId =
-      record &&
-      typeof record === "object" &&
-      typeof (record as { pane_id?: unknown }).pane_id === "string" &&
-      (record as { pane_id: string }).pane_id
-        ? (record as { pane_id: string }).pane_id
-        : null;
+    const text = await readFile(join(dir, name), "utf8").catch(() => null);
+    if (text === null) return null;
+    let record: unknown;
+    try {
+      record = JSON.parse(text) as unknown;
+    } catch {
+      return null;
+    }
+    const parsed = recoveryPaneSplitSchema.safeParse(record);
+    if (!parsed.success) return null;
     splits.push({
       paneAttemptId: name.replace(/\.json$/, ""),
-      paneId,
+      paneId: parsed.data.pane_id,
     });
   }
   return splits;
@@ -5425,6 +5427,25 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               });
               if (!adopted.ok)
                 return { ok: false, error: "worker_activation_failed" };
+              try {
+                assertWorkerBinaryAttested(
+                  launchDescriptor.provider,
+                  launchDescriptor.binary_attestation,
+                );
+              } catch (error) {
+                return {
+                  ok: false,
+                  error: await refuseAdoptedRecoveryPane(
+                    instance,
+                    input,
+                    sagaInput.recoveryId,
+                    launchDescriptor.provider,
+                    adopted.ownership,
+                    committedPane.paneAttemptId,
+                    error,
+                  ),
+                };
+              }
               try {
                 pending = await buildRecoveryPaneContext(
                   input,

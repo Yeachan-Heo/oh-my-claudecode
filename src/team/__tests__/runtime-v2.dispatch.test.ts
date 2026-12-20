@@ -6231,6 +6231,25 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
+    it('refuses an adopted committed pane before rebuilding its context when the binary vanished', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture, splitPath } = await commitRecoveryPaneThenRestart('adopted-vanished');
+        await rm(binaryPath);
+        const spawnsBeforeRetry = mocks.spawnOwnedWorkerInPane.mock.calls.length;
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.spawnOwnedWorkerInPane).toHaveBeenCalledTimes(spawnsBeforeRetry);
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+        expect(existsSync(splitPath)).toBe(false);
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'pending' });
+        expect(task.recovery_adoption).toBeUndefined();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('keeps the split marker of an adopted pane that cannot be proven dead and reports a transient cleanup failure', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       try {
@@ -6369,6 +6388,23 @@ describe('runtime v2 startup inbox dispatch', () => {
         } finally {
           await chmod(splitsDir, 0o755);
         }
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('keeps a refused recovery transient when a split marker is incomplete', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('split-marker-incomplete');
+        await replaceCodexBinary(binaryPath);
+        const splitsDir = absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId));
+        await mkdir(splitsDir, { recursive: true });
+        await writeFile(join(splitsDir, 'attempt-a.json'), '{}', 'utf8');
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+        expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).not.toMatchObject({ kind: 'final' });
       } finally {
         vi.unstubAllEnvs();
       }

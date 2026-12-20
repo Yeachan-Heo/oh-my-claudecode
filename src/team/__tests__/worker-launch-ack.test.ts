@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, renameSync } from 'node:fs';
+import { chmodSync, existsSync, renameSync, writeFileSync } from 'node:fs';
 import { copyFile, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
@@ -2259,6 +2259,51 @@ describe('worker launch acknowledgement', () => {
     await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launchAttempt, 'launch_failed', cleanup)).resolves.toBe(true);
     expect(cleanup).toHaveBeenCalledOnce();
     expect(existsSync(launchAttempt.currentPath)).toBe(false);
+  });
+
+  it.runIf(process.platform !== 'win32')('revalidates the binary after ownership proof immediately before releasing the provider gate', async () => {
+    const launchAttempt = await attempt();
+    const binDir = join(cwd, 'bin');
+    await mkdir(binDir);
+    const binary = join(binDir, 'codex');
+    await writeFile(binary, '#!/bin/sh\nexit 0\n');
+    chmodSync(binary, 0o755);
+    chmodSync(binDir, 0o755);
+    const attestation = attestBinary(binary);
+    const marker = join(cwd, 'provider-ran');
+    const spec = buildWorkerLaunchBootstrapSpec(launchAttempt, [binary], cwd, { binaryAttestation: attestation });
+    const originalCapture = processUtils.captureOwnedProcessGroup;
+    let replaced = false;
+    const captureSpy = vi.spyOn(processUtils, 'captureOwnedProcessGroup').mockImplementation((...args) => {
+      const result = originalCapture(...args);
+      if (!replaced) {
+        replaced = true;
+        writeFileSync(`${binary}.new`, `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\n`);
+        chmodSync(`${binary}.new`, 0o755);
+        renameSync(`${binary}.new`, binary);
+      }
+      return result;
+    });
+    try {
+      const bootstrap = runWorkerLaunchBootstrap(spec);
+      await vi.waitFor(() => expect(existsSync(launchAttempt.ackPath)).toBe(true), { timeout: 2_000, interval: 5 });
+      const expected = JSON.parse(await readFile(launchAttempt.expectedPath, 'utf8')) as Record<string, unknown>;
+      await writeFile(launchAttempt.decisionPath, JSON.stringify({
+        ...expected,
+        kind: 'worker_launch_decision',
+        decision: 'accepted',
+        reason: 'fixture_provider_authority',
+        written_at: new Date().toISOString(),
+      }), 'utf8');
+      await expect(bootstrap).resolves.toMatchObject({
+        outcome: 'binary_attestation_failed',
+        error: expect.stringContaining('worker_binary_attestation_failed:codex:binary_replaced'),
+      });
+      await expect(readFile(marker, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(replaced).toBe(true);
+    } finally {
+      captureSpy.mockRestore();
+    }
   });
 
   it('reloads an accepted attempt only for the exact pane and provider identity', async () => {

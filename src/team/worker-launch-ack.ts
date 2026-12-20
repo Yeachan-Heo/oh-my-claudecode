@@ -2415,6 +2415,15 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
   // is injected after authority validation and is stripped by the gate before
   // the actual provider receives its environment.
   const providerEnv = buildBootstrapProviderEnvironment(spec, process.env, process.platform);
+  const publishBinaryAttestationFailure = async (message: string): Promise<void> => {
+    await atomicWriteJson(`${spec.started_path}.binary-attestation-failed`, {
+      ...identityOf(spec),
+      kind: 'worker_launch_binary_attestation_failed',
+      error: message,
+      authority_digest: spec.authority_digest,
+      written_at: new Date().toISOString(),
+    }).catch(() => undefined);
+  };
   try {
     const launched = await withFileLock(lockPathFor(spec.current_path), async () => {
       if (!await isCurrentLaunchIdentity(spec.current_path, spec)
@@ -2430,21 +2439,14 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
           // this bootstrap has captured and revalidated its native ownership.
           gateProviderExecution: true,
         });
-      // Revalidate immediately before the bootstrap executes the provider CLI; the owner's check ran before the
-      // asynchronous acknowledgement handshake.
+      // Revalidate before spawning the supervisor; the owner's check ran before the asynchronous acknowledgement handshake.
       if (spec.binary_attestation) {
         try {
           assertWorkerBinaryAttested(spec.provider, spec.binary_attestation, true);
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           await invocation.cleanup().catch(() => undefined);
-          await atomicWriteJson(`${spec.started_path}.binary-attestation-failed`, {
-            ...identityOf(spec),
-            kind: 'worker_launch_binary_attestation_failed',
-            error: message,
-            authority_digest: spec.authority_digest,
-            written_at: new Date().toISOString(),
-          }).catch(() => undefined);
+          await publishBinaryAttestationFailure(message);
           return { outcome: 'binary_attestation_failed' as const, error: message };
         }
       }
@@ -2916,6 +2918,19 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
         }
         if (!reboundIdentity || reboundIdentity !== providerStartIdentity || !isProcessAlive(child.pid)) {
           return cleanupProvider('provider_spawn_failed');
+        }
+        // Revalidate again after ownership proof, immediately before the provider gate hands execution to the CLI.
+        if (spec.binary_attestation) {
+          try {
+            assertWorkerBinaryAttested(spec.provider, spec.binary_attestation, true);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            await publishBinaryAttestationFailure(message);
+            const cleaned = await cleanupProvider('provider_spawn_failed');
+            return cleaned.outcome === 'provider_spawn_failed'
+              ? { outcome: 'binary_attestation_failed' as const, error: message }
+              : cleaned;
+          }
         }
         if (!await releaseProviderGate() || providerGateError !== null) {
           return cleanupProvider('provider_spawn_failed');
