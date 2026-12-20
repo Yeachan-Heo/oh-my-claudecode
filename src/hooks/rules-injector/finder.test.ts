@@ -260,6 +260,22 @@ describe('finder: symlinks, root comparison and relative paths (review finding G
     expect(projectRules).toEqual([]);
   });
 
+  it('does not walk a rule directory that is itself a symlink to a directory outside the project', () => {
+    const project = join(base, 'project');
+    mkdirSync(join(project, '.git'), { recursive: true });
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    const outside = join(base, 'outside-notes');
+    mkdirSync(join(outside, 'nested'), { recursive: true });
+    writeFileSync(join(outside, 'secret.md'), '# secret');
+    writeFileSync(join(outside, 'nested', 'deep.md'), '# deep rule');
+    symlinkSync(outside, join(project, '.claude', 'rules'));
+
+    const currentFile = addFile(project, 'src/app.ts');
+    const projectRules = nonGlobal(findRuleFiles(project, currentFile));
+
+    expect(projectRules).toEqual([]);
+  });
+
   it('does not climb above a project root given with a trailing separator', () => {
     const anc = join(base, 'anc');
     addRule(anc, '.claude', 'rules', 'leaked.md');
