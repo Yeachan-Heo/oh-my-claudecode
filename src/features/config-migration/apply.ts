@@ -148,6 +148,13 @@ function isWritable(item: MigrationItem, options: ApplyOptions): boolean {
     || (item.action === 'conflict' && options.overwrite);
 }
 
+/** A server named `__proto__` is never written: the registry readers drop that name, so rollback could not undo it. */
+const PROTO_NAME_REASON = 'the name __proto__ is not written: the registry readers do not carry it, so rollback could not undo it';
+
+function isProtoName(item: MigrationItem): boolean {
+  return item.kind === 'mcp' && item.name === '__proto__';
+}
+
 function toApplied(item: MigrationItem, reason?: string): AppliedItem {
   return {
     kind: item.kind,
@@ -167,7 +174,7 @@ function ownEntry(registry: UnifiedMcpRegistry | null, name: string): UnifiedMcp
   return registry && Object.hasOwn(registry, name) ? registry[name] : null;
 }
 
-/** Stores an entry as an own key, so a name like `__proto__` is kept instead of setting the prototype. */
+/** Stores an entry as an own key, never through an inherited property. */
 function setOwnEntry(registry: Record<string, unknown>, name: string, entry: unknown): void {
   Object.defineProperty(registry, name, { value: entry, enumerable: true, writable: true, configurable: true });
 }
@@ -183,7 +190,7 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
   const stateDir = stateDirFor(id);
   const manifestPath = plan.scope === 'user' ? join(stateDir, MANIFEST_FILE) : manifestPathFor(id, plan.projectRoot);
 
-  const toWrite = plan.items.filter(item => isWritable(item, options));
+  const toWrite = plan.items.filter(item => isWritable(item, options) && !isProtoName(item));
   const projectItems = toWrite.filter(item => item.kind === 'mcp' && item.scope === 'project');
   const userItems = toWrite.filter(item => item.kind === 'mcp' && item.scope === 'user');
   const fileItems = toWrite.filter(item => item.kind !== 'mcp');
@@ -334,7 +341,7 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
 
   const skipped = plan.items
     .filter(item => !toWrite.includes(item))
-    .map(item => toApplied(item, item.reason));
+    .map(item => toApplied(item, isProtoName(item) ? PROTO_NAME_REASON : item.reason));
 
   return { id, manifestPath, written, skipped, sideEffects: plan.sideEffects };
 }
