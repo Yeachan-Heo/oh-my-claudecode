@@ -127,6 +127,34 @@ describe('pruneOldStateFiles', () => {
     expect(existsSync(join(stateDir, 'ultrawork-state.json'))).toBe(false);
   });
 
+  it.each([
+    'team-state.json',
+    'autoresearch-state.json',
+    'ralplan-state.json',
+    'deep-interview-state.json',
+    'self-improve-state.json',
+    'skill-active-state.json',
+  ])('should NOT prune old active %s', (file) => {
+    writeStateFile(file, { active: true }, 10);
+
+    const deleted = pruneOldStateFiles(testDir, 7);
+
+    expect(deleted).toBe(0);
+    expect(existsSync(join(stateDir, file))).toBe(true);
+  });
+
+  it('should NOT prune old SQLite database or lock files', () => {
+    const dbPath = join(stateDir, '.state-mutation-locks.db');
+    writeFileSync(dbPath, 'sqlite bytes');
+    const pastTime = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+    utimesSync(dbPath, pastTime, pastTime);
+
+    const deleted = pruneOldStateFiles(testDir, 7);
+
+    expect(deleted).toBe(0);
+    expect(existsSync(dbPath)).toBe(true);
+  });
+
   it('should return 0 when state directory does not exist', () => {
     rmSync(stateDir, { recursive: true, force: true });
 
