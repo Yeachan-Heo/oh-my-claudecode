@@ -150,8 +150,8 @@ try {
 const prose = text
   .replace(/^[ \t]*(?:```|~~~)[^\n]*\n[\s\S]*?^[ \t]*(?:```|~~~)[ \t]*$/gm, '')
   .replace(/(`+)[\s\S]*?\1/g, '');
-for (const raw of prose.match(/[^\s()]+/g) || []) {
-  const token = raw.replace(/[\]).,;:!?'"?]+$/, '');
+for (const raw of prose.match(/\S+/g) || []) {
+  const token = raw.replace(/^[([{]+/, '').replace(/[()\[\]{}.,;:!?'"?]+$/, '');
   if (!/CLAUDE-.*\.md$/i.test(token)) continue;
   if (token === 'CLAUDE-omc.md' || token === '@CLAUDE-omc.md') continue;
   process.exit(1);
