@@ -140,7 +140,8 @@ export interface StopContext {
   content?: unknown;
 }
 
-function getStopReasonFields(context?: StopContext): string[] {
+// The generic `reason` field is opt-out: substring checks on it match unrelated text (e.g. "4032" contains "403").
+function getStopReasonFields(context?: StopContext, includeGenericReason = true): string[] {
   if (!context) return [];
 
   return [
@@ -148,7 +149,7 @@ function getStopReasonFields(context?: StopContext): string[] {
     context.stopReason,
     context.end_turn_reason,
     context.endTurnReason,
-    context.reason,
+    ...(includeGenericReason ? [context.reason] : []),
   ]
     .map((value: unknown) => (typeof value === 'number' ? String(value) : value))
     .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
@@ -415,7 +416,7 @@ export function isRateLimitStop(context?: StopContext): boolean {
     'overloaded', 'capacity',
   ];
 
-  return getStopReasonFields(context).some((value) => rateLimitPatterns.some(p => value.includes(p)));
+  return getStopReasonFields(context, false).some((value) => rateLimitPatterns.some(p => value.includes(p)));
 }
 
 /**
@@ -479,7 +480,7 @@ export const AUTHENTICATION_ERROR_PATTERNS = [
 export function isAuthenticationError(context?: StopContext): boolean {
   if (!context) return false;
 
-  return getStopReasonFields(context).some((value) => (
+  return getStopReasonFields(context, false).some((value) => (
     AUTHENTICATION_ERROR_PATTERNS.some((pattern) => value.includes(pattern))
   ));
 }
