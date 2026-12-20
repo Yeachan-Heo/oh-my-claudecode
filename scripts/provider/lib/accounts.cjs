@@ -232,12 +232,6 @@ function checkNow(now) {
   return now;
 }
 
-// The usage source of a choice: null, or a function of an account id that returns the rank of the account (lower goes first).
-function checkUsageSource(usageSource) {
-  if (usageSource !== null && typeof usageSource !== 'function') throw new AccountsError('bad_argument', 'usageSource must be a function or null');
-  return usageSource;
-}
-
 const journalRow = (at, fields) => ({
   t: new Date(at).toISOString(),
   session: null,
@@ -282,8 +276,7 @@ const compare = (a, b) => (a === b ? 0 : a < b ? -1 : 1);
 // preference list comes first: priority, and an account over its own maxUsedPercent goes behind the others. Then the ranking
 // mode: balanced takes the lowest usage, earliest-reset takes the earliest reset and then the lowest usage. Then the account
 // whose last bench ended first, then the list order. Accounts that never had a bench come after the ones that did.
-// The usage source (usageSource(id), a number where lower goes first; none means every account is 0) comes after the preference list.
-function rankFree(profile, state, { order, model, now, skip, avoid, usageSource }) {
+function rankFree(profile, state, { order, model, now, skip, avoid }) {
   const entries = new Map(accountsOf(profile).map((entry) => [entry.id, entry]));
   const byReset = profile.accountPool.ranking === 'earliest-reset';
   const rows = order
@@ -300,14 +293,13 @@ function rankFree(profile, state, { order, model, now, skip, avoid, usageSource 
         index,
         over: over ? 1 : 0,
         priority: entry.priority ?? Infinity,
-        tier: usageSource ? usageSource(id) : 0,
         resetAt: usage && usage.resetAt !== null && usage.resetAt !== undefined ? usage.resetAt : Infinity,
         percent: percent ?? UNKNOWN_USED_PERCENT,
         benched: own(state.benchedUntil, id) ?? Infinity,
       };
     });
   rows.sort((x, y) =>
-    compare(x.over, y.over) || compare(x.priority, y.priority) || compare(x.tier, y.tier) || (byReset ? compare(x.resetAt, y.resetAt) : 0)
+    compare(x.over, y.over) || compare(x.priority, y.priority) || (byReset ? compare(x.resetAt, y.resetAt) : 0)
     || compare(x.percent, y.percent) || compare(x.benched, y.benched) || compare(x.index, y.index));
   return rows.map((row) => row.id);
 }
@@ -319,7 +311,7 @@ function rankFree(profile, state, { order, model, now, skip, avoid, usageSource 
 // the session keeps its account while it is free (sticky); a session with no account, or with a benched one, takes the
 // best ranked free account. Accounts in `avoid` count as not free for this choice only (the caller saw them fail without a bench).
 // `only` limits the choice to the listed accounts (a role pick, which has no session and no pin).
-function choose(profile, state, { session, model, now, avoid = [], only = null, usageSource = null }) {
+function choose(profile, state, { session, model, now, avoid = [], only = null }) {
   const order = accountOrder(profile).filter((id) => only === null || only.includes(id));
   const entry = session === null ? undefined : own(state.sessions, session);
   const current = entry?.account ?? null;
@@ -327,7 +319,7 @@ function choose(profile, state, { session, model, now, avoid = [], only = null, 
   const pinned = holder ? holder.account : null;
   // An account that left the profile is never chosen, even when the session still points at it.
   const free = (id) => order.includes(id) && !avoid.includes(id) && blockOf(state, id, model, now) === null;
-  const firstFree = (skip) => rankFree(profile, state, { order, model, now, skip, avoid, usageSource })[0] ?? null;
+  const firstFree = (skip) => rankFree(profile, state, { order, model, now, skip, avoid })[0] ?? null;
   let account;
   let reason;
   if (pinned !== null) {
@@ -436,13 +428,13 @@ function strictExhaustion(at, { session, model, pick }) {
 
 // The account of a role pick: the first free account that declares the role. Nothing is written. A session with a pin of its
 // own, or a global pin, keeps the pin for its subagents too, so there the answer is { ok: false, reason: 'pinned' }.
-function pickByRole(profile, env, { session, model, skip, now, role, usageSource }) {
+function pickByRole(profile, env, { session, model, skip, now, role }) {
   if (typeof role !== 'string' || role === '') throw new AccountsError('bad_argument', 'role must be a non-empty name');
   const state = readState(accountsDir(profile, env));
   const entry = session === null ? undefined : own(state.sessions, session);
   if ((entry?.pin ?? state.globalPin ?? null) !== null) return { ok: false, reason: 'pinned' };
   const only = accountsOf(profile).filter((account) => Array.isArray(account.roles) && account.roles.includes(role)).map((account) => account.id);
-  const pick = choose(profile, state, { session: null, model, now, avoid: skip, only, usageSource });
+  const pick = choose(profile, state, { session: null, model, now, avoid: skip, only });
   return pick.account === null ? exhaustedOf(pick) : { ok: true, account: pick.account, reason: pick.reason };
 }
 
@@ -453,15 +445,14 @@ function pickByRole(profile, env, { session, model, skip, now, role, usageSource
 // A role pick (`role` set) takes the first free account that declares the role (accounts[].roles) and writes nothing. A
 // pinned session (its own pin, or the global one) is not role-picked: the answer is { ok: false, reason: 'pinned' } and the
 // caller picks for the session instead. ok: false otherwise means no account of the role is free.
-function select(profile, env, { session = null, model = null, avoid = [], now = Date.now(), role = null, usageSource = null } = {}) {
+function select(profile, env, { session = null, model = null, avoid = [], now = Date.now(), role = null } = {}) {
   const name = session === null ? null : checkName(session, 'session');
   checkModel(model);
   checkNow(now);
-  checkUsageSource(usageSource);
   const skip = avoid.map((id) => checkAccount(profile, id));
-  if (role !== null) return pickByRole(profile, env, { session: name, model, skip, now, role, usageSource });
+  if (role !== null) return pickByRole(profile, env, { session: name, model, skip, now, role });
   return transact(profile, env, now, (state, at) => {
-    const pick = choose(profile, state, { session: name, model, now: at, avoid: skip, usageSource });
+    const pick = choose(profile, state, { session: name, model, now: at, avoid: skip });
     if (pick.account === null) return { result: exhaustedOf(pick), rows: strictExhaustion(at, { session: name, model, pick }) };
     if (name === null) return { result: { ok: true, account: pick.account, reason: pick.reason }, rows: [] };
     const entry = ensureSession(state, name, at);
@@ -479,13 +470,12 @@ function select(profile, env, { session = null, model = null, avoid = [], now = 
 
 // The account a selection would give now, as select does, but nothing is written (a session keeps its account only when
 // select writes it). Same result shape as select. `avoid` lists accounts to skip for this answer only.
-function next(profile, env, { session = null, model = null, avoid = [], now = Date.now(), usageSource = null } = {}) {
+function next(profile, env, { session = null, model = null, avoid = [], now = Date.now() } = {}) {
   const name = session === null ? null : checkName(session, 'session');
   checkModel(model);
   checkNow(now);
-  checkUsageSource(usageSource);
   const skip = avoid.map((id) => checkAccount(profile, id));
-  const pick = choose(profile, readState(accountsDir(profile, env)), { session: name, model, now, avoid: skip, usageSource });
+  const pick = choose(profile, readState(accountsDir(profile, env)), { session: name, model, now, avoid: skip });
   return pick.account === null ? exhaustedOf(pick) : { ok: true, account: pick.account, reason: pick.reason };
 }
 

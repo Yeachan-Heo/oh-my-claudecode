@@ -123,19 +123,6 @@ async function loadCredits(profile, env) {
   return found;
 }
 
-const hasPrepaid = (usage) => [usage.plan, ...usage.bonuses, ...usage.addOns].some((grant) => grant.limit - grant.used > 0);
-
-// The usage source of the account ranking (accounts.cjs, usageSource): 0 for an account whose answer shows prepaid credits left
-// (plan, bonus or add-on), 1 for every other account, overage only included and an account without an answer too. Null when
-// there are no credits (the switch is off).
-function usageSource(found) {
-  if (found === null) return null;
-  return (id) => {
-    const result = found.get(id);
-    return result && result.usage && hasPrepaid(result.usage) ? 0 : 1;
-  };
-}
-
 // The rows of one account for status: plan, bonus grants, add-ons and overage, with the reset or expiry of each.
 function creditRows(id, usage) {
   const at = (ms) => (ms === null ? null : new Date(ms).toISOString());
@@ -146,4 +133,4 @@ function creditRows(id, usage) {
   return rows;
 }
 
-module.exports = { parseUsage, fetchUsage, loadCredits, usageSource, creditRows };
+module.exports = { parseUsage, fetchUsage, loadCredits, creditRows };
