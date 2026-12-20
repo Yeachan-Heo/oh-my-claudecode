@@ -445,6 +445,8 @@ export function applyNodeResult(descriptor, projection, input) {
     const node = requireNode(descriptor, activation.node_id);
     if (node.kind === "human-approval")
         fail("approval_requires_dedicated_transition", `node ${node.id} requires applyHumanApproval`);
+    if (node.kind === "human-ask")
+        fail("approval_requires_dedicated_transition", `node ${node.id} requires applyHumanAnswer`);
     if (node.kind === "join")
         fail("join_is_automatic", `node ${node.id} is resolved by the scheduler`);
     validateIdentities(descriptor, node, input.identities);
@@ -720,6 +722,93 @@ export function applyHumanApproval(descriptor, projection, input) {
     next.committed_transitions[input.transition_id] = transition;
     return { projection: next, transition, replayed: false };
 }
+/**
+ * Dedicated human-ask transition. A validated answer follows the node's fixed
+ * edge; a null answer (expired) follows the `timeout` edge when declared and
+ * otherwise terminal-fails the activation. Replay-fenced like approvals.
+ */
+export function applyHumanAnswer(descriptor, projection, input) {
+    fenceDescriptor(descriptor, projection);
+    requireStableId(input.activation_id, "activation id");
+    if (input.answer !== null && !isPlainRecord(input.answer))
+        fail("invalid_input", "human answer must be a plain object");
+    const activation = requireActivation(projection, input.activation_id);
+    const node = requireNode(descriptor, activation.node_id);
+    if (node.kind !== "human-ask")
+        fail("unsupported_node_kind", `node ${node.id} of kind ${node.kind} is not a human-ask node`);
+    validateIdentities(descriptor, node, input.identities);
+    const fingerprint = computeFingerprint("human_answer", descriptor.descriptor_hash, {
+        activation_id: input.activation_id,
+        transition_id: input.transition_id,
+        answer: input.answer,
+        identities: input.identities,
+    });
+    const existing = replayFence(projection, input.transition_id, fingerprint);
+    if (existing !== undefined)
+        return { projection, transition: existing, replayed: true };
+    guardTransitionId(projection, input.transition_id);
+    if (activation.status !== "ready")
+        fail("activation_not_ready", `activation ${input.activation_id} is not ready`);
+    const outgoing = outgoingEdgesOf(descriptor, node.id);
+    const fixedEdge = outgoing.find((edge) => edge.kind === "fixed");
+    const timeoutEdge = outgoing.find((edge) => edge.kind === "conditional" && edge.route === "timeout");
+    if (fixedEdge === undefined)
+        fail("invalid_input", `human-ask node ${node.id} must have a fixed outgoing edge`);
+    const edge = input.answer !== null ? fixedEdge : timeoutEdge;
+    const next = cloneProjection(projection);
+    const { reserve } = reservation(next, input.transition_id);
+    const nextActivationId = edge === undefined
+        ? undefined
+        : requireNextActivationId(input.identities, edge);
+    if (nextActivationId !== undefined)
+        reserve(nextActivationId, "activation id");
+    const common = transitionCommon(input, node, fingerprint, descriptor);
+    if (input.answer !== null) {
+        const answered = edge;
+        next.activations[input.activation_id] = {
+            ...activation,
+            status: "completed",
+            completed_transition_id: input.transition_id,
+        };
+        createNextActivation(next, nextActivationId, answered.to, activation, descriptor);
+        const transition = {
+            ...common,
+            outcome: "answered",
+            selected_edge_ids: [answered.id],
+            created_activation_ids: [nextActivationId],
+            evidence_refs: [
+                {
+                    kind: "human",
+                    ref: `answer:${projection.run_id}:${node.id}`,
+                    summary: `human answer for ${node.id}`,
+                },
+            ],
+            answer: input.answer,
+        };
+        next.committed_transitions[input.transition_id] = transition;
+        return { projection: next, transition, replayed: false };
+    }
+    // Expired: the timeout edge (when declared) takes over; otherwise the activation fails.
+    next.activations[input.activation_id] =
+        edge === undefined
+            ? { ...activation, status: "failed" }
+            : {
+                ...activation,
+                status: "completed",
+                completed_transition_id: input.transition_id,
+            };
+    if (edge !== undefined)
+        createNextActivation(next, nextActivationId, edge.to, activation, descriptor);
+    const transition = {
+        ...common,
+        outcome: "expired",
+        selected_edge_ids: edge === undefined ? [] : [edge.id],
+        created_activation_ids: nextActivationId === undefined ? [] : [nextActivationId],
+        evidence_refs: [],
+    };
+    next.committed_transitions[input.transition_id] = transition;
+    return { projection: next, transition, replayed: false };
+}
 /** Resolve a join: consume cohort + tokens exactly once, create the next activation. */
 export function resolveJoin(descriptor, projection, input) {
     fenceDescriptor(descriptor, projection);
@@ -803,6 +892,11 @@ export function listReadyExecutableActivations(descriptor, projection) {
 export function listReadyApprovalActivations(descriptor, projection) {
     fenceDescriptor(descriptor, projection);
     return readyActivations(descriptor, projection, (node) => node.kind === "human-approval");
+}
+/** Hash-fenced read: ready human-ask activations in code-unit order. */
+export function listReadyHumanAskActivations(descriptor, projection) {
+    fenceDescriptor(descriptor, projection);
+    return readyActivations(descriptor, projection, (node) => node.kind === "human-ask");
 }
 /** Hash-fenced read: ready join activations in code-unit order. */
 export function listReadyJoinActivations(descriptor, projection) {
