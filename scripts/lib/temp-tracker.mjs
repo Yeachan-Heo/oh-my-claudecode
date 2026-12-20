@@ -25,6 +25,7 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
+import { withStateFileLockSync } from './atomic-write.mjs';
 
 export const TEMP_CLEANUP_ENV = 'OMC_TEMP_CLEANUP';
 export const TEMP_TRACKED_FILE = 'temp-tracked.json';
@@ -169,19 +170,25 @@ export function trackTempFile({ stateDir, sessionId, filePath, tmpRoot, scratchp
   const hit = classifyTempFile(filePath, { tmpRoot, scratchpadDir, projectDir });
   if (!hit) return false;
   const file = sessionFile(stateDir, sessionId);
-  const data = readTempTracked(file);
-  if (data.entries.some((entry) => entry.path === hit.path)) return false;
-  data.entries.push({
-    path: hit.path,
-    inode: hit.inode,
-    size: hit.size,
-    category: hit.category,
-    trackedAt: now.toISOString(),
-    sessionId,
+  mkdirSync(dirname(file), { recursive: true });
+  // The read and the write happen under the session file's lock: the parallel hooks of one turn each add a row, and an
+  // unlocked read-modify-write would let the last writer drop the others.
+  const locked = withStateFileLockSync(file, () => {
+    const data = readTempTracked(file);
+    if (data.entries.some((entry) => entry.path === hit.path)) return false;
+    data.entries.push({
+      path: hit.path,
+      inode: hit.inode,
+      size: hit.size,
+      category: hit.category,
+      trackedAt: now.toISOString(),
+      sessionId,
+    });
+    // A session that tracks a file is live: an ended mark left by an earlier sweep no longer applies to it.
+    writeTempTracked(file, { endedAt: null, entries: data.entries });
+    return true;
   });
-  // A session that tracks a file is live: an ended mark left by an earlier sweep no longer applies to it.
-  writeTempTracked(file, { endedAt: null, entries: data.entries });
-  return true;
+  return locked.acquired ? locked.value : false;
 }
 
 function listSessionFiles(stateDir, first) {

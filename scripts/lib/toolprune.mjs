@@ -107,16 +107,20 @@ function activityOf(session) {
 }
 
 /**
- * Candidates no one of the newest `sessions` qualifying sessions of the project used. A session qualifies with at least
- * `minCalls` calls. Fewer qualifying sessions than `sessions` proposes nothing.
+ * Candidates that no session of the project used since the oldest of the newest `sessions` qualifying sessions. A session
+ * qualifies with at least `minCalls` calls; the calls only decide whether there are enough qualifying sessions, so a short
+ * session newer than that window still counts as use. Fewer qualifying sessions than `sessions` proposes nothing.
  */
 export function proposeTools(stats, project, { sessions, minCalls }) {
-  const qualifying = projectSessions(stats, project)
+  const newestFirst = projectSessions(stats, project);
+  const qualifying = newestFirst
     .filter((session) => Number(session.total_calls || 0) >= minCalls)
     .slice(0, sessions);
   if (qualifying.length < sessions) return [];
+  const windowStart = activityOf(qualifying[qualifying.length - 1]);
   const used = new Set();
-  for (const session of qualifying) {
+  for (const session of newestFirst) {
+    if (activityOf(session) < windowStart) break;
     for (const [name, count] of Object.entries(session.tool_counts ?? {})) {
       if (Number(count) > 0) used.add(canonicalToolName(name));
     }
