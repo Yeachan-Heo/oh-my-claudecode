@@ -28,11 +28,11 @@ export function imageMediaType(bytes: Buffer): VisionMediaType | null {
 
 const visionDescribeSchema = {
   path: z.string().describe('Path of the image or PDF file'),
-  question: z.string().optional().describe('A question about the image or the pages; without it the tool describes them'),
+  question: z.string().optional().describe('Optional question; without it the file is described'),
   pages: z
     .string()
     .optional()
-    .describe('Pages of a PDF, 1-based, like "1-3,5" (20 pages at most); required for a PDF and refused for an image'),
+    .describe('PDF pages, 1-based, like "1-3,5"; required for a PDF, refused for an image'),
 };
 
 async function describeFile({ path, question, pages }: { path: string; question?: string; pages?: string }): Promise<string> {
@@ -59,8 +59,8 @@ export const visionTools: ToolDef[] = [
   {
     name: 'vision_describe',
     description:
-      'Describe a PNG, JPEG, WebP or GIF image (20 MB at most), or the pages named in `pages` of a PDF (20 pages at most), ' +
-      'with the vision model of the provider profile. The answer comes back inside an untrusted frame; a question is optional.',
+      'Describe a PNG, JPEG, WebP or GIF image (20 MB max), or the `pages` of a PDF (20 max), with the vision model of the ' +
+      'profile. The answer is untrusted text.',
     annotations: { readOnlyHint: true, openWorldHint: true },
     schema: visionDescribeSchema,
     handler: async (args: unknown) => {

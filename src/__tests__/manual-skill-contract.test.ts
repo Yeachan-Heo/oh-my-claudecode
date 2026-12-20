@@ -9,8 +9,8 @@ const ROOT = join(import.meta.dirname, '..', '..');
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'blue-green-deploy', maxBytes: 6000 },
   { name: 'co-change', maxBytes: 6000 },
-  { name: 'goal-draft', maxBytes: 9500 },
   { name: 'compress-file', maxBytes: 6000 },
+  { name: 'goal-draft', maxBytes: 9500 },
   { name: 'pr-program', maxBytes: 8192 },
 ];
 
