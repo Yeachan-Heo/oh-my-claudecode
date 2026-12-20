@@ -54,7 +54,13 @@ export function createDaemonTestHarness(): DaemonTestHarness {
   function pathsIn(name: string): LspDaemonPaths {
     const dir = path.join(scratch, name);
     fs.mkdirSync(dir, { recursive: true });
-    return { dir, socketPath: path.join(dir, 'd.sock'), pidPath: path.join(dir, 'd.pid') };
+    // Windows transports use named pipes; Unix transports use a filesystem socket pathname.
+    const safeName = name.replace(/[^a-zA-Z0-9_-]/g, '-');
+    const socketPath =
+      process.platform === 'win32'
+        ? `\\\\.\\pipe\\omc-lsp-daemon-${process.pid}-${path.basename(scratch)}-${safeName}`
+        : path.join(dir, 'd.sock');
+    return { dir, socketPath, pidPath: path.join(dir, 'd.pid') };
   }
 
   // A raw test server. Its connections are read (a paused socket would never see the client close) and dropped by stop(), so

@@ -5,6 +5,7 @@
 import * as net from 'net';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
+import { z } from 'zod';
 import {
   LSP_DAEMON_MAX_LINE_LENGTH,
   LSP_DAEMON_PROTOCOL_VERSION,
@@ -24,6 +25,11 @@ export const ATTACH_TIMEOUT_MS = 5_000;
 
 /** Arguments that name a filesystem path. The client makes them absolute before sending, so the daemon's cwd is irrelevant. */
 const PATH_ARGUMENTS = ['file', 'directory'];
+
+const ATTACH_METADATA_SCHEMA = z.object({
+  pid: z.number(),
+  protocol: z.number(),
+});
 
 /**
  * The daemon cannot be used: it is not running, its socket refuses connections, or the connection broke.
@@ -138,27 +144,22 @@ export class LspDaemonConnection {
           fail(new LspDaemonUnavailableError(`LSP daemon refused the attach: ${response.error}`));
           return;
         }
-        const result = response.result;
-        if (typeof result !== 'object' || result === null || Array.isArray(result)) {
+        const metadata = ATTACH_METADATA_SCHEMA.safeParse(response.result);
+        if (!metadata.success) {
           fail(new LspDaemonUnavailableError('LSP daemon sent an invalid attach response'));
           return;
         }
-        const { pid, protocol } = result as { pid?: unknown; protocol?: unknown };
-        if (protocol !== LSP_DAEMON_PROTOCOL_VERSION) {
+        if (metadata.data.protocol !== LSP_DAEMON_PROTOCOL_VERSION) {
           fail(
             new LspDaemonUnavailableError(
-              `LSP daemon speaks protocol version ${String(protocol)}; expected ${LSP_DAEMON_PROTOCOL_VERSION}`,
+              `LSP daemon speaks protocol version ${metadata.data.protocol}; expected ${LSP_DAEMON_PROTOCOL_VERSION}`,
             ),
           );
           return;
         }
-        if (typeof pid !== 'number') {
-          fail(new LspDaemonUnavailableError('LSP daemon attach response has no pid'));
-          return;
-        }
         settled = true;
         if (deadline !== undefined) clearTimeout(deadline);
-        const connection = new LspDaemonConnection(socket, reader, pid);
+        const connection = new LspDaemonConnection(socket, reader, metadata.data.pid);
         resolve(connection);
         connection.handleLines(lines);
       };

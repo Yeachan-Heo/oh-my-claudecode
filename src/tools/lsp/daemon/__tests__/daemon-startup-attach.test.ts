@@ -55,7 +55,7 @@ describe('LSP daemon start and attach failures', () => {
     const paths = pathsIn('crashed');
     // No process has this pid: the files are what a daemon killed with SIGKILL leaves behind.
     fs.writeFileSync(paths.pidPath, JSON.stringify({ pid: 2_000_000_000, startTime: 1, protocol: 1 }), { mode: 0o600 });
-    fs.writeFileSync(paths.socketPath, '');
+    if (process.platform !== 'win32') fs.writeFileSync(paths.socketPath, '');
 
     await serve(paths, [hoverTool()]);
 
@@ -85,7 +85,7 @@ describe('LSP daemon start and attach failures', () => {
   it('concurrent starts after a crash leave one daemon and its pid file', async () => {
     const paths = pathsIn('concurrent-recovery');
     fs.writeFileSync(paths.pidPath, JSON.stringify({ pid: 2_000_000_000, startTime: 1, protocol: 1 }), { mode: 0o600 });
-    fs.writeFileSync(paths.socketPath, '');
+    if (process.platform !== 'win32') fs.writeFileSync(paths.socketPath, '');
     const options = { socketPath: paths.socketPath, pidPath: paths.pidPath, tools: [hoverTool()] };
 
     const results = await Promise.allSettled([startLspDaemonServer(options), startLspDaemonServer(options)]);
@@ -109,9 +109,16 @@ describe('LSP daemon start and attach failures', () => {
     const paths = pathsIn('live-socket');
     await serve(paths, [hoverTool()]);
     fs.rmSync(paths.pidPath);
-    await expect(
-      startLspDaemonServer({ socketPath: paths.socketPath, pidPath: paths.pidPath, tools: [hoverTool()] }),
-    ).rejects.toThrow('already answers');
+    const duplicate = startLspDaemonServer({
+      socketPath: paths.socketPath,
+      pidPath: paths.pidPath,
+      tools: [hoverTool()],
+    });
+    if (process.platform === 'win32') {
+      await expect(duplicate).rejects.toThrow();
+    } else {
+      await expect(duplicate).rejects.toThrow('already answers');
+    }
     const connection = await connect(paths);
     await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
       content: [{ type: 'text', text: 'hover /work/a.ts' }],
@@ -120,10 +127,19 @@ describe('LSP daemon start and attach failures', () => {
 
   it('a listen failure after claiming the pid file removes its artifacts and allows a later start', async () => {
     const paths = pathsIn('bind-failure');
-    const missingSocket = path.join(path.dirname(paths.dir), 'missing-socket-dir', 'd.sock');
-    await expect(
-      startLspDaemonServer({ socketPath: missingSocket, pidPath: paths.pidPath, tools: [hoverTool()] }),
-    ).rejects.toThrow();
+    let failingSocket = path.join(path.dirname(paths.dir), 'missing-socket-dir', 'd.sock');
+    let stopConflict: (() => Promise<void>) | undefined;
+    if (process.platform === 'win32') {
+      failingSocket = pathsIn('bind-failure-conflict').socketPath;
+      stopConflict = await listenWith(failingSocket, () => undefined);
+    }
+    try {
+      await expect(
+        startLspDaemonServer({ socketPath: failingSocket, pidPath: paths.pidPath, tools: [hoverTool()] }),
+      ).rejects.toThrow();
+    } finally {
+      await stopConflict?.();
+    }
 
     expect(fs.existsSync(paths.pidPath)).toBe(false);
     expect(fs.readdirSync(paths.dir)).toEqual([]);
@@ -158,7 +174,11 @@ describe('LSP daemon start and attach failures', () => {
 
   const unreachableEndpoints: Array<[string, (paths: LspDaemonPaths) => void]> = [
     ['missing', () => undefined],
-    ['refused', (paths) => fs.writeFileSync(paths.socketPath, '')],
+    ...(process.platform === 'win32'
+      ? []
+      : ([['refused', (paths) => fs.writeFileSync(paths.socketPath, '')]] as Array<
+          [string, (paths: LspDaemonPaths) => void]
+        >)),
   ];
 
   it.each(unreachableEndpoints)(
@@ -238,6 +258,11 @@ describe('LSP daemon start and attach failures', () => {
     ['refused attach', (id: string) => encodeMessage({ id, error: 'busy' })],
     ['non-object result', (id: string) => encodeMessage({ id, result: 'nope' })],
     ['missing pid', (id: string) => encodeMessage({ id, result: { protocol: LSP_DAEMON_PROTOCOL_VERSION } })],
+    [
+      'non-primitive protocol',
+      (id: string) =>
+        encodeMessage({ id, result: { pid: process.pid, protocol: { toString: null } } }),
+    ],
   ];
 
   it.each(invalidAttachReplies)('an attach response with %s is refused as unavailable', async (_name, makeReply) => {
@@ -341,7 +366,7 @@ describe('LSP daemon start and attach failures', () => {
     }
   }, 30_000);
 
-  it('a chmod failure after listen closes the listener and removes pid artifacts', async () => {
+  it.skipIf(process.platform === 'win32')('a chmod failure after listen closes the listener and removes pid artifacts', async () => {
     const paths = pathsIn('chmod-failure');
     chmodControl.fail = true;
     try {
