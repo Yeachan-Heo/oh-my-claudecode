@@ -401,6 +401,22 @@ const firstParentBase = (branch, cwd, env, opts) => {
   if (parent.code !== 0 || !SHA_RE.test(parent.out)) return null;
   return isAncestor(parent.out, branch, cwd, env, opts) ? parent.out : null;
 };
+const boundaryIncludesWorkerCommits = (boundary, branch, wtBase, cwd, env, opts) => {
+  const r = git(['rev-list', '--parents', '-n', '1', boundary], cwd, env, opts);
+  if (r.code !== 0) return false;
+  const parts = r.out.split(/\s+/).filter(Boolean);
+  for (let i = 2; i < parts.length; i++) {
+    if (isAncestor(parts[i], branch, cwd, env, opts) && !isAncestor(parts[i], wtBase, cwd, env, opts)) return true;
+  }
+  return false;
+};
+const branchTipInheritedFromLeader = (branch, branchTip, cwd, env, opts) => {
+  const r = git(['reflog', 'show', '--format=%H%x00%gs', '-n', '1', `refs/heads/${branch}`], cwd, env, opts);
+  if (r.code !== 0 || !r.out) return false;
+  const [sha, subject = ''] = r.out.split('\u0000');
+  if (sha !== branchTip) return false;
+  return /^(merge |reset:|branch:|pull |checkout: removing)/.test(subject);
+};
 const gitPart = (team, worker, cwd, status, env, opts, startSha) => {
   const out = { branch: null, base_sha: null, files_changed: null, added: null, removed: null, success_without_changes: false };
   if (opts?.git === false || !worker || !cwd) return out;
@@ -413,9 +429,12 @@ const gitPart = (team, worker, cwd, status, env, opts, startSha) => {
   let baseSha = null;
   if (wtBase) {
     const boundary = firstParentBase(branch, cwd, env, opts);
-    if (boundary && boundary !== branchTip && wtBase !== boundary) {
-      if (isAncestor(wtBase, boundary, cwd, env, opts)) baseSha = boundary; // the branch incorporated a newer leader tip
-      else if (isAncestor(boundary, wtBase, cwd, env, opts)) baseSha = wtBase;
+    if (boundary && wtBase !== boundary) {
+      if (boundary === branchTip) {
+        baseSha = branchTipInheritedFromLeader(branch, branchTip, cwd, env, opts) ? boundary : wtBase;
+      } else if (isAncestor(wtBase, boundary, cwd, env, opts)) {
+        baseSha = boundaryIncludesWorkerCommits(boundary, branch, wtBase, cwd, env, opts) ? wtBase : boundary;
+      } else if (isAncestor(boundary, wtBase, cwd, env, opts)) baseSha = wtBase;
       else baseSha = boundary;
     } else baseSha = wtBase;
   } else {
