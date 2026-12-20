@@ -374,6 +374,19 @@ describe('AutopilotValidation', () => {
       const result = shouldRetryValidation(testDir, 3);
       expect(result).toBe(true);
     });
+
+    it('should retry and report issues when a security verdict is NEEDS_FIX', () => {
+      initAutopilot(testDir, 'test idea');
+      transitionPhase(testDir, 'validation');
+      startValidationRound(testDir);
+
+      recordValidationVerdict(testDir, 'functional', 'APPROVED');
+      recordValidationVerdict(testDir, 'security', 'NEEDS_FIX', ['missing CSRF check']);
+      recordValidationVerdict(testDir, 'quality', 'APPROVED');
+
+      expect(shouldRetryValidation(testDir, 3)).toBe(true);
+      expect(getIssuesToFix(testDir)).toEqual(['[SECURITY] missing CSRF check']);
+    });
   });
 
   describe('getIssuesToFix', () => {
