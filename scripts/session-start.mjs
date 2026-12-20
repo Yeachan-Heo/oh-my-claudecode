@@ -1713,8 +1713,8 @@ function settledStep(step) {
 
 // Notice that switches wait for a decision. It is re-exported by dist/notifications/index.js, the module this file already
 // loads. dist is rebuilt at release, not by feature commits, so a dist built before the export has none and adds no notice.
-// The env check comes first, so this path reads nothing while the notice is off. The barrel has no import-time side
-// effects, which the whats-new test pins. A failure adds nothing.
+// The env check comes first, so the module is not loaded while the notice is off. Importing the barrel does not read
+// the ledger, which the whats-new test pins. A failure adds nothing.
 async function whatsNewNoticeMessage() {
   if (process.env.OMC_WHATS_NEW_NOTICE !== '1') return '';
   try {
