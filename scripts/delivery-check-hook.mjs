@@ -10,7 +10,7 @@
  */
 
 import { readStdin } from './lib/stdin.mjs';
-import { runDeliveryCheck } from './lib/delivery-check.mjs';
+import { MAX_TIMEOUT_S, runDeliveryCheck } from './lib/delivery-check.mjs';
 
 function refuse(reason) {
   process.stderr.write(`Delivery check refused: ${reason}\n`);
@@ -43,13 +43,15 @@ async function main() {
 
   const guard = await import('./git-guardrails.mjs');
   const cwd = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd();
+  // One budget for every check of this call: the checks run one after another, so each one gets what the earlier ones left.
+  const deadlineMs = Date.now() + MAX_TIMEOUT_S * 1000;
   const checked = new Set();
   for (const { stage, dir, targetUncertain } of checksFor(command, cwd, guard)) {
     if (targetUncertain) refuse(`the directory of the ${stage} cannot be read; run it from the repository it targets`);
     const key = `${stage}\0${dir}`;
     if (checked.has(key)) continue;
     checked.add(key);
-    const { verdict, reason } = runDeliveryCheck({ stage, cwd: dir, args: [command], env: process.env });
+    const { verdict, reason } = runDeliveryCheck({ stage, cwd: dir, args: [command], env: process.env, deadlineMs });
     if (verdict !== 'accepted') {
       process.stderr.write(`Delivery check ${verdict}: ${reason}\n`);
       process.exit(2);

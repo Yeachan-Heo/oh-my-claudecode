@@ -101,7 +101,7 @@
           {
             "type": "command",
             "command": "node",
-            "if": "Bash(git *)",
+            "if": "Bash(*git *)",
             "timeout": 600,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
@@ -111,7 +111,7 @@
           {
             "type": "command",
             "command": "node",
-            "if": "Bash(gh *)",
+            "if": "Bash(*gh *)",
             "timeout": 600,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",

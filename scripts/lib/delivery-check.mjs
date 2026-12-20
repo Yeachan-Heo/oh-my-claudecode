@@ -14,10 +14,13 @@ import { dirname, isAbsolute, sep } from 'node:path';
 
 const SCHEMA = 'omc.delivery-check/v1';
 const DEFAULT_TIMEOUT_S = 300;
-// The hook runs inside run.cjs with a budget of 600 s (hooks.json). Before the check the hook makes six git calls of at most GIT_TIMEOUT_MS each, so the
-// check gets at most 480 s: the sum stays under the budget, and run.cjs never times out first (its fail-open exit would let the push through).
+// The hook runs inside run.cjs with a budget of 600 s (hooks.json). One hook call shares one budget of MAX_TIMEOUT_S for all its checks: each check
+// takes the time the budget has left, and a check makes at most six git calls of GIT_TIMEOUT_MS each. The git calls and the checks of one call
+// stay under the 600 s, so run.cjs never times out first (its fail-open exit would let the push through).
 export const MAX_TIMEOUT_S = 480;
 export const GIT_TIMEOUT_MS = 10_000;
+// A check is not started with less than this left of the budget: it would be cut off before it could answer, so it is refused instead.
+export const MIN_CHECK_MS = 30_000;
 const REASON_MAX_CHARS = 400;
 const VERDICTS = new Set(['accepted', 'pending', 'repair', 'refused']);
 
@@ -26,6 +29,13 @@ export function deliveryCheckTimeoutMs(env = process.env) {
   const seconds = raw === undefined || raw === '' ? NaN : Number(raw);
   if (!Number.isFinite(seconds) || seconds <= 0) return DEFAULT_TIMEOUT_S * 1000;
   return Math.min(seconds, MAX_TIMEOUT_S) * 1000;
+}
+
+// The time one check may run: its configured timeout, cut to the time the hook's budget has left. Null when less than MIN_CHECK_MS is left.
+export function checkTimeoutMs(env, deadlineMs, now = Date.now()) {
+  const left = deadlineMs - now;
+  if (left < MIN_CHECK_MS) return null;
+  return Math.min(deliveryCheckTimeoutMs(env), left);
 }
 
 // Control characters are removed and the text is cut, so a check cannot write terminal sequences or long output into the log.
@@ -90,8 +100,9 @@ export function buildRequest({ stage, cwd, args }) {
   };
 }
 
-// Runs the configured check for one stage. Returns {verdict, reason}; verdict is one of accepted, pending, repair, refused.
-export function runDeliveryCheck({ stage, cwd, args = [], env = process.env }) {
+// Runs the configured check for one stage. Returns {verdict, reason}; verdict is one of accepted, pending, repair, refused. deadlineMs is the end of
+// the budget the caller shares with its other checks (default: a budget of its own).
+export function runDeliveryCheck({ stage, cwd, args = [], env = process.env, deadlineMs = Date.now() + MAX_TIMEOUT_S * 1000 }) {
   const scriptPath = env.OMC_DELIVERY_CHECK_COMMAND;
   if (!scriptPath) return refused('OMC_DELIVERY_CHECK_COMMAND is not set');
   const problem = validateCheckPath(scriptPath, cwd);
@@ -105,13 +116,16 @@ export function runDeliveryCheck({ stage, cwd, args = [], env = process.env }) {
   } catch {
     return refused('could not read the Git state of the repository');
   }
+  // The git calls above count against the budget, so the check gets what is left after them.
+  const timeoutMs = checkTimeoutMs(env, deadlineMs);
+  if (timeoutMs === null) return refused('the hook budget has no time left for the check');
 
   const result = spawnSync(scriptPath, [], {
     cwd: top,
     env: { LANG: 'C' },
     input: JSON.stringify(request),
     encoding: 'utf8',
-    timeout: deliveryCheckTimeoutMs(env),
+    timeout: timeoutMs,
     killSignal: 'SIGKILL',
     maxBuffer: 1024 * 1024,
   });

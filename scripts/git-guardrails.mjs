@@ -621,9 +621,12 @@ function gitInvocation(tokens) {
   let index = command.index + 1;
   // The directory options in the order git reads them: -C and --work-tree, each with its value.
   const chdirs = [];
+  // --git-dir names a repository apart from the directory: the directory read for the target is not the repository that runs.
+  let gitDir = false;
 
   while (index < tokens.length && tokens[index].startsWith('-')) {
     if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
+    if (tokens[index] === '--git-dir' || tokens[index].startsWith('--git-dir=')) gitDir = true;
     if (GIT_GLOBAL_VALUE_OPTIONS.has(tokens[index])) {
       // Under xargs the value and the subcommand after it can be the input: `git -C` with the input `. push` is `git -C . push`.
       if (index + 1 >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
@@ -639,7 +642,7 @@ function gitInvocation(tokens) {
   if (index >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
   if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
   if (command.xargs && isReplaced(tokens[index], command.replace)) return { label: XARGS_LABEL };
-  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs };
+  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs, gitDir };
 }
 
 // The omc command discards work in three forms: `checkpoint rollback --force` (it restores the tree and the index and removes the files made after the
@@ -1057,6 +1060,9 @@ function destructiveCommandLabel(command, cwd) {
 // A path that is read as written: no expansion, no home, no glob, not empty, and not an option of cd (cd -P, cd -).
 const LITERAL_PATH = /^[^-$`~*?[{][^$`~*?[{]*$/;
 
+// A variable that points git at another repository or work tree. Set before git, or exported, it changes the repository the push or merge targets.
+const GIT_LOCATION_ENV = /^GIT_(DIR|WORK_TREE)=/;
+
 function gitTarget(tokens) {
   const invocation = gitInvocation(tokens);
   return invocation && invocation.subcommand !== undefined ? invocation : null;
@@ -1070,7 +1076,8 @@ function destructiveTarget(label, tokens, location) {
   if (invocation === null) return { label, dir: location.dir, gitArgs: null, targetUncertain: true };
   let dir = location.dir;
   // Under xargs the input can add words to the command (its arguments, a clean option): the arguments read here may not be the ones that run.
-  let uncertain = location.uncertain || invocation.xargs === true;
+  let uncertain = location.uncertain || invocation.xargs === true || invocation.gitDir === true;
+  if (tokens.slice(0, command.index).some((word) => GIT_LOCATION_ENV.test(word))) uncertain = true;
   for (const value of invocation.chdirs) {
     if (LITERAL_PATH.test(value)) dir = resolve(dir, value);
     else uncertain = true;
@@ -1081,6 +1088,8 @@ function destructiveTarget(label, tokens, location) {
 // The directory after a top-level command: cd and pushd move it to their literal path, and anything else that moves it (popd, a cd
 // without a literal path) leaves it unknown.
 function moveLocation(location, tokens, grouped) {
+  // A variable that points git elsewhere (export GIT_DIR=..., or GIT_DIR=... on its own) changes the repository of the commands after it.
+  if (tokens.some((word) => GIT_LOCATION_ENV.test(word))) return { dir: location.dir, uncertain: true };
   if (tokens[0] === 'cd' || tokens[0] === 'pushd') {
     if (grouped || tokens[1] === undefined || !LITERAL_PATH.test(tokens[1])) return { dir: location.dir, uncertain: true };
     return { dir: resolve(location.dir, tokens[1]), uncertain: location.uncertain };
