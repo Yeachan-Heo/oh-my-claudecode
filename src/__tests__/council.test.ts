@@ -36,6 +36,8 @@ const STUB_SOURCE = [
   "      text = 'Chair synthesis from the stub.\\nVERDICT: COMMENT';",
   '    } else if (seat && seat === process.env.COUNCIL_STUB_BAD_SEAT) {',
   "      text = 'Seat ' + seat + ' says `function nieistnieje()` exists.\\nVERDICT: COMMENT';",
+  '    } else if (seat && seat === process.env.COUNCIL_STUB_EMPTY_SEAT) {',
+  "      text = '';",
   '    }',
   "    emit({ ev: 'end', code: 0 });",
   '    process.stdout.write(text + "\\n");',
@@ -212,6 +214,14 @@ describe('omc council run, wait and status', () => {
     expect(summary?.quorum.valid).toBe(2);
     const stderrLog = readFileSync(join(runDir, 'stderr', 'C.log'), 'utf8');
     expect(stderrLog.trim().length).toBeGreaterThan(0);
+  });
+
+  it('keeps the round when one provider exits 0 with an empty answer', async () => {
+    const { summary, runDir } = await runCouncil(councilEnv({ COUNCIL_STUB_EMPTY_SEAT: 'C' }));
+    expect(summary?.status).toBe('partial');
+    expect(summary?.failed).toEqual(['C']);
+    expect(summary?.quorum).toEqual({ met: true, valid: 2, blind_seats: [] });
+    expect(existsSync(join(runDir, 'chair.txt'))).toBe(true);
   });
 
   it('runs one call at a time for a single provider when its limit is 1', async () => {
