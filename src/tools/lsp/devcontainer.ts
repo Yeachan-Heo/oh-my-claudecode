@@ -195,9 +195,11 @@ function resolveDevContainerConfigPathAt(dir: string): string | undefined {
       .sort((left, right) => left.localeCompare(right));
 
     return nestedConfigPaths[0];
-  } catch {
-    // A regular file named .devcontainer is not a config directory.
-    return undefined;
+  } catch (error) {
+    // A regular file named .devcontainer is not a config directory. Other read
+    // errors must surface, or discovery would silently pick a parent's config.
+    if ((error as NodeJS.ErrnoException).code === 'ENOTDIR') return undefined;
+    throw error;
   }
 }
 
