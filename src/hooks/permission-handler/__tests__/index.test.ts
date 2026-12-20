@@ -6,6 +6,7 @@ import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import {
   getBackgroundBashPermissionFallback,
   getBackgroundTaskPermissionFallback,
+  hasClaudePermissionAsk,
   isSafeCommand,
   isSafeRepoInspectionCommand,
   isActiveModeRunning,
@@ -791,6 +792,7 @@ describe('permission-handler', () => {
           ['Bash(:*)', 'cat src/safe.ts'],
           ['Bash(cat *.ts)', 'cat src/safe.ts'],
           ['Bash(gh * view*)', 'gh pr view 1'],
+          ['Bash(gh * view:*)', 'gh pr view 1'],
         ];
         for (const [rule, command] of cases) {
           writeAskRules([rule]);
@@ -800,25 +802,35 @@ describe('permission-handler', () => {
         }
       });
 
-      it('does not auto-approve a sensitive file nested under a directory named secrets, .ssh, .git or node_modules/.cache', () => {
+      it.each([
+        ['cat config/secrets', 'config/secrets'],
+        ['cat submodules/lib/.git', 'submodules/lib/.git'],
+        ['head -n 20 packages/api/secrets', 'packages/api/secrets'],
+        ['cat keys/.ssh', 'keys/.ssh'],
+        ['cat pkg/node_modules/.cache', 'pkg/node_modules/.cache'],
+      ])('does not auto-approve %s, a sensitive file nested under a directory named secrets, .ssh, .git or node_modules/.cache', (command, file) => {
         fs.mkdirSync(path.join(testDir, 'src'), { recursive: true });
         fs.writeFileSync(path.join(testDir, 'src', 'safe.ts'), 'export const value = 1;\n');
-        fs.mkdirSync(path.join(testDir, 'config'), { recursive: true });
-        fs.writeFileSync(path.join(testDir, 'config', 'secrets'), 'API_KEY=fake\n');
-        fs.mkdirSync(path.join(testDir, 'submodules', 'lib'), { recursive: true });
-        fs.writeFileSync(path.join(testDir, 'submodules', 'lib', '.git'), 'gitdir: ../../.git/modules/lib\n');
-        fs.mkdirSync(path.join(testDir, 'packages', 'api'), { recursive: true });
-        fs.writeFileSync(path.join(testDir, 'packages', 'api', 'secrets'), 'API_KEY=fake\n');
+        fs.mkdirSync(path.join(testDir, path.dirname(file)), { recursive: true });
+        fs.writeFileSync(path.join(testDir, file), 'API_KEY=fake\n');
         initializeGitRepo(testDir);
 
-        for (const command of ['cat config/secrets', 'cat submodules/lib/.git', 'head -n 20 packages/api/secrets']) {
-          const result = processPermissionRequest(createInput(command));
-          expect(result.continue).toBe(true);
-          expect(result.hookSpecificOutput?.decision?.behavior, command).not.toBe('allow');
-        }
+        const result = processPermissionRequest(createInput(command));
+        expect(result.continue).toBe(true);
+        expect(result.hookSpecificOutput?.decision?.behavior, command).not.toBe('allow');
 
         const control = processPermissionRequest(createInput('cat src/safe.ts'));
         expect(control.hookSpecificOutput?.decision?.behavior).toBe('allow');
+      });
+
+      it('matches a glob with several wildcards on a long command in linear time', () => {
+        writeAskRules(['Bash(*git*commit*-m*z)']);
+        const longCommand = 'git commit -m '.repeat(200);
+
+        const started = Date.now();
+        expect(hasClaudePermissionAsk(testDir, 'Bash', longCommand)).toBe(false);
+        expect(hasClaudePermissionAsk(testDir, 'Bash', `${longCommand}z`)).toBe(true);
+        expect(Date.now() - started).toBeLessThan(1000);
       });
     });
 
