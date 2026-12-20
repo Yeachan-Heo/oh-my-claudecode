@@ -2765,7 +2765,8 @@ async function main() {
     // Keep this after approved follow-up handling so short post-ralplan
     // prompts like "team" can launch the approved execution path even
     // though generic team keyword auto-detection is disabled.
-    // @alias mentions of project references (OMC_REFERENCES=1); they are added to the context on every path below.
+    // @alias mentions of project references (OMC_REFERENCES=1). They are added on the keyword and pass-through paths below;
+    // the workflow-stage, ralplan and approved follow-up outputs above return earlier and do not carry them.
     const referenceNotes = referenceMentionNotes(prompt, directory);
     if (resolved.length === 0) {
       const notes = [listNotes.text, ...taskSizeNotes, referenceNotes].filter(Boolean);
