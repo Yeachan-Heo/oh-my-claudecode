@@ -9,7 +9,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { appendFile, mkdir, readFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { classifyPrivateText, PUBLIC_BOUNDARY_CATEGORIES } from '../../../scripts/lib/public-safe-text.mjs';
 import { ultragoalDecisionsPath, ultragoalLedgerPath } from '../../ultragoal/artifacts.js';
@@ -17,11 +17,12 @@ import { ultragoalDecisionsPath, ultragoalLedgerPath } from '../../ultragoal/art
 export const REWARD_DECISION_KIND = 'human_reward';
 export const REWARD_SOURCE_OF_TRUTH = 'run_bound_human_reward_overlay';
 export const REWARD_WRITE_EFFECT = 'appends one human_reward row to decisions.jsonl; goals.json and ledger.jsonl stay unchanged';
-export const REWARD_PROJECT_AGENT_VISIBILITY = 'omc ultragoal status lists the reward next to its goal';
+export const REWARD_PROJECT_AGENT_VISIBILITY = 'omc ultragoal status lists the reward in its text output';
 
 const DEFAULT_DECISION = 'rated';
 const MAX_TEXT_LENGTH = 300;
 const GOAL_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const PLAN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const REWARD_NUMBER = /^-?\d+(?:\.\d+)?$/;
 const VALUE_OPTIONS = new Set(['--goal-id', '--target', '--reward', '--reason', '--decision', '--follow-up', '--preview-id', '--plan-id']);
 
@@ -103,6 +104,9 @@ export function parseRewardArgs(args: readonly string[]): RewardArgs {
     if (value === undefined || (equals < 0 && value.startsWith('--'))) throw invalid('Option without a value.');
     values.set(option, value);
   }
+  // The plan id names a directory under .omc/ultragoal/plans/: one path segment, never a path.
+  const planId = values.get('--plan-id');
+  if (planId !== undefined && !PLAN_ID.test(planId)) throw invalid('Invalid --plan-id.');
   return {
     action,
     input: {
@@ -193,11 +197,16 @@ async function readLines(path: string): Promise<string[]> {
   }
 }
 
-/** The ts of every goal_started row of the goal: the targets a reward can be bound to. */
+/** The ts of every goal_started row of the goal: the targets a reward can be bound to. Unreadable lines are skipped. */
 async function goalStartTimes(cwd: string, goalId: string, planId: string | undefined): Promise<string[]> {
   const starts: string[] = [];
   for (const line of await readLines(ultragoalLedgerPath(cwd, planId))) {
-    const row = JSON.parse(line) as { event?: unknown; goalId?: unknown; ts?: unknown };
+    let row: { event?: unknown; goalId?: unknown; ts?: unknown };
+    try {
+      row = JSON.parse(line) as { event?: unknown; goalId?: unknown; ts?: unknown };
+    } catch {
+      continue;
+    }
     if (row.event === 'goal_started' && row.goalId === goalId && typeof row.ts === 'string') starts.push(row.ts);
   }
   return starts;
@@ -224,15 +233,30 @@ export type RewardRecord = RewardPreview & { ts: string };
  * This is the only write of the feature; goals.json and ledger.jsonl are not touched.
  */
 export async function applyHumanReward(cwd: string, input: RewardInput, previewId: string, options: RewardOptions): Promise<RewardRecord> {
-  const preview = await previewHumanReward(cwd, input, options);
-  if (preview.preview_id !== previewId) {
-    throw new RewardError('stale_preview', 'The preview is stale: the reward or the decisions file changed since the preview. Run preview again.');
-  }
-  const record: RewardRecord = { ts: new Date().toISOString(), ...preview };
   const path = ultragoalDecisionsPath(cwd, options.planId);
   await mkdir(dirname(path), { recursive: true });
-  await appendFile(path, `${JSON.stringify(record)}\n`);
-  return record;
+  // One apply at a time: the lock file is created exclusively, and the id check and the append happen inside the lock, so
+  // two applies cannot both see the same count of decision rows. A lock left by a crash must be deleted by hand.
+  const lock = `${path}.lock`;
+  try {
+    await writeFile(lock, '', { flag: 'wx' });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw invalid('Another reward apply holds the lock next to decisions.jsonl. If no apply is running, delete the .lock file and run apply again.');
+    }
+    throw error;
+  }
+  try {
+    const preview = await previewHumanReward(cwd, input, options);
+    if (preview.preview_id !== previewId) {
+      throw new RewardError('stale_preview', 'The preview is stale: the reward or the decisions file changed since the preview. Run preview again.');
+    }
+    const record: RewardRecord = { ts: new Date().toISOString(), ...preview };
+    await appendFile(path, `${JSON.stringify(record)}\n`);
+    return record;
+  } finally {
+    await rm(lock, { force: true });
+  }
 }
 
 export type HumanRewardRow = RewardRecord;
