@@ -466,7 +466,7 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
   it('(21) a model alias with the [1m] suffix (sonnet[1m]) resolves to the profile model: no model_mismatch', () => {
     const f = fixture();
     const { taskRow } = logModule();
-    const a = buildTask(f, { model: 'acme-small[1m]', ordered: 'sonnet[1m]' });
+    const a = buildTask(f, { model: 'acme-large[1m]', ordered: 'sonnet[1m]' });
     const w = taskRow(a.id, { env: f.env, git: false });
     assert.ok(!w.warnings.includes('model_mismatch'), 'an alias with [1m] flagged as mismatching');
   });
