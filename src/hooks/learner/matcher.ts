@@ -55,6 +55,9 @@ export function matchSkills(
     }> = [];
 
     for (const trigger of allTriggers) {
+      // A blank trigger is a substring of every prompt, so it must never match
+      if (!trigger.trim()) continue;
+
       const normalizedTrigger = trigger.toLowerCase();
 
       // 1. Exact match (highest confidence)
@@ -63,8 +66,9 @@ export function matchSkills(
         continue;
       }
 
-      // 2. Pattern match (regex/glob-like patterns)
-      const patternScore = patternMatch(normalizedPrompt, normalizedTrigger);
+      // 2. Pattern match (regex/glob-like patterns); the original trigger keeps
+      //    the case of regex escapes such as \D and \W
+      const patternScore = patternMatch(normalizedPrompt, trigger);
       if (patternScore > 0) {
         matches.push({ trigger, score: patternScore, type: 'pattern' });
         continue;
@@ -113,8 +117,11 @@ export function fuzzyMatch(text: string, pattern: string): number {
   const words = text.split(/\s+/).filter(w => w.length > 0);
   for (const word of words) {
     if (word === pattern) return 100;
+    // A fragment of the pattern counts only when it is at least 3 characters
+    // and at least half the pattern's length ("a" or "the" inside "authentication" do not)
     if (word.length > 0 && pattern.length > 0 &&
-        (word.includes(pattern) || pattern.includes(word))) {
+        (word.includes(pattern) ||
+         (word.length >= 3 && word.length * 2 >= pattern.length && pattern.includes(word)))) {
       return 80;
     }
   }
@@ -191,11 +198,13 @@ function patternMatch(text: string, pattern: string): number {
 
   // Check for regex-like patterns (starts with / and has / somewhere after, with optional flags)
   // Supports: /pattern/ or /pattern/flags (e.g., /error/i)
-  const regexMatch = pattern.match(/^\/(.+)\/([gimsuy]*)$/);
+  const regexMatch = pattern.match(/^\/(.+)\/([gimsuy]*)$/i);
   if (regexMatch) {
     try {
-      const [, regexPattern, flags] = regexMatch;
-      const regex = new RegExp(regexPattern, flags || 'i');
+      // The text is already lowercased, so 'i' is always set; the source keeps its case
+      const [, regexPattern, rawFlags] = regexMatch;
+      const flags = rawFlags.toLowerCase();
+      const regex = new RegExp(regexPattern, flags.includes('i') ? flags : `${flags}i`);
       if (regex.test(text)) {
         return 90; // Very high confidence for explicit regex match
       }
