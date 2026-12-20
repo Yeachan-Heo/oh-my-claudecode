@@ -1,8 +1,10 @@
 import type { PageDriver } from '../browser.js';
 
 export interface FakeElement {
-  /** Present for toggles: the aria-pressed state. A click flips it. */
+  /** Present for toggles: the aria-pressed state. A click flips it. Absent means the attribute is missing. */
   pressed?: boolean;
+  /** Present in the page but not shown. */
+  hidden?: boolean;
   value?: string;
   /** Runs after a click on this element; it may change the page text or the other elements. */
   onClick?: (page: FakePage) => void;
@@ -32,8 +34,12 @@ export class FakePage implements PageDriver {
     element.value = value;
   }
 
-  async pressed(selector: string): Promise<boolean> {
-    return this.elements[selector]?.pressed === true;
+  async pressed(selector: string): Promise<boolean | null> {
+    return this.elements[selector]?.pressed ?? null;
+  }
+
+  async visible(selector: string): Promise<boolean> {
+    return (await this.exists(selector)) && this.elements[selector]?.hidden !== true;
   }
 
   async click(selector: string): Promise<void> {

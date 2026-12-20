@@ -18,12 +18,13 @@ const SAVED_ENABLE = process.env.OMC_ENABLE_TOOLS;
 const SAVED_MEETINGS = process.env.OMC_MEETINGS;
 
 // OMC_MEETINGS=1 is the switch of the meetings group: documented tools are the registered ones with it on.
-async function loadRegistry(taskList: string | undefined, enableTools?: string) {
+async function loadRegistry(taskList: string | undefined, enableTools?: string, meetings: string | null = '1') {
   if (taskList === undefined) delete process.env.OMC_TASK_LIST;
   else process.env.OMC_TASK_LIST = taskList;
   if (enableTools === undefined) delete process.env.OMC_ENABLE_TOOLS;
   else process.env.OMC_ENABLE_TOOLS = enableTools;
-  process.env.OMC_MEETINGS = '1';
+  if (meetings === null) delete process.env.OMC_MEETINGS;
+  else process.env.OMC_MEETINGS = meetings;
   vi.resetModules();
   return import('../mcp/tool-registry.js');
 }
@@ -51,6 +52,13 @@ describe('docs/TOOLS.md', () => {
     const withTaskList = (await loadRegistry('1')).allTools.map((t) => t.name);
     expect(doc).toContain('exposes its tools by default, with one more when `OMC_TASK_LIST=1` is set');
     expect(withTaskList.filter((name) => !byDefault.includes(name))).toEqual(['task_list']);
+  });
+
+  it('registers the meetings tool only with OMC_MEETINGS=1, as TOOLS.md says', async () => {
+    const on = await loadRegistry('1', 'meetings', '1');
+    expect(on.allTools.map((t) => t.name)).toContain('meetings');
+    const off = await loadRegistry('1', 'meetings', null);
+    expect(off.allTools.map((t) => t.name)).not.toContain('meetings');
   });
 
   it('lists every OMC_DISABLE_TOOLS group in the disabling table', () => {

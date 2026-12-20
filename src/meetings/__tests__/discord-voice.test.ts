@@ -150,6 +150,9 @@ class FakeRest implements DiscordRest {
   }
 }
 
+/** Lets queued work (joins, recognitions) run before a negative check. */
+const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20));
+
 let root: string;
 const saved = { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR, OMC_MEETINGS: process.env.OMC_MEETINGS, OMC_DISCORD_VOICE: process.env.OMC_DISCORD_VOICE };
 
@@ -291,6 +294,44 @@ describe('Discord voice channel join', () => {
     await vi.waitFor(() => expect(h.voice.joins).toEqual([{ guildId: GUILD, channelId: CHANNEL }]));
   });
 
+  it('autoJoin does not move the bot when a followed user mutes while the bot is in another channel', async () => {
+    const h = harness();
+    const session = await startWith({ ...CONFIG, autoJoin: true, allowedChannels: [CHANNEL, 'c2'] }, h);
+    h.shard.emit('VOICE_STATE_UPDATE', { guild_id: GUILD, channel_id: CHANNEL, user_id: ALICE, session_id: 's3' });
+    await vi.waitFor(() => expect(h.voice.joins).toHaveLength(1));
+    expect(await session?.joinChannel(GUILD, 'c2')).toEqual({ status: 'joined', guildId: GUILD, channelId: 'c2' });
+    // Alice mutes: still in c1, which is not the channel the bot holds.
+    h.shard.emit('VOICE_STATE_UPDATE', { guild_id: GUILD, channel_id: CHANNEL, user_id: ALICE, session_id: 's3' });
+    await settle();
+    expect(h.voice.joins).toHaveLength(2);
+    expect(session?.connections()).toEqual([{ guildId: GUILD, channelId: 'c2' }]);
+  });
+
+  it('autoJoin rejoins after the bot was disconnected from the channel', async () => {
+    const h = harness();
+    const session = await startWith({ ...CONFIG, autoJoin: true }, h);
+    h.shard.emit('VOICE_STATE_UPDATE', { guild_id: GUILD, channel_id: CHANNEL, user_id: ALICE, session_id: 's3' });
+    await vi.waitFor(() => expect(session?.connections()).toEqual([{ guildId: GUILD, channelId: CHANNEL }]));
+    // A moderator disconnects the bot: the held connection goes, and /vc status would say so.
+    h.shard.emit('VOICE_STATE_UPDATE', { guild_id: GUILD, channel_id: null, user_id: BOT, session_id: 's4' });
+    expect(session?.connections()).toEqual([]);
+    expect(h.voice.conns[0].destroyed).toBe(true);
+    h.shard.emit('VOICE_STATE_UPDATE', { guild_id: GUILD, channel_id: null, user_id: ALICE, session_id: 's3' });
+    h.shard.emit('VOICE_STATE_UPDATE', { guild_id: GUILD, channel_id: CHANNEL, user_id: ALICE, session_id: 's3' });
+    await vi.waitFor(() => expect(h.voice.joins).toHaveLength(2));
+  });
+
+  it('two joins for one guild at once leave one connection, and the first one is destroyed', async () => {
+    const h = harness();
+    const session = await startWith(CONFIG, h);
+    const [first, second] = await Promise.all([session?.joinChannel(GUILD, CHANNEL), session?.joinChannel(GUILD, CHANNEL)]);
+    expect(first).toEqual({ status: 'joined', guildId: GUILD, channelId: CHANNEL });
+    expect(second).toEqual({ status: 'joined', guildId: GUILD, channelId: CHANNEL });
+    expect(session?.connections()).toEqual([{ guildId: GUILD, channelId: CHANNEL }]);
+    expect(h.voice.conns[0].destroyed).toBe(true);
+    expect(h.voice.conns[1].destroyed).toBe(false);
+  });
+
   it('autoJoin does not rejoin when a followed user only mutes or turns the camera off in the channel', async () => {
     const h = harness();
     const session = await startWith({ ...CONFIG, autoJoin: true, allowedChannels: [CHANNEL, 'c2'] }, h);
@@ -305,15 +346,24 @@ describe('Discord voice channel join', () => {
 });
 
 describe('Discord voice channel /vc command', () => {
+  it('remembers the voice states that GUILD_CREATE carries, so /vc join finds a member already in a channel', async () => {
+    const h = harness();
+    await startWith(CONFIG, h);
+    h.shard.emit('GUILD_CREATE', { id: GUILD, voice_states: [{ user_id: ALICE, channel_id: CHANNEL }] });
+    interaction(h, ALICE, 'join');
+    await vi.waitFor(() => expect(h.voice.joins).toEqual([{ guildId: GUILD, channelId: CHANNEL }]));
+  });
+
   it('registers the guild command when the gateway reports a guild', async () => {
     const h = harness();
     await startWith(CONFIG, h);
     h.shard.emit('GUILD_CREATE', { id: GUILD });
     await vi.waitFor(() => expect(h.rest.calls).toHaveLength(1));
-    expect(h.rest.calls[0]).toMatchObject({ method: 'PUT', path: `/applications/${APP}/guilds/${GUILD}/commands` });
-    const body = h.rest.calls[0].body as Array<{ name: string; options: Array<{ name: string }> }>;
-    expect(body[0].name).toBe('vc');
-    expect(body[0].options.map((option) => option.name)).toEqual(['join', 'leave', 'status']);
+    // One command by name (POST), not a bulk PUT that would replace the other commands of the application.
+    expect(h.rest.calls[0]).toMatchObject({ method: 'POST', path: `/applications/${APP}/guilds/${GUILD}/commands` });
+    const body = h.rest.calls[0].body as { name: string; options: Array<{ name: string }> };
+    expect(body.name).toBe('vc');
+    expect(body.options.map((option) => option.name)).toEqual(['join', 'leave', 'status']);
   });
 
   it('answers /vc status with an ephemeral message', async () => {

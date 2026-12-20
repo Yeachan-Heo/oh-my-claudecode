@@ -166,6 +166,32 @@ describe('joinAsGuest (Teams)', () => {
   });
 });
 
+describe('joinAsGuest reads of the page', () => {
+  it('fails when a toggle shows no aria-pressed state, and does not click join', async () => {
+    const page = new FakePage(teamsForm({ [TEAMS.camera.selector]: {} }), 'Join now');
+    await expect(joinAsGuest(page, 'teams', { url: 'https://teams.example/l/meet/1', name: 'Notatnik OMC', mic: 'off' })).rejects.toThrow(
+      /camera state is not readable/,
+    );
+    expect(page.clicks).not.toContain(TEAMS.join);
+  });
+
+  it('counts a join button that is still in the page but hidden as gone, so the join is confirmed', async () => {
+    const page = new FakePage(
+      teamsForm({
+        [TEAMS.join]: {
+          onClick: (p) => {
+            p.bodyText = 'Meeting';
+            p.elements[TEAMS.join].hidden = true;
+          },
+        },
+      }),
+      'Join now',
+    );
+    const result = await joinAsGuest(page, 'teams', { url: 'https://teams.example/l/meet/1', name: 'Notatnik OMC', mic: 'off' });
+    expect(result).toEqual({ status: 'joined' });
+  });
+});
+
 describe('joinAsGuest (Zoom)', () => {
   it('fills the name and clicks join on the Zoom form, and reports a passcode field', async () => {
     const page = new FakePage({

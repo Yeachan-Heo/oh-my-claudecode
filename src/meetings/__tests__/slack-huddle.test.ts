@@ -38,6 +38,14 @@ describe('joinSlackHuddle', () => {
     });
   });
 
+  it('refuses to report the join as muted when the huddle turns the microphone on after the join', async () => {
+    const page = new FakePage({
+      [SLACK.mic.selector]: { pressed: false },
+      [SLACK.join]: { onClick: (p) => (p.elements[SLACK.mic.selector].pressed = false) },
+    });
+    await expect(joinSlackHuddle(page, 'https://app.slack.example/huddle/1')).rejects.toThrow(/not muted/);
+  });
+
   it('refuses to join when the microphone stays on after the mute click', async () => {
     const page = new FakePage({ [SLACK.mic.selector]: {}, [SLACK.join]: {} });
     await expect(joinSlackHuddle(page, 'https://app.slack.example/huddle/1')).rejects.toThrow(/microphone/);

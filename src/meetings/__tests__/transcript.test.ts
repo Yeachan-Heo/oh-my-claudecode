@@ -1,16 +1,20 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { isolatedClaudeArgs } from '../../lib/isolated-claude.js';
 import {
   MEETING_ID_PATTERN,
+  SPEAKER_MAX_CHARS,
   appendUtterance,
   isEnded,
   markEnded,
+  meetingsDir,
   notesPath,
   readUtterances,
+  renderTranscript,
   runTranscriptLoop,
+  transcriptPath,
   writeNotes,
 } from '../transcript.js';
 
@@ -89,6 +93,35 @@ describe('meeting transcript store', () => {
     expect(() => appendUtterance('m2', 'Ana', 'after stop')).toThrow(/ended/);
     expect(readUtterances('m2')).toHaveLength(1);
   });
+
+  it('skips a torn line and keeps the lines around it', () => {
+    appendUtterance('m4', 'Ana', 'before');
+    appendFileSync(transcriptPath('m4'), '{"ts":"2026-12-1\n');
+    appendUtterance('m4', 'Bo', 'after');
+    expect(readUtterances('m4').map((u) => u.text)).toEqual(['before', 'after']);
+  });
+
+  it('keeps the meetings directory and its files owner-only', () => {
+    appendUtterance('m6', 'Ana', 'private');
+    expect(statSync(meetingsDir()).mode & 0o777).toBe(0o700);
+    expect(statSync(transcriptPath('m6')).mode & 0o777).toBe(0o600);
+  });
+
+  it('truncates an overlong speaker and refuses an empty one', () => {
+    appendUtterance('m5', 'x'.repeat(SPEAKER_MAX_CHARS + 20), 'hi');
+    expect(readUtterances('m5')[0].speaker).toHaveLength(SPEAKER_MAX_CHARS);
+    expect(() => appendUtterance('m5', '   ', 'hi')).toThrow(/speaker is empty/);
+  });
+});
+
+describe('transcript rendering', () => {
+  it('keeps the newest lines that fit and says how many were left out', () => {
+    const line = (text: string, second: number) => ({ ts: at(second).toISOString(), speaker: 'Ana', text });
+    const out = renderTranscript([line('one', 0), line('two', 1), line('three', 2)], 40);
+    expect(out.startsWith('[2 earlier utterances left out]\n')).toBe(true);
+    expect(out).toContain('three');
+    expect(out).not.toContain('one');
+  });
 });
 
 describe('notes', () => {
@@ -118,6 +151,43 @@ describe('notes', () => {
 });
 
 describe('transcript loop with a test clock', () => {
+  it('skips a notes pass when no line was added since the last one, and still runs the last pass', async () => {
+    appendUtterance('m7', 'Ana', 'one', at(0));
+    appendUtterance('m7', 'Bo', 'two', at(1));
+    let clock = 0;
+    await runTranscriptLoop('m7', {
+      notesIntervalMs: 60_000,
+      pollMs: 1000,
+      wait: async (ms) => {
+        clock += ms;
+        if (clock >= 180_000) markEnded('m7', at(0));
+      },
+    });
+    // The 60 s tick runs; the 120 s tick sees no new line and is skipped; the last pass after stop runs.
+    expect(readFileSync(callsFile, 'utf8').trim().split('\n')).toHaveLength(2);
+  });
+
+  it('goes on after a notes pass fails and writes notes on a later pass', async () => {
+    appendUtterance('m8', 'Ana', 'one', at(0));
+    let runs = 0;
+    let clock = 0;
+    await runTranscriptLoop('m8', {
+      notesIntervalMs: 60_000,
+      pollMs: 1000,
+      wait: async (ms) => {
+        clock += ms;
+        if (clock >= 120_000) markEnded('m8', at(0));
+      },
+      runner: async () => {
+        runs++;
+        if (runs === 1) throw new Error('model unavailable');
+        return NOTES;
+      },
+    });
+    expect(runs).toBeGreaterThanOrEqual(2);
+    expect(existsSync(notesPath('m8'))).toBe(true);
+  });
+
   it('ten utterances from two speakers and five minutes: notes have four sections, stop writes the end marker', async () => {
     for (let i = 0; i < 10; i++) {
       appendUtterance('m1', i % 2 ? 'Bo' : 'Ana', `point ${i}`, at(i));
