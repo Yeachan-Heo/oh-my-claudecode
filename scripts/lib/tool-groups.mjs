@@ -23,6 +23,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'task-list': 'task-list',
   'agent-result': 'agent-result',
   'repo-map': 'repo-map',
+  'agent': 'agent',
   'sqlite': 'sqlite',
   'mermaid': 'mermaid',
   'archive': 'archive',
@@ -34,6 +35,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'research': 'research',
   'ssh': 'ssh',
   'image': 'image',
+  'acp': 'acp',
   'binary': 'binary',
   'artifact': 'artifact',
 };
@@ -51,6 +53,7 @@ const OPT_IN_GROUPS = [
   'research',
   'ssh',
   'image',
+  'acp',
   'binary',
   'artifact',
 ];
