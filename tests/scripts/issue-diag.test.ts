@@ -4,7 +4,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const DIAG = join(REPO, 'skills', 'issue-create', 'scripts', 'diag.mjs');
 const ISSUE_SKILL = join(REPO, 'skills', 'issue-create', 'SKILL.md');
+const CONTRIBUTE_SKILL = join(REPO, 'skills', 'contribute-fix', 'SKILL.md');
 const ROUTING = join(REPO, 'skills', 'contribute-fix', 'references', 'routing.md');
 const CHILD_TIMEOUT_MS = 30000;
 
@@ -76,6 +77,22 @@ describe('issue-create diagnostics: collect', () => {
     });
     expect(report.claude).toBe('2.0.0 (Claude Code)');
     expect(report.plugins.startsWith('Unavailable:')).toBe(true);
+  });
+
+  it('shows only the shell name and keeps a private host name out of the plugin list', async () => {
+    const { collect } = await loadDiag();
+    const configDir = join(dir, 'claude');
+    mkdirSync(join(configDir, 'plugins'), { recursive: true });
+    writeFileSync(
+      join(configDir, 'plugins', 'installed_plugins.json'),
+      JSON.stringify({ version: 2, plugins: { 'tools@build.corp.internal': [] } }),
+    );
+    const report = collect({
+      run: () => '2.0.0 (Claude Code)',
+      env: { SHELL: '/home/anna/.nix-profile/bin/zsh', CLAUDE_CONFIG_DIR: configDir },
+    });
+    expect(report.shell).toBe('zsh');
+    expect(report.plugins).not.toContain('corp.internal');
   });
 });
 
@@ -145,12 +162,58 @@ describe('issue-create diagnostics: --lint-draft', () => {
     expect(lintDraft(draft)).toEqual([]);
   });
 
-  it('reports a private path and a non-GitHub link on the line that holds them', async () => {
+  it('reports a private path and a non-GitHub link, each on its own line', async () => {
     const { lintDraft } = await loadDiag();
-    const problems = lintDraft(`${FULL_DRAFT}Log at /srv/private/app.log and https://db.internal.example/x\n`);
+    const problems = lintDraft(`${FULL_DRAFT}Log at /srv/private/app.log\nSee https://db.internal.example/x\n`);
+    expect(problems).toHaveLength(2);
+    expect(problems[0]).toMatch(/^unredacted: line 11: /);
+    expect(problems[0]).toContain('/srv/private/app.log');
+    expect(problems[1]).toMatch(/^unredacted: line 12: /);
+    expect(problems[1]).toContain('https://db.internal.example/x');
+  });
+
+  it('reports a private path next to an allowed GitHub link, and names the path', async () => {
+    const { lintDraft } = await loadDiag();
+    const problems = lintDraft(`${FULL_DRAFT}Duplicate https://github.com/a/b/issues/1 at /srv/private/app.log\n`);
     expect(problems).toHaveLength(1);
     expect(problems[0]).toMatch(/^unredacted: line 11: /);
     expect(problems[0]).toContain('/srv/private/app.log');
+  });
+
+  it('reports a secret next to an allowed link on the same line, without printing the secret', async () => {
+    const { lintDraft } = await loadDiag();
+    const token = `ghp_${'c3'.repeat(18)}`;
+    const problems = lintDraft(`${FULL_DRAFT}Duplicate https://github.com/a/b/issues/1 with ${token}\n`);
+    expect(problems.some((p) => p.startsWith('unredacted: line 11: '))).toBe(true);
+    expect(problems.join('\n')).not.toContain(token);
+  });
+
+  it('reports a secret whose value is on the line after its name, without printing the value', async () => {
+    const { lintDraft } = await loadDiag();
+    const problems = lintDraft(`${FULL_DRAFT}Config dump:\npassword:\nhunter2\n`);
+    expect(problems.some((p) => /^unredacted: line 1[23]: /.test(p))).toBe(true);
+    expect(problems.join('\n')).not.toContain('hunter2');
+  });
+
+  it('accepts a commit hash in the text', async () => {
+    const { lintDraft } = await loadDiag();
+    const draft = `${FULL_DRAFT}Regression since 3f2a9c1d8e4b7a6051c2d3e4f5a6b7c8d9e0f1a2\n`;
+    expect(lintDraft(draft)).toEqual([]);
+  });
+
+  it('accepts a GitHub release tag link and a pull request file link', async () => {
+    const { lintDraft } = await loadDiag();
+    const draft = `${FULL_DRAFT}Newest: https://github.com/Yeachan-Heo/oh-my-claudecode/releases/tag/v5.1.0\n`
+      .concat('Diff: https://github.com/Yeachan-Heo/oh-my-claudecode/pull/12/files\n');
+    expect(lintDraft(draft)).toEqual([]);
+  });
+
+  it('reports an internal host after http:// and a private path that holds a shell-like directory', async () => {
+    const { lintDraft } = await loadDiag();
+    const host = lintDraft(`${FULL_DRAFT}See http://jenkins-prod:8080 for the log\n`);
+    expect(host.some((p) => p.startsWith('unredacted: line 11: '))).toBe(true);
+    const path = lintDraft(`${FULL_DRAFT}Run /srv/x/bin/y\n`);
+    expect(path.some((p) => p.startsWith('unredacted: line 11: '))).toBe(true);
   });
 
   it('takes --type from the command line', () => {
@@ -174,6 +237,19 @@ describe('issue-create diagnostics: --lint-draft', () => {
     expect(result.status).toBe(1);
     expect(result.stdout).toContain('missing: Reproduction');
   });
+
+  it('runs the lint when the script is started through a symbolic link', () => {
+    const file = join(dir, 'draft.md');
+    writeFileSync(file, FULL_DRAFT.replace('## Reproduction\n1. Run the start command.\n', ''));
+    const link = join(dir, 'diag-link.mjs');
+    symlinkSync(DIAG, link);
+    const result = spawnSync(process.execPath, [link, '--lint-draft', file], {
+      encoding: 'utf-8',
+      timeout: CHILD_TIMEOUT_MS,
+    });
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain('missing: Reproduction');
+  });
 });
 
 describe('issue-create and contribute-fix text', () => {
@@ -184,11 +260,47 @@ describe('issue-create and contribute-fix text', () => {
     expect(row).toContain('Yeachan-Heo/oh-my-claudecode');
   });
 
-  it('checks for a duplicate with gh issue list before gh issue create', () => {
+  it('checks for a duplicate in the first section, and creates only after the agreement', () => {
     const skill = readFileSync(ISSUE_SKILL, 'utf-8');
+    const before = skill.indexOf('## Before you draft');
+    const procedure = skill.indexOf('## Procedure');
     const list = skill.indexOf('gh issue list');
+    const show = skill.indexOf('Show and wait');
     const create = skill.indexOf('gh issue create');
-    expect(list).toBeGreaterThan(-1);
-    expect(create).toBeGreaterThan(list);
+    expect(before).toBeGreaterThan(-1);
+    expect(list).toBeGreaterThan(before);
+    expect(list).toBeLessThan(procedure);
+    expect(show).toBeGreaterThan(procedure);
+    expect(create).toBeGreaterThan(show);
+  });
+
+  it('writes the diagnostics path in full in each command, not as a variable from an earlier call', () => {
+    const skill = readFileSync(ISSUE_SKILL, 'utf-8');
+    expect(skill).not.toContain('"$DIAG"');
+    expect(skill).toContain('${CLAUDE_SKILL_DIR:-${CLAUDE_PLUGIN_ROOT}/skills/issue-create}/scripts/diag.mjs');
+  });
+
+  it('reads the template of a --repo target from that repository', () => {
+    const skill = readFileSync(ISSUE_SKILL, 'utf-8');
+    expect(skill).toContain('gh api repos/<owner/name>/contents/.github/ISSUE_TEMPLATE');
+  });
+
+  it('publishes only after the user agrees, and pushes to the fork rather than origin', () => {
+    const skill = readFileSync(CONTRIBUTE_SKILL, 'utf-8');
+    const search = skill.indexOf('gh pr list');
+    const consent = skill.indexOf('Stop for consent');
+    const publish = skill.indexOf('Publish after consent');
+    expect(search).toBeGreaterThan(-1);
+    expect(consent).toBeGreaterThan(search);
+    expect(publish).toBeGreaterThan(consent);
+    for (const step of ['gh repo fork', 'remote add fork', 'push -u fork', 'gh pr create']) {
+      expect(skill.indexOf(step), step).toBeGreaterThan(consent);
+    }
+    expect(skill).toContain('never to `origin`');
+  });
+
+  it('keeps the temporary clone path literal in each command', () => {
+    const skill = readFileSync(CONTRIBUTE_SKILL, 'utf-8');
+    expect(skill).not.toContain('"$work"');
   });
 });
