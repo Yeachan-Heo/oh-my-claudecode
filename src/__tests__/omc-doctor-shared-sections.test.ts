@@ -648,6 +648,12 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         rmSync(path.join(configDir, 'omc.md'));
+        // An inline-markup paragraph can hide an import from the host scanner, so the guard refuses it.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n**OMC rules** @omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // Indented code and HTML comments are not active imports and do not block the repair.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n\n    @CLAUDE-custom.md\n\n<!-- @CLAUDE-custom.md -->\n');
+        expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
         // Nested imports resolve from the real file's directory, including symlinks.
         if (posix) {
           writeFileSync(path.join(configDir, 'CLAUDE.md'), '@personal.md\n');

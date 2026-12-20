@@ -162,7 +162,14 @@ const stripCode = (text) => {
     if (open && (open[1][0] != '`' || !line.slice(open[0].length).includes('`'))) { fence = open[1]; continue; }
     kept.push(line);
   }
-  return kept.join('\n').replace(/(`+)[\s\S]*?\1/g, '');
+  return kept.join('\n')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .split('\n')
+    .filter((line) => !/^(?: {4}| {0,3}\t)/.test(line))
+    .join('\n')
+    .split(/\n[ \t]*\n/)
+    .map((part) => part.replace(/(`+)[\s\S]*?\1/g, ''))
+    .join('\n');
 };
 const queue = [{ file: path.resolve(file), depth: 0 }];
 const seen = new Set();
@@ -184,12 +191,24 @@ while (queue.length) {
   const prose = stripCode(text);
   for (const raw of prose.match(/\S+/g) || []) {
     const token = raw.replace(/^[([{]+/, '').replace(/[()[\]{}.,;:!?'"?]+$/, '');
-    if (!/CLAUDE-.*\.md$/i.test(token)) continue;
+    if (token.startsWith('@') || !/CLAUDE-.*\.md$/i.test(token)) continue;
     if ((token === 'CLAUDE-omc.md' || token === '@CLAUDE-omc.md') && path.resolve(baseDir, 'CLAUDE-omc.md') === defaultCompanion) continue;
     process.exit(1);
   }
   if (item.depth >= 4) continue;
-  for (const importPath of instructions.instructionImports(text, baseDir, process.env.HOME || os.homedir())) {
+  const notes = [];
+  const imports = instructions.instructionImports(text, baseDir, process.env.HOME || os.homedir(), process.platform, notes);
+  if (notes.length) {
+    let allowedDefault = false;
+    for (const raw of prose.match(/\S+/g) || []) {
+      const token = raw.replace(/^[([{*_~]+/, '').replace(/[()[\]{}.,;:!?'"*_~]+$/, '');
+      if (!token.startsWith('@')) continue;
+      if (token === '@CLAUDE-omc.md' && path.resolve(baseDir, 'CLAUDE-omc.md') === defaultCompanion) { allowedDefault = true; continue; }
+      process.exit(1);
+    }
+    if (!allowedDefault) process.exit(1);
+  }
+  for (const importPath of imports) {
     const targetPath = path.resolve(importPath);
     const base = targetPath.split(/[\\/]/).pop();
     if (/^CLAUDE-.*\.md$/i.test(base)) {
