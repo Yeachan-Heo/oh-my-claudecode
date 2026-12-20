@@ -124,13 +124,13 @@ export function shouldRetryValidation(directory: string, maxRounds: number = 3, 
     return false;
   }
 
-  const hasRejection = state.validation.verdicts.some(
+  const hasFailure = state.validation.verdicts.some(
     v => v.verdict !== 'APPROVED'
   );
 
   const canRetry = state.validation.validation_rounds < maxRounds;
 
-  return hasRejection && canRetry;
+  return hasFailure && canRetry;
 }
 
 /**
