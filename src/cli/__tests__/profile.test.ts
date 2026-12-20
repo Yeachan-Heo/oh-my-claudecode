@@ -3,9 +3,11 @@ import { execFileSync } from 'child_process';
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   statSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -36,6 +38,17 @@ function profilesRoot(): string {
 
 function profileDir(name: string): string {
   return join(profilesRoot(), name);
+}
+
+/** True when any regular file under dir contains text. Symbolic links are not followed. */
+function treeContains(dir: string, text: string): boolean {
+  for (const name of readdirSync(dir)) {
+    const path = join(dir, name);
+    const stat = lstatSync(path);
+    if (stat.isDirectory() && treeContains(path, text)) return true;
+    if (stat.isFile() && readFileSync(path, 'utf8').includes(text)) return true;
+  }
+  return false;
 }
 
 interface RunResult {
@@ -187,28 +200,70 @@ describe('omc profile create --clone', () => {
     expect(existsSync(join(profileDir('kopia'), 'settings.json'))).toBe(true);
   });
 
-  it('refuses a symlink in the source with exit 1 and creates nothing', async () => {
+  it('skips a symlink in the source with a notice and never copies its target', async () => {
     await runProfile(['create', 'praca']);
     const source = profileDir('praca');
-    writeFileSync(join(tempRoot, 'real-memory.md'), '# linked');
+    writeFileSync(join(tempRoot, 'real-memory.md'), '# LINK-TARGET-CONTENT');
     symlinkSync(join(tempRoot, 'real-memory.md'), join(source, 'CLAUDE.md'));
 
     const result = await runProfile(['create', 'kopia', '--clone', 'praca']);
 
-    expect(result.code).toBe(1);
-    expect(result.stderr).toMatch(/symbolic link/);
-    expect(existsSync(profileDir('kopia'))).toBe(false);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toMatch(/symbolic link/);
+    expect(existsSync(join(profileDir('kopia'), 'CLAUDE.md'))).toBe(false);
+    expect(treeContains(profileDir('kopia'), 'LINK-TARGET-CONTENT')).toBe(false);
   });
 
-  it('reports a dangling symlink in the source as exit 1 with a message, not a thrown error', async () => {
+  it('skips a dangling symlink in the source without a thrown error', async () => {
     await runProfile(['create', 'praca']);
     symlinkSync(join(tempRoot, 'missing'), join(profileDir('praca'), 'CLAUDE.md'));
 
     const result = await runProfile(['create', 'kopia', '--clone', 'praca', '--clone-all']);
 
-    expect(result.code).toBe(1);
-    expect(result.stderr).not.toBe('');
-    expect(existsSync(profileDir('kopia'))).toBe(false);
+    expect(result.code).toBe(0);
+    expect(existsSync(profileDir('kopia'))).toBe(true);
+    expect(existsSync(join(profileDir('kopia'), 'CLAUDE.md'))).toBe(false);
+  });
+
+  it('clones a profile that OMC has set up: plugin cache version links and hooks/lib links are skipped', async () => {
+    await runProfile(['create', 'praca']);
+    const source = profileDir('praca');
+    writeFileSync(join(source, 'settings.json'), '{"a":1}');
+    mkdirSync(join(tempRoot, 'omc-5.8.0'), { recursive: true });
+    writeFileSync(join(tempRoot, 'omc-5.8.0', 'payload.txt'), 'LINK-TARGET-CONTENT');
+    writeFileSync(join(tempRoot, 'stdin-target.mjs'), '// LINK-TARGET-CONTENT');
+    mkdirSync(join(source, 'plugins', 'cache', 'omc', 'oh-my-claudecode'), { recursive: true });
+    symlinkSync(join(tempRoot, 'omc-5.8.0'), join(source, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '5.8.0'));
+    mkdirSync(join(source, 'hooks', 'lib'), { recursive: true });
+    symlinkSync(join(tempRoot, 'stdin-target.mjs'), join(source, 'hooks', 'lib', 'stdin.mjs'));
+
+    const plain = await runProfile(['create', 'kopia', '--clone', 'praca']);
+    const all = await runProfile(['create', 'druga', '--clone', 'praca', '--clone-all']);
+
+    expect(plain.code).toBe(0);
+    expect(all.code).toBe(0);
+    expect(readFileSync(join(profileDir('kopia'), 'settings.json'), 'utf8')).toBe('{"a":1}');
+    expect(existsSync(join(profileDir('druga'), 'plugins', 'cache', 'omc', 'oh-my-claudecode', '5.8.0'))).toBe(false);
+    expect(existsSync(join(profileDir('druga'), 'hooks', 'lib', 'stdin.mjs'))).toBe(false);
+    expect(treeContains(profileDir('druga'), 'LINK-TARGET-CONTENT')).toBe(false);
+  });
+
+  it('never copies backups, pasted text, plans, tasks or session data, even with --clone-all', async () => {
+    await runProfile(['create', 'praca']);
+    const source = profileDir('praca');
+    for (const dir of ['backups', 'paste-cache', 'plans', 'tasks', 'session-env', 'image-cache', 'usage-data']) {
+      mkdirSync(join(source, dir), { recursive: true });
+      writeFileSync(join(source, dir, 'entry'), 'PRIVATE-CONTENT');
+    }
+    writeFileSync(join(source, 'backups', '.claude.json.backup.1'), '{"oauthAccount":"x"}');
+
+    const result = await runProfile(['create', 'kopia', '--clone', 'praca', '--clone-all']);
+
+    expect(result.code).toBe(0);
+    for (const dir of ['backups', 'paste-cache', 'plans', 'tasks', 'session-env', 'image-cache', 'usage-data']) {
+      expect(existsSync(join(profileDir('kopia'), dir))).toBe(false);
+    }
+    expect(treeContains(profileDir('kopia'), 'PRIVATE-CONTENT')).toBe(false);
   });
 
   it('never copies the .omc-launch runtime dir that omc launch builds, with its credentials and projects', async () => {
@@ -303,7 +358,16 @@ describe('omc profile export / import', () => {
     const source = profileDir('praca');
     writeFileSync(
       join(source, 'settings.json'),
-      JSON.stringify({ a: 1, apiKeyHelper: '/bin/helper', env: { ANTHROPIC_AUTH_TOKEN: 'tok', KEEP: '1' } }),
+      JSON.stringify({
+        a: 1,
+        apiKeyHelper: '/bin/helper',
+        env: {
+          ANTHROPIC_AUTH_TOKEN: 'tok',
+          ANTHROPIC_CUSTOM_HEADERS: 'X-Key: abc',
+          OTEL_EXPORTER_OTLP_HEADERS: 'Authorization=Bearer abc',
+          KEEP: '1',
+        },
+      }),
     );
     writeFileSync(join(source, 'settings.local.json'), JSON.stringify({ env: { ANTHROPIC_API_KEY: 'key' } }));
     const archive = join(tempRoot, 'redacted.tgz');
@@ -315,6 +379,49 @@ describe('omc profile export / import', () => {
     expect(settings).toEqual({ a: 1, env: { KEEP: '1' } });
     const local = JSON.parse(readFileSync(join(profileDir('druga'), 'settings.local.json'), 'utf8'));
     expect(local).toEqual({ env: {} });
+  });
+
+  it('exports a profile with OMC symlinks without following them and without their targets', async () => {
+    await runProfile(['create', 'praca']);
+    const source = profileDir('praca');
+    writeFileSync(join(source, 'settings.json'), '{"a":1}');
+    mkdirSync(join(tempRoot, 'omc-5.8.0'), { recursive: true });
+    writeFileSync(join(tempRoot, 'omc-5.8.0', 'payload.txt'), 'LINK-TARGET-CONTENT');
+    writeFileSync(join(tempRoot, 'stdin-target.mjs'), '// LINK-TARGET-CONTENT');
+    mkdirSync(join(source, 'plugins', 'cache', 'omc', 'oh-my-claudecode'), { recursive: true });
+    symlinkSync(join(tempRoot, 'omc-5.8.0'), join(source, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '5.8.0'));
+    mkdirSync(join(source, 'hooks', 'lib'), { recursive: true });
+    symlinkSync(join(tempRoot, 'stdin-target.mjs'), join(source, 'hooks', 'lib', 'stdin.mjs'));
+    const archive = join(tempRoot, 'linked.tgz');
+
+    const exported = await runProfile(['export', 'praca', archive]);
+
+    expect(exported.code).toBe(0);
+    const entries = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' });
+    expect(entries).toContain('praca/settings.json');
+    expect(entries).not.toContain('5.8.0');
+    expect(entries).not.toContain('stdin.mjs');
+    const contents = execFileSync('tar', ['-xzOf', archive], { encoding: 'utf8' });
+    expect(contents).not.toContain('LINK-TARGET-CONTENT');
+  });
+
+  it('exports without backups, pasted text, plans, tasks or session data', async () => {
+    await runProfile(['create', 'praca']);
+    const source = profileDir('praca');
+    for (const dir of ['backups', 'paste-cache', 'plans', 'tasks', 'session-env']) {
+      mkdirSync(join(source, dir), { recursive: true });
+      writeFileSync(join(source, dir, 'entry'), 'PRIVATE-CONTENT');
+    }
+    writeFileSync(join(source, 'backups', '.claude.json.backup.1'), '{"oauthAccount":"x"}');
+    const archive = join(tempRoot, 'data.tgz');
+
+    const exported = await runProfile(['export', 'praca', archive]);
+
+    expect(exported.code).toBe(0);
+    const entries = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' });
+    expect(entries).not.toMatch(/praca\/(backups|paste-cache|plans|tasks|session-env)(\/|$)/m);
+    const contents = execFileSync('tar', ['-xzOf', archive], { encoding: 'utf8' });
+    expect(contents).not.toContain('PRIVATE-CONTENT');
   });
 
   it('import drops .omc-launch and .omc-config.json from an archive', async () => {
