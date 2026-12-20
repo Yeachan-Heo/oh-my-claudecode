@@ -224,6 +224,10 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     [`{"argv":["docker","login","--help"],"command":"command -p redis-cli -a ${SECRET}"}`, `{"argv":["docker","login","--help"],"command":"command -p redis-cli -a ***"}`],
     // arithmetic shifts inside arithmetic context are not heredocs
     [`bash -c 'curl $(printf https://example.com/%s $((1 << 2))) -U user:${SECRET}'`, `bash -c 'curl $(printf https://example.com/%s $((1 << 2))) -U user:***'`],
+    // a substitution inside double quotes is tracked when balancing the outer substitution
+    [`bash -c 'curl $(echo "$(printf "https://example.com/(")") -U user:${SECRET}'`, `bash -c 'curl $(echo "$(printf "https://example.com/(")") -U user:***'`],
+    // a serialized login list does not clear an unrelated program's scope
+    [`{"program":"curl","args":["docker","login","-U","user:${SECRET}"]}`, `{"program":"curl","args":["docker","login","-U","user:***"]}`],
     [`{"command":"bash -c 'echo $(curl x);curl -U user:${SECRET}'"}`, `{"command":"bash -c 'echo $(curl x);curl -U user:***"}`],
     // a line continuation between the login tool and its subcommand keeps them adjacent shell words
     [`docker \\\n  login -p ${SECRET}`, `docker \\\n  login -p ***`],
@@ -447,9 +451,10 @@ describe('maskJevState: the cost of the options is the window, not the input', (
   });
 
   it('reads repeated serialized login lists in linear time', () => {
-    const text = `[${'"docker","login",'.repeat(8000)}"x"]`;
+    const text = `[${'"docker","login","-p","x",'.repeat(8000)}"x"]`;
     const started = cpuMs();
-    maskJevState({ t: text }, { maxChars: MAX });
-    expect(cpuMs() - started).toBeLessThan(300);
+    const out = maskJevState({ t: text });
+    expect(cpuMs() - started).toBeLessThan(500);
+    expect(out.t).toContain('***');
   });
 });

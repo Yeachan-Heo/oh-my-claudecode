@@ -507,6 +507,8 @@ function lexShell(text) {
         j++;
         while (j < end) {
           if (text[j] === '\\') j += 2;
+          else if (text[j] === '$' && text[j + 1] === '(') j = Math.min(flatCloseParen(j + 1, end) + 1, end);
+          else if (text[j] === '`') j = Math.min(flatCloseBacktick(j, end, false) + 1, end);
           else if (text[j] === '"') {
             j++;
             break;
@@ -1018,7 +1020,7 @@ function lexShell(text) {
         for (const at of flatBoundaries) pairs.push([at, 3]);
         for (const [openAt, closeAt] of nestedQuotes) pairs.push([openAt, 4], [closeAt, 5]);
         for (const [openAt, closeAt] of nestedSubs) pairs.push([openAt, 1], [closeAt, 2]);
-        for (const [openAt, closeAt] of serialized.scopes) pairs.push([openAt, 1], [closeAt, 2]);
+        for (const [openAt, closeAt] of serialized.scopes) pairs.push([openAt, 6], [closeAt, 7]);
         pairs.sort((a, b) => a[0] - b[0]);
         marks.length = 0;
         for (const [at, what] of pairs) marks.push(at, what);
@@ -1110,7 +1112,17 @@ function lexShell(text) {
               if (quoted.length > 1) quoted.pop();
             } else if (what === 3) quoted[quoted.length - 1] = false;
             else if (what === 4) quoted.push(quoted[quoted.length - 1]);
-            else if (quoted.length > 1) quoted.pop();
+            else if (what === 5) {
+              if (quoted.length > 1) quoted.pop();
+            } else if (what === 6) {
+              if (kind === 'password') {
+                outer.push(false);
+                quoted.push(false);
+              }
+            } else if (kind === 'password') {
+              if (outer.length > 1) outer.pop();
+              if (quoted.length > 1) quoted.pop();
+            }
             m += 2;
           } else {
             const state = programs[p][1] ? quoted : outer;
