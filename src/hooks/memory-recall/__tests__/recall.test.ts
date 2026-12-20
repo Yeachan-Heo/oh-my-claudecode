@@ -2,7 +2,7 @@
  * Recall hook (OMC_MEMORY_RECALL): gate, candidates, dedupe, reminders, shadow, pre/post compaction.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fsp from 'fs/promises';
 import { existsSync } from 'fs';
 import os from 'os';
@@ -122,6 +122,27 @@ describe('injection through runRecall', () => {
     writePage(root, wikiPage('b.md', 'Withdrawn', 'x', { recall: true, recall_summary: 'Deploy w sobotę', lifecycle: 'withdrawn' }));
     const result = await runRecall({ root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(result.context).toBeNull();
+  });
+
+  it('does not call the judge when the wiki search finds nothing', async () => {
+    const savedIndex = process.env.OMC_MEMORY_INDEX;
+    process.env.OMC_MEMORY_INDEX = '1';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}'));
+    try {
+      const result = await runRecall({
+        root,
+        sessionId: SESSION,
+        prompt: PAST_PROMPT,
+        env: { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' },
+        now: Date.now(),
+      });
+      expect(result.context).toBeNull();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = savedIndex;
+    }
   });
 
   it('injects approved directives and notes from the project memory', async () => {
