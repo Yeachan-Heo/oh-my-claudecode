@@ -531,6 +531,8 @@ def wrapper_option_blocks_execution(words, end):
         if is_operator(word):
             continue
         if word in SHELL_WRAPPERS:
+            if word in {'env', 'exec', 'nohup'}:
+                return True
             wrapper = word
             continue
         if wrapper is None:
@@ -706,6 +708,45 @@ def display_declaration(words, assigned):
             continue
         break
     return False
+
+
+def readonly_declared_names(words, assigned):
+    """The names that a readonly or declare -r simple command marks read-only, so later assignments cannot change them."""
+    index = effective_builtin_index(words)
+    if index is None:
+        return set()
+    try:
+        names = program_names(words[index], assigned)
+    except ScanIncomplete:
+        return set()
+    if not names_one_of(names, {'readonly', 'declare', 'typeset', 'local'}):
+        return set()
+    readonly_builtin = names_one_of(names, {'readonly'})
+    has_r = False
+    j = index + 1
+    while j < len(words):
+        word = words[j]
+        if word == '--' or word == '-':
+            j += 1
+            break
+        if word.startswith('-') or word.startswith('+'):
+            if word.startswith('-') and 'r' in word[1:]:
+                has_r = True
+            j += 1
+            continue
+        break
+    if not readonly_builtin and not has_r:
+        return set()
+    redirected = redirect_words(words)
+    found = set()
+    for pos in range(j, len(words)):
+        word = words[pos]
+        if pos in redirected or is_operator(word):
+            continue
+        name, equals, _value = word.partition('=')
+        if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
+            found.add(name)
+    return found
 
 
 def local_declaration(words, assigned):
@@ -1654,6 +1695,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     settled_at = []   # for each simple command, for each word and once more after the last: the names that have a value for the whole command at that place, in the order of the words (the settings, an assignment that stands alone or after export, declare, typeset, readonly or local, and ${NAME:=word} count from the word after theirs on, but only in a simple command that stands first or after `;` or a new line, that no pipe or `&` follows and that no `then`, `else`, `elif`, `do` or `case` has come before in the command, `unset NAME` takes the name away from the next command on): `"$A"; A=/x` runs the A of the session, `A=/x; "$A"` does not, and neither does `false && A=/x; "$A"` or `if false; then A=/x; fi; "$A"`. The operators around the simple command and those five words are read, no other word of control flow and no reachability: from the first of them on nothing settles a name (the branch or the body may not run, and the command does not tell where it ends), so an assignment after the `fi` or `done` that closes it counts as not made too
     branch = False   # set at the first `then`, `else`, `elif`, `do` or `case` that starts a simple command, and for the rest of the command: it does not tell where the branch ends
     groups = []   # for each `{` group that is not closed yet: the names that have a value before it (a group that a pipe or `&` follows runs in a subshell, so what it sets is gone after it)
+    readonly_names = set()
     for k, words in enumerate(simple):
         run = command_word(words)
         assignment_builtin = assignment_builtin_index(words)
@@ -1670,16 +1712,17 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             row.append(frozenset(settled))
             name, equals, _value = word.partition('=')
             if own and equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) and (run is None or (assignment_builtin is not None and not display_only)):
-                if not (name == 'PATH' and 'PATH' not in settled and any((m.group(1) or m.group(2) or m.group(5)) == 'PATH' for m in PARAMETER.finditer(_value))):   # a $PATH in the value is the PATH that the session has before this assignment: where no PATH is given before it, no PATH is known after it
+                if name not in readonly_names and not (name == 'PATH' and 'PATH' not in settled and any((m.group(1) or m.group(2) or m.group(5)) == 'PATH' for m in PARAMETER.finditer(_value))):   # a $PATH in the value is the PATH that the session has before this assignment: where no PATH is given before it, no PATH is known after it
                     settled.add(name)
             if own and not display_only:
-                settled.update(m.group(2) for m in PARAMETER.finditer(word) if m.group(3) in (':=', '='))
+                settled.update(m.group(2) for m in PARAMETER.finditer(word) if m.group(3) in (':=', '=') and m.group(2) not in readonly_names)
         if run is not None and words[run] == 'unset':
             settled.difference_update(w for w in words[run + 1:] if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', w))   # (`unset -v NAME`: the option is no name)
         if (run is not None and words[run] in PATH_SETTERS) or unknown_run(words) or 'PATH' in words or any('=' in w and '$' in w.partition('=')[0] for w in words):   # (a name that a parameter gives, `declare "$R=bin"`, is set too)
             settled.discard('PATH')   # what they run may give PATH a value that no word here shows, and a bare PATH word is a name that a loop or a builtin may set: after them no PATH is known
         row.append(frozenset(settled))
         settled_at.append(row)
+        readonly_names.update(readonly_declared_names(words, assigned))
         if first == '}' and groups:
             before = groups.pop()
             if following in ('|', '|&', '&'):   # the group ran in a subshell: the commands after it see the names they saw before it
