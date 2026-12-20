@@ -25,7 +25,7 @@
  */
 
 import { mkdir, readdir, readFile, writeFile, rmdir, rename, stat, unlink } from "node:fs/promises";
-import { lstatSync, readFileSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { dirname, join, resolve, sep } from "node:path";
@@ -508,6 +508,7 @@ function ancestorActivityMs(worktree, start) {
 
 function isRepoDir(path) {
   try {
+    if (lstatSync(path).isSymbolicLink()) return false;
     lstatSync(join(path, ".git"));
     return true;
   } catch {
@@ -515,7 +516,15 @@ function isRepoDir(path) {
   }
 }
 
-function worktreeActivityMs(path) {
+function worktreeActivityMs(path, visited = new Set()) {
+  let canonical;
+  try {
+    canonical = realpathSync(path);
+  } catch {
+    canonical = resolve(path);
+  }
+  if (visited.has(canonical)) return 0;
+  visited.add(canonical);
   let last = 0;
   const sec = run("git", ["-C", path, "log", "-1", "--format=%ct"]);
   if (sec && sec.trim()) last = Math.max(last, Number(sec.trim()) * 1000);
@@ -545,7 +554,7 @@ function worktreeActivityMs(path) {
       }
       // A dirty submodule is reported as its directory, whose mtime stays old when an existing child file is edited.
       if (isRepoDir(full)) {
-        const submoduleMt = worktreeActivityMs(full);
+        const submoduleMt = worktreeActivityMs(full, visited);
         if (submoduleMt > mt) mt = submoduleMt;
       }
       if (mt > last) last = mt;

@@ -589,6 +589,46 @@ describe("escalate: stale re-escalation", () => {
     expect(readStore(file)[0].pending_raise).toBeUndefined();
   });
 
+  it("settles a delivered raise before waiting on the next delivery", async () => {
+    writeConfig({ routes: { medium: ["inbox"], high: ["webhook"] }, stale_threshold_minutes: 1 });
+    const { esc } = await load();
+    const file = esc.escalationStorePath();
+    const raisedAt = new Date(Date.now() - 5 * HOUR_MS).toISOString();
+    const entry = (id: string) => ({
+      id,
+      severity: "MEDIUM",
+      original_severity: "MEDIUM",
+      source: "test",
+      message: id,
+      created_at: raisedAt,
+      last_escalated_at: raisedAt,
+      acked_at: null,
+      reescalation_count: 0,
+      closed_at: null,
+    });
+    writeStore(file, [entry("esc-first"), entry("esc-second")]);
+    let finish: (result: { ok: boolean; status: number }) => void = () => {};
+    const gate = new Promise<{ ok: boolean; status: number }>((resolve) => {
+      finish = resolve;
+    });
+    fetchMock.mockImplementationOnce(async () => ({ ok: true, status: 200 }));
+    fetchMock.mockImplementationOnce(() => gate);
+
+    const run = esc.reescalateStale(file);
+    for (let i = 0; i < 100 && fetchMock.mock.calls.length < 2; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const first = readStore(file).find((record) => record.id === "esc-first")!;
+    const second = readStore(file).find((record) => record.id === "esc-second")!;
+    expect(first).toMatchObject({ severity: "HIGH", reescalation_count: 1 });
+    expect(first.pending_raise).toBeUndefined();
+    expect(second.pending_raise).toBeDefined();
+
+    finish({ ok: false, status: 500 });
+    await run;
+  });
+
   it("an orphaned pending raise is restored and raised again after its runner is gone", async () => {
     writeConfig({ routes: { medium: ["inbox"], high: ["webhook"] }, stale_threshold_minutes: 1 });
     const { esc } = await load();

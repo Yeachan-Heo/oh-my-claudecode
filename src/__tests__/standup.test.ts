@@ -293,6 +293,24 @@ describe('standup skill: worktrees and prs', () => {
     expect(rows.map((row) => row.branch)).toEqual(['feat-a']);
   });
 
+  posixIt('--since handles cyclic untracked symlinks without recursing forever', () => {
+    const { repo, wtA } = makeWorktreeRepo();
+    symlinkSync('.', join(wtA, 'a'));
+    symlinkSync('.', join(wtA, 'b'));
+
+    const result = spawnSync(process.execPath, [STANDUP, 'worktrees', '--since', '1h', '--json'], {
+      cwd: repo,
+      env: childEnv({}),
+      encoding: 'utf8',
+      timeout: 5_000,
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    const rows = JSON.parse(result.stdout) as Array<{ branch: string }>;
+    expect(rows.map((row) => row.branch)).toEqual(['feat-a']);
+  });
+
   posixIt('--since sees a recent edit inside a tracked submodule', () => {
     const { repo, wtA } = makeWorktreeRepo();
     const upstream = join(tempRoot(), 'sub-upstream');

@@ -334,8 +334,9 @@ export async function reescalateStale(
     } catch {
       raise.change.delivered = false;
     }
+    // Persist each completed raise before waiting on another send, so an interrupted batch keeps confirmed transitions.
+    settleRaises(file, [raise], token);
   }
-  settleRaises(file, pending, token);
   return pending.map((raise) => raise.change);
 }
 
