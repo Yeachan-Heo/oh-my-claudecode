@@ -807,6 +807,8 @@ tools: Bash
 when: { exit_code: "!=0", lines: ">3" }
 ```
 
+Unverified: `exit_code` reads the `Exit code N` text of the PostToolUse result. The host may send a failing Bash command (exit code not 0) only to PostToolUseFailure, and the rules of `on: tool-output` are not attached to that event, so a rule with `exit_code: "!=0"` may never fire for a failing command. The owner's live probe (see [content-rules-when-probe.md](content-rules-when-probe.md)) has not been run yet. Rules with `exit_code: "=0"` or without `exit_code` are not affected by this question.
+
 | Key | Holds when |
 |-----|------------|
 | `tool` | the tool name is this one (case-insensitive) |

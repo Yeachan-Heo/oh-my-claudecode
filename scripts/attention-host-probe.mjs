@@ -14,6 +14,9 @@
 // The script only reads the host list. It prints it and writes nothing.
 
 import { spawnSync } from 'node:child_process';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const TIMEOUT_MS = 30_000;
 const asJson = process.argv.includes('--json');

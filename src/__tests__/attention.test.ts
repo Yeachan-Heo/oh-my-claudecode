@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { attentionCommand, attentionReply } from '../cli/commands/attention.js';
 import {
+  attentionCachePath,
   claimAttentionRefresh,
   collectAttention,
   readAttentionForHud,
@@ -264,20 +265,20 @@ describe('omc attention switch and HUD cache', () => {
 
     expect(result.code).toBe(0);
     expect(result.stdout).toContain('OMC_ATTENTION=1');
-    expect(readAttentionForHud(off)).toBeNull();
-    expect(readAttentionForHud(env)?.items).toHaveLength(1);
+    expect(readAttentionForHud(off, repo)).toBeNull();
+    expect(readAttentionForHud(env, repo)?.items).toHaveLength(1);
   });
 
   it('writes the cache the HUD reads when refreshed', async () => {
     hostRows([{ sessionId: 'A', kind: 'interactive', status: 'waiting', waitingFor: 'permission prompt', cwd: repo }]);
 
     const result = await attentionCommand({ refreshCache: true }, { cwd: repo, env });
-    const cache = readAttentionForHud(env);
+    const cache = readAttentionForHud(env, repo);
 
     expect(result.code).toBe(0);
     expect(cache?.items.map((entry) => entry.session_id)).toEqual(['A']);
     expect(typeof cache?.generatedAt).toBe('string');
-    expect(JSON.parse(readFileSync(join(process.env.OMC_HOME ?? '', 'state', 'attention-cache.json'), 'utf8')).host).toBe('ok');
+    expect(JSON.parse(readFileSync(attentionCachePath(repo), 'utf8')).host).toBe('ok');
   });
 
   it('keeps the cache of each directory apart, so a HUD shows only the items of its own directory', () => {
