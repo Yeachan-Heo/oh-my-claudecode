@@ -220,7 +220,9 @@ export async function checkLeaderStaleness(params: {
   const activeTaskCount = pendingTaskCount + blockedTaskCount + inProgressTaskCount;
 
   // Leader should step in if the team has reached a terminal task state and all workers are idle.
-  if (idleWorkerCount === totalWorkerCount && activeTaskCount === 0 && (completedTaskCount + failedTaskCount) > 0) {
+  // Dead workers do not count against it: all alive workers idle is enough (see the rules below).
+  const allAliveWorkersIdle = aliveWorkerCount > 0 && idleAliveWorkerCount === aliveWorkerCount;
+  if ((idleWorkerCount === totalWorkerCount || allAliveWorkersIdle) && activeTaskCount === 0 && (completedTaskCount + failedTaskCount) > 0) {
     return {
       stale: true,
       reason: `all_workers_idle_with_terminal_tasks:idle=${idleWorkerCount},completed=${completedTaskCount},failed=${failedTaskCount}`,
