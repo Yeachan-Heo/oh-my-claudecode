@@ -271,6 +271,21 @@ describe('Cloudflare provider: server code, bindings, migrations and crons', () 
     }
   });
 
+  it('sends a migration that already ends with a semicolon without an empty statement before its record insert', async () => {
+    writeFiles(join(root, 'site'), {
+      ...serverSite(),
+      'migrations/001_init.sql': 'CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);',
+    });
+    const result = await publish(cfEnv());
+    expect(result.isError).toBe(false);
+    const batches = seen
+      .filter((request) => request.body.includes('INSERT INTO d1_migrations'))
+      .map((request) => (JSON.parse(request.body) as { sql: string }).sql);
+    expect(batches).toEqual([
+      "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);\nINSERT INTO d1_migrations (name) VALUES ('001_init.sql');",
+    ]);
+  });
+
   it.each(['./migrations', 'migrations/'])(
     'applies the migrations in %s and keeps them out of the public files',
     async (folder) => {
