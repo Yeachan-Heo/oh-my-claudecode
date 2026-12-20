@@ -63,7 +63,8 @@ psm_create_tmux_session() {
 
 # Launch Claude Code in tmux session, optionally injecting either a context-file
 # trigger prompt or a literal initial prompt.
-# Usage: psm_launch_claude <session_name> [initial_context]
+# Usage: psm_launch_claude <session_name> [initial_context] [claude_args]
+# claude_args is appended to the claude command (review sandbox flags, see review-trust.sh).
 # initial_context may be either:
 #   - a path relative to the worktree root (e.g. .psm/review.md), or
 #   - a literal prompt string to send after Claude boots.
@@ -80,6 +81,7 @@ psm_launch_claude() {
     local session_name
     session_name=$(psm_tmux_safe_name "$1")
     local initial_context="${2:-}"
+    local claude_args="${3:-}"
 
     if ! tmux has-session -t "$session_name" 2>/dev/null; then
         echo "error|Session not found: $session_name"
@@ -91,6 +93,9 @@ psm_launch_claude() {
     local claude_cmd="claude"
     if [[ "${PSM_SKIP_PERMISSIONS:-0}" == "1" ]]; then
         claude_cmd="claude --dangerously-skip-permissions"
+    fi
+    if [[ -n "$claude_args" ]]; then
+        claude_cmd="${claude_cmd} ${claude_args}"
     fi
 
     tmux send-keys -t "$session_name" "$claude_cmd" Enter

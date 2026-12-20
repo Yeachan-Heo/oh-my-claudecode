@@ -200,6 +200,10 @@ Parse `{{ARGUMENTS}}` to determine:
    gh pr view <pr_number> --repo <repo> --json number,title,author,headRefName,baseRefName,body,files,url
    ```
 
+   With `OMC_PSM_PR_PRECHECK=1` the PR is then assessed by `scripts/pr-safety-precheck.mjs` (the same check as `omc pr-precheck`). A PR that changes the authority surface (`.github/`, `.claude/`, `.omc/`, `hooks/`, `scripts/`, `skills/`, `agents/`, `templates/`, or a manifest or settings file) stops the review with exit 3 before any clone or worktree. `OMC_PSM_REVIEW_ACK=1` reviews it anyway. Default: off.
+
+   `OMC_PSM_REVIEW_SANDBOX` sets where the review runs (`lib/review-trust.sh`). The trust class of the PR is `collaborator` (same repository, author association `OWNER`, `MEMBER` or `COLLABORATOR`), `external` (fork or other association) or `unknown` (missing data). `off` (default) runs plain `claude` as before. `auto` runs the review in the Claude Code sandbox; without `OMC_PSM_REVIEW_SANDBOX_PROBE=1` it stays on the host with a note. `required` runs in the sandbox for a collaborator, and PR code of any other PR only through `omc verify-pr exec`; without it the review is refused with exit 4. `tiered` also sends external, unknown and escalated PRs (`manual_required` or a dependency manifest, CI, agent or tooling file changed) to `omc verify-pr vm`; without it the review is refused with exit 4. A refusal never falls back to the host. `.psm-session.json` in the worktree records `executionBoundary` (policy, trust, backend, escalation reasons, note). Set `OMC_PSM_REVIEW_SANDBOX_PROBE=1` only after `tests/probe-review-sandbox.sh` passed on the host.
+
 3. **Ensure local repo exists**:
    ```bash
    # If local path doesn't exist, clone
