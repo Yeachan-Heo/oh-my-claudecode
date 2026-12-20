@@ -1,0 +1,7 @@
+{"id":"a1","chatId":"chat-a","chatName":"Weekend crew","author":"+15551230001","ts":"2026-12-18T10:00:00Z","text":"Lunch on Saturday?","kind":"message","direct":false}
+{"id":"a2","chatId":"chat-a","chatName":"Weekend crew","author":"+15551230002","ts":"2026-12-18T10:02:00Z","text":"Yes, 13:00 at Mala","kind":"message","direct":false}
+{"id":"a3","chatId":"chat-a","chatName":"Weekend crew","author":"+15551230001","ts":"2026-12-18T10:03:00Z","text":"Booked, I will pay","kind":"message","direct":false}
+{"id":"b1","chatId":"chat-b","chatName":"Work","author":"sam@example.com","ts":"2026-12-18T10:05:00Z","text":"Release is on Friday","kind":"message","direct":false}
+{"id":"c1","chatId":"chat-c","chatName":"+15559990000","author":"+15559990000","ts":"2026-12-18T10:06:00Z","text":"Ping","kind":"message","direct":true}
+{"id":"a4","chatId":"chat-a","chatName":"Weekend crew","author":"+15551230002","ts":"2026-12-18T10:14:00Z","text":"Hi all","kind":"message","direct":false}
+{"id":"a5","chatId":"chat-a","chatName":"Weekend crew","author":"+15551230001","ts":"2026-12-18T10:15:00Z","text":"Anyone for a walk after?","kind":"message","direct":false}

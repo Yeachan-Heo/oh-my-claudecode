@@ -1,7 +1,9 @@
 import { execFileSync } from 'child_process';
-import { createReadStream, lstatSync, readdirSync, realpathSync } from 'fs';
+import { createReadStream, lstatSync, readdirSync, readFileSync, realpathSync } from 'fs';
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'path';
 import { createInterface } from 'readline';
+import { Readable } from 'stream';
+import { gunzipSync } from 'zlib';
 import {
   probeGitTopLevel,
   resolveToWorktreeRoot,
@@ -11,6 +13,7 @@ import {
 import { isProjectStateRoot, listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
 import { uniqueSortedTargets, type SessionFile } from '../session-targets.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { archiveRoot } from '../session-archive/store.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
 import type {
   SessionHistoryMatch,
@@ -120,7 +123,7 @@ function pathKey(value: string): string {
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
-function isConfinedPath(filePath: string, boundary: string): boolean {
+export function isConfinedPath(filePath: string, boundary: string): boolean {
   try {
     const rel = relative(boundary, realpathSync(filePath));
     return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`));
@@ -149,7 +152,7 @@ function workspaceProjectMatcher(projectRoot: string): (projectPath: string | un
   };
 }
 
-function listConfinedJsonFiles(rootDir: string, recursive = true): string[] {
+function listConfinedJsonFiles(rootDir: string, recursive = true, pattern: RegExp = /\.jsonl?$/): string[] {
   const files: string[] = [];
   const stack = [rootDir];
   while (stack.length > 0) {
@@ -160,7 +163,7 @@ function listConfinedJsonFiles(rootDir: string, recursive = true): string[] {
         const filePath = join(current, entry.name);
         if (entry.isDirectory() && recursive) {
           stack.push(filePath);
-        } else if (entry.isFile() && /\.jsonl?$/.test(entry.name) && isConfinedPath(filePath, rootDir)) {
+        } else if (entry.isFile() && pattern.test(entry.name) && isConfinedPath(filePath, rootDir)) {
           files.push(filePath);
         }
       }
@@ -234,7 +237,7 @@ function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: stri
   return targets;
 }
 
-function buildAllProjectTargets(): SessionTarget[] {
+export function buildAllProjectTargets(): SessionTarget[] {
   const claudeDir = getClaudeConfigDir();
   const targets: SessionTarget[] = [];
 
@@ -246,6 +249,31 @@ function buildAllProjectTargets(): SessionTarget[] {
     targets.push({ filePath, sourceType: 'legacy-transcript' });
   }
 
+  return targets;
+}
+
+function listArchiveProjects(root: string): string[] {
+  try {
+    return readdirSync(root, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
+  } catch {
+    return [];
+  }
+}
+
+// Archived transcripts (`<archive>/<project>/<id>.jsonl.gz`). Without `projectRoots`, every archived project is included.
+function buildArchiveTargets(projectRoots?: string[]): SessionTarget[] {
+  const root = archiveRoot();
+  const projects = projectRoots
+    ? projectRoots.map((projectRoot) => encodeProjectPath(projectRoot))
+    : listArchiveProjects(root);
+  const targets: SessionTarget[] = [];
+  for (const project of new Set(projects)) {
+    for (const filePath of listConfinedJsonFiles(join(root, project), false, /\.jsonl\.gz$/)) {
+      targets.push({ filePath, sourceType: 'session-archive' });
+    }
+  }
   return targets;
 }
 
@@ -298,7 +326,11 @@ function stringLeaves(value: unknown, maxLeaves: number = 24): string[] {
   return leaves;
 }
 
-function extractTranscriptTexts(entry: Record<string, unknown>): string[] {
+/**
+ * The text of one transcript entry. With `visibleTextOnly`, only `text` blocks are returned: thinking, tool calls and
+ * tool results are left out, as an imported conversation needs the visible turns alone.
+ */
+export function extractTranscriptTexts(entry: Record<string, unknown>, options: { visibleTextOnly?: boolean } = {}): string[] {
   const texts: string[] = [];
   const message = entry.message as Record<string, unknown> | undefined;
   const content = message?.content;
@@ -310,11 +342,14 @@ function extractTranscriptTexts(entry: Record<string, unknown>): string[] {
       if (!block || typeof block !== 'object') continue;
       const record = block as Record<string, unknown>;
       const blockType = typeof record.type === 'string' ? record.type : undefined;
+      const isVisibleText = blockType === 'text' || (!options.visibleTextOnly && (blockType === 'thinking' || blockType === 'reasoning'));
 
-      if ((blockType === 'text' || blockType === 'thinking' || blockType === 'reasoning') && typeof record.text === 'string') {
+      if (isVisibleText && typeof record.text === 'string') {
         texts.push(record.text);
         continue;
       }
+
+      if (options.visibleTextOnly) continue;
 
       if (blockType === 'tool_result') {
         texts.push(...stringLeaves(record.content));
@@ -542,8 +577,10 @@ async function collectMatchesFromFile(
     return;
   }
 
-  const stream = createReadStream(target.filePath, { encoding: 'utf-8' });
-  const reader = createInterface({ input: stream, crlfDelay: Infinity });
+  // An archived transcript is gzip and is read whole, so a damaged archive throws here, before any line is read.
+  const stream = target.sourceType === 'session-archive' ? undefined : createReadStream(target.filePath, { encoding: 'utf-8' });
+  const source = stream ?? Readable.from([gunzipSync(readFileSync(target.filePath))]);
+  const reader = createInterface({ input: source, crlfDelay: Infinity });
   let line = 0;
 
   try {
@@ -588,7 +625,7 @@ async function collectMatchesFromFile(
     }
   } finally {
     reader.close();
-    stream.destroy();
+    stream?.destroy();
   }
 }
 
@@ -629,29 +666,41 @@ export async function searchSessionHistory(
 
   const transcriptProjectRoots = currentProjectRoots.filter((root) => isWithinProject(root, [currentProjectRoot]));
 
-  const candidates = workspace
-    ? buildWorkspaceTargets(workspace.root, workspace.transcriptRoots)
-    : scopeMode === 'all'
-      ? buildAllProjectTargets()
-      : [
-        ...buildCurrentProjectTargets(currentProjectRoot, transcriptProjectRoots),
-        ...(scopeMode === 'project' ? buildAllProjectTargets() : []),
-      ];
+  // Archives lie outside the workspace boundary, so workspace-only search never includes them.
+  const archiveTargets = rawOptions.includeArchived && !workspace
+    ? buildArchiveTargets(scopeMode === 'current' ? transcriptProjectRoots : undefined)
+    : [];
+  const candidates = [
+    ...(workspace
+      ? buildWorkspaceTargets(workspace.root, workspace.transcriptRoots)
+      : scopeMode === 'all'
+        ? buildAllProjectTargets()
+        : [
+          ...buildCurrentProjectTargets(currentProjectRoot, transcriptProjectRoots),
+          ...(scopeMode === 'project' ? buildAllProjectTargets() : []),
+        ]),
+    ...archiveTargets,
+  ];
   const targets = uniqueSortedTargets(candidates);
 
   const matchRetainer = createMatchRetainer(limit);
   for (const target of targets) {
-    await collectMatchesFromFile(target, {
-      query,
-      caseSensitive,
-      contextChars,
-      sinceEpoch,
-      sessionId: rawOptions.sessionId,
-      projectFilter,
-      projectRoots: scopeMode === 'current' ? currentProjectRoots : undefined,
-      workspace,
-      onMatch: matchRetainer.add,
-    });
+    try {
+      await collectMatchesFromFile(target, {
+        query,
+        caseSensitive,
+        contextChars,
+        sinceEpoch,
+        sessionId: rawOptions.sessionId,
+        projectFilter,
+        projectRoots: scopeMode === 'current' ? currentProjectRoots : undefined,
+        workspace,
+        onMatch: matchRetainer.add,
+      });
+    } catch (error) {
+      // A damaged archive is skipped; a live transcript that fails still fails the search.
+      if (target.sourceType !== 'session-archive') throw error;
+    }
   }
 
   return {
@@ -670,6 +719,7 @@ export async function searchSessionHistory(
 }
 
 export {
+  buildCurrentProjectTargets,
   encodeProjectPath,
   isWithinProject as __testingIsWithinProject,
   parseSinceSpec,
