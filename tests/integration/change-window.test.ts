@@ -324,6 +324,25 @@ describe.skipIf(process.platform === 'win32')('change window git hooks', () => {
     expect(refused.stderr).toContain('change window');
   });
 
+  it('git worktree add works with the window installed, inside the window and outside it', () => {
+    const repo = makeRepo();
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    // The new worktree has no window config, and its reset moves no new commit: git must not refuse it.
+    const parent = mkdtempSync(join(tmpdir(), 'omc-change-window-add-'));
+    dirs.push(parent);
+    setNow(INSIDE);
+    const inside = gitResult(repo, ['worktree', 'add', '-q', '-b', 'inside', join(parent, 'inside')]);
+    expect(inside.status, inside.stderr).toBe(0);
+    setNow(AFTER);
+    const outside = gitResult(repo, ['worktree', 'add', '-q', '--detach', join(parent, 'outside')]);
+    expect(outside.status, outside.stderr).toBe(0);
+    expect(ledgerEntries(repo)).toHaveLength(0);
+  });
+
   it('a hook wrapper whose entry is missing names the uninstall command and refuses the operation', () => {
     const repo = makeRepo();
     expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);

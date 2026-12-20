@@ -612,6 +612,8 @@ export function runClientHook({ name, previousDir, args }) {
   const config = readConfig(root);
   if (config === null) {
     // The hooks path is shared by all worktrees of the repository; a worktree without the config cannot tell the schedule.
+    // A ref update that moves no new commit (git worktree add points its ref at a commit a branch holds) is let through.
+    if (name === 'reference-transaction' && !introducesCommit(root, input)) return 0;
     process.stderr.write('change window: no change window config in this worktree; run omc change-window install here or uninstall\n');
     return 1;
   }
