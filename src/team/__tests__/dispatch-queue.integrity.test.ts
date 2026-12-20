@@ -417,7 +417,9 @@ describe('dispatch queue store integrity', () => {
       const rows = await storedRows();
       expect(typeof rows[0].request_id).toBe('string');
       expect(rows[0].request_id).not.toBe('');
-      await expect(readDispatchRequestStrict(teamName, rows[0].request_id as string, cwd)).resolves.toMatchObject({ kind: 'valid' });
+      // A nudge row is never strict-valid (the strict reader accepts only mailbox rows), so the stable id is checked by a transition.
+      await expect(transitionDispatchRequest(teamName, rows[0].request_id as string, 'pending', 'notified', {}, cwd))
+        .resolves.toMatchObject({ request_id: rows[0].request_id, status: 'notified' });
     });
   });
 });
