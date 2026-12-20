@@ -879,15 +879,21 @@ async function readLegacyMailboxJsonl(teamName: string, workerName: string, cwd:
   }
 }
 
-async function readMailbox(teamName: string, workerName: string, cwd: string): Promise<TeamMailbox> {
+async function readMailbox(
+  teamName: string,
+  workerName: string,
+  cwd: string,
+  { failClosed = false }: { failClosed?: boolean } = {},
+): Promise<TeamMailbox> {
   const p = absPath(cwd, TeamPaths.mailbox(teamName, workerName));
-  // A canonical mailbox that exists but cannot be parsed or has no message
-  // array must fail closed: a write would otherwise replace its contents.
+  // Write paths pass failClosed: a canonical mailbox that exists but cannot be
+  // parsed or has no message array must not be replaced by a write. Read-only
+  // callers keep the legacy JSONL fallback.
   const state = await readPersistedJson<TeamMailbox>(p);
-  if (state.kind === 'invalid') throw persistedStateError(p, state.cause);
+  if (state.kind === 'invalid' && failClosed) throw persistedStateError(p, state.cause);
   if (state.kind === 'value') {
-    if (!Array.isArray(state.value?.messages)) throw persistedStateError(p, 'schema');
-    return { worker: workerName, messages: state.value.messages };
+    if (Array.isArray(state.value?.messages)) return { worker: workerName, messages: state.value.messages };
+    if (failClosed) throw persistedStateError(p, 'schema');
   }
   return readLegacyMailboxJsonl(teamName, workerName, cwd);
 }
@@ -1005,7 +1011,7 @@ export async function teamSendMessage(
   cwd: string,
 ): Promise<TeamMailboxMessage> {
   return withMailboxLock(teamName, toWorker, cwd, async () => {
-    const mailbox = await readMailbox(teamName, toWorker, cwd);
+    const mailbox = await readMailbox(teamName, toWorker, cwd, { failClosed: true });
     const message: TeamMailboxMessage = {
       message_id: randomUUID(),
       from_worker: fromWorker,
@@ -1060,7 +1066,7 @@ export async function teamMarkMessageDelivered(
   cwd: string,
 ): Promise<boolean> {
   return withMailboxLock(teamName, workerName, cwd, async () => {
-    const mailbox = await readMailbox(teamName, workerName, cwd);
+    const mailbox = await readMailbox(teamName, workerName, cwd, { failClosed: true });
     const msg = mailbox.messages.find((m) => m.message_id === messageId);
     if (!msg) return false;
     msg.delivered_at = new Date().toISOString();
@@ -1076,7 +1082,7 @@ export async function teamMarkMessageNotified(
   cwd: string,
 ): Promise<boolean> {
   return withMailboxLock(teamName, workerName, cwd, async () => {
-    const mailbox = await readMailbox(teamName, workerName, cwd);
+    const mailbox = await readMailbox(teamName, workerName, cwd, { failClosed: true });
     const msg = mailbox.messages.find((m) => m.message_id === messageId);
     if (!msg) return false;
     msg.notified_at = new Date().toISOString();
@@ -1115,8 +1121,18 @@ export async function teamReadTaskApproval(
   taskId: string,
   cwd: string,
 ): Promise<TaskApprovalRecord | null> {
-  const p = absPath(cwd, TeamPaths.approval(teamName, normalizeTaskId(taskId)));
-  return readJsonSafe<TaskApprovalRecord>(p);
+  let normalizedId: string;
+  try {
+    normalizedId = normalizeTaskId(taskId);
+  } catch {
+    return null;
+  }
+  // Approvals saved before ids were normalized may sit under the raw `task-N` name.
+  for (const name of [normalizedId, `task-${normalizedId}`]) {
+    const record = await readJsonSafe<TaskApprovalRecord>(absPath(cwd, TeamPaths.approval(teamName, name)));
+    if (record) return record;
+  }
+  return null;
 }
 
 export async function teamWriteTaskApproval(
