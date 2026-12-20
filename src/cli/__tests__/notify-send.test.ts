@@ -45,6 +45,11 @@ const config: NotificationConfig = {
   telegram: { enabled: true, botToken: "123456:ABC", chatId: "-1001" },
 };
 
+const withSlack: NotificationConfig = {
+  ...config,
+  slack: { enabled: true, webhookUrl: "https://hooks.slack.com/services/T000/B000/XXXX" },
+};
+
 function deps(overrides: Partial<NotifySendDeps> = {}): NotifySendDeps {
   return {
     config,
@@ -195,5 +200,47 @@ describe("runNotifySend", () => {
 
     const json = await runNotifySend({ list: true, json: true }, deps());
     expect(json.stdout).toEqual(['["telegram"]']);
+  });
+
+  it("posts only to the platform named in --to when another platform is enabled", async () => {
+    process.env.OMC_SLACK = "1";
+    const fetchMock = vi.fn(async () => new Response("ok", { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const outcome = await runNotifySend({ to: "telegram", message: "hello" }, deps({ config: withSlack }));
+
+      expect(outcome.code).toBe(0);
+      expect(telegram.requests).toHaveLength(1);
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("exits 1 and names the failed platform when one of two targets fails", async () => {
+    process.env.OMC_SLACK = "1";
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      throw new Error("network down");
+    }));
+    try {
+      const outcome = await runNotifySend({ to: "telegram,slack", message: "hello" }, deps({ config: withSlack }));
+
+      expect(outcome.code).toBe(1);
+      expect(outcome.stdout).toEqual(["telegram: sent"]);
+      expect(outcome.stderr).toHaveLength(1);
+      expect(outcome.stderr[0].startsWith("slack:")).toBe(true);
+      expect(telegram.requests).toHaveLength(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("prints the per-platform results as JSON with --json", async () => {
+    const outcome = await runNotifySend({ to: "telegram", message: "hello", json: true }, deps());
+
+    expect(outcome.code).toBe(0);
+    expect(outcome.stdout).toHaveLength(1);
+    const parsed = JSON.parse(outcome.stdout[0]) as { results: Array<{ platform: string; success: boolean }> };
+    expect(parsed.results.map((result) => [result.platform, result.success])).toEqual([["telegram", true]]);
   });
 });

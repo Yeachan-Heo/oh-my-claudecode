@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   NTFY_MAX_MESSAGE_CHARS,
   ntfyAuthorization,
+  ntfyInboundWarnings,
   runNtfyInbound,
   sendNtfy,
   splitForNtfy,
@@ -128,5 +129,28 @@ describe("ntfy inbound", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect(log).toHaveBeenCalledTimes(1);
     expect(onMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe("ntfy inbound warnings", () => {
+  const base: NtfySettings = {
+    serverUrl: "https://ntfy.sh",
+    topic: "omc-topic",
+    publishTopic: "omc-topic",
+    markdown: false,
+  };
+
+  it("warns about topic-only trust and echoed publications without a token and with one topic", () => {
+    const warnings = ntfyInboundWarnings(base);
+
+    expect(warnings).toHaveLength(2);
+    expect(warnings[0]).toContain("OMC_NTFY_TOKEN");
+    expect(warnings[1]).toContain("OMC_NTFY_PUBLISH_TOPIC");
+  });
+
+  it("stays silent with a token, a private server and a separate publish topic", () => {
+    expect(
+      ntfyInboundWarnings({ ...base, serverUrl: "https://ntfy.example", token: "tk_x", publishTopic: "omc-out" }),
+    ).toEqual([]);
   });
 });

@@ -88,4 +88,16 @@ describe("script-message dispatch", () => {
     expect(fetchMock).not.toHaveBeenCalled();
     expect(result).toEqual({ event: "script-message", results: [], anySuccess: false });
   });
+
+  it("keeps Feishu out of a send limited to other platforms", async () => {
+    const withFeishu: NotificationConfig = {
+      ...config,
+      feishu: { enabled: true, appId: "cli_test", appSecret: "secret", chatId: "oc_test" },
+    };
+    const result = await dispatchNotifications(withFeishu, "script-message", payload, undefined, ["telegram"]);
+
+    expect(telegram.requests).toHaveLength(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(result.results.map((r) => r.platform)).toEqual(["telegram"]);
+  });
 });
