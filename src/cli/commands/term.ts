@@ -38,6 +38,12 @@ interface SessionEntry {
   cwd: string;
 }
 
+function isValidEntry(value: unknown): value is SessionEntry {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const entry = value as Partial<SessionEntry>;
+  return typeof entry.id === 'string' && UUID_PATTERN.test(entry.id) && typeof entry.cwd === 'string';
+}
+
 function termDir(): string {
   return join(getGlobalOmcStateRoot(), 'term');
 }
@@ -130,8 +136,9 @@ export async function termRun(options: { name?: string; includeHistory?: boolean
   }
   const file = join(termDir(), 'sessions.json');
   const sessions = readSessions(file);
-  const known = Object.prototype.hasOwnProperty.call(sessions, name) ? sessions[name] : undefined;
-  if (known && (typeof known.id !== 'string' || !UUID_PATTERN.test(known.id) || typeof known.cwd !== 'string')) {
+  const hasEntry = Object.prototype.hasOwnProperty.call(sessions, name);
+  const known: SessionEntry | undefined = hasEntry ? sessions[name] : undefined;
+  if (hasEntry && !isValidEntry(known)) {
     throw new Error(`${file} has an invalid entry for "${name}"; remove that entry to start a new conversation`);
   }
   if (known && !existsSync(known.cwd)) {
@@ -147,9 +154,14 @@ export async function termRun(options: { name?: string; includeHistory?: boolean
     ? ['-p', '--resume', uuid, '--output-format', 'json', '--', prompt]
     : ['-p', '--session-id', uuid, '--name', name, '--output-format', 'json', '--', prompt];
   const answer = parseAnswer(await askClaude(args, cwd));
-  mkdirSync(termDir(), { recursive: true });
-  atomicWriteFileSync(join(termDir(), `${name}.seg`), renderTermSegment(name, answer));
   process.stdout.write(`${answer.result}\n`);
+  try {
+    mkdirSync(termDir(), { recursive: true });
+    atomicWriteFileSync(join(termDir(), `${name}.seg`), renderTermSegment(name, answer));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`omc term: could not write the prompt segment for "${name}" (${message})\n`);
+  }
   if (!known) recordSession(file, name, { id: uuid, cwd });
 }
 

@@ -153,6 +153,15 @@ describe.skipIf(process.platform === 'win32')('omc term run', () => {
     expect(stdout).toBe('rev $0.01\n');
   });
 
+  it('prints the answer and records the session when writing the segment fails', async () => {
+    mkdirSync(join(root, 'state', 'term', 'rev.seg'), { recursive: true });
+    await omc('run', '--name', 'rev', '--', 'why?');
+    expect(stdout).toBe('ok\n');
+    expect(process.exitCode).toBeUndefined();
+    expect(stderr).toContain('could not write the prompt segment for "rev"');
+    expect(sessions().rev.id).toMatch(UUID);
+  });
+
   it('exits 1 and keeps sessions.json unchanged when claude does not answer with JSON', async () => {
     vi.stubEnv('TERM_TEST_CLAUDE_OUTPUT', 'not json');
     await omc('run', '--name', 'bad', '--', 'x');
@@ -210,6 +219,15 @@ describe.skipIf(process.platform === 'win32')('omc term run', () => {
   it('refuses a recorded entry without a valid session id instead of starting a random one', async () => {
     mkdirSync(join(root, 'state', 'term'), { recursive: true });
     writeFileSync(join(root, 'state', 'term', 'sessions.json'), JSON.stringify({ hand: { cwd: root } }));
+    await omc('run', '--name', 'hand', '--', 'x');
+    expect(process.exitCode).toBe(1);
+    expect(stderr).toContain('invalid entry for "hand"');
+    expect(calls()).toEqual([]);
+  });
+
+  it.each([null, false, 0])('refuses a falsy recorded entry (%j) instead of starting a random conversation', async (bad) => {
+    mkdirSync(join(root, 'state', 'term'), { recursive: true });
+    writeFileSync(join(root, 'state', 'term', 'sessions.json'), JSON.stringify({ hand: bad }));
     await omc('run', '--name', 'hand', '--', 'x');
     expect(process.exitCode).toBe(1);
     expect(stderr).toContain('invalid entry for "hand"');
