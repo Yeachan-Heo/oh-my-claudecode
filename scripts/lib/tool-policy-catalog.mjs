@@ -117,7 +117,7 @@ function shellCommandText(words) {
 }
 
 // Reads a Bash text into pipelines: its own commands, the commands of its substitutions, and the commands of its bash -c texts.
-// Returns false when the tokenizer reports an error (an unterminated quote, a nesting too deep to read).
+// Returns false when the tokenizer reports an error (an unterminated quote, a nesting too deep to read), or when a bash -c text in it is unreadable.
 function readBash(text, pipelines, depth) {
   const parsed = tokenizeBash(text);
   if (parsed.errors.length > 0) return false;
@@ -127,6 +127,7 @@ function readBash(text, pipelines, depth) {
   walkBashParts(parsed.tokens, (part) => {
     if (part.tokens) collect(part.tokens, part.kind === 'backtick' ? part.text.replace(/\\([`\\$])/g, '$1') : text, heredoc, found);
   });
+  let readable = true;
   for (const pipeline of found) {
     pipelines.push(pipeline);
     if (depth >= MAX_NESTED) continue;
@@ -134,10 +135,11 @@ function readBash(text, pipelines, depth) {
       const inner = shellCommandText(command.words);
       if (inner !== null && !readBash(inner, pipelines, depth + 1)) {
         pipelines.push([{ words: [{ value: null, dynamic: true }], heredoc: '' }]);
+        readable = false;
       }
     }
   }
-  return true;
+  return readable;
 }
 
 // The pipelines of a Bash text (see readBash). unreadable is true when the tokenizer cannot read the text.
