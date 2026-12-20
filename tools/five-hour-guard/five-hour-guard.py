@@ -578,15 +578,16 @@ def wrapper_option_blocks_execution(words, end):
     return False
 
 
-def effective_builtin_index(words, functions=()):
+def effective_builtin_index(words, functions=(), bash=True):
     """The index of the builtin that a simple command runs, through `builtin` and its options, or None. A function of the command that
-    shadows the command word or `builtin` runs instead (`functions`), so it is no builtin."""
+    shadows the command word or `builtin` runs instead (`functions`), so it is no builtin. In a shell that is not Bash (`bash=False`, a
+    nested `sh -c` command), `builtin` and the Bash-only builtins are no builtin."""
     index = command_word(words, functions)
     if index is None or index >= len(words):
         return None
     if wrapper_option_blocks_execution(words, index) or words[index] in functions:
         return None
-    while words[index] == 'builtin':
+    while bash and words[index] == 'builtin':
         index += 1
         if index >= len(words):
             return None
@@ -597,18 +598,20 @@ def effective_builtin_index(words, functions=()):
             continue
         if is_operator(words[index]) or words[index].startswith('-'):
             return None
+    if not bash and words[index] in {'builtin', 'declare', 'typeset', 'local', 'mapfile', 'readarray', 'let', 'enable'}:
+        return None
     return index if index < len(words) else None
 
 
-def assignment_builtin_index(words, functions=()):
+def assignment_builtin_index(words, functions=(), bash=True):
     """The index of the assignment builtin (export, declare, typeset, readonly, local) that a simple command runs, through `builtin` and wrapper words, or None."""
-    index = effective_builtin_index(words, functions)
+    index = effective_builtin_index(words, functions, bash)
     return index if index is not None and words[index] in ASSIGNMENT_BUILTINS else None
 
 
-def runs_enable(words, assigned, functions=()):
+def runs_enable(words, assigned, functions=(), bash=True):
     """Whether a simple command runs Bash's enable builtin, which can disable a declaration builtin."""
-    index = effective_builtin_index(words, functions)
+    index = effective_builtin_index(words, functions, bash)
     if index is None:
         return False
     try:
@@ -618,10 +621,11 @@ def runs_enable(words, assigned, functions=()):
     return names_one_of(names, {'enable'})
 
 
-def defines_alias(words, assigned, functions=()):
-    """Whether a simple command runs Bash's alias builtin with a NAME=value word: what a later word of the command runs may then be changed by
-    an alias (`alias builtin=:; builtin declare SCRIPT=x`), which the scan does not model."""
-    index = effective_builtin_index(words, functions)
+def defines_alias(words, assigned, functions=(), bash=True):
+    """Whether a simple command runs Bash's alias builtin with a NAME=value word or an operand the scan cannot resolve: what a later word of
+    the command runs may then be changed by an alias (`alias builtin=:; builtin declare SCRIPT=x`, `A=builtin=:; alias "$A"`), which the scan
+    does not model."""
+    index = effective_builtin_index(words, functions, bash)
     if index is None:
         return False
     try:
@@ -631,7 +635,8 @@ def defines_alias(words, assigned, functions=()):
     if not names_one_of(names, {'alias'}):
         return False
     redirected = redirect_words(words)
-    return any(i > index and i not in redirected and not is_operator(word) and not word.startswith('-') and '=' in word for i, word in enumerate(words))
+    return any(i > index and i not in redirected and not is_operator(word) and not word.startswith('-')
+               and ('=' in word or '$' in word or '`' in word) for i, word in enumerate(words))
 
 
 def standalone_assignment_words(plain_words):
@@ -668,12 +673,12 @@ def unknown_run(words):
 NAME_SETTERS = frozenset({'read', 'mapfile', 'readarray', 'getopts', 'let'})   # builtins that set the variable they are given by name, from input, from the options of the command or from an arithmetic expression (`let A=1+1`)
 
 
-def sets_by_name(words, run, assigned, functions=()):
+def sets_by_name(words, run, assigned, functions=(), bash=True):
     """Whether the simple command runs a builtin that assigns to a variable it is given by name, so that what the variable holds afterwards is known only to
     the shell that ran it: `read`, `mapfile`, `readarray`, `getopts`, `let`, `printf -v NAME` and `declare`, `typeset`, `local` with the option `-n` (a name
     reference, through which another variable is assigned). `words[run]` is the word that the command runs, and each of its names counts (program_names): a word whose names cannot be computed is
     left to the scan of the program word. A function of the command that shadows the builtin (`functions`) runs instead."""
-    index = effective_builtin_index(words, functions)
+    index = effective_builtin_index(words, functions, bash)
     if index is None:
         return False
     try:
@@ -698,10 +703,10 @@ DECLARATION_OPTIONS = {
 }
 
 
-def unsafe_declaration(words, assigned, functions=()):
+def unsafe_declaration(words, assigned, functions=(), bash=True):
     """Whether a declaration builtin has an unmodeled option: a value transform (`-l`, `-u`, `-i`), a name reference (`-n`),
     an inherited attribute (`-I`), an invalid flag, or an option whose expansion is not known. A function that shadows the builtin (`functions`) is no declaration."""
-    index = effective_builtin_index(words, functions)
+    index = effective_builtin_index(words, functions, bash)
     if index is None:
         return False
     try:
@@ -734,9 +739,9 @@ def unsafe_declaration(words, assigned, functions=()):
     return False
 
 
-def display_declaration(words, assigned, functions=()):
+def display_declaration(words, assigned, functions=(), bash=True):
     """Whether a declaration builtin is in a display-only mode (-p, -f, -F), so its operands do not assign variables."""
-    index = effective_builtin_index(words, functions)
+    index = effective_builtin_index(words, functions, bash)
     if index is None:
         return False
     try:
@@ -764,9 +769,9 @@ def display_declaration(words, assigned, functions=()):
     return False
 
 
-def readonly_declared_names(words, assigned, functions=()):
+def readonly_declared_names(words, assigned, functions=(), bash=True):
     """The names that a readonly or declare -r simple command marks read-only, so later assignments cannot change them."""
-    index = effective_builtin_index(words, functions)
+    index = effective_builtin_index(words, functions, bash)
     if index is None:
         return set()
     try:
@@ -803,10 +808,10 @@ def readonly_declared_names(words, assigned, functions=()):
     return found
 
 
-def local_declaration(words, assigned, functions=()):
+def local_declaration(words, assigned, functions=(), bash=True):
     """Whether a simple command runs `local`, whose assignment fails outside a function; its variables stay unsettled unless a
     function context is known."""
-    index = effective_builtin_index(words, functions)
+    index = effective_builtin_index(words, functions, bash)
     if index is None:
         return False
     try:
@@ -1301,10 +1306,10 @@ def unquoted_mask(text):
 
 
 def is_unquoted_operator(text, token, end, mask=None):
-    """Whether the token that the lexer returned from text is the operator characters themselves, not a quoted or escaped word that looks like
-    one (`python3 ';'`, `printf '%s' ')'`): a raw occurrence of the token before `end` (shlex's position, which may include one lookahead
-    character) is unquoted and unescaped."""
-    if not token or not all(c in PUNCTUATION for c in token):
+    """Whether the token that the lexer returned from text is the operator characters or a brace word themselves, not a quoted or escaped word
+    that looks like one (`python3 ';'`, `printf '%s' ')'`, `'} '`): a raw occurrence of the token before `end` (shlex's position, which may
+    include one lookahead character) is unquoted and unescaped."""
+    if not token or not (all(c in PUNCTUATION for c in token) or token in ('{', '}')):
         return False
     if mask is None:
         mask = unquoted_mask(text)
@@ -1505,8 +1510,8 @@ def command_tokens(command, quoted=False, locale_raises=True):
                 end = lex.instream.tell()   # (tell() is the end of the token: the lexer reads nothing past the character that ends it)
                 if is_descriptor(text, token, end):   # (in the decoded text too: a number that a quote gives is quoted there, so it is no descriptor)
                     token = FdWord(token)
-                elif token and all(c in PUNCTUATION for c in token) and not is_unquoted_operator(text, token, end, mask):
-                    token = QuotedWord(token)   # a quoted or escaped word of operator characters is a word, no delimiter of a scope or a pipe
+                elif (token in ('{', '}') or (token and all(c in PUNCTUATION for c in token))) and not is_unquoted_operator(text, token, end, mask):
+                    token = QuotedWord(token)   # a quoted or escaped word of operator or brace characters is a word, no delimiter of a scope or a pipe
                 found.append(token)
                 if len(found) > MAX_COMMAND_WORDS:
                     raise ScanIncomplete('command has too many words to scan')
@@ -1739,7 +1744,7 @@ def entry_in(directory, entry):
     return [os.path.normpath(joined)] + ([joined] if '..' in joined.split(os.sep) else [])
 
 
-def command_programs(command, exclude=None, depth=0, inherited=(), values=None, moved=False, defined=False, locale_raises=True):
+def command_programs(command, exclude=None, depth=0, inherited=(), values=None, moved=False, defined=False, locale_raises=True, bash=True):
     """The files that a shell command of a hook that is not ours may run or read, the same for every command and without knowing what any
     word means (nothing is run, nothing is expanded by a shell): every word of the command, each word that is a quoted command (it holds a
     blank: the words of an argument of -c or -S, two levels deep), the part of a word after its first `=` and the part after a short option that is glued to its value (`-SFILE`). A word with a directory part
@@ -1790,14 +1795,14 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 if m.group(3) in (':=', '='):   # ${NAME:=word} and ${NAME=word} assign NAME for the words that follow: the word is a value of NAME in the whole command, as an assignment is
                     if own_value(m.group(2), m.group(4)) not in assigned.setdefault(m.group(2), []):
                         assigned[m.group(2)].append(own_value(m.group(2), m.group(4)))
-    heredoc = any(re.search(r'(?<!<)<<(?!<)', token) for token in tokens)   # a here-document: its text is read here as words, but the shell does not run it as the commands it looks like (a cd in it is no move, a PATH= in it is no PATH, and no assignment or declaration in it settles a name)
-    heredoc_at = next((ti for ti, token in enumerate(tokens) if re.search(r'(?<!<)<<(?!<)', token)), None)   # nothing from the here-document's line on settles a name: the text of the document and what follows it are kept unknown (a conservative refusal, as the document's text is no command that runs)
+    heredoc = any(not isinstance(token, QuotedWord) and re.search(r'(?<!<)<<(?!<)', token) for token in tokens)   # a here-document: its text is read here as words, but the shell does not run it as the commands it looks like (a cd in it is no move, a PATH= in it is no PATH, and no assignment or declaration in it settles a name)
+    heredoc_at = next((ti for ti, token in enumerate(tokens) if not isinstance(token, QuotedWord) and re.search(r'(?<!<)<<(?!<)', token)), None)   # nothing from the here-document's line on settles a name: the text of the document and what follows it are kept unknown (a conservative refusal, as the document's text is no command that runs)
     functions = defined_function_names(tokens[:heredoc_at] if heredoc_at is not None else tokens)   # names that a function definition before the here-document gives: they shadow a builtin or a wrapper of the same name
     for words in simple:   # after the assignments of the whole command: the names that a builtin is given by name are the names it may have (a brace, a parameter or a pattern in the word included)
         run = command_word(words, functions)
-        if run is not None and sets_by_name(words, run, assigned, functions):
+        if run is not None and sets_by_name(words, run, assigned, functions, bash):
             raise ScanIncomplete('command runs a builtin that assigns to a variable it is given by name (printf -v, read, mapfile, readarray, getopts, let, declare -n), so what the variable holds cannot be known without running it')
-        if unsafe_declaration(words, assigned, functions):
+        if unsafe_declaration(words, assigned, functions, bash):
             raise ScanIncomplete('command runs a declaration builtin with an unmodeled option (a value transform, name reference, or invalid flag), so what the variable holds cannot be known without running it')
     function_token_indices = set()
     function_brace_depth = 0
@@ -1805,19 +1810,20 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     for ti, token in enumerate(tokens):
         if heredoc_at is not None and ti >= heredoc_at:
             break
-        if token in ('()', 'function') or (token == '(' and ti + 1 < len(tokens) and tokens[ti + 1] == ')'):
+        if not isinstance(token, QuotedWord) and (token in ('()', 'function') or (token == '(' and ti + 1 < len(tokens) and tokens[ti + 1] == ')')):
             pending_function = True
-        if token == '{' and pending_function and function_brace_depth == 0:
+        if not isinstance(token, QuotedWord) and token == '{' and pending_function and function_brace_depth == 0:
             pending_function = False
             function_brace_depth = 1
             function_token_indices.add(ti)
             continue
         if function_brace_depth:
             function_token_indices.add(ti)
-            if token == '{':
-                function_brace_depth += 1
-            elif token == '}':
-                function_brace_depth -= 1
+            if not isinstance(token, QuotedWord):
+                if token == '{':
+                    function_brace_depth += 1
+                elif token == '}':
+                    function_brace_depth -= 1
     subshell_events = {}
     arith_parens = 0
     for ti, token in enumerate(tokens):
@@ -1862,18 +1868,19 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             settled_at.append([frozenset(settled) for _ in range(len(words) + 1)])
             continue
         run = command_word(words, functions)
-        assignment_builtin = assignment_builtin_index(words, functions)
+        assignment_builtin = assignment_builtin_index(words, functions, bash)
         in_function = any(ti in function_token_indices for ti in range(starts[k], starts[k] + len(words)))
         has_redirection = bool(redirect_words(words))
-        display_only = in_function or display_declaration(words, assigned, functions) or local_declaration(words, assigned, functions) or (assignment_builtin is not None and (has_redirection or builtins_disabled))
+        display_only = in_function or display_declaration(words, assigned, functions, bash) or local_declaration(words, assigned, functions, bash) or (assignment_builtin is not None and (has_redirection or builtins_disabled))
         branch = branch or next((w for w in words if not is_operator(w)), None) in BRANCH_WORDS
         join = (words[0] if words and is_operator(words[0]) else '').strip('\n')   # the operator in front of this simple command, and in front of the next one: an assignment is the shell's own only where the command stands first or after `;` or a new line and no pipe or `&` follows it (not after `&&` or `||`, in a subshell, in a pipeline or in the background)
         following = (simple[k + 1][0] if k + 1 < len(simple) and simple[k + 1] and is_operator(simple[k + 1][0]) else '').strip('\n')   # a multiline pipeline operator is written `|\n`, `|&\n` or `&\n`
         first = next((w for w in words if not is_operator(w)), None)
-        is_coproc = first == 'coproc'
+        is_coproc = first == 'coproc' and not isinstance(first, QuotedWord)
         own = join in ('', ';') and following not in ('|', '|&', '&') and not branch and not (group_conditional and group_conditional[-1]) and not is_coproc
         row = []
         at_command_start = True
+        prefix_mode = None
         for wi, word in enumerate(words):
             events = subshell_events.get(starts[k] + wi)
             if events:
@@ -1883,21 +1890,34 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     elif subshell_groups:
                         settled = subshell_groups.pop()
             if not is_operator(word):
-                if word == '{' and at_command_start:
+                quoted = isinstance(word, QuotedWord)
+                if not quoted and word == '{' and at_command_start:
                     groups.append(set(settled))
                     group_conditional.append((not own) or is_coproc or bool(group_conditional and group_conditional[-1]))
-                elif word == '}' and at_command_start and groups:
+                    prefix_mode = None
+                elif not quoted and word == '}' and at_command_start and groups:
                     before = groups.pop()
                     group_conditional.pop()
                     if following in ('|', '|&', '&'):   # the group ran in a subshell: the commands after it see the names they saw before it
                         settled = before
                     at_command_start = False
-                elif word == 'coproc' and at_command_start:
-                    pass
-                elif word in SHELL_KEYWORDS:
-                    pass
-                else:
+                    prefix_mode = None
+                elif quoted:
                     at_command_start = False
+                    prefix_mode = None
+                elif at_command_start:
+                    if word in SHELL_KEYWORDS:
+                        pass
+                    elif word in ('time', 'coproc'):
+                        prefix_mode = word
+                    elif prefix_mode == 'time' and word.startswith('-'):
+                        pass   # `time -p { ... }`
+                    elif (prefix_mode == 'coproc' and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', word)
+                          and wi + 1 < len(words) and not isinstance(words[wi + 1], QuotedWord) and words[wi + 1] == '{'):
+                        prefix_mode = None   # `coproc NAME { ... }`: the optional name stands before the compound command
+                    else:
+                        at_command_start = False
+                        prefix_mode = None
             row.append(frozenset(settled))
             name, equals, _value = word.partition('=')
             if own and equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) and (run is None or (assignment_builtin is not None and not display_only and wi > run)):
@@ -1911,10 +1931,10 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             settled.discard('PATH')   # what they run may give PATH a value that no word here shows, and a bare PATH word is a name that a loop or a builtin may set: after them no PATH is known
         row.append(frozenset(settled))
         settled_at.append(row)
-        readonly_names.update(readonly_declared_names(words, assigned, functions))
-        if runs_enable(words, assigned, functions):
+        readonly_names.update(readonly_declared_names(words, assigned, functions, bash))
+        if runs_enable(words, assigned, functions, bash):
             builtins_disabled = True
-        if defines_alias(words, assigned, functions):
+        if defines_alias(words, assigned, functions, bash):
             alias_seen = True
     code_later = defined or heredoc or any(token in ('while', 'until', 'for', 'select') for token in tokens) or any('()' in token or token in ('function', 'trap', 'alias') for token in tokens) or any(a == '(' and b == ')' for a, b in zip(tokens, tokens[1:]))   # code that the shell runs at a later point than its place in the text (a function body, a trap, an alias, a here-document's text): a bare name in such a command is looked up on a PATH that the text does not show; a loop (`while`, `until`, `for`, `select`) runs its text again, where a PATH or a directory that one pass changes is not the one of the next
     defines = code_later or any(token in DEFINERS for token in tokens) or any(unknown_run(words) for words in simple)   # a function, a trap, an alias, eval or source of the command (a `()` in a word too, `( )` as two words), or a program that the scan cannot read: one of them may cd or define a function that cds at any later point, so no cd of the command counts
@@ -2168,7 +2188,15 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     raise ScanIncomplete('quoted commands nested too deeply to scan', cwd=named)
                 here_names = {w.partition('=')[0] for w in words if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL)}   # the quoted command gets what is set for the whole command and what stands in front of it in its own simple command (`env A=x sh -c '...'`)
                 try:
-                    found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and not (n == 'PATH' and clear_at >= 0)}, here, defines, locale_raises) if t not in found]
+                    if prog is None:
+                        child_bash = bash
+                    else:
+                        try:
+                            parent_names = program_names(words[prog], assigned)
+                        except ScanIncomplete:
+                            parent_names = set()
+                        child_bash = any(re.sub(r'\.exe$', '', os.path.basename(name.replace('\\', '/')).lower()) == 'bash' for name in parent_names)
+                    found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and not (n == 'PATH' and clear_at >= 0)}, here, defines, locale_raises, child_bash) if t not in found]
                 except ScanIncomplete as e:
                     if type(e) in (ScanIncomplete, UnknownProgram):
                         e.cwd = list(dict.fromkeys([*e.cwd, *named]))
