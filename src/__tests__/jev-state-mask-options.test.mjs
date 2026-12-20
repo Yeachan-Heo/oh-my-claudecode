@@ -210,6 +210,12 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ['bash -c "curl \\`printf https://example.com\\` -U user:' + SECRET + '"', 'bash -c "curl \\`printf https://example.com\\` -U user:***"'],
     // a parameter expansion inside a substitution does not close it early
     [`bash -c 'command $(: \${x:-)}; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`, `bash -c 'command $(: \${x:-)}; docker login --help >/dev/null) -p redis-cli -a ***'`],
+    // a heredoc body does not take part in balancing substitution parentheses
+    [`bash -c $'curl $(cat <<EOF\\nhttps://example.com/(\\nEOF\\n) -U user:${SECRET}'`, `bash -c $'curl $(cat <<EOF\\nhttps://example.com/(\\nEOF\\n) -U user:***'`],
+    // a case pattern delimiter does not close the substitution
+    [`bash -c 'command $(case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`, `bash -c 'command $(case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ***'`],
+    // nested escaped backticks inside a raw backtick substitution are not its close
+    ["bash -c 'command `echo \\`docker login --help >/dev/null\\`` -p redis-cli -a " + SECRET + "'", "bash -c 'command `echo \\`docker login --help >/dev/null\\`` -p redis-cli -a ***'"],
     [`{"command":"bash -c 'echo $(curl x);curl -U user:${SECRET}'"}`, `{"command":"bash -c 'echo $(curl x);curl -U user:***"}`],
     // a line continuation between the login tool and its subcommand keeps them adjacent shell words
     [`docker \\\n  login -p ${SECRET}`, `docker \\\n  login -p ***`],

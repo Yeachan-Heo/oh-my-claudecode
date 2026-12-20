@@ -476,9 +476,19 @@ function lexShell(text) {
   // ($( ), backticks, a group) is skipped here and scanned from its own region, and a quote of an outer shell is also scanned on its
   // own (flat, as the inner shell's text), so `docker 'login' -p x` and `'docker' login -p x` are the same two words.
   // The matching `)` of a `$(` or `(` at `open` inside a flat context (the lexer opened no region for it), and the matching back quote.
+  const flatLineEnd = (at, end) => {
+    let j = at;
+    while (j < end) {
+      if (text[j] === '\n' || text[j] === '\r') return j;
+      if (text[j] === '\\' && (text[j + 1] === 'n' || text[j + 1] === 'r')) return j;
+      j++;
+    }
+    return end;
+  };
   const flatCloseParen = (open, end) => {
     let depth = 1;
     let j = open + 1;
+    const cases = [];
     while (j < end) {
       const c = text[j];
       if (c === '\\') {
@@ -540,6 +550,68 @@ function lexShell(text) {
         }
         continue;
       }
+      if (c === '<' && text[j + 1] === '<' && text[j + 2] !== '<') {
+        let k = j + 2;
+        if (text[k] === '-') k++;
+        while (k < end && (text[k] === ' ' || text[k] === '\t')) k++;
+        let delim = '';
+        while (k < end) {
+          const d = text[k];
+          if (/\s/.test(d) || /[;&|()<>]/.test(d)) break;
+          if (d === '\\' && (text[k + 1] === 'n' || text[k + 1] === 'r')) break;
+          if (d === '\\' && k + 1 < end) {
+            delim += text[k + 1];
+            k += 2;
+          } else if (d === "'" || d === '"') {
+            const q = d;
+            k++;
+            while (k < end && text[k] !== q) {
+              if (text[k] === '\\' && q === '"') k++;
+              delim += text[k];
+              k++;
+            }
+            if (text[k] === q) k++;
+          } else {
+            delim += d;
+            k++;
+          }
+        }
+        if (delim.length > 0) {
+          let lineEnd = flatLineEnd(k, end);
+          k = lineEnd < end ? lineEnd + (text[lineEnd] === '\\' ? 2 : 1) : end;
+          while (k < end) {
+            lineEnd = flatLineEnd(k, end);
+            const line = text.slice(k, lineEnd).replace(/^\t+/, '');
+            k = lineEnd < end ? lineEnd + (text[lineEnd] === '\\' ? 2 : 1) : end;
+            if (line === delim) break;
+          }
+          j = k;
+          continue;
+        }
+      }
+      if (/[A-Za-z_]/.test(c) && (j === open + 1 || !/[A-Za-z0-9_]/.test(text[j - 1]))) {
+        let k = j + 1;
+        while (k < end && /[A-Za-z0-9_]/.test(text[k])) k++;
+        const token = text.slice(j, k);
+        if (cases.length > 0) {
+          const top = cases[cases.length - 1];
+          if (top === 'start' && token === 'in') cases[cases.length - 1] = 'pattern';
+          else if (token === 'esac' && top !== 'start') cases.pop();
+        }
+        if (token === 'case') cases.push('start');
+        j = k;
+        continue;
+      }
+      if (cases.length > 0 && cases[cases.length - 1] === 'pattern' && c === ')' && depth === 1) {
+        cases[cases.length - 1] = 'body';
+        j++;
+        continue;
+      }
+      if ((c === ';' && (text[j + 1] === ';' || text[j + 1] === '&')) && cases.length > 0 && cases[cases.length - 1] === 'body') {
+        cases[cases.length - 1] = 'pattern';
+        j += 2;
+        continue;
+      }
       if (c === '(' || (c === '$' && text[j + 1] === '(')) {
         depth++;
         j += c === '$' ? 2 : 1;
@@ -553,13 +625,24 @@ function lexShell(text) {
     }
     return end;
   };
-  const flatCloseBacktick = (open, end) => {
+  const flatCloseBacktick = (open, end, escaped) => {
     let j = open + 1;
     while (j < end) {
-      if (text[j] === '\\' && text[j + 1] === '`') return j + 1;
-      if (text[j] === '\\') j += 2;
-      else if (text[j] === '`') return j;
-      else j++;
+      if (escaped) {
+        if (text[j] === '\\' && text[j + 1] === '`') return j + 1;
+        if (text[j] === '\\') j += 2;
+        else if (text[j] === '`') return j;
+        else j++;
+      } else if (text[j] === '\\' && text[j + 1] === '`') {
+        const nested = flatCloseBacktick(j + 1, end, true);
+        j = Math.min(nested + 1, end);
+      } else if (text[j] === '\\') {
+        j += 2;
+      } else if (text[j] === '`') {
+        return j;
+      } else {
+        j++;
+      }
     }
     return end;
   };
@@ -592,7 +675,7 @@ function lexShell(text) {
             i = afterRegion(i, end);
             continue;
           }
-          const closeTick = flatCloseBacktick(i, end);
+          const closeTick = flatCloseBacktick(i, end, false);
           onSub?.(i, i + 1, closeTick, closeTick);
           i = Math.min(closeTick + 1, end);
           continue;
@@ -640,7 +723,7 @@ function lexShell(text) {
             continue;
           }
           if (flat) {
-            const closeTick = flatCloseBacktick(i, end);
+            const closeTick = flatCloseBacktick(i, end, false);
             onSub?.(i, i + 1, closeTick, closeTick);
             i = Math.min(closeTick + 1, end);
             has = true;
@@ -662,7 +745,7 @@ function lexShell(text) {
           continue;
         }
         if (flat && ch === '\\' && i + 1 < end && text[i + 1] === '`') {
-          const closeTick = flatCloseBacktick(i + 1, end);
+          const closeTick = flatCloseBacktick(i + 1, end, true);
           onSub?.(i + 1, i + 2, closeTick, closeTick);
           i = Math.min(closeTick + 1, end);
           has = true;
