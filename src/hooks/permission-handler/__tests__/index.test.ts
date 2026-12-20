@@ -838,25 +838,48 @@ describe('permission-handler', () => {
       });
 
       it('gives no decision once the term has passed', () => {
-        grantHere({ expiresAt: new Date(Date.now() - 1000) });
+        grantHere({ expiresAt: new Date(Date.now() + 60_000) });
+        expect(processPermissionRequest(createInput(COMMAND)).hookSpecificOutput?.decision).toEqual({ behavior: 'allow' });
 
-        expect(processPermissionRequest(createInput(COMMAND)).hookSpecificOutput).toBeUndefined();
+        grantConsent({
+          kind: 'bash',
+          subject: 'git push origin main',
+          granularity: 'project',
+          projectRoot: projectRootOf(testDir),
+          maxUses: 2,
+          expiresAt: new Date(Date.now() - 1000),
+          now: new Date(),
+        });
+        expect(processPermissionRequest(createInput('git push origin main')).hookSpecificOutput).toBeUndefined();
       });
 
       it('matches the whole command text only', () => {
         grantHere({ maxUses: 5 });
+        expect(processPermissionRequest(createInput(COMMAND)).hookSpecificOutput?.decision).toEqual({ behavior: 'allow' });
 
         expect(processPermissionRequest(createInput(`${COMMAND}; rm -rf x`)).hookSpecificOutput).toBeUndefined();
-        expect(usesRecorded()).toBe(0);
+        expect(usesRecorded()).toBe(1);
       });
 
       it('does not apply a project grant in another project', () => {
         fs.mkdirSync(otherDir, { recursive: true });
         grantHere({ maxUses: 5 });
+        expect(processPermissionRequest(createInput(COMMAND)).hookSpecificOutput?.decision).toEqual({ behavior: 'allow' });
 
         const fromOther = { ...createInput(COMMAND), cwd: otherDir };
         expect(processPermissionRequest(fromOther).hookSpecificOutput).toBeUndefined();
-        expect(usesRecorded()).toBe(0);
+        expect(usesRecorded()).toBe(1);
+      });
+
+      it('leaves an Edit without a cwd to the normal flow while the switch is on', () => {
+        const input = { ...createInput(''), tool_name: 'Edit', tool_input: { file_path: 'notes.md' }, cwd: undefined } as unknown as PermissionRequestInput;
+        expect(processPermissionRequest(input)).toEqual({ continue: true });
+      });
+
+      it('leaves an Edit without a cwd to the normal flow while the switch is off', () => {
+        delete process.env.OMC_STANDING_CONSENTS;
+        const input = { ...createInput(''), tool_name: 'Edit', tool_input: { file_path: 'notes.md' }, cwd: undefined } as unknown as PermissionRequestInput;
+        expect(processPermissionRequest(input)).toEqual({ continue: true });
       });
 
       it('applies an edit consent to the exact path of an Edit, Write, MultiEdit or NotebookEdit', () => {
@@ -884,6 +907,25 @@ describe('permission-handler', () => {
         expect(processPermissionRequest(fetch('https://Example.com/docs')).hookSpecificOutput?.decision).toEqual({ behavior: 'allow' });
         expect(processPermissionRequest(fetch('https://evil.example.org/')).hookSpecificOutput).toBeUndefined();
         expect(processPermissionRequest(fetch('not a url')).hookSpecificOutput).toBeUndefined();
+      });
+
+      it('stops an edit consent after its max_uses and outside its project', () => {
+        const file = path.join(testDir, 'src', 'once.md');
+        fs.mkdirSync(otherDir, { recursive: true });
+        grantConsent({ kind: 'edit', subject: file, granularity: 'project', projectRoot: projectRootOf(testDir), maxUses: 1, now: new Date() });
+
+        const edit = (cwd: string) => ({ ...createInput(''), tool_name: 'Edit', tool_input: { file_path: file }, cwd });
+        expect(processPermissionRequest(edit(otherDir))).toEqual({ continue: true });
+        expect(processPermissionRequest(edit(testDir)).hookSpecificOutput?.decision).toEqual({ behavior: 'allow' });
+        expect(processPermissionRequest(edit(testDir))).toEqual({ continue: true });
+      });
+
+      it('stops a WebFetch consent after its max_uses', () => {
+        grantConsent({ kind: 'webfetch', subject: 'example.com', granularity: 'global', projectRoot: projectRootOf(testDir), maxUses: 1, now: new Date() });
+
+        const fetch = { ...createInput(''), tool_name: 'proxy_WebFetch', tool_input: { url: 'https://example.com/a' } };
+        expect(processPermissionRequest(fetch).hookSpecificOutput?.decision).toEqual({ behavior: 'allow' });
+        expect(processPermissionRequest(fetch)).toEqual({ continue: true });
       });
 
       it('gives no decision and does not throw while the consent log is locked', () => {

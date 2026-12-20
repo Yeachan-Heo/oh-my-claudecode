@@ -158,4 +158,36 @@ describe('standing consents log', () => {
     expect(statuses[active.id]).toBe('active');
     expect(statuses[revoked.id]).toBe('revoked');
   });
+
+  it('ends the consent at a revoke stamped before the grant, when the clock stepped back', () => {
+    const grant = grantConsent({ kind: 'bash', subject: COMMAND, granularity: 'global', projectRoot: projectA, maxUses: 5, now: LATER });
+    expect(revokeConsent(grant.id, T0)).toBe(true);
+    expect(consumeConsent({ kind: 'bash', subject: COMMAND, projectRoot: projectA, now: LATER })).toBeNull();
+  });
+
+  it('keeps the use counter growing after a torn last line', () => {
+    grantConsent({ kind: 'bash', subject: COMMAND, granularity: 'global', projectRoot: projectA, maxUses: 1, now: T0 });
+    appendFileSync(consentsLogPath(), '{"type":"use","id":"torn"');
+
+    expect(consumeConsent({ kind: 'bash', subject: COMMAND, projectRoot: projectA, now: T0 })).not.toBeNull();
+    expect(consumeConsent({ kind: 'bash', subject: COMMAND, projectRoot: projectA, now: LATER })).toBeNull();
+  });
+
+  it('ends every grant of a scope at a revoke of one of them, by design', () => {
+    const older = grantConsent({ kind: 'bash', subject: COMMAND, granularity: 'global', projectRoot: projectA, maxUses: 5, now: T0 });
+    grantConsent({ kind: 'bash', subject: COMMAND, granularity: 'global', projectRoot: projectA, maxUses: 5, now: new Date(LATER.getTime() - 1000) });
+
+    expect(revokeConsent(older.id, LATER)).toBe(true);
+    expect(consumeConsent({ kind: 'bash', subject: COMMAND, projectRoot: projectA, now: LATER })).toBeNull();
+  });
+
+  it('lists an older grant of a scope in conflict as superseded, not as conflict', () => {
+    const older = grantConsent({ kind: 'bash', subject: COMMAND, granularity: 'global', projectRoot: projectA, maxUses: 1, now: T0 });
+    const newer = grantConsent({ kind: 'bash', subject: COMMAND, granularity: 'global', projectRoot: projectA, maxUses: 1, now: LATER });
+    appendRaw([JSON.stringify({ type: 'revoke', id: newer.id, ts: LATER.toISOString() })]);
+
+    const statuses = Object.fromEntries(listConsents(LATER).map((entry) => [entry.grant.id, entry.status]));
+    expect(statuses[older.id]).toBe('superseded');
+    expect(statuses[newer.id]).toBe('conflict');
+  });
 });

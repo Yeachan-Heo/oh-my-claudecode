@@ -289,6 +289,27 @@ describe('standing consents: the consent log is out of the model reach', () => {
     }
   });
 
+  it('denies a write to the log before the first grant creates it', () => {
+    rmSync(consentLog());
+    expect(decisionOf(callTool('Write', { file_path: consentLog(), content: '{}' }, { env: ON }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: `printf '{}' >> ${consentLog()}` }, { env: ON }))).toBe('deny');
+  });
+
+  it('denies a Bash or PowerShell command that names the log in another letter case', () => {
+    const upper = consentLog().replace('consents.jsonl', 'Consents.JSONL');
+    expect(decisionOf(callTool('Bash', { command: `printf '{}' >> ${upper}` }, { env: ON }))).toBe('deny');
+    expect(decisionOf(callTool('PowerShell', { command: `Add-Content -Path '${upper}' -Value '{}'` }, { env: ON }))).toBe('deny');
+  });
+
+  it('denies a Monitor command that names the log or runs consent grant', () => {
+    expect(decisionOf(callTool('Monitor', { command: `printf '{}' >> ${consentLog()}` }, { env: ON }))).toBe('deny');
+    expect(decisionOf(callTool('Monitor', { command: 'omc consent grant --bash "git push origin dev"' }, { env: ON }))).toBe('deny');
+  });
+
+  it('denies text that names consent grant inside another command, by design', () => {
+    expect(decisionOf(callTool('Bash', { command: 'git commit -m "fix consent grant prompt"' }, { env: ON }))).toBe('deny');
+  });
+
   it('allows the same calls with the switch off', () => {
     expect(decisionOf(callTool('Write', { file_path: consentLog(), content: '{}' }))).toBe('allow');
     expect(decisionOf(callTool('Bash', { command: 'omc consent grant --bash "ls"' }))).toBe('allow');

@@ -58,9 +58,11 @@ describe('omc consent grant', () => {
     expect(existsSync(consentsLogPath())).toBe(false);
   });
 
-  it('refuses inside a Claude Code session (CLAUDECODE set) and records nothing', async () => {
+  it('refuses inside a Claude Code session (CLAUDECODE set) and records nothing, with the switch on', async () => {
     const previous = process.env.CLAUDECODE;
+    const previousSwitch = process.env.OMC_STANDING_CONSENTS;
     process.env.CLAUDECODE = '1';
+    process.env.OMC_STANDING_CONSENTS = '1';
     try {
       const { io, err } = makeIo();
 
@@ -68,10 +70,33 @@ describe('omc consent grant', () => {
 
       expect(code).toBe(2);
       expect(err.join('\n')).toContain('Claude Code');
+      expect(err.join('\n')).toContain('your own terminal');
       expect(existsSync(consentsLogPath())).toBe(false);
     } finally {
       if (previous === undefined) delete process.env.CLAUDECODE;
       else process.env.CLAUDECODE = previous;
+      if (previousSwitch === undefined) delete process.env.OMC_STANDING_CONSENTS;
+      else process.env.OMC_STANDING_CONSENTS = previousSwitch;
+    }
+  });
+
+  it('records a grant inside a Claude Code session while the switch is off, as before', async () => {
+    const previous = process.env.CLAUDECODE;
+    const previousSwitch = process.env.OMC_STANDING_CONSENTS;
+    process.env.CLAUDECODE = '1';
+    delete process.env.OMC_STANDING_CONSENTS;
+    try {
+      const { io } = makeIo();
+
+      const code = await consentGrantCommand({ bash: COMMAND }, io);
+
+      expect(code).toBe(0);
+      expect(existsSync(consentsLogPath())).toBe(true);
+    } finally {
+      if (previous === undefined) delete process.env.CLAUDECODE;
+      else process.env.CLAUDECODE = previous;
+      if (previousSwitch === undefined) delete process.env.OMC_STANDING_CONSENTS;
+      else process.env.OMC_STANDING_CONSENTS = previousSwitch;
     }
   });
 

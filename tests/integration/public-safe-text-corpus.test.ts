@@ -137,6 +137,14 @@ describe('public-safe text corpus', () => {
       expect(classifyPrivateText(shape.value, ALL_CATEGORIES).length > 0, shape.id).toBe(shape.classify_path);
     }
   });
+
+  it('finds under the boundary categories every local path shape the corpus marks for the publication tier', () => {
+    const marked = corpus.local_path_shapes.filter((shape) => shape.publication_tier_path);
+    expect(marked.length).toBeGreaterThan(0);
+    for (const shape of marked) {
+      expect(classifyPrivateText(shape.value, PUBLIC_BOUNDARY_CATEGORIES).length, shape.id).toBeGreaterThan(0);
+    }
+  });
 });
 
 describe('classifyPrivateText', () => {
