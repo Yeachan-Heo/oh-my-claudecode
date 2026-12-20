@@ -74,3 +74,7 @@ export function parseChannelSourceList(value: string | undefined): string[] {
     .map((name) => name.trim())
     .filter((name) => name.length > 0);
 }
+
+export function channelSourceNames(value: string | undefined): string[] {
+  return parseChannelSourceList(value);
+}

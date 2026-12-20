@@ -4,7 +4,7 @@ import { getGitTopLevel, getOmcRoot } from '../lib/worktree-paths.js';
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
 import { parseAllowedSenders } from './channel-gate.js';
 import { type ChannelRuntime, planChannelSources, sourceInstructions, startChannelSources } from './channel-runtime.js';
-import { parseChannelSourceList, registerChannelSource } from './channel-sources.js';
+import { channelSourceNames, registerChannelSource } from './channel-sources.js';
 import { createChannelServer, pollChannelInbox, runChannelServer } from './channel-server.js';
 
 hardenWindowsExeSearch();
@@ -13,7 +13,7 @@ hardenWindowsExeSearch();
 registerChannelSource('inbox', (ctx) => pollChannelInbox(ctx.server, channelInboxDir(ctx.omcRoot), ctx.signal));
 
 async function main(): Promise<void> {
-  const plan = planChannelSources(parseChannelSourceList(process.env.OMC_CHANNEL_SOURCES), {
+  const plan = planChannelSources(channelSourceNames(process.env.OMC_CHANNEL_SOURCES), {
     omcRoot: getOmcRoot(getGitTopLevel() ?? process.cwd()),
   });
   for (const name of plan.unknown) {

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createChannelServer } from '../channel-server.js';
 import { planChannelSources, startChannelSources } from '../channel-runtime.js';
-import { getChannelSource, parseChannelSourceList, registerChannelSource } from '../channel-sources.js';
+import { channelSourceNames, getChannelSource, parseChannelSourceList, registerChannelSource } from '../channel-sources.js';
 
 const owner = { pid: 1001, now: () => 0, isAlive: () => true };
 
@@ -31,6 +31,12 @@ describe('channel source registry', () => {
     expect(parseChannelSourceList(' inbox, fake ,,')).toEqual(['inbox', 'fake']);
     expect(parseChannelSourceList(undefined)).toEqual([]);
     expect(parseChannelSourceList('')).toEqual([]);
+  });
+
+  it('starts the inbox when OMC_CHANNEL_SOURCES is unset, and no source when it is empty', () => {
+    expect(channelSourceNames(undefined)).toEqual(['inbox']);
+    expect(channelSourceNames('')).toEqual([]);
+    expect(channelSourceNames(' fake, inbox ')).toEqual(['fake', 'inbox']);
   });
 });
 
