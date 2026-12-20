@@ -106,6 +106,16 @@ describe('hook-probe: exit codes map to a class', () => {
     expect(report.warnings.join('\n')).not.toMatch(/hookSpecificOutput field decision/);
   });
 
+  it.each(['watchPaths', 'sessionTitle', 'retry', 'initialUserMessage', 'updatedMCPToolOutput'])(
+    'recognizes the host hookSpecificOutput field %s and does not warn about it',
+    (field) => {
+      const cmd = hook('field.mjs', `process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', ${field}: 'x' } })); process.exitCode = 0;\n`);
+      const report = probe(['--event', 'SessionStart', '--', ...cmd]);
+      expect(report.recognizedFields).toContain(field);
+      expect(report.warnings.join('\n')).not.toMatch(new RegExp(`hookSpecificOutput field ${field}`));
+    },
+  );
+
   it('does not claim the host ignores a field the probe merely does not know', () => {
     const cmd = hook('unknown-field.mjs', "process.stdout.write(JSON.stringify({ bogusField: 1 })); process.exitCode = 0;\n");
     const report = probe([...PRE_TOOL_BASH, '--', ...cmd]);
