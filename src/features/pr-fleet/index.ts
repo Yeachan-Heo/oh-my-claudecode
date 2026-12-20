@@ -12,10 +12,12 @@
  * counts that decide escalation).
  */
 
+import { createHash } from 'crypto';
 import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { join } from 'path';
+import { z } from 'zod';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
-import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync, withFileLockSync } from '../../lib/file-lock.js';
 import { type GhRunner } from '../../factory/map-ingest.js';
 
 export const FLEET_TAKEOVER_LABEL = 'omc:takeover';
@@ -79,14 +81,34 @@ export interface FleetEntry {
   takeover: boolean;
   /** When the takeover began or was last re-armed; comments older than this do not count. */
   armedAt: string;
-  /** When the PR was escalated to a human (claimed in the registry before the gh calls); null while babysit still works on it. */
+  /** When the PR was escalated to a human; null while babysit still works on it. */
   needsHumanAt: string | null;
+  /** When an escalation became due; stays set until its label and comment effects complete. */
+  escalationPendingAt: string | null;
 }
 
 export interface FleetState {
   version: 1;
   prs: Record<string, FleetEntry>;
 }
+
+const FleetVerdictSchema = z.enum(FLEET_VERDICTS);
+const FleetEntrySchema: z.ZodType<FleetEntry> = z.object({
+  repo: z.string().min(1),
+  pr: z.number().int().positive(),
+  rounds: z.number().int().nonnegative(),
+  lastRound: z.number().int().nonnegative(),
+  lastVerdict: FleetVerdictSchema,
+  consecutiveFailures: z.number().int().nonnegative(),
+  takeover: z.boolean(),
+  armedAt: z.string().datetime(),
+  needsHumanAt: z.string().datetime().nullable(),
+  escalationPendingAt: z.string().datetime().nullable(),
+});
+const FleetStateSchema: z.ZodType<FleetState> = z.object({
+  version: z.literal(1),
+  prs: z.record(FleetEntrySchema),
+});
 
 export function prKey(repo: string, pr: number): string {
   return `${repo}#${pr}`;
@@ -100,18 +122,7 @@ export function readFleetState(stateDir: string): FleetState {
   const path = statePath(stateDir);
   if (!existsSync(path)) return { version: 1, prs: {} };
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as FleetState;
-    if (
-      parsed === null ||
-      typeof parsed !== 'object' ||
-      parsed.version !== 1 ||
-      typeof parsed.prs !== 'object' ||
-      parsed.prs === null ||
-      Array.isArray(parsed.prs)
-    ) {
-      throw new Error('unexpected shape');
-    }
-    return parsed;
+    return FleetStateSchema.parse(JSON.parse(readFileSync(path, 'utf8')));
   } catch (error) {
     throw new FleetError(`cannot read ${path} (fix or remove it; a reset would lose the round counts): ${(error as Error).message}`);
   }
@@ -137,6 +148,12 @@ function updateFleetState<T>(ctx: FleetContext, update: (state: FleetState) => T
 
 function iso(ms: number): string {
   return new Date(ms).toISOString();
+}
+
+/** Per-PR lock that serializes escalation and rearm GitHub effects across processes. */
+function effectsLockPath(stateDir: string, key: string): string {
+  const digest = createHash('sha256').update(key).digest('hex').slice(0, 24);
+  return join(stateDir, 'pr-fleet-locks', `${digest}.lock`);
 }
 
 /** Run one gh call; a non-zero status is an error carrying gh's own diagnostics. */
@@ -199,6 +216,31 @@ function escalate(ctx: FleetContext, entry: FleetEntry): void {
   }
 }
 
+/**
+ * Applies a pending escalation while holding the per-PR effects lock. A dead owner's lock is reaped immediately
+ * (`staleLockMs: 0`), so a later process resumes the pending escalation after a crash. When another live process
+ * holds the lock, this process leaves the pending work to it and returns null.
+ */
+function escalateIfPending(ctx: FleetContext, key: string): FleetEntry | null {
+  const handle = acquireFileLockSync(effectsLockPath(ctx.stateDir, key), { staleLockMs: 0 });
+  if (!handle) return null;
+  try {
+    const current = readFleetState(ctx.stateDir).prs[key];
+    if (!current || current.needsHumanAt !== null || current.escalationPendingAt === null) return null;
+    escalate(ctx, current);
+    const completedAt = iso(ctx.now);
+    return updateFleetState(ctx, (state) => {
+      const live = state.prs[key];
+      if (!live || live.needsHumanAt !== null || live.escalationPendingAt === null) return live ?? current;
+      const completed: FleetEntry = { ...live, needsHumanAt: completedAt, escalationPendingAt: null };
+      state.prs[key] = completed;
+      return completed;
+    });
+  } finally {
+    releaseFileLockSync(handle);
+  }
+}
+
 export interface RoundInput {
   repo: string;
   pr: number;
@@ -210,9 +252,11 @@ export interface RoundInput {
  * Records one babysit round. The first record takes the PR over (`omc:takeover`).
  * Escalation happens once per PR: after `maxRounds` records, or after three
  * failed rounds in a row, babysit's stop gets `omc:needs-human` and one comment.
- * The round and escalation claim are persisted before the GitHub calls, so a
- * failed label edit is retried by the next record instead of losing the count,
- * and concurrent records cannot post a second marker comment.
+ * The round and the pending escalation marker are persisted before the GitHub
+ * calls and are independent of later verdicts, so a failed or interrupted
+ * escalation retries on the next record instead of losing the notification.
+ * A per-PR effects lock keeps concurrent records and rearm from duplicating or
+ * invalidating the GitHub effects.
  */
 export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEntry {
   assertFleetEnabled(ctx);
@@ -232,6 +276,7 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
       takeover: true,
       armedAt: iso(ctx.now),
       needsHumanAt: null,
+      escalationPendingAt: null,
     };
     const next: FleetEntry = {
       ...previous,
@@ -241,29 +286,15 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
       consecutiveFailures: FAILURE_VERDICTS.has(input.verdict) ? previous.consecutiveFailures + 1 : 0,
     };
     const stopped = next.rounds >= ctx.settings.maxRounds || next.consecutiveFailures >= CONSECUTIVE_FAILURE_LIMIT;
-    // Claim the escalation under the registry lock so a second process cannot also comment.
-    const claimed = next.needsHumanAt === null && stopped;
-    if (claimed) next.needsHumanAt = iso(ctx.now);
+    if (next.needsHumanAt === null && stopped && next.escalationPendingAt === null) {
+      next.escalationPendingAt = iso(ctx.now);
+    }
     state.prs[key] = next;
-    return { entry: next, claimed };
+    return { entry: next, pending: next.needsHumanAt === null && next.escalationPendingAt !== null };
   });
 
-  if (recorded.claimed) {
-    try {
-      escalate(ctx, recorded.entry);
-    } catch (error) {
-      // Release the claim (without discarding rounds recorded meanwhile) so the next record retries.
-      const claimedAt = recorded.entry.needsHumanAt;
-      updateFleetState(ctx, (state) => {
-        const current = state.prs[key];
-        if (current && current.needsHumanAt === claimedAt) {
-          state.prs[key] = { ...current, needsHumanAt: null };
-        }
-      });
-      throw error;
-    }
-  }
-  return recorded.entry;
+  if (!recorded.pending) return recorded.entry;
+  return escalateIfPending(ctx, key) ?? recorded.entry;
 }
 
 /**
@@ -275,25 +306,32 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
 export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): FleetEntry {
   assertFleetEnabled(ctx);
   const key = prKey(repo, pr);
-  const entry = readFleetState(ctx.stateDir).prs[key];
-  if (!entry) throw new FleetError(`no fleet record for ${key}`);
+  return withFileLockSync(
+    effectsLockPath(ctx.stateDir, key),
+    () => {
+      const entry = readFleetState(ctx.stateDir).prs[key];
+      if (!entry) throw new FleetError(`no fleet record for ${key}`);
 
-  const removed = ctx.gh(['pr', 'edit', String(pr), '--repo', repo, '--remove-label', FLEET_NEEDS_HUMAN_LABEL]);
-  if (removed.status !== 0 && !/404|not found/i.test(removed.stderr)) {
-    throw new FleetError(`gh pr edit failed:\n${removed.stderr.trim().slice(0, 400)}`);
-  }
-  editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
+      const removed = ctx.gh(['pr', 'edit', String(pr), '--repo', repo, '--remove-label', FLEET_NEEDS_HUMAN_LABEL]);
+      if (removed.status !== 0 && !/404|not found/i.test(removed.stderr)) {
+        throw new FleetError(`gh pr edit failed:\n${removed.stderr.trim().slice(0, 400)}`);
+      }
+      editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
 
-  return updateFleetState(ctx, (state) => {
-    const rearmed: FleetEntry = {
-      ...(state.prs[key] ?? entry),
-      rounds: 0,
-      consecutiveFailures: 0,
-      takeover: true,
-      armedAt: iso(ctx.now),
-      needsHumanAt: null,
-    };
-    state.prs[key] = rearmed;
-    return rearmed;
-  });
+      return updateFleetState(ctx, (state) => {
+        const rearmed: FleetEntry = {
+          ...(state.prs[key] ?? entry),
+          rounds: 0,
+          consecutiveFailures: 0,
+          takeover: true,
+          armedAt: iso(ctx.now),
+          needsHumanAt: null,
+          escalationPendingAt: null,
+        };
+        state.prs[key] = rearmed;
+        return rearmed;
+      });
+    },
+    { timeoutMs: ctx.stateLockTimeoutMs ?? STATE_LOCK_TIMEOUT_MS, staleLockMs: 0 },
+  );
 }

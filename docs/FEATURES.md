@@ -552,7 +552,7 @@ Registry of the PRs that babysit keeps moving, and escalation to a human when ba
 
 ### State
 
-The registry lives at `pr-fleet.json` in the OMC state directory passed as `FleetContext.stateDir` (normally `.omc/state/pr-fleet.json`) as `{ version: 1, prs: Record<string, FleetEntry> }`, keyed by `repo#pr` (`prKey`). Reads, changes and writes are serialized under a file lock and written atomically, so a concurrent `omc fleet` process does not lose entries. A corrupt, non-object or array-shaped registry throws `FleetError` rather than resetting the round counts.
+The registry lives at `pr-fleet.json` in the OMC state directory passed as `FleetContext.stateDir` (normally `.omc/state/pr-fleet.json`) as `{ version: 1, prs: Record<string, FleetEntry> }`, keyed by `repo#pr` (`prKey`). The loader validates the registry and every entry with Zod; a corrupt, non-object, array-shaped or incomplete registry throws `FleetError` rather than resetting or rewriting the round counts. Reads, changes and writes are serialized under a file lock and written atomically, so a concurrent `omc fleet` process does not lose entries.
 
 ### API
 
@@ -576,13 +576,14 @@ const rearmed = rearmFleetPr(ctx, 'owner/repo', 12);
 ```
 
 - `FleetVerdict` is one of `progress`, `waiting`, `ready`, `blocked`, `failed`; `blocked` and `failed` count toward the failure streak.
-- `FleetEntry` records `rounds`, `lastRound`, `lastVerdict`, `consecutiveFailures`, `takeover`, `armedAt` and `needsHumanAt`.
+- `FleetEntry` records `rounds`, `lastRound`, `lastVerdict`, `consecutiveFailures`, `takeover`, `armedAt`, `needsHumanAt` and `escalationPendingAt`.
 - `recordFleetRound(ctx, input)` takes the PR over on the first record (creates `omc:takeover` and `omc:needs-human` labels as needed, then adds `omc:takeover`), persists the round, and escalates once thresholds are met.
-- `rearmFleetPr(ctx, repo, pr)` clears an escalation after a person has looked at the PR: removes `omc:needs-human` (a 404 is tolerated), restores `omc:takeover`, resets `rounds` and `consecutiveFailures` to 0, and sets `armedAt` to the current time.
+- `rearmFleetPr(ctx, repo, pr)` clears an escalation after a person has looked at the PR: removes `omc:needs-human` (a 404 is tolerated), restores `omc:takeover`, resets `rounds` and `consecutiveFailures` to 0, clears `needsHumanAt`/`escalationPendingAt`, and sets `armedAt` to the current time.
 
 ### Escalation rules
 
 - Thresholds: after `OMC_FLEET_MAX_ROUNDS` records (default 8), or 3 consecutive `blocked`/`failed` rounds in a row; a non-failure verdict resets the streak.
 - Escalation adds `omc:needs-human` and posts one comment carrying `<!-- omc-fleet needs-human -->`, only when no marker comment exists since `armedAt`.
-- The round and an escalation claim (`needsHumanAt`) are persisted under the registry lock before the `gh` calls, so concurrent processes cannot both post the marker comment. If a `gh` call fails, the claim is released without discarding rounds recorded meanwhile, so the next record retries the escalation.
+- The round and a pending escalation marker (`escalationPendingAt`) are persisted under the registry lock before the `gh` calls and stay set independently of later verdicts, so a failed or interrupted escalation retries on the next record even if the failure streak resets. `needsHumanAt` is set only once the label and comment effects complete.
+- A per-PR effects lock serializes escalation and rearm GitHub calls across processes; concurrent records leave pending work to the lock holder, and a lock left by a dead owner is reaped immediately so the next process resumes the pending escalation. `rearmFleetPr` waits for the same lock so an in-flight escalation cannot re-apply `omc:needs-human` after a rearm.
 - After a rearm, marker comments written before the new `armedAt` no longer count, so the next escalation posts a fresh comment.

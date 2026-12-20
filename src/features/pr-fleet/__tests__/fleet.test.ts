@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createHash } from 'crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -66,6 +67,11 @@ function fakeGh(clock: () => number = Date.now): { runner: GhRunner; calls: stri
 }
 
 const SETTINGS = { maxRounds: 8 };
+
+function effectsLockPath(stateDir: string, key: string): string {
+  const digest = createHash('sha256').update(key).digest('hex').slice(0, 24);
+  return join(stateDir, 'pr-fleet-locks', `${digest}.lock`);
+}
 
 describe('PR fleet record', () => {
   let root: string;
@@ -209,7 +215,20 @@ describe('PR fleet record', () => {
     expect(readFileSync(path, 'utf8')).toBe(raw);
   });
 
-  it('claims an escalation in the registry so a concurrent record cannot comment twice', () => {
+  it('refuses a registry entry that is missing required fields', () => {
+    const fake = fakeGh();
+    mkdirSync(stateDir, { recursive: true });
+    const path = join(stateDir, 'pr-fleet.json');
+    const raw = JSON.stringify({ version: 1, prs: { 'o/r#12': { repo: 'o/r', pr: 12 } } });
+    writeFileSync(path, raw);
+
+    expect(() => readFleetState(stateDir)).toThrow(FleetError);
+    expect(() => record(fake.runner, 1, 'progress')).toThrow(/cannot read/);
+    expect(fake.calls).toEqual([]);
+    expect(readFileSync(path, 'utf8')).toBe(raw);
+  });
+
+  it('marks escalation pending before its gh calls so a concurrent record cannot comment twice', () => {
     const fake = fakeGh();
     for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
     let nestedState: FleetState | undefined;
@@ -217,7 +236,7 @@ describe('PR fleet record', () => {
     const gh: GhRunner = (args) => {
       if (!nested && args[0] === 'pr' && args[1] === 'edit' && args.includes(FLEET_NEEDS_HUMAN_LABEL)) {
         nested = true;
-        // Another process records while this escalation's gh calls run; the claim is already stored.
+        // Another process records while this escalation's gh calls run; pending work is already stored.
         record(fake.runner, 9, 'progress');
         nestedState = readFleetState(stateDir);
       }
@@ -225,10 +244,67 @@ describe('PR fleet record', () => {
     };
 
     record(gh, 8, 'progress');
-    expect(nestedState?.prs['o/r#12'].needsHumanAt).not.toBeNull();
+    expect(nestedState?.prs['o/r#12']).toMatchObject({ escalationPendingAt: expect.any(String), needsHumanAt: null });
     expect(fake.calls.filter((c) => c[0] === 'pr' && c[1] === 'edit' && c.includes(FLEET_NEEDS_HUMAN_LABEL))).toHaveLength(1);
     expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 9, needsHumanAt: expect.any(String) });
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+      rounds: 9,
+      needsHumanAt: expect.any(String),
+      escalationPendingAt: null,
+    });
+  });
+
+  it('resumes a pending escalation after the previous owner died holding the effects lock', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
+    const lockPath = effectsLockPath(stateDir, 'o/r#12');
+    mkdirSync(join(stateDir, 'pr-fleet-locks'), { recursive: true });
+    writeFileSync(lockPath, JSON.stringify({ pid: 2147483647, timestamp: 0 }));
+    const state = registry();
+    state.prs['o/r#12'] = {
+      ...state.prs['o/r#12'],
+      rounds: 8,
+      escalationPendingAt: new Date().toISOString(),
+    };
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
+
+    record(fake.runner, 9, 'waiting');
+    expect(existsSync(lockPath)).toBe(false);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+      rounds: 9,
+      needsHumanAt: expect.any(String),
+      escalationPendingAt: null,
+    });
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
+  });
+
+  it('keeps a pending failure-streak escalation when a later round resets the streak', () => {
+    const fake = fakeGh();
+    const failComment: GhRunner = (args) =>
+      args[0] === 'pr' && args[1] === 'comment'
+        ? { status: 1, stdout: '', stderr: 'forbidden' }
+        : fake.runner(args);
+    record(fake.runner, 1, 'failed');
+    record(fake.runner, 2, 'failed');
+    expect(() => record(failComment, 3, 'failed')).toThrow(/forbidden/);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+      rounds: 3,
+      consecutiveFailures: 3,
+      needsHumanAt: null,
+      escalationPendingAt: expect.any(String),
+    });
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(0);
+
+    record(fake.runner, 4, 'waiting');
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+      rounds: 4,
+      consecutiveFailures: 0,
+      needsHumanAt: expect.any(String),
+      escalationPendingAt: null,
+    });
+    expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
   });
 
   it('surfaces a failed gh call and keeps the round recorded before an escalation error', () => {
@@ -239,10 +315,17 @@ describe('PR fleet record', () => {
         ? { status: 1, stdout: '', stderr: 'forbidden' }
         : fake.runner(args);
     expect(() => record(failing, 8, 'progress')).toThrow(/forbidden/);
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 8, needsHumanAt: null });
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+      rounds: 8,
+      needsHumanAt: null,
+      escalationPendingAt: expect.any(String),
+    });
 
     record(fake.runner, 9, 'progress');
-    expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+      needsHumanAt: expect.any(String),
+      escalationPendingAt: null,
+    });
   });
 });
 
@@ -309,6 +392,35 @@ describe('PR fleet rearm', () => {
   it('refuses a PR with no fleet record', () => {
     expect(() => rearmFleetPr(ctxWith(fakeGh().runner), 'o/r', 99)).toThrow(/no fleet record for o\/r#99/);
   });
+
+  it('serializes rearm against an in-flight escalation for the same PR', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 7; round++) recordFleetRound(ctxWith(fake.runner), { repo: 'o/r', pr: 12, round, verdict: 'progress' });
+    // Another process holds the per-PR effects lock while it escalates this PR.
+    const held = acquireFileLockSync(effectsLockPath(stateDir, 'o/r#12'), { staleLockMs: 0 });
+    expect(held).not.toBeNull();
+    try {
+      recordFleetRound(ctxWith(fake.runner), { repo: 'o/r', pr: 12, round: 8, verdict: 'progress' });
+      expect(fake.calls.filter((c) => c[0] === 'pr' && c[1] === 'edit' && c.includes(FLEET_NEEDS_HUMAN_LABEL))).toHaveLength(0);
+      expect(() => rearmFleetPr(
+        { ...ctxWith(fake.runner), stateLockTimeoutMs: 50 },
+        'o/r',
+        12,
+      )).toThrow(/Failed to acquire file lock/);
+      expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
+    } finally {
+      releaseFileLockSync(held!);
+    }
+
+    recordFleetRound(ctxWith(fake.runner), { repo: 'o/r', pr: 12, round: 9, verdict: 'waiting' });
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+      rounds: 9,
+      needsHumanAt: expect.any(String),
+      escalationPendingAt: null,
+    });
+  });
 });
 
 describe('PR fleet registry under concurrent writers', () => {
@@ -331,7 +443,7 @@ describe('PR fleet registry under concurrent writers', () => {
     const state: FleetState = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) as FleetState : { version: 1, prs: {} };
     state.prs['o/r#9'] = {
       repo: 'o/r', pr: 9, rounds: 1, lastRound: 1, lastVerdict: 'progress', consecutiveFailures: 0,
-      takeover: true, armedAt: new Date(NOW).toISOString(), needsHumanAt: null,
+      takeover: true, armedAt: new Date(NOW).toISOString(), needsHumanAt: null, escalationPendingAt: null,
     };
     mkdirSync(stateDir, { recursive: true });
     writeFileSync(path, JSON.stringify(state));
