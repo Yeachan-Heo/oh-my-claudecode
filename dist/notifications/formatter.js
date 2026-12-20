@@ -393,6 +393,25 @@ export function formatAskUserQuestion(payload) {
     return lines.join("\n");
 }
 /**
+ * Wraps arbitrary text in a code block. Plain text such as script output or a
+ * human question is not Markdown: a single `_` or `*` makes Telegram's Markdown
+ * mode reject the whole message; a run of three backticks inside the text would
+ * close the block, so it is neutralised.
+ */
+export function fenceText(text) {
+    return ["```", text.replace(/`{3,}/g, (run) => "'".repeat(run.length)), "```"].join("\n");
+}
+/**
+ * Format the output of a scheduled cron script.
+ * The job name is the session id without its `cron:` prefix. The output, which
+ * also carries a failure alert, is fenced as code.
+ */
+export function formatCronOutput(payload) {
+    const job = payload.sessionId.replace(/^cron:/, "");
+    const lines = [`**cron ${job}**`, "", fenceText(payload.cronOutput ?? ""), "", buildFooter(payload, true)];
+    return lines.join("\n");
+}
+/**
  * Format notification message based on event type.
  * Returns a markdown-formatted string suitable for Discord/Telegram.
  */
@@ -410,6 +429,8 @@ export function formatNotification(payload) {
             return formatApprovalRequest(payload);
         case "agent-call":
             return formatAgentCall(payload);
+        case "cron-output":
+            return formatCronOutput(payload);
         default:
             return payload.message || `Event: ${payload.event}`;
     }

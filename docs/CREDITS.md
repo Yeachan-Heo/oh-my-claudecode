@@ -21,6 +21,7 @@ are summarized once per upstream source here rather than file-by-file.
 
 | OMC surface | Kind | Source | Notes |
 | ----------- | ---- | ------ | ----- |
+| `agent-quality` skill | text | [hermes-agent](https://github.com/NousResearch/hermes-agent) (Nous Research, MIT) | troubleshooting checklist from `apps/docs/content/en/guides/troubleshooting-agent-quality.md`, rewritten for Claude Code and OMC commands |
 | `pr` summary visuals | idea | [show-me](https://github.com/humanlayer/skills/blob/main/plugins/show-me/skills/show-me/SKILL.md) (Dex Horthy, Humanlayer) | smallest visual that proves the change |
 | `pr` merge-danger framing | idea | [mattpocock/skills](https://github.com/mattpocock/skills) | |
 | `arena` skill | idea | pstack arena | N-candidate bakeoff re-expressed on OMC's Task fan-out and `omc team` worktree isolation |

@@ -30,6 +30,8 @@ export declare const TOOL_CATEGORIES: {
     readonly RESEARCH: "research";
     readonly SSH: "ssh";
     readonly IMAGE: "image";
+    readonly AGENT: "agent";
+    readonly ACP: "acp";
     readonly BINARY: "binary";
     readonly ARTIFACT: "artifact";
 };

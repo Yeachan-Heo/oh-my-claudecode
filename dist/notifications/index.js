@@ -86,6 +86,7 @@ export async function notify(event, data) {
             replyTarget: data.replyTarget ?? process.env.OPENCLAW_REPLY_TARGET ?? undefined,
             replyThread: data.replyThread ?? process.env.OPENCLAW_REPLY_THREAD ?? undefined,
             approval: data.approval,
+            cronOutput: data.cronOutput,
         };
         // Capture tmux tail for events that benefit from it
         if (shouldIncludeTmuxTail(verbosity) &&
@@ -150,8 +151,10 @@ export async function notify(event, data) {
         }
         // Dispatch to all enabled platforms
         const result = await dispatchNotifications(config, event, payload, platformMessages);
-        // NEW: Register message IDs for reply correlation
+        // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers
+        // a pane: a chat reply to it would otherwise be typed into that shell.
         if (result.anySuccess &&
+            payload.event !== "cron-output" &&
             (payload.tmuxPaneId || payload.event === "approval-request")) {
             try {
                 const { registerMessage } = await import("./session-registry.js");
