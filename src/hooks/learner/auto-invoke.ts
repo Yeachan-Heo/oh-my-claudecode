@@ -309,6 +309,9 @@ export function getAggregatedStats(): {
       try {
         const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
         if (!Array.isArray(data?.invocations)) continue;
+        const malformed = data.invocations.some((inv: unknown) =>
+          typeof inv !== 'object' || inv === null || typeof (inv as InvocationRecord).skillId !== 'string');
+        if (malformed) throw new Error('malformed invocation record');
         invocations = data.invocations;
       } catch (error) {
         console.error('[auto-invoke] Skipping unreadable invocation history:', error);
