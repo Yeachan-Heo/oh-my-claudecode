@@ -108,7 +108,7 @@ describe('1Password items in the secrets store', () => {
     const result = rewriteSecretCommand("echo '{{omc-secret:DEPLOY}}'", { dir, now: T0 });
     expect(result?.command).toBeUndefined();
     expect(result?.deny).toMatch(/single quotes/);
-    expect(auditRowsRaw()).toEqual([]);
+    expect(readAudit(dir)).toEqual([]);
   });
 
   it('a nonce of an approve item is not redeemed after its grant has run out, nor of a deny item', () => {

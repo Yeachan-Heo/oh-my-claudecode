@@ -34,8 +34,8 @@ function opSandbox(tokenMode = 0o600, delayMs = 0): OpSandbox {
     [
       `#!${process.execPath}`,
       'const fs = require("node:fs");',
-      'if (process.argv[2] !== "read" || process.argv[3] !== "op://V/I/f") process.exit(2);',
       `fs.appendFileSync(${JSON.stringify(counter)}, "run\\n");`,
+      'if (process.argv[2] !== "read" || process.argv[3] !== "op://V/I/f") process.exit(2);',
       `fs.writeFileSync(${JSON.stringify(envDump)}, JSON.stringify(process.env));`,
       `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${delayMs});`,
       'process.stdout.write("123:ABC\\n");',
@@ -148,7 +148,7 @@ describe("notification secrets from 1Password (secrets.op)", () => {
   it("checks secrets.op only while OMC_SECRETS_OP is on, so an op entry does not block the command helper", async () => {
     vi.stubEnv("OMC_SECRETS_OP", "0");
     const sb = opSandbox();
-    writeConfig(sb, { command: [process.execPath, "-e", ""], op: { PATH: "op://V/I/f" } });
+    writeConfig(sb, { command: [process.execPath, "-e", "0"], op: { PATH: "op://V/I/f" } });
     enter(sb);
     const { loadSecretsHelper } = await loadModules();
     expect(loadSecretsHelper().status).not.toBe("config-error");
