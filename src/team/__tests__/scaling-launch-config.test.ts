@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chmod, mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'fs/promises';
-import { existsSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'fs/promises';
+import { chmodSync, existsSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'path';
 import { tmpdir } from 'os';
 import type { CliAgentType } from '../model-contract.js';
@@ -628,28 +628,12 @@ describe('scaleUp launch config', () => {
       await chmod(binaryPath, 0o755);
       await chmod(binDir, 0o755);
       modelContractMocks.resolveValidatedBinaryPath.mockReturnValueOnce(binaryPath);
-      modelContractMocks.buildWorkerArgv.mockReturnValue([binaryPath]);
-      tmuxSessionMocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (
-        splitTarget: string,
-        direction: 'right' | 'down',
-        _cwd: string,
-        provider: 'tmux' | 'cmux',
-        identity?: TmuxServerIdentity,
-      ) => {
-        // The binary is swapped after preflight and before the worker pane is spawned.
-        await writeFile(`${binaryPath}.new`, '#!/bin/sh\nexit 1\n');
-        await chmod(`${binaryPath}.new`, 0o755);
-        await rename(`${binaryPath}.new`, binaryPath);
-        return {
-          commandSucceeded: true as const,
-          provider,
-          splitTarget,
-          direction,
-          rawOutput: '%12\n',
-          stderr: '',
-          paneId: '%12',
-          tmuxServerIdentity: identity ?? tmuxSessionMocks.tmuxServerIdentity,
-        };
+      // The binary is swapped after preflight and before the recheck that precedes the pane split.
+      modelContractMocks.buildWorkerArgv.mockImplementationOnce(() => {
+        writeFileSync(`${binaryPath}.new`, '#!/bin/sh\nexit 1\n');
+        chmodSync(`${binaryPath}.new`, 0o755);
+        renameSync(`${binaryPath}.new`, binaryPath);
+        return [binaryPath];
       });
 
       const result = await scaleUp('demo-team', 1, 'codex', [{ subject: 'demo', description: 'demo task' }], cwd,
@@ -659,6 +643,7 @@ describe('scaleUp launch config', () => {
         ok: false,
         error: expect.stringContaining('worker_binary_attestation_failed:codex:binary_replaced'),
       }));
+      expect(tmuxSessionMocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
       expect(tmuxSessionMocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllEnvs();

@@ -1354,6 +1354,15 @@ export async function scaleUpOwned(
               `Invalid worker launch descriptor for ${workerName}: ${error instanceof Error ? error.message : String(error)}`,
             );
           }
+          // Re-attest before the split allocates a pane, as startup does: a refusal then leaves no pane whose
+          // termination a failed scale-up would have to track without a launch receipt.
+          try {
+            assertWorkerBinaryAttested(workerAgentType, launchDescriptor.binary_attestation);
+          } catch (error) {
+            return await rollbackScaleUp(
+              `Failed worker binary re-attestation for ${workerName}: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
           const workerTaskRoles = tasks
             .filter((t) => t.owner === workerName)
             .map((t) => t.role)
@@ -1513,7 +1522,6 @@ export async function scaleUpOwned(
           paneOwnerships.set(paneId, ownershipResult.ownership);
           let startupContext: StartupPaneContext;
           try {
-            assertWorkerBinaryAttested(workerAgentType, launchDescriptor.binary_attestation);
             startupContext = await spawnOwnedWorkerInPane(
               config.tmux_session,
               ownershipResult.ownership,

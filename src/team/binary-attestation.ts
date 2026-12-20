@@ -100,6 +100,11 @@ function resolveAttestedPath(launchPath: string): {
     chain.push({ path, dev: stat.dev.toString(), ino: stat.ino.toString() });
   };
   const uid = process.getuid?.();
+  // The root is the first directory of every absolute path: check and record it like the ones the walk reaches.
+  const root = lstatSync(sep, { bigint: true });
+  assertTrustedOwner(root.uid);
+  if (isWritableAncestor(root, uid)) refuse('ancestor_writable');
+  record(sep, root);
   const absolute = isAbsolute(launchPath) ? launchPath : resolve(launchPath);
   const queue = absolute.split(sep).filter((part) => part !== '' && part !== '.');
   let current: string = sep;

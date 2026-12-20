@@ -1,6 +1,6 @@
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync, type BigIntStats } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { join, sep } from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   assertWorkerBinaryAttested,
@@ -62,6 +62,13 @@ afterEach(() => {
 });
 
 describe.skipIf(process.platform === 'win32')('attestBinary owner refusals', () => {
+  it('refuses a filesystem root owned by another user', () => {
+    const { binary } = fixture();
+    ownerOverride.path = sep;
+    ownerOverride.uid = otherUid;
+    expect(refusalCode(() => attestBinary(binary))).toBe('owner_untrusted');
+  });
+
   it('refuses an executable owned by neither root nor the current user', () => {
     const { binary } = fixture();
     ownerOverride.path = realpathSync(binary);
