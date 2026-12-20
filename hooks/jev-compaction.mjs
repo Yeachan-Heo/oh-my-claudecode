@@ -51,8 +51,9 @@
  *
  * Facts before a compaction (OMC_MEMORY_FLUSH=active|shadow; off when unset, and only with the point on). Once per compaction cycle, when the
  * main loop's context reaches the host's threshold less MEMORY_FLUSH_SOFT_TOKENS, a fork of the session names at most 8 facts that the files do not
- * hold. The answer, masked and at most 1 200 characters, goes to <state dir>/memory-flush/<session>.md, and SessionStart after the compaction adds
- * it as one block (scripts/lib/memory-flush-restore.mjs). `shadow` writes only a record. A failed request writes no file.
+ * hold. The answer, masked and cut to 1 200 bytes with its header, goes to <state dir>/memory-flush/<session>.md, and SessionStart after the
+ * compaction adds it as one block (scripts/lib/memory-flush-restore.mjs). `shadow` writes only a record. A failed request writes no file, and so
+ * does an answer that lands after a compaction started.
  *
  * turn.step. After a compaction of the main loop that this module installed, the first model request
  * that carries usage writes an `after` record: the input tokens the API counted for it
@@ -8748,13 +8749,15 @@ async function compact($, e, next) {
   // An active point replaces the summary, so a summary computed ahead of time would be wasted; while
   // the breaker is open the summary will run, so the host may compute it ahead.
   if (e.trigger === 'precompute') return cfg.mode === 'active' && !(await blockedReason($, cfg, Date.now(), e.agentId)) ? { skip: 'jev-compaction replaces the summary' } : next(e);
+  // A compaction of the main loop ends the cycle of the facts before a compaction, skipped or not: the next threshold asks again (memoryFlush).
+  if (e.agentId === undefined) session.memoryFlushed = false;
   const started = Date.now();
   // Any compaction of the main loop that actually replaced the messages, this module's or the built-in
   // summary, arms the own threshold's growth gate again (ownThreshold). A skip leaves the context as it
   // was, so the gate stays as it was too. The same holds for the measurement still waiting for the request after an earlier compaction
   // of this module: it ends only when the messages were really replaced.
   const armGrowthGate = (out) => {
-    if (e.agentId === undefined && !out?.skip) { session.growthArmed = true; session.growthBase = undefined; session.skipBase = undefined; session.pendingAfter = undefined; session.regret = undefined; session.memoryFlushed = false; }
+    if (e.agentId === undefined && !out?.skip) { session.growthArmed = true; session.growthBase = undefined; session.skipBase = undefined; session.pendingAfter = undefined; session.regret = undefined; }
     return out;
   };
   session.compacting++;
@@ -8855,6 +8858,8 @@ async function compact($, e, next) {
 // before the request, so a failed request does not ask again in the same cycle. Runs in the background and never rejects.
 async function memoryFlush($, cfg) {
   try {
+    // A host without model.fork cannot answer: no request, no cycle mark and no record, so the switch does nothing there.
+    if (typeof $.model?.fork !== 'function') return;
     const usage = await $.session.usage();
     const tokens = usage?.context?.tokens;
     if (!Number.isFinite(tokens) || tokens <= 0 || !cfg.memoryDir) return;
@@ -8876,6 +8881,8 @@ async function memoryFlush($, cfg) {
     }
     const text = memoryFlushText(omitSecretLines(maskSecrets(String(reply.text ?? '')), cfg.privatePaths));
     if (!text) { await writeRecord($, cfg, { ...record, result: 'empty' }); return; }
+    // A compaction that started while the request was out cleared the mark: the answer would be read after the next compaction, one cycle late.
+    if (!session.memoryFlushed) { await writeRecord($, cfg, { ...record, result: 'late' }); return; }
     await $.fs.write(`${cfg.memoryDir}/${memoryFlushFileName(sessionId)}`, text);
     await writeRecord($, cfg, { ...record, result: 'saved', chars: text.length });
   } catch { /* the facts are advisory: a failure leaves the cycle without a file */ }

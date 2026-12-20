@@ -6,7 +6,6 @@
  */
 /* global TextEncoder */
 
-export const MEMORY_FLUSH_MAX_CHARS = 1200;
 export const MEMORY_FLUSH_MAX_BYTES = 1200;
 // The flush starts this many tokens before the threshold of the host: the value of the softThresholdTokens default in openclaw (MIT),
 // docs/reference/session-management-compaction/housekeeping.md.
@@ -35,19 +34,21 @@ export function memoryFlushFileName(sessionId) {
   return `${String(sessionId ?? '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80)}.md`;
 }
 
-/** The text kept of an answer: trimmed, and cut to MEMORY_FLUSH_MAX_CHARS characters (code points, so no pair is cut). */
-export function memoryFlushText(answer) {
-  return [...String(answer ?? '').trim()].slice(0, MEMORY_FLUSH_MAX_CHARS).join('');
-}
+const utf8Bytes = (text) => new TextEncoder().encode(text).length;
 
 /**
- * The SessionStart block for a saved text: the header and the text, cut to MEMORY_FLUSH_MAX_BYTES bytes in whole characters.
- * Null for an empty text.
+ * The text kept of an answer: trimmed, and cut in whole characters (code points, so no pair is cut) until the header and the text fit
+ * MEMORY_FLUSH_MAX_BYTES bytes, the bound the SessionStart block has. Every kept character then goes back, whatever its byte length.
  */
-export function memoryFlushBlock(text) {
+export function memoryFlushText(answer) {
   const head = `${MEMORY_FLUSH_HEADER}\n`;
-  const body = [...String(text ?? '').trim()];
-  const bytes = (chars) => new TextEncoder().encode(head + chars.join('')).length;
-  while (body.length && bytes(body) > MEMORY_FLUSH_MAX_BYTES) body.pop();
-  return body.length ? head + body.join('') : null;
+  const body = [...String(answer ?? '').trim()].slice(0, MEMORY_FLUSH_MAX_BYTES);
+  while (body.length && utf8Bytes(head + body.join('')) > MEMORY_FLUSH_MAX_BYTES) body.pop();
+  return body.join('');
+}
+
+/** The SessionStart block for a saved text: the header and the text (cut as memoryFlushText cuts it). Null for an empty text. */
+export function memoryFlushBlock(text) {
+  const body = memoryFlushText(text);
+  return body ? `${MEMORY_FLUSH_HEADER}\n${body}` : null;
 }
