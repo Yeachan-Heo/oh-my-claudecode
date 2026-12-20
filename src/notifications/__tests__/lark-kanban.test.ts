@@ -65,12 +65,12 @@ describe("Lark Base kanban sync", () => {
   it("writes three tasks as three rows and writes nothing when nothing changed", async () => {
     const writes = installBase();
 
-    expect(await sync(TASKS)).toEqual({ created: 3, updated: 0, unchanged: 0 });
+    expect(await sync(TASKS)).toEqual({ created: 3, updated: 0, unchanged: 0, failed: 0 });
     expect(writes.filter((write) => write.method === "POST")).toHaveLength(3);
     expect(writes[0].fields).toEqual({ title: "Write parser", status: "pending", owner: "worker-1" });
 
     writes.length = 0;
-    expect(await sync(TASKS)).toEqual({ created: 0, updated: 0, unchanged: 3 });
+    expect(await sync(TASKS)).toEqual({ created: 0, updated: 0, unchanged: 3, failed: 0 });
     expect(writes).toHaveLength(0);
   });
 
@@ -80,7 +80,7 @@ describe("Lark Base kanban sync", () => {
     writes.length = 0;
 
     const changed = [TASKS[0], { ...TASKS[1], status: "completed" }, TASKS[2]];
-    expect(await sync(changed)).toEqual({ created: 0, updated: 1, unchanged: 2 });
+    expect(await sync(changed)).toEqual({ created: 0, updated: 1, unchanged: 2, failed: 0 });
     expect(writes).toEqual([
       {
         method: "PUT",
@@ -92,8 +92,38 @@ describe("Lark Base kanban sync", () => {
 
   it("sends only the public fields: no description and no result", async () => {
     const writes = installBase();
-    await sync([{ id: "9", subject: "Public", status: "pending" }]);
+    const withPrivateText = { id: "9", subject: "Public", status: "pending", description: "private notes", result: "private result" } as KanbanTask;
+    await sync([withPrivateText]);
 
     expect(Object.keys(writes[0].fields).sort()).toEqual(["owner", "status", "title"]);
+    expect(JSON.stringify(writes)).not.toContain("private");
+  });
+
+  it("goes on with the other tasks when one record update fails, and counts the failure", async () => {
+    const writes: Write[] = [];
+    let next = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (method === "PUT") {
+          writes.push({ method, url, fields: (JSON.parse(String(init?.body)) as { fields: Record<string, string> }).fields });
+          if (url.endsWith("/records/rec-1")) return jsonResponse({ code: 1254045, msg: "record not found", data: {} });
+          return jsonResponse({ code: 0, msg: "ok", data: {} });
+        }
+        if (method === "POST") {
+          next++;
+          return jsonResponse({ code: 0, msg: "ok", data: { record: { record_id: `rec-${next}` } } });
+        }
+        return jsonResponse({ code: 0, msg: "ok", data: {} });
+      }),
+    );
+    await sync(TASKS);
+    writes.length = 0;
+
+    const changed = [{ ...TASKS[0], status: "completed" }, { ...TASKS[1], status: "completed" }, TASKS[2]];
+    expect(await sync(changed)).toEqual({ created: 0, updated: 1, unchanged: 1, failed: 1 });
+    expect(writes.map((write) => write.url.split("/").pop())).toEqual(["rec-1", "rec-2"]);
   });
 });

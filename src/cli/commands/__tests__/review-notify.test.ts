@@ -135,6 +135,7 @@ describe("review-notify", () => {
       }),
     );
     const feishu = feishuSenderFromEnv({
+      OMC_FEISHU_PROVIDER: "1",
       OMC_FEISHU_APP_ID: "cli_assistant",
       OMC_FEISHU_APP_SECRET: "secret-a",
       OMC_FEISHU_STEWARD_APP_ID: "cli_steward",
@@ -148,9 +149,21 @@ describe("review-notify", () => {
     expect(sentWith).toEqual(["Bearer t-cli_steward"]);
   });
 
+  it("ignores the steward variables while the Lark provider is off, so the assistant still sends", () => {
+    const feishu = feishuSenderFromEnv({
+      OMC_FEISHU_APP_ID: "cli_assistant",
+      OMC_FEISHU_APP_SECRET: "secret-a",
+      OMC_FEISHU_STEWARD_APP_ID: "cli_steward",
+      OMC_FEISHU_STEWARD_APP_SECRET: "secret-s",
+    });
+
+    expect(feishu).toEqual(expect.objectContaining({ appId: "cli_assistant", appSecret: "secret-a" }));
+  });
+
   it("refuses a steward that shares the assistant appId", () => {
     expect(() =>
       feishuSenderFromEnv({
+        OMC_FEISHU_PROVIDER: "1",
         OMC_FEISHU_APP_ID: "cli_same",
         OMC_FEISHU_APP_SECRET: "secret-a",
         OMC_FEISHU_STEWARD_APP_ID: "cli_same",

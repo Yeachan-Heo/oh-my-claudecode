@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -70,6 +70,57 @@ describe("startLarkEventConsumer", () => {
     gate.resolve();
     await queue.idle();
   });
+
+  it("reports a line that is not JSON and keeps the events around it", async () => {
+    const fake = join(dir, "fake-lark-cli-log.mjs");
+    writeFileSync(fake, 'console.log(JSON.stringify({ n: 1 }));\nconsole.log("warning: token refreshed");\nconsole.log(JSON.stringify({ n: 2 }));\n');
+    const events: unknown[] = [];
+    const errors: unknown[] = [];
+    const consumer = startLarkEventConsumer({
+      command: process.execPath,
+      args: [fake],
+      onEvent: (event) => events.push(event),
+      onError: (error) => errors.push(error),
+    });
+
+    await consumer.closed;
+    expect(events).toEqual([{ n: 1 }, { n: 2 }]);
+    expect(errors).toHaveLength(1);
+  });
+
+  it("reports a missing lark-cli through onError instead of throwing", async () => {
+    const errors: unknown[] = [];
+    const consumer = startLarkEventConsumer({
+      command: join(dir, "no-such-lark-cli"),
+      args: [],
+      onEvent: () => undefined,
+      onError: (error) => errors.push(error),
+    });
+
+    await vi.waitFor(() => expect(errors).toHaveLength(1));
+    consumer.stop();
+  });
+
+  it("keeps reading after an event handler throws, and reports the error", async () => {
+    const fake = join(dir, "fake-lark-cli-throw.mjs");
+    writeFileSync(fake, 'console.log(JSON.stringify({ n: 1 }));\nconsole.log(JSON.stringify({ n: 2 }));\n');
+    const seen: number[] = [];
+    const errors: unknown[] = [];
+    const consumer = startLarkEventConsumer({
+      command: process.execPath,
+      args: [fake],
+      onEvent: (event) => {
+        const n = (event as { n: number }).n;
+        seen.push(n);
+        if (n === 1) throw new Error("handler failed");
+      },
+      onError: (error) => errors.push(error),
+    });
+
+    await consumer.closed;
+    expect(seen).toEqual([1, 2]);
+    expect(errors).toHaveLength(1);
+  });
 });
 
 describe("feishuMessageFromEvent", () => {
@@ -99,6 +150,10 @@ describe("feishuMessageFromEvent", () => {
       parent_id: undefined,
       mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" } }],
     });
+  });
+
+  it("returns undefined for a message event without its message", () => {
+    expect(feishuMessageFromEvent({ header: { event_type: "im.message.receive_v1" } })).toBeUndefined();
   });
 
   it("ignores other event types", () => {

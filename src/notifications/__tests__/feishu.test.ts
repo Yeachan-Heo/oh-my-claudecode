@@ -34,6 +34,10 @@ vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal
   capturePaneContent: vi.fn(() => "> prompt"),
   sendToPane: vi.fn(() => true),
 }));
+vi.mock("../../graph/runtime/remote-approval.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../graph/runtime/remote-approval.js")>()),
+  writeApprovalDecision: vi.fn(),
+}));
 vi.mock("../session-registry.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../session-registry.js")>()),
   lookupByMessageId: vi.fn(),
@@ -43,6 +47,7 @@ import {
   pollFeishu,
   sanitizeReplyInput,
   startLarkRealtime,
+  stopLarkRealtime,
   RateLimiter,
   type ReplyListenerDaemonConfig,
   type ReplyListenerState,
@@ -52,7 +57,8 @@ import { lookupByMessageId } from "../session-registry.js";
 import { sendFeishu } from "../dispatcher.js";
 import { buildConfigFromEnv, getReplyListenerPlatformConfig } from "../config.js";
 import { clearFeishuTokenCache, getTenantToken } from "../feishu.js";
-import { approvalDigest, handleCardAction } from "../lark-cards.js";
+import { approvalDigest } from "../lark-cards.js";
+import { writeApprovalDecision } from "../../graph/runtime/remote-approval.js";
 import type { NotificationPayload } from "../types.js";
 
 const CHAT = "oc_chat1";
@@ -122,6 +128,24 @@ function message(overrides: Record<string, unknown> = {}) {
     parent_id: "om_bot_1",
     mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "bot" }],
     ...overrides,
+  };
+}
+
+function realtimeEvent(messageId: string, createTime: string) {
+  return {
+    header: { event_type: "im.message.receive_v1" },
+    event: {
+      sender: { sender_id: { open_id: "ou_alice" }, sender_type: "user" },
+      message: {
+        message_id: messageId,
+        chat_id: CHAT,
+        message_type: "text",
+        content: JSON.stringify({ text: messageId }),
+        create_time: createTime,
+        parent_id: "om_bot_1",
+        mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "bot" }],
+      },
+    },
   };
 }
 
@@ -318,12 +342,17 @@ describe("Feishu reply channel", () => {
 
   it("sends an approval card from another directory and reads its click back from the global state root", async () => {
     process.env.OMC_FEISHU_PROVIDER = "1";
+    process.env.OMC_FEISHU_CONSUME = "1";
+    consumers.length = 0;
     installFeishuFetch([]);
+    const state = freshState();
+    const limiter = new RateLimiter(10);
     const ref = { runsRoot: "/runs", runId: "run-1", activationId: "act-1" };
     const elsewhere = mkdtempSync(join(tmpdir(), "omc-feishu-cwd-"));
     const cwd = vi.spyOn(process, "cwd").mockReturnValue(elsewhere);
     let result: Awaited<ReturnType<typeof sendFeishu>>;
     try {
+      startLarkRealtime(config, state, limiter);
       result = await sendFeishu(
         { enabled: true, appId: "cli_test", appSecret: "secret_test", chatId: CHAT, authorizedOpenIds: ["ou_alice"] },
         { event: "approval-request", sessionId: "session-1", message: "Deploy?", timestamp: "2026-12-18T10:00:00.000Z", approval: ref },
@@ -333,20 +362,24 @@ describe("Feishu reply channel", () => {
     }
     expect(result).toEqual({ platform: "feishu", success: true, messageId: "om_sent_1" });
 
-    const decide = vi.fn();
-    const outcome = handleCardAction(
-      {
-        header: { event_id: "ev-1", app_id: "cli_test" },
+    const card = consumers.find((consumer) => consumer.args.includes("card.action.trigger"));
+    if (!card) throw new Error("the card consumer did not start");
+    const cwdClick = vi.spyOn(process, "cwd").mockReturnValue(elsewhere);
+    try {
+      card.onEvent({
+        header: { event_id: "ev-1", app_id: "cli_test", event_type: "card.action.trigger" },
         event: {
           operator: { open_id: "ou_alice" },
           action: { value: { kind: "approval", decision: "approve", digest: approvalDigest(ref, "Approval requested") } },
           context: { open_chat_id: CHAT, open_message_id: "om_sent_1" },
         },
-      },
-      { stateDir: stateRoot, appId: "cli_test", nowMs: Date.now(), decide },
-    );
-    expect(outcome).toEqual({ status: "decided", decision: "approved", messageId: "om_sent_1" });
-    expect(decide).toHaveBeenCalledWith(ref, "approved");
+      });
+    } finally {
+      cwdClick.mockRestore();
+    }
+    expect(writeApprovalDecision).toHaveBeenCalledWith("/runs", "run-1", "act-1", "approved", "reply:feishu-card");
+
+    consumers.find((consumer) => consumer.args.includes("im.message.receive_v1"))?.exit(1);
     rmSync(elsewhere, { recursive: true, force: true });
   });
 
@@ -354,7 +387,7 @@ describe("Feishu reply channel", () => {
     process.env.OMC_FEISHU_PROVIDER = "1";
     process.env.OMC_FEISHU_CONSUME = "1";
     consumers.length = 0;
-    installFeishuFetch([listPage([message()])]);
+    const api = installFeishuFetch([listPage([message()])]);
     const state = freshState();
     const limiter = new RateLimiter(10);
 
@@ -382,8 +415,68 @@ describe("Feishu reply channel", () => {
     await realtime.closed;
     await pollFeishu(config, state, limiter);
 
+    expect(api.lists).toHaveLength(1);
+    expect(api.lists[0].searchParams.get("start_time")).toBe("1000");
     expect(sendToPane).toHaveBeenCalledTimes(1);
     expect(state.feishuLastCreateTimeMs).toBe(1000500);
+  });
+
+  it("keeps both ids of two realtime events with the same create time and reads nothing again for them", async () => {
+    process.env.OMC_FEISHU_PROVIDER = "1";
+    process.env.OMC_FEISHU_CONSUME = "1";
+    consumers.length = 0;
+    const api = installFeishuFetch([
+      listPage([message({ message_id: "om_a", create_time: "1000500" }), message({ message_id: "om_b", create_time: "1000500" }), message({ message_id: "om_c", create_time: "1000100" })]),
+    ]);
+    const state = freshState();
+    const limiter = new RateLimiter(10);
+
+    startLarkRealtime(config, state, limiter);
+    const realtime = consumers.find((consumer) => consumer.args.includes("im.message.receive_v1"));
+    if (!realtime) throw new Error("the realtime consumer did not start");
+    realtime.onEvent(realtimeEvent("om_a", "1000500"));
+    realtime.onEvent(realtimeEvent("om_b", "1000500"));
+    realtime.onEvent(realtimeEvent("om_c", "1000100"));
+    await vi.waitFor(() => expect(sendToPane).toHaveBeenCalledTimes(3));
+    expect(state.feishuLastCreateTimeMs).toBe(1000500);
+    expect(state.feishuLastMessageIds).toEqual(["om_a", "om_b"]);
+
+    realtime.exit(1);
+    await realtime.closed;
+    await pollFeishu(config, state, limiter);
+
+    expect(api.lists).toHaveLength(1);
+    expect(sendToPane).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not move the cursor to a realtime event whose create time is zero", async () => {
+    process.env.OMC_FEISHU_PROVIDER = "1";
+    process.env.OMC_FEISHU_CONSUME = "1";
+    consumers.length = 0;
+    const state = freshState({ feishuLastCreateTimeMs: null });
+
+    startLarkRealtime(config, state, new RateLimiter(10));
+    const realtime = consumers.find((consumer) => consumer.args.includes("im.message.receive_v1"));
+    if (!realtime) throw new Error("the realtime consumer did not start");
+    realtime.onEvent(realtimeEvent("om_zero", "0"));
+    await vi.waitFor(() => expect(sendToPane).toHaveBeenCalledTimes(1));
+
+    expect(state.feishuLastCreateTimeMs).toBeNull();
+    realtime.exit(1);
+    await realtime.closed;
+  });
+
+  it("stops both realtime consumers when the daemon shuts down", async () => {
+    process.env.OMC_FEISHU_PROVIDER = "1";
+    process.env.OMC_FEISHU_CONSUME = "1";
+    consumers.length = 0;
+
+    startLarkRealtime(config, freshState(), new RateLimiter(10));
+    expect(consumers).toHaveLength(2);
+    stopLarkRealtime();
+
+    await expect(consumers[0].closed).resolves.toBe(0);
+    await expect(consumers[1].closed).resolves.toBe(0);
   });
 
   it("caches the tenant token until 300 seconds before its expiry", async () => {

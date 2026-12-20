@@ -95,6 +95,21 @@ describe("Lark approval cards", () => {
     expect(decide).toHaveBeenCalledWith(REF, "approved");
   });
 
+  it("decides the gate once when the same decision comes with another event id", () => {
+    expect(handle(click({ eventId: "ev-1", decision: "approve" }))).toEqual({ status: "decided", decision: "approved", messageId: CARD });
+    expect(handle(click({ eventId: "ev-2", decision: "approve" }))).toEqual({ status: "ignored", reason: "already decided" });
+    expect(decide).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the card open when decide throws, so a click with another event id decides it", () => {
+    decide.mockImplementationOnce(() => {
+      throw new Error("the run directory is gone");
+    });
+    expect(() => handle(click({ eventId: "ev-1" }))).toThrow("the run directory is gone");
+    expect(handle(click({ eventId: "ev-2" }))).toEqual({ status: "decided", decision: "approved", messageId: CARD });
+    expect(decide).toHaveBeenCalledTimes(2);
+  });
+
   it("decides the gate once when a second click with another event id arrives", () => {
     expect(handle(click({ eventId: "ev-1", decision: "approve" }))).toEqual({ status: "decided", decision: "approved", messageId: CARD });
     expect(handle(click({ eventId: "ev-2", decision: "deny" }))).toEqual({ status: "ignored", reason: "already decided" });
