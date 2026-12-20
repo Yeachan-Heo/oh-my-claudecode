@@ -1,17 +1,20 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { chmodSync, chownSync, mkdtempSync, mkdirSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 
-const ownershipMock = vi.hoisted(() => ({ uids: new Map<string, number>() }));
+const ownershipMock = vi.hoisted(() => ({ uids: new Map<string, number>(), symlinks: new Set<string>() }));
 vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>();
   const wrap = <T extends typeof actual.statSync>(fn: T) => ((path: Parameters<T>[0], options?: Parameters<T>[1]) => {
     const stat = fn(path, options as never);
-    const uid = ownershipMock.uids.get(String(path));
-    if (uid === undefined) return stat;
+    const key = String(path);
+    const uid = ownershipMock.uids.get(key);
+    const symlink = ownershipMock.symlinks.has(key);
+    if (uid === undefined && !symlink) return stat;
     const bigint = typeof options === 'object' && options !== null && (options as { bigint?: boolean }).bigint === true;
     return new Proxy(stat as object, {
       get(target, prop) {
-        if (prop === 'uid') return bigint ? BigInt(uid) : uid;
+        if (prop === 'isSymbolicLink' && symlink) return () => true;
+        if (prop === 'uid' && uid !== undefined) return bigint ? BigInt(uid) : uid;
         const value = Reflect.get(target, prop, target);
         return typeof value === 'function' ? value.bind(target) : value;
       },
@@ -67,6 +70,7 @@ function refusalCode(run: () => unknown): string | undefined {
 
 afterEach(() => {
   ownershipMock.uids.clear();
+  ownershipMock.symlinks.clear();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -107,6 +111,14 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
     writeFileSync(binary, '#!/bin/sh\nexit 1\n');
     utimesSync(binary, base + 0.0001, base + 0.0001);
     expect(refusalCode(() => verifyAttestation(attestation))).toBe('binary_replaced');
+  });
+
+  it('refuses a canonical ancestor that becomes a symlink and revalidation reports ancestor_symlink', () => {
+    const { binary, dir } = fixture();
+    const attestation = attestBinary(binary);
+    ownershipMock.symlinks.add(dir);
+    expect(refusalCode(() => attestBinary(binary))).toBe('ancestor_symlink');
+    expect(refusalCode(() => verifyAttestation(attestation))).toBe('ancestor_symlink');
   });
 
   it('reports binary_replaced when a new file is renamed onto the same path', () => {

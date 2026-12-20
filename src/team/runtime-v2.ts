@@ -2639,9 +2639,11 @@ export async function clearRecoveryPaneSplit(
   paneAttemptId: string,
 ): Promise<void> {
   try {
-    await rm(recoveryPaneSplitPath(input, recoveryId, paneAttemptId), {
+    const path = recoveryPaneSplitPath(input, recoveryId, paneAttemptId);
+    await rm(path, {
       force: true,
     });
+    unpersistedRecoveryPaneIds.delete(path);
   } catch {
     // Left in place.
   }
@@ -2662,6 +2664,56 @@ function recoveryPaneSplitPath(
     input.cwd,
     TeamPaths.recoveryPaneSplit(input.teamName, recoveryId, paneAttemptId),
   );
+}
+
+async function recordRecoveryPaneSplitPaneIdFailure(
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+  paneAttemptId: string,
+  paneId: string,
+): Promise<void> {
+  const recordedAt = Date.now();
+  const path = absPath(
+    input.cwd,
+    TeamPaths.recoveryPaneRollbackFailure(
+      input.teamName,
+      recoveryId,
+      paneAttemptId,
+      recordedAt,
+    ),
+  );
+  const candidate = `${path}.candidate.${process.pid}.${randomUUID()}`;
+  await mkdir(join(path, ".."), { recursive: true });
+  const handle = await open(candidate, "wx", 0o600);
+  try {
+    await handle.writeFile(
+      JSON.stringify(
+        {
+          schema_version: 1,
+          team_name: input.teamName,
+          worker_name: input.workerName,
+          request_id: input.requestId,
+          recovery_id: recoveryId,
+          pane_id: paneId,
+          pane_attempt_id: paneAttemptId,
+          reason: "pane_split_marker_update_failed",
+          liveness: "unknown",
+          recorded_at: new Date(recordedAt).toISOString(),
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  try {
+    await link(candidate, path);
+  } finally {
+    await unlink(candidate).catch(() => undefined);
+  }
 }
 
 async function recordRecoveryPaneRollbackFailure(
@@ -2973,7 +3025,15 @@ async function paneProvenDead(ownership: WorkerPaneOwnership | null): Promise<bo
  * The split markers of a recovery: each pane attempt id, and the pane id its split proved, or null when the marker
  * names none. Null when the markers cannot be read, which keeps the caller's failure transient.
  */
-const recoveryPaneSplitSchema = z.object({ pane_id: z.string().min(1) });
+const recoveryPaneSplitSchema = z.object({
+  pane_id: z.string().min(1).nullable(),
+});
+const recoveryPaneRollbackEvidenceSchema = z.object({
+  recovery_id: z.string().min(1),
+  pane_attempt_id: z.string().min(1),
+  pane_id: z.string().min(1).nullable(),
+});
+const unpersistedRecoveryPaneIds = new Map<string, string>();
 const recoveryGateRefusalTerminalSchema = z.object({
   recovery_id: z.string().min(1),
   worker_name: z.string().min(1),
@@ -3014,12 +3074,57 @@ async function readRecoveryPaneSplits(
     }
     const parsed = recoveryPaneSplitSchema.safeParse(record);
     if (!parsed.success) return null;
+    const markerPath = join(dir, name);
+    const paneAttemptId = name.replace(/\.json$/, "");
+    const paneId =
+      parsed.data.pane_id ??
+      unpersistedRecoveryPaneIds.get(markerPath) ??
+      (await readRecoveryPaneRollbackPaneId(
+        input,
+        recoveryId,
+        paneAttemptId,
+      ));
+    if (!paneId) return null;
     splits.push({
-      paneAttemptId: name.replace(/\.json$/, ""),
-      paneId: parsed.data.pane_id,
+      paneAttemptId,
+      paneId,
     });
   }
   return splits;
+}
+
+async function readRecoveryPaneRollbackPaneId(
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+  paneAttemptId: string,
+): Promise<string | null> {
+  const dir = absPath(
+    input.cwd,
+    TeamPaths.recoveryPaneRollbackFailures(input.teamName, recoveryId),
+  );
+  const names = await readdir(dir).catch((error: NodeJS.ErrnoException) =>
+    error.code === "ENOENT" ? [] : null,
+  );
+  if (!names) return null;
+  for (const name of names) {
+    const text = await readFile(join(dir, name), "utf8").catch(() => null);
+    if (text === null) return null;
+    let record: unknown;
+    try {
+      record = JSON.parse(text) as unknown;
+    } catch {
+      continue;
+    }
+    const parsed = recoveryPaneRollbackEvidenceSchema.safeParse(record);
+    if (
+      parsed.success &&
+      parsed.data.recovery_id === recoveryId &&
+      parsed.data.pane_attempt_id === paneAttemptId &&
+      parsed.data.pane_id
+    )
+      return parsed.data.pane_id;
+  }
+  return null;
 }
 
 /**
@@ -3093,10 +3198,14 @@ async function cleanupRefusedAdoptedRecoveryLaunchUnlocked(
     "worker_binary_attestation_failed",
     async () => {
       try {
-        // A prior attempt may have killed the pane before a transient liveness
-        // failure. Probing first also avoids kill rejecting the absent pane.
-        if (await paneDead()) return true;
+        // Captured descendants that left the provider group must still be
+        // stopped even when the pane itself is already absent.
         await fence.terminate();
+      } catch {
+        return false;
+      }
+      try {
+        if (await paneDead()) return true;
         try {
           await killOwnedWorkerPane(ownership);
         } catch {
@@ -6059,6 +6168,11 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           return { ok: false, error: "worker_activation_failed" };
         }
         // The marker names the pane now that the split has proven it, so a retry from any owner can stop it.
+        const markerPath = recoveryPaneSplitPath(
+          input,
+          sagaInput.recoveryId,
+          paneAttemptId,
+        );
         try {
           await recordRecoveryPaneSplit(
             input,
@@ -6066,6 +6180,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             paneAttemptId,
             ownershipResult.ownership.paneId,
           );
+          unpersistedRecoveryPaneIds.delete(markerPath);
         } catch {
           // No marker names the proven pane, so no retry could stop it: it is stopped now.
           const stopped = await withTeamInstanceLifecycleLock(
@@ -6081,6 +6196,33 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               );
             },
           );
+          if (!stopped) {
+            for (let attempt = 0; attempt < 3; attempt += 1) {
+              try {
+                await recordRecoveryPaneSplit(
+                  input,
+                  sagaInput.recoveryId,
+                  paneAttemptId,
+                  ownershipResult.ownership.paneId,
+                );
+                unpersistedRecoveryPaneIds.delete(markerPath);
+                break;
+              } catch {
+                if (attempt === 2) {
+                  unpersistedRecoveryPaneIds.set(
+                    markerPath,
+                    ownershipResult.ownership.paneId,
+                  );
+                  await recordRecoveryPaneSplitPaneIdFailure(
+                    input,
+                    sagaInput.recoveryId,
+                    paneAttemptId,
+                    ownershipResult.ownership.paneId,
+                  ).catch(() => undefined);
+                } else await new Promise((resolve) => setTimeout(resolve, 10));
+              }
+            }
+          }
           return {
             ok: false,
             error: stopped ? "runtime_owner_unavailable" : "worker_cleanup_incomplete",
