@@ -513,4 +513,43 @@ describe("persistent-mode Stop progress with tool errors", () => {
     expect(String(o.reason ?? "")).toMatch(/test-tool/);
     expect(String(o.reason ?? "")).toMatch(/Connection failed/);
   });
+
+  it("blocks from a legacy subdirectory Ralph state when the hook root is normalized", () => {
+    const repo = path.join(TMP, `legacy-repo-${process.pid}-${Date.now()}`);
+    const subdir = path.join(repo, "packages", "app");
+    const sessionDir = path.join(subdir, ".omc", "state", "sessions", "legacy-ralph");
+    fs.mkdirSync(sessionDir, { recursive: true });
+    spawnSync("git", ["init", "--quiet"], { cwd: repo, stdio: "ignore" });
+    const now = new Date().toISOString();
+    fs.writeFileSync(path.join(sessionDir, "ralph-state.json"), JSON.stringify({
+      active: true,
+      session_id: "legacy-ralph",
+      project_path: subdir,
+      started_at: now,
+      updated_at: now,
+      current_phase: "executing",
+      prompt: "continue the task",
+    }));
+    const r = spawnSync(process.execPath, [path.join(WORKTREE, "scripts", "persistent-mode.mjs")], {
+      input: JSON.stringify({
+        hook_event_name: "Stop",
+        cwd: subdir,
+        session_id: "legacy-ralph",
+        stop_hook_active: false,
+        last_assistant_message: "",
+        transcript_path: writeTranscript("legacy-ralph"),
+      }),
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: HOME_DIR,
+        USERPROFILE: HOME_DIR,
+        CLAUDE_CONFIG_DIR: path.join(HOME_DIR, ".claude"),
+        CLAUDE_PLUGIN_ROOT: WORKTREE,
+      },
+      encoding: "utf8",
+      timeout: 120000,
+    });
+    expect(r.status).toBe(0);
+    expect(json(r).decision).toBe("block");
+  });
 });

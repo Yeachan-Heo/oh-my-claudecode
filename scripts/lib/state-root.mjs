@@ -265,6 +265,27 @@ export async function resolveOmcStateRoot(directory) {
 }
 
 /**
+ * Resolve the pre-normalization plugin state root for legacy-cwd migration reads.
+ * Only the plugin-delegated path can differ from resolveOmcStateRoot(); the
+ * inline fallback already resolved the worktree root before normalization.
+ */
+export async function resolveLegacyOmcStateRoot(directory) {
+  const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+  if (pluginRoot) {
+    const distPath = join(pluginRoot, 'dist', 'lib', 'worktree-paths.js');
+    if (existsSync(distPath)) {
+      try {
+        const { getOmcRoot } = await import(pathToFileURL(distPath).href);
+        return getOmcRoot(resolve(directory));
+      } catch {
+        // Fall through to the normalized root.
+      }
+    }
+  }
+  return resolveOmcStateRoot(directory);
+}
+
+/**
  * Resolve session-scoped state paths for a given directory, state name, and session ID.
  * Delegates to resolveSessionStatePaths() in dist/lib/worktree-paths.js.
  *
@@ -282,17 +303,29 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
         pathToFileURL(join(pluginRoot, 'dist', 'lib', 'worktree-paths.js')).href
       );
       const resolveRoot = process.env.OMC_STATE_DIR ? getGitTopLevel : getWorktreeRoot;
-      const result = resolveSessionStatePaths(
-        stateName,
-        sessionId,
-        resolveStateAnchor(directory, resolveRoot),
-        options
-      );
+      const normalized = resolveStateAnchor(directory, resolveRoot);
+      const result = resolveSessionStatePaths(stateName, sessionId, normalized, options);
+      let legacyResult = null;
+      const legacyDirectory = resolve(directory);
+      if (legacyDirectory !== normalized) {
+        try {
+          legacyResult = resolveSessionStatePaths(stateName, sessionId, legacyDirectory, options);
+        } catch {
+          legacyResult = null;
+        }
+      }
+      const readPath = (primary, fallback) => {
+        if (primary && existsSync(primary)) return primary;
+        if (fallback && existsSync(fallback)) return fallback;
+        return primary;
+      };
       return {
-        readPath: result.effectiveRead,
+        readPath: readPath(result.effectiveRead, legacyResult?.effectiveRead),
         writePath: result.effectiveWrite,
-        sessionScopedPath: result.sessionScoped || null,
-        legacyPath: result.legacy,
+        sessionScopedPath: result.sessionScoped
+          ? readPath(result.sessionScoped, legacyResult?.sessionScoped)
+          : null,
+        legacyPath: readPath(result.legacy, legacyResult?.legacy),
       };
     } catch {
       // dist not built or unavailable — fall through to inline fallback

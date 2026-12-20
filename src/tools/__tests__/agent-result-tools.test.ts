@@ -3,7 +3,8 @@
  * registration (OMC_AGENT_RESULT=1) with OMC_DISABLE_TOOLS.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { storeAgentResult } from '../../../scripts/lib/agent-result-store.mjs';
@@ -112,6 +113,30 @@ describe('agent_result reads', () => {
     expect(text).toContain('oh-my-claudecode:verifier');
     expect(text).toMatch(/\d{4}-\d{2}-\d{2}T/);
     expect(text).toContain('3000 bytes');
+  });
+
+  it('reads a result saved at the git root when the server cwd is a subdirectory', async () => {
+    const repo = join(base, 'repo');
+    const subdir = join(repo, 'packages', 'app');
+    mkdirSync(subdir, { recursive: true });
+    execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'pipe' });
+    storeAgentResult(
+      join(repo, '.omc'),
+      {
+        session_id: 'sess-subdir',
+        cwd: subdir,
+        agent_id: 'ag-subdir',
+        agent_type: 'oh-my-claudecode:verifier',
+        last_assistant_message: 'subdir report',
+      },
+      {},
+      { resolveReport: resolveSubagentReport },
+    );
+    vi.mocked(process.cwd).mockReturnValue(subdir);
+
+    const reply = await call({ id: 'ag-subdir', session: 'sess-subdir' });
+    expect(reply.isError).toBeUndefined();
+    expect(reply.content[0].text).toContain('subdir report');
   });
 
   it('says so when no result is saved', async () => {

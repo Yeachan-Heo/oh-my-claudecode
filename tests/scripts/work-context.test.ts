@@ -10,7 +10,7 @@ import {
   workContextNoteFor,
   writeWorkContextMode,
 } from '../../scripts/lib/work-context.mjs';
-import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from '../../scripts/lib/state-root.mjs';
+import { resolveLegacyOmcStateRoot, resolveOmcStateRoot, resolveSessionStatePathsForHook } from '../../scripts/lib/state-root.mjs';
 
 const REPORT_PROMPT = 'Napisz raport badawczy z podsumowaniem literatury';
 
@@ -625,6 +625,45 @@ describe('resolveOmcStateRoot plugin delegation', () => {
         sessionScopedPath: join(root, 'session.json'),
         legacyPath: join(root, 'legacy.json'),
       });
+    } finally {
+      if (previousPluginRoot === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
+      else process.env.CLAUDE_PLUGIN_ROOT = previousPluginRoot;
+      rmSync(pluginRoot, { recursive: true, force: true });
+    }
+  });
+  it('falls back to legacy subdirectory session state while writing to the normalized root', async () => {
+    const root = fixtureProject();
+    const subdir = join(root, 'packages', 'app');
+    const legacySessionDir = join(subdir, '.omc', 'state', 'sessions', 'legacy-session');
+    mkdirSync(legacySessionDir, { recursive: true });
+    writeFileSync(join(legacySessionDir, 'ralph-state.json'), JSON.stringify({ active: true }));
+    const pluginRoot = mkdtempSync(join(tmpdir(), 'work-context-legacy-session-'));
+    mkdirSync(join(pluginRoot, 'dist', 'lib'), { recursive: true });
+    writeFileSync(join(pluginRoot, 'package.json'), '{"type":"module"}');
+    writeFileSync(join(pluginRoot, 'dist', 'lib', 'worktree-paths.js'), [
+      "import { existsSync } from 'node:fs';",
+      "import { join } from 'node:path';",
+      `export function getWorktreeRoot() { return ${JSON.stringify(root)}; }`,
+      `export function getGitTopLevel() { return ${JSON.stringify(root)}; }`,
+      'export function getOmcRoot(directory) { return join(directory, ".omc"); }',
+      'export function resolveSessionStatePaths(stateName, sessionId, directory, options = {}) {',
+      '  const normalizedName = stateName.endsWith("-state") ? stateName : `${stateName}-state`;',
+      '  const fileName = options.fileName ?? `${normalizedName}.json`;',
+      '  const legacy = join(directory, ".omc", "state", fileName);',
+      '  const sessionScoped = sessionId ? join(directory, ".omc", "state", "sessions", sessionId, fileName) : "";',
+      '  return { legacy, sessionScoped, effectiveRead: existsSync(sessionScoped) ? sessionScoped : legacy, effectiveWrite: sessionScoped || legacy };',
+      '}',
+    ].join('\n'));
+    const previousPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+    process.env.CLAUDE_PLUGIN_ROOT = pluginRoot;
+    try {
+      await expect(resolveSessionStatePathsForHook(subdir, 'ralph', 'legacy-session')).resolves.toEqual({
+        readPath: join(legacySessionDir, 'ralph-state.json'),
+        writePath: join(root, '.omc', 'state', 'sessions', 'legacy-session', 'ralph-state.json'),
+        sessionScopedPath: join(legacySessionDir, 'ralph-state.json'),
+        legacyPath: join(root, '.omc', 'state', 'ralph-state.json'),
+      });
+      expect(await resolveLegacyOmcStateRoot(subdir)).toBe(join(subdir, '.omc'));
     } finally {
       if (previousPluginRoot === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
       else process.env.CLAUDE_PLUGIN_ROOT = previousPluginRoot;

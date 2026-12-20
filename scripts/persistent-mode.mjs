@@ -200,7 +200,7 @@ const { getClaudeConfigDir } = await import(pathToFileURL(join(__dirname, "lib",
 const { readStdin } = await import(
   pathToFileURL(join(__dirname, "lib", "stdin.mjs")).href
 );
-const { resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, "lib", "state-root.mjs")).href);
+const { resolveLegacyOmcStateRoot, resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, "lib", "state-root.mjs")).href);
 
 function readJsonFile(path) {
   try {
@@ -993,12 +993,18 @@ function isStateForCurrentProject(
  * Read state file from local or global location, tracking the source.
  * Returns { state, path, isGlobal } to track where the state was loaded from.
  */
-function readStateFile(stateDir, globalStateDir, filename) {
+function readStateFile(stateDir, globalStateDir, filename, legacyStateDir) {
   const localPath = join(stateDir, filename);
   const globalPath = join(globalStateDir, filename);
 
   let state = readJsonFile(localPath);
   if (state) return { state, path: localPath, isGlobal: false };
+
+  if (legacyStateDir) {
+    const legacyPath = join(legacyStateDir, filename);
+    state = readJsonFile(legacyPath);
+    if (state) return { state, path: legacyPath, isGlobal: false };
+  }
 
   state = readJsonFile(globalPath);
   if (state) return { state, path: globalPath, isGlobal: true };
@@ -1018,7 +1024,7 @@ function sanitizeSessionId(sessionId) {
  * If sessionId is provided, prefers the session-scoped path, then scans other
  * session directories and legacy state for matching ownership.
  */
-function readStateFileWithSession(stateDir, globalStateDir, filename, sessionId) {
+function readStateFileWithSession(stateDir, globalStateDir, filename, sessionId, legacyStateDir) {
   const safeSessionId = sanitizeSessionId(sessionId);
   if (safeSessionId) {
     const sessionsDir = join(stateDir, "sessions", safeSessionId);
@@ -1026,6 +1032,14 @@ function readStateFileWithSession(stateDir, globalStateDir, filename, sessionId)
     const state = readJsonFile(sessionPath);
     if (state) {
       return { state, path: sessionPath, isGlobal: false };
+    }
+
+    if (legacyStateDir) {
+      const legacySessionPath = join(legacyStateDir, "sessions", safeSessionId, filename);
+      const legacyState = readJsonFile(legacySessionPath);
+      if (legacyState) {
+        return { state: legacyState, path: legacySessionPath, isGlobal: false };
+      }
     }
 
     try {
@@ -1044,7 +1058,7 @@ function readStateFileWithSession(stateDir, globalStateDir, filename, sessionId)
       // ignore scan failures
     }
 
-    const legacyResult = readStateFile(stateDir, globalStateDir, filename);
+    const legacyResult = readStateFile(stateDir, globalStateDir, filename, legacyStateDir);
     if (legacyResult.state && legacyResult.state.session_id === safeSessionId) {
       return legacyResult;
     }
@@ -1052,7 +1066,7 @@ function readStateFileWithSession(stateDir, globalStateDir, filename, sessionId)
     return { state: null, path: sessionPath, isGlobal: false };
   }
 
-  return readStateFile(stateDir, globalStateDir, filename);
+  return readStateFile(stateDir, globalStateDir, filename, legacyStateDir);
 }
 
 // Mirror checkAutoresearch in src/hooks/persistent-mode/index.ts. The runtime
@@ -1961,6 +1975,8 @@ async function main() {
     const sessionId = sanitizeSessionId(sessionIdRaw);
     const hasValidSessionId = isValidSessionId(sessionIdRaw);
     const omcRoot = await resolveOmcStateRoot(directory);
+    const legacyOmcRoot = await resolveLegacyOmcStateRoot(directory);
+    const legacyStateDir = legacyOmcRoot === omcRoot ? null : join(legacyOmcRoot, "state");
     const stateDir = join(omcRoot, "state");
     const globalStateDir = join(homedir(), ".omc", "state");
     const stateSessionId = hasValidSessionId ? sessionId : undefined;
@@ -2009,6 +2025,7 @@ async function main() {
       globalStateDir,
       "ralph-state.json",
       sessionId,
+      legacyStateDir,
     );
 
     // [CC] sets stop_hook_active when a Stop hook is already running.
@@ -2035,6 +2052,7 @@ async function main() {
             globalStateDir,
             "ralph-state.json",
             sessionId,
+            legacyStateDir,
           );
           const ralphProgressed = afterRalph.state?.active === true
             && ((beforeIteration !== null
@@ -2057,6 +2075,7 @@ async function main() {
         globalStateDir,
         "autopilot-state.json",
         sessionId,
+        legacyStateDir,
       );
       const currentAutopilot = isCurrentAutopilotState(autopilot.state, directory, autopilot.isGlobal, hasValidSessionId, sessionId)
         ? autopilot.state
@@ -2104,24 +2123,28 @@ async function main() {
       globalStateDir,
       "ultragoal-state.json",
       sessionId,
+      legacyStateDir,
     );
     const autopilot = readStateFileWithSession(
       stateDir,
       globalStateDir,
       "autopilot-state.json",
       sessionId,
+      legacyStateDir,
     );
     const team = readStateFileWithSession(
       stateDir,
       globalStateDir,
       "team-state.json",
       sessionId,
+      legacyStateDir,
     );
     const omcTeams = readStateFileWithSession(
       stateDir,
       globalStateDir,
       "omc-teams-state.json",
       sessionId,
+      legacyStateDir,
     );
 
     const currentAutopilot = isCurrentAutopilotState(autopilot.state, directory, autopilot.isGlobal, hasValidSessionId, sessionId)
