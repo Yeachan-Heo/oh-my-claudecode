@@ -1,7 +1,7 @@
 import { createServer, request as httpRequest, type IncomingHttpHeaders, type Server } from 'node:http';
-import { createConnection, type AddressInfo } from 'node:net';
+import { createConnection, Server as NetServer, type AddressInfo } from 'node:net';
 import { runInNewContext } from 'node:vm';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { hubCommand } from '../../cli/commands/hub.js';
 import { failResult, okResult, type CoordinatorResult } from '../../coordinator/envelope.js';
 import { createHubServer, type HubCall } from '../server.js';
@@ -28,13 +28,13 @@ interface FakeBackend {
   count(name: string): number;
 }
 
-function fakeBackend(): FakeBackend {
+function fakeBackend(sessions: unknown[] = [SESSION_ROW]): FakeBackend {
   const calls: FakeCall[] = [];
   const call: HubCall = async (name, args): Promise<CoordinatorResult> => {
     calls.push({ name, args });
     switch (name) {
       case 'list_sessions':
-        return okResult(name, { sessions: [SESSION_ROW] });
+        return okResult(name, { sessions });
       case 'list_questions':
         return okResult(name, { questions: [QUESTION], gates: true });
       case 'list_permission_requests':
@@ -42,6 +42,7 @@ function fakeBackend(): FakeBackend {
       case 'send_prompt':
         return okResult(name, { key: 's1', turn_id: 2, id: 's1', forked: false });
       case 'start_session':
+        if (args.permission_mode === 'bypassPermissions') return failResult(name, 'permission_mode_not_allowed', 'bypassPermissions is refused');
         return okResult(name, { key: 'new-1' });
       case 'stop_session':
         return okResult(name, { stopped: true });
@@ -53,6 +54,7 @@ function fakeBackend(): FakeBackend {
       case 'decide_permission':
         return okResult(name, { decided: true, request_id: args.request_id, behavior: args.decision });
       case 'watch_events':
+        if (args.session === 'gone') return failResult(name, 'session_not_found', 'no registered session gone');
         if (args.after_seq === 0) return okResult(name, { events: [EVENT], timed_out: false });
         await new Promise((resolve) => setTimeout(resolve, 5));
         return okResult(name, { events: [], timed_out: true });
@@ -77,13 +79,22 @@ interface Started {
   backend: FakeBackend;
 }
 
-async function start(env: NodeJS.ProcessEnv, options: { secret?: string; publicUrl?: string } = {}): Promise<Started> {
-  const backend = fakeBackend();
+interface StartOptions {
+  secret?: string;
+  publicUrl?: string;
+  /** The sessions the host reports (list_sessions); default: the one registered session. */
+  sessions?: unknown[];
+  /** Wraps the fake, for a test that measures the calls. */
+  wrap?: (call: HubCall) => HubCall;
+}
+
+async function start(env: NodeJS.ProcessEnv, options: StartOptions = {}): Promise<Started> {
+  const backend = fakeBackend(options.sessions);
   const server = createHubServer({
     env,
     secret: options.secret,
     publicUrl: options.publicUrl ? new URL(options.publicUrl) : undefined,
-    call: backend.call,
+    call: options.wrap ? options.wrap(backend.call) : backend.call,
   });
   servers.push(server);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
@@ -165,6 +176,37 @@ describe('omc hub serve startup', () => {
     expect(await hubCommand('serve', ['--port', String(port)], { OMC_HUB: '1', OMC_HUB_SECRET: 'short' })).toBe(1);
     expect(await isListening(port)).toBe(false);
   });
+
+  it('listens on the port with the switch on and valid options, and returns 0', async () => {
+    const port = await freePort();
+    const listened: NetServer[] = [];
+    const listen = NetServer.prototype.listen;
+    vi.spyOn(NetServer.prototype, 'listen').mockImplementation(function (this: NetServer, ...args: unknown[]) {
+      listened.push(this);
+      return (listen as (...rest: unknown[]) => NetServer).apply(this, args);
+    });
+    try {
+      expect(await hubCommand('serve', ['--host', '127.0.0.1', '--port', String(port)], { OMC_HUB: '1' })).toBe(0);
+      expect(await isListening(port)).toBe(true);
+    } finally {
+      vi.restoreAllMocks();
+      for (const server of listened) server.close();
+    }
+  });
+
+  it('answers a port that is taken with exit 1 and a message, not a rejection', async () => {
+    const blocker = createServer();
+    await new Promise<void>((resolve) => blocker.listen(0, '127.0.0.1', () => resolve()));
+    const port = (blocker.address() as AddressInfo).port;
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(await hubCommand('serve', ['--host', '127.0.0.1', '--port', String(port)], { OMC_HUB: '1' })).toBe(1);
+      expect(errors).toHaveBeenCalledWith(`omc hub serve: cannot listen on 127.0.0.1:${port} (EADDRINUSE)`);
+    } finally {
+      errors.mockRestore();
+      await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    }
+  });
 });
 
 describe('hub read API', () => {
@@ -242,6 +284,61 @@ describe('hub read API', () => {
     const permissions = await send(port, 'GET', '/api/permissions', auth);
     expect(JSON.parse(permissions.body).requests).toEqual([]);
   });
+
+  it('asks the coordinator only about registered sessions, and lists no error for a session it does not manage', async () => {
+    const host = { id: 'h1', sessionId: 'h1-full-id', name: 'other', state: 'done', status: 'idle', registered: false };
+    const { port, backend } = await start({}, { secret: SECRET, sessions: [SESSION_ROW, host] });
+    const reply = await send(port, 'GET', '/api/questions', auth);
+    expect(backend.calls.filter((call) => call.name === 'list_questions').map((call) => call.args.session)).toEqual(['s1']);
+    expect(JSON.parse(reply.body)).toEqual({ questions: [{ ...QUESTION, session: 's1' }], errors: [] });
+  });
+
+  it('reads the registered sessions a few at a time, not one after the other', async () => {
+    const sessions = Array.from({ length: 8 }, (_, index) => ({ id: `r${index}`, registered: true }));
+    let inFlight = 0;
+    let peak = 0;
+    const wrap = (inner: HubCall): HubCall => async (name, args) => {
+      if (name !== 'list_questions') return inner(name, args);
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      inFlight -= 1;
+      return inner(name, args);
+    };
+    const { port } = await start({}, { secret: SECRET, sessions, wrap });
+    const reply = await send(port, 'GET', '/api/questions', auth);
+    expect(JSON.parse(reply.body).questions).toHaveLength(8);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(4);
+  });
+
+  it('sends the stream head and a comment at once, and a keep-alive comment while no event comes', async () => {
+    const { port } = await start({}, { secret: SECRET });
+    const text = await new Promise<string>((resolve, reject) => {
+      const request = httpRequest({ host: '127.0.0.1', port, method: 'GET', path: '/api/sessions/s1/events', headers: { ...auth, 'last-event-id': '1' } }, (response) => {
+        let body = '';
+        response.setEncoding('utf8');
+        response.on('data', (chunk: string) => {
+          body += chunk;
+          if (body.includes(': keep-alive')) {
+            request.destroy();
+            resolve(body);
+          }
+        });
+      });
+      request.on('error', reject);
+      request.end();
+    });
+    expect(text.startsWith(': ok\n\n')).toBe(true);
+  });
+
+  it('answers an unknown session with its status before any stream starts', async () => {
+    const { port } = await start({}, { secret: SECRET });
+    const reply = await send(port, 'GET', '/api/sessions/gone/events', auth);
+    expect(reply.status).toBe(404);
+    expect(reply.headers['content-type']).toContain('application/json');
+    expect(JSON.parse(reply.body).error.code).toBe('session_not_found');
+  });
 });
 
 describe('hub mutations', () => {
@@ -264,6 +361,12 @@ describe('hub mutations', () => {
     const reply = await sendPrompt(port, { ...auth, origin: `http://127.0.0.1:${port}` }, 'hello');
     expect(reply.status).toBe(200);
     expect(backend.calls.filter((call) => call.name === 'send_prompt')).toEqual([{ name: 'send_prompt', args: { session: 's1', prompt: 'hello' } }]);
+  });
+
+  it('accepts a change without an Origin header when the secret and the switch are right', async () => {
+    const { port, backend } = await start({ OMC_COORDINATOR_MCP_MUTATIONS: '1' }, { secret: SECRET });
+    expect((await sendPrompt(port, auth, 'hello')).status).toBe(200);
+    expect(backend.count('send_prompt')).toBe(1);
   });
 
   it('refuses mutations on loopback without a secret', async () => {
@@ -294,6 +397,28 @@ describe('hub mutations', () => {
     const reply = await send(port, 'POST', '/api/sessions', auth, { cwd: '/work/projekt', prompt: 'go', name: 'n1', evil: 'x' });
     expect(reply.status).toBe(200);
     expect(backend.calls.find((call) => call.name === 'start_session')?.args).toEqual({ cwd: '/work/projekt', prompt: 'go', name: 'n1' });
+  });
+
+  it('forwards permission_mode as the body sent it and adds none of its own', async () => {
+    const { port, backend } = await start({ OMC_COORDINATOR_MCP_MUTATIONS: '1' }, { secret: SECRET });
+    expect((await send(port, 'POST', '/api/sessions', auth, { cwd: '/work/projekt', prompt: 'go' })).status).toBe(200);
+    expect(backend.calls.find((call) => call.name === 'start_session')?.args).not.toHaveProperty('permission_mode');
+    const refused = await send(port, 'POST', '/api/sessions', auth, { cwd: '/work/projekt', prompt: 'go', permission_mode: 'bypassPermissions' });
+    expect(refused.status).toBe(400);
+    expect(JSON.parse(refused.body).error.code).toBe('permission_mode_not_allowed');
+    expect(backend.calls.filter((call) => call.name === 'start_session')[1]?.args).toEqual({
+      cwd: '/work/projekt',
+      prompt: 'go',
+      permission_mode: 'bypassPermissions',
+    });
+  });
+
+  it('answers a body above 64 KiB with 413 body_too_large and starts nothing', async () => {
+    const { port, backend } = await start({ OMC_COORDINATOR_MCP_MUTATIONS: '1' }, { secret: SECRET });
+    const reply = await send(port, 'POST', '/api/sessions/s1/prompt', auth, { prompt: 'x'.repeat(70 * 1024) });
+    expect(reply.status).toBe(413);
+    expect(JSON.parse(reply.body).error.code).toBe('body_too_large');
+    expect(backend.count('send_prompt')).toBe(0);
   });
 
   it('stops a session by its id', async () => {
@@ -462,5 +587,43 @@ describe('hub page', () => {
     const selects = dom.created.filter((element) => element.tagName === 'SELECT');
     expect(selects).toHaveLength(2);
     expect(selects[1].value).toBe('B');
+  });
+
+  it('does not rebuild the question box on a refresh when the questions did not change', async () => {
+    const { port } = await start({}, { secret: SECRET });
+    const reply = await send(port, 'GET', '/', { cookie: `omc_hub=${encodeURIComponent(SECRET)}` });
+    const script = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(reply.body)?.[1] ?? '';
+    const dom = fakeDocument(reply.body);
+    const fetchStub = async (url: string) => {
+      const data: Record<string, unknown> = url.startsWith('/api/sessions')
+        ? { sessions: [] }
+        : url.startsWith('/api/questions')
+          ? { questions: [{ ...QUESTION, session: 's1' }], errors: [] }
+          : { requests: [], errors: [] };
+      return { ok: true, status: 200, json: async () => data };
+    };
+    let tick: () => void = () => {};
+    runInNewContext(script, {
+      document: dom.document,
+      fetch: fetchStub,
+      EventSource: class {
+        close() {}
+      },
+      setInterval: (refresh: () => void) => {
+        tick = refresh;
+        return 0;
+      },
+      clearInterval: () => {},
+      console,
+    });
+    const settle = async () => {
+      for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setTimeout(resolve, 5));
+    };
+    await settle();
+    const built = dom.created.filter((element) => element.tagName === 'SELECT').length;
+    expect(built).toBe(1);
+    tick();
+    await settle();
+    expect(dom.created.filter((element) => element.tagName === 'SELECT')).toHaveLength(built);
   });
 });
