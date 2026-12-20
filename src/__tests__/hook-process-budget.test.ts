@@ -51,6 +51,8 @@ const EXPECTED_LINUX: Record<string, number> = {
   InstructionsLoaded: 2,
   Stop: 9, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
   SessionEnd: 1,
+  // ConfigChange runs policy-config-change.mjs on every settings change, also with OMC_POLICY_SESSION_CHECK off (the
+  // switch is read inside the script, after node and run.cjs start). The cost is counted here on purpose.
   ConfigChange: 2,
 };
 

@@ -95,7 +95,8 @@ function checkValue(value: unknown, spec: Spec, path: string, findings: PolicyFi
 function checkObject(value: Record<string, unknown>, fields: Record<string, Spec>, path: string, findings: PolicyFinding[]): void {
   for (const [key, entry] of Object.entries(value)) {
     const childPath = path === '' ? key : `${path}.${key}`;
-    const spec = fields[key];
+    // Own keys only: an inherited name such as constructor is an unknown key, not a spec.
+    const spec = Object.prototype.hasOwnProperty.call(fields, key) ? fields[key] : undefined;
     if (spec === undefined) {
       findings.push(invalid(childPath, `unknown key "${key}" in ${path === '' ? 'the policy' : path}`));
       continue;

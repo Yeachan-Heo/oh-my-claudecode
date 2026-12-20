@@ -5,7 +5,7 @@
 
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
-import { getSecurityConfig, clearSecurityConfigCache } from '../lib/security-config.js';
+import { getSecurityConfig } from '../lib/security-config.js';
 import {
   ACCEPTED_RELATIVE_PATH,
   ATTESTATION_MISMATCH_CHECK,
@@ -27,12 +27,14 @@ export interface AcceptedComparison {
   /** 0 the state is the accepted one, 1 it differs, 2 there is nothing to compare (no policy file, nothing accepted). */
   code: number;
   lines: string[];
+  /** The attestation hash of the current state, when there is one. Two different drifts differ here even if the lines match. */
+  attestationHash?: string;
 }
 
 // The OMC security switches are read only when the policy requires one, so a check without it reads nothing extra.
-function omcSecurity(): ReturnType<typeof getSecurityConfig> {
-  clearSecurityConfigCache();
-  return getSecurityConfig();
+// They come from the directory being checked, not from the working directory.
+function omcSecurity(cwd: string): () => ReturnType<typeof getSecurityConfig> {
+  return () => getSecurityConfig(cwd);
 }
 
 /**
@@ -45,7 +47,7 @@ export function evaluatePolicyState(cwd: string, evidence?: EvidenceOptions): Po
   const policyText = readFileSync(path, 'utf8');
   const parsed = parsePolicy(policyText);
   const collected = collectEvidence({ cwd, ...evidence });
-  const findings = parsed.policy === null ? parsed.findings : checkPolicy(parsed.policy, collected, { security: omcSecurity });
+  const findings = parsed.policy === null ? parsed.findings : checkPolicy(parsed.policy, collected, { security: omcSecurity(cwd) });
   return { findings, attestation: attestPolicy({ policyText, evidence: collected, findings }) };
 }
 
@@ -55,9 +57,11 @@ export function compareWithAccepted(cwd: string, evidence?: EvidenceOptions): Ac
   if (state === null) return { code: 2, lines: [`policy: no ${POLICY_RELATIVE_PATH} in this directory`] };
   const accepted = readAcceptedState(join(cwd, ACCEPTED_RELATIVE_PATH));
   if (accepted === null) return { code: 2, lines: ['policy: nothing accepted yet; run omc policy accept'] };
-  if (accepted.attestationHash === state.attestation.attestationHash) return { code: 0, lines: [] };
+  const attestationHash = state.attestation.attestationHash;
+  if (accepted.attestationHash === attestationHash) return { code: 0, lines: [], attestationHash };
   return {
     code: 1,
+    attestationHash,
     lines: [
       `${ATTESTATION_MISMATCH_CHECK} ${ACCEPTED_RELATIVE_PATH}: the configuration differs from the accepted state`,
       '  fix: review the change, then run omc policy accept',

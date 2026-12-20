@@ -96,7 +96,7 @@ export function resolveSessionEndCleanupBudgetMs(env: NodeJS.ProcessEnv = proces
 }
 
 
-function hasExplicitNotificationConfig(profileName?: string): boolean {
+export function hasExplicitNotificationConfig(profileName?: string): boolean {
   const config = getOMCConfig();
 
   if (profileName) {
