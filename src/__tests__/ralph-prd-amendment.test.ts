@@ -641,7 +641,7 @@ describe('Ralph PRD Criterion Amendment', () => {
         authority: amendmentBase.authority,
       });
 
-      expect(result).toEqual({ ok: false, error: 'criterion-invariant-violated' });
+      expect(result).toEqual({ ok: false, error: 'original-duplicated' });
       expect(readPrd(testDir)?.userStories[0].acceptanceCriteria).toEqual([
         FDFT_ORIGINAL,
         FDFT_ORIGINAL,
