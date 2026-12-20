@@ -687,20 +687,31 @@ def effective_builtin_index(words, functions=(), bash=True):
         return None
     if wrapper_option_blocks_execution(words, index) or (words[index] in functions and not command_bypasses_functions(words, index)):
         return None
-    while bash and words[index] == 'builtin':
+    while bash and words[index] in ('builtin', 'command'):
+        wrapper = words[index]
         index += 1
         if index >= len(words):
             return None
-        if words[index] == '--':
-            index += 1
-            if index >= len(words):
+        while index < len(words):
+            word = words[index]
+            if word == '--':
+                index += 1
+                if index >= len(words):
+                    return None
+                break
+            if word == '-' or (word.startswith('-') and not wrapper_option_allowed(wrapper, word)):
                 return None
-            continue
-        if is_operator(words[index]) or words[index].startswith('-'):
-            return None
+            if word.startswith('-'):
+                index += 1
+                continue
+            if is_operator(word):
+                return None
+            break
+    if index >= len(words) or is_operator(words[index]):
+        return None
     if not bash and words[index] in {'builtin', 'declare', 'typeset', 'local', 'mapfile', 'readarray', 'let', 'enable'}:
         return None
-    return index if index < len(words) else None
+    return index
 
 
 def assignment_builtin_index(words, functions=(), bash=True):
@@ -1406,16 +1417,28 @@ def unquoted_mask(text):
 
 
 def is_unquoted_token(text, token, end, mask=None):
-    """Whether the token that the lexer returned from text is the raw word itself, not a quoted or escaped word that looks like it (`python3 ';'`,
-    `printf '%s' ')'`, `'} '`, `'time'`): a raw occurrence of the token before `end` (shlex's position, which may include one lookahead
-    character) is unquoted and unescaped."""
+    """Whether the token that the lexer returned from text is exactly one whole raw word, not a word with any quoted or escaped part
+    (`python3 ';'`, `''}`, `'time'`, `\\time`): the raw word ending before `end` (shlex's position, which may include one lookahead
+    character) is the token, with every character unquoted and unescaped, and a word boundary before and after it."""
     if not token:
         return False
     if mask is None:
         mask = unquoted_mask(text)
+    if all(c in PUNCTUATION for c in token):
+        for end0 in (end, end - 1):
+            start = end0 - len(token)
+            if start >= 0 and text[start:end0] == token and all(mask[start:end0]):
+                return True
+        return False
     for end0 in (end, end - 1):
+        if end0 < len(token) or text[end0 - len(token):end0] != token:
+            continue
+        if end0 < len(text) and not (mask[end0] and (text[end0] in ' \t\n' or text[end0] in PUNCTUATION)):
+            continue
         start = end0 - len(token)
-        if start >= 0 and text[start:end0] == token and all(mask[start:end0]):
+        while start > 0 and not (mask[start - 1] and (text[start - 1] in ' \t\n' or text[start - 1] in PUNCTUATION)):
+            start -= 1
+        if text[start:end0] == token and all(mask[start:end0]):
             return True
     return False
 
@@ -1907,39 +1930,60 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         if unsafe_declaration(words, assigned, functions, bash):
             raise ScanIncomplete('command runs a declaration builtin with an unmodeled option (a value transform, name reference, or invalid flag), so what the variable holds cannot be known without running it')
     function_token_indices = set()
-    function_brace_depth = 0
+    body_closers = []
     pending_function = False
     at_command_start = True
     prefix_mode = None
+    compound_closers = {'if': 'fi', 'while': 'done', 'until': 'done', 'for': 'done', 'select': 'done', 'case': 'esac', '((': '))', '(': ')', '[[': ']]'}
     for ti, token in enumerate(tokens):
         if heredoc_at is not None and ti >= heredoc_at:
             break
-        if function_brace_depth == 0:
-            if not isinstance(token, QuotedWord) and (token in ('()', 'function') or (token == '(' and ti + 1 < len(tokens) and tokens[ti + 1] == ')')):
-                pending_function = True
-            if not isinstance(token, QuotedWord) and token == '{' and pending_function:
-                pending_function = False
-                function_brace_depth = 1
-                function_token_indices.add(ti)
-                at_command_start = True
-                prefix_mode = None
+        quoted = isinstance(token, QuotedWord)
+        if not body_closers:
+            if not quoted:
+                is_definition_marker = token in ('()', 'function') or (token == '(' and ti + 1 < len(tokens) and tokens[ti + 1] == ')')
+                if is_definition_marker:
+                    pending_function = True
+                elif pending_function:
+                    closer = '}' if token == '{' else compound_closers.get(token)
+                    if closer is not None:
+                        pending_function = False
+                        body_closers.append(closer)
+                        function_token_indices.add(ti)
+                        at_command_start = True
+                        prefix_mode = None
             continue
         function_token_indices.add(ti)
-        if not isinstance(token, QuotedWord):
-            if token == '{' and at_command_start:
-                function_brace_depth += 1
-                prefix_mode = None
-                continue
-            if token == '}' and at_command_start:
-                function_brace_depth -= 1
+        if not quoted:
+            if token in ('}', 'fi', 'done', 'esac') and at_command_start and body_closers[-1] == token:
+                body_closers.pop()
                 at_command_start = False
                 prefix_mode = None
                 continue
+            if body_closers and all(c in PUNCTUATION for c in token) and ')' in token and body_closers[-1] in (')', '))'):
+                if body_closers[-1] == '))' and '))' in token:
+                    body_closers.pop()
+                else:
+                    closes = token.count(')')
+                    while closes and body_closers and body_closers[-1] == ')':
+                        body_closers.pop()
+                        closes -= 1
+            elif token == ']]' and body_closers[-1] == ']]':
+                body_closers.pop()
+                at_command_start = False
+                prefix_mode = None
+                continue
+            if at_command_start:
+                nested = '}' if token == '{' else compound_closers.get(token)
+                if nested is not None:
+                    body_closers.append(nested)
+                    prefix_mode = None
+                    continue
         if is_operator(token):
             if '<' not in token and '>' not in token:
                 at_command_start = True
                 prefix_mode = None
-        elif isinstance(token, QuotedWord):
+        elif quoted:
             at_command_start = False
             prefix_mode = None
         elif at_command_start:
@@ -1994,13 +2038,15 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     readonly_names = set()
     builtins_disabled = False
     alias_seen = False
+    unmodeled_effects = False
     group_redirection_simple = group_redirection_hazards(simple)
     for k, words in enumerate(simple):
         if (heredoc_at is not None and starts[k] + len(words) > heredoc_at) or alias_seen:   # a here-document or an alias definition or what follows either: no command of it settles a name
             settled_at.append([frozenset(settled) for _ in range(len(words) + 1)])
             continue
         run = command_word(words, functions)
-        assignment_builtin = assignment_builtin_index(words, functions, bash)
+        effective_run = effective_builtin_index(words, functions, bash)
+        assignment_builtin = effective_run if effective_run is not None and words[effective_run] in ASSIGNMENT_BUILTINS else None
         in_function = any(ti in function_token_indices for ti in range(starts[k], starts[k] + len(words)))
         has_redirection = bool(redirect_words(words))
         display_only = in_function or display_declaration(words, assigned, functions, bash) or local_declaration(words, assigned, functions, bash) or (assignment_builtin is not None and (has_redirection or builtins_disabled))
@@ -2010,7 +2056,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         following = (simple[k + 1][0] if k + 1 < len(simple) and simple[k + 1] and is_operator(simple[k + 1][0]) else '').strip('\n')   # a multiline pipeline operator is written `|\n`, `|&\n` or `&\n`
         first = next((w for w in words if not is_operator(w)), None)
         is_coproc = compound_prefix_has_coproc(words)
-        own = join in ('', ';') and following not in ('|', '|&', '&') and not branch and not (group_conditional and group_conditional[-1]) and not is_coproc and k not in group_redirection_simple
+        own = join in ('', ';') and following not in ('|', '|&', '&') and not branch and not (group_conditional and group_conditional[-1]) and not is_coproc and k not in group_redirection_simple and not in_function and not unmodeled_effects
         row = []
         at_command_start = True
         prefix_mode = None
@@ -2069,6 +2115,9 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             builtins_disabled = True
         if defines_alias(words, assigned, functions, bash):
             alias_seen = True
+        if effective_run is not None and words[effective_run] in ('eval', 'source', '.'):   # what they run may mark a variable readonly or disable a declaration builtin: no later declaration settles a name
+            builtins_disabled = True
+            unmodeled_effects = True
     code_later = defined or heredoc or any(token in ('while', 'until', 'for', 'select') for token in tokens) or any('()' in token or token in ('function', 'trap', 'alias') for token in tokens) or any(a == '(' and b == ')' for a, b in zip(tokens, tokens[1:]))   # code that the shell runs at a later point than its place in the text (a function body, a trap, an alias, a here-document's text): a bare name in such a command is looked up on a PATH that the text does not show; a loop (`while`, `until`, `for`, `select`) runs its text again, where a PATH or a directory that one pass changes is not the one of the next
     defines = code_later or any(token in DEFINERS for token in tokens) or any(unknown_run(words) for words in simple)   # a function, a trap, an alias, eval or source of the command (a `()` in a word too, `( )` as two words), or a program that the scan cannot read: one of them may cd or define a function that cds at any later point, so no cd of the command counts
     # The cd rule is an allow-list. A cd moves the directory of the scan as a known one only when every word before it is a plain simple
