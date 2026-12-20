@@ -6,6 +6,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_ACP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACP_MAX_MESSAGE_BYTES",
+      "class": "public"
+    },
+    {
       "name": "OMC_AFK_INCLUDE_USER_SETTINGS",
       "class": "public"
     },
@@ -19,6 +27,10 @@
     },
     {
       "name": "OMC_AGENT_RESULT_RETENTION_DAYS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_AGENT_YIELD",
       "class": "public"
     },
     {
@@ -86,6 +98,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_BG_JOBS_GATE",
+      "class": "public"
+    },
+    {
       "name": "OMC_BRIDGE_SCRIPT",
       "class": "public"
     },
@@ -100,6 +116,14 @@
     {
       "name": "OMC_CONFIG_PATH",
       "class": "internal"
+    },
+    {
+      "name": "OMC_CONTENT_RULES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CRON",
+      "class": "public"
     },
     {
       "name": "OMC_CURSOR_DEFAULT_MODEL",
@@ -254,6 +278,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_GRAPH_WAITS",
+      "class": "public"
+    },
+    {
       "name": "OMC_GROK_DEFAULT_MODEL",
       "class": "public"
     },
@@ -379,6 +407,10 @@
     },
     {
       "name": "OMC_LOCK_DEBUG",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_LSP_APPLY",
       "class": "internal"
     },
     {
@@ -531,6 +563,10 @@
     },
     {
       "name": "OMC_PARALLEL_EXECUTION",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PLANS",
       "class": "public"
     },
     {
@@ -947,6 +983,10 @@
     },
     {
       "name": "OMC_TEST_REGISTRY_DIR",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEMP_CLEANUP",
       "class": "internal"
     },
     {
