@@ -71,6 +71,12 @@ describe('allow_always and reject_always (E26b-07 step 1)', () => {
       'allow_always',
       'reject_always',
     ]);
+    expect(requests[0].options.map((option: Message) => option.name)).toEqual([
+      'Allow once',
+      'Reject once',
+      'Always allow Read in this thread',
+      'Always reject Read in this thread',
+    ]);
     expect(verdicts).toEqual([
       { behavior: 'allow', updatedInput: { file_path: 'a.ts' } },
       { behavior: 'allow', updatedInput: { file_path: 'b.ts' } },

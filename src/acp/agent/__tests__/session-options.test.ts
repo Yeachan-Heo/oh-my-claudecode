@@ -135,6 +135,30 @@ describe('plugin, commands, model, thinking and editor (E26b-07 steps 3-6)', () 
     await withoutFiles.close();
   });
 
+  it('editor_read asks the editor for the file by absolute path and refuses a relative one', async () => {
+    const agent = new AgentHarness(ENV);
+    await agent.request('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: true } } });
+    const reads: Message[] = [];
+    agent.answer('fs/read_text_file', (params) => {
+      reads.push(params);
+      return { content: `unsaved text of ${String(params.path)}` };
+    });
+    const sessionId = await openSession(agent);
+
+    const server = queryControls[0].options.mcpServers['omc-editor'] as {
+      instance: { _registeredTools: Record<string, { handler: (args: Message, extra: unknown) => Promise<Message> }> };
+    };
+    const editorRead = server.instance._registeredTools.editor_read;
+    expect(await editorRead.handler({ path: '/work/a.ts' }, {})).toEqual({
+      content: [{ type: 'text', text: 'unsaved text of /work/a.ts' }],
+    });
+    expect(reads).toEqual([{ sessionId, path: '/work/a.ts' }]);
+
+    expect(await editorRead.handler({ path: 'src/a.ts' }, {})).toMatchObject({ isError: true });
+    expect(reads).toHaveLength(1);
+    await agent.close();
+  });
+
   it('editor_read returns the text the editor reads, and a failed read is an error result', async () => {
     const tool = editorReadTool(async (path) => `text of ${path}`);
     expect(await tool.handler({ path: 'a.ts' }, {})).toEqual({ content: [{ type: 'text', text: 'text of a.ts' }] });

@@ -104,6 +104,10 @@ export interface QueryControl {
   thinking: Array<number | null>;
   /** Resolves when interrupt() is called. */
   readonly interrupted: Promise<void>;
+  /** Set once the prompt input has ended (the agent closed the conversation). */
+  inputClosed: boolean;
+  /** When set, interrupt() fails with this error, as an SDK process that already exited does. */
+  interruptError?: Error;
   /** Calls the canUseTool the agent registered, as the SDK does for a tool that needs a decision. */
   canUseTool(toolName: string, input: Message, toolUseID: string): Promise<Message>;
 }
@@ -129,6 +133,7 @@ export function makeQuery(params: { prompt: AsyncIterable<Message>; options: Mes
     models: [],
     thinking: [],
     interrupted,
+    inputClosed: false,
     canUseTool: async (toolName, input, toolUseID) => {
       const canUseTool = params.options.canUseTool as (
         name: string,
@@ -143,11 +148,13 @@ export function makeQuery(params: { prompt: AsyncIterable<Message>; options: Mes
     for await (const message of params.prompt) {
       yield* respond(userText(message), control);
     }
+    control.inputClosed = true;
   }
   return Object.assign(run(), {
     interrupt: async () => {
       control.interruptCalls += 1;
       release();
+      if (control.interruptError !== undefined) throw control.interruptError;
     },
     setPermissionMode: async (mode: string) => {
       control.modes.push(mode);

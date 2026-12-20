@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getAgentDefinitions } from '../../../agents/definitions.js';
 import type { PluginConfig } from '../../../shared/types.js';
 import { loadConfig } from '../../../config/loader.js';
+import { AcpError } from '../../jsonrpc.js';
 import { runAcpAgentCommand } from '../command.js';
 import { resolveSessionProfile } from '../profile.js';
 import {
@@ -79,6 +80,30 @@ describe('profile of the ACP agent (E26b-07 step 7)', () => {
     expect(() => resolveSessionProfile(withProfiles({ eco: { permissionMode: 'bypassPermissions' } }), 'eco')).toThrow(/eco[\s\S]*permissionMode/);
     expect(() => resolveSessionProfile(withProfiles({ eco: { role: 3 } }), 'eco')).toThrow(/modelProfiles\.eco\.role must be a non-empty agent name/);
     expect(() => resolveSessionProfile(withProfiles({ eco: { role: '' } }), 'eco')).toThrow(/modelProfiles\.eco\.role must be a non-empty agent name/);
+  });
+
+  it('loads a config with an unselected malformed entry, and a session still resolves the valid one', () => {
+    writeProjectProfiles({ broken: null, eco: { main: 'haiku' } });
+    const config = loadConfig(tempDir);
+
+    expect(resolveSessionProfile(config, 'eco')).toEqual({ model: 'haiku' });
+  });
+
+  it('reports ACP_PROFILE_INVALID with the profile name for a malformed selected profile', () => {
+    const withProfiles = (modelProfiles: object) => ({ modelProfiles }) as unknown as PluginConfig;
+    const failure = (() => {
+      try {
+        resolveSessionProfile(withProfiles({ eco: { permissionMode: 'bypassPermissions' } }), 'eco');
+        return undefined;
+      } catch (error) {
+        return error as AcpError;
+      }
+    })();
+
+    expect(failure).toBeInstanceOf(AcpError);
+    expect(failure?.code).toBe('ACP_PROFILE_INVALID');
+    expect(failure?.message).toMatch(/eco/);
+    expect(resolveSessionProfile(withProfiles({ eco: { main: 'haiku' } }), 'eco')).toEqual({ model: 'haiku' });
   });
 
   it('session/new applies the profile to the SDK query', async () => {

@@ -1,10 +1,12 @@
-import { existsSync, mkdtempSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GraphDescriptor } from '../../../graph/types.js';
 import { executableNode } from '../../../graph/__tests__/fixtures.js';
+import { runAcpAgentCommand } from '../command.js';
 import { AgentHarness, expectNoError, type Message } from './helpers/agent-harness.js';
 
 vi.mock('@anthropic-ai/claude-agent-sdk', async (importOriginal) => ({
@@ -27,16 +29,29 @@ const draft: GraphDescriptor = {
   terminal_verification_node_id: 'answer',
 };
 
-/** The prompts the SDK received, one per agent node attempt. */
+/** The two-node graph of the cancel test: the first node must finish before the answer node starts. */
+const twoNodes: GraphDescriptor = {
+  ...draft,
+  nodes: [executableNode('first', 'agent'), executableNode('answer', 'agent')],
+  edges: [{ id: 'e-first-answer', kind: 'fixed', from: 'first', to: 'answer' }],
+  entry_node_ids: ['first'],
+};
+
+/** The prompts the SDK received, one per agent node attempt, and the options of each query. */
 let sdkPrompts: string[] = [];
+let sdkOptions: Message[] = [];
 let sdkResult: Message;
+let sdkReplies: () => AsyncGenerator<Message, void>;
 
 beforeEach(() => {
   sdkPrompts = [];
+  sdkOptions = [];
   sdkResult = { type: 'result', subtype: 'success', is_error: false, result: 'final answer' };
-  vi.mocked(query).mockImplementation(((params: { prompt: unknown }) => {
+  sdkReplies = replies;
+  vi.mocked(query).mockImplementation(((params: { prompt: unknown; options: Message }) => {
     sdkPrompts.push(String(params.prompt));
-    return replies();
+    sdkOptions.push(params.options);
+    return sdkReplies();
   }) as typeof query);
 });
 
@@ -79,6 +94,60 @@ describe('graph mode of the ACP agent (E26b-07 step 7)', () => {
     await agent.close();
   });
 
+  it('runs the agent nodes in dontAsk mode, so no prompt reaches the editor', async () => {
+    const agent = new AgentHarness(ENV, { graph: draft });
+    const sessionId = await openSession(agent, workdir());
+
+    expectNoError(await agent.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'hi' }] }));
+    expect(sdkOptions[0].permissionMode).toBe('dontAsk');
+    expect(agent.messages.some((message) => message.method === 'session/request_permission')).toBe(false);
+    await agent.close();
+  });
+
+  it('session/cancel ends a running graph prompt as cancelled and starts no further node', async () => {
+    let started: () => void = () => undefined;
+    const running = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let release: () => void = () => undefined;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    sdkReplies = async function* () {
+      started();
+      await blocked;
+      yield sdkResult;
+    };
+    const agent = new AgentHarness(ENV, { graph: twoNodes });
+    const sessionId = await openSession(agent, workdir());
+
+    const pending = agent.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'hi' }] });
+    await running;
+    agent.notify('session/cancel', { sessionId });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+
+    const response = await pending;
+    expectNoError(response);
+    expect(response.result.stopReason).toBe('cancelled');
+    expect(sdkPrompts).toHaveLength(1);
+    await agent.close();
+  });
+
+  it('advertises only close in graph mode, and everything in the default mode', async () => {
+    const graphAgent = new AgentHarness(ENV, { graph: draft });
+    const graphInit = await graphAgent.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+    expectNoError(graphInit);
+    expect(graphInit.result.agentCapabilities.loadSession).toBe(false);
+    expect(graphInit.result.agentCapabilities.sessionCapabilities).toEqual({ close: {} });
+    await graphAgent.close();
+
+    const plainAgent = new AgentHarness(ENV);
+    const plainInit = await plainAgent.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+    expect(plainInit.result.agentCapabilities.sessionCapabilities).toEqual({ list: {}, fork: {}, resume: {}, close: {} });
+    await plainAgent.close();
+  });
+
   it('starts a new run for every prompt of the session', async () => {
     const cwd = workdir();
     const agent = new AgentHarness(ENV, { graph: draft });
@@ -104,5 +173,33 @@ describe('graph mode of the ACP agent (E26b-07 step 7)', () => {
     expect(response.error?.message).toMatch(/failed/);
     expect(agent.updates().some((update) => update.sessionUpdate === 'agent_message_chunk')).toBe(false);
     await agent.close();
+  });
+});
+
+describe('omc acp agent --graph (command)', () => {
+  it('refuses --graph while the ACP agent is off', async () => {
+    await expect(runAcpAgentCommand({ graph: 'graph.json' }, { env: {}, cwd: workdir() })).rejects.toThrow(/OMC_ACP_AGENT/);
+  });
+
+  it('refuses a graph file that cannot be read', async () => {
+    await expect(runAcpAgentCommand({ graph: 'missing.json' }, { env: ENV, cwd: workdir() })).rejects.toThrow(
+      /cannot read the graph descriptor/,
+    );
+  });
+
+  it('refuses a graph file that is not a valid descriptor', async () => {
+    const cwd = workdir();
+    writeFileSync(join(cwd, 'graph.json'), '{"not":"a graph"}');
+
+    await expect(runAcpAgentCommand({ graph: 'graph.json' }, { env: ENV, cwd })).rejects.toThrow(/invalid graph descriptor/);
+  });
+
+  it('reads a relative --graph path against the given directory and returns when the input ends', async () => {
+    const cwd = workdir();
+    writeFileSync(join(cwd, 'graph.json'), JSON.stringify(draft));
+    const input = new PassThrough();
+    input.end();
+
+    await expect(runAcpAgentCommand({ graph: 'graph.json' }, { env: ENV, cwd, input, output: new PassThrough() })).resolves.toBeUndefined();
   });
 });
