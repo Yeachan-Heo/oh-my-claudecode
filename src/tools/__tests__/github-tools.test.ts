@@ -48,6 +48,8 @@ const TOUCHED_ENV = [
   'FAKE_GH_ISSUE_DELAY_MS',
   'FAKE_GH_REPO_HOST',
   'FAKE_GH_COMMENT_BODY',
+  'FAKE_GH_HANG',
+  'FAKE_GH_PID_FILE',
 ] as const;
 const savedEnv = new Map<string, string | undefined>(TOUCHED_ENV.map((name) => [name, process.env[name]]));
 
@@ -58,7 +60,11 @@ const args = process.argv.slice(2);
 fs.appendFileSync(process.env.FAKE_GH_LOG, JSON.stringify(args) + '\\n');
 const fail = (text) => { process.stderr.write(text + '\\n'); process.exit(1); };
 if (process.env.FAKE_GH_FAIL === '1' && args[0] !== 'repo') fail('gh: simulated failure');
-if (args[0] === 'auth' && args[1] === 'token') {
+const mode = args[0] + (args[1] ? ' ' + args[1] : '');
+if (process.env.FAKE_GH_HANG === mode) {
+  fs.writeFileSync(process.env.FAKE_GH_PID_FILE, String(process.pid));
+  setInterval(() => {}, 1000);
+} else if (args[0] === 'auth' && args[1] === 'token') {
   if (args.includes('--no-refresh')) fail('gh: unknown flag: --no-refresh');
   if (args.length !== 4 || args[2] !== '--hostname') fail('gh: unexpected auth token arguments');
   if (process.env.FAKE_GH_AUTH_FAIL === '1') fail('gh: no active token');
@@ -157,6 +163,8 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
       'FAKE_GH_ISSUE_DELAY_MS',
       'FAKE_GH_REPO_HOST',
       'FAKE_GH_COMMENT_BODY',
+      'FAKE_GH_HANG',
+      'FAKE_GH_PID_FILE',
     ]) {
       delete process.env[name];
     }
@@ -333,6 +341,7 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     ['double-quoted key', '"ghe.example.com":\n  user: enterprise\n'],
     ['single-quoted port key', "'ghe.example.com:8443':\n  user: enterprise\n"],
     ['root flow JSON', '{"ghe.example.com":{"user":"alice","oauth_token":"token"}}\n'],
+    ['indented block root', '  ghe.example.com:\n    user: enterprise\n'],
   ])('uses gh default host for unqualified repositories with a %s hosts.yml', async (_label, hostsYml) => {
     writeFileSync(join(process.env.GH_CONFIG_DIR as string, 'hosts.yml'), hostsYml);
     process.env.GH_TOKEN = 'public-token-one';
@@ -696,6 +705,49 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     expect(firstLine(again)).toBe('Fetched live');
     expect(callsOf('issue')).toHaveLength(2);
   });
+
+  it('preserves a port in the resolved repository host', async () => {
+    process.env.FAKE_GH_REPO_HOST = 'ghe.example.com:8443';
+    const work = join(root, 'port-work');
+    mkdirSync(work);
+    writeFileSync(join(work, 'repo.txt'), 'e/r\n');
+    process.chdir(work);
+    const first = await tool.handler({ kind: 'issue', number: 1 });
+    expect(firstLine(first)).toBe('Fetched live');
+    expect(calls()).toEqual([
+      ['repo', 'view', '--json', 'nameWithOwner,url'],
+      ['auth', 'token', '--hostname', 'ghe.example.com:8443'],
+      ['issue', 'view', '1', '--repo', 'ghe.example.com:8443/e/r'],
+    ]);
+    const explicit = await tool.handler({ kind: 'issue', number: 2, repo: 'ghe.example.com:8443/a/b' });
+    expect(firstLine(explicit)).toBe('Fetched live');
+    expect(callsOf('issue')[1]).toEqual(['issue', 'view', '2', '--repo', 'ghe.example.com:8443/a/b']);
+  });
+
+  it('times out a hanging gh auth token, disables cache and terminates gh', async () => {
+    delete process.env.GH_TOKEN;
+    process.env.FAKE_GH_HANG = 'auth token';
+    const pidFile = join(root, 'auth.pid');
+    process.env.FAKE_GH_PID_FILE = pidFile;
+    const result = await tool.handler(issue1);
+    expect(firstLine(result)).toBe('Cache disabled; fetched live');
+    expect(cachedFiles()).toEqual([]);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    expect(Number.isInteger(pid)).toBe(true);
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5_000 });
+  }, 15_000);
+
+  it('times out a hanging gh view without publishing cache and terminates gh', async () => {
+    process.env.FAKE_GH_HANG = 'issue view';
+    const pidFile = join(root, 'view.pid');
+    process.env.FAKE_GH_PID_FILE = pidFile;
+    const result = await tool.handler(issue1);
+    expect(result.isError).toBe(true);
+    expect(cachedFiles()).toEqual([]);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    expect(Number.isInteger(pid)).toBe(true);
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5_000 });
+  }, 40_000);
 
   it('is an open-world tool', () => {
     expect(tool.annotations).toEqual({ openWorldHint: true });

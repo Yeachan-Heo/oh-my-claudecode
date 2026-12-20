@@ -191,12 +191,19 @@ function configuredHosts(hosts: string): string[] | undefined {
     return undefined;
   }
   if (trimmed.startsWith('[')) return undefined;
-  const names: string[] = [];
+  const entries: Array<{ indent: number; text: string }> = [];
   for (const line of text.split(/\r?\n/)) {
-    if (!line.trim() || line.trimStart().startsWith('#')) continue;
-    if (/^(---|\.\.\.)(\s|$)/.test(line)) continue;
-    if (/^\s/.test(line)) continue;
-    const key = yamlTopLevelKey(line);
+    const trimmedStart = line.trimStart();
+    if (!trimmedStart || trimmedStart.startsWith('#')) continue;
+    if (/^(---|\.\.\.)(\s|$)/.test(trimmedStart)) continue;
+    entries.push({ indent: line.length - trimmedStart.length, text: trimmedStart });
+  }
+  if (entries.length === 0) return [];
+  const rootIndent = Math.min(...entries.map((entry) => entry.indent));
+  const names: string[] = [];
+  for (const entry of entries) {
+    if (entry.indent > rootIndent) continue;
+    const key = yamlTopLevelKey(entry.text);
     if (key === undefined) return undefined;
     names.push(normalizeGhHost(key));
   }

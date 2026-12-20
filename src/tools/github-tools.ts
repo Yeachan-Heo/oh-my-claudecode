@@ -24,8 +24,8 @@ const RESULT_MAX_BYTES = 40 * 1024;
 const NOTE_RESERVE_BYTES = 128;
 const FRAME_META = { tool: 'github_view', source: 'github' };
 const VIEW_MAX_BYTES = RESULT_MAX_BYTES - NOTE_RESERVE_BYTES - Buffer.byteLength(frameUntrusted('', FRAME_META));
-// owner/name or host/owner/name (for example an enterprise host)
-const REPO_PATTERN = /^(?:[\w.-]+\/)?[\w.-]+\/[\w.-]+$/;
+// owner/name or host/owner/name, where host may include a port
+const REPO_PATTERN = /^(?:[\w.-]+(?::\d+)?\/)?[\w.-]+\/[\w.-]+$/;
 
 const viewInput = z.object({
   kind: z.enum(['issue', 'pr', 'pr-diff']).describe('issue, pr or pr-diff'),
@@ -84,8 +84,8 @@ async function resolveRepo(): Promise<string> {
     throw new Error(`gh repo view returned invalid JSON: ${output.trim()}`);
   }
   const name = typeof nameWithOwner === 'string' ? nameWithOwner.trim() : '';
-  const rawHost = typeof url === 'string' ? new URL(url).hostname : '';
-  if (!REPO_PATTERN.test(name) || !/^[\w.-]+$/.test(rawHost)) {
+  const rawHost = typeof url === 'string' ? new URL(url).host : '';
+  if (!REPO_PATTERN.test(name) || !/^[\w.-]+(?::\d+)?$/.test(rawHost)) {
     throw new Error(`gh repo view returned "${String(nameWithOwner)}" at "${String(url)}"`);
   }
   // gh's default host can differ from the checkout's host (for example with only an Enterprise login in
