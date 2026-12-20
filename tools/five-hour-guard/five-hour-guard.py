@@ -588,10 +588,10 @@ def transforms_declared_value(words, assigned):
         if word == '--' or word == '-':
             break
         if word.startswith('-'):
-            if re.fullmatch(r'-[A-Za-z]*[lui][A-Za-z]*', word) or PARAMETER.search(word) or any(c in word for c in '$`{}*?'):
+            if re.fullmatch(r'-[A-Za-z]*[lui][A-Za-z]*', word) or not re.fullmatch(r'-[A-Za-z]+', word) or PARAMETER.search(word):
                 return True
             continue
-        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.DOTALL) and (PARAMETER.search(word) or any(c in word for c in '$`{}*?')):
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.DOTALL) and (PARAMETER.search(word) or any(c in word for c in '$`{}*?[')):
             return True
         break
     return False
@@ -2033,13 +2033,17 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         resolved_candidates = []
         for raw in literal_pieces(text):
             for resolved in token_literal_candidates(raw, context):
-                if '{' in resolved:
-                    try:
-                        resolved_candidates.extend(brace_variants(resolved))
-                    except ScanIncomplete:
-                        resolved_candidates.append(resolved)
-                else:
-                    resolved_candidates.append(resolved)
+                variants = [resolved]
+                if resolved != raw or '$' in raw:
+                    variants.extend(resolved.split())
+                for variant in dict.fromkeys(variants):
+                    if '{' in variant:
+                        try:
+                            resolved_candidates.extend(brace_variants(variant))
+                        except ScanIncomplete:
+                            resolved_candidates.append(variant)
+                    else:
+                        resolved_candidates.append(variant)
         candidates = []
         for resolved in resolved_candidates:
             candidates.append(resolved)
