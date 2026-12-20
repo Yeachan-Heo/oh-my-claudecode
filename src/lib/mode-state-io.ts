@@ -323,9 +323,9 @@ function openMutationDb(lockPath: string): BetterSqlite3 | 'unavailable' | 'tran
       throw Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
     }
     db = new Database(dbPath);
-    // Short wait for the open steps, so one attempt cannot block for seconds;
-    // the caller retries within its budget. The 2 s wait is restored for the
-    // transaction below.
+    // Short wait for the open and schema steps only. The 2 s wait is restored for
+    // the BEGIN IMMEDIATE transaction below, so one transaction attempt can still
+    // wait up to 2 s; the caller retries within its budget.
     db.pragma('busy_timeout = 50');
     db.pragma('journal_mode = WAL');
     db.exec('CREATE TABLE IF NOT EXISTS state_mutation_locks (lock_key TEXT PRIMARY KEY, version INTEGER NOT NULL, pid INTEGER NOT NULL, process_start TEXT NOT NULL, created_at TEXT NOT NULL, nonce TEXT NOT NULL)');
@@ -598,7 +598,12 @@ function releaseMutationLock(lock: MutationLock | null): boolean {
   if (lock.backend === 'file') {
     try {
       const artifact = readLockOwner(lock.path);
-      if (artifact === 'absent') return true;
+      if (artifact === 'absent') {
+        // Kept as on dev: a lock artifact that vanished before release is not a failure.
+        // The diagnostic makes the case visible, since exclusion may have been lost.
+        console.error(`[omc-lock] state_mutation_lock_absent_on_release: ${lock.path}`);
+        return true;
+      }
       if (!artifact || !sameOwner(artifact, lock.owner)) {
         lastMutationLockFailure = 'unverifiable';
         lastMutationLockFailureDetail = `State mutation lock release failed; owner metadata changed or disappeared: ${lock.path}`;
@@ -1475,7 +1480,7 @@ function recoverDeadEmergencyStateFile(filePath: string, authorizeState?: Emerge
     if (!hasQuarantine && (journal.phase === 'published' || (journal.phase === 'prepared' && primaryDigest !== null && primaryDigest !== originalDigest))) {
       return finalize();
     }
-    if (!hasQuarantine && journal.phase === 'prepared' && digest(filePath) === originalDigest) {
+    if (!hasQuarantine && journal.phase === 'prepared' && primaryDigest === originalDigest) {
       if (intent === 'publish' && digest(payloadPath) !== intendedDigest) return false;
       if (!owned()) return false;
       if (!captureAndUnlinkPrimary(filePath, journal.quarantinePath, originalDigest)) {
@@ -2150,6 +2155,9 @@ export function clearModeStateFile(
         directPath,
         current => canClearStateForSession(current, sessionId),
       );
+      // Historical behaviour, kept from dev: a refused direct clear is recorded as
+      // failure, and the mode's runtime artifacts are still removed below. The
+      // expected-state branch above returns early instead.
       if (directResult === 'failed' || (directResult === 'skipped' && existsSync(directPath))) success = false;
       for (const artifactPath of getRuntimeArtifactCandidates(mode, baseDir, sessionId)) {
         unlinkIfPresent(artifactPath);
