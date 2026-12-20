@@ -148,6 +148,12 @@ const instructions = require(path.join(path.dirname(scriptPath), 'provider', 'li
 let configDirReal = path.resolve(configDir);
 try { configDirReal = fs.realpathSync(configDir); } catch {}
 const defaultCompanion = path.resolve(configDirReal, 'CLAUDE-omc.md');
+const legacyOpenings = new Set([
+  '# oh-my-claudecode - Intelligent Multi-Agent Orchestration',
+  '# OMC Multi-Agent System',
+  '# Sisyphus Multi-Agent System',
+]);
+const isLegacyGuide = (text) => text.replace(/^\uFEFF/, '').split(/\r\n|\r|\n/).some((line) => legacyOpenings.has(line));
 const stripCode = (text) => {
   const lines = text.replace(/\r\n|\r/g, '\n').split('\n');
   const kept = [];
@@ -187,7 +193,7 @@ while (queue.length) {
     text = fs.readFileSync(item.file, 'utf8');
   } catch { continue; }
   const baseDir = path.dirname(real);
-  if (real != rootReal && path.resolve(item.file) != defaultCompanion && /<!--\s*OMC:(?:START|END|VERSION)\b/i.test(text)) process.exit(1);
+  if (real != rootReal && path.resolve(item.file) != defaultCompanion && (/<!--\s*OMC:(?:START|END|VERSION)\b/i.test(text) || isLegacyGuide(text))) process.exit(1);
   const prose = stripCode(text);
   for (const raw of prose.match(/\S+/g) || []) {
     const token = raw.replace(/^[([{]+/, '').replace(/[()[\]{}.,;:!?'"?]+$/, '');
@@ -199,14 +205,14 @@ while (queue.length) {
   const notes = [];
   const imports = instructions.instructionImports(text, baseDir, process.env.HOME || os.homedir(), process.platform, notes);
   if (notes.length) {
-    let allowedDefault = false;
+    if (!notes.every((note) => note.includes('inline markup'))) process.exit(1);
     for (const raw of prose.match(/\S+/g) || []) {
-      const token = raw.replace(/^[([{*_~]+/, '').replace(/[()[\]{}.,;:!?'"*_~]+$/, '');
-      if (!token.startsWith('@')) continue;
-      if (token === '@CLAUDE-omc.md' && path.resolve(baseDir, 'CLAUDE-omc.md') === defaultCompanion) { allowedDefault = true; continue; }
+      const at = raw.indexOf('@');
+      if (at < 0) continue;
+      const token = raw.slice(at).replace(/[()[\]{}.,;:!?'"*_~`]+$/, '');
+      if (token === '@CLAUDE-omc.md' && path.resolve(baseDir, 'CLAUDE-omc.md') === defaultCompanion) continue;
       process.exit(1);
     }
-    if (!allowedDefault) process.exit(1);
   }
   for (const importPath of imports) {
     const targetPath = path.resolve(importPath);
