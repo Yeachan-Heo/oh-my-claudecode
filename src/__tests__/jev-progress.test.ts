@@ -175,6 +175,24 @@ describe("jev-progress module", () => {
     no("BLOCKED: Reason, at least 20 characters");
   });
 
+  it("treats a path with a dot segment as the same saved file", () => {
+    const p = new ProgressState();
+    expect(add(p, { tool: "Write", input: { file_path: "/p/a.md" }, ok: true })).toEqual({ progress: true, reason: "new-path" });
+    expect(add(p, { tool: "Write", input: { file_path: "/p/./a.md" }, ok: true })).toEqual({ progress: false, reason: "same-path" });
+    expect(add(p, { tool: "Edit", input: { file_path: "b.md" }, ok: true })).toEqual({ progress: true, reason: "new-path" });
+    expect(add(p, { tool: "Edit", input: { file_path: "./b.md" }, ok: true })).toEqual({ progress: false, reason: "same-path" });
+    expect(add(p, { tool: "Write", input: { file_path: "/p//q/../a.md" }, ok: true })).toEqual({ progress: false, reason: "same-path" });
+    expect(p.state().paths).toEqual(["/p/a.md", "b.md"]);
+  });
+
+  it("counts a singular test summary as a test result", () => {
+    const p = new ProgressState();
+    expect(add(p, { tool: "Bash", input: { command: "npm test" }, result: "1 test passed", ok: true })).toEqual({ progress: true, reason: "test-record" });
+    expect(p.state().tests.passing).toBe(1);
+    expect(add(p, { tool: "Bash", input: { command: "npm test" }, result: "1 test failed", ok: false })).toEqual({ progress: true, reason: "test-record" });
+    expect(p.state().tests.failingMin).toBe(1);
+  });
+
   it("releases the Stop only past the threshold of six blocks without progress", () => {
     expect(MAX_BLOCKS_WITHOUT_PROGRESS).toBe(6);
   });
