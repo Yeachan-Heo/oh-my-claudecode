@@ -1551,8 +1551,11 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                         moves.append(msys_drive(target))
             for j, w in enumerate(words[:before]):
                 target = words[j + 1] if w in CHDIR_WORDS and j + 1 < len(words) else w.partition('=')[2] if w.startswith(('--directory=', '--chdir=')) else None
-                if target is not None and is_directory(target, assigned) and not re.search(r'[$`~{}*?\[\\]', target):
-                    moves.append(msys_drive(target))
+                if target is not None and is_directory(target, assigned):
+                    for variant in parameter_variants(target, assigned):
+                        path = msys_drive(variant)
+                        if os.path.isabs(path) and not re.search(r'[$`~{}*?\[\\]', path):
+                            moves.append(path)
             for word in words:
                 moves.extend(nested_cwd_moves(word, depth + 1))
         return moves
@@ -1615,9 +1618,11 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 continue
             known_dir, unknown_dir = known_dir or ok, unknown_dir or not ok
             if ok:
-                target = msys_drive(words[j + 1] if w in CHDIR_WORDS else w.partition('=')[2])
-                if os.path.isabs(target) and not re.search(r'[$`~{}*?\[\\]', target):
-                    cmd_moves.append(target)
+                target = words[j + 1] if w in CHDIR_WORDS else w.partition('=')[2]
+                for variant in parameter_variants(target, assigned):
+                    expanded = msys_drive(variant)
+                    if os.path.isabs(expanded) and not re.search(r'[$`~{}*?\[\\]', expanded):
+                        cmd_moves.append(expanded)
         moved_at.append(not unknown_dir and (chain or known_dir))
         for nested_word in words:
             cmd_moves.extend(nested_cwd_moves(nested_word, depth))
@@ -1820,6 +1825,14 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             if all(index in expanded or not is_nested(token) for index, token in enumerate(outer)):
                 return outer + words
 
+    assigned = {}
+    for name, values in (env or {}).items():
+        if not isinstance(name, str):
+            continue
+        items = [v for v in values if isinstance(v, str)] if isinstance(values, (list, tuple)) else ([values] if isinstance(values, str) else [])
+        if items:
+            assigned[name] = [own_value(name, v) for v in items]
+
     def source_candidates(text, depth):
         """The files of the guard that a `source` or `.` operand may run, with the hook cwd unknown as in source_hits."""
         try:
@@ -1841,7 +1854,9 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         for words in simple:
             index = source_operand_index(words, command_word(words), redirect_words(words))
             if index is not None:
-                hits.extend(source_hits(words[index], None))
+                for variant in literal_parameter_variants(words[index], assigned):
+                    for candidate in variant.split():
+                        hits.extend(source_hits(candidate, None))
             for token in words:
                 if depth < 2 and re.search(r'[ \t\n]', token) and not is_operator(token):
                     hits.extend(source_candidates(token, depth + 1))
@@ -1857,13 +1872,6 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             yield OTHER_PROGRAM, path
             if len(recovered) >= MAX_COMMAND_PROGRAMS:
                 return
-    assigned = {}
-    for name, values in (env or {}).items():
-        if not isinstance(name, str):
-            continue
-        items = [v for v in values if isinstance(v, str)] if isinstance(values, (list, tuple)) else ([values] if isinstance(values, str) else [])
-        if items:
-            assigned[name] = [own_value(name, v) for v in items]
     pieces = []
     seen_pieces = set()
     literal_paths = set()
@@ -1981,6 +1989,24 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
     def path_forms(word):
         expanded = os.path.expanduser(os.path.expandvars(word))
         return dict.fromkeys((msys_drive(expanded), expanded, msys_drive(word), word))
+
+    outputs = {}
+    for _label, out in written_files():
+        try:
+            outputs[os.path.normcase(os.path.normpath(out))] = out
+        except (TypeError, ValueError):
+            pass
+    for word in words:
+        for path in path_forms(word):
+            try:
+                out = outputs.get(os.path.normcase(os.path.normpath(path)))
+            except (TypeError, ValueError):
+                continue
+            if out is not None and out not in recovered:
+                recovered.add(out)
+                yield OTHER_PROGRAM, out
+                if len(recovered) >= MAX_COMMAND_PROGRAMS:
+                    return
 
     for word in words:
         for path in path_forms(word):
