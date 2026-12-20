@@ -220,7 +220,8 @@ const gitPart = (team, worker, cwd, status, env, opts, startSha) => {
   let diff = { code: null, out: '' };
   if (baseSha) {
     out.base_sha = baseSha.slice(0, 12);
-    diff = git(['diff', '--shortstat', `${baseSha}..${branch}`], cwd, env, opts);
+    // --no-relative: with diff.relative=true and a task cwd in a subdirectory git would drop changes outside it and print nothing, which reads as zero work.
+    diff = git(['diff', '--no-relative', '--shortstat', `${baseSha}..${branch}`], cwd, env, opts);
     const stat = parseShortstat(diff.out);
     if (stat) { out.files_changed = stat.files; out.added = stat.added; out.removed = stat.removed; }
     else if (diff.code === 0 && !diff.out) { out.files_changed = 0; out.added = 0; out.removed = 0; } // git prints no shortstat for an empty diff: zero changes, not no data
