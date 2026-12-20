@@ -740,6 +740,18 @@ describe('LSP daemon ensure', () => {
       getuid.mockRestore();
     }
   });
+
+  it.runIf(process.platform !== 'win32')('the socket path stays within the Unix-domain pathname limit', () => {
+    const longRuntime = path.join(scratch, 'runtime-' + 'x'.repeat(80));
+    fs.mkdirSync(longRuntime, { mode: 0o700 });
+    fs.chmodSync(longRuntime, 0o700);
+    process.env.XDG_RUNTIME_DIR = longRuntime;
+
+    const paths = resolveLspDaemonPaths();
+
+    expect(Buffer.byteLength(paths.socketPath, 'utf8')).toBeLessThanOrEqual(100);
+    expect(paths.dir.startsWith(path.join('/tmp', `omc-${process.getuid?.() ?? ''}`))).toBe(true);
+  });
 });
 
 describe('LSP daemon shared connection', () => {

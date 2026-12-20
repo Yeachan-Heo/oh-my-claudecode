@@ -81,11 +81,19 @@ export function resolveLspDaemonPaths(): LspDaemonPaths {
     .sort()
     .map((key) => `${key}=${process.env[key] ?? ''}`);
   const owner = ownerOf();
+  const safeOwner = owner.replace(/[^A-Za-z0-9_.-]/g, '_');
   const hash = createHash('sha256').update(JSON.stringify([owner, settings])).digest('hex').slice(0, 8);
-  const dir = path.join(getRuntimeDir(), `lsp-daemon-${owner.replace(/[^A-Za-z0-9_.-]/g, '_')}`, `v${LSP_DAEMON_PROTOCOL_VERSION}`);
-  const pidPath = path.join(dir, `${hash}.pid`);
-  return { dir, socketPath: path.join(dir, `${hash}.sock`), pidPath };
+  let dir = path.join(getRuntimeDir(), `lsp-daemon-${safeOwner}`, `v${LSP_DAEMON_PROTOCOL_VERSION}`);
+  const socketPath = () => path.join(dir, `${hash}.sock`);
+  if (process.platform !== 'win32' && Buffer.byteLength(socketPath(), 'utf8') > MAX_UNIX_SOCKET_PATH_BYTES) {
+    // A valid XDG_RUNTIME_DIR can be long enough to push the socket path past sockaddr_un. Use a short per-user location.
+    dir = path.join('/tmp', `omc-${safeOwner}`, 'lsp', `v${LSP_DAEMON_PROTOCOL_VERSION}`);
+  }
+  return { dir, socketPath: socketPath(), pidPath: path.join(dir, `${hash}.pid`) };
 }
+
+/** Keep the socket pathname below the Unix-domain limit (104 bytes including the terminator on macOS). */
+const MAX_UNIX_SOCKET_PATH_BYTES = 100;
 
 /** A named pipe for one daemon start. The random name keeps another local user from creating the pipe before the daemon does. */
 export function newPipeName(): string {
