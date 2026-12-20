@@ -3,7 +3,7 @@
  * Every hook run gets its own temporary home, state and log directories.
  */
 
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -31,6 +31,9 @@ beforeAll(() => {
   projectDir = realpathSync(join(tmp, 'project'));
   stateDir = join(tmp, 'state');
   logDir = join(tmp, 'logs');
+  writeFileSync(join(homeDir, 'input.txt'), 'needle\n', 'utf8');
+  writeFileSync(join(homeDir, 'empty.txt'), '', 'utf8');
+  symlinkSync(join(homeDir, 'projekty'), join(projectDir, 'alias'), 'dir');
 });
 
 afterAll(() => {
@@ -222,12 +225,21 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
   it('recognizes known stdin redirections before falling back to cwd', () => {
     expect(verdictOf(bash("rg needle <<< 'needle'", { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash('rg needle < input.txt', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('rg needle < empty.txt', { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash('rg needle < /dev/null', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('rg needle < /dev/zero', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash("rg -f - <<< 'needle'", { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('rg --files < input.txt', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('rg needle > out.txt', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('rg needle 3< input.txt', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash("printf x | rg needle < /dev/null", { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash("printf x | rg needle < input.txt", { cwd: homeDir }))).toBe('allow');
+  });
+
+  it('resolves symlink components before applying .. in path operands', () => {
+    expect(verdictOf(bash('rg needle alias/..', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash('rg needle alias/../projekty', { cwd: projectDir }))).toBe('allow');
+    expect(verdictOf(bash('find alias/.. -name x', { cwd: projectDir }))).toBe('deny');
   });
 
   it('allows a search limited to a shallow depth', () => {
@@ -316,6 +328,12 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash(`cd ${projectDir} && find . -name x`, { cwd: homeDir }))).toBe('allow');
   });
 
+  it('keeps the incoming cwd when a literal cd target is not an existing directory', () => {
+    expect(verdictOf(bash('cd missing; find . -name needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('cd missing; find . -name needle', { cwd: projectDir }))).toBe('allow');
+    expect(verdictOf(bash(`cd ${join(homeDir, 'input.txt')}; find . -name needle`, { cwd: projectDir }))).toBe('allow');
+  });
+
   it('applies env directory changes to the wrapped command only', () => {
     expect(verdictOf(bash('env -C / find . -name x'))).toBe('deny');
     expect(verdictOf(bash('env --chdir=/ find . -name x'))).toBe('deny');
@@ -332,6 +350,11 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('if true; then find / -name x; fi'))).toBe('deny');
     expect(verdictOf(bash('for f in a b; do find / -name "$f"; done'))).toBe('deny');
     expect(verdictOf(bash("OMC_ALLOW_ROOT_SEARCH=1 bash -c 'find / -name x'"))).toBe('allow');
+  });
+
+  it('consumes find debug options before collecting starting paths', () => {
+    expect(verdictOf(bash('find -D search / -name x'))).toBe('deny');
+    expect(verdictOf(bash('find -D search src -name x'))).toBe('allow');
   });
 
   it('reads recursive tree roots and ANSI-C quoted literal paths', () => {

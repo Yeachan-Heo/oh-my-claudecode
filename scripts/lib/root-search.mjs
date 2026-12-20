@@ -2,9 +2,9 @@
 // directory walks every file below it and can take hours to days. rootSearchTarget finds such searches in Grep, Glob and Bash calls.
 // The refusal text is ported from oh-my-pi (packages/coding-agent/src/prompts/tools/root-search-refused.md, MIT); the prefix
 // OMC_ALLOW_ROOT_SEARCH=1 of a Bash command replaces its -allow-root flag, which find and rg do not have.
-import { realpathSync, statSync } from 'fs';
+import { lstatSync, readlinkSync, statSync } from 'fs';
 import { homedir } from 'os';
-import { isAbsolute, parse, resolve } from 'path';
+import { isAbsolute, parse, resolve, sep } from 'path';
 import { isBroadDirectory } from './broad-directory.mjs';
 import { ansiValue, tokenizeBash, wordValue } from './shell-parse.mjs';
 import { GIT_WRAPPERS, wrapperTakesValue } from './shell-wrappers.mjs';
@@ -32,9 +32,62 @@ const unknownTilde = (prefix) => ({ unknownTilde: prefix });
 const isUnknownTilde = (value) => value !== null && typeof value === 'object' && typeof value.unknownTilde === 'string';
 const HOME_PARAMETER = /^\$\{?HOME\}?$/;
 
+// Join a relative pathname onto a base without normalizing it, so symlink components are followed physically before "..".
+function joinPath(base, text) {
+  if (text === '') return base;
+  return base.endsWith(sep) ? base + text : `${base}${sep}${text}`;
+}
+
+// Resolve a pathname component by component, following symbolic links before applying ".." (POSIX physical resolution).
+// Returns null when any component is missing or links loop.
+function physicalPath(path) {
+  if (typeof path !== 'string' || path === '') return null;
+  if (!isAbsolute(path)) return null;
+  let root = parse(path).root;
+  const queue = path.slice(root.length).split(/[\\/]+/).filter((part) => part !== '' && part !== '.');
+  const parts = [];
+  let links = 0;
+  while (queue.length > 0) {
+    const part = queue.shift();
+    if (part === '..') {
+      parts.pop();
+      continue;
+    }
+    const candidate = root + parts.concat(part).join(sep);
+    let stat;
+    try {
+      stat = lstatSync(candidate);
+    } catch {
+      return null;
+    }
+    if (stat.isSymbolicLink()) {
+      links += 1;
+      if (links > 40) return null;
+      let target;
+      try {
+        target = readlinkSync(candidate);
+      } catch {
+        return null;
+      }
+      let targetParts;
+      if (isAbsolute(target)) {
+        root = parse(target).root;
+        parts.length = 0;
+        targetParts = target.slice(root.length).split(/[\\/]+/).filter((p) => p !== '' && p !== '.');
+      } else {
+        targetParts = target.split(/[\\/]+/).filter((p) => p !== '' && p !== '.');
+      }
+      for (let i = targetParts.length - 1; i >= 0; i -= 1) queue.unshift(targetParts[i]);
+      continue;
+    }
+    parts.push(part);
+  }
+  return root + parts.join(sep);
+}
+
 function realOf(path) {
   try {
-    return realpathSync(path);
+    return physicalPath(path);
   } catch {
     return null;
   }
@@ -55,13 +108,13 @@ function absolutePath(text, ctx, tilde) {
     const slash = text.indexOf('/');
     const prefix = slash === -1 ? text : text.slice(0, slash);
     const rest = slash === -1 ? '' : text.slice(slash + 1);
-    if (prefix === '~') return ctx.home === null ? null : resolve(ctx.home, rest);
-    if (prefix === '~+') return ctx.cwd === null ? null : resolve(ctx.cwd, rest);
-    if (prefix === '~-') return typeof ctx.oldpwd === 'string' ? resolve(ctx.oldpwd, rest) : unknownTilde(prefix);
+    if (prefix === '~') return ctx.home === null ? null : joinPath(ctx.home, rest);
+    if (prefix === '~+') return ctx.cwd === null ? null : joinPath(ctx.cwd, rest);
+    if (prefix === '~-') return typeof ctx.oldpwd === 'string' ? joinPath(ctx.oldpwd, rest) : unknownTilde(prefix);
     return unknownTilde(prefix);
   }
   if (isAbsolute(text)) return text;
-  return ctx.cwd === null ? null : resolve(ctx.cwd, text);
+  return ctx.cwd === null ? null : joinPath(ctx.cwd, text);
 }
 
 function refusalText(root, home) {
@@ -118,7 +171,7 @@ function globTarget(input, ctx) {
   }
   const base = searchPath(input.path, ctx);
   if (typeof base !== 'string') return base === null ? null : rootAt(base, ctx);
-  return rootAt(literal === '' ? base : resolve(base, literal), ctx);
+  return rootAt(literal === '' ? base : joinPath(base, literal), ctx);
 }
 
 // The literal directory a shell word starts from before its first glob segment: /home/u/* gives /home/u, /* gives /, ~/* gives ~.
@@ -193,7 +246,7 @@ function bashOperand(word, ctx, cwd = ctx.cwd) {
   const text = expanded.glob ? globPrefix(expanded.text) : expanded.text;
   if (expanded.tilde) return absolutePath(text, ctx, true);
   if (isAbsolute(text)) return text;
-  return cwd === null ? null : resolve(cwd, text);
+  return cwd === null ? null : joinPath(cwd, text);
 }
 
 // The root a substitution in parts runs, in the scope of the command that holds it: a cd in the enclosing command list is inherited.
@@ -225,16 +278,19 @@ function partsTarget(parts, src, ctx, heredocs) {
 // redirection does unless its target is a non-regular file (such as /dev/null) or an empty regular file, where rg/ag/ack fall back
 // to searching the working directory.
 function stdinRedirection(tokens, ctx) {
+  let seen = false;
   let supplied = false;
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
     if (token.type !== 'redir') continue;
     if (!(token.fd === null || token.fd === undefined || token.fd === '0')) continue;
     if (token.value === '<<' || token.value === '<<-' || token.value === '<<<') {
+      seen = true;
       supplied = true;
       continue;
     }
     if (token.value !== '<' && token.value !== '<>') continue;
+    seen = true;
     const target = token.target ?? (tokens[i + 1]?.type === 'word' ? tokens[i + 1] : null);
     const path = target ? bashOperand(target, ctx) : null;
     if (typeof path !== 'string') {
@@ -243,15 +299,15 @@ function stdinRedirection(tokens, ctx) {
     }
     let stat;
     try {
-      stat = statSync(path);
+      stat = statSync(realOf(path) ?? path);
     } catch {
       // The shell redirection would fail, so the search never runs.
       supplied = true;
       continue;
     }
-    supplied = stat.isFile() ? stat.size > 0 : stat.isFIFO() || stat.isSocket();
+    supplied = stat.isFile() || stat.isFIFO() || stat.isSocket();
   }
-  return supplied;
+  return seen ? supplied : null;
 }
 
 // The root a token list searches, following cd between simple commands and substitutions in the scope they run in. heredocs:
@@ -311,7 +367,8 @@ function bashList(tokens, src, ctx, heredocs = []) {
           }
         }
       }
-      const stdinInput = piped || stdinRedirection(tokensInCommand, scope);
+      const redirected = stdinRedirection(tokensInCommand, scope);
+      const stdinInput = redirected === null ? piped : redirected;
       const hit = commandTarget(words, src, scope, stdinInput);
       if (hit) return hit;
     }
@@ -366,17 +423,24 @@ function optionArgs(args) {
   return end === -1 ? args : args.slice(0, end);
 }
 
-// The operands of find: the starting points before its first expression. -H, -L, -P and -O take no operand.
+// The operands of find: the starting points before its first expression. -H, -L, -P and -O take no operand; -D takes its
+// debug options as the next word (or attached).
 function findOperands(args) {
   const paths = [];
   let ended = false;
-  for (const arg of args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
     if (!ended && arg.text === '--') {
       ended = true;
       continue;
     }
     if (!ended) {
       if (/^-(H|L|P|O\d*)$/.test(arg.text)) continue;
+      if (arg.text === '-D') {
+        i += 1;
+        continue;
+      }
+      if (arg.text.startsWith('-D') && arg.text.length > 2) continue;
       if (arg.text.startsWith('-') || arg.text === '(' || arg.text === '!') break;
     }
     paths.push(arg);
@@ -717,7 +781,7 @@ function optionPath(entry, ctx, cwd) {
   if (expanded === null) return null;
   const value = expanded.text.slice(entry.prefix.length);
   if (isAbsolute(value)) return value;
-  return cwd === null ? null : resolve(cwd, value);
+  return cwd === null ? null : joinPath(cwd, value);
 }
 
 // The root an fd or fdfind command searches: positional paths after the pattern, --search-path roots, or --base-directory
@@ -769,7 +833,7 @@ function envContext(words, values, from, to, ctx) {
       if (expanded === null) target = null;
       else {
         const value = text.startsWith('--chdir=') ? expanded.text.slice('--chdir='.length) : expanded.text.slice(2);
-        target = isAbsolute(value) ? value : scope.cwd === null ? null : resolve(scope.cwd, value);
+        target = isAbsolute(value) ? value : scope.cwd === null ? null : joinPath(scope.cwd, value);
       }
     } else {
       continue;
@@ -845,15 +909,37 @@ function commandTarget(words, src, ctx, stdinInput) {
 
 // The context after a cd: the directory the commands that follow it in the same list run in, null when its target is unknown. undefined
 // when the command is not a cd.
+function isDirectoryPath(path) {
+  if (typeof path !== 'string') return false;
+  const real = realOf(path);
+  if (real === null) return false;
+  try {
+    return statSync(real).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 function afterCd(words, src, ctx) {
   let k = 0;
   while (k < words.length && CONTROL_WORDS.has(wordValue(words[k], src))) k += 1;
   if (k >= words.length || commandName(wordValue(words[k], src)) !== 'cd') return undefined;
   const args = words.slice(k + 1).filter((word) => !isOption(wordValue(word, src)));
-  if (args.length === 0) return { ...ctx, oldpwd: ctx.cwd, cwd: ctx.home };
-  if (wordValue(args[0], src) === '-') return { ...ctx, oldpwd: ctx.cwd, cwd: typeof ctx.oldpwd === 'string' ? ctx.oldpwd : null };
+  if (args.length === 0) {
+    if (ctx.home === null) return { ...ctx, oldpwd: ctx.cwd, cwd: null };
+    if (!isDirectoryPath(ctx.home)) return ctx;
+    return { ...ctx, oldpwd: ctx.cwd, cwd: ctx.home };
+  }
+  if (wordValue(args[0], src) === '-') {
+    if (typeof ctx.oldpwd !== 'string') return { ...ctx, oldpwd: ctx.cwd, cwd: null };
+    if (!isDirectoryPath(ctx.oldpwd)) return ctx;
+    return { ...ctx, oldpwd: ctx.cwd, cwd: ctx.oldpwd };
+  }
   const target = bashOperand(args[0], ctx);
-  return { ...ctx, oldpwd: ctx.cwd, cwd: typeof target === 'string' ? target : null };
+  if (typeof target !== 'string') return { ...ctx, oldpwd: ctx.cwd, cwd: null };
+  // A failed cd leaves the shell in its incoming directory.
+  if (!isDirectoryPath(target)) return ctx;
+  return { ...ctx, oldpwd: ctx.cwd, cwd: target };
 }
 
 function bashTarget(command, ctx) {
