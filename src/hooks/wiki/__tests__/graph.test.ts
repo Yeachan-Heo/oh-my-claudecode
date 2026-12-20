@@ -21,6 +21,7 @@ import { runWikiMerge } from '../merge.js';
 import { runWikiLifecycle } from '../lifecycle.js';
 import { getBuiltinSkill } from '../../../features/builtin-skills/skills.js';
 import { wikiMergeTool } from '../../../tools/wiki-graph-tools.js';
+import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 
 const FRONTMATTER_BASE = {
   title: 'Alice',
@@ -1448,10 +1449,18 @@ describe('wiki_merge propose (sub-step g)', () => {
   it('runs propose when op is left out, and the schema accepts a call without it', async () => {
     expect(z.object(wikiMergeTool.schema).safeParse({ workingDirectory: tempDir }).success).toBe(true);
 
-    const result = await wikiMergeTool.handler({ workingDirectory: tempDir });
+    const previousCwd = process.cwd();
+    process.chdir(tempDir);
+    clearWorktreeCache();
+    try {
+      const result = await wikiMergeTool.handler({ workingDirectory: tempDir });
 
-    expect(result.isError).toBeFalsy();
-    expect(result.content[0].text).toContain('seu.md');
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0].text).toContain('seu.md');
+    } finally {
+      process.chdir(previousCwd);
+      clearWorktreeCache();
+    }
   });
 
   it('refuses an approved list with a bad pair before the first merge, and merges nothing', () => {
@@ -1504,16 +1513,24 @@ describe('wiki_merge propose (sub-step g)', () => {
   it('wiki_merge apply with the switch off returns an error and changes no page', async () => {
     delete process.env.OMC_WIKI_HISTORY;
 
-    const result = await wikiMergeTool.handler({
-      op: 'apply',
-      approved: [{ a: 'seu.md', b: 'southeast-university.md' }],
-      workingDirectory: tempDir,
-    });
+    const previousCwd = process.cwd();
+    process.chdir(tempDir);
+    clearWorktreeCache();
+    try {
+      const result = await wikiMergeTool.handler({
+        op: 'apply',
+        approved: [{ a: 'seu.md', b: 'southeast-university.md' }],
+        workingDirectory: tempDir,
+      });
 
-    expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain('OMC_WIKI_HISTORY=1');
-    expect(readPage(tempDir, 'southeast-university.md')).not.toBeNull();
-    expect(existsSync(path.join(tempDir, '.omc', 'wiki', 'archive'))).toBe(false);
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('OMC_WIKI_HISTORY=1');
+      expect(readPage(tempDir, 'southeast-university.md')).not.toBeNull();
+      expect(existsSync(path.join(tempDir, '.omc', 'wiki', 'archive'))).toBe(false);
+    } finally {
+      process.chdir(previousCwd);
+      clearWorktreeCache();
+    }
   });
 
   it('merges an approved pair when OMC_WIKI_HISTORY is set, archiving the second page into the first', () => {
