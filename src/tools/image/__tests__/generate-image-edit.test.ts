@@ -5,9 +5,9 @@
 import { EventEmitter } from 'node:events';
 import https from 'node:https';
 import type { IncomingMessage } from 'node:http';
-import { mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { generateImageTool } from '../tool.js';
@@ -83,6 +83,33 @@ describe('generate_image: input_images from the project', () => {
     const result = await generateImageTool.handler({ subject: 'a fox', input_images: [outside] });
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('outside the project root');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('refuses a symlink inside the project that points at a file outside it, before any request', async () => {
+    const outside = join(outsideRoot, 'secret.png');
+    writeFileSync(outside, PNG_BYTES);
+    symlinkSync(outside, join(projectRoot, 'link.png'));
+    const result = await generateImageTool.handler({ subject: 'a fox', input_images: ['link.png'] });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('outside the project root');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('refuses a relative path that climbs out of the project, before any request', async () => {
+    writeFileSync(join(outsideRoot, 'secret.png'), PNG_BYTES);
+    const relative = `../${basename(outsideRoot)}/secret.png`;
+    const result = await generateImageTool.handler({ subject: 'a fox', input_images: [relative] });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('outside the project root');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('refuses more than 16 input images before reading any of them', async () => {
+    const names = Array.from({ length: 17 }, (_, index) => `missing-${index}.png`);
+    const result = await generateImageTool.handler({ subject: 'a fox', input_images: names });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('at most 16');
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

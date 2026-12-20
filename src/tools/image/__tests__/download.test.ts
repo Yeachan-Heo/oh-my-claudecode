@@ -117,13 +117,22 @@ describe('downloadImage: which URLs are fetched', () => {
 
 describe('downloadImage: what is read', () => {
   it('refuses a body over 35 MiB and stops reading it', async () => {
+    // Readable.from reads ahead of the consumer, so the count is the 36 chunks past the cap plus a small look-ahead.
+    // A stream read to its end would pull all 200.
+    let pulled = 0;
     const chunks = function* () {
-      for (let index = 0; index < 40; index++) yield Buffer.alloc(MIB, 1);
+      for (let index = 0; index < 200; index++) {
+        pulled++;
+        yield Buffer.alloc(MIB, 1);
+      }
     };
-    serve(() => reply(200, { 'content-type': 'image/png' }, chunks()));
+    let response: IncomingMessage | undefined;
+    serve(() => (response = reply(200, { 'content-type': 'image/png' }, chunks())));
     await expect(downloadImage('https://images.example.com/big.png', { resolver: resolverFor([PUBLIC_ADDRESS]) })).rejects.toThrow(
       'exceeds the maximum size of 35 MiB',
     );
+    expect(response?.destroyed).toBe(true);
+    expect(pulled).toBeLessThan(100);
   });
 
   it('refuses a body that is not a raster image', async () => {
