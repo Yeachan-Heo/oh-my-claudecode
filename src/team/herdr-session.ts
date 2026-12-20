@@ -37,6 +37,8 @@ const HERDR_SERVER_POLL_INTERVAL_MS = 250;
 export interface HerdrExecOptions {
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
+  /** Explicit binary; defaults to resolveHerdrBinary(env). */
+  bin?: string;
   /** Injectable for tests. */
   execFn?: typeof execFileAsync;
 }
@@ -127,7 +129,7 @@ export async function runHerdr(
   args: string[],
   options: HerdrExecOptions = {},
 ): Promise<HerdrEnvelope> {
-  const bin = resolveHerdrBinary(options.env);
+  const bin = options.bin ?? resolveHerdrBinary(options.env);
   if (bin === null) {
     throw new HerdrError("binary_missing", "herdr binary not found");
   }
@@ -139,7 +141,7 @@ export async function runHerdr(
   }).catch(
     (error: NodeJS.ErrnoException & { stdout?: string; stderr?: string }) => {
       const detail = extractErrorDetail(
-        String(error.stderr ?? error.stdout ?? ""),
+        String(error.stderr ?? "").trim() || String(error.stdout ?? ""),
       );
       const code =
         error.code === "ENOENT"
@@ -248,7 +250,7 @@ export async function ensureHerdrServer(
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      await runHerdr(["agent", "list"], { env, execFn: options.execFn });
+      await runHerdr(["agent", "list"], { env, bin, execFn: options.execFn });
       return "running";
     } catch (error) {
       if (!(error instanceof HerdrError) || error.code !== "server_not_running")
@@ -278,7 +280,7 @@ export async function ensureHerdrServer(
       );
       if (spawnError) throw spawnError;
       try {
-        await runHerdr(["agent", "list"], { env, execFn: options.execFn });
+        await runHerdr(["agent", "list"], { env, bin, execFn: options.execFn });
         return "started";
       } catch {
         // keep polling until the deadline
