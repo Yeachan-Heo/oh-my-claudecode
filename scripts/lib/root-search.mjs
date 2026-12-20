@@ -13,7 +13,7 @@ const ALLOW_PREFIX = 'OMC_ALLOW_ROOT_SEARCH=1';
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 // The characters that make a path segment a glob rather than a name.
 const GLOB_CHARACTER = /[*?[\]{}]/;
-// A search limited to this many levels or fewer is not recursive in the sense of the guard (find -maxdepth, tree -L, du and rg or fd -d).
+// A search limited to this many levels or fewer is not recursive in the sense of the guard (find -maxdepth, tree -L, and rg or fd -d).
 const SHALLOW_DEPTH = 3;
 // Words the shell reads before the command it runs (if, then, do...): the command after them is the one that runs.
 const CONTROL_WORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', 'time', '!', '{', '}']);
@@ -178,80 +178,133 @@ function bashWordText(word, ctx) {
 }
 
 // The path a Bash word names. A word the shell expands is known only as $HOME or ${HOME}; any other expansion is unknown. A word
-// with an unquoted glob is judged by the directory its expansion starts in, so ~/* and /* are broad directories too.
-function bashOperand(word, ctx) {
+// with an unquoted glob is judged by the directory its expansion starts in, so ~/* and /* are broad directories too. Relative
+// paths resolve against cwd (the hook working directory, or fd's --base-directory); tilde expansion still uses the shell's.
+function bashOperand(word, ctx, cwd = ctx.cwd) {
   const expanded = bashWordText(word, ctx);
   if (expanded === null) return null;
   const text = expanded.glob ? globPrefix(expanded.text) : expanded.text;
-  return absolutePath(text, ctx, expanded.tilde);
+  if (expanded.tilde) return absolutePath(text, ctx, true);
+  if (isAbsolute(text)) return text;
+  return cwd === null ? null : resolve(cwd, text);
 }
 
-// The simple commands of a token list, each as its word tokens and whether a pipe feeds it. A redirection leaves out its target word,
-// a here-document has none.
-function simpleCommands(tokens) {
-  const commands = [];
-  let words = [];
+// The root a substitution in parts runs, in the scope of the command that holds it: a cd in the enclosing command list is inherited.
+function partsTarget(parts, src, ctx, heredocs) {
+  for (const part of parts ?? []) {
+    if (part.tokens) {
+      const source = part.kind === 'backtick' ? part.text : src;
+      const childHeredocs = part.kind === 'backtick' ? (part.heredocs ?? []) : heredocs;
+      const hit = bashList(part.tokens, source, ctx, childHeredocs);
+      if (hit) return hit;
+    } else if (part.heredocs) {
+      const source = part.kind === 'backtick' ? part.text : src;
+      for (const doc of part.heredocs) {
+        if (doc.parts) {
+          const hit = partsTarget(doc.parts, source, ctx, heredocs);
+          if (hit) return hit;
+        }
+      }
+    }
+    if (part.parts) {
+      const hit = partsTarget(part.parts, src, ctx, heredocs);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+// The root a token list searches, following cd between simple commands and substitutions in the scope they run in. heredocs:
+// the here-documents of this text, matched to their redirection tokens so unquoted body expansions run in the command's scope.
+function bashList(tokens, src, ctx, heredocs = []) {
+  let scope = ctx;
   let piped = false;
-  let skipTarget = false;
+  let commandTokens = [];
+  const flush = () => {
+    const tokensInCommand = commandTokens;
+    commandTokens = [];
+    if (tokensInCommand.length === 0) return null;
+    for (const token of tokensInCommand) {
+      if (token.type === 'word') {
+        const hit = partsTarget(token.parts, src, scope, heredocs);
+        if (hit) return hit;
+      } else if (token.type === 'redir') {
+        if (token.target) {
+          const hit = partsTarget(token.target.parts, src, scope, heredocs);
+          if (hit) return hit;
+        }
+        for (const doc of heredocs) {
+          if (doc.redirStart === token.start && doc.parts) {
+            const hit = partsTarget(doc.parts, src, scope, heredocs);
+            if (hit) return hit;
+          }
+        }
+      }
+    }
+    const words = [];
+    let skipTarget = false;
+    for (const token of tokensInCommand) {
+      if (token.type === 'redir') {
+        if (token.target === undefined) skipTarget = true;
+      } else if (token.type === 'word') {
+        if (skipTarget) skipTarget = false;
+        else words.push(token);
+      }
+    }
+    const hit = commandTarget(words, src, scope, piped);
+    if (hit) return hit;
+    scope = afterCd(words, src, scope) ?? scope;
+    return null;
+  };
   for (const token of tokens) {
     if (token.type === 'op') {
-      if (words.length > 0) commands.push({ words, piped });
-      words = [];
-      skipTarget = false;
+      const hit = flush();
+      if (hit) return hit;
       piped = token.value === '|' || token.value === '|&';
-    } else if (token.type === 'redir') {
-      if (token.target === undefined) skipTarget = true;
-    } else if (token.type === 'word') {
-      if (skipTarget) skipTarget = false;
-      else words.push(token);
+    } else if (token.type === 'word' || token.type === 'redir') {
+      commandTokens.push(token);
     }
   }
-  if (words.length > 0) commands.push({ words, piped });
-  return commands;
+  return flush();
 }
 
-// The token lists of a Bash text, each with the text its offsets refer to: the text itself, then the lists of every substitution
-// in it (the text of a backtick is the one its tokens were read from), including the expansions of unquoted here-document bodies.
-function tokenLists(tokens, src, heredocs = []) {
-  const lists = [{ tokens, src }];
-  const visitParts = (parts, text) => {
-    for (const part of parts) {
-      if (part.tokens) {
-        const source = part.kind === 'backtick' ? part.text : text;
-        lists.push({ tokens: part.tokens, src: source });
-        visitTokens(part.tokens, source);
-      }
-      for (const doc of part.heredocs ?? []) {
-        if (doc.parts) visitParts(doc.parts, part.kind === 'backtick' ? part.text : text);
-      }
-      if (part.parts) visitParts(part.parts, text);
-    }
-  };
-  const visitTokens = (tokenList, text) => {
-    for (const token of tokenList) {
-      if (token.type === 'word') visitParts(token.parts, text);
-      else if (token.type === 'redir' && token.target) visitParts(token.target.parts, text);
-    }
-  };
-  for (const doc of heredocs) {
-    if (doc.parts) visitParts(doc.parts, src);
-  }
-  visitTokens(tokens, src);
-  return lists;
+// The arguments before the first --, where option parsing ends and every word is an operand.
+function optionArgs(args) {
+  const end = args.findIndex((arg) => arg.text === '--');
+  return end === -1 ? args : args.slice(0, end);
 }
 
 // The operands of find: the starting points before its first expression. -H, -L, -P and -O take no operand.
 function findOperands(args) {
   const paths = [];
+  let ended = false;
   for (const arg of args) {
-    if (/^-(H|L|P|O\d*)$/.test(arg.text) || arg.text === '--') continue;
-    if (arg.text.startsWith('-') || arg.text === '(' || arg.text === '!') break;
+    if (!ended && arg.text === '--') {
+      ended = true;
+      continue;
+    }
+    if (!ended) {
+      if (/^-(H|L|P|O\d*)$/.test(arg.text)) continue;
+      if (arg.text.startsWith('-') || arg.text === '(' || arg.text === '!') break;
+    }
     paths.push(arg);
   }
   return paths;
 }
 
-const positionals = (args) => args.filter((arg) => !isOption(arg.text));
+// The positional arguments, including words after -- (where option parsing ends, so a hyphen-leading pattern is a word).
+function positionals(args) {
+  const kept = [];
+  let ended = false;
+  for (const arg of args) {
+    if (!ended && arg.text === '--') {
+      ended = true;
+      continue;
+    }
+    if (ended || !isOption(arg.text)) kept.push(arg);
+  }
+  return kept;
+}
 
 // The option letter of a short cluster that takes a value (the -t of -tpy, the -A of -A2): its value is the rest of the word, or the next word.
 const valueLetter = (text, valued) => [...text.slice(1)].find((letter) => valued.short.includes(letter));
@@ -261,6 +314,10 @@ function withoutOptionValues(args, valued) {
   const kept = [];
   for (let i = 0; i < args.length; i += 1) {
     const { text } = args[i];
+    if (text === '--') {
+      for (let k = i; k < args.length; k += 1) kept.push(args[k]);
+      break;
+    }
     kept.push(args[i]);
     if (text.startsWith('--')) {
       if (!text.includes('=') && valued.long.includes(text)) i += 1;
@@ -276,10 +333,11 @@ function withoutOptionValues(args, valued) {
 // lists files without a pattern.
 function patternOperands(args, valued) {
   const paths = positionals(withoutOptionValues(args, valued));
-  const patternGiven = args.some(
+  const options = optionArgs(args);
+  const patternGiven = options.some(
     (arg) => /^--(regexp|file)(=|$)/.test(arg.text) || (isShortCluster(arg.text) && ['e', 'f'].includes(valueLetter(arg.text, valued))),
   );
-  const noPattern = args.some((arg) => arg.text === '--files');
+  const noPattern = options.some((arg) => arg.text === '--files');
   return patternGiven || noPattern ? paths : paths.slice(1);
 }
 
@@ -290,7 +348,7 @@ const recursiveLs = (arg) => arg.text === '--recursive' || (isShortCluster(arg.t
 // The options that take a value, per searcher (see withoutOptionValues). Their values are not operands. Long names take the value
 // as the next word unless written with =.
 const FD_VALUES = {
-  short: 'dtEeSojc',
+  short: 'CdtEeSojc',
   long: [
     '--base-directory', '--changed-before', '--changed-within', '--color', '--exclude', '--extension', '--format',
     '--ignore-file', '--max-buffer-time', '--max-depth', '--max-results', '--min-depth', '--owner', '--path-separator',
@@ -337,25 +395,23 @@ const VALUE_OPTIONS = {
 };
 
 // The operands each recursive search reads, from the arguments after its name ({ word, text } items); null when it does not recurse.
-// fd takes its pattern first, and the operands after it are the paths. tree and du always recurse.
+// tree and du always recurse. fd and fdfind are handled by fdTarget (their --search-path and --base-directory name roots too).
 const SEARCHERS = {
   find: (args) => findOperands(args),
-  fd: (args, valued) => positionals(withoutOptionValues(args, valued)).slice(1),
-  fdfind: (args, valued) => positionals(withoutOptionValues(args, valued)).slice(1),
   rg: patternOperands,
   ag: patternOperands,
   ack: patternOperands,
-  grep: (args, valued) => (args.some(recursiveGrep) ? patternOperands(args, valued) : null),
-  ls: (args, valued) => (args.some(recursiveLs) ? positionals(withoutOptionValues(args, valued)) : null),
+  grep: (args, valued) => (optionArgs(args).some(recursiveGrep) ? patternOperands(args, valued) : null),
+  ls: (args, valued) => (optionArgs(args).some(recursiveLs) ? positionals(withoutOptionValues(args, valued)) : null),
   tree: (args, valued) => positionals(withoutOptionValues(args, valued)),
   du: (args, valued) => positionals(withoutOptionValues(args, valued)),
 };
 
-// The flags of each searcher that give its depth limit: find -maxdepth N, tree -L N, du, fd and rg -d N.
+// The flags of each searcher that give its depth limit: find -maxdepth N, tree -L N, and fd or rg -d N. du's -d/--max-depth
+// only limits which totals are printed; it still walks every directory below its operands.
 const DEPTH_FLAGS = {
   find: ['-maxdepth'],
   tree: ['-L'],
-  du: ['-d', '--max-depth'],
   fd: ['-d', '--max-depth'],
   fdfind: ['-d', '--max-depth'],
   rg: ['-d', '--max-depth'],
@@ -364,12 +420,107 @@ const DEPTH_FLAGS = {
 // True when the search is limited to SHALLOW_DEPTH levels or fewer.
 function isShallow(name, args) {
   const flags = Object.hasOwn(DEPTH_FLAGS, name) ? DEPTH_FLAGS[name] : [];
-  return args.some((arg, i) => {
+  const options = optionArgs(args);
+  return options.some((arg, i) => {
     const flag = flags.find((f) => arg.text === f || arg.text.startsWith(`${f}=`));
     if (flag === undefined) return false;
-    const value = arg.text === flag ? args[i + 1]?.text : arg.text.slice(flag.length + 1);
+    const value = arg.text === flag ? options[i + 1]?.text : arg.text.slice(flag.length + 1);
     return /^\d+$/.test(value ?? '') && Number(value) <= SHALLOW_DEPTH;
   });
+}
+
+// The positional words, --search-path values and --base-directory of an fd command. Options that take a value are removed
+// (their values are not operands); parsing stops at --, where hyphen-leading patterns and paths are words.
+function fdRoots(args, valued) {
+  const words = [];
+  const searchPaths = [];
+  let base = null;
+  let ended = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    const { text } = arg;
+    if (ended) {
+      words.push(arg);
+      continue;
+    }
+    if (text === '--') {
+      ended = true;
+      continue;
+    }
+    if (text.startsWith('--')) {
+      const eq = text.indexOf('=');
+      const name = eq === -1 ? text : text.slice(0, eq);
+      const inline = eq === -1 ? undefined : text.slice(eq + 1);
+      if (name === '--search-path') {
+        if (inline !== undefined) searchPaths.push({ value: inline });
+        else if (i + 1 < args.length) {
+          i += 1;
+          searchPaths.push({ word: args[i].word });
+        }
+        continue;
+      }
+      if (name === '--base-directory') {
+        if (inline !== undefined) base = { value: inline };
+        else if (i + 1 < args.length) {
+          i += 1;
+          base = { word: args[i].word };
+        }
+        continue;
+      }
+      if (inline === undefined && valued.long.includes(name)) i += 1;
+      continue;
+    }
+    if (isShortCluster(text)) {
+      let consumesNext = false;
+      for (let k = 1; k < text.length; k += 1) {
+        const letter = text[k];
+        if (letter === 'C') {
+          if (k === text.length - 1) {
+            if (i + 1 < args.length) {
+              i += 1;
+              base = { word: args[i].word };
+            }
+          } else {
+            base = { value: text.slice(k + 1) };
+          }
+          break;
+        }
+        if (valued.short.includes(letter)) {
+          if (k === text.length - 1) consumesNext = true;
+          break;
+        }
+      }
+      if (consumesNext) i += 1;
+      continue;
+    }
+    if (!isOption(text)) words.push(arg);
+  }
+  return { words, searchPaths, base };
+}
+
+// The path of an fd root option: a shell word, or the inline text after = (which the shell does not expand).
+function optionPath(entry, ctx, cwd) {
+  if (entry.word !== undefined) return bashOperand(entry.word, ctx, cwd);
+  if (isAbsolute(entry.value)) return entry.value;
+  return cwd === null ? null : resolve(cwd, entry.value);
+}
+
+// The root an fd or fdfind command searches: positional paths after the pattern, --search-path roots, or --base-directory
+// (which also changes the directory relative paths resolve against) when neither is given.
+function fdTarget(args, valued, ctx) {
+  const { words, searchPaths, base } = fdRoots(args, valued);
+  if (base === null) {
+    const roots = words.slice(1);
+    if (roots.length > 0) return roots.map((word) => rootAt(bashOperand(word, ctx), ctx)).find(Boolean) ?? null;
+    if (searchPaths.length > 0) return searchPaths.map((entry) => rootAt(optionPath(entry, ctx, ctx.cwd), ctx)).find(Boolean) ?? null;
+    return rootAt(ctx.cwd, ctx);
+  }
+  const basePath = optionPath(base, ctx, ctx.cwd);
+  if (basePath === null) return null;
+  const roots = words.slice(1);
+  if (roots.length > 0) return roots.map((word) => rootAt(bashOperand(word, ctx, basePath), ctx)).find(Boolean) ?? null;
+  if (searchPaths.length > 0) return searchPaths.map((entry) => rootAt(optionPath(entry, ctx, basePath), ctx)).find(Boolean) ?? null;
+  return rootAt(basePath, ctx);
 }
 
 // The index of the word after the wrapper at values[at]: its options, the value of each option that takes one, and the operands
@@ -415,6 +566,12 @@ function commandTarget(words, src, ctx, piped) {
       const runsScript = k + 1 < values.length && isShortCluster(values[k]) && values[k].includes('c');
       return runsScript ? bashTarget(values[k + 1], ctx) : null;
     }
+    if (name === 'fd' || name === 'fdfind') {
+      if (allowed) return null;
+      const args = words.slice(i + 1).map((word, k) => ({ word, text: values[i + 1 + k] }));
+      if (isShallow(name, args)) return null;
+      return fdTarget(args, VALUE_OPTIONS[name], ctx);
+    }
     if (Object.hasOwn(SEARCHERS, name)) {
       const args = words.slice(i + 1).map((word, k) => ({ word, text: values[i + 1 + k] }));
       if (allowed || isShallow(name, args)) return null;
@@ -446,15 +603,7 @@ function afterCd(words, src, ctx) {
 function bashTarget(command, ctx) {
   if (typeof command !== 'string') return null;
   const { tokens, heredocs } = tokenizeBash(command);
-  for (const list of tokenLists(tokens, command, heredocs)) {
-    let scope = ctx;
-    for (const { words, piped } of simpleCommands(list.tokens)) {
-      const hit = commandTarget(words, list.src, scope, piped);
-      if (hit) return hit;
-      scope = afterCd(words, list.src, scope) ?? scope;
-    }
-  }
-  return null;
+  return bashList(tokens, command, ctx, heredocs);
 }
 
 // The root a tool call reads, or null: { root, reason } when the call searches the filesystem root, the home directory or a directory

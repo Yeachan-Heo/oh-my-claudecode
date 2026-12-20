@@ -189,14 +189,48 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
   it('allows a search limited to a shallow depth', () => {
     expect(verdictOf(bash('find / -maxdepth 1 -name x'))).toBe('allow');
     expect(verdictOf(bash('tree -L 1 ~'))).toBe('allow');
-    expect(verdictOf(bash('du -d 2 ~'))).toBe('allow');
     expect(verdictOf(bash('find / -maxdepth 9 -name x'))).toBe('deny');
+  });
+
+  it("does not treat du's display depth as a traversal limit", () => {
+    expect(verdictOf(bash('du -d 1 /'))).toBe('deny');
+    expect(verdictOf(bash('du --max-depth=0 ~'))).toBe('deny');
+    expect(verdictOf(bash('du -d 2 ~'))).toBe('deny');
+    expect(verdictOf(bash('du -d 1 src'))).toBe('allow');
+  });
+
+  it('reads the search roots and base directory of fd and fdfind', () => {
+    for (const name of ['fd', 'fdfind']) {
+      expect(verdictOf(bash(`${name} --search-path / needle`)), name).toBe('deny');
+      expect(verdictOf(bash(`${name} --search-path=/ needle`)), name).toBe('deny');
+      expect(verdictOf(bash(`${name} --search-path / --search-path src needle`)), name).toBe('deny');
+      expect(verdictOf(bash(`${name} --base-directory / needle`)), name).toBe('deny');
+      expect(verdictOf(bash(`${name} -C / needle`)), name).toBe('deny');
+      expect(verdictOf(bash(`${name} --base-directory ${homeDir} needle`)), name).toBe('deny');
+      expect(verdictOf(bash(`${name} --base-directory / needle etc`)), name).toBe('allow');
+      expect(verdictOf(bash(`${name} --base-directory ${homeDir} --search-path projekty needle`)), name).toBe('allow');
+      expect(verdictOf(bash(`${name} needle src`)), name).toBe('allow');
+    }
+  });
+
+  it('keeps hyphen-leading operands after the option terminator', () => {
+    expect(verdictOf(bash('rg -- -x /'))).toBe('deny');
+    expect(verdictOf(bash('grep -r -- -x /'))).toBe('deny');
+    expect(verdictOf(bash('rg -- -x src'))).toBe('allow');
+    expect(verdictOf(bash('grep -- -r /'))).toBe('allow');
   });
 
   it('follows a cd in the same command list to the directory the search runs in', () => {
     expect(verdictOf(bash('cd / && find . -name "*.log"'))).toBe('deny');
     expect(verdictOf(bash(`cd ${homeDir} && grep -r foo .`))).toBe('deny');
     expect(verdictOf(bash(`cd ${projectDir} && find . -name x`, { cwd: homeDir }))).toBe('allow');
+  });
+
+  it('checks command substitutions in the scope set by an enclosing cd', () => {
+    expect(verdictOf(bash('cd / && echo "$(find . -name x)"'))).toBe('deny');
+    expect(verdictOf(bash('cd / && echo $(find . -name x)'))).toBe('deny');
+    expect(verdictOf(bash('cd / && cat <<EOF\n$(find .)\nEOF'))).toBe('deny');
+    expect(verdictOf(bash(`cd ${projectDir} && echo "$(find . -name x)"`, { cwd: homeDir }))).toBe('allow');
   });
 
   it('reads the command of a shell -c string, of a control word and of a loop body', () => {
