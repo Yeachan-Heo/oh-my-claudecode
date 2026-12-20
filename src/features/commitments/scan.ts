@@ -77,19 +77,9 @@ export function buildPrompt(messages: readonly BatchMessage[]): string {
  * whole, while a single bad entry is counted as rejected and the rest are kept.
  */
 export function parseAnswer(output: string, messages: readonly BatchMessage[]): ParsedAnswer {
-  const start = output.indexOf("{");
-  const end = output.lastIndexOf("}");
-  if (start < 0 || end < start) {
-    throw new CommitmentError("model answer has no JSON object", EXIT_REFUSED);
-  }
-  let data: { commitments?: unknown };
-  try {
-    data = JSON.parse(output.slice(start, end + 1)) as { commitments?: unknown };
-  } catch {
-    throw new CommitmentError("model answer is not valid JSON", EXIT_REFUSED);
-  }
-  if (!Array.isArray(data.commitments)) {
-    throw new CommitmentError("model answer has no commitments array", EXIT_REFUSED);
+  const data = findCommitmentsObject(output);
+  if (!data) {
+    throw new CommitmentError("model answer has no JSON object with a commitments array", EXIT_REFUSED);
   }
 
   const bySource = new Map(messages.map((message) => [message.source, message]));
@@ -110,15 +100,41 @@ export function parseAnswer(output: string, messages: readonly BatchMessage[]): 
   return { proposals, rejected };
 }
 
-/** Runs `claude -p` with the prompt on stdin and returns its stdout. The exit code is reported, never stderr. */
-export function runClaude(prompt: string): Promise<string> {
+/**
+ * The first JSON object in the text that has a commitments array. Prose may contain braces of its own, so every
+ * `{` is tried with every `}` after it, shortest first.
+ */
+function findCommitmentsObject(output: string): { commitments: unknown[] } | null {
+  for (let start = output.indexOf("{"); start >= 0; start = output.indexOf("{", start + 1)) {
+    for (let end = output.indexOf("}", start); end >= 0; end = output.indexOf("}", end + 1)) {
+      let data: unknown;
+      try {
+        data = JSON.parse(output.slice(start, end + 1));
+      } catch {
+        continue;
+      }
+      const commitments = (data as { commitments?: unknown } | null)?.commitments;
+      if (Array.isArray(commitments)) return { commitments };
+    }
+  }
+  return null;
+}
+
+/**
+ * Runs `claude -p` with the prompt on stdin and returns its stdout. The model gets no tools, and the OMC hooks are
+ * off in the child, because the prompt carries other people's messages. The exit code is reported, never stderr.
+ */
+export function runClaude(prompt: string, timeoutMs = MODEL_TIMEOUT_MS): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn("claude", ["-p"], { stdio: ["pipe", "pipe", "ignore"] });
+    const child = spawn("claude", ["-p", "--tools", ""], {
+      stdio: ["pipe", "pipe", "ignore"],
+      env: { ...process.env, DISABLE_OMC: "1" },
+    });
     let stdout = "";
     const timer = setTimeout(() => {
       child.kill();
       reject(new CommitmentError("claude -p did not answer in time", EXIT_REFUSED));
-    }, MODEL_TIMEOUT_MS);
+    }, timeoutMs);
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
       stdout += chunk;

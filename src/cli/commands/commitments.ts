@@ -14,6 +14,7 @@ import {
   EXIT_REPLY_NOT_DELIVERED,
   followThroughEnabled,
   loadStore,
+  parseSourceRef,
   pauseEntry,
   proposeEntry,
   rejectEntry,
@@ -123,7 +124,9 @@ export function commitmentsCommand(overrides: Partial<CommitmentsDeps> = {}): Co
       guarded(() => {
         const path = deps.storePath();
         const store = loadStore(path);
-        const outcome = proposeEntry(store, options, deps.config(), deps.now());
+        const policy = deps.config();
+        const outcome = proposeEntry(store, options, policy, deps.now());
+        requireOwnerMessage(deps.inbox(), options.source, policy.ownerId);
         if (outcome.created) saveStore(path, store);
         deps.out(outcome.commitment.id);
       }),
@@ -231,7 +234,6 @@ export function commitmentsCommand(overrides: Partial<CommitmentsDeps> = {}): Co
         if (batch.messages.length > 0) {
           store.inboxCursor = batch.lastId;
           saveStore(path, store);
-          inbox.consumeThrough(batch.lastId);
         }
         deps.out(JSON.stringify(batch.messages, null, 2));
       }),
@@ -255,20 +257,22 @@ export function commitmentsCommand(overrides: Partial<CommitmentsDeps> = {}): Co
           return;
         }
         const answer = parseAnswer(await deps.runModel(buildPrompt(batch.messages)), batch.messages);
+        // The model may take minutes: the answer is applied to the ledger as it is saved now, so a rejection or a
+        // pause made meanwhile is kept.
+        const latest = loadStore(path);
         let proposed = 0;
         let rejected = answer.rejected;
         for (const item of answer.proposals) {
           try {
-            const outcome = proposeEntry(store, { source: item.source, text: item.text, due: item.due ?? undefined }, policy, deps.now());
+            const outcome = proposeEntry(latest, { source: item.source, text: item.text, due: item.due ?? undefined }, policy, deps.now());
             if (outcome.created) proposed++;
           } catch (error) {
             if (!(error instanceof CommitmentError)) throw error;
             rejected++;
           }
         }
-        store.inboxCursor = batch.lastId;
-        saveStore(path, store);
-        inbox.consumeThrough(batch.lastId);
+        latest.inboxCursor = Math.max(latest.inboxCursor, batch.lastId);
+        saveStore(path, latest);
         deps.out(`${proposed} proposed, ${rejected} rejected, ${batch.messages.length} messages read`);
       }),
     );
@@ -288,6 +292,14 @@ export function commitmentsCommand(overrides: Partial<CommitmentsDeps> = {}): Co
     .action(() => guarded(() => deps.out(JSON.stringify(loadStore(deps.storePath()), null, 2))));
 
   return commitments;
+}
+
+/** A manual proposal must name a message the inbox holds from the owner: the model cannot vouch for a sender. */
+function requireOwnerMessage(inbox: Inbox, source: string, ownerId: string | undefined): void {
+  const ref = parseSourceRef(source);
+  const row = inbox.find(ref.channel, ref.chat, ref.messageId);
+  if (!row) throw new CommitmentError(`${source} is not in the inbox; read the messages with batch first`, EXIT_REFUSED);
+  if (row.senderId !== ownerId) throw new CommitmentError(`${source} is not a message from the owner`, EXIT_REFUSED);
 }
 
 function formatLine(entry: Commitment): string {

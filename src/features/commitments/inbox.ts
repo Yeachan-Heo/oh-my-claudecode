@@ -1,8 +1,9 @@
 /**
  * Inbox of messages from the chats named in followThrough.sources. The reply listener writes one row for each
  * text message from such a chat; `omc commitments batch` and `scan` read rows after the ledger cursor. The table
- * lives in the ingress queue database, so both readers share one file, and it is bounded: the oldest unread rows
- * are dropped beyond INBOX_MAX_ROWS.
+ * lives in the ingress queue database, so both readers share one file. Rows stay after they are read, so `propose`
+ * can check the sender of a source it is given; the table is bounded: the oldest rows are dropped beyond
+ * INBOX_MAX_ROWS.
  */
 
 import { chmodSync, mkdirSync } from "node:fs";
@@ -52,7 +53,8 @@ export interface CapturedMessage {
 export interface Inbox {
   append(message: CapturedMessage, ts: string): void;
   since(cursor: number, limit: number): InboxRow[];
-  consumeThrough(id: number): void;
+  /** The newest row for one message, whether or not it was read. */
+  find(channel: SourceChannel, chat: string, messageId: string): InboxRow | undefined;
   close(): void;
 }
 
@@ -64,6 +66,18 @@ interface InboxRecord {
   sender_id: string;
   text: string;
   ts: string;
+}
+
+function toRow(record: InboxRecord): InboxRow {
+  return {
+    id: record.id,
+    channel: record.channel,
+    chat: record.chat,
+    messageId: record.message_id,
+    senderId: record.sender_id,
+    text: record.text,
+    ts: record.ts,
+  };
 }
 
 /** Opens (creating if needed) the inbox in the database at `file`. Pass ":memory:" for a throwaway inbox. */
@@ -86,7 +100,9 @@ export function openInbox(file: string): Inbox {
   const readSince = db.prepare<[number, number], InboxRecord>(
     "SELECT id, channel, chat, message_id, sender_id, text, ts FROM followthrough_inbox WHERE id > ? ORDER BY id LIMIT ?",
   );
-  const consume = db.prepare("DELETE FROM followthrough_inbox WHERE id <= ?");
+  const lookup = db.prepare<[string, string, string], InboxRecord>(
+    "SELECT id, channel, chat, message_id, sender_id, text, ts FROM followthrough_inbox WHERE channel = ? AND chat = ? AND message_id = ? ORDER BY id DESC LIMIT 1",
+  );
 
   return {
     append(message, ts) {
@@ -94,18 +110,11 @@ export function openInbox(file: string): Inbox {
       prune.run(INBOX_MAX_ROWS);
     },
     since(cursor, limit) {
-      return readSince.all(cursor, limit).map((record) => ({
-        id: record.id,
-        channel: record.channel,
-        chat: record.chat,
-        messageId: record.message_id,
-        senderId: record.sender_id,
-        text: record.text,
-        ts: record.ts,
-      }));
+      return readSince.all(cursor, limit).map(toRow);
     },
-    consumeThrough(id) {
-      consume.run(id);
+    find(channel, chat, messageId) {
+      const record = lookup.get(channel, chat, messageId);
+      return record ? toRow(record) : undefined;
     },
     close() {
       db.close();

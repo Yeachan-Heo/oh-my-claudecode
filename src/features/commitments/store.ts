@@ -103,10 +103,13 @@ export function loadStore(path: string): Store {
   };
 }
 
-/** Writes the ledger through a temporary file, so a crash leaves the previous version, with mode 0600. */
+/**
+ * Writes the ledger through a temporary file, so a crash leaves the previous version, with mode 0600. The temporary
+ * name is unique per write, so two writers never share one file.
+ */
 export function saveStore(path: string, store: Store): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const temp = `${path}.tmp`;
+  const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
   writeFileSync(temp, `${JSON.stringify(store, null, 2)}\n`, { mode: 0o600 });
   chmodSync(temp, 0o600);
   renameSync(temp, path);
