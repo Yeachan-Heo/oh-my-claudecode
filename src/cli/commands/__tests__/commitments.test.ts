@@ -218,4 +218,17 @@ describe("omc commitments", () => {
     expect(await run(["batch"])).toBe(0);
     expect(JSON.parse(stdout[stdout.length - 1])).toHaveLength(1);
   });
+
+  it("batch refuses with exit 3 and keeps the cursor while intake is paused, then returns the message after resume", async () => {
+    receive("42", "42", "wyśleć raport do piątku");
+    expect(await run(["pause", "--all"])).toBe(0);
+    const before = readFileSync(path, "utf8");
+    expect(await run(["batch"])).toBe(3);
+    expect(readFileSync(path, "utf8")).toBe(before);
+    expect(await run(["resume", "--all"])).toBe(0);
+    expect(await run(["batch"])).toBe(0);
+    expect(JSON.parse(stdout[stdout.length - 1])).toEqual([
+      expect.objectContaining({ source: "tg:1:42", sender: "42", fromOwner: true }),
+    ]);
+  });
 });
