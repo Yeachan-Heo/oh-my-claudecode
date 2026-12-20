@@ -288,7 +288,7 @@ describe('omc policy fix', () => {
 describe('omc policy check, OMC security switches', () => {
   it('reads the switches of the policy directory, not of the working directory', () => {
     writePolicy('{ "omc": { "requireSecurity": ["restrictToolPaths"] } }');
-    writeRepoFile('.claude/omc.jsonc', { restrictToolPaths: true });
+    writeRepoFile('.claude/omc.jsonc', { security: { restrictToolPaths: true } });
     expect(check()).toBe(0);
   });
 });
