@@ -1094,6 +1094,46 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('balances nested substitutions in parameter-valued credentials', () => {
+    for (const input of [
+      `wget --password=\${x:-"$(printf "x} y ${SECRET}")"} https://example.com/`,
+      `bash -c 'wget --password=\${x:-"$(printf "x} y ${SECRET}")"} https://example.com/'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('consumes case subjects as complete logical shell words', () => {
+    const slash = String.fromCharCode(92);
+    for (const input of [
+      `curl $(case some${slash} in in esac; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $(case some${slash} in in esac; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('normalizes continuations before recognizing conditional openers', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $([[${slash}${newline} a == a || case == case && in == in ]]; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $([[${slash}${newline} a == a || case == case && in == in ]]; printf https://example.com/) -U user:${SECRET}'`,
+      `curl $([${slash}${newline}[ a == a ]]; printf https://example.com/) -U user:${SECRET}`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('normalizes continuations inside the regex conditional operator', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $([[ a =${slash}${newline}~ (]]|x) ]]; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $([[ a =${slash}${newline}~ (]]|x) ]]; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('bounds recursive nesting in skipped parameter quotes and backticks', () => {
+    const nestedQuote = `curl \${x:-${'"${x:-'.repeat(5000)}true${'}"'.repeat(5000)}} -U user:${SECRET}`;
+    const nestedBacktick = `curl \${x:-${'`echo ${x:-'.repeat(5000)}true${'}`'.repeat(5000)}} -U user:${SECRET}`;
+    for (const input of [nestedQuote, nestedBacktick]) expect(asText(input)).not.toContain(SECRET);
+  });
+
   it.each([
     [`Authorization: Bearer ${SECRET}`, 'Authorization: Bearer ***'],
     [`authorization:bearer ${SECRET}`, 'authorization:bearer ***'],

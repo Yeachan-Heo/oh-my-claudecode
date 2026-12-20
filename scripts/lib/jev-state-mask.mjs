@@ -344,6 +344,7 @@ function lexShell(text) {
   // 3 a command inside a quoted script ends, 4 a quoted script opens, 5 it closes
   const marks = [];
   let tooDeep = -1;
+  let rawDepth = 0;
   const open = (kind, at) => {
     if (stack.length >= LEX_MAX_DEPTH) {
       tooDeep = at;
@@ -381,7 +382,7 @@ function lexShell(text) {
     if (frame && frame.state === 'pattern') frame.start = false;
   };
   const bracketAfter = text.includes('[') ? new Int32Array(n) : null;
-  const skipRawArithmetic = (at, limit = n, record = true) => {
+  const skipRawArithmeticImpl = (at, limit = n, record = true) => {
     if (tooDeep >= 0) return limit;
     let k = at;
     let depth = 2;
@@ -421,7 +422,7 @@ function lexShell(text) {
     }
     return k;
   };
-  const skipRawBacktick = (at, limit = n, record = true) => {
+  const skipRawBacktickImpl = (at, limit = n, record = true) => {
     if (tooDeep >= 0) return limit;
     if (record && stack.length >= LEX_MAX_DEPTH) {
       tooDeep = at;
@@ -454,7 +455,7 @@ function lexShell(text) {
     if (parenCloseCache === null) parenCloseCache = new Int32Array(n);
     return parenCloseCache;
   };
-  const skipRawSub = (openAt, limit = n, record = true) => {
+  const skipRawSubImpl = (openAt, limit = n, record = true) => {
     if (tooDeep >= 0) return limit;
     if (record && stack.length >= LEX_MAX_DEPTH) {
       tooDeep = openAt;
@@ -480,7 +481,7 @@ function lexShell(text) {
     }
     return limit;
   };
-  const skipRawParen = (at, limit = n, record = true) => {
+  const skipRawParenImpl = (at, limit = n, record = true) => {
     if (tooDeep >= 0) return limit;
     let k = at;
     let depth = 1;
@@ -520,7 +521,7 @@ function lexShell(text) {
     }
     return k;
   };
-  const skipRawParameter = (at, limit = n, record = true) => {
+  const skipRawParameterImpl = (at, limit = n, record = true) => {
     if (tooDeep >= 0) return limit;
     let k = at;
     let braces = 1;
@@ -558,7 +559,7 @@ function lexShell(text) {
     }
     return k;
   };
-  const skipRawSubscript = (at, limit = n, record = true) => {
+  const skipRawSubscriptImpl = (at, limit = n, record = true) => {
     if (tooDeep >= 0) return limit;
     const cached = !record && bracketAfter ? bracketAfter[at - 1] : 0;
     if (cached !== 0) return cached > 0 ? Math.min(cached, limit) : limit;
@@ -605,6 +606,21 @@ function lexShell(text) {
     }
     return k;
   };
+  const isLogicalWordBoundary = (at, idx) => {
+    if (idx <= at) return true;
+    let p = idx - 1;
+    while (p >= at) {
+      if (text[p] === '\n' && p - 2 >= at && text[p - 1] === '\r' && text[p - 2] === '\\') { p -= 3; continue; }
+      if (text[p] === '\n' && p - 1 >= at && text[p - 1] === '\\') { p -= 2; continue; }
+      if (text[p] === '\r' && p - 1 >= at && text[p - 1] === '\\') { p -= 2; continue; }
+      break;
+    }
+    if (p < at) return true;
+    if (!/[\s;&|()<>]/.test(text[p])) return false;
+    let backslashes = 0;
+    for (let q = p - 1; q >= at && text[q] === '\\'; q--) backslashes++;
+    return backslashes % 2 === 0;
+  };
   const conditionalBoundary = (at, idx) => {
     if (idx <= at) return true;
     let p = idx - 1;
@@ -630,6 +646,36 @@ function lexShell(text) {
     }
     return p < limit && text[p] === ']' ? p + 1 : -1;
   };
+  const conditionalOpenEnd = (at, limit = n) => {
+    if (text[at] !== '[') return -1;
+    let p = at + 1;
+    while (p < limit && text[p] === '\\' && (text[p + 1] === '\n' || text[p + 1] === '\r')) {
+      p += text[p + 1] === '\r' && text[p + 2] === '\n' ? 3 : 2;
+    }
+    if (p >= limit || text[p] !== '[') return -1;
+    p++;
+    let q = p;
+    while (q < limit && text[q] === '\\' && (text[q + 1] === '\n' || text[q + 1] === '\r')) {
+      q += text[q + 1] === '\r' && text[q + 2] === '\n' ? 3 : 2;
+    }
+    if (q < limit && !/[\s;&|()<>]/.test(text[q])) return -1;
+    return p;
+  };
+  const regexOperatorEnd = (at, limit = n) => {
+    if (text[at] !== '=') return -1;
+    let p = at + 1;
+    while (p < limit && text[p] === '\\' && (text[p + 1] === '\n' || text[p + 1] === '\r')) {
+      p += text[p + 1] === '\r' && text[p + 2] === '\n' ? 3 : 2;
+    }
+    if (p >= limit || text[p] !== '~') return -1;
+    p++;
+    let q = p;
+    while (q < limit && text[q] === '\\' && (text[q + 1] === '\n' || text[q + 1] === '\r')) {
+      q += text[q + 1] === '\r' && text[q + 2] === '\n' ? 3 : 2;
+    }
+    if (q < limit && !/[\s;&|()<>]/.test(text[q])) return -1;
+    return p;
+  };
   const conditionalTrailingBoundary = (at, limit) => {
     let p = at;
     while (p < limit && text[p] === '\\') {
@@ -639,7 +685,7 @@ function lexShell(text) {
     }
     return p >= limit || /[\s;&|()<>]/.test(text[p]);
   };
-  const skipRawConditional = (at, limit = n, record = true) => {
+  const skipRawConditionalImpl = (at, limit = n, record = true) => {
     if (tooDeep >= 0) return limit;
     let k = at;
     let regexOperand = false;
@@ -695,21 +741,22 @@ function lexShell(text) {
         k = skipRawParen(k + 2, limit, record);
         continue;
       }
-      if (ch === '=' && text[k + 1] === '~'
-        && conditionalBoundary(at, k)
-        && (k + 2 >= limit || /[\s;&|()<>]/.test(text[k + 2]))) {
-        let p = k + 2;
-        while (p < limit) {
-          if (/\s/.test(text[p])) { p++; continue; }
-          if (text[p] === '\\' && (text[p + 1] === '\n' || text[p + 1] === '\r')) {
-            p += text[p + 1] === '\r' && text[p + 2] === '\n' ? 3 : 2;
-            continue;
+      if (ch === '=' && conditionalBoundary(at, k)) {
+        const opEnd = regexOperatorEnd(k, limit);
+        if (opEnd > 0) {
+          let p = opEnd;
+          while (p < limit) {
+            if (/\s/.test(text[p])) { p++; continue; }
+            if (text[p] === '\\' && (text[p + 1] === '\n' || text[p + 1] === '\r')) {
+              p += text[p + 1] === '\r' && text[p + 2] === '\n' ? 3 : 2;
+              continue;
+            }
+            break;
           }
-          break;
+          regexOperand = true;
+          k = p;
+          continue;
         }
-        regexOperand = true;
-        k = p;
-        continue;
       }
       if (ch === ']') {
         const closeEnd = conditionalCloseEnd(k, limit);
@@ -719,7 +766,7 @@ function lexShell(text) {
     }
     return k;
   };
-  const recordNestedSubs = (start, end) => {
+  const recordNestedSubsImpl = (start, end) => {
     if (tooDeep >= 0) return;
     let k = start;
     while (k < end) {
@@ -779,7 +826,7 @@ function lexShell(text) {
       k++;
     }
   };
-  const skipRawDoubleQuoted = (at, limit = n, record = true) => {
+  const skipRawDoubleQuotedImpl = (at, limit = n, record = true) => {
     if (tooDeep >= 0) return limit;
     let k = at + 1;
     while (k < limit) {
@@ -812,6 +859,40 @@ function lexShell(text) {
     }
     if (record) recordNestedSubs(at, k);
     return k;
+  };
+  const withRawDepth = (at, limit, run) => {
+    if (tooDeep >= 0) return limit;
+    if (rawDepth >= LEX_MAX_DEPTH * 2) {
+      tooDeep = at;
+      return limit;
+    }
+    rawDepth++;
+    try {
+      return run();
+    } finally {
+      rawDepth--;
+    }
+  };
+  const skipRawArithmetic = (at, limit = n, record = true) => withRawDepth(at, limit, () => skipRawArithmeticImpl(at, limit, record));
+  const skipRawBacktick = (at, limit = n, record = true) => withRawDepth(at, limit, () => skipRawBacktickImpl(at, limit, record));
+  const skipRawSub = (openAt, limit = n, record = true) => withRawDepth(openAt, limit, () => skipRawSubImpl(openAt, limit, record));
+  const skipRawParen = (at, limit = n, record = true) => withRawDepth(at, limit, () => skipRawParenImpl(at, limit, record));
+  const skipRawParameter = (at, limit = n, record = true) => withRawDepth(at, limit, () => skipRawParameterImpl(at, limit, record));
+  const skipRawSubscript = (at, limit = n, record = true) => withRawDepth(at, limit, () => skipRawSubscriptImpl(at, limit, record));
+  const skipRawConditional = (at, limit = n, record = true) => withRawDepth(at, limit, () => skipRawConditionalImpl(at, limit, record));
+  const skipRawDoubleQuoted = (at, limit = n, record = true) => withRawDepth(at, limit, () => skipRawDoubleQuotedImpl(at, limit, record));
+  const recordNestedSubs = (start, end) => {
+    if (tooDeep >= 0) return;
+    if (rawDepth >= LEX_MAX_DEPTH * 2) {
+      tooDeep = start;
+      return;
+    }
+    rawDepth++;
+    try {
+      recordNestedSubsImpl(start, end);
+    } finally {
+      rawDepth--;
+    }
   };
   const scanReservedToken = (at, limit = n) => {
     let k = at;
@@ -1214,11 +1295,14 @@ function lexShell(text) {
         continue;
       }
     }
-    if (c === '[' && text[i + 1] === '[' && state.commandStart && (i + 2 >= n || /[\s;&|()<>]/.test(text[i + 2]))) {
-      consumeWord(state);
-      state.atWordStart = false;
-      i = skipRawConditional(i + 2);
-      continue;
+    if (c === '[' && state.commandStart) {
+      const condStart = conditionalOpenEnd(i, n);
+      if (condStart > 0) {
+        consumeWord(state);
+        state.atWordStart = false;
+        i = skipRawConditional(condStart);
+        continue;
+      }
     }
     if (c === '[' && i > 0 && /[A-Za-z0-9_\]}]/.test(text[i - 1])) {
       const after = skipRawSubscript(i + 1, n, false);
@@ -1401,7 +1485,7 @@ function lexShell(text) {
       i++;
       continue;
     }
-    if (!state.arrayData && /[A-Za-z_]/.test(c) && (i === 0 || /[\s;&|()<>]/.test(text[i - 1]))) {
+    if (!state.arrayData && /[A-Za-z_]/.test(c) && isLogicalWordBoundary(0, i)) {
       const scanned = scanReservedToken(i);
       const k = scanned.end;
       if (k < n && !/[\s;&|()<>]/.test(text[k])) {
@@ -1771,11 +1855,14 @@ function lexShell(text) {
           continue;
         }
       }
-      if (c === '[' && text[j + 1] === '[' && !inArrayData && commandStart && (j + 2 >= end || /[\s;&|()<>]/.test(text[j + 2]))) {
-        commandStart = false;
-        atWordStart = false;
-        j = Math.min(skipRawConditional(j + 2, end, false), end);
-        continue;
+      if (c === '[' && !inArrayData && commandStart) {
+        const condStart = conditionalOpenEnd(j, end);
+        if (condStart > 0) {
+          commandStart = false;
+          atWordStart = false;
+          j = Math.min(skipRawConditional(condStart, end, false), end);
+          continue;
+        }
       }
       if (c === '[' && j > 0 && /[A-Za-z0-9_\]}]/.test(text[j - 1])) {
         const after = skipRawSubscript(j + 1, end, false);
@@ -2057,7 +2144,7 @@ function lexShell(text) {
         const top = cases[cases.length - 1];
         if (top.state === 'pattern' && top.depth === depth && top.patternStart && !/\s/.test(c) && c !== '(' && !continuation && !(c === '#' && atWordStart)) top.patternStart = false;
       }
-      if (/[A-Za-z_]/.test(c) && !inArrayData && (j === open + 1 || /[\s;&|()<>]/.test(text[j - 1]))) {
+      if (/[A-Za-z_]/.test(c) && !inArrayData && isLogicalWordBoundary(open + 1, j)) {
         const scanned = scanReservedToken(j, end);
         const k = scanned.end;
         if (k < end && !/[\s;&|()<>]/.test(text[k])) {
@@ -2686,24 +2773,21 @@ function lexShell(text) {
           while (k < limit && depth > 0) {
             const d = text[k];
             if (d === '\\') k += 2;
-            else if (d === "'") {
+            else if (d === '$' && text[k + 1] === "'") {
+              k += 2;
+              while (k < limit) {
+                if (text[k] === '\\') k += 2;
+                else if (text[k] === "'") { k++; break; }
+                else k++;
+              }
+            } else if (d === "'") {
               k++;
               while (k < limit && text[k] !== "'") k++;
               k++;
             } else if (d === '"') {
-              k++;
-              while (k < limit && text[k] !== '"') {
-                if (text[k] === '\\') k++;
-                k++;
-              }
-              k++;
+              k = Math.min(skipRawDoubleQuoted(k, limit, false), limit);
             } else if (d === '`') {
-              k++;
-              while (k < limit && text[k] !== '`') {
-                if (text[k] === '\\') k++;
-                k++;
-              }
-              k++;
+              k = Math.min(skipRawBacktick(k, limit, false), limit);
             } else if (d === '$' && text[k + 1] === '{') {
               depth++;
               k += 2;
@@ -2712,7 +2796,7 @@ function lexShell(text) {
             } else if (d === '$' && text[k + 1] === '(') {
               const at = k + 1;
               if (close[at] > 0) k = close[at];
-              else k = Math.min(skipRawParen(k + 2, limit, false), limit);
+              else k = Math.min(skipRawSub(k + 1, limit, false), limit);
             } else if (d === '}') {
               depth--;
               k++;
