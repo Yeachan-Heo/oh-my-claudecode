@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { existsSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { instructionsProposeCommand } from '../../../cli/commands/instructions.js';
+import { decisionsPath } from '../decisions.js';
 import {
   BOT_EMAIL,
   captureLogger,
@@ -21,7 +22,7 @@ import {
 } from './helpers.js';
 
 const RULE_LINT = 'Run lint before push';
-const CLOSED_PR = '[{"number":1,"isCrossRepository":false}]';
+const CLOSED_PR = '[{"number":1,"isCrossRepository":false,"headRefOid":"1111111111111111111111111111111111111111"}]';
 
 async function seedMemory(sandbox: Sandbox): Promise<void> {
   await writeMemory(
@@ -91,7 +92,7 @@ describe('omc instructions propose', () => {
   it('leaves the branch alone when nothing changed while its PR is open', async () => {
     await seedMemory(sandbox);
     await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger());
-    sandbox.setGh('open.json', '[{"number":1,"isCrossRepository":false}]');
+    sandbox.setGh('open.json', '[{"number":1,"isCrossRepository":false,"headRefOid":"1111111111111111111111111111111111111111"}]');
     const tip = git(sandbox.origin, ['rev-parse', INSTRUCTIONS_BRANCH]);
     const logger = captureLogger();
 
@@ -106,7 +107,7 @@ describe('omc instructions propose', () => {
     await seedMemory(sandbox);
     await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger());
     humanCommit(sandbox, dropPnpm, 'Drop a rule');
-    sandbox.setGh('open.json', '[{"number":1,"isCrossRepository":false}]');
+    sandbox.setGh('open.json', '[{"number":1,"isCrossRepository":false,"headRefOid":"1111111111111111111111111111111111111111"}]');
     const tipAfterPerson = git(sandbox.origin, ['rev-parse', INSTRUCTIONS_BRANCH]);
     const logger = captureLogger();
 
@@ -132,7 +133,7 @@ describe('omc instructions propose', () => {
 
     expect(code).toBe(2);
     expect(logger.errors.join('\n')).toMatch(/origin/);
-    expect(existsSync(join(sandbox.root, '.omc', 'instructions-decisions.json'))).toBe(false);
+    expect(existsSync(decisionsPath(sandbox.root))).toBe(false);
   });
 
   it('starts fresh from the base when the PR was closed after a person committed', async () => {
@@ -238,7 +239,7 @@ describe('omc instructions propose', () => {
 
   it('ignores an open PR from a fork that uses the same branch name', async () => {
     await seedMemory(sandbox);
-    sandbox.setGh('open.json', '[{"number":9,"isCrossRepository":true}]');
+    sandbox.setGh('open.json', '[{"number":9,"isCrossRepository":true,"headRefOid":"2222222222222222222222222222222222222222"}]');
 
     expect(await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
 
@@ -278,7 +279,7 @@ describe('omc instructions propose', () => {
   it('updates the body of the open PR instead of opening another one', async () => {
     await seedMemory(sandbox);
     expect(await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
-    sandbox.setGh('open.json', '[{"number":1,"isCrossRepository":false}]');
+    sandbox.setGh('open.json', '[{"number":1,"isCrossRepository":false,"headRefOid":"1111111111111111111111111111111111111111"}]');
     await seedMemoryWithLint(sandbox);
     const logger = captureLogger();
 
@@ -316,5 +317,37 @@ describe('omc instructions propose', () => {
     const onBranch = git(sandbox.origin, ['show', `${INSTRUCTIONS_BRANCH}:AGENTS.md`]);
     expect(onBranch).toContain('Team note: release on Fridays.');
     expect(onBranch).toContain(`- ${RULE_LINT} <!-- omc:dir-bbbbbbbb -->`);
+  });
+
+  it('does not reopen a closed PR for the same branch head when no decline was recorded', async () => {
+    await seedMemory(sandbox);
+    expect(await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
+    const tip = git(sandbox.origin, ['rev-parse', INSTRUCTIONS_BRANCH]);
+    sandbox.setGh('closed.json', `[{"number":1,"isCrossRepository":false,"headRefOid":"${tip}"}]`);
+    const callsBefore = sandbox.ghCalls().length;
+    const logger = captureLogger();
+
+    expect(await instructionsProposeCommand({ cwd: sandbox.root }, logger)).toBe(0);
+
+    expect(logger.logs.join('\n')).toMatch(/Nothing to change/);
+    expect(git(sandbox.origin, ['rev-parse', INSTRUCTIONS_BRANCH])).toBe(tip);
+    expect(sandbox.ghCalls().slice(callsBefore).some((call) => call.startsWith('pr create '))).toBe(false);
+  });
+
+  it('starts the branch again from the base after a bot-only PR was closed, when the rules changed', async () => {
+    await seedMemory(sandbox);
+    expect(await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
+    const tip = git(sandbox.origin, ['rev-parse', INSTRUCTIONS_BRANCH]);
+    const mainSha = git(sandbox.origin, ['rev-parse', 'main']);
+    sandbox.setGh('closed.json', `[{"number":1,"isCrossRepository":false,"headRefOid":"${tip}"}]`);
+    await seedMemoryWithLint(sandbox);
+    const logger = captureLogger();
+
+    expect(await instructionsProposeCommand({ cwd: sandbox.root }, logger)).toBe(0);
+
+    expect(logger.logs.join('\n')).toMatch(/Pushed omc\/instructions/);
+    expect(git(sandbox.origin, ['rev-parse', `${INSTRUCTIONS_BRANCH}^`])).toBe(mainSha);
+    expect(git(sandbox.origin, ['rev-list', '--count', `main..${INSTRUCTIONS_BRANCH}`])).toBe('1');
+    expect(git(sandbox.origin, ['show', `${INSTRUCTIONS_BRANCH}:AGENTS.md`])).toContain(`- ${RULE_LINT} <!-- omc:dir-bbbbbbbb -->`);
   });
 });
