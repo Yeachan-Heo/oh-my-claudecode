@@ -345,9 +345,7 @@ function checkSecurity(
   }
 
   if (policy.denied_commands) {
-    const denied = policy.denied_commands.map((name) => name.toLowerCase());
-    const candidates = [executable, policyExecutableName(executable)];
-    if (candidates.some((name) => denied.includes(name.toLowerCase()))) {
+    if (policy.denied_commands.includes(executable)) {
       return { allowed: false, reason: `command '${executable}' is denied` };
     }
   }

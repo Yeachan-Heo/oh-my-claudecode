@@ -340,6 +340,20 @@ describe('resolveLiveData - security', () => {
     expect(mockedExecFileSync).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['upper-case name', '!RM -rf /tmp/test', 'RM'],
+    ['Windows extension', '!rm.exe -rf /tmp/test', 'rm.exe'],
+    ['upper-case Windows extension', '!RM.CMD -rf /tmp/test', 'RM.CMD'],
+    ['absolute path with extension', '!/usr/bin/rm.bat -rf /tmp/test', '/usr/bin/rm.bat'],
+    ['Windows path with backslashes', '!C:\\bin\\rm.exe -rf C:\\tmp', 'C:\\bin\\rm.exe'],
+  ])('blocks a denied command written as %s', (_label, line, executable) => {
+    setupPolicy({ denied_commands: ['rm'], allowed_patterns: ['.*'] });
+    const result = resolveLiveData(line);
+    expect(result).toContain('error="true"');
+    expect(result).toContain(`command &#39;${executable}&#39; is denied`);
+    expect(mockedExecFileSync).not.toHaveBeenCalled();
+  });
+
   it('enforces allowlist when defined', () => {
     setupPolicy({ allowed_commands: ['git', 'npm'] });
     mockedExecFileSync.mockReturnValue('ok\n');
@@ -633,6 +647,22 @@ describe('resolveLiveData - multi-line scripts', () => {
     expect(result).toContain('error="true"');
     expect(result).toContain('blocked');
     expect(mockedExecSync).not.toHaveBeenCalled();
+  });
+
+  it('blocks a script whose interpreter is denied by pattern before it runs', () => {
+    setupPolicy({ denied_patterns: ['python'] });
+    const result = resolveLiveData('!begin-script python\nprint("hi")\n!end-script');
+    expect(result).toContain('error="true"');
+    expect(result).toContain('denied by pattern: python');
+    expect(mockedExecFileSync).not.toHaveBeenCalled();
+  });
+
+  it('blocks a script whose interpreter is a denied Windows path with an extension', () => {
+    setupPolicy({ denied_commands: ['python'] });
+    const result = resolveLiveData('!begin-script C:\\Python\\python.exe\nprint("hi")\n!end-script');
+    expect(result).toContain('error="true"');
+    expect(result).toContain('is denied');
+    expect(mockedExecFileSync).not.toHaveBeenCalled();
   });
 
   it.each([
