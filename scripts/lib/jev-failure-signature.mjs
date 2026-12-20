@@ -254,7 +254,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     frame.regexSubShells = frame.regexSubShells ?? [];
     frame.regexSubShells.push({
       kind: opener.ch === '(' ? 'paren' : 'brace',
-      quote: null, parenDepth: 0, braceDepth: 0,
+      quote: null, parenDepth: 0, childStart: frame.buf.length,
     });
     return opener.index;
   };
@@ -337,9 +337,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           if (ch === "'") sub.quote = null;
         } else if (sub.quote === 'ansi') {
           if (ch === '\\' && i + 1 < command.length) {
-            const next = command[i + 1];
-            if (next === '\n') i++;
-            else top.buf += ch + command[++i];
+            top.buf += ch + command[++i];
           } else {
             top.buf += ch;
             if (ch === "'") sub.quote = null;
@@ -384,16 +382,17 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           sub.parenDepth++;
           top.buf += ch;
         } else if (ch === ')' && sub.kind === 'paren') {
-          top.buf += ch;
-          if (sub.parenDepth > 0) sub.parenDepth--;
-          else top.regexSubShells.pop();
-        } else if (ch === '{' && sub.kind === 'brace') {
-          sub.braceDepth++;
-          top.buf += ch;
+          if (sub.parenDepth > 0) {
+            sub.parenDepth--;
+            top.buf += ch;
+          } else {
+            const raw = top.buf.slice(sub.childStart);
+            top.buf = top.buf.slice(0, sub.childStart) + collapseShellWhitespace(raw, shell) + ')';
+            top.regexSubShells.pop();
+          }
         } else if (ch === '}' && sub.kind === 'brace') {
           top.buf += ch;
-          if (sub.braceDepth > 0) sub.braceDepth--;
-          else top.regexSubShells.pop();
+          top.regexSubShells.pop();
         } else {
           top.buf += ch;
         }
@@ -424,9 +423,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         }
       } else if (top.regexQuote === 'ansi') {
         if (ch === '\\' && i + 1 < command.length) {
-          const next = command[i + 1];
-          if (next === '\n') i++;
-          else top.buf += ch + command[++i];
+          top.buf += ch + command[++i];
         } else {
           top.buf += ch;
           if (ch === "'") top.regexQuote = null;

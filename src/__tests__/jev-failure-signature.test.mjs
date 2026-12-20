@@ -313,6 +313,42 @@ describe('errorSeriesKey', () => {
     const tripleBackslashBacktick = 'x=`printf "%s" "/__omc_missing__a' + bs.repeat(3) + '$(a  b)"`; test -f "$x"';
     expect(exit(tripleBackslashBacktick)).not.toBe(exit(tripleBackslashBacktick.replace('a  b', 'a b')));
     expect(exit(tripleBackslashBacktick)).toBe(exit(tripleBackslashBacktick.replace('; test -f', ';   test   -f')));
+    // ANSI-C regex operands retain backslash-LF as string data.
+    const ansiRegexContinuation = "echo banner; [[ $'a" + bs + '\n' + "b' =~ $'a" + bs + '\n' + "b' ]] && echo matched; false";
+    const ansiRegexJoinedRhs = "echo banner; [[ $'a" + bs + '\n' + "b' =~ $'ab' ]] && echo matched; false";
+    expect(exit(ansiRegexContinuation)).not.toBe(exit(ansiRegexJoinedRhs));
+    expect(exit(ansiRegexContinuation)).toBe(exit(ansiRegexContinuation.replace(']] && echo', ']]   &&   echo')));
+    // A literal operand brace does not nest a parameter expansion.
+    const braceLiteralRegex = 'unset v; [[ x =~ "${v:-{}" ]]; test -f /__omc_missing_30b0__';
+    expect(exit(braceLiteralRegex)).toBe(exit(braceLiteralRegex.replace('; test -f', ';   test   -f')));
+    // Insignificant blanks inside command substitutions leave the regex command key unchanged.
+    const regexChildBlank = '[[ abc =~ "$(printf abc)" ]]; test -f /__omc_missing_30b0__';
+    expect(exit(regexChildBlank)).toBe(exit(regexChildBlank.replace('printf abc', 'printf  abc')));
+    // Regex-substitution child contexts preserve their own quotes, escapes and nesting.
+    const regexChildSingle = "echo banner; [[ x =~ \"$(printf '%s' 'a  b')\" ]] && echo matched; false";
+    expect(exit(regexChildSingle)).not.toBe(exit(regexChildSingle.replace("'a  b'", "'a b'")));
+    expect(exit(regexChildSingle)).toBe(exit(regexChildSingle.replace(']] && echo', ']]   &&   echo')));
+    const regexChildAnsi = String.raw`echo banner; [[ x =~ "$(printf '%s' $'a\'t  b')" ]] && echo matched; false`;
+    expect(exit(regexChildAnsi)).not.toBe(exit(regexChildAnsi.replace('  b', ' b')));
+    expect(exit(regexChildAnsi)).toBe(exit(regexChildAnsi.replace(']] && echo', ']]   &&   echo')));
+    const regexChildEscapedDouble = String.raw`echo banner; [[ x =~ "$(printf '%s' "a\"  q")" ]] && echo matched; false`;
+    expect(exit(regexChildEscapedDouble)).not.toBe(exit(regexChildEscapedDouble.replace('  q', ' q')));
+    expect(exit(regexChildEscapedDouble)).toBe(exit(regexChildEscapedDouble.replace(']] && echo', ']]   &&   echo')));
+    const regexChildEscape = String.raw`echo banner; [[ x =~ "$(printf '%s' a\ b)" ]] && echo matched; false`;
+    expect(exit(regexChildEscape)).not.toBe(exit(regexChildEscape.replace('a\\ b', 'a\\  b')));
+    expect(exit(regexChildEscape)).toBe(exit(regexChildEscape.replace(']] && echo', ']]   &&   echo')));
+    const regexChildNested = String.raw`echo banner; [[ x =~ "$(printf '%s' "$(printf 'a  b')")" ]] && echo matched; false`;
+    expect(exit(regexChildNested)).not.toBe(exit(regexChildNested.replace("'a  b'", "'a b'")));
+    expect(exit(regexChildNested)).toBe(exit(regexChildNested.replace(']] && echo', ']]   &&   echo')));
+    const regexChildParens = String.raw`echo banner; [[ x =~ "$( (printf 'a  b') )" ]] && echo matched; false`;
+    expect(exit(regexChildParens)).not.toBe(exit(regexChildParens.replace("'a  b'", "'a b'")));
+    expect(exit(regexChildParens)).toBe(exit(regexChildParens.replace(']] && echo', ']]   &&   echo')));
+    const regexChildBrace = "echo banner; [[ x =~ \"$(printf '%s' \"${undefined:-a  b}\")\" ]] && echo matched; false";
+    expect(exit(regexChildBrace)).not.toBe(exit(regexChildBrace.replace('a  b', 'a b')));
+    expect(exit(regexChildBrace)).toBe(exit(regexChildBrace.replace(']] && echo', ']]   &&   echo')));
+    const regexChildNestedBrace = "echo banner; [[ x =~ \"$(printf '%s' \"${undefined:-${other:-a  b}}\")\" ]] && echo matched; false";
+    expect(exit(regexChildNestedBrace)).not.toBe(exit(regexChildNestedBrace.replace('a  b', 'a b')));
+    expect(exit(regexChildNestedBrace)).toBe(exit(regexChildNestedBrace.replace(']] && echo', ']]   &&   echo')));
   });
 
   it('opens regex frames only for conditional operators, after any command-start context', () => {
