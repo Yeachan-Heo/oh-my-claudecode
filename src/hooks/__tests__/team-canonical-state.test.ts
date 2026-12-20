@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -39,6 +40,9 @@ describe('readCanonicalTeamStateCandidate team selection', () => {
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'team-canonical-'));
+    // A git root keeps the team state inside this temp dir. A non-git dir
+    // resolves to the shared per-run HOME, so teams would leak between tests.
+    execFileSync('git', ['init', '--quiet'], { cwd: dir, stdio: 'ignore' });
   });
 
   afterEach(() => {
