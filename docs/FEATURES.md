@@ -10,6 +10,7 @@
 5. [Task List](#task-list)
 6. [Team Task Escalation Marker](#team-task-escalation-marker)
 7. [Provider Session Slots and the Pool Hold](#provider-session-slots-and-the-pool-hold)
+8. [Sandbox Snapshots and Forks](#sandbox-snapshots-and-forks)
 
 ---
 
@@ -535,3 +536,38 @@ starts), `provider-task.cjs` (read-only start check); operator documentation in
 - Markers of dead holders, of holders past the age limit that name no identity, and of holders whose start names another life of their pid are cleaned up by the next taker: every marker is validated on its own freshly read content at cleanup time, so the pool unlocks itself after a holder that died without its release, and the live set a taker reads back is scanned after that cleanup, so a marker published while the taker read the directory refuses it instead of being missed.
 - A marker or a slot file may name the start identity of its process (field 22 of `/proc/<pid>/stat` on Linux, the start time `ps` reports on macOS, the .NET start time ticks on Windows; null where no identity is readable): it stands until an identity read at the named pid names another start, so a recycled pid neither keeps a dead pause in force nor inherits the exemption of its previous life, and a slot of a recycled pid frees the capacity again. An identity the reader cannot read back (a probe that fails or times out, a procfs that hides the pid) proves nothing: the record is then judged by the pid alone, so a failed probe never deletes the marker of a live holder or frees the slot of a live session. A scan reads the identities of all records it judges with one probe of the platform (`startIdentities`), so the critical section under the slot lock stays within a few probe timeouts however many slots stand. Records without the field, from an older writer or a host where no identity is readable, are judged by the pid alone, and only they by the slot age limit: a record that names the start of its owner stands as long as the owner lives in that life, however old it is, so a pause held for weeks (the weekly pause the guard extends at successive resets) does not age out under a holder that keeps running.
 - The holder command (`provider-slot-hold`) is in the default blocked commands of the worker Bash guard (`guard.blockedCommands`), so a worker cannot run the holder and keep the pool blocked with a live stdin.
+
+---
+
+## Sandbox Snapshots and Forks
+
+Provider-neutral snapshots and branches for a sandbox, and the `local_worktree` provider that is the only one so far
+(`src/features/sandbox/`). The module entry point is `src/features/sandbox/index.ts`; `spi.ts` holds the record shapes
+and fidelity tiers, `local-worktree.ts` the provider, and `registry.ts` the registry file. Record shapes and tiers
+follow the loopx RFC provider-neutral-sandbox-snapshot-fork-spi-v0 (Apache-2.0).
+
+A snapshot is a checkpoint (`createCheckpoint` in `src/features/checkpoint/`): a git shadow commit under
+`refs/omc/checkpoints/` that holds the tracked, modified and untracked-but-not-ignored files. A fork is a detached git
+worktree under `.omc/sandboxes/<branchIsolationId>`. Fidelity is `filesystem_only`: no process state is captured.
+
+### API
+
+- `createLocalWorktreeProvider(cwd)`: the provider of the repository that contains `cwd`; throws `git_failed` outside one.
+- `LOCAL_WORKTREE_HANDLE`: the repository's own worktree, the only parent a `local_worktree` snapshot is taken from.
+- `registryPathFor(root)`: `.omc/state/sandbox/registry-<key>.json`, one registry per repository (`key` is a digest of the toplevel, so sub-repositories that share a workspace `.omc/` never see each other's snapshots).
+- `snapshot(handle, request)`: takes a snapshot at `request.target_tier` and returns its `SandboxSnapshotDescriptor` (`snapshot_id`, `parent_sandbox_id`, `fidelity_tier`, `rootfs_digest` — the git tree id — and `byte_size`, the summed blob sizes).
+- `fork(snapshotId)`: adds a detached worktree of the snapshot and returns its `SandboxBranchHandle` (`branch_isolation_id`, `snapshot_id`, `location`, `egress_policy_id` — null, the provider enforces none — and `achieved_fidelity`).
+- `destroy(branchIsolationId)`: removes the branch's worktree and its registry entry; `false` when there was no such branch.
+- `release(snapshotId)`: drops the parent's holder; `false` when the snapshot is unknown or the parent does not hold it.
+- `list()`: the provider's `SandboxListing` — `{ snapshots, branches }` as the registry records them.
+- `FIDELITY_TIERS`, `isTierAchievable(requested, peak)`, `assertSnapshotRequest(handle, target, peak)`: the tier order `filesystem_only < filesystem_and_env < process_tree_quiesced < microvm_memory_exact` and the check that refuses a tier above the provider peak.
+- `SandboxError` with code `snapshot_not_found`, `snapshot_ambiguous`, `fidelity_unavailable`, `git_failed`, `registry_invalid` or `unsafe_branch_location`.
+
+### Rules
+
+- Snapshots are held by holder tokens: `parent` once the parent takes the snapshot, `branch:<branchIsolationId>` for as long as a branch lives. A snapshot goes when its last holder is dropped, and only then is its `refs/omc/checkpoints/` ref deleted, so one branch leaving never removes a snapshot another holder still forks from. Re-snapshotting an unchanged tree yields the same shadow commit and keeps the holders it already has.
+- The checkpoint and the registry entry that holds it are made under the registry lock (`.lock` next to the registry file, `src/lib/file-lock.ts`), as is every other read-modify-write, so a concurrent `release` or `destroy` cannot delete a ref that a `snapshot` is about to register. Commands wait up to 30 seconds for the lock.
+- A snapshot id is a prefix of at least four hex characters of the short id or of the native ref. A prefix that matches more than one snapshot is `snapshot_ambiguous` rather than a guess; no match is `snapshot_not_found`.
+- The registry is validated when it is read: the file, both maps, every branch record and every field of every snapshot descriptor, and the tier names. A record that is not fully shaped, or a snapshot whose `native_ref` is not its key, is `registry_invalid` — a clear failure instead of a crash in a later lookup. Writes go through a temporary file and a rename, so a registry file is never half written.
+- `destroy` reads the location from the registry, so it refuses (`unsafe_branch_location`) a path outside `.omc/sandboxes/`, a symlinked location, and a location that resolves outside that directory after every symlink on the way is followed — `git worktree remove --force` follows a symlink and would delete its target. A worktree deleted by hand has nothing to remove: git's stale entry is pruned.
+- The sandbox directory and the registry directory are left out of every snapshot, so a fork never restores another sandbox's files into its branch.

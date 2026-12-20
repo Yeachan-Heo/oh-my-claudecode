@@ -10,12 +10,15 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs';
 import { dirname } from 'path';
 import {
+  FIDELITY_TIERS,
   SandboxError,
   type FidelityTier,
   type SandboxListing,
   type SandboxProviderId,
   type SandboxSnapshotDescriptor,
 } from './spi.js';
+
+const FIDELITY_TIER_NAMES: ReadonlySet<string> = new Set(FIDELITY_TIERS);
 
 export const PARENT_HOLDER = 'parent';
 export const branchHolder = (branchIsolationId: string): string => `branch:${branchIsolationId}`;
@@ -49,25 +52,59 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function isFidelityTier(value: unknown): value is FidelityTier {
+  return typeof value === 'string' && FIDELITY_TIER_NAMES.has(value);
+}
+
+/**
+ * Every field of a descriptor is read later: `findSnapshot` matches on `snapshot_id`, and `list` hands the descriptor
+ * out as is. A partial descriptor must fail the registry check, not a match with a raw TypeError.
+ */
+function isSnapshotDescriptor(value: unknown): value is SandboxSnapshotDescriptor {
+  return (
+    isRecord(value) &&
+    typeof value.snapshot_id === 'string' &&
+    typeof value.parent_sandbox_id === 'string' &&
+    isFidelityTier(value.fidelity_tier) &&
+    typeof value.rootfs_digest === 'string' &&
+    typeof value.byte_size === 'number' &&
+    Number.isFinite(value.byte_size)
+  );
+}
+
+function isSnapshotRecord(value: unknown): value is SnapshotRecord {
+  return (
+    isRecord(value) &&
+    typeof value.provider_id === 'string' &&
+    typeof value.native_ref === 'string' &&
+    isSnapshotDescriptor(value.descriptor) &&
+    Array.isArray(value.holders) &&
+    value.holders.every((holder) => typeof holder === 'string')
+  );
+}
+
+function isBranchRecord(value: unknown): value is BranchRecord {
+  return (
+    isRecord(value) &&
+    typeof value.branch_isolation_id === 'string' &&
+    typeof value.provider_id === 'string' &&
+    typeof value.snapshot_id === 'string' &&
+    typeof value.snapshot_ref === 'string' &&
+    typeof value.location === 'string' &&
+    (value.egress_policy_id === null || typeof value.egress_policy_id === 'string') &&
+    isFidelityTier(value.achieved_fidelity)
+  );
+}
+
 /** Checks the fields the provider reads, so a damaged file fails with a clear error instead of a crash later. */
 function isRegistryShape(value: unknown): value is SandboxRegistry {
   if (!isRecord(value) || !isRecord(value.snapshots) || !isRecord(value.branches)) return false;
-  const snapshotsValid = Object.values(value.snapshots).every(
-    (record) =>
-      isRecord(record) &&
-      isRecord(record.descriptor) &&
-      Array.isArray(record.holders) &&
-      record.holders.every((holder) => typeof holder === 'string'),
+  // Snapshots are keyed by the native ref, and that key is the ref the provider deletes, so a record that names
+  // another ref would drop a snapshot from the file and leave its commit behind.
+  const snapshotsValid = Object.entries(value.snapshots).every(
+    ([ref, record]) => isSnapshotRecord(record) && record.native_ref === ref,
   );
-  const branchesValid = Object.values(value.branches).every(
-    (branch) =>
-      isRecord(branch) &&
-      typeof branch.branch_isolation_id === 'string' &&
-      typeof branch.provider_id === 'string' &&
-      typeof branch.snapshot_id === 'string' &&
-      typeof branch.snapshot_ref === 'string' &&
-      typeof branch.location === 'string',
-  );
+  const branchesValid = Object.values(value.branches).every(isBranchRecord);
   return snapshotsValid && branchesValid;
 }
 

@@ -5,8 +5,8 @@
 
 import { execFileSync } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
-import { existsSync, rmSync } from 'fs';
-import { dirname, isAbsolute, join, relative, sep } from 'path';
+import { existsSync, lstatSync, realpathSync, rmSync } from 'fs';
+import { dirname, basename, isAbsolute, join, relative, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { resolveOmcPath } from '../../lib/worktree-paths.js';
@@ -95,6 +95,38 @@ function removeBranchWorktree(root: string, location: string): void {
   rmSync(location, { recursive: true, force: true });
 }
 
+/**
+ * The registry file is a file on disk that anything may edit, so a location it names is checked before it is removed.
+ * `git worktree remove --force` follows a link at the location and deletes its target, so a location that is a symlink,
+ * or that resolves anywhere but its own entry under the sandboxes directory, is refused rather than passed to git.
+ */
+function assertRemovableBranchLocation(
+  sandboxesRoot: string,
+  branchIsolationId: string,
+  location: string,
+): void {
+  const unsafe = (detail: string): SandboxError =>
+    new SandboxError('unsafe_branch_location', `branch ${branchIsolationId} is recorded at ${location}, ${detail}; not removing it`);
+  if (!isInside(sandboxesRoot, location)) throw unsafe(`outside ${sandboxesRoot}`);
+  // A location deleted by hand has nothing to remove or resolve; git only prunes its stale entry.
+  const stats = lstatSync(location, { throwIfNoEntry: false });
+  if (!stats) return;
+  if (stats.isSymbolicLink()) throw unsafe('which is a symlink');
+  let realLocation: string;
+  let realRoot: string;
+  try {
+    realLocation = realpathSync(location);
+    realRoot = realpathSync(sandboxesRoot);
+  } catch (error) {
+    throw unsafe(`which cannot be resolved (${(error as Error).message})`);
+  }
+  // A junction on Windows is no symlink to lstat, so the resolved path is what decides: the location must resolve to
+  // its own entry under the resolved sandboxes directory and nowhere else.
+  if (realLocation !== join(realRoot, basename(location))) {
+    throw unsafe(`which resolves to ${realLocation}, not to its own entry under ${realRoot}`);
+  }
+}
+
 export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
   const root = repoToplevel(cwd);
   const registryPath = registryPathFor(root);
@@ -116,17 +148,20 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
 
     snapshot(handle: SandboxHandle, request: SnapshotRequest): SandboxSnapshotDescriptor {
       assertSnapshotRequest(handle, request.target_tier, 'filesystem_only');
-      const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`, { exclude: ownPaths });
-      const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
-      const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`]);
-      const descriptor: SandboxSnapshotDescriptor = {
-        snapshot_id: shortId,
-        parent_sandbox_id: handle.sandbox_id,
-        fidelity_tier: 'filesystem_only',
-        rootfs_digest: tree,
-        byte_size: treeByteSize(root, tree),
-      };
-      update((registry) => {
+      // The checkpoint and the registry entry that holds it are made under the registry lock. An unchanged tree gives
+      // the same shadow commit, so a release that ran between the two could delete that very ref, and the update would
+      // then register a snapshot whose commit no longer exists.
+      return update((registry) => {
+        const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`, { exclude: ownPaths });
+        const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
+        const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`]);
+        const descriptor: SandboxSnapshotDescriptor = {
+          snapshot_id: shortId,
+          parent_sandbox_id: handle.sandbox_id,
+          fidelity_tier: 'filesystem_only',
+          rootfs_digest: tree,
+          byte_size: treeByteSize(root, tree),
+        };
         // An unchanged tree gives the same shadow commit, so the record may already exist with its branch holders.
         const existing = registry.snapshots[nativeRef];
         if (existing) {
@@ -140,8 +175,8 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
           };
         }
         save(registry);
+        return descriptor;
       });
-      return descriptor;
     },
 
     fork(snapshotId: string): SandboxBranchHandle {
@@ -192,10 +227,9 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         // hasOwn: an id such as `__proto__` must not resolve to an inherited property.
         const branch = Object.hasOwn(registry.branches, branchIsolationId) ? registry.branches[branchIsolationId] : undefined;
         if (!branch) return false;
-        // The location comes from the registry file: never remove a path outside the sandboxes directory.
-        if (!isInside(sandboxesRoot, branch.location)) {
-          throw new SandboxError('unsafe_branch_location', `branch ${branchIsolationId} is recorded at ${branch.location}, outside ${sandboxesRoot}; not removing it`);
-        }
+        // The location comes from the registry file: never remove a path outside the sandboxes directory, and never
+        // follow a symlink out of it.
+        assertRemovableBranchLocation(sandboxesRoot, branchIsolationId, branch.location);
         removeBranchWorktree(root, branch.location);
         delete registry.branches[branchIsolationId];
         const gone = dropHolder(registry, branch.snapshot_ref, branchHolder(branchIsolationId));

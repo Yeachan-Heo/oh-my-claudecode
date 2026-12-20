@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -201,6 +201,26 @@ describe('local_worktree sandbox provider', () => {
     expect(provider.list().branches).toEqual([]);
   });
 
+  it('refuses to destroy a branch whose location is a link to another checkout', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+    // The registry names a location under the sandboxes directory, but a link there points at another checkout.
+    const target = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-target-')));
+    git(repo, ['worktree', 'add', '--detach', target, 'HEAD']);
+    rmSync(branch.location, { recursive: true, force: true });
+    symlinkSync(target, branch.location, process.platform === 'win32' ? 'junction' : 'dir');
+
+    try {
+      expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('unsafe_branch_location');
+      expect(readFileSync(join(target, 'a.txt'), 'utf8')).toBe('original\n');
+      expect(provider.list().branches.map((item) => item.branch_isolation_id)).toEqual([branch.branch_isolation_id]);
+    } finally {
+      rmSync(branch.location, { force: true });
+      rmSync(target, { recursive: true, force: true });
+    }
+  });
+
   it('refuses a registry file that is not valid JSON or has the wrong shape', () => {
     const provider = createLocalWorktreeProvider(repo);
     provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
@@ -213,6 +233,34 @@ describe('local_worktree sandbox provider', () => {
     expect(codeOf(() => provider.list())).toBe('registry_invalid');
 
     writeFileSync(registryPath, JSON.stringify({ snapshots: { abc: { holders: 'parent' } }, branches: {} }));
+    expect(codeOf(() => provider.list())).toBe('registry_invalid');
+
+    // A descriptor without its id would make a lookup throw a raw TypeError; a record keyed by another native ref and
+    // an unknown tier are just as damaged.
+    const snapshotRecord = (descriptor: Record<string, unknown>, nativeRef = 'a'.repeat(40)) => ({
+      provider_id: 'local_worktree',
+      native_ref: nativeRef,
+      descriptor,
+      holders: ['parent'],
+    });
+    const descriptor = {
+      snapshot_id: 'a'.repeat(12),
+      parent_sandbox_id: 'worktree',
+      fidelity_tier: 'filesystem_only',
+      rootfs_digest: '0'.repeat(40),
+      byte_size: 1,
+    };
+    const { snapshot_id: _unused, ...partialDescriptor } = descriptor;
+
+    writeFileSync(registryPath, JSON.stringify({ snapshots: { ['a'.repeat(40)]: snapshotRecord(partialDescriptor) }, branches: {} }));
+    expect(codeOf(() => provider.list())).toBe('registry_invalid');
+    // The lookup that used to throw a raw TypeError on the missing snapshot_id.
+    expect(codeOf(() => provider.fork('ffffff'))).toBe('registry_invalid');
+
+    writeFileSync(registryPath, JSON.stringify({ snapshots: { ['a'.repeat(40)]: snapshotRecord(descriptor, 'b'.repeat(40)) }, branches: {} }));
+    expect(codeOf(() => provider.list())).toBe('registry_invalid');
+
+    writeFileSync(registryPath, JSON.stringify({ snapshots: { ['a'.repeat(40)]: snapshotRecord({ ...descriptor, fidelity_tier: 'memory' }) }, branches: {} }));
     expect(codeOf(() => provider.list())).toBe('registry_invalid');
   });
 
