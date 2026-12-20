@@ -29,6 +29,8 @@ import { purgeStalePluginCacheVersions } from '../utils/paths.js';
 import type { NotificationConfig } from '../notifications/types.js';
 import { isAutoUpdateDisabled } from '../lib/security-config.js';
 import { OMC_CONFIG_FILE_REL } from '../lib/paths.js';
+// Static import: after an npm install this process still runs the old code, so the telemetry module must already be loaded.
+import { emitUpdateTelemetry, flushUpdateTelemetry } from '../../scripts/lib/update-telemetry.mjs';
 
 /** GitHub repository information */
 export const REPO_OWNER = 'Yeachan-Heo';
@@ -648,6 +650,11 @@ export interface OMCConfig {
   /** Absolute path to the Node.js binary detected at setup time.
    *  Used by find-node.sh so hooks work for nvm/fnm users where node is not on PATH. */
   nodeBinary?: string;
+  /** Whether session start shows a one-time request to star the repository (default: false).
+   *  The SessionStart hook reads this key from the file itself. */
+  starReminder?: boolean;
+  /** Anonymous update telemetry (off by default). OMC_TELEMETRY_URL overrides endpoint. */
+  telemetry?: { enabled?: boolean; endpoint?: string };
 }
 
 /**
@@ -678,6 +685,7 @@ export function getOMCConfig(): OMCConfig {
       claudeMdEnabled: config.claudeMdEnabled,
       autoUpgradePrompt: config.autoUpgradePrompt,
       nodeBinary: config.nodeBinary,
+      telemetry: config.telemetry,
     };
   } catch {
     // If config file is invalid, default to disabled for security
@@ -949,11 +957,32 @@ export function compareVersions(a: string, b: string): number {
   return compareSemver(a, b);
 }
 
+export interface CheckForUpdatesOptions {
+  /** Do not wait for telemetry sends; set by the silent paths that run inside the SessionStart hook. */
+  background?: boolean;
+}
+
 /**
  * Check for available updates
  */
-export async function checkForUpdates(): Promise<UpdateCheckResult> {
+export async function checkForUpdates(options?: CheckForUpdatesOptions): Promise<UpdateCheckResult> {
   const installed = getInstalledVersion();
+  const installMethod = installed?.installMethod;
+  emitUpdateTelemetry({ event: 'update_check_started', installMethod });
+  try {
+    const result = await fetchUpdateCheck(installed);
+    emitUpdateTelemetry({
+      event: 'update_check_completed',
+      installMethod,
+      result: result.updateAvailable ? 'available' : 'up_to_date',
+    });
+    return result;
+  } finally {
+    if (!options?.background) await flushUpdateTelemetry();
+  }
+}
+
+async function fetchUpdateCheck(installed: VersionMetadata | null): Promise<UpdateCheckResult> {
   const release = await fetchLatestRelease();
 
   const currentVersion = installed?.version ?? null;
@@ -1104,17 +1133,45 @@ function resolveOmcBinaryPath(): string {
   }), 'omc');
 }
 
-/**
- * Download and execute the install script to perform an update
- */
-export async function performUpdate(options?: {
+export interface PerformUpdateOptions {
   skipConfirmation?: boolean;
   verbose?: boolean;
   standalone?: boolean;
   clean?: boolean;
   unattended?: boolean;
-}): Promise<UpdateResult> {
+  /** Do not wait for telemetry sends; set by the silent path that runs inside the SessionStart hook. */
+  background?: boolean;
+}
+
+/**
+ * Download and execute the install script to perform an update
+ */
+export async function performUpdate(options?: PerformUpdateOptions): Promise<UpdateResult> {
   const installed = getInstalledVersion();
+  const installMethod = installed?.installMethod;
+  const blockedBySession = !options?.standalone && shouldBlockStandaloneUpdateInCurrentSession();
+  emitUpdateTelemetry({ event: 'update_install_started', installMethod });
+  try {
+    const result = await runPerformUpdate(options, installed);
+    if (result.success) {
+      emitUpdateTelemetry({ event: 'update_install_completed', installMethod, result: 'installed' });
+    } else {
+      emitUpdateTelemetry({
+        event: 'update_install_failed',
+        installMethod,
+        result: blockedBySession ? 'blocked_plugin_session' : 'failed',
+      });
+    }
+    return result;
+  } finally {
+    if (!options?.background) await flushUpdateTelemetry();
+  }
+}
+
+async function runPerformUpdate(
+  options: PerformUpdateOptions | undefined,
+  installed: VersionMetadata | null,
+): Promise<UpdateResult> {
   const previousVersion = installed?.version ?? null;
 
   try {
@@ -1328,7 +1385,7 @@ export function backgroundUpdateCheck(callback?: (result: UpdateCheckResult) => 
   }
 
   // Run the check asynchronously without blocking
-  checkForUpdates()
+  checkForUpdates({ background: true })
     .then(result => {
       if (callback) {
         callback(result);
@@ -1509,7 +1566,7 @@ export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise
 
   try {
     // Check for updates
-    const checkResult = await checkForUpdates();
+    const checkResult = await checkForUpdates({ background: true });
 
     if (!checkResult.updateAvailable) {
       silentLog(`No update available (current: ${checkResult.currentVersion})`, logFile);
@@ -1530,7 +1587,8 @@ export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise
     const result = await performUpdate({
       skipConfirmation: true,
       verbose: false,
-      unattended: true
+      unattended: true,
+      background: true
     });
 
     if (result.success) {
