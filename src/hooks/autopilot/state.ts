@@ -206,7 +206,7 @@ function canonicalStateJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalStateJson).join(",")}]`;
   if (value && typeof value === "object") {
     const record = value as Record<string, unknown>;
-    return `{${Object.keys(record).filter((key) => record[key] !== undefined).sort().map((key) => `${JSON.stringify(key)}:${canonicalStateJson(record[key])}`).join(",")}}`;
+    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalStateJson(record[key])}`).join(",")}}`;
   }
   return JSON.stringify(value);
 }
@@ -386,8 +386,6 @@ export function transitionPhase(
   const now = new Date().toISOString();
   const oldPhase = state.phase;
 
-  state.phase_durations = state.phase_durations ?? {};
-
   // Record duration for old phase (if we have a start time recorded)
   const phaseStartKey = `${oldPhase}_start_ms`;
   if (state.phase_durations[phaseStartKey] !== undefined) {
@@ -542,7 +540,7 @@ export function transitionRalphToUltraQA(
 ): TransitionResult {
   const autopilotState = readAutopilotState(directory, sessionId);
 
-  if (!autopilotState || !autopilotState.active || autopilotState.phase !== "execution") {
+  if (!autopilotState || autopilotState.phase !== "execution") {
     return {
       success: false,
       error: "Not in execution phase - cannot transition to QA",
@@ -604,7 +602,7 @@ export function transitionUltraQAToValidation(
 ): TransitionResult {
   const autopilotState = readAutopilotState(directory, sessionId);
 
-  if (!autopilotState || !autopilotState.active || autopilotState.phase !== "qa") {
+  if (!autopilotState || autopilotState.phase !== "qa") {
     return {
       success: false,
       error: "Not in QA phase - cannot transition to validation",
@@ -735,7 +733,7 @@ Task(subagent_type="oh-my-claudecode:code-reviewer", model="opus",
 \`\`\`
 
 Aggregate verdicts:
-- All APPROVED → Signal: VALIDATION_COMPLETE
+- All APPROVED → Signal: AUTOPILOT_COMPLETE
 - Any REJECTED → Fix issues and re-validate (max 3 rounds)
 `;
   }
