@@ -73,7 +73,7 @@ function pathOfUri(uri: string): string {
 
 /**
  * Group edits by file. Each batch keeps its own boundary: the batches of one file apply in order.
- * `documentChanges` takes precedence over `changes` when present (LSP 3.17).
+ * `documentChanges` takes precedence over `changes` when it has entries (LSP 3.17); an empty list leaves `changes` in use.
  */
 function groupEdits(edit: WorkspaceEdit): Map<string, TextEdit[][]> {
   const byPath = new Map<string, TextEdit[][]>();
@@ -81,7 +81,7 @@ function groupEdits(edit: WorkspaceEdit): Map<string, TextEdit[][]> {
     if (edits.length > 0) byPath.set(path, [...(byPath.get(path) ?? []), edits]);
   };
 
-  if (!edit.documentChanges) {
+  if (!edit.documentChanges?.length) {
     for (const [uri, edits] of Object.entries(edit.changes ?? {})) {
       add(pathOfUri(uri), edits);
     }
