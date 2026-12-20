@@ -113,6 +113,37 @@ function isTableSeparator(line: string): boolean {
   return cells !== null && cells.length > 0 && cells.every((cell) => /^:?-+:?$/.test(cell));
 }
 
+function isTableBlockRow(content: string): boolean {
+  return isTableRow(content)
+    && listMarker(content) === null
+    && parseFenceOpen(content) === null
+    && !HORIZONTAL_RULE.test(content.trim())
+    && !/^#{1,6}\s+/.test(content.trim());
+}
+
+const QUOTE_MARK = /^\s{0,3}>\s?/;
+
+function quotePrefix(line: string): { content: string; depth: number } {
+  let content = line;
+  let depth = 0;
+  for (;;) {
+    const match = QUOTE_MARK.exec(content);
+    if (!match) return { content, depth };
+    content = content.slice(match[0].length);
+    depth++;
+  }
+}
+
+function stripQuoteDepth(line: string, maxDepth: number): string {
+  let content = line;
+  for (let depth = 0; depth < maxDepth; depth++) {
+    const match = QUOTE_MARK.exec(content);
+    if (!match) break;
+    content = content.slice(match[0].length);
+  }
+  return content;
+}
+
 function leadingIndentWidth(line: string): number {
   let width = 0;
   for (const char of line) {
@@ -199,33 +230,33 @@ function speakLine(line: string, phrases: Phrases): string {
  */
 export function toSpeech(text: string, lang: string): string {
   const phrases = phrasesFor(lang);
-  const lines = text
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
-    .map((line) => line.replace(/^(?:\s{0,3}>\s?)+/, ""));
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const out: string[] = [];
   const listIndents: number[] = [];
   let prose = false;
 
   for (let i = 0; i < lines.length; ) {
-    if (lines[i].trim() === "") {
+    const quoted = quotePrefix(lines[i]);
+    const content = quoted.content;
+    if (content.trim() === "") {
       i++;
       continue;
     }
-    const indent = leadingIndentWidth(lines[i]);
+    const indent = leadingIndentWidth(content);
     while (listIndents.length > 0 && indent < listIndents[listIndents.length - 1]) {
       listIndents.pop();
     }
-    const list = listMarker(lines[i]);
+    const list = listMarker(content);
     if (list !== null) listIndents.push(list.contentIndent);
     const codeIndent = (listIndents[listIndents.length - 1] ?? 0) + 4;
 
-    const fence = parseFenceOpen(list?.content ?? lines[i]);
+    const fence = parseFenceOpen(list?.content ?? content);
     if (fence) {
       const fenceMarker = fence.marker;
+      const fenceQuoteDepth = quoted.depth;
       const body: string[] = [];
       i++;
-      while (i < lines.length && !isFenceClose(lines[i], fenceMarker)) {
+      while (i < lines.length && !isFenceClose(stripQuoteDepth(lines[i], fenceQuoteDepth), fenceMarker)) {
         body.push(lines[i]);
         i++;
       }
@@ -234,11 +265,14 @@ export function toSpeech(text: string, lang: string): string {
       continue;
     }
 
-    if (indent >= codeIndent && (i === 0 || lines[i - 1].trim() === "")) {
+    if (indent >= codeIndent && (i === 0 || quotePrefix(lines[i - 1]).content.trim() === "")) {
       const body: string[] = [];
+      const blockQuoteDepth = quoted.depth;
       let end = i;
-      while (end < lines.length && (lines[end].trim() === "" || leadingIndentWidth(lines[end]) >= codeIndent)) {
-        body.push(lines[end]);
+      while (end < lines.length) {
+        const bodyContent = stripQuoteDepth(lines[end], blockQuoteDepth);
+        if (bodyContent.trim() !== "" && leadingIndentWidth(bodyContent) < codeIndent) break;
+        body.push(bodyContent);
         end++;
       }
       while (body.length > 0 && body[body.length - 1].trim() === "") body.pop();
@@ -247,17 +281,18 @@ export function toSpeech(text: string, lang: string): string {
       continue;
     }
 
-    if (isTableRow(lines[i]) && (isBoundedTableRow(lines[i]) || (i + 1 < lines.length && isTableSeparator(lines[i + 1])))) {
+    const nextContent = i + 1 < lines.length ? quotePrefix(lines[i + 1]).content : "";
+    if (isTableBlockRow(content) && (isBoundedTableRow(content) || isTableSeparator(nextContent))) {
       let end = i;
-      while (end < lines.length && isTableRow(lines[end])) end++;
-      const rows = lines.slice(i, end);
+      while (end < lines.length && isTableBlockRow(quotePrefix(lines[end]).content)) end++;
+      const rows = lines.slice(i, end).map((line) => quotePrefix(line).content);
       const hasHeader = rows.length >= 2 && isTableSeparator(rows[1]);
       out.push(phrases.table(hasHeader ? rows.length - 2 : rows.length));
       i = end;
       continue;
     }
 
-    const spoken = speakLine(lines[i], phrases);
+    const spoken = speakLine(content, phrases);
     if (spoken) {
       out.push(spoken);
       prose = true;

@@ -62,6 +62,28 @@ describe("toSpeech", () => {
     expect(toSpeech("```npm test```\n\nDone.", "en")).toBe("npm test. Done.");
   });
 
+  it("handles tilde code fences as pure code and in mixed prose", () => {
+    expect(toSpeech("~~~\nx\n~~~", "en")).toBe("");
+    expect(toSpeech("~~~ts\nconst x = 1;\n~~~\n\nDone.", "en")).toBe(
+      "Code block, ts, 1 line. Done.",
+    );
+  });
+
+  it("preserves quote markers inside an existing fenced code block", () => {
+    expect(
+      toSpeech("Example:\n\n```md\n> ```ts\n> const x = 1;\n> ```\n```\n\nDone.", "en"),
+    ).toBe("Example. Code block, md, 3 lines. Done.");
+  });
+
+  it("ends a table before a following list item that contains a pipe", () => {
+    expect(toSpeech("Results:\n| a | b |\n|---|---|\n| 1 | 2 |\n- run `a | b`", "en")).toBe(
+      "Results. Table, 1 row. run a | b.",
+    );
+    expect(toSpeech("| a | b |\n|---|---|\n| 1 | 2 |\n- run `a | b`", "en")).toBe(
+      "Table, 1 row. run a | b.",
+    );
+  });
+
   it("summarizes fenced code inside a blockquote and keeps following prose", () => {
     expect(toSpeech("> ```ts\n> const x = 1;\n> ```\n\nDone.", "en")).toBe(
       "Code block, ts, 1 line. Done.",
