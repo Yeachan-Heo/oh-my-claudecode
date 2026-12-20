@@ -1563,6 +1563,55 @@ process.exit(code);
     await runCase('e0000080', 'two-leader-tips');
     await runCase('e0000081', 'reject-fallback');
   });
+  it('(L8al) result with rebased implementation and boundary-equal worker commit cleanup: baseline, counts and success verdicts', async () => {
+    const runCase = async (id, kind) => {
+      const f = fixture();
+      const team = `ptask-${id}-x`;
+      const branch = `omc-team/${team}/executor`;
+      const git = (...args) => spawnSync('git', ['-C', f.cwd, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+      check(git('init', '-q').status === 0, `${kind}: git init failed`);
+      writeFileSync(join(f.cwd, 'a.txt'), 'base\n');
+      check(git('add', 'a.txt').status === 0, `${kind}: git add failed`);
+      check(git('commit', '-q', '-m', 'base').status === 0, `${kind}: git commit base failed`);
+      const baseSha = git('rev-parse', 'HEAD').stdout.trim();
+      const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+      check(git('checkout', '-q', '-b', branch).status === 0, `${kind}: checkout branch failed`);
+      writeFileSync(join(f.cwd, 'a.txt'), 'worker impl\n');
+      check(git('commit', '-q', '-am', 'impl').status === 0, `${kind}: impl commit failed`);
+      if (kind === 'rebased') {
+        check(git('rebase', '--force-rebase', baseSha).status === 0, `${kind}: rebase failed`);
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main failed`);
+        check(git('merge', '-q', '--no-ff', '-m', 'merge impl', branch).status === 0, `${kind}: merge impl failed`);
+        const merged = git('rev-parse', 'HEAD').stdout.trim();
+        check(git('checkout', '-q', branch).status === 0, `${kind}: back branch failed`);
+        check(git('merge', '-q', '--ff-only', merged).status === 0, `${kind}: ff merge failed`);
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main 2 failed`);
+      } else {
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main failed`);
+        check(git('merge', '-q', '--ff-only', branch).status === 0, `${kind}: leader ff failed`);
+        check(git('checkout', '-q', branch).status === 0, `${kind}: back branch failed`);
+        writeFileSync(join(f.cwd, 'debug.txt'), 'debug\n');
+        check(git('add', 'debug.txt').status === 0, `${kind}: add debug failed`);
+        check(git('commit', '-q', '-m', 'add debug').status === 0, `${kind}: commit add failed`);
+        check(git('rm', '-q', 'debug.txt').status === 0, `${kind}: rm debug failed`);
+        check(git('commit', '-q', '-m', 'remove debug').status === 0, `${kind}: commit remove failed`);
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main 2 failed`);
+      }
+      f.put(id, { id, team, start: '2026-11-14T10:00:00.000Z', cwd: f.cwd, start_exit_code: 0 });
+      const metaDir = join(await teamDirOf(f), team);
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(join(metaDir, 'worktrees.json'), js([{ workerName: 'executor', baseCommit: baseSha }]));
+      const rr = runSuccessResult(f, id, team);
+      check(rr.status === 0, `${kind}: result exit ${rr.status}`);
+      const w = JSON.parse(rr.stdout);
+      check(w.status === 'success' && !w.errors.some((b) => b.startsWith('success_without_changes')), `${kind}: ${js(w)}`);
+      check(typeof w.header === 'string' && w.header.includes(`base ${baseSha.slice(0, 12)}`), `${kind}: base ${js(w.header)}`);
+      check(w.header.includes('changes: 1 file(s), +1/-1 lines'), `${kind}: changes ${js(w.header)}`);
+      check(f.task(id).verdict && f.task(id).verdict.status === 'success', `${kind}: verdict ${js(f.task(id).verdict)}`);
+    };
+    await runCase('e0000082', 'rebased');
+    await runCase('e0000083', 'boundary-cleanup');
+  });
   it('(L9) kill: killed (ISO) written to the task file BEFORE shutdown --force (the fake omc confirms from the file); the argv of shutdown exactly; exit code 0', async () => {
     const f = fixture();
     const stop = join(f.dir, 'stop-z9');

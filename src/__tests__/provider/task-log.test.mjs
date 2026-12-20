@@ -1820,4 +1820,56 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
     };
     for (const kind of ['accept-fallback', 'empty-fallback', 'two-leader-tips', 'reject-fallback']) runCase(kind);
   });
+
+  it('(49) rebased implementation tips and worker commit equal to the leader boundary', () => {
+    const { taskRow } = logModule();
+    const runCase = (kind) => {
+      const f = fixture();
+      const repo = join(f.dir, 'repo');
+      const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+      assert.equal(spawnSync('git', ['init', '-q', repo], { encoding: 'utf8' }).status, 0, `${kind}: git init`);
+      writeFileSync(join(repo, 'a.txt'), 'base\n');
+      assert.equal(git('add', 'a.txt').status, 0, `${kind}: git add`);
+      assert.equal(git('commit', '-q', '-m', 'base').status, 0, `${kind}: git commit base`);
+      const baseSha = git('rev-parse', 'HEAD').stdout.trim();
+      const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+      const z = buildTask(f, {});
+      const branch = `omc-team/${z.team}/executor`;
+      assert.equal(git('checkout', '-q', '-b', branch).status, 0, `${kind}: checkout branch`);
+      writeFileSync(join(repo, 'a.txt'), 'worker impl\n');
+      assert.equal(git('commit', '-q', '-am', 'impl').status, 0, `${kind}: impl commit`);
+      if (kind === 'rebased') {
+        assert.equal(git('rebase', '--force-rebase', baseSha).status, 0, `${kind}: force rebase`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main`);
+        assert.equal(git('merge', '-q', '--no-ff', '-m', 'merge impl', branch).status, 0, `${kind}: merge impl`);
+        const merged = git('rev-parse', 'HEAD').stdout.trim();
+        assert.equal(git('checkout', '-q', branch).status, 0, `${kind}: back branch`);
+        assert.equal(git('merge', '-q', '--ff-only', merged).status, 0, `${kind}: ff to merge`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main 2`);
+      } else {
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main`);
+        assert.equal(git('merge', '-q', '--ff-only', branch).status, 0, `${kind}: leader ff impl`);
+        assert.equal(git('checkout', '-q', branch).status, 0, `${kind}: back branch`);
+        writeFileSync(join(repo, 'debug.txt'), 'debug\n');
+        assert.equal(git('add', 'debug.txt').status, 0, `${kind}: add debug`);
+        assert.equal(git('commit', '-q', '-m', 'add debug').status, 0, `${kind}: commit add debug`);
+        assert.equal(git('rm', '-q', 'debug.txt').status, 0, `${kind}: rm debug`);
+        assert.equal(git('commit', '-q', '-m', 'remove debug').status, 0, `${kind}: commit remove debug`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main 2`);
+      }
+      const taskPath = join(f.state, 'tasks', `${z.id}.json`);
+      writeFileSync(taskPath, JSON.stringify({ ...JSON.parse(readFileSync(taskPath, 'utf8')), cwd: repo }));
+      const metaDir = join(repo, '.omc', 'state', 'team', z.team);
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(join(metaDir, 'worktrees.json'), JSON.stringify([{ workerName: 'executor', baseCommit: baseSha }]));
+      const w = taskRow(z.id, { env: f.env });
+      assert.equal(w.base_sha, baseSha.slice(0, 12), `${kind}: base is wtBase`);
+      assert.equal(w.files_changed, 1, `${kind}: change count`);
+      assert.equal(w.added, 1, `${kind}: added`);
+      assert.equal(w.removed, 1, `${kind}: removed`);
+      assert.ok(!w.warnings.includes('success_without_changes'), `${kind}: not downgraded`);
+    };
+    runCase('rebased');
+    runCase('boundary-cleanup');
+  });
 });
