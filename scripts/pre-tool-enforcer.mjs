@@ -43,6 +43,7 @@ import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteB
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
+import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -3194,6 +3195,9 @@ const wholeTexts = [];
 // plan-write-guard.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev, with decision allow or deny; a call without agent_type or
 // with another agent_type adds one row with decision allow and a reason.
 const PLAN_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+// The patch and text tools of the opt-in tool groups (MCP names). apply_patch names its files in the patch text.
+const PATCH_WRITE_TOOL = /(^|__)(apply_patch|text_edit)$/;
+const PATCH_PATH_LINE = /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+?)\s*$/gm;
 const PLAN_WRITE_DIR = join('.omc', 'plans');
 const PLAN_WRITE_EXT = '.md';
 const PLAN_WRITE_PATH_FIELDS = ['file_path', 'filePath', 'notebook_path', 'path', 'file'];
@@ -3374,8 +3378,15 @@ function planWriteTargets(data) {
     .filter((value) => typeof value === 'string' && value.trim() !== '');
 }
 
+// Every file a patch names in its `input` text (Add, Update, Delete and Move to lines). A patch with no such line names none.
+function patchWriteTargets(data) {
+  return [data.tool_input, data.toolInput]
+    .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input) && typeof input.input === 'string')
+    .flatMap((input) => [...input.input.matchAll(PATCH_PATH_LINE)].map((match) => match[1]));
+}
+
 function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
-  if (process.env.OMC_PLANNER_WRITE_GUARD !== '1' || !PLAN_WRITE_TOOLS.has(toolName)) return null;
+  if (process.env.OMC_PLANNER_WRITE_GUARD !== '1' || !(PLAN_WRITE_TOOLS.has(toolName) || PATCH_WRITE_TOOL.test(toolName))) return null;
   try {
     const guardedTypes = planWriteGuardTypes();
     const agentTypes = [data?.agent_type, data?.agentType].filter((value) => typeof value === 'string').map((value) => value.trim()).filter(Boolean);
@@ -3388,7 +3399,7 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
       });
       return null;
     }
-    const filePaths = planWriteTargets(data);
+    const filePaths = [...planWriteTargets(data), ...patchWriteTargets(data)];
     if (filePaths.length === 0) return null;
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
     const deniedPath = filePaths.find((candidate) => !planWritePathAllowed(candidate, cwd));
@@ -3630,7 +3641,7 @@ async function main() {
           : '';
 
     // Opt-in plan write guard (OMC_PLANNER_WRITE_GUARD=1): the planner may write only plan files.
-    if (PLAN_WRITE_TOOLS.has(toolName)) {
+    if (PLAN_WRITE_TOOLS.has(toolName) || PATCH_WRITE_TOOL.test(toolName)) {
       const reviewRecordsDeny = evaluateReviewRecordsGuard(toolName, data, directory, stateDir);
       if (reviewRecordsDeny) {
         reviewRecordsDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('review-records-guard', reviewRecordsDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
@@ -3692,6 +3703,19 @@ async function main() {
           hookEventName: 'PreToolUse',
           permissionDecision: 'deny',
           permissionDecisionReason: denialReasonWithCounter('content-rule', contentDecision.deny, data, stateDir),
+        },
+      }, data);
+      return;
+    }
+    // Skill curator lock (OMC_SKILL_CURATOR=1): a learned skill the user locked is changed only by the user.
+    const curatorLockReason = skillCuratorLockDeny(toolName, data.toolInput || data.tool_input || {}, directory);
+    if (curatorLockReason) {
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: denialReasonWithCounter('skill-curator-lock', curatorLockReason, data, stateDir),
         },
       }, data);
       return;
