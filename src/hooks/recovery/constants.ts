@@ -142,7 +142,7 @@ You can copy this conversation summary to continue in a new session.
 export const TOKEN_LIMIT_PATTERNS = [
   /(\d+)\s*tokens?\s*>\s*(\d+)\s*maximum/i,
   /prompt.*?(\d+).*?tokens.*?exceeds.*?(\d+)/i,
-  /(\d+)\s*tokens?\b[^\n]*?limit[^\d\n]*?(\d+)/i,
+  /(\d+)\s*(?:\w+\s+){0,2}tokens?\b[^\n]*?limit[^\d\n]*?(\d+)/i,
   /context.*?length.*?(\d+).*?maximum.*?(\d+)/i,
   /max.*?context.*?(\d+).*?but.*?(\d+)/i,
 ];
