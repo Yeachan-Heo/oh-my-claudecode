@@ -217,6 +217,7 @@ describe.skipIf(process.platform === 'win32')('worker gateway and the doctor smo
     const dir = join(tmp.dir, 'doctor');
     const { env } = loadWith(dir, { worker: { baseUrl: WORKER_URL } });
     mkdirSync(join(dir, 'home'), { recursive: true });
+    mkdirSync(join(tmp.dir, 'doctor-bin'), { recursive: true });
     const claude = fakeClaude(join(tmp.dir, 'doctor-bin'));
     spawnSync(process.execPath, [TASK, 'doctor'], { encoding: 'utf8', env: { ...env, OMC_PROVIDER_CLAUDE_BIN: claude }, timeout: 120000 });
     const argv = JSON.parse(readFileSync(join(dir, 'home', 'fake.argv'), 'utf8'));
