@@ -18,14 +18,14 @@ import { defaultOmcState, type OmcStateSource, type ReplyState } from './omc-sta
 import type { PolicyDocument } from './schema.js';
 import { effectiveDocument } from './scopes.js';
 import type { PolicyFinding } from './types.js';
-import type { ReplyPlatform, WorkerProfile } from './vocabulary.js';
+import { CANONICAL_TEAM_ROLES, type ReplyPlatform, type WorkerProfile } from './vocabulary.js';
 
 export interface CheckOptions {
   /** The effective OMC security configuration; read only when the policy requires an OMC switch. */
   security: () => SecurityConfig;
   /** The OMC state that the team and ingress rules read; the repository's configuration by default, read only when a rule names it. */
   omc?: OmcStateSource;
-  /** The team role that is checked: its worker profile and provider only. Without a role, every configured role's provider. */
+  /** The team role that is checked: its worker profile and provider only. Without a role, every canonical role's worker profile and every configured role's provider. */
   role?: string;
 }
 
@@ -388,9 +388,12 @@ export function checkPolicy(policy: PolicyDocument, evidence: PolicyEvidence, op
   if (roleRouting) {
     findings.push(...withEvidence('team.roleRouting', () => ctx.omc.roleRouting(), (routing) => roleRoutingRules(ctx, roleRouting, routing)));
   }
-  const allowedProfiles = doc.team?.workers?.allowPermissionProfiles;
-  const role = options.role;
-  if (allowedProfiles !== undefined && role !== undefined) {
+  // The worker profile depends on the role: a checked role is checked alone; without one, every canonical role is checked
+  // under the profiles that its own scopes allow (the global ones included), so a plain check enforces the rule too.
+  const workerRoles: readonly string[] = options.role === undefined ? CANONICAL_TEAM_ROLES : [options.role];
+  for (const role of workerRoles) {
+    const allowedProfiles = effectiveDocument(policy, { role }).team?.workers?.allowPermissionProfiles;
+    if (allowedProfiles === undefined) continue;
     findings.push(...withEvidence('team.workers', () => ctx.omc.workerProfile(role), (profile) => workerProfileRules(allowedProfiles, role, profile)));
   }
   // Reply channels: a channel scope applies to its own platform, so each enabled platform gets its own effective rules.
