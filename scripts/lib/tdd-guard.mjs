@@ -15,6 +15,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
 import { bashWriteTargets, anyPathJudge } from './bash-write-targets.mjs';
+import { resolveTddRulesRoot } from './state-root.mjs';
 import { tokenizeBash, wordValue } from './shell-parse.mjs';
 
 export const TDD_STATE_NAME = 'tdd-guard';
@@ -125,13 +126,12 @@ const within = (path, dir) => {
 
 /**
  * True for a path the hooks and omc tdd-guard alone change, and for a path that would remove or move one of them: the rules directory
- * <omcRoot>/tdd-guard and its files, every tdd-guard*.json under the state directory <omcRoot>/state (the session file and the legacy
- * file), the session directories <omcRoot>/state/sessions and <omcRoot>/state/sessions/<id>, and every directory above these (the state
- * root itself, the project above it). `omcRoot` is the resolved state root of the project (resolveOmcStateRoot), not the hook's directory.
+ * `rulesDir` and its files, every tdd-guard*.json under the state directory <stateRoot>/state (the session file and the legacy file),
+ * the session directories <stateRoot>/state/sessions and <stateRoot>/state/sessions/<id>, and every directory above these. `stateRoot` is
+ * the state root of the hook (resolveOmcStateRoot); `rulesDir` is the directory of the rules (resolveTddRulesRoot + tdd-guard).
  */
-export function isTddStatePath(absolutePath, { omcRoot }) {
-  const rulesDir = join(omcRoot, 'tdd-guard');
-  const stateDir = join(omcRoot, 'state');
+export function isTddStatePath(absolutePath, { rulesDir, stateRoot }) {
+  const stateDir = join(stateRoot, 'state');
   const sessionsDir = join(stateDir, 'sessions');
   return within(absolutePath, rulesDir)
     || within(rulesDir, absolutePath)
@@ -140,8 +140,8 @@ export function isTddStatePath(absolutePath, { omcRoot }) {
     || (within(absolutePath, sessionsDir) && relative(sessionsDir, absolutePath).split(sep).length <= 1);
 }
 
-// The rules of the guard: <omcRoot>/tdd-guard/rules.json (omcRoot: the resolved state root of the project), read by every decision. A field
-// the file has replaces the default field of the same name. testPaths, ignore: globs over the path relative to the project ('/' separated; `*` is one segment, `**` any number).
+// The rules of the guard: <rules root>/tdd-guard/rules.json (the rules root: resolveTddRulesRoot), read by every decision. A field the file
+// has replaces the default field of the same name. testPaths, ignore: globs over the path relative to the project ('/' separated; `*` is one segment, `**` any number).
 // sourceExt: the extensions of the guarded source files.
 export const DEFAULT_TDD_RULES = Object.freeze({
   testPaths: ['**/*.test.*', '**/*.spec.*', '**/*_test.go', '**/test_*.py', '**/*_test.py', '**/test/**', '**/tests/**', '**/__tests__/**', '**/spec/**', '**/e2e/**', '**/__mocks__/**', '**/fixtures/**'],
@@ -165,8 +165,8 @@ function globToRegExp(glob) {
 }
 
 /** The rules of the project: the defaults with the fields of rules.json, and the reason when the file is not usable (defaults then). */
-export function readTddRules(omcRoot) {
-  const path = join(omcRoot, 'tdd-guard', 'rules.json');
+export function readTddRules(rulesRoot) {
+  const path = join(rulesRoot, 'tdd-guard', 'rules.json');
   let text;
   try {
     text = readFileSync(path, 'utf8');
@@ -324,10 +324,10 @@ export const DEFAULT_TDD_INSTRUCTIONS = [
   '3. It adds more than one new test at once.',
 ].join('\n') + '\n';
 
-/** The rules of the model check from <omcRoot>/tdd-guard/instructions.md, or null when the file is absent or empty. */
-export function readTddInstructions(omcRoot) {
+/** The rules of the model check from <rules root>/tdd-guard/instructions.md, or null when the file is absent or empty. */
+export function readTddInstructions(rulesRoot) {
   try {
-    const text = readFileSync(join(omcRoot, 'tdd-guard', 'instructions.md'), 'utf8').trim();
+    const text = readFileSync(join(rulesRoot, 'tdd-guard', 'instructions.md'), 'utf8').trim();
     return text === '' ? null : text;
   } catch {
     return null;
@@ -335,11 +335,11 @@ export function readTddInstructions(omcRoot) {
 }
 
 /**
- * Writes the default rules.json and instructions.md under <omcRoot>/tdd-guard (`omc tdd-guard init`). A file that exists is kept as it
- * is. Returns one entry per file: { path, created }.
+ * Writes the default rules.json and instructions.md under the rules root of the project (`omc tdd-guard init`, resolveTddRulesRoot). A file
+ * that exists is kept as it is. Returns one entry per file: { path, created }.
  */
-export function writeTddGuardDefaults(omcRoot) {
-  const dir = join(omcRoot, 'tdd-guard');
+export async function writeTddGuardDefaults(projectDir) {
+  const dir = join(await resolveTddRulesRoot(projectDir), 'tdd-guard');
   mkdirSync(dir, { recursive: true });
   const files = [
     ['rules.json', `${JSON.stringify(DEFAULT_TDD_RULES, null, 2)}\n`],

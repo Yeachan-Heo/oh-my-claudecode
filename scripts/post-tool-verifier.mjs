@@ -16,7 +16,7 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
-import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readTddRules, recordTddFields, tddFieldsOfBash, tddFieldsOfBashWrite, tddFieldsOfWrite, tddStateOn, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
@@ -1440,8 +1440,7 @@ async function main() {
     // of a test run makes it red; without one it is green). The rules are read from the state root of the project.
     if (tddStateOn()) {
       try {
-        const omcRoot = await resolveOmcStateRoot(directory);
-        const rules = readTddRules(omcRoot).rules;
+        const rules = readTddRules(await resolveTddRulesRoot(directory)).rules;
         const edit = toolName === 'Bash'
           ? tddFieldsOfBashWrite(toolInput.command, directory, rules)
           : TDD_WRITE_TOOLS.has(toolName) && !hasStructuredWriteFailure(rawResponse) ? tddFieldsOfWrite(data, directory, rules) : [];

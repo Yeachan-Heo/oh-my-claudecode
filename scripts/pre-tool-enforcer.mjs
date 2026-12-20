@@ -21,7 +21,7 @@ import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { evaluateAgentHeavyPreflight } from './lib/pre-tool-enforcer-preflight.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
 import { evaluateReadBudget } from './lib/read-budget-preflight.mjs';
-import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { resolveConfiguredAgentModel } from './lib/agent-model-config.mjs';
@@ -3297,14 +3297,15 @@ function planWriteTargets(data) {
 // Opt-in TDD guard (OMC_TDD_GUARD, lib/tdd-guard.mjs). The tdd skill arms it for the session; then a write to a guarded source
 // file is refused until the test step the mode needs is recorded by the PostToolUse hooks. Only the state is read here.
 // Fail-open: an error gives no refusal.
-// `omcRoot` is the resolved state root of the project: the rules, the instructions and the state live under it, whatever the directory
-// of the hook call is.
-async function evaluateTddGuard(toolName, data, directory, omcRoot) {
+// `stateRoot` is the state root of the hook (resolveOmcStateRoot), which holds the session state. The rules and the instructions live under
+// the rules root (resolveTddRulesRoot): the project's state root inside git or a workspace, else the .omc of the directory.
+async function evaluateTddGuard(toolName, data, directory, stateRoot) {
   if (!tddStateOn(process.env)) return null;
   const mode = tddGuardMode(process.env);
   const model = tddModelOn(process.env);
-  const stateDir = join(omcRoot, 'state');
+  const stateDir = join(stateRoot, 'state');
   try {
+    const rulesRoot = await resolveTddRulesRoot(directory);
     const sessionId = typeof data.session_id === 'string' && data.session_id !== '' ? data.session_id : undefined;
     const { readPath, writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, sessionId, { fileName: TDD_STATE_FILE });
     if (toolName === 'Skill') {
@@ -3315,7 +3316,7 @@ async function evaluateTddGuard(toolName, data, directory, omcRoot) {
     // Hardening (OMC_TDD_GUARD_HARDEN=1): the state and the rules change only by the hooks and by omc tdd-guard. Reading them stays allowed.
     if (process.env.OMC_TDD_GUARD_HARDEN === '1' && (toolName === 'Bash' || TDD_WRITE_TOOLS.has(toolName))) {
       const guardCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-      const target = absoluteWriteTargets(toolName, data, guardCwd).find((path) => isTddStatePath(path, { omcRoot }));
+      const target = absoluteWriteTargets(toolName, data, guardCwd).find((path) => isTddStatePath(path, { rulesDir: join(rulesRoot, 'tdd-guard'), stateRoot }));
       if (target !== undefined) {
         return {
           continue: true,
@@ -3329,7 +3330,7 @@ async function evaluateTddGuard(toolName, data, directory, omcRoot) {
     }
     if (toolName !== 'Bash' && !TDD_WRITE_TOOLS.has(toolName)) return null;
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
-    const { rules, error: rulesError } = readTddRules(omcRoot);
+    const { rules, error: rulesError } = readTddRules(rulesRoot);
     if (rulesError !== null) appendGuardLogRow(data, toolName, stateDir, 'tdd-guard', { decision: 'rules-default', reason: rulesError });
     // A write tool names one path; a Bash command names every path its write targets name (the unread ones pass).
     const toolInput = data.toolInput || data.tool_input || {};
@@ -3342,7 +3343,7 @@ async function evaluateTddGuard(toolName, data, directory, omcRoot) {
     let refusal = mode === null ? null : tddWriteRefusal(mode, state);
     if (refusal === null && model) {
       const { modelTddRefusal } = await import('./lib/tdd-model-guard.mjs');
-      refusal = await modelTddRefusal({ rel: guarded.join(', '), data, state, omcRoot });
+      refusal = await modelTddRefusal({ rel: guarded.join(', '), data, state, rulesRoot });
     }
     if (refusal === null) return null;
     return {
