@@ -1219,11 +1219,14 @@ export async function performUpdate(options?: {
           if (process.platform === 'win32') {
             const comspec = process.env.COMSPEC || 'cmd.exe';
             const commandLine = [omcPath, ...reconcileArgs].map(quoteForCmd).join(' ');
-            execFileSync(comspec, ['/d', '/s', '/c', commandLine], {
+            // @types/node omits windowsVerbatimArguments from ExecFileSyncOptions;
+            // execFileSync forwards it to spawnSync at runtime.
+            const windowsReconcileOptions = {
               ...reconcileExecOptions,
               windowsHide: true,
               windowsVerbatimArguments: true,
-            });
+            };
+            execFileSync(comspec, ['/d', '/s', '/c', commandLine], windowsReconcileOptions);
           } else {
             execFileSync(omcPath, reconcileArgs, reconcileExecOptions);
           }
