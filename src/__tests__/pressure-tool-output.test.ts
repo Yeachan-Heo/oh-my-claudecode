@@ -168,6 +168,19 @@ describe('pressure stage in composeToolOutput', () => {
     expect(composed.updatedToolOutput.stderr).toBe(stderr);
   });
 
+  it('leaves a non-Bash result and a Bash result that fits the budget alone', () => {
+    const read = withEnv({ OMC_PRESSURE_OUTPUT: '1', CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90' }, () =>
+      composeToolOutput(
+        { tool_name: 'Read', tool_response: { file: { content: distinctText(40000, 'f') } }, session_id: 'pressure-read' },
+        '',
+        { stateRoot, pressure: anchor(176000) },
+      ),
+    );
+    expect(read.updatedToolOutput).toBeUndefined();
+    const short = pressureCall('pressure-short', 'ls\nREADME.md', 176000, { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90' });
+    expect(short.updatedToolOutput).toBeUndefined();
+  });
+
   it('shares the budget across the results of one session through the stored accepted count', () => {
     const session = 'pressure-shared';
     const outputs: string[] = [];
