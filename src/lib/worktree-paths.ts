@@ -596,6 +596,21 @@ function canonicalizeExistingPath(path: string): string | null {
   }
 }
 
+/** Real path of an existing path, or of a missing one resolved through its nearest existing ancestor. */
+function canonicalizeWithMissingTail(path: string): string {
+  const absolute = resolve(path);
+  const tail: string[] = [];
+  let existing = absolute;
+  for (;;) {
+    const real = canonicalizeExistingPath(existing);
+    if (real !== null) return join(real, ...tail);
+    const parent = dirname(existing);
+    if (parent === existing) return normalize(absolute);
+    tail.unshift(basename(existing));
+    existing = parent;
+  }
+}
+
 function sameCanonicalPath(left: string, right: string): boolean {
   const a = expandPathForCompare(left);
   const b = expandPathForCompare(right);
@@ -1569,8 +1584,9 @@ export function isValidTranscriptPath(transcriptPath: string): boolean {
   }
 
   // Compare real paths, so a symlink under an allowed prefix cannot point outside it.
-  // Paths that do not exist keep their normalized form.
-  const real = (path: string): string => canonicalizeExistingPath(path) ?? normalize(path);
+  // A missing file is resolved through its nearest existing ancestor, so it is compared
+  // in the same form as the prefixes (e.g. /tmp and /private/tmp on macOS).
+  const real = (path: string): string => canonicalizeWithMissingTail(path);
   const normalized = real(expandedPath);
   const home = homedir();
 
