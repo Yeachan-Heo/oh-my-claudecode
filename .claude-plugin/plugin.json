@@ -52,6 +52,7 @@
     "./skills/get-pr-comments/",
     "./skills/goal-draft/",
     "./skills/graph/",
+    "./skills/graph-design/",
     "./skills/handoff/",
     "./skills/harbor/",
     "./skills/hillclimb/",

@@ -11,6 +11,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'blue-green-deploy', maxBytes: 6000 },
   { name: 'co-change', maxBytes: 6000 },
   { name: 'goal-draft', maxBytes: 9500 },
+  { name: 'graph-design', maxBytes: 8000 },
   { name: 'pr-program', maxBytes: 8192 },
   { name: 'refine', maxBytes: 6000 },
   { name: 'string-review', maxBytes: 4000 },
@@ -27,6 +28,7 @@ describe('manual skill contract', () => {
   it('lists skills sorted by name', () => {
     const names = MANUAL_SKILLS.map((skill) => skill.name);
     expect(names).toEqual([...names].sort());
+    expect(new Set(names).size).toBe(names.length);
   });
 
   for (const { name, maxBytes } of MANUAL_SKILLS) {
