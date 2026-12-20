@@ -110,3 +110,43 @@ describe.each(HOOK_SCRIPTS)(
     });
   },
 );
+
+describe("plugin session-start.mjs with OMC_REPO_MAP_START=1", () => {
+  const PLUGIN_SCRIPT = join(__dirname, "..", "..", "scripts", "session-start.mjs");
+  // No cache is built here, so the block is absent and only the budget is under test. The refresh child is off.
+  const MAP_ENV = { OMC_REPO_MAP_START: "1", OMC_HOOK_BACKGROUND_CHILD: "1" };
+  let root: string;
+  let project: string;
+  let home: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "omc-budget-map-"));
+    project = join(root, "project");
+    home = join(root, "home");
+    mkdirSync(join(project, ".omc"), { recursive: true });
+    mkdirSync(home, { recursive: true });
+    execFileSync("git", ["init", "--quiet"], { cwd: project, stdio: "ignore" });
+    writeFileSync(
+      join(project, ".omc", "notepad.md"),
+      `## Priority Context\n${"- keep this priority line\n".repeat(280)}${SENTINEL}\n`,
+      "utf-8",
+    );
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("grows the default budget by the map budget", () => {
+    // 7,000 characters are over the 6,000 default and under the default plus the 4,128 the map adds.
+    const context = runHook(PLUGIN_SCRIPT, project, home, { ...MAP_ENV, OMC_SESSION_START_CONTEXT_BUDGET: "" });
+    expect(context).toContain(SENTINEL);
+    expect(context).not.toContain(TRUNCATION_NOTICE);
+  });
+
+  it("uses an explicit budget as it is", () => {
+    const context = runHook(PLUGIN_SCRIPT, project, home, { ...MAP_ENV, OMC_SESSION_START_CONTEXT_BUDGET: "6000" });
+    expect(context.length).toBeLessThanOrEqual(6000);
+    expect(context).toContain(TRUNCATION_NOTICE);
+  });
+});
