@@ -774,6 +774,28 @@ describe('LSP daemon server and client', () => {
     });
   });
 
+  it('normalizes path arguments produced by a serialization hook', async () => {
+    const paths = pathsIn('tojson-paths');
+    await serve(paths, [
+      {
+        name: 'lsp_paths',
+        handler: async (args: Record<string, unknown>): Promise<LspToolResult> => ({
+          content: [{ type: 'text', text: `${String(args.file)}|${String(args.directory)}` }],
+        }),
+      },
+    ]);
+    const connection = await connect(paths);
+    const args = {
+      file: 'a.ts',
+      directory: 'sub',
+      toJSON: () => ({ file: 'a.ts', directory: 'sub' }),
+    };
+
+    const result = await connection.call('lsp_paths', args, { cwd: '/work' });
+
+    expect(result.content[0].text).toBe(`${path.resolve('/work', 'a.ts')}|${path.resolve('/work', 'sub')}`);
+  });
+
   it.each([
     ['invalid JSON', '{not json}\n'],
     ['invalid request envelope', `${JSON.stringify({ id: 'bad-call', method: 'call', tool: 'lsp_hover' })}\n`],
@@ -851,6 +873,22 @@ describe('LSP daemon start and attach failures', () => {
     // No process has this pid: the files are what a daemon killed with SIGKILL leaves behind.
     fs.writeFileSync(paths.pidPath, JSON.stringify({ pid: 2_000_000_000, startTime: 1, protocol: 1 }), { mode: 0o600 });
     fs.writeFileSync(paths.socketPath, '');
+
+    await serve(paths, [hoverTool()]);
+
+    expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
+    const connection = await connect(paths);
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: 'hover /work/a.ts' }],
+    });
+  });
+
+  it.each([
+    ['empty', ''],
+    ['truncated', '{"pid":'],
+  ])('a start after a %s pid file replaces it', async (_name, malformed) => {
+    const paths = pathsIn('malformed-pid');
+    fs.writeFileSync(paths.pidPath, malformed, { mode: 0o600 });
 
     await serve(paths, [hoverTool()]);
 

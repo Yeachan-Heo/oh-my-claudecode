@@ -179,14 +179,24 @@ export class LspDaemonConnection {
     return new Promise<LspToolResult>((resolve, reject) => {
       let payload: string;
       try {
-        payload = JSON.stringify({ id, method: 'call', tool, args: resolvePathArguments(args, options.cwd) });
-        if (payload.length > LSP_DAEMON_MAX_LINE_LENGTH) {
+        const envelope = JSON.stringify({ id, method: 'call', tool, args: resolvePathArguments(args, options.cwd) });
+        if (envelope.length > LSP_DAEMON_MAX_LINE_LENGTH) {
           reject(new Error(`LSP call ${tool} exceeds ${LSP_DAEMON_MAX_LINE_LENGTH} characters`));
           return;
         }
-        const serializedArgs = (JSON.parse(payload) as { args?: unknown }).args;
+        const serializedArgs = (JSON.parse(envelope) as { args?: unknown }).args;
         if (typeof serializedArgs !== 'object' || serializedArgs === null || Array.isArray(serializedArgs)) {
           reject(new Error(`LSP call ${tool} arguments must serialize to an object`));
+          return;
+        }
+        payload = JSON.stringify({
+          id,
+          method: 'call',
+          tool,
+          args: resolvePathArguments(serializedArgs as Record<string, unknown>, options.cwd),
+        });
+        if (payload.length > LSP_DAEMON_MAX_LINE_LENGTH) {
+          reject(new Error(`LSP call ${tool} exceeds ${LSP_DAEMON_MAX_LINE_LENGTH} characters`));
           return;
         }
       } catch (error) {
