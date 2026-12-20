@@ -26,6 +26,7 @@
  */
 
 import { createHmac, timingSafeEqual } from 'crypto';
+import { channelMediaEnabled, type SlackFile } from './inbound-media.js';
 
 // ============================================================================
 // Constants
@@ -392,6 +393,8 @@ export interface SlackMessageEvent {
   text: string;
   ts: string;
   thread_ts?: string;
+  /** Files of the message; read only when OMC_CHANNEL_MEDIA=1. */
+  files?: SlackFile[];
 }
 
 /** Socket Mode configuration */
@@ -661,12 +664,14 @@ export class SlackSocketClient {
       if (envelope.type === 'events_api' && envelope.payload?.event) {
         const event = envelope.payload.event;
 
-        // Filter: only 'message' type in our channel, no subtypes (edits, joins, etc.)
+        // Filter: only 'message' type in our channel, no subtypes (edits, joins, etc.). With OMC_CHANNEL_MEDIA=1 a
+        // file upload (subtype file_share) and a message with files and no text are taken too.
+        const withFiles = channelMediaEnabled() && (event.files?.length ?? 0) > 0;
         if (
           event.type === 'message' &&
           event.channel === this.config.channelId &&
-          !event.subtype &&
-          event.text
+          (!event.subtype || (withFiles && event.subtype === 'file_share')) &&
+          (event.text || withFiles)
         ) {
           // Fire-and-forget: don't block the WebSocket handler
           Promise.resolve(this.onMessage(event)).catch(err => {

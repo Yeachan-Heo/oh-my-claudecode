@@ -84,6 +84,8 @@ export interface SlackBotNotificationConfig {
   channelId?: string;
   /** Optional mention to prepend to messages */
   mention?: string;
+  /** Longest text in one Slack message, read only when OMC_CHANNEL_MEDIA=1; at least 1000 (default 8000) */
+  textChunkLimit?: number;
 }
 
 /** Feishu / Lark bot configuration (app credentials, one group chat; enabled only with OMC_FEISHU=1) */
@@ -297,6 +299,8 @@ export interface ReplyConfig {
   authorizedDiscordUserIds: string[];
   /** Authorized Slack user IDs (empty = all channel users allowed) */
   authorizedSlackUserIds: string[];
+  /** Largest inbound file in megabytes, read only when OMC_CHANNEL_MEDIA=1 (default 20) */
+  mediaMaxMb?: number;
   /** Chat routes for messages that are not replies (read only when OMC_REPLY_ROUTES=1) */
   routes?: ReplyRoute[];
   /** Rooms (platform:chat): recorded for room_events, never injected; read only when OMC_ROOM_EVENTS=1 */

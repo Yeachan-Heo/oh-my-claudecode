@@ -88,7 +88,7 @@ function telegramGet(path: string, maxBytes: number): Promise<Buffer> {
           size += chunk.length;
           if (size > maxBytes) {
             req.destroy();
-            reject(new Error("file is larger than 20 MB"));
+            reject(new Error("file is larger than the limit"));
             return;
           }
           chunks.push(chunk);
@@ -109,19 +109,24 @@ function telegramGet(path: string, maxBytes: number): Promise<Buffer> {
 }
 
 /**
- * Downloads an incoming voice message to `destPath` with owner-only permissions. The Bot API path with the token
- * is built here and never appears in an error message.
+ * Downloads an incoming file to `destPath` with owner-only permissions. The Bot API path with the token is built
+ * here and never appears in an error message. `maxBytes` is the largest file taken (the Bot API serves files up to 20 MB).
  */
-export async function downloadTelegramFile(botToken: string, fileId: string, destPath: string): Promise<void> {
+export async function downloadTelegramFile(
+  botToken: string,
+  fileId: string,
+  destPath: string,
+  maxBytes: number = VOICE_MAX_BYTES,
+): Promise<void> {
   const info = JSON.parse(
     (await telegramGet(`/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`, 64 * 1024)).toString("utf8"),
   ) as { ok?: boolean; result?: { file_path?: unknown; file_size?: unknown } };
   const filePath = info.result?.file_path;
   if (!info.ok || typeof filePath !== "string") throw new Error("Telegram getFile returned no file path");
-  if (typeof info.result?.file_size === "number" && info.result.file_size > VOICE_MAX_BYTES) {
-    throw new Error("file is larger than 20 MB");
+  if (typeof info.result?.file_size === "number" && info.result.file_size > maxBytes) {
+    throw new Error("file is larger than the limit");
   }
-  const body = await telegramGet(`/file/bot${botToken}/${filePath}`, VOICE_MAX_BYTES);
+  const body = await telegramGet(`/file/bot${botToken}/${filePath}`, maxBytes);
   writeFileSync(destPath, body, { mode: 0o600 });
 }
 
