@@ -41,6 +41,13 @@ function getLanguageFromPath(filePath: string): string | undefined {
 }
 
 /**
+ * String and template literals. Comment delimiters inside them (URLs, hex
+ * colors, SQL strings) are not comments.
+ */
+const STRING_LITERAL_PATTERN =
+  /"(?:\\[\s\S]|[^"\\\n])*"|'(?:\\[\s\S]|[^'\\\n])*'|`(?:\\[\s\S]|[^`\\])*`/;
+
+/**
  * Detect comments in content using regex patterns
  */
 function detectComments(content: string, filePath: string): CommentInfo[] {
@@ -58,11 +65,18 @@ function detectComments(content: string, filePath: string): CommentInfo[] {
 
   const comments: CommentInfo[] = [];
 
-  // Reset regex state
-  pattern.lastIndex = 0;
+  // Comment alternatives come first and the scan is left to right, so a literal
+  // is consumed whole and its delimiters are skipped; group 1 marks comments.
+  const scanner = new RegExp(
+    `(${pattern.source})|${STRING_LITERAL_PATTERN.source}`,
+    pattern.flags
+  );
 
   let match;
-  while ((match = pattern.exec(content)) !== null) {
+  while ((match = scanner.exec(content)) !== null) {
+    if (match[1] === undefined) {
+      continue; // string literal
+    }
     const matchStart = match.index;
     const matchText = match[0];
 

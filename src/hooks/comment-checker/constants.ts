@@ -129,7 +129,7 @@ export const LINE_COMMENT_PATTERNS: Record<string, RegExp> = {
   c: /\/\/.*$|\/\*[\s\S]*?\*\//gm,
   cpp: /\/\/.*$|\/\*[\s\S]*?\*\//gm,
   cs: /\/\/.*$|\/\*[\s\S]*?\*\//gm,
-  go: /\/\/.*$/gm,
+  go: /\/\/.*$|\/\*[\s\S]*?\*\//gm,
   rust: /\/\/.*$|\/\*[\s\S]*?\*\//gm,
   swift: /\/\/.*$|\/\*[\s\S]*?\*\//gm,
   kotlin: /\/\/.*$|\/\*[\s\S]*?\*\//gm,
@@ -148,9 +148,9 @@ export const LINE_COMMENT_PATTERNS: Record<string, RegExp> = {
   vue: /<!--[\s\S]*?-->|\/\/.*$|\/\*[\s\S]*?\*\//gm,
   svelte: /<!--[\s\S]*?-->|\/\/.*$|\/\*[\s\S]*?\*\//gm,
   // SQL-style: --
-  sql: /--.*$/gm,
-  // Lua-style: --
-  lua: /--.*$|--\[\[[\s\S]*?\]\]/gm,
+  sql: /--.*$|\/\*[\s\S]*?\*\//gm,
+  // Lua-style: --; the block form must come first, or --.*$ takes the opener
+  lua: /--\[\[[\s\S]*?\]\]|--.*$/gm,
 };
 
 /**
