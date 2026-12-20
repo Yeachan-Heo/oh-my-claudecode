@@ -51,7 +51,9 @@ function bashBlocks(fragment: string): string[] {
   return out;
 }
 
-describe('scientist prompt: research_exec is the one path outside the sandbox and never writes', () => {
+describe('scientist prompt: one read-only rule in five places', () => {
+  const RULE =
+    'Python runs only through python_repl or research_exec, never through Bash; neither writes project files, and research_exec output goes to the run notebook in the omc state directory.';
   const text = read('agents/scientist.md');
   const section = (tag: string): string => {
     const start = text.indexOf(`<${tag}>`);
@@ -59,18 +61,15 @@ describe('scientist prompt: research_exec is the one path outside the sandbox an
     return text.slice(start, text.indexOf(`</${tag}>`, start));
   };
 
-  test('Role, Failure_Modes_To_Avoid and Final_Checklist name research_exec next to python_repl', () => {
-    for (const tag of ['Role', 'Failure_Modes_To_Avoid', 'Final_Checklist']) {
-      expect(section(tag)).toContain('research_exec');
-    }
-  });
+  test.each(['Role', 'Constraints', 'Failure_Modes_To_Avoid', 'Final_Checklist'])(
+    'the %s section states the rule',
+    (tag) => {
+      expect(section(tag)).toContain(RULE);
+    },
+  );
 
-  test('Constraints forbid research_exec code from writing or deleting files', () => {
-    expect(section('Constraints')).toMatch(/research_exec[^\n]*must not write or delete files/);
-  });
-
-  test('the agent description in src/agents/scientist.ts names research_exec', () => {
-    expect(read('src/agents/scientist.ts')).toMatch(/description: '[^']*research_exec[^']*'/);
+  test('the agent description in src/agents/scientist.ts states the rule', () => {
+    expect(read('src/agents/scientist.ts')).toContain(RULE);
   });
 });
 
