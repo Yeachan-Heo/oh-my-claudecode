@@ -229,7 +229,7 @@ export function referenceConfigFile(cwd, scope) {
 
 // Reads a config file for editing. A file that is not a JSON object is an error, never overwritten.
 function readConfigForEdit(file) {
-  if (!existsSync(file)) return {};
+  if (!existsSync(file)) return { references: {} };
   const data = JSON.parse(readFileSync(file, 'utf8'));
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error(`not a JSON object: ${file}`);
   const references = data.references ?? {};
