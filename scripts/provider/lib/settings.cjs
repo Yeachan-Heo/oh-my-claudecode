@@ -26,6 +26,7 @@ const COMMAND_NAMES = Object.freeze([
   'provider-task',
   'provider-slot-hold',
   'provider-accounts-launch',
+  'provider-local-service',
   'provider-quota',
   'provider-quota-guard',
   'provider-proxy',

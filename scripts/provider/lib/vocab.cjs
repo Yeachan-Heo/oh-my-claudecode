@@ -104,6 +104,7 @@ const WORKER_EVENT_RESULTS = Object.freeze({
   ABORTED_BAD_CONFIG: 'aborted-bad-config',
   ABORTED_NO_ROLE: 'aborted-no-role',
   ABORTED_NO_SLOT: 'aborted-no-slot',
+  ABORTED_LOCAL_SERVICE: 'aborted-local-service',
   END: 'end',
   INTEGRITY: 'integrity',
 });
@@ -151,6 +152,8 @@ const ADVISOR_VERDICTS = Object.freeze({
   plan: Object.freeze(['LGTM', 'CONCERNS']),
   rescue: Object.freeze(['proceed', 'proceed-with-changes', 'reconsider']),
   final: Object.freeze(['GO', 'STOP']),
+  // The premise audit of a session (session-audit-verdict.mjs): the critic's verdict word.
+  audit: Object.freeze(['OKAY', 'ITERATE', 'REJECT', 'INSUFFICIENT_EVIDENCE']),
 });
 
 // Token the advisor answer starts with, followed by the chosen action.

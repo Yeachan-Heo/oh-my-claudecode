@@ -23,6 +23,7 @@ interface RunnerExports {
   resolveWorkerTarget(resolution: Resolution, extraArgs: string[]): unknown;
   resolveTrustedSessionEndTarget(resolution: Resolution, extraArgs: string[]): unknown;
   resolveGenericChildCommand(targetPath: string, extraArgs: string[], platform: NodeJS.Platform): string[];
+  grepContextPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
 }
 
 const runner: RunnerExports = require('../../scripts/run.cjs');
@@ -43,13 +44,13 @@ const EXPECTED_LINUX: Record<string, number> = {
   SessionStart: 6,
   PreToolUse: 2,
   PermissionRequest: 1,
-  PostToolUse: 3,
+  PostToolUse: 7,
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
   PreCompact: 1,
   InstructionsLoaded: 2,
-  Stop: 9, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
+  Stop: 13, // workflow-drift-guard.mjs, code-simplifier.mjs, stop-dispatch.mjs and auto-check.mjs stop run as children so they can be killed on timeout (2 processes each); context-guard-stop.mjs is a Worker thread (1).
   SessionEnd: 1,
 };
 
@@ -58,13 +59,13 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   SessionStart: 9,
   PreToolUse: 2,
   PermissionRequest: 1,
-  PostToolUse: 3,
+  PostToolUse: 9,
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
   PreCompact: 1,
   InstructionsLoaded: 3,
-  Stop: 13, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
+  Stop: 19, // workflow-drift-guard.mjs, code-simplifier.mjs, stop-dispatch.mjs and auto-check.mjs stop run as children so they can be killed on timeout (3 processes each); context-guard-stop.mjs is a Worker thread (1).
   SessionEnd: 1,
 };
 
@@ -106,6 +107,14 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
 
   it('registers no PostCompact hook: it would start node on every compaction with the switch off', () => {
     expect(HOOKS.hooks).not.toHaveProperty('PostCompact');
+  });
+
+  it('starts no grep context child unless OMC_GREP_CONTEXT=1', () => {
+    const target = join(REPO_ROOT, 'scripts', 'post-tool-grep-context.mjs');
+    expect(runner.grepContextPreCheck(target, {})).toBe(0);
+    expect(runner.grepContextPreCheck(target, { OMC_GREP_CONTEXT: '0' })).toBe(0);
+    expect(runner.grepContextPreCheck(target, { OMC_GREP_CONTEXT: '1' })).toBeNull();
+    expect(runner.grepContextPreCheck(join(REPO_ROOT, 'scripts', 'post-tool-verifier.mjs'), {})).toBeNull();
   });
 
   it('registers only the state-checkpoint script on PreCompact', () => {

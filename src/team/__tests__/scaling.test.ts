@@ -195,11 +195,12 @@ vi.mock('../../cli/tmux-utils.js', () => ({
   tmuxSpawn: tmuxUtilsMocks.tmuxSpawn,
 }));
 
-vi.mock('../model-contract.js', () => ({
+vi.mock('../model-contract.js', async (importOriginal) => ({
   buildWorkerArgv: modelContractMocks.buildWorkerArgv,
   clearResolvedPathCache: modelContractMocks.clearResolvedPathCache,
   resolveValidatedBinaryPath: modelContractMocks.resolveValidatedBinaryPath,
   getWorkerEnv: modelContractMocks.getWorkerEnv,
+  withPrFlowEnv: (await importOriginal<typeof import('../model-contract.js')>()).withPrFlowEnv,
   resolveClaudeWorkerModel: modelContractMocks.resolveClaudeWorkerModel,
   resolveDefaultWorkerModel: modelContractMocks.resolveDefaultWorkerModel,
   validateWorkerLaunchDescriptor: modelContractMocks.validateWorkerLaunchDescriptor,

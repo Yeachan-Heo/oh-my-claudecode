@@ -68,10 +68,10 @@ import { listDispatchRequests, markDispatchRequestDelivered, markDispatchRequest
 import { generateMailboxTriggerMessage } from './worker-bootstrap.js';
 import { shutdownTeamV2, recoverDeadWorkerV2, readRecoverDeadWorkerV2Outcome } from './runtime-v2.js';
 import { isSafeRecoveryRequestId } from './recovery-request-store.js';
-import { inspectTeamWorktreeCleanupSafety } from './git-worktree.js';
+import { inspectTeamWorktreeCleanupSafety, workerWorktreeChanged } from './git-worktree.js';
 import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
 import { isValidTeamInstanceId } from './types.js';
-import type { RecoverDeadWorkerV2Result, TeamTaskDelegationPlan } from './types.js';
+import type { RecoverDeadWorkerV2Result, TeamConfig, TeamTaskDelegationPlan } from './types.js';
 
 const TEAM_UPDATE_TASK_MUTABLE_FIELDS = new Set(['subject', 'description', 'blocked_by', 'requires_code_change', 'delegation']);
 const TEAM_UPDATE_TASK_REQUEST_FIELDS = new Set(['team_name', 'task_id', 'workingDirectory', ...TEAM_UPDATE_TASK_MUTABLE_FIELDS]);
@@ -80,6 +80,17 @@ const WRITE_TASK_CHECKPOINT_REQUEST_FIELDS = new Set([
   'team_name', 'task_id', 'worker', 'claim_token', 'task_version', 'sequence', 'resume_payload',
 ]);
 const READ_RECOVERY_RESULT_REQUEST_FIELDS = new Set(['team_name', 'request_id']);
+const PR_RESULT_LINE = /^PR: https:\/\/\S+/m;
+
+// Whether a task may have changed files: its owner's worktree changed since its base commit. A task whose worktree cannot be read may have
+// changed files, so it needs the PR line.
+async function taskMayHaveChanges(teamName: string, taskId: string, config: TeamConfig, cwd: string): Promise<boolean> {
+  const owner = (await teamReadTask(teamName, taskId, cwd))?.owner;
+  const worker = config.workers.find((entry) => entry.name === owner);
+  if (!worker?.worktree_repo_root || !worker.worktree_path) return true;
+  return workerWorktreeChanged(worker.worktree_repo_root, teamName, worker.name, worker.worktree_path) !== false;
+}
+
 const RECOVERY_ERROR_CODES = new Set([
   'invalid_input', 'team_not_found', 'worker_not_found', 'worker_not_dead', 'runtime_v2_required',
   'invalid_persisted_state', 'runtime_owner_unavailable', 'runtime_owner_fence_lost',
@@ -1084,6 +1095,15 @@ export async function executeTeamApiOperation(
         }
         if (transitionError !== undefined && typeof transitionError !== 'string') {
           return { ok: false, operation, error: { code: 'invalid_input', message: 'error must be a string when provided' } };
+        }
+        // Under the team PR flow a completed task that changed files reports its pull request on its own line. The flow is the team's stored
+        // decision, not this process's environment: the caller may run without the switch. A task that changed nothing has nothing to publish.
+        const teamConfig = await teamReadConfig(teamName, cwd);
+        const prFlowTeam = teamConfig?.pr_flow_base_branch !== undefined;
+        if (to === 'completed' && prFlowTeam
+          && !(typeof transitionResult === 'string' && PR_RESULT_LINE.test(transitionResult))
+          && teamConfig && await taskMayHaveChanges(teamName, taskId, teamConfig, cwd)) {
+          return { ok: false, operation, error: { code: 'invalid_input', message: 'result must contain PR: <url> in PR flow' } };
         }
         const result = await teamTransitionTaskStatus(
           teamName,

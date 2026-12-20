@@ -32,6 +32,8 @@ import type { ContentRule, ContentRuleFile, RuleToInject } from './types.js';
 
 // Re-export all submodules
 export * from './types.js';
+// The glob matcher of path rules; a `when` block's path key uses the same matching (scripts/lib/content-rule-when.mjs).
+export { matchingGlob } from './matcher.js';
 export * from './constants.js';
 export * from './finder.js';
 export * from './parser.js';
@@ -304,7 +306,7 @@ export function collectContentRuleFiles(cwd: string): ContentRuleFile[] {
 }
 
 /** Why a content rule file is not loaded. */
-export type ContentRuleSkipReason = 'unreadable' | 'host-loaded-dir' | 'invalid-field' | 'invalid-condition' | 'unsafe-condition';
+export type ContentRuleSkipReason = 'unreadable' | 'host-loaded-dir' | 'invalid-field' | 'invalid-condition' | 'unsafe-condition' | 'deny-with-judge';
 
 /** Options of loadContentRule: `isSafe` decides whether a condition can take long on a long text (safe-regex in the runtime). */
 export interface ContentRuleLoadOptions {
@@ -327,21 +329,15 @@ export function loadContentRule(
     return { skip: 'unreadable' };
   }
   const { metadata, body } = parseRuleFrontmatter(raw);
-  if (metadata.condition === undefined) return null;
+  if (metadata.condition === undefined && metadata.when === undefined) return null;
   if (file.hostLoaded) return { skip: 'host-loaded-dir' };
   if (metadata.invalidFields?.length) return { skip: 'invalid-field' };
+  // A judge answers the call after the deny check has to be final: a deny rule must not wait on a model.
+  if (metadata.action === 'deny' && metadata.classifier !== undefined) return { skip: 'deny-with-judge' };
 
-  const patterns = Array.isArray(metadata.condition) ? metadata.condition : [metadata.condition];
-  const flags = metadata.conditionFlags ?? 'i';
-  if (patterns.length === 0 || patterns.some((pattern) => pattern === '')) return { skip: 'invalid-condition' };
-  for (const pattern of patterns) {
-    let regex: RegExp;
-    try {
-      regex = new RegExp(pattern, flags);
-    } catch {
-      return { skip: 'invalid-condition' };
-    }
-    if (options.isSafe && !options.isSafe(regex)) return { skip: 'unsafe-condition' };
+  if (metadata.condition !== undefined) {
+    const skip = checkCondition(metadata.condition, metadata.conditionFlags ?? 'i', options);
+    if (skip) return { skip };
   }
 
   const content = body.trim();
@@ -368,6 +364,25 @@ export function loadContentRule(
       projectRoot: file.projectRoot,
     },
   };
+}
+
+function checkCondition(
+  condition: string | string[],
+  flags: string,
+  options: ContentRuleLoadOptions,
+): ContentRuleSkipReason | undefined {
+  const patterns = Array.isArray(condition) ? condition : [condition];
+  if (patterns.length === 0 || patterns.some((pattern) => pattern === '')) return 'invalid-condition';
+  for (const pattern of patterns) {
+    let regex: RegExp;
+    try {
+      regex = new RegExp(pattern, flags);
+    } catch {
+      return 'invalid-condition';
+    }
+    if (options.isSafe && !options.isSafe(regex)) return 'unsafe-condition';
+  }
+  return undefined;
 }
 
 /**

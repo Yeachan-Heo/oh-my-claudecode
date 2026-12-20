@@ -9,7 +9,8 @@ import { existsSync, readFileSync, mkdirSync } from 'fs';
 import { join, sep, resolve } from 'path';
 import { readStdin } from './lib/stdin.mjs';
 import { atomicWriteFileSync, withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
-import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { recordTddFields, tddFieldsOfBash, tddStateOn, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
 // Opt-in repeated-failure series helpers (OMC_JEV_FAILURE_SERIES=1): the series key, the nudge
 // and final thresholds. Unused while the switch is off.
 import { errorSeriesKey, finalThreshold, nudgeThreshold } from './lib/jev-failure-signature.mjs';
@@ -432,6 +433,17 @@ async function main() {
     const isInterrupt = data.is_interrupt || false;
     const directory = data.cwd || data.directory || process.cwd();
 
+    // Opt-in TDD guard (OMC_TDD_GUARD): a failed test command is a red run. A user interrupt is not a run.
+    if (!isInterrupt && toolName === 'Bash' && tddStateOn(process.env)) {
+      try {
+        const fields = tddFieldsOfBash(data.tool_input?.command, { failed: true });
+        if (fields.length > 0) {
+          const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
+          recordTddFields(writePath, fields);
+        }
+      } catch { /* never breaks the hook */ }
+    }
+
     // Ignore user interrupts
     if (isInterrupt) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
@@ -540,6 +552,14 @@ async function main() {
     });
     if (!stateWriteCompleted) {
       console.error('[omc-tool-failure] state write skipped because the exclusive lock was unavailable');
+    }
+
+    // The series that ends here (final state) marks its call as stopped when the loop guard runs in stop mode
+    // (OMC_LOOP_GUARD=stop, lib/loop-guard.mjs): the same call is refused by PreToolUse. Fail-open.
+    if (steeringText && seriesFlags.end) {
+      try {
+        await (await import('./lib/loop-guard.mjs')).markLoopGuardStopped(data, directory);
+      } catch { /* the guard never changes the failure output */ }
     }
 
     // Inject continuation guidance so the model analyzes the error instead of stopping.
