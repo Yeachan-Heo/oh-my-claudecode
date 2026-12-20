@@ -152,7 +152,8 @@ function parseConditionValue(
       const pattern = parseConditionPattern(stripTrailingComment(arrayMatch[1]));
       if (pattern) items.push(pattern);
       consumed++;
-    } else if (lines[j].trim() === '') {
+    } else if (lines[j].trim() === '' || lines[j].trim().startsWith('#')) {
+      // Skip empty and comment lines within the list
       consumed++;
     } else {
       break;
@@ -252,8 +253,8 @@ function parseArrayOrStringValue(
           arrayItems.push(itemValue);
         }
         consumed++;
-      } else if (nextLine.trim() === '') {
-        // Skip empty lines within array
+      } else if (nextLine.trim() === '' || nextLine.trim().startsWith('#')) {
+        // Skip empty and comment lines within array
         consumed++;
       } else {
         // Not an array item, stop
@@ -266,7 +267,17 @@ function parseArrayOrStringValue(
     }
   }
 
-  // Case 3: Comma-separated patterns in single string
+  // Case 3: Comma-separated patterns in single string. A list of quoted items ("a", "b") is split first, so the
+  // outer quotes are not stripped from the whole value; a single quoted string keeps the old handling.
+  const quote = rawValue.charAt(0);
+  const closingQuote = rawValue.indexOf(quote, 1);
+  if ((quote === '"' || quote === "'") && closingQuote > 0 && closingQuote < rawValue.length - 1) {
+    const items = splitOutsideBraces(rawValue, true)
+      .map((s) => parseStringValue(s.trim()))
+      .filter((s) => s.length > 0);
+    return { value: items, consumed: 1 };
+  }
+
   const stringValue = parseStringValue(rawValue);
   if (stringValue.includes(',')) {
     const items = splitOutsideBraces(stringValue)
