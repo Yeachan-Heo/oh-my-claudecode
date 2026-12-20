@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { runMobileDisable, runMobileDoctor, runMobileEnable } from '../commands/mobile.js';
 import type { IntakeRunner } from '../commands/intake.js';
 
-const PINNED_PACKAGE = '@qwen-code/mobile-mcp@0.20.1';
+// Literal on purpose: the test must fail when the pinned version changes, not follow the constant.
+const PINNED_PACKAGE = '@qwen-code/mobile-mcp@0.1.5';
 const MOBILE_ENTRY = { command: 'npx', args: ['-y', PINNED_PACKAGE] };
 
 function runnerWith(exitCodes: Record<string, number>): { runner: IntakeRunner; calls: string[] } {
@@ -130,6 +131,39 @@ describe('omc mobile', () => {
       expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({ mobile: { ...MOBILE_ENTRY, timeout: 15 } });
     });
 
+    it('refuses a user-scope enable over an entry the registry normalizer drops, and keeps the file as it was', async () => {
+      mkdirSync(join(root, 'omc'), { recursive: true });
+      const before = JSON.stringify({ mobile: { args: ['custom'] } });
+      writeFileSync(registryPath(), before);
+
+      const code = await runMobileEnable({ scope: 'user' });
+
+      expect(code).toBe(1);
+      expect(readFileSync(registryPath(), 'utf8')).toBe(before);
+      expect(printed()).toContain('--force');
+    });
+
+    it('reports Replaced for a user-scope --force', async () => {
+      mkdirSync(join(root, 'omc'), { recursive: true });
+      writeFileSync(registryPath(), JSON.stringify({ mobile: { command: 'custom' } }));
+
+      await runMobileEnable({ scope: 'user', force: true });
+
+      expect(printed()).toContain('Replaced mobile');
+      expect(printed()).not.toContain('Added mobile');
+    });
+
+    it('restores the old project entry when the new one cannot be added', async () => {
+      writeFileSync(projectConfigPath(), JSON.stringify({ mcpServers: { mobile: { command: 'custom' } } }));
+      writeFileSync(join(root, 'bin', 'claude'), `#!/bin/sh\nfor arg in "$@"; do printf '%s\\n' "$arg"; done >> '${callLog}'\necho '---' >> '${callLog}'\ncase "$*" in *'${PINNED_PACKAGE}'*) echo 'add failed' >&2; exit 1 ;; esac\n`);
+
+      const code = await runMobileEnable({ force: true });
+
+      expect(code).toBe(1);
+      const restore = claudeCalls().find((call) => call[0] === 'mcp' && call[1] === 'add-json' && call[4] === 'mobile' && call[5]?.includes('"custom"'));
+      expect(restore).toBeDefined();
+    });
+
     it('refuses a second user-scope enable without --force and keeps the registry as it was', async () => {
       mkdirSync(join(root, 'omc'), { recursive: true });
       writeFileSync(registryPath(), JSON.stringify({ mobile: { command: 'custom' } }));
@@ -142,6 +176,15 @@ describe('omc mobile', () => {
   });
 
   describe('disable', () => {
+    it('with --scope user says when the entry stays in the Claude config because OMC does not manage it', async () => {
+      writeFileSync(claudeConfigPath(), JSON.stringify({ mcpServers: { mobile: MOBILE_ENTRY } }));
+
+      const code = await runMobileDisable({ scope: 'user' });
+
+      expect(code).toBe(0);
+      expect(printed()).toContain('still in the Claude config');
+    });
+
     it('with --scope user removes only the mobile entry from the registry', async () => {
       mkdirSync(join(root, 'omc'), { recursive: true });
       writeFileSync(registryPath(), JSON.stringify({ other: { command: 'node', args: ['x.js'] }, mobile: MOBILE_ENTRY }));
@@ -191,12 +234,12 @@ describe('omc mobile', () => {
       expect(printed()).not.toContain('warning');
     });
 
-    it('warns but still exits 0 when the pinned package does not resolve', () => {
+    it('warns and exits 1 when the pinned package does not resolve, because the server cannot start', () => {
       const { runner, calls } = runnerWith({ [`npm view ${PINNED_PACKAGE} version`]: 1 });
 
       const code = runMobileDoctor({}, runner, 'linux');
 
-      expect(code).toBe(0);
+      expect(code).toBe(1);
       expect(calls).toContain(`npm view ${PINNED_PACKAGE} version`);
       expect(printed()).toContain(`warning: npm cannot resolve ${PINNED_PACKAGE}`);
     });

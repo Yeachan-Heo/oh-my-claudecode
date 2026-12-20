@@ -130,6 +130,24 @@ describe('omc ssh add, list, remove', () => {
 });
 
 describe.skipIf(!posix)('omc ssh add --root', () => {
+  it('with --trust-host, confirms the key first and resolves the root with that key trusted', async () => {
+    installFake('ssh-keyscan', 'printf "example.com ssh-ed25519 AAAAFAKE\\n"');
+    installFake('ssh-keygen', `cat > "${join(root, 'keygen-input')}"\necho "256 SHA256:fakefingerprint example.com (ED25519)"`);
+    installFake(
+      'ssh',
+      'for arg in "$@"; do case "$arg" in UserKnownHostsFile=*) kh="${arg#UserKnownHostsFile=}";; esac; done\n' +
+        "if [ -n \"$kh\" ] && grep -q AAAAFAKE \"$kh\"; then printf '/srv/app\\n'; exit 0; fi\n" +
+        "echo 'Host key verification failed.' >&2\nexit 255",
+    );
+    const confirm = vi.fn(async () => true);
+    await run(['add', 'prod', 'example.com', '--root', '/home/u/app', '--trust-host'], confirm);
+
+    expect(process.exitCode).toBeUndefined();
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(readRegistry(userRegistryPath())).toEqual([{ name: 'prod', host: 'example.com', root: '/srv/app' }]);
+    expect(readFileSync(knownHostsPath(), 'utf8')).toBe('example.com ssh-ed25519 AAAAFAKE\n');
+  });
+
   it('stores the canonical root that the remote shell reports', async () => {
     installFake('ssh', "printf '/srv/app\\n'");
     await run(['add', 'prod', 'example.com', '--root', '/home/u/app']);

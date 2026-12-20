@@ -6,7 +6,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,6 +22,7 @@ if [ "$1" = "rewrite" ]; then
   shift
   [ "$1" = "--" ] && shift
   echo called >> "$RTK_FAKE_MARK"
+  echo "\${RTK_REWRITE_HOST-unset}" >> "$RTK_FAKE_MARK.host"
   case "$RTK_FAKE_MODE" in
     exit1) exit 1 ;;
     exit2) echo "rtk $*"; exit 2 ;;
@@ -107,6 +108,7 @@ function bashCall(command, { env = {}, payload = {} } = {}) {
     out: text ? JSON.parse(text) : {},
     elapsedMs: Date.now() - started,
     rtkCalled: existsSync(join(caseDir, 'rewrite-called')),
+    rtkHosts: existsSync(join(caseDir, 'rewrite-called.host')) ? readFileSync(join(caseDir, 'rewrite-called.host'), 'utf8').trim().split('\n') : [],
   };
 }
 
@@ -181,6 +183,12 @@ describe('pre-tool-enforcer rtk rewrite (OMC_RTK=1)', () => {
   it('leaves the command alone when rtk prints nothing', () => {
     const { out } = bashCall('git status', { env: { ...RTK_ON, RTK_FAKE_MODE: 'empty' } });
     expect(out.hookSpecificOutput?.updatedInput).toBeUndefined();
+  });
+
+  it('calls rtk with RTK_REWRITE_HOST=claude, in place of a value the parent set', () => {
+    const { out, rtkHosts } = bashCall('git status', { env: { ...RTK_ON, RTK_REWRITE_HOST: 'openclaw' } });
+    expect(out.hookSpecificOutput.updatedInput).toEqual({ command: 'rtk git status', description: 'd' });
+    expect(rtkHosts).toEqual(['claude']);
   });
 
   it('does not rewrite when the rtk on PATH is older than 0.25.0', () => {
