@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createChannelServer } from '../channel-server.js';
-import { planChannelSources, startChannelSources } from '../channel-runtime.js';
+import { PendingChannelStore } from '../channel-pending.js';
+import { planChannelSources, planChannelSourcesFromEnv, startChannelSources } from '../channel-runtime.js';
 import { channelSourceNames, getChannelSource, parseChannelSourceList, registerChannelSource } from '../channel-sources.js';
 
 const owner = { pid: 1001, now: () => 0, isAlive: () => true };
@@ -27,6 +28,11 @@ describe('channel source registry', () => {
     expect(() => registerChannelSource('Bad_Name', () => {})).toThrow(/invalid channel source name/);
   });
 
+  it('refuses a durable source that is not a singleton', () => {
+    expect(() => registerChannelSource('durable-probe', () => {}, { durable: true })).toThrow(/durable.*singleton/);
+    expect(getChannelSource('durable-probe')).toBeUndefined();
+  });
+
   it('parses the comma list and drops empty entries', () => {
     expect(parseChannelSourceList(' inbox, fake ,,')).toEqual(['inbox', 'fake']);
     expect(parseChannelSourceList(undefined)).toEqual([]);
@@ -37,6 +43,69 @@ describe('channel source registry', () => {
     expect(channelSourceNames(undefined)).toEqual(['inbox']);
     expect(channelSourceNames('')).toEqual([]);
     expect(channelSourceNames(' fake, inbox ')).toEqual(['fake', 'inbox']);
+  });
+
+  it('plans the inbox when OMC_CHANNEL_SOURCES is unset, and no source when it is empty', () => {
+    registerChannelSource('inbox', () => {});
+    expect(planChannelSourcesFromEnv({}, { omcRoot: tmpdir(), owner }).started.map((source) => source.name)).toEqual([
+      'inbox',
+    ]);
+    expect(planChannelSourcesFromEnv({ OMC_CHANNEL_SOURCES: '' }, { omcRoot: tmpdir(), owner }).started).toEqual([]);
+  });
+});
+
+describe('channel source shutdown', () => {
+  it('close() waits for a source factory to finish before it returns', async () => {
+    let finished = false;
+    registerChannelSource('slow-stop', (ctx) => new Promise<void>((resolve) => {
+      ctx.signal.addEventListener(
+        'abort',
+        () => {
+          setTimeout(() => {
+            finished = true;
+            resolve();
+          }, 20);
+        },
+        { once: true },
+      );
+    }));
+    const plan = planChannelSources(['slow-stop'], { omcRoot: tmpdir(), owner });
+    const runtime = startChannelSources(createChannelServer(), plan, { allowedSenders: new Set() });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    await runtime.close();
+    expect(finished).toBe(true);
+  });
+});
+
+describe('channel source durable redelivery', () => {
+  it('keeps redelivering when one send fails, and still starts the source', async () => {
+    const omcRoot = mkdtempSync(join(tmpdir(), 'omc-channel-redeliver-'));
+    try {
+      let started = false;
+      registerChannelSource('redeliver-probe', () => {
+        started = true;
+      }, { durable: true, singleton: true });
+      const pending = new PendingChannelStore(join(omcRoot, 'state', 'channel', 'redeliver-probe'));
+      pending.append({ eventId: 'r1', content: 'first', meta: {} });
+      pending.append({ eventId: 'r2', content: 'second', meta: {} });
+      const server = createChannelServer();
+      const notification = vi
+        .spyOn(server, 'notification')
+        .mockRejectedValueOnce(new Error('transport not writable'))
+        .mockResolvedValue(undefined);
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const plan = planChannelSources(['redeliver-probe'], { omcRoot, owner });
+      const runtime = startChannelSources(server, plan, { allowedSenders: new Set() });
+      await waitFor(() => started);
+
+      expect(notification).toHaveBeenCalledTimes(2);
+      await runtime.close();
+    } finally {
+      vi.restoreAllMocks();
+      rmSync(omcRoot, { recursive: true, force: true });
+    }
   });
 });
 
