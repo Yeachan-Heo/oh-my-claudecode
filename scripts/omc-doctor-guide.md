@@ -167,6 +167,7 @@ const stripCode = (text) => {
   const defTitleRe = /^ {0,3}(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\([^()]*\))[ \t]*$/;
   const fenceSource = (line) => line.replace(/^(?: {0,3}(?:>|[*+-]|\d{1,9}[.)])[ \t]?)+/, '');
   const fenceCloser = (line, container) => (container ? fenceSource(line) : line).match(/^ {0,3}(`+|~+) *$/);
+  const inFenceContainer = (line, fence) => /^[ \t]*$/.test(line) || fenceSource(line) != line || line.length - line.trimStart().length >= fence.column;
   let inParagraph = false;
   let inIndented = false;
   let defLines = 0;
@@ -246,8 +247,10 @@ const stripCode = (text) => {
     }
     if (fence) {
       const close = fenceCloser(line, fence.container);
-      if (close && close[1][0] === fence.marker[0] && close[1].length >= fence.marker.length) fence = null;
-      continue;
+      if (close && close[1][0] === fence.marker[0] && close[1].length >= fence.marker.length) { fence = null; continue; }
+      // A line that leaves the fence's container ends the container and the fence; the line itself is read again below.
+      if (!fence.container || inFenceContainer(line, fence)) continue;
+      fence = null;
     }
     if (defLines) {
       const definition = defLines === 2
@@ -310,7 +313,7 @@ const stripCode = (text) => {
       if (!inParagraph && (/^ {0,3}<(?!script|pre|style|textarea)[a-z][\w-]*(?: +[a-zA-Z:_][\w.:-]*(?: *= *"[^"\n]*"| *= *'[^'\n]*'| *= *[^\s"'=<>`]+)?)*? *\/?>[ \t]*$/i.test(line) || /^ {0,3}<\/(?!script|pre|style|textarea)[a-z][\w-]*\s*>[ \t]*$/i.test(line))) { inParagraph = false; rawBlock = true; breakBlock(); continue; }
       const fenceLine = fenceSource(line);
       const open = fenceLine.match(/^ {0,3}(`{3,}|~{3,})/);
-      if (open && (open[1][0] != '`' || !fenceLine.slice(open[0].length).includes('`'))) { inParagraph = false; fence = { marker: open[1], container: fenceLine != line }; breakBlock(); continue; }
+      if (open && (open[1][0] != '`' || !fenceLine.slice(open[0].length).includes('`'))) { inParagraph = false; fence = { marker: open[1], container: fenceLine != line, column: line.length - fenceLine.length + fenceLine.indexOf(open[1]) }; breakBlock(); continue; }
     }
     const stripped = withoutComments(line);
     const blank = /^[ \t]*$/.test(stripped);

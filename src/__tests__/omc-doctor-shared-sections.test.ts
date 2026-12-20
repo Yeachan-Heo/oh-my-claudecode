@@ -622,6 +622,9 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         // A block closed at the end hides nothing, so the preserve repair proceeds.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '<!-- OMC:START -->\n<!-- OMC:END -->\n\n```\nexample\n```\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global preserve`, err: '' });
+        // A container exit leaves the unprefixed delimiter as a new open fence at the end, so this is refused too.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '> ```\ncode\n```\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         rmSync(path.join(configDir, 'CLAUDE.md'));
         // User content outside the managed block, or a companion with no block, is refused before any mutation.
         writeFileSync(path.join(configDir, 'CLAUDE-omc.md'), '# mine\n');
@@ -756,6 +759,11 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '```\n> ```\n```\n\n@CLAUDE-custom.md\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A line without the container prefix ends the container and its fence; the unprefixed delimiter then opens a new fence.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '> ```\ncode\n```\n\n@omc.md\n');
+        writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
+        rmSync(path.join(configDir, 'omc.md'));
         // Prose after a raw-HTML terminator on the same line remains live.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '<?xml\n?> **Rules** @omc.md\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
