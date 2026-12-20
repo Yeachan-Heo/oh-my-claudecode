@@ -993,7 +993,8 @@ export function resolveJevProfile(env, registryText, breakerOpen) {
   }
   if (!primary) return base;
   const chosen = pickJevProfile(env, registryText, primary, 'primary');
-  return chosen.profile ? chosen : { ...base, reason: chosen.reason };
+  // A named profile that cannot be used sends no key: the default endpoint must not get the Jev key for a text meant for the profile.
+  return chosen.profile ? chosen : { ...base, key: undefined, reason: chosen.reason };
 }
 
 // The overlay of the chosen profile on the mode's variables (undefined when no profile is chosen). The shared breaker of the
@@ -1033,7 +1034,7 @@ async function hookJevProfile($, env) {
     const shared = await sharedSettings(primaryEnv, chosen.endpoint, home);
     if (await readSharedBreaker($, shared, Date.now())) chosen = resolveJevProfile(profileEnv, text, true);
   }
-  if (!chosen.profile) return undefined;
+  if (!chosen.profile && !chosen.reason) return undefined;
   return { OMC_JEV_ENDPOINT: chosen.endpoint, OMC_JEV_MODEL: chosen.model, TYPESAFE_API_KEY: chosen.key ?? '' };
 }
 

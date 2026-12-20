@@ -685,7 +685,7 @@ async function withEndpointProfile(env) {
   const registryText = jevRegistryText(env);
   let chosen = resolveJevProfile(env, registryText, false);
   if (hasFallback && (await primaryBreakerOpen(env, chosen))) chosen = resolveJevProfile(env, registryText, true);
-  return chosen.profile ? jevEnvWithProfile(env, chosen) : env;
+  return chosen.profile || chosen.reason ? jevEnvWithProfile(env, chosen) : env;
 }
 
 async function primaryBreakerOpen(env, primary) {

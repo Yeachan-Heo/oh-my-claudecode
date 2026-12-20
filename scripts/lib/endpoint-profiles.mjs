@@ -220,11 +220,12 @@ export function keysFor(profile, env = process.env, role = 'primary') {
   };
   if (profile.keySlots === null) {
     if (role === 'fallback') return [];
+    if (isLoopbackEndpoint(profile.baseUrl)) return [];
     const all = Array.from({ length: KEY_SLOTS }, (_, i) => valueAt(i + 1)).filter(Boolean);
     if (all.length >= 2) {
       throw new EndpointProfileError('key_pool_ambiguous', `endpoint profile "${profile.name}" has no keySlots and ${all.length} keys are set; name the slots in keySlots`);
     }
-    return isLoopbackEndpoint(profile.baseUrl) ? [] : all;
+    return all;
   }
   if (isLoopbackEndpoint(profile.baseUrl)) return [];
   return profile.keySlots.map(valueAt).filter(Boolean);

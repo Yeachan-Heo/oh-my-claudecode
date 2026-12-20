@@ -58,7 +58,8 @@ export function resolveJevProfile(env, registryText, breakerOpen) {
   }
   if (!primary) return base;
   const chosen = pick(env, registryText, primary, 'primary');
-  return chosen.profile ? chosen : { ...base, reason: chosen.reason };
+  // A named profile that cannot be used sends no key: the default endpoint must not get the Jev key for a text meant for the profile.
+  return chosen.profile ? chosen : { ...base, key: undefined, reason: chosen.reason };
 }
 
 /** The variables of a chosen profile for the rest of a request: the address, the model and the key. */

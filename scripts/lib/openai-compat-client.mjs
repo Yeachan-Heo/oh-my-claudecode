@@ -1,7 +1,7 @@
 /* global process, fetch, AbortController, URL, setTimeout, clearTimeout */
 /**
- * Chat client for OpenAI-compatible endpoints: one POST to <baseUrl>/chat/completions, classified failures,
- * holds after a 429 and rotation of keys and profiles.
+ * Chat client for OpenAI-compatible endpoints: one POST to <baseUrl>/chat/completions, classified failures, holds after a
+ * 429 or a 401, and rotation to the next key or profile only after a 429 or a 401 (a transport error or a 5xx is not sent on).
  *
  * Kinds of failure (ProviderCallError.kind): retriable (network error, timeout, 5xx, a redirect that is refused), fatal (other
  * 4xx, an answer without message content), exhausted (every profile held or rejected; retryAt is the earliest release).
@@ -21,6 +21,7 @@ const { mask } = require('../provider/lib/redact.cjs');
 const DEFAULT_TIMEOUT_MS = 120000;
 const DEFAULT_HOLD_MS = 90 * 1000;
 const DAILY_HOLD_MS = 30 * 60 * 1000;
+const REJECTED_HOLD_MS = 30 * 60 * 1000;
 const MAX_RETRY_AFTER_S = 3600;
 const DAILY_LIMIT = /per day|daily/i;
 const OPENROUTER_HEADERS = Object.freeze({ 'HTTP-Referer': 'https://github.com/Yeachan-Heo/oh-my-claudecode', 'X-Title': 'oh-my-claudecode' });
@@ -150,7 +151,14 @@ export async function complete({ pool, messages, env = process.env, fetchImpl = 
         retryAt = Math.min(retryAt, release);
         continue;
       }
-      if (reply.status === 401) continue; // the next key of the same profile, then the next profile
+      if (reply.status === 401) {
+        // A rejected key is held for 30 minutes; the next key of the same profile, then the next profile, is tried now.
+        const release = now() + REJECTED_HOLD_MS;
+        held[key] = { until: release };
+        writeHold(holdFile, held, now());
+        retryAt = Math.min(retryAt, release);
+        continue;
+      }
       if (reply.status >= 500) throw new ProviderCallError('retriable', `HTTP ${reply.status}`);
       throw new ProviderCallError('fatal', `HTTP ${reply.status}`);
     }
