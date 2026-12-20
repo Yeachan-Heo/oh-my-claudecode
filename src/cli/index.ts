@@ -50,6 +50,7 @@ import {
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
 import { acpCommand, reportAcpError } from './commands/acp.js';
 import { serveCommand } from './commands/serve.js';
+import { notifyCommand } from './commands/notify.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
@@ -2356,6 +2357,7 @@ program.addCommand(sshCommand());
 program.addCommand(mcpCommand());
 program.addCommand(serveCommand());
 program.addCommand(observeCommand());
+program.addCommand(notifyCommand());
 
 /**
  * Returns the fully-configured commander program.

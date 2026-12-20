@@ -40,6 +40,8 @@ import {
   invalidateTenantToken,
   sendText as sendFeishuText,
 } from "./feishu.js";
+import { handoffAllows } from "./platforms/handoff.js";
+import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
 
 /** Per-request timeout for individual platform sends */
 const SEND_TIMEOUT_MS = 10_000;
@@ -594,10 +596,9 @@ export async function sendTelegramDocument(
 
   return new Promise<NotificationResult>((resolve) => {
     const req = httpsRequest(
-      telegramRequestOptions(
+      telegramApiRequestOptions(
+        `/bot${config.botToken}/sendDocument`,
         head.length + size + tail.length,
-        config.botToken,
-        "sendDocument",
         `multipart/form-data; boundary=${boundary}`,
       ),
       (res) => {
@@ -1049,6 +1050,13 @@ export async function dispatchNotifications(
   );
   if (feishuConfig?.enabled) {
     promises.push(sendFeishu(feishuConfig, payloadFor("feishu")));
+  }
+
+  // Chat adapters (platforms/): each one whose OMC_<ID>=1 switch is set sends the payload, unless its handoff gate
+  // holds it (the screen is unlocked, or locked for less than the idle time).
+  for (const adapter of platformAdapters()) {
+    if (!isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
+    promises.push(adapter.send(payloadFor(adapter.id)));
   }
 
   if (promises.length === 0) {

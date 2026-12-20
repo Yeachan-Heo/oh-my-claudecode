@@ -130,6 +130,22 @@
       "class": "public"
     },
     {
+      "name": "OMC_BUZZ_CHANNELS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_BUZZ_HOME_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_BUZZ_PRIVATE_KEY",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_BUZZ_RELAY_URL",
+      "class": "internal"
+    },
+    {
       "name": "OMC_CHANNEL_STREAM",
       "class": "internal"
     },
@@ -199,6 +215,14 @@
     },
     {
       "name": "OMC_DELEGATION_ROUTING_ENABLED",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_DINGTALK_CLIENT_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_DINGTALK_CLIENT_SECRET",
       "class": "internal"
     },
     {
@@ -312,6 +336,18 @@
     {
       "name": "OMC_GEMINI_DEFAULT_MODEL",
       "class": "public"
+    },
+    {
+      "name": "OMC_GOOGLE_CHAT_SERVICE_ACCOUNT_FILE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_GOOGLE_CHAT_SPACE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_GOOGLE_CHAT_SUBSCRIPTION",
+      "class": "internal"
     },
     {
       "name": "OMC_GITHUB_CACHE_HARD_TTL_SEC",
@@ -430,6 +466,34 @@
       "class": "internal"
     },
     {
+      "name": "OMC_IRC_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_IRC_NICK",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_IRC_NICKSERV_PASSWORD",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_IRC_PORT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_IRC_SERVER",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_IRC_SERVER_PASSWORD",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_IRC_TLS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_JEV",
       "class": "public"
     },
@@ -506,6 +570,26 @@
       "class": "internal"
     },
     {
+      "name": "OMC_LINE_ALLOWED_GROUPS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_LINE_CHANNEL_ACCESS_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_LINE_CHANNEL_SECRET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_LINE_HOME_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_LINE_SLOW_RESPONSE_THRESHOLD",
+      "class": "internal"
+    },
+    {
       "name": "OMC_LOCK_DEBUG",
       "class": "internal"
     },
@@ -532,6 +616,38 @@
     {
       "name": "OMC_LSP_TOOLS",
       "class": "public"
+    },
+    {
+      "name": "OMC_MATRIX_E2EE_MODE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MATRIX_HOMESERVER_URL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MATRIX_ROOM_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MATRIX_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MATTERMOST_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MATTERMOST_CHANNEL_PROMPTS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MATTERMOST_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MATTERMOST_URL",
+      "class": "internal"
     },
     {
       "name": "OMC_MAX_BACKGROUND_TASKS",
@@ -607,6 +723,26 @@
     },
     {
       "name": "OMC_NOTIFY_VERBOSITY",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NTFY_MARKDOWN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NTFY_PUBLISH_TOPIC",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NTFY_SERVER_URL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NTFY_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NTFY_TOPIC",
       "class": "internal"
     },
     {
@@ -735,6 +871,10 @@
     },
     {
       "name": "OMC_QUIET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_RAFT_PROFILE",
       "class": "internal"
     },
     {
@@ -902,6 +1042,34 @@
       "class": "public"
     },
     {
+      "name": "OMC_SIGNAL_ACCOUNT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SIGNAL_BASE_URL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SIGNAL_RECIPIENT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SIGNAL_SELF_CHAT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SIMPLEX_ALLOWED_USERS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SIMPLEX_FILES_FOLDER",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SIMPLEX_GROUP_ALLOWED",
+      "class": "internal"
+    },
+    {
       "name": "OMC_SKIP_HOOKS",
       "class": "public"
     },
@@ -927,6 +1095,38 @@
     },
     {
       "name": "OMC_SLACK_WEBHOOK_URL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SMS_ACCOUNT_SID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SMS_AUTH_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SMS_HOME_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SMS_INSECURE_NO_SIGNATURE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SMS_PHONE_NUMBER",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SMS_WEBHOOK_HOST",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SMS_WEBHOOK_PORT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SMS_WEBHOOK_URL",
       "class": "internal"
     },
     {
@@ -1203,6 +1403,50 @@
     },
     {
       "name": "OMC_WEBHOOK",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WECOM_AGENT_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WECOM_ALLOWED_USERS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WECOM_CORP_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WECOM_ENCODING_AES_KEY",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WECOM_HOST",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WECOM_PORT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WECOM_SECRET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WECOM_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WEIXIN_ALLOWED_USERS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WEIXIN_BASE_URL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WEIXIN_TOKEN",
       "class": "internal"
     },
     {
