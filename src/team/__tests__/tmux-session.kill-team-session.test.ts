@@ -321,7 +321,7 @@ describe('killTeamSession safeguards', () => {
 
   it.skipIf(!supportsStrictTmuxFixture)('treats an exactly absent dedicated window as cleanup success', async () => {
     mocked.listedWindows = '@5\t$1\tleader-session\t0\n@6\t$1\tleader-session\t1\n';
-    await expect(killTeamSession('leader-session:3', [], '%0', {
+    await expect(killTeamSession('leader-session:3', [], '%10', {
       sessionMode: 'dedicated-window',
       tmuxServerIdentity: strictTmuxIdentity(),
     })).resolves.toBe(true);
@@ -365,7 +365,7 @@ describe('killTeamSession safeguards', () => {
   it.skipIf(!supportsStrictTmuxFixture)('rejects dedicated window cleanup when window is still present after kill fails', async () => {
     mocked.killWindowThrows = true;
     mocked.listedWindows = '@5\t$1\tleader-session\t0\n@3\t$1\tleader-session\t3\n';
-    await expect(killTeamSession('leader-session:3', [], '%0', {
+    await expect(killTeamSession('leader-session:3', [], '%10', {
       sessionMode: 'dedicated-window',
       tmuxServerIdentity: strictTmuxIdentity(),
     })).resolves.toBe(false);
@@ -377,7 +377,7 @@ describe('killTeamSession safeguards', () => {
   ] as const)('handles a dedicated window guard %s without name fallback', async (_label, guardFails) => {
     mocked.killWindowThrows = true;
     mocked.killWindowThrows = guardFails;
-    await expect(killTeamSession('leader-session:3', [], '%0', {
+    await expect(killTeamSession('leader-session:3', [], '%10', {
       sessionMode: 'dedicated-window',
       tmuxServerIdentity: strictTmuxIdentity(),
     })).resolves.toBe(!guardFails);
@@ -407,7 +407,7 @@ describe('killTeamSession safeguards', () => {
   it.skipIf(!supportsStrictTmuxFixture)('rejects dedicated window cleanup when list-windows command fails', async () => {
     mocked.killWindowThrows = true;
     mocked.listWindowsThrows = true;
-    await expect(killTeamSession('leader-session:3', [], '%0', {
+    await expect(killTeamSession('leader-session:3', [], '%10', {
       sessionMode: 'dedicated-window',
       tmuxServerIdentity: strictTmuxIdentity(),
     })).resolves.toBe(false);
@@ -416,7 +416,7 @@ describe('killTeamSession safeguards', () => {
   it.skipIf(!supportsStrictTmuxFixture)('treats empty list-windows output as unknown, not confirmed absence', async () => {
     mocked.killWindowThrows = true;
     mocked.listedWindows = '';
-    await expect(killTeamSession('leader-session:3', [], '%0', {
+    await expect(killTeamSession('leader-session:3', [], '%10', {
       sessionMode: 'dedicated-window',
       tmuxServerIdentity: strictTmuxIdentity(),
     })).resolves.toBe(false);
@@ -424,7 +424,7 @@ describe('killTeamSession safeguards', () => {
 
   it.skipIf(!supportsStrictTmuxFixture)('resolves the exact window before destroying a similarly indexed window', async () => {
     mocked.listedWindows = '@30\t$1\tleader-session\t30\n@13\t$1\tleader-session\t13\n';
-    await expect(killTeamSession('leader-session:3', [], '%0', {
+    await expect(killTeamSession('leader-session:3', [], '%10', {
       sessionMode: 'dedicated-window',
       tmuxServerIdentity: strictTmuxIdentity(),
     })).resolves.toBe(true);
@@ -432,7 +432,7 @@ describe('killTeamSession safeguards', () => {
 
     mocked.execCalls = [];
     mocked.listedWindows = '@30\t$1\tleader-session\t30\n@13\t$1\tleader-session\t13\n@3\t$1\tleader-session\t3\n';
-    await expect(killTeamSession('leader-session:3', [], '%0', {
+    await expect(killTeamSession('leader-session:3', [], '%10', {
       sessionMode: 'dedicated-window',
       tmuxServerIdentity: strictTmuxIdentity(),
     })).resolves.toBe(true);
@@ -442,7 +442,7 @@ describe('killTeamSession safeguards', () => {
 
   it.skipIf(!supportsStrictTmuxFixture)('does not use a similarly named session as the exact window target', async () => {
     mocked.listedWindows = '@3\t$1\tleader-session-other\t3\n';
-    await expect(killTeamSession('leader-session:3', [], '%0', {
+    await expect(killTeamSession('leader-session:3', [], '%10', {
       sessionMode: 'dedicated-window',
       tmuxServerIdentity: strictTmuxIdentity(),
     })).resolves.toBe(true);
@@ -452,7 +452,7 @@ describe('killTeamSession safeguards', () => {
   it.skipIf(!supportsStrictTmuxFixture)('rejects malformed/ambiguous list-windows output', async () => {
     mocked.killWindowThrows = true;
     mocked.listedWindows = 'garbage\nnot-a-window\n';
-    await expect(killTeamSession('leader-session:3', [], '%0', {
+    await expect(killTeamSession('leader-session:3', [], '%10', {
       sessionMode: 'dedicated-window',
       tmuxServerIdentity: strictTmuxIdentity(),
     })).resolves.toBe(false);
@@ -468,7 +468,7 @@ describe('killTeamSession safeguards', () => {
 
   it.skipIf(!supportsStrictTmuxFixture)('rejects duplicate exact window evidence instead of choosing one', async () => {
     mocked.listedWindows = '@3\t$1\tleader-session\t3\n@4\t$1\tleader-session\t3\n';
-    await expect(killTeamSession('leader-session:3', [], '%0', {
+    await expect(killTeamSession('leader-session:3', [], '%10', {
       sessionMode: 'dedicated-window',
       tmuxServerIdentity: strictTmuxIdentity(),
     })).resolves.toBe(false);
