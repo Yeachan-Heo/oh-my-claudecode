@@ -64,6 +64,42 @@ describe('panel quota wait: state transitions and their effects', () => {
     expect((JSON.parse(disk.saved as string) as PanelState).panes[KEY_A].state).toBe('resumed');
   });
 
+  // Row: waiting x the second pane fails in the same pass -> the first pane's delivered resume is already saved as resumed
+  it('a pass that fails while reading its second pane leaves the first pane saved as resumed, not as resuming', async () => {
+    const w = world({ panes: [PANE_A, PANE_B], screens: { '%7': screen(ERR_1308), '%8': screen(ERR_1308) }, readingValue: exhausted5h(BASE_MS + 2 * H) });
+    const disk = withDisk(w);
+    const state: PanelState = { panes: {} };
+    await runPanelQuotaPass(state, w.deps, ON);
+    expect(state.panes[paneKey(PANE_B)].state).toBe('waiting_quota');
+    w.clock.now = BASE_MS + 2 * H;
+    const capture = w.deps.capture;
+    w.deps.capture = (pane, lines) => {
+      if (pane.id === '%8') throw new Error('capture of the second pane failed');
+      return capture(pane, lines);
+    };
+    await expect(runPanelQuotaPass(state, w.deps, ON)).rejects.toThrow('capture of the second pane failed');
+    expect(w.sent).toEqual(['%7']);
+    expect((JSON.parse(disk.saved as string) as PanelState).panes[KEY_A].state).toBe('resumed');
+  });
+
+  // Row: waiting x only the save after a delivered key fails -> the key is sent once, the pass goes on, and the failure is logged
+  it('a resumed state that cannot be saved after the key went out: the key is not sent again and the pass goes on', async () => {
+    const w = world({ panes: [PANE_A, PANE_B], screens: { '%7': screen(ERR_1308), '%8': screen(ERR_1308) }, readingValue: exhausted5h(BASE_MS + 2 * H) });
+    withDisk(w);
+    const state: PanelState = { panes: {} };
+    await runPanelQuotaPass(state, w.deps, ON);
+    w.clock.now = BASE_MS + 2 * H;
+    const persist = w.deps.persist;
+    w.deps.persist = (saved) => {
+      if (saved.panes[KEY_A]?.state === 'resumed') throw new Error('disk full');
+      persist?.(saved);
+    };
+    await runPanelQuotaPass(state, w.deps, ON);
+    expect(w.sent).toEqual(['%7', '%8']);
+    expect(w.log.some((t) => t.includes('could not be saved'))).toBe(true);
+    expect(state.panes[KEY_A].state).toBe('resumed');
+  });
+
   // Row: waiting x the intent cannot be saved -> no key, still waiting
   it('an intent that cannot be saved sends no key: the pane waits and the next pass retries', async () => {
     const { w, state, disk } = await waitingAtResetWithDisk();
