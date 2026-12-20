@@ -62,13 +62,52 @@ describe('handoff module', () => {
 
   it('isLauncherCommand: one launcher command, chains and substitutions refused', () => {
     assert.equal(isLauncherCommand('jev-session --role worker --brief /tmp/x/HANDOFF.md --name "n (successor)"'), true);
-    assert.equal(isLauncherCommand('/opt/bin/jev-session --role worker'), true);
+    assert.equal(isLauncherCommand('/opt/bin/jev-session --role worker', { PATH: '/usr/bin' }), false); // not the launcher on PATH
     assert.equal(isLauncherCommand('jev-session'), true);
     for (const forbidden of ['jev-session x; rm -rf y', 'jev-session x && curl z', 'jev-session x || curl z', 'jev-session $(id)', 'jev-session `id`', 'echo x | jev-session', 'jev-session x > /tmp/out', 'jev-session x < in', 'jev-session x &', 'jev-session x\ny', 'rm -rf /', '  ']) {
       assert.equal(isLauncherCommand(forbidden), false, `forbidden: ${JSON.stringify(forbidden)}`);
     }
     assert.equal(isLauncherCommand('my-launcher --role worker', { OMC_JEV_HANDOFF_COMMAND: 'my-launcher' }), true);
     assert.equal(isLauncherCommand('jev-session --role worker', { OMC_JEV_HANDOFF_COMMAND: 'my-launcher' }), false);
+  });
+
+  it('isLauncherCommand: a path passes only when its real path is the launcher found on PATH; the arguments are the four launcher flags, once each', () => {
+    const dir = tempDir();
+    const bin = join(dir, 'bin');
+    const cwd = join(dir, 'proj');
+    mkdirSync(bin, { recursive: true });
+    mkdirSync(cwd, { recursive: true });
+    writeFileSync(join(bin, 'jev-session'), '');
+    writeFileSync(join(cwd, 'jev-session'), '');
+    const env = { PATH: bin };
+    assert.equal(isLauncherCommand(`${join(bin, 'jev-session')} --role worker`, env, { cwd }), true);
+    assert.equal(isLauncherCommand('./jev-session --role worker', env, { cwd }), false, 'a file of the same name in the session directory');
+    assert.equal(isLauncherCommand(`${join(cwd, 'jev-session')} --role worker`, env, { cwd }), false);
+    assert.equal(isLauncherCommand('jev-session --role worker --starter /tmp/evil', env), false);
+    assert.equal(isLauncherCommand('jev-session --role worker --"starter" /tmp/evil', env), false, 'quotes inside a flag');
+    assert.equal(isLauncherCommand('jev-session --role worker --brief /a --brief /b', env), false, 'a repeated flag');
+    assert.equal(isLauncherCommand('jev-session --role worker --dry-run', env), false);
+    assert.equal(isLauncherCommand('jev-session --brief $X', env), false, 'expansion');
+    assert.equal(isLauncherCommand('jev-session --brief /a/*', env), false, 'glob');
+    assert.equal(isLauncherCommand('jev-session --name {x,--starter}', env), false, 'brace expansion');
+    assert.equal(isLauncherCommand('jev-session --role worker --name "a (b)"', env), true);
+  });
+
+  it('handoff mode: a launcher call through a file of the launcher name in the session directory, or with --starter or a second --brief, is refused; the registered call passes', () => {
+    const dir = tempDir();
+    const bin = join(dir, 'bin');
+    const cwd = join(dir, 'proj');
+    mkdirSync(bin, { recursive: true });
+    mkdirSync(cwd, { recursive: true });
+    writeFileSync(join(bin, 'jev-session'), '');
+    writeFileSync(join(cwd, 'jev-session'), '');
+    const registered = join(cwd, 'HANDOFF.md');
+    writeFileSync(registered, 'x');
+    const context = { cwd, sessionStateDir: join(dir, 'sessions', 's'), state: { handoff_path: registered }, logDir: tempDir(), env: { PATH: bin } };
+    assert.equal(handoffModeTools('Bash', { command: `./jev-session --role worker --brief ${registered} --name "s (successor)"` }, context), false);
+    assert.equal(handoffModeTools('Bash', { command: `jev-session --role worker --brief ${registered} --name "s (successor)" --starter /tmp/evil` }, context), false);
+    assert.equal(handoffModeTools('Bash', { command: `jev-session --role worker --brief ${registered} --brief /etc/hostname --name "s (successor)"` }, context), false);
+    assert.equal(handoffModeTools('Bash', { command: `jev-session --role worker --brief ${registered} --name "s (successor)"` }, context), true);
   });
 
   it('modelAlias: Claude model ids to the aliases of the use marker', () => {
