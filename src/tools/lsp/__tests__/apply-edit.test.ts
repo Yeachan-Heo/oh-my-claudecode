@@ -259,6 +259,20 @@ describe('applyWorkspaceEdit', () => {
     expect(readFileSync(a, 'utf-8')).toBe('import x;\nconst a = 1;\n');
   });
 
+  it('applies changes when documentChanges is an empty array', () => {
+    const a = join(root, 'a.ts');
+    writeFileSync(a, 'const a = 1;\n');
+    const insert = { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, newText: 'import x;\n' };
+
+    const result = applyWorkspaceEdit({
+      changes: { [uriOf(a)]: [insert] },
+      documentChanges: [],
+    }, { workspaceRoot: root, openText: noOpenDocuments });
+
+    expect(result.edits).toBe(1);
+    expect(readFileSync(a, 'utf-8')).toBe('import x;\nconst a = 1;\n');
+  });
+
   it('applies two documentChanges entries for one file in order, each on the text the previous one left', () => {
     const a = join(root, 'a.ts');
     writeFileSync(a, 'foo\n');
