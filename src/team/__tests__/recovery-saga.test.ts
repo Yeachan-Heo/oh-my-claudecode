@@ -217,6 +217,28 @@ describe('recovery saga ordering and rollback contract', () => {
     });
   });
 
+  it('re-releases a same-id claim reacquired after the first release before finalizing refusal', async () => {
+    let claimed: TeamTask = { ...task, id: '1', version: 3, status: 'in_progress', owner: 'worker-1', claim: { owner: 'worker-1', token: 'first-token', leased_until: '2099-01-01T00:00:00.000Z' } } as TeamTask;
+    let releases = 0;
+    const result = await runRecoverySaga(input, dependencies([], {
+      listOwnedInProgressTasks: async () => claimed.status === 'in_progress' ? [claimed] : [],
+      validateCheckpoint: async () => ({ ok: true, sequence: 4 }),
+      requeue: async () => ({ ok: true, sequence: 4 }),
+      spawnGatedPane: async () => ({ ok: false, error: 'worker_binary_attestation_failed' }),
+      releaseReservation: async () => {
+        releases += 1;
+        if (releases === 1) {
+          claimed = { ...claimed, version: 5, claim: { owner: 'worker-1', token: 'retry-token', leased_until: '2099-01-01T00:00:00.000Z' } } as TeamTask;
+        } else {
+          claimed = { ...claimed, status: 'pending', owner: undefined, claim: undefined, version: 6 } as TeamTask;
+        }
+        return true;
+      },
+    }));
+    expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+    expect(releases).toBe(2);
+  });
+
   it('clears a stale reserved continuation before returning a pre-reservation refusal', async () => {
     writeRecoveryPhase(cwd, {
       schema_version: 1, kind: 'phase', request_id: input.requestId, recovery_id: input.recoveryId,

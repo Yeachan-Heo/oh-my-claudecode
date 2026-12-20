@@ -63,20 +63,26 @@ export async function runRecoverySaga(input: RecoverySagaInput, deps: RecoverySa
   };
   const finalize = (result: RecoverDeadWorkerV2Result, _continuation: 'none' | 'selected' | 'reserved' | 'adopted', _adoption: 'not_started' | 'pending' | 'adopted', _services: 'synced' | 'repair_required' | 'terminal_degraded' = 'terminal_degraded'): RecoverDeadWorkerV2Result => result;
   const releaseClaimTasks = async (initial: TeamTask[]): Promise<RecoverDeadWorkerV2Failure | null> => {
-    const claimed = new Map<string, TeamTask>();
-    for (const task of initial) claimed.set(task.id, task);
-    for (const task of await deps.listOwnedInProgressTasks(input.teamName, input.workerName)) claimed.set(task.id, task);
-    for (const task of claimed.values()) {
-      if (!(await deps.releaseReservation(input, task.id))) return failure(input, 'worker_cleanup_incomplete');
+    const signature = (task: TeamTask): string => `${task.version ?? 1}:${task.owner ?? ''}:${task.claim?.token ?? ''}`;
+    const released = new Map<string, string>();
+    let pending = new Map(initial.map((task) => [task.id, task]));
+    for (let pass = 0; pass < 3; pass += 1) {
+      for (const task of await deps.listOwnedInProgressTasks(input.teamName, input.workerName)) pending.set(task.id, task);
+      for (const task of pending.values()) {
+        const current = signature(task);
+        if (released.get(task.id) === current) continue;
+        if (!(await deps.releaseReservation(input, task.id))) return failure(input, 'worker_cleanup_incomplete');
+        released.set(task.id, current);
+      }
+      const changed = new Map<string, TeamTask>();
+      for (const task of await deps.listOwnedInProgressTasks(input.teamName, input.workerName)) {
+        if (released.get(task.id) !== signature(task)) changed.set(task.id, task);
+      }
+      if (changed.size === 0) return null;
+      pending = changed;
+      if (pass === 2) return failure(input, 'worker_cleanup_incomplete');
     }
-    const late = new Map<string, TeamTask>();
-    for (const task of await deps.listOwnedInProgressTasks(input.teamName, input.workerName)) {
-      if (!claimed.has(task.id)) late.set(task.id, task);
-    }
-    for (const task of late.values()) {
-      if (!(await deps.releaseReservation(input, task.id))) return failure(input, 'worker_cleanup_incomplete');
-    }
-    return null;
+    return failure(input, 'worker_cleanup_incomplete');
   };
 
   const liveness = await deps.getLiveness(input.teamName, input.workerName);

@@ -5696,22 +5696,8 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           .filter((paneId): paneId is string => Boolean(paneId));
         const leaderPaneId = config.leader_pane_id ?? "";
         if (!leaderPaneId) return { ok: false, error: "spawn_failed" };
-        const refuseAdoptedAndSettlePanes = async (
-          ownership: WorkerPaneOwnership,
-          paneAttemptId: string,
-          error: unknown,
-        ): Promise<RecoverDeadWorkerV2Error> => {
-          const refused = await refuseAdoptedRecoveryPane(
-            instance,
-            input,
-            sagaInput.recoveryId,
-            launchDescriptor.provider,
-            ownership,
-            paneAttemptId,
-            error,
-          );
-          if (refused !== "worker_binary_attestation_failed") return refused;
-          return refuseRecordedRecoveryPanes(
+        const settleRecordedRecoveryPanes = (error: unknown) =>
+          refuseRecordedRecoveryPanes(
             instance,
             input,
             sagaInput.recoveryId,
@@ -5743,6 +5729,38 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             (paneId) =>
               configuredPaneOwnership(owner.config, { pane_id: paneId }),
           );
+        const refuseAdoptedAndSettlePanes = async (
+          ownership: WorkerPaneOwnership,
+          paneAttemptId: string,
+          error: unknown,
+        ): Promise<RecoverDeadWorkerV2Error> => {
+          const refused = await refuseAdoptedRecoveryPane(
+            instance,
+            input,
+            sagaInput.recoveryId,
+            launchDescriptor.provider,
+            ownership,
+            paneAttemptId,
+            error,
+          );
+          if (refused !== "worker_binary_attestation_failed") return refused;
+          return settleRecordedRecoveryPanes(error);
+        };
+        const refuseUnspawnedAndSettlePanes = async (
+          ownership: WorkerPaneOwnership,
+          paneAttemptId: string,
+          error: unknown,
+        ): Promise<RecoverDeadWorkerV2Error> => {
+          const refused = await refuseUnspawnedRecoveryPane(
+            instance,
+            input,
+            sagaInput.recoveryId,
+            ownership,
+            paneAttemptId,
+            error,
+          );
+          if (refused !== "worker_binary_attestation_failed") return refused;
+          return settleRecordedRecoveryPanes(error);
         };
         const committedPane = resolveCommittedRecoveryPaneAttempt(
           existingAttempt,
@@ -6340,10 +6358,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           if (isWorkerBinaryAttestationRefusal(error)) {
             return {
               ok: false,
-              error: await refuseUnspawnedRecoveryPane(
-                instance,
-                input,
-                sagaInput.recoveryId,
+              error: await refuseUnspawnedAndSettlePanes(
                 ownershipResult.ownership,
                 paneAttemptId,
                 error,
@@ -6423,10 +6438,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           if (isWorkerBinaryAttestationRefusal(error)) {
             return {
               ok: false,
-              error: await refuseUnspawnedRecoveryPane(
-                instance,
-                input,
-                sagaInput.recoveryId,
+              error: await refuseUnspawnedAndSettlePanes(
                 pending.ownership,
                 paneAttemptId,
                 error,

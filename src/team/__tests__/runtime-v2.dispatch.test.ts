@@ -6921,6 +6921,31 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
+    it('settles older recorded split panes when a post-split attestation refusal stops a new pane', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture, deadPanes } = await setUpAttestedCodexRecovery('post-split-refusal-leftover');
+        await seedOwnedRecoveryTask(fixture.teamName);
+        const splitDir = absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId));
+        await mkdir(splitDir, { recursive: true });
+        const olderMarker = join(splitDir, 'older-split.json');
+        await writeFile(olderMarker, JSON.stringify({ pane_id: '%3' }), 'utf8');
+        const splitDefault = mocks.splitTeamWorkerPaneWithEvidence.getMockImplementation()!;
+        mocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (...args: unknown[]) => {
+          await replaceCodexBinary(binaryPath);
+          return splitDefault(...args);
+        });
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(deadPanes.has('%3')).toBe(true);
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%3' }));
+        expect(existsSync(olderMarker)).toBe(false);
+        expect(await splitMarkers(fixture.teamName, fixture.recoveryId)).toEqual([]);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('stops the split pane when the binary vanishes during the split, and ends the refusal cleanly', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       try {
