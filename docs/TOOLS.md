@@ -894,7 +894,7 @@ Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to regist
 export OMC_ENABLE_TOOLS="sqlite,github"
 ```
 
-While a group is enabled, the server sends one instructions line for it.
+While any group is enabled, the server sends one instructions line that names each enabled group and its registered tools.
 
 | Group | Tools |
 |-------|-------|

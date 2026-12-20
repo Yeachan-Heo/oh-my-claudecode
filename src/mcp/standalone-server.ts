@@ -34,8 +34,8 @@ type StandaloneCallToolRequestRegistrar = (
   handler: StandaloneCallToolHandler,
 ) => void;
 
-// Opt-in groups add one instructions line each; the default server sends no instructions.
-const instructions = optInInstructions(process.env);
+// Opt-in groups add one index line naming their registered tools; the default server sends no instructions.
+const instructions = optInInstructions(getEnabledTools(process.env.OMC_DISABLE_TOOLS), process.env);
 
 // Create the MCP server
 const server = new Server(
