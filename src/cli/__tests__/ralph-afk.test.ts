@@ -553,10 +553,10 @@ operable program or batch file.`);
         timedOutCommands: string[];
       };
       expect(result.baselinePresent).toBe(true);
-      // A killed process has no failure output, so timedOutCommands — not
-      // newFailures — is the JSON consumer's signal here.
+      // A killed process has no failure output; the timeout marker in
+      // newFailures is what reports a command with no baseline entry.
       expect(result.timedOutCommands).toEqual(['npm run slow']);
-      expect(result.newFailures).toEqual([]);
+      expect(result.newFailures).toEqual(['npm run slow: <command timed out>']);
     } finally {
       logSpy.mockRestore();
     }
