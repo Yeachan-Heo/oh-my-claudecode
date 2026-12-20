@@ -3026,8 +3026,9 @@ async function loadSecretCommandRules() {
 }
 
 // The secret markers of a Bash command (secret-substitute.mjs), the last transform before the output. A command the model wrote
-// with `omc secret get` is refused. A refused marker replaces the output with a deny; a rewrite sets updatedInput.command and keeps
-// the rest of the output. A call that is already denied is not rewritten.
+// with `omc secret get` is refused, and so is a marker on Codex, which answers allow for any call that carries updatedInput. A refused
+// marker replaces the output with a deny. A rewrite asks the person before the command runs: the decision names the command as the
+// model wrote it, so the person sees what the proxy or the nonce read will run. A store that cannot be read is a deny, never a crash.
 function withSecretCommand(output, input) {
   if (!secretCommandRules || !input || typeof input !== 'object') return output;
   if ((input.tool_name ?? input.toolName) !== 'Bash') return output;
@@ -3036,15 +3037,31 @@ function withSecretCommand(output, input) {
   if (!original) return output;
   const modelRead = secretCommandRules.denyModelSecretGet(original);
   if (modelRead) return secretDenyOutput(modelRead);
+  if (isCodexPreToolUse(input) && secretCommandRules.hasSecretMarker(original)) {
+    return secretDenyOutput('[SECRETS] secret markers run in Claude Code only: Codex would allow the whole rewritten command without asking. Write the command without the marker.');
+  }
   const hookOutput = output?.hookSpecificOutput && typeof output.hookSpecificOutput === 'object' ? output.hookSpecificOutput : null;
   if (hookOutput?.permissionDecision === 'deny') return output;
   const sourceInput = hookOutput?.updatedInput && typeof hookOutput.updatedInput === 'object' ? hookOutput.updatedInput : toolInput;
-  const rewritten = secretCommandRules.rewriteSecretCommand(typeof sourceInput.command === 'string' ? sourceInput.command : original);
+  const written = typeof sourceInput.command === 'string' ? sourceInput.command : original;
+  let rewritten;
+  try {
+    rewritten = secretCommandRules.rewriteSecretCommand(written);
+  } catch (error) {
+    return secretDenyOutput(`[SECRETS] the secret store cannot be read: ${error instanceof Error ? error.message : String(error)}`);
+  }
   if (rewritten === null) return output;
   if (rewritten.deny) return secretDenyOutput(rewritten.deny);
+  const reason = `[SECRETS] this command uses stored secret values. Approve it only if it is what you expect. Command as written: ${written}`;
   return {
     ...output,
-    hookSpecificOutput: { hookEventName: 'PreToolUse', ...(hookOutput ?? {}), updatedInput: { ...sourceInput, command: rewritten.command } },
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      ...(hookOutput ?? {}),
+      permissionDecision: 'ask',
+      permissionDecisionReason: hookOutput?.permissionDecisionReason ? `${hookOutput.permissionDecisionReason}\n${reason}` : reason,
+      updatedInput: { ...sourceInput, command: rewritten.command },
+    },
   };
 }
 
@@ -3489,11 +3506,11 @@ function evaluatePlanPhaseWriteGuard(toolName, data, directory, stateDir, sessio
 }
 
 // Opt-in secrets group (OMC_ENABLE_TOOLS=secrets): secret_request is for the main session only. A subagent that asks for a secret
-// is refused here: the secret is then a matter for the person, not for the agent chain. The tool name carries the plugin and the
-// server name of the standalone server (.mcp.json), and a call from a subagent carries agent_id.
-const SECRET_REQUEST_TOOL = 'mcp__plugin_oh-my-claudecode_t__secret_request';
+// is refused here: the secret is then a matter for the person, not for the agent chain. The tool name carries the server name of the
+// standalone server (`mcp__t__`) or the plugin (`mcp__plugin_oh-my-claudecode_t__`), and a call from a subagent carries agent_id.
+const SECRET_REQUEST_TOOL = /^mcp__.*__secret_request$/;
 async function evaluateSecretSubagentCall(toolName, data) {
-  if (toolName !== SECRET_REQUEST_TOOL) return null;
+  if (!SECRET_REQUEST_TOOL.test(toolName)) return null;
   const agentId = typeof data?.agent_id === 'string' ? data.agent_id : typeof data?.agentId === 'string' ? data.agentId : '';
   if (!agentId) return null;
   const { isToolGroupEnabled } = await import('./lib/tool-groups.mjs');
@@ -3727,6 +3744,12 @@ async function main() {
     const secretDeny = await evaluateSecretSubagentCall(toolName, data);
     if (secretDeny) {
       emitPreToolUseOutput(secretDeny, data);
+      return;
+    }
+    // Opt-in secrets group: the agent does not read, search or change the secret store, which holds every value (secretStoreDenial).
+    const storeDeny = secretCommandRules?.secretStoreDenial(toolName, data.tool_input ?? data.toolInput ?? {}, { cwd: directory });
+    if (storeDeny) {
+      emitPreToolUseOutput(secretDenyOutput(storeDeny), data);
       return;
     }
 

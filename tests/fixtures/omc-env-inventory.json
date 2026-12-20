@@ -707,7 +707,7 @@
     },
     {
       "name": "OMC_SECRETS_PROBE",
-      "class": "internal"
+      "class": "public"
     },
     {
       "name": "OMC_SECURITY",
@@ -1003,11 +1003,11 @@
     },
     {
       "name": "OMC_TOOLS_HTTP_ALLOW",
-      "class": "internal"
+      "class": "public"
     },
     {
       "name": "OMC_TOOLS_HTTP_TOKEN",
-      "class": "internal"
+      "class": "public"
     },
     {
       "name": "OMC_TRUSTED_CLI_DIRS",

@@ -29,7 +29,13 @@ export type SecretRequestState =
   | { state: 'pending'; name: string; command: string };
 
 export function secretsDir(env?: Record<string, string | undefined>): string;
-export function readStore(dir: string): unknown;
+export function readStore(dir: string): {
+  version: number;
+  entries: SecretEntry[];
+  requests: SecretRequest[];
+  nonces: Array<{ name: string; digest: string; expiresAt: number }>;
+};
+export function withLock<T>(lock: string, action: () => T): T;
 export function validateName(name: string): string;
 export function normalizeHosts(hosts: readonly string[] | undefined): string[];
 export function setSecret(

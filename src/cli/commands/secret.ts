@@ -3,7 +3,6 @@ import { readFileSync } from 'node:fs';
 import { Command } from 'commander';
 import { isToolGroupEnabled } from '../../../scripts/lib/tool-groups.mjs';
 import * as store from '../../../scripts/lib/secret-store.mjs';
-import { diagnoseProxy, startEgressProxy } from '../../../scripts/lib/secret-egress-proxy.mjs';
 import { readHiddenValue } from '../../secrets/prompt.js';
 
 /** The secrets commands run only while the secrets group is enabled: OMC_ENABLE_TOOLS names it and OMC_DISABLE_TOOLS does not. */
@@ -39,6 +38,21 @@ function formatList(rows: store.SecretMetadata[]): string {
 }
 
 /**
+ * Runs one action of a secrets command. An expected failure (the group is off, a name is unknown, the terminal is not a terminal)
+ * prints its message on stderr and sets exit code 1; no stack trace reaches the terminal or the tool output that holds the command.
+ */
+function reporting<Args extends unknown[]>(action: (...args: Args) => unknown): (...args: Args) => Promise<void> {
+  return async (...args: Args) => {
+    try {
+      await action(...args);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
+  };
+}
+
+/**
  * `omc secret`: store, list and delete secrets kept outside the conversation. A value is typed on a terminal without echo, or
  * read from --value-file; no command prints a value.
  */
@@ -52,69 +66,72 @@ export function secretCommand(): Command {
     .option('--kind <kind>', 'protected (reaches the outside only through the proxy) or env (readable by commands)', 'protected')
     .option('--host <host>', 'a host the value may be sent to, repeatable', collect, [] as string[])
     .option('--value-file <file>', 'read the value from this file instead of the terminal')
-    .action(async (name: string, options: { kind: string; host: string[]; valueFile?: string }) => {
+    .action(reporting(async (name: string, options: { kind: string; host: string[]; valueFile?: string }) => {
       assertSecretsEnabled();
       const value = options.valueFile !== undefined
         ? valueFromFile(options.valueFile)
         : await readHiddenValue(`Value for ${name} (hidden)`);
       const meta = store.setSecret(store.secretsDir(), { name, kind: options.kind, value, allowedHosts: options.host });
       console.log(`stored ${meta.name} (${meta.kind}), updated ${meta.updatedAt}`);
-    });
+    }));
 
   command
     .command('list')
     .description('List stored secrets: name, kind, hosts and update time (never the value)')
-    .action(() => {
+    .action(reporting(() => {
       assertSecretsEnabled();
       console.log(formatList(store.listSecrets(store.secretsDir())));
-    });
+    }));
 
   command
     .command('get <name>')
     .description('Print a secret for one nonce: the hook runs this inside a command, the model never does')
     .option('--nonce <nonce>', 'the one-use nonce that the hook issued for this secret')
-    .action((name: string, options: { nonce?: string }) => {
+    .action(reporting((name: string, options: { nonce?: string }) => {
       assertSecretsEnabled();
       if (!options.nonce) throw new Error('a nonce is required');
       process.stdout.write(store.redeemNonce(store.secretsDir(), name, options.nonce));
-    });
+    }));
 
   command
     .command('delete <name>')
     .description('Delete a stored secret')
-    .action((name: string) => {
+    .action(reporting((name: string) => {
       assertSecretsEnabled();
       if (!store.deleteSecret(store.secretsDir(), name)) throw new Error(`no secret named ${name}`);
       console.log(`deleted ${name}`);
-    });
+    }));
 
   const proxy = command
     .command('proxy')
     .description('Run one command through the egress proxy for protected secrets: proxy --names NAME -- <command>')
     .option('--names <names>', 'comma-separated protected secrets that the command uses')
     .argument('[command...]', 'the command and its arguments, after --')
-    .action(async (commandArgs: string[], options: { names?: string }) => {
+    .action(reporting(async (commandArgs: string[], options: { names?: string }) => {
       assertSecretsEnabled();
       const names = (options.names ?? '').split(',').map((name) => name.trim()).filter(Boolean);
       if (names.length === 0) throw new Error('omc secret proxy needs --names with the protected secrets the command uses');
       if (commandArgs.length === 0) throw new Error('omc secret proxy needs a command after --');
+      // The proxy loads only here: the other commands do not start TLS and HTTP clients.
+      const { startEgressProxy } = await import('../../../scripts/lib/secret-egress-proxy.mjs');
       const session = await startEgressProxy({ dir: store.secretsDir(), names });
       try {
         process.exitCode = await runCommand(commandArgs, { ...process.env, ...session.env });
       } finally {
         await session.close();
       }
-    });
+    }));
 
   proxy
     .command('doctor')
     .description('Check openssl, the local CA certificate and the system CA bundle')
-    .action(() => {
+    .action(reporting(async () => {
       assertSecretsEnabled();
+      const { diagnoseProxy } = await import('../../../scripts/lib/secret-egress-proxy.mjs');
       const report = diagnoseProxy(store.secretsDir());
       for (const [key, value] of Object.entries(report)) console.log(`${key}: ${value}`);
       if (Object.values(report).some((value) => value.startsWith('missing'))) process.exitCode = 1;
-    });
+    }));
 
   return command;
 }
