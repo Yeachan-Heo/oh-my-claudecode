@@ -266,7 +266,7 @@ describe('issue-create and contribute-fix text', () => {
     const procedure = skill.indexOf('## Procedure');
     const list = skill.indexOf('gh issue list');
     const show = skill.indexOf('Show and wait');
-    const create = skill.indexOf('gh issue create');
+    const create = skill.indexOf('gh issue create --repo');
     expect(before).toBeGreaterThan(-1);
     expect(list).toBeGreaterThan(before);
     expect(list).toBeLessThan(procedure);
