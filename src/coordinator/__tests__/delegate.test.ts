@@ -73,6 +73,15 @@ describe('delegate_plan and delegate_execute', () => {
     expect(argv).toEqual(expect.arrayContaining(['--permission-mode', 'plan']));
   });
 
+  it('a repeated idempotency key replays the first start: no second start, replayed true and no turn id', async () => {
+    const first = await callCoordinatorTool('delegate_plan', { cwd: project, task: 'add a cache', idempotency_key: 'k-replay' }, CALL);
+    const second = await callCoordinatorTool('delegate_plan', { cwd: project, task: 'add a cache', idempotency_key: 'k-replay' }, CALL);
+    expect(first).toMatchObject({ ok: true, data: { replayed: false, turn_id: 0 } });
+    expect(second).toMatchObject({ ok: true, data: { replayed: true, turn_id: null } });
+    expect((second as { data: { id: string } }).data.id).toBe((first as { data: { id: string } }).data.id);
+    expect(startRuns()).toHaveLength(1);
+  });
+
   it('delegate_execute starts a session that carries out the named plan file', async () => {
     const result = await callCoordinatorTool('delegate_execute', { cwd: project, plan_path: 'plans/cache.md' }, CALL);
     expect(result).toMatchObject({ ok: true });

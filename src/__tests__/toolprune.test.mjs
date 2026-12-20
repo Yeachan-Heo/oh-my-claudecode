@@ -115,6 +115,15 @@ describe('proposeTools', () => {
     expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit', SESSION_SEARCH]);
   });
 
+  it('counts a tool used in a newer session with too few calls to qualify, so that use is not proposed for pruning', () => {
+    const project = '/work/p';
+    const stats = statsOf([
+      session(project, { NotebookEdit: 1 }, 100),
+      ...[1, 2, 3, 4, 5].map((n) => session(project, usageExcept(['NotebookEdit']), (n + 1) * 1000)),
+    ]);
+    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).not.toContain('NotebookEdit');
+  });
+
   it('proposes nothing with four qualifying sessions', () => {
     const project = '/work/p';
     const stats = statsOf([1, 2, 3, 4].map((n) => session(project, usageExcept([]), n * 100)));

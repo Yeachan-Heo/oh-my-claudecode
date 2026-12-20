@@ -368,6 +368,18 @@ describe('omc cron run', () => {
     expect(payload.message).toContain('timed out');
   });
 
+  it('a script whose background child outlives timeoutSec does not hold the run: the run ends near the timeout', async () => {
+    registerJob('orphan', 'sleep 30 &\nsleep 5\n', { platforms: ['telegram'], timeoutSec: 1 });
+
+    const startedAt = Date.now();
+    const code = await runCli(['run', 'orphan', '--cwd', cwd]);
+
+    expect(code).toBe(0);
+    expect(Date.now() - startedAt).toBeLessThan(15_000);
+    const payload = (dispatchNotifications.mock.calls[0] as unknown as [unknown, string, { message: string }])[2];
+    expect(payload.message).toContain('timed out');
+  });
+
   it('a final {"wakeAgent": false} line silences the output', async () => {
     registerJob('quiet2', "printf 'something\\n{\"wakeAgent\": false}\\n'\n", { platforms: ['telegram'] });
 
