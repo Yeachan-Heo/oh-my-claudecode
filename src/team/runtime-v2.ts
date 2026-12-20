@@ -5565,13 +5565,24 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         }
         return committedReplacementLiveness;
       },
-      listOwnedInProgressTasks: async () =>
-        selectRecoveryReplayTasks(
-          await teamListTasks(input.teamName, input.cwd),
+      listOwnedInProgressTasks: async () => {
+        const tasks = await teamListTasks(input.teamName, input.cwd);
+        if (workerBinaryAttestationRefused(launchDescriptor)) {
+          return tasks.filter(
+            (task) =>
+              task.recovery_reservation?.recovery_id === recoveryId ||
+              task.recovery_adoption?.recovery_id === recoveryId ||
+              (task.status === "in_progress" &&
+                task.owner === input.workerName),
+          );
+        }
+        return selectRecoveryReplayTasks(
+          tasks,
           input.workerName,
           recoveryId,
           committedReplacementLiveness,
-        ),
+        );
+      },
       validateCheckpoint: async (teamName, task) => {
         const persisted = task.recovery_reservation ?? task.recovery_adoption;
         if (persisted?.recovery_id === recoveryId) {
@@ -5654,6 +5665,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           input.cwd,
           taskId,
           sagaInput.recoveryId,
+          input.workerName,
         );
         return released.ok;
       },
@@ -6240,12 +6252,20 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                     markerPath,
                     ownershipResult.ownership.paneId,
                   );
-                  await recordRecoveryPaneSplitPaneIdFailure(
-                    input,
-                    sagaInput.recoveryId,
-                    paneAttemptId,
-                    ownershipResult.ownership.paneId,
-                  ).catch(() => undefined);
+                  for (let persistAttempt = 0; ; persistAttempt += 1) {
+                    try {
+                      await recordRecoveryPaneSplitPaneIdFailure(
+                        input,
+                        sagaInput.recoveryId,
+                        paneAttemptId,
+                        ownershipResult.ownership.paneId,
+                      );
+                      break;
+                    } catch {
+                      if (persistAttempt === 4) break;
+                      await new Promise((resolve) => setTimeout(resolve, 10));
+                    }
+                  }
                 } else await new Promise((resolve) => setTimeout(resolve, 10));
               }
             }

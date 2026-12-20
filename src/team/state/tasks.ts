@@ -679,7 +679,7 @@ export async function requeueRecoveredTask(input: RequeueRecoveredTaskInput, dep
  * claims can take it again. A task without a reservation or adoption is already released and replays as ok; a reservation
  * or adoption of another recovery is not released.
  */
-export async function releaseRecoveryReservation(taskId: string, recoveryId: string, deps: RecoveryTaskTransitionDeps): Promise<TaskRecoveryReleaseResult> {
+export async function releaseRecoveryReservation(taskId: string, recoveryId: string, deps: RecoveryTaskTransitionDeps, workerName?: string): Promise<TaskRecoveryReleaseResult> {
   const lock = await deps.withTaskClaimLock(deps.teamName, taskId, deps.cwd, async () => {
     const current = await deps.readTask(deps.teamName, taskId, deps.cwd);
     if (!current) return { ok: false as const, error: 'task_not_found' as const };
@@ -687,7 +687,14 @@ export async function releaseRecoveryReservation(taskId: string, recoveryId: str
     if (task.status === 'completed' || task.status === 'failed') return { ok: true as const, task };
     const reservation = task.recovery_reservation;
     const adoption = task.recovery_adoption;
-    if (!reservation && !adoption) return { ok: true as const, task };
+    if (!reservation && !adoption) {
+      if (workerName && task.status === 'in_progress' && task.owner === workerName) {
+        const updated: TeamTaskV2 = { ...task, status: 'pending', owner: undefined, claim: undefined, version: task.version + 1 };
+        await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
+        return { ok: true as const, task: updated };
+      }
+      return { ok: true as const, task };
+    }
     if (reservation && reservation.recovery_id !== recoveryId) return { ok: false as const, error: 'claim_conflict' as const };
     if (!reservation && adoption && adoption.recovery_id !== recoveryId) return { ok: false as const, error: 'claim_conflict' as const };
     const updated: TeamTaskV2 = { ...task, status: 'pending', owner: undefined, claim: undefined, version: task.version + 1, recovery_reservation: undefined, recovery_adoption: undefined };

@@ -12,6 +12,8 @@ const { atomicWriteControl, mockFsPromises } = vi.hoisted(() => {
     failCanonicalPath: undefined as string | undefined,
     triggerReadPath: undefined as string | undefined,
     corruptSiblingPath: undefined as string | undefined,
+    failOpenDirectory: undefined as string | undefined,
+    failOpenRemaining: 0,
     readTriggered: false,
     requestedPath(path: string | URL): string {
       if (typeof path === 'string') return path;
@@ -43,6 +45,20 @@ const { atomicWriteControl, mockFsPromises } = vi.hoisted(() => {
           throw new Error('injected_task_publication_interruption');
         }
         return actual.writeFile(path, data, options);
+      },
+      open: async (
+        path: string | URL,
+        flags?: Parameters<typeof actual.open>[1],
+        mode?: Parameters<typeof actual.open>[2],
+      ) => {
+        const dir = atomicWriteControl.failOpenDirectory;
+        if (dir
+          && atomicWriteControl.failOpenRemaining > 0
+          && atomicWriteControl.requestedPath(path).startsWith(`${dir}/`)) {
+          atomicWriteControl.failOpenRemaining--;
+          throw Object.assign(new Error('injected_rollback_evidence_eio'), { code: 'EIO' });
+        }
+        return actual.open(path, flags, mode);
       },
       readFile: async (
         path: string | URL,
@@ -1049,6 +1065,8 @@ describe('runtime v2 startup inbox dispatch', () => {
     atomicWriteControl.failCanonicalPath = undefined;
     atomicWriteControl.triggerReadPath = undefined;
     atomicWriteControl.corruptSiblingPath = undefined;
+    atomicWriteControl.failOpenDirectory = undefined;
+    atomicWriteControl.failOpenRemaining = 0;
     atomicWriteControl.readTriggered = false;
     const processActual = await vi.importActual<typeof import('child_process')>('child_process');
     startupDeliveryGate = undefined;
@@ -6168,6 +6186,42 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
+    it('releases an ordinary task claim owned by a stopped replacement launch on refusal', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await commitRecoveryPaneThenRestart('ordinary-claim-released');
+        const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8'));
+        const worker = config.workers.find((candidate: { name?: string }) => candidate.name === 'worker-1');
+        const task2Path = absPath(cwd, TeamPaths.taskFile(fixture.teamName, '2'));
+        await writeFile(task2Path, JSON.stringify({
+          id: '2',
+          subject: 'Ordinary claimed task',
+          description: 'Claimed by the committed replacement before refusal.',
+          status: 'in_progress',
+          owner: 'worker-1',
+          version: 1,
+          claim: {
+            owner: 'worker-1',
+            token: 'ordinary-claim-token',
+            leased_until: '2099-01-01T00:00:00.000Z',
+            launch_attempt_id: worker.launch_attempt_id ?? 'committed-launch-attempt',
+          },
+          created_at: new Date().toISOString(),
+        }));
+        await replaceCodexBinary(binaryPath);
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        const task = JSON.parse(await readFile(task2Path, 'utf8'));
+        expect(task).toMatchObject({ status: 'pending', version: 2 });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(task.recovery_reservation).toBeUndefined();
+        expect(task.recovery_adoption).toBeUndefined();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('settles a known refusal without validating an unreadable continuation checkpoint', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       try {
@@ -6547,6 +6601,11 @@ describe('runtime v2 startup inbox dispatch', () => {
       try {
         const { binaryPath, fixture, deadPanes } = await setUpAttestedCodexRecovery('split-marker-write-fails-cleanup-retry');
         await seedOwnedRecoveryTask(fixture.teamName);
+        atomicWriteControl.failOpenDirectory = absPath(
+          cwd,
+          TeamPaths.recoveryPaneRollbackFailures(fixture.teamName, fixture.recoveryId),
+        );
+        atomicWriteControl.failOpenRemaining = 1;
         const splitDefault = mocks.splitTeamWorkerPaneWithEvidence.getMockImplementation()!;
         mocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (...args: unknown[]) => {
           const [marker] = await splitMarkers(fixture.teamName, fixture.recoveryId);
@@ -6579,6 +6638,8 @@ describe('runtime v2 startup inbox dispatch', () => {
         expect(task.recovery_adoption).toBeUndefined();
       } finally {
         atomicWriteControl.failCanonicalPath = undefined;
+        atomicWriteControl.failOpenDirectory = undefined;
+        atomicWriteControl.failOpenRemaining = 0;
         vi.unstubAllEnvs();
       }
     });

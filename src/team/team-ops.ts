@@ -815,8 +815,8 @@ export async function teamRequeueRecoveredTask(teamName: string, cwd: string, in
 }
 
 /** Runtime-owner-only: returns a task this recovery reserved to the queue when the recovery ends refused. */
-export async function teamReleaseRecoveryReservation(teamName: string, cwd: string, taskId: string, recoveryId: string): Promise<TaskRecoveryReleaseResult> {
-  return releaseRecoveryReservationImpl(taskId, recoveryId, recoveryTransitionDeps(teamName, cwd));
+export async function teamReleaseRecoveryReservation(teamName: string, cwd: string, taskId: string, recoveryId: string, workerName?: string): Promise<TaskRecoveryReleaseResult> {
+  return releaseRecoveryReservationImpl(taskId, recoveryId, recoveryTransitionDeps(teamName, cwd), workerName);
 }
 
 /** Runtime-owner-only continuation adoption; call before provider launch. */
