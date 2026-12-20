@@ -86,7 +86,7 @@ export function findPreviousThinkingContent(
     if (!msg.parts) continue;
     for (const part of msg.parts) {
       if (isThinkingPartType(part.type)) {
-        const thinking = part.thinking || part.text;
+        const thinking = part.thinking || part.text || (part as { data?: string }).data;
         if (
           thinking &&
           typeof thinking === "string" &&
