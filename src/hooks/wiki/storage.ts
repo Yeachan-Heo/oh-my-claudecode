@@ -286,6 +286,8 @@ export function writePageUnsafe(root: string, page: WikiPage): void {
 
 /** Delete a wiki page. MUST be called inside withWikiLock. */
 export function deletePageUnsafe(root: string, filename: string): boolean {
+  // Case-insensitive: on Windows and macOS "LOG.md" opens log.md.
+  if (RESERVED_FILES.has(filename.toLowerCase()) || !filename.endsWith('.md')) return false;
   const wikiDir = getWikiDir(root);
   const filePath = safeWikiPath(wikiDir, filename);
   if (!filePath) return false;
@@ -451,7 +453,7 @@ export function titleToSlug(title: string): string {
     .toLowerCase()
     .normalize('NFC');
   const mixed = /(?![a-z0-9])[\p{L}\p{N}]/u.test(words);
-  if (!mixed && base.length <= MAX_SLUG_LENGTH) return `${base}.md`;
+  if (!mixed && base.length <= MAX_SLUG_LENGTH && !RESERVED_FILES.has(`${base}.md`)) return `${base}.md`;
 
   // Include the words lost to ASCII conversion or truncation in the hash.
   const key = mixed ? words : base;
