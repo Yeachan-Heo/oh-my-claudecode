@@ -224,7 +224,9 @@ async function migrate(cloudflare: Cloudflare, database: string, files: readonly
   const applied = new Set((await query('SELECT name FROM d1_migrations'))[0]?.results.map((row) => String(row.name)));
   for (const file of files) {
     if (applied.has(file.name)) continue;
-    await query(`${file.sql}\n;\nINSERT INTO d1_migrations (name) VALUES ('${file.name.replaceAll("'", "''")}');`).catch(
+    // A file that already ends with ';' is sent as before; only a file without a terminator (or ending in a comment) gets one.
+    const terminated = file.sql.trimEnd().endsWith(';') ? file.sql : `${file.sql}\n;`;
+    await query(`${terminated}\nINSERT INTO d1_migrations (name) VALUES ('${file.name.replaceAll("'", "''")}');`).catch(
       (error: unknown) => {
         const reason = error instanceof Error ? error.message : String(error);
         throw new Error(`Migration ${file.name} failed, so the new server was not deployed: ${reason}`);
