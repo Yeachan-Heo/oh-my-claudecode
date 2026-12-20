@@ -1512,10 +1512,11 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     plain = True   # every word so far is a plain word or an allowed boundary
     prev_known = False   # the simple command before is a cd that is known: only then may a `&&` before the next cd count
     src_dir, seen_definer, src_at = None, code_later, []   # for each simple command, `src_at`: the literal absolute directory that the shell is known to be in where a bare name that a `source` or `.` of that command runs is looked up (the one a cd right before it names, see `src_dir`), or None; `seen_definer`: a simple command before it defines code or runs a command the scan cannot read (a `defines` word or an unknown program), so the directory may be moved by it (a loop or a function in the whole command counts from the start, as `code_later`)
-    def nested_cwd_moves(text, depth):
+    def nested_cwd_moves(text, depth, known=None):
         """Absolute directories that a quoted command moves its shell to (cd, pushd, wrapper -C), up to two levels deep."""
         if depth >= 2 or not isinstance(text, str) or not re.search(r'[ \t\n]', text) or is_operator(text):
             return []
+        current = {name: list(values) for name, values in (assigned if known is None else known).items()}
         try:
             try:
                 found = command_tokens(text, True)
@@ -1547,17 +1548,37 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     operands = [after, after + 1]
                 if len(operands) == 1 and not (words[run] == 'pushd' and any(w.startswith('-') and not w.startswith('--') and 'n' in w for w in words[run + 1:])):
                     target = words[operands[0]]
-                    if is_directory(target, assigned) and not re.search(r'[$`~{}*?\[\\]', target):
-                        moves.append(msys_drive(target))
+                    if is_directory(target, current):
+                        for variant in parameter_variants(target, current):
+                            path = msys_drive(variant)
+                            if os.path.isabs(path) and not re.search(r'[$`~{}*?\[\\]', path):
+                                moves.append(path)
             for j, w in enumerate(words[:before]):
                 target = words[j + 1] if w in CHDIR_WORDS and j + 1 < len(words) else w.partition('=')[2] if w.startswith(('--directory=', '--chdir=')) else None
-                if target is not None and is_directory(target, assigned):
-                    for variant in parameter_variants(target, assigned):
+                if target is not None and is_directory(target, current):
+                    for variant in parameter_variants(target, current):
                         path = msys_drive(variant)
                         if os.path.isabs(path) and not re.search(r'[$`~{}*?\[\\]', path):
                             moves.append(path)
             for word in words:
-                moves.extend(nested_cwd_moves(word, depth + 1))
+                moves.extend(nested_cwd_moves(word, depth + 1, current))
+            plain_words = [w for w in words if not is_operator(w)]
+            if plain_words and plain_words[0] in ASSIGNMENT_BUILTINS:
+                assignment_words = plain_words[1:]
+            elif plain_words and all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL) for w in plain_words):
+                assignment_words = plain_words
+            else:
+                assignment_words = []
+            for w in assignment_words:
+                name, equals, value = w.partition('=')
+                if equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
+                    try:
+                        values = current.setdefault(name, [])
+                        own = own_value(name, value)
+                        if own not in values:
+                            values.append(own)
+                    except Exception:
+                        pass
         return moves
     chain, moved_at, entered = moved and not defines, [], []   # for each simple command: `entered`, whether the directory of the shell is known where its words are expanded (before -C, which moves only the program it runs); whether it moves its own working directory (-C, --directory, --chdir) or a cd stands before it in its chain, or the command it is quoted in moved: the shell runs a relative path from there
     moved_dirs = []   # the known absolute directories that each simple command moves to (cd, pushd, wrapper -C): later commands may name a relative operand there
@@ -1861,18 +1882,23 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             for token in words:
                 if depth < 2 and re.search(r'[ \t\n]', token) and not is_operator(token):
                     hits.extend(source_candidates(token, depth + 1, current))
-            assignments = [w for w in words if not is_operator(w)]
-            if assignments and all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL) for w in assignments):
-                for w in assignments:
-                    name, equals, value = w.partition('=')
-                    if equals:
-                        try:
-                            values = current.setdefault(name, [])
-                            own = own_value(name, value)
-                            if own not in values:
-                                values.append(own)
-                        except Exception:
-                            pass
+            plain_words = [w for w in words if not is_operator(w)]
+            if plain_words and plain_words[0] in ASSIGNMENT_BUILTINS:
+                assignment_words = plain_words[1:]
+            elif plain_words and all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL) for w in plain_words):
+                assignment_words = plain_words
+            else:
+                assignment_words = []
+            for w in assignment_words:
+                name, equals, value = w.partition('=')
+                if equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
+                    try:
+                        values = current.setdefault(name, [])
+                        own = own_value(name, value)
+                        if own not in values:
+                            values.append(own)
+                    except Exception:
+                        pass
         return list(dict.fromkeys(hits))
 
     tokens = collect(command, 0, MAX_COMMAND_WORDS)
@@ -2012,10 +2038,18 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
     for word in words:
         for path in path_forms(word):
             try:
-                out = outputs.get(os.path.normcase(os.path.normpath(path)))
+                key = os.path.normcase(os.path.normpath(path))
             except (TypeError, ValueError):
                 continue
-            if out is not None and out not in recovered:
+            if key in outputs:
+                matches = [outputs[key]]
+            elif expand_globs and any(c in key for c in '*?['):
+                matches = [out for out_key, out in outputs.items() if fnmatch.fnmatchcase(out_key, key)]
+            else:
+                continue
+            for out in matches:
+                if out in recovered:
+                    continue
                 recovered.add(out)
                 yield OTHER_PROGRAM, out
                 if len(recovered) >= MAX_COMMAND_PROGRAMS:
