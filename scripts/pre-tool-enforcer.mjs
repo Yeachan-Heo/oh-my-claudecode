@@ -3580,6 +3580,34 @@ function evaluateConsentLogGuard(toolName, data, directory) {
   } catch { return null; }
 }
 
+// The human reward record (omc ultragoal reward apply) is written by the user, from a terminal, never by an agent. A Bash
+// command that runs `omc ultragoal reward apply`, and a write tool call on a decisions.jsonl of an ultragoal directory
+// (.omc/ultragoal/ or .omc/ultragoal/plans/<id>/), are denied. The write target is resolved as the kernel reaches it.
+const REWARD_DECISIONS_FILE = /[\\/]\.omc[\\/]ultragoal[\\/](?:plans[\\/][^\\/]+[\\/])?decisions\.jsonl$/;
+const REWARD_APPLY_COMMAND = /\bomc\s+ultragoal\s+reward\s+apply\b/;
+function evaluateRewardRecordGuard(toolName, data, directory) {
+  try {
+    let hit = false;
+    if (PLAN_WRITE_TOOLS.has(toolName)) {
+      const target = writeTargetPath(toolName, data, directory);
+      const resolved = target === null ? null : walkKernelPath(target, directory);
+      hit = resolved !== null && REWARD_DECISIONS_FILE.test(resolved);
+    } else if (toolName === 'Bash') {
+      const command = (data.tool_input ?? data.toolInput)?.command;
+      hit = typeof command === 'string' && REWARD_APPLY_COMMAND.test(command);
+    }
+    if (!hit) return null;
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: '[REWARD] The human reward is recorded by the user, from a terminal (omc ultragoal reward apply). This call is refused.',
+      },
+    };
+  } catch { return null; }
+}
+
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
   const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -3654,6 +3682,14 @@ async function main() {
     if (consentLogDeny) {
       consentLogDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('consent-log-guard', consentLogDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
       emitPreToolUseOutput(consentLogDeny, data);
+      return;
+    }
+
+    // Human reward (omc ultragoal reward apply): an agent cannot record it; the user runs it in a terminal.
+    const rewardRecordDeny = evaluateRewardRecordGuard(toolName, data, directory);
+    if (rewardRecordDeny) {
+      rewardRecordDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('reward-record-guard', rewardRecordDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(rewardRecordDeny, data);
       return;
     }
 
