@@ -10,7 +10,7 @@ import type { TodoItem } from '../hud/types.js';
 import { readRegularFile } from '../../scripts/lib/regular-file.mjs';
 import type { TaskListItem, TaskListRecord } from '../../scripts/lib/jev-task-list.mjs';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
-import { getOmcRoot } from './worktree-paths.js';
+import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getWorktreeRoot, isSensitiveStateLocation } from './worktree-paths.js';
 
 /** The key of the main thread's list (MAIN in the library). */
 const MAIN_KEY = 'main';
@@ -43,6 +43,13 @@ function jsonFileNames(dir: string): string[] {
   }
 }
 
+function resolveTaskListAnchor(cwd: string, env: NodeJS.ProcessEnv): string {
+  const workspaceRoot = findWorkspaceRoot(cwd, env);
+  if (workspaceRoot && (env.OMC_STATE_DIR || !isSensitiveStateLocation(workspaceRoot))) return workspaceRoot;
+  const resolveRoot = env.OMC_STATE_DIR ? getGitTopLevel : getWorktreeRoot;
+  return resolveRoot(cwd) ?? cwd;
+}
+
 /**
  * The environment the list library reads. OMC_TASK_LIST and OMC_TASK_LIST_LOG_DIR come from the process environment and,
  * when that leaves them empty, from the env block of `settings` (default: settings.json of the Claude Code configuration
@@ -60,7 +67,7 @@ export function taskListEnv(
     const value = block[name];
     if (!env[name] && (typeof value === 'string' || typeof value === 'number')) env[name] = String(value);
   }
-  if (!env.OMC_TASK_LIST_LOG_DIR) env.OMC_TASK_LIST_LOG_DIR = join(getOmcRoot(cwd, env), 'state', 'task-list');
+  if (!env.OMC_TASK_LIST_LOG_DIR) env.OMC_TASK_LIST_LOG_DIR = join(getOmcRoot(resolveTaskListAnchor(cwd, env), env), 'state', 'task-list');
   return env;
 }
 

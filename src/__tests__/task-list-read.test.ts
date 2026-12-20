@@ -140,6 +140,18 @@ describe('readAgentList', () => {
     expect(hookEnv.OMC_TASK_LIST_LOG_DIR).toEqual(expect.any(String));
     expect(taskListEnv(CWD, processEnv).OMC_TASK_LIST_LOG_DIR).toBe(hookEnv.OMC_TASK_LIST_LOG_DIR);
   });
+
+  it('resolves the same default log directory from a git subdirectory as the hooks do', async () => {
+    execFileSync('git', ['init', '-q', CWD]);
+    const subdir = join(CWD, 'packages', 'app');
+    mkdirSync(subdir, { recursive: true });
+    const processEnv = { OMC_TASK_LIST: '1' };
+
+    const hookEnv = await L.hookEnv({ cwd: subdir }, processEnv);
+
+    expect(taskListEnv(subdir, processEnv).OMC_TASK_LIST_LOG_DIR).toBe(hookEnv.OMC_TASK_LIST_LOG_DIR);
+    expect(taskListEnv(subdir, processEnv).OMC_TASK_LIST_LOG_DIR).toBe(join(CWD, '.omc', 'state', 'task-list'));
+  });
 });
 
 describe('hudTodos', () => {

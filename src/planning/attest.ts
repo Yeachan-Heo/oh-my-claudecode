@@ -57,6 +57,13 @@ function registryFile(root: string): string {
   return resolveOmcPath(REGISTRY_PATH, resolveAttestRoot(root));
 }
 
+function legacyRegistryFile(root: string): string | null {
+  const rawRoot = resolve(root);
+  const normalizedRoot = resolveAttestRoot(root);
+  if (rawRoot === normalizedRoot) return null;
+  return resolveOmcPath(REGISTRY_PATH, rawRoot);
+}
+
 function readRegistry(file: string): PlanAttestationRegistry {
   if (!existsSync(file)) return { version: 1, plans: {} };
   const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<PlanAttestationRegistry>;
@@ -75,6 +82,7 @@ export function attestPlan(planFile: string, options: AttestPlanOptions = {}): P
   const content = readFileSync(path, 'utf8');
   const root = options.root ?? process.cwd();
   const file = registryFile(root);
+  const legacyFile = legacyRegistryFile(root);
   const sha = sha256Hex(content);
   const normalizedSha = sha256Hex(normalizePlanCheckboxes(content));
   mkdirSync(dirname(file), { recursive: true });
@@ -82,6 +90,10 @@ export function attestPlan(planFile: string, options: AttestPlanOptions = {}): P
     resolveOmcPath(REGISTRY_LOCK_PATH, resolveAttestRoot(root)),
     () => {
       const registry = readRegistry(file);
+      if (legacyFile && legacyFile !== file && existsSync(legacyFile)) {
+        const legacy = readRegistry(legacyFile);
+        registry.plans = { ...legacy.plans, ...registry.plans };
+      }
       const previous = registry.plans[path];
       if (options.checkboxOnly) {
         if (previous === undefined) {

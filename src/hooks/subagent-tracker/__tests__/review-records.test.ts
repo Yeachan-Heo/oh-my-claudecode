@@ -321,6 +321,7 @@ describe("review records written by SubagentStop", () => {
     writeFileSync(legacyTracking, readFileSync(rootTracking, "utf8"));
     rmSync(rootTracking, { force: true });
 
+    expect(readTrackingState(subdir).agents.some((agent) => agent.agent_id === "ag-clear-legacy")).toBe(true);
     clearTrackingState(subdir, SESSION);
 
     expect(existsSync(legacyTracking)).toBe(false);

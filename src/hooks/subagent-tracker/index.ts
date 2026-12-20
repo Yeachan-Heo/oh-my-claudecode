@@ -441,22 +441,29 @@ export function readDiskState(directory: string, sessionId?: string): SubagentTr
   // Legacy file absent — scan session-scoped files and merge them all.
   // This handles the backward-compat case where a hook wrote to session-scoped paths
   // but the caller reads without a session ID (e.g. after flushPendingWrites).
-  const sessionsDir = join(getOmcRoot(resolveStateDirectory(directory)), 'state', 'sessions');
-  if (!existsSync(sessionsDir)) return empty();
+  const normalizedDirectory = resolveStateDirectory(directory);
+  const rawDirectory = resolve(directory);
+  const sessionRoots = new Set([join(getOmcRoot(normalizedDirectory), 'state', 'sessions')]);
+  if (rawDirectory !== normalizedDirectory) {
+    sessionRoots.add(join(getOmcRoot(rawDirectory), 'state', 'sessions'));
+  }
 
   let merged = empty();
-  try {
-    const entries = readdirSync(sessionsDir, { withFileTypes: true });
-    const normalizedName = `${STATE_NAME}-state.json`;
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const sessionState = readFile(join(sessionsDir, entry.name, normalizedName));
-      if (sessionState) {
-        merged = mergeTrackerStates(merged, sessionState);
+  const normalizedName = `${STATE_NAME}-state.json`;
+  for (const sessionsDir of sessionRoots) {
+    if (!existsSync(sessionsDir)) continue;
+    try {
+      const entries = readdirSync(sessionsDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const sessionState = readFile(join(sessionsDir, entry.name, normalizedName));
+        if (sessionState) {
+          merged = mergeTrackerStates(merged, sessionState);
+        }
       }
+    } catch {
+      // readdirSync failed — continue with the remaining roots
     }
-  } catch {
-    // readdirSync failed — return empty
   }
 
   return merged;

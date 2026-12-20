@@ -33,10 +33,15 @@ function readJson(file) {
   }
 }
 
-// The plans whose current text no longer matches the attested version. A file that cannot be read counts as changed.
-function changedPlans(omcRoot) {
+function registryPlans(omcRoot) {
   const registry = readJson(join(omcRoot, 'state', 'plan-attest.json'));
-  const plans = registry && typeof registry.plans === 'object' && registry.plans !== null ? registry.plans : {};
+  return registry && typeof registry.plans === 'object' && registry.plans !== null ? registry.plans : {};
+}
+
+// The plans whose current text no longer matches the attested version. A file that cannot be read counts as changed.
+function changedPlans(omcRoot, legacyOmcRoot) {
+  const legacyPlans = legacyOmcRoot && legacyOmcRoot !== omcRoot ? registryPlans(legacyOmcRoot) : {};
+  const plans = { ...legacyPlans, ...registryPlans(omcRoot) };
   const changed = [];
   for (const [path, entry] of Object.entries(plans)) {
     if (!entry || typeof entry.sha256 !== 'string') continue;
@@ -75,8 +80,8 @@ function message(plan) {
  * The notice for the changed plans this session has not been told about yet, or null.
  * `text` is the model-facing message; `confirm()` records it as told, once it has been printed.
  */
-export function planAttestationNotice(data, omcRoot) {
-  const changed = changedPlans(omcRoot);
+export function planAttestationNotice(data, omcRoot, legacyOmcRoot) {
+  const changed = changedPlans(omcRoot, legacyOmcRoot);
   if (changed.length === 0) return null;
 
   // Once per changed version in a session: the marker keys each (path, current hash) pair the session has already been told.

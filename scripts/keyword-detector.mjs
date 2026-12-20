@@ -29,7 +29,7 @@ import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import process from 'node:process';
 import { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencyStateFile, withStateFileLockSync } from './lib/atomic-write.mjs';
 import { readStdin } from './lib/stdin.mjs';
-import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { resolveLegacyOmcStateRoot, resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { detectWorkContext, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
@@ -2208,7 +2208,8 @@ async function attachPlanAttestationNotice(data, omcRoot) {
   if (process.env.OMC_PLAN_ATTEST_GUARD !== '1') return null;
   try {
     const { planAttestationNotice } = await import('./lib/plan-attestation-guard.mjs');
-    let pending = planAttestationNotice(data, omcRoot);
+    const legacyOmcRoot = await resolveLegacyOmcStateRoot(typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd());
+    let pending = planAttestationNotice(data, omcRoot, legacyOmcRoot);
     if (!pending) return null;
     const print = console.log.bind(console);
     console.log = (...args) => {

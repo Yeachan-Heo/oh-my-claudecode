@@ -72,9 +72,9 @@ function readRegistry(fx: Fixture): { plans: Record<string, Record<string, unkno
 }
 
 // Runs keyword-detector.mjs (UserPromptSubmit) on a prompt with no keyword; returns its additionalContext ('' when it prints nothing).
-function runPromptHook(fx: Fixture, env: Record<string, string> = { OMC_PLAN_ATTEST_GUARD: '1' }): string {
+function runPromptHook(fx: Fixture, env: Record<string, string> = { OMC_PLAN_ATTEST_GUARD: '1' }, cwd: string = fx.project): string {
   const result = spawnSync(process.execPath, [keywordDetector], {
-    input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', prompt: 'continue', cwd: fx.project, session_id: SESSION_ID }),
+    input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', prompt: 'continue', cwd, session_id: SESSION_ID }),
     encoding: 'utf8',
     env: { PATH: process.env.PATH ?? '', HOME: fx.home, USERPROFILE: fx.home, ...env },
     timeout: 20000,
@@ -122,6 +122,30 @@ describe('plan attestation: registry and attest command', () => {
     const entry = attestPlan(fx.plan, { root: subdir });
     expect(readRegistry(fx).plans[fx.plan]?.sha256).toBe(entry.sha256);
     expect(existsSync(join(subdir, '.omc', 'state', 'plan-attest.json'))).toBe(false);
+  });
+
+  it('preserves legacy subdirectory attestation registries for CLI and hook reads', () => {
+    const fx = makeFixture();
+    const subdir = join(fx.project, 'packages', 'app');
+    const legacyRegistry = join(subdir, '.omc', 'state', 'plan-attest.json');
+    mkdirSync(dirname(legacyRegistry), { recursive: true });
+    const original = readFileSync(fx.plan, 'utf8');
+    writeFileSync(legacyRegistry, JSON.stringify({
+      version: 1,
+      plans: {
+        [fx.plan]: {
+          mode: 'full',
+          sha256: sha256(original),
+          normalizedSha256: sha256(normalizeCheckboxes(original)),
+          attestedAt: '2026-01-01T00:00:00.000Z',
+        },
+      },
+    }));
+    writeFileSync(fx.plan, '# Plan\n- [x] A\n');
+
+    const notice = runPromptHook(fx, { OMC_PLAN_ATTEST_GUARD: '1', CLAUDE_PLUGIN_ROOT: root }, subdir);
+    expect(notice).toContain('[PLAN CHANGED]');
+    expect(attestPlan(fx.plan, { checkboxOnly: true, root: subdir }).mode).toBe('checkbox-only');
   });
 
   it('checkbox-only attest accepts a tick and records mode checkbox-only', () => {
