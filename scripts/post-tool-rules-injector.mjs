@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global process, console */
 
 /**
  * PostToolUse Hook: Rules and directory context (issue #2577 bug 2, issue #4006 finding 1)
@@ -138,13 +139,24 @@ async function main() {
     const filePath = isAbsolute(rawPath) ? rawPath : join(cwd, rawPath);
     const args = { toolName, filePath, sessionId, cwd };
 
-    // Each part fails on its own: an error in one leaves the other part in place. Rules come first; the directory
-    // context gets the budget that the rules left.
-    const rules = await rulesContextFor(args, CONTEXT_LIMIT_CHARS).catch(() => null);
+    // Each part fails on its own: an error in one leaves the other part in place. The hashline tag line of a Read comes
+    // first (OMC_HASHLINE=1); rules come next and the directory context gets the budget that the rules left.
+    let hashlineText = '';
+    if (process.env.OMC_HASHLINE === '1' && toolName === 'Read') {
+      // Loaded only with the switch on, so a broken library cannot stop the rules and the directory context.
+      try {
+        const { hashlineForRead } = await import('./lib/hashline-state.mjs');
+        hashlineText = hashlineForRead({ displayPath: rawPath, filePath });
+      } catch {
+        hashlineText = '';
+      }
+    }
+    const budget = CONTEXT_LIMIT_CHARS - (hashlineText ? hashlineText.length + PART_SEPARATOR.length : 0);
+    const rules = await rulesContextFor(args, budget).catch(() => null);
     const rulesText = rules?.text ?? '';
-    const directoryBudget = CONTEXT_LIMIT_CHARS - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
+    const directoryBudget = budget - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
     const directoryText = (await directoryContextFor(args, directoryBudget).catch(() => null)) ?? '';
-    const texts = [rulesText, directoryText].filter(Boolean);
+    const texts = [hashlineText, rulesText, directoryText].filter(Boolean);
 
     if (texts.length > 0) {
       console.log(JSON.stringify({

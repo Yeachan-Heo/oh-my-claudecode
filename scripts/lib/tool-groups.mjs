@@ -36,6 +36,8 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'image': 'image',
   'acp': 'acp',
   'binary': 'binary',
+  'edit': 'edit',
+  'debug': 'debug',
   'artifact': 'artifact',
 };
 
@@ -54,6 +56,8 @@ const OPT_IN_GROUPS = [
   'image',
   'acp',
   'binary',
+  'edit',
+  'debug',
   'artifact',
 ];
 

@@ -17,7 +17,7 @@
 //   heredoc    all platforms: a here-document without its closing line (bash -n only warns and exits 0) -> deny
 //   backslash  win32: a run of backslashes not directly before " -> additionalContext warning (Git Bash halves it)
 //   dev-path   all platforms: a command that deletes, moves, overwrites, truncates, re-owns or recreates a path under /dev
-//              -> deny; also the Write, Edit, MultiEdit and NotebookEdit tools aimed at such a path (dev-guard.mjs)
+//              -> deny; also the Write, Edit, MultiEdit and NotebookEdit tools and edit_file aimed at such a path (dev-guard.mjs)
 // Checks (PowerShell, warnings only):
 //   ps-ssh-dollar  ssh with \$ inside "..." (in PowerShell \$ is no escape, the expansion happens locally)
 //   ps-dev-null    win32: 2>/dev/null outside quotes (write 2>$null)
@@ -32,7 +32,7 @@ import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { DEV_FILE_TOOLS, checkBashDevPath, checkDevFileTool } from './dev-guard.mjs';
+import { checkBashDevPath, checkDevFileTool, isDevFileTool } from './dev-guard.mjs';
 import { tokenizeBash, tokenizePowerShell, walkBashParts, walkParts } from './shell-parse.mjs';
 
 // The tokenizers, their walkers and MAX_NESTING are defined in shell-parse.mjs. They stay exported from this module for dev-guard.mjs and the tests that import it.
@@ -780,7 +780,7 @@ const excerptForLog = (text) => maskSecrets(text).slice(0, EXCERPT_CHARS);
 // The hook entry point: checks for a Bash or PowerShell call (data = hook input), one checks.jsonl row. Returns the verdict.
 export function runShellChecks(toolName, data, { platform = process.platform, env = process.env, logDir } = {}) {
   const started = process.hrtime.bigint();
-  if (DEV_FILE_TOOLS.has(toolName)) { // the /dev guard for the file writers: a row only for a denial or a failure of the guard, so checks.jsonl keeps one row per shell command
+  if (isDevFileTool(toolName)) { // the /dev guard for the file writers: a row only for a denial or a failure of the guard, so checks.jsonl keeps one row per shell command
     const fileVerdict = checkDevFileTool(toolName, data);
     if (fileVerdict.checks.length) {
       let target = '';
