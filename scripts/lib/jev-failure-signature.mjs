@@ -110,6 +110,8 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
             } else if (conditionalDepth > 0 && joinedLiteral(token) === '=~') {
               regexOperatorPositions.add(startAbs);
               atCommandStart = false;
+            } else if (conditionalDepth > 0) {
+              atCommandStart = false; // conditional operands are not shell keywords
             } else if (open?.phase === 'subject') {
               open.phase = 'await-in';
               atCommandStart = false;
@@ -185,7 +187,9 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           } else if (token.type === 'op') {
             const opIndex = toCommand(token.start);
             if (functionHeader && token.value === '(') functionHeader = false;
-            if (open?.phase === 'pattern') {
+            if (conditionalDepth > 0) {
+              atCommandStart = false;
+            } else if (open?.phase === 'pattern') {
               if (token.value === '(') casePatternOpens.add(opIndex);
               else if (token.value === ')') {
                 caseArmClosers.add(opIndex);
@@ -572,6 +576,11 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     }
     return j;
   };
+  const isProcessSubstitutionOpen = (index) => {
+    if (shell !== 'Bash') return false;
+    const previous = previousEffectiveIndex(index);
+    return previous >= 0 && (command[previous] === '<' || command[previous] === '>') && !isEscapedIndex(previous);
+  };
   for (let i = 0; i < command.length; i++) {
     const top = stack[stack.length - 1];
     const ch = command[i];
@@ -848,8 +857,12 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         }
       } else if (ch === '\\' && i + 1 < command.length) {
         const next = command[i + 1];
-        if (next === '\n') i++;
-        else top.buf += ch + command[++i];
+        if (next === '\n') {
+          i++;
+        } else {
+          if (top.regexBracket === 1 && top.regexBracketFirst) top.regexBracketFirst = false;
+          top.buf += ch + command[++i];
+        }
       } else if (ch === '$') {
         const opened = enterRegexSubstitution(top, i);
         if (opened >= 0) {
@@ -1206,7 +1219,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         wordStart = false;
         afterListOperator = false;
       }
-    } else if (ch === '(' && shell === 'Bash' && (command[i - 1] === '<' || command[i - 1] === '>') && !isEscapedIndex(i - 1)) {
+    } else if (ch === '(' && isProcessSubstitutionOpen(i)) {
       out += ch;
       stack.push({ quote: 'none', paren: true, depth: 0, savedStarts: [], start: out.length, leadingSpace: false });
       wordStart = true;

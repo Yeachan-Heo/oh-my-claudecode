@@ -325,6 +325,18 @@ describe('errorSeriesKey', () => {
     const globChildNestedBacktick = 'echo banner; a=(@("' + '$(printf "%s" "' + commentTick + 'printf ")  abc"' + commentTick + '"' + ')' + '"' + ')); test -f /__omc_review_missingA';
     expect(exit(globChildNestedBacktick)).not.toBe(exit(globChildNestedBacktick.replace('missingA', 'missingB')));
     expect(exit(globChildNestedBacktick)).toBe(exit(globChildNestedBacktick.replace('test -f', 'test  -f')));
+    const globParamQuotedChild = 'unset v; echo banner; a=(@("' + '${v:-"$(printf ' + "'%s' 'a  b'" + ')"}' + '"))' + globTail;
+    expect(exit(globParamQuotedChild)).toBe(exit(globParamQuotedChild.replace("printf '%s'", "printf   '%s'")));
+    expect(exit(globParamQuotedChild)).not.toBe(exit(globParamQuotedChild.replace("'a  b'", "'a b'")));
+    expect(exit(globParamQuotedChild)).toBe(exit(globParamQuotedChild.replace('test -f', 'test  -f')));
+    const globParamDoubleRecursive = 'unset v w; echo banner; a=(@("' + '${v:-"${w:-$(printf ' + "'%s' 'a  b'" + ')}"}' + '"))' + globTail;
+    expect(exit(globParamDoubleRecursive)).toBe(exit(globParamDoubleRecursive.replace("printf '%s'", "printf   '%s'")));
+    expect(exit(globParamDoubleRecursive)).not.toBe(exit(globParamDoubleRecursive.replace("'a  b'", "'a b'")));
+    expect(exit(globParamDoubleRecursive)).toBe(exit(globParamDoubleRecursive.replace('test -f', 'test  -f')));
+    const globParamUnquotedRecursive = 'unset v w; echo banner; a=(@("' + '${v:-${w:-$(printf ' + "'%s' 'a  b'" + ')}}' + '"))' + globTail;
+    expect(exit(globParamUnquotedRecursive)).toBe(exit(globParamUnquotedRecursive.replace("printf '%s'", "printf   '%s'")));
+    expect(exit(globParamUnquotedRecursive)).not.toBe(exit(globParamUnquotedRecursive.replace("'a  b'", "'a b'")));
+    expect(exit(globParamUnquotedRecursive)).toBe(exit(globParamUnquotedRecursive.replace('test -f', 'test  -f')));
     // Spaces in Bash regex operands are data.
     const regex = "[[ 'a  b' =~ (a  b) ]] && echo matched || false";
     expect(exit(regex)).not.toBe(exit(regex.replace('(a  b)', '(a b)')));
@@ -350,9 +362,14 @@ describe('errorSeriesKey', () => {
     const escapedTabRegex = `echo banner; [[ 'a ' =~ a\\\t ]] && echo matched; false`;
     expect(exit(escapedSpaceRegex)).not.toBe(exit(escapedTabRegex));
     expect(exit(escapedSpaceRegex)).toBe(exit(escapedSpaceRegex.replace('; false', ';   false')));
+    const regexEscapedBracketMember = "echo banner; [[ ' ' =~ [\\ ] ]]; test -f /__omc_review_missing__";
+    expect(exit(regexEscapedBracketMember)).toBe(exit(regexEscapedBracketMember.replace('test -f', 'test  -f')));
     // A regex operand ends before the next conditional expression.
     const conditionalAnd = '[[ abc =~ a && -f /__omc_missing__ ]]';
     expect(exit(conditionalAnd)).toBe(exit(conditionalAnd.replace('&& -f', '&&   -f')));
+    const conditionalKeywordOperands = 'echo banner; [[ x == x && case == case ]]; [[ "a  b" =~ (a  b) ]] && echo matched; false';
+    expect(exit(conditionalKeywordOperands)).not.toBe(exit(conditionalKeywordOperands.replace('(a  b)', '(a b)')));
+    expect(exit(conditionalKeywordOperands)).toBe(exit(conditionalKeywordOperands.replace(']] && echo', ']]   &&   echo')));
     const conditionalOr = '[[ abc =~ a || -f /__omc_missing__ ]]';
     expect(exit(conditionalOr)).toBe(exit(conditionalOr.replace('|| -f', '||   -f')));
     // A bracket-expression closer is regex data, not the conditional terminator.
@@ -370,6 +387,18 @@ describe('errorSeriesKey', () => {
     const functionBodyConditional = 'function f [[ "a  b" =~ (a  b) ]]; echo banner; f && echo matched; false';
     expect(exit(functionBodyConditional)).not.toBe(exit(functionBodyConditional.replace('(a  b)', '(a b)')));
     expect(exit(functionBodyConditional)).toBe(exit(functionBodyConditional.replace('; echo', ';   echo')));
+    const functionBodyCase = 'function f case x in x) [[ "a  b" =~ (a  b) ]] && echo matched;; esac; echo banner; f; false';
+    expect(exit(functionBodyCase)).not.toBe(exit(functionBodyCase.replace('(a  b)', '(a b)')));
+    expect(exit(functionBodyCase)).toBe(exit(functionBodyCase.replace('; echo banner', ';   echo banner')));
+    const functionBodyIf = 'function f if [[ "a  b" =~ (a  b) ]]; then echo matched; fi; echo banner; f; false';
+    expect(exit(functionBodyIf)).not.toBe(exit(functionBodyIf.replace('(a  b)', '(a b)')));
+    expect(exit(functionBodyIf)).toBe(exit(functionBodyIf.replace('; echo banner', ';   echo banner')));
+    const functionBodyWhile = 'function f while [[ "a  b" =~ (a  b) ]]; do echo matched; break; done; echo banner; f; false';
+    expect(exit(functionBodyWhile)).not.toBe(exit(functionBodyWhile.replace('(a  b)', '(a b)')));
+    expect(exit(functionBodyWhile)).toBe(exit(functionBodyWhile.replace('; echo banner', ';   echo banner')));
+    const functionHeaderParens = 'function f() { [[ "a  b" =~ (a  b) ]] && echo matched; }; echo banner; f; false';
+    expect(exit(functionHeaderParens)).not.toBe(exit(functionHeaderParens.replace('(a  b)', '(a b)')));
+    expect(exit(functionHeaderParens)).toBe(exit(functionHeaderParens.replace('; echo banner', ';   echo banner')));
     // A literal opening bracket inside a regex class does not nest another class.
     const literalBracketRegex = String.raw`echo banner; [[ '[' =~ [[] ]]; test -f /__omc_missing_one__`;
     expect(exit(literalBracketRegex)).not.toBe(exit(literalBracketRegex.replace('__omc_missing_one__', '__omc_missing_two__')));
@@ -561,6 +590,8 @@ describe('errorSeriesKey', () => {
     expect(exit(arrayProcessSub)).not.toBe(exit(arrayProcessSub.replace('\n', ' ')));
     const conditionalProcessSub = 'echo banner; [[ x == <(echo first\necho second) ]] && echo matched; false';
     expect(exit(conditionalProcessSub)).not.toBe(exit(conditionalProcessSub.replace('\n', ' ')));
+    const joinedProcessSub = 'echo banner; [[ x == <' + bs + '\n' + '(echo first >&2\necho second >&2) ]]; wait; false';
+    expect(exit(joinedProcessSub)).not.toBe(exit(joinedProcessSub.replace('>&2\necho second', '>&2 echo second')));
     const regexChildNestedBacktick = 'echo banner; [[ ")  abc" =~ "' + '$(printf "%s" "' + commentTick + 'printf ")  abc"' + commentTick + '"' + ')' + '"' + ' ]]; test -f /__omc_review_missing__';
     expect(exit(regexChildNestedBacktick)).not.toBe(exit(regexChildNestedBacktick.replace('printf ")  abc"', 'printf ") abc"')));
     expect(exit(regexChildNestedBacktick)).toBe(exit(regexChildNestedBacktick.replace('test -f', 'test  -f')));
