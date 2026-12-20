@@ -573,6 +573,23 @@ describe('omc term init', () => {
     expect(missing.stderr).not.toContain('sending to model');
   });
 
+  it.skipIf(!hasShell('fish'))('fish @omc and @o forward arguments without --default', () => {
+    const fishPath = spawnSync('sh', ['-c', 'command -v fish'], { encoding: 'utf8' }).stdout.trim();
+    const init = termInitScript('fish', { name: 'rev', default: false });
+    const script = `${init}\n@omc one two\n@o three four\n`;
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, 'omc'), '#!/bin/sh\necho "omc $*"\n');
+    chmodSync(join(bin, 'omc'), 0o755);
+    const result = spawnSync(fishPath, ['-c', script], {
+      encoding: 'utf8',
+      timeout: 15_000,
+      env: { ...process.env, PATH: `${bin}:/usr/bin:/bin`, HOME: root },
+    });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('omc term run -- one two');
+    expect(result.stdout).toContain('omc term run -- three four');
+  });
+
   it.skipIf(!hasShell('zsh'))('zsh --default parses with zsh -n', () => {
     checkSyntax('zsh', termInitScript('zsh', { name: 'rev', default: true }));
   });
