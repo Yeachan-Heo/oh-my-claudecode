@@ -66,6 +66,8 @@ export interface SpeechOutcome {
   attempts: string[];
   /** The word-timing file, when the request asked for timings and the provider returned them. */
   timingFile?: string;
+  /** Why the word-timing file was not written, when the audio was saved but the file could not be. */
+  timingError?: string;
 }
 
 /** A candidate that is not used for this request: it is not configured or cannot honour the request. */
@@ -155,7 +157,7 @@ export async function runSpeechChain(job: SpeechJob, chain: readonly TtsProvider
   const attempts: string[] = [];
   const bindings = job.persona?.bindings ?? {};
   for (const provider of candidateOrder(chain, job.persona?.provider)) {
-    if (false) {
+    if (isExternalLLMDisabled()) {
       attempts.push(`${provider}: skipped (disableExternalLLM is set)`);
       continue;
     }
@@ -172,13 +174,20 @@ export async function runSpeechChain(job: SpeechJob, chain: readonly TtsProvider
     try {
       const reply = await call.send();
       const size = writeAudio(job.file, reply.audio);
-      let timingFile: string | undefined;
-      if (reply.timing) {
-        timingFile = timingSiblingOf(job.file);
-        writeSidecar(timingFile, `${JSON.stringify(reply.timing, null, 2)}\n`);
-      }
       attempts.push(`${provider}: saved (${call.detail})`);
-      return { file: job.file, bytes: size, provider, codec: job.codec, attempts, timingFile };
+      const outcome: SpeechOutcome = { file: job.file, bytes: size, provider, codec: job.codec, attempts };
+      if (reply.timing) {
+        // The audio is paid for and on disk, so a timing file that cannot be written is reported beside it
+        // and the chain stops here.
+        const timingFile = timingSiblingOf(job.file);
+        try {
+          writeSidecar(timingFile, `${JSON.stringify(reply.timing, null, 2)}\n`);
+          outcome.timingFile = timingFile;
+        } catch (error) {
+          outcome.timingError = messageOf(error);
+        }
+      }
+      return outcome;
     } catch (error) {
       attempts.push(`${provider}: failed: ${maskSecrets(messageOf(error), call.secret)}`);
     }

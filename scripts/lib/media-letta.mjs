@@ -1,9 +1,10 @@
 /* global process, fetch */
 // Letta Cloud video provider of video_generate, used only with OMC_VIDEO_PROVIDER=letta. A job is three requests: POST
 // /v1/videos, GET /v1/videos/{id} until the status is completed, and GET /v1/videos/{id}/content?index=0 with the key. Before
-// the submit the model's capabilities are read from /v1/videos/models, and only the duration, resolution and aspect_ratio
-// values that the model lists are sent. The routes and fields follow the video-generation skill of letta-code
-// (src/skills/builtin/shared/video-generation/SKILL.md); its text is not copied. Letta charges the organization's credits.
+// the submit, when the call sets a duration, resolution or aspect_ratio, the model's capabilities are read from
+// /v1/videos/models, and only the values that the model lists are sent. The routes and fields follow the
+// video-generation skill of letta-code (src/skills/builtin/shared/video-generation/SKILL.md); its text is not copied.
+// Letta charges the organization's credits.
 
 import { lettaSettings, lettaUrl } from './letta-client.mjs';
 
@@ -17,9 +18,12 @@ const PARAM_SETS = {
 };
 const FAILED_STATES = ['failed', 'cancelled', 'expired'];
 
-/** An HTTP failure with its status only, so no part of the request (the key included) reaches a message. */
-function httpError(message, status) {
-  return Object.assign(new Error(message), { status, retryable: status === 429 || status >= 500 });
+/**
+ * An HTTP failure with its status only, so no part of the request (the key included) reaches a message. A failed POST is
+ * never retryable: a repeat of POST /v1/videos after a 429 or 5xx could create a second paid video for one job.
+ */
+function httpError(message, status, method) {
+  return Object.assign(new Error(message), { status, retryable: method !== 'POST' && (status === 429 || status >= 500) });
 }
 
 async function lettaRequest(settings, method, path, body) {
@@ -31,7 +35,7 @@ async function lettaRequest(settings, method, path, body) {
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  if (!response.ok) throw httpError(`Letta video request failed (${response.status})`, response.status);
+  if (!response.ok) throw httpError(`Letta video request failed (${response.status})`, response.status, method);
   try {
     return await response.json();
   } catch {

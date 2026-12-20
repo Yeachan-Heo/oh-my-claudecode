@@ -51,6 +51,7 @@ export const ttsTool: ToolDef = {
       );
       const lines = [`Saved ${outcome.bytes} bytes to ${outcome.file} (provider=${outcome.provider}, codec=${outcome.codec}).`];
       if (outcome.timingFile) lines.push(`Word timings: ${outcome.timingFile}.`);
+      if (outcome.timingError) lines.push(`Word timings not written: ${outcome.timingError}.`);
       lines.push(`Candidates: ${outcome.attempts.join('; ')}.`);
       return ok(lines.join('\n'));
     } catch (error) {

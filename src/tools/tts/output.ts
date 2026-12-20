@@ -39,8 +39,8 @@ function isSymbolicLink(path: string): boolean {
 
 /** Writes the audio bytes to `file` with mode 0600 and returns the byte count. */
 export function writeAudio(file: string, bytes: Buffer): number {
-  writeFileSync(file, bytes, { mode: 0o644 });
-  chmodSync(file, 0o644);
+  writeFileSync(file, bytes, { mode: 0o600 });
+  chmodSync(file, 0o600);
   return bytes.length;
 }
 
@@ -52,7 +52,7 @@ export function writeAudio(file: string, bytes: Buffer): number {
 export function checkTimingFile(audio: string, timing: string): void {
   if (timing === audio) throw new Error(`word timings would overwrite the audio file: ${audio}`);
   if (isSymbolicLink(timing)) throw new Error(`word-timing file is a symbolic link: ${timing}`);
-  if (existsSync(timing)) throw new Error(`word-timing file already exists: ${timing}`);
+  if (existsSync(timing)) throw new Error(`word-timing file already exists: ${timing}; remove it or choose another output_path`);
 }
 
 /** Writes a text file beside the audio, with mode 0600. The file must be new: `wx` refuses an existing file or link. */
