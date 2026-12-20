@@ -36,6 +36,7 @@ export const TOOL_CATEGORIES = {
   MEMORY_DIRECTIVES: 'memory-directives',
   ARTIFACT: 'artifact',
   TEST_REPORT: 'testreport',
+  WEB: 'web',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 

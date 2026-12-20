@@ -86,6 +86,7 @@ const BUDGET_BYTES: Record<string, number> = {
   'memory-directives': 700,
   artifact: 1800,
   testreport: 1900,
+  web: 900,
 };
 
 let savedHome: string | undefined;

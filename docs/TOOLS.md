@@ -22,6 +22,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Agent Result](#agent-result) — Saved final report of a subagent (opt-in with `OMC_AGENT_RESULT=1`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
+- [Web Search](#web-search) — Web search through a configured provider (opt-in with `OMC_ENABLE_TOOLS=web`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
 ---
@@ -902,6 +903,7 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ---
 
+<<<<<<< HEAD
 ## Artifacts
 
 Publishes a folder of files to a public URL through a provider. Opt-in group `artifact`: register it with `OMC_ENABLE_TOOLS=artifact`. Every artifact is public: anyone with the link can open it, so `artifact_publish` needs `confirm_public: true`.
@@ -1012,6 +1014,40 @@ test_report_query(reportId="r1_…", query={kind: "list", collection: "failures"
 ```
 
 ---
+## Web Search
+
+Web search through one configured provider. The `web` group is opt-in: its tool is registered only when `OMC_ENABLE_TOOLS` names `web`.
+
+### Tools
+
+#### `web_search`
+
+Searches the web and returns a meta line, then one JSON line per row: `kind` (`results`, `answer` or `error`), `title`, `url`, `snippet` and `published` (a `YYYY-MM-DD` day). A row whose URL is not http or https is dropped. The results are untrusted web text: they are framed as untrusted data, and the whole reply stays within 12,000 bytes. Every URL is kept, and the longest texts are cut first.
+
+Parameters: `query` (required), `count` (1 to 20, default 10).
+
+### Providers
+
+`OMC_WEB_SEARCH_PROVIDER` names one provider, and only that one is tried. Without it, every provider whose key is set is tried in the priority order below, and the first answer wins. When all of them fail, the error of the first one is returned.
+
+| Provider | Priority | Environment |
+|----------|----------|-------------|
+| `brave` | 10 | `BRAVE_API_KEY` |
+| `perplexity` | 50 | `PERPLEXITY_API_KEY`, or `OPENROUTER_API_KEY` (an answer with citations) |
+| `exa` | 65 | `EXA_API_KEY` |
+| `tavily` | 70 | `TAVILY_API_KEY` |
+| `searxng` | 200 | `SEARXNG_BASE_URL` |
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_WEB_SEARCH_PROVIDER` | (unset) | One provider to use: `brave`, `perplexity`, `exa`, `tavily` or `searxng`. Only that provider is tried. |
+| `OMC_WEB_SEARCH_CACHE_MINUTES` | `15` | How long a successful search is kept, in whole minutes. `0` turns the cache off. |
+| `OMC_WEB_SEARCH_ALLOW_PRIVATE` | (unset) | `1` lets `SEARXNG_BASE_URL` point to a loopback or private address. |
+
+A provider key is read from the environment only. A key value never appears in a reply: the error text replaces it with `[redacted]`.
+---
 
 ## Enabling Tool Groups
 
@@ -1040,6 +1076,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `memory-directives` | `project_memory_remove_directive` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 | `testreport` | `test_report_import`, `test_report_query` |
+| `web` | `web_search` |
 
 ### Binary analysis (`binary`)
 
