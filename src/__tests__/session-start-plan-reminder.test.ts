@@ -248,6 +248,47 @@ describe("plan reminder (OMC_PLAN_REMINDER=1)", () => {
     expect(additionalContextOf(json)).not.toContain("SECRET-BODY");
   });
 
+  it("does not read a boulder plan reached through a symlinked parent directory that leads outside", () => {
+    const outsideDir = join(fx.root, "outside");
+    writePlan(join(outsideDir, "secret.md"), "# Secret\n\nSECRET-BODY\n");
+    writePlan(join(fx.plansDir, "older.md"), "# Older\n\nOLD-BODY\n", 3 * HOUR_MS);
+    symlinkSync(outsideDir, join(fx.plansDir, "d"));
+    mkdirSync(join(fx.project, ".omc"), { recursive: true });
+    writeFileSync(
+      join(fx.project, ".omc", "boulder.json"),
+      JSON.stringify({ active_plan: join(fx.plansDir, "d", "secret.md"), session_ids: [], active: true }),
+    );
+
+    const json = start(fx, "s-symlink-parent", "startup");
+    expect(planBlockOf(json)).toContain("OLD-BODY");
+    expect(additionalContextOf(json)).not.toContain("SECRET-BODY");
+  });
+
+  it("does not remind of a boulder plan that is a regular file outside the plan directories", () => {
+    const outside = join(fx.root, "outside", "notes.md");
+    writePlan(outside, "# Notes\n\nOUTSIDE-BODY\n");
+    writePlan(join(fx.plansDir, "older.md"), "# Older\n\nOLD-BODY\n", 3 * HOUR_MS);
+    mkdirSync(join(fx.project, ".omc"), { recursive: true });
+    writeFileSync(
+      join(fx.project, ".omc", "boulder.json"),
+      JSON.stringify({ active_plan: outside, session_ids: [], active: true }),
+    );
+
+    const json = start(fx, "s-boulder-outside", "startup");
+    expect(planBlockOf(json)).toContain("OLD-BODY");
+    expect(additionalContextOf(json)).not.toContain("OUTSIDE-BODY");
+  });
+
+  it("does not remind of a regular file outside the plan directories that the ExitPlanMode pointer names", () => {
+    const outside = join(fx.root, "outside", "notes.md");
+    writePlan(outside, "# Notes\n\nOUTSIDE-BODY\n");
+    exitPlanMode(fx, "s-writer-outside", { filePath: outside });
+
+    const json = start(fx, "s-outside-ptr", "startup");
+    expect(planBlockOf(json)).toBe("");
+    expect(additionalContextOf(json)).not.toContain("OUTSIDE-BODY");
+  });
+
   it("records the ExitPlanMode plan from tool_response.filePath, else from tool_input.planFilePath", () => {
     const first = join(fx.plansDir, "first.md");
     const second = join(fx.plansDir, "second.md");
