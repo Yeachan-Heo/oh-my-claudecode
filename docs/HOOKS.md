@@ -391,7 +391,7 @@ To disable only this guard, set `OMC_SKIP_HOOKS=context-guard-stop` or append `c
 
 Opt-in with `OMC_PLAN_TURN_GUARD=1` (off by default; with it unset nothing is recorded and the Stop output is unchanged). A plan-mode turn of the main thread should end with a question through AskUserQuestion or with a plan through ExitPlanMode. `keyword-detector.mjs` records the prompt id and whether the prompt ends with `?`, `pre-tool-enforcer.mjs` records the last main-thread tool call of each plan-mode turn, and `workflow-drift-guard.mjs` blocks a Stop that follows neither. Subagent tool calls are not recorded. A Stop with `stop_hook_active: true` is never blocked and does not count. Each prompt is blocked at most twice; the count is kept per prompt id, not per run of consecutive Stops.
 
-The state is `<state root>/state/sessions/<session>/plan-turn.json`, one entry for the latest prompt. A new prompt replaces it. The standalone hooks (`templates/hooks`) do not run the guard: their Stop hook has no plan-turn check, and the standalone install does not copy `plan-turn-guard.mjs` into `hooks/lib`. With a standalone install, `OMC_PLAN_TURN_GUARD=1` does nothing.
+The state is `<state root>/state/sessions/<session>/plan-turn.json`, one entry for the latest prompt. A new prompt replaces it. The standalone hook templates (`templates/hooks/keyword-detector.mjs`, `templates/hooks/pre-tool-use.mjs`) do not record the prompt or the tool, so the guard does not block with them.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
