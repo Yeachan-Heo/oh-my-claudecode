@@ -1791,6 +1791,8 @@ describe('runtime v2 startup inbox dispatch', () => {
         cwd,
       })).rejects.toThrow(/Invalid OMC_TEAM_WORKER_PERMISSIONS/);
       expect(mocks.spawnWorkerInPane).not.toHaveBeenCalled();
+      // The team task directory is created before the launch descriptors are built, so a late failure would leave it.
+      expect(existsSync(absPath(cwd, TeamPaths.tasks('dispatch-team')))).toBe(false);
     } finally {
       if (previous === undefined) delete process.env.OMC_TEAM_WORKER_PERMISSIONS;
       else process.env.OMC_TEAM_WORKER_PERMISSIONS = previous;

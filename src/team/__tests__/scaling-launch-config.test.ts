@@ -457,7 +457,8 @@ describe('scaleUp launch config', () => {
 
   it('passes the configured team state root to the scale-up launch argv', async () => {
     modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/claude']);
-    config = makeConfig({ team_state_root: '/custom/team-state' });
+    const customStateRoot = join(cwd, 'custom-team-state');
+    config = makeConfig({ team_state_root: customStateRoot });
 
     const result = await scaleUp(
       'demo-team',
@@ -471,7 +472,7 @@ describe('scaleUp launch config', () => {
     expect(result).toMatchObject({ ok: true });
     expect(modelContractMocks.buildWorkerArgv).toHaveBeenCalledWith(
       'claude',
-      expect.objectContaining({ stateRoot: '/custom/team-state' }),
+      expect.objectContaining({ stateRoot: customStateRoot }),
     );
   });
 
