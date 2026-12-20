@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { speechText, toSpeech } from "../speech-text.js";
+import { SPEECH_REWRITE_PROMPT, buildClaudeSpawn, speechText, toSpeech } from "../speech-text.js";
 
 describe("toSpeech", () => {
   it("turns paths, links, code blocks and list items into spoken sentences", () => {
@@ -46,6 +46,41 @@ describe("toSpeech", () => {
       "Tabela. Tabela, 5 wierszy.",
     );
   });
+
+  it("speaks the file name of a Windows path in inline code", () => {
+    expect(toSpeech("Changed `C:\\src\\a\\b.ts` and `docs\\guide.md`.", "en")).toBe(
+      "Changed b.ts and guide.md.",
+    );
+    expect(toSpeech("Changed `src\\a\\b\\`. ", "en")).toBe("Changed b.");
+  });
+
+  it("keeps a lone leading backslash escape in inline code", () => {
+    expect(toSpeech("Match `\\d+` here", "en")).toBe("Match \\d+ here.");
+  });
+});
+
+describe("buildClaudeSpawn", () => {
+  it("routes claude through cmd.exe on Windows with cmd-quoted arguments", () => {
+    const launch = buildClaudeSpawn(
+      ["-p", "--tools", "", "--mcp-config", '{"mcpServers":{}}', "--system-prompt-file", "C:\\Users\\A B\\prompt.txt"],
+      "win32",
+    );
+    expect(launch).toEqual({
+      command: "cmd.exe",
+      args: [
+        "/d",
+        "/s",
+        "/c",
+        '"claude -p --tools "" --mcp-config "{""mcpServers"":{}}" --system-prompt-file "C:\\Users\\A B\\prompt.txt""',
+      ],
+      windowsVerbatimArguments: true,
+    });
+  });
+
+  it("spawns claude directly off Windows", () => {
+    const args = ["-p", "--system-prompt-file", "/tmp/prompt.txt"];
+    expect(buildClaudeSpawn(args, "linux")).toEqual({ command: "claude", args });
+  });
 });
 
 describe("speechText with OMC_VOICE_REWRITE=model", () => {
@@ -61,6 +96,10 @@ describe("speechText with OMC_VOICE_REWRITE=model", () => {
         `for a in "$@"; do printf '%s\\0' "$a"; done > '${join(dir, "argv")}'\n` +
         `cat > '${join(dir, "stdin")}'\n` +
         `printf '%s' "$DISABLE_OMC" > '${join(dir, "disable")}'\n` +
+        `while [ "$#" -gt 0 ]; do\n` +
+        `  if [ "$1" = "--system-prompt-file" ] && [ "$#" -ge 2 ]; then cp "$2" '${join(dir, "prompt")}'; fi\n` +
+        `  shift\n` +
+        `done\n` +
         `${body}\n`,
     );
     chmodSync(join(fakeBin, "claude"), 0o755);
@@ -102,10 +141,11 @@ describe("speechText with OMC_VOICE_REWRITE=model", () => {
       "--strict-mcp-config",
       "--mcp-config",
       '{"mcpServers":{}}',
-      "--system-prompt",
-      expect.stringContaining("Output ONLY spoken words"),
+      "--system-prompt-file",
+      expect.stringContaining("omc-speech-"),
       "",
     ]);
+    expect(readFileSync(join(dir, "prompt"), "utf8")).toBe(SPEECH_REWRITE_PROMPT);
     expect(readFileSync(join(dir, "stdin"), "utf8")).toBe("Changed `src/a/b/c.ts`.");
     expect(readFileSync(join(dir, "disable"), "utf8")).toBe("1");
   });

@@ -11,9 +11,10 @@
  */
 
 import { spawn } from "child_process";
-import { mkdtempSync, rmSync } from "fs";
+import { mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { quoteForCmd } from "../cli/tmux-utils.js";
 import { childEnv } from "../utils/windows-search.js";
 
 /** Prompt for the model variant. Text from oh-my-pi speech-rewrite.md (MIT). */
@@ -93,9 +94,17 @@ function sentence(text: string): string {
 
 /** Inline code: a path is spoken as its file name, other code as written. */
 function spokenCode(code: string): string {
-  const withoutTrailingSlash = code.replace(/\/+$/, "");
-  if (withoutTrailingSlash.includes("/") && !/\s/.test(withoutTrailingSlash)) {
-    const name = withoutTrailingSlash.slice(withoutTrailingSlash.lastIndexOf("/") + 1);
+  const withoutTrailingSlash = code.replace(/[\\/]+$/, "");
+  const lastSeparator = Math.max(
+    withoutTrailingSlash.lastIndexOf("/"),
+    withoutTrailingSlash.lastIndexOf("\\"),
+  );
+  if (lastSeparator >= 0 && !/\s/.test(withoutTrailingSlash)) {
+    // A lone leading backslash is an escape (such as \d+), not a Windows path.
+    if (lastSeparator === 0 && withoutTrailingSlash[0] === "\\" && !withoutTrailingSlash.startsWith("\\\\")) {
+      return code;
+    }
+    const name = withoutTrailingSlash.slice(lastSeparator + 1);
     if (name) return name;
   }
   return code;
@@ -171,6 +180,37 @@ export interface SpeechTextOptions {
   timeoutMs?: number;
 }
 
+export interface ClaudeSpawn {
+  command: string;
+  args: string[];
+  windowsVerbatimArguments?: boolean;
+}
+
+/**
+ * Routes `claude` through cmd.exe on Windows: npm installs it as a .cmd shim,
+ * which CreateProcess cannot start directly. Same launch route as
+ * defaultSpawnFn for factory links.
+ */
+export function buildClaudeSpawn(args: string[], platform: NodeJS.Platform = process.platform): ClaudeSpawn {
+  if (platform !== "win32") return { command: "claude", args };
+  return {
+    command: "cmd.exe",
+    args: ["/d", "/s", "/c", `"claude ${args.map(quoteForCmd).join(" ")}"`],
+    windowsVerbatimArguments: true,
+  };
+}
+
+function spawnClaude(launch: ClaudeSpawn, cwd: string, env: NodeJS.ProcessEnv) {
+  return spawn(launch.command, launch.args, {
+    cwd,
+    env: childEnv({ ...env, DISABLE_OMC: "1" }),
+    detached: process.platform !== "win32",
+    stdio: ["pipe", "pipe", "ignore"],
+    windowsHide: true,
+    ...(launch.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+  });
+}
+
 /**
  * Speech text for the configured variant. The model variant runs only with
  * OMC_VOICE_REWRITE=model; any failure there yields the deterministic text.
@@ -205,9 +245,20 @@ function rewriteWithModel(text: string, env: NodeJS.ProcessEnv, timeoutMs: numbe
       resolve(null);
       return;
     }
-    const child = spawn(
-      "claude",
-      [
+    const cleanupDir = (): void => {
+      // Best effort: a directory still in use (Windows) must not throw out of an event or timer callback.
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {
+        // The temporary directory is left behind.
+      }
+    };
+    let launch: ClaudeSpawn;
+    try {
+      // The prompt is a file, not argv: it is multiline, which cmd.exe cannot carry.
+      const promptPath = join(dir, "system-prompt.txt");
+      writeFileSync(promptPath, SPEECH_REWRITE_PROMPT, { encoding: "utf8", mode: 0o600 });
+      launch = buildClaudeSpawn([
         "-p",
         "--model",
         "haiku",
@@ -222,17 +273,22 @@ function rewriteWithModel(text: string, env: NodeJS.ProcessEnv, timeoutMs: numbe
         "--strict-mcp-config",
         "--mcp-config",
         '{"mcpServers":{}}',
-        "--system-prompt",
-        SPEECH_REWRITE_PROMPT,
-      ],
-      {
-        cwd: dir,
-        env: childEnv({ ...env, DISABLE_OMC: "1" }),
-        detached: process.platform !== "win32",
-        stdio: ["pipe", "pipe", "ignore"],
-        windowsHide: true,
-      },
-    );
+        "--system-prompt-file",
+        promptPath,
+      ]);
+    } catch {
+      cleanupDir();
+      resolve(null);
+      return;
+    }
+    let child: ReturnType<typeof spawnClaude>;
+    try {
+      child = spawnClaude(launch, dir, env);
+    } catch {
+      cleanupDir();
+      resolve(null);
+      return;
+    }
     const stop = (): void => {
       if (process.platform !== "win32" && child.pid !== undefined) {
         try {
@@ -255,12 +311,7 @@ function rewriteWithModel(text: string, env: NodeJS.ProcessEnv, timeoutMs: numbe
       settled = true;
       clearTimeout(timer);
       resolve(value);
-      // Best effort: a directory still in use (Windows) must not throw out of an event or timer callback.
-      try {
-        rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
-      } catch {
-        // The temporary directory is left behind.
-      }
+      cleanupDir();
     }
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {

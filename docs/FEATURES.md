@@ -432,7 +432,7 @@ This is an internal library: it converts reply text to speech text. Nothing call
 
 ### Implementation
 
-- Modules: `src/voice/` (`speech-text.ts`). The model variant runs `claude` with no tools, no settings, no MCP servers, in an empty directory, and kills its whole process group on timeout or on an over-long reply.
+- Modules: `src/voice/` (`speech-text.ts`). The model variant runs `claude` with no tools, no settings, no MCP servers, in an empty directory (on Windows through `cmd.exe`, so a `claude.cmd` shim can start), and kills its whole process group on timeout or on an over-long reply.
 
 ## Jev Task-Size Configuration
 
