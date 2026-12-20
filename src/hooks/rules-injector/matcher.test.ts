@@ -255,4 +255,10 @@ describe('globs against a rule with a project root', () => {
     expect(result.matches).toEqual([]);
     expect(result.skipped).toEqual([]);
   });
+
+  it('still applies a user-level content rule with globs to a file outside the project root of the working directory', () => {
+    const rule = { ...contentRule({ condition: 'KEY=', globs: '**/.env', on: 'tool-input', action: 'deny' }), projectRoot: subRoot, userLevel: true };
+    const result = matchContentRules([rule], { on: 'tool-input', toolName: 'Write', filePath: `${ROOT}/other/.env`, text: 'KEY=1' });
+    expect(result.matches).toEqual([rule]);
+  });
 });
