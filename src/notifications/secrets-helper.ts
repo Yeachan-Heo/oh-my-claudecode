@@ -16,7 +16,7 @@ import { join } from "path";
 import { getClaudeConfigDir } from "../utils/config-dir.js";
 // The shared runner and reader are CommonJS under scripts/lib, next to the provider key helper that uses them.
 import { readEnvLines, runSecretCommand } from "../../scripts/lib/secret-command.cjs";
-import { isOpReference, opRead, type OpReadStatus } from "../secrets/onepassword.js";
+import { isOpReference, opRead, type OpReadResult, type OpReadStatus } from "../secrets/onepassword.js";
 
 export const SECRETS_HELPER_SWITCH = "OMC_SECRETS_HELPER";
 export const SECRETS_OP_SWITCH = "OMC_SECRETS_OP";
@@ -155,6 +155,8 @@ export function loadSecretsHelper(budgetMs: number = HOOK_BUDGET_MS): SecretsHel
   }
 
   const timeoutMs = Math.min(settings.timeoutMs, budgetMs);
+  // One deadline for the whole call: the command and every `op read` share timeoutMs, so their sum stays within it.
+  const deadline = now + timeoutMs;
   const values: Record<string, string> = {};
   let status: SecretsHelperStatus = "ok";
 
@@ -175,7 +177,9 @@ export function loadSecretsHelper(budgetMs: number = HOOK_BUDGET_MS): SecretsHel
   const opAttempts: SecretsHelperResult["opAttempts"] = [];
   if (useOp && settings.op) {
     for (const [name, ref] of Object.entries(settings.op)) {
-      const read = opRead(ref, { deadlineMs: timeoutMs });
+      const left = deadline - Date.now();
+      // A name that starts after the deadline is not read: its status is timeout.
+      const read: OpReadResult = left > 0 ? opRead(ref, { deadlineMs: left }) : { ok: false, status: "timeout" };
       if (read.ok) {
         values[name] = read.value;
         opAttempts.push({ name, status: "ok" });

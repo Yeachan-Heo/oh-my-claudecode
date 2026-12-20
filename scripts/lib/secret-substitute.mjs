@@ -15,8 +15,9 @@ const MARKER = /\{\{omc-secret:([A-Z][A-Z0-9_]{1,63})\}\}/g;
 const MARKER_START = /\{\{omc-secret:/;
 const MARKER_STARTS = /\{\{omc-secret:/g;
 // The commands only the hook writes: the nonce read (`omc secret get`) and the wrapper of a protected marker (`omc secret proxy`
-// with its command). `omc secret proxy doctor` is the person's diagnostic and stays allowed.
-const MODEL_HOOK_ONLY = /\bomc\s+secret\s+(?:get\b|proxy\b(?!\s+doctor\b))/;
+// with its command). `omc secret proxy doctor` is the person's diagnostic and stays allowed. The commands the person runs on a
+// terminal (`set`, `op`, `approve`, `delete`) are refused as well: a model that writes `approve` could lift its own deny policy.
+const MODEL_HOOK_ONLY = /\bomc\s+secret\s+(?:get\b|proxy\b(?!\s+doctor\b)|(?:set|op|approve|delete)\b)/;
 // The host of an http(s) URL: without scheme, userinfo, port or path.
 const URL_HOST = /\bhttps?:\/\/(?:[^/\s"'`<>?#@]*@)?([^/\s"'`<>?#:]+)/gi;
 // A Bash command that names the secrets directory, its store or its CA: `.omc/secrets`, `$OMC_HOME/secrets`, `secrets/store.json`.
@@ -33,7 +34,7 @@ export function hasSecretMarker(command) {
 /** The refusal for a command the model wrote with `omc secret get` or `omc secret proxy` (not `doctor`), or null. */
 export function denyModelSecretGet(command) {
   if (typeof command !== 'string' || !MODEL_HOOK_ONLY.test(command)) return null;
-  return '[SECRETS] omc secret get and omc secret proxy are run by the hook, never written by the model. Write {{omc-secret:NAME}} in the command instead.';
+  return '[SECRETS] omc secret get and omc secret proxy are run by the hook, never written by the model. Write {{omc-secret:NAME}} in the command instead. omc secret set, op, approve and delete are run by the person on a terminal.';
 }
 
 /** The host names of the http(s) URLs in a command, lowercased. */

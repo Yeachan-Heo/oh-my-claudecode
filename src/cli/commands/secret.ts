@@ -17,6 +17,13 @@ export function assertSecretsEnabled(env: NodeJS.ProcessEnv = process.env): void
   }
 }
 
+/** `op` and `approve` change the policy of an item, so they run only on a terminal: a process without one (the model's Bash) is refused. */
+function assertTerminal(): void {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    throw new Error('this command runs on a terminal: the person runs it, the model never does');
+  }
+}
+
 function collect(value: string, previous: string[]): string[] {
   return [...previous, value];
 }
@@ -103,6 +110,7 @@ export function secretCommand(): Command {
     .option('--host <host>', 'a host the value may be sent to, repeatable', collect, [] as string[])
     .action(reporting((name: string, options: { ref: string; policy: string; grantTtlHours: string; host: string[] }) => {
       assertSecretsEnabled();
+      assertTerminal();
       const meta = store.setOpItem(store.secretsDir(), {
         name,
         ref: options.ref,
@@ -118,6 +126,7 @@ export function secretCommand(): Command {
     .description('Grant an approve item for its grant length: the person runs this on a terminal, the model never does')
     .action(reporting((name: string) => {
       assertSecretsEnabled();
+      assertTerminal();
       const meta = store.grantOp(store.secretsDir(), name);
       console.log(`granted ${meta.name} until ${meta.grantUntil}`);
     }));

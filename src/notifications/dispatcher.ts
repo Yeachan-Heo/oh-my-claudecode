@@ -394,9 +394,18 @@ function withTaskLabel(
   channel: ChatTaskChannel,
   chatId: string | undefined,
   paneId: string | undefined,
+  format: (label: string) => string = (label) => label,
 ): string {
   if (!chatSessionsEnabled() || chatId === undefined) return message;
-  return `${taskSourceLabel(channel, chatId, paneId)}${message}`;
+  return `${format(taskSourceLabel(channel, chatId, paneId))}${message}`;
+}
+
+/**
+ * Escapes a task label for the Telegram parse mode in use. Legacy Markdown (the default) reads an unpaired _, *, ` or [ as the
+ * start of an entity, and Telegram then refuses the whole message with HTTP 400. HTML needs no escape for these labels.
+ */
+function escapeTelegramLabel(label: string, parseMode: string): string {
+  return parseMode === "HTML" ? label : label.replace(/[_*`[]/g, "\\$&");
 }
 
 /**
@@ -486,10 +495,13 @@ export async function sendTelegram(
   }
 
   try {
+    const parseMode = config.parseMode || "Markdown";
     const body = JSON.stringify({
       chat_id: config.chatId,
-      text: withTaskLabel(payload.message, "telegram", config.chatId, payload.tmuxPaneId),
-      parse_mode: config.parseMode || "Markdown",
+      text: withTaskLabel(payload.message, "telegram", config.chatId, payload.tmuxPaneId, (label) =>
+        escapeTelegramLabel(label, parseMode),
+      ),
+      parse_mode: parseMode,
     });
 
     const result = await new Promise<NotificationResult>((resolve) => {
