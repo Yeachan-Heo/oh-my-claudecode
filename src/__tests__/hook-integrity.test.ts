@@ -92,9 +92,9 @@ describe('hook integrity baseline and verification', () => {
   };
 
   // One run.cjs call as Claude Code makes it: node run.cjs <script path>; the cwd is the plugin root (not a git repository).
-  function runHook(script: 'a.mjs' | 'b.mjs', env: Record<string, string> = {}) {
+  function runHook(script: 'a.mjs' | 'b.mjs', env: Record<string, string> = {}, cwd = plugin) {
     return spawnSync(process.execPath, [RUN_CJS, join(plugin, 'scripts', script)], {
-      cwd: plugin,
+      cwd,
       encoding: 'utf8',
       input: '',
       timeout: 20000,
@@ -255,6 +255,50 @@ describe('hook integrity baseline and verification', () => {
       env: { PATH: process.env.PATH, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), OMC_STATE_DIR: state, OMC_HOOK_INTEGRITY: 'warn' },
     });
     expect(run.stdout).toContain('"permissionDecision":"deny"');
+  });
+
+  it('the baseline is one for every working directory: a changed hook is refused from another project', async () => {
+    storeBaseline(plugin, await stateRoot());
+    writeFileSync(join(plugin, 'scripts', 'a.mjs'), `${hookScript('ran-a')}// changed\n`);
+    const other = join(root, 'other-project');
+    mkdirSync(other);
+    const run = runHook('a.mjs', { OMC_HOOK_INTEGRITY: 'enforce' }, other);
+    expect(run.stdout).toContain('"permissionDecision":"deny"');
+    expect(existsSync(join(marks, 'ran-a'))).toBe(false);
+  });
+
+  it('pre-tool-enforcer refuses a Bash rm of the state root that holds the baseline directory', async () => {
+    const sr = await resolveOmcStateRoot(REPO_ROOT);
+    const input = JSON.stringify({ tool_name: 'Bash', tool_input: { command: `rm -rf ${sr}` }, cwd: plugin, session_id: 'sess-1' });
+    const run = spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
+      cwd: plugin, encoding: 'utf8', input, timeout: 20000,
+      env: { PATH: process.env.PATH, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), OMC_STATE_DIR: state, OMC_HOOK_INTEGRITY: 'enforce' },
+    });
+    expect(run.stdout).toContain('"permissionDecision":"deny"');
+    expect(run.stdout).toContain('hook-integrity');
+  });
+
+  it('pre-tool-enforcer refuses a Bash command it cannot read to its end when it names the baseline directory', async () => {
+    const sr = await resolveOmcStateRoot(REPO_ROOT);
+    const command = `${'$('.repeat(70)}echo ${join(sr, 'hook-integrity', 'x.json')}${')'.repeat(70)}`;
+    const input = JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: plugin, session_id: 'sess-1' });
+    const run = spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
+      cwd: plugin, encoding: 'utf8', input, timeout: 20000,
+      env: { PATH: process.env.PATH, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), OMC_STATE_DIR: state, OMC_HOOK_INTEGRITY: 'enforce' },
+    });
+    expect(run.stdout).toContain('"permissionDecision":"deny"');
+    expect(run.stdout).toContain('hook-integrity');
+  });
+
+  it('pre-tool-enforcer lets a Bash command read the baseline directory', async () => {
+    const sr = await resolveOmcStateRoot(REPO_ROOT);
+    const command = `cat ${join(sr, 'hook-integrity', 'x.json')}`;
+    const input = JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: plugin, session_id: 'sess-1' });
+    const run = spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
+      cwd: plugin, encoding: 'utf8', input, timeout: 20000,
+      env: { PATH: process.env.PATH, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), OMC_STATE_DIR: state, OMC_HOOK_INTEGRITY: 'enforce' },
+    });
+    expect(run.stdout).not.toContain('"permissionDecision":"deny"');
   });
 
   it('the CLI resolves the state root like the runtime does', async () => {
