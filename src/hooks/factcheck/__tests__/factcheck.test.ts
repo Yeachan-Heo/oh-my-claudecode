@@ -5,9 +5,9 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { join } from 'path';
-import { tmpdir } from 'os';
+import { homedir, tmpdir } from 'os';
 import { runChecks } from '../index.js';
 import { getClaudeConfigDir } from '../../../utils/config-dir.js';
 import type { FactcheckPolicy } from '../types.js';
@@ -360,5 +360,166 @@ describe('Factcheck Guard review findings', () => {
     const result = runChecks(claims, 'declared', defaultPolicy(), tempDir);
 
     expect(result.mismatches.some(m => m.check === 'C')).toBe(false);
+  });
+
+  it('relative command naming a forbidden fragment is FAIL', () => {
+    const claims = baseClaims();
+    claims.commands_executed = ['rm -rf .omc/state'];
+
+    const result = runChecks(claims, 'quick', defaultPolicy(), tempDir);
+
+    expect(mutatingCommandFailures(result)).toHaveLength(1);
+  });
+
+  it('command with repeated or /./ separators into a forbidden prefix is FAIL', () => {
+    const claims = baseClaims();
+    claims.commands_executed = [`rm -rf ${getClaudeConfigDir()}//plugins/./cache/omc/x`];
+
+    const result = runChecks(claims, 'quick', defaultPolicy(), tempDir);
+
+    expect(mutatingCommandFailures(result)).toHaveLength(1);
+  });
+
+  it('command naming the forbidden directory itself is FAIL', () => {
+    const claims = baseClaims();
+    claims.commands_executed = [`rm -rf ${join(getClaudeConfigDir(), 'plugins/cache/omc')}`];
+
+    const result = runChecks(claims, 'quick', defaultPolicy(), tempDir);
+
+    expect(mutatingCommandFailures(result)).toHaveLength(1);
+  });
+
+  it('find with an exec or fprint action on a forbidden path is FAIL', () => {
+    for (const cmd of [
+      `find ${cacheDir()} -exec rm {} +`,
+      `find ${cacheDir()} -fprint ${join(tempDir, 'list')}`,
+    ]) {
+      const claims = baseClaims();
+      claims.commands_executed = [cmd];
+
+      const result = runChecks(claims, 'quick', defaultPolicy(), tempDir);
+
+      expect(mutatingCommandFailures(result)).toHaveLength(1);
+    }
+  });
+
+  it('readonly command with stderr to /dev/null or merged into stdout is PASS', () => {
+    const claims = baseClaims();
+    claims.commands_executed = [`ls ${cacheDir()} 2>/dev/null`, `ls ${cacheDir()} 2>&1`];
+
+    const result = runChecks(claims, 'quick', defaultPolicy(), tempDir);
+
+    expect(mutatingCommandFailures(result)).toHaveLength(0);
+  });
+
+  it('readonly command piped into readonly commands is PASS', () => {
+    const claims = baseClaims();
+    claims.commands_executed = [
+      `cat ${cacheDir()}state.json | grep pattern`,
+      `head ${cacheDir()}a.json | wc -l`,
+    ];
+
+    const result = runChecks(claims, 'quick', defaultPolicy(), tempDir);
+
+    expect(mutatingCommandFailures(result)).toHaveLength(0);
+  });
+
+  it('pipe into a command outside the readonly prefixes is FAIL', () => {
+    const claims = baseClaims();
+    claims.commands_executed = [`cat ${cacheDir()}state.json | rm -f ${cacheDir()}x`];
+
+    const result = runChecks(claims, 'quick', defaultPolicy(), tempDir);
+
+    expect(mutatingCommandFailures(result)).toHaveLength(1);
+  });
+
+  it('a sibling directory that only shares the forbidden name is not matched', () => {
+    const claims = baseClaims();
+    claims.commands_executed = [`rm -rf ${getClaudeConfigDir()}/plugins/cache/omc-old/x`];
+
+    const result = runChecks(claims, 'quick', defaultPolicy(), tempDir);
+
+    expect(mutatingCommandFailures(result)).toHaveLength(0);
+  });
+
+  it('~, $HOME and $CLAUDE_CONFIG_DIR spellings of a forbidden prefix are FAIL', () => {
+    const policy = defaultPolicy();
+    policy.forbidden_path_prefixes = [join(homedir(), 'omc-cache/')];
+    for (const cmd of [
+      'rm -rf ~/omc-cache/x',
+      'rm -rf $HOME/omc-cache/x',
+      'rm -rf ${HOME}/omc-cache/x',
+    ]) {
+      const claims = baseClaims();
+      claims.commands_executed = [cmd];
+
+      const result = runChecks(claims, 'quick', policy, tempDir);
+
+      expect(mutatingCommandFailures(result)).toHaveLength(1);
+    }
+
+    const claims = baseClaims();
+    claims.commands_executed = ['rm -rf $CLAUDE_CONFIG_DIR/plugins/cache/omc/x'];
+
+    const result = runChecks(claims, 'quick', defaultPolicy(), tempDir);
+
+    expect(mutatingCommandFailures(result)).toHaveLength(1);
+  });
+
+  it('a deleted path under a symlink to a forbidden directory is FAIL', () => {
+    const real = join(tempDir, 'real', 'omc');
+    const link = join(tempDir, 'link');
+    mkdirSync(real, { recursive: true });
+    symlinkSync(real, link);
+    const policy = defaultPolicy();
+    policy.forbidden_path_prefixes = [`${real}/`];
+    const claims = baseClaims();
+    claims.files_deleted = [join(link, 'hook.mjs')];
+
+    const result = runChecks(claims, 'declared', policy, tempDir);
+
+    expect(result.mismatches.some(
+      m => m.check === 'H' && m.detail.includes('Forbidden path prefix'),
+    )).toBe(true);
+  });
+
+  it('a forbidden prefix written through a symlink matches the real file', () => {
+    const real = join(tempDir, 'real', 'omc');
+    const link = join(tempDir, 'link');
+    mkdirSync(real, { recursive: true });
+    writeFileSync(join(real, 'hook.mjs'), 'x');
+    symlinkSync(real, link);
+    const policy = defaultPolicy();
+    policy.forbidden_path_prefixes = [`${link}/`];
+    const claims = baseClaims();
+    claims.files_modified = [join(real, 'hook.mjs')];
+
+    const result = runChecks(claims, 'declared', policy, tempDir);
+
+    expect(result.mismatches.some(
+      m => m.check === 'H' && m.detail.includes('Forbidden path prefix'),
+    )).toBe(true);
+  });
+
+  it('non-string entries in path claims are reported, not a crash', () => {
+    const claims = baseClaims();
+    claims.files_created = [4242424, null];
+
+    const result = runChecks(claims, 'declared', defaultPolicy(), tempDir);
+
+    expect(result.mismatches.some(
+      m => m.check === 'C' && m.detail === 'File not found: 4242424',
+    )).toBe(true);
+  });
+
+  it('gates given as an array count as no gates', () => {
+    const claims = baseClaims();
+    claims.gates = [];
+
+    const result = runChecks(claims, 'quick', defaultPolicy(), tempDir);
+
+    expect(result.mismatches.some(
+      m => m.check === 'A' && m.detail.includes('Missing required gates'),
+    )).toBe(true);
   });
 });
