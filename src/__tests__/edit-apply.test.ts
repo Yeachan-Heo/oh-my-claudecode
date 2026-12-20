@@ -38,6 +38,19 @@ describe('snapshotTag', () => {
   });
 });
 
+describe('line layouts', () => {
+  it('splits empty text and joins both empty layouts', () => {
+    expect(splitLines('')).toEqual({ lines: [], trailingNewline: false, eol: '\n' });
+    expect(joinLines([], { trailingNewline: false, eol: '\n' })).toBe('');
+    expect(joinLines([], { trailingNewline: true, eol: '\n' })).toBe('');
+  });
+
+  it('inserts into an empty file and deletes a whole file', () => {
+    expect(hashlineOps('', ['PUT <1:', '+x'])).toBe('x');
+    expect(hashlineOps('a\nb\n', ['CUT 1.=2'])).toBe('');
+  });
+});
+
 describe('hashline operations', () => {
   it('replaces one line from a PUT with a + body', () => {
     expect(hashlineOps('1\n2\n3\n', ['PUT 2.=2:', '+dwa'])).toBe('1\ndwa\n3\n');
@@ -61,6 +74,14 @@ describe('hashline operations', () => {
 
   it('refuses a line past the end with out_of_range', () => {
     expect(errorCode(() => hashlineOps('1\n2\n3\n', ['PUT 9.=9:', '+x']))).toBe('out_of_range');
+  });
+
+  it('refuses a negative, fractional or past-end insertion gap with out_of_range', () => {
+    for (const gap of [-1, 0.5, 2]) {
+      expect(errorCode(() => applyOps(['a'], [{ type: 'insert', gap, body: ['x'] }])), String(gap)).toBe(
+        'out_of_range',
+      );
+    }
   });
 
   it('refuses an edit that changes nothing with no_change', () => {
@@ -275,11 +296,30 @@ describe('find operations', () => {
     expect(errorCode(() => parseFind(['@@:open a', '@@:find', '@@:rep', 'y']))).toBe('parse');
   });
 
+  it('refuses malformed find sections with parse', () => {
+    const cases = [
+      ['@@:open', '@@:find', 'x', '@@:rep', 'y'],
+      ['@@:open ', '@@:find', 'x', '@@:rep', 'y'],
+      ['@@:open a', 'text'],
+      ['@@:open a'],
+      ['@@:open a', '@@:rep', 'y'],
+      ['@@:open a', '@@:find', 'x', '@@:rep', 'y', '@@:rep', 'z'],
+      ['@@:open a', '@@:find', 'x', '@@:wat', 'y'],
+      ['@@:open a', '@@:find', 'x', '@@:rep', 'y', '@@:open b'],
+    ];
+    for (const body of cases) {
+      expect(errorCode(() => parseFind(body)), body.join('|')).toBe('parse');
+    }
+  });
+
   it('inserts before the match with @@:before and reads the … guards of the old and new side', () => {
     expect(findEdit('1\n2\n3\n', '@@:open a\n@@:find\n2\n@@:before\nX')).toBe('1\nX\n2\n3\n');
     expect(errorCode(() => findEdit('a\nb\n', '@@:open a\n@@:find\na\n@@:rep\nx\n…'))).toBe('parse');
     expect(errorCode(() => findEdit('a\nb\n', '@@:open a\n@@:find\na\n…\nb\n…\nc\n@@:rep\nx'))).toBe('parse');
     expect(errorCode(() => findEdit('a\nb\n', '@@:open a\n@@:find\n…\nb\n@@:rep\nx'))).toBe('parse');
+    expect(
+      errorCode(() => findEdit('a\nX\nb\n', '@@:open a\n@@:find\na\n…\nb\n@@:rep\nx\n…\n…')),
+    ).toBe('parse');
   });
 
   it('ends a find section at a hashline header, and keeps an escaped header row as text', () => {
@@ -314,5 +354,11 @@ describe('input sections', () => {
 
   it('refuses text before the first header with parse', () => {
     expect(errorCode(() => parseInput('PUT 1.=1:\n+x'))).toBe('parse');
+  });
+
+  it('refuses a malformed, pathless or empty header with parse', () => {
+    for (const input of ['[a#AB12', '[#AB12]', '']) {
+      expect(errorCode(() => parseInput(input)), input).toBe('parse');
+    }
   });
 });
