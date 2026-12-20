@@ -190,8 +190,9 @@ describe('repo map in the SessionStart context', () => {
 
     const context = runSessionStart('startup', built, { OMC_REPO_MAP_START: '1' });
 
-    expect(context.split('the repo map refresh is off').length - 1).toBe(1);
-    expect(context).toContain(`cd "${built.root}" && npm install`);
+    const shown = `context ${context.length} chars, tail: ${context.slice(-400)}`;
+    expect(context.split('the repo map refresh is off').length - 1, shown).toBe(1);
+    expect(context, shown).toContain(`cd "${built.root}" && npm install`);
   }, 20_000);
 
   it('says nothing about the refresh when the plugin resolves its dependencies', async () => {
