@@ -418,10 +418,6 @@
       "class": "public"
     },
     {
-      "name": "OMC_JEV_MODEL",
-      "class": "public"
-    },
-    {
       "name": "OMC_JEV_POOL_SESSION_COUNTER",
       "class": "public"
     },
