@@ -431,6 +431,7 @@ function stdinRedirection(tokens, src, ctx) {
 // Whether a redirection fails before the command (such as cd) can run. Input files must exist; output parents must exist and
 // the output cannot be an existing directory.
 function redirectionFailure(tokens, src, ctx) {
+  let unknown = false;
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
     if (token.type !== 'redir') continue;
@@ -438,13 +439,16 @@ function redirectionFailure(tokens, src, ctx) {
     const target = token.target ?? (tokens[i + 1]?.type === 'word' ? tokens[i + 1] : null);
     if (target === null) continue;
     const path = bashOperand(target, ctx);
-    if (typeof path !== 'string') return true;
+    if (typeof path !== 'string') {
+      unknown = true;
+      continue;
+    }
     const resolved = realOf(path) ?? path;
     if (token.value === '<') {
       try {
-        if (statSync(resolved).isDirectory()) return true;
+        statSync(resolved);
       } catch {
-        return true;
+        return 'failed';
       }
       continue;
     }
@@ -454,14 +458,14 @@ function redirectionFailure(tokens, src, ctx) {
     } catch {
       // A missing output file is created if its parent directory exists.
     }
-    if (stat?.isDirectory()) return true;
+    if (stat?.isDirectory()) return 'failed';
     try {
-      if (!statSync(dirname(resolved)).isDirectory()) return true;
+      if (!statSync(dirname(resolved)).isDirectory()) return 'failed';
     } catch {
-      return true;
+      return 'failed';
     }
   }
-  return false;
+  return unknown ? 'unknown' : null;
 }
 
 // Whether a command is redirection-only exec (`exec < file`), which changes the current shell's stdin for later commands.
@@ -494,13 +498,9 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
   const functionStack = [];
   const groupPipes = [];
   const braceStack = [];
-  const groupStdin = () => {
-    let value = inheritedStdin;
-    for (const entry of groupPipes) {
-      if (entry.pipe) value = true;
-      if (entry.redir !== null) value = entry.redir;
-    }
-    return value;
+  const currentShellStdin = () => {
+    if (groupPipes.length > 0) return groupPipes[groupPipes.length - 1].stdin;
+    return execStdin !== null ? execStdin : inheritedStdin;
   };
   const sameScope = (a, b) => a.cwd === b.cwd && a.oldpwd === b.oldpwd;
   const addScope = (list, scope) => {
@@ -532,6 +532,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
     for (const text of leading) if (BLOCK_STARTS.has(text)) blockDepth += 1;
     const conditional = conditionalNext || blockDepth > 0;
     const redirOnlyExec = redirectionOnlyExec(words, src);
+    const execBaseStdin = currentShellStdin();
     let execStdinResult = null;
     for (const scope of scopes) {
       for (const token of tokensInCommand) {
@@ -552,22 +553,32 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         }
       }
       const redirected = stdinRedirection(tokensInCommand, src, scope);
-      const stdinInput = redirected === null ? (piped ? true : execStdin !== null ? execStdin : groupStdin()) : redirected;
+      const stdinInput = redirected === null ? (piped ? true : currentShellStdin()) : redirected;
       const hit = commandTarget(words, src, scope, stdinInput);
       if (hit) return hit;
       if (redirOnlyExec && redirected !== null) {
         execStdinResult = execStdinResult === null ? redirected : execStdinResult && redirected;
       }
     }
-    if (redirOnlyExec && !pipelineStage && !pipeNext && execStdinResult !== null) execStdin = execStdinResult;
+    if (redirOnlyExec && !pipelineStage && !pipeNext && execStdinResult !== null) {
+      const nextStdin = conditional ? execStdinResult && execBaseStdin : execStdinResult;
+      if (groupPipes.length > 0) {
+        const entry = groupPipes[groupPipes.length - 1];
+        entry.stdin = nextStdin;
+        entry.exec = nextStdin;
+      } else {
+        execStdin = nextStdin;
+      }
+    }
     // A pipeline runs each command in its own subshell: its cd does not change the directory of later commands.
     if (!pipelineStage && !pipeNext) {
       const nextScopes = [];
       for (const scope of scopes) {
-        const next = redirectionFailure(tokensInCommand, src, scope) ? undefined : afterCd(words, src, scope);
+        const redirection = redirectionFailure(tokensInCommand, src, scope);
+        const next = redirection === 'failed' ? undefined : afterCd(words, src, scope);
         if (next === undefined) addScope(nextScopes, scope);
         else {
-          if (conditional) addScope(nextScopes, scope);
+          if (conditional || redirection === 'unknown') addScope(nextScopes, scope);
           addScope(nextScopes, next);
         }
       }
@@ -634,31 +645,30 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
     }
     return -1;
   };
+  const skipRedirections = (from) => {
+    let j = from;
+    while (tokens[j]?.type === 'redir') {
+      const part = tokens[j];
+      j += 1;
+      if (part.target === undefined && tokens[j]?.type === 'word') j += 1;
+    }
+    return j;
+  };
   const trailingGroupRedir = (closeIndex) => {
     if (closeIndex === -1) return [];
-    const out = [];
-    for (let j = closeIndex + 1; j < tokens.length; ) {
-      const part = tokens[j];
-      if (part.type !== 'redir') break;
-      out.push(part);
-      if (part.target !== undefined) {
-        j += 1;
-        continue;
-      }
-      const target = tokens[j + 1]?.type === 'word' ? tokens[j + 1] : null;
-      if (target !== null) {
-        out.push(target);
-        j += 2;
-      } else {
-        j += 1;
-      }
-    }
-    return out;
+    const end = skipRedirections(closeIndex + 1);
+    return tokens.slice(closeIndex + 1, end);
   };
   const groupRedirValue = (redirTokens) => {
     if (redirTokens.length === 0) return null;
     const results = scopes.map((scope) => stdinRedirection(redirTokens, src, scope)).filter((value) => value !== null);
     return results.length === 0 ? null : results.every(Boolean);
+  };
+  const openGroup = (redir) => {
+    const stdin = redir !== null ? redir : piped ? true : currentShellStdin();
+    const entry = { stdin, exec: null };
+    groupPipes.push(entry);
+    return entry;
   };
   for (let ti = 0; ti < tokens.length; ti += 1) {
     const token = tokens[ti];
@@ -668,7 +678,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         if (hit) return hit;
         const closeIndex = findGroupClose(ti, 'paren');
         const redir = groupRedirValue(trailingGroupRedir(closeIndex));
-        groupPipes.push({ pipe: piped, redir });
+        openGroup(redir);
         scopeStack.push({ scopes, blockDepth, listScopes, execStdin });
         listScopes = scopes;
         // Inside a subshell, commands run sequentially; a pipeline stage's subshell tracks its own cd.
@@ -725,7 +735,11 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
       }
       if (pendingFunctionBody && raw === '{') {
         pendingFunctionBody = false;
-        functionStack.push({ scopes, blockDepth, listScopes, braceDepth: 1 });
+        const stdinEntry = groupPipes.length > 0 ? groupPipes[groupPipes.length - 1] : null;
+        functionStack.push({
+          scopes, blockDepth, listScopes, braceDepth: 1, execStdin, stdinEntry,
+          entryStdin: stdinEntry?.stdin, entryExec: stdinEntry?.exec,
+        });
         listScopes = scopes;
         commandTokens.push(token);
       } else if (functionStack.length > 0 && syntacticBrace) {
@@ -738,6 +752,11 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
             scopes = top.scopes;
             blockDepth = top.blockDepth;
             listScopes = top.listScopes;
+            execStdin = top.execStdin;
+            if (top.stdinEntry !== null) {
+              top.stdinEntry.stdin = top.entryStdin;
+              top.stdinEntry.exec = top.entryExec;
+            }
           }
         }
         commandTokens.push(token);
@@ -745,8 +764,8 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         const stage = pipelineStage || piped;
         const closeIndex = findGroupClose(ti, 'brace');
         const redir = groupRedirValue(trailingGroupRedir(closeIndex));
+        openGroup(redir);
         braceStack.push({ scopes, listScopes, blockDepth, stage, execStdin });
-        groupPipes.push({ pipe: piped, redir });
         if (stage) {
           pipelineStage = false;
           piped = false;
@@ -754,8 +773,8 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         commandTokens.push(token);
       } else if (raw === '}' && atStart && braceStack.length > 0) {
         const frame = braceStack.pop();
-        groupPipes.pop();
-        const next = skipNewlines(ti + 1);
+        const groupEntry = groupPipes.pop();
+        const next = skipNewlines(skipRedirections(ti + 1));
         const trailingPipe = tokens[next]?.type === 'op' && (tokens[next].value === '|' || tokens[next].value === '|&');
         listScopes = frame.listScopes;
         if (frame.stage || trailingPipe) {
@@ -764,6 +783,14 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
           execStdin = frame.execStdin;
           piped = false;
           pipelineStage = false;
+        } else if (groupEntry !== undefined && groupEntry.exec !== null) {
+          const parent = groupPipes.length > 0 ? groupPipes[groupPipes.length - 1] : null;
+          if (parent !== null) {
+            parent.stdin = groupEntry.exec;
+            parent.exec = groupEntry.exec;
+          } else {
+            execStdin = groupEntry.exec;
+          }
         }
         commandTokens.push(token);
       } else {
@@ -944,19 +971,42 @@ function stdinSearchesInput(name, args, valued) {
   return true;
 }
 
+// GNU grep's long options, for resolving getopt_long's unambiguous prefixes (such as --rec for --recursive).
+const GREP_LONG_OPTIONS = [
+  '--after-context', '--basic-regexp', '--before-context', '--binary', '--binary-files', '--byte-offset', '--color',
+  '--colour', '--context', '--count', '--dereference-recursive', '--devices', '--directories', '--exclude', '--exclude-dir',
+  '--exclude-from', '--extended-regexp', '--file', '--files-with-matches', '--files-without-match', '--fixed-strings',
+  '--group-separator', '--help', '--ignore-case', '--include', '--initial-tab', '--invert-match', '--label', '--line-buffered',
+  '--line-number', '--line-regexp', '--max-count', '--no-filename', '--no-group-separator', '--no-ignore-case',
+  '--no-messages', '--null', '--null-data', '--only-matching', '--perl-regexp', '--quiet', '--recursive', '--regexp',
+  '--silent', '--text', '--version', '--with-filename', '--word-regexp',
+];
+function grepLongOption(name) {
+  if (name.length < 3 || !name.startsWith('--')) return null;
+  const matches = GREP_LONG_OPTIONS.filter((option) => option === name || option.startsWith(name));
+  return matches.length === 1 ? matches[0] : null;
+}
+
 // True when grep is recursive: -r/-R, or the directory action --directories=recurse / -d recurse. Values of options are skipped.
 function recursiveGrep(args, valued) {
   const options = optionArgs(args, valued);
   for (let i = 0; i < options.length; i += 1) {
     const text = options[i].text;
-    if (text === '--recursive' || text === '--dereference-recursive') return true;
-    if (text === '--directories') {
-      if (options[i + 1]?.text === 'recurse') return true;
-      i += 1;
-      continue;
-    }
-    if (text.startsWith('--directories=')) {
-      if (text.slice('--directories='.length) === 'recurse') return true;
+    if (text.startsWith('--')) {
+      const eq = text.indexOf('=');
+      const name = eq === -1 ? text : text.slice(0, eq);
+      const normalized = grepLongOption(name);
+      if (normalized === '--recursive' || normalized === '--dereference-recursive') return true;
+      if (normalized === '--directories') {
+        if (eq !== -1) {
+          if (text.slice(eq + 1) === 'recurse') return true;
+        } else {
+          if (options[i + 1]?.text === 'recurse') return true;
+          i += 1;
+        }
+        continue;
+      }
+      if (eq === -1 && normalized !== null && valued.long.includes(normalized)) i += 1;
       continue;
     }
     if (isShortCluster(text)) {

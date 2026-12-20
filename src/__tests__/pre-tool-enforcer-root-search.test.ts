@@ -210,6 +210,15 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('grep -d recurse needle src'))).toBe('allow');
   });
 
+  it('normalizes unambiguous GNU grep long-option prefixes', () => {
+    expect(verdictOf(bash('grep --rec needle "$HOME"', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash('grep --rec needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('grep --rec needle src', { cwd: projectDir }))).toBe('allow');
+    expect(verdictOf(bash('grep --dere needle "$HOME"', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash('grep --dir=recurse needle "$HOME"', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash('grep --dir=skip needle "$HOME"', { cwd: projectDir }))).toBe('allow');
+  });
+
   it('judges a Glob by the directory its pattern reads when it has no path field', () => {
     expect(verdictOf(callTool('Glob', { pattern: `${projectDir}/**/*.ts` }, { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(callTool('Glob', { pattern: 'projekty/x/**/*.ts' }, { cwd: homeDir }))).toBe('allow');
@@ -368,6 +377,8 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('cd "$HOME/projekty" < input.txt; find -name needle', { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash('cd "$HOME/projekty" > missing-dir/out; find -name needle', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('cd "$HOME/projekty" > out.txt; find -name needle', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('LOGFILE=/dev/null; cd "$HOME" > "$LOGFILE"; find . -name needle', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash('cd "$HOME" < .; find . -name needle', { cwd: projectDir }))).toBe('deny');
   });
 
   it('keeps hyphen-leading operands after the option terminator', () => {
@@ -465,6 +476,11 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash("printf needle | bash -c 'exec < input.txt; rg needle'", { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash(`printf needle | bash -c 'exec < /dev/null; bash -c "rg needle"'`, { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('printf needle | { exec < /dev/null; rg needle; }', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('exec < input.txt; rg needle', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('exec < input.txt; (rg needle) < /dev/null', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('exec < input.txt; (rg needle) < input.txt', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('false && exec < input.txt; rg needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('f() { exec < input.txt; }; rg needle', { cwd: homeDir }))).toBe('deny');
   });
 
   it('preserves inherited stdin across grouped command separators', () => {
@@ -479,6 +495,12 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('(rg needle) < input.txt', { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash('printf x | (rg needle) < input.txt', { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash('printf x | { echo {; rg needle; } < /dev/null', { cwd: homeDir }))).toBe('deny');
+  });
+
+  it('skips group redirections when locating a trailing pipeline', () => {
+    expect(verdictOf(bash('{ cd "$HOME/projekty"; } > /dev/null | cat; find . -name needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('{ cd "$HOME"; } > /dev/null | cat; find . -name needle', { cwd: projectDir }))).toBe('allow');
+    expect(verdictOf(bash('{ cd "$HOME/projekty"; } > /dev/null; find . -name needle', { cwd: homeDir }))).toBe('allow');
   });
 
   it('does not let function declaration bodies change cwd', () => {
