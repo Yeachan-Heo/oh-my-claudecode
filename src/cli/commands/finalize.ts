@@ -205,9 +205,11 @@ export async function finalizeRun({ cwd, out = console.log, ciEvidence }: Finali
   }
   let failed = 0;
   for (const command of commands as FinalizeCommand[]) {
-    if (ciBundle !== undefined && ciBundle.jobs.some((job) => job.name === command.name)) {
+    // A CI job matches a finalize command by name only: the output names the job and the bundle that vouches for it, so the match is visible.
+    const ciJob = ciBundle?.jobs.find((job) => job.name === command.name);
+    if (ciBundle !== undefined && ciJob !== undefined) {
       recordCiReceipt(state.dir, { name: command.name, lane: command.lane, head: ciBundle.commit, runId: ciBundle.run_id });
-      out(`${command.name}: passed in CI run ${ciBundle.run_id}`);
+      out(`${command.name}: passed in CI run ${ciBundle.run_id}, CI job ${ciJob.name}, vouched for by bundle ${ciEvidence?.bundlePath}`);
       continue;
     }
     const receipt = (await runCheck(command, { cwd, omcRoot })) as FinalizeReceipt;

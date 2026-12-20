@@ -4,7 +4,7 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, truncateSync } from 'node:fs';
 import { join } from 'node:path';
 import type { CiBundle } from './bundle.js';
 import { canonicalJson, CiEvidenceError, isRecord } from './canonical.js';
@@ -29,17 +29,30 @@ function journalFile(omcRoot: string): string {
   return join(omcRoot, 'ci-evidence', 'nonces.jsonl');
 }
 
+/** The text of the journal up to its last newline. A last line without its newline is a write that did not finish: it is left out. */
+function completeJournal(file: string): string | undefined {
+  if (!existsSync(file)) return undefined;
+  const text = readFileSync(file, 'utf8');
+  return text.slice(0, text.lastIndexOf('\n') + 1);
+}
+
 export function appendNonceState(omcRoot: string, nonce: string, state: NonceState, at: string): void {
   mkdirSync(join(omcRoot, 'ci-evidence'), { recursive: true, mode: 0o700 });
-  appendFileSync(journalFile(omcRoot), `${JSON.stringify({ nonce, state, at })}\n`, { mode: 0o600 });
+  const file = journalFile(omcRoot);
+  // A torn last line is cut before the append, so the new line does not glue onto it.
+  const complete = completeJournal(file);
+  if (complete !== undefined && Buffer.byteLength(complete, 'utf8') !== statSync(file).size) {
+    truncateSync(file, Buffer.byteLength(complete, 'utf8'));
+  }
+  appendFileSync(file, `${JSON.stringify({ nonce, state, at })}\n`, { mode: 0o600 });
 }
 
 /** The last state written for a nonce, or undefined. A damaged journal refuses, as its nonces cannot be trusted. */
 export function nonceState(omcRoot: string, nonce: string): NonceState | undefined {
-  const file = journalFile(omcRoot);
-  if (!existsSync(file)) return undefined;
+  const text = completeJournal(journalFile(omcRoot));
+  if (text === undefined) return undefined;
   let state: NonceState | undefined;
-  for (const line of readFileSync(file, 'utf8').split('\n')) {
+  for (const line of text.split('\n')) {
     if (line === '') continue;
     let entry: unknown;
     try {
@@ -51,6 +64,23 @@ export function nonceState(omcRoot: string, nonce: string): NonceState | undefin
     if (entry.state === 'issued' || entry.state === 'used') state = entry.state;
   }
   return state;
+}
+
+/** The time the journal recorded for the issue of a nonce (its `at`), or undefined. Signing takes the issue time from here, not from the file. */
+export function nonceIssuedAt(omcRoot: string, nonce: string): string | undefined {
+  const text = completeJournal(journalFile(omcRoot));
+  if (text === undefined) return undefined;
+  for (const line of text.split('\n')) {
+    if (line === '') continue;
+    let entry: unknown;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      throw new CiEvidenceError('ci evidence: the nonce journal is damaged');
+    }
+    if (isRecord(entry) && entry.nonce === nonce && entry.state === 'issued' && typeof entry.at === 'string') return entry.at;
+  }
+  return undefined;
 }
 
 /** Issues a challenge for a verified bundle and journals its nonce as issued. Returns the canonical challenge text. */
