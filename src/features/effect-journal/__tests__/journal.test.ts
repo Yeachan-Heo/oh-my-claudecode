@@ -175,6 +175,19 @@ describe('effect journal records', () => {
     expect(readEffectRecord(stateDir, 'release', replacement)).toMatchObject({ key: replacement, state: 'intent' });
   });
 
+  it('refuses a high surrogate followed by a code unit above the low-surrogate range', () => {
+    const replacement = `upper-${String.fromCodePoint(0xfffd)}${String.fromCharCode(0xe000)}`;
+    const lone = `upper-\uD800\uE000`;
+    expect(sha256Hex(lone)).toBe(sha256Hex(replacement));
+
+    expect(beginEffect({ stateDir, scope: 'release', key: replacement, bindingSha256: BINDING_A }).status).toBe('created');
+    expect(() => beginEffect({ stateDir, scope: 'release', key: lone, bindingSha256: BINDING_A })).toThrow('invalid effect key');
+    expect(() => readEffectRecord(stateDir, 'release', lone)).toThrow('invalid effect key');
+    expect(() => findEffectRecordsByKey(stateDir, lone)).toThrow('invalid effect key');
+    expect(() => transitionEffect({ stateDir, scope: 'release', key: lone, to: 'dispatched' })).toThrow('invalid effect key');
+    expect(readEffectRecord(stateDir, 'release', replacement)).toMatchObject({ key: replacement, state: 'intent' });
+  });
+
   it('accepts a key with a well-formed surrogate pair', () => {
     const key = 'pair-😀';
     expect(beginEffect({ stateDir, scope: 'release', key, bindingSha256: BINDING_A }).status).toBe('created');
