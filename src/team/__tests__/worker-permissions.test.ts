@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { readOnlyAgentRoles, resolveWorkerPermission } from '../worker-permissions.js';
-import { buildLaunchArgs, getContract } from '../model-contract.js';
+import { buildLaunchArgs, buildValidatedWorkerLaunchDescriptor, getContract } from '../model-contract.js';
 import type { CliAgentType } from '../model-contract.js';
 import { loadConfig } from '../../config/loader.js';
 
@@ -335,5 +335,48 @@ describe('probe profile', () => {
     expect(permission.mode).toBe('native');
     expect(permission.flags).toEqual([]);
     expect(readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8')).toContain('codex');
+  });
+});
+
+describe('appended prompt after a claude profile', () => {
+  beforeEach(() => {
+    vi.mocked(loadConfig).mockReturnValue({ team: {} } as unknown as ReturnType<typeof loadConfig>);
+  });
+  afterEach(() => {
+    vi.mocked(loadConfig).mockReset();
+  });
+
+  it('guarded: the positional prompt follows -- so it is not read as an allowed tool', () => {
+    withEnv(GUARDED_ENV, () => {
+      const { args } = buildValidatedWorkerLaunchDescriptor(
+        'claude',
+        { teamName: 't', workerName: 'w', cwd: '/tmp', role: 'executor', stateRoot: '/s', resolvedBinaryPath: '/usr/bin/claude' },
+        ['PROMPT'],
+      );
+      expect(args.slice(-4)).toEqual(['--allowedTools', 'Bash(omc team api:*)', '--', 'PROMPT']);
+    });
+  });
+
+  it('read profile: the positional prompt follows -- so it is not read as an --add-dir value', () => {
+    withEnv(GUARDED_ENV, () => {
+      const { args } = buildValidatedWorkerLaunchDescriptor(
+        'claude',
+        { teamName: 't', workerName: 'w', cwd: '/tmp', role: 'architect', stateRoot: '/s', resolvedBinaryPath: '/usr/bin/claude' },
+        ['PROMPT'],
+      );
+      expect(args.slice(-4)).toEqual(['--add-dir', '/s', '--', 'PROMPT']);
+    });
+  });
+
+  it('bypass: without a profile the prompt stays the last argument and no -- is added', () => {
+    withEnv({ OMC_TEAM_WORKER_PERMISSIONS: undefined }, () => {
+      const { args } = buildValidatedWorkerLaunchDescriptor(
+        'claude',
+        { teamName: 't', workerName: 'w', cwd: '/tmp', role: 'executor', stateRoot: '/s', resolvedBinaryPath: '/usr/bin/claude' },
+        ['PROMPT'],
+      );
+      expect(args.slice(-1)).toEqual(['PROMPT']);
+      expect(args).not.toContain('--');
+    });
   });
 });
