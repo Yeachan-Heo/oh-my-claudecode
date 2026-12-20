@@ -255,6 +255,43 @@ describe("hook-config reader", () => {
       expect(merged.events?.["session-idle"]?.enabled).toBe(true);
     });
 
+    it("keeps the existing event enabled flag when the hook entry omits it", () => {
+      const hookConfig = {
+        version: 1,
+        enabled: true,
+        events: {
+          "ask-user-question": { template: "Question: {{question}}" },
+        },
+      } as unknown as HookNotificationConfig;
+      const merged = mergeHookConfigIntoNotificationConfig(
+        hookConfig,
+        {
+          ...baseNotifConfig,
+          events: { "ask-user-question": { enabled: true } },
+        },
+      );
+      expect(merged.events?.["ask-user-question"]?.enabled).toBe(true);
+    });
+
+    it("applies per-platform enabled overrides from the hook entry", () => {
+      const hookConfig: HookNotificationConfig = {
+        version: 1,
+        enabled: true,
+        events: {
+          "session-end": {
+            enabled: true,
+            platforms: { telegram: { enabled: false } },
+          },
+        },
+      };
+      const merged = mergeHookConfigIntoNotificationConfig(
+        hookConfig,
+        baseNotifConfig,
+      );
+      expect(merged.events?.["session-end"]?.telegram?.enabled).toBe(false);
+      expect(merged.telegram?.botToken).toBe("tok-123");
+    });
+
     it("returns unmodified config when hookConfig has no events", () => {
       const hookConfig: HookNotificationConfig = {
         version: 1,
