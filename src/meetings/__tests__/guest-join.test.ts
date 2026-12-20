@@ -62,7 +62,16 @@ describe('joinAsGuest (Teams)', () => {
   });
 
   it('sets the microphone on when the mode asks for it', async () => {
-    const page = new FakePage(teamsForm({ [TEAMS.mic.selector]: { pressed: true } }));
+    const page = new FakePage(
+      teamsForm({
+        [TEAMS.mic.selector]: { pressed: true },
+        [TEAMS.join]: {
+          onClick: (p) => {
+            delete p.elements[TEAMS.join];
+          },
+        },
+      }),
+    );
     await joinAsGuest(page, 'teams', { url: 'https://teams.example/x', name: 'Bot', mic: 'on' });
     expect(page.elements[TEAMS.mic.selector].pressed).toBe(false);
   });
