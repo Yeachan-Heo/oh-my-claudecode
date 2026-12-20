@@ -185,25 +185,31 @@ function readPidRecord(pidPath: string): PidRecord | null {
 
 function writePidRecord(pidPath: string, record: PidRecord): void {
   const tempPath = `${pidPath}.${process.pid}.tmp`;
-  fs.writeFileSync(tempPath, JSON.stringify(record), { mode: 0o600 });
-  fs.renameSync(tempPath, pidPath);
+  try {
+    fs.writeFileSync(tempPath, JSON.stringify(record), { mode: 0o600 });
+    fs.renameSync(tempPath, pidPath);
+  } catch (error) {
+    fs.rmSync(tempPath, { force: true });
+    throw error;
+  }
 }
 
 /** Removes a dead daemon's retained staging socket only when it is still the recorded socket entry. */
-async function reclaimStaleStaging(stale: PidRecord | null): Promise<void> {
+async function reclaimStaleStaging(stale: PidRecord | null): Promise<boolean> {
   const staging = stale?.staging;
-  if (!staging) return;
+  if (!staging) return true;
   try {
     const stat = fs.lstatSync(staging.path);
-    if (!stat.isSocket()) return;
+    if (!stat.isSocket()) return true;
     if (typeof staging.dev === 'number' && typeof staging.ino === 'number') {
-      if (stat.dev !== staging.dev || stat.ino !== staging.ino) return;
+      if (stat.dev !== staging.dev || stat.ino !== staging.ino) return true;
     } else if (await socketAnswers(staging.path)) {
-      return;
+      return true;
     }
     fs.rmSync(staging.path, { force: true });
-  } catch {
-    // The stale staging entry is already gone or inaccessible.
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT';
   }
 }
 
@@ -376,8 +382,9 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
     });
   let stagedSocketPath: string | undefined;
   let listenerIdentity: SocketIdentity | undefined;
+  let reclaimedStale = false;
   const startUnix = async (): Promise<void> => {
-    await reclaimStaleStaging(stalePid);
+    reclaimedStale = await reclaimStaleStaging(stalePid);
     if (await socketAnswers(options.socketPath)) {
       throw new Error(`an LSP daemon already answers at ${options.socketPath}`);
     }
@@ -414,7 +421,10 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
       await new Promise<void>((resolve) => server.close(() => resolve()));
       removeOwnedEntry(stagedSocketPath, listenerIdentity);
     }
-    if (ownsPidFile(options.pidPath)) fs.rmSync(options.pidPath, { force: true });
+    if (ownsPidFile(options.pidPath)) {
+      if (!reclaimedStale && stalePid?.staging) writePidRecord(options.pidPath, stalePid);
+      else fs.rmSync(options.pidPath, { force: true });
+    }
     throw error;
   }
 

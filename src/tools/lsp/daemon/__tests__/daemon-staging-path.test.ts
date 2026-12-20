@@ -15,6 +15,11 @@ const fsControl = vi.hoisted(() => ({
   onLink: undefined as ((stagingPath: string, targetPath: string) => void) | undefined,
   onLinkTarget: '',
   lastStagingPath: undefined as string | undefined,
+  failTempWrite: undefined as { path: string; occurrence: number; seen: number } | undefined,
+  failTempRename: undefined as
+    | { from: string; to: string; occurrence: number; seen: number }
+    | undefined,
+  failLink: new Map<string, Error>(),
 }));
 
 vi.mock('crypto', async (importOriginal) => {
@@ -48,6 +53,11 @@ vi.mock('fs', async (importOriginal) => {
     }) as typeof actual.lstatSync,
     linkSync: ((existingPath: Parameters<typeof actual.linkSync>[0], newPath: Parameters<typeof actual.linkSync>[1]) => {
       const target = String(newPath);
+      const linkFailure = fsControl.failLink.get(target);
+      if (linkFailure) {
+        fsControl.failLink.delete(target);
+        throw linkFailure;
+      }
       if (fsControl.onLink && target === fsControl.onLinkTarget) {
         fsControl.lastStagingPath = String(existingPath);
         const hook = fsControl.onLink;
@@ -56,6 +66,29 @@ vi.mock('fs', async (importOriginal) => {
       }
       return actual.linkSync(existingPath, newPath);
     }) as typeof actual.linkSync,
+    writeFileSync: ((...args: Parameters<typeof actual.writeFileSync>) => {
+      const entryPath = String(args[0]);
+      const failure = fsControl.failTempWrite;
+      if (failure && entryPath === failure.path) {
+        failure.seen += 1;
+        if (failure.seen === failure.occurrence) {
+          throw Object.assign(new Error('pid record update failed'), { code: 'EIO' });
+        }
+      }
+      return actual.writeFileSync(...args);
+    }) as typeof actual.writeFileSync,
+    renameSync: ((...args: Parameters<typeof actual.renameSync>) => {
+      const from = String(args[0]);
+      const to = String(args[1]);
+      const failure = fsControl.failTempRename;
+      if (failure && from === failure.from && to === failure.to) {
+        failure.seen += 1;
+        if (failure.seen === failure.occurrence) {
+          throw Object.assign(new Error('pid record update failed'), { code: 'EIO' });
+        }
+      }
+      return actual.renameSync(...args);
+    }) as typeof actual.renameSync,
   };
 });
 
@@ -76,18 +109,17 @@ async function createStaleSocket(entryPath: string): Promise<{ dev: number; ino:
   return { dev: stat.dev, ino: stat.ino };
 }
 
-function lockArtifacts(socketPath: string): string[] {
-  const directory = path.dirname(path.resolve(socketPath));
-  let canonicalDirectory = directory;
-  try {
-    canonicalDirectory = fs.realpathSync(directory);
-  } catch {
-    // The directory may not exist in this test.
-  }
+function lockPathFor(socketPath: string): string {
+  const canonicalDirectory = fs.realpathSync(path.dirname(path.resolve(socketPath)));
   const digest = createHash('sha256').update(canonicalDirectory).digest('hex');
-  const prefix = `.omc-lsp-start-${digest}`;
+  return path.join(canonicalDirectory, `.omc-lsp-start-${digest}`);
+}
+
+function lockArtifacts(socketPath: string): string[] {
   try {
-    return fs.readdirSync(canonicalDirectory).filter((name) => name.startsWith(prefix));
+    const lockPath = lockPathFor(socketPath);
+    const prefix = path.basename(lockPath);
+    return fs.readdirSync(path.dirname(lockPath)).filter((name) => name.startsWith(prefix));
   } catch {
     return [];
   }
@@ -101,6 +133,9 @@ beforeEach(() => {
   fsControl.onLink = undefined;
   fsControl.onLinkTarget = '';
   fsControl.lastStagingPath = undefined;
+  fsControl.failTempWrite = undefined;
+  fsControl.failTempRename = undefined;
+  fsControl.failLink.clear();
   harness.setup();
 });
 
@@ -112,6 +147,9 @@ afterEach(async () => {
   fsControl.onLink = undefined;
   fsControl.onLinkTarget = '';
   fsControl.lastStagingPath = undefined;
+  fsControl.failTempWrite = undefined;
+  fsControl.failTempRename = undefined;
+  fsControl.failLink.clear();
   await harness.cleanup();
 });
 
@@ -509,11 +547,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
     const pidA = path.join(paths.dir, 'a.pid');
     const pidB = path.join(paths.dir, 'b.pid');
     const first = await serve({ dir: paths.dir, socketPath, pidPath: pidA }, [hoverTool()], undefined);
-    const canonicalDirectory = fs.realpathSync(path.dirname(path.resolve(socketPath)));
-    const lockPath = path.join(
-      canonicalDirectory,
-      `.omc-lsp-start-${createHash('sha256').update(canonicalDirectory).digest('hex')}`,
-    );
+    const lockPath = lockPathFor(socketPath);
     let markAcquired!: () => void;
     const acquired = new Promise<void>((resolve) => {
       markAcquired = resolve;
@@ -546,6 +580,83 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
       releaseHold();
       await holding.catch(() => undefined);
     }
+  });
+
+  it.each([
+    ['write', 1],
+    ['rename', 1],
+    ['write', 2],
+    ['rename', 2],
+  ] as const)('cleans up a pid record update %s failure at step %s and allows retry', async (operation, occurrence) => {
+    const paths = pathsIn(`pid-update-${operation}-${occurrence}`);
+    const socketPath = path.join(paths.dir, 'qq');
+    const tempPath = `${paths.pidPath}.${process.pid}.tmp`;
+    fs.mkdirSync(paths.dir, { recursive: true });
+    cryptoControl.bytes = [0];
+    if (operation === 'write') {
+      fsControl.failTempWrite = { path: tempPath, occurrence, seen: 0 };
+    } else {
+      fsControl.failTempRename = {
+        from: tempPath,
+        to: paths.pidPath,
+        occurrence,
+        seen: 0,
+      };
+    }
+
+    await expect(
+      startLspDaemonServer({ socketPath, pidPath: paths.pidPath, tools: [hoverTool()] }),
+    ).rejects.toThrow('pid record update failed');
+
+    expect(fs.existsSync(socketPath)).toBe(false);
+    expect(fs.existsSync(paths.pidPath)).toBe(false);
+    expect(fs.existsSync(tempPath)).toBe(false);
+    expect(fs.readdirSync(paths.dir)).toEqual([]);
+    expect(lockArtifacts(socketPath)).toEqual([]);
+
+    fsControl.failTempWrite = undefined;
+    fsControl.failTempRename = undefined;
+    cryptoControl.bytes = [0];
+    await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
+    const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+  });
+
+  it('preserves stale staging metadata when startup lock acquisition fails', async () => {
+    const paths = pathsIn('stale-metadata-lock-failure');
+    const socketPath = path.join(paths.dir, 'rr');
+    const stalePath = path.join(paths.dir, '.0');
+    fs.mkdirSync(paths.dir, { recursive: true });
+    const identity = await createStaleSocket(stalePath);
+    const staleRecord = {
+      pid: 2_000_000_000,
+      startTime: 1,
+      protocol: 1,
+      staging: { path: stalePath, ...identity },
+    };
+    fs.writeFileSync(paths.pidPath, JSON.stringify(staleRecord), { mode: 0o600 });
+    fsControl.failLink.set(
+      lockPathFor(socketPath),
+      Object.assign(new Error('lock acquisition denied'), { code: 'EACCES' }),
+    );
+    cryptoControl.bytes = [0];
+
+    await expect(
+      startLspDaemonServer({ socketPath, pidPath: paths.pidPath, tools: [hoverTool()] }),
+    ).rejects.toThrow('lock acquisition denied');
+
+    expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8'))).toEqual(staleRecord);
+    expect(fs.lstatSync(stalePath).ino).toBe(identity.ino);
+    expect(lockArtifacts(socketPath)).toEqual([]);
+
+    cryptoControl.bytes = [0];
+    await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
+    const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
   });
 
   it('allows only one concurrent start to publish the same socket path', async () => {
