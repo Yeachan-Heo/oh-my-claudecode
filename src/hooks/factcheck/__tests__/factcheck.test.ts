@@ -198,3 +198,167 @@ describe('Factcheck Guard (issue #1155)', () => {
     )).toBe(true);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Review findings: command chaining, path normalization, deleted paths,
+// empty cwd, gate values and relative paths
+// ---------------------------------------------------------------------------
+
+describe('Factcheck Guard review findings', () => {
+  let tempDir: string;
+
+  const cacheDir = () => join(getClaudeConfigDir(), 'plugins/cache/omc/');
+
+  function allGatesTrue(claims: Record<string, unknown>): Record<string, unknown> {
+    claims.gates = {
+      selftest_ran: true,
+      goldens_ran: true,
+      sentinel_stop_smoke_ran: true,
+      shadow_leak_check_ran: true,
+    };
+    return claims;
+  }
+
+  function mutatingCommandFailures(result: ReturnType<typeof runChecks>) {
+    return result.mismatches.filter(
+      m => m.check === 'H' && m.detail.includes('Forbidden mutating command'),
+    );
+  }
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), 'factcheck-'));
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('readonly command chained with a mutating one is FAIL', () => {
+    const claims = baseClaims();
+    claims.commands_executed = [`ls /tmp && rm -rf ${cacheDir()}foo`];
+
+    const result = runChecks(claims, 'quick', defaultPolicy(), tempDir);
+
+    expect(result.verdict).toBe('FAIL');
+    expect(mutatingCommandFailures(result)).toHaveLength(1);
+  });
+
+  it('readonly command redirected into a forbidden path is FAIL', () => {
+    const claims = baseClaims();
+    claims.commands_executed = [`echo pwned > ${cacheDir()}hook.mjs`];
+
+    const result = runChecks(claims, 'quick', defaultPolicy(), tempDir);
+
+    expect(mutatingCommandFailures(result)).toHaveLength(1);
+  });
+
+  it('find -delete inside a forbidden path is FAIL', () => {
+    const claims = baseClaims();
+    claims.commands_executed = [`find ${cacheDir()} -delete`];
+
+    const result = runChecks(claims, 'quick', defaultPolicy(), tempDir);
+
+    expect(mutatingCommandFailures(result)).toHaveLength(1);
+  });
+
+  it('command naming a forbidden path substring is FAIL', () => {
+    const claims = baseClaims();
+    claims.commands_executed = [`rm -rf ${join(tempDir, '.omc/state')}`];
+
+    const result = runChecks(claims, 'quick', defaultPolicy(), tempDir);
+
+    expect(mutatingCommandFailures(result)).toHaveLength(1);
+  });
+
+  it('relative path with a forbidden fragment is FAIL', () => {
+    const claims = baseClaims();
+    claims.files_created = ['.omc/state/ralph-state.json'];
+
+    const result = runChecks(claims, 'declared', defaultPolicy(), tempDir);
+
+    expect(result.mismatches.some(
+      m => m.check === 'H' && m.detail.includes('Forbidden path fragment'),
+    )).toBe(true);
+  });
+
+  it('relative path that climbs into a forbidden prefix is FAIL', () => {
+    const claims = baseClaims();
+    claims.files_created = ['../omc/hook.mjs'];
+    const runtime = join(getClaudeConfigDir(), 'plugins/cache/other');
+
+    const result = runChecks(claims, 'declared', defaultPolicy(), runtime);
+
+    expect(result.mismatches.some(
+      m => m.check === 'H' && m.detail.includes('Forbidden path prefix'),
+    )).toBe(true);
+  });
+
+  it('forbidden path listed only in files_deleted is FAIL, with no file-not-found check', () => {
+    const claims = baseClaims();
+    claims.files_deleted = [join(cacheDir(), 'touched.txt')];
+
+    const result = runChecks(claims, 'declared', defaultPolicy(), tempDir);
+
+    expect(result.mismatches.some(m => m.check === 'H')).toBe(true);
+    expect(result.mismatches.some(m => m.check === 'C')).toBe(false);
+  });
+
+  it('forbidden path also listed in files_deleted is still FAIL', () => {
+    const claims = baseClaims();
+    const forbidden = join(cacheDir(), 'touched.txt');
+    claims.files_modified = [forbidden];
+    claims.files_deleted = [forbidden];
+
+    const result = runChecks(claims, 'declared', defaultPolicy(), tempDir);
+
+    expect(result.mismatches.some(m => m.check === 'H')).toBe(true);
+  });
+
+  it('strict mode fails an empty or blank claims.cwd', () => {
+    for (const cwd of ['', '   ']) {
+      const claims = allGatesTrue(baseClaims());
+      claims.cwd = cwd;
+
+      const result = runChecks(claims, 'strict', defaultPolicy(), tempDir);
+
+      expect(result.verdict).toBe('FAIL');
+      expect(result.mismatches.some(m => m.check === 'argv_parity')).toBe(true);
+    }
+  });
+
+  it('strict mode treats gate values other than true as not run', () => {
+    const claims = baseClaims();
+    claims.cwd = tempDir;
+    claims.gates = {
+      selftest_ran: 'false',
+      goldens_ran: 'false',
+      sentinel_stop_smoke_ran: 'false',
+      shadow_leak_check_ran: 'false',
+    };
+
+    const result = runChecks(claims, 'strict', defaultPolicy(), tempDir);
+
+    expect(result.verdict).toBe('FAIL');
+    expect(result.mismatches.some(m => m.check === 'B')).toBe(true);
+  });
+
+  it('primitive claims.gates is reported as missing gates, not a crash', () => {
+    const claims = baseClaims();
+    claims.gates = true;
+
+    const result = runChecks(claims, 'quick', defaultPolicy(), tempDir);
+
+    expect(result.verdict).toBe('FAIL');
+    expect(result.mismatches.some(m => m.check === 'A')).toBe(true);
+  });
+
+  it('relative file path is checked against the runtime cwd', () => {
+    writeFileSync(join(tempDir, 'only-here.txt'), 'x');
+    const claims = baseClaims();
+    claims.files_created = ['only-here.txt'];
+
+    const result = runChecks(claims, 'declared', defaultPolicy(), tempDir);
+
+    expect(result.mismatches.some(m => m.check === 'C')).toBe(false);
+  });
+});
