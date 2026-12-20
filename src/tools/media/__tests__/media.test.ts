@@ -112,6 +112,15 @@ describe('media jobs: the job store (08.1)', () => {
     expect(findReusableJob(omcRoot, 'video', 'x', finishedAt)).toBeUndefined();
   });
 
+  it('reuses a job only for the same options, so the same prompt with another duration is a new job', () => {
+    const five = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['fal'], options: { duration: 5 } });
+    updateJob(omcRoot, five.id, { status: 'running' });
+
+    expect(findReusableJob(omcRoot, 'video', 'x', Date.now(), { duration: 5 })?.id).toBe(five.id);
+    expect(findReusableJob(omcRoot, 'video', 'x', Date.now(), { duration: 10 })).toBeUndefined();
+    expect(findReusableJob(omcRoot, 'video', 'x', Date.now())).toBeUndefined();
+  });
+
   it('does not read a job whose id is not a UUID, so an id cannot point outside the jobs directory', () => {
     expect(readJob(omcRoot, '../../secret')).toBeNull();
     expect(readJob(omcRoot, 'not-a-uuid')).toBeNull();
@@ -202,6 +211,36 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
     const started = ADAPTERS.fal.start({ kind: 'video', prompt: 'x', config, env: { FAL_KEY: 'SECRETKEY123' } });
     await expect(started).rejects.toThrow(/500/);
     await expect(started).rejects.not.toThrow(/SECRETKEY123/);
+  });
+
+  it('fal: the start body carries duration, resolution and aspect ratio, and leaves out the ones not set', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    let base = '';
+    base = await localServer((req, res) => {
+      let raw = '';
+      req.on('data', (chunk: Buffer) => {
+        raw += chunk.toString('utf8');
+      });
+      req.on('end', () => {
+        bodies.push(JSON.parse(raw) as Record<string, unknown>);
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ request_id: 'r1', status_url: `${base}/s`, response_url: `${base}/r` }));
+      });
+    });
+    const config = readMediaConfig(configDirWith({ media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t' } } } }));
+    const env = { FAL_KEY: 'key' };
+
+    await ADAPTERS.fal.start({
+      kind: 'video',
+      prompt: 'x',
+      options: { duration: 10, resolution: '720p', aspectRatio: '16:9' },
+      config,
+      env,
+    });
+    await ADAPTERS.fal.start({ kind: 'video', prompt: 'x', config, env });
+
+    expect(bodies[0]).toEqual({ prompt: 'x', duration: 10, resolution: '720p', aspect_ratio: '16:9' });
+    expect(Object.keys(bodies[1])).toEqual(['prompt']);
   });
 
   it('fal: the queue runs to COMPLETED, and the output names the video URL', async () => {

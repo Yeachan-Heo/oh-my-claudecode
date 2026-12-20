@@ -46,6 +46,7 @@ const SAVED_ENV = [
   'OUT_DIR',
   'OMC_TTS_CHAIN',
   'OMC_TTS_API_KEY',
+  'OMC_VOICE_TTS_CMD',
   'OPENAI_API_KEY',
   'XAI_API_KEY',
   'OMC_IMAGE_PROVIDER',
@@ -264,6 +265,30 @@ describe('omc infer', () => {
 
     expect(process.exitCode).toBe(2);
     expect(envelope()).toMatchObject({ ok: false, error: { code: 'unavailable' } });
+  });
+
+  it('tts convert names only the chain providers, and tts providers marks the local engine as voices-only', async () => {
+    process.env.OMC_TTS_CHAIN = 'openai,xai';
+    process.env.OMC_VOICE_TTS_CMD = 'fake-speak {text_path}';
+
+    await runInfer(['tts', 'convert', '--prompt', 'hi', '--output', 'out.mp3', '--json']);
+    expect(process.exitCode).toBe(2);
+    expect(envelope().error.message).not.toContain('OMC_VOICE_TTS_CMD');
+
+    await runInfer(['tts', 'providers', '--json']);
+    const providers = envelope().outputs[0].value as Array<{ name: string; ready: boolean; voicesOnly: boolean }>;
+    expect(providers.find((entry) => entry.name === 'local')).toMatchObject({ ready: true, voicesOnly: true });
+    expect(providers.find((entry) => entry.name === 'openai')).toMatchObject({ voicesOnly: false });
+  });
+
+  it('model run fails with output_too_large above 10 MiB and returns no cut answer', async () => {
+    writeFileSync(join(binDir, 'codex'), '#!/bin/sh\ncat > /dev/null\nhead -c 11534336 /dev/zero | tr "\\0" a\n');
+    chmodSync(join(binDir, 'codex'), 0o755);
+
+    await runInfer(['model', 'run', '--provider', 'codex', '--prompt', 'hi', '--json']);
+
+    expect(process.exitCode).toBe(1);
+    expect(envelope()).toMatchObject({ ok: false, error: { code: 'output_too_large' } });
   });
 
   it('image generate exits 2 with unavailable without an image provider', async () => {
