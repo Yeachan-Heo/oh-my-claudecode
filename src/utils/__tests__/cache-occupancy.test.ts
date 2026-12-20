@@ -9,6 +9,8 @@ import { pathIdentity, processStartIdentities, publishCacheOccupancy, readOccupi
 
 const readFailures = vi.hoisted(() => new Map<string, string>());
 const lstatFailures = vi.hoisted(() => new Map<string, string>());
+// Fault-injected write/rename prefixes for renewal failure tests.
+const fsFailures = vi.hoisted(() => ({ write: '', rename: '' }));
 // What the machine id file holds while a test plays another machine; empty reads the real file.
 const machineId = vi.hoisted(() => ({ value: '' }));
 // The host name a test plays; empty reads the real one.
@@ -56,13 +58,21 @@ vi.mock('fs', async () => {
       if (machineId.value && String(args[0]) === '/etc/machine-id') return `${machineId.value}\n`;
       return actual.readFileSync(...args);
     }),
+    writeFileSync: vi.fn((...args: Parameters<typeof actual.writeFileSync>) => {
+      if (fsFailures.write && String(args[0]).startsWith(fsFailures.write)) throw Object.assign(new Error('injected write failure'), { code: 'EIO' });
+      return actual.writeFileSync(...args);
+    }),
+    renameSync: vi.fn((...args: Parameters<typeof actual.renameSync>) => {
+      if (fsFailures.rename && (String(args[0]).startsWith(fsFailures.rename) || String(args[1]).startsWith(fsFailures.rename))) throw Object.assign(new Error('injected rename failure'), { code: 'EIO' });
+      return actual.renameSync(...args);
+    }),
   };
 });
 
 describe('cache occupancy registry', () => {
   let dir: string;
   beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'omc-occupancy-')); });
-  afterEach(() => { vi.unstubAllEnvs(); readFailures.clear(); lstatFailures.clear(); placeProbes.machineId = 0; placeProbes.namespace = 0; rmSync(dir, { recursive: true, force: true }); });
+  afterEach(() => { vi.unstubAllEnvs(); readFailures.clear(); lstatFailures.clear(); fsFailures.write = ''; fsFailures.rename = ''; placeProbes.machineId = 0; placeProbes.namespace = 0; rmSync(dir, { recursive: true, force: true }); });
 
   it.each([
     ['typescript', null],
@@ -299,7 +309,7 @@ describe('cache occupancy registry', () => {
     ['typescript', null],
     ['script', '../../../scripts/lib/cache-occupancy.mjs'],
   ])('removes a foreign record 30 days past its updatedAt and keeps a younger one, for %s', async (_name, path) => {
-    const mod = path ? await import(path) : { publishCacheOccupancy, readOccupiedPluginRoots };
+    let mod = path ? await import(path) : await import('../cache-occupancy.js');
     const registry = join(dir, '.omc', 'cache-occupancy');
     const checkout = join(dir, 'checkout');
     mkdirSync(registry, { recursive: true });
@@ -319,7 +329,14 @@ describe('cache occupancy registry', () => {
     const own = async (ageDays: number, unnamed: boolean, pid?: number) => {
       clearRegistry();
       machineId.value = unnamed ? '' : 'id-of-this-machine';
-      if (unnamed) { readFailures.set('/etc/machine-id', 'ENOENT'); readFailures.set('/var/lib/dbus/machine-id', 'ENOENT'); }
+      if (unnamed) {
+        readFailures.set('/etc/machine-id', 'ENOENT');
+        readFailures.set('/var/lib/dbus/machine-id', 'ENOENT');
+        // No naming program answers either, so no platform can name this machine; reset the module so no cached id survives.
+        Object.assign(system, { kind: 'Windows_NT', status: 1, stdout: '', runs: 0 });
+        vi.resetModules();
+        mod = path ? await import(path) : await import('../cache-occupancy.js');
+      }
       try {
         expect(await mod.publishCacheOccupancy(checkout, dir)).toBe(true);
         const file = join(registry, readdirSync(registry)[0]);
@@ -330,6 +347,10 @@ describe('cache occupancy registry', () => {
       } finally {
         readFailures.clear();
         machineId.value = '';
+        if (unnamed) {
+          Object.assign(system, { kind: '', stdout: '', status: 0, runs: 0 });
+          vi.resetModules();
+        }
       }
     };
     expect({
@@ -453,6 +474,45 @@ describe('cache occupancy registry', () => {
       machineId.value = '';
     }
   });
+
+  // Renewal runs on every tool call and must stay best-effort: a failing write or rename preserves the existing record and leaves no temp file.
+  it.each([
+    ['typescript', null],
+    ['script', '../../../scripts/lib/cache-occupancy.mjs'],
+  ].flatMap(([name, path]) => ['write', 'rename'].map(stage => [name, path, stage]))) (
+    'keeps the original record when renewal %s fails without throwing, for %s', async (_name, path, stage) => {
+      const mod = path
+        ? await import(path)
+        : { publishCacheOccupancy, renewCacheOccupancy, pathIdentity };
+      const registry = join(dir, '.omc', 'cache-occupancy');
+      const root = join(dir, 'checkout');
+      mkdirSync(root, { recursive: true });
+      const day = 24 * 60 * 60 * 1000;
+      machineId.value = 'id-of-this-machine';
+      try {
+        const published = path
+          ? mod.publishCacheOccupancy(root, dir, process.pid, 'owner-start')
+          : await mod.publishCacheOccupancy(root, dir, 'owner-start');
+        expect(published).toBe(true);
+        const name = readdirSync(registry)[0];
+        const file = join(registry, name);
+        const record = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+        const stale = JSON.stringify({ ...record, updatedAt: new Date(Date.now() - 40 * day).toISOString() });
+        writeFileSync(file, stale);
+        if (stage === 'write') fsFailures.write = `${file}.`;
+        else fsFailures.rename = file;
+
+        let result: boolean | undefined;
+        expect(() => { result = mod.renewCacheOccupancy(root, dir, process.pid); }).not.toThrow();
+        expect(result).toBe(true);
+        expect(readFileSync(file, 'utf8')).toBe(stale);
+        expect(readdirSync(registry)).toEqual([name]);
+      } finally {
+        fsFailures.write = '';
+        fsFailures.rename = '';
+        machineId.value = '';
+      }
+    });
 
   it.skipIf(process.platform === 'win32')('the plugin UserPromptSubmit hook renews its session occupancy record', async () => {
     const pluginRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
