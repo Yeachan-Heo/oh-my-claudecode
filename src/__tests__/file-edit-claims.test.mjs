@@ -47,6 +47,11 @@ const file = (name) => join(project, name);
 const claimsDir = () => join(stateDir, 'file-claims');
 const claimCount = () => (existsSync(claimsDir()) ? readdirSync(claimsDir()).filter((n) => n.endsWith('.json')).length : 0);
 const readRecord = (path) => JSON.parse(readFileSync(fileClaimPath(stateDir, path), 'utf8'));
+/** The file_ownership list that the real subagent tracker wrote for one agent of a session (undefined when none). */
+const ownershipOf = (sessionId, agentId) => {
+  const state = JSON.parse(readFileSync(join(stateDir, 'sessions', sessionId, 'subagent-tracking-state.json'), 'utf8'));
+  return state.agents.find((a) => a.agent_id === agentId)?.file_ownership;
+};
 
 describe('fileLocksOn', () => {
   it('is on only for OMC_FILE_LOCKS=1', () => {
@@ -267,17 +272,52 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     expect(existsSync(join(stateDir, 'file-claims'))).toBe(false);
   });
 
-  it('records the file ownership of the agent through the tracker when the plugin root is set', () => {
+  // The tracker tests run the built plugin (dist/, from the build of the test job), so the real recordFileOwnership writes the state.
+  const PLUGIN = { CLAUDE_PLUGIN_ROOT: ROOT };
+
+  it('records the claimed file in the file_ownership of the running agent through the real tracker', () => {
     trackerState('s1', { a1: 'running' });
-    const pluginRoot = join(root, 'plugin');
-    const seen = join(root, 'ownership.json');
-    mkdirSync(join(pluginRoot, 'dist', 'hooks', 'subagent-tracker'), { recursive: true });
-    writeFileSync(
-      join(pluginRoot, 'dist', 'hooks', 'subagent-tracker', 'index.js'),
-      `import { writeFileSync } from 'node:fs';\nexport function recordFileOwnership(...args) { writeFileSync(${JSON.stringify(seen)}, JSON.stringify(args)); }\n`,
-    );
-    hook(editOf('a1', 'src/x.ts'), { CLAUDE_PLUGIN_ROOT: pluginRoot });
-    expect(JSON.parse(readFileSync(seen, 'utf8'))).toEqual([project, 'a1', join(project, 'src/x.ts'), 's1']);
+    hook(editOf('a1', 'src/x.ts'), PLUGIN);
+    expect(ownershipOf('s1', 'a1')).toEqual(['src/x.ts']);
+  });
+
+  it('does not record the ownership again for a renewed claim, so the tracker is not loaded for every write', () => {
+    trackerState('s1', { a1: 'running' });
+    hook(editOf('a1', 'src/x.ts'), PLUGIN);
+    trackerState('s1', { a1: 'running' }); // the entry is gone; a renewal by the same owner must not write it back
+    hook(editOf('a1', 'src/x.ts'), PLUGIN);
+    expect(ownershipOf('s1', 'a1') ?? []).toEqual([]);
+  });
+
+  it('records a takeover of a stopped owner under the agent that takes the file over', () => {
+    trackerState('s1', { a1: 'stopped', a2: 'running' });
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: Date.now() });
+    expect(decisionOf(hook(editOf('a2', 'src/x.ts'), PLUGIN))).toBeNull();
+    expect(ownershipOf('s1', 'a2')).toEqual(['src/x.ts']);
+    expect(ownershipOf('s1', 'a1') ?? []).toEqual([]);
+    expect(readFileSync(join(claimsDir(), 'incidents.jsonl'), 'utf8')).toContain('"new_owner":"a2"');
+  });
+
+  it('keeps no claim of an earlier target of a Bash call that is denied on a later target', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    hook(editOf('a1', 'src/x.ts'));
+    const denied = hook({
+      tool_name: 'Bash',
+      agent_id: 'a2',
+      tool_input: { command: `echo 1 > ${file('src/y.ts')} && echo 2 > ${file('src/x.ts')}` },
+    });
+    expect(decisionOf(denied)).toBe('deny');
+    expect(existsSync(fileClaimPath(stateDir, file('src/y.ts')))).toBe(false);
+    expect(claimCount()).toBe(1);
+  });
+
+  it('claims a scratch file under /dev/shm, so a second agent is denied for it', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    const scratch = `/dev/shm/omc-w2-e14-${process.pid}.txt`;
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: `echo x > ${scratch}` } }))).toBeNull();
+    const denied = hook({ tool_name: 'Edit', agent_id: 'a2', tool_input: { file_path: scratch, old_string: 'a', new_string: 'b' } });
+    expect(decisionOf(denied)).toBe('deny');
+    expect(reasonOf(denied)).toContain(`omc-w2-e14-${process.pid}.txt`);
   });
 });
 
