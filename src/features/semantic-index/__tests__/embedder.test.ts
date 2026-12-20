@@ -32,8 +32,7 @@ describe('embedTexts', () => {
       model: 'nomic-embed-text',
       input: ['login verifies a token', 'connect opens the database'],
     });
-    expect(vectors).toHaveLength(2);
-    expect(vectors[0]).toHaveLength(DIM);
+    expect(vectors).toEqual([hashEmbed('login verifies a token', DIM), hashEmbed('connect opens the database', DIM)]);
   });
 
   it('posts to /v1/embeddings for openai-compatible and sorts the rows by index', async () => {

@@ -4,8 +4,8 @@ import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { buildIndex } from '../indexer.js';
 import { searchSemantic, SEARCH_SNIPPET_CHARS } from '../search.js';
-import { semanticIndexDbPath } from '../store.js';
-import { startFakeEmbeddingServer, type FakeEmbeddingServer } from './fake-embedding-server.js';
+import { openStore, replaceFile, semanticIndexDbPath } from '../store.js';
+import { hashEmbed, startFakeEmbeddingServer, type FakeEmbeddingServer } from './fake-embedding-server.js';
 
 const DIM = 64;
 const ENABLED = { OMC_SEMANTIC_INDEX: '1', OMC_SEMANTIC_MODEL: 'fake-embed' };
@@ -124,6 +124,33 @@ describe('searchSemantic', () => {
     await expect(search('user login token', { env: { OMC_SEMANTIC_BASE_URL: url } })).rejects.toThrow(
       `embedding provider unreachable: ${url}`,
     );
+  });
+});
+
+describe('a build that commits while the query is being embedded', () => {
+  it('drops the hits of the replaced chunks instead of throwing', async () => {
+    server.delayMs = 300;
+    const sent = server.requests.length;
+    const pending = search('user login token');
+    while (server.requests.length === sent) await new Promise((resolve) => setTimeout(resolve, 10));
+    const db = openStore(dbPath);
+    try {
+      replaceFile(db, {
+        path: 'src/auth.ts',
+        sha256: 'replaced',
+        mtimeMs: 1,
+        chunks: [{ startLine: 1, endLine: 1, text: 'export const replaced = 1;', vector: hashEmbed('replaced', DIM) }],
+      });
+    } finally {
+      db.close();
+    }
+
+    const result = await pending;
+
+    expect(result.state).toBe('ok');
+    if (result.state !== 'ok') return;
+    expect(result.hits.length).toBeGreaterThan(0);
+    expect(result.hits.every((hit) => hit.path === 'src/db.ts')).toBe(true);
   });
 });
 
