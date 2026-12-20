@@ -7,7 +7,7 @@
 // severity shows at the next start.
 
 import { existsSync, readFileSync } from 'node:fs';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { getClaudeConfigDir } from './config-dir.mjs';
@@ -111,6 +111,38 @@ function processIsZombie(pid) {
   }
 }
 
+function processStartMs(pid) {
+  if (process.platform === 'linux') {
+    try {
+      const statText = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const end = statText.lastIndexOf(')');
+      if (end < 0) return null;
+      const fields = statText.slice(end + 2).split(' ');
+      const startTicks = Number(fields[19]);
+      const procStat = readFileSync('/proc/stat', 'utf8');
+      const btimeMatch = procStat.match(/^btime\s+(\d+)/m);
+      const btime = btimeMatch ? Number(btimeMatch[1]) : NaN;
+      if (!Number.isFinite(startTicks) || !Number.isFinite(btime)) return null;
+      return btime * 1000 + (startTicks * 1000) / 100;
+    } catch {
+      return null;
+    }
+  }
+  if (process.platform === 'darwin') {
+    try {
+      const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+        encoding: 'utf8',
+      }).trim();
+      const started = Date.parse(out);
+      return Number.isFinite(started) ? started : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 function pendingRaiseIsLive(marker) {
   if (!marker || typeof marker !== 'object') return false;
   if (typeof marker.token !== 'string' || typeof marker.started_at !== 'string') return false;
@@ -118,6 +150,8 @@ function pendingRaiseIsLive(marker) {
   if (!Number.isFinite(started) || Date.now() - started > PENDING_RAISE_LEASE_MS) return false;
   if (typeof marker.pid !== 'number' || !Number.isSafeInteger(marker.pid) || marker.pid <= 0) return false;
   if (processIsZombie(marker.pid)) return false;
+  const processStarted = processStartMs(marker.pid);
+  if (processStarted !== null && started + 2_000 < processStarted) return false;
   try {
     process.kill(marker.pid, 0);
     return true;

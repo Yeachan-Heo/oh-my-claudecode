@@ -7,6 +7,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -777,6 +778,47 @@ describe("escalate: stale re-escalation", () => {
 
     finish({ ok: false, status: 500 });
     await run;
+  });
+
+  it("an orphaned pending raise with a reused live pid is restored and raised again", async () => {
+    writeConfig({ routes: { medium: ["inbox"], high: ["webhook"] }, stale_threshold_minutes: 1 });
+    const { esc } = await load();
+    const file = esc.escalationStorePath();
+    const raisedAt = new Date(Date.now() - 5 * HOUR_MS).toISOString();
+    const child = spawn(process.execPath, ["-e", "process.stdout.write('ready\\n'); setInterval(() => {}, 1000)"], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    try {
+      await new Promise<void>((resolve) => child.stdout!.once("data", () => resolve()));
+      writeStore(file, [
+        {
+          id: "esc-reused",
+          severity: "HIGH",
+          original_severity: "MEDIUM",
+          source: "test",
+          message: "reused pid",
+          created_at: raisedAt,
+          last_escalated_at: new Date().toISOString(),
+          acked_at: null,
+          reescalation_count: 1,
+          closed_at: null,
+          pending_raise: {
+            token: "reused-token",
+            pid: child.pid,
+            started_at: new Date(Date.now() - 10 * 60_000).toISOString(),
+            before: { severity: "MEDIUM", reescalation_count: 0, last_escalated_at: raisedAt },
+          },
+        },
+      ]);
+
+      const changes = await esc.reescalateStale(file);
+
+      expect(changes).toMatchObject([{ from: "MEDIUM", to: "HIGH", delivered: true }]);
+      expect(readStore(file)[0].pending_raise).toBeUndefined();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      child.kill("SIGKILL");
+    }
   });
 
   it("an orphaned pending raise is restored and raised again after its runner is gone", async () => {

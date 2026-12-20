@@ -242,6 +242,32 @@ describe("SessionStart re-escalation of stale entries", () => {
     expect(await waitFor(() => existsSync(marker))).toBe(true);
   });
 
+  it("starts a recovery child when a pending marker's pid was reused by a newer process", async () => {
+    writeStubDist();
+    const child = spawn(process.execPath, ["-e", "process.stdout.write('ready\\n'); setInterval(() => {}, 1000)"], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    try {
+      await new Promise<void>((resolve) => child.stdout!.once("data", () => resolve()));
+      writeEscalations([
+        {
+          ...entry("esc-reused", "HIGH", 300),
+          pending_raise: pendingMarker({
+            pid: child.pid,
+            started_at: new Date(Date.now() - 10 * 60_000).toISOString(),
+          }),
+        },
+      ]);
+      const marker = join(project, "reescalated.txt");
+
+      sessionStart({ OMC_ESCALATION: "1", OMC_TEST_REESCALATE_MARKER: marker }, pluginRoot);
+
+      expect(await waitFor(() => existsSync(marker))).toBe(true);
+    } finally {
+      child.kill("SIGKILL");
+    }
+  });
+
   it("starts a recovery child for a pending raise owned by a zombie process", async () => {
     if (process.platform !== "linux") return;
     writeStubDist();
