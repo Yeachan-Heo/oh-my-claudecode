@@ -129,7 +129,7 @@ end of the work.
 
 1. Write the verified findings to a findings file in the scratch directory:
    `{"verdict": "block|revise|pass", "findings": [{severity, claim, location, command, actualOutput, expectedOutput, intendedBehavior, reviewers}]}`.
-   `location` is `path:line` or `path:start-end`; `reviewers` names the reviewers whose run produced the finding.
+   `location` is `path:line` or `path:start-end` with a repo-relative path (an absolute path under the checkout is made relative by the script); `reviewers` names the reviewers whose run produced the finding.
 2. Show the trial payload. The script writes nothing without `--post`:
 
 ```bash
@@ -138,7 +138,7 @@ node "$H/scripts/pr-inline-review.mjs" <findings.json> --pr <number>
 ```
 
 3. Publish only after the user says yes to that payload: run the same command with `--post` and `OMC_PR_INLINE_PUBLISH=1` in the environment.
-4. Report the printed counts (`new`, `persistent`, `omitted`, `posted`). Exit code 1 with `write state unknown` means the write may have happened: tell the user to check the pull request comments and do not run the publication again.
+4. Report the printed counts (`new`, `persistent`, `omitted`, `duplicates`, `posted`). Exit code 1 with `write state unknown` means the write may have happened: tell the user to check the pull request comments and do not run the publication again.
 
 Comment content, placement and the gate: `references/publish.md`.
 
