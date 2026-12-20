@@ -746,6 +746,8 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     }
   }
   const finalTop = stack[stack.length - 1];
+  // An unterminated regex operand (open bracket, no `]]`) is still part of the command.
+  if (finalTop.quote === 'regex') return out + (finalTop.buf ?? '');
   return finalTop.quote === 'none' ? out.replace(/\n+$/, '') : out;
 };
 
