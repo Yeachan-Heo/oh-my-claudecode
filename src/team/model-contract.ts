@@ -6,14 +6,26 @@ import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/mode
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 import type { WorkerLaunchDescriptor } from './types.js';
 import type { ExternalModelsDefaults } from '../shared/types.js';
+import { resolveWorkerPermission, type WorkerPermission } from './worker-permissions.js';
 
 export type CliAgentType = 'claude' | 'codex' | 'gemini' | 'cursor' | 'grok' | 'antigravity';
+
+/** Flags that widen a worker's permissions. A profile launch drops them from the caller's extra flags. */
+const PERMISSION_WIDENING_FLAGS: ReadonlySet<string> = new Set([
+  '--dangerously-skip-permissions',
+  '--dangerously-bypass-approvals-and-sandbox',
+  '--yolo',
+]);
+
+function withoutWideningFlags(extraFlags: string[]): string[] {
+  return extraFlags.filter((flag) => !PERMISSION_WIDENING_FLAGS.has(flag));
+}
 
 export interface CliAgentContract {
   agentType: CliAgentType;
   binary: string;
   installInstructions: string;
-  buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags?: string[]): string[];
+  buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags?: string[], permission?: WorkerPermission): string[];
   parseOutput(rawOutput: string): string;
   /** Whether this agent supports a prompt/headless mode that bypasses TUI input */
   supportsPromptMode?: boolean;
@@ -28,6 +40,10 @@ export interface WorkerLaunchConfig {
   reasoningEffort?: string;
   cwd: string;
   extraFlags?: string[];
+  /** Role of the worker (an agent name) for its permission profile. */
+  role?: string;
+  /** Team state root; a guarded worker may write its state there. */
+  stateRoot?: string;
   /**
    * Optional pre-validated absolute CLI binary path.
    * Used by runtime preflight validation to ensure spawns are pinned.
@@ -207,8 +223,9 @@ const CONTRACTS: Record<CliAgentType, CliAgentContract> = {
     agentType: 'claude',
     binary: 'claude',
     installInstructions: 'Install Claude CLI: https://claude.ai/download',
-    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = []): string[] {
-      const args = ['--dangerously-skip-permissions'];
+    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = [], permission?: WorkerPermission): string[] {
+      const profile = permission && permission.mode !== 'bypass' ? permission : undefined;
+      const args = profile ? [...profile.flags] : ['--dangerously-skip-permissions'];
       if (shouldUseClaudeBareMode() && !extraFlags.includes('--bare')) {
         args.push('--bare');
       }
@@ -223,7 +240,7 @@ const CONTRACTS: Record<CliAgentType, CliAgentContract> = {
       if (reasoningEffort) {
         args.push('--effort', reasoningEffort);
       }
-      return [...args, ...extraFlags];
+      return [...args, ...(profile ? withoutWideningFlags(extraFlags) : extraFlags)];
     },
     parseOutput(rawOutput: string): string {
       return rawOutput.trim();
@@ -237,13 +254,14 @@ const CONTRACTS: Record<CliAgentType, CliAgentContract> = {
     // or positional prompt mode here; runtime dispatch writes inbox.md and nudges
     // the live Codex TUI with `codex` as the worker process.
     supportsPromptMode: false,
-    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = []): string[] {
-      const args = ['--dangerously-bypass-approvals-and-sandbox'];
+    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = [], permission?: WorkerPermission): string[] {
+      const profile = permission && permission.mode !== 'bypass' ? permission : undefined;
+      const args = profile ? [...profile.flags] : ['--dangerously-bypass-approvals-and-sandbox'];
       if (model) args.push('--model', model);
       if (reasoningEffort) {
         args.push('-c', `model_reasoning_effort="${reasoningEffort}"`);
       }
-      return [...args, ...extraFlags];
+      return [...args, ...(profile ? withoutWideningFlags(extraFlags) : extraFlags)];
     },
     parseOutput(rawOutput: string): string {
       // Codex outputs JSONL — extract the last assistant message
@@ -436,7 +454,14 @@ export function resolveValidatedBinaryPath(agentType: CliAgentType): string {
 }
 
 export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {
-  return getContract(agentType).buildLaunchArgs(config.model, config.reasoningEffort, config.extraFlags);
+  const permission = resolveWorkerPermission({
+    agentType,
+    role: config.role,
+    cwd: config.cwd,
+    stateRoot: config.stateRoot,
+    outputFile: config.output_file,
+  });
+  return getContract(agentType).buildLaunchArgs(config.model, config.reasoningEffort, config.extraFlags, permission);
 }
 
 export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {

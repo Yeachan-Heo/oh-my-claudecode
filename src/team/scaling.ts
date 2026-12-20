@@ -1324,6 +1324,8 @@ export async function scaleUpOwned(
               workerName,
               cwd: workerCwd,
               resolvedBinaryPath: launchBinary,
+              ...(canonical ? { role: canonical } : {}),
+              stateRoot: resolveTeamStateRoot(leaderCwd, sanitized),
               ...(workerModel ? { model: workerModel } : {}),
               ...(workerReasoningEffort
                 ? { reasoningEffort: workerReasoningEffort }
