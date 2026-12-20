@@ -691,6 +691,34 @@ describe('the classifier and the serve command', () => {
     expect(code).toBe(1);
     expect(lines).toContain(`onnx root: ${onnxRootOf(root)}`);
   });
+
+  it('prints a URL that parses and answers when served on the IPv6 loopback ::1', async () => {
+    const lines: string[] = [];
+    const io = { out: (line: string) => lines.push(line), err: (line: string) => lines.push(line) };
+    const fake = {
+      models: ['gliclass-edge-v3.0'],
+      warm: async () => {},
+      classify: async (_input: unknown, labels: string[]) => whole(labels.map(() => 1 / labels.length)),
+      close: async () => {},
+    };
+    const running = jevOnnxServeCommand({
+      host: '::1',
+      port: 0,
+      models: [],
+      omcRoot: root,
+      env: { OMC_JEV_ONNX: '1' },
+      io,
+      makeClassifier: () => fake as unknown as ReturnType<typeof createClassifier>,
+    });
+    await vi.waitFor(() => expect(lines.some((line) => line.startsWith('serving '))).toBe(true));
+    const printed = /at (\S+) \(Ctrl\+C/.exec(lines.find((line) => line.startsWith('serving ')) ?? '')?.[1] ?? '';
+    const url = new URL(printed);
+    expect(url.hostname).toBe('[::1]');
+    // A GET to the decision path is refused with 405: the request reached the server through the printed URL.
+    expect((await fetch(url)).status).toBe(405);
+    process.emit('SIGINT');
+    expect(await running).toBe(0);
+  });
 });
 
 describe('the probe', () => {
