@@ -303,7 +303,21 @@ async function readDispatchStoreForWrite(teamName: string, cwd: string): Promise
 async function writeDispatchStore(teamName: string, entries: DispatchStoreEntry[], cwd: string): Promise<void> {
   const path = absPath(cwd, TeamPaths.dispatchRequests(teamName));
   ensureDirWithMode(dirname(path));
-  atomicWriteJson(path, entries.map((entry) => (entry.kind === 'request' ? (entry.raw ?? entry.request) : entry.raw)));
+  atomicWriteJson(path, entries.map((entry) => {
+    if (entry.kind === 'unrecognized') return entry.raw;
+    const raw = entry.raw;
+    // Normalization generates a missing request_id or timestamp anew on every read, so such a row is written normalized
+    // and keeps the generated values from then on. Other defaults (status, attempt_count) are fixed, so the row stays as stored.
+    if (
+      isPlainRecord(raw) &&
+      typeof raw.request_id === 'string' && raw.request_id.trim() !== '' &&
+      typeof raw.created_at === 'string' && raw.created_at !== '' &&
+      typeof raw.updated_at === 'string' && raw.updated_at !== ''
+    ) {
+      return raw;
+    }
+    return entry.request;
+  }));
 }
 
 // ── Normalization ──────────────────────────────────────────────────────────
@@ -660,6 +674,8 @@ export async function transitionDispatchRequest(
     if (entry?.kind !== 'request') return null;
 
     const existing = entry.request;
+    // A row stored under another team or with an unknown status is not changed: normalizing it would make it valid.
+    if (!isPlainRecord(entry.raw) || entry.raw.team_name !== teamName || !isDispatchStatus(entry.raw.status)) return null;
     if (!canTransitionDispatchStatus(from, to)) return null;
     if (existing.status !== from && existing.status !== to) return null;
     if (!canTransitionDispatchStatus(existing.status, to)) return null;
