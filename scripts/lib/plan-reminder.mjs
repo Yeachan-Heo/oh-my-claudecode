@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getClaudeConfigDir } from './config-dir.mjs';
@@ -97,10 +97,9 @@ function realPlanDirectories(directory, omcRoot) {
   return dirs;
 }
 
-// A plan is a regular file. A symlink counts only when its target is a regular file inside a plan directory.
+// A plan is a regular file whose real path, after every symlink in the path is resolved, lies inside a plan directory.
 function isPlanFile(path, realDirs) {
   try {
-    if (!lstatSync(path).isSymbolicLink()) return statSync(path).isFile();
     const target = realpathSync(path);
     return statSync(target).isFile() && realDirs.some((dir) => isInside(dir, target));
   } catch {
