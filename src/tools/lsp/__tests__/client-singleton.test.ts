@@ -18,3 +18,54 @@ describe('lspClientManager singleton', () => {
     expect(secondImport.lspClientManager).toBe(firstManager);
   });
 });
+
+describe('lspClientManager signal cleanup', () => {
+  // Only this test's SIGTERM listeners run during emit; the removed ones are restored afterwards.
+  async function withoutSigtermListeners(run: () => Promise<void>): Promise<void> {
+    const saved = process.listeners('SIGTERM') as Array<() => void>;
+    process.removeAllListeners('SIGTERM');
+    try {
+      await run();
+    } finally {
+      process.removeAllListeners('SIGTERM');
+      for (const listener of saved) process.on('SIGTERM', listener);
+    }
+  }
+
+  it('ends the process with the signal when no other listener is left', async () => {
+    await withoutSigtermListeners(async () => {
+      const { LspClientManager } = await import('../client.js');
+      // Spy instead of signalling: process.emit runs the listeners without sending a real signal.
+      const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+      try {
+        const manager = new LspClientManager();
+        process.emit('SIGTERM');
+
+        expect(kill).toHaveBeenCalledWith(process.pid, 'SIGTERM');
+        await manager.disconnectAll();
+      } finally {
+        kill.mockRestore();
+      }
+    });
+  });
+
+  it('leaves the signal to another listener when one is still registered', async () => {
+    await withoutSigtermListeners(async () => {
+      const { LspClientManager } = await import('../client.js');
+      const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+      const other = vi.fn();
+      process.on('SIGTERM', other);
+      try {
+        const manager = new LspClientManager();
+        process.emit('SIGTERM');
+
+        expect(other).toHaveBeenCalledOnce();
+        expect(kill).not.toHaveBeenCalled();
+        await manager.disconnectAll();
+      } finally {
+        process.off('SIGTERM', other);
+        kill.mockRestore();
+      }
+    });
+  });
+});

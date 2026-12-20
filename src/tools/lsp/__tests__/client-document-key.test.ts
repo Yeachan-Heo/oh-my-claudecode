@@ -148,4 +148,42 @@ describe('LspClient document identity', () => {
     expect(sent.map((message) => message.method)).toEqual(['textDocument/didOpen', 'textDocument/didClose']);
     expect(client.getOpenDocumentText(file)).toBeUndefined();
   });
+
+  it('runs a document request made inside withOpenDocument on the same file instead of waiting for that operation', async () => {
+    const dir = tempDir('lsp-reentrant-');
+    const file = join(dir, 'a.ts');
+    writeFileSync(file, 'const value = 1;\n');
+    const { client, sent } = clientFor(dir);
+    (client as unknown as { request: (method: string, params: unknown) => Promise<unknown> }).request = async () => null;
+
+    const hover = await client.withOpenDocument(file, () => client.hover(file, 0, 0));
+
+    expect(hover).toBeNull();
+    expect(sent.map((message) => message.method)).toEqual(['textDocument/didOpen']);
+  });
+
+  it('forgets the text of open documents when the client is force-killed', async () => {
+    const dir = tempDir('lsp-kill-text-');
+    const file = join(dir, 'a.ts');
+    writeFileSync(file, 'const x = 1;\n');
+    const { client } = clientFor(dir);
+
+    await client.openDocument(file);
+    expect(client.getOpenDocumentText(file)).toBe('const x = 1;\n');
+    client.forceKill();
+
+    expect(client.getOpenDocumentText(file)).toBeUndefined();
+  });
+
+  it('forgets the text of open documents after a transport failure', async () => {
+    const dir = tempDir('lsp-transport-text-');
+    const file = join(dir, 'a.ts');
+    writeFileSync(file, 'const x = 1;\n');
+    const { client } = clientFor(dir);
+
+    await client.openDocument(file);
+    (client as unknown as { handleTransportFailure: (error: Error) => void }).handleTransportFailure(new Error('transport lost'));
+
+    expect(client.getOpenDocumentText(file)).toBeUndefined();
+  });
 });
