@@ -20,7 +20,7 @@ export type ReplayEventType =
   | 'file_touch' | 'intervention' | 'error'
   | 'hook_fire' | 'hook_result'
   | 'keyword_detected' | 'skill_activated' | 'skill_invoked'
-  | 'mode_change';
+  | 'mode_change' | 'tool_error';
 
 export interface ReplayEvent {
   /** Seconds since session start */
@@ -76,6 +76,12 @@ export interface ReplayEvent {
   context_injected?: boolean;
   /** Injected context size (bytes) */
   context_length?: number;
+  /** Class of a failed tool call (tool_error events, scripts/lib/tool-error-class.mjs) */
+  error_class?: string;
+  /** Subclass of a Bash or PowerShell error from shell-checks (tool_error events) */
+  shell_class?: string;
+  /** Masked, one-line excerpt of the error text (tool_error events) */
+  error_excerpt?: string;
 }
 
 export interface AgentBreakdown {
@@ -116,6 +122,12 @@ export interface ReplaySummary {
   agent_breakdown?: AgentBreakdown[];
   cycle_count?: number;
   cycle_pattern?: string;
+  /** Failed tool calls of the session (tool_error events), counted per class and per tool. */
+  tool_errors?: {
+    total: number;
+    by_class: Record<string, number>;
+    by_tool: Record<string, number>;
+  };
 }
 
 // ============================================================================
@@ -414,6 +426,7 @@ export function getReplaySummary(directory: string, sessionId: string): ReplaySu
   summary.duration_seconds = summary.timeline_range.end - summary.timeline_range.start;
 
   const filesSet = new Set<string>();
+  const toolErrors = { total: 0, by_class: {} as Record<string, number>, by_tool: {} as Record<string, number> };
   const agentToolTimings = new Map<string, Map<string, number[]>>();
   // Track agent types for breakdown and cycle detection
   const agentTypeStats = new Map<string, { count: number; total_ms: number; models: Set<string> }>();
@@ -491,6 +504,11 @@ export function getReplaySummary(directory: string, sessionId: string): ReplaySu
       case 'file_touch':
         if (event.file) filesSet.add(event.file);
         break;
+      case 'tool_error':
+        toolErrors.total++;
+        if (event.error_class) toolErrors.by_class[event.error_class] = (toolErrors.by_class[event.error_class] ?? 0) + 1;
+        if (event.tool) toolErrors.by_tool[event.tool] = (toolErrors.by_tool[event.tool] ?? 0) + 1;
+        break;
       case 'hook_fire':
         if (!summary.hooks_fired) summary.hooks_fired = 0;
         summary.hooks_fired++;
@@ -523,6 +541,7 @@ export function getReplaySummary(directory: string, sessionId: string): ReplaySu
   }
 
   summary.files_touched = Array.from(filesSet);
+  if (toolErrors.total > 0) summary.tool_errors = toolErrors;
 
   // Build agent breakdown
   if (agentTypeStats.size > 0) {
