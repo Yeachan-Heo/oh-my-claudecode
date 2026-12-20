@@ -17,7 +17,7 @@ Use the browser skill (`/oh-my-claudecode:browser`). It offers two modes:
 - A managed profile (`mode: "managed"`, the default): Chrome starts with its own data directory. Use it for pages that do not need a login.
 - An attached browser (`mode: "attach"` with `cdpUrl`): connect to a Chrome that the user already runs and is signed in to. Attach only. Never copy the user's profile directory, its cookies or its saved passwords.
 
-- A managed profile with `storageState` (opt-in): the profile field names a Playwright storage state file that `scripts/cookie-export.mjs` wrote from a dedicated automation profile (it needs `OMC_COOKIE_EXPORT=1`). The file holds a live session: use it only for an automation account the user set up for this, never for the user's own profile. The export refuses a live profile. The field `executablePath` picks the browser binary.
+- A managed profile with `storageState` (opt-in): the profile field names a Playwright storage state file that `scripts/cookie-export.mjs` wrote from a dedicated automation profile (it needs `OMC_COOKIE_EXPORT=1`). The file holds a live session: use it only for an automation account the user set up for this, never for the user's own profile. The export refuses a profile in the common Linux locations of the user's own browsers (Firefox, Chromium, Chrome, Brave, Edge, Vivaldi, snap and Flatpak Firefox), after resolving links; a profile elsewhere is not checked. The field `executablePath` picks the browser binary that the launcher starts.
 
 A `cdpUrl` can carry a token. Keep it out of committed files and out of your replies.
 

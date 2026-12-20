@@ -22,7 +22,7 @@ import {
   profileWarnings,
   readBrowserProfiles,
   redactUrl,
-  resolveExecutable,
+  profileExecutable,
   resolveNpx,
   selectProfile,
   browserDataDir,
@@ -173,8 +173,9 @@ async function doctor({ profile, deep, env, out, problem }) {
   if (problem !== null) report('fail', 'node', problem);
 
   if (profile.mode === 'managed') {
-    const chrome = resolveExecutable({ env });
+    const chrome = profileExecutable(profile, env);
     if (chrome) report('ok', 'chrome', chrome);
+    else if (profile.executablePath) report('fail', 'chrome', `executablePath is not an executable file: ${profile.executablePath}`);
     else if (env.CHROME_PATH) report('fail', 'chrome', `CHROME_PATH is set but is not an executable file: ${env.CHROME_PATH}`);
     else report('fail', 'chrome', 'not found (CHROME_PATH unset; tried google-chrome, chromium, chromium-browser, and on macOS the Chrome and Chromium apps)');
   } else {

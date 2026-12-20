@@ -300,6 +300,15 @@ export async function findFreePort({
   throw new Error(`no free port in ${start}-${start + count - 1}`);
 }
 
+/**
+ * The browser binary a managed profile starts: its executablePath when it names one (null when that is not an executable
+ * file), otherwise the one resolveExecutable finds.
+ */
+export function profileExecutable(profile, env = process.env) {
+  if (profile.executablePath === undefined) return resolveExecutable({ env });
+  return isExecutableFile(profile.executablePath) ? profile.executablePath : null;
+}
+
 /** Warnings that do not block a run. */
 export function profileWarnings({ env = process.env, profile }) {
   const warnings = [];

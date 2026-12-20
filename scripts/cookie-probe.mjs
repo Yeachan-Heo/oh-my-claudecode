@@ -18,6 +18,7 @@ import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CookieExportError, readCookies } from './cookie-export.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const FLAGS = new Map([['--browser', 'browser'], ['--profile', 'profile'], ['--domain', 'domain'], ['--name', 'name']]);
@@ -65,5 +66,6 @@ export function main(argv, { env = process.env, out = (line) => console.log(line
 
 const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === SCRIPT_PATH;
 if (invokedDirectly) {
+  hardenWindowsExeSearch();
   process.exitCode = main(process.argv.slice(2));
 }

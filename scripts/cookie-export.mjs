@@ -12,24 +12,31 @@
  * A profile inside the user's own browser data directory is refused: attach to that browser over CDP.
  *
  * Chromium values are read on Linux only. Their encryption is decrypted with the v10 key (fixed) or
- * the v11 key (keyring); a value that does not decrypt to printable ASCII is refused, not guessed.
+ * the v11 key (keyring); from cookie database schema version 24 the plaintext starts with the SHA-256 of
+ * the host key, which is checked and removed. A value that does not decrypt to printable ASCII is refused, not guessed.
+ * The live-profile guard covers the common Linux locations of Firefox, Chromium, Chrome, Brave, Edge and Vivaldi
+ * (after resolving links); a profile elsewhere is not checked.
  * Exit codes: 0 written, 2 usage error, 3 refused, 1 other failure.
  */
 import { spawnSync } from 'node:child_process';
-import { createDecipheriv, pbkdf2Sync } from 'node:crypto';
-import { existsSync, mkdirSync, writeFileSync, chmodSync } from 'node:fs';
+import { createDecipheriv, createHash, pbkdf2Sync } from 'node:crypto';
+import { existsSync, mkdirSync, realpathSync, writeFileSync, chmodSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import Database from 'better-sqlite3';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
+const loadRequire = createRequire(import.meta.url);
 const SAME_SITE = ['None', 'Lax', 'Strict'];
 const DOMAIN = /^[a-z0-9-]+(\.[a-z0-9-]+)*$/;
 const WEBKIT_EPOCH_OFFSET_SECONDS = 11644473600;
 const CHROMIUM_SALT = 'saltysalt';
 const CHROMIUM_IV = Buffer.alloc(16, 0x20);
 const CHROMIUM_V10_PASSWORD = 'peanuts';
+const CHROMIUM_HASHED_SCHEMA = 24;
+const CHROMIUM_CONFIG_NAMES = ['chromium', 'google-chrome', 'chromium-browser', 'BraveSoftware/Brave-Browser', 'microsoft-edge', 'vivaldi'];
 const EXIT_CODES = {
   usage: 2,
   invalid_browser: 2,
@@ -42,7 +49,7 @@ const EXIT_CODES = {
   keyring_unavailable: 3,
 };
 const DEFAULT_FS = { existsSync, mkdirSync, writeFileSync, chmodSync };
-const DEFAULT_CRYPTO = { createDecipheriv, pbkdf2Sync };
+const DEFAULT_CRYPTO = { createDecipheriv, pbkdf2Sync, createHash };
 
 export class CookieExportError extends Error {
   constructor(code, message) {
@@ -75,21 +82,51 @@ function homeDir(env) {
 }
 
 // Directories of the user's own browsers: a profile inside them is the live profile and is refused.
-function liveRoots(browser, env) {
+// Chrome-family roots are checked under XDG_CONFIG_HOME and under ~/.config, since each browser honours one of them.
+function liveRoots(env) {
   const home = homeDir(env);
-  if (browser === 'firefox') return [join(home, '.mozilla', 'firefox')];
-  return [join(env.XDG_CONFIG_HOME || join(home, '.config'), 'chromium'), join(home, '.config', 'google-chrome')];
+  const configs = [...new Set([env.XDG_CONFIG_HOME || join(home, '.config'), join(home, '.config')])];
+  return [
+    join(home, '.mozilla', 'firefox'),
+    join(home, 'snap', 'firefox', 'common', '.mozilla', 'firefox'),
+    join(home, '.var', 'app', 'org.mozilla.firefox', '.mozilla', 'firefox'),
+    join(home, 'snap', 'chromium', 'common', 'chromium'),
+    ...configs.flatMap((config) => CHROMIUM_CONFIG_NAMES.map((name) => join(config, name))),
+  ];
 }
 
-function isLiveProfile(browser, profileDir, env) {
-  const target = resolve(profileDir);
-  return liveRoots(browser, env).some((root) => target === root || target.startsWith(root + sep));
+// Links and case are resolved where the path exists; a missing path is compared as written.
+function realPath(path) {
+  try {
+    return realpathSync.native(resolve(path));
+  } catch {
+    return resolve(path);
+  }
+}
+
+function isLiveProfile(profileDir, env) {
+  const target = realPath(profileDir);
+  return liveRoots(env).some((root) => {
+    const live = realPath(root);
+    return target === live || target.startsWith(live + sep);
+  });
+}
+
+// better-sqlite3 is native and a plugin install may have no node_modules: it is loaded only when a database is read.
+function openDatabase(dbPath) {
+  let Database;
+  try {
+    Database = loadRequire('better-sqlite3');
+  } catch (error) {
+    throw new CookieExportError('sqlite_unavailable', `better-sqlite3 cannot be loaded (${error.code ?? error.message}); install the plugin dependencies`);
+  }
+  return new Database(dbPath, { readonly: true, fileMustExist: true });
 }
 
 function readFirefox(profileDir, domain, fs) {
   const dbPath = join(profileDir, 'cookies.sqlite');
   if (!fs.existsSync(dbPath)) throw new CookieExportError('no_database', 'no cookies.sqlite in the profile directory');
-  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  const db = openDatabase(dbPath);
   try {
     const rows = db.prepare('SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite FROM moz_cookies').all();
     return rows.filter((row) => inDomain(row.host, domain)).map((row) => ({
@@ -138,7 +175,7 @@ function keyringPassword(run) {
   return secret;
 }
 
-function chromiumValue(row, keyFor, crypto) {
+function chromiumValue(row, keyFor, crypto, hashed) {
   const encrypted = row.encrypted_value ? Buffer.from(row.encrypted_value) : Buffer.alloc(0);
   if (encrypted.length === 0) return row.value ?? '';
   const prefix = encrypted.subarray(0, 3).toString('latin1');
@@ -153,8 +190,17 @@ function chromiumValue(row, keyFor, crypto) {
   } catch {
     throw new CookieExportError('unsupported_encryption', `cookie ${row.name} does not decrypt with the known scheme`);
   }
+  let value = plain;
+  if (hashed) {
+    // From schema version 24 the plaintext starts with the SHA-256 of the host key. Any other prefix means a changed scheme.
+    const digest = crypto.createHash('sha256').update(row.host_key).digest();
+    if (plain.length < digest.length || !plain.subarray(0, digest.length).equals(digest)) {
+      throw new CookieExportError('unsupported_encryption', `cookie ${row.name} has no host hash prefix that this reader knows`);
+    }
+    value = plain.subarray(digest.length);
+  }
   // RFC 6265 cookie values are printable ASCII. Other bytes mean the scheme differs from the one above.
-  const text = plain.toString('latin1');
+  const text = value.toString('latin1');
   if (!/^[\x20-\x7e]*$/.test(text)) {
     throw new CookieExportError('unsupported_encryption', `cookie ${row.name} decrypts to bytes that are not text`);
   }
@@ -166,18 +212,28 @@ function chromiumExpires(expiresUtc) {
   return Math.floor(Number(expiresUtc) / 1e6 - WEBKIT_EPOCH_OFFSET_SECONDS);
 }
 
+// The schema version is in the meta table; a database without one predates version 24.
+function chromiumSchemaVersion(db) {
+  try {
+    return Number(db.prepare("SELECT value FROM meta WHERE key = 'version'").get()?.value ?? 0);
+  } catch {
+    return 0;
+  }
+}
+
 function readChromium(profileDir, domain, { fs, crypto, run, platform }) {
   if (platform !== 'linux') {
     throw new CookieExportError('unsupported_platform', 'Chromium cookies are read on Linux only; macOS and Windows schemes are not supported yet');
   }
   const dbPath = chromiumDatabase(profileDir, fs);
-  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  const db = openDatabase(dbPath);
   try {
+    const hashed = chromiumSchemaVersion(db) >= CHROMIUM_HASHED_SCHEMA;
     const rows = db.prepare('SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite FROM cookies').all();
     const keyFor = chromiumKeys(crypto, run);
     return rows.filter((row) => inDomain(row.host_key, domain)).map((row) => ({
       name: row.name,
-      value: chromiumValue(row, keyFor, crypto),
+      value: chromiumValue(row, keyFor, crypto, hashed),
       domain: row.host_key,
       path: row.path,
       expires: chromiumExpires(row.expires_utc),
@@ -208,7 +264,7 @@ export function readCookies({
   if (browser !== 'firefox' && browser !== 'chromium') throw new CookieExportError('invalid_browser', 'browser must be firefox or chromium');
   const name = normalizeDomain(domain);
   if (typeof profileDir !== 'string' || profileDir === '') throw new CookieExportError('invalid_profile', '--profile is required');
-  if (isLiveProfile(browser, profileDir, env)) {
+  if (isLiveProfile(profileDir, env)) {
     throw new CookieExportError(
       'live_profile',
       'the profile is a live browser profile of this user; use a dedicated automation profile, or attach to the running browser over CDP (browser.profiles mode "attach")',
@@ -228,6 +284,7 @@ export function exportCookies(options) {
   const dir = join(stateHome, 'omc', 'cookies');
   const file = join(dir, `${name}.json`);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(dir, 0o700);
   fs.writeFileSync(file, `${JSON.stringify({ cookies, origins: [] }, null, 2)}\n`, { mode: 0o600 });
   fs.chmodSync(file, 0o600);
   return file;
@@ -267,5 +324,6 @@ export function main(argv, { env = process.env, out = (line) => console.log(line
 
 const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === SCRIPT_PATH;
 if (invokedDirectly) {
+  hardenWindowsExeSearch();
   process.exitCode = main(process.argv.slice(2));
 }

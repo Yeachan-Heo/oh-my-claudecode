@@ -18,7 +18,7 @@ import {
   findFreePort,
   parseCdpUrl,
   redactUrl,
-  resolveExecutable,
+  profileExecutable,
 } from './browser-profiles.mjs';
 
 const START_TIMEOUT_MS = 20_000;
@@ -288,9 +288,11 @@ function recordedPorts(stateRoot) {
 
 /** Starts a managed Chrome. Its endpoint must answer within `timeoutMs`; a Chrome that does not is stopped before the throw. */
 async function startChrome(profile, env, stateRoot, timeoutMs) {
-  const executable = resolveExecutable({ env });
+  const executable = profileExecutable(profile, env);
   if (!executable) {
-    throw new Error('Chrome not found: set CHROME_PATH or install google-chrome, chromium or chromium-browser');
+    throw new Error(profile.executablePath
+      ? `executablePath is not an executable file: ${profile.executablePath}`
+      : 'Chrome not found: set CHROME_PATH or install google-chrome, chromium or chromium-browser');
   }
   const port = await findFreePort({ exclude: recordedPorts(stateRoot) });
   const userDataDir = browserDataDir(profile.name);
