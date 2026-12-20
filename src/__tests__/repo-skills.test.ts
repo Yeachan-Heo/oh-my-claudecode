@@ -1,7 +1,8 @@
 import { spawnSync } from 'child_process';
+import { createHash } from 'crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { delimiter, dirname, join } from 'path';
+import { basename, delimiter, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -103,6 +104,7 @@ function writeFakeGh(
         ;;
     esac`;
   const script = `#!/bin/sh
+if [ -n "$GH_ARGS_LOG" ]; then printf '%s\\n' "$*" >> "$GH_ARGS_LOG"; fi
 case "$1 $2" in
   "issue list")
     cat <<'EOF'
@@ -120,15 +122,28 @@ esac
   chmodSync(path, 0o755);
 }
 
-function runCollector(fakeDir: string, args: string[]) {
+function runCollector(fakeDir: string, args: string[], extraEnv: NodeJS.ProcessEnv = {}) {
   return spawnSync(process.execPath, [COLLECTOR, ...args], {
     encoding: 'utf8',
-    env: { ...process.env, PATH: `${fakeDir}${delimiter}${process.env.PATH ?? ''}` },
+    env: { ...process.env, PATH: `${fakeDir}${delimiter}${process.env.PATH ?? ''}`, ...extraEnv },
   });
 }
 
 function readRows(path: string): string[] {
   return readFileSync(path, 'utf8').trimEnd().split('\n');
+}
+
+function repositoryId(repo: string): string {
+  const git = (args: string[]) => spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
+  const top = git(['rev-parse', '--show-toplevel']).stdout.trim();
+  const common = git(['rev-parse', '--path-format=absolute', '--git-common-dir']).stdout.trim();
+  const primary = basename(common) === '.git' && !common.includes('/.git/modules/') && dirname(common) !== top
+    ? dirname(common)
+    : top;
+  const remote = git(['remote', 'get-url', 'origin']);
+  const source = remote.status === 0 && remote.stdout.trim() ? remote.stdout.trim() : primary;
+  const name = basename(primary).replace(/[^a-zA-Z0-9_-]/g, '_') || 'repo';
+  return `${name}-${createHash('sha256').update(source).digest('hex').slice(0, 16)}`;
 }
 
 describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs', () => {
@@ -154,11 +169,19 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     rmSync(root, { recursive: true, force: true });
   });
 
-  it('writes the header and one row on the first run', () => {
+  it('adds the header and one row on the first run', () => {
     const out = join(root, 'first.csv');
     const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
     expect(result.status, result.stderr).toBe(0);
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('adds a record separator when the existing CSV has no trailing newline', () => {
+    const out = join(root, 'no-newline.csv');
+    writeFileSync(out, `${CSV_HEADER}\n2026-12-15,4,3,0,,1`);
+    const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-15,4,3,0,,1', '2026-12-16,4,3,0,,2']);
   });
 
   it('appends the next day without repeating the header', () => {
@@ -185,6 +208,17 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     const result = runCollector(mergedDir, ['--out', out, '--date', '2026-12-16']);
     expect(result.status, result.stderr).toBe(0);
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,2,17,2']);
+  });
+
+  it('bounds the merged pull request search at the requested date', () => {
+    const out = join(root, 'bounded.csv');
+    const argsLog = join(root, 'gh-args-bounded.log');
+    const result = runCollector(mergedDir, ['--out', out, '--date', '2026-12-16'], { GH_ARGS_LOG: argsLog });
+    expect(result.status, result.stderr).toBe(0);
+    const lines = readFileSync(argsLog, 'utf8').split('\n');
+    expect(lines).toContain(
+      'pr list --state merged --search merged:2026-12-10..2026-12-16 --json number,createdAt,mergedAt --limit 1000',
+    );
   });
 
   it('exits 2 and leaves an existing file unchanged when gh fails', () => {
@@ -229,8 +263,41 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
       env: { ...process.env, OMC_STATE_DIR: '', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
     });
     expect(result.status, result.stderr).toBe(0);
-    expect(readRows(join(repo, '.omc', 'repo-health', 'metrics-timeseries.csv'))).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    expect(readRows(join(repo, '.omc', 'repo-health', repositoryId(repo), 'metrics-timeseries.csv')))
+      .toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
     expect(existsSync(join(sub, '.omc'))).toBe(false);
+  });
+
+  it('keeps sibling repositories separate in a shared workspace state root', () => {
+    const workspace = join(root, 'workspace');
+    const central = join(root, 'central-state');
+    const repoA = join(workspace, 'repo-a');
+    const repoB = join(workspace, 'repo-b');
+    mkdirSync(repoA, { recursive: true });
+    mkdirSync(repoB, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), JSON.stringify({ id: 'ws' }));
+    expect(spawnSync('git', ['init', '-q', repoA]).status).toBe(0);
+    expect(spawnSync('git', ['init', '-q', repoB]).status).toBe(0);
+    const run = (repo: string) => spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        OMC_STATE_DIR: central,
+        OMC_DISABLE_MULTIREPO: '',
+        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+    const first = run(repoA);
+    const second = run(repoB);
+    expect(first.status, first.stderr).toBe(0);
+    expect(second.status, second.stderr).toBe(0);
+    const workspaceId = `ws-${createHash('sha256').update('ws').digest('hex').slice(0, 16)}`;
+    const seriesA = join(central, workspaceId, 'repo-health', repositoryId(repoA), 'metrics-timeseries.csv');
+    const seriesB = join(central, workspaceId, 'repo-health', repositoryId(repoB), 'metrics-timeseries.csv');
+    expect(readRows(seriesA)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    expect(readRows(seriesB)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    expect(seriesA).not.toBe(seriesB);
   });
 
   it('exits 2 and writes nothing for an impossible date', () => {

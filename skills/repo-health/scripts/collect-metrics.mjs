@@ -3,16 +3,18 @@
 // installed and logged in. The file is written only after every gh call succeeds.
 //
 // Usage: node collect-metrics.mjs [--out FILE] [--date YYYY-MM-DD]
-// Default FILE: repo-health/metrics-timeseries.csv under the OMC state root, which is
+// Default FILE: repo-health/<repository-id>/metrics-timeseries.csv under the OMC state root, which is
 // resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or the git root).
+// The repository id keeps sibling repositories that share a workspace state root separate.
 // Merge windows are UTC days: the 7 days that end on --date.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
 // A date that already has a row in the file is rejected (exit 2), so each date appears at most once.
 // Exit codes: 0 row appended; 2 bad arguments, bad date, duplicate date, gh failure, truncated list, or write failure.
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 
@@ -41,6 +43,36 @@ function parseArgs(argv) {
     else throw new Error(`unknown argument: ${flag}`);
   }
   return options;
+}
+
+function gitText(args, cwd) {
+  try {
+    return execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+      timeout: 5000,
+    }).trim();
+  } catch {
+    return '';
+  }
+}
+
+// Repository name plus a short hash of its origin URL (or primary root when there is no origin).
+// Unlike the project identifier, this never collapses to a multi-repo workspace id.
+function repositoryIdentifier(cwd) {
+  const gitRoot = gitText(['rev-parse', '--show-toplevel'], cwd);
+  if (!gitRoot) return 'non-git';
+  const commonDir = gitText(['rev-parse', '--path-format=absolute', '--git-common-dir'], gitRoot);
+  const primaryRoot = basename(commonDir) === '.git'
+    && !commonDir.includes('/.git/modules/')
+    && dirname(commonDir) !== gitRoot
+    ? dirname(commonDir)
+    : gitRoot;
+  const source = gitText(['remote', 'get-url', 'origin'], gitRoot) || primaryRoot;
+  const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
+  return `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_') || 'repo'}-${hash}`;
 }
 
 // Window start (inclusive) and end (exclusive) in epoch milliseconds, and the first day of the window as YYYY-MM-DD.
@@ -85,9 +117,9 @@ function buildRow(date) {
   const { start, end, startDay } = windowBounds(date);
   const issues = ghList(['issue', 'list', '--state', 'open', '--json', 'number,labels']);
   const openPulls = ghList(['pr', 'list', '--state', 'open', '--json', 'number']);
-  // merged:>= is a day filter; the exact window is applied below on mergedAt.
+  // Date search bounds the merged window on both sides; the exact window is applied below on mergedAt.
   const mergedPulls = ghList([
-    'pr', 'list', '--state', 'merged', '--search', `merged:>=${startDay}`, '--json', 'number,createdAt,mergedAt',
+    'pr', 'list', '--state', 'merged', '--search', `merged:${startDay}..${date}`, '--json', 'number,createdAt,mergedAt',
   ]);
   const merged = mergedPulls.filter((pull) => {
     if (!pull.mergedAt) return false;
@@ -113,14 +145,17 @@ function hasDate(out, date) {
 
 function appendRow(out, row) {
   mkdirSync(dirname(out), { recursive: true });
-  const needsHeader = !existsSync(out) || statSync(out).size === 0;
-  appendFileSync(out, `${needsHeader ? `${HEADER}\n` : ''}${row}\n`);
+  const empty = !existsSync(out) || statSync(out).size === 0;
+  const existing = empty ? '' : readFileSync(out, 'utf8');
+  const prefix = empty ? `${HEADER}\n` : existing.endsWith('\n') ? '' : '\n';
+  appendFileSync(out, `${prefix}${row}\n`);
 }
 
 async function main(argv) {
   try {
     const options = parseArgs(argv);
-    const out = options.out ?? join(await resolveOmcStateRoot(process.cwd()), 'repo-health', 'metrics-timeseries.csv');
+    const out = options.out
+      ?? join(await resolveOmcStateRoot(process.cwd()), 'repo-health', repositoryIdentifier(process.cwd()), 'metrics-timeseries.csv');
     if (hasDate(out, options.date)) throw new Error(`date already present in ${out}: ${options.date}`);
     const row = buildRow(options.date);
     appendRow(out, row);

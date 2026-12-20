@@ -20,6 +20,8 @@ class _Cursor:
         self._rows = rows
 
     def fetchmany(self, size):
+        if os.environ.get("QUERY_FAIL") == "fetch":
+            raise RuntimeError("fetch failed")
         return self._rows[:size]
 
 
@@ -27,10 +29,15 @@ class _Connection:
     def execute(self, sql):
         with open(os.environ["QUERY_LOG"], "a", encoding="utf-8") as fh:
             fh.write(sql + "\\n")
+        if os.environ.get("QUERY_FAIL") == "execute" and sql == "SELECT fail":
+            raise RuntimeError("execute failed")
         return _Cursor([(1,), (2,)])
 
     def close(self):
-        pass
+        path = os.environ.get("QUERY_CLOSE_LOG")
+        if path:
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write("closed\\n")
 
 
 def connect(*args, **kwargs):
@@ -73,17 +80,21 @@ function dataFile(name: string): string {
   return path;
 }
 
-function runQuery(args: string[], pythonPath = fakeDir) {
+function runQuery(args: string[], pythonPath = fakeDir, extraEnv: NodeJS.ProcessEnv = {}) {
   logCount += 1;
   const log = join(root, `log-${logCount}.txt`);
+  const closeLog = join(root, `close-${logCount}.txt`);
   const result = spawnSync('python3', [SCRIPT, ...args], {
     encoding: 'utf8',
-    env: { ...process.env, PYTHONPATH: pythonPath, QUERY_LOG: log },
+    env: { ...process.env, PYTHONPATH: pythonPath, QUERY_LOG: log, QUERY_CLOSE_LOG: closeLog, ...extraEnv },
   });
   const queries = existsSync(log)
     ? readFileSync(log, 'utf8').trim().split('\n')
     : [];
-  return { status: result.status, stdout: result.stdout, stderr: result.stderr, queries };
+  const closed = existsSync(closeLog)
+    ? readFileSync(closeLog, 'utf8').trim().split('\n').filter(Boolean).length
+    : 0;
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr, queries, closed };
 }
 
 function lastLine(text: string): string {
@@ -149,6 +160,20 @@ describe('data-analysis quick_query.py', () => {
     const result = runQuery([dataFile('d.csv')], brokenDir);
     expect(result.status).toBe(3);
     expect(result.stderr).toContain('duckdb not installed');
+  });
+
+  itPython('exits 1 with a diagnostic and closes the connection when query execution fails', () => {
+    const result = runQuery([dataFile('d.csv'), 'SELECT fail'], fakeDir, { QUERY_FAIL: 'execute' });
+    expect(result.status).toBe(1);
+    expect(result.stderr.trim()).toBe('query failed: execute failed');
+    expect(result.closed).toBe(1);
+  });
+
+  itPython('exits 1 with a diagnostic and closes the connection when fetching rows fails', () => {
+    const result = runQuery([dataFile('d.csv')], fakeDir, { QUERY_FAIL: 'fetch' });
+    expect(result.status).toBe(1);
+    expect(result.stderr.trim()).toBe('query failed: fetch failed');
+    expect(result.closed).toBe(1);
   });
 
   itPython('caps printed rows at --limit and says so before the summary', () => {
