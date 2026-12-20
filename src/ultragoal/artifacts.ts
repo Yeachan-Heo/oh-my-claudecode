@@ -483,7 +483,7 @@ export async function readUltragoalPlan(cwd: string, planId?: string): Promise<U
   // Hydrate planId on the plan from the resolved location for downstream
   // path computations (so callers don't need to pass planId again).
   // The resolved location wins over a planId stored in goals.json, so writes stay in the plan they were read from.
-  if (planId) parsed.planId = planId;
+  parsed.planId = planId;
   return parsed;
 }
 
