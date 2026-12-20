@@ -155,6 +155,44 @@ describe('TDD guard user rules: an invalid rules.json gives the defaults and one
   });
 });
 
+describe('TDD guard rules outside git: each directory reads its own rules, and none is shared', () => {
+  // Two directories outside git (not under any state root of the project): each has its own .omc/tdd-guard, and the hooks of one never
+  // read the rules of the other. Session ids differ, so the test state of one does not reach the other.
+  const rulesOf = (path: string) => join(path, '.omc', 'tdd-guard', 'rules.json');
+  const payload = (cwd: string, session: string, tool: string, file: string) => ({
+    session_id: session,
+    cwd,
+    tool_name: tool,
+    tool_input: { file_path: file, old_string: 'a', new_string: 'b' },
+  });
+
+  it('a directory outside git reads its own rules.json', () => {
+    const one = join(dir, 'proj-one');
+    const two = join(dir, 'proj-two');
+    mkdirSync(join(one, 'src'), { recursive: true });
+    mkdirSync(join(two, 'src'), { recursive: true });
+    mkdirSync(join(one, '.omc', 'tdd-guard'), { recursive: true });
+    writeFileSync(rulesOf(one), JSON.stringify({ testPaths: ['**/*.check.ts'] }));
+    expect(runHook('post-tool-verifier.mjs', { ...payload(one, 'rules-one', 'Edit', 'src/a.check.ts'), hook_event_name: 'PostToolUse', tool_response: { success: true } }, TDD_ALWAYS).detail).toBe('');
+    const passes = runHook('pre-tool-enforcer.mjs', payload(one, 'rules-one', 'Edit', 'src/a.ts'), TDD_ALWAYS);
+    expect(passes.denied, `the rules of proj-one name a.check.ts as its test; ${passes.detail}`).toBe(false);
+    const refused = runHook('pre-tool-enforcer.mjs', payload(two, 'rules-two', 'Edit', 'src/a.check.ts'), TDD_ALWAYS);
+    expect(refused.denied, `proj-two has no rules: a.check.ts is source; ${refused.detail}`).toBe(true);
+    expect(refused.reason).toContain(ORDER_REFUSAL);
+  });
+
+  it('a directory outside git never reads a rules.json in the home state root', () => {
+    // The rules file of the home state root (dir/.omc, the HOME of the sandbox): an earlier version read it for every directory outside git.
+    mkdirSync(join(dir, '.omc', 'tdd-guard'), { recursive: true });
+    writeFileSync(rulesOf(dir), JSON.stringify({ testPaths: ['**/*.check.ts'] }));
+    const two = join(dir, 'proj-two');
+    mkdirSync(join(two, 'src'), { recursive: true });
+    const run = runHook('pre-tool-enforcer.mjs', payload(two, 'rules-home', 'Edit', 'src/a.check.ts'), TDD_ALWAYS);
+    expect(run.denied, `the defaults apply: a.check.ts is source; ${run.detail}`).toBe(true);
+    expect(run.reason).toContain(ORDER_REFUSAL);
+  });
+});
+
 describe('omc tdd-guard init', () => {
   it('writes both files with the defaults and leaves them byte for byte the same on a second run', async () => {
     const { tddGuardInitCommand } = await import('../../src/cli/commands/tdd-guard.js');
