@@ -1513,7 +1513,9 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     prev_known = False   # the simple command before is a cd that is known: only then may a `&&` before the next cd count
     src_dir, seen_definer, src_at = None, code_later, []   # for each simple command, `src_at`: the literal absolute directory that the shell is known to be in where a bare name that a `source` or `.` of that command runs is looked up (the one a cd right before it names, see `src_dir`), or None; `seen_definer`: a simple command before it defines code or runs a command the scan cannot read (a `defines` word or an unknown program), so the directory may be moved by it (a loop or a function in the whole command counts from the start, as `code_later`)
     chain, moved_at, entered = moved and not defines, [], []   # for each simple command: `entered`, whether the directory of the shell is known where its words are expanded (before -C, which moves only the program it runs); whether it moves its own working directory (-C, --directory, --chdir) or a cd stands before it in its chain, or the command it is quoted in moved: the shell runs a relative path from there
+    moved_dirs = []   # the known absolute directories that each simple command moves to (cd, pushd, wrapper -C): later commands may name a relative operand there
     for k, words in enumerate(simple):
+        cmd_moves = []
         join = (words[0] if words and is_operator(words[0]) else '').strip('\n')   # the operator in front of the simple command
         src_at.append(src_dir if join in ('', ';', '&&') and not seen_definer else None)   # the directory of the shell for a bare name that `source` or `.` runs in this simple command: only an operator that runs it after the cd (`;`, `&&`, a new line) and nothing before it that defines code
         if any(w in SHELL_KEYWORDS or w in BRANCH_WORDS or w in SHELL_GROUPING for w in words):
@@ -1544,6 +1546,8 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             chain = counted and known and not defines   # (a target that is relative, `cd child`, is run from a directory that is not known, so it moves nothing that is known; a cd after `||`, a pipe or `|&` may not run or runs in a pipe, so it counts for nothing; a cd after `&&` counts only after a known cd, as `cd a && cd b` runs the second one only when the first succeeded; one whose target only the session knows, `cd "$DIR"`, moves to a place that is not known: nothing after it, a cd before it included, tells where a relative path is run from)
             prev_known = chain   # the next `&&` counts only after this known cd
             src_dir = msys_drive(words[operands[0]]) if counted and known and os.path.isabs(msys_drive(words[operands[0]])) and not re.search(r'[$`~{}*?\[\\]', words[operands[0]]) else None   # the literal absolute directory that this cd names: the shell is in it for the next simple command (a directory that a parameter, a `~` or a glob gives is not known)
+            if chain and src_dir:
+                cmd_moves.append(src_dir)
         else:
             prev_known = False   # any other simple command: a `&&` after it does not make a cd known
             src_dir = None
@@ -1566,7 +1570,12 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             else:
                 continue
             known_dir, unknown_dir = known_dir or ok, unknown_dir or not ok
+            if ok:
+                target = msys_drive(words[j + 1] if w in CHDIR_WORDS else w.partition('=')[2])
+                if os.path.isabs(target) and not re.search(r'[$`~{}*?\[\\]', target):
+                    cmd_moves.append(target)
         moved_at.append(not unknown_dir and (chain or known_dir))
+        moved_dirs.append(cmd_moves)
     named = list(inherited)   # the directories that a word of the command names (cd DIR, env -C DIR, --directory DIR) and of the command it is quoted in: the shell may run a later word from there
     for words in simple:
         for word in words:
@@ -1656,7 +1665,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     if program and path_values and has_unsettled(piece, settled_at[k][index]):   # the program is a name that only the session gives (`PATH=dir $CMD`): a file of the guard that is absent in a directory of that PATH may be it (a known name with a PATH that is not known is refused in session_dependent, as a ScanIncomplete)
                         raise UnknownProgram('command runs a program whose name only the session of the hook can give, and it may be a file the guard writes in a directory of its PATH', search_dirs, named_by_path(piece))
                     # an operand of a program with a known path (`/usr/bin/python audit.py`) is a file in the directory that a cd of the command names: the literal recovery looks it up there
-                    raise UnknownProgram('command runs a file that only the session of the hook can find, and it may be a file the guard writes (a path relative to its working directory, or a program that is not on the PATH of the guard)', search_dirs, (named_by_path(piece) if (os.sep in piece or '$' in piece or unsettled) else []) + cwd_hits, name=bare_name(piece), cwd=named if prog is not None and index > prog and (os.path.isabs(words[prog]) or (here and path_values)) else ())
+                    raise UnknownProgram('command runs a file that only the session of the hook can find, and it may be a file the guard writes (a path relative to its working directory, or a program that is not on the PATH of the guard)', search_dirs, (named_by_path(piece) if (os.sep in piece or '$' in piece or unsettled) else []) + cwd_hits, name=bare_name(piece), cwd=named if prog is not None and index > prog and (os.path.isabs(words[prog]) or (here and path_values)) else [d for kk in range(k + 1, len(simple)) for d in moved_dirs[kk] if os.path.isabs(d)])
                 if cwd_hits and any(c in piece for c in '*?['):   # a glob that `source` or `.` runs is expanded in the working directory of the shell before the PATH is searched: a file of the guard that it matches there is refused as a bare glob is
                     raise UnknownProgram('command sources a glob that the shell expands in its working directory, and a file of the guard that it matches may be there', search_dirs, cwd_hits, name=bare_name(piece))
                 for path in word_files(piece, directories, named):
@@ -1737,7 +1746,8 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
     excluded = set(exclude)
 
     def collect(text, depth):
-        if len(tokens) >= MAX_COMMAND_WORDS:
+        limit = MAX_COMMAND_WORDS - 256 if depth == 0 else MAX_COMMAND_WORDS   # leave room for a nested command's words past many outer operands
+        if len(tokens) >= limit:
             return
         try:
             try:
@@ -1748,8 +1758,8 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             return
         nested = []
         for token in found or []:
-            if len(tokens) >= MAX_COMMAND_WORDS:
-                return
+            if len(tokens) >= limit:
+                break
             if token in excluded or token.strip('\'"') in excluded:
                 continue
             tokens.append(token)
