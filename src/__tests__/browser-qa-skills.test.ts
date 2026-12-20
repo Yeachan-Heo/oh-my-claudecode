@@ -10,17 +10,30 @@ const read = (...parts: string[]) => readFileSync(join(SKILLS_DIR, ...parts), 'u
 describe('browser QA skills', () => {
   it('ux-adversary covers the persona filter, the ticket label and the issue-create hand-off', () => {
     const text = read('ux-adversary', 'SKILL.md');
-    for (const token of ['RED', 'YELLOW', 'WHITE', 'GREEN', 'ux-review', 'issue-create']) {
+    for (const label of ['RED', 'YELLOW', 'WHITE', 'GREEN']) {
+      expect(text, label).toMatch(new RegExp(`^\\s*- ${label}: `, 'm'));
+    }
+    for (const token of ['ux-review', 'issue-create']) {
       expect(text, token).toContain(token);
     }
   });
 
-  it('web-dogfood covers severities and the default output directory', () => {
+  it('web-dogfood covers severities, the default output directory and its no-issues rule', () => {
     const text = read('web-dogfood', 'SKILL.md');
-    for (const token of ['Critical', 'High', 'Medium', 'Low', '.omc/dogfood']) {
-      expect(text, token).toContain(token);
+    for (const severity of ['Critical', 'High', 'Medium', 'Low']) {
+      expect(text, severity).toMatch(new RegExp(`\\b${severity}\\b`));
     }
+    expect(text).toContain('.omc/dogfood');
     expect(text).not.toContain('./dogfood-output');
+    expect(text).toContain('Do not create issues from this skill');
+  });
+
+  it('browser skill is manual and names every dialog policy the launcher accepts', () => {
+    const text = read('browser', 'SKILL.md');
+    expect(text).toMatch(/^disable-model-invocation: true$/m);
+    for (const policy of ['must_respond', 'auto_dismiss', 'auto_accept']) {
+      expect(text, policy).toContain(policy);
+    }
   });
 
   it('report template matches the report structure the skill asks for', () => {

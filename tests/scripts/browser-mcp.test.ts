@@ -8,7 +8,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -174,6 +174,19 @@ function closeServer(server: Server): Promise<void> {
   return new Promise((resolveClose) => server.close(() => resolveClose()));
 }
 
+// A port nothing listens on right now; the busy-port tests use it as the start of their range.
+function freePort(): Promise<number> {
+  return new Promise((resolveFree, reject) => {
+    const server = createNetServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      const port = typeof address === 'object' && address !== null ? address.port : 0;
+      server.close(() => resolveFree(port));
+    });
+  });
+}
+
 describe('buildPlaywrightArgs and port selection', () => {
   it('builds the pinned Playwright MCP argv with origins joined by semicolons', () => {
     expect(buildPlaywrightArgs({
@@ -201,7 +214,7 @@ describe('buildPlaywrightArgs and port selection', () => {
   });
 
   it('picks the next port when the first one is busy', async () => {
-    const start = 19400;
+    const start = await freePort();
     const busy = await occupyPort(start);
     try {
       await expect(findFreePort({ start, count: 3, host: '127.0.0.1' })).resolves.toBe(start + 1);
@@ -211,8 +224,8 @@ describe('buildPlaywrightArgs and port selection', () => {
   });
 
   it('fails when every port in the range is busy', async () => {
-    const start = 19500;
-    const count = 100;
+    const start = await freePort();
+    const count = 3;
     const busy: Server[] = [];
     for (let port = start; port < start + count; port++) busy.push(await occupyPort(port));
     try {
@@ -236,6 +249,11 @@ describe('endpoint shapes and redaction', () => {
 
   it('masks token query values', () => {
     expect(redactUrl('http://h:9222/json?token=SECRET&x=1')).toBe('http://h:9222/json?token=***&x=1');
+  });
+
+  it('masks query keys that only contain a secret word', () => {
+    expect(redactUrl('http://h:9222/json?access_token=SECRET&apikey=KEY&x=1'))
+      .toBe('http://h:9222/json?access_token=***&apikey=***&x=1');
   });
 
   it('resolves CHROME_PATH before PATH names and reports a missing binary', () => {
@@ -299,6 +317,87 @@ describe('launcher run, enable, disable, doctor', () => {
     writeFileSync(join(sb.root, 'release-2'), '');
     expect(await second.done).toBe(0);
     await waitFor(() => !isAlive(chromePid));
+  }, 90_000);
+
+  it('a lock without an owner file is recovered once it is older than a few seconds', () => {
+    const sb = makeSandbox({ chrome: true });
+    const lock = join(sb.state, 'non-git', 'state', 'browser', 'omc.lock');
+    mkdirSync(lock, { recursive: true });
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lock, old, old);
+    const result = launcher(sb, ['run'], { FAKE_NPX_ID: 'lk' });
+    expect(result.stderr).not.toContain('lock is held');
+    expect(result.status).toBe(0);
+  }, 60_000);
+
+  it('a lock whose owner pid is dead is recovered', () => {
+    const sb = makeSandbox({ chrome: true });
+    const lock = join(sb.state, 'non-git', 'state', 'browser', 'omc.lock');
+    mkdirSync(lock, { recursive: true });
+    writeFileSync(join(lock, 'owner'), '2147483646');
+    expect(launcher(sb, ['run'], { FAKE_NPX_ID: 'lo' }).status).toBe(0);
+  }, 60_000);
+
+  it('does not signal a recorded pid that now belongs to another process', () => {
+    const sb = makeSandbox({ chrome: true });
+    const bystander = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: 'ignore' });
+    const pid = bystander.pid ?? 0;
+    try {
+      const stateDir = join(sb.state, 'non-git', 'state', 'browser');
+      mkdirSync(stateDir, { recursive: true });
+      writeFileSync(join(stateDir, 'omc.json'), JSON.stringify({
+        chromePid: pid,
+        port: 1,
+        webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/browser/old',
+        startedAt: new Date().toISOString(),
+      }));
+      expect(launcher(sb, ['run'], { FAKE_NPX_ID: 'pr' }).status).toBe(0);
+      expect(isAlive(pid)).toBe(true);
+    } finally {
+      bystander.kill();
+    }
+  }, 60_000);
+
+  it('two runs under one parent keep separate leases: releasing one leaves the other its Chrome', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const releases = [join(sb.root, 'release-1'), join(sb.root, 'release-2')];
+    // Both runs have this shell as their parent pid.
+    const script = [1, 2]
+      .map((n) => `(env FAKE_NPX_ID=s${n} FAKE_NPX_RELEASE=${releases[n - 1]} "$0" "$@"; echo ${n} > ${sb.root}/exit-${n}) &`)
+      .join(' ') + ' wait';
+    const parent = spawn('/bin/sh', ['-c', script, process.execPath, SCRIPT, 'run'], {
+      cwd: sb.root,
+      env: sandboxEnv(sb),
+      stdio: 'ignore',
+    });
+    const parentDone = new Promise<number | null>((resolveDone) => parent.on('exit', (code) => resolveDone(code)));
+    try {
+      await waitFor(() => existsSync(join(sb.root, 'npx-s1.json')) && existsSync(join(sb.root, 'npx-s2.json')));
+      const chromePid = stateFile(sb).chromePid;
+      writeFileSync(releases[0], '');
+      await waitFor(() => existsSync(join(sb.root, 'exit-1')));
+      expect(existsSync(join(sb.state, 'non-git', 'state', 'browser', 'omc.json'))).toBe(true);
+      expect(isAlive(chromePid)).toBe(true);
+    } finally {
+      for (const path of releases) writeFileSync(path, '');
+    }
+    expect(await parentDone).toBe(0);
+  }, 90_000);
+
+  it('two profiles started at once get different DevTools ports', async () => {
+    const sb = makeSandbox({ chrome: true });
+    mkdirSync(join(sb.root, '.claude'), { recursive: true });
+    writeFileSync(join(sb.root, '.claude', 'omc.jsonc'), JSON.stringify({ browser: { profiles: { work: {} } } }));
+    const releases = [join(sb.root, 'release-omc'), join(sb.root, 'release-work')];
+    const first = startSession(sb, { FAKE_NPX_ID: 'pp1', FAKE_NPX_RELEASE: releases[0] });
+    const second = startSession(sb, { FAKE_NPX_ID: 'pp2', FAKE_NPX_RELEASE: releases[1], OMC_BROWSER_PROFILE: 'work' });
+    try {
+      await waitFor(() => existsSync(join(sb.root, 'npx-pp1.json')) && existsSync(join(sb.root, 'npx-pp2.json')));
+      expect(stateFile(sb, 'omc').port).not.toBe(stateFile(sb, 'work').port);
+    } finally {
+      for (const path of releases) writeFileSync(path, '');
+      await Promise.all([first.done, second.done]);
+    }
   }, 90_000);
 
   it('doctor exits 1 and names chrome when no browser is installed', () => {
@@ -512,6 +611,9 @@ startDialogGuard({ wsUrl: 'ws://127.0.0.1:9/devtools/browser/x' }).then(
     expect(result.stdout.trim()).toBe('ERR_MODULE_NOT_FOUND');
   });
 
+});
+
+describe('omc.jsonc parsing', () => {
   it('reads omc.jsonc with comments, trailing commas and comment-like text inside strings', () => {
     const profiles = loadBrowserProfiles(`// header
 {
@@ -529,5 +631,25 @@ startDialogGuard({ wsUrl: 'ws://127.0.0.1:9/devtools/browser/x' }).then(
       headless: false,
       allowedOrigins: ['https://example.com//a,]'],
     });
+  });
+
+  it('keeps // inside a string that holds an escaped quote', () => {
+    const text = JSON.stringify({ browser: { profiles: { work: { allowedOrigins: ['https://a.com/"//x'] } } } });
+    expect(loadBrowserProfiles(text).get('work')?.allowedOrigins).toEqual(['https://a.com/"//x']);
+  });
+
+  it('strips a leading byte order mark', () => {
+    const text = `\uFEFF${JSON.stringify({ browser: { profiles: { work: { headless: false } } } })}`;
+    expect(loadBrowserProfiles(text).get('work')?.headless).toBe(false);
+  });
+
+  it('reads CRLF line endings', () => {
+    const text = '// header\r\n{\r\n  "browser": {\r\n    "profiles": {\r\n      "work": { "headless": false } // note\r\n    }\r\n  }\r\n}\r\n';
+    expect(loadBrowserProfiles(text).get('work')?.headless).toBe(false);
+  });
+
+  it('rejects an unterminated block comment and broken JSON with the JSONC message', () => {
+    expect(() => loadBrowserProfiles('{ /* never closed')).toThrow('omc.jsonc is not valid JSONC');
+    expect(() => loadBrowserProfiles('{"browser": ')).toThrow('omc.jsonc is not valid JSONC');
   });
 });
