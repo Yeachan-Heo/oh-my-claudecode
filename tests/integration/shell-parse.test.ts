@@ -170,10 +170,11 @@ describe('shell-parse.mjs', () => {
     expect(subs[0].tokens?.some((tok) => tok.type === 'word' && wordValue(tok, src) === 'git')).toBe(true);
     // A here-document that the substitution opens and never reads is unterminated, not left for the text after it. The body after the
     // outer newline is closed by EOF: the old reading gave it terminated: true, body 'foo\n', and the fix gives no body here.
+    // The body is unread: the lines after the substitution are read as outer commands, so the guards refuse the text.
     const open = tokenizeBash('x=$(cat <<EOF)\nfoo\nEOF\n');
     expect(open.errors).toEqual([]);
     expect(open.heredocs).toHaveLength(1);
-    expect(open.heredocs[0]).toMatchObject({ delimiter: 'EOF', terminated: false, nested: true, body: '' });
+    expect(open.heredocs[0]).toMatchObject({ delimiter: 'EOF', terminated: false, nested: true, unread: true, body: '' });
   });
 
   it('reports an unterminated quote and ends the word at the end of the text', () => {
