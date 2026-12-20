@@ -1,0 +1,192 @@
+/**
+ * Session recovery records (OMC_RECOVER=1). The hooks write them; `omc recover` (src/features/session-recovery) reads them
+ * to find the sessions a restart interrupted and to resume them. Both sides share the paths below, so keep them here.
+ *
+ * - <globalRoot>/recover/projects.jsonl: one row per project state root, {projectRoot, omcRoot, ts}, without duplicates.
+ * - <omcRoot>/state/sessions/<sid>/recover.json: where the session ran and how it was started.
+ */
+
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { homedir, uptime } from 'os';
+import { dirname, join, resolve } from 'path';
+import { maskSecrets } from './jev-mask.mjs';
+import { resolveOmcStateRoot } from './state-root.mjs';
+
+/** The saved question is kept in this many bytes; the context block that shows it on resume is capped below. */
+export const PENDING_ASK_MAX_BYTES = 4000;
+export const PENDING_QUESTION_MAX_BYTES = 1500;
+
+export function recoverEnabled(env = process.env) {
+  return env.OMC_RECOVER === '1';
+}
+
+/** The machine-wide state root: OMC_STATE_DIR when set, else ~/.omc. Per-project roots sit under it or in the repository. */
+export function globalStateRoot(env = process.env) {
+  return env.OMC_STATE_DIR ? resolve(env.OMC_STATE_DIR) : join(homedir(), '.omc');
+}
+
+/** Seconds since the epoch at which the machine booted. A change between two readings means a restart. */
+export function bootTimeNow() {
+  return Math.round(Date.now() / 1000 - uptime());
+}
+
+export function isSafeSessionId(sid) {
+  return typeof sid === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(sid);
+}
+
+export function sessionDir(omcRoot, sid) {
+  return join(omcRoot, 'state', 'sessions', sid);
+}
+
+export function recoverRecordPath(omcRoot, sid) {
+  return join(sessionDir(omcRoot, sid), 'recover.json');
+}
+
+export function pendingAskPath(omcRoot, sid) {
+  return join(sessionDir(omcRoot, sid), 'pending-ask.json');
+}
+
+export function recoverIndexPath(globalRoot = globalStateRoot()) {
+  return join(globalRoot, 'recover', 'projects.jsonl');
+}
+
+export function resumeLogPath(globalRoot = globalStateRoot()) {
+  return join(globalRoot, 'recover', 'resumes.jsonl');
+}
+
+/** Rows of a JSONL file; a missing file and unparsable lines give no rows. */
+export function readJsonLinesFile(path) {
+  if (!existsSync(path)) return [];
+  return readFileSync(path, 'utf8')
+    .split('\n')
+    .filter((line) => line.trim().length > 0)
+    .flatMap((line) => {
+      try {
+        return [JSON.parse(line)];
+      } catch {
+        return [];
+      }
+    });
+}
+
+export function appendJsonLine(path, row) {
+  mkdirSync(dirname(path), { recursive: true });
+  appendFileSync(path, `${JSON.stringify(row)}\n`, 'utf8');
+}
+
+/** Adds the project to the index unless the same project and state root are already there. */
+export function recordProject(globalRoot, { projectRoot, omcRoot, ts }) {
+  const path = recoverIndexPath(globalRoot);
+  const known = readJsonLinesFile(path).some((row) => row.projectRoot === projectRoot && row.omcRoot === omcRoot);
+  if (known) return;
+  appendJsonLine(path, { projectRoot, omcRoot, ts });
+}
+
+export function readRecoverRecord(omcRoot, sid) {
+  if (!isSafeSessionId(sid)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(recoverRecordPath(omcRoot, sid), 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** SessionStart: index the project and write where this session runs. A no-op unless OMC_RECOVER=1. */
+export function recordSessionForRecovery({ omcRoot, directory, data, sessionId, env = process.env }) {
+  if (!recoverEnabled(env) || !isSafeSessionId(sessionId)) return;
+  recordProject(globalStateRoot(env), { projectRoot: directory, omcRoot, ts: new Date().toISOString() });
+  mkdirSync(sessionDir(omcRoot, sessionId), { recursive: true });
+  writeFileSync(recoverRecordPath(omcRoot, sessionId), `${JSON.stringify({
+    cwd: data.cwd || directory,
+    transcript_path: data.transcript_path ?? null,
+    bootTime: bootTimeNow(),
+    permission_mode: data.permission_mode ?? null,
+    model: data.model ?? null,
+    pluginRoot: env.CLAUDE_PLUGIN_ROOT || null,
+  }, null, 2)}\n`, 'utf8');
+}
+
+export function truncateUtf8(text, maxBytes) {
+  const bytes = Buffer.from(text, 'utf8');
+  return bytes.length <= maxBytes ? text : bytes.subarray(0, maxBytes).toString('utf8');
+}
+
+function readPendingAsk(path) {
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** PreToolUse on AskUserQuestion: keep the questions (masked, capped) until they are answered, interrupted, or shown. */
+export function savePendingAsk(omcRoot, sid, { toolUseId, transcriptPath, questions }, env = process.env) {
+  if (!recoverEnabled(env) || !isSafeSessionId(sid)) return;
+  if (!Array.isArray(questions) || questions.length === 0) return;
+  mkdirSync(sessionDir(omcRoot, sid), { recursive: true });
+  writeFileSync(pendingAskPath(omcRoot, sid), `${JSON.stringify({
+    tool_use_id: toolUseId ?? null,
+    transcript_path: transcriptPath ?? null,
+    ts: new Date().toISOString(),
+    questions: truncateUtf8(maskSecrets(JSON.stringify(questions)), PENDING_ASK_MAX_BYTES),
+  })}\n`, 'utf8');
+}
+
+/** The question and option labels as plain lines; the raw masked text when it no longer parses (it was cut). */
+function renderPendingQuestions(field) {
+  if (typeof field !== 'string') return '';
+  let questions;
+  try {
+    questions = JSON.parse(field);
+  } catch {
+    return field;
+  }
+  if (!Array.isArray(questions)) return field;
+  return questions.map((item) => {
+    const text = typeof item?.question === 'string' ? item.question : '';
+    const labels = Array.isArray(item?.options)
+      ? item.options.map((option) => (typeof option?.label === 'string' ? option.label : '')).filter(Boolean)
+      : [];
+    return `- ${text}${labels.length > 0 ? `\n  options: ${labels.join(', ')}` : ''}`;
+  }).join('\n');
+}
+
+/**
+ * SessionStart on a resume: the question the session had open, as a context block, and the saved copy is removed so it
+ * is shown once. Null when the switch is off or nothing is saved.
+ */
+export function pendingQuestionBlock(omcRoot, sid, env = process.env) {
+  if (!recoverEnabled(env) || !isSafeSessionId(sid)) return null;
+  const path = pendingAskPath(omcRoot, sid);
+  if (!existsSync(path)) return null;
+  const pending = readPendingAsk(path);
+  rmSync(path, { force: true });
+  if (!pending) return null;
+  const text = [
+    'The question below was open when the session stopped, and its answer was not saved.',
+    'If the next user message does not settle it, ask it again.',
+    renderPendingQuestions(pending.questions),
+  ].join('\n');
+  return `<pending-question>\n${truncateUtf8(text, PENDING_QUESTION_MAX_BYTES - 2)}\n</pending-question>`;
+}
+
+/** Removes the saved question of a session: the copy whose tool use id matches, or any copy for an interrupt. */
+export function clearPendingAsk(omcRoot, sid, toolUseId) {
+  if (!isSafeSessionId(sid)) return;
+  const path = pendingAskPath(omcRoot, sid);
+  if (toolUseId !== undefined && readPendingAsk(path)?.tool_use_id !== toolUseId) return;
+  rmSync(path, { force: true });
+}
+
+/** Hook entry for PostToolUse / PostToolUseFailure (a tool use id) and Interrupt (`interrupt: true`). */
+export async function clearPendingAskForHook(data, { interrupt = false, env = process.env } = {}) {
+  if (!recoverEnabled(env)) return;
+  const sid = data?.session_id || data?.sessionId || '';
+  if (!isSafeSessionId(sid)) return;
+  const toolUseId = data?.tool_use_id ?? data?.toolUseID;
+  if (!interrupt && typeof toolUseId !== 'string') return;
+  const omcRoot = await resolveOmcStateRoot(data?.cwd || data?.directory || process.cwd());
+  clearPendingAsk(omcRoot, sid, interrupt ? undefined : toolUseId);
+}

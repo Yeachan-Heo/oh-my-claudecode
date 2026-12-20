@@ -1806,6 +1806,13 @@ async function main() {
     const omcRoot = await resolveOmcStateRoot(directory);
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
+    // Session recovery record (OMC_RECOVER=1): where the session runs, so `omc recover` can resume it after a restart.
+    try {
+      const recover = await import(pathToFileURL(join(__dirname, 'lib', 'session-recover.mjs')).href);
+      recover.recordSessionForRecovery({ omcRoot, directory, data, sessionId });
+    } catch {
+      // Recovery records are advisory: never break session start on a write error.
+    }
     let messages = [];
     const userMessages = [];
     let pendingRestore = null;
@@ -1841,6 +1848,17 @@ async function main() {
         }
       } catch {
         // Restore is advisory: never break session start on a checkpoint error.
+      }
+    }
+
+    // Pending AskUserQuestion (OMC_RECOVER=1): a resumed session gets back the question it had open, once.
+    if (data.source === 'resume' && sessionId) {
+      try {
+        const { pendingQuestionBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'session-recover.mjs')).href);
+        const pendingBlock = pendingQuestionBlock(omcRoot, sessionId);
+        if (pendingBlock) messages.push(`<session-restore>\n\n${pendingBlock}\n\n</session-restore>\n\n---\n`);
+      } catch {
+        // The pending question is advisory: a read error never breaks session start.
       }
     }
 

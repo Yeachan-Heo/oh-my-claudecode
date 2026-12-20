@@ -1,0 +1,21 @@
+export interface RecoverRecord {
+  cwd?: unknown;
+  transcript_path?: unknown;
+  bootTime?: unknown;
+  permission_mode?: unknown;
+  model?: unknown;
+  pluginRoot?: unknown;
+  [key: string]: unknown;
+}
+
+export function recoverEnabled(env?: Record<string, string | undefined>): boolean;
+export function globalStateRoot(env?: Record<string, string | undefined>): string;
+export function bootTimeNow(): number;
+export function isSafeSessionId(sid: unknown): sid is string;
+export function sessionDir(omcRoot: string, sid: string): string;
+export function recoverIndexPath(globalRoot?: string): string;
+export function resumeLogPath(globalRoot?: string): string;
+export function readJsonLinesFile(path: string): unknown[];
+export function appendJsonLine(path: string, row: unknown): void;
+export function recordProject(globalRoot: string, entry: { projectRoot: string; omcRoot: string; ts: string }): void;
+export function readRecoverRecord(omcRoot: string, sid: string): RecoverRecord | null;
