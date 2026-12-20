@@ -4,10 +4,10 @@
  */
 
 import type { ToolDef } from '../../mcp/tool-registry.js';
-import { ttsChain, runSpeechChain } from './chain.js';
+import { ttsChain, runSpeechChain, timingSiblingOf } from './chain.js';
 import { maskSecrets } from './http.js';
 import { resolvePersona } from './persona.js';
-import { outputFile, requestedCodec } from './output.js';
+import { checkTimingFile, outputFile, requestedCodec } from './output.js';
 import { ttsShape, ttsInput, TTS_TEXT_MAX_CHARS } from './schema.js';
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
@@ -32,6 +32,7 @@ export const ttsTool: ToolDef = {
       const codec = requestedCodec(outputPath);
       // The path and the chain are checked before any request, so a refused call costs no network call.
       const file = outputFile(outputPath);
+      if (input.data.with_timestamps === true) checkTimingFile(file, timingSiblingOf(file));
       const chain = ttsChain();
       const persona = resolvePersona(input.data.persona);
       const outcome = await runSpeechChain(
