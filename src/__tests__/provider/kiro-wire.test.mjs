@@ -92,6 +92,20 @@ describe('kiro request transform', () => {
     };
     expect(() => kiro.prepareRequest(body, new wire.ToolIds())).toThrow(/does not support image type/);
   });
+
+  it('sends an image inside a tool result as a placeholder, not as an empty result', () => {
+    const ids = new wire.ToolIds();
+    const body = {
+      model: 'auto',
+      messages: [
+        { role: 'user', content: 'Take a screenshot' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: ids.toClient('kiro-tool-2'), name: 'Shot', input: {} }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: ids.toClient('kiro-tool-2'), content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } }] }] },
+      ],
+    };
+    const current = kiro.prepareRequest(body, ids).conversationState.currentMessage.userInputMessage;
+    expect(current.userInputMessageContext.toolResults).toEqual([{ content: [{ text: '[image omitted]' }], status: 'success', toolUseId: 'kiro-tool-2' }]);
+  });
 });
 
 describe('kiro event stream', () => {
@@ -174,6 +188,13 @@ describe('kiro event stream', () => {
     const chunks = [];
     for await (const chunk of peeked.relay) chunks.push(chunk);
     expect(Buffer.concat(chunks).equals(bytes)).toBe(true);
+  });
+
+  it('a stalled answer with no first frame ends at the deadline with a 504 and no relay', async () => {
+    const stalled = new PassThrough();
+    const peeked = await kiro.peekException(stalled, 20);
+    expect(peeked.error.status).toBe(504);
+    expect(peeked.relay).toBeUndefined();
   });
 
   it('maps the context-window text to the capability token the host reads', () => {

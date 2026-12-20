@@ -1,7 +1,7 @@
 // Kiro model roster: ListAvailableModels paged by nextToken, cached per key and region. The fetch is replaced in-process.
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createRequire } from 'node:module';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -56,6 +56,15 @@ describe('Kiro model discovery', () => {
 
   const env = { OMC_KIRO: '1' };
 
+  // A profile file with the given key, whose roster cache has its own state directory.
+  function profileFile(name, key = 'key-a') {
+    const path = join(dir, `${name}.json`);
+    const model = { id: 'auto', wireApi: 'kiro' };
+    const profiles = { [name]: { baseUrl: 'https://runtime.us-east-1.kiro.dev/', apiKey: { file: join(dir, key) }, models: { opus: model, sonnet: model, haiku: model, default: 'sonnet' }, stateDir: join(dir, `state-${name}`) } };
+    writeFileSync(path, JSON.stringify({ defaultProfile: name, profiles }), { mode: 0o600 });
+    return path;
+  }
+
   it('pages through ListAvailableModels and caches the roster per key', async () => {
     fakeRoster();
     const ids = await models.discover(env, { name: 'a', file });
@@ -84,5 +93,50 @@ describe('Kiro model discovery', () => {
     for (const name of readdirSync(cacheDir)) {
       expect(name).not.toContain('ksk_');
     }
+  });
+
+  it('without OMC_KIRO nothing is sent and nothing is cached', async () => {
+    fakeRoster();
+    await expect(models.discover({}, { name: 'off', file: profileFile('off') })).rejects.toThrow(/OMC_KIRO/);
+    expect(calls).toHaveLength(0);
+    expect(existsSync(join(dir, 'state-off', 'kiro-models'))).toBe(false);
+  });
+
+  it('a refused answer is an error and caches nothing', async () => {
+    calls = [];
+    globalThis.fetch = async (url) => {
+      calls.push({ url: String(url) });
+      return { ok: false, status: 403, json: async () => ({}) };
+    };
+    await expect(models.discover(env, { name: 'denied', file: profileFile('denied') })).rejects.toThrow(/answered 403/);
+    expect(calls).toHaveLength(1);
+    expect(existsSync(join(dir, 'state-denied', 'kiro-models'))).toBe(false);
+  });
+
+  it('a roster older than a day is fetched again, and a damaged cache file too', async () => {
+    const path = profileFile('aged');
+    fakeRoster();
+    await models.discover(env, { name: 'aged', file: path });
+    const cacheDir = join(dir, 'state-aged', 'kiro-models');
+    const [name] = readdirSync(cacheDir);
+    writeFileSync(join(cacheDir, name), JSON.stringify({ fetchedAt: new Date(Date.now() - 25 * 3600 * 1000).toISOString(), models: ['stale'] }));
+    fakeRoster();
+    expect(await models.discover(env, { name: 'aged', file: path })).toEqual(['auto', 'claude-sonnet', 'deepseek-v3']);
+    expect(calls).toHaveLength(2);
+    writeFileSync(join(cacheDir, name), '{"fetchedAt":');
+    fakeRoster();
+    expect(await models.discover(env, { name: 'aged', file: path })).toEqual(['auto', 'claude-sonnet', 'deepseek-v3']);
+    expect(calls).toHaveLength(2);
+  });
+
+  it('stops after 50 pages when every answer carries a new nextToken', async () => {
+    calls = [];
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      calls.push(body);
+      return json({ models: [{ modelId: `m${calls.length}` }], nextToken: `t${calls.length}` });
+    };
+    await expect(models.discover(env, { name: 'endless', file: profileFile('endless') })).rejects.toThrow(/more than 50 times/);
+    expect(calls).toHaveLength(50);
   });
 });

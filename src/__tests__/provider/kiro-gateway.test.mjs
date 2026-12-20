@@ -6,7 +6,7 @@ import { Buffer } from 'node:buffer';
 import process from 'node:process';
 import { createRequire } from 'node:module';
 import http from 'node:http';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout } from 'node:timers';
@@ -91,7 +91,8 @@ describe('Kiro through the gateway', () => {
       const chunks = [];
       req.on('data', (chunk) => chunks.push(chunk));
       req.on('end', () => {
-        seen.push({ target: req.headers['x-amz-target'], auth: req.headers.authorization, body: Buffer.concat(chunks).toString('utf8') });
+        const entry = { target: req.headers['x-amz-target'], auth: req.headers.authorization, attempt: req.headers['amz-sdk-request'], body: Buffer.concat(chunks).toString('utf8') };
+        seen.push(entry);
         const next = answers.shift() ?? { status: 500, body: Buffer.alloc(0) };
         res.writeHead(next.status, { 'content-type': 'application/vnd.amazon.eventstream' });
         // An array body goes out in pieces, so the proxy reads frames that span two reads.
@@ -99,6 +100,7 @@ describe('Kiro through the gateway', () => {
         let sent = 0;
         const send = () => {
           if (sent === pieces.length) {
+            entry.endedAt = Date.now();
             res.end();
             return;
           }
@@ -143,8 +145,12 @@ describe('Kiro through the gateway', () => {
     return new Promise((done, fail) => {
       const req = http.request({ host: '127.0.0.1', port, path: '/v1/messages', method: 'POST', headers: { 'content-type': 'application/json' } }, (res) => {
         const chunks = [];
-        res.on('data', (chunk) => chunks.push(chunk));
-        res.on('end', () => done({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
+        let firstAt = null;
+        res.on('data', (chunk) => {
+          if (firstAt === null) firstAt = Date.now();
+          chunks.push(chunk);
+        });
+        res.on('end', () => done({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8'), firstAt }));
       });
       req.on('error', fail);
       req.end(JSON.stringify(body));
@@ -161,6 +167,9 @@ describe('Kiro through the gateway', () => {
     expect(answer.json.content[0]).toEqual({ type: 'text', text: 'Hello' });
     expect(answer.json.stop_reason).toBe('end_turn');
     expect(seen).toHaveLength(2);
+    expect(seen[0].attempt).toContain('attempt=1;');
+    expect(seen[1].attempt).toContain('attempt=2;');
+    expect(seen[1].body).toBe(seen[0].body);
     expect(seen[0].target).toBe('AmazonCodeWhispererStreamingService.GenerateAssistantResponse');
     expect(seen[0].auth).toBe(`Bearer ${PLACEHOLDER_KEY}`);
     expect(JSON.parse(seen[1].body).conversationState.currentMessage.userInputMessage.origin).toBe('KIRO_CLI');
@@ -173,6 +182,14 @@ describe('Kiro through the gateway', () => {
     expect(answer.status).toBe(400);
     expect(answer.json.error.type).toBe('invalid_request_error');
     expect(answer.json.error.message).toContain('capability_rejected: prompt_too_long');
+    expect(seen).toHaveLength(1);
+  });
+
+  it('answers a whole answer whose exception comes after text with the status of that exception', async () => {
+    seen.length = 0;
+    answers.push({ status: 200, body: Buffer.concat([eventFrame('assistantResponseEvent', { content: 'Hel' }), exceptionFrame('ValidationException', 'Input is too long.')]) });
+    const answer = await postMessage(request);
+    expect(answer.status).toBe(400);
     expect(seen).toHaveLength(1);
   });
 
@@ -197,6 +214,8 @@ describe('Kiro through the gateway', () => {
     expect(JSON.parse(input)).toEqual({ file_path: 'a' });
     expect(events.find((event) => event.type === 'message_delta').delta.stop_reason).toBe('tool_use');
     expect(seen).toHaveLength(1);
+    // The first text reached the client before the upstream wrote its last piece, so the answer is streamed, not buffered.
+    expect(answer.firstAt).toBeLessThan(seen[0].endedAt);
   });
 
   it('ends a stream whose exception comes after text with an error event, and does not retry', async () => {
@@ -243,5 +262,15 @@ describe('Kiro through the gateway', () => {
       expect(seen.map((entry) => entry.target)).toEqual([TARGET, TARGET]);
       expect(seen.map((entry) => entry.auth).sort()).toEqual([`Bearer ${POOL_KEYS.alpha}`, `Bearer ${POOL_KEYS.beta}`]);
     });
+  });
+
+  it('the Kiro notice is one line in server.out, and a restart of the gateway on the same state directory adds none', async () => {
+    const count = () => readFileSync(join(stateDir, 'server.out'), 'utf8').split('Kiro requests carry the Kiro CLI identity').length - 1;
+    expect(count()).toBe(1);
+    expect(existsSync(join(stateDir, 'kiro-notice'))).toBe(true);
+    await runProxy(['stop', '--state-dir', stateDir], {});
+    const restarted = await runProxy(['start', '--profile', 'kiro', '--state-dir', stateDir, '--port', '0', '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'], { OMC_KIRO: '1', OMC_PROVIDER_PROFILES_FILE: join(dir, 'providers.json') });
+    expect(restarted.code, restarted.err).toBe(0);
+    expect(count()).toBe(1);
   });
 });
