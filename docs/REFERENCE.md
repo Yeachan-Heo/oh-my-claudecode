@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-|- [Skills (93 Total)](#skills-93-total)
+- [Skills (94 Total)](#skills-94-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -1029,7 +1029,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (93 Total)
+## Skills (94 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1039,6 +1039,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 
 | Skill                     | Description                                                                    | Manual Command                              |
 | ------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------- |
+| `actions-audit`           | Manual audit of staged scripts and GitHub Actions workflows: 18-point checklist, fixes only the staged diff, ends with [APPROVED] or [REJECTED] | `/oh-my-claudecode:actions-audit`           |
 | `ai-slop-cleaner`         | Anti-slop cleanup workflow with optional reviewer-only `--review` pass        | `/oh-my-claudecode:ai-slop-cleaner`         |
 | `agent-doc-discipline`    | Writing-time discipline for agent-facing documents: checkable rules with a why, steps first, one meaning one home | `/oh-my-claudecode:agent-doc-discipline` |
 | `agent-quality`           | Manual checklist for a session that feels less capable: model, context pressure, compaction, memory, skills | `/oh-my-claudecode:agent-quality`           |
@@ -1480,6 +1481,14 @@ stopomc
 | `agent_result` | ✅ Implemented (off by default) | Saved final report of a subagent by its `id`: 4000 characters from `offset` (the footer gives the next offset), `query` for one field of the JSON in it, or without `id` a list of the saved results. The results are saved by the `SubagentStop` hook only with `OMC_AGENT_RESULT=1`. |
 
 > **Note**: `task_list` is registered only when `OMC_TASK_LIST=1` is set when the MCP server starts, in the standalone server, in the in-process server (`omcToolsServer`, `getOmcToolNames()` and so `createOmcSession()`) and in the exported `allCustomTools` aggregate (the tool surface `omc capabilities` reports; the aggregate reads the variable when its module loads, and a capabilities lockfile made with the variable set differs from one made without it); without it the tool does not exist and the servers and the aggregate expose the same tools as before. With the variable set, `OMC_DISABLE_TOOLS=task-list` hides the tool again in the two MCP servers; the aggregate, like the LSP, AST and Python tools in it, is not filtered by `OMC_DISABLE_TOOLS`. The list itself is saved per agent by the `PostToolUse` hook `scripts/post-tool-verifier.mjs`, which is registered for every tool and saves a list call only while `OMC_TASK_LIST=1` is set (also turned off by `OMC_SKIP_HOOKS=task-list` or `DISABLE_OMC=1`). Details, storage layout and the log files: [HOOKS.md](./HOOKS.md#task-list-scriptslibjev-task-listmjs).
+
+### Mermaid Tool (opt-in)
+
+| Tool             | Status                          | Description                                                                                         |
+| ---------------- | ------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `render_mermaid` | ✅ Implemented (off by default) | Renders Mermaid source to plain text with beautiful-mermaid and saves the full text as an artifact. |
+
+> **Note**: `render_mermaid` is registered only when `mermaid` is named in `OMC_ENABLE_TOOLS` (default off). The result is capped at 16 KB and each successful render writes `.omc/artifacts/mermaid/<hash>.txt`. See [MCP Tools — Mermaid](./TOOLS.md#mermaid) for arguments, limits and the artifact footer.
 
 ---
 
