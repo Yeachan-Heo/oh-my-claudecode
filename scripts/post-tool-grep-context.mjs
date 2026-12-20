@@ -155,7 +155,7 @@ async function loadEnclosingSymbols() {
 async function loadCodegraphTools() {
   try {
     const mod = await import(pathToFileURL(join(pluginRoot, 'dist', 'tools', 'ast-tools.js')).href);
-    return typeof mod.codegraphExecutable === 'function' ? mod : null;
+    return typeof mod.codegraphExecutable === 'function' && typeof mod.runCodegraphCli === 'function' ? mod : null;
   } catch {
     return null;
   }

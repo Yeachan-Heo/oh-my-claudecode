@@ -21,7 +21,7 @@ import { isToolPathRestricted } from "../lib/security-config.js";
 import { safeRealpath } from "../lib/safe-realpath.js";
 import { atomicReplaceUserFileSync, type UserFileSnapshot } from "../lib/atomic-write.js";
 export { enclosingSymbols } from "../features/enclosing-symbol/index.js";
-export { codegraphExecutable } from "./codegraph-tools.js";
+export { codegraphExecutable, runCodegraphCli } from "./codegraph-tools.js";
 
 // Dynamic import for @ast-grep/napi
 // Graceful degradation: if the module is not available (e.g., in bundled/plugin context),
