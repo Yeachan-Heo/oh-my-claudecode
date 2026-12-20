@@ -16,7 +16,7 @@
 // through slugifyTask (a copy of the function of the `omc team` command); the task text starts with `ptask-<id> `.
 // The task file is <stateDir>/tasks/<id>.json. Every read, change and write of it goes under the lock
 // <id>.json.lock: a dead owner is taken over, retries every 50 ms up to 10 s, the write is atomic (temp file in the
-// same directory and rename), the lock is removed in finally only when it holds this pid. A lock with unreadable
+// same directory and rename) and owner-only (mode 0600), the lock is removed in finally only when it holds this pid. A lock with unreadable
 // content has its age from the mtime of the lock file and is taken over after 60 s.
 // Exit codes of the lifecycle subcommands: 0 ok; 2 bad configuration, bad arguments or usage; 3 no free session
 // slot; 4 quota gate refusal; 1 a failed run (also a lock held longer than the limit).
@@ -106,7 +106,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const { dirname, join, resolve } = require('node:path');
 const { ProfileError, loadProfile, statePath } = require('./lib/profile.cjs');
 const { executorEnv, isForeignProvider } = require('./lib/env.cjs');
-const { mask } = require('./lib/redact.cjs');
+const { mask, maskSpecific } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
 const { gate } = require('./lib/quota.cjs');
 const { SLOT_MAX_AGE_MS, namesAnotherLife, pauseInForce, startIdentities } = require('./lib/slots.cjs');
@@ -322,6 +322,15 @@ function readTask(id, e) {
     return text === null ? null : parseTaskFile(id, text);
   });
 }
+// The task file can carry a saved report, so it is private to its owner: the temp file is written with mode 0600 and
+// chmodded after the write (a stricter umask of the caller cannot make it unreadable for its owner), also when the state
+// directory is traversable by other local users.
+const writeTaskFile = (file, data) => {
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+  chmodSync(tmp, 0o600);
+  renameSync(tmp, file);
+};
 // Write of the task file under the lock: read, change(data) returns the new object (or null for no write), atomic write
 // (temp file and rename) with all keys kept. Returns the written object, or null when nothing was written (also when a
 // parallel process had already written the verdict), so that `result` can recognize being overtaken.
@@ -334,9 +343,7 @@ function changeTask(id, e, change) {
     const data = text === null ? {} : parseTaskFile(id, text);
     result = change(data);
     if (!result) return null;
-    const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(result, null, 2) + '\n');
-    renameSync(tmp, file);
+    writeTaskFile(file, result);
   });
   return result;
 }
@@ -353,9 +360,7 @@ function completeTask(id, e, change) {
     if (!data || typeof data !== 'object' || !data.id) return null;
     result = change(data);
     if (!result) return null;
-    const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(result, null, 2) + '\n');
-    renameSync(tmp, file);
+    writeTaskFile(file, result);
   });
   return result;
 }
@@ -957,18 +962,44 @@ function humanOutput(out, z, verdict) {
   return out;
 }
 
+// The report of a result is kept in the task file next to the verdict (result_saved, never inside the verdict): the opportunistic sweep that follows the first
+// result removes the OMC task with its result, and a repeated result prints the report from here. Masked with the credential patterns (maskSpecific: a commit
+// SHA or an identifier stays readable), capped at SAVED_REPORT_CHARS code points; a cut report is marked (result_saved_truncated).
+const SAVED_REPORT_CHARS = 262144;
+const savedReport = (text) => {
+  if (typeof text !== 'string') return { result_saved: null };
+  const masked = maskSpecific(text);
+  if (masked.length <= SAVED_REPORT_CHARS) return { result_saved: masked };
+  // Array.from counts code points: the cut never splits a surrogate pair.
+  const chars = Array.from(masked);
+  if (chars.length <= SAVED_REPORT_CHARS) return { result_saved: masked };
+  return { result_saved: chars.slice(0, SAVED_REPORT_CHARS).join(''), result_saved_truncated: true };
+};
+
+// The result line is written to fd 1 synchronously and the process ends after it: process.exit right after a large console.log to a pipe cuts the line short
+// (219264 characters on Linux), and a cut result line is not JSON. A full pipe (EAGAIN) is waited out.
+const PIPE_WAIT = new Int32Array(new SharedArrayBuffer(4));
+const exitWithLine = (value) => {
+  const buf = Buffer.from(`${JSON.stringify(value)}\n`);
+  for (let off = 0; off < buf.length;) {
+    try { off += writeSync(1, buf, off, buf.length - off); } catch (err) { if (err.code !== 'EAGAIN') break; Atomics.wait(PIPE_WAIT, 0, 0, 2); } // a reader that is gone ends the write
+  }
+  process.exit(EXIT.OK);
+};
+
 // Printing of the saved verdict (the saved one wins: a second result call after a parallel one does not evaluate again).
-// result_raw comes from the OMC task, header from the task journal; killed after the verdict wins in the output.
+// result_raw comes from the OMC task while it exists, else from the report kept in the task file; header from the task journal; killed after the verdict wins in the output.
 function printSavedVerdict(z, id, e) {
   if (!z) { console.log(JSON.stringify({ id, team: null, status: STATUSES.UNKNOWN, errors: ['the task file vanished'] })); process.exit(EXIT.OK); }
   const { task } = readOmcTask(z, e);
   const header = taskHeader(id, e);
-  const out = { id, team: z.team, ...z.verdict, result_raw: (task && task.result) ?? null };
+  const live = (task && task.result) ?? null;
+  const out = { id, team: z.team, ...z.verdict, result_raw: live ?? z.result_saved ?? null };
+  if (live === null && z.result_saved_truncated) out.result_saved_truncated = true;
   humanOutput(out, z, z.verdict);
   if (header) out.header = header;
-  console.log(JSON.stringify(out));
   fireOpportunisticSweep(e);
-  process.exit(EXIT.OK);
+  exitWithLine(out);
 }
 
 // A saved verdict is final, with one exception: an integrity failure of the worker that became known only after the verdict was written (the worker posts its
@@ -1016,9 +1047,8 @@ function resultCommand(rest) {
       const out = { id, team: z.team, ...verdict, result_raw: null };
       const header = taskHeader(id, env); // the header AFTER the write: the status of the verdict of this call
       if (header) out.header = header;
-      console.log(JSON.stringify(out));
       fireOpportunisticSweep(env);
-      process.exit(EXIT.OK);
+      exitWithLine(out);
     }
     if (error) {
       console.error(`provider-task: ${error}; evaluation deferred, state in_progress`);
@@ -1035,9 +1065,8 @@ function resultCommand(rest) {
       const out = { id, team: z.team, ...verdict, result_raw: null };
       const header = taskHeader(id, env);
       if (header) out.header = header;
-      console.log(JSON.stringify(out));
       fireOpportunisticSweep(env);
-      process.exit(EXIT.OK);
+      exitWithLine(out);
     }
     console.log(JSON.stringify({ id, team: z.team, status: STATUSES.IN_PROGRESS, cause: null, handoff: false, errors: [] }));
     process.exit(EXIT.OK);
@@ -1062,14 +1091,13 @@ function resultCommand(rest) {
   const evaluated = { ...out };
   delete evaluated.result_raw;
   // The write only when a parallel result call has not written a verdict earlier; when overtaken, the saved one is printed (not this one).
-  const written = !inProgress ? changeTask(id, env, (d) => (d.verdict ? null : { ...d, verdict: evaluated, verdict_ts: new Date().toISOString() })) : null;
+  const written = !inProgress ? changeTask(id, env, (d) => (d.verdict ? null : { ...d, verdict: evaluated, verdict_ts: new Date().toISOString(), ...savedReport(out.result_raw) })) : null;
   if (written === null && !inProgress) printSavedVerdict(readTask(id, env), id, env);
   if (written !== null) humanOutput(out, written, evaluated); // a kill or reject after the evaluation wins in the output (a fresh object from under the lock), see humanOutput
   const header = taskHeader(id, env); // the header AFTER the write (with in_progress without a write the status in the file is still absent: `?`)
   if (header) out.header = header;
-  console.log(JSON.stringify(out));
   fireOpportunisticSweep(env);
-  process.exit(EXIT.OK);
+  exitWithLine(out);
 }
 
 // ===== kill =====
