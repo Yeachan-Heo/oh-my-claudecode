@@ -452,13 +452,19 @@ describe('ip_lookup download, cache and refresh', () => {
     expect(() => readdirSync(storeDir)).toThrow();
   });
 
-  it.each<[number, string]>([
-    [301, 'http://169.254.169.254/latest/meta-data/'],
-    [302, 'http://127.0.0.1/probe'],
-    [303, 'http://10.0.0.5/probe'],
-    [307, 'http://[::1]/probe'],
-    [308, 'http://localhost/probe'],
-  ])('refuses a %i redirect to %s and never requests that address', async (status, location) => {
+  // The https cases reach the SSRF guard on the redirect hop; the http cases stop at the https-to-http rule first.
+  it.each<[number, string, string]>([
+    [301, 'https://169.254.169.254/latest/meta-data/', 'blocked internal/private address'],
+    [302, 'https://127.0.0.1/probe', 'blocked internal/private address'],
+    [303, 'https://10.0.0.5/probe', 'blocked internal/private address'],
+    [307, 'https://[::1]/probe', 'blocked internal/private address'],
+    [308, 'https://localhost/probe', 'blocked internal/private address'],
+    [301, 'http://169.254.169.254/latest/meta-data/', 'a redirect from https to http'],
+    [302, 'http://127.0.0.1/probe', 'a redirect from https to http'],
+    [303, 'http://10.0.0.5/probe', 'a redirect from https to http'],
+    [307, 'http://[::1]/probe', 'a redirect from https to http'],
+    [308, 'http://localhost/probe', 'a redirect from https to http'],
+  ])('refuses a %i redirect to %s and never requests that address', async (status, location, reason) => {
     const requested: string[] = [];
     // Like the runtime fetch, a request that leaves redirect at its default follows the Location by itself.
     const fetchImpl = vi.fn<FetchLike>(async (url, init) => {
@@ -472,6 +478,7 @@ describe('ip_lookup download, cache and refresh', () => {
     expect(requested).toEqual([expect.stringContaining('2026-12')]);
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('refused');
+    expect(result.content[0].text).toContain(reason);
     expect(() => readdirSync(storeDir)).toThrow();
   });
 
