@@ -102,6 +102,7 @@ import type {
 import {
   getNotificationConfig,
   isEventEnabled,
+  getEnabledPlatforms,
   getVerbosity,
   getTmuxTailLines,
   isEventAllowedByVerbosity,
@@ -269,9 +270,10 @@ export async function notify(
       }
     }
 
-    // Dispatch to all enabled platforms
+    // Dispatch to the enabled platforms whose OMC_* switch is set for this session
+    const activePlatforms = new Set(getEnabledPlatforms(config, event));
     const result = await dispatchNotifications(
-      config, event, payload, platformMessages,
+      config, event, payload, platformMessages, activePlatforms,
     );
 
     // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers
