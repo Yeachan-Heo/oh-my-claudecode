@@ -185,6 +185,10 @@ export async function toolPolicyTest(options: ToolPolicyTestOptions): Promise<nu
     out("omc tool-policy: --expect must be allow, ask, deny or instruct");
     return 1;
   }
+  if (options.file && !existsSync(resolve(options.cwd, options.file))) {
+    out(`omc tool-policy: no such file ${options.file}`);
+    return 2;
+  }
   const toolInput = options.tool === "Bash" ? { command: options.command ?? "" } : { file_path: options.path ?? "" };
   const call = { eventType: "PreToolUse", toolName: options.tool, toolInput, payload: {}, sessionId: "" };
   const verdict = options.file
@@ -194,6 +198,11 @@ export async function toolPolicyTest(options: ToolPolicyTestOptions): Promise<nu
   const policy: string = verdict?.policy ?? "";
   out(`decision: ${decision}${policy ? ` (policy ${policy})` : ""}`);
   if (verdict?.reason) out(verdict.reason);
+  if (!options.file && process.env.OMC_TOOL_POLICIES === "0") {
+    out("note: OMC_TOOL_POLICIES=0 turns the switch off, so no policy ran for this call");
+  }
+  // A policy file that errors or times out is not a decision: exit 2, so it never passes as an expected allow.
+  if (decision === "error" || decision === "timeout") return 2;
   return decision === options.expect ? 0 : 1;
 }
 
@@ -211,8 +220,8 @@ interface CatalogPolicy {
   };
 }
 
-/** The Bash calls in the transcript lines that a search matched: the session and the command of each. */
-function bashCallsOf(matches: Array<{ sourcePath: string; line: number; sessionId: string }>): Array<{ sessionId: string; timestamp: string; command: string }> {
+/** The Bash calls in the transcript lines that a search matched: the session, the command and the working directory of each. */
+function bashCallsOf(matches: Array<{ sourcePath: string; line: number; sessionId: string }>): Array<{ sessionId: string; timestamp: string; command: string; cwd: string }> {
   const byFile = new Map<string, Map<number, string>>();
   for (const match of matches) {
     if (!match.sourcePath.endsWith(".jsonl")) continue;
@@ -220,7 +229,7 @@ function bashCallsOf(matches: Array<{ sourcePath: string; line: number; sessionI
     lines.set(match.line, match.sessionId);
     byFile.set(match.sourcePath, lines);
   }
-  const calls: Array<{ sessionId: string; timestamp: string; command: string }> = [];
+  const calls: Array<{ sessionId: string; timestamp: string; command: string; cwd: string }> = [];
   for (const [path, lines] of byFile) {
     const text = readFileSync(path, "utf8").split("\n");
     for (const [lineNumber, matchSession] of lines) {
@@ -239,6 +248,7 @@ function bashCallsOf(matches: Array<{ sourcePath: string; line: number; sessionI
           sessionId: typeof entry.sessionId === "string" ? entry.sessionId : matchSession,
           timestamp: typeof entry.timestamp === "string" ? entry.timestamp : "-",
           command,
+          cwd: typeof entry.cwd === "string" ? entry.cwd : "",
         });
       }
     }
@@ -259,6 +269,11 @@ export async function toolPolicyBacktest(name: string, options: ToolPolicyBackte
     out(`omc tool-policy: unknown policy ${name}`);
     return 1;
   }
+  if (isFile && !existsSync(resolve(options.cwd, name))) {
+    out(`omc tool-policy: no such file ${name}`);
+    return 2;
+  }
+  const config = loadToolPolicyConfig(options.cwd, homeOf(options));
   if (policy && !policy.tools.includes("Bash")) {
     out(`omc tool-policy: backtest replays Bash calls; ${name} covers ${policy.tools.join(", ")}`);
     return 1;
@@ -273,12 +288,23 @@ export async function toolPolicyBacktest(name: string, options: ToolPolicyBackte
   let hits = 0;
   for (const call of calls) {
     const result = policy
-      ? policy.decide({ toolName: "Bash", toolInput: { command: call.command }, cwd: options.cwd, params: {}, bash: bashPipelines(call.command) })
+      ? policy.decide({
+          toolName: "Bash",
+          toolInput: { command: call.command },
+          cwd: call.cwd || options.cwd,
+          params: config.paramsOf(policy.name),
+          bash: bashPipelines(call.command),
+        })
       : await testPolicyFile({
           file: resolve(options.cwd, name),
           call: { eventType: "PreToolUse", toolName: "Bash", toolInput: { command: call.command }, payload: {}, sessionId: call.sessionId },
           timeoutMs: policyTimeoutMs(),
         });
+    // A file that errors or times out stops the replay: its reason is the first error, and no later call is read as a clean run.
+    if (result.decision === "error" || result.decision === "timeout") {
+      out(`omc tool-policy: ${name} failed on a Bash call (${result.decision}): ${result.reason}`);
+      return 2;
+    }
     if (result.decision === "allow") continue;
     hits += 1;
     out(`${call.timestamp} ${call.sessionId} ${result.decision}: ${String(maskArgv(call.command)).slice(0, 200)}`);

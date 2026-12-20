@@ -1736,7 +1736,7 @@ toolPolicyCmd
 
 toolPolicyCmd
   .command('add <source>')
-  .description('Install a pack from a directory, a .tar.gz archive or an http(s) URL, after its SHA256SUMS check')
+  .description('Install a pack from a directory, a .tar.gz archive or an https URL, after an integrity check against its own SHA256SUMS')
   .option('--all', 'enable every policy of the pack')
   .option('--policy <names>', 'enable these policies, comma-separated, instead of the safeUnattended ones')
   .option('--category <names>', 'enable the policies of these categories, comma-separated')
@@ -1770,7 +1770,7 @@ toolPolicyCmd
 
 toolPolicyCmd
   .command('test')
-  .description('Run one call through the switch, or through one policy file, and exit 1 unless the decision is the expected one')
+  .description('Run one call through the switch, or through one policy file, and exit 1 unless the decision is the expected one (2 when the file fails)')
   .option('--event <event>', 'hook event; only PreToolUse is tested', 'PreToolUse')
   .requiredOption('--tool <name>', 'tool name, for example Bash')
   .option('--command <text>', 'the Bash command of the call')
