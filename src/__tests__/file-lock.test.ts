@@ -1,5 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('child_process')>();
+  return { ...actual, spawnSync: vi.fn(actual.spawnSync) };
+});
 import { spawn } from 'child_process';
+import * as childProcess from 'child_process';
 import { mkdirSync, rmSync, existsSync, readFileSync, writeFileSync, utimesSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -178,6 +184,28 @@ describe('file-lock', () => {
         expect(spy).toHaveBeenCalledWith(process.pid);
       } finally {
         spy.mockRestore();
+      }
+    });
+
+    it('should check native Windows descendants when the sidecar PID is dead', () => {
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+      const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;
+      spawnSyncMock.mockReturnValueOnce({
+        status: 0, stdout: 'yes', stderr: '', output: [], pid: 1, signal: null,
+      });
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        const childPidFile = join(testDir, 'test.lock.child');
+        const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+        writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+        writeFileSync(childPidFile, JSON.stringify({ pid: 999999998, start: 'dead' }));
+
+        expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+        expect(spawnSyncMock).toHaveBeenCalledWith('powershell', expect.any(Array), expect.any(Object));
+      } finally {
+        Object.defineProperty(process, 'platform', originalPlatform);
+        spawnSyncMock.mockClear();
       }
     });
 

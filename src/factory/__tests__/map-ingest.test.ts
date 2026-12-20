@@ -215,6 +215,55 @@ describe('defaultGhRunner tracking', () => {
     }
   });
 
+  it.skipIf(process.platform !== 'linux')('Windows wrapper kills its gh child when post-spawn publication fails, then retries', async () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const root = mkdtempSync(join(tmpdir(), 'gh-tracked-win-childpublish-'));
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const childPidFile = join(root, 'gh-child.pid');
+    const marker = join(root, 'gh-ran');
+    const script = join(bin, 'gh');
+    writeFileSync(script, [
+      '#!/usr/bin/env node',
+      "const fs = require('fs');",
+      `fs.writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid));`,
+      `setTimeout(() => { fs.writeFileSync(${JSON.stringify(marker)}, 'ran'); process.exit(0); }, 300);`,
+    ].join('\n'));
+    chmodSync(script, 0o755);
+    const oldPath = process.env.PATH;
+    const oldPidFile = process.env.OMC_FLEET_GH_PID_FILE;
+    const oldFault = process.env.OMC_FLEET_GH_FAIL_AFTER_SPAWN;
+    process.env.PATH = `${bin}:${oldPath ?? ''}`;
+    process.env.OMC_FLEET_GH_PID_FILE = join(root, 'gh.pid');
+    process.env.OMC_FLEET_GH_FAIL_AFTER_SPAWN = '1';
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+    try {
+      const failed = defaultGhRunner(['--version'], { timeoutMs: 2000 });
+      expect(failed.status).not.toBe(0);
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      expect(existsSync(marker)).toBe(false);
+      if (existsSync(childPidFile)) {
+        const pid = Number(readFileSync(childPidFile, 'utf8').trim());
+        expect(isProcessAlive(pid)).toBe(false);
+      }
+
+      delete process.env.OMC_FLEET_GH_FAIL_AFTER_SPAWN;
+      writeFileSync(script, '#!/bin/sh\nprintf retried\n');
+      chmodSync(script, 0o755);
+      const retry = defaultGhRunner(['--version'], { timeoutMs: 2000 });
+      expect(retry).toMatchObject({ status: 0, stdout: 'retried' });
+    } finally {
+      Object.defineProperty(process, 'platform', originalPlatform);
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+      if (oldPidFile === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
+      else process.env.OMC_FLEET_GH_PID_FILE = oldPidFile;
+      if (oldFault === undefined) delete process.env.OMC_FLEET_GH_FAIL_AFTER_SPAWN;
+      else process.env.OMC_FLEET_GH_FAIL_AFTER_SPAWN = oldFault;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(process.platform === 'win32')('returns the failure status and stderr from a tracked gh', () => {
     const root = mkdtempSync(join(tmpdir(), 'gh-tracked-fail-'));
     const bin = join(root, 'bin');

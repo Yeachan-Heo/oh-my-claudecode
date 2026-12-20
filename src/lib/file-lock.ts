@@ -20,6 +20,7 @@ import {
   statSync,
   constants as fsConstants,
 } from "fs";
+import { spawnSync } from "child_process";
 import * as path from "path";
 import { ensureDirSync } from "./atomic-write.js";
 import { getProcessStartIdentitySync, isProcessAlive } from "../platform/index.js";
@@ -100,6 +101,18 @@ function hasLiveProcessWithToken(token: string): boolean {
   return false;
 }
 
+function hasLiveWindowsDescendant(parentPid: number): boolean {
+  try {
+    const cmd = `$c = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=${parentPid}" | Where-Object { $_.ProcessId -ne ${parentPid} }); if ($c.Count -gt 0) { 'yes' } else { 'no' }`;
+    const result = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', cmd], {
+      encoding: 'utf8', timeout: 3000, windowsHide: true,
+    });
+    return result.status === 0 && (result.stdout ?? '').trim() === 'yes';
+  } catch {
+    return false;
+  }
+}
+
 function hasLiveRelatedProcess(pidFiles: string[] | undefined, incompleteGraceMs: number): boolean {
   if (!pidFiles) return false;
   for (const pidFile of pidFiles) {
@@ -125,6 +138,7 @@ function hasLiveRelatedProcess(pidFiles: string[] | undefined, incompleteGraceMs
           if (current === null || current === start) return true;
         }
         if (token !== null && hasLiveProcessWithToken(token)) return true;
+        if (process.platform === 'win32' && hasLiveWindowsDescendant(pid)) return true;
         continue;
       }
       if (token !== null && hasLiveProcessWithToken(token)) return true;

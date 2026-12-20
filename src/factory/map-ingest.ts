@@ -132,6 +132,7 @@ const TRACKED_GH_SCRIPT = [
   "  child = spawn('gh', ghArgs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });",
   "  if (typeof child.pid === 'number') {",
   "    try {",
+  "      if (process.env.OMC_FLEET_GH_FAIL_AFTER_SPAWN === '1') throw new Error('injected child publication failure');",
   "      publish(child.pid, null);",
   "      const start = startIdentity(child.pid);",
   "      if (start !== null) publish(child.pid, start);",
