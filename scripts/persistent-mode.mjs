@@ -1865,8 +1865,17 @@ const wholeTexts = [];
 // recorded in the session coordinator's log from here, so every release path records it, not only the last one. A block never
 // ends the turn. turnEnds: false is for the one release that leaves the turn open (owned async work still running).
 let stopInput = null;
+// The channel stream module, loaded only when OMC_CHANNEL_STREAM is set (it reads dist/ at load time).
+let channelStreamRows = null;
+/** Channel stream end row (OMC_CHANNEL_STREAM): every exit that lets the turn end writes it, so the reply daemon settles the draft. */
+function recordChannelStopRow() {
+  try {
+    channelStreamRows?.recordChannelStreamRow("Stop", stopInput, stopInput.cwd || stopInput.directory || process.cwd());
+  } catch { /* never breaks the hook */ }
+}
 function emit(output, { turnEnds = true } = {}) {
   console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(output, { whole: wholeTexts }) : output));
+  if (turnEnds && stopInput && output?.decision !== "block") recordChannelStopRow();
   if (turnEnds && stopInput && output?.continue === true && output.decision !== "block") {
     recordTurnCompleted(stopInput); // a no-op unless the session is coordinated or registered; never throws
   }
@@ -1958,6 +1967,11 @@ async function main() {
       return;
     }
     stopInput = data;
+    if (process.env.OMC_CHANNEL_STREAM) {
+      try {
+        channelStreamRows = await import(new URL("./lib/progress-draft.mjs", import.meta.url).href);
+      } catch { /* never breaks the hook */ }
+    }
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
 
     // The stop_hook_active guard runs after the Ralph state read: a forced
@@ -2736,12 +2750,6 @@ async function main() {
     }
 
     // No blocking needed
-    // Channel stream (OMC_CHANNEL_STREAM): the turn ends here, before the cooldown, so every end reaches the reply daemon.
-    if (process.env.OMC_CHANNEL_STREAM) {
-      try {
-        (await import(new URL("./lib/progress-draft.mjs", import.meta.url).href)).recordChannelStreamRow("Stop", data, directory);
-      } catch { /* never breaks the hook */ }
-    }
     if (sessionId && shouldSendIdleNotification(stateDir)) {
       if (dispatchIdleNotificationInBackground(sessionId, directory, data.last_assistant_message)) {
         recordIdleNotificationSent(stateDir);
@@ -2753,6 +2761,7 @@ async function main() {
     emit(await releaseOutput(directory, sessionId, hasValidSessionId));
   } catch (error) {
     // On any error, allow stop rather than blocking forever
+    if (stopInput) recordChannelStopRow();
     try {
       process.stderr.write(`[persistent-mode] Error: ${error?.message || error}\n`);
     } catch {
