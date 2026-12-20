@@ -754,15 +754,26 @@ function readShellOptions(command, tokens, spec, nextValue, budget = { remaining
   const texts = [];
   let scripted = false; // the script has decided the text, or an undecoded word may stand for it
   let afterScript = false; // the words are the options after a -c, so the first word that is no option is the script (bash -c -- 'git push')
-  const add = (text) => {
-    if (text === null || budget.remaining < 0) return;
-    if (text.length > budget.remaining || budget.texts <= 0) {
+  const charge = (length) => {
+    if (budget.remaining < 0) return false;
+    if (length > budget.remaining || budget.texts <= 0) {
       budget.remaining = -1;
+      return false;
+    }
+    budget.remaining -= length;
+    budget.texts -= 1;
+    return true;
+  };
+  const addScript = (raw, followed) => {
+    if (raw === undefined) {
+      const text = shellScript(command, undefined, followed);
+      if (text !== null && charge(0)) texts.push(text);
       return;
     }
-    budget.remaining -= text.length;
-    budget.texts -= 1;
-    texts.push(text);
+    // Charge the raw suffix before shellScript() scans it for positional parameters.
+    if (!charge(raw.length)) return;
+    const text = shellScript(command, raw, followed);
+    if (text !== null) texts.push(text);
   };
   for (let index = command.index + 1; index < tokens.length; index += 1) {
     if (budget.remaining < 0) break;
@@ -776,7 +787,7 @@ function readShellOptions(command, tokens, spec, nextValue, budget = { remaining
       // -- (or a bare - in bash) ends the options: after a -c the next word is the script (bash -c -- --login), even when it starts with - or +, and
       // a -c after it is its positional parameter. Before a -c the next word is the script file, which runs no text.
       if (afterScript && index + 1 < tokens.length) {
-        add(shellScript(command, tokens[index + 1], index + 2 < tokens.length));
+        addScript(tokens[index + 1], index + 2 < tokens.length);
         scripted = true;
       }
       break;
@@ -790,7 +801,7 @@ function readShellOptions(command, tokens, spec, nextValue, budget = { remaining
       if (isScript || longOption(spec.initLong, name) !== undefined) {
         const attached = eq === -1 ? undefined : option.slice(eq + 1);
         const valueIndex = attached === undefined ? index + 1 : index;
-        add(shellScript(command, attached ?? tokens[valueIndex], valueIndex + 1 < tokens.length));
+        addScript(attached ?? tokens[valueIndex], valueIndex + 1 < tokens.length);
         if (attached === undefined) index += 1;
         if (isScript) {
           scripted = true;
@@ -804,7 +815,7 @@ function readShellOptions(command, tokens, spec, nextValue, budget = { remaining
     if (option[0] !== '-' && option[0] !== '+') {
       // A word that is no option: the script file, or an argument of it; after a -c it is the script.
       if (afterScript) {
-        add(shellScript(command, option, index + 1 < tokens.length));
+        addScript(option, index + 1 < tokens.length);
         scripted = true;
       }
       break;
@@ -824,13 +835,13 @@ function readShellOptions(command, tokens, spec, nextValue, budget = { remaining
       if (letter === spec.init || (spec.textRest && letter === spec.script)) {
         // fish -C TEXT runs TEXT before its script; fish -cTEXT is the script in the rest of its word.
         const valueIndex = rest === '' ? index + 1 : index;
-        add(shellScript(command, rest === '' ? tokens[valueIndex] : rest, valueIndex + 1 < tokens.length));
+        addScript(rest === '' ? tokens[valueIndex] : rest, valueIndex + 1 < tokens.length);
         if (rest === '') index += 1;
         if (letter === spec.script) scripted = true;
         ended = true;
       } else if (letter === spec.script) {
         // The rest of a -c word is read as text too (conservative: dash rejects -c'...'), and the script is the next word.
-        if (rest !== '') add(shellScript(command, rest, true));
+        if (rest !== '') addScript(rest, true);
         scriptNext = true;
       } else if (spec.value.includes(letter)) {
         if (nextValue) {
@@ -853,7 +864,7 @@ function readShellOptions(command, tokens, spec, nextValue, budget = { remaining
         index = valueIndex - 1;
         continue;
       }
-      add(shellScript(command, tokens[valueIndex], valueIndex + 1 < tokens.length));
+      addScript(tokens[valueIndex], valueIndex + 1 < tokens.length);
       index = valueIndex;
       scripted = true;
       break;
