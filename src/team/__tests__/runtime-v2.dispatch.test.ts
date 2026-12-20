@@ -1746,6 +1746,57 @@ describe('runtime v2 startup inbox dispatch', () => {
     }
   });
 
+  it('gives a read-only role the read profile at the launch boundary under the guarded switch', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-guarded-read-role-');
+    await useActualModelContractLaunchBuilder();
+    const previous = {
+      OMC_TEAM_WORKER_PERMISSIONS: process.env.OMC_TEAM_WORKER_PERMISSIONS,
+      CLAUDE_PLUGIN_ROOT: process.env.CLAUDE_PLUGIN_ROOT,
+    };
+    // An empty plugin root makes the team API command `omc`, so the read profile applies.
+    Object.assign(process.env, { OMC_TEAM_WORKER_PERMISSIONS: 'guarded', CLAUDE_PLUGIN_ROOT: '' });
+    try {
+      const { startTeamV2 } = await import('../runtime-v2.js');
+      await startTeamV2({
+        teamName: 'dispatch-team',
+        workerCount: 1,
+        agentTypes: ['claude'],
+        tasks: [{ subject: 'Review the design', description: 'Read only review.', role: 'architect' }],
+        cwd,
+      });
+      const launchConfig = mocks.spawnWorkerInPane.mock.calls[0]?.[2] as { launchArgs?: string[] } | undefined;
+      expect(launchConfig?.launchArgs).toEqual(expect.arrayContaining(['--permission-mode', 'dontAsk']));
+      expect(launchConfig?.launchArgs).not.toContain('--dangerously-skip-permissions');
+      expect(launchConfig?.launchArgs?.some(arg => arg.startsWith('Edit('))).toBe(false);
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  it('rejects startTeamV2 before any pane exists when the permission switch is invalid', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-invalid-permission-switch-');
+    await useActualModelContractLaunchBuilder();
+    const previous = process.env.OMC_TEAM_WORKER_PERMISSIONS;
+    process.env.OMC_TEAM_WORKER_PERMISSIONS = 'yolo';
+    try {
+      const { startTeamV2 } = await import('../runtime-v2.js');
+      await expect(startTeamV2({
+        teamName: 'dispatch-team',
+        workerCount: 1,
+        agentTypes: ['claude'],
+        tasks: [{ subject: 'Invalid switch', description: 'Fail before any launch.' }],
+        cwd,
+      })).rejects.toThrow(/Invalid OMC_TEAM_WORKER_PERMISSIONS/);
+      expect(mocks.spawnWorkerInPane).not.toHaveBeenCalled();
+    } finally {
+      if (previous === undefined) delete process.env.OMC_TEAM_WORKER_PERMISSIONS;
+      else process.env.OMC_TEAM_WORKER_PERMISSIONS = previous;
+    }
+  });
+
   it('writes the prompt inbox before the provider spawn callback and preserves the v2 pointer contract', async () => {
     cwd = await mkdtempFixture('omc-runtime-v2-prompt-inbox-order-');
     await useActualModelContractLaunchBuilder();

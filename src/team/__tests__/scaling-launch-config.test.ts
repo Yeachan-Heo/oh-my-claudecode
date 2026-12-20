@@ -455,6 +455,47 @@ describe('scaleUp launch config', () => {
     expect(activeWorker?.cli_home).toEqual({ account: 'codex-2', variable: 'CODEX_HOME', dir: '/home/tester/.codex-2' });
   });
 
+  it('passes the configured team state root to the scale-up launch argv', async () => {
+    modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/claude']);
+    config = makeConfig({ team_state_root: '/custom/team-state' });
+
+    const result = await scaleUp(
+      'demo-team',
+      1,
+      'claude',
+      [{ subject: 'demo', description: 'demo task' }],
+      cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
+    );
+
+    expect(result).toMatchObject({ ok: true });
+    expect(modelContractMocks.buildWorkerArgv).toHaveBeenCalledWith(
+      'claude',
+      expect.objectContaining({ stateRoot: '/custom/team-state' }),
+    );
+  });
+
+  it('rejects scale-up with an invalid permission switch before any worker is launched', async () => {
+    const previous = process.env.OMC_TEAM_WORKER_PERMISSIONS;
+    process.env.OMC_TEAM_WORKER_PERMISSIONS = 'yolo';
+    try {
+      const result = await scaleUp(
+        'demo-team',
+        1,
+        'claude',
+        [{ subject: 'demo', description: 'demo task' }],
+        cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
+      );
+
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining('OMC_TEAM_WORKER_PERMISSIONS') });
+      expect(tmuxSessionMocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+    } finally {
+      if (previous === undefined) delete process.env.OMC_TEAM_WORKER_PERMISSIONS;
+      else process.env.OMC_TEAM_WORKER_PERMISSIONS = previous;
+    }
+  });
+
   it('passes the immutable team defaults to scale-up resolution', async () => {
     modelContractMocks.resolveDefaultWorkerModel.mockReturnValue('composer-2.5');
     modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/cursor', '--model', 'composer-2.5']);
