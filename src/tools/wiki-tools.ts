@@ -19,6 +19,7 @@ import {
 } from '../hooks/wiki/index.js';
 import { ingestKnowledge } from '../hooks/wiki/ingest.js';
 import { guardLine, judgeMemoryWrite, settleWikiWrite } from '../lib/memory-guard/guard.js';
+import { wikiIdOf } from '../lib/memory-guard/items.js';
 import { queryWiki } from '../hooks/wiki/query.js';
 import {
   findMemoryDoc,
@@ -129,13 +130,14 @@ export const wikiIngestTool: ToolDefinition<{
       }
       const root = resolved.root;
 
+      // The page this ingest updates is not compared with the text that is written into it.
       const decision = await judgeMemoryWrite(root, {
         kind: 'wiki',
         title: args.title,
         text: args.content,
         tags: args.tags,
         category: args.category,
-      });
+      }, undefined, wikiIdOf(resolvePageFilename(root, args.title)));
       const result = ingestKnowledge(root, {
         title: args.title,
         content: args.content,

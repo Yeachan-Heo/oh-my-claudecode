@@ -7,7 +7,7 @@
  */
 
 import { randomUUID } from 'crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'fs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { CLAIM_ID_PATTERN, type ClaimConfidence } from './claims.js';
@@ -90,7 +90,20 @@ function projectFile(root: string, rel: string | undefined): string {
   if (!rel || isAbsolute(rel) || rel.split(/[\\/]/).includes('..')) throw new Error(invalid);
   const abs = resolve(root, rel);
   if (!abs.startsWith(resolve(root) + sep) || !existsSync(abs) || !statSync(abs).isFile()) throw new Error(invalid);
-  return abs;
+  // A symlink inside the project may point outside it: the real paths decide, and the real file is the one read.
+  const real = realpathSync(abs);
+  if (!real.startsWith(realpathSync(root) + sep) || !statSync(real).isFile()) throw new Error(invalid);
+  return real;
+}
+
+/** A stored copy must be files/<id>/<name> with one plain name, so a descriptor cannot point outside the evidence folder. */
+function copyInsideEvidence(id: string, copied: string | undefined): boolean {
+  if (copied === undefined) return true;
+  if (typeof copied !== 'string') return false;
+  const prefix = `${FILES_DIR}/${id}/`;
+  if (!copied.startsWith(prefix)) return false;
+  const name = copied.slice(prefix.length);
+  return name !== '' && name !== '.' && name !== '..' && !/[\\/]/.test(name);
 }
 
 function writeDescriptorUnsafe(root: string, descriptor: EvidenceDescriptor): void {
@@ -141,7 +154,7 @@ export function readEvidence(root: string, id: string): EvidenceDescriptor | nul
   if (!existsSync(path)) return null;
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf-8')) as EvidenceDescriptor;
-    return parsed.id === id ? parsed : null;
+    return parsed.id === id && copyInsideEvidence(id, parsed.copied) ? parsed : null;
   } catch {
     return null;
   }

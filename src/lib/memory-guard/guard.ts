@@ -15,7 +15,6 @@ import { assertNotBlacklisted } from './blacklist.js';
 import { isAllowedPair } from './conflicts.js';
 import { conflictPolicy, memoryGuardEnabled, type ConflictPolicy } from './config.js';
 import {
-  findMemoryItem,
   inputOf,
   isWikiId,
   markConflict,
@@ -169,11 +168,16 @@ export async function settleChangedMemoryItems(
   next: ProjectMemory,
 ): Promise<GuardDecision[]> {
   if (!memoryGuardEnabled()) return [];
-  const before = new Map(previous ? memoryItemsOf(previous).map(({ id, item }) => [id, JSON.stringify(item)]) : []);
+  // An item is unchanged only when the same id and text were stored before. Each item is judged as itself, so two
+  // items with one id (a caller-supplied timestamp) cannot stand in for each other: such a write is refused.
+  const before = new Set(previous ? memoryItemsOf(previous).map(({ id, item }) => `${id}\n${JSON.stringify(item)}`) : []);
+  const items = memoryItemsOf(next);
   const decisions: GuardDecision[] = [];
-  for (const { id } of memoryItemsOf(next)) {
-    const item = findMemoryItem(next, id);
-    if (item === null || before.get(id) === JSON.stringify(item)) continue;
+  for (const { id, item } of items) {
+    if (before.has(`${id}\n${JSON.stringify(item)}`)) continue;
+    if (items.filter(other => other.id === id).length > 1) {
+      throw new Error(`two notes or directives share the id ${id}; give each one its own timestamp`);
+    }
     const decision = await judgeMemoryWrite(root, inputOf(item), next, id);
     settleMemoryWrite(root, next, id, decision);
     if (decision) decisions.push(decision);

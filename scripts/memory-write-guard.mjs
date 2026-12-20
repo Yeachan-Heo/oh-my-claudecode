@@ -69,7 +69,8 @@ async function loadCore() {
   const config = await import(join(distRoot, 'lib', 'memory-guard', 'config.js'));
   const verdict = await import(join(distRoot, 'lib', 'memory-guard', 'verdict.js'));
   const wiki = await import(join(distRoot, 'hooks', 'wiki', 'storage.js'));
-  return { config, verdict, wiki };
+  const paths = await import(join(distRoot, 'lib', 'worktree-paths.js'));
+  return { config, verdict, wiki, paths };
 }
 
 async function main() {
@@ -90,8 +91,12 @@ async function main() {
   const texts = writtenTexts(payload.tool_name, payload.tool_input);
   if (texts.length === 0) process.exit(0);
 
-  const root = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd();
-  const blacklistFile = join(root, '.omc', 'memory', 'blacklist.json');
+  const cwd = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd();
+  const { config, verdict, wiki, paths } = await loadCore();
+  // The root and state directory the MCP tools use: the git top level of the session, then getOmcRoot (OMC_STATE_DIR).
+  const root = paths.getGitTopLevel(cwd) || cwd;
+  const omcRoot = paths.getOmcRoot(root);
+  const blacklistFile = join(omcRoot, 'memory', 'blacklist.json');
   const entries = existsSync(blacklistFile) ? JSON.parse(readFileSync(blacklistFile, 'utf-8')) : [];
 
   for (const text of texts) {
@@ -102,7 +107,6 @@ async function main() {
     }
   }
 
-  const { config, verdict, wiki } = await loadCore();
   if (!config.memoryGuardEnabled()) process.exit(0);
 
   const pages = wiki.readAllPages(root).filter(wiki.isActivePage);
@@ -115,7 +119,7 @@ async function main() {
     tags: page.frontmatter.tags,
     category: page.frontmatter.category,
   }));
-  const allowed = allowedPairHashes(root);
+  const allowed = allowedPairHashes(omcRoot);
   for (const text of texts) {
     const judgement = verdict.judgeWrite(
       { kind: 'note', title: basename(filePath), text, tags: [] },
@@ -130,8 +134,8 @@ async function main() {
 }
 
 // The pairs of texts the user allowed (memory_conflicts allow), by the sha256 of each text, as conflicts.ts stores them.
-function allowedPairHashes(root) {
-  const file = join(root, '.omc', 'memory', 'conflict-allowlist.json');
+function allowedPairHashes(omcRoot) {
+  const file = join(omcRoot, 'memory', 'conflict-allowlist.json');
   const allowed = new Set();
   if (!existsSync(file)) return allowed;
   for (const entry of JSON.parse(readFileSync(file, 'utf-8'))) allowed.add(`${entry.a}|${entry.b}`);
