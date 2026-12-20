@@ -993,6 +993,35 @@ describe('maskJevState: the decisions of the table, one by one', () => {
       `curl $(cat <<$'EOF${slash}0junk'${newline}https://example.com/${newline}EOF${newline}) -U user:${SECRET}`,
       `bash -c 'curl $(cat <<$'EOF${slash}0junk'${newline}https://example.com/${newline}EOF${newline}) -U user:${SECRET}'`,
       `curl $(cat <<$'EOF${slash}x00junk'${newline}https://example.com/${newline}EOF${newline}) -U user:${SECRET}`,
+      `curl $(cat <<$'EOF${slash}c@junk'${newline}https://example.com/${newline}EOF${newline}) -U user:${SECRET}`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('normalizes continuations around conditional closers', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $([[ a == a ]]${slash}${newline}; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $([[ a == a ]]${slash}${newline}; printf https://example.com/) -U user:${SECRET}'`,
+      `curl $([[ a == a ]${slash}${newline}]; printf https://example.com/) -U user:${SECRET}`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('normalizes continuations inside timing-option words', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `command $(time -${slash}${newline}p case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $(time -${slash}${newline}p case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+      `command $(time -${slash}${newline}- case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('does not decode literal backslash-n in a double-quoted wrapper', () => {
+    const slash = String.fromCharCode(92);
+    for (const input of [
+      `bash -c "curl \\$(printf https://example.com/${slash}n case x in) -U user:${SECRET}"`,
+      `bash -c 'curl $(printf https://example.com/${slash}n case x in) -U user:${SECRET}'`,
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
