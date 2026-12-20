@@ -22,6 +22,7 @@ const SCRIPT = join(root, 'scripts', 'reviewer-plan.mjs');
 const NODE = process.execPath;
 const PR_URL = 'https://github.com/owner/repo/pull/7';
 const BOB_EMAIL = 'bob@example.test';
+const CAROL_EMAIL = 'carol@example.test';
 const RECOMMENDATION_SCHEMA = 'omc.reviewer_recommendation.v0';
 const REQUEST_SCHEMA = 'omc.reviewer_request.v0';
 
@@ -39,15 +40,15 @@ function runScript(args, { enabled = true, env = {} } = {}) {
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
-function gitIn(cwd, args) {
+function gitIn(cwd, args, author = { name: 'Bob', email: BOB_EMAIL }) {
   return execFileSync('git', ['-C', cwd, '-c', 'commit.gpgsign=false', ...args], {
     encoding: 'utf8',
     env: {
       ...process.env,
-      GIT_AUTHOR_NAME: 'Bob',
-      GIT_COMMITTER_NAME: 'Bob',
-      GIT_AUTHOR_EMAIL: BOB_EMAIL,
-      GIT_COMMITTER_EMAIL: BOB_EMAIL,
+      GIT_AUTHOR_NAME: author.name,
+      GIT_COMMITTER_NAME: author.name,
+      GIT_AUTHOR_EMAIL: author.email,
+      GIT_COMMITTER_EMAIL: author.email,
     },
   }).trim();
 }
@@ -66,6 +67,23 @@ function makeRepo(name, codeowners = 'src/ @alice\n') {
   const base = gitIn(repo, ['rev-parse', 'HEAD']);
   writeFileSync(join(repo, 'src', 'a.ts'), 'export const a = 3;\n');
   gitIn(repo, ['commit', '-q', '-am', 'change module']);
+  return { repo, base };
+}
+
+// Bob adds src/a.ts before the base; carol adds src/new.ts after it, so the change's only
+// file has no history before the base and its one commit belongs to the change itself.
+function makeOwnCommitRepo() {
+  const repo = join(tmp, 'own-commit');
+  mkdirSync(join(repo, 'src'), { recursive: true });
+  gitIn(repo, ['init', '-q']);
+  writeFileSync(join(repo, 'CODEOWNERS'), 'src/ @alice\n');
+  writeFileSync(join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
+  gitIn(repo, ['add', 'CODEOWNERS', 'src/a.ts']);
+  gitIn(repo, ['commit', '-q', '-m', 'add module']);
+  const base = gitIn(repo, ['rev-parse', 'HEAD']);
+  writeFileSync(join(repo, 'src', 'new.ts'), 'export const b = 1;\n');
+  gitIn(repo, ['add', 'src/new.ts']);
+  gitIn(repo, ['commit', '-q', '-m', 'add new module'], { name: 'Carol', email: CAROL_EMAIL });
   return { repo, base };
 }
 
@@ -135,6 +153,17 @@ describe('reviewer-plan plan', () => {
     const { stdout, json } = plan();
     expect(json.candidates.map((candidate) => candidate.login)).toEqual(['alice']);
     expect(stdout).not.toContain('@example.test');
+  });
+
+  it('does not count the commits of the change itself as path history', () => {
+    const own = makeOwnCommitRepo();
+    const identities = join(tmp, 'identity-carol.json');
+    writeFileSync(identities, JSON.stringify({ [BOB_EMAIL]: 'bob', [CAROL_EMAIL]: 'carol' }));
+    const result = runScript(['plan', '--repo-path', own.repo, '--base-ref', own.base, '--identity-map-json', identities]);
+    expect(result.status).toBe(0);
+    const json = JSON.parse(result.stdout);
+    expect(json.candidates.map((candidate) => candidate.login)).toEqual(['alice', 'bob']);
+    expect(json.candidates[1].reasons).toEqual(['module_git_history']);
   });
 
   it('adds the declared maintainer of the changed path', () => {
