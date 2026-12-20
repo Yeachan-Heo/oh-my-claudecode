@@ -135,6 +135,11 @@ async function runAndAnswer(language: SandboxLanguage, code: string, intent: str
   const whole = status === '' ? text : `${text}\n${status}`;
   if (bytes(whole) <= REPLY_MAX_BYTES && !result.cut) return reply(whole);
 
+  // The run has already happened: with the index off, its output is answered as head and tail, without a sha, not lost.
+  if (ftsStoreUnavailableReason() !== null) {
+    return reply(`[sandbox_run ${language} bytes=${bytes(text)}${result.cut ? ' cut at 4 MB' : ''}${status === '' ? '' : ` ${status}`} no sha: the output index is off]\n${headAndTail(text)}`);
+  }
+
   return withOutputIndex((store) => {
     const stored = add(store, { sourceKey: `run:${randomUUID()}`, kind: `run:${language}`, tool: 'sandbox_run', text });
     if (!stored) return reply('sandbox_run: the output index did not keep the output', true);
@@ -191,7 +196,7 @@ async function runBatch(commands: string[], queries: string[]): Promise<Reply> {
         .filter((hit) => batch.has(hit.sha))
         .slice(0, QUERY_HITS_MAX);
       if (hits.length === 0) {
-        lines.push(`query "${query}": no hit`);
+        lines.push(`query "${query}": no hit among the ${SEARCH_LIMIT} best hits of the index`);
         continue;
       }
       lines.push(`query "${query}": ${hits.length} hit(s)`);

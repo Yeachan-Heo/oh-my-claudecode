@@ -321,9 +321,11 @@ export function upsert(store, kind, ref, rows) {
       porter.run(chunk, id, ord);
       trigram.run(chunk, id, ord);
     });
+    const deletePorter = db.prepare('DELETE FROM chunks_porter WHERE CAST(source_id AS INTEGER) = ?');
+    const deleteTrigram = db.prepare('DELETE FROM chunks_trigram WHERE CAST(source_id AS INTEGER) = ?');
     const unindex = (id) => {
-      db.prepare('DELETE FROM chunks_porter WHERE CAST(source_id AS INTEGER) = ?').run(id);
-      db.prepare('DELETE FROM chunks_trigram WHERE CAST(source_id AS INTEGER) = ?').run(id);
+      deletePorter.run(id);
+      deleteTrigram.run(id);
     };
     let added = 0;
     for (const row of prepared) {

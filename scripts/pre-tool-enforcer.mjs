@@ -3418,8 +3418,8 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
 // bash run are in evaluateRoleBashGuard. Fail-open: an error here passes the call.
 function evaluateSandboxGuard(toolName, data, stateDir) {
   if (!SANDBOX_TOOL_PATTERN.test(toolName)) return null;
-  const rules = bashInterceptRules().rules;
   try {
+    const rules = bashInterceptRules().rules;
     for (const run of sandboxRuns(toolName, data.tool_input ?? data.toolInput)) {
       const reason = sandboxImportDenial(run.language, run.code) ?? (run.language === 'bash' ? denyBashCommand(run.code, rules)?.reason : null);
       if (!reason) continue;

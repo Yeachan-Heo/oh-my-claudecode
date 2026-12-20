@@ -147,12 +147,15 @@ describe('output_fetch: slices, patterns and the bound of a reply', () => {
     const body = log60k();
     const sha = indexEntry({ sourceKey: 'fetch-slice', kind: 'tool:Bash', tool: 'Bash', text: body });
     const reply = await call('output_fetch', { sha, offset: 100, limit: 50 });
-    const [meta, ...rest] = replyText(reply).split('\n');
+    // The reply is framed as untrusted data: the meta line is the first line inside the frame.
+    const lines = replyText(reply).split('\n');
+    const meta = lines.find((line) => line.startsWith('[output_fetch ')) ?? '';
 
     expect(reply.isError).toBeUndefined();
     expect(meta).toContain('next_offset=150');
     expect(meta).toContain('total_lines=1200');
-    expect(rest.join('\n')).toBe(body.slice(100, 150));
+    const text = lines.slice(lines.indexOf(meta) + 1, lines.indexOf('--- END UNTRUSTED CLI RESPONSE ---')).join('\n');
+    expect(text).toBe(body.slice(100, 150));
   });
 
   it('keeps a reply of non-ASCII text within 3 000 bytes', async () => {
