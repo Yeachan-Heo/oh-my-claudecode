@@ -449,10 +449,12 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     mkdirSync(wt, { recursive: true });
     const env = { ...ENV, OMC_TEAM_WORKTREE_PATH: wt };
     const tooLong = join(wt, 'n'.repeat(300), 'x'); // lstat fails with ENAMETOOLONG
+    // Read reaches fileReason, whose error ends in the outer catch; Write is stopped earlier by writesSupervision, which also fails closed on a path it cannot resolve.
+    const expected = { Read: /blocked fail-closed/, Write: /write to the supervision configuration/ };
     for (const tool of ['Read', 'Write']) {
       const r = guard.guardResponse({ tool_name: tool, tool_input: { file_path: tooLong } }, env);
       expect(denied(r), `${tool} with an unresolvable path is denied`).toBe(true);
-      expect(reasonOf(r), 'the denial is the fail-closed one').toMatch(/blocked fail-closed/);
+      expect(reasonOf(r), `the ${tool} denial is the fail-closed one`).toMatch(expected[tool]);
     }
     expect(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(wt, 'missing', 'x') } }, env), 'a missing path inside the root passes').toBe(null);
     const failing = (code) => () => { throw Object.assign(new Error(code), { code }); };
