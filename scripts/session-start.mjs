@@ -1774,13 +1774,14 @@ function settledStep(step) {
   return step.catch(() => null);
 }
 
-// Notice that switches wait for a decision (dist/features/whats-new). The env check comes first, so the dist module is
-// not loaded while the notice is off. A failure adds nothing.
+// Notice that switches wait for a decision. It is re-exported by dist/notifications/index.js, the module this file already
+// loads. dist is rebuilt at release, not by feature commits, so a dist built before the export has none and adds no notice.
+// The env check comes first, so the dist module is not loaded while the notice is off. A failure adds nothing.
 async function whatsNewNoticeMessage() {
   if (process.env.OMC_WHATS_NEW_NOTICE !== '1') return '';
   try {
-    const { whatsNewNotice } = await import(pathToFileURL(join(__dirname, '..', 'dist', 'features', 'whats-new', 'notice.js')).href);
-    return whatsNewNotice();
+    const mod = await import(pathToFileURL(join(__dirname, '..', 'dist', 'notifications', 'index.js')).href);
+    return typeof mod.whatsNewNotice === 'function' ? mod.whatsNewNotice() : '';
   } catch {
     return '';
   }

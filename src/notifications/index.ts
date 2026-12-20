@@ -92,6 +92,7 @@ export type {
   SlackSocketEnvelope,
 } from "./slack-socket.js";
 export { redactTokens } from "./redact.js";
+export { whatsNewNotice } from "../features/whats-new/notice.js";
 
 import type {
   NotificationEvent,
