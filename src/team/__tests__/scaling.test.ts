@@ -2173,7 +2173,7 @@ describe('scaleUp duplicate worker guard', () => {
     const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], force: true },
       { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
 
-    expect(result).toMatchObject({ ok: true });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
     expect(tmuxSessionMocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ provider: 'herdr', paneId: 'w1:p2' }));
   });
 });
