@@ -49,7 +49,7 @@ describe('panel quota wait: state transitions and their effects', () => {
       return send(pane);
     };
     await runPanelQuotaPass(state, w.deps, ON);
-    expect(disk.events).toEqual(['persist:resuming', 'send']);
+    expect(disk.events).toEqual(['persist:resuming', 'send', 'persist:resumed']);
     expect(sendSeesIntent, 'the file held the intent when the key went out').toEqual(['resuming']);
     expect(state.panes[KEY_A].state).toBe('resumed');
     expect(w.sent).toEqual(['%7']);
