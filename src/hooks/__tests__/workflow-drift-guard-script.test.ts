@@ -642,6 +642,32 @@ describe('workflow-drift-guard Stop hook', () => {
     }).decision).toBe('block');
   });
 
+  it('keeps a dotted file name inside its clause when deciding a question', () => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    for (const question of ['Is this done in index.ts?', 'Is the fix finished in src/a.ts?']) {
+      expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: question, cwd }));
+    }
+    expect(runGuard({
+      hook_event_name: 'Stop',
+      last_assistant_message: 'Fixed in index.ts.',
+      cwd,
+    }).decision).toBe('block');
+  });
+
+  it('reads a slash after an arrow, an and-operator or a negation as a regex literal', () => {
+    for (const body of [
+      'export const hits = (lines: string[]) => lines.filter(l => /TODO: implement/.test(l));\n',
+      'export function ok(s: string) {\n  return s.length > 0 && /TODO: fix/.test(s);\n}\n',
+      'export function ok(s: string) {\n  if (!/TODO: stub/.test(s)) return 1;\n  return 2;\n}\n',
+    ]) {
+      const cwd = makeRepo();
+      writeFileSync(join(cwd, 'index.ts'), body);
+      expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd }));
+    }
+  });
+
   it.each([
     '작업을 모두 완료했습니다.',
     '버그를 고쳤습니다.',
