@@ -4641,6 +4641,101 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it('ranks definite parameter outputs ahead of basename-only guesses', () => {
+    const f = fixture('param-basename-priority-tie');
+    const command = 'echo 12:30 "${FILTER%*}"; C:/Python/python.exe "$SCRIPT"';
+    writeFileSync(f.settings, JSON.stringify({ env: { PATH: 'C:/Python', SCRIPT: 'C:/hooks/audit.py', FILTER: 'x'.repeat(4086) + '/audit.py' }, statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'os.path.isdir = lambda p: False',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/audit.py")]',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('reserves recovery capacity for every selected nested operand', () => {
+    const f = fixture('multi-nested-operand-budget');
+    const data = Array.from({ length: 300 }, () => 'data').join(' ');
+    const outerArgs = Array.from({ length: 3800 }, (_, i) => `a${i}`).join(' ');
+    const command = `echo 12:30; echo '${data}'; C:/Git/bash.exe -c 'C:/Python/python.exe C:/hooks/audit.py; true' ${outerArgs}`;
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'os.path.isdir = lambda p: False',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/audit.py")]',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('ranks extracted attached-option operands before truncating nested tokens', () => {
+    const f = fixture('trailing-inner-attached-option-output');
+    const inner = `echo ${Array.from({ length: 300 }, () => 'C:/x/audit.js').join(' ')} ; C:/node/node.exe --require=C:/hooks/audit.js -e true`;
+    const outerArgs = Array.from({ length: 3800 }, (_, i) => `a${i}`).join(' ');
+    const command = `echo 12:30; C:/Git/bash.exe -c "${inner}" ${outerArgs}`;
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'os.path.isdir = lambda p: False',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/audit.js")]',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.js") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('includes preceding assignments when ranking nested output tokens', () => {
+    const f = fixture('trailing-inner-assignment-output');
+    const inner = 'echo ' + Array.from({ length: 300 }, (_, i) => `i${i}`).join(' ') + ' ; SCRIPT=C:/hooks/audit.py.bak; C:/Python/python.exe "${SCRIPT%.bak}"';
+    const outerArgs = Array.from({ length: 3800 }, (_, i) => `a${i}`).join(' ');
+    const command = `echo 12:30; C:/Git/bash.exe -c "${inner}" ${outerArgs}`;
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'os.environ.pop("SCRIPT", None)',
+      'os.path.isdir = lambda p: False',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/audit.py")]',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('recurses into a nested Windows command reclaimed from the trailing token budget', () => {
     const f = fixture('nested-reclaimed-budget');
     const args = Array.from({ length: 3900 }, (_, i) => `arg${i}`).join(' ');

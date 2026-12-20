@@ -1903,14 +1903,15 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         if items:
             assigned[name] = [own_value(name, v) for v in items]
 
-    def token_literal_candidates(text):
+    def token_literal_candidates(text, context=None):
+        source = assigned if context is None else context
         matches = list(PARAMETER.finditer(text))
         if not matches:
             return [text]
         if any(m.group(3) is not None or m.group(5) is not None for m in matches):
             if not expand_operators:
                 return [text]
-            snapshot = {name: list(values) for name, values in assigned.items()}
+            snapshot = {name: list(values) for name, values in source.items()}
             for m in matches:
                 name = m.group(1) or m.group(2) or m.group(5)
                 if name and name not in snapshot and name in os.environ:
@@ -1925,7 +1926,7 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         resolved = [text]
         for m in matches:
             name = m.group(1) or m.group(2)
-            values = assigned.get(name)
+            values = source.get(name)
             if values is None and name in os.environ:
                 try:
                     values = [own_value(name, os.environ[name])]
@@ -1943,20 +1944,21 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             resolved = grown
         return resolved
 
-    def output_candidate_rank(token):
+    def output_candidate_rank(token, context=None):
         """0 for a definite configured-output path/identity/glob match, 1 for a basename-only guess, 2 otherwise."""
         text = token
         if not text:
             return 2
         resolved_candidates = []
-        for resolved in token_literal_candidates(text):
-            if '{' in resolved:
-                try:
-                    resolved_candidates.extend(brace_variants(resolved))
-                except ScanIncomplete:
+        for raw in literal_pieces(text):
+            for resolved in token_literal_candidates(raw, context):
+                if '{' in resolved:
+                    try:
+                        resolved_candidates.extend(brace_variants(resolved))
+                    except ScanIncomplete:
+                        resolved_candidates.append(resolved)
+                else:
                     resolved_candidates.append(resolved)
-            else:
-                resolved_candidates.append(resolved)
         candidates = []
         for resolved in resolved_candidates:
             candidates.append(resolved)
@@ -2006,38 +2008,76 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         return output_candidate_rank(token) < 2
 
     def limited_indices(seq, limit, nested=None):
-        """Indices of seq within limit, keeping definite output candidates, nested commands, and basename guesses ahead of ordinary tokens."""
+        """Indices of seq within limit, keeping definite output candidates, nested commands, assignments, and basename guesses ahead of ordinary tokens."""
         if limit <= 0:
             return []
         if len(seq) <= limit:
             return list(range(len(seq)))
+        context = {name: list(values) for name, values in assigned.items()}
         ranks = {}
-
-        def rank_of(i):
-            if i not in ranks:
-                base = output_candidate_rank(seq[i])
-                if base == 0:
-                    ranks[i] = 0
-                elif nested is not None and nested(seq[i]):
-                    ranks[i] = 1
-                elif base == 1:
-                    ranks[i] = 2
-                else:
-                    ranks[i] = 3
-            return ranks[i]
+        for i, token in enumerate(seq):
+            base = output_candidate_rank(token, context)
+            name, equals, value = token.partition('=')
+            is_assignment = bool(equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name))
+            if base == 0:
+                ranks[i] = 0
+            elif nested is not None and nested(token):
+                ranks[i] = 1
+            elif is_assignment:
+                ranks[i] = 2
+            elif base == 1:
+                ranks[i] = 3
+            else:
+                ranks[i] = 4
+            if is_assignment:
+                try:
+                    values = context.setdefault(name, [])
+                    own = own_value(name, value)
+                    if own not in values:
+                        values.append(own)
+                except Exception:
+                    pass
 
         picked = set()
-        for desired in range(4):
+        for desired in range(5):
             for i in range(len(seq)):
                 if len(picked) >= limit:
                     break
-                if rank_of(i) == desired:
+                if ranks[i] == desired:
                     picked.add(i)
         for i in range(len(seq)):
             if len(picked) >= limit:
                 break
             picked.add(i)
         return sorted(picked)
+
+    def nested_priority(token):
+        try:
+            try:
+                parts = command_tokens(token)
+            except LocaleQuote as e:
+                parts = command_tokens(e.decoded)
+        except ScanIncomplete:
+            return 2
+        context = {name: list(values) for name, values in assigned.items()}
+        best = 2
+        for part in parts or []:
+            if part and not is_operator(part):
+                rank = output_candidate_rank(part, context)
+                if rank < best:
+                    best = rank
+                    if best == 0:
+                        return 0
+            name, equals, value = part.partition('=')
+            if equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
+                try:
+                    values = context.setdefault(name, [])
+                    own = own_value(name, value)
+                    if own not in values:
+                        values.append(own)
+                except Exception:
+                    pass
+        return best
 
     def collect(text, depth, budget):
         """The words of text (in order) followed by those of its nested commands, at most `budget` in all. At the top level,
@@ -2057,15 +2097,17 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         words = []
         expanded = set()
         while True:
-            for index in selected:
+            pending = [index for index in selected if index not in expanded and is_nested(kept[index])]
+            pending.sort(key=lambda index: (nested_priority(kept[index]), index))
+            for pos, index in enumerate(pending):
                 token = kept[index]
-                if index in expanded or not is_nested(token):
-                    continue
-                expanded.add(index)
                 room = budget - len(selected) - len(words)
+                remaining = len(pending) - pos - 1
+                expanded.add(index)
                 if room <= 0:
                     continue
-                words.extend(collect(token, depth + 1, room))
+                share = max(1, room // (remaining + 1))
+                words.extend(collect(token, depth + 1, min(room, share)))
             # Reclaim the slots the nested commands left unused, and read any nested command the reclaimed prefix added.
             selected = limited_indices(kept, min(len(kept), budget - len(words)), is_nested)
             if all(index in expanded or not is_nested(kept[index]) for index in selected):
@@ -2219,29 +2261,32 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         return 2
 
     def param_output_priority(piece, snapshot):
-        """Whether a parameter substitution resolves to a configured output, without spending the shared variant budget."""
+        """Best output rank of a parameter substitution, without spending the shared variant budget."""
         matches = list(PARAMETER.finditer(piece))
         if not matches:
-            return 1
+            return 2
         if any(m.group(3) is not None or m.group(5) is not None for m in matches):
             if not expand_operators:
-                return 1
+                return 2
             try:
                 variants = literal_parameter_variants(piece, snapshot, expand_operators)
             except ScanIncomplete:
-                return 1
+                return 2
+            best = 2
             for variant in variants:
-                if is_output_candidate(variant):
+                best = min(best, output_candidate_rank(variant))
+                if best == 0:
                     return 0
                 for word in variant.split():
-                    if is_output_candidate(word):
+                    best = min(best, output_candidate_rank(word))
+                    if best == 0:
                         return 0
-            return 1
+            return best
         candidates = [piece]
         for m in matches:
             values = snapshot.get(m.group(1) or m.group(2), [])
             if not values:
-                return 1
+                return 2
             token = m.group(0)
             grown = []
             for base in candidates:
@@ -2250,7 +2295,7 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                         break
                     grown.append(base.replace(token, value, 1))
             candidates = grown
-        return 0 if any(is_output_candidate(candidate) for candidate in candidates) else 1
+        return min((output_candidate_rank(candidate) for candidate in candidates), default=2)
 
     param_budget = MAX_COMMAND_PROGRAMS
     for piece, at in sorted(param_candidates, key=lambda candidate: (param_output_priority(candidate[0], candidate[1]), param_rank(candidate[0]))):
@@ -2282,7 +2327,7 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             variants = brace_variants(piece)
         except ScanIncomplete:
             continue
-        priority = 0 if any(is_output_candidate(variant) for variant in variants) else 1
+        priority = min((output_candidate_rank(variant) for variant in variants), default=2)
         brace_entries.append((priority, piece, variants))
     brace_budget = MAX_COMMAND_PROGRAMS
     for _priority, piece, variants in sorted(brace_entries, key=lambda entry: entry[0]):
