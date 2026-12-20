@@ -5,11 +5,18 @@
 //
 // Usage: node scripts/debate-tally.mjs <seats.json>
 // seats.json: [{ "seat": "a", "provider": "codex", "verdict": "APPROVE" }, ...]
-// stdout: JSON result. Exit: 0 ok, 1 no_quorum, 2 input error,
+//
+// Usage: node scripts/debate-tally.mjs --summary <summary.json>
+// summary.json: the summary of a council debate run. Each seat with an answer file contributes the verdict of the
+// first VERDICT: line of that answer; a missing or malformed line is ABSTAIN. The result adds a tally line, a
+// recommendation and the strongest dissenting sentence, quoted verbatim. The verdict never changes code.
+//
+// stdout: JSON result. Exit: 0 ok, 1 no_quorum (or an invalid council summary), 2 input error,
 // 3 invalid_panel, 4 unverified_panel.
 
 import { readFileSync, realpathSync } from 'node:fs';
 import process from 'node:process';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
@@ -28,6 +35,9 @@ export const FAMILY_BY_PROVIDER = {
 };
 
 const STATUS_EXIT = { ok: 0, no_quorum: 1, invalid_panel: 3, unverified_panel: 4 };
+
+// A council summary that is not the output of a debate or council run.
+export class InvalidSummary extends Error {}
 
 function readSeat(seat, index) {
   if (!seat || typeof seat !== 'object' || typeof seat.seat !== 'string' || seat.seat.trim() === ''
@@ -71,6 +81,10 @@ export function tallyDebate(seats) {
   else if (unknownVendor.length > 0) status = 'unverified_panel';
   else if (vendors.length < 2) status = 'invalid_panel';
 
+  const warnings = voters.length > 0 && vendors.length === 1
+    ? [`all voters come from one model family (${vendors[0]}): the panel is not independent`]
+    : [];
+
   return {
     counts,
     voting: voters.length,
@@ -78,11 +92,129 @@ export function tallyDebate(seats) {
     vendors,
     unknownVendor,
     status,
+    warnings,
     seats: entries,
   };
 }
 
+// The verdict word of the first VERDICT: line of an answer; '' when there is none.
+function verdictOf(text) {
+  const match = /^\s*VERDICT:\s*(\S+)/im.exec(text);
+  return match ? match[1].replace(/[.,;:]+$/, '').toUpperCase() : '';
+}
+
+// An answer file inside the run directory; null when the path leaves it or the file is missing.
+function readAnswer(runDir, answer) {
+  const path = resolve(runDir, answer);
+  const inside = relative(runDir, path);
+  if (inside === '' || inside.startsWith('..') || isAbsolute(inside)) return null;
+  try {
+    return readFileSync(path, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function checkSummary(summary) {
+  if (!summary || typeof summary !== 'object' || Array.isArray(summary)) {
+    throw new InvalidSummary('Invalid council summary: expected a JSON object');
+  }
+  const missing = [];
+  for (const key of ['command', 'run_id', 'status']) {
+    if (typeof summary[key] !== 'string' || summary[key] === '') missing.push(key);
+  }
+  if (!summary.quorum || typeof summary.quorum !== 'object' || typeof summary.quorum.met !== 'boolean') missing.push('quorum.met');
+  if (!Array.isArray(summary.seats) || summary.seats.length === 0) missing.push('seats');
+  if (missing.length > 0) {
+    throw new InvalidSummary(`Invalid council summary: missing or malformed ${missing.join(', ')}`);
+  }
+}
+
+// Recommendation from the counts. A unanimous APPROVE acts; an APPROVE majority with dissent acts with a note; a
+// REJECT majority does not act; anything else is inconclusive and the debate should run again.
+export function recommend(counts, voting, quorumMet) {
+  if (!quorumMet || voting === 0) return 'inconclusive';
+  if (counts.APPROVE === voting) return 'act';
+  if (counts.APPROVE * 2 > voting) return 'act-with-note';
+  if (counts.REJECT * 2 > voting) return 'do-not-act';
+  return 'inconclusive';
+}
+
+// The longest sentence, verbatim, of the answers of the seats that dissent from the recommendation's verdict.
+function strongestDissent(recommendation, seats, texts) {
+  const majority = { act: 'APPROVE', 'act-with-note': 'APPROVE', 'do-not-act': 'REJECT' }[recommendation];
+  if (!majority) return null;
+  const sentences = seats
+    .filter((seat) => seat.verdict !== 'ABSTAIN' && seat.verdict !== majority)
+    .flatMap((seat) => {
+      const text = texts.get(seat.seat);
+      if (!text) return [];
+      return text
+        .split('\n')
+        .filter((line) => !/^\s*VERDICT:/i.test(line))
+        .join(' ')
+        .split(/(?<=[.!?])\s+/)
+        .map((sentence) => sentence.trim())
+        .filter((sentence) => sentence !== '');
+    });
+  if (sentences.length === 0) return null;
+  return sentences.reduce((longest, sentence) => (sentence.length > longest.length ? sentence : longest));
+}
+
+// The tally of a debate or council run summary. runDir is the directory that holds summary.json.
+export function tallyDebateSummary(summary, runDir) {
+  checkSummary(summary);
+  const texts = new Map();
+  const seats = summary.seats.map((seat, index) => {
+    if (!seat || typeof seat !== 'object' || typeof seat.seat !== 'string' || typeof seat.provider !== 'string') {
+      throw new InvalidSummary(`Invalid council summary: seats[${index}] needs "seat" and "provider"`);
+    }
+    const text = typeof seat.answer === 'string' ? readAnswer(runDir, seat.answer) : null;
+    texts.set(seat.seat, text);
+    return { seat: seat.seat, provider: seat.provider, verdict: text === null ? '' : verdictOf(text) };
+  });
+
+  const tally = tallyDebate(seats);
+  const quorumMet = summary.quorum.met === true;
+  const recommendation = recommend(tally.counts, tally.voting, quorumMet);
+  const line = VERDICTS.filter((verdict) => verdict !== 'REVISE' || tally.counts.REVISE > 0)
+    .map((verdict) => `${verdict} ${tally.counts[verdict]}`)
+    .join(', ');
+  return {
+    ...tally,
+    status: quorumMet ? tally.status : 'no_quorum',
+    line,
+    recommendation,
+    strongest_dissent: strongestDissent(recommendation, tally.seats, texts),
+    run_id: summary.run_id,
+    run_status: summary.status,
+    depth: typeof summary.depth === 'string' ? summary.depth : null,
+  };
+}
+
+function report(result) {
+  for (const warning of result.warnings) process.stderr.write(`debate-tally: warning: ${warning}\n`);
+  process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  return STATUS_EXIT[result.status];
+}
+
 function main(argv) {
+  if (argv[0] === '--summary') {
+    const [file, ...rest] = argv.slice(1);
+    if (!file || rest.length > 0) {
+      process.stderr.write('usage: node scripts/debate-tally.mjs --summary <summary.json>\n');
+      return 2;
+    }
+    let result;
+    try {
+      result = tallyDebateSummary(JSON.parse(readFileSync(file, 'utf8')), dirname(resolve(file)));
+    } catch (error) {
+      process.stderr.write(`debate-tally: ${error instanceof Error ? error.message : String(error)}\n`);
+      return error instanceof InvalidSummary ? 1 : 2;
+    }
+    return report(result);
+  }
+
   const [file, ...rest] = argv;
   if (!file || rest.length > 0) {
     process.stderr.write('usage: node scripts/debate-tally.mjs <seats.json>\n');
@@ -95,8 +227,7 @@ function main(argv) {
     process.stderr.write(`debate-tally: ${error instanceof Error ? error.message : String(error)}\n`);
     return 2;
   }
-  process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-  return STATUS_EXIT[result.status];
+  return report(result);
 }
 
 // Both sides are realpath'd: Node gives the main module its real path, while argv[1] keeps a symlink the user started it by.

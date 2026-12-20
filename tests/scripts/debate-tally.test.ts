@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -146,5 +146,95 @@ describe('debate-tally verdict script', () => {
     expect(run.status).toBe(2);
     expect(run.stdout).toBe('');
     expect(run.stderr).not.toBe('');
+  });
+
+  describe('--summary input from a debate run', () => {
+    const base = { command: 'council run', run_id: 'council-1', status: 'complete', depth: 'standard' };
+
+    function summaryRun(summary: unknown, answers: Record<string, string>) {
+      const runDir = mkdtempSync(join(dir, 'run-'));
+      mkdirSync(join(runDir, 'rounds'), { recursive: true });
+      for (const [relative, text] of Object.entries(answers)) writeFileSync(join(runDir, relative), text);
+      const file = join(runDir, 'summary.json');
+      writeFileSync(file, typeof summary === 'string' ? summary : JSON.stringify(summary));
+      const result = spawnSync(process.execPath, [script, '--summary', file], { encoding: 'utf8', timeout: 15000 });
+      expect(result.error).toBeUndefined();
+      return {
+        status: result.status,
+        stderr: result.stderr,
+        stdout: result.stdout,
+        json: result.stdout ? JSON.parse(result.stdout) : undefined,
+      };
+    }
+
+    it('reads each verdict from the first VERDICT line of the seat answer and prints the tally', () => {
+      const run = summaryRun(
+        {
+          ...base,
+          quorum: { met: true, valid: 3, blind_seats: [] },
+          seats: [
+            { seat: 'A', provider: 'codex', status: 'valid', answer: 'rounds/r002_A.md' },
+            { seat: 'B', provider: 'gemini', status: 'valid', answer: 'rounds/r002_B.md' },
+            { seat: 'C', provider: 'claude', status: 'valid', answer: 'rounds/r002_C.md' },
+          ],
+        },
+        {
+          'rounds/r002_A.md': 'Argument for.\nVERDICT: APPROVE\n',
+          'rounds/r002_B.md': 'Argument against.\nVERDICT: REJECT\n',
+          'rounds/r002_C.md': 'No verdict line here.\n',
+        },
+      );
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.json.line).toBe('APPROVE 1, REJECT 1, ABSTAIN 1');
+      expect(run.json.quorum.met).toBe(true);
+      expect(run.json.seats[2]).toMatchObject({ seat: 'C', verdict: 'ABSTAIN', malformed: true });
+      expect(run.json.recommendation).toBe('inconclusive');
+    });
+
+    it('exits 1 with Invalid council summary when quorum.met is missing', () => {
+      const run = summaryRun({ ...base, seats: [] }, {});
+      expect(run.status).toBe(1);
+      expect(run.stdout).toBe('');
+      expect(run.stderr).toContain('Invalid council summary');
+    });
+
+    it('warns when every voter comes from one model family', () => {
+      const run = summaryRun(
+        {
+          ...base,
+          quorum: { met: true, valid: 2, blind_seats: [] },
+          seats: [
+            { seat: 'A', provider: 'codex', status: 'valid', answer: 'rounds/r002_A.md' },
+            { seat: 'B', provider: 'codex', status: 'valid', answer: 'rounds/r002_B.md' },
+          ],
+        },
+        { 'rounds/r002_A.md': 'One.\nVERDICT: APPROVE\n', 'rounds/r002_B.md': 'Two.\nVERDICT: REJECT\n' },
+      );
+      expect(run.status).toBe(3);
+      expect(run.json.warnings.join(' ')).toContain('one model family');
+      expect(run.stderr).toContain('one model family');
+    });
+
+    it('recommends acting with a note and quotes the longest dissenting sentence verbatim', () => {
+      const run = summaryRun(
+        {
+          ...base,
+          quorum: { met: true, valid: 3, blind_seats: [] },
+          seats: [
+            { seat: 'A', provider: 'codex', status: 'valid', answer: 'rounds/r002_A.md' },
+            { seat: 'B', provider: 'gemini', status: 'valid', answer: 'rounds/r002_B.md' },
+            { seat: 'C', provider: 'claude', status: 'valid', answer: 'rounds/r002_C.md' },
+          ],
+        },
+        {
+          'rounds/r002_A.md': 'Ship it.\nVERDICT: APPROVE\n',
+          'rounds/r002_B.md': 'Ship it too.\nVERDICT: APPROVE\n',
+          'rounds/r002_C.md': 'Short one. This is the longest dissenting sentence of the answer.\nVERDICT: REJECT\n',
+        },
+      );
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.json.recommendation).toBe('act-with-note');
+      expect(run.json.strongest_dissent).toBe('This is the longest dissenting sentence of the answer.');
+    });
   });
 });

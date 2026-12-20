@@ -1,7 +1,8 @@
 /**
  * Council command: a multi-model round over provider CLIs (codex, gemini, claude), off unless OMC_COUNCIL=1.
  *
- *   omc council run "<task>" [--context-file <path>]...   start a round in the background, print its run directory
+ *   omc council run "<task>" [--context-file <path>]... [--mode debate --rounds N ...]
+ *                                                          start a round in the background, print its run directory
  *   omc council wait --run-dir <dir> [--timeout <sec>]     block until summary.json exists (exit 2 on timeout)
  *   omc council status --run-dir <dir>                     print running|done and the round status
  *
@@ -16,10 +17,31 @@ import { Command } from 'commander';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { getPackageRoot } from '../ask.js';
+import { DEPTHS, GOALS, planPanel, type PanelPlan } from '../../../scripts/lib/council/panel.mjs';
 
 const COUNCIL_PROVIDERS = ['codex', 'gemini', 'claude'];
 const SUMMARY_FILE = 'summary.json';
 const ARTIFACT_PATH_PATTERN = /(^|\s)(~\/|\.{1,2}\/|\/)\S+/;
+
+export interface CouncilFlags {
+  mode?: string;
+  rounds?: number;
+  style?: string;
+  critique?: string;
+  words?: number;
+  goal?: string;
+  depth?: string;
+  members?: number;
+  persona?: string[];
+  providers?: string[];
+  maxCalls?: number;
+  researchFirst?: boolean;
+  dryRun?: boolean;
+}
+
+// Flags that make a run a panel. They cannot be combined with --mode debate.
+const PANEL_FLAG_KEYS: Array<keyof CouncilFlags> = ['goal', 'depth', 'members', 'persona', 'providers', 'maxCalls', 'researchFirst', 'dryRun'];
+const DEFAULT_MAX_CALLS = 20;
 
 export interface CouncilStartOptions {
   cwd: string;
@@ -27,6 +49,7 @@ export interface CouncilStartOptions {
   task: string;
   contextFiles: string[];
   argv: string[];
+  flags?: CouncilFlags;
 }
 
 export interface CouncilStartResult {
@@ -87,6 +110,32 @@ function readCouncilSettings(env: NodeJS.ProcessEnv): CouncilSettings {
   };
 }
 
+const DEBATE_STYLES = ['quick', 'thorough', 'adversarial', 'collaborative'];
+const DEBATE_CRITIQUES = ['cross', 'blinded'];
+
+export interface DebateSettings {
+  rounds: number;
+  style: string;
+  critique: string;
+  words: number;
+}
+
+// Council runs by default. Debate values are checked only in debate mode; council mode ignores them.
+function resolveMode(flags: CouncilFlags, rosterSize: number): { mode: 'council' | 'debate'; debate: DebateSettings | null } | string {
+  if (flags.mode === undefined || flags.mode === 'council') return { mode: 'council', debate: null };
+  if (flags.mode !== 'debate') return `unknown council mode: ${flags.mode}. Expected: council, debate.`;
+  const rounds = flags.rounds ?? 2;
+  if (!Number.isInteger(rounds) || rounds < 1 || rounds > 10) return '--rounds must be an integer from 1 to 10.';
+  const style = flags.style ?? 'quick';
+  if (!DEBATE_STYLES.includes(style)) return `--style must be one of ${DEBATE_STYLES.join(', ')}.`;
+  const critique = flags.critique ?? 'cross';
+  if (!DEBATE_CRITIQUES.includes(critique)) return '--critique must be cross or blinded.';
+  const words = flags.words ?? 200;
+  if (!Number.isInteger(words) || words < 1) return '--words must be a positive integer.';
+  if (rosterSize < 2) return 'debate needs at least two seats. Set OMC_COUNCIL_ROSTER or install a second provider.';
+  return { mode: 'debate', debate: { rounds, style, critique, words } };
+}
+
 // Roster from the configured spec, or the providers whose CLI answers --version when it is unset.
 function resolveRoster(spec: string | undefined, env: NodeJS.ProcessEnv): string[] | string {
   const names = spec === undefined || spec.trim() === ''
@@ -108,7 +157,40 @@ export function startCouncilRun(options: CouncilStartOptions): CouncilStartResul
 
   const roster = resolveRoster(settings.rosterSpec, env);
   if (typeof roster === 'string') return fail(2, `[council] ${roster}`);
-  if (roster.some((provider) => provider !== 'claude') && isExternalLLMDisabled()) {
+  const flags = options.flags ?? {};
+  const resolved = resolveMode(flags, roster.length);
+  if (typeof resolved === 'string') return fail(2, `[council] ${resolved}`);
+  const panelRequested = PANEL_FLAG_KEYS.some((key) => flags[key] !== undefined);
+  if (panelRequested && resolved.mode === 'debate') {
+    return fail(2, '[council] --goal, --depth, --members, --persona, --providers, --max-calls, --research-first and --dry-run do not apply to --mode debate.');
+  }
+  // A panel plans its seats and counts its provider calls before any call is made.
+  let plan: PanelPlan | null = null;
+  if (panelRequested) {
+    if (flags.style !== undefined && !DEBATE_STYLES.includes(flags.style)) return fail(2, `[council] --style must be one of ${DEBATE_STYLES.join(', ')}.`);
+    if (flags.maxCalls !== undefined && !(Number.isInteger(flags.maxCalls) && flags.maxCalls >= 1)) {
+      return fail(2, '[council] --max-calls must be a positive integer.');
+    }
+    const providers = flags.providers ?? roster;
+    const unknownProvider = providers.filter((provider) => !COUNCIL_PROVIDERS.includes(provider));
+    if (unknownProvider.length > 0) return fail(2, `[council] unknown council provider: ${unknownProvider.join(', ')}. Expected: ${COUNCIL_PROVIDERS.join(', ')}.`);
+    plan = planPanel({
+      goal: flags.goal ?? 'advice',
+      depth: flags.depth ?? 'standard',
+      members: flags.members ?? 3,
+      personas: flags.persona ?? [],
+      providers,
+      maxCalls: flags.maxCalls ?? DEFAULT_MAX_CALLS,
+      researchFirst: flags.researchFirst === true,
+    });
+    if (plan.issues.length > 0) return fail(2, `[council] ${plan.issues.join(' ')}`);
+    if (plan.exceeded && flags.dryRun !== true) {
+      return fail(2, `[council] preflight: ${plan.totalCalls} provider calls exceed --max-calls ${plan.maxCalls}. Raise --max-calls, or lower --members or --depth.`);
+    }
+  }
+  // The seats a panel runs are the planned providers; a council run uses the roster.
+  const seatRoster = plan ? plan.seats.map((seat) => seat.provider) : roster;
+  if (seatRoster.some((provider) => provider !== 'claude') && isExternalLLMDisabled()) {
     return fail(
       1,
       '[council] External LLM providers are blocked by security policy (disableExternalLLM). ' +
@@ -135,14 +217,38 @@ export function startCouncilRun(options: CouncilStartOptions): CouncilStartResul
     runId,
     command: argv.slice(0, 2).join(' '),
     task,
-    roster,
+    roster: seatRoster,
     contextFiles: absoluteFiles,
     cwd,
     limits: settings.limits,
     chairFallbackMax: settings.chairFallbackMax,
     grounding: settings.grounding,
+    mode: resolved.mode,
+    debate: resolved.debate,
+    panel: plan
+      ? {
+        goal: plan.goal,
+        depth: plan.depth,
+        quorumMin: plan.quorumMin,
+        personas: plan.seats.map((seat) => seat.persona),
+        style: flags.style ?? null,
+        researchFirst: flags.researchFirst === true,
+      }
+      : null,
   };
   writeFileSync(join(runDir, 'request.json'), `${JSON.stringify(request, null, 2)}\n`);
+  if (plan) {
+    writeFileSync(join(runDir, 'preflight.json'), `${JSON.stringify(plan, null, 2)}\n`);
+    if (flags.dryRun === true) {
+      const note = plan.exceeded ? ' (exceeds --max-calls)' : '';
+      return {
+        exitCode: 0,
+        message: `[council] preflight: ${plan.totalCalls} provider calls against --max-calls ${plan.maxCalls}${note}. Dry run: no provider was called.`,
+        runId,
+        runDir,
+      };
+    }
+  }
 
   const worker = join(getPackageRoot(), 'scripts', 'lib', 'council', 'worker.mjs');
   if (!existsSync(worker)) return fail(1, `[council] worker not found: ${worker}`);
@@ -187,6 +293,34 @@ export function councilRunStatus(runDir: string): CouncilRunState {
   return { state: 'done', status: summary.status ?? 'unknown' };
 }
 
+// Non-numeric input becomes NaN so that the validation in resolveMode reports it.
+function parseIntegerOption(value: string): number {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) ? parsed : Number.NaN;
+}
+
+// Comma-separated values; a repeated option appends to the earlier values.
+function parseListOption(value: string, previous: string[] | undefined): string[] {
+  return [...(previous ?? []), ...value.split(',').map((item) => item.trim()).filter((item) => item !== '')];
+}
+
+interface CouncilRunOptions {
+  contextFile: string[];
+  mode?: string;
+  rounds?: number;
+  style?: string;
+  critique?: string;
+  words?: number;
+  goal?: string;
+  depth?: string;
+  members?: number;
+  persona?: string[];
+  providers?: string[];
+  maxCalls?: number;
+  researchFirst?: boolean;
+  dryRun?: boolean;
+}
+
 function printResult(result: CouncilStartResult | CouncilWaitResult): void {
   if (result.exitCode === 0) console.log(result.message);
   else console.error(result.message);
@@ -201,13 +335,41 @@ export function councilCommand(): Command {
     .command('run <task>')
     .description('Start a council round in the background and print its run directory')
     .option('--context-file <path>', 'file every seat receives as untrusted data (repeatable)', (value: string, previous: string[]) => [...previous, value], [] as string[])
-    .action((task: string, options: { contextFile: string[] }) => {
+    .option('--mode <mode>', 'council (default) or debate: seats answer each other over several rounds')
+    .option('--rounds <n>', 'debate rounds, 1 to 10', parseIntegerOption)
+    .option('--style <style>', 'debate style: quick, thorough, adversarial or collaborative')
+    .option('--critique <mode>', 'debate round 2 view: cross (provider names shown) or blinded')
+    .option('--words <n>', 'target length of each debate answer in words', parseIntegerOption)
+    .option('--goal <goal>', `panel goal: ${Object.keys(GOALS).join(', ')}`)
+    .option('--depth <depth>', `panel depth: ${DEPTHS.join(', ')}`)
+    .option('--members <n>', 'panel size: 3, 5 or 7', parseIntegerOption)
+    .option('--persona <name>', 'panel persona for the next seats, repeatable or comma-separated', parseListOption)
+    .option('--providers <list>', 'comma-separated providers for the panel seats', parseListOption)
+    .option('--max-calls <n>', `refuse a panel whose provider calls exceed this count (default ${DEFAULT_MAX_CALLS})`, parseIntegerOption)
+    .option('--research-first', 'the first seat lists the facts to check before the advice phase')
+    .option('--dry-run', 'stop after the preflight: print the call count and call no provider')
+    .action((task: string, options: CouncilRunOptions) => {
       const result = startCouncilRun({
         cwd: process.cwd(),
         env: process.env,
         task,
         contextFiles: options.contextFile,
         argv: ['council', 'run'],
+        flags: {
+          mode: options.mode,
+          rounds: options.rounds,
+          style: options.style,
+          critique: options.critique,
+          words: options.words,
+          goal: options.goal,
+          depth: options.depth,
+          members: options.members,
+          persona: options.persona,
+          providers: options.providers,
+          maxCalls: options.maxCalls,
+          researchFirst: options.researchFirst,
+          dryRun: options.dryRun,
+        },
       });
       if (result.runDir) console.log(result.runDir);
       printResult(result);
