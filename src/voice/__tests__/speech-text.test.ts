@@ -100,6 +100,28 @@ describe("toSpeech", () => {
     );
   });
 
+  it("counts bounded rows without a separator as a headerless table", () => {
+    expect(toSpeech("Intro:\n| a | b |\n| 1 | 2 |\n\nOutro.", "en")).toBe(
+      "Intro. Table, 2 rows. Outro.",
+    );
+    expect(toSpeech("| a | b |\n| 1 | 2 |", "en")).toBe("");
+  });
+
+  it("recognizes indented code after headings and thematic breaks without a blank line", () => {
+    expect(toSpeech("---\n    const a = 1;", "en")).toBe("");
+    expect(toSpeech("# Build\n    const a = 1;", "en")).toBe(
+      "Build. Code block, 1 line.",
+    );
+  });
+
+  it("measures tab-separated list markers in columns", () => {
+    expect(toSpeech("-\tBuild.\n\n      Keep the logs.", "en")).toBe("Build. Keep the logs.");
+  });
+
+  it("handles many unmatched link openers without quadratic scanning", () => {
+    expect(toSpeech("[".repeat(20_000), "en")).toBe("");
+  });
+
   it("ends a quoted fenced block when the blockquote ends", () => {
     expect(toSpeech("> ~~~ts\n> const x = 1;\n\nDone.", "en")).toBe(
       "Code block, ts, 1 line. Done.",

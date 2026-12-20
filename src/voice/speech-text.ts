@@ -154,15 +154,76 @@ function leadingIndentWidth(line: string): number {
   return width;
 }
 
+function prefixColumnWidth(prefix: string): number {
+  let width = 0;
+  for (const char of prefix) {
+    if (char === "\t") width += 4 - (width % 4);
+    else width++;
+  }
+  return width;
+}
+
 function listMarker(line: string): { contentIndent: number; content: string } | null {
   const rest = line.trimStart();
   if (HORIZONTAL_RULE.test(rest)) return null;
   const marker = /^(?:[-*+]|\d{1,9}[.)])\s+/.exec(rest);
   if (!marker) return null;
+  const leading = line.slice(0, line.length - rest.length);
   return {
-    contentIndent: leadingIndentWidth(line) + marker[0].length,
+    contentIndent: prefixColumnWidth(leading + marker[0]),
     content: rest.slice(marker[0].length),
   };
+}
+
+function isBlockBoundaryLine(content: string): boolean {
+  const trimmed = content.trim();
+  return HORIZONTAL_RULE.test(trimmed) || /^#{1,6}\s+/.test(trimmed);
+}
+
+function replaceMarkdownLinks(text: string): string {
+  let out = "";
+  let i = 0;
+  let nextClose = -1;
+  let checkedClose = -1;
+  let checkedEnd = -1;
+  while (i < text.length) {
+    const start = text.indexOf("[", i);
+    if (start === -1) {
+      out += text.slice(i);
+      break;
+    }
+    out += text.slice(i, start);
+    if (nextClose <= start) {
+      nextClose = text.indexOf("]", start + 1);
+      if (nextClose === -1) {
+        out += text.slice(start);
+        break;
+      }
+      checkedClose = -1;
+    }
+    if (nextClose > start + 1 && text[nextClose + 1] === "(") {
+      let end = -1;
+      if (checkedClose === nextClose) {
+        end = checkedEnd;
+      } else {
+        let endIndex = nextClose + 2;
+        while (endIndex < text.length && text[endIndex] !== ")" && !/\s/.test(text[endIndex])) {
+          endIndex++;
+        }
+        end = text[endIndex] === ")" ? endIndex : -1;
+        checkedClose = nextClose;
+        checkedEnd = end;
+      }
+      if (end !== -1) {
+        out += text.slice(start + 1, nextClose);
+        i = end + 1;
+        continue;
+      }
+    }
+    out += "[";
+    i = start + 1;
+  }
+  return out;
 }
 
 /** Adds the sentence end a line needs before it is joined with the next one. */
@@ -208,12 +269,16 @@ function speakLine(line: string, phrases: Phrases): string {
   let token = "\u0000";
   while (text.includes(token)) token += "\u0000";
   const placeholder = (index: number): string => `${token}${index}${token}`;
-  text = text
-    .replace(/^#{1,6}\s+/, "")
-    .replace(/^>\s?/, "")
-    .replace(/^([-*+]|\d+[.)])\s+/, "")
-    .replace(/(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)/g, (_match, _ticks: string, code: string) => placeholder(codeSpans.push(spokenCode(code)) - 1))
-    .replace(/\[([^\]]+)\]\([^)\s]*\)/g, "$1")
+  text = replaceMarkdownLinks(
+    text
+      .replace(/^#{1,6}\s+/, "")
+      .replace(/^>\s?/, "")
+      .replace(/^([-*+]|\d+[.)])\s+/, "")
+      .replace(
+        /(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)/g,
+        (_match, _ticks: string, code: string) => placeholder(codeSpans.push(spokenCode(code)) - 1),
+      ),
+  )
     .replace(URL, phrases.link)
     .replace(/\*\*(.+?)\*\*|__(.+?)__|~~(.+?)~~/g, (_match, a?: string, b?: string, c?: string) => a ?? b ?? c ?? "")
     .replace(/\*([^*\s][^*]*)\*/g, "$1")
@@ -234,11 +299,13 @@ export function toSpeech(text: string, lang: string): string {
   const out: string[] = [];
   const listIndents: number[] = [];
   let prose = false;
+  let lastBlockBoundary = true;
 
   for (let i = 0; i < lines.length; ) {
     const quoted = quotePrefix(lines[i]);
     const content = quoted.content;
     if (content.trim() === "") {
+      lastBlockBoundary = true;
       i++;
       continue;
     }
@@ -247,8 +314,7 @@ export function toSpeech(text: string, lang: string): string {
       listIndents.pop();
     }
     const codeIndent = (listIndents[listIndents.length - 1] ?? 0) + 4;
-    const previousBlank = i === 0 || quotePrefix(lines[i - 1]).content.trim() === "";
-    if (indent >= codeIndent && previousBlank) {
+    if (indent >= codeIndent && lastBlockBoundary) {
       const body: string[] = [];
       const blockQuoteDepth = quoted.depth;
       let end = i;
@@ -260,6 +326,7 @@ export function toSpeech(text: string, lang: string): string {
       }
       while (body.length > 0 && body[body.length - 1].trim() === "") body.pop();
       out.push(phrases.code("", body.length));
+      lastBlockBoundary = true;
       i = end;
       continue;
     }
@@ -293,6 +360,7 @@ export function toSpeech(text: string, lang: string): string {
         while (body.length > 0 && body[body.length - 1].trim() === "") body.pop();
       }
       out.push(phrases.code(fence.lang, body.length));
+      lastBlockBoundary = true;
       continue;
     }
 
@@ -303,6 +371,7 @@ export function toSpeech(text: string, lang: string): string {
       const rows = lines.slice(i, end).map((line) => quotePrefix(line).content);
       const hasHeader = rows.length >= 2 && isTableSeparator(rows[1]);
       out.push(phrases.table(hasHeader ? rows.length - 2 : rows.length));
+      lastBlockBoundary = true;
       i = end;
       continue;
     }
@@ -312,6 +381,7 @@ export function toSpeech(text: string, lang: string): string {
       out.push(spoken);
       prose = true;
     }
+    lastBlockBoundary = isBlockBoundaryLine(content);
     i++;
   }
 
