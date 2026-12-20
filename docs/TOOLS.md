@@ -867,7 +867,7 @@ codegraph(op="status")
 
 ## Wish List
 
-Notes for a person, kept per project in `.omc/state/wishes.jsonl`. Registered only when `OMC_WISHLIST=1` is set when the MCP server starts. The hooks read the same switch: `OMC_WISHLIST=1` must be set for them too, because the `keyword-detector` hook counts the user turns. A hook that returns early (`DISABLE_OMC`, `OMC_SKIP_HOOKS` naming `keyword-detector`, a team worker, an empty prompt) counts no turn; then the one-new-wish-per-turn limit does not apply, and the 20-open limit still does. A wish never blocks work and never sends a notification.
+Notes for a person, kept per project in `.omc/state/wishes.jsonl`. Registered only when `OMC_WISHLIST=1` is set when the MCP server starts. The hooks read the same switch: `OMC_WISHLIST=1` must be set for them too, because the `keyword-detector` hook counts the user turns. A hook that returns early (`DISABLE_OMC`, `OMC_SKIP_HOOKS` naming `keyword-detector`, a team worker, an empty hook input) counts no turn; then the one-new-wish-per-turn limit does not apply, and the 20-open limit still does. A wish never blocks work and never sends a notification.
 
 ### Tool
 
