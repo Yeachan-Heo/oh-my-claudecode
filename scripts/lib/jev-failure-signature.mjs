@@ -50,6 +50,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
   const regexOperatorPositions = new Set();
   const conditionalOpenPositions = new Set();
   const conditionalClosePositions = new Set();
+  const subshellOpens = new Set();
   const conditionalCloseEnds = new Map();
   const arithmeticSpans = new Map();
   const arithmeticBaseDepths = new Map();
@@ -159,7 +160,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
               coprocPrefix = false;
               timePrefix = true;
               atCommandStart = true;
-            } else if (atCommandStart && timePrefix && lit === '-p') {
+            } else if (atCommandStart && timePrefix && (lit === '-p' || lit === '--')) {
               atCommandStart = true;
             } else if (atCommandStart && lit === 'coproc') {
               timePrefix = false;
@@ -218,6 +219,9 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
             } else if (open?.phase === 'body' && (token.value === ';;' || token.value === ';&' || token.value === ';;&')) {
               open.phase = 'pattern';
               atCommandStart = false;
+            } else if (token.value === '(' && atCommandStart) {
+              subshellOpens.add(opIndex);
+              atCommandStart = true; // the subshell body starts a fresh command
             } else if (separatorOps.has(token.value)) {
               atCommandStart = true;
             } else if (token.value === ';;' || token.value === ';&' || token.value === ';;&') {
@@ -318,11 +322,10 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     if ((first === '#' || first === '!')
       && k + 1 < end
       && command[k + 1] !== '}'
-      && !'#%/:,-=?+'.includes(command[k + 1] ?? '')) {
+      && !'#%/:,-=?+'.includes(command[k + 1])) {
       k++;
       skipLineContinuations();
     }
-    if (k >= end) return false;
     const lead = command[k];
     if (/[A-Za-z_]/.test(lead)) {
       k++;
@@ -1399,6 +1402,12 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         wordStart = false;
         afterListOperator = false;
       }
+    } else if (ch === '(' && shell === 'Bash' && subshellOpens.has(i)) {
+      flushSpace();
+      out += ch;
+      stack.push({ quote: 'none', paren: true, depth: 0, savedStarts: [], start: out.length, leadingSpace: false });
+      wordStart = true;
+      afterListOperator = false;
     } else if (ch === '\r' && shell !== 'PowerShell') {
       flushSpace();
       out += ch; // an unescaped CR in Bash is word data, not a line break

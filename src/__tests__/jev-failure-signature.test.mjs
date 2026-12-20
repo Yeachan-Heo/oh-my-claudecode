@@ -578,6 +578,9 @@ describe('errorSeriesKey', () => {
     const timeRegex = String.raw`echo banner; time -p [[ 'a  b' =~ (a  b) ]] && echo matched; false`;
     expect(exit(timeRegex)).not.toBe(exit(timeRegex.replace('(a  b)', '(a b)')));
     expect(exit(timeRegex)).toBe(exit(timeRegex.replace(']] && echo', ']]   &&   echo')));
+    const timeTerminatorRegex = String.raw`echo banner; time -- [[ 'a  b' =~ (a  b) ]] && echo matched; false`;
+    expect(exit(timeTerminatorRegex)).not.toBe(exit(timeTerminatorRegex.replace('(a  b)', '(a b)')));
+    expect(exit(timeTerminatorRegex)).toBe(exit(timeTerminatorRegex.replace(']] && echo', ']]   &&   echo')));
     const nonArrayGlob = 'echo banner; [[ abc == @("$(printf abc)") ]]; false';
     expect(exit(nonArrayGlob)).toBe(exit(nonArrayGlob.replace('printf abc', 'printf  abc')));
     const conditionalNewline = 'echo banner; [[\nabc =~ abc ]]; false';
@@ -796,6 +799,37 @@ describe('errorSeriesKey', () => {
     // ANSI-C strings inside the operand have their own escape handling.
     expect(exit("echo ${v:-$'can\\'t'}; test -f /missing")).toBe(exit("echo ${v:-$'can\\'t'}; test  -f /missing"));
     expect(exit("echo ${v:-$'can\\'t'}")).not.toBe(exit("echo ${v:-$'cant'}"));
+    // Pattern operands keep single-quote semantics with quoted and escaped array subscripts.
+    const quotedSubscriptPattern = "v='$(printf foo  bar)'; echo banner; printf '<%s>\\n' ${arr['k']#'$(printf foo  bar)'}; false";
+    expect(exit(quotedSubscriptPattern)).not.toBe(exit(quotedSubscriptPattern.replace("#'$(printf foo  bar)'", "#'$(printf foo bar)'")));
+    expect(exit(quotedSubscriptPattern)).toBe(exit(quotedSubscriptPattern.replace('; false', ';   false')));
+    const doubleQuotedSubscriptPattern = "v='$(printf foo  bar)'; echo banner; printf '<%s>\\n' ${arr[\"k\"]#'$(printf foo  bar)'}; false";
+    expect(exit(doubleQuotedSubscriptPattern)).not.toBe(exit(doubleQuotedSubscriptPattern.replace("#'$(printf foo  bar)'", "#'$(printf foo bar)'")));
+    expect(exit(doubleQuotedSubscriptPattern)).toBe(exit(doubleQuotedSubscriptPattern.replace('; false', ';   false')));
+    const escapedSubscriptPattern = "v='$(printf foo  bar)'; echo banner; printf '<%s>\\n' ${arr[a\\'b]#'$(printf foo  bar)'}; false";
+    expect(exit(escapedSubscriptPattern)).not.toBe(exit(escapedSubscriptPattern.replace("#'$(printf foo  bar)'", "#'$(printf foo bar)'")));
+    expect(exit(escapedSubscriptPattern)).toBe(exit(escapedSubscriptPattern.replace('; false', ';   false')));
+    const escapedDoubleSubscriptPattern = "v='$(printf foo  bar)'; echo banner; printf '<%s>\\n' ${arr[\"a\\\"b\"]#'$(printf foo  bar)'}; false";
+    expect(exit(escapedDoubleSubscriptPattern)).not.toBe(exit(escapedDoubleSubscriptPattern.replace("#'$(printf foo  bar)'", "#'$(printf foo bar)'")));
+    expect(exit(escapedDoubleSubscriptPattern)).toBe(exit(escapedDoubleSubscriptPattern.replace('; false', ';   false')));
+    const subscriptPatternChild = "v='$(printf foo  bar)'; echo banner; printf '<%s>\\n' ${arr[\"k\"]#$(printf foo  bar)}; false";
+    expect(exit(subscriptPatternChild)).toBe(exit(subscriptPatternChild.replace('#$(printf foo  bar)', '#$(printf foo   bar)')));
+    expect(exit(subscriptPatternChild)).not.toBe(exit(subscriptPatternChild.replace('#$(printf foo  bar)', '#$(printf foo  baz)')));
+    // Length, indirect, numeric and special-parameter pattern forms keep the same operand rules.
+    const paramLength = 'v=abc; echo banner; echo ${#v}; test -f /missing';
+    expect(exit(paramLength)).toBe(exit(paramLength.replace('; test -f', ';   test -f')));
+    const paramIndirect = 'v=x; echo banner; echo ${!v}; test -f /missing';
+    expect(exit(paramIndirect)).toBe(exit(paramIndirect.replace('; test -f', ';   test -f')));
+    const numericParamPattern = "echo banner; printf '<%s>\\n' ${10#'$(printf foo  bar)'}; false";
+    expect(exit(numericParamPattern)).not.toBe(exit(numericParamPattern.replace("#'$(printf foo  bar)'", "#'$(printf foo bar)'")));
+    const specialParamPattern = "echo banner; printf '<%s>\\n' ${@%'$(printf foo  bar)'}; false";
+    expect(exit(specialParamPattern)).not.toBe(exit(specialParamPattern.replace("%'$(printf foo  bar)'", "%'$(printf foo bar)'")));
+    for (const op of ['%', '/', '^', ',']) {
+      const command = "echo banner; printf '<%s>\\n' ${v" + op + "'$(printf foo  bar)'}; false";
+      expect(exit(command)).not.toBe(exit(command.replace(op + "'$(printf foo  bar)'", op + "'$(printf foo bar)'")));
+      expect(exit(command)).toBe(exit(command.replace('; false', ';   false')));
+    }
+    expect(exit('echo ${')).not.toBe(exit('echo ${a'));
   });
 
   it('normalizes leading and trailing whitespace inside unquoted substitutions', () => {
@@ -841,6 +875,10 @@ describe('errorSeriesKey', () => {
     // Terminal separator newlines (LF and CRLF) are not part of the command.
     expect(exit('test -f /missing\n')).toBe(exit('test -f /missing'));
     expect(exit('test -f /missing\n\n')).toBe(exit('test -f /missing'));
+    // Padding newlines inside an ordinary subshell normalize like blanks, while a newline
+    // between its commands still separates them.
+    expect(exit('echo banner; (\nfalse\n)')).toBe(exit('echo banner; ( false )'));
+    expect(exit('echo banner; ( echo one\necho two )')).not.toBe(exit('echo banner; ( echo one echo two )'));
     // In Bash an unescaped CR before LF is data, not part of a line ending.
     expect(exit('x=foo\r\n')).not.toBe(exit('x=foo\n'));
     expect(exit('test -f /missing\r\n')).not.toBe(exit('test -f /missing'));
