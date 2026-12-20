@@ -207,8 +207,8 @@ describe('cookie export from a dedicated browser profile', () => {
 describe('storage state and executable path in a browser profile', () => {
   const WS = 'ws://127.0.0.1:9222/devtools/browser/x';
 
-  it('passes --isolated, --storage-state and --executable-path to Playwright MCP in that order', () => {
-    const profiles = loadBrowserProfiles(JSON.stringify({
+  it('passes --isolated, --storage-state and --executable-path to Playwright MCP in that order', async () => {
+    const profiles = await loadBrowserProfiles(JSON.stringify({
       browser: { profiles: { acct: { storageState: '/state/cookies/ex.com.json', executablePath: '/usr/bin/chromium' } } },
     }));
     const args = buildPlaywrightArgs({ profile: profiles.get('acct'), wsEndpoint: WS });
@@ -217,16 +217,16 @@ describe('storage state and executable path in a browser profile', () => {
     expect(args.slice(at, at + 5)).toEqual(['--isolated', '--storage-state', '/state/cookies/ex.com.json', '--executable-path', '/usr/bin/chromium']);
   });
 
-  it('adds no storage state or executable path arguments by default', () => {
-    const profiles = loadBrowserProfiles('{}');
+  it('adds no storage state or executable path arguments by default', async () => {
+    const profiles = await loadBrowserProfiles('{}');
     const args = buildPlaywrightArgs({ profile: profiles.get('omc'), wsEndpoint: WS });
     expect(args).not.toContain('--isolated');
     expect(args).not.toContain('--storage-state');
     expect(args).not.toContain('--executable-path');
   });
 
-  it('rejects a storageState or executablePath that is not a non-empty string', () => {
-    expect(() => loadBrowserProfiles('{"browser":{"profiles":{"acct":{"storageState":3}}}}')).toThrow(/storageState/);
-    expect(() => loadBrowserProfiles('{"browser":{"profiles":{"acct":{"executablePath":""}}}}')).toThrow(/executablePath/);
+  it('rejects a storageState or executablePath that is not a non-empty string', async () => {
+    await expect(loadBrowserProfiles('{"browser":{"profiles":{"acct":{"storageState":3}}}}')).rejects.toThrow(/storageState/);
+    await expect(loadBrowserProfiles('{"browser":{"profiles":{"acct":{"executablePath":""}}}}')).rejects.toThrow(/executablePath/);
   });
 });

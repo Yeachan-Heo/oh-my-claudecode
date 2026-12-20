@@ -2,7 +2,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-const SKILLS_DIR = join(import.meta.dirname, '..', '..', 'skills');
+const ROOT = join(import.meta.dirname, '..', '..');
+const SKILLS_DIR = join(ROOT, 'skills');
 
 // Manual-only skills (`disable-model-invocation: true`). Each entry sets the
 // byte limit for its SKILL.md. Entries are sorted by name.
