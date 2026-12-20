@@ -99,6 +99,11 @@ describe('readonly profile: git', () => {
     expect(ro('git -C /etc log')).toBe(false);
     expect(ro('git -C ../other log')).toBe(false);
     expect(ro('git checkout .')).toBe(false);
+    expect(ro('git -C ~ status')).toBe(false);
+    expect(ro('git -C ~/src status')).toBe(false);
+    expect(ro('git -C ~root status')).toBe(false);
+    expect(ro('git -C ~- status')).toBe(false);
+    expect(ro('git -C~ status')).toBe(false);
     expect(ro('git branch')).toBe(false);
     expect(ro('git stash')).toBe(false);
   });
@@ -179,6 +184,14 @@ describe('verify profile', () => {
     expect(vf('echo x >| src/a.ts')).toBe(false);
     expect(vf('echo x &>> src/a.ts')).toBe(false);
     expect(vf('echo x >&file')).toBe(false);
+  });
+
+  it('does not take the text of $TMPDIR for a temp directory, so a write through it is refused', () => {
+    expect(vf('echo x > ${TMPDIR}/owned')).toBe(false);
+    expect(vf('echo x > $TMPDIR/owned')).toBe(false);
+    expect(vf('export TMPDIR=/etc; echo x > ${TMPDIR}/owned')).toBe(false);
+    expect(vf('echo x | tee ${TMPDIR}/owned')).toBe(false);
+    expect(vf('git -C ~ status')).toBe(false);
   });
 
   it('refuses the commands that change files, also behind a wrapper or in a shell -c', () => {
