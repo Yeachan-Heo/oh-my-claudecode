@@ -540,6 +540,41 @@ describe('git-worktree', () => {
     });
   });
 
+  describe('legacy worktree metadata file', () => {
+    const canonicalMetadataPath = () => join(repoDir, '.omc', 'state', 'team', teamName, 'worktrees.json');
+    const legacyMetadataPath = () => join(repoDir, '.omc', 'state', 'team-bridge', teamName, 'worktrees.json');
+    const workerEntry = (workerName: string, path: string, baseCommit: string) => ({
+      path,
+      branch: `omc-team/${teamName}/${workerName}`,
+      workerName,
+      teamName,
+      createdAt: '2026-12-20T00:00:00.000Z',
+      baseCommit,
+    });
+    const writeMetadataFile = (filePath: string, entries: unknown[]) => {
+      mkdirSync(join(filePath, '..'), { recursive: true });
+      writeFileSync(filePath, JSON.stringify(entries), 'utf-8');
+    };
+
+    it('prefers the canonical entry over the legacy entry for the same worker', () => {
+      writeMetadataFile(canonicalMetadataPath(), [workerEntry('worker1', '/canonical/worker1', 'canonical-base')]);
+      writeMetadataFile(legacyMetadataPath(), [workerEntry('worker1', '/legacy/worker1', 'legacy-base')]);
+
+      const worker = listTeamWorktrees(teamName, repoDir).find(w => w.workerName === 'worker1');
+      expect(worker?.path).toBe('/canonical/worker1');
+      expect(worker?.baseCommit).toBe('canonical-base');
+    });
+
+    it('does not bring a removed worker back from the legacy file', () => {
+      writeMetadataFile(canonicalMetadataPath(), [workerEntry('worker1', '/canonical/worker1', 'canonical-base')]);
+      writeMetadataFile(legacyMetadataPath(), [workerEntry('worker1', '/legacy/worker1', 'legacy-base')]);
+
+      removeWorkerWorktree(teamName, 'worker1', repoDir);
+
+      expect(listTeamWorktrees(teamName, repoDir).map(w => w.workerName)).not.toContain('worker1');
+    });
+  });
+
   describe('OMC_PRESERVE_DIRTY on worker worktree removal', () => {
     afterEach(() => {
       delete process.env.OMC_PRESERVE_DIRTY;
