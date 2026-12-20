@@ -71,5 +71,6 @@ describe('actions-audit --report-only and decision log', () => {
 
   it('leaves version-controlled project skills under .omc/skills/ staged', () => {
     expect(text).toContain('except the version-controlled `.omc/skills/`');
+    expect(text).toContain('A version-controlled generated companion that the build verifies stays staged');
   });
 });
