@@ -500,7 +500,7 @@ def command_word(words, functions=()):
             continue
         if word in functions:
             return i
-        if word in SHELL_WRAPPERS:
+        if word in SHELL_WRAPPERS and not (word == 'time' and wrapped):
             wrapped = True
         elif wrapped and word.startswith('-'):
             skip = takes_operand(word)   # the operand of an option of a wrapper is no program: `env -u NAME prog`, `exec -a NAME prog`
@@ -521,6 +521,24 @@ def defined_function_names(tokens):
         elif token == '(' and i + 1 < len(tokens) and tokens[i + 1] == ')' and i > 0 and not is_operator(tokens[i - 1]):
             names.add(tokens[i - 1])
     return names
+
+
+def compound_prefix_has_coproc(words):
+    """Whether the compound-command prefix before a brace group includes `coproc` (`coproc {`, `time coproc {`, `! coproc {`): its body
+    runs asynchronously, so what it assigns does not change the caller."""
+    for word in words:
+        if is_operator(word):
+            continue
+        if isinstance(word, QuotedWord):
+            return False
+        if word == '{':
+            break
+        if word == 'coproc':
+            return True
+        if word in SHELL_KEYWORDS or word == 'time' or word.startswith('-'):
+            continue
+        return False
+    return False
 
 
 def wrapper_option_allowed(wrapper, word):
@@ -1807,23 +1825,52 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     function_token_indices = set()
     function_brace_depth = 0
     pending_function = False
+    at_command_start = True
+    prefix_mode = None
     for ti, token in enumerate(tokens):
         if heredoc_at is not None and ti >= heredoc_at:
             break
-        if not isinstance(token, QuotedWord) and (token in ('()', 'function') or (token == '(' and ti + 1 < len(tokens) and tokens[ti + 1] == ')')):
-            pending_function = True
-        if not isinstance(token, QuotedWord) and token == '{' and pending_function and function_brace_depth == 0:
-            pending_function = False
-            function_brace_depth = 1
-            function_token_indices.add(ti)
+        if function_brace_depth == 0:
+            if not isinstance(token, QuotedWord) and (token in ('()', 'function') or (token == '(' and ti + 1 < len(tokens) and tokens[ti + 1] == ')')):
+                pending_function = True
+            if not isinstance(token, QuotedWord) and token == '{' and pending_function:
+                pending_function = False
+                function_brace_depth = 1
+                function_token_indices.add(ti)
+                at_command_start = True
+                prefix_mode = None
             continue
-        if function_brace_depth:
-            function_token_indices.add(ti)
-            if not isinstance(token, QuotedWord):
-                if token == '{':
-                    function_brace_depth += 1
-                elif token == '}':
-                    function_brace_depth -= 1
+        function_token_indices.add(ti)
+        if not isinstance(token, QuotedWord):
+            if token == '{' and at_command_start:
+                function_brace_depth += 1
+                prefix_mode = None
+                continue
+            if token == '}' and at_command_start:
+                function_brace_depth -= 1
+                at_command_start = False
+                prefix_mode = None
+                continue
+        if is_operator(token):
+            if '<' not in token and '>' not in token:
+                at_command_start = True
+                prefix_mode = None
+        elif isinstance(token, QuotedWord):
+            at_command_start = False
+            prefix_mode = None
+        elif at_command_start:
+            if token in SHELL_KEYWORDS:
+                pass
+            elif token in ('time', 'coproc'):
+                prefix_mode = token
+            elif prefix_mode == 'time' and token.startswith('-'):
+                pass
+            elif (prefix_mode == 'coproc' and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', token)
+                  and ti + 1 < len(tokens) and not isinstance(tokens[ti + 1], QuotedWord) and tokens[ti + 1] == '{'):
+                prefix_mode = None
+            else:
+                at_command_start = False
+                prefix_mode = None
     subshell_events = {}
     arith_parens = 0
     for ti, token in enumerate(tokens):
@@ -1876,7 +1923,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         join = (words[0] if words and is_operator(words[0]) else '').strip('\n')   # the operator in front of this simple command, and in front of the next one: an assignment is the shell's own only where the command stands first or after `;` or a new line and no pipe or `&` follows it (not after `&&` or `||`, in a subshell, in a pipeline or in the background)
         following = (simple[k + 1][0] if k + 1 < len(simple) and simple[k + 1] and is_operator(simple[k + 1][0]) else '').strip('\n')   # a multiline pipeline operator is written `|\n`, `|&\n` or `&\n`
         first = next((w for w in words if not is_operator(w)), None)
-        is_coproc = first == 'coproc' and not isinstance(first, QuotedWord)
+        is_coproc = compound_prefix_has_coproc(words)
         own = join in ('', ';') and following not in ('|', '|&', '&') and not branch and not (group_conditional and group_conditional[-1]) and not is_coproc
         row = []
         at_command_start = True
