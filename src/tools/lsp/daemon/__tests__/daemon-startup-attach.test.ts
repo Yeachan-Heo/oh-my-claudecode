@@ -47,7 +47,7 @@ describe('LSP daemon start and attach failures', () => {
     expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
     const connection = await connect(paths);
     await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
-      content: [{ type: 'text', text: 'hover /work/a.ts' }],
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
 
@@ -62,7 +62,7 @@ describe('LSP daemon start and attach failures', () => {
     expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
     const connection = await connect(paths);
     await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
-      content: [{ type: 'text', text: 'hover /work/a.ts' }],
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
 
@@ -78,7 +78,7 @@ describe('LSP daemon start and attach failures', () => {
     expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
     const connection = await connect(paths);
     await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
-      content: [{ type: 'text', text: 'hover /work/a.ts' }],
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
 
@@ -101,7 +101,7 @@ describe('LSP daemon start and attach failures', () => {
     expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
     const connection = await connect(paths);
     await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
-      content: [{ type: 'text', text: 'hover /work/a.ts' }],
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
 
@@ -121,7 +121,7 @@ describe('LSP daemon start and attach failures', () => {
     }
     const connection = await connect(paths);
     await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
-      content: [{ type: 'text', text: 'hover /work/a.ts' }],
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
 
@@ -148,7 +148,7 @@ describe('LSP daemon start and attach failures', () => {
     expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
     const connection = await connect(paths);
     await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
-      content: [{ type: 'text', text: 'hover /work/a.ts' }],
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
 
@@ -385,7 +385,7 @@ describe('LSP daemon start and attach failures', () => {
     expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
     const connection = await connect(paths);
     await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
-      content: [{ type: 'text', text: 'hover /work/a.ts' }],
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
 });

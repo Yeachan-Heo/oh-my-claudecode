@@ -31,6 +31,11 @@ const ATTACH_METADATA_SCHEMA = z.object({
   protocol: z.number(),
 });
 
+const TOOL_RESULT_SCHEMA = z.object({
+  content: z.array(z.object({ type: z.literal('text'), text: z.string() })),
+  isError: z.boolean().optional(),
+});
+
 /**
  * The daemon cannot be used: it is not running, its socket refuses connections, or the connection broke.
  * Callers fall back to the local LSP tools on this error only.
@@ -216,7 +221,12 @@ export class LspDaemonConnection {
           reject(new Error(outcome.error));
           return;
         }
-        resolve(outcome.result as LspToolResult);
+        const result = TOOL_RESULT_SCHEMA.safeParse(outcome.result);
+        if (!result.success) {
+          reject(new Error(`LSP daemon returned an invalid result for ${tool}`));
+          return;
+        }
+        resolve(result.data);
       };
       // Abandons the call locally and tells the daemon to stop answering it.
       const abandon = (error: Error): void => {
