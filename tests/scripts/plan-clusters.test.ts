@@ -75,7 +75,7 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function run(args: string[], fixture: Fixture) {
+function run(args: string[], fixture: Fixture, options: { stateDir?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'plan-clusters-'));
   dirs.push(dir);
   const bin = join(dir, 'bin');
@@ -89,6 +89,7 @@ function run(args: string[], fixture: Fixture) {
   writeFileSync(fixturePath, JSON.stringify(fixture));
   const logPath = join(dir, 'gh.log');
   writeFileSync(logPath, '');
+  const stateDir = options.stateDir ?? join(dir, 'omc-state');
   const r = spawnSync(process.execPath, [SCRIPT, ...args], {
     cwd,
     encoding: 'utf8',
@@ -97,7 +98,7 @@ function run(args: string[], fixture: Fixture) {
       PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
       FAKE_GH_FIXTURE: fixturePath,
       FAKE_GH_LOG: logPath,
-      OMC_STATE_DIR: join(dir, 'omc-state'),
+      OMC_STATE_DIR: stateDir,
       CLAUDE_PLUGIN_ROOT: '',
     },
   });
@@ -106,7 +107,7 @@ function run(args: string[], fixture: Fixture) {
     .filter(Boolean)
     .map((line) => JSON.parse(line));
   // The directory is not a git repository, so the OMC state root is OMC_STATE_DIR/non-git.
-  return { status: r.status, stdout: r.stdout, stderr: r.stderr, cwd, stateRoot: join(dir, 'omc-state', 'non-git'), calls };
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr, cwd, stateRoot: join(stateDir, 'non-git'), calls };
 }
 
 function searchQueries(calls: string[][]): string[] {
@@ -132,9 +133,9 @@ describe('plan-clusters issues-snapshot: complete snapshot', () => {
     const pageCalls = r.calls.filter((c) => c[0] === 'api').map((c) => new URL(c[1], 'https://api.github.test/').searchParams.get('page'));
     expect(pageCalls).toEqual(expect.arrayContaining(['1', '2']));
 
-    const dateDirs = readdirSync(join(r.stateRoot, 'plan-clusters'));
+    const dateDirs = readdirSync(join(r.stateRoot, 'plan-clusters', 'octo', 'demo'));
     expect(dateDirs).toHaveLength(1);
-    const data = JSON.parse(readFileSync(join(r.stateRoot, 'plan-clusters', dateDirs[0], 'issues.json'), 'utf8'));
+    const data = JSON.parse(readFileSync(join(r.stateRoot, 'plan-clusters', 'octo', 'demo', dateDirs[0], 'issues.json'), 'utf8'));
     expect(data.items.map((item: { number: number }) => item.number)).toEqual([1, 2, 3]);
     for (const item of data.items) {
       expect(Array.isArray(item.comments)).toBe(true);
@@ -224,9 +225,32 @@ describe('plan-clusters issues-snapshot: --prs', () => {
     expect(r.status, r.stderr).toBe(0);
     expect(searchQueries(r.calls).every((q) => q.includes('is:pr'))).toBe(true);
     expect(r.calls.some((c) => c[0] === 'pr' && c[1] === 'view' && c[2] === '7')).toBe(true);
-    const dateDirs = readdirSync(join(r.stateRoot, 'plan-clusters'));
-    const data = JSON.parse(readFileSync(join(r.stateRoot, 'plan-clusters', dateDirs[0], 'prs.json'), 'utf8'));
+    const dateDirs = readdirSync(join(r.stateRoot, 'plan-clusters', 'octo', 'demo'));
+    const data = JSON.parse(readFileSync(join(r.stateRoot, 'plan-clusters', 'octo', 'demo', dateDirs[0], 'prs.json'), 'utf8'));
     expect(data.items.map((item: { number: number }) => item.number)).toEqual([7]);
+  });
+});
+
+describe('plan-clusters issues-snapshot: repository namespacing', () => {
+  it('writes two repositories sharing a state root on the same date into separate snapshot paths', () => {
+    const shared = mkdtempSync(join(tmpdir(), 'plan-clusters-state-'));
+    dirs.push(shared);
+    const first = run(['--repo', 'octo/demo'], { items: [issue(1)], comments: { '1': [] } }, { stateDir: shared });
+    expect(first.status, first.stderr).toBe(0);
+    const second = run(['--repo', 'octo/other'], { items: [issue(2)], comments: { '2': [] } }, { stateDir: shared });
+    expect(second.status, second.stderr).toBe(0);
+
+    const root = join(shared, 'non-git', 'plan-clusters');
+    const files = (readdirSync(root, { recursive: true }) as string[]).filter((p) => p.endsWith('issues.json'));
+    expect(files).toHaveLength(2);
+    const demoDates = readdirSync(join(root, 'octo', 'demo'));
+    const demo = JSON.parse(readFileSync(join(root, 'octo', 'demo', demoDates[0], 'issues.json'), 'utf8'));
+    expect(demo).toMatchObject({ repo: 'octo/demo' });
+    expect(demo.items.map((item: { number: number }) => item.number)).toEqual([1]);
+    const otherDates = readdirSync(join(root, 'octo', 'other'));
+    const other = JSON.parse(readFileSync(join(root, 'octo', 'other', otherDates[0], 'issues.json'), 'utf8'));
+    expect(other).toMatchObject({ repo: 'octo/other' });
+    expect(other.items.map((item: { number: number }) => item.number)).toEqual([2]);
   });
 });
 

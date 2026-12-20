@@ -9,8 +9,8 @@
  * hours 6 to 24.
  *
  *   release-watch.mjs start --repo OWNER/REPO --tag TAG [--package NAME] [--probe-json ARGV]... [--window-hours 24]
- *   release-watch.mjs sweep TAG [--acknowledge-gaps]
- *   release-watch.mjs triage TAG ISSUE...
+ *   release-watch.mjs sweep [--repo OWNER/REPO] TAG [--acknowledge-gaps]
+ *   release-watch.mjs triage [--repo OWNER/REPO] TAG ISSUE...
  *
  * Exit codes: 0 when the sweep printed and no surface failed, 1 when a surface failed or the state cannot be used,
  * 2 for a usage error. gh and custom probes run without a shell. npm runs through a shell only on Windows, and
@@ -18,7 +18,7 @@
  */
 
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -50,7 +50,7 @@ const PACKAGE_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 const ISSUE_PATTERN = /^[1-9]\d*$/;
 const USAGE =
   'usage: release-watch.mjs start --repo OWNER/REPO --tag TAG [--package NAME] [--probe-json ARGV]... [--window-hours 1-24]' +
-  ' | sweep TAG [--acknowledge-gaps] | triage TAG ISSUE...';
+  ' | sweep [--repo OWNER/REPO] TAG [--acknowledge-gaps] | triage [--repo OWNER/REPO] TAG ISSUE...';
 
 /**
  * Seconds until the next check. A surface that is pending, failing or new keeps the 45 s cadence at any age; a steady
@@ -111,12 +111,18 @@ function parseProbe(text) {
   return argv;
 }
 
+function parseRepo(value) {
+  if (value === undefined || !REPO_PATTERN.test(value)) throw usage('--repo must be OWNER/REPO');
+  const [owner, name] = value.split('/');
+  if (owner === '.' || owner === '..' || name === '.' || name === '..') throw usage('--repo must be OWNER/REPO');
+  return value;
+}
+
 function parseStart(args) {
   const { values, probes, positional } = parseOptions(args);
   if (positional.length > 0) throw usage(`unexpected argument ${positional[0]}`);
-  const repo = values.get('--repo');
+  const repo = parseRepo(values.get('--repo'));
   const tag = values.get('--tag');
-  if (repo === undefined || !REPO_PATTERN.test(repo)) throw usage('--repo must be OWNER/REPO');
   if (tag === undefined || !TAG_PATTERN.test(tag)) throw usage('--tag must be a release tag such as v1.2.3');
   const packageName = values.get('--package') ?? null;
   const version = SEMVER_PATTERN.test(tag.replace(/^v/, '')) ? tag.replace(/^v/, '') : null;
@@ -132,12 +138,38 @@ function parseStart(args) {
   return { repo, tag, version, packageName, windowHours, probes: probes.map(parseProbe) };
 }
 
-async function statePath(tag) {
-  return join(await resolveOmcStateRoot(process.cwd()), 'release-watch', `${tag}.json`);
+async function statePath(repo, tag) {
+  const [owner, name] = repo.split('/');
+  return join(await resolveOmcStateRoot(process.cwd()), 'release-watch', owner, name, `${tag}.json`);
 }
 
-async function writeState(tag, state) {
-  const path = await statePath(tag);
+async function findStatePaths(tag) {
+  const base = join(await resolveOmcStateRoot(process.cwd()), 'release-watch');
+  if (!existsSync(base)) return [];
+  const found = [];
+  for (const owner of readdirSync(base, { withFileTypes: true })) {
+    if (!owner.isDirectory()) continue;
+    for (const name of readdirSync(join(base, owner.name), { withFileTypes: true })) {
+      if (!name.isDirectory()) continue;
+      const candidate = join(base, owner.name, name.name, `${tag}.json`);
+      if (existsSync(candidate)) found.push(candidate);
+    }
+  }
+  return found.sort();
+}
+
+async function resolveStatePath(repo, tag) {
+  if (repo !== null) return statePath(repo, tag);
+  const matches = await findStatePaths(tag);
+  if (matches.length === 0) throw new Error(`no release watch for ${tag} here; run start first`);
+  if (matches.length > 1) {
+    throw new Error(`multiple release watches exist for ${tag}; pass --repo OWNER/REPO to select one`);
+  }
+  return matches[0];
+}
+
+async function writeState(repo, tag, state) {
+  const path = await statePath(repo, tag);
   mkdirSync(dirname(path), { recursive: true });
   const temporary = `${path}.${process.pid}.tmp`;
   writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`);
@@ -145,8 +177,8 @@ async function writeState(tag, state) {
 }
 
 async function start(options) {
-  if (existsSync(await statePath(options.tag))) {
-    throw new Error(`release watch for ${options.tag} already exists; sweep it instead of starting again`);
+  if (existsSync(await statePath(options.repo, options.tag))) {
+    throw new Error(`release watch for ${options.tag} on ${options.repo} already exists; sweep it instead of starting again`);
   }
   const commit = await resolveTagCommit(options.repo, options.tag);
   const now = Date.now();
@@ -169,7 +201,7 @@ async function start(options) {
     history: [],
     triaged_issues: [],
   };
-  await writeState(options.tag, state);
+  await writeState(options.repo, options.tag, state);
   return {
     tag: options.tag,
     repo: options.repo,
@@ -180,8 +212,8 @@ async function start(options) {
   };
 }
 
-async function readState(tag) {
-  const path = await statePath(tag);
+async function readState(repo, tag) {
+  const path = await resolveStatePath(repo, tag);
   if (!existsSync(path)) throw new Error(`no release watch for ${tag} here; run start first`);
   let state;
   try {
@@ -198,22 +230,30 @@ async function readState(tag) {
 function parseSweep(args) {
   const acknowledgeGaps = args.includes('--acknowledge-gaps');
   const { values, probes, positional } = parseOptions(args.filter((arg) => arg !== '--acknowledge-gaps'));
-  if (positional.length !== 1 || values.size > 0 || probes.length > 0) {
-    throw usage('sweep takes exactly one TAG and optionally --acknowledge-gaps');
+  for (const option of values.keys()) {
+    if (option !== '--repo') throw usage(`unknown option ${option}`);
+  }
+  if (positional.length !== 1 || probes.length > 0) {
+    throw usage('sweep takes exactly one TAG and optionally --repo OWNER/REPO and --acknowledge-gaps');
   }
   if (!TAG_PATTERN.test(positional[0])) throw usage('TAG must be a release tag such as v1.2.3');
-  return { tag: positional[0], acknowledgeGaps };
+  const repo = values.has('--repo') ? parseRepo(values.get('--repo')) : null;
+  return { repo, tag: positional[0], acknowledgeGaps };
 }
 
 function parseTriage(args) {
   const { values, probes, positional } = parseOptions(args);
-  if (positional.length < 2 || values.size > 0 || probes.length > 0) {
-    throw usage('triage takes a TAG and one or more ISSUE numbers');
+  for (const option of values.keys()) {
+    if (option !== '--repo') throw usage(`unknown option ${option}`);
+  }
+  if (positional.length < 2 || probes.length > 0) {
+    throw usage('triage takes [--repo OWNER/REPO] TAG and one or more ISSUE numbers');
   }
   const [tag, ...numbers] = positional;
   if (!TAG_PATTERN.test(tag)) throw usage('TAG must be a release tag such as v1.2.3');
   if (!numbers.every((item) => ISSUE_PATTERN.test(item))) throw usage('ISSUE must be a positive issue number');
-  return { tag, issues: [...new Set(numbers.map(Number))] };
+  const repo = values.has('--repo') ? parseRepo(values.get('--repo')) : null;
+  return { repo, tag, issues: [...new Set(numbers.map(Number))] };
 }
 
 const surface = (name, status, evidence) => ({ name, status, evidence });
@@ -269,15 +309,25 @@ async function probeSourceAndCi(state) {
   }
   if (sha !== state.commit) return surface(name, 'fail', `tag ${state.tag} moved from ${state.commit} to ${sha}`);
   const short = sha.slice(0, 12);
-  let runs;
+  let pages;
   try {
-    runs = JSON.parse(
-      await run('gh', ['run', 'list', '--repo', state.repo, '--commit', sha, '--json', 'name,status,conclusion', '--limit', '100']),
+    // The REST runs endpoint covers every workflow (including disabled ones); --paginate --slurp follows every page,
+    // so a failure past the first 100 runs is still discovered.
+    pages = JSON.parse(
+      await run('gh', [
+        'api',
+        '--paginate',
+        '--slurp',
+        `repos/${state.repo}/actions/runs?head_sha=${sha}&per_page=100`,
+      ]),
     );
   } catch (error) {
-    return surface(name, 'unavailable', `gh run list failed: ${reason(error)}`);
+    return surface(name, 'unavailable', `gh api actions/runs failed: ${reason(error)}`);
   }
-  if (!Array.isArray(runs)) return surface(name, 'unavailable', 'gh run list returned no run list');
+  if (!Array.isArray(pages) || pages.some((page) => page === null || typeof page !== 'object' || !Array.isArray(page.workflow_runs))) {
+    return surface(name, 'unavailable', 'gh api actions/runs returned no run pages');
+  }
+  const runs = pages.flatMap((page) => page.workflow_runs);
   const failed = runs.filter((item) => item.status === 'completed' && !OK_CONCLUSIONS.has(item.conclusion));
   if (failed.length > 0) {
     const names = failed.map((item) => `${item.name} (${item.conclusion})`).join(', ');
@@ -334,29 +384,28 @@ async function probeNpm(state) {
  */
 async function probeNewIssues(state) {
   const name = 'new-issues';
-  const since = state.started_at.replace(/\.\d{3}Z$/, 'Z');
-  let issues;
+  const since = state.started_at;
+  const sinceMs = Date.parse(since);
+  const params = new URLSearchParams({ state: 'all', since, per_page: '100' });
+  let pages;
   try {
-    issues = JSON.parse(
+    pages = JSON.parse(
       await run('gh', [
-        'issue',
-        'list',
-        '--repo',
-        state.repo,
-        '--state',
-        'all',
-        '--search',
-        `created:>=${since}`,
-        '--json',
-        'number,url',
-        '--limit',
-        '100',
+        'api',
+        '--paginate',
+        '--slurp',
+        `repos/${state.repo}/issues?${params.toString()}`,
       ]),
     );
   } catch (error) {
-    return surface(name, 'unavailable', `gh issue list failed: ${reason(error)}`);
+    return surface(name, 'unavailable', `gh api issues failed: ${reason(error)}`);
   }
-  if (!Array.isArray(issues)) return surface(name, 'unavailable', 'gh issue list returned no issue list');
+  if (!Array.isArray(pages) || pages.some((page) => !Array.isArray(page))) {
+    return surface(name, 'unavailable', 'gh api issues returned no issue pages');
+  }
+  const issues = pages
+    .flatMap((page) => page)
+    .filter((item) => item && !item.pull_request && typeof item.created_at === 'string' && Date.parse(item.created_at) >= sinceMs);
   if (issues.length === 0) return surface(name, 'ok', `no issue opened since ${since}`);
   const numbers = issues.map((item) => `#${item.number}`).join(', ');
   const untriaged = issues.filter((item) => !state.triaged_issues.includes(item.number));
@@ -410,8 +459,8 @@ function countMissed(state, nowMs) {
  * --acknowledge-gaps is the explicit way out of a window that missed checks: the gaps are recorded in the history and
  * the count is cleared, so a finished window can be done. Without it the count is kept and the window stays open.
  */
-async function sweep({ tag, acknowledgeGaps }) {
-  const state = await readState(tag);
+async function sweep({ repo, tag, acknowledgeGaps }) {
+  const state = await readState(repo, tag);
   const nowMs = Date.now();
   const startedMs = Date.parse(state.started_at);
   const windowEndMs = startedMs + state.window_hours * HOUR_S * 1000;
@@ -425,7 +474,7 @@ async function sweep({ tag, acknowledgeGaps }) {
   const delaySeconds = done ? 0 : nextDelay((nowMs - startedMs) / 1000, { unsettled });
   const nextCheckAt = done ? null : iso(nowMs + delaySeconds * 1000);
   const statuses = Object.fromEntries(surfaces.map((item) => [item.name, item.status]));
-  await writeState(tag, {
+  await writeState(state.repo, state.tag, {
     ...state,
     next_check_at: nextCheckAt,
     last_delay_seconds: done ? state.last_delay_seconds : delaySeconds,
@@ -452,10 +501,10 @@ async function sweep({ tag, acknowledgeGaps }) {
 }
 
 /** Records issues as triaged, so they no longer hold the new-issues surface pending. */
-async function triage({ tag, issues }) {
-  const state = await readState(tag);
+async function triage({ repo, tag, issues }) {
+  const state = await readState(repo, tag);
   const triaged = [...new Set([...state.triaged_issues, ...issues])].sort((a, b) => a - b);
-  await writeState(tag, { ...state, triaged_issues: triaged });
+  await writeState(state.repo, state.tag, { ...state, triaged_issues: triaged });
   return { tag, triaged_issues: triaged };
 }
 

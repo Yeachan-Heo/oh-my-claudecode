@@ -23,6 +23,7 @@ interface Surface {
 
 interface SweepOutput {
   tag: string;
+  repo: string;
   surfaces: Surface[];
   coverage_gaps: string[];
   next_delay_seconds: number;
@@ -61,31 +62,47 @@ function fakeBin(name: string, lines: string[]): void {
 
 interface FakeGh {
   runs?: string;
+  // Complete `gh api --paginate --slurp` pages for actions/runs, when a test needs more than one page.
+  runsPages?: string;
   runsError?: string;
   issues?: string;
-  // The answer of `gh api repos/o/r/git/ref/tags/<tag>`: a commit reference by default.
+  // Complete `gh api --paginate --slurp` pages for issues, when a test needs more than one page.
+  issuesPages?: string;
+  issuesError?: string;
+  // The answer of `gh api repos/<owner>/<repo>/git/ref/tags/<tag>`: a commit reference by default.
   tagRef?: string;
   tagRefError?: string;
-  // The answer of `gh api repos/o/r/git/tags/<sha>`, read for an annotated tag.
+  // The answer of `gh api repos/<owner>/<repo>/git/tags/<sha>`, read for an annotated tag.
   tagObject?: string;
 }
 
 function fakeGh(opts: FakeGh): void {
   const runs = opts.runsError
     ? `printf '%s\\n' ${quote(opts.runsError)} >&2\nexit 1`
-    : `printf '%s' ${quote(opts.runs ?? '[]')}`;
+    : `printf '%s' ${quote(opts.runsPages ?? JSON.stringify([{ total_count: JSON.parse(opts.runs ?? '[]').length, workflow_runs: JSON.parse(opts.runs ?? '[]') }]))}`;
+  const issues = opts.issuesError
+    ? `printf '%s\\n' ${quote(opts.issuesError)} >&2\nexit 1`
+    : `printf '%s' ${quote(opts.issuesPages ?? JSON.stringify([JSON.parse(opts.issues ?? '[]')]))}`;
   const tagRef = opts.tagRefError
     ? `printf '%s\\n' ${quote(opts.tagRefError)} >&2\nexit 1`
     : `printf '%s' ${quote(opts.tagRef ?? JSON.stringify({ object: { type: 'commit', sha: SHA } }))}`;
   fakeBin('gh', [
     `printf '%s\\n' "$*" >> ${quote(join(work, 'gh.log'))}`,
-    'case "$1 $2" in',
-    `  "run list") ${runs} ;;`,
-    `  "issue list") printf '%s' ${quote(opts.issues ?? '[]')} ;;`,
-    `  "api repos/o/r/git/ref/tags/${TAG}") ${tagRef} ;;`,
-    `  "api repos/o/r/git/tags/"*) printf '%s' ${quote(opts.tagObject ?? '{}')} ;;`,
-    '  *) echo "unexpected gh $*" >&2; exit 9 ;;',
-    'esac',
+    'if [ "$1" = "api" ] && [ "$2" = "--paginate" ]; then',
+    '  case "$4" in',
+    `    repos/*/actions/runs*) ${runs} ;;`,
+    `    repos/*/issues*) ${issues} ;;`,
+    '    *) echo "unexpected gh $*" >&2; exit 9 ;;',
+    '  esac',
+    'elif [ "$1" = "api" ]; then',
+    '  case "$2" in',
+    `    repos/*/git/ref/tags/*) ${tagRef} ;;`,
+    `    repos/*/git/tags/*) printf '%s' ${quote(opts.tagObject ?? '{}')} ;;`,
+    '    *) echo "unexpected gh $*" >&2; exit 9 ;;',
+    '  esac',
+    'else',
+    '  echo "unexpected gh $*" >&2; exit 9',
+    'fi',
   ]);
 }
 
@@ -108,8 +125,9 @@ function fakeNpm(opts: FakeNpm): void {
 }
 
 // The state root is OMC_STATE_DIR/non-git: the test directory is not a git repository (see runScript).
-function statePathOf(tag: string): string {
-  return join(work, 'omc-state', 'non-git', 'release-watch', `${tag}.json`);
+function statePathOf(tag: string, repo = 'o/r'): string {
+  const [owner, name] = repo.split('/');
+  return join(work, 'omc-state', 'non-git', 'release-watch', owner, name, `${tag}.json`);
 }
 
 function writeState(overrides: Record<string, unknown>): void {
@@ -132,8 +150,11 @@ function writeState(overrides: Record<string, unknown>): void {
     triaged_issues: [],
     ...overrides,
   };
-  mkdirSync(join(work, 'omc-state', 'non-git', 'release-watch'), { recursive: true });
-  writeFileSync(statePathOf(TAG), JSON.stringify(state));
+  const repo = state.repo as string;
+  const tag = state.tag as string;
+  const [owner, name] = repo.split('/');
+  mkdirSync(join(work, 'omc-state', 'non-git', 'release-watch', owner, name), { recursive: true });
+  writeFileSync(statePathOf(tag, repo), JSON.stringify(state));
 }
 
 function runScript(args: string[]) {
@@ -229,7 +250,28 @@ describe.skipIf(!POSIX)('sweep', () => {
       ['source-ci', 'ok'],
       ['new-issues', 'ok'],
     ]);
-    expect(readFileSync(join(work, 'gh.log'), 'utf8')).toContain(`--commit ${SHA}`);
+    const log = readFileSync(join(work, 'gh.log'), 'utf8');
+    expect(log).toContain('api --paginate --slurp repos/o/r/actions/runs?head_sha=' + SHA);
+    expect(log).toContain('per_page=100');
+  });
+
+  it('keeps watches of the same tag in two repositories separate and selects one with --repo', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    const first = runScript(['start', '--repo', 'o/r', '--tag', TAG]);
+    expect(first.status, first.stderr).toBe(0);
+    const second = runScript(['start', '--repo', 'o/other', '--tag', TAG]);
+    expect(second.status, second.stderr).toBe(0);
+    expect(existsSync(statePathOf(TAG, 'o/r'))).toBe(true);
+    expect(existsSync(statePathOf(TAG, 'o/other'))).toBe(true);
+
+    const ambiguous = runScript(['sweep', TAG]);
+    expect(ambiguous.status).toBe(1);
+    expect(ambiguous.stderr).toContain('multiple release watches exist');
+
+    const selected = runScript(['sweep', '--repo', 'o/other', TAG]);
+    expect(selected.status, selected.stderr).toBe(0);
+    const out = JSON.parse(selected.stdout) as SweepOutput;
+    expect(out.repo).toBe('o/other');
   });
 
   it('--acknowledge-gaps records the missed checks, clears the count, and lets a finished window be done', () => {
@@ -368,7 +410,12 @@ describe.skipIf(!POSIX)('sweep', () => {
   });
 
   it('an issue opened after the start is a pending finding that returns the cadence to 45 s', () => {
-    fakeGh({ runs: GREEN_RUNS, issues: JSON.stringify([{ number: 7, url: 'https://example.invalid/o/r/issues/7' }]) });
+    fakeGh({
+      runs: GREEN_RUNS,
+      issues: JSON.stringify([
+        { number: 7, url: 'https://example.invalid/o/r/issues/7', created_at: new Date().toISOString() },
+      ]),
+    });
     writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200 });
 
     const r = runScript(['sweep', TAG]);
@@ -378,7 +425,48 @@ describe.skipIf(!POSIX)('sweep', () => {
     expect(surfaceOf(out, 'new-issues').evidence).toContain('#7');
     expect(out.next_delay_seconds).toBe(45);
     expect(out.done).toBe(false);
-    expect(readFileSync(join(work, 'gh.log'), 'utf8')).toContain('created:>=');
+    const log = readFileSync(join(work, 'gh.log'), 'utf8');
+    expect(log).toContain('api --paginate --slurp repos/o/r/issues?');
+    expect(log).toContain('state=all');
+    expect(log).toContain('since=');
+  });
+
+  it('pages through every issue opened since the start, so an issue past the first 100 stays pending', () => {
+    const created = new Date().toISOString();
+    const page1 = Array.from({ length: 100 }, (_, i) => ({
+      number: i + 1,
+      url: `https://example.invalid/o/r/issues/${i + 1}`,
+      created_at: created,
+    }));
+    const page2 = [{ number: 101, url: 'https://example.invalid/o/r/issues/101', created_at: created }];
+    fakeGh({ runs: GREEN_RUNS, issuesPages: JSON.stringify([page1, page2]) });
+    writeState({ started_at: hoursAgo(1) });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    const issues = surfaceOf(out, 'new-issues');
+    expect(issues.status).toBe('pending');
+    expect(issues.evidence).toContain('#101');
+  });
+
+  it('pages through every CI run, so a failure after the first 100 runs fails source-ci', () => {
+    const page1 = Array.from({ length: 100 }, (_, i) => ({ name: `CI ${i}`, status: 'completed', conclusion: 'success' }));
+    const page2 = [{ name: 'late failure', status: 'completed', conclusion: 'failure' }];
+    fakeGh({
+      runsPages: JSON.stringify([
+        { total_count: 101, workflow_runs: page1 },
+        { total_count: 101, workflow_runs: page2 },
+      ]),
+    });
+    writeState({ started_at: hoursAgo(1) });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status).toBe(1);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    const ci = surfaceOf(out, 'source-ci');
+    expect(ci.status).toBe('fail');
+    expect(ci.evidence).toContain('late failure');
   });
 
   it('a tag moved on the remote fails source-ci even when the local tag still points to the pinned commit', () => {
@@ -425,7 +513,12 @@ describe.skipIf(!POSIX)('sweep', () => {
   });
 
   it('an untriaged issue stays pending; triage settles the surface and the window can close', () => {
-    fakeGh({ runs: GREEN_RUNS, issues: JSON.stringify([{ number: 7, url: 'https://example.invalid/o/r/issues/7' }]) });
+    fakeGh({
+      runs: GREEN_RUNS,
+      issues: JSON.stringify([
+        { number: 7, url: 'https://example.invalid/o/r/issues/7', created_at: new Date().toISOString() },
+      ]),
+    });
     writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200 });
 
     const first = JSON.parse(runScript(['sweep', TAG]).stdout) as SweepOutput;

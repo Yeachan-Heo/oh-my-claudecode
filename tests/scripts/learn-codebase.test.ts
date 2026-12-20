@@ -24,8 +24,18 @@ function stateOf(dir: string): string {
   return join(dir, 'omc-state');
 }
 
+function progressFilesUnder(stateRoot: string): string[] {
+  const dir = join(stateRoot, 'learn-codebase');
+  if (!existsSync(dir)) return [];
+  return (readdirSync(dir, { recursive: true }) as string[])
+    .filter((p) => p.endsWith('progress.json'))
+    .map((p) => join(dir, p));
+}
+
 function progressOf(dir: string): string {
-  return join(stateOf(dir), 'non-git', 'learn-codebase', 'progress.json');
+  const files = progressFilesUnder(join(stateOf(dir), 'non-git'));
+  if (files.length !== 1) throw new Error(`expected one progress file, found ${files.length}`);
+  return files[0];
 }
 
 function makeRepo(): string {
@@ -189,7 +199,7 @@ describe('learn-codebase list-sources.mjs --done', () => {
     expect(binary.stderr).toContain('b.bin');
     const missing = run(dir, ['--done', 'nope.ts']);
     expect(missing.status).toBe(1);
-    expect(existsSync(progressOf(dir))).toBe(false);
+    expect(progressFilesUnder(join(stateOf(dir), 'non-git'))).toEqual([]);
   });
 
   it('refuses a call without an action', () => {
@@ -214,11 +224,37 @@ describe('learn-codebase list-sources.mjs --done', () => {
     // With OMC_STATE_DIR set, a workspace state root is OMC_STATE_DIR/<workspace id>; the progress file is found under it.
     const state = join(workspace, 'state');
     expect(run(join(repo, 'src'), ['--done', 'a.ts'], state).status).toBe(0);
-    const written = (readdirSync(state, { recursive: true }) as string[]).filter((p) =>
-      p.endsWith(join('learn-codebase', 'progress.json')),
+    const written = (readdirSync(state, { recursive: true }) as string[]).filter(
+      (p) => p.includes('learn-codebase') && p.endsWith('progress.json'),
     );
     expect(written).toHaveLength(1);
     expect(existsSync(join(repo, 'src', '.omc'))).toBe(false);
+  });
+
+  it('keeps progress separate for sibling repositories sharing a workspace state root', () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'learn-codebase-ws-'));
+    dirs.push(workspace);
+    writeFileSync(join(workspace, '.omc-workspace'), '');
+    const state = join(workspace, 'state');
+    const repoA = join(workspace, 'repo-a');
+    const repoB = join(workspace, 'repo-b');
+    for (const repo of [repoA, repoB]) {
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      writeFileSync(join(repo, 'src', 'index.ts'), `export const name = '${repo}` + `'\n`);
+    }
+    expect(run(repoA, ['--done', 'src/index.ts'], state).status).toBe(0);
+    const a = JSON.parse(run(repoA, ['--next'], state).stdout) as Next;
+    expect(a).toMatchObject({ files_text: 1, read: 1, remaining: 0 });
+    const bRun = run(repoB, ['--next'], state);
+    expect(bRun.status, bRun.stderr).toBe(0);
+    const b = JSON.parse(bRun.stdout) as Next;
+    expect(b).toMatchObject({ files_text: 1, read: 0, remaining: 1 });
+    expect(b.next.map((f) => f.path)).toEqual(['src/index.ts']);
+    expect(run(repoB, ['--done', 'src/index.ts'], state).status).toBe(0);
+    const progressFiles = (readdirSync(state, { recursive: true }) as string[]).filter(
+      (p) => p.includes('learn-codebase') && p.endsWith('progress.json'),
+    );
+    expect(progressFiles).toHaveLength(2);
   });
 });
 

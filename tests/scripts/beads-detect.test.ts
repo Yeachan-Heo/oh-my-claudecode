@@ -79,6 +79,9 @@ describe('beadsDetectMessage', () => {
     expect(message).toContain('bd ready');
     expect(message).toContain('--claim');
     expect(message).toContain('DOLT_CONFLICTS_RESOLVE');
+    expect(message).toContain("DOLT_CONFLICTS_RESOLVE('--ours', '<table>')");
+    expect(message).toContain("'--theirs' instead of '--ours'");
+    expect(message).not.toContain("'--ours' or '--theirs'");
     expect(message).not.toContain('resources/dolt-conflicts.md');
     expect(Buffer.byteLength(message as string, 'utf8')).toBeLessThan(BEADS_HINT_LIMIT_BYTES);
   });

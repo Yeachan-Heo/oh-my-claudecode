@@ -12,7 +12,7 @@ const BEADS_HINT = `<beads-context>
 This repo has .beads/. Track work that must outlive this session in bd, not TodoWrite.
 Start: \`bd prime\`, then \`bd ready\`. Take over a task: \`bd update <id> --claim\`.
 Decision test: will I need this context in 2 weeks? Yes: bd. No: TodoWrite.
-Dolt conflicts: resolve each table with bd sql "CALL DOLT_CONFLICTS_RESOLVE('--ours' or '--theirs', '<table>')", never one bulk side.
+Dolt conflicts: per table run bd sql "CALL DOLT_CONFLICTS_RESOLVE('--ours', '<table>')", or pass '--theirs' instead of '--ours' to take the other side. Never one bulk side.
 The user can run /oh-my-claudecode:beads for the full guide.
 </beads-context>`;
 
