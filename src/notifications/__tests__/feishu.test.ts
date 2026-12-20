@@ -359,7 +359,7 @@ describe("Feishu reply channel", () => {
     const limiter = new RateLimiter(10);
 
     startLarkRealtime(config, state, limiter);
-    const realtime = consumers.find((consumer) => consumer.args[0] === "im.message.receive_v1");
+    const realtime = consumers.find((consumer) => consumer.args.includes("im.message.receive_v1"));
     if (!realtime) throw new Error("the realtime consumer did not start");
     realtime.onEvent({
       header: { event_type: "im.message.receive_v1" },
