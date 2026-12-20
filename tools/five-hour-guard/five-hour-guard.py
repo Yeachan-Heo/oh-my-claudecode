@@ -488,7 +488,7 @@ def command_word(words, functions=()):
     the word after it, which is its file. A name that a function definition of the command `functions` gives is the word it runs (Bash looks a
     function up before a builtin or a wrapper: `builtin() { true; }; builtin declare SCRIPT=x` runs the function), unless `command` suppresses
     function lookup for it. Nothing else is recognised."""
-    wrapped = skip = command_bypass = False
+    wrapped = skip = command_bypass = options_done = False
     active_wrapper = None
     for i, word in enumerate(words):
         if skip:
@@ -509,7 +509,10 @@ def command_word(words, functions=()):
             if word == 'command':
                 command_bypass = True
             wrapped = True
-        elif wrapped and word.startswith('-'):
+            options_done = False
+        elif wrapped and word == '--' and not options_done:
+            options_done = True   # `command -- -p`: after `--` every word is a command operand, no wrapper option
+        elif wrapped and word.startswith('-') and not options_done:
             skip = takes_operand(word)   # the operand of an option of a wrapper is no program: `env -u NAME prog`, `exec -a NAME prog`
         else:
             return i
@@ -915,13 +918,24 @@ def readonly_declared_names(words, assigned, functions=(), bash=True):
         return set()
     redirected = redirect_words(words)
     found = set()
+    unresolved = False
     for pos in range(j, len(words)):
         word = words[pos]
         if pos in redirected or is_operator(word):
             continue
-        name, equals, _value = word.partition('=')
-        if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
-            found.add(name)
+        try:
+            variants = word_pieces(word, assigned)
+            values = parameter_variants(word, assigned)
+        except ScanIncomplete:
+            return None
+        if any(PARAMETER.search(value) for value in values):
+            unresolved = True
+        for piece in variants:
+            name, equals, _value = piece.partition('=')
+            if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
+                found.add(name)
+    if unresolved:
+        return None   # an operand the scan cannot resolve may mark any name read-only
     return found
 
 
@@ -1312,7 +1326,7 @@ def session_dependent(piece, runs, program, directories, named, moved, shell_kno
             cwd_glob()
             raise UnknownProgram('command runs a program from a PATH that is not known here, and a file of the guard of its name may be the program in one of its directories', search, named_by_path(piece) if unsettled else [], name=bare_name(piece))   # only an entry the session may fill in can be the directory of that file (`command -p` and an absolute entry are known)
         cwd_glob()
-        return True   # the PATH that the session searches is not known here: none is given, an entry is relative where nothing moved, it is `~`, or it has a parameter that nothing gives a value to
+        return not (moved and not program)   # a bare operand in a directory the command knows (`cd DIR; python3 'time'`) is a file of that directory, which word_files reads for a collision; elsewhere the working directory of the session is not known
     def operand_rule():
         return not any(key(path_key(c)) in written for c in word_files(path, directories, named))
 
@@ -2157,7 +2171,11 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             settled.discard('PATH')   # what they run may give PATH a value that no word here shows, and a bare PATH word is a name that a loop or a builtin may set: after them no PATH is known
         row.append(frozenset(settled))
         settled_at.append(row)
-        readonly_names.update(readonly_declared_names(words, assigned, functions, bash))
+        readonly_declared = readonly_declared_names(words, assigned, functions, bash)
+        if readonly_declared is None:
+            unmodeled_effects = True
+        else:
+            readonly_names.update(readonly_declared)
         if runs_enable(words, assigned, functions, bash):
             builtins_disabled = True
         if defines_alias(words, assigned, functions, bash):
@@ -2461,7 +2479,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             for piece in word_piece_list:
                 program = piece in names
                 cwd_hits = source_hits(piece, src_at[k]) if index == source_index else []   # a bare name or a glob that `source` or `.` runs: the shell looks it up on the PATH and then in its working directory (see source_hits)
-                if session_dependent(piece, run is not None and not is_operator(word) and not isinstance(word, QuotedWord) and (piece == word or '$' in word or index == prog or program), program, directories, named, here, shell, settled_at[k][index], path_values, path_unknown, search_dirs, operand, unsettled, path_assignment):
+                if session_dependent(piece, run is not None and not is_operator(word) and (piece == word or '$' in word or index == prog or program), program, directories, named, here, shell, settled_at[k][index], path_values, path_unknown, search_dirs, operand, unsettled, path_assignment):
                     if program and path_values and has_unsettled(piece, settled_at[k][index]):   # the program is a name that only the session gives (`PATH=dir $CMD`): a file of the guard that is absent in a directory of that PATH may be it (a known name with a PATH that is not known is refused in session_dependent, as a ScanIncomplete)
                         raise UnknownProgram('command runs a program whose name only the session of the hook can give, and it may be a file the guard writes in a directory of its PATH', search_dirs, named_by_path(piece))
                     # an operand of a program with a known path (`/usr/bin/python audit.py`) is a file in the directory that a cd of the command names: the literal recovery looks it up there
