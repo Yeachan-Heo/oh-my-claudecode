@@ -86,7 +86,7 @@ function optionsAllowed(rule, args) {
 }
 
 // A directory that git -C may enter: the current one or a relative path that stays under it.
-const gitDirAllowed = (dir) => dir === '.' || (dir !== '' && !dir.startsWith('/') && !/[$`]/.test(dir) && !/(^|\/)\.\.(\/|$)/.test(dir));
+const gitDirAllowed = (dir) => dir === '.' || (dir !== '' && !dir.startsWith('/') && !dir.startsWith('~') && !/[$`]/.test(dir) && !/(^|\/)\.\.(\/|$)/.test(dir));
 
 function gitArgv(args) {
   let i = 0;
@@ -192,7 +192,7 @@ const VERIFY_DENIED_COMMANDS = new Set(['rm', 'mv', 'cp', 'dd', 'truncate', 'chm
 const SHELL_NAMES = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh', 'ash', 'mksh', 'rbash', 'yash']);
 const HEREDOC_INTERPRETERS = new Set(['python', 'python3', 'node']); // the only commands that may read a here-document: their input is code, as their -c is
 const WRITE_OPERATORS = new Set(['>', '>>', '>|', '&>', '&>>', '<>']);
-const WRITABLE_PREFIXES = ['/tmp/', '${TMPDIR}/', '$TMPDIR/', '.omc/'];
+const WRITABLE_PREFIXES = ['/tmp/', '.omc/'];
 
 // A redirection or a tee operand that may write: /dev/null, or a path under one of the writable prefixes with no expansion and no '..'.
 function writeTargetAllowed(target) {
