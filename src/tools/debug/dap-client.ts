@@ -379,7 +379,9 @@ function startChild(command: string, args: string[], cwd: string): ChildProcess 
   });
   // A spawn that fails emits 'error' on the next tick. Until a DapClient takes the child over, nothing else listens, and an
   // unlistened 'error' event is thrown out of the process. connectWithRetry reports the failure from the missing pid.
-  child.once('error', () => undefined);
+  // This listener stays for the child's life: killing a child that never started emits a second 'error' (EPERM) before
+  // the original spawn error, so a one-shot listener would leave the spawn error unhandled.
+  child.on('error', () => undefined);
   return child;
 }
 
