@@ -16,6 +16,17 @@ function catalogUrl(baseUrl) {
   return new URL('/v1/catalog', baseUrl).href;
 }
 
+// Reset time of the budget in milliseconds: an ISO date string, epoch seconds or epoch milliseconds (below 1e12 it is seconds).
+// Anything else is no reset time, and the gate uses its own fallback.
+function resetTimeMs(value) {
+  if (typeof value === 'string') {
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : undefined;
+  }
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value < 1e12 ? value * 1000 : value;
+  return undefined;
+}
+
 // The usage answer as the quota gate reads it: one BUDGET limit with the percentage of the budget used. Without a
 // budget on the key there is no limit, so no percentage is read and the gate lets the start through.
 function normalizeUsage(data) {
@@ -29,7 +40,7 @@ function normalizeUsage(data) {
         unit: 5,
         number: 1,
         percentage: (usedUsd * 100) / limitUsd,
-        nextResetTime: resetAt,
+        nextResetTime: resetTimeMs(resetAt),
         currentValue: usedUsd,
         usage: limitUsd,
         remaining: limitUsd - usedUsd,

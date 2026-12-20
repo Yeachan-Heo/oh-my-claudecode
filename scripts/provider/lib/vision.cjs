@@ -14,8 +14,9 @@ const { callModel } = require('./model-call.cjs');
 const PLACEHOLDER = '[image omitted: handled by the vision model in an earlier turn]';
 const TIER_NAMES = ['opus', 'sonnet', 'haiku'];
 // Bridge: one description per image, at most DESCRIPTION_LIMIT characters; a failed call is retried once.
-// Descriptions are kept in the gateway process (at most DESCRIPTION_CACHE_LIMIT, oldest dropped first): every tool
-// continuation carries the images of its turn again, so an image is described once and the text put in its place stays the same.
+// Descriptions are kept in the gateway process (at most DESCRIPTION_CACHE_LIMIT, the least recently used dropped first):
+// every tool continuation carries the images of its turn again, so an image is described once while it is kept, and the
+// text put in its place stays the same. Concurrent requests for one image share one call.
 const DESCRIPTION_LIMIT = 6000;
 const DESCRIPTION_CACHE_LIMIT = 256;
 const descriptionCache = new Map();
@@ -46,11 +47,16 @@ function parseTimeoutMs(text) {
 }
 
 // The vision settings written by `provider-proxy.mjs vision` (<stateDir>/route/vision-settings.json): {timeoutMs, models}.
-// A broken or missing file reads as no settings.
+// Only valid values are kept, so a write back never copies a broken entry. A broken or missing file reads as no settings.
 function readVisionSettings(stateDir) {
   try {
     const parsed = JSON.parse(readFileSync(join(stateDir, SETTINGS_FILE), 'utf8'));
-    return isObject(parsed) ? parsed : {};
+    if (!isObject(parsed)) return {};
+    const out = {};
+    if (validMs(parsed.timeoutMs)) out.timeoutMs = parsed.timeoutMs;
+    const models = isObject(parsed.models) ? Object.entries(parsed.models).filter(([, ms]) => validMs(ms)) : [];
+    if (models.length > 0) out.models = Object.fromEntries(models);
+    return out;
   } catch {
     return {};
   }
@@ -66,7 +72,9 @@ function visionTimeoutFor(stateDir, ref, fallback) {
 }
 
 // Index of the first message of the current turn: the last user message with text and without a tool_result.
+// When no message has text, the last user message with an image starts the turn, so an image-only conversation is still current.
 function turnStart(messages) {
+  let imageOnly = null;
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index];
     if (!isObject(message) || message.role !== 'user') continue;
@@ -79,8 +87,9 @@ function turnStart(messages) {
     if (content.some((block) => isObject(block) && block.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '')) {
       return index;
     }
+    if (imageOnly === null && content.some((block) => isObject(block) && block.type === 'image')) imageOnly = index;
   }
-  return messages.length;
+  return imageOnly ?? messages.length;
 }
 
 // Image blocks of a content array in order: top level, and inside the content of tool_result blocks.
@@ -132,31 +141,48 @@ function descriptionKey(ref, image) {
   return createHash('sha256').update(ref).update('\n').update(JSON.stringify(image)).digest('hex');
 }
 
-// Stores a description of the bridge and returns it; the oldest entry goes when the cache is full.
-function remember(key, description) {
+// Stores an entry (a description, or the call that makes it) as the most recently used one; the least recently used goes when full.
+function remember(key, entry) {
+  descriptionCache.delete(key);
   if (descriptionCache.size >= DESCRIPTION_CACHE_LIMIT) descriptionCache.delete(descriptionCache.keys().next().value);
-  descriptionCache.set(key, description);
-  return description;
+  descriptionCache.set(key, entry);
+  return entry;
 }
 
-// Text of one image from the vision model (the bridge), from the cache when the image was described before. Throws
-// VisionError 502 when every attempt fails; a failed image is not cached.
-async function describe(profile, ref, image, { env, timeoutMs }) {
-  const key = descriptionKey(ref, image);
-  if (descriptionCache.has(key)) return descriptionCache.get(key);
+// Text of one image from the vision model (the bridge). Throws VisionError 502 when every attempt fails; only the status of
+// the failed call is named, never its text.
+async function askVision(profile, ref, image, { env, timeoutMs }) {
   const request = { max_tokens: 1024, messages: [{ role: 'user', content: [image, { type: 'text', text: DESCRIBE_PROMPT }] }] };
+  let status = null;
   for (let attempt = 0; attempt < BRIDGE_ATTEMPTS; attempt++) {
     try {
       const answer = await callModel(profile, ref, request, { env, timeoutMs });
       const text = Array.isArray(answer.content)
         ? answer.content.filter((block) => isObject(block) && block.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n').trim()
         : '';
-      if (text !== '') return remember(key, text.slice(0, DESCRIPTION_LIMIT));
-    } catch {
-      // retried below; the error text can hold the request, so it is not kept
+      if (text !== '') return text.slice(0, DESCRIPTION_LIMIT);
+    } catch (error) {
+      // retried below; the error text can hold the request, so only the status is kept
+      status = error.status ?? status;
     }
   }
-  throw new VisionError(502, 'vision bridge failed');
+  throw new VisionError(502, status === null ? 'vision bridge failed' : `vision bridge failed (provider answered ${status})`);
+}
+
+// Text of one image, from the cache when the image was described before (or is being described: concurrent requests share
+// one call). A failed call is dropped from the cache, so the next request tries again.
+async function describe(profile, ref, image, { env, timeoutMs }) {
+  const key = descriptionKey(ref, image);
+  const cached = descriptionCache.get(key);
+  if (cached !== undefined) return remember(key, cached);
+  const pending = askVision(profile, ref, image, { env, timeoutMs });
+  remember(key, pending);
+  try {
+    return await pending;
+  } catch (error) {
+    if (descriptionCache.get(key) === pending) descriptionCache.delete(key);
+    throw error;
+  }
 }
 
 // The body to send for an image request, or null when it goes as it came (no images, or a model that reads images).

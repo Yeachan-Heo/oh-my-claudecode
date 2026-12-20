@@ -731,8 +731,9 @@ const wireErrorBody = (status, message) => ({ type: 'error', error: { type: stat
 
 // wire translation (profile models with wireApi other than anthropic) ------------------------------
 
-// The model entries of a profile as the wire translation reads them: the tiers and the extra models (lib/wire.cjs entriesOf).
-const routeModels = (profile) => ({ ...profile.models, extra: profile.extraModels });
+// The model entries of a profile as the wire translation reads them: the tiers, and the extra models only while the vision
+// bridge is on (lib/wire.cjs entriesOf). With the switch off an extra model changes no request.
+const routeModels = (profile) => ({ ...profile.models, extra: profile.router.visionModel ? profile.extraModels : {} });
 
 // The translation of one client request, or null when the request goes to the provider unchanged.
 function wireRoute(models, method, pathOnly, body, ids) {
@@ -1065,7 +1066,7 @@ function startServer(opts, auth, clientToken, onReady) {
     };
   };
   // The routes a pool request can take: the profile's own pool and, when set, the fallback profile's pool with its upstream.
-  const mainRoute = pool ? { pool, gateOf: accountGateOf(perAccount), upstream: opts.upstream, env, models: routeModels(opts.profile) } : null;
+  const mainRoute = pool ? { pool, gateOf: accountGateOf(perAccount), upstream: opts.upstream, env } : null;
   const fallbackRoute = fallback ? {
     pool: fallback.pool,
     gateOf: accountGateOf(fallback.profile.accountPool.maxConcurrencyPerAccount),
@@ -1073,7 +1074,6 @@ function startServer(opts, auth, clientToken, onReady) {
     env: fallback.env,
     models: routeModels(fallback.profile),
     name: fallback.profile.name,
-    models: fallback.profile.models,
     extraHeaders: fallback.profile.extraHeaders,
     extraBody: fallback.profile.extraBody,
     sessionAffinityHeader: fallback.profile.sessionAffinityHeader,
