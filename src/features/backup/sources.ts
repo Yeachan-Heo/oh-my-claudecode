@@ -13,6 +13,7 @@ import {
   TOKEN_BUDGET_PREFIX,
   URI_PASSWORD,
 } from './constants.js';
+import { isSafeArchivePath } from './format.js';
 import type { BackupFile, BackupLocations, CollectOptions } from './types.js';
 
 /** Temporary files written by atomic-write: `.<name>.tmp.<id>`. */
@@ -100,6 +101,12 @@ function walkStateRoot(root: string, relDir: string, options: CollectOptions, ou
     if (entry.isDirectory()) {
       walkStateRoot(root, relPath, options, out, budget);
     } else if (entry.isFile()) {
+      // verify and restore refuse such a path, so an archive that holds it could never be restored: refuse it here, before the file is read
+      if (!isSafeArchivePath(relPath)) {
+        throw new Error(
+          `state file ${relPath} cannot be restored from a backup (a backslash or a drive letter in its name); rename it, then export again`,
+        );
+      }
       out.push({ path: relPath, ...readCounted(join(root, relPath), relPath, budget) });
     }
   }
