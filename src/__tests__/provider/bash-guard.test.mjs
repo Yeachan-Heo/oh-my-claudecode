@@ -629,6 +629,14 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(deniedRun(sp(`cat <<EOF\n'$(cp ${rsyncSource} ${gitConfig})'\nEOF`)), 'an unquoted heredoc inspects substitutions despite apostrophes').toBe(true);
     expect(sp(`cat <<EOF\n'$(cat ${rsyncSource})'\nEOF`).stdout, 'a permitted unquoted heredoc substitution passes').toBe('');
     expect(sp(`cat <<'EOF'\n'$(cp ${rsyncSource} ${gitConfig})'\nEOF`).stdout, 'a quoted heredoc is literal and passes').toBe('');
+    expect(deniedRun(sp(`cat <<<'hi'\ncp ${rsyncSource} ${gitConfig}`)), 'a here-string does not open a heredoc that masks a following write').toBe(true);
+    expect(sp(`cat <<<'hi'\ncp ${rsyncSource} ${target}`).stdout, 'a here-string with a permitted following command passes').toBe('');
+    expect(deniedRun(sp(`cat <<$'EOF'\nhi\nEOF\ncp ${rsyncSource} ${gitConfig}`)), 'an ANSI-C quoted heredoc delimiter decodes to the real terminator').toBe(true);
+    expect(sp(`cat <<$'EOF'\nhi\nEOF\ncp ${rsyncSource} ${target}`).stdout, 'a permitted command after an ANSI-C heredoc delimiter passes').toBe('');
+    expect(deniedRun(sp(`# <<'EOF'\ncp ${rsyncSource} ${gitConfig}`)), 'a commented heredoc operator does not mask a following write').toBe(true);
+    expect(sp(`# <<'EOF'\ncp ${rsyncSource} ${target}`).stdout, 'a permitted command after a commented heredoc passes').toBe('');
+    expect(deniedRun(sp(`cat <<-EOF\nhi\n\tEOF\ncp ${rsyncSource} ${gitConfig}`)), 'a tab-indented heredoc terminator ends the body before the following write').toBe(true);
+    expect(sp(`cat <<-EOF\nhi\n\tEOF\ncp ${rsyncSource} ${target}`).stdout, 'a permitted command after a tab-indented heredoc terminator passes').toBe('');
     expect(deniedRun(sp(`sed -i'${join(dir, '.git', '*')}' 's/a/b/' ${target}`)), 'a sed in-place backup destination in .git is refused').toBe(true);
     expect(deniedRun(sp(`sed --in-place='${join(dir, '.git', '*')}' 's/a/b/' ${target}`)), 'a long --in-place backup destination in .git is refused').toBe(true);
     expect(sp(`sed -i.bak 's/a/b/' ${target}`).stdout, 'a permitted in-place backup suffix passes').toBe('');

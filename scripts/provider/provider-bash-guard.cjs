@@ -962,7 +962,21 @@ function writeCheckText(command, depth = 0) {
       }
       continue;
     }
-    if (ch === '<' && source[i + 1] === '<' && source[i + 2] !== '<') {
+    if (ch === '#' && (i === 0 || /[\s;&|()]/.test(source[i - 1]))) {
+      const q = source.indexOf('\n', i);
+      const end = q < 0 ? source.length : q;
+      out += protectQuoted(source.slice(i, end));
+      i = end - 1;
+      continue;
+    }
+    if (ch === '<' && source[i + 1] === '<' && source[i + 2] === '<') {
+      let j = i + 3;
+      while (j < source.length && source[j] === '<') j++;
+      out += ` ${source.slice(i, j)} `;
+      i = j - 1;
+      continue;
+    }
+    if (ch === '<' && source[i + 1] === '<') {
       let j = i + 2;
       let stripTabs = false;
       if (source[j] === '-') { stripTabs = true; j++; }
@@ -971,6 +985,19 @@ function writeCheckText(command, depth = 0) {
       let quoted = false;
       while (j < source.length && !/[\s;&|<>()]/.test(source[j])) {
         const c = source[j];
+        if (c === '$' && source[j + 1] === "'") {
+          quoted = true;
+          let k = j + 2;
+          while (k < source.length) {
+            if (source[k] === '\\') { k += 2; continue; }
+            if (source[k] === "'") break;
+            k++;
+          }
+          const inner = source.slice(j + 2, k < source.length ? k : source.length);
+          delim += decodeAnsiCBody(inner);
+          j = k < source.length ? k + 1 : source.length;
+          continue;
+        }
         if (c === "'" || c === '"') {
           quoted = true;
           const qch = c;
