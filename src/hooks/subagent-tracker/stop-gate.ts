@@ -75,7 +75,7 @@ export const FINAL_REPORT_CONTRACTS: Readonly<Record<string, FinalReportContract
   },
   critic: {
     marker: "**VERDICT:",
-    verdict: (report) => lastCapture(report, /VERDICT:\s*(APPROVE|ITERATE|REJECT)/),
+    verdict: (report) => lastCapture(report, /^\*{0,2}VERDICT:\s*(APPROVE|ITERATE|REJECT)\b/),
   },
   debugger: { marker: "## Bug Report" },
   "security-reviewer": { marker: "# Security Review Report" },
@@ -177,7 +177,7 @@ export function evaluateStopGate(input: {
   }
 
   const marker = FINAL_REPORT_CONTRACTS[role]?.marker;
-  if (marker !== undefined && !/^(SUCCESS|FAILED:)/.test(text) && !input.report.includes(marker)) {
+  if (marker !== undefined && !/^(SUCCESS\b|FAILED:)/.test(text) && !input.report.includes(marker)) {
     return remind(`Your final report lacks the required "${marker}" section. ${EXIT_OPTIONS}`);
   }
 
