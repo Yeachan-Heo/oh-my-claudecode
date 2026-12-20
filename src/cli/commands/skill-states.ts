@@ -4,6 +4,7 @@ import {
   bundledSkillTable,
   changeSkillStates,
   resolveSkillStates,
+  resolveSkillStatesFailOpen,
   SKILL_STATE_ACTIONS,
   SKILL_STATE_PROTECTED,
   SKILL_STATE_SCOPES,
@@ -103,7 +104,8 @@ function changeSkills(action: SkillStateAction, rest: string[], cwd: string): vo
   if (!skillStatesEnabled()) console.log('OMC_SKILL_STATES is not 1: the change takes effect once it is set.');
 
   // The other file can hold the skill on a list that wins over this change. Name that file instead of reporting a plain success.
-  const effective = resolveSkillStates({ cwd });
+  // Fail open: a malformed other file is not a failure of this change, which is already written. Its lists enforce nothing.
+  const effective = resolveSkillStatesFailOpen({ cwd });
   const wanted = action === 'enable' ? 'on' : 'off';
   for (const name of registered) {
     const state = skillStateOf(name, effective);
