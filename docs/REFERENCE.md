@@ -789,6 +789,23 @@ omc checkpoint rollback <id> --force
 - `rollback` refuses to discard uncommitted changes unless `--force` is passed
 - Requires a git repository; no external storage is involved
 
+### `omc rollback-packet`
+
+Writes and checks `rollback_packet_v0` compensation plans: which commits, todos or external resources a delivery step affected, and the steps that would undo, fix forward or clean them up. A packet is a plan, not permission to act: the command never reverts, rewrites or pushes.
+
+```bash
+omc rollback-packet create --goal-id G002-x --commit abcdef1 --trigger validation_regression --summary "tests red"
+omc rollback-packet check rollback_G002-x_20261218221200000_1a2b3c
+omc rollback-packet link --commit abcdef1 --goal-id G002-x
+omc rollback-packet show --commit abcdef1
+```
+
+- `create` writes `.omc/rollback-packets/<packet_id>.json` with a `git_revert` step and a `validation` step (`git diff --check`); `--commit` is resolved to the full sha
+- `--kind history_rewrite` makes a gated step and needs `--checkpoint <id>` from `omc checkpoint list`; the packet then names that checkpoint as its recovery point
+- `check` exits 1 with one line per finding: `no_link`, `history_rewrite_requires_gate`, `history_rewrite_requires_recovery_point`, `boundary_flag_not_false`, `absolute_path` and others; it reads text fields with the public boundary rules and prints no matched text
+- `link` records a commit against a goal in `.omc/rollback-packets/linkage.jsonl` (`--relation compensates|supersedes|validates`); a packet of that goal then passes `no_link`
+- `show --commit <sha>` prints the goal that the commit compensates, supersedes or validates
+
 ### `omc lookout`
 
 Pre-flight danger scan for autonomous runs. Before an unattended effort starts (graph run, autopilot, launch, a multi-agent team), lookout scans the task briefing and the workspace state and reports machine-readable findings. Advisory by design: it never blocks, never mutates, and has no skip-file backdoor.
