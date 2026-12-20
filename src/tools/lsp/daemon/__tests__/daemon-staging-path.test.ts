@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
+import * as net from 'net';
 import * as path from 'path';
 import { createHash } from 'crypto';
+import { withProcessIdentityFileLock } from '../../../../team/process-identity-lock.js';
 import { startLspDaemonServer } from '../server.js';
 import { createDaemonTestHarness } from './daemon-test-helpers.js';
 
@@ -9,6 +11,7 @@ const cryptoControl = vi.hoisted(() => ({ bytes: [] as number[] }));
 const fsControl = vi.hoisted(() => ({
   hideLstat: new Set<string>(),
   failLstat: new Map<string, Error>(),
+  failLstatAfter: new Map<string, { remaining: number; error: Error }>(),
   onLink: undefined as ((stagingPath: string, targetPath: string) => void) | undefined,
   onLinkTarget: '',
   lastStagingPath: undefined as string | undefined,
@@ -36,6 +39,11 @@ vi.mock('fs', async (importOriginal) => {
       if (fsControl.hideLstat.has(entryPath)) {
         throw Object.assign(new Error('ENOENT: hidden for race test'), { code: 'ENOENT' });
       }
+      const deferred = fsControl.failLstatAfter.get(entryPath);
+      if (deferred) {
+        if (deferred.remaining === 0) throw deferred.error;
+        deferred.remaining -= 1;
+      }
       return actual.lstatSync(...args);
     }) as typeof actual.lstatSync,
     linkSync: ((existingPath: Parameters<typeof actual.linkSync>[0], newPath: Parameters<typeof actual.linkSync>[1]) => {
@@ -52,7 +60,21 @@ vi.mock('fs', async (importOriginal) => {
 });
 
 const harness = createDaemonTestHarness();
-const { pathsIn, hoverTool, serve, connect } = harness;
+const { pathsIn, hoverTool, serve, connect, rawConnect } = harness;
+
+async function createStaleSocket(entryPath: string): Promise<{ dev: number; ino: number }> {
+  const tempPath = path.join(path.dirname(entryPath), `.stale-tmp-${process.pid}`);
+  fs.rmSync(tempPath, { force: true });
+  const server = net.createServer();
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(tempPath, resolve);
+  });
+  fs.renameSync(tempPath, entryPath);
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  const stat = fs.lstatSync(entryPath);
+  return { dev: stat.dev, ino: stat.ino };
+}
 
 function lockArtifacts(socketPath: string): string[] {
   const directory = path.dirname(path.resolve(socketPath));
@@ -75,6 +97,7 @@ beforeEach(() => {
   cryptoControl.bytes = [];
   fsControl.hideLstat.clear();
   fsControl.failLstat.clear();
+  fsControl.failLstatAfter.clear();
   fsControl.onLink = undefined;
   fsControl.onLinkTarget = '';
   fsControl.lastStagingPath = undefined;
@@ -85,6 +108,7 @@ afterEach(async () => {
   cryptoControl.bytes = [];
   fsControl.hideLstat.clear();
   fsControl.failLstat.clear();
+  fsControl.failLstatAfter.clear();
   fsControl.onLink = undefined;
   fsControl.onLinkTarget = '';
   fsControl.lastStagingPath = undefined;
@@ -262,6 +286,168 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
     });
   });
 
+  it('cleans up when post-bind staging identity lookup fails and allows retry', async () => {
+    const paths = pathsIn('staging-post-bind-failure');
+    const socketPath = path.join(paths.dir, 'kk');
+    const stagingPath = path.join(paths.dir, '.0');
+    fs.mkdirSync(paths.dir, { recursive: true });
+    cryptoControl.bytes = [0];
+    fsControl.failLstatAfter.set(stagingPath, {
+      remaining: 1,
+      error: Object.assign(new Error('post-bind lookup failed'), { code: 'EIO' }),
+    });
+
+    await expect(
+      startLspDaemonServer({ socketPath, pidPath: paths.pidPath, tools: [hoverTool()] }),
+    ).rejects.toThrow('post-bind lookup failed');
+
+    expect(fs.readdirSync(paths.dir)).toEqual([]);
+    expect(fs.existsSync(paths.pidPath)).toBe(false);
+    expect(lockArtifacts(socketPath)).toEqual([]);
+
+    fsControl.failLstatAfter.clear();
+    cryptoControl.bytes = [0];
+    await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
+    const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+  });
+
+  it.each(['with identity', 'path-only'] as const)(
+    'reclaims a dead daemon staging socket (%s) during crash recovery',
+    async (mode) => {
+      const paths = pathsIn(`staging-crash-${mode}`);
+      const socketPath = path.join(paths.dir, 'mm');
+      const stalePath = path.join(paths.dir, '.0');
+      fs.mkdirSync(paths.dir, { recursive: true });
+      const identity = await createStaleSocket(stalePath);
+      const others = '123456789abcdef'.split('').map((hex) => `.${hex}`);
+      for (const other of others) fs.writeFileSync(path.join(paths.dir, other), `keep-${other}`);
+      const staging = mode === 'with identity' ? { path: stalePath, ...identity } : { path: stalePath };
+      fs.writeFileSync(
+        paths.pidPath,
+        JSON.stringify({ pid: 2_000_000_000, startTime: 1, protocol: 1, staging }),
+        { mode: 0o600 },
+      );
+      cryptoControl.bytes = Array.from({ length: 8 }, () => 0);
+
+      await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
+      const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
+      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+        content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+      });
+      for (const other of others) {
+        expect(fs.readFileSync(path.join(paths.dir, other), 'utf8')).toBe(`keep-${other}`);
+      }
+      const record = JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')) as {
+        pid: number;
+        staging?: { path: string; dev?: number; ino?: number };
+      };
+      const newIdentity = fs.lstatSync(stalePath);
+      expect(record.pid).toBe(process.pid);
+      expect(record.staging).toEqual({ path: stalePath, dev: newIdentity.dev, ino: newIdentity.ino });
+    },
+  );
+
+  it('reclaims a stale staging record whose socket entry is already gone', async () => {
+    const paths = pathsIn('staging-crash-missing');
+    const socketPath = path.join(paths.dir, 'mm');
+    const missingPath = path.join(paths.dir, '.0');
+    fs.mkdirSync(paths.dir, { recursive: true });
+    fs.writeFileSync(
+      paths.pidPath,
+      JSON.stringify({
+        pid: 2_000_000_000,
+        startTime: 1,
+        protocol: 1,
+        staging: { path: missingPath, dev: 1, ino: 1 },
+      }),
+      { mode: 0o600 },
+    );
+    cryptoControl.bytes = Array.from({ length: 8 }, () => 0);
+
+    await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
+    const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+  });
+
+  it('preserves stale staging entries whose identity does not match or which are not sockets', async () => {
+    const paths = pathsIn('staging-crash-preserve');
+    const socketPath = path.join(paths.dir, 'nn');
+    const stalePath = path.join(paths.dir, '.0');
+    fs.mkdirSync(paths.dir, { recursive: true });
+    const identity = await createStaleSocket(stalePath);
+    fs.writeFileSync(
+      paths.pidPath,
+      JSON.stringify({
+        pid: 2_000_000_000,
+        startTime: 1,
+        protocol: 1,
+        staging: { path: stalePath, dev: identity.dev, ino: identity.ino + 1 },
+      }),
+      { mode: 0o600 },
+    );
+    cryptoControl.bytes = [0x11];
+    const first = await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
+    const firstConnection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
+    await expect(firstConnection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+    expect(fs.lstatSync(stalePath).ino).toBe(identity.ino);
+    await first.close();
+
+    fs.rmSync(stalePath, { force: true });
+    fs.writeFileSync(stalePath, 'non-socket replacement');
+    const stat = fs.lstatSync(stalePath);
+    fs.writeFileSync(
+      paths.pidPath,
+      JSON.stringify({
+        pid: 2_000_000_000,
+        startTime: 1,
+        protocol: 1,
+        staging: { path: stalePath, dev: stat.dev, ino: stat.ino },
+      }),
+      { mode: 0o600 },
+    );
+    cryptoControl.bytes = [0x11];
+    await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
+    const secondConnection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
+    await expect(secondConnection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+    expect(fs.readFileSync(stalePath, 'utf8')).toBe('non-socket replacement');
+  });
+
+  it('preserves a path-only stale staging entry whose socket still answers', async () => {
+    const paths = pathsIn('staging-crash-live');
+    const socketPath = path.join(paths.dir, 'oo');
+    const livePath = path.join(paths.dir, '.0');
+    fs.mkdirSync(paths.dir, { recursive: true });
+    const liveServer = net.createServer();
+    await new Promise<void>((resolve) => liveServer.listen(livePath, resolve));
+    try {
+      fs.writeFileSync(
+        paths.pidPath,
+        JSON.stringify({ pid: 2_000_000_000, startTime: 1, protocol: 1, staging: { path: livePath } }),
+        { mode: 0o600 },
+      );
+      cryptoControl.bytes = [0x11];
+      await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
+      const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
+      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+        content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+      });
+      expect(fs.existsSync(livePath)).toBe(true);
+      const probe = await rawConnect(livePath);
+      probe.socket.destroy();
+    } finally {
+      await new Promise<void>((resolve) => liveServer.close(() => resolve()));
+    }
+  });
+
   it('does not place startup locks under TMPDIR', async () => {
     const paths = pathsIn('tmpdir-independent');
     const envTmp = path.join(paths.dir, 'environment-tmp');
@@ -314,6 +500,52 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
     await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
+  });
+
+  it('serializes shutdown cleanup with a concurrent replacement start', async () => {
+    const paths = pathsIn('shutdown-replacement-race');
+    fs.mkdirSync(paths.dir, { recursive: true });
+    const socketPath = path.join(paths.dir, 'd.sock');
+    const pidA = path.join(paths.dir, 'a.pid');
+    const pidB = path.join(paths.dir, 'b.pid');
+    const first = await serve({ dir: paths.dir, socketPath, pidPath: pidA }, [hoverTool()], undefined);
+    const canonicalDirectory = fs.realpathSync(path.dirname(path.resolve(socketPath)));
+    const lockPath = path.join(
+      canonicalDirectory,
+      `.omc-lsp-start-${createHash('sha256').update(canonicalDirectory).digest('hex')}`,
+    );
+    let markAcquired!: () => void;
+    const acquired = new Promise<void>((resolve) => {
+      markAcquired = resolve;
+    });
+    let releaseHold!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      releaseHold = resolve;
+    });
+    const holding = withProcessIdentityFileLock(lockPath, async () => {
+      markAcquired();
+      await hold;
+    });
+    await acquired;
+    try {
+      const closing = first.close();
+      const starting = startLspDaemonServer({ socketPath, pidPath: pidB, tools: [hoverTool()] });
+      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      releaseHold();
+      await holding;
+      const [second] = await Promise.all([starting, closing]);
+      harness.servers.push(second);
+
+      expect(fs.existsSync(socketPath)).toBe(true);
+      expect(fs.existsSync(pidA)).toBe(false);
+      const connection = await connect({ dir: paths.dir, socketPath, pidPath: pidB });
+      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+        content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+      });
+    } finally {
+      releaseHold();
+      await holding.catch(() => undefined);
+    }
   });
 
   it('allows only one concurrent start to publish the same socket path', async () => {
