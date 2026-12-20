@@ -349,6 +349,29 @@ describe('errorSeriesKey', () => {
     expect(exit(globParamQuotedSingleLiteral)).toBe(exit(globParamQuotedSingleLiteral.replace('printf abc', 'printf  abc')));
     expect(exit(globParamQuotedSingleLiteral)).not.toBe(exit(globParamQuotedSingleLiteral.replace('abc', 'abd')));
     expect(exit(globParamQuotedSingleLiteral)).toBe(exit(globParamQuotedSingleLiteral.replace('test -f', 'test  -f')));
+    const globParamQuotedAnsiChild = 'unset v; echo banner; a=(@("' + "${v:-$'$(printf abc)'}" + '"))' + globTail;
+    expect(exit(globParamQuotedAnsiChild)).toBe(exit(globParamQuotedAnsiChild.replace('printf abc', 'printf  abc')));
+    expect(exit(globParamQuotedAnsiChild)).not.toBe(exit(globParamQuotedAnsiChild.replace('printf abc', 'printf abd')));
+    // Unquoted blanks inside associative-array assignment subscripts are key data.
+    const assocKey = 'echo banner; declare -A a=([foo  bar]=x); declare -p a; false';
+    expect(exit(assocKey)).not.toBe(exit(assocKey.replace('[foo  bar]', '[foo bar]')));
+    expect(exit(assocKey)).toBe(exit(assocKey.replace('; declare -p', ';   declare -p')));
+    const assocKeys = 'echo banner; declare -A a=([foo  bar]=x [baz  qux]=y); declare -p a; false';
+    expect(exit(assocKeys)).not.toBe(exit(assocKeys.replace('[foo  bar]', '[foo bar]')));
+    const standaloneArrayKey = 'echo banner; a=([foo  bar]=x); declare -p a; false';
+    expect(exit(standaloneArrayKey)).not.toBe(exit(standaloneArrayKey.replace('[foo  bar]', '[foo bar]')));
+    const appendArrayKey = 'echo banner; declare -A a=([foo  bar]+=x); declare -p a; false';
+    expect(exit(appendArrayKey)).not.toBe(exit(appendArrayKey.replace('[foo  bar]', '[foo bar]')));
+    const quotedArrayKey = 'echo banner; declare -A a=(["foo  bar"]=x); declare -p a; false';
+    expect(exit(quotedArrayKey)).not.toBe(exit(quotedArrayKey.replace('"foo  bar"', '"foo bar"')));
+    const singleQuotedArrayKey = "echo banner; declare -A a=(['foo  bar']=x); declare -p a; false";
+    expect(exit(singleQuotedArrayKey)).not.toBe(exit(singleQuotedArrayKey.replace("'foo  bar'", "'foo bar'")));
+    const escapedArrayKey = "echo banner; declare -A a=([foo\\ \\ bar]=x); declare -p a; false";
+    expect(exit(escapedArrayKey)).not.toBe(exit(escapedArrayKey.replace('foo\\ \\ bar', 'foo\\ bar')));
+    const nestedArrayKey = 'echo banner; declare -A a=([foo[0]]=x); declare -p a; false';
+    expect(exit(nestedArrayKey)).toBe(exit(nestedArrayKey.replace('; declare -p', ';   declare -p')));
+    const arrayBracketValue = 'echo banner; a=(/__omc_missing__ [x]); test -f "${a[0]}"';
+    expect(exit(arrayBracketValue)).toBe(exit(arrayBracketValue.replace('; test -f', ';   test -f')));
     // Spaces in Bash regex operands are data.
     const regex = "[[ 'a  b' =~ (a  b) ]] && echo matched || false";
     expect(exit(regex)).not.toBe(exit(regex.replace('(a  b)', '(a b)')));
@@ -388,6 +411,8 @@ describe('errorSeriesKey', () => {
     expect(exit(regexAnsiQuotedBracketMember)).not.toBe(exit(regexAnsiQuotedBracketMember.replace("[$'a']", "[$'b']")));
     const regexDoubleCaretBracketMember = 'echo banner; [[ x =~ [^^] ]]; test -f /__omc_review_missing__';
     expect(exit(regexDoubleCaretBracketMember)).toBe(exit(regexDoubleCaretBracketMember.replace('test -f', 'test  -f')));
+    const regexDollarBracketMember = "echo banner; [[ '$' =~ [$] ]]; test -f /__omc_review_missing__";
+    expect(exit(regexDollarBracketMember)).toBe(exit(regexDollarBracketMember.replace('test -f', 'test  -f')));
     const regexGroupClosingData = 'echo banner; [[ "a ]] b" =~ (a ]] b) ]]; test -f /__omc_review_missing__';
     expect(exit(regexGroupClosingData)).toBe(exit(regexGroupClosingData.replace('test -f', 'test  -f')));
     const paramQuotedSingleLiteral = "unset v; echo banner; echo \"${v:-'$(printf abc)'}\"; false";
@@ -401,6 +426,9 @@ describe('errorSeriesKey', () => {
     const regexParamQuotedSingleLiteral = "unset v; echo banner; [[ x =~ \"${v:-'$(printf abc)'}\" ]]; false";
     expect(exit(regexParamQuotedSingleLiteral)).toBe(exit(regexParamQuotedSingleLiteral.replace('printf abc', 'printf  abc')));
     expect(exit(regexParamQuotedSingleLiteral)).not.toBe(exit(regexParamQuotedSingleLiteral.replace('abc', 'abd')));
+    const regexParamQuotedAnsiChild = "unset v; echo banner; [[ x =~ \"${v:-$'$(printf abc)'}\" ]]; false";
+    expect(exit(regexParamQuotedAnsiChild)).toBe(exit(regexParamQuotedAnsiChild.replace('printf abc', 'printf  abc')));
+    expect(exit(regexParamQuotedAnsiChild)).not.toBe(exit(regexParamQuotedAnsiChild.replace('printf abc', 'printf abd')));
     const regexParamPatternQuotedLiteral = `unset v; echo banner; [[ x =~ "\${v#'$(printf foo  bar)'}" ]]; false`;
     expect(exit(regexParamPatternQuotedLiteral)).not.toBe(exit(regexParamPatternQuotedLiteral.replace("#'$(printf foo  bar)'", "#'$(printf foo bar)'")));
     const terminatedNewline = 'echo banner;\nfalse';
@@ -830,6 +858,14 @@ describe('errorSeriesKey', () => {
       expect(exit(command)).toBe(exit(command.replace('; false', ';   false')));
     }
     expect(exit('echo ${')).not.toBe(exit('echo ${a'));
+    const continuedParamPattern = "v='$(printf foo  bar)'; echo banner; printf '<%s>\\n' \"${v\\\n#'$(printf foo  bar)'}\"; false";
+    expect(exit(continuedParamPattern)).not.toBe(exit(continuedParamPattern.replace("#'$(printf foo  bar)'", "#'$(printf foo bar)'")));
+    expect(exit(continuedParamPattern)).toBe(exit(continuedParamPattern.replace('; false', ';   false')));
+    const quotedParamAnsiChild = "unset v; echo banner; echo \"${v:-$'$(printf abc)'}\"; false";
+    expect(exit(quotedParamAnsiChild)).toBe(exit(quotedParamAnsiChild.replace('printf abc', 'printf  abc')));
+    expect(exit(quotedParamAnsiChild)).not.toBe(exit(quotedParamAnsiChild.replace('printf abc', 'printf abd')));
+    const quotedParamAnsiPattern = "v='abc'; echo banner; printf '<%s>\\n' \"${v#$'a'}\"; false";
+    expect(exit(quotedParamAnsiPattern)).not.toBe(exit(quotedParamAnsiPattern.replace("$'a'", "$'b'")));
   });
 
   it('normalizes leading and trailing whitespace inside unquoted substitutions', () => {
@@ -879,6 +915,10 @@ describe('errorSeriesKey', () => {
     // between its commands still separates them.
     expect(exit('echo banner; (\nfalse\n)')).toBe(exit('echo banner; ( false )'));
     expect(exit('echo banner; ( echo one\necho two )')).not.toBe(exit('echo banner; ( echo one echo two )'));
+    // Padding newlines after compound-command openers normalize too.
+    expect(exit('echo banner; {\nfalse; }')).toBe(exit('echo banner; { false; }'));
+    expect(exit('echo banner; if\ntrue; then\nfalse; fi')).toBe(exit('echo banner; if true; then false; fi'));
+    expect(exit('echo banner; { echo one\nfalse; }')).not.toBe(exit('echo banner; { echo one false; }'));
     // In Bash an unescaped CR before LF is data, not part of a line ending.
     expect(exit('x=foo\r\n')).not.toBe(exit('x=foo\n'));
     expect(exit('test -f /missing\r\n')).not.toBe(exit('test -f /missing'));
