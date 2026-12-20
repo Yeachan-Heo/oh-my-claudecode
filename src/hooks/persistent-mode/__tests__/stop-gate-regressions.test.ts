@@ -144,6 +144,49 @@ describe('Stop gate regressions', () => {
 
       expect(result.shouldBlock).toBe(false);
     });
+
+    it.each([
+      ['trailing stderr redirection', 'omc ask codex --agent-prompt critic "verify the task" 2>&1'],
+      ['trailing comment', 'omc ask codex --agent-prompt critic "verify the task" # verify'],
+      ['timeout wrapper', 'timeout 600 omc ask codex --agent-prompt critic "verify the task"'],
+      ['npx wrapper', 'npx omc ask codex --agent-prompt critic "verify the task"'],
+      ['env prefix', 'OMC_TRACE=1 omc ask codex --agent-prompt critic "verify the task"'],
+      ['absolute path', '/usr/local/bin/omc ask codex --agent-prompt critic "verify the task"'],
+      ['capitalised prompt value', 'omc ask codex --agent-prompt Critic "verify the task"'],
+      ['bridge cli.cjs form', 'node /opt/omc/bridge/cli.cjs ask codex --agent-prompt critic "verify the task"'],
+    ])('attributes a codex critic run in the %s form', async (_form, command) => {
+      const sessionId = 'codex-form';
+      writeActiveRalph(sessionId);
+      writePendingVerification(sessionId, 'codex', 'req-codex-1');
+      const transcriptPath = writeTranscript(sessionId, reviewerTurn(
+        'Bash',
+        { command },
+        codexApproval,
+      ));
+
+      const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+      expect(result.shouldBlock).toBe(false);
+    });
+
+    it.each([
+      ['&&', `omc ask codex --agent-prompt critic "verify the task" && echo '${codexApproval}'`],
+      ['semicolon', `omc ask codex --agent-prompt critic "verify the task"; echo '${codexApproval}'`],
+    ])('does not attribute an approval echoed after a codex critic run with %s', async (_form, command) => {
+      const sessionId = 'codex-compound';
+      writeActiveRalph(sessionId);
+      writePendingVerification(sessionId, 'codex', 'req-codex-1');
+      const transcriptPath = writeTranscript(sessionId, reviewerTurn(
+        'Bash',
+        { command },
+        codexApproval,
+      ));
+
+      const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('ralph');
+    });
   });
 
   describe('reviewer attribution through proxy tool names', () => {
