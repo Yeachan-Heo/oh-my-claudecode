@@ -176,7 +176,7 @@ export function tallyDebateSummary(summary, runDir) {
 
   const tally = tallyDebate(seats);
   const quorumMet = summary.quorum.met === true;
-  const recommendation = recommend(tally.counts, tally.voting, quorumMet);
+  const recommendation = recommend(tally.counts, tally.voting, quorumMet && tally.quorum.met);
   const line = VERDICTS.filter((verdict) => verdict !== 'REVISE' || tally.counts.REVISE > 0)
     .map((verdict) => `${verdict} ${tally.counts[verdict]}`)
     .join(', ');
