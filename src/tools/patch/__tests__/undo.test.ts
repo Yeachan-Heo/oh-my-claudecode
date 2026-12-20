@@ -1,5 +1,18 @@
+import { createHash } from 'crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'fs';
 import { tmpdir } from 'os';
 import { join, resolve } from 'path';
 import { applyPatch } from '../apply.js';
@@ -38,6 +51,28 @@ const resolver: PatchTargetResolver = (file, mustExist) => {
   if (mustExist && !exists) throw new PatchError(`No such file: ${file}`);
   return { path, exists };
 };
+
+describe('undo record retention', () => {
+  it('keeps the 50 newest records and removes the oldest when a newer patch is saved', () => {
+    // Fifty records from earlier patches, each saved a second after the one before it.
+    const older = Array.from({ length: 50 }, (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`);
+    older.forEach((id, i) => {
+      mkdirSync(join(undoDir, id), { recursive: true });
+      const manifest = join(undoDir, id, 'manifest.json');
+      writeFileSync(manifest, JSON.stringify({ version: 1, files: [] }));
+      const when = new Date(1_000_000_000_000 + i * 1000);
+      utimesSync(manifest, when, when);
+    });
+
+    const { id } = applyPatch(patch(['*** Add File: fresh.txt', '+x']), { root, undoDir, resolve: resolver });
+
+    const kept = readdirSync(undoDir);
+    expect(kept).toHaveLength(50);
+    expect(kept).toContain(id ?? '');
+    expect(kept).not.toContain(older[0]);
+    expect(kept).toContain(older[49]);
+  });
+});
 
 describe('undoPatch after the files were edited again', () => {
   it('refuses to restore a changed file and leaves the later edit and the record in place', () => {
@@ -115,13 +150,41 @@ describe('undoPatch', () => {
     expect(() => undoPatch(undoDir, id ?? '', resolver)).toThrow('No patch record with id');
   });
 
+  // Each manifest below is valid except for the one field under test, so the 'is damaged' reason is that field's.
+  const RECORD = '11111111-1111-4111-8111-111111111111';
+  function writeRecord(manifest: unknown): void {
+    mkdirSync(join(undoDir, RECORD), { recursive: true });
+    writeFileSync(join(undoDir, RECORD, 'manifest.json'), JSON.stringify(manifest));
+  }
+
   it('refuses a record whose manifest names a copy outside the record', () => {
-    const id = '11111111-1111-4111-8111-111111111111';
-    mkdirSync(join(undoDir, id), { recursive: true });
-    writeFileSync(
-      join(undoDir, id, 'manifest.json'),
-      JSON.stringify({ version: 1, files: [{ path: 'old.txt', copy: '../../secret' }] }),
-    );
-    expect(() => undoPatch(undoDir, id, resolver)).toThrow('is damaged');
+    writeRecord({ version: 1, files: [{ path: 'old.txt', copy: '../../secret', after: null }] });
+    expect(() => undoPatch(undoDir, RECORD, resolver)).toThrow('is damaged');
+    expect(readFileSync(join(root, 'old.txt'), 'utf8')).toBe('gone\n');
+  });
+
+  it('refuses a copy name that only starts like a record file', () => {
+    writeRecord({ version: 1, files: [{ path: 'old.txt', copy: '1.bin/../../x', after: null }] });
+    expect(() => undoPatch(undoDir, RECORD, resolver)).toThrow('is damaged');
+  });
+
+  it('refuses a mode outside the permission bits', () => {
+    writeRecord({ version: 1, files: [{ path: 'old.txt', copy: null, mode: 0o10000, after: null }] });
+    expect(() => undoPatch(undoDir, RECORD, resolver)).toThrow('is damaged');
+  });
+
+  it('refuses an after hash that is not 64 hex characters', () => {
+    writeRecord({ version: 1, files: [{ path: 'old.txt', copy: null, after: 'not-a-hash' }] });
+    expect(() => undoPatch(undoDir, RECORD, resolver)).toThrow('is damaged');
+  });
+
+  it('restores a file from a valid record whose copy and hashes are well formed', () => {
+    // The file is in its after state, so undo is allowed to restore it from the copy.
+    const after = createHash('sha256').update(readFileSync(join(root, 'old.txt'))).digest('hex');
+    mkdirSync(join(undoDir, RECORD), { recursive: true });
+    writeFileSync(join(undoDir, RECORD, '0.bin'), 'before\n');
+    writeRecord({ version: 1, files: [{ path: 'old.txt', copy: '0.bin', after }] });
+    expect(undoPatch(undoDir, RECORD, resolver)).toEqual(['old.txt']);
+    expect(readFileSync(join(root, 'old.txt'), 'utf8')).toBe('before\n');
   });
 });

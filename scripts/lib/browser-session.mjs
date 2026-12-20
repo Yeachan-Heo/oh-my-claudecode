@@ -177,17 +177,18 @@ function liveLeases(stateRoot, profileName) {
  * Run `fn` holding the lock directory. The owner file holds `pid startTime`, so a live pid that was reused by another
  * process does not keep the lock. A lock with no owner file yet is stale once its directory is older than STALE_LOCK_MS.
  */
-async function withLock(lockPath, fn) {
+async function withLock(lockPath, fn, timeoutMs = LOCK_TIMEOUT_MS) {
   mkdirSync(dirname(lockPath), { recursive: true });
-  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  const deadline = Date.now() + timeoutMs;
   for (;;) {
     try {
       mkdirSync(lockPath);
       break;
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
-      if (lockIsStale(lockPath)) {
-        clearStaleLock(lockPath);
+      const judged = staleOwnerOf(lockPath);
+      if (judged !== null) {
+        clearStaleLock(lockPath, judged);
         continue;
       }
       if (Date.now() > deadline) throw new Error(`browser profile lock is held: ${lockPath}`);
@@ -212,42 +213,43 @@ function readOwner(lockPath) {
   }
 }
 
-/** A lock is stale when its owner is gone, or when it has no owner file and was created long ago. */
-function lockIsStale(lockPath) {
-  const owner = readOwner(lockPath);
-  if (owner === '') {
-    try {
-      return statSync(lockPath).mtimeMs < Date.now() - STALE_LOCK_MS;
-    } catch {
-      return false;
-    }
+function isOlderThan(path, ms) {
+  try {
+    return statSync(path).mtimeMs < Date.now() - ms;
+  } catch {
+    return false;
   }
+}
+
+/**
+ * The owner text of a lock that is stale, or null when the lock is live. A lock is stale when its owner is gone, or when it
+ * has no owner file and was created long ago; that lock's owner text is the empty string.
+ */
+function staleOwnerOf(lockPath) {
+  const owner = readOwner(lockPath);
+  if (owner === '') return isOlderThan(lockPath, STALE_LOCK_MS) ? '' : null;
   // The start time can contain spaces (ps lstart), so the pid is the text before the first space only.
   const space = owner.indexOf(' ');
   const pid = Number(space < 0 ? owner : owner.slice(0, space));
   const start = space < 0 ? '' : owner.slice(space + 1);
-  return !ownsPid(pid, start === '' ? null : start);
+  return ownsPid(pid, start === '' ? null : start) ? null : owner;
 }
 
 /**
- * Removes a stale lock by renaming it to a unique name first, so the removal never reaches a lock that another waiter
- * created after the stale one. A renamed directory whose owner is not the stale owner was a fresh lock: it goes back.
+ * Removes a lock that `staleOwnerOf` judged stale; `judged` is the owner text it judged. The lock is renamed to a unique
+ * name first, so the removal never reaches a lock that another waiter created after the judgement. The renamed directory
+ * is removed only while it is still the judged lock: the same owner text and, for a lock without an owner, an mtime that
+ * is still older than the stale limit. Any other directory was a fresh lock, and it goes back.
  */
-function clearStaleLock(lockPath) {
-  const observed = readOwner(lockPath);
+export function clearStaleLock(lockPath, judged) {
   const aside = `${lockPath}.stale-${process.pid}-${Date.now()}`;
   try {
     renameSync(lockPath, aside);
   } catch {
     return;
   }
-  let ownerOfAside = '';
-  try {
-    ownerOfAside = readFileSync(join(aside, 'owner'), 'utf8').trim();
-  } catch {
-    ownerOfAside = '';
-  }
-  if (ownerOfAside !== observed) {
+  const stillJudged = readOwner(aside) === judged && (judged !== '' || isOlderThan(aside, STALE_LOCK_MS));
+  if (!stillJudged) {
     try {
       renameSync(aside, lockPath);
     } catch {
@@ -358,7 +360,13 @@ async function waitForExit(pid, timeoutMs = EXIT_TIMEOUT_MS) {
  * Register a session with a profile and return the browser WebSocket endpoint to hand to Playwright MCP.
  * Managed profiles reuse a live Chrome or start one; attach profiles resolve cdpUrl.
  */
-export async function acquireBrowser({ profile, ownerPid, env, startTimeoutMs = START_TIMEOUT_MS }) {
+export async function acquireBrowser({
+  profile,
+  ownerPid,
+  env,
+  startTimeoutMs = START_TIMEOUT_MS,
+  lockTimeoutMs = LOCK_TIMEOUT_MS,
+}) {
   const stateRoot = browserStateDir();
   mkdirSync(stateRoot, { recursive: true });
   return withLock(join(stateRoot, `${profile.name}.lock`), async () => {
@@ -369,13 +377,18 @@ export async function acquireBrowser({ profile, ownerPid, env, startTimeoutMs = 
     }
     let state = readState(stateRoot, profile.name);
     if (!(await managedReusable(state, stateRoot, profile.name))) {
-      // Port choice and the Chrome start share one lock, so two profiles starting at once never pick the same port.
-      state = await withLock(join(stateRoot, 'ports.lock'), () => startChrome(profile, env, stateRoot, startTimeoutMs));
+      // Port choice and the Chrome start share one lock, so two profiles starting at once never pick the same port. The
+      // name starts with a dot, which no profile name can, so it never equals a profile's own lock.
+      state = await withLock(
+        join(stateRoot, '.ports.lock'),
+        () => startChrome(profile, env, stateRoot, startTimeoutMs),
+        lockTimeoutMs,
+      );
       writeState(stateRoot, profile.name, state);
     }
     writeLease(stateRoot, profile.name, ownerPid);
     return { wsEndpoint: state.webSocketDebuggerUrl, chromePid: state.chromePid };
-  });
+  }, lockTimeoutMs);
 }
 
 /** Remove this session's lease. When no live lease remains, stop the managed Chrome and clear its state. */

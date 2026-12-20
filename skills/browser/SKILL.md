@@ -10,14 +10,12 @@ The `omc-browser` MCP server gives the agent a Chrome it can navigate, snapshot 
 
 ## Setup
 
-1. Install Chrome or Chromium, Node 20+ and npm. Set `CHROME_PATH` if the binary is not named `google-chrome`, `chromium` or `chromium-browser` on PATH. On Windows the launcher also finds `chrome.exe` on PATH and under Program Files. `enable` and `disable` run `claude`, so `claude.exe` must be on PATH there; the npm `claude.cmd` shim is not run.
+1. Install Chrome or Chromium, Node.js 22 or newer and npm. Set `CHROME_PATH` if the binary is not named `google-chrome`, `chromium` or `chromium-browser` on PATH. On macOS the launcher also finds the Chrome and Chromium applications in `/Applications`. On Windows it also finds `chrome.exe` on PATH and under Program Files. `enable` and `disable` run `claude`, so `claude.exe` must be on PATH there; the npm `claude.cmd` shim is not run.
 2. `node "${CLAUDE_PLUGIN_ROOT}/scripts/browser-mcp.mjs" doctor` checks Chrome, npx, the endpoint and the profile directory. Add `--deep` to start the server and list its tools with their schema sizes.
 3. `node "${CLAUDE_PLUGIN_ROOT}/scripts/browser-mcp.mjs" enable` registers the server at user scope. Restart Claude Code to load it. Run `enable` again after a plugin update: the registration holds the script path of the installed version.
 
-The packages come from `node_modules`, and a plugin install ships none. There `enable` still registers the server and prints which packages are missing. Then:
+A plugin install ships no `node_modules`, and the launcher needs none: profiles and the dialog guard use only Node.js, whose global WebSocket the guard needs. So the launcher requires Node.js 22 or newer. On an older Node.js `enable` and `run` refuse with a message and `doctor` reports it; nothing is registered or started. Install Node.js 22 or newer, then run `enable` again.
 
-- Without `ws`, `run` starts with no dialog guard: no dialog is rejected after 300 seconds, and `auto_dismiss` and `auto_accept` do not apply. Install `ws` for the guard.
-- `jsonc-parser` is needed only when an OMC config file mentions `browser`. Without it such a config makes the server fail at start with a missing-package message.
 - `doctor --deep` also needs `@modelcontextprotocol/sdk`.
 - `enable` and `disable` need no packages.
 
@@ -50,7 +48,7 @@ Then declare `{"mode": "attach", "cdpUrl": "http://127.0.0.1:9222"}` for a profi
 
 ## Dialogs
 
-A page `alert`, `confirm` or `prompt` blocks the page until it is answered. Answer with `browser_handle_dialog`. Under `must_respond`, an unanswered dialog is rejected after 300 seconds so the page is not stuck forever. This needs the dialog guard, which needs `ws` (see Setup). Native windows (file pickers, permission prompts) are not dialogs: answer them with the `browser_handle_dialog` rule when the page offers one, otherwise send Escape.
+A page `alert`, `confirm` or `prompt` blocks the page until it is answered. Answer with `browser_handle_dialog`. Under `must_respond`, an unanswered dialog is rejected after 300 seconds so the page is not stuck forever. This needs the dialog guard, which runs on Node.js 22 or newer (see Setup). Native windows (file pickers, permission prompts) are not dialogs: answer them with the `browser_handle_dialog` rule when the page offers one, otherwise send Escape.
 
 ## Safety
 

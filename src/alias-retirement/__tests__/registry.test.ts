@@ -133,6 +133,9 @@ describe('alias-retirement registry', () => {
     // directory; this is an addition, not an alias retirement.
     // Raised 86 -> 87 canonical when moonshot shipped as a real skill
     // directory; this is an addition, not an alias retirement.
+    // Raised 95 -> 104 canonical when learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit,
+    // pathfinder and screenpipe (the learn-codebase unit) and code-wiki shipped as real skill directories; additions,
+    // not alias retirements.
     const all = createBuiltinSkills();
     expect(all).toHaveLength(104);
     const canonical = all.filter((s) => !s.aliasOf);

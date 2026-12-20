@@ -776,8 +776,8 @@ function droppedIntegrationHead(
  */
 function startCarriesSupplied(plan: CandidatePlan, receipt: SyncReceipt | null, localSha: string | null): boolean {
   if (plan.source === 'built') return false;
-  // A local head that no sync produced holds commits of the user's own.
-  const previous = receipt === null ? true : receipt.carries_supplied;
+  // A local head that the receipt did not produce holds commits of the user's own, so it counts as carrying them.
+  const previous = receipt === null || receipt.integration_sha !== localSha || receipt.carries_supplied;
   if (plan.source === 'incremental') return previous;
   return plan.start === localSha ? previous : false;
 }

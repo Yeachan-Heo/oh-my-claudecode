@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -483,5 +483,99 @@ describe('integration head that a candidate would drop', () => {
     expect(syncIntegrationBranch({ repoPath: repo }).dropped_integration_sha).toBe(ownHead);
     expect(() => syncIntegrationBranch({ repoPath: repo, execute: true })).toThrow(ownHead);
     expect(git(repo, 'rev-parse', 'refs/heads/integration')).toBe(ownHead);
+  });
+});
+
+describe('carries_supplied through later syncs', () => {
+  it('keeps the supplied flag through an incremental sync, so a later base move still refuses to drop the head', () => {
+    const repo = scenarioRepo();
+    configure(repo);
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+
+    git(repo, 'checkout', '-q', 'integration');
+    const localHead = commitFile(repo, 'fix.txt', 'fix\n', 'fix on integration');
+    git(repo, 'checkout', '-q', '-b', 'manual', localHead);
+    git(repo, 'merge', '-q', '--no-ff', '--no-edit', 'a');
+    git(repo, 'merge', '-q', '--no-ff', '--no-edit', 'b');
+    git(repo, 'checkout', '-q', 'main');
+    expect(syncIntegrationBranch({ repoPath: repo, candidateRef: 'manual', execute: true }).status).toBe('synced');
+
+    // Source a moves forward: the incremental sync merges its new commit onto the supplied head.
+    git(repo, 'checkout', '-q', 'a');
+    commitFile(repo, 'a2.txt', 'a2\n', 'a2');
+    git(repo, 'checkout', '-q', 'main');
+    const incremental = syncIntegrationBranch({ repoPath: repo, execute: true });
+    expect(incremental.candidate_source).toBe('incremental');
+    expect(incremental.status).toBe('synced');
+    const head = git(repo, 'rev-parse', 'refs/heads/integration');
+
+    // The base moves: a rebuild from base and sources would drop fix.txt, so it is refused.
+    commitFile(repo, 'base2.txt', 'base2\n', 'base moves');
+    expect(syncIntegrationBranch({ repoPath: repo }).dropped_integration_sha).toBe(head);
+    expect(() => syncIntegrationBranch({ repoPath: repo, execute: true })).toThrow(head);
+    expect(git(repo, 'rev-parse', 'refs/heads/integration')).toBe(head);
+  });
+
+  it('keeps the head of a local commit when a diverged upstream is reconciled, so a later base move refuses to drop it', () => {
+    const repo = scenarioRepo();
+    const remote = join(root, 'remote.git');
+    git(root, 'init', '-q', '--bare', remote);
+    git(repo, 'remote', 'add', 'origin', remote);
+    configure(repo);
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+    const builtHead = git(repo, 'rev-parse', 'refs/heads/integration');
+    git(repo, 'push', '-q', '-u', 'origin', 'integration');
+
+    // A teammate pushes on top of the pushed head, and the user commits fix.txt locally: the branches diverge.
+    git(repo, 'checkout', '-q', '-b', 'teammate', builtHead);
+    const upstreamHead = commitFile(repo, 'team.txt', 'team\n', 'teammate commit');
+    git(repo, 'push', '-q', 'origin', `${upstreamHead}:refs/heads/integration`);
+    git(repo, 'checkout', '-q', 'integration');
+    const localHead = commitFile(repo, 'fix.txt', 'fix\n', 'fix on integration');
+
+    expect(syncIntegrationBranch({ repoPath: repo, execute: true }).status).toBe('synced');
+    const merged = git(repo, 'rev-parse', 'refs/heads/integration');
+    expect(isAncestor(repo, localHead, merged)).toBe(true);
+    expect(isAncestor(repo, upstreamHead, merged)).toBe(true);
+
+    // The base moves: a rebuild from base, upstream and sources would drop fix.txt.
+    git(repo, 'checkout', '-q', 'main');
+    commitFile(repo, 'base2.txt', 'base2\n', 'base moves');
+    expect(syncIntegrationBranch({ repoPath: repo }).dropped_integration_sha).toBe(merged);
+    expect(() => syncIntegrationBranch({ repoPath: repo, execute: true })).toThrow(merged);
+    expect(git(repo, 'rev-parse', 'refs/heads/integration')).toBe(merged);
+  });
+
+  it('reads a receipt without carries_supplied as carrying commits, so a rebuild refuses to drop the head', () => {
+    const repo = scenarioRepo();
+    const { plan_file: planFile } = configure(repo);
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+    const head = git(repo, 'rev-parse', 'refs/heads/integration');
+
+    // A receipt written before the field existed has no carries_supplied.
+    const plan = JSON.parse(readFileSync(planFile, 'utf8'));
+    delete plan.last_sync.carries_supplied;
+    writeFileSync(planFile, JSON.stringify(plan, null, 2));
+
+    commitFile(repo, 'base2.txt', 'base2\n', 'base moves');
+    expect(syncIntegrationBranch({ repoPath: repo }).dropped_integration_sha).toBe(head);
+    expect(() => syncIntegrationBranch({ repoPath: repo, execute: true })).toThrow(head);
+  });
+
+  it('refuses a supplied candidate that lacks the integration head, and leaves the branch unchanged', () => {
+    const repo = scenarioRepo();
+    configure(repo);
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+
+    git(repo, 'checkout', '-q', 'integration');
+    const localHead = commitFile(repo, 'fix.txt', 'fix\n', 'fix on integration');
+    git(repo, 'checkout', '-q', '-b', 'nofix', 'main');
+    git(repo, 'merge', '-q', '--no-ff', '--no-edit', 'a');
+    git(repo, 'merge', '-q', '--no-ff', '--no-edit', 'b');
+    git(repo, 'checkout', '-q', 'main');
+
+    expect(syncIntegrationBranch({ repoPath: repo, candidateRef: 'nofix' }).dropped_integration_sha).toBe(localHead);
+    expect(() => syncIntegrationBranch({ repoPath: repo, candidateRef: 'nofix', execute: true })).toThrow(localHead);
+    expect(git(repo, 'rev-parse', 'refs/heads/integration')).toBe(localHead);
   });
 });
