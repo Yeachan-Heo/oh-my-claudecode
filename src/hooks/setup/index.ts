@@ -319,6 +319,15 @@ export async function processSetupInit(input: SetupInput): Promise<HookOutput> {
 // ============================================================================
 
 /**
+ * The v2 skill ledger (skill-active-state.json) has no top-level `active`. A workflow slot without
+ * `completed_at` is live, and so is an active support skill.
+ */
+function hasLiveSkillSlot(state: any): boolean {
+  const slots = Object.values(state.active_skills ?? {}) as Array<{ completed_at?: string | null } | null>;
+  return slots.some((slot) => !!slot && !slot.completed_at) || state.support_skill?.active === true;
+}
+
+/**
  * Prune old state files from .omc/state directory
  */
 export function pruneOldStateFiles(directory: string, maxAgeDays: number = DEFAULT_STATE_MAX_AGE_DAYS): number {
@@ -363,7 +372,7 @@ export function pruneOldStateFiles(directory: string, maxAgeDays: number = DEFAU
             try {
               const content = readFileSync(filePath, 'utf-8');
               const state = JSON.parse(content);
-              if (state.active === true) {
+              if (state.active === true || (file === 'skill-active-state.json' && hasLiveSkillSlot(state))) {
                 continue; // Skip active mode states
               }
               // Inactive + old → safe to prune
