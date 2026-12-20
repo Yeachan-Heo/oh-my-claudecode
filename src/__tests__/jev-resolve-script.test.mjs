@@ -93,7 +93,7 @@ describe('parseJevEnv tri-state parity', () => {
       ['model-routing:active,model-routing:off', 'off'],
       ['model-routing:off,model-routing:active', 'active'],
       ['model-routing:off,model-routing', 'shadow'],
-      ['model-routing:active,model-routing', 'active'],
+      ['model-routing:active,model-routing', 'shadow'],
       ['all:active,model-routing: off', 'off'],
       ['all:active,model-routing:OFF', 'off'],
       ['all:active,model-routing:off,model-routing:active', 'active'],
