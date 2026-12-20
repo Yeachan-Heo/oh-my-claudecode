@@ -818,7 +818,8 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     const started = await run(['start', '--profile', 'acme', '--port', '0', '--retry-base-delay-ms', '5'], { env });
     expect(started.code).toBe(2);
     expect(started.err).toContain('extraHeaders.x-team');
-    expect((await run(['status', '--json', '--profile', 'acme'], { env })).code).toBe(1);
+    // status loads the same profile, so it refuses it with the same exit code: no server was started to ask.
+    expect((await run(['status', '--json', '--profile', 'acme'], { env })).code).toBe(2);
     expect(fake.requests).toEqual([]);
   });
 
