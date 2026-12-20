@@ -971,12 +971,6 @@ async function pollDiscord(
     const sorted = [...messages].reverse();
 
     for (const msg of sorted) {
-      // The session's notifications carry no reference: the first one after an injected reply is spoken (stt-tts mode).
-      // Not awaited: playback lasts until the audio ends and must not hold the poll loop.
-      if (msg.author.bot && !msg.message_reference?.message_id) {
-        void discordVoice?.speakNextReply(msg.content);
-      }
-
       // Filter: message has message_reference (it's a reply)
       if (!msg.message_reference?.message_id) {
         // Still advance the offset
@@ -1059,7 +1053,6 @@ async function pollDiscord(
       );
       if (success) {
         state.messagesInjected++;
-        discordVoice?.expectSpokenReply();
 
         // Send confirmation reaction (non-critical)
         try {
@@ -1610,7 +1603,7 @@ async function pollLoop(): Promise<void> {
   const rateLimiter = new RateLimiter(config.rateLimitPerMinute);
   let lastPruneAt = Date.now();
 
-  // Discord voice channel (/vc, transcript, stt-tts replies) behind OMC_MEETINGS and OMC_DISCORD_VOICE
+  // Discord voice channel (/vc, transcript) behind OMC_MEETINGS and OMC_DISCORD_VOICE
   if (config.discordBotToken) {
     const { discordVoiceEnabled, discordVoiceConfigFromEnv, startDiscordVoice } = await import("../meetings/discord-voice.js");
     if (discordVoiceEnabled()) {

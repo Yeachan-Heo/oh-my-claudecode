@@ -39,12 +39,6 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.MEETINGS]: 'meetings: meetings adds a line to a meeting transcript and returns its notes.',
 };
 
-/** A group is on when it is named in OMC_ENABLE_TOOLS (and not in OMC_DISABLE_TOOLS); meetings also needs OMC_MEETINGS=1. */
-function groupOn(group: string, env: OptInEnv = process.env): boolean {
-  if (group === TOOL_CATEGORIES.MEETINGS && env.OMC_MEETINGS !== '1') return false;
-  return isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS);
-}
-
 /**
  * Tools of the enabled opt-in groups, each tagged with its category. With the default environment the list is empty.
  * Each group step adds one row, for example:
@@ -70,10 +64,14 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
   ];
 }
 
-/** Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1. */
+/**
+ * Named in OMC_ENABLE_TOOLS and not disabled. The acp group also needs the ACP switch OMC_ACP=1; the meetings group needs OMC_MEETINGS=1.
+ */
 function groupOn(group: string, env: OptInEnv = process.env): boolean {
   if (!isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)) return false;
-  return group !== TOOL_CATEGORIES.ACP || isAcpEnabled(env);
+  if (group === TOOL_CATEGORIES.ACP) return isAcpEnabled(env);
+  if (group === TOOL_CATEGORIES.MEETINGS) return env.OMC_MEETINGS === '1';
+  return true;
 }
 
 /**

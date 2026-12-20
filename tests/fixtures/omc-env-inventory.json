@@ -198,10 +198,6 @@
       "class": "public"
     },
     {
-      "name": "OMC_DISCORD_VOICE_MODE",
-      "class": "public"
-    },
-    {
       "name": "OMC_DISCORD_WEBHOOK_URL",
       "class": "internal"
     },

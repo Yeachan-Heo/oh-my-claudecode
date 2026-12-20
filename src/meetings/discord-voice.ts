@@ -3,8 +3,6 @@
  * Each joined guild gets a voice connection whose adapter is fed from the VOICE_STATE_UPDATE and VOICE_SERVER_UPDATE
  * dispatches. The speech of the followed users is decoded from Opus, written as one WAV file, recognised with the
  * speech-to-text of src/voice, and appended to the meeting transcript (transcript.ts) under the id discord-<channel id>.
- * In stt-tts mode the reply expected after a Discord message is rendered with the TTS of src/voice and played into the
- * voice connections.
  *
  * Off unless OMC_MEETINGS=1 and OMC_DISCORD_VOICE=1. The Discord libraries and the speech modules load only after that
  * check, so with the switch unset nothing is imported. One shard serves bots in fewer than 2500 guilds.
@@ -84,8 +82,6 @@ export interface JoinOptions {
 export interface VoiceConn {
   onSpeakingStart(listener: (userId: string) => void): void;
   listen(userId: string, onPacket: (packet: Buffer) => void, onEnd: () => void): void;
-  /** Plays one WAV file into the connection and resolves when playback has ended. */
-  speak(wavPath: string): Promise<void>;
   destroy(): void;
 }
 
@@ -106,8 +102,6 @@ export interface DiscordVoiceDeps {
   loadLibs: () => Promise<DiscordLibs>;
   /** Recognises one WAV file and returns its text. */
   transcribe: (wavPath: string) => Promise<string>;
-  /** Renders the text to a WAV file with the TTS engine of src/voice. */
-  synthesize: (text: string, wavPath: string) => Promise<void>;
   log: (message: string) => void;
 }
 
@@ -121,8 +115,6 @@ export interface DiscordVoiceConfig {
   allowedChannels: string[];
   /** Discord user ids that may run /vc: the allow-list of the notification config. */
   authorizedUserIds: string[];
-  /** stt: transcript only. stt-tts: also speak the reply expected after a Discord message. */
-  mode: 'stt' | 'stt-tts';
 }
 
 export type JoinResult =
@@ -138,10 +130,6 @@ export interface DiscordVoiceSession {
   joinChannel(guildId: string, channelId: string): Promise<JoinResult>;
   leaveChannel(guildId: string): boolean;
   connections(): VoiceConnectionInfo[];
-  /** Marks that a Discord message was injected into the session: its next notification is the reply to speak. */
-  expectSpokenReply(): void;
-  /** Speaks the text into the voice connections when a reply is expected and the mode is stt-tts. Returns true when spoken. */
-  speakNextReply(text: string): Promise<boolean>;
   stop(): void;
 }
 
@@ -162,7 +150,7 @@ function listFromEnv(value: string | undefined): string[] {
 
 /**
  * The channel settings from OMC_DISCORD_VOICE_* and the authorized users of the notification config.
- * Unset values are off: no autoJoin, no followed users, no allowed channels, mode stt.
+ * Unset values are off: no autoJoin, no followed users and no allowed channels.
  */
 export function discordVoiceConfigFromEnv(
   env: NodeJS.ProcessEnv,
@@ -175,7 +163,6 @@ export function discordVoiceConfigFromEnv(
     followUsers: listFromEnv(env.OMC_DISCORD_VOICE_FOLLOW),
     allowedChannels: listFromEnv(env.OMC_DISCORD_VOICE_CHANNELS),
     authorizedUserIds,
-    mode: env.OMC_DISCORD_VOICE_MODE === 'stt-tts' ? 'stt-tts' : 'stt',
   };
 }
 
@@ -243,7 +230,6 @@ export async function startDiscordVoice(
   const voiceStates = new Map<string, Map<string, string>>();
   let botUserId: string | null = null;
   let applicationId: string | null = null;
-  let spokenReplyExpected = false;
 
   function adapterFor(guildId: string): AdapterCreator {
     return (methods) => {
@@ -323,24 +309,6 @@ export async function startDiscordVoice(
     adapters.delete(guildId);
     entry.conn.destroy();
     return true;
-  }
-
-  async function speakInConnections(text: string): Promise<boolean> {
-    if (config.mode !== 'stt-tts' || !spokenReplyExpected || text.trim() === '' || connections.size === 0) return false;
-    // At most once: the expectation is spent before the engine runs, so a failed synthesis is not retried for the same reply.
-    spokenReplyExpected = false;
-    const dir = mkdtempSync(join(tmpdir(), 'omc-discord-tts-'));
-    try {
-      const wavPath = join(dir, 'reply.wav');
-      await deps.synthesize(text, wavPath);
-      await Promise.all([...connections.values()].map(({ conn }) => conn.speak(wavPath)));
-      return true;
-    } catch (error) {
-      deps.log(`discord voice reply not spoken: ${error instanceof Error ? error.message : String(error)}`);
-      return false;
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
   }
 
   function rememberVoiceState(guildId: string, userId: string, channelId: string | null): void {
@@ -427,10 +395,6 @@ export async function startDiscordVoice(
     joinChannel,
     leaveChannel,
     connections: () => [...connections].map(([guildId, entry]) => ({ guildId, channelId: entry.channelId })),
-    expectSpokenReply: () => {
-      spokenReplyExpected = true;
-    },
-    speakNextReply: speakInConnections,
     stop: () => {
       for (const guildId of [...connections.keys()]) leaveChannel(guildId);
       shard.destroy();
@@ -438,17 +402,13 @@ export async function startDiscordVoice(
   };
 }
 
-/** The Discord libraries, the Opus decoder, the speech-to-text and the TTS of src/voice, loaded on first use. */
+/** The Discord libraries, the Opus decoder and the speech-to-text of src/voice, loaded on first use. */
 export function productionDeps(): DiscordVoiceDeps {
   return {
     loadLibs: loadDiscordLibs,
     transcribe: async (wavPath) => {
       const { transcribe } = await import('../voice/stt.js');
       return (await transcribe(wavPath)).text;
-    },
-    synthesize: async (text, wavPath) => {
-      const { synthesizeToFile } = await import('../voice/tts.js');
-      await synthesizeToFile(text, wavPath);
     },
     log: (message) => {
       process.stderr.write(`${message}\n`);
@@ -514,24 +474,6 @@ async function loadDiscordLibs(): Promise<DiscordLibs> {
             stream.on('data', (packet: Buffer) => onPacket(packet));
             stream.once('end', onEnd);
           },
-          speak: (wavPath) =>
-            new Promise<void>((resolve, reject) => {
-              const player = voice.createAudioPlayer();
-              const subscription = connection.subscribe(player);
-              const finish = () => {
-                subscription?.unsubscribe();
-                player.stop();
-              };
-              player.once('error', (error) => {
-                finish();
-                reject(error);
-              });
-              player.once(voice.AudioPlayerStatus.Idle, () => {
-                finish();
-                resolve();
-              });
-              player.play(voice.createAudioResource(wavPath));
-            }),
           destroy: () => connection.destroy(),
         };
       },

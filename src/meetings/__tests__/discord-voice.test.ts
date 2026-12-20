@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { mkdtempSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import type { DiscordGatewayAdapterLibraryMethods } from '@discordjs/voice';
@@ -30,7 +30,6 @@ const CONFIG: DiscordVoiceConfig = {
   followUsers: [ALICE],
   allowedChannels: [CHANNEL],
   authorizedUserIds: [ALICE],
-  mode: 'stt',
 };
 
 class FakeShard implements GatewayShard {
@@ -63,14 +62,6 @@ class FakeConn implements VoiceConn {
   speakingStart: ((userId: string) => void) | null = null;
   listeners = new Map<string, { onPacket: (packet: Buffer) => void; onEnd: () => void }>();
   destroyed = false;
-  /** The first four bytes of each WAV file the fake player was given. */
-  spoken: string[] = [];
-
-  speak(wavPath: string): Promise<void> {
-    this.spoken.push(readFileSync(wavPath).subarray(0, 4).toString('ascii'));
-    return Promise.resolve();
-  }
-
   onSpeakingStart(listener: (userId: string) => void): void {
     this.speakingStart = listener;
   }
@@ -161,7 +152,6 @@ interface Harness {
   voice: FakeVoice;
   rest: FakeRest;
   wavsSeen: string[];
-  synthesized: string[];
   loads: number;
 }
 
@@ -175,7 +165,7 @@ function libsFor(harness: Harness): DiscordLibs {
 }
 
 function harness(): Harness {
-  return { shard: new FakeShard(), voice: new FakeVoice(), rest: new FakeRest(), wavsSeen: [], synthesized: [], loads: 0 };
+  return { shard: new FakeShard(), voice: new FakeVoice(), rest: new FakeRest(), wavsSeen: [], loads: 0 };
 }
 
 async function startWith(config: DiscordVoiceConfig, h: Harness, ready = true) {
@@ -187,10 +177,6 @@ async function startWith(config: DiscordVoiceConfig, h: Harness, ready = true) {
     transcribe: async (wavPath: string) => {
       h.wavsSeen.push(readFileSync(wavPath).subarray(0, 4).toString('ascii'));
       return 'hello';
-    },
-    synthesize: async (text: string, wavPath: string) => {
-      h.synthesized.push(text);
-      writeFileSync(wavPath, 'RIFF');
     },
     log: () => undefined,
   });
@@ -353,44 +339,13 @@ describe('Discord voice channel /vc command', () => {
   });
 });
 
-describe('Discord voice channel spoken reply', () => {
-  it('speaks the next outbound text once after an expected reply in stt-tts mode', async () => {
-    const h = harness();
-    const session = await startWith({ ...CONFIG, mode: 'stt-tts' }, h);
-    await session?.joinChannel(GUILD, CHANNEL);
-    session?.expectSpokenReply();
-    expect(await session?.speakNextReply('Build passed.')).toBe(true);
-    expect(await session?.speakNextReply('Second message.')).toBe(false);
-    expect(h.synthesized).toEqual(['Build passed.']);
-    expect(h.voice.conns[0].spoken).toEqual(['RIFF']);
-  });
-
-  it('stays silent in stt mode', async () => {
+describe('Discord voice channel replies', () => {
+  it('keeps replies as text: the session exposes no speech method', async () => {
     const h = harness();
     const session = await startWith(CONFIG, h);
     await session?.joinChannel(GUILD, CHANNEL);
-    session?.expectSpokenReply();
-    expect(await session?.speakNextReply('Build passed.')).toBe(false);
-    expect(h.synthesized).toEqual([]);
-    expect(h.voice.conns[0].spoken).toEqual([]);
-  });
-
-  it('speaks nothing without an expected reply', async () => {
-    const h = harness();
-    const session = await startWith({ ...CONFIG, mode: 'stt-tts' }, h);
-    await session?.joinChannel(GUILD, CHANNEL);
-    expect(await session?.speakNextReply('Build passed.')).toBe(false);
-    expect(h.synthesized).toEqual([]);
-  });
-
-  it('keeps the expected reply until a voice connection exists', async () => {
-    const h = harness();
-    const session = await startWith({ ...CONFIG, mode: 'stt-tts' }, h);
-    session?.expectSpokenReply();
-    expect(await session?.speakNextReply('Too early.')).toBe(false);
-    await session?.joinChannel(GUILD, CHANNEL);
-    expect(await session?.speakNextReply('Build passed.')).toBe(true);
-    expect(h.synthesized).toEqual(['Build passed.']);
+    expect(session).not.toHaveProperty('speakNextReply');
+    expect(session).not.toHaveProperty('expectSpokenReply');
   });
 });
 
@@ -398,18 +353,17 @@ describe('Discord voice channel configuration', () => {
   it('reads the channel settings from the environment and stays off by default', () => {
     expect(
       discordVoiceConfigFromEnv(
-        { OMC_DISCORD_VOICE_CHANNELS: 'c1, c2', OMC_DISCORD_VOICE_FOLLOW: 'u1', OMC_DISCORD_VOICE_AUTOJOIN: '1', OMC_DISCORD_VOICE_MODE: 'stt-tts' },
+        { OMC_DISCORD_VOICE_CHANNELS: 'c1, c2', OMC_DISCORD_VOICE_FOLLOW: 'u1', OMC_DISCORD_VOICE_AUTOJOIN: '1' },
         ['a1'],
         'tok',
       ),
-    ).toEqual({ token: 'tok', autoJoin: true, followUsers: ['u1'], allowedChannels: ['c1', 'c2'], authorizedUserIds: ['a1'], mode: 'stt-tts' });
+    ).toEqual({ token: 'tok', autoJoin: true, followUsers: ['u1'], allowedChannels: ['c1', 'c2'], authorizedUserIds: ['a1'] });
     expect(discordVoiceConfigFromEnv({}, [], 'tok')).toEqual({
       token: 'tok',
       autoJoin: false,
       followUsers: [],
       allowedChannels: [],
       authorizedUserIds: [],
-      mode: 'stt',
     });
   });
 });
