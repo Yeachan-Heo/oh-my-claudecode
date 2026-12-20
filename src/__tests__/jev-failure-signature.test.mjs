@@ -233,6 +233,13 @@ describe('errorSeriesKey', () => {
     expect(exit("echo ${v:-${w:-'{'}}; test -f /missing")).toBe(exit("echo ${v:-${w:-'{'}}; test  -f /missing"));
     expect(exit("echo ${v:-'a  b'}")).not.toBe(exit("echo ${v:-'a b'}"));
     expect(exit('echo ${v:-"a  b"}')).not.toBe(exit('echo ${v:-"a b"}'));
+    // Escaped quotes and braces inside the operand are retained, including at EOF.
+    expect(exit("echo ${v:-\\'}; test -f /missing")).toBe(exit("echo ${v:-\\'}; test  -f /missing"));
+    expect(exit('echo ${v:-\\}}; test -f /missing')).toBe(exit('echo ${v:-\\}}; test  -f /missing'));
+    expect(exit('echo ${v:-\\') ).not.toBe(exit('echo ${v:-'));
+    // ANSI-C strings inside the operand have their own escape handling.
+    expect(exit("echo ${v:-$'can\\'t'}; test -f /missing")).toBe(exit("echo ${v:-$'can\\'t'}; test  -f /missing"));
+    expect(exit("echo ${v:-$'can\\'t'}")).not.toBe(exit("echo ${v:-$'cant'}"));
   });
 
   it('normalizes leading and trailing whitespace inside unquoted substitutions', () => {
@@ -251,6 +258,9 @@ describe('errorSeriesKey', () => {
     expect(exit('test -f "$( (pwd ) )"/missing')).toBe(exit('test -f "$( (pwd))"/missing'));
     expect(exit('test -f "$( ( pwd))"/missing')).toBe(exit('test -f "$( (pwd))"/missing'));
     expect(exit('echo $( (echo a) )')).toBe(exit('echo $( (echo a))'));
+    // The space between $( and a subshell group distinguishes it from $(( arithmetic.
+    expect(exit('test -f "$( (pwd))"/__omc_missing__'))
+      .not.toBe(exit('test -f "$((pwd))"/__omc_missing__'));
   });
 
   it('preserves command-separator newlines while normalizing line layout', () => {
@@ -280,6 +290,10 @@ describe('errorSeriesKey', () => {
     // Case delimiters inside a backtick use backtick-local offsets in the tokenizer.
     expect(exit('test -f "`echo "$(case x in x) pwd ;; esac)"`"/missing'))
       .toBe(exit('test -f "`echo "$(case x in x)   pwd ;; esac)"`"/missing'));
+    // A comment inside backticks ends at the closing backtick, not past it.
+    const backtickComment = 'echo `echo banner # comment`; test -f /__omc_missing_one__';
+    expect(exit(backtickComment)).not.toBe(exit('echo `echo banner # comment`; test -f /__omc_missing_two__'));
+    expect(exit(backtickComment)).toBe(exit('echo `echo banner # comment`;   test -f /__omc_missing_one__'));
     // Escapes before the case delimiter shift backtick-local offsets.
     const escaped = "test -f \"`echo \\\\ \\$x \"$(case x in x) echo 'a  b' ;; esac)\"`\"/missing";
     expect(exit(escaped)).toBe(exit(escaped.replace('x) echo', 'x)   echo')));

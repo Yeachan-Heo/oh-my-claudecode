@@ -162,6 +162,8 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
   for (let i = 0; i < command.length; i++) {
     const top = stack[stack.length - 1];
     const ch = command[i];
+    const hadLeadingSpace = top.leadingSpace === true;
+    if (!(/\s/.test(ch) && !(ch === '\r' && shell !== 'PowerShell'))) top.leadingSpace = false;
     if (literalSpans.has(i)) {
       const end = literalSpans.get(i);
       if (shell === 'PowerShell') {
@@ -197,6 +199,11 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     }
     if (top.quote === 'param') {
       out += ch;
+      if (top.paramQuote === 'ansi') {
+        if (ch === '\\' && i + 1 < command.length) out += command[++i];
+        else if (ch === "'") top.paramQuote = null;
+        continue;
+      }
       if (top.paramQuote === 'single') {
         if (ch === "'") top.paramQuote = null;
         continue;
@@ -215,6 +222,10 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       }
       if (ch === escapeChar && i + 1 < command.length) {
         out += command[++i];
+      } else if (ch === '$' && command[i + 1] === "'" && escapeChar === '\\') {
+        out += "'";
+        i++;
+        top.paramQuote = 'ansi';
       } else if (ch === "'") {
         top.paramQuote = 'single';
       } else if (ch === '"') {
@@ -256,7 +267,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       } else if (ch === '$' && command[i + 1] === '(') {
         out += '$(';
         i++;
-        stack.push({ quote: 'none', paren: true, depth: 0, savedStarts: [], start: out.length });
+        stack.push({ quote: 'none', paren: true, depth: 0, savedStarts: [], start: out.length, leadingSpace: false });
         wordStart = true;
       } else if (ch === '`' && escapeChar === '\\') {
         out += ch;
@@ -286,8 +297,20 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       }
     } else if (ch === '#' && escapeChar === '\\' && wordStart) {
       pendingSpace = false; // a comment ends at the newline and has no effect on the command
-      const newline = command.indexOf('\n', i);
-      i = newline === -1 ? command.length : newline - 1;
+      let end = command.indexOf('\n', i);
+      if (top.backtick) {
+        for (let j = i + 1; j < command.length; j++) {
+          if (command[j] === '\\') {
+            j++;
+            continue;
+          }
+          if (command[j] === '`') {
+            if (end === -1 || j < end) end = j;
+            break;
+          }
+        }
+      }
+      i = end === -1 ? command.length : end - 1;
     } else if (ch === '$' && command[i + 1] === '{') {
       flushSpace();
       out += '${';
@@ -298,7 +321,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       flushSpace();
       out += '$(';
       i++;
-      stack.push({ quote: 'none', paren: true, depth: 0, savedStarts: [], start: out.length });
+      stack.push({ quote: 'none', paren: true, depth: 0, savedStarts: [], start: out.length, leadingSpace: false });
       wordStart = true;
     } else if (ch === '$' && command[i + 1] === "'" && escapeChar === '\\') {
       flushSpace();
@@ -307,6 +330,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       i++;
       wordStart = false;
     } else if (ch === '(' && top.paren) {
+      if (hadLeadingSpace) out += ' '; // `$( (` is a subshell, while `$((` is arithmetic
       flushSpace();
       out += ch;
       if (!casePatternOpens.has(i)) {
@@ -351,6 +375,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       wordStart = true;
     } else if (/\s/.test(ch)) {
       pendingSpace = pendingSpace || out.length > top.start;
+      if (top.paren && out.length <= top.start) top.leadingSpace = true;
       wordStart = true;
     } else {
       flushSpace();
