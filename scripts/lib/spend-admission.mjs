@@ -10,6 +10,7 @@
  * Soft mode admits it with a warning, hard mode refuses it. Hard mode also reserves the response
  * margin (OMC_SPEND_RESPONSE_MARGIN_TOKENS) on top of the bound, for the last answer of the agent.
  *
+ * The spend of a session counts its subagents too: the transcripts under `<session>/subagents/` are read with the session's own.
  * Unmeasured spend is not zero: a transcript or a ledger row that cannot be read refuses the launch.
  * A USD ceiling has no token bound, so it never reserves tokens and cannot be enforced on a subagent.
  *
@@ -20,7 +21,7 @@
  * the OMC usage ledger in scripts/lib/usage-ledger.mjs.
  */
 
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { costOf, loadPricing, millisOf, readUsageRows, scanTranscript, sessionKey, sumRows, sumSince } from './usage-ledger.mjs';
 
@@ -29,6 +30,7 @@ const WINDOW_MS = { '24h': 24 * HOUR_MS, '7d': 7 * 24 * HOUR_MS };
 const DEFAULT_MARGIN_TOKENS = 32000;
 const REASON_LIMIT_BYTES = 300;
 const SAFE_AGENT_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const SUBAGENT_TRANSCRIPT = /^agent-([A-Za-z0-9_-]{1,128})\.jsonl$/;
 
 const MESSAGES = {
   spend_ceiling_exceeded: (r, unit) => `${r.spent} spent and reserved, plus ${r.reserve} for this launch, is over ${r.ceiling} ${unit} in the window`,
@@ -120,16 +122,42 @@ export function admit({ ceiling, unit, mode, observed, reservations = [], bound 
   return verdict('allow', null, { spent, ceiling, reserve });
 }
 
+/** Folder of the subagent transcripts of a session: `<session>/subagents/`, next to `<session>.jsonl`. */
+function subagentFolder(transcriptPath) {
+  return join(dirname(transcriptPath), basename(transcriptPath, '.jsonl'), 'subagents');
+}
+
+/** The subagent transcripts of a session as {agent, path}. Throws when the folder exists and cannot be read. */
+function subagentTranscripts(transcriptPath) {
+  const folder = subagentFolder(transcriptPath);
+  if (!existsSync(folder)) return [];
+  const found = [];
+  for (const name of readdirSync(folder)) {
+    const match = SUBAGENT_TRANSCRIPT.exec(name);
+    if (match) found.push({ agent: match[1], path: join(folder, name) });
+  }
+  return found;
+}
+
 /**
- * The spend of the window measured now, after the session's transcript was read into the ledger.
- * Returns {observed} (tokens, or USD for a USD ceiling) or {error: code}. A transcript that is given
- * and cannot be read, a ledger with a line that is not JSON, or a model without a price is an error.
+ * The spend of the window measured now, after the session's transcript and the transcripts of its subagents were read into
+ * the ledger. Returns {observed} (tokens, or USD for a USD ceiling) or {error: code}. A transcript that is given and cannot
+ * be read, a ledger with a line that is not JSON, or a model without a price is an error.
  * Only the caller decides whether to call this: with no policy nothing is read here.
  */
 export function measureSpend({ stateRoot, policy, sessionId = null, transcriptPath = null, env = process.env, nowMs = Date.now() }) {
   if (transcriptPath) {
     const key = sessionKey(sessionId, transcriptPath);
     if (scanTranscript({ stateRoot, key, transcriptPath }) === null) return { error: 'spend_measurement_unreadable' };
+    let subagents;
+    try {
+      subagents = subagentTranscripts(transcriptPath);
+    } catch {
+      return { error: 'spend_measurement_unreadable' };
+    }
+    for (const { agent, path } of subagents) {
+      if (scanTranscript({ stateRoot, key, transcriptPath: path, agent }) === null) return { error: 'spend_measurement_unreadable' };
+    }
   }
   let rows;
   try {
@@ -159,7 +187,7 @@ export function measureSpend({ stateRoot, policy, sessionId = null, transcriptPa
 
 /** Transcript of one subagent: `<session>/subagents/agent-<id>.jsonl` next to `<session>.jsonl`. */
 export function subagentTranscriptPath(transcriptPath, agentId) {
-  return join(dirname(transcriptPath), basename(transcriptPath, '.jsonl'), 'subagents', `agent-${agentId}.jsonl`);
+  return join(subagentFolder(transcriptPath), `agent-${agentId}.jsonl`);
 }
 
 /**
