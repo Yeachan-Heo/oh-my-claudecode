@@ -54,6 +54,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   Stop: 10, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
   StopFailure: 1,
   SessionEnd: 1,
+  Interrupt: 2, // pending-ask.mjs runs as a spawned child
 };
 
 const EXPECTED_WINDOWS: Record<string, number> = {
@@ -70,6 +71,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   Stop: 14, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
   StopFailure: 1,
   SessionEnd: 1,
+  Interrupt: 3, // pending-ask.mjs runs as a spawned child behind the Windows supervisor
 };
 
 // Mirrors the branch order of run.cjs main (Worker, SessionEnd, spawned child). Keep in sync with run.cjs.
