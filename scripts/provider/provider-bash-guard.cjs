@@ -812,7 +812,11 @@ function reason(command, config = guardConfig(), depth = 0) {
   if (depth > 4) return 'command nesting deeper than the analysis limit of the guard (five nested command bodies); simplify the invocation'; // fail-closed
   const channel = depth === 0 && (TEAM_API_CHANNEL.test(raw.trim()) || plainTmuxCall(raw, config)); // the worker channel and one plain read-only tmux call are exempt from the text rules
   if (depth === 0 && !channel) { const t = tmuxRuleDenial(raw, config); if (t) return t; }
-  if (!channel) { for (const body of shellHeredocBodies(raw)) { const w = reason(body, config, depth + 1); if (w) return w; } } // a heredoc fed to a shell is a script
+  if (!channel) { // a heredoc fed to a shell is a script, and so is the -c operand of a shell or the command of a find action, with its quoting kept
+    for (const body of shellHeredocBodies(raw)) { const w = reason(body, config, depth + 1); if (w) return w; }
+    for (const script of shellScriptOperands(raw)) { const w = reason(script, config, depth + 1); if (w) return w; }
+    for (const action of findActionTexts(raw)) { const w = reason(action, config, depth + 1); if (w) return w; }
+  }
   const joined = raw.replace(/\\\n/g, ''); // a backslash before a newline is removed with the newline (kill \<newline>-9 -1 runs kill -9 -1)
   const plain = decodeAnsiC(joined).replace(/["'\\]/g, ''); // cla""ude, \claude, 'claude': the words the programs receive
   const plainWin = decodeAnsiC(joined).replace(/["']/g, ''); // the same words with the backslashes kept: in a Windows path (C:\Windows\System32\taskkill.exe) the program name stays whole
@@ -878,9 +882,7 @@ function reason(command, config = guardConfig(), depth = 0) {
       if (rest.includes('ask')) return 'starting claude and its wrappers (omc ask)';
     }
     const args = t.slice(1);
-    if (name === 'find') { for (const action of findActionCommands(t)) { const actionReason = reason(action, config, depth + 1); if (actionReason) return actionReason; } }
     if (PACKAGE_RUNNERS.has(name) && args.some((x) => /claude-code|anthropic-ai\/claude/.test(x))) return 'starting claude and its wrappers (claude-code through a package manager)';
-    if (SHELLS.has(name)) { const words = withoutRedirects(t); const k = words.findIndex((x) => /^-[a-z]*c[a-z]*$/.test(x)); if (k >= 0 && words[k + 1]) { const w = reason(words.slice(k + 1).join(' '), config, depth + 1); if (w) return w; } }
     for (const x of args) if (!READERS.has(name) && isClaudeBinary(x, config)) return 'starting claude and its wrappers (a binary path in the command)'; // arguments of a file reader are not checked for a binary
   }
   return null;
@@ -903,6 +905,8 @@ const normalizeRedirects = (text) => String(text)
 const FIND_ACTIONS = new Set(['-exec', '-execdir', '-ok', '-okdir']);
 // The command words of the find actions (-exec, -execdir, -ok, -okdir); an action ends at its `;` or `+` word, and find runs the command, so the words are read as a
 // command of their own (find . -exec bash -c 'echo changed > .git/config' \; writes the configuration through the nested shell).
+// A word written back as one shell word: a plain word stays as it is, any other is quoted so that a re-parse reads it as the same argument.
+const quoteWord = (word) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`);
 const findActionCommands = (words) => {
   const out = [];
   for (let i = 0; i < words.length; i++) {
@@ -910,7 +914,8 @@ const findActionCommands = (words) => {
     const action = [];
     let j = i + 1;
     for (; j < words.length && words[j] !== ';' && words[j] !== '\\;' && words[j] !== '+'; j++) action.push(words[j]);
-    if (action.length) out.push(action.join(' '));
+    // every word keeps its own argv boundary in the join: a script operand that holds spaces or quotes stays one operand of the nested shell
+    if (action.length) out.push(action.map(quoteWord).join(' '));
     i = j;
   }
   return out;
@@ -922,34 +927,94 @@ const withoutRedirects = (words) => {
   const out = [];
   for (let i = 0; i < words.length; i++) {
     if (/^\d+$/.test(words[i]) && words[i + 1] !== undefined && REDIRECT_WORD.test(words[i + 1])) continue;
-    if (REDIRECT_WORD.test(words[i])) { if (!redirectTargetAttached(words[i])) i++; continue; }
+    if (REDIRECT_WORD.test(words[i])) { if (!redirectTargetAttached(words[i])) i++; continue; } // a quoted operand never reaches this test: its `<` is a marker, not a redirect
     out.push(words[i]);
   }
   return out;
 };
-// The program word of a statement, after its assignments, shell words, wrappers and options.
+// The program word of a statement, after its assignments, shell words, wrappers and their options (the same skip as the scans below: a wrapper option may take its
+// operand, so `timeout 5 bash -c ...` and `sudo -u root bash -c ...` name the shell, not the duration or the user).
 const programWord = (words) => {
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w) || SHELL_WORDS.has(w) || WRAPPERS.has(base(w)) || /^-/.test(w)) continue;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w) || SHELL_WORDS.has(w)) continue;
+    if (WRAPPERS.has(base(w))) {
+      i++;
+      while (i < words.length && (/^-/.test(words[i]) || /^\d+[smhd]?$/.test(words[i]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]))) {
+        const option = words[i];
+        i++;
+        if (OPTIONS_WITH_ARGUMENT.has(option) && i < words.length) i++;
+      }
+      i--;
+      continue;
+    }
     return base(w);
   }
   return '';
 };
-// A heredoc written for a shell is a script: `bash <<'EOF' ... EOF` runs the body, so the body is scanned as a command of its own. The heredocs are found with the reader
-// of the text scanner, and the statement before the operator is read to its program word to know whether a shell receives the body (cat <<EOF prints it, no script).
+// The segments of the scan text: the operators that start a new command (a substitution, a pipe, a case arm) end one.
+const SCAN_SEGMENTS = /&&|\|\||\$\(|<<<|[;|&\n(){}`]/;
+// The script operands of the shells in a command, with their quoting kept: a shell with -c runs its operand as a script, and the operand may itself be a shell chain. The
+// operands are read from writeCheckText(), where the quoting of a word is a marker, so a quoted `<` is no redirect and a quoted script stays one operand.
+const shellScriptOperands = (command) => {
+  let text;
+  try { text = normalizeRedirects(writeCheckText(command)); } catch { return []; }
+  const out = [];
+  for (const segment of text.split(SCAN_SEGMENTS)) {
+    const words = withoutRedirects(segment.trim().split(/\s+/).filter(Boolean));
+    if (!SHELLS.has(programWord(words.map(restoreQuoted)))) continue;
+    const k = words.findIndex((w) => /^-[A-Za-z]*c[A-Za-z]*$/.test(restoreQuoted(w)));
+    if (k < 0) continue;
+    // each -o or -O flag of the option word takes its own operand before the script (bash -co pipefail 'script')
+    let index = k + 1;
+    for (const ch of restoreQuoted(words[k]).slice(1)) if (ch === 'o' || ch === 'O') index++;
+    while (index < words.length && /^-/.test(restoreQuoted(words[index]))) index++;
+    if (index < words.length) out.push(restoreQuoted(words[index]));
+  }
+  return out;
+};
+// The commands of the find actions in a command, as quoted text: the same protected words as above, so a nested shell of the action keeps its script operand.
+const findActionTexts = (command) => {
+  let text;
+  try { text = normalizeRedirects(writeCheckText(command)); } catch { return []; }
+  const out = [];
+  for (const segment of text.split(SCAN_SEGMENTS)) {
+    const words = withoutRedirects(segment.trim().split(/\s+/).filter(Boolean)).map(restoreQuoted);
+    if (programWord(words) !== 'find') continue;
+    out.push(...findActionCommands(words));
+  }
+  return out;
+};
+// A heredoc or a here-string written for a shell is a script: `bash <<'EOF' ... EOF` and `bash <<<'echo hi'` run the text as stdin, so the text is scanned as a
+// command of its own. The heredocs are found with the reader of the text scanner; the statement before the operator is read to its program word (wrappers and redirects
+// skipped) to know whether a shell receives the text (cat <<EOF prints it, no script).
 function shellHeredocBodies(command) {
   const source = String(command);
   const bodies = [];
+  const receives = (operatorIndex) => {
+    const statement = withoutRedirects(source.slice(0, operatorIndex).split(/[\n;&|]/).pop().trim().split(/\s+/).filter(Boolean));
+    return SHELLS.has(programWord(statement)) && !statement.some((w) => /^-[A-Za-z]*c[A-Za-z]*$/.test(w));
+  };
   for (let i = 0; i < source.length; i++) {
-    if (source[i] !== '<' || source[i + 1] !== '<' || source[i + 2] === '<') continue;
+    if (source[i] !== '<' || source[i + 1] !== '<') continue;
+    if (source[i + 2] === '<') { // a here-string is literal text: its word (quoted or bare) is the script the shell reads
+      let j = i + 3;
+      while (source[j] === ' ' || source[j] === '\t') j++;
+      let word = '';
+      const quote = source[j];
+      if (quote === "'") { let k = j + 1; while (k < source.length && source[k] !== "'") { word += source[k]; k++; } j = k; }
+      else if (quote === '"') { let k = j + 1; while (k < source.length) { if (source[k] === '\\' && k + 1 < source.length) { word += source[k + 1]; k += 2; continue; } if (source[k] === '"') break; word += source[k]; k++; } j = k; }
+      else { let k = j; while (k < source.length && !/[ \t\n;&|<>()]/.test(source[k])) { word += source[k]; k++; } j = k; }
+      if (word && receives(i)) bodies.push(word);
+      i = j;
+      continue;
+    }
     const wordInfo = readHeredocWord(source, i + 2);
     if (!wordInfo.present) continue;
     const newline = source.indexOf('\n', wordInfo.end);
     if (newline < 0) break;
     const scan = scanHeredoc(source, newline + 1, { delim: wordInfo.delim, stripTabs: wordInfo.stripTabs, expand: !wordInfo.quoted });
-    const statement = withoutRedirects(source.slice(0, i).split(/[\n;&|]/).pop().trim().split(/\s+/).filter(Boolean));
-    if (SHELLS.has(programWord(statement)) && !statement.some((w) => /^-[a-z]*c[a-z]*$/.test(w))) bodies.push(source.slice(newline + 1, scan.bodyEnd));
+    if (receives(i)) bodies.push(source.slice(newline + 1, scan.bodyEnd));
     i = scan.found ? scan.lineEnd : source.length;
   }
   return bodies;
@@ -1385,42 +1450,18 @@ function writeCommandPathOperands(name, args) {
   if (name === 'dd') return [...args, ...args.filter((x) => /^of=/.test(x)).map((x) => x.slice(3))]; // dd names its destination of=FILE, so the word alone carries no path
   return args;
 }
-// The command string operand of a shell invoked with -c, after its option arguments (-o option, -O shopt, --rcfile file).
-function shellCommandString(args) {
-  let hasC = false;
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (!arg) continue;
-    if (arg === '--') return hasC ? args[i + 1] : null;
-    if (arg === '--rcfile' || arg === '--init-file') { i++; continue; }
-    if (arg === '--command') { hasC = true; continue; }
-    if (arg.startsWith('--')) continue;
-    if (arg === '-' || arg === '+') continue;
-    if (arg.startsWith('-') || arg.startsWith('+')) {
-      const chars = arg.slice(1);
-      let optionArgs = 0;
-      for (let j = 0; j < chars.length; j++) {
-        const c = chars[j];
-        if (c === 'c') hasC = true;
-        else if (c === 'o' || c === 'O') optionArgs++; // each flag consumes its own following option operand
-      }
-      for (let n = 0; n < optionArgs && i + 1 < args.length; n++) i++;
-      continue;
-    }
-    if (hasC) return arg;
-  }
-  return null;
-}
 // A Bash command that writes to the supervision or to a .git component: a write command (or sed -i) with a protected path among the arguments, or a redirect (>, >>) with a protected target.
 // A heuristic like the parser above: interpreters (python -c, node -e), scripts and variables are not seen.
 function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
   let text;
   try { text = writeCheckText(command); } catch { return 'shell command nesting deeper than the analysis limit of the guard'; }
-  const shellBodies = shellHeredocBodies(command); // a heredoc fed to a shell is a script, not text
-  if (shellBodies.length) {
+  // a heredoc, a here-string, a -c operand or a find action fed to a shell is a script, not text
+  const scripts = [...shellHeredocBodies(command), ...shellScriptOperands(command)];
+  if (scripts.length) {
     if (depth >= 8) return 'command nesting deeper than the analysis limit of the guard (repeated shell or eval wrappers)';
-    for (const body of shellBodies) { const nested = bashWritesSupervision(body, config, depth + 1); if (nested) return nested; }
+    for (const script of scripts) { const nested = bashWritesSupervision(script, config, depth + 1); if (nested) return nested; }
   }
+  for (const action of findActionTexts(command)) { const nested = bashWritesSupervision(action, config, depth + 1); if (nested) return nested; }
   const segments = normalizeRedirects(text).split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   const isProtected = (x) => writesSupervision(x) || inExtraPaths(x, config);
   for (const segment of segments) {
@@ -1442,7 +1483,9 @@ function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
       if (REDIRECT_WORD.test(p)) { u = u.slice(1); if (!redirectTargetAttached(p) && u.length) u = u.slice(1); continue; }
       if (base(p) === 'eval') {
         if (depth >= 8) return 'command nesting deeper than the analysis limit of the guard (repeated shell or eval wrappers)';
-        const nested = bashWritesSupervision(u.slice(1).join(' '), config, depth + 1);
+        const source = u.slice(1);
+        while (source.length && restoreQuoted(source[0]) === '--') source.shift(); // eval consumes its option terminator, it is no part of the source
+        const nested = bashWritesSupervision(source.join(' '), config, depth + 1);
         if (nested) return nested;
         u = [];
         break;
@@ -1462,22 +1505,10 @@ function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
     if (!u.length) continue;
     const name = base(u[0]);
     const args = u.slice(1);
-    if (name === 'find') {
-      if (depth >= 8) return 'command nesting deeper than the analysis limit of the guard (repeated shell or eval wrappers)';
-      for (const action of findActionCommands(u)) { const nested = bashWritesSupervision(action, config, depth + 1); if (nested) return nested; }
-    }
     const writes = WRITE_COMMANDS.has(name) || (name === 'sed' && args.some((x) => /^-{1,2}i/.test(x)));
     const pathArgs = writeCommandPathOperands(name, args);
     if (writes && pathArgs.some((x) => isProtected(x))) return `write to the supervision configuration (command ${name})`;
     if (writes && pathArgs.some((x) => writesGit(x))) return `write to a .git component of the repository (command ${name}); a hook written by the worker would run at the lead's next commit`;
-    if (SHELLS.has(name)) {
-      const script = shellCommandString(withoutRedirects(args));
-      if (script) {
-        if (depth >= 8) return 'command nesting deeper than the analysis limit of the guard (repeated shell or eval wrappers)';
-        const nested = bashWritesSupervision(script, config, depth + 1);
-        if (nested) return nested;
-      }
-    }
   }
   return null;
 }
