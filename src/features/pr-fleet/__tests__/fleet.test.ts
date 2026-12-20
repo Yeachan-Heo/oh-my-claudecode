@@ -228,6 +228,28 @@ describe('PR fleet record', () => {
     expect(readFileSync(path, 'utf8')).toBe(raw);
   });
 
+  it('refuses a registry key that disagrees with its entry identity', () => {
+    const fake = fakeGh();
+    mkdirSync(stateDir, { recursive: true });
+    const path = join(stateDir, 'pr-fleet.json');
+    const raw = JSON.stringify({
+      version: 1,
+      prs: {
+        'o/r#12': {
+          repo: 'o/r', pr: 13, rounds: 1, lastRound: 1, lastVerdict: 'progress', consecutiveFailures: 0,
+          takeover: true, armId: 'arm-13', armedAt: new Date().toISOString(),
+          needsHumanAt: null, escalationPendingAt: null, rearmPendingAt: null,
+        },
+      },
+    });
+    writeFileSync(path, raw);
+
+    expect(() => readFleetState(stateDir)).toThrow(FleetError);
+    expect(() => record(fake.runner, 1, 'progress')).toThrow(/cannot read/);
+    expect(fake.calls).toEqual([]);
+    expect(readFileSync(path, 'utf8')).toBe(raw);
+  });
+
   it('refuses invalid round inputs before gh calls or state writes', () => {
     const fake = fakeGh();
     expect(() => recordFleetRound(ctxWith(fake.runner), {

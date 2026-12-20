@@ -118,6 +118,17 @@ const FleetEntrySchema: z.ZodType<FleetEntry> = z.object({
 const FleetStateSchema: z.ZodType<FleetState> = z.object({
   version: z.literal(1),
   prs: z.record(FleetEntrySchema),
+}).superRefine((state, ctx) => {
+  for (const [key, entry] of Object.entries(state.prs)) {
+    const expected = prKey(entry.repo, entry.pr);
+    if (key !== expected) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['prs', key],
+        message: `registry key "${key}" does not match entry identity "${expected}"`,
+      });
+    }
+  }
 });
 
 export function prKey(repo: string, pr: number): string {
