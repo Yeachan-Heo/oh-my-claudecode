@@ -342,10 +342,18 @@ describe('ip_lookup download, cache and refresh', () => {
     const cached = onlyCachedFile();
     const old = (NOW - 31 * DAY_MS) / 1000;
     utimesSync(cached, old, old);
-    const failing = fetchStub(() => new Response('', { status: 500 }));
+    let cancelled = false;
+    const failingBody = new ReadableStream<Uint8Array>({
+      pull() {},
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const failing = fetchStub(() => new Response(failingBody, { status: 500 }));
     const payload = payloadOf(await tool({ fetchImpl: failing }).handler({ ips: ['203.0.113.7'] }));
     expect(payload.results[0]).toMatchObject({ status: 'found' });
     expect(failing).toHaveBeenCalledTimes(1);
+    expect(cancelled).toBe(true);
   });
 
   it('keeps the cached database when the refreshed download is not an MMDB file', async () => {
@@ -408,12 +416,16 @@ describe('ip_lookup download, cache and refresh', () => {
 
   it('refuses a download that declares a size over the cap, before it reads the body', async () => {
     let pulls = 0;
+    let cancelled = false;
     const body = new ReadableStream<Uint8Array>(
       {
         pull(controller) {
           pulls++;
           controller.enqueue(new Uint8Array(1));
           controller.close();
+        },
+        cancel() {
+          cancelled = true;
         },
       },
       // Pull only when read, so the count stays at zero unless the code reads the body.
@@ -424,6 +436,7 @@ describe('ip_lookup download, cache and refresh', () => {
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('larger');
     expect(pulls).toBe(0);
+    expect(cancelled).toBe(true);
     expect(() => readdirSync(storeDir)).toThrow();
   });
 
