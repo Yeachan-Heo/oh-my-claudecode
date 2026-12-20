@@ -31,6 +31,25 @@ import { mediaToolsFor } from './media/tool.js';
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
 
+/** One short line per opt-in group, shown in the server instructions while the group is enabled. */
+const GROUP_INSTRUCTIONS: Record<string, string> = {
+  [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read reads SQLite databases, read-only.',
+  [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid renders Mermaid diagrams to text.',
+  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read lists and reads zip files.',
+  [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list and conflict_resolve handle merge conflicts.',
+  [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, pull requests and diffs.',
+  [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends a project file to a chat.',
+  [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph answers questions about the code index.',
+  [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain and _reflect use a memory server.',
+  [TOOL_CATEGORIES.RESEARCH]: 'research: research_ledger.',
+  [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
+  [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
+  [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent and returns its reply.',
+  [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra; the other binary tools work on it.',
+  [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
+  [TOOL_CATEGORIES.TTS]: 'tts: tts writes speech audio to a file.',
+};
+
 /**
  * Tools of the enabled opt-in groups, each tagged with its category. With the default environment the list is empty.
  * Each group step adds one row, for example:
