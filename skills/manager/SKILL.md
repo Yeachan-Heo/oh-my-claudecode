@@ -52,11 +52,16 @@ node "${CLAUDE_SKILL_DIR}/scripts/report.mjs" periodic --root <dir>... --cadence
 
 - The first run without state only records the current time; no window is reported yet.
 - Later runs report the newest full cadence window and list missed ones as `missed_cadence`.
-- `--commit` stores the reported window end as `lastEnd` in `.omc/state/manager/report-state.json`.
+- `--commit` stores the reported window end as `lastEnd` with its zone in `report-state.json`, in `--state-dir` or else
+  in `state/manager` under the OMC state root (the git root or the workspace of the working directory).
   Commit once per reported window. If delivery of the printed result fails, deliver that same result again;
   do not run the command a second time with `--commit`.
-- To schedule the periodic report, print this line for the owner to run. Do not schedule it yourself:
-  `/loop 1d Read ${CLAUDE_SKILL_DIR}/SKILL.md and run: report`
+- A run in another zone than the stored one is refused: pass the same `--tz`. Outside git and workspaces the default
+  state is shared under `~/.omc`; pass `--state-dir` to keep it apart. A state file left at the old working-directory
+  location is not read; the command warns and names it.
+- To schedule the periodic report, print this line with the owner's roots filled in, for the owner to run. Do not
+  schedule it yourself. Each loop run is one periodic run with `--commit`:
+  `/loop 1d Read ${CLAUDE_SKILL_DIR}/SKILL.md and run: periodic --root <dir>... --cadence 1d --commit`
 
 Plan counts come from the OMC plan inventory (`omc plans list --json`). If the inventory is not installed,
 the command exits with code 3 and `inventory_unavailable`. Report that as a blocker. Do not count plans by hand.

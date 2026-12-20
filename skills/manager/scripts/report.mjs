@@ -12,11 +12,15 @@
  *
  * Exit codes: 1 bad input, 3 inventory_unavailable (the plan inventory is not installed; no state is written).
  * Periodic state lives in <state-dir>/report-state.json (default: state/manager under the OMC state root of the working directory).
+ * It stores lastEnd with the zone it was written in; a run in another zone is refused. A run that falls back to the home
+ * directory, or finds a state file left at the old working-directory location, prints a warning on stderr.
  *
  * Periodic report rules adapted from loopx (Apache-2.0): loopx/capabilities/manager_context/templates/REPORTING.md.
  */
 
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { readPortfolio } from './portfolio.mjs';
 import { defaultWindow, nextWindow, sinceWall, toWall } from './window.mjs';
@@ -51,7 +55,7 @@ function parseArgs(argv) {
   return options;
 }
 
-async function readLastEnd(stateDir) {
+async function readState(stateDir) {
   let text;
   try {
     text = await readFile(join(stateDir, STATE_FILE), 'utf8');
@@ -59,17 +63,37 @@ async function readLastEnd(stateDir) {
     if (error?.code === 'ENOENT') return null;
     throw error;
   }
-  const { lastEnd } = JSON.parse(text);
-  if (typeof lastEnd !== 'string') throw new UsageError(`${STATE_FILE} has no lastEnd.`);
-  return lastEnd;
+  let state;
+  try {
+    state = JSON.parse(text);
+  } catch {
+    throw new UsageError(`${STATE_FILE} is not valid JSON; move it aside or repair it before the next run.`);
+  }
+  if (typeof state?.lastEnd !== 'string') throw new UsageError(`${STATE_FILE} has no lastEnd.`);
+  return state;
 }
 
-async function writeLastEnd(stateDir, lastEnd) {
+async function writeLastEnd(stateDir, lastEnd, tz) {
   await mkdir(stateDir, { recursive: true });
   const path = join(stateDir, STATE_FILE);
   const temp = `${path}.${process.pid}.tmp`;
-  await writeFile(temp, `${JSON.stringify({ lastEnd }, null, 2)}\n`);
+  await writeFile(temp, `${JSON.stringify({ lastEnd, tz }, null, 2)}\n`);
   await rename(temp, path);
+}
+
+// The default periodic state is the OMC state root of the working directory. Two cases a user does not expect are warned about.
+async function defaultStateDir() {
+  const cwd = process.cwd();
+  const omcRoot = await resolveOmcStateRoot(cwd);
+  const stateDir = join(omcRoot, 'state', 'manager');
+  if (omcRoot === join(homedir(), '.omc')) {
+    process.stderr.write(`manager: warning: ${cwd} is not in a git repository or a workspace, so its periodic state is shared by every such directory at ${stateDir}. Pass --state-dir to keep it apart.\n`);
+  }
+  const old = join(cwd, '.omc', 'state', 'manager');
+  if (old !== stateDir && existsSync(join(old, STATE_FILE)) && !existsSync(join(stateDir, STATE_FILE))) {
+    process.stderr.write(`manager: warning: ${join(old, STATE_FILE)} is not read; the periodic state now lives in ${stateDir}. Move the file there or pass --state-dir ${old}.\n`);
+  }
+  return stateDir;
 }
 
 async function runStatus(options, tz, now) {
@@ -81,11 +105,15 @@ async function runStatus(options, tz, now) {
 
 async function runPeriodic(options, tz, now) {
   if (options.cadence === undefined) throw new UsageError('periodic needs --cadence.');
-  const stateDir = options.stateDir ?? join(await resolveOmcStateRoot(process.cwd()), 'state', 'manager');
+  const stateDir = options.stateDir ?? (await defaultStateDir());
   const nowWall = toWall(now, tz);
-  const lastEnd = await readLastEnd(stateDir);
+  const state = await readState(stateDir);
+  const lastEnd = state?.lastEnd ?? null;
+  if (state?.tz !== undefined && state.tz !== tz) {
+    throw new UsageError(`${STATE_FILE} was written for zone ${state.tz}; run with --tz ${state.tz}, or move the file.`);
+  }
   if (lastEnd === null) {
-    if (options.commit) await writeLastEnd(stateDir, nowWall);
+    if (options.commit) await writeLastEnd(stateDir, nowWall, tz);
     return { mode: 'periodic', initialized: true, lastEnd: nowWall, window: null, missedWindows: [], missedCount: 0, coverageGaps: [] };
   }
   const next = nextWindow({ lastEnd, cadence: options.cadence, now: nowWall });
@@ -96,7 +124,7 @@ async function runPeriodic(options, tz, now) {
     return { mode: 'periodic', initialized: false, lastEnd, window: null, missedWindows: [], missedCount: 0, coverageGaps };
   }
   const portfolio = await readPortfolio({ roots: options.roots, window: { ...next.window, tz } });
-  if (options.commit) await writeLastEnd(stateDir, next.window.end);
+  if (options.commit) await writeLastEnd(stateDir, next.window.end, tz);
   return {
     mode: 'periodic',
     initialized: false,

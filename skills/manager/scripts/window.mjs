@@ -89,7 +89,7 @@ export function instantToWall(instantMs, timeZone) {
  */
 export function toWall(value, timeZone) {
   formatterFor(timeZone);
-  if (!INSTANT_PATTERN.test(value)) return value;
+  if (!INSTANT_PATTERN.test(value)) return formatWall(parseWall(value));
   const instantMs = Date.parse(value);
   if (Number.isNaN(instantMs)) throw new Error(`Invalid instant: ${value}`);
   return instantToWall(instantMs, timeZone);
