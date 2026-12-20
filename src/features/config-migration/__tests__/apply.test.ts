@@ -192,8 +192,11 @@ describe('config migration apply and rollback', () => {
   });
 
   it('names the migration id when the manifest cannot be written after the servers were written', () => {
-    // The manifest goes under <project>/.omc; a file in its place makes its write fail after .mcp.json was written.
-    writeFileSync(join(projectDir, '.omc'), 'not a directory');
+    // The manifest goes under the omc root of the project; a file where its migrations directory belongs makes its write
+    // fail after .mcp.json was written. The backups live in the global state directory, so they are not affected.
+    const migrationsDir = resolveOmcPath('migrations', projectDir);
+    mkdirSync(dirname(migrationsDir), { recursive: true });
+    writeFileSync(migrationsDir, 'not a directory');
     const plan = buildMigrationPlan({ from: 'codex', scope: 'project', projectRoot: projectDir });
 
     expect(() => applyMigrationPlan(plan, { overwrite: false })).toThrow(/migration \S+ was applied, but its manifest could not be written/);
