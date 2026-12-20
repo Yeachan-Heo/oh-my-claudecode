@@ -631,6 +631,7 @@ const commandStatements = (quoted) => {
       if (c === '$' && quoted[i + 1] === '(') { endStatement(); substitutions += 1; i += 1; continue; }
       if (c === '`' || (c === ')' && substitutions > 0)) { if (c === ')') substitutions -= 1; endStatement(); continue; }
       cur += c;
+      inWord = true; // after a substitution the word is new: its text must still count as a word
       continue;
     }
     if (c === "'" || c === '"') { quote = c; inWord = true; continue; }
