@@ -4262,6 +4262,13 @@ describe('runtime v2 startup inbox dispatch', () => {
       mocks.autoStartupEvidence = false;
       const fixture = await seedOwnerRecoveryFixture(provider, 'before-dispatch');
       await seedOwnedRecoveryTask(fixture.teamName);
+      if (provider === 'cursor') {
+        // The verdict contract and its output file exist only for reviewer roles, so the fixture worker needs one.
+        const configFile = absPath(cwd, TeamPaths.config(fixture.teamName));
+        const seeded = JSON.parse(await readFile(configFile, 'utf-8'));
+        seeded.workers[0].role = 'critic';
+        await writeFile(configFile, JSON.stringify(seeded), 'utf-8');
+      }
       configureOwnerPaneLifecycle();
       const deliveryGate = deferred<void>();
       const probeGate = deferred<void>();
