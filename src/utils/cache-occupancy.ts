@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, lstatSync, readFileSync, readlinkSync, unlinkSync } from 'fs';
+import { existsSync, readdirSync, lstatSync, readFileSync, readlinkSync, renameSync, unlinkSync, writeFileSync } from 'fs';
 import { type as osType } from 'os';
 import { mkdir, writeFile, rename, rm } from 'fs/promises';
 import { createHash, randomUUID } from 'crypto';
@@ -109,9 +109,12 @@ function placeId(): string {
   return `${machine}|${namespace}`;
 }
 
-// A foreign record can never be judged by a local probe, so the reader removes it once its updatedAt is this old (a session writes its record
-// once, at SessionStart, so the bound is longer than any session).
+// A foreign record can never be judged by a local probe, so the reader removes it once its updatedAt is this old. SessionStart publishes
+// the record and the session's hooks renew it while the owner runs, so a live session stays inside this bound.
 const FOREIGN_RECORD_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+// A hook refreshes its session's record at most once a day: enough to keep a live foreign session well inside the bound without probing the
+// machine id (a subprocess on Windows and macOS) on every hook invocation.
+const RENEW_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 function isForeignOwner(record: CacheOccupancyRecord): boolean {
   return typeof record.host !== 'string' || record.host === '' || machineId() === '' || record.host !== placeId();
@@ -138,6 +141,48 @@ function recordName(pluginRoot: string, pid: number, identity: string, host: str
 
 function recordPath(pluginRoot: string, pid: number, identity: string, host: string, configDir?: string): string {
   return join(getCacheOccupancyDir(configDir), recordName(pluginRoot, pid, identity, host));
+}
+
+// Renew the record of the session that runs this hook. Only an existing record of this owner (same place, pid and root) is refreshed; a
+// session's SessionStart is the sole publisher. Returns true when such a record exists, false when there is none.
+export function renewCacheOccupancy(pluginRoot: string, configDir = getClaudeConfigDir(), pid = process.pid): boolean {
+  const root = pathIdentity(pluginRoot || '');
+  if (!root || !Number.isSafeInteger(pid) || pid <= 0) return false;
+  const directory = getCacheOccupancyDir(configDir);
+  let names: string[];
+  try { names = readdirSync(directory).filter(name => RECORD_PATTERN.test(name)); }
+  catch { return false; }
+  const now = Date.now();
+  const candidates: Array<{ path: string; record: CacheOccupancyRecord }> = [];
+  for (const name of names) {
+    const path = join(directory, name);
+    let record: unknown;
+    try {
+      if (!lstatSync(path).isFile()) continue;
+      record = JSON.parse(readFileSync(path, 'utf8'));
+    } catch { continue; }
+    if (!record || typeof record !== 'object') continue;
+    const candidate = record as Partial<CacheOccupancyRecord>;
+    if (candidate.version !== REGISTRY_VERSION || candidate.pid !== pid || typeof candidate.processStartIdentity !== 'string' || !candidate.processStartIdentity || typeof candidate.pluginRoot !== 'string' || pathIdentity(candidate.pluginRoot) !== root) continue;
+    candidates.push({ path, record: candidate as CacheOccupancyRecord });
+  }
+  if (!candidates.length) return false;
+  let host: string | undefined;
+  let matched = false;
+  for (const { path, record } of candidates) {
+    const updated = Date.parse(record.updatedAt);
+    const fresh = Number.isFinite(updated) && now - updated >= -300000 && now - updated < RENEW_INTERVAL_MS;
+    if (fresh) { matched = true; continue; }
+    host ??= placeId();
+    if (record.host !== host) continue;
+    matched = true;
+    const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(temporary, JSON.stringify({ ...record, updatedAt: new Date(now).toISOString() }), { mode: 0o600 });
+      renameSync(temporary, path);
+    } catch { try { unlinkSync(temporary); } catch { /* best effort */ } }
+  }
+  return matched;
 }
 
 export async function publishCacheOccupancy(pluginRoot: string, configDir?: string, precomputedIdentity?: string): Promise<boolean> {

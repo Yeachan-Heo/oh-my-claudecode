@@ -1,11 +1,11 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
 import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, renameSync, rmSync, existsSync, lstatSync, symlinkSync, utimesSync } from 'fs';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { purgeStalePluginCacheVersions } from '../paths.js';
-import { processStartIdentities, publishCacheOccupancy, readOccupiedPluginRoots } from '../cache-occupancy.js';
+import { pathIdentity, processStartIdentities, publishCacheOccupancy, readOccupiedPluginRoots, renewCacheOccupancy } from '../cache-occupancy.js';
 
 const readFailures = vi.hoisted(() => new Map<string, string>());
 const lstatFailures = vi.hoisted(() => new Map<string, string>());
@@ -347,6 +347,79 @@ describe('cache occupancy registry', () => {
       ownNamed40Days: { kept: true, unavailable: false },
       ownNamedDead40Days: { kept: false, unavailable: false },
     });
+  });
+
+  // A session that stays open keeps its record fresh: its hooks renew updatedAt on the owner's machine, so a reader on another machine
+  // does not expire the occupied root 30 days after SessionStart.
+  it.each([
+    ['typescript', null],
+    ['script', '../../../scripts/lib/cache-occupancy.mjs'],
+  ])('renews a live session record before a foreign reader expires it, for %s', async (_name, path) => {
+    const mod = path
+      ? await import(path)
+      : { publishCacheOccupancy, readOccupiedPluginRoots, renewCacheOccupancy, pathIdentity };
+    const registry = join(dir, '.omc', 'cache-occupancy');
+    const root = join(dir, 'checkout');
+    mkdirSync(root, { recursive: true });
+    const day = 24 * 60 * 60 * 1000;
+    machineId.value = 'id-of-owner-machine';
+    try {
+      const published = path
+        ? mod.publishCacheOccupancy(root, dir, process.pid, 'owner-start')
+        : await mod.publishCacheOccupancy(root, dir, 'owner-start');
+      expect(published).toBe(true);
+      const file = join(registry, readdirSync(registry)[0]);
+      const record = JSON.parse(readFileSync(file, 'utf8')) as { updatedAt: string };
+      writeFileSync(file, JSON.stringify({ ...record, updatedAt: new Date(Date.now() - 40 * day).toISOString() }));
+
+      // The owner's hook renews the record while the owner lives, on its own machine.
+      expect(mod.renewCacheOccupancy(root, dir, process.pid)).toBe(true);
+      const renewed = JSON.parse(readFileSync(file, 'utf8')) as { updatedAt: string; processStartIdentity: string };
+      expect(renewed.processStartIdentity).toBe('owner-start');
+      expect(Date.now() - Date.parse(renewed.updatedAt)).toBeLessThan(60_000);
+
+      // The same record read from another machine stays, instead of being expired by its old date.
+      machineId.value = 'id-of-reader-machine';
+      const result = mod.readOccupiedPluginRoots(dir);
+      expect({ kept: existsSync(file), roots: [...result.roots], unavailable: result.unavailable }).toEqual({
+        kept: true,
+        roots: [mod.pathIdentity(root)],
+        unavailable: true,
+      });
+    } finally {
+      machineId.value = '';
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('the plugin UserPromptSubmit hook renews its session occupancy record', async () => {
+    const pluginRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+    // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
+    const mod = await import('../../../scripts/lib/cache-occupancy.mjs');
+    const registry = join(dir, '.omc', 'cache-occupancy');
+    expect(mod.publishCacheOccupancy(pluginRoot, dir, process.pid, 'owner-start')).toBe(true);
+    const file = join(registry, readdirSync(registry)[0]);
+    const record = JSON.parse(readFileSync(file, 'utf8')) as { updatedAt: string; pluginRoot: string };
+    expect(record.pluginRoot).toBe(mod.pathIdentity(pluginRoot));
+    writeFileSync(file, JSON.stringify({ ...record, updatedAt: new Date(Date.now() - 40 * 24 * 60 * 60 * 1000).toISOString() }));
+
+    const hook = join(pluginRoot, 'scripts', 'keyword-detector.mjs');
+    const result = spawnSync(process.execPath, [hook], {
+      input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', prompt: 'hello', cwd: dir, session_id: '11111111-2222-4333-8444-555555555555' }),
+      encoding: 'utf8',
+      timeout: 15_000,
+      env: {
+        ...process.env,
+        HOME: dir,
+        USERPROFILE: dir,
+        CLAUDE_CONFIG_DIR: dir,
+        CLAUDE_PLUGIN_ROOT: pluginRoot,
+        OMC_SESSION_OWNER_PID: String(process.pid),
+      },
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(0);
+    const renewed = JSON.parse(readFileSync(file, 'utf8')) as { updatedAt: string };
+    expect(Date.now() - Date.parse(renewed.updatedAt)).toBeLessThan(60_000);
   });
 
   // Where no machine id file can be read, Windows and macOS name the machine through one program (MachineGuid, IOPlatformUUID), run once per process;

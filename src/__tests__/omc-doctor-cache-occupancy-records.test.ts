@@ -277,6 +277,30 @@ describe('omc-doctor cache commands: occupancy records', { timeout: 120_000 }, (
     }
   });
 
+  // Past the 30-day bound a record of another place is gone in the runtime reader; the doctor must ignore it before rejecting its
+  // Windows path format on POSIX, or it would keep refusing cleanup that the runtime allows.
+  test.skipIf(process.platform === 'win32')('an expired occupancy record of a Windows session is ignored before its path format is rejected', () => {
+    const windowsHost = 'Windows_NT:00000000-0000-0000-0000-000000000000|';
+    for (const command of commands) {
+      for (const [label, root, overrides] of [
+        ['a drive path', 'C:\\Users\\u\\.claude\\plugins\\cache\\omc\\oh-my-claudecode\\5.9.0', {}],
+        ['a tick-count start identity under a POSIX path', '', { processStartIdentity: 'ticks:638000000000000000' }],
+      ] as const) {
+        const { dir, cache } = makeCache(['5.8.0', '5.8.1', '5.9.0']);
+        try {
+          writeRegistry(dir, { [PLUGIN_ID]: [{ scope: 'user', version: '5.8.1' }] });
+          const target = label.startsWith('a tick') ? path.join(cache, '5.9.0') : root;
+          const file = writeRecord(dir, target, { host: windowsHost, updatedAt: minutes(-40 * 24 * 60), ...overrides });
+          const result = runCommand(command, dir);
+          expect({ label, status: result.status, versions: digitVersions(cache), moved: movedAside(dir), record: existsSync(file) })
+            .toEqual({ label, status: 0, versions: '5.8.1', moved: 2, record: true });
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+    }
+  });
+
   // The shared reader (readOccupiedPluginRoots) inspects an entry with lstat and skips everything that is
   // not a regular file; opening a FIFO for reading would block until a writer shows up.
   test.skipIf(process.platform === 'win32')('an occupancy entry that is not a regular file is skipped without being opened, so the command does not hang', () => {

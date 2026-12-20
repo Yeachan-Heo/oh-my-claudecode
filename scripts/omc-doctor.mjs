@@ -1247,6 +1247,9 @@ const protectionOf = (dir, versions, foldCase = false) => {
       try {
         if (!fs.lstatSync(file).isFile()) continue;
         const record = readJson(file);
+        // A record of another place that is past its age bound is ignored before the path-format rejection below, as the runtime reader
+        // removes it then: an expired record of a Windows session must not keep refusing cleanup on POSIX.
+        if (isForeignOwner(record) && ownerGone(record)) continue;
         // A record of a Windows session (a Windows or a relative plugin root, a tick-count start identity) cannot be judged here: neither
         // "owner gone" nor the root can be read, so the command stops instead of treating the record as gone or as relative.
         if ((typeof record.pluginRoot == 'string' && record.pluginRoot.trim() && (foreignToHost(record.pluginRoot.trim()) || relativePath(record.pluginRoot.trim()))) || (path.sep != '\\' && typeof record.processStartIdentity == 'string' && record.processStartIdentity.startsWith('ticks:'))) {

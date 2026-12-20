@@ -153,9 +153,12 @@ function placeId() {
 // Only a record that names this very place is local. A record without the field (made by the previous publisher, possibly on another machine
 // of a shared profile during a rolling update) has an unknown origin and is foreign: never judged by a local probe, removed only past FOREIGN_RECORD_MAX_AGE_MS.
 // When this machine cannot name itself, no record can be compared with it, so every record is foreign.
-// A foreign record can never be judged by a local probe, so the reader removes it once its updatedAt is this old (a session writes its record
-// once, at SessionStart, so the bound is longer than any session).
+// A foreign record can never be judged by a local probe, so the reader removes it once its updatedAt is this old. SessionStart publishes
+// the record and the session's hooks renew it while the owner runs, so a live session stays inside this bound.
 const FOREIGN_RECORD_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+// A hook refreshes its session's record at most once a day: enough to keep a live foreign session well inside the bound without probing the
+// machine id (a subprocess on Windows and macOS) on every hook invocation.
+const RENEW_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export function isForeignOwner(record) {
   return typeof record?.host !== 'string' || record.host === '' || machineId() === '' || record.host !== placeId();
 }
@@ -176,6 +179,50 @@ function fileName(root, pid, start, place) { return `${createHash('sha256').upda
 // readOccupiedPluginRoots() accepts a previously returned identities map to
 // verify records without spawning a second host (pids absent from the map are
 // kept conservatively — the record survives unless proven stale otherwise).
+// Renew the record of the session that runs this hook. Only an existing record of this owner (same place, pid and root) is refreshed; a
+// session's SessionStart is the sole publisher. Returns true when such a record exists, false when there is none.
+export function renewCacheOccupancy(pluginRoot, configDir, pid) {
+  const root = pathIdentity(pluginRoot || '');
+  const configured = Number(process.env.OMC_SESSION_OWNER_PID);
+  const owner = Number.isSafeInteger(pid) && pid > 0
+    ? pid
+    : (Number.isSafeInteger(configured) && configured > 1 ? configured : process.ppid);
+  if (!root || !Number.isSafeInteger(owner) || owner <= 0) return false;
+  const dir = registryDir(configDir);
+  let names;
+  try { names = readdirSync(dir).filter(name => typeof name === 'string' && NAME.test(name)); }
+  catch { return false; }
+  const now = Date.now();
+  const candidates = [];
+  for (const name of names) {
+    const path = join(dir, name);
+    let record;
+    try {
+      if (!lstatSync(path).isFile()) continue;
+      record = JSON.parse(readFileSync(path, 'utf8'));
+    } catch { continue; }
+    if (record?.version !== 1 || record.pid !== owner || typeof record.processStartIdentity !== 'string' || !record.processStartIdentity || typeof record.pluginRoot !== 'string' || pathIdentity(record.pluginRoot) !== root) continue;
+    candidates.push({ path, record });
+  }
+  if (!candidates.length) return false;
+  let host;
+  let matched = false;
+  for (const { path, record } of candidates) {
+    const updated = Date.parse(record.updatedAt);
+    const fresh = Number.isFinite(updated) && now - updated >= -300000 && now - updated < RENEW_INTERVAL_MS;
+    if (fresh) { matched = true; continue; }
+    host ??= placeId();
+    if (record.host !== host) continue;
+    matched = true;
+    const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(temp, JSON.stringify({ ...record, updatedAt: new Date(now).toISOString() }), { mode: 0o600 });
+      renameSync(temp, path);
+    } catch { try { unlinkSync(temp); } catch {} }
+  }
+  return matched;
+}
+
 export function publishCacheOccupancy(pluginRoot, configDir, pid = process.ppid, precomputedIdentity, probeTimeoutMs = 3000) {
   const root = pathIdentity(pluginRoot || '');
   const start = typeof precomputedIdentity === 'string' && precomputedIdentity.length > 0
