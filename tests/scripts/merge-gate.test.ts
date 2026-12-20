@@ -378,7 +378,7 @@ function pagedFiles(pages: unknown[][]): Run {
   return (file, args) => {
     const endpoint = args[1] ?? '';
     if (file === 'gh' && endpoint.startsWith('repos/o/r/pulls/12/files')) {
-      const page = Number(/page=(\d+)/.exec(endpoint)?.[1] ?? '1');
+      const page = Number(/[?&]page=(\d+)/.exec(endpoint)?.[1] ?? '1');
       return ok(pages[page - 1] ?? []);
     }
     return base(file, args);
