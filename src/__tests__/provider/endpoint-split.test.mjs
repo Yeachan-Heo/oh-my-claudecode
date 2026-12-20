@@ -1,4 +1,4 @@
-/* global process, URL */
+/* global process, URL, fetch */
 // Worker endpoint split: worker.baseUrl of the profile, the worker role of resolveEndpoint, the worker gateway
 // (state directory proxy-worker, provider-proxy --role worker) and the MiniMax and Synthetic presets.
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
