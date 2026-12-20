@@ -9,13 +9,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ToolDef } from '../../../mcp/tool-registry.js';
 import { toolsCommand } from '../tools-serve.js';
 
-// A read-only tool that ran and succeeded, for the allow-list test: the exit code is about the tool's own result.
-const okTool: ToolDef = {
-  name: 'fake_ok',
-  description: 'answers a plain result',
+// A tool that is not read-only and has no category: only OMC_TOOLS_HTTP_ALLOW lets the policy run it, so a test that runs it
+// proves that the CLI reads the allow list.
+const writeTool: ToolDef = {
+  name: 'fake_write',
+  description: 'changes something',
   schema: {},
-  annotations: { readOnlyHint: true },
-  handler: async () => ({ content: [{ type: 'text', text: 'fine' }] }),
+  annotations: { readOnlyHint: false },
+  handler: async () => ({ content: [{ type: 'text', text: 'written' }] }),
 };
 
 // A read-only tool that ran and reported an error: the handler answers isError instead of throwing.
@@ -79,9 +80,17 @@ describe('omc tools call', () => {
     expect(process.exitCode).toBe(1);
   });
 
+  it('refuses a tool that is not read-only when OMC_TOOLS_HTTP_ALLOW does not name it', async () => {
+    await toolsCommand({ env: {}, tools: [writeTool] }).parseAsync(['call', 'fake_write', '--args', '{}'], { from: 'user' });
+    const body = JSON.parse(logs.join('\n')) as { ok: boolean; error: string };
+    expect(body.ok).toBe(false);
+    expect(body.error).toBe('tool not found: fake_write');
+    expect(process.exitCode).toBe(1);
+  });
+
   it('runs a tool named in OMC_TOOLS_HTTP_ALLOW and exits 0 for its success', async () => {
-    await toolsCommand({ env: { OMC_TOOLS_HTTP_ALLOW: 'fake_ok' }, tools: [okTool] }).parseAsync(
-      ['call', 'fake_ok', '--args', '{}'],
+    await toolsCommand({ env: { OMC_TOOLS_HTTP_ALLOW: 'fake_write' }, tools: [writeTool] }).parseAsync(
+      ['call', 'fake_write', '--args', '{}'],
       { from: 'user' },
     );
     const body = JSON.parse(logs.join('\n')) as { ok: boolean; result: { isError?: boolean } };

@@ -39,7 +39,7 @@ export function toolsCommand(options: ToolsCommandOptions = {}): Command {
       const { buildAllTools } = await import('../../mcp/tool-registry.js');
       const { invokeTool, policyFromEnv } = await import('../../tools/http-invoke.js');
       const tools = options.tools ?? buildAllTools(env);
-      const outcome = await invokeTool({ tool: name, args }, policyFromEnv(env, tools));
+      const outcome = await invokeTool({ tool: name, args }, policyFromEnv({}, tools));
       console.log(JSON.stringify(outcome.body, null, 2));
       // A tool that ran and answered an error result is a failed call too.
       const failed = outcome.status !== 200 || (outcome.body.ok && outcome.body.result.isError === true);

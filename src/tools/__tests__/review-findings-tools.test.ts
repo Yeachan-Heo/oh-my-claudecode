@@ -192,7 +192,7 @@ describe('report_findings', () => {
 
   it('tells the review skill to report the findings with the tool', () => {
     const sentence =
-      'If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes); a failed call is reported and never changes the review.';
+      'If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes); a failed call is reported and never changes the review. After a /clear, pass the `session` argument when the current session id is known: without it the call saves under the id the server started in, and the reply names that id.';
     expect(readFileSync(new URL('../../../skills/review/SKILL.md', import.meta.url), 'utf8')).toContain(sentence);
   });
 
@@ -202,6 +202,14 @@ describe('report_findings', () => {
     expect(existsSync(join(reviewsDir, 'sess-1.json'))).toBe(false);
     const refused = await call({ findings: [lib], session: '../evil' });
     expect(refused.isError).toBe(true);
+  });
+
+  it('says in the reply when it saved under the server start id, so a reviewer after /clear can pass session', async () => {
+    const withoutSession = await call({ findings: [lib] });
+    expect(withoutSession.content[0].text).toContain('sess-1');
+    expect(withoutSession.content[0].text).toContain('pass session');
+    const withSession = await call({ findings: [lib], session: 'sess-2' });
+    expect(withSession.content[0].text).not.toContain('pass session');
   });
 
   it('is registered only when OMC_ENABLE_TOOLS names the review group', () => {

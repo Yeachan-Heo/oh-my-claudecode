@@ -1,5 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer as createHttpServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -116,6 +116,23 @@ function sh(command: string, env: NodeJS.ProcessEnv): Promise<{ status: number; 
   });
 }
 
+// One request to the egress proxy with the given method, target and headers: the status it answers, with no body read.
+function proxyStatus(port: number, method: string, path: string, headers: Record<string, string>): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ host: '127.0.0.1', port, method, path, headers });
+    req.on('connect', (res, socket) => {
+      socket.destroy();
+      resolve(res.statusCode ?? 0);
+    });
+    req.on('response', (res) => {
+      res.resume();
+      resolve(res.statusCode ?? 0);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 describe('protected secrets through the egress proxy', () => {
   it('gives the command the placeholder, never the value', async () => {
     await withProxy(async (env) => {
@@ -190,6 +207,25 @@ describe('protected secrets through the egress proxy', () => {
     expect(log).toContain('"decision":"deny"');
     expect(log).toContain('evil.test');
     expect(log).not.toContain(VALUE);
+  });
+
+  it('answers 407 to a request without the proxy credential, on CONNECT and on an absolute URL, and serves one with it', async () => {
+    const proxy = await startEgressProxy({ dir, names: [KEY], resolve: upstreamOf, upstreamCa: serverCert });
+    try {
+      const proxyUrl = new URL(proxy.env.HTTPS_PROXY as string);
+      expect(proxyUrl.hostname).toBe('127.0.0.1');
+      expect(proxyUrl.username).toBe('omc');
+      expect(proxyUrl.password).toMatch(/^[0-9a-f]{48}$/);
+      const credential = `Basic ${Buffer.from(`omc:${proxyUrl.password}`).toString('base64')}`;
+      const target = `localhost:${httpPort}`;
+      expect(await proxyStatus(proxy.port, 'GET', `http://${target}/quiet`, { host: target })).toBe(407);
+      expect(await proxyStatus(proxy.port, 'CONNECT', 'api.test:443', { host: 'api.test:443' })).toBe(407);
+      expect(await proxyStatus(proxy.port, 'GET', `http://${target}/quiet`, { host: target, 'proxy-authorization': 'Basic b21jOndyb25n' })).toBe(407);
+      expect(await proxyStatus(proxy.port, 'GET', `http://${target}/quiet`, { host: target, 'proxy-authorization': credential })).toBe(200);
+      expect(await proxyStatus(proxy.port, 'CONNECT', 'api.test:443', { host: 'api.test:443', 'proxy-authorization': credential })).toBe(200);
+    } finally {
+      await proxy.close();
+    }
   });
 
   it('keeps the CA, the log and the command output free of the value when the service does not echo the request', async () => {

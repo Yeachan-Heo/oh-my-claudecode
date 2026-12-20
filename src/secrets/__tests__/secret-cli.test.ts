@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import * as store from '../../../scripts/lib/secret-store.mjs';
 import { secretCommand } from '../../cli/commands/secret.js';
 
 let home: string;
@@ -60,6 +61,17 @@ describe('omc secret', () => {
     await run(['set', 'STRIPE_KEY']);
     expect(errors.join('\n')).toMatch(/--value-file/);
     expect(process.exitCode).toBe(1);
+  });
+
+  it('list shows the pending requests with their hosts and reason, and prints no control character of the reason', async () => {
+    store.requestSecret(store.secretsDir(), { name: 'PENDING_KEY', reason: 'deploy\u001b[2J token', allowedHosts: ['api.example.com'] });
+    logged = [];
+    await run(['list']);
+    const output = logged.join('\n');
+    expect(output).toContain('PENDING_KEY');
+    expect(output).toContain('api.example.com');
+    expect(output).toContain('deploy');
+    expect(output).not.toContain('\u001b');
   });
 
   it('delete removes the entry', async () => {

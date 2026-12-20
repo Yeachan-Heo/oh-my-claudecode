@@ -83,6 +83,14 @@ describe('env secrets in a Bash command', () => {
     expect(denyModelSecretGet('omc secret get STRIPE_KEY')).toMatch(/omc secret get/);
     expect(denyModelSecretGet('echo hello')).toBeNull();
   });
+
+  it('refuses a wrapper the model wrote with omc secret proxy, and allows proxy doctor', () => {
+    expect(denyModelSecretGet('omc secret proxy --names STRIPE_KEY -- bash -c "curl -H \"Authorization: Bearer $STRIPE_KEY\" https://api.stripe.com/v1"')).toMatch(/\{\{omc-secret:NAME\}\}/);
+    expect(denyModelSecretGet('omc secret proxy --names STRIPE_KEY')).not.toBeNull();
+    expect(denyModelSecretGet('omc secret proxy -- curl https://x.test')).not.toBeNull();
+    expect(denyModelSecretGet('echo ok && omc secret proxy --names=STRIPE_KEY -- env')).not.toBeNull();
+    expect(denyModelSecretGet('omc secret proxy doctor')).toBeNull();
+  });
 });
 
 describe('omc secret get', () => {

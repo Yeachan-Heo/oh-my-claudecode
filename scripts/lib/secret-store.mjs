@@ -191,7 +191,7 @@ export function requestSecret(dir, { name, reason = '', allowedHosts = [] }, now
   if (typeof reason !== 'string' || reason.length > MAX_REASON_CHARS || /[\r\n]/.test(reason)) {
     throw new SecretError(`reason must be one line of at most ${MAX_REASON_CHARS} characters`);
   }
-  const hosts = normalizeHosts(allowedHosts);
+  const hosts = [...allowedHosts];
   return withLock(storeLock(dir), () => {
     const data = readStore(dir);
     const entry = data.entries.find((e) => e.name === name);
