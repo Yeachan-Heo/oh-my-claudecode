@@ -14,6 +14,25 @@ export const POSITIONAL = /\$(?:[0-9@*]|\{[0-9@*])/;
 
 // GNU env -S reads \_ outside quotes as an argument separator; other escapes stay as written.
 export const envSplitText = (text) => text.replace(/\\(.)/gs, (pair, c) => (c === '_' ? ' ' : pair));
+export const shellWord = (word) => `'${word.replace(/'/g, "'\\''")}'`;
+export const isReplaced = (word, replace) => word.includes('{') || (replace !== undefined && word.includes(replace));
+
+// The replace string of xargs for the option word a: -I STR (the rest of the word, or the next word: next), -i[STR] and --replace[=STR] (STR is {} when
+// none is given). An unambiguous prefix of --replace (--rep=@) is that option too, as getopt_long reads it. Undefined when a is not one of them.
+export function replaceOption(spec, a, next) {
+  if (a.startsWith('--')) {
+    const eq = a.indexOf('=');
+    const name = eq === -1 ? a : a.slice(0, eq);
+    if (name.length < 3 || !'--replace'.startsWith(name)) return undefined;
+    return eq === -1 ? '{}' : a.slice(eq + 1);
+  }
+  for (let k = 1; k < a.length; k += 1) {
+    if (a[k] === 'I') return k < a.length - 1 ? a.slice(k + 1) : (next ?? '');
+    if (a[k] === 'i') return k < a.length - 1 ? a.slice(k + 1) : '{}';
+    if (spec.val.includes(`-${a[k]}`)) return undefined; // the letter takes a value: the rest of the word is that value
+  }
+  return undefined;
+}
 
 // The options of the shells the guard reads (readShellOptions). script: the letter whose value is the shell text (-c). init: the letter whose value fish
 // runs before its script (fish -C), or null. textRest: the rest of a script or init word is its text too (fish -cTEXT, -CTEXT). value: the letters that take

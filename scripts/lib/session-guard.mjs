@@ -13,8 +13,10 @@ import {
   INPUT_TEXT,
   POSIX_SHELL_OPTIONS,
   readShellOptions,
+  replaceOption,
   SHELL_NAMES,
   SHELL_OPTIONS,
+  shellWord,
   UNDECODED,
 } from './shell-options.mjs';
 import { DEV_WRAPPERS, GIT_WRAPPERS, longOption, wrapperTakesValue } from './shell-wrappers.mjs';
@@ -28,8 +30,6 @@ const LEADING_RESERVED = new Set(['then', 'do', 'else', 'elif', '{', '!', 'if', 
 // git options that take a value in the next word, before the subcommand.
 const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env']);
 const SQL_DROP = /\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE)\b/i;
-const SQL_DELETE = /\bDELETE\s+(?:(?:LOW_PRIORITY|QUICK|IGNORE)\s+)*FROM\b/i;
-const SQL_WHERE = /\bWHERE\b/i;
 
 // The label of a command the guard cannot read: a tokenizer error, or a command name whose value is not known before it runs (an
 // expansion, or an ANSI-C text: $RM, $'\x72m', a back quote). Asked, not run.
@@ -209,6 +209,9 @@ function isShellOption(wrapper, shellOptions, word) {
 // or { unreadable } when a wrapper word's value is not known before it runs.
 function unwrap(words) {
   let index = 0;
+  let xargs = false;
+  let replace;
+  let wrapped = false;
   while (index < words.length) {
     if (words[index].value === null) return { unreadable: true };
     const word = words[index].text;
@@ -219,33 +222,50 @@ function unwrap(words) {
     const name = word.split('/').pop();
     if (!Object.hasOwn(DEV_WRAPPERS, name)) break;
     const wrapper = DEV_WRAPPERS[name];
-    const textOptions = GIT_WRAPPERS[name].text ?? [];
-    const shellOptions = GIT_WRAPPERS[name].shell ?? [];
+    const spec = GIT_WRAPPERS[name];
+    const textOptions = spec.text ?? [];
+    const shellOptions = spec.shell ?? [];
+    if (spec.input) xargs = true;
+    else if (xargs) wrapped = true;
     index += 1;
     let shell = false;
     while (index < words.length) {
       const optionWord = readValue(words[index]);
       if (optionWord === null) return { unreadable: true };
       if (!optionWord.startsWith('-')) break;
+      if (spec.replace) {
+        const next = words[index + 1] === undefined ? undefined : readValue(words[index + 1]);
+        replace = replaceOption(spec, optionWord, next ?? undefined) ?? replace;
+      }
       if (isShellOption(wrapper, shellOptions, optionWord)) shell = true;
       const option = readOption(wrapper, textOptions, words, index);
       if (option.unreadable) return { unreadable: true };
       if (option.text !== undefined) {
-        const text = name === 'env' ? envSplitText(option.text) : option.text;
+        if (xargs) return { unreadable: true };
         const rest = words.slice(option.next).map(readValue);
         if (rest.includes(null)) return { unreadable: true };
-        return { script: [text, ...rest].join(' ') };
+        if (name === 'env') {
+          const split = envSplitText(option.text);
+          const parsed = tokenizeBash(split);
+          const firstToken = parsed.errors.length === 0 ? parsed.tokens.find((token) => token.type === 'word') : undefined;
+          const first = firstToken ? wordValue(firstToken, split) : '';
+          const prefix = first.startsWith('-') || first === 'time' ? 'env' : null;
+          return { script: [prefix, split, ...rest.map(shellWord)].filter((part) => part !== null).join(' ') };
+        }
+        return { script: [option.text, ...rest.map(shellWord)].join(' ') };
       }
       index = option.next;
     }
     if (shell) {
+      if (xargs) return { unreadable: true };
       const scriptWords = words.slice(index).map(readValue);
       if (scriptWords.includes(null)) return { unreadable: true };
       return { script: scriptWords.join(' ') };
     }
     index += wrapper.skip ?? 0;
   }
-  return { words: words.slice(index) };
+  if (xargs && wrapped && index >= words.length) return { unreadable: true };
+  return { words: words.slice(index), xargs, replace };
 }
 
 const isRecursiveRemoval = (arg) => longOption(['--recursive'], arg) !== undefined || (/^-[^-]/.test(arg) && /[rR]/.test(arg));
@@ -271,18 +291,24 @@ function gitLabel(args) {
 }
 
 // The SQL text with comments replaced by a space and the contents of quoted strings and identifiers emptied, so a keyword in a
-// comment or a literal is not read as statement syntax. Handles -- and # line comments, /* */ block comments (nested for
-// PostgreSQL, non-nested for SQLite and MySQL), '...' strings (a doubled '' is a quote), and "..." / `...` / [...] quoted identifiers.
-function sqlCode(text, nestedComments) {
+// comment or a literal is not read as statement syntax. Handles -- and # line comments, /* */ block comments, '...' strings
+// (a doubled '' is a quote, and client escape-string/backslash rules when given), and "..." / `...` / [...] quoted identifiers.
+function sqlCode(text, { nestedComments, singleBackslash, doubleBackslash, eStringBackslash }) {
   let code = '';
   let index = 0;
   while (index < text.length) {
     const char = text[index];
     const next = text[index + 1];
     if (char === "'" || char === '"' || char === '`') {
+      const escapeString = char === "'" && eStringBackslash && isEscapeStringPrefix(text, index);
+      const backslash = char === "'" ? (singleBackslash || escapeString) : (char === '"' && doubleBackslash);
       code += `${char}${char}`;
       index += 1;
       while (index < text.length) {
+        if (backslash && text[index] === '\\') {
+          index += 2;
+          continue;
+        }
         if (text[index] === char) {
           if (text[index + 1] === char) {
             index += 2;
@@ -331,17 +357,82 @@ function sqlCode(text, nestedComments) {
   return code;
 }
 
-// True when one SQL text (an argument, or a here-document body) holds a DROP, a TRUNCATE, or a DELETE FROM whose own statement has no
-// WHERE. The statements are the parts split at ';', so a WHERE of a later statement does not make an earlier DELETE FROM safe.
-// Comments and quoted literals are ignored: SQLite runs `DELETE FROM users -- WHERE omitted` without a filter.
-function sqlDestructive(text, nestedComments) {
-  const code = sqlCode(text, nestedComments);
-  return SQL_DROP.test(code) || code.split(';').some((statement) => SQL_DELETE.test(statement) && !SQL_WHERE.test(statement));
+function isEscapeStringPrefix(text, quoteIndex) {
+  const letter = text[quoteIndex - 1];
+  if (letter !== 'E' && letter !== 'e') return false;
+  return quoteIndex < 2 || !/[A-Za-z0-9_$]/.test(text[quoteIndex - 2]);
+}
+
+const SQL_DELETE_ALL = /\bDELETE\s+(?:(?:LOW_PRIORITY|QUICK|IGNORE)\s+)*FROM\b/gi;
+
+function parenDepthAt(code, upTo) {
+  let depth = 0;
+  for (let index = 0; index < upTo; index += 1) {
+    if (code[index] === '(') depth += 1;
+    else if (code[index] === ')') depth = Math.max(0, depth - 1);
+  }
+  return depth;
+}
+
+// Whether a DELETE has a WHERE in its own query block, not one inside a CTE, a subquery, or a RETURNING expression.
+function deleteOwnWhere(code, fromIndex, baseDepth) {
+  let depth = baseDepth;
+  for (let index = fromIndex; index < code.length; index += 1) {
+    const char = code[index];
+    if (char === '(') {
+      depth += 1;
+      continue;
+    }
+    if (char === ')') {
+      depth -= 1;
+      if (depth < baseDepth) return false;
+      continue;
+    }
+    if (depth !== baseDepth || !/[A-Za-z_]/.test(char)) continue;
+    if (index > 0 && /[A-Za-z0-9_$]/.test(code[index - 1])) continue;
+    let end = index + 1;
+    while (end < code.length && /[A-Za-z0-9_$]/.test(code[end])) end += 1;
+    const word = code.slice(index, end).toUpperCase();
+    if (word === 'WHERE') return true;
+    if (word === 'RETURNING') return false;
+    index = end - 1;
+  }
+  return false;
+}
+
+function deleteWithoutWhere(statement) {
+  for (const match of statement.matchAll(SQL_DELETE_ALL)) {
+    const baseDepth = parenDepthAt(statement, match.index);
+    if (!deleteOwnWhere(statement, match.index + match[0].length, baseDepth)) return true;
+  }
+  return false;
+}
+
+function sqlVariants(text, dialect) {
+  if (dialect === 'psql') {
+    const standard = sqlCode(text, { nestedComments: true, singleBackslash: false, doubleBackslash: false, eStringBackslash: true });
+    const escape = sqlCode(text, { nestedComments: true, singleBackslash: true, doubleBackslash: false, eStringBackslash: true });
+    return standard === escape ? [standard] : [standard, escape];
+  }
+  if (dialect === 'mysql' || dialect === 'mariadb') {
+    const escape = sqlCode(text, { nestedComments: false, singleBackslash: true, doubleBackslash: true, eStringBackslash: false });
+    const noEscape = sqlCode(text, { nestedComments: false, singleBackslash: false, doubleBackslash: false, eStringBackslash: false });
+    return escape === noEscape ? [escape] : [escape, noEscape];
+  }
+  return [sqlCode(text, { nestedComments: false, singleBackslash: false, doubleBackslash: false, eStringBackslash: false })];
+}
+
+// True when one SQL text (an argument, or a here-document body) holds a DROP, a TRUNCATE, or a DELETE FROM whose own query block has no
+// WHERE. The statements are the parts split at ';', so a WHERE of a later statement does not make an earlier DELETE FROM safe. Client
+// string-escape interpretations are both checked so an escape that hides a keyword in one mode does not hide it in the other.
+function sqlDestructive(text, dialect) {
+  return sqlVariants(text, dialect).some((code) =>
+    SQL_DROP.test(code) || code.split(';').some((statement) => deleteWithoutWhere(statement)));
 }
 
 // The label of the first simple command of `words` that the careful mode asks before, or null. `heredocs`: the bodies of the here-documents.
 function classify(words, heredocs) {
-  const { words: rest, script, unreadable } = unwrap(words);
+  const { words: rest, script, unreadable, xargs = false, replace } = unwrap(words);
   if (unreadable) return UNREADABLE_LABEL;
   if (script !== undefined) return carefulLabel(script);
   if (rest.length === 0) return null;
@@ -351,29 +442,37 @@ function classify(words, heredocs) {
   const args = argWords.map((word) => word.value);
   if (name === 'rm') {
     if (args.some((arg) => arg !== null && isRecursiveRemoval(arg))) return 'rm -r (recursive delete)';
+    if (xargs) return UNREADABLE_LABEL;
     return args.includes(null) ? UNREADABLE_LABEL : null;
   }
-  if (name === 'git') return gitLabel(args);
+  if (name === 'git') {
+    const label = gitLabel(args);
+    if (label) return label;
+    return xargs ? UNREADABLE_LABEL : null;
+  }
   if (SQL_CLIENTS.has(name)) {
     // An ANSI-C SQL text that does not decode (a \n or a \t) is unreadable, as it is for rm and git: its text is not the one the client gets.
     if (argWords.some((word) => word.value === null)) return UNREADABLE_LABEL;
-    const nestedComments = name === 'psql';
-    return [...argWords.map(readValue), ...heredocs].some((text) => sqlDestructive(text, nestedComments))
-      ? 'SQL DROP, TRUNCATE or DELETE without WHERE'
-      : null;
+    if ([...argWords.map(readValue), ...heredocs].some((text) => sqlDestructive(text, name))) {
+      return 'SQL DROP, TRUNCATE or DELETE without WHERE';
+    }
+    return xargs ? UNREADABLE_LABEL : null;
   }
   if (SHELL_NAMES.has(name)) {
     const shellTokens = [name, ...args.map((arg) => (arg === null ? UNDECODED : arg))];
     const spec = SHELL_OPTIONS.get(name) ?? POSIX_SHELL_OPTIONS;
-    const command = { index: 0, executable: name, xargs: false };
+    const command = { index: 0, executable: name, xargs, replace };
+    let scripted = false;
     for (const nextValue of spec.readings) {
       const reading = readShellOptions(command, shellTokens, spec, nextValue);
+      scripted ||= reading.scripted;
       for (const text of reading.texts) {
         if (text.includes(UNDECODED) || text.includes(INPUT_TEXT)) return UNREADABLE_LABEL;
         const label = carefulLabel(text);
         if (label) return label;
       }
     }
+    if (xargs && !scripted) return UNREADABLE_LABEL;
     return null;
   }
   return null;

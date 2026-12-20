@@ -40,11 +40,14 @@ import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './
 import {
   envSplitText,
   INPUT_TEXT,
+  isReplaced,
   POSITIONAL,
   POSIX_SHELL_OPTIONS,
   readShellOptions,
+  replaceOption,
   SHELL_NAMES,
   SHELL_OPTIONS,
+  shellWord,
   UNDECODED,
 } from './lib/shell-options.mjs';
 import { GIT_WRAPPERS, longOption, wrapperTakesValue } from './lib/shell-wrappers.mjs';
@@ -379,7 +382,6 @@ function wrapperOption(spec, a) {
 }
 
 const isAssignment = (word) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(word);
-const shellWord = (word) => `'${word.replace(/'/g, "'\\''")}'`;
 const joinTexts = (first, second) => (first === undefined ? second : `${first}\n${second}`);
 // The shell text a text option runs: its value. For env -S the words after the option are the words env runs after the text, so they are
 // quoted and added to it, each one kept as one word.
@@ -388,23 +390,6 @@ function wrapperText(name, tokens, i, option) {
   if (name !== 'env') return value;
   const rest = tokens.slice(option.attached === null ? i + 2 : i + 1).map(shellWord);
   return ['env', envSplitText(value), ...rest].join(' ');
-}
-
-// The replace string of xargs for the option word a: -I STR (the rest of the word, or the next word: next), -i[STR] and --replace[=STR] (STR is {} when
-// none is given). An unambiguous prefix of --replace (--rep=@) is that option too, as getopt_long reads it. Undefined when a is not one of them.
-function replaceOption(spec, a, next) {
-  if (a.startsWith('--')) {
-    const eq = a.indexOf('=');
-    const name = eq === -1 ? a : a.slice(0, eq);
-    if (name.length < 3 || !'--replace'.startsWith(name)) return undefined;
-    return eq === -1 ? '{}' : a.slice(eq + 1);
-  }
-  for (let k = 1; k < a.length; k += 1) {
-    if (a[k] === 'I') return k < a.length - 1 ? a.slice(k + 1) : (next ?? '');
-    if (a[k] === 'i') return k < a.length - 1 ? a.slice(k + 1) : '{}';
-    if (spec.val.includes(`-${a[k]}`)) return undefined; // the letter takes a value: the rest of the word is that value
-  }
-  return undefined;
 }
 
 // True for an option word that makes the words after the options a shell text (sudo -s, -i, --login, --shell): sudo joins them for the shell.
@@ -417,9 +402,6 @@ function shellOption(spec, a) {
   }
   return false;
 }
-
-// A word that holds the replace string of xargs (the default {} too) is the input, not the command: what runs is not known.
-const isReplaced = (word, replace) => word.includes('{') || (replace !== undefined && word.includes(replace));
 
 // The wrapper at tokens[at] is skipped with its options and the operands before its command. The result: { index } of the word its command
 // starts at; { text } for the shell text it runs (a text option, the words of watch); { lookup } for command -v and -V, which run nothing;
