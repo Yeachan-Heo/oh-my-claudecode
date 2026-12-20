@@ -66,6 +66,16 @@ import {
   type InboundMessage,
 } from "./inbound-router.js";
 import { pollXMentions } from "./x-poll.js";
+import { larkRouteName, captureItem, markProcessing, reactProcessing } from "./lark-inbox.js";
+import { larkProviderEnabled } from "./lark-profiles.js";
+import {
+  BoundedWorkQueue,
+  feishuMessageFromEvent,
+  startLarkEventConsumer,
+  type LarkConsumerHandle,
+} from "./lark-consume.js";
+import { handleCardAction, patchResultCard, type ApprovalDecision } from "./lark-cards.js";
+import { getOmcRoot } from "../lib/worktree-paths.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 
 import type { ReplyConfig, XReplyConfig } from "./types.js";
@@ -79,6 +89,7 @@ import {
 } from "../platform/index.js";
 import {
   FeishuApiError,
+  readMessage as readFeishuMessage,
   getTenantToken,
   invalidateTenantToken,
   listMessages,
@@ -596,6 +607,7 @@ const ROUTE_PLATFORM_LABEL: Record<InboundMessage["platform"], string> = {
   telegram: "telegram",
   "discord-bot": "discord",
   "slack-bot": "slack",
+  feishu: "feishu",
 };
 
 /**
@@ -622,6 +634,9 @@ export async function deliverRoutedMessages(
       });
       if (success) {
         state.messagesInjected++;
+        if (route.platform === "feishu" && route.appId !== undefined) {
+          await markLarkProcessing(config, route.appId, route.chat, batch.messages);
+        }
         setImmediate(() => nameSessionPane(paneId, batch.text));
       } else {
         state.errors++;
@@ -1563,6 +1578,9 @@ export async function pollFeishu(
     return;
   }
 
+  // The realtime consumer delivers the events instead of polling
+  if (larkRealtime !== null) return;
+
   const target: FeishuTarget = {
     appId: feishuAppId,
     appSecret: feishuAppSecret,
@@ -1651,6 +1669,85 @@ async function fetchFeishuMessages(
   }
 }
 
+/** The realtime consumer of the assistant app, while it runs pollFeishu does not poll */
+let larkRealtime: LarkConsumerHandle | null = null;
+
+/** Handlers of realtime Lark events that run at the same time, and the events that may wait */
+const LARK_CONSUME_CONCURRENCY = 4;
+const LARK_CONSUME_CAPACITY = 64;
+
+/**
+ * Start `lark-cli event consume im.message.receive_v1` for the assistant app instead of polling it. It needs
+ * OMC_FEISHU_PROVIDER=1, OMC_FEISHU_CONSUME=1 and the Feishu chat; OMC_LARK_CLI names the binary (default lark-cli).
+ * Each event goes to the same handler as a polled message, so the route and the inbox treat both alike.
+ */
+function startLarkRealtime(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter): void {
+  if (larkRealtime !== null || !larkProviderEnabled(process.env) || process.env.OMC_FEISHU_CONSUME !== "1") return;
+  if (!config.feishuAppId || !config.feishuAppSecret || !config.feishuChatId) return;
+  const target: FeishuTarget = {
+    appId: config.feishuAppId,
+    appSecret: config.feishuAppSecret,
+    chatId: config.feishuChatId,
+    domain: config.feishuDomain ?? "feishu",
+  };
+  const queue = new BoundedWorkQueue<FeishuMessage>({
+    concurrency: LARK_CONSUME_CONCURRENCY,
+    capacity: LARK_CONSUME_CAPACITY,
+    run: (msg) => handleFeishuMessage(msg, config, target, state, rateLimiter),
+    onError: (error) => {
+      state.errors++;
+      log(`WARN: Lark event failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+    },
+  });
+  const consumer = startLarkEventConsumer({
+    command: process.env.OMC_LARK_CLI?.trim() || "lark-cli",
+    args: ["event", "consume", "im.message.receive_v1"],
+    onEvent: (event) => {
+      const msg = feishuMessageFromEvent(event);
+      if (!msg || msg.chat_id !== target.chatId) return;
+      if (!queue.push(msg)) log(`WARN: Lark event queue full; dropped ${queue.dropped} event(s) so far`);
+    },
+    onError: (error) => log(`WARN: lark-cli consumer: ${redactTokens(error instanceof Error ? error.message : String(error))}`),
+  });
+  larkRealtime = consumer;
+  void consumer.closed.then((code) => {
+    larkRealtime = null;
+    log(`lark-cli consumer exited with code ${code}`);
+  });
+
+  // Approval cards: a click is a card.action.trigger event of its own consumer
+  startLarkEventConsumer({
+    command: process.env.OMC_LARK_CLI?.trim() || "lark-cli",
+    args: ["event", "consume", "card.action.trigger"],
+    onEvent: (event) => {
+      const outcome = handleCardAction(event, {
+        stateDir: getOmcRoot(),
+        appId: target.appId,
+        nowMs: Date.now(),
+        decide: (ref, decision) => {
+          handleApprovalReply(ref, decision === "approved" ? "approve" : "deny", "feishu-card");
+        },
+      });
+      if (outcome.status === "decided") {
+        log(`Approval ${outcome.decision} from a Lark card`);
+        void finishLarkCard(target, outcome.messageId, outcome.decision);
+      }
+    },
+    onError: (error) => log(`WARN: lark-cli card consumer: ${redactTokens(error instanceof Error ? error.message : String(error))}`),
+  });
+}
+
+/** Replaces the decided approval card by its result card; the readback is logged, not retried. */
+async function finishLarkCard(target: FeishuTarget, messageId: string, decision: ApprovalDecision): Promise<void> {
+  try {
+    const token = await getTenantToken({ fetch, appId: target.appId, appSecret: target.appSecret, domain: target.domain, now: Date.now() });
+    const verified = await patchResultCard({ domain: target.domain, token, messageId, decision });
+    if (!verified) log("WARN: Lark result card did not read back");
+  } catch (error) {
+    log(`WARN: Lark result card failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+  }
+}
+
 /** Confirmation text sent to the Feishu chat after a reply was injected */
 const FEISHU_INJECTED_CONFIRMATION = "Injected into Claude Code session.";
 
@@ -1668,6 +1765,77 @@ function parseFeishuText(content: string | undefined): string | null {
   return text.replace(/@_user_\d+/g, "").trim();
 }
 
+/**
+ * Hand a Lark message to the chat route of its app and chat. A reply to a message the bot sent counts as a mention only
+ * after the parent is read and its sender is the app itself. Replies to registered notifications are not routed.
+ */
+async function routeFeishuMessage(
+  msg: FeishuMessage,
+  config: ReplyListenerDaemonConfig,
+  target: FeishuTarget,
+): Promise<boolean> {
+  if (process.env.OMC_REPLY_ROUTES !== "1" || msg.msg_type !== "text") return false;
+  if (msg.parent_id && lookupByMessageId("feishu", msg.parent_id)) return false;
+  const text = parseFeishuText(msg.body?.content);
+  const senderId = msg.sender?.id;
+  if (!text || !senderId) return false;
+
+  const message: InboundMessage = {
+    platform: "feishu",
+    appId: target.appId,
+    chat: msg.chat_id,
+    senderId,
+    sender: senderId,
+    messageId: msg.message_id,
+    text,
+    mentionsBot: Array.isArray(msg.mentions) && msg.mentions.length > 0,
+  };
+  const candidates = (config.routes ?? []).filter((route) => route.platform === "feishu");
+  if (!msg.parent_id || !resolveRoute(message, candidates, (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId)) {
+    return routeLark(message, msg, config);
+  }
+  const token = await getTenantToken({ fetch, appId: target.appId, appSecret: target.appSecret, domain: target.domain, now: Date.now() });
+  const parent = await readFeishuMessage({ domain: target.domain, messageId: msg.parent_id, token });
+  return routeLark({ ...message, replyToBot: parent?.senderId === target.appId }, msg, config);
+}
+
+/**
+ * Queue a Lark message for its route. With OMC_FEISHU_PROVIDER=1 the event is written to the owner inbox first; a failed
+ * write throws, so the message is not injected without its inbox record.
+ */
+function routeLark(message: InboundMessage, msg: FeishuMessage, config: ReplyListenerDaemonConfig): boolean {
+  if (!resolveRoute(message, config.routes ?? [], (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId)) return false;
+  if (larkProviderEnabled(process.env) && message.appId !== undefined) {
+    captureItem(getOmcRoot(), {
+      kind: "message",
+      messageId: msg.message_id,
+      route: larkRouteName(message.appId, message.chat),
+      chatId: message.chat,
+      senderId: message.senderId,
+      text: message.text,
+      createTimeMs: Number(msg.create_time),
+    });
+  }
+  return routeInbound(message, config);
+}
+
+/** Marks the messages of a Lark batch that was injected as processing, with a reaction. Failures are logged only. */
+async function markLarkProcessing(config: ReplyListenerDaemonConfig, appId: string, chat: string, messages: InboundMessage[]): Promise<void> {
+  if (!larkProviderEnabled(process.env) || !config.feishuAppId || !config.feishuAppSecret) return;
+  const domain = config.feishuDomain ?? "feishu";
+  try {
+    const token = await getTenantToken({ fetch, appId: config.feishuAppId, appSecret: config.feishuAppSecret, domain, now: Date.now() });
+    for (const message of messages) {
+      markProcessing(getOmcRoot(), larkRouteName(appId, chat), message.messageId);
+      await reactProcessing({ domain, messageId: message.messageId, token }).catch((error) => {
+        log(`WARN: Lark reaction failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+      });
+    }
+  } catch (error) {
+    log(`WARN: Lark inbox update failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+  }
+}
+
 async function handleFeishuMessage(
   msg: FeishuMessage,
   config: ReplyListenerDaemonConfig,
@@ -1675,6 +1843,8 @@ async function handleFeishuMessage(
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
 ): Promise<void> {
+  if (await routeFeishuMessage(msg, config, target)) return;
+
   const senderId = msg.sender?.id;
   if (!senderId || !(config.authorizedFeishuOpenIds ?? []).includes(senderId)) {
     return;
@@ -1781,6 +1951,7 @@ async function pollLoop(): Promise<void> {
   state.pid = process.pid;
 
   const rateLimiter = new RateLimiter(config.rateLimitPerMinute);
+  startLarkRealtime(config, state, rateLimiter);
   let lastPruneAt = Date.now();
 
   // Start Slack Socket Mode listener if configured
@@ -1965,8 +2136,8 @@ async function pollLoop(): Promise<void> {
       // Poll platforms sequentially (shared state, avoid race conditions)
       await pollDiscord(config, state, rateLimiter);
       await pollTelegram(config, state, rateLimiter);
-      await pollFeishu(config, state, rateLimiter);
       await deliverRoutedMessages(config, state, rateLimiter);
+      await pollFeishu(config, state, rateLimiter);
 
       // Periodic prune (every hour)
       if (Date.now() - lastPruneAt > PRUNE_INTERVAL_MS) {

@@ -5,8 +5,10 @@
 
 import type { ReplyRoute } from "./types.js";
 
-const ROUTE_PLATFORMS: readonly ReplyRoute["platform"][] = ["telegram", "discord-bot", "slack-bot"];
+const ROUTE_PLATFORMS: readonly ReplyRoute["platform"][] = ["telegram", "discord-bot", "slack-bot", "feishu"];
 const DEFAULT_HISTORY_LIMIT = 50;
+/** Lark groups keep fewer waiting messages: the injected context is short by design. */
+const DEFAULT_FEISHU_HISTORY_LIMIT = 8;
 const DEFAULT_MAX_INJECT_CHARS = 4000;
 
 /** One chat message as the listener sees it, after the platform specific parsing. */
@@ -21,6 +23,10 @@ export interface InboundMessage {
   text: string;
   /** The message replies to a message the bot sent; in a conversation this counts as a mention */
   replyToBot?: boolean;
+  /** Feishu/Lark: the app that received the message; a route with an appId only takes messages of that app */
+  appId?: string;
+  /** The message mentions the bot (a Feishu mention list is not empty) */
+  mentionsBot?: boolean;
 }
 
 /** A message matched to the route that covers it. */
@@ -84,6 +90,9 @@ function parseRoute(entry: unknown, index: number): ReplyRoute {
     throw new Error(`${field}: scope "thread" needs a thread`);
   }
 
+  // A Lark route names its app: the same chat is read through one app only.
+  const appId = platform === "feishu" ? idString(entry.appId, `${field}.appId`) : undefined;
+
   // Every route needs a sender check: an empty allowFrom would open the chat to anyone who can write to it.
   const allowFrom = idList(entry.allowFrom, `${field}.allowFrom`);
   if (allowFrom.length === 0) throw new Error(`${platform} route needs allowFrom (${field})`);
@@ -105,8 +114,10 @@ function parseRoute(entry: unknown, index: number): ReplyRoute {
     }
   });
 
+  const defaultHistoryLimit = platform === "feishu" ? DEFAULT_FEISHU_HISTORY_LIMIT : DEFAULT_HISTORY_LIMIT;
   return {
     platform,
+    ...(appId !== undefined ? { appId } : {}),
     chat: idString(entry.chat, `${field}.chat`),
     thread,
     target,
@@ -114,7 +125,7 @@ function parseRoute(entry: unknown, index: number): ReplyRoute {
     allowFrom,
     activation,
     mentionPatterns: mentionPatterns as string[],
-    historyLimit: positiveInt(entry.historyLimit, DEFAULT_HISTORY_LIMIT, `${field}.historyLimit`),
+    historyLimit: positiveInt(entry.historyLimit, defaultHistoryLimit, `${field}.historyLimit`),
     maxInjectChars: positiveInt(entry.maxInjectChars, DEFAULT_MAX_INJECT_CHARS, `${field}.maxInjectChars`),
   };
 }
@@ -126,7 +137,17 @@ function parseRoute(entry: unknown, index: number): ReplyRoute {
 export function parseReplyRoutes(raw: unknown): ReplyRoute[] {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) throw new Error("notifications.reply.routes must be an array");
-  return raw.map((entry, index) => parseRoute(entry, index));
+  const routes = raw.map((entry, index) => parseRoute(entry, index));
+  const bindings = new Set<string>();
+  for (const route of routes) {
+    if (route.platform !== "feishu") continue;
+    const binding = `${route.appId}|${route.chat}`;
+    if (bindings.has(binding)) {
+      throw new Error("notifications.reply.routes: two routes for one Lark app and chat; keep one");
+    }
+    bindings.add(binding);
+  }
+  return routes;
 }
 
 /** Key of the conversation a message belongs to, for the scope of its route. */
@@ -149,6 +170,7 @@ export function resolveRoute(
 ): RouteMatch | null {
   for (const route of routes) {
     if (route.platform !== message.platform || route.chat !== message.chat) continue;
+    if (route.appId !== undefined && route.appId !== message.appId) continue;
     if (route.thread !== undefined && route.thread !== message.thread) continue;
     if (!route.allowFrom.includes(message.senderId)) continue;
 
@@ -258,7 +280,11 @@ export class InboundBatcher {
 const COMMAND_ACTIVATION = /^\/activation (mention|always)$/;
 
 function isMention(message: InboundMessage, route: ReplyRoute): boolean {
-  return message.replyToBot === true || route.mentionPatterns.some((pattern) => new RegExp(pattern).test(message.text));
+  return (
+    message.replyToBot === true ||
+    message.mentionsBot === true ||
+    route.mentionPatterns.some((pattern) => new RegExp(pattern).test(message.text))
+  );
 }
 
 /**

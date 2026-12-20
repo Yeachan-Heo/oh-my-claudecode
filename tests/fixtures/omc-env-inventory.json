@@ -282,7 +282,23 @@
       "class": "internal"
     },
     {
+      "name": "OMC_FEISHU_CONSUME",
+      "class": "internal"
+    },
+    {
       "name": "OMC_FEISHU_DOMAIN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_PROVIDER",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_STEWARD_APP_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_STEWARD_APP_SECRET",
       "class": "internal"
     },
     {
@@ -479,6 +495,10 @@
     },
     {
       "name": "OMC_JOB_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_LARK_CLI",
       "class": "internal"
     },
     {

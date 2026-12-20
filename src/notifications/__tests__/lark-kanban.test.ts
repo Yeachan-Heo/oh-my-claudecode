@@ -1,0 +1,99 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { mkdtempSync, rmSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+import { syncKanban, type KanbanTask } from "../lark-kanban.js";
+
+const TOKEN = "t-test";
+const APP_TOKEN = "bascnApp1";
+const TABLE = "tblKanban1";
+
+interface Write {
+  method: string;
+  url: string;
+  fields: Record<string, string>;
+}
+
+function jsonResponse(body: unknown): Response {
+  return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+}
+
+/** Fake Base API: every create returns a new record id. */
+function installBase(): Write[] {
+  const writes: Write[] = [];
+  let next = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (method === "POST" || method === "PUT") {
+        writes.push({ method, url, fields: (JSON.parse(String(init?.body)) as { fields: Record<string, string> }).fields });
+      }
+      if (method === "POST") {
+        next++;
+        return jsonResponse({ code: 0, msg: "ok", data: { record: { record_id: `rec-${next}` } } });
+      }
+      return jsonResponse({ code: 0, msg: "ok", data: {} });
+    }),
+  );
+  return writes;
+}
+
+const TASKS: KanbanTask[] = [
+  { id: "1", subject: "Write parser", status: "pending", owner: "worker-1" },
+  { id: "2", subject: "Review parser", status: "in_progress" },
+  { id: "3", subject: "Ship parser", status: "completed", owner: "worker-2" },
+];
+
+describe("Lark Base kanban sync", () => {
+  let stateDir: string;
+
+  beforeEach(() => {
+    stateDir = mkdtempSync(join(tmpdir(), "omc-lark-kanban-"));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    rmSync(stateDir, { recursive: true, force: true });
+  });
+
+  function sync(tasks: KanbanTask[]) {
+    return syncKanban({ stateDir, domain: "lark", token: TOKEN, appToken: APP_TOKEN, tableId: TABLE, tasks });
+  }
+
+  it("writes three tasks as three rows and writes nothing when nothing changed", async () => {
+    const writes = installBase();
+
+    expect(await sync(TASKS)).toEqual({ created: 3, updated: 0, unchanged: 0 });
+    expect(writes.filter((write) => write.method === "POST")).toHaveLength(3);
+    expect(writes[0].fields).toEqual({ title: "Write parser", status: "pending", owner: "worker-1" });
+
+    writes.length = 0;
+    expect(await sync(TASKS)).toEqual({ created: 0, updated: 0, unchanged: 3 });
+    expect(writes).toHaveLength(0);
+  });
+
+  it("updates only the record of a changed task", async () => {
+    const writes = installBase();
+    await sync(TASKS);
+    writes.length = 0;
+
+    const changed = [TASKS[0], { ...TASKS[1], status: "completed" }, TASKS[2]];
+    expect(await sync(changed)).toEqual({ created: 0, updated: 1, unchanged: 2 });
+    expect(writes).toEqual([
+      {
+        method: "PUT",
+        url: expect.stringMatching(new RegExp(`/records/rec-2$`)),
+        fields: { title: "Review parser", status: "completed", owner: "" },
+      },
+    ]);
+  });
+
+  it("sends only the public fields: no description and no result", async () => {
+    const writes = installBase();
+    await sync([{ id: "9", subject: "Public", status: "pending" }]);
+
+    expect(Object.keys(writes[0].fields).sort()).toEqual(["owner", "status", "title"]);
+  });
+});
