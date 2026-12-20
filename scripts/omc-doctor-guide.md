@@ -181,6 +181,12 @@ const stripCode = (text) => {
     }
     return source != line || line.length - line.trimStart().length >= fence.column;
   };
+  const fenceListBreak = (line, fence) => {
+    if (fence.listColumn < 0) return false;
+    const body = line.replace(/^(?: {0,3}>[ \t]?)+/, '');
+    const marker = body.match(/^( {0,3})(?:[*+-]|\d{1,9}[.)])[ \t]/);
+    return Boolean(marker) && marker[1].length < fence.listColumn;
+  };
   let inParagraph = false;
   let inIndented = false;
   let defLines = 0;
@@ -259,10 +265,11 @@ const stripCode = (text) => {
       continue;
     }
     if (fence) {
-      const close = inFenceContainer(line, fence) ? fenceCloser(line, fence) : null;
+      const inContainer = !fence.container || (!fenceListBreak(line, fence) && inFenceContainer(line, fence));
+      const close = inContainer ? fenceCloser(line, fence) : null;
       if (close && close[1][0] === fence.marker[0] && close[1].length >= fence.marker.length) { fence = null; continue; }
       // A line that leaves the fence's container ends the container and the fence; the line itself is read again below.
-      if (!fence.container || inFenceContainer(line, fence)) continue;
+      if (inContainer) continue;
       fence = null;
     }
     if (defLines) {
@@ -281,12 +288,58 @@ const stripCode = (text) => {
     if (!comment && open && (open[1][0] != '`' || !fenceLine.slice(open[0].length).includes('`'))) {
       inParagraph = false;
       code = 0;
-      fence = { marker: open[1], container: fenceLine != line, quoteDepth: (line.slice(0, line.length - fenceLine.length).match(/>/g) || []).length, column: line.length - fenceLine.length + fenceLine.indexOf(open[1]) };
+      const prefix = line.slice(0, line.length - fenceLine.length);
+      const bodyLine = line.replace(/^(?: {0,3}>[ \t]?)+/, '');
+      const listMarker = bodyLine.match(/^( {0,3})(?:[*+-]|\d{1,9}[.)])[ \t]/);
+      const column = line.length - fenceLine.length + fenceLine.indexOf(open[1]);
+      fence = { marker: open[1], container: fenceLine != line, quoteDepth: (prefix.match(/>/g) || []).length, column, listColumn: listMarker ? column - (line.length - bodyLine.length) : -1 };
       breakBlock();
       continue;
     }
     const rawBlank = /^[ \t]*$/.test(line);
     const rawIndented = /^(?: {4}| {0,3}\t)/.test(line);
+    // HTML blocks of types 1-6 interrupt a paragraph, so they are read before an open inline-code span suppresses blocks.
+    const raw = !comment && line.match(/^ {0,3}<(pre|script|style|textarea)(?=[\s>])/i);
+    if (raw) {
+      inParagraph = false;
+      code = 0;
+      rawTag = raw[1].toLowerCase();
+      if (new RegExp(`</${rawTag}\\s*>`, 'i').test(line.slice(raw[0].length))) rawTag = null;
+      breakBlock();
+      continue;
+    }
+    const pi = !comment && line.match(/^ {0,3}<\?/);
+    if (pi) {
+      inParagraph = false;
+      code = 0;
+      breakBlock();
+      const end = line.indexOf('?>', pi[0].length);
+      if (end < 0) { rawUntil = /\?>/; continue; }
+      line = line.slice(end + 2);
+      if (!line) continue;
+    }
+    const cdata = !comment && line.match(/^ {0,3}<!\[CDATA\[/);
+    if (cdata) {
+      inParagraph = false;
+      code = 0;
+      breakBlock();
+      const end = line.indexOf(']]>', cdata[0].length);
+      if (end < 0) { rawUntil = /\]\]>/; continue; }
+      line = line.slice(end + 3);
+      if (!line) continue;
+    }
+    const decl = !comment && line.match(/^ {0,3}<![A-Z]/);
+    if (decl) {
+      inParagraph = false;
+      code = 0;
+      breakBlock();
+      const end = line.indexOf('>', decl[0].length);
+      if (end < 0) { rawUntil = />/; continue; }
+      line = line.slice(end + 1);
+      if (!line) continue;
+    }
+    const blockTag = !comment && /^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?=[\s>]|\/?$)/i.test(line);
+    if (blockTag) { inParagraph = false; code = 0; rawBlock = true; breakBlock(); continue; }
     if (!comment && !code) {
       if (inIndented) {
         if (rawBlank || rawIndented) continue;
@@ -299,42 +352,6 @@ const stripCode = (text) => {
       }
       if (!inParagraph && defOpenRe.test(line)) { breakBlock(); defLines = 2; continue; }
       if (!inParagraph && defRe.test(line)) { breakBlock(); continue; }
-      const raw = line.match(/^ {0,3}<(pre|script|style|textarea)(?=[\s>])/i);
-      if (raw) {
-        inParagraph = false;
-        rawTag = raw[1].toLowerCase();
-        if (new RegExp(`</${rawTag}\\s*>`, 'i').test(line.slice(raw[0].length))) rawTag = null;
-        breakBlock();
-        continue;
-      }
-      const pi = !inParagraph && line.match(/^ {0,3}<\?/);
-      if (pi) {
-        inParagraph = false;
-        breakBlock();
-        const end = line.indexOf('?>', pi[0].length);
-        if (end < 0) { rawUntil = /\?>/; continue; }
-        line = line.slice(end + 2);
-        if (!line) continue;
-      }
-      const cdata = !inParagraph && line.match(/^ {0,3}<!\[CDATA\[/);
-      if (cdata) {
-        inParagraph = false;
-        breakBlock();
-        const end = line.indexOf(']]>', cdata[0].length);
-        if (end < 0) { rawUntil = /\]\]>/; continue; }
-        line = line.slice(end + 3);
-        if (!line) continue;
-      }
-      const decl = !inParagraph && line.match(/^ {0,3}<![A-Z]/);
-      if (decl) {
-        inParagraph = false;
-        breakBlock();
-        const end = line.indexOf('>', decl[0].length);
-        if (end < 0) { rawUntil = />/; continue; }
-        line = line.slice(end + 1);
-        if (!line) continue;
-      }
-      if (/^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?=[\s>]|\/?$)/i.test(line)) { inParagraph = false; rawBlock = true; breakBlock(); continue; }
       if (!inParagraph && (/^ {0,3}<(?!script|pre|style|textarea)[a-z][\w-]*(?: +[a-zA-Z:_][\w.:-]*(?: *= *"[^"\n]*"| *= *'[^'\n]*'| *= *[^\s"'=<>`]+)?)*? *\/?>[ \t]*$/i.test(line) || /^ {0,3}<\/(?!script|pre|style|textarea)[a-z][\w-]*\s*>[ \t]*$/i.test(line))) { inParagraph = false; rawBlock = true; breakBlock(); continue; }
     }
     const stripped = withoutComments(line);
