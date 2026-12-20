@@ -30,6 +30,16 @@ describe('maskHighConfidenceSecrets: shapes it masks', () => {
     expect(maskHighConfidenceSecrets('clone https://deploy:hunter2zz@example.com/repo.git')).toBe('clone https://deploy:***@example.com/repo.git');
   });
 
+  it('masks the password of a URL whose user name is empty', () => {
+    expect(maskHighConfidenceSecrets('redis://:hunter2zz@127.0.0.1:6379/0')).toBe('redis://:***@127.0.0.1:6379/0');
+  });
+
+  it('masks a token prefix that follows an underscore', () => {
+    expect(maskHighConfidenceSecrets('env_sk-abcdefghijklmnopqrstuvwx')).toBe('env_sk-***');
+    expect(maskHighConfidenceSecrets(`x_${GITHUB_TOKEN}`)).toBe('x_ghp_***');
+    expect(maskHighConfidenceSecrets('_AKIAIOSFODNN7EXAMPLE')).toBe('_AKIA***');
+  });
+
   it('masks Authorization and Cookie header values and bearer tokens', () => {
     expect(maskHighConfidenceSecrets('Authorization: Bearer abcdefghijklmnop')).toBe('Authorization: Bearer ***');
     expect(maskHighConfidenceSecrets('Cookie: session=abc123; other=1')).toBe('Cookie: ***');

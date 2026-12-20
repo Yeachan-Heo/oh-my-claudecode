@@ -473,6 +473,7 @@ describe.each([
       ["sekret='https://alice:prefix&hunter2zz@example.test/path'", "sekret='***'"],
       ['klucz=https://alice:prefix&hunter2zz@example.test/path x', 'klucz=*** x'],
       ['curl https://alice:prefix&hunter2zz@example.test/path', 'curl https://alice:***@example.test/path'],
+      ['redis://:hunter2zz@127.0.0.1:6379/0', 'redis://:***@127.0.0.1:6379/0'],
       ['contraseña: hunter2zz', 'contraseña: ***'],
       ['{"contrasen\\u0303a":"hunter2zz"}', '{"contrasen\\u0303a":"***"}'],
       ['token: Bearer abcdefghijklmnop1234', 'token: *** ***'],
