@@ -36,7 +36,8 @@
 // A program word that a glob, a brace or an expansion spells as a stop word or an environment word (k?ll, print?nv, {printenv,}, $CMD in the program position) is refused (programDenial).
 // A literal stop word is refused in any position, so a command holding one is refused whole. Generic refusals of globs, braces, expansions, pipes, xargs, find -exec, wrappers with an expansion
 // and nested shells were removed: a command that uses them passes unless it names a stop word or an environment word, and the forms that need unusual syntax are named residuals in docs/HOOKS.md.
-const { basename, dirname, isAbsolute, join, normalize, resolve } = require('node:path');
+const nodePath = require('node:path');
+const { basename, dirname, isAbsolute, join, normalize, resolve } = nodePath;
 const { homedir } = require('node:os');
 const { lstatSync, readdirSync, readlinkSync, realpathSync } = require('node:fs');
 const { GUARD_BLOCKED } = require('./lib/profile.cjs');
@@ -622,26 +623,29 @@ const WRITE_COMMANDS = new Set(['tee', 'cp', 'mv', 'rm', 'rmdir', 'mkdir', 'touc
 // mean a missing component; another error, or more than MAX_LINK_HOPS links, throws (the callers deny). The path is not normalized with join or resolve first:
 // that would collapse `..` before the link is followed.
 const MAX_LINK_HOPS = 40;
-function canonicalPath(path) {
-  const pending = (isAbsolute(path) ? path : `${process.cwd()}/${path}`).split('/').filter(Boolean);
-  let current = '/';
+// `deps` is for tests only: the path module (a Windows probe on another platform), lstat, readlink and the working directory.
+function canonicalPath(path, { pathApi = nodePath, lstat = lstatSync, readlink = readlinkSync, cwd = process.cwd() } = {}) {
+  const separators = pathApi.sep === '\\' ? /[\\/]+/ : /\/+/; // a backslash is an ordinary character of a name on POSIX
+  const absolute = pathApi.isAbsolute(path) ? path : `${cwd}/${path}`;
+  let current = pathApi.parse(absolute).root; // the platform root is kept: `/`, or `C:\` on Windows
+  const pending = absolute.slice(current.length).split(separators).filter(Boolean);
   let hops = 0;
   while (pending.length) {
     const part = pending.shift();
     if (part === '.') continue;
-    if (part === '..') { current = dirname(current); continue; }
-    const next = join(current, part);
+    if (part === '..') { current = pathApi.dirname(current); continue; }
+    const next = pathApi.join(current, part);
     let stat;
-    try { stat = lstatSync(next); } catch (error) {
+    try { stat = lstat(next); } catch (error) {
       if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
       current = next; // a missing component: kept as written
       continue;
     }
     if (!stat.isSymbolicLink()) { current = next; continue; }
     if (++hops > MAX_LINK_HOPS) throw new Error(`too many symbolic links in ${path}`);
-    const link = readlinkSync(next);
-    if (isAbsolute(link)) current = '/'; // a relative target is resolved from the directory of the link, which is `current`
-    pending.unshift(...link.split('/').filter(Boolean));
+    const link = readlink(next);
+    if (pathApi.isAbsolute(link)) current = pathApi.parse(link).root; // a relative target is resolved from the directory of the link, which is `current`
+    pending.unshift(...(pathApi.isAbsolute(link) ? link.slice(current.length) : link).split(separators).filter(Boolean));
   }
   return current;
 }
@@ -764,9 +768,13 @@ function fileReason(input, config = guardConfig(), env = process.env) {
     return null;
   }
   if (!root) return null; // a session without executor variables: no path restriction (credentials checked above); writes to the supervision and .git are blocked by the write rule in guardResponse
-  const realRoot = canonicalPath(root);
-  if (!underDirectory(path, realRoot)) return `path outside the task directory (${root})`;
-  const relative = path.slice(realRoot.replace(/\/+$/, '').length).replace(/^\/+/, '');
+  // The boundary is not derived from the pathname of the task directory on every request: a worker that can write its parent could swap the directory for a link (mv, ln -s)
+  // and move the boundary to wherever the link points. It is the canonical root pinned by the trusted setup (OMC_PROVIDER_FILE_ROOT_REAL), else the root as written: a task
+  // directory that is a link, or lies under one, is then refused unless it is pinned, as before the canonical form of a path was compared.
+  const pinned = typeof env.OMC_PROVIDER_FILE_ROOT_REAL === 'string' && env.OMC_PROVIDER_FILE_ROOT_REAL ? env.OMC_PROVIDER_FILE_ROOT_REAL : null;
+  const boundary = pinned ? resolve(pinned) : resolve(root);
+  if (!underDirectory(path, boundary)) return `path outside the task directory (${root})`;
+  const relative = path.slice(boundary.replace(/\/+$/, '').length).replace(/^\/+/, '');
   if (relative.split('/').some((x) => FORBIDDEN_COMPONENTS.has(x))) return 'path in a .git, .claude or .omc directory (shared repository state and session configuration; the task directory only)';
   return null;
 }
@@ -817,7 +825,7 @@ function installFailClosed() {
   process.stdin.on('error', () => crashResponse());
 }
 
-module.exports = { blockedCommand, reason, guardConfig, guardResponse, writesSupervision, writesGit, bashWritesSupervision, gitWriteReason, fileReason, FILE_TOOLS, installFailClosed };
+module.exports = { canonicalPath, blockedCommand, reason, guardConfig, guardResponse, writesSupervision, writesGit, bashWritesSupervision, gitWriteReason, fileReason, FILE_TOOLS, installFailClosed };
 
 if (require.main === module) {
   if (process.env.OMC_PROVIDER === 'test-fail-closed') { installFailClosed(); process.nextTick(() => { throw new Error('simulated guard failure'); }); } // failure test mode (deny from the handler)
