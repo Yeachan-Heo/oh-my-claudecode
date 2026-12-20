@@ -149,6 +149,43 @@ describe('LSP daemon client call handling', () => {
     },
   );
 
+  it('a tool rejecting with a non-string Error message is answered as a per-call error', async () => {
+    const paths = pathsIn('non-string-error-message');
+    await serve(paths, [
+      {
+        name: 'lsp_bad_message',
+        handler: async (): Promise<LspToolResult> => {
+          throw Object.assign(new Error(), { message: 123 });
+        },
+      },
+      {
+        name: 'lsp_hover',
+        handler: async (args: Record<string, unknown>): Promise<LspToolResult> => ({
+          content: [{ type: 'text', text: `hover ${String(args.file)}` }],
+        }),
+      },
+    ]);
+    const connection = await connect(paths);
+
+    const [failed, good] = await Promise.allSettled([
+      connection.call('lsp_bad_message', {}, { cwd: '/work', timeoutMs: 2_000 }),
+      connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' }),
+    ]);
+
+    expect(failed.status).toBe('rejected');
+    if (failed.status === 'rejected') {
+      expect(failed.reason).not.toBeInstanceOf(LspDaemonUnavailableError);
+      expect((failed.reason as Error).message).toBe('123');
+    }
+    expect(good).toEqual({
+      status: 'fulfilled',
+      value: { content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }] },
+    });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+  });
+
   it('a cancelled invocation cannot complete a replacement that reuses its id', async () => {
     const paths = pathsIn('reused-cancelled-id');
     let releaseOld!: (result: LspToolResult) => void;

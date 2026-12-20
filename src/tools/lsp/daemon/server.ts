@@ -43,7 +43,8 @@ export interface LspDaemonServer {
 
 function errorMessage(error: unknown): string {
   try {
-    return error instanceof Error ? error.message : String(error);
+    const message = error instanceof Error ? error.message : error;
+    return typeof message === 'string' ? message : String(message);
   } catch {
     return 'Unknown error';
   }
@@ -51,13 +52,17 @@ function errorMessage(error: unknown): string {
 
 /** Whether something accepts connections on socketPath. A socket that refuses or is missing is stale. */
 function socketAnswers(socketPath: string): Promise<boolean> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const probe = net.createConnection({ path: socketPath });
     probe.once('connect', () => {
       probe.destroy();
       resolve(true);
     });
-    probe.once('error', () => resolve(false));
+    probe.once('error', (error: Error) => {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ECONNREFUSED') resolve(false);
+      else reject(error);
+    });
   });
 }
 
