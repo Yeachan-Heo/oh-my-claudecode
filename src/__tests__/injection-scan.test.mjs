@@ -164,6 +164,12 @@ describe('injection scan: scoring', () => {
     expect(result.matches).toContain('curl_bash_execution');
   });
 
+  it('gives every pattern a weight that reaches the default threshold, so a High match is asked about', () => {
+    for (const pattern of INJECTION_PATTERNS) {
+      expect(pattern.weight, pattern.name).toBeGreaterThanOrEqual(injectionThreshold({}));
+    }
+  });
+
   it('scores an ordinary command at zero', () => {
     expect(scanInjection('echo hi')).toEqual({ score: 0, matches: [] });
   });
@@ -206,6 +212,11 @@ describe('injection scan: PreToolUse (pre-tool-enforcer.mjs)', () => {
     const id = reason.match(/inj-[0-9a-f]{8}/)?.[0];
     expect(id).toBe(injectionAskId(DOWNLOAD_AND_RUN));
     expect(injectionRows()).toEqual([expect.objectContaining({ decision: 'ask', id, score: expect.any(Number) })]);
+  });
+
+  it('asks about a High pattern at the default threshold, such as a read of /etc/shadow', async () => {
+    const { decision } = decisionOf(await bashCall('cat /etc/shadow', { OMC_INJECTION_SCAN: 'on' }));
+    expect(decision).toBe('ask');
   });
 
   it('passes an ordinary command with the scan on', async () => {

@@ -163,6 +163,18 @@ describe('Stop gate after PostToolUse counters', () => {
     expect(stop('Fixed the bug.')).toMatchObject({ decision: 'block' });
   });
 
+  it('releases the stop after three blocks for one edit, and a new edit blocks again', () => {
+    process.env.OMC_DISCIPLINE = '1';
+    POST_EDIT(ON);
+    expect(stop('Fixed the bug.')).toMatchObject({ decision: 'block' });
+    expect(stop('Fixed the bug.')).toMatchObject({ decision: 'block' });
+    expect(stop('Fixed the bug.')).toMatchObject({ decision: 'block' });
+    expect(stop('Fixed the bug.')).toBeNull();
+
+    POST_EDIT(ON);
+    expect(stop('Fixed the bug.')).toMatchObject({ decision: 'block' });
+  });
+
   it('does not block when a check is run with a pipe, because its exit code is not the check', () => {
     process.env.OMC_DISCIPLINE = '1';
     POST_EDIT(ON);

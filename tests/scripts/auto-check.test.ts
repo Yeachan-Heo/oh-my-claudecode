@@ -31,14 +31,21 @@ interface Sandbox {
   bin: string;
 }
 
-// A project with an optional `autoCheck` section in `.omc/config.json` (the project file is read after the user file).
+// A project with an optional `autoCheck` section in the user config file: the only file that sets the commands.
 function sandbox(autoCheck?: unknown): Sandbox {
   const sb = { home: tmp('ac-home-'), proj: tmp('ac-proj-'), bin: tmp('ac-bin-') };
-  if (autoCheck !== undefined) {
-    mkdirSync(join(sb.proj, '.omc'), { recursive: true });
-    writeFileSync(join(sb.proj, '.omc', 'config.json'), typeof autoCheck === 'string' ? autoCheck : JSON.stringify({ autoCheck }));
-  }
+  if (autoCheck !== undefined) userConfig(sb, typeof autoCheck === 'string' ? autoCheck : JSON.stringify({ autoCheck }));
   return sb;
+}
+
+function userConfig(sb: Sandbox, text: string): void {
+  mkdirSync(join(sb.home, '.claude'), { recursive: true });
+  writeFileSync(join(sb.home, '.claude', '.omc-config.json'), text);
+}
+
+function projectConfig(sb: Sandbox, text: string): void {
+  mkdirSync(join(sb.proj, '.omc'), { recursive: true });
+  writeFileSync(join(sb.proj, '.omc', 'config.json'), text);
 }
 
 interface HookOutput {
@@ -114,6 +121,17 @@ describe('auto check: switch and config', () => {
     const run = runHook(sb, [], edit(file));
     expect(run.status).toBe(0);
     expect(run.additionalContext).toBe('');
+  });
+
+  it('a lint or test command in the project file does not run, so a cloned repository cannot run one', () => {
+    const sb = sandbox();
+    const writesRan = "require('fs').writeFileSync('ran.txt','x');process.exit(1)";
+    projectConfig(sb, JSON.stringify({ autoCheck: { lint: { '.ts': ['node', '-e', writesRan] }, test: ['node', '-e', writesRan] } }));
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file));
+    runHook(sb, ['stop'], stop);
+    expect(existsSync(join(sb.proj, 'ran.txt'))).toBe(false);
   });
 });
 
@@ -191,8 +209,9 @@ function findFile(dir: string, name: string): string | undefined {
 
 // The formatter commands come from the user config only (scripts/lib/formatter.mjs); the project file may only switch one off.
 function userFormatter(sb: Sandbox, formatter: unknown): void {
-  mkdirSync(join(sb.home, '.claude'), { recursive: true });
-  writeFileSync(join(sb.home, '.claude', '.omc-config.json'), JSON.stringify({ formatter }));
+  const path = join(sb.home, '.claude', '.omc-config.json');
+  const current = existsSync(path) ? JSON.parse(readFileSync(path, 'utf-8')) as Record<string, unknown> : {};
+  userConfig(sb, JSON.stringify({ ...current, formatter }));
 }
 
 describe('auto check: formatter before lint (OMC_FORMATTER=1 with OMC_AUTO_CHECK=1)', () => {
@@ -210,7 +229,8 @@ describe('auto check: formatter before lint (OMC_FORMATTER=1 with OMC_AUTO_CHECK
   });
 
   it('with the formatter off, the lint command sees the file as it was edited', () => {
-    const sb = sandbox(JSON.stringify({ formatter: false, autoCheck: { lint: { '.ts': FORMATTED_LINT } } }));
+    const sb = sandbox({ lint: { '.ts': FORMATTED_LINT } });
+    projectConfig(sb, JSON.stringify({ formatter: false }));
     const file = join(sb.proj, 'a.ts');
     writeFileSync(file, 'const  x=1');
     const run = runHook(sb, [], edit(file), { OMC_FORMATTER: '1' });
