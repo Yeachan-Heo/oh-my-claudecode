@@ -179,7 +179,7 @@ function markerCommentSince(ctx: FleetContext, repo: string, pr: number, marker:
   return (view.comments ?? []).some((c) => (c.body ?? '').includes(marker) && Date.parse(c.createdAt ?? '') >= sinceMs);
 }
 
-function escalate(ctx: FleetContext, entry: FleetEntry): FleetEntry {
+function escalate(ctx: FleetContext, entry: FleetEntry): void {
   editLabel(ctx, entry.repo, entry.pr, '--add-label', FLEET_NEEDS_HUMAN_LABEL);
   if (!markerCommentSince(ctx, entry.repo, entry.pr, NEEDS_HUMAN_MARKER, entry.armedAt)) {
     const body = [
@@ -189,7 +189,6 @@ function escalate(ctx: FleetContext, entry: FleetEntry): FleetEntry {
     ].join('\n');
     run(ctx, ['pr', 'comment', String(entry.pr), '--repo', entry.repo, '--body', body]);
   }
-  return { ...entry, needsHumanAt: iso(ctx.now) };
 }
 
 export interface RoundInput {
@@ -238,10 +237,15 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
 
   const stopped = entry.rounds >= ctx.settings.maxRounds || entry.consecutiveFailures >= CONSECUTIVE_FAILURE_LIMIT;
   if (entry.needsHumanAt === null && stopped) {
-    entry = escalate(ctx, entry);
-    const escalated = entry;
-    updateFleetState(ctx, (state) => {
+    const escalating = entry;
+    escalate(ctx, escalating);
+    // gh calls ran outside the lock: mark only the entry still armed as it was, so a rearm or a later round is kept.
+    entry = updateFleetState(ctx, (state) => {
+      const current = state.prs[key] ?? escalating;
+      if (current.needsHumanAt !== null || current.armedAt !== escalating.armedAt) return current;
+      const escalated: FleetEntry = { ...current, needsHumanAt: iso(ctx.now) };
       state.prs[key] = escalated;
+      return escalated;
     });
   }
   return entry;

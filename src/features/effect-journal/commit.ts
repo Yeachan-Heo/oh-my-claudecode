@@ -31,7 +31,8 @@ export type EffectErrorCode =
   | 'owner_decision_required'
   | 'effect_not_found'
   | 'effect_ambiguous'
-  | 'effect_already_settled';
+  | 'effect_already_settled'
+  | 'effect_in_flight';
 
 export interface EffectCommitInput {
   effect_kind: string;
@@ -115,6 +116,13 @@ export function resolveEffectByOwner(input: {
     return { ok: false, error: 'effect_ambiguous', message: `effect ${input.effectId} exists in more than one scope` };
   }
   const [current] = found;
+  if (isTerminalState(current.state)) {
+    return { ok: false, error: 'effect_already_settled', message: `effect ${input.effectId} is already ${current.state}` };
+  }
+  // Only an unconfirmed effect is settled by the owner. An intent or dispatched effect may still be with the provider.
+  if (current.state !== 'outcome_unknown') {
+    return { ok: false, error: 'effect_in_flight', message: `effect ${input.effectId} is ${current.state}; only an outcome_unknown effect can be settled` };
+  }
   const settled = transitionEffect({
     stateDir: input.stateDir,
     scope: current.scope,
@@ -177,7 +185,11 @@ function inputProblem(input: EffectCommitInput): string | undefined {
 }
 
 async function dispatchAccept(locator: Locator): Promise<EffectCommitOutcome> {
-  transitionEffect({ stateDir: locator.stateDir, scope: locator.scope, key: locator.key, bindingSha256: locator.bindingSha256, to: 'dispatched' });
+  const dispatched = transitionEffect({ stateDir: locator.stateDir, scope: locator.scope, key: locator.key, bindingSha256: locator.bindingSha256, to: 'dispatched' });
+  if (dispatched.status !== 'updated') {
+    // The record moved on before dispatch: the provider is not asked again, and a terminal receipt is returned as it is.
+    return isTerminalState(dispatched.record.state) ? outcomeOf(dispatched.record, true) : unknownOutcome(locator.key);
+  }
   const call = await callProvider(
     locator.providerCommand,
     { op: 'accept', effect_id: locator.key, binding: locator.binding },
