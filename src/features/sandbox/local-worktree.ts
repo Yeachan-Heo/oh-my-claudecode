@@ -105,17 +105,27 @@ function removeShadowRef(root: string, nativeRef: string): void {
   git(root, ['update-ref', '-d', `${CHECKPOINT_REF_PREFIX}${nativeRef}`]);
 }
 
+function restoreShadowRef(root: string, nativeRef: string): void {
+  git(root, ['update-ref', `${CHECKPOINT_REF_PREFIX}${nativeRef}`, nativeRef]);
+}
+
+function isRegisteredWorktree(root: string, location: string): boolean {
+  const target = canonicalPath(location);
+  return git(root, ['worktree', 'list', '--porcelain'])
+    .split('\n')
+    .some((line) => {
+      if (!line.startsWith('worktree ')) return false;
+      const candidate = line.slice('worktree '.length);
+      return candidate === location || canonicalPath(candidate) === target;
+    });
+}
+
 /** Removes only a branch's worktree registration and its directory, never pruning other worktrees. */
 function removeBranchWorktree(root: string, location: string): void {
-  if (existsSync(location)) {
+  // git worktree remove also unregisters a missing directory; only call it when this location is registered,
+  // so failures such as a locked worktree propagate instead of being mistaken for an absent registration.
+  if (isRegisteredWorktree(root, location)) {
     git(root, ['worktree', 'remove', '--force', location]);
-  } else {
-    try {
-      // git worktree remove also unregisters a missing directory, without touching other worktree records.
-      git(root, ['worktree', 'remove', '--force', location]);
-    } catch {
-      // The worktree is already unregistered or was never registered; there is nothing else to clean up.
-    }
   }
   rmSync(location, { recursive: true, force: true });
 }
@@ -239,6 +249,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         // The location comes from the registry file: never remove a path outside the sandboxes directory, and
         // check the canonical path too so a symlink inside it cannot reach an outside worktree.
         if (
+          !isAbsolute(branch.location) ||
           !isInside(sandboxesRoot, branch.location) ||
           !isInside(canonicalPath(sandboxesRoot), canonicalPath(branch.location))
         ) {
@@ -247,8 +258,19 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         removeBranchWorktree(root, branch.location);
         delete registry.branches[branchIsolationId];
         const gone = dropHolder(registry, branch.snapshot_ref, branchHolder(branchIsolationId));
-        save(registry);
         if (gone) removeShadowRef(root, gone.native_ref);
+        try {
+          save(registry);
+        } catch (error) {
+          if (gone) {
+            try {
+              restoreShadowRef(root, gone.native_ref);
+            } catch {
+              // The save error is the one to report.
+            }
+          }
+          throw error;
+        }
         return true;
       });
     },
@@ -258,8 +280,19 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         const found = findSnapshot(registry, snapshotId);
         if (!found?.record.holders.includes(PARENT_HOLDER)) return false;
         const gone = dropHolder(registry, found.ref, PARENT_HOLDER);
-        save(registry);
         if (gone) removeShadowRef(root, gone.native_ref);
+        try {
+          save(registry);
+        } catch (error) {
+          if (gone) {
+            try {
+              restoreShadowRef(root, gone.native_ref);
+            } catch {
+              // The save error is the one to report.
+            }
+          }
+          throw error;
+        }
         return true;
       });
     },

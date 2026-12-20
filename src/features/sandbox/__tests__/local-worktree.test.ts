@@ -126,6 +126,72 @@ describe('local_worktree sandbox provider', () => {
     }
   });
 
+  it('refuses a relative branch location before removing a worktree', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+    const registryPath = registryPathFor(repo);
+    const registry = JSON.parse(readFileSync(registryPath, 'utf8')) as { branches: Record<string, { location: string }> };
+    registry.branches[branch.branch_isolation_id]!.location = 'outside';
+    writeFileSync(registryPath, JSON.stringify(registry));
+    const previousCwd = process.cwd();
+    process.chdir(dirname(branch.location));
+    try {
+      expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('unsafe_branch_location');
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
+
+  it('keeps the branch record when removing a locked missing worktree fails', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+    git(repo, ['worktree', 'lock', branch.location]);
+    rmSync(branch.location, { recursive: true, force: true });
+
+    expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('git_failed');
+    expect(provider.list().branches.map((item) => item.branch_isolation_id)).toEqual([branch.branch_isolation_id]);
+    expect(git(repo, ['worktree', 'list', '--porcelain'])).toContain(branch.location);
+
+    git(repo, ['worktree', 'unlock', branch.location]);
+    expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+  });
+
+  it('keeps release and destroy retryable when shadow-ref deletion fails', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const fullCommit = git(repo, ['rev-parse', `${snapshot.snapshot_id}^{commit}`]);
+    const lockPath = join(repo, '.git', 'refs', 'omc', 'checkpoints', `${fullCommit}.lock`);
+    mkdirSync(dirname(lockPath), { recursive: true });
+
+    writeFileSync(lockPath, '');
+    try {
+      expect(codeOf(() => provider.release(snapshot.snapshot_id))).toBe('git_failed');
+    } finally {
+      rmSync(lockPath, { force: true });
+    }
+    expect(provider.list().snapshots.map((item) => item.snapshot_id)).toEqual([snapshot.snapshot_id]);
+    expect(provider.release(snapshot.snapshot_id)).toBe(true);
+    expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
+
+    const second = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(second.snapshot_id);
+    expect(provider.release(second.snapshot_id)).toBe(true);
+    const secondCommit = git(repo, ['rev-parse', `${second.snapshot_id}^{commit}`]);
+    const secondLock = join(repo, '.git', 'refs', 'omc', 'checkpoints', `${secondCommit}.lock`);
+    writeFileSync(secondLock, '');
+    try {
+      expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('git_failed');
+    } finally {
+      rmSync(secondLock, { force: true });
+    }
+    expect(provider.list().branches.map((item) => item.branch_isolation_id)).toEqual([branch.branch_isolation_id]);
+    expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+    expect(provider.release(second.snapshot_id)).toBe(false);
+    expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
+  });
+
   it.skipIf(process.platform === 'win32')('refuses to destroy a branch whose location reaches outside through a symlink', () => {
     const provider = createLocalWorktreeProvider(repo);
     const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
