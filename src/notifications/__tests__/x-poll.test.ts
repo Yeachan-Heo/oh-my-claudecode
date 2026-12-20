@@ -116,7 +116,9 @@ describe("X mention adapter", () => {
     await pollXMentions(options({ guests: { enabled: true, perAuthorPerDay: 5 } }));
 
     expect(stubRuns()).toHaveLength(5);
-    expect(stubRuns().every((line) => line.includes("--allowedTools Read,Grep,Glob"))).toBe(true);
+    // A guest run gets no tools at all: the stub logs `-p --tools "" --session-id <id> <prompt>` with the empty argument blank.
+    expect(stubRuns().every((line) => /^-p --tools {2}--session-id /.test(line))).toBe(true);
+    expect(stubRuns().some((line) => line.includes("Read"))).toBe(false);
     expect(posts).toHaveLength(5);
     const state = JSON.parse(readFileSync(join(dir, "x-state.json"), "utf-8")) as { guestRuns: Record<string, number> };
     expect(state.guestRuns["222"]).toBe(5);

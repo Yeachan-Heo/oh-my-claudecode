@@ -113,6 +113,23 @@ describe('omc session archive, archived, restore', () => {
     expect(existsSync(join(archiveDir, PROJECT, `${SESSION}.jsonl.gz`))).toBe(true);
   });
 
+  it('removes with --move only the files that were archived and keeps the rest of the session directory', () => {
+    const original = writeTranscript(SESSION, 25);
+    const toolResult = join(projectDir, SESSION, 'tool-results', 'out.txt');
+    mkdirSync(join(projectDir, SESSION, 'tool-results'), { recursive: true });
+    writeFileSync(toolResult, 'not an archived file');
+    expect(sessionArchiveCommand([SESSION], { move: true }, logger())).toBe(0);
+    expect(existsSync(original)).toBe(false);
+    expect(readFileSync(toolResult, 'utf-8')).toBe('not an archived file');
+  });
+
+  it('refuses --move for a transcript changed within the last 10 minutes and keeps it', () => {
+    const original = writeTranscript(SESSION, 0);
+    expect(sessionArchiveCommand([SESSION], { move: true }, logger())).toBe(2);
+    expect(existsSync(original)).toBe(true);
+    expect(existsSync(join(archiveDir, PROJECT, `${SESSION}.meta.json`))).toBe(false);
+  });
+
   it('archives subagent transcripts next to the session', () => {
     writeTranscript(SESSION, 25);
     mkdirSync(join(projectDir, SESSION, 'subagents'), { recursive: true });
