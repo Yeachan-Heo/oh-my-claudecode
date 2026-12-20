@@ -13,7 +13,7 @@ The PR changes only the block between `<!-- omc:instructions:start -->` and `<!-
 
 - Read each rule. Rules are text that every agent will load; treat them as code.
 - Check that no rule holds a secret. Masked tokens (`ghp_****`) mean the source directive had one: remove it from the memory with `omc memory directives remove <id>`.
-- A person's commit on the branch stops omc. A merge commit into the base clears it. Closing or squash-merging the PR does not: delete `omc/instructions` on origin, then `propose` starts a fresh branch.
+- A person's commit on the branch stops omc while its PR is open. After the PR is closed or merged, by merge commit, squash or rebase, the next `propose` starts a fresh branch from the base; no branch deletion is needed.
 
 ## Ids
 
