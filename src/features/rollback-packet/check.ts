@@ -28,8 +28,8 @@ export interface PacketFinding {
 
 /** The organization markers and allowed URLs of the public boundary configuration (regular expression strings). */
 export interface PublicTextOptions {
-  readonly orgMarkers: readonly string[];
-  readonly allowedUrls: readonly string[];
+  orgMarkers: string[];
+  allowedUrls: string[];
 }
 
 export interface CheckOptions {
