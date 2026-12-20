@@ -415,18 +415,33 @@ const currentBranchName = (cwd, env, opts) => {
   return r.code === 0 && r.out ? r.out : null;
 };
 const isLeaderSyncMergeSubject = (subject, leader) => Boolean(leader) && [`merge ${leader}:`, `merge refs/heads/${leader}:`, `merge origin/${leader}:`, `merge remotes/origin/${leader}:`].some((prefix) => subject.startsWith(prefix));
-const isDirectWorkerReflogEntry = (subject, leader) => /^(commit|cherry-pick|revert):/.test(subject) || (/^merge /.test(subject) && !/Fast-forward|Already up to date/i.test(subject) && !isLeaderSyncMergeSubject(subject, leader));
-const isWorkerReflogEntry = (entries, index, leader) => {
-  const { subject } = entries[index];
-  if (isDirectWorkerReflogEntry(subject, leader)) return true;
-  if (/^rebase \(finish\)/.test(subject)) return entries.slice(index + 1).some((e) => isDirectWorkerReflogEntry(e.subject, leader));
+const isLeaderImportMerge = (sha, mergeSha, leader, cwd, env, opts) => {
+  if (!leader || !SHA_RE.test(sha)) return false;
+  const r = git(['reflog', 'show', '--format=%H', `refs/heads/${leader}`], cwd, env, opts);
+  if (r.code !== 0) return false;
+  const shas = r.out.split(/\s+/).filter(Boolean);
+  const idx = shas.indexOf(mergeSha);
+  if (idx < 0 || idx + 1 >= shas.length) return false;
+  const parents = git(['rev-list', '--parents', '-n', '1', sha], cwd, env, opts);
+  if (parents.code !== 0) return false;
+  const parts = parents.out.split(/\s+/).filter(Boolean);
+  return parts[2] === shas[idx + 1];
+};
+const isDirectWorkerReflogEntry = (sha, subject, leader, mergeSha, cwd, env, opts) => /^(commit( \(amend\))?|cherry-pick|revert):/.test(subject) || (/^merge /.test(subject) && !/Fast-forward|Already up to date/i.test(subject) && !isLeaderSyncMergeSubject(subject, leader) && !isLeaderImportMerge(sha, mergeSha, leader, cwd, env, opts));
+const isWorkerReflogEntry = (entries, index, leader, mergeSha, cwd, env, opts) => {
+  const { sha, subject } = entries[index];
+  if (isDirectWorkerReflogEntry(sha, subject, leader, mergeSha, cwd, env, opts)) return true;
+  if (/^rebase \(finish\)/.test(subject)) {
+    const prev = entries[index + 1];
+    return Boolean(prev) && isDirectWorkerReflogEntry(prev.sha, prev.subject, leader, mergeSha, cwd, env, opts);
+  }
   return false;
 };
 const boundaryIncludesWorkerCommits = (boundary, branch, wtBase, cwd, env, opts) => {
   const entries = branchReflogEntries(branch, cwd, env, opts);
   if (entries) {
     const leader = currentBranchName(cwd, env, opts);
-    return entries.some(({ sha }, index) => SHA_RE.test(sha) && isWorkerReflogEntry(entries, index, leader) && isAncestor(sha, boundary, cwd, env, opts) && !isAncestor(sha, wtBase, cwd, env, opts));
+    return entries.some(({ sha }, index) => SHA_RE.test(sha) && isWorkerReflogEntry(entries, index, leader, boundary, cwd, env, opts) && isAncestor(sha, boundary, cwd, env, opts) && !isAncestor(sha, wtBase, cwd, env, opts));
   }
   const r = git(['rev-list', '--parents', '-n', '1', boundary], cwd, env, opts);
   if (r.code !== 0) return false;
@@ -440,8 +455,8 @@ const branchTipInheritedFromLeader = (branch, branchTip, cwd, env, opts) => {
   const entries = branchReflogEntries(branch, cwd, env, opts);
   if (!entries || entries[0].sha !== branchTip) return false;
   const leader = currentBranchName(cwd, env, opts);
-  if (/^rebase \(finish\)/.test(entries[0].subject)) return !isWorkerReflogEntry(entries, 0, leader);
-  if (/^merge /.test(entries[0].subject)) return isLeaderSyncMergeSubject(entries[0].subject, leader) || /Fast-forward|Already up to date/i.test(entries[0].subject);
+  if (/^rebase \(finish\)/.test(entries[0].subject)) return !isWorkerReflogEntry(entries, 0, leader, branchTip, cwd, env, opts);
+  if (/^merge /.test(entries[0].subject)) return isLeaderSyncMergeSubject(entries[0].subject, leader) || /Fast-forward|Already up to date/i.test(entries[0].subject) || isLeaderImportMerge(entries[0].sha, branchTip, leader, cwd, env, opts);
   return /^(reset:|branch:|pull |checkout: removing)/.test(entries[0].subject);
 };
 const gitPart = (team, worker, cwd, status, env, opts, startSha) => {

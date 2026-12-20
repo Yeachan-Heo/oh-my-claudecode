@@ -2058,4 +2058,72 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
     };
     for (const kind of ['cherry-pick', 'revert', 'reset', 'pull', 'leader-sync']) runCase(kind);
   });
+
+  it('(53) amended commits are contributions; discarded commits before rebase and leader-sync merge by SHA are inherited', () => {
+    const { taskRow } = logModule();
+    const runCase = (kind) => {
+      const f = fixture();
+      const repo = join(f.dir, 'repo');
+      const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+      assert.equal(spawnSync('git', ['init', '-q', repo], { encoding: 'utf8' }).status, 0, `${kind}: git init`);
+      writeFileSync(join(repo, 'a.txt'), 'old\n');
+      assert.equal(git('add', 'a.txt').status, 0, `${kind}: git add`);
+      assert.equal(git('commit', '-q', '-m', 'base').status, 0, `${kind}: git commit base`);
+      const baseSha = git('rev-parse', 'HEAD').stdout.trim();
+      const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+      const z = buildTask(f, {});
+      const branch = `omc-team/${z.team}/executor`;
+      let expectedBase = baseSha;
+      let expectedFiles = 1;
+      if (kind === 'amend') {
+        assert.equal(git('checkout', '-q', '-b', branch, baseSha).status, 0, `${kind}: branch`);
+        writeFileSync(join(repo, 'a.txt'), 'worker impl\n');
+        assert.equal(git('commit', '-q', '-am', 'impl').status, 0, `${kind}: impl commit`);
+        writeFileSync(join(repo, 'a.txt'), 'worker impl 2\n');
+        assert.equal(git('commit', '-q', '--amend', '-am', 'impl 2').status, 0, `${kind}: amend commit`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main`);
+        assert.equal(git('merge', '-q', '--no-ff', '-m', 'merge impl', branch).status, 0, `${kind}: leader merge`);
+        assert.equal(git('checkout', '-q', branch).status, 0, `${kind}: back branch`);
+        assert.equal(git('merge', '-q', '--ff-only', main).status, 0, `${kind}: worker ff leader merge`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main 2`);
+      } else {
+        writeFileSync(join(repo, 'a.txt'), 'upstream\n');
+        assert.equal(git('commit', '-q', '-am', 'leader').status, 0, `${kind}: leader commit`);
+        const leaderSha = git('rev-parse', 'HEAD').stdout.trim();
+        if (kind === 'reset-before-rebase') {
+          assert.equal(git('branch', branch, baseSha).status, 0, `${kind}: branch`);
+          assert.equal(git('checkout', '-q', branch).status, 0, `${kind}: checkout branch`);
+          writeFileSync(join(repo, 'temp.txt'), 'temp\n');
+          assert.equal(git('add', 'temp.txt').status, 0, `${kind}: add temp`);
+          assert.equal(git('commit', '-q', '-m', 'attempt').status, 0, `${kind}: temp commit`);
+          assert.equal(git('reset', '-q', '--hard', baseSha).status, 0, `${kind}: reset hard base`);
+          const rb = spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', 'rebase', '--force-rebase', main], { encoding: 'utf8', env: { ...process.env, GIT_COMMITTER_DATE: '2030-01-01T00:00:00Z' } });
+          assert.equal(rb.status, 0, `${kind}: rebase`);
+          writeFileSync(join(repo, 'a.txt'), 'old\n');
+          assert.equal(git('commit', '-q', '-am', 'fix').status, 0, `${kind}: fix commit`);
+          assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main`);
+          expectedBase = leaderSha;
+        } else {
+          assert.equal(git('branch', branch, baseSha).status, 0, `${kind}: branch`);
+          assert.equal(git('checkout', '-q', branch).status, 0, `${kind}: checkout branch`);
+          assert.equal(git('merge', '-q', '--no-ff', '-m', 'sync', leaderSha).status, 0, `${kind}: leader-sync merge by sha`);
+          expectedBase = git('rev-parse', 'HEAD').stdout.trim();
+          assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main`);
+          assert.equal(git('merge', '-q', '--ff-only', branch).status, 0, `${kind}: leader ff merge`);
+          expectedFiles = 0;
+        }
+      }
+      const taskPath = join(f.state, 'tasks', `${z.id}.json`);
+      writeFileSync(taskPath, JSON.stringify({ ...JSON.parse(readFileSync(taskPath, 'utf8')), cwd: repo }));
+      const metaDir = join(repo, '.omc', 'state', 'team', z.team);
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(join(metaDir, 'worktrees.json'), JSON.stringify([{ workerName: 'executor', baseCommit: baseSha }]));
+      const w = taskRow(z.id, { env: f.env });
+      assert.equal(w.base_sha, expectedBase.slice(0, 12), `${kind}: selected base`);
+      assert.equal(w.files_changed, expectedFiles, `${kind}: change count`);
+      if (expectedFiles === 0) assert.ok(w.warnings.includes('success_without_changes'), `${kind}: untouched worker downgraded`);
+      else assert.ok(!w.warnings.includes('success_without_changes'), `${kind}: not downgraded`);
+    };
+    for (const kind of ['amend', 'reset-before-rebase', 'leader-sync-sha']) runCase(kind);
+  });
 });
