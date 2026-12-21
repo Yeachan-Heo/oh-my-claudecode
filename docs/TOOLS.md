@@ -1251,6 +1251,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
 | `memory-directives` | `project_memory_remove_directive` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
+| `channels` | `room_events`, `room_send` (rooms need `OMC_ROOM_EVENTS=1`) |
 
 ### Binary analysis (`binary`)
 
@@ -1306,6 +1307,18 @@ The text of a session keeps user and assistant text and one `[tool] Name: argume
 
 ---
 
+## Rooms
+
+Opt-in group `channels`, with `OMC_ROOM_EVENTS=1` and the chat routes switched on by `OMC_REPLY_ROUTES=1`. A room is a chat listed in `notifications.reply.rooms` as `platform:chat` (for example `telegram:-100`), with the chat routes of `notifications.reply.routes` that cover it. The daemon records the messages of an allowed sender in a room without waking a session and without any automatic reply or confirmation message. The newest `historyLimit` messages (default 50) are kept in the state folder, one file per room, with a cursor per message. A room cannot also be a route with `activation: "always"`.
+
+#### `room_events`
+
+Returns the messages recorded for a room after `sinceCursor` (default 0), as JSON with the newest cursor and the events, framed as untrusted data. The oldest events go first when the result would exceed 16 KiB, and `dropped` counts them. A room outside `rooms` is refused with `room-not-allowed`.
+
+#### `room_send`
+
+Sends `text` to a room through the notification chat of its platform. The room must be the chat the notification config names for that platform. A room outside `rooms` is refused with `room-not-allowed`, and nothing is sent.
+
 ## Disabling Tool Groups
 
 Set `OMC_DISABLE_TOOLS` to a comma-separated list of group names to hide those tools from the standalone MCP server and from the in-process server (`omcToolsServer`, `createOmcSession()`) when the server starts. Names are case-insensitive; unknown names are ignored.
@@ -1338,6 +1351,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `acp` | `acp_run` |
 | `binary` | all `binary_*` tools |
+| `channels` | `room_events`, `room_send` |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 

@@ -146,6 +146,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_CHANNEL_MEDIA",
+      "class": "public"
+    },
+    {
       "name": "OMC_CHANNEL_MESSAGE_TOOL",
       "class": "public"
     },
@@ -928,6 +932,10 @@
     {
       "name": "OMC_REPO_MAP",
       "class": "public"
+    },
+    {
+      "name": "OMC_ROOM_EVENTS",
+      "class": "internal"
     },
     {
       "name": "OMC_ROUTING_DEFAULT_TIER",

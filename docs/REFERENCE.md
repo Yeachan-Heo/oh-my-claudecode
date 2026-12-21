@@ -542,6 +542,7 @@ Variables read by the server process:
 
 | Variable                      | Default | Description |
 | ----------------------------- | ------- | ----------- |
+| `OMC_CHANNEL_MEDIA`           | off     | `1` takes files (Telegram photos and documents, Slack files, Discord attachments) into `<project>/.omc/inbox/<message id>/` and injects them as `[attachment: <path>]`. Files over `notifications.reply.mediaMaxMb` (default 20 MB) are skipped as `too-large`. Audio files are transcribed (`[voice] <text>`). Telegram locations and venues are injected in the untrusted-data envelope. The reply shows the turn's phase as a reaction (Telegram 👀 then 👌, Discord 👀 then ✅, Slack `eyes` then `white_check_mark`); the phases need `OMC_CHANNEL_STREAM=progress`, which writes the turn's progress rows. Long notifications are split: Telegram at 4096 characters, Discord at 2000, Slack at `notifications.slack-bot.textChunkLimit` (default 8000). |
 | `OMC_CHANNEL_SOURCES`         | `inbox` | Comma-separated source names to start. Unset starts the inbox, the AI comments that `omc watch comments --sink channel` writes; an empty value starts no source. `omc channel launch` sets it from `--sources` (default `inbox`). |
 | `OMC_CHANNEL_ALLOWED_SENDERS` | empty   | Comma-separated `<source>:<sender>` entries. An event with a sender reaches the session only when its entry is listed exactly; a bare sender name matches nothing. An event without a sender passes only from a trusted source. |
 

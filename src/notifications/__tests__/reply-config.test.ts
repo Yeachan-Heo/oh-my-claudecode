@@ -401,4 +401,32 @@ describe("reply config", () => {
     const { getReplyConfig: readOff } = await import("../config.js");
     expect(readOff()?.x).toBeUndefined();
   });
+
+  it("reads rooms only while OMC_ROOM_EVENTS=1, and marks the route of a room message_tool", async () => {
+    delete process.env.OMC_ROOM_EVENTS;
+    const notifications = {
+      enabled: true,
+      events: {
+        "ask-user-question": {
+          telegram: { enabled: true, botToken: "tg-token", chatId: "tg-chat" },
+        },
+      },
+      reply: {
+        enabled: true,
+        routes: [{ platform: "telegram", chat: "-100", target: { pane: "%7" }, allowFrom: ["42"] }],
+        rooms: ["telegram:-100"],
+      },
+    };
+    mockConfigFile({ notifications });
+    const { getReplyConfig } = await import("../config.js");
+    expect(getReplyConfig()?.rooms).toEqual([]);
+    expect(getReplyConfig()?.routes?.[0].visibleReplies).toBe("auto");
+
+    process.env.OMC_ROOM_EVENTS = "1";
+    vi.resetModules();
+    mockConfigFile({ notifications });
+    const { getReplyConfig: readOn } = await import("../config.js");
+    expect(readOn()?.rooms).toEqual(["telegram:-100"]);
+    expect(readOn()?.routes?.[0].visibleReplies).toBe("message_tool");
+  });
 });
