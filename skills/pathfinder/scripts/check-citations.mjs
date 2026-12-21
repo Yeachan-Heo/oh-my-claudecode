@@ -23,10 +23,10 @@ const MERMAID_OPEN = /^\s*(`{3,}|~{3,})[ \t]*mermaid[ \t]*$/;
 const FENCE_LINE = /^\s*(`{3,}|~{3,})(.*)$/;
 const HEADING = /^ {0,3}#{1,3}\s/;
 const MERMAID_KEYWORD = /^(flowchart|graph|subgraph|end|classDef|class|style|linkStyle|click|direction)(?![\w-])/;
-const NODE_ID = /^[A-Za-z0-9_][\w-]*$/;
-const EDGE_ID = /(?<![\w@-])([A-Za-z0-9_][\w-]*)@(?=\s*(?:<|--|==|-[\.]|~~|[ox]))/g;
+const NODE_ID = /^[A-Za-z0-9_](?:[\w.-]*[A-Za-z0-9_])?$/;
+const EDGE_ID = /(?<![\w@-])([A-Za-z0-9_](?:[\w.-]*[A-Za-z0-9_])?)@(?=\s*(?:<|--|==|-[.]|~~|[ox]))/g;
 const ARROW = /(?:<|(?<![\w-])[ox])?(?:--+|==+|-[\.]+-?)(?:>|o|x)?|~{3,}|&/g;
-const SUBGRAPH_DEF = /^subgraph(?![\w-])\s+([A-Za-z0-9_][\w-]*)/;
+const SUBGRAPH_DEF = /^subgraph(?![\w-])\s+([A-Za-z0-9_](?:[\w.-]*[A-Za-z0-9_])?)/;
 
 function usage() {
   process.stderr.write('usage: check-citations.mjs <artifact-dir> [--root REPO]\n');
@@ -410,7 +410,7 @@ function findNodeDefs(text) {
       continue;
     }
     const start = index;
-    const idMatch = text.slice(index).match(/^[A-Za-z0-9_](?:[\w-]*[A-Za-z0-9_])?/);
+    const idMatch = text.slice(index).match(/^[A-Za-z0-9_](?:[\w.-]*[A-Za-z0-9_])?/);
     if (idMatch === null) {
       index += 1;
       continue;

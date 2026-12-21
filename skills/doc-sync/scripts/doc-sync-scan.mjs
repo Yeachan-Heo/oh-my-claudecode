@@ -333,7 +333,11 @@ function markdownLinkTargets(text) {
     }
     if (target !== '') targets.push(target);
   }
-  for (const match of text.matchAll(/^ {0,3}\[[^\]]+\]:[ \t]*(?:\r?\n[ \t]*)?(?:<([^>]+)>|(\S+))(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$/gm)) {
+  const referenceText = text
+    .split(/\r?\n/)
+    .map((line) => stripListItemPrefix(parseBlockquoteLine(line).content))
+    .join('\n');
+  for (const match of referenceText.matchAll(/^ {0,3}\[[^\]]+\]:[ \t]*(?:\r?\n[ \t]*)?(?:<([^>]+)>|(\S+))(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$/gm)) {
     targets.push(match[1] ?? match[2]);
   }
   return targets;

@@ -416,6 +416,19 @@ describe('doc-sync scan', () => {
     expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
   });
 
+  it.each([
+    '> [auth]: ./src/old.ts',
+    '> [auth]:\n>   ./src/old.ts',
+  ])('resolves a blockquoted reference-style link definition (%s)', (definition) => {
+    const cwd = makeRepo();
+    write(cwd, 'README.md', `# Demo\n\n> See [source][auth].\n>\n${definition}\n`);
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'blockquoted reference link']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
   it('resolves reference-style link destinations placed on the following line', () => {
     const cwd = makeRepo();
     write(cwd, 'README.md', '# Demo\n\nSee [source][impl].\n\n[impl]:\n  ./src/old.ts\n');

@@ -101,7 +101,7 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function run(args: string[], fixture: Fixture, options: { stateDir?: string } = {}) {
+function run(args: string[], fixture: Fixture, options: { stateDir?: string; path?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'plan-clusters-'));
   dirs.push(dir);
   const bin = join(dir, 'bin');
@@ -121,7 +121,7 @@ function run(args: string[], fixture: Fixture, options: { stateDir?: string } = 
     encoding: 'utf8',
     env: {
       ...process.env,
-      PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
+      PATH: options.path ?? `${bin}${delimiter}${process.env.PATH ?? ''}`,
       FAKE_GH_FIXTURE: fixturePath,
       FAKE_GH_LOG: logPath,
       OMC_STATE_DIR: stateDir,
@@ -430,6 +430,33 @@ describe('plan-clusters issues-snapshot: multirepo-paths gate', () => {
 });
 
 describe('plan-clusters issues-snapshot: command line', () => {
+  it('fails closed when gh is not on PATH without writing or overwriting a snapshot', () => {
+    const shared = mkdtempSync(join(tmpdir(), 'plan-clusters-state-'));
+    dirs.push(shared);
+    const emptyBin = mkdtempSync(join(tmpdir(), 'plan-clusters-nogh-'));
+    dirs.push(emptyBin);
+    const successful = run(['--repo', 'octo/demo'], { items: [issue(2)], comments: { '2': [] } }, { stateDir: shared });
+    expect(successful.status, successful.stderr).toBe(0);
+    const root = join(shared, 'non-git', 'plan-clusters', 'octo', 'demo');
+    const beforeFiles = readdirSync(root);
+    const snapshotPath = join(root, beforeFiles[0], 'issues.json');
+    const before = readFileSync(snapshotPath, 'utf8');
+
+    const failed = run(['--repo', 'octo/demo'], { items: [issue(1)], comments: { '1': [] } }, { stateDir: shared, path: emptyBin });
+    expect(failed.status).toBe(1);
+    expect(failed.stderr).toContain('gh is not on PATH');
+    expect(failed.stderr).toContain('install the GitHub CLI');
+    expect(failed.stdout).toBe('');
+    expect(readdirSync(root)).toEqual(beforeFiles);
+    expect(readFileSync(snapshotPath, 'utf8')).toBe(before);
+
+    const fresh = run(['--repo', 'octo/demo'], { items: [issue(1)], comments: { '1': [] } }, { path: emptyBin });
+    expect(fresh.status).toBe(1);
+    expect(fresh.stderr).toContain('install the GitHub CLI');
+    expect(fresh.stdout).toBe('');
+    expect(existsSync(join(fresh.stateRoot, 'plan-clusters'))).toBe(false);
+  });
+
   it('refuses an unknown option before calling gh', () => {
     const r = run(['--bogus'], { items: [], comments: {} });
 

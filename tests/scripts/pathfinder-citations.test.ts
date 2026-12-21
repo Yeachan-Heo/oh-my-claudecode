@@ -480,6 +480,24 @@ describe('pathfinder check-citations.mjs', () => {
     expect(outOfRange.report.problems).toContainEqual(expect.objectContaining({ kind: 'line-out-of-range' }));
   });
 
+  it('reports an uncited node referenced with a dotted Mermaid identifier', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:1"] --> auth.check\n```\n',
+    });
+    const uncited = run();
+    expect(uncited.status).toBe(1);
+    expect(uncited.report.problems).toContainEqual(
+      expect.objectContaining({ file: join('01-flowcharts', 'main.md'), kind: 'node-no-citation' }),
+    );
+
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:1"] --> auth.check["Check<br/>src/a.ts:3"]\n```\n',
+    });
+    const cited = run();
+    expect(cited.status).toBe(0);
+    expect(cited.report).toEqual({ ok: true, problems: [] });
+  });
+
   it('validates a duplication section whose heading is indented by up to three spaces', () => {
     writeArtifacts({
       duplication: '# Duplication\n\n   ### Duplicate concern\n\n- `src/a.ts:1` reads the config\n',
