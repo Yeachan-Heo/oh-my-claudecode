@@ -111,7 +111,7 @@ function canonicalFromParts(host: string, path: string): string {
 export function canonicalSelector(value: string, defaultHost = 'github.com'): string {
   const trimmed = value.trim();
   if (!trimmed || /^[./\\~]/.test(trimmed) || /^[A-Za-z]:[\\/]/.test(trimmed)) return '';
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) return '';
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) return canonicalGitRemote(trimmed);
   const parts = trimmed.replace(/\/+$/g, '').split('/');
   if (parts.length < 2 || parts.length > 3) return '';
   const host = parts.length === 2 ? defaultHost : parts[0];

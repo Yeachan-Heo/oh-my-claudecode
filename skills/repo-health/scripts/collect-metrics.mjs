@@ -130,11 +130,11 @@ function canonicalFromParts(host, path) {
   return `${normalizedHost}/${segments.slice(-2).join('/').toLowerCase()}`;
 }
 
-// Explicit GH_REPO / gh-resolved selectors use [HOST/]OWNER/REPO shorthand only.
+// Explicit GH_REPO / gh-resolved selectors accept [HOST/]OWNER/REPO plus supported repository URLs.
 function canonicalRepositorySelector(value, defaultHost) {
   const trimmed = value.trim();
   if (!trimmed || /^[./\\~]/.test(trimmed) || /^[A-Za-z]:[\\/]/.test(trimmed)) return '';
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) return '';
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) return canonicalGitRemote(trimmed);
   const parts = trimmed.replace(/\/+$/g, '').split('/');
   if (parts.length < 2 || parts.length > 3) return '';
   const host = parts.length === 2 ? defaultHost : parts[0];

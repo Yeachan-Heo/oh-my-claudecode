@@ -612,4 +612,80 @@ describe.skipIf(process.platform === 'win32')('repo-health collector identity', 
     const series = join(central, workspaceId, 'repo-health', repositoryId(repo), 'metrics-timeseries.csv');
     expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
+
+  it('honors URL-form GH_REPO overrides', () => {
+    const workspace = join(root, 'gh-repo-url-workspace');
+    const central = join(root, 'gh-repo-url-state');
+    const repo = join(workspace, 'repo');
+    const configDir = join(root, 'gh-repo-url-config');
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), JSON.stringify({ id: 'ws-gh-repo-url' }));
+    expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+    expect(spawnSync('git', ['-C', repo, 'remote', 'add', 'origin', 'https://github.com/example/alpha.git']).status).toBe(0);
+    const argsLog = join(root, 'gh-repo-url.log');
+    const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        OMC_STATE_DIR: central,
+        OMC_DISABLE_MULTIREPO: '',
+        GH_CONFIG_DIR: configDir,
+        GH_REPO: 'https://github.com/example/beta',
+        GH_HOST: '',
+        GH_ARGS_LOG: argsLog,
+        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const lines = readFileSync(argsLog, 'utf8').trimEnd().split('\n');
+    expect(lines).toHaveLength(3);
+    expect(lines.every((line) => line.includes('--repo github.com/example/beta'))).toBe(true);
+    const workspaceId = `ws-gh-repo-url-${createHash('sha256').update('ws-gh-repo-url').digest('hex').slice(0, 16)}`;
+    const series = join(central, workspaceId, 'repo-health', idFromCanonical('github.com/example/beta'), 'metrics-timeseries.csv');
+    expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('falls back to native gh resolution when remotes fail repository parsing', () => {
+    const workspace = join(root, 'parser-reject-workspace');
+    const central = join(root, 'parser-reject-state');
+    const configDir = join(root, 'parser-reject-config');
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), JSON.stringify({ id: 'ws-parser-reject' }));
+    const workspaceId = `ws-parser-reject-${createHash('sha256').update('ws-parser-reject').digest('hex').slice(0, 16)}`;
+    const cases = [
+      { name: 'invalid-host', remote: 'https://bad_host/example/alpha.git', host: 'bad_host' },
+      { name: 'invalid-segment', remote: 'https://github.com/example/bad:name.git', host: '' },
+      { name: 'malformed-url', remote: 'https://[invalid/example/alpha.git', host: '' },
+    ];
+    for (const entry of cases) {
+      const repo = join(workspace, entry.name);
+      mkdirSync(repo, { recursive: true });
+      expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+      expect(spawnSync('git', ['-C', repo, 'remote', 'add', 'origin', entry.remote]).status).toBe(0);
+      const argsLog = join(root, `parser-reject-${entry.name}.log`);
+      const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+        cwd: repo,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          OMC_STATE_DIR: central,
+          OMC_DISABLE_MULTIREPO: '',
+          GH_CONFIG_DIR: configDir,
+          GH_REPO: '',
+          GH_HOST: entry.host,
+          GH_ARGS_LOG: argsLog,
+          PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+        },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      const lines = readFileSync(argsLog, 'utf8').trimEnd().split('\n');
+      expect(lines).toHaveLength(3);
+      expect(lines.every((line) => !line.includes('--repo'))).toBe(true);
+      const series = join(central, workspaceId, 'repo-health', repositoryId(repo), 'metrics-timeseries.csv');
+      expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    }
+  });
 });
