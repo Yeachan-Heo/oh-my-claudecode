@@ -43,35 +43,37 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // (deferLegacyToolFailureCleanup, deferToolFailureCleanupStabilization and refreshUpdateCacheInBackground spawn them).
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 3,
-  SessionStart: 6,
+  SessionStart: 8,
   PreToolUse: 2,
   PermissionRequest: 3,
   Notification: 2,
-  PostToolUse: 5,
+  PostToolUse: 4,
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
   PreCompact: 1,
   InstructionsLoaded: 2,
-  Stop: 10, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
-  StopFailure: 1,
+  Stop: 12, // workflow-drift-guard.mjs, persistent-mode.mjs, auto-commit.mjs, budget-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
+  StopFailure: 2,
+  Interrupt: 2,
   SessionEnd: 1,
 };
 
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 3,
-  SessionStart: 9,
+  SessionStart: 12,
   PreToolUse: 2,
   PermissionRequest: 4,
   Notification: 3,
-  PostToolUse: 6,
+  PostToolUse: 4,
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
   PreCompact: 1,
   InstructionsLoaded: 3,
-  Stop: 14, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
-  StopFailure: 1,
+  Stop: 17, // the same children as on Linux, each with its supervisor
+  StopFailure: 3,
+  Interrupt: 3,
   SessionEnd: 1,
 };
 
@@ -85,6 +87,8 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   if (!existsSync(targetPath)) throw new Error(`hook target is missing: ${targetPath}`);
   // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) the account notice exits in run.cjs, before its own process starts.
   if (runner.accountsNoticePreCheck(targetPath, {}) === 0) return 1;
+  // With OMC_GREP_CONTEXT unset the grep-context hook exits in run.cjs before its own process starts.
+  if (runner.grepContextPreCheck(targetPath, {}) === 0) return 1;
 
   const resolution: Resolution = { targetPath, trustedPluginRoot: REPO_ROOT };
   if (runner.resolveWorkerTarget(resolution, extraArgs)) return 1;
