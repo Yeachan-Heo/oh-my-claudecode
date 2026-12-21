@@ -295,26 +295,87 @@ function markRearmPending(ctx: FleetContext, key: string): string | undefined {
   });
 }
 
-/** Only clear the stop label while no newer escalation owns it. */
+/** Only clear the stop label while no newer escalation owns it, revalidating after each edit. */
 function removeStaleNeedsHumanLabel(ctx: FleetContext, repo: string, pr: number, key: string): void {
-  const current = readFleetState(ctx.stateDir).prs[key];
-  if (hasActiveEscalation(current)) return;
-  removeLabelToleratingMissing(ctx, repo, pr, FLEET_NEEDS_HUMAN_LABEL);
-  const after = readFleetState(ctx.stateDir).prs[key];
-  if (!hasActiveEscalation(after)) return;
-  // A fresh escalation became active while the stale-label removal was in flight; restore its stop label.
-  let restoreArm: string | undefined;
-  if (!after.rearmPending) restoreArm = markRearmPending(ctx, key);
-  editLabel(ctx, repo, pr, '--add-label', FLEET_NEEDS_HUMAN_LABEL);
-  const latest = readFleetState(ctx.stateDir).prs[key];
-  if (!hasActiveEscalation(latest)) {
-    // A rearm superseded that fresh escalation while the restoration was in flight.
-    let cleanupArm: string | undefined;
-    if (latest && !latest.rearmPending) cleanupArm = markRearmPending(ctx, key);
-    removeLabelToleratingMissing(ctx, repo, pr, FLEET_NEEDS_HUMAN_LABEL);
-    if (cleanupArm !== undefined) clearRearmPending(ctx, key, cleanupArm);
+  if (hasActiveEscalation(readFleetState(ctx.stateDir).prs[key])) return;
+  const ownedRepairArms = new Set<string>();
+  const claimRepair = () => {
+    const current = readFleetState(ctx.stateDir).prs[key];
+    if (!current || current.rearmPending) return;
+    const arm = markRearmPending(ctx, key);
+    if (arm !== undefined) ownedRepairArms.add(arm);
+  };
+  let converged = false;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const current = readFleetState(ctx.stateDir).prs[key];
+    if (!current) {
+      converged = true;
+      break;
+    }
+    if (hasActiveEscalation(current)) {
+      claimRepair();
+      editLabel(ctx, repo, pr, '--add-label', FLEET_NEEDS_HUMAN_LABEL);
+      const after = readFleetState(ctx.stateDir).prs[key];
+      if (!after || hasActiveEscalation(after)) {
+        converged = true;
+        break;
+      }
+    } else {
+      claimRepair();
+      removeLabelToleratingMissing(ctx, repo, pr, FLEET_NEEDS_HUMAN_LABEL);
+      const after = readFleetState(ctx.stateDir).prs[key];
+      if (!after || !hasActiveEscalation(after)) {
+        converged = true;
+        break;
+      }
+    }
   }
-  if (restoreArm !== undefined) clearRearmPending(ctx, key, restoreArm);
+  if (!converged) {
+    const current = readFleetState(ctx.stateDir).prs[key];
+    if (current && !current.rearmPending) markRearmPending(ctx, key);
+    throw new FleetError('PR fleet stop-label cleanup did not converge across concurrent updates');
+  }
+  for (const arm of ownedRepairArms) clearRearmPending(ctx, key, arm);
+}
+
+function reconcileTakeoverLabel(ctx: FleetContext, repo: string, pr: number, key: string): void {
+  const ownedRepairArms = new Set<string>();
+  const claimRepair = () => {
+    const current = readFleetState(ctx.stateDir).prs[key];
+    if (!current || current.rearmPending) return;
+    const arm = markRearmPending(ctx, key);
+    if (arm !== undefined) ownedRepairArms.add(arm);
+  };
+  let converged = false;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const current = readFleetState(ctx.stateDir).prs[key];
+    if (!current) {
+      converged = true;
+      break;
+    }
+    claimRepair();
+    if (current.takeover === false) {
+      removeLabelToleratingMissing(ctx, repo, pr, FLEET_TAKEOVER_LABEL);
+      const after = readFleetState(ctx.stateDir).prs[key];
+      if (!after || after.takeover === false) {
+        converged = true;
+        break;
+      }
+    } else {
+      editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
+      const after = readFleetState(ctx.stateDir).prs[key];
+      if (!after || after.takeover === true) {
+        converged = true;
+        break;
+      }
+    }
+  }
+  if (!converged) {
+    const current = readFleetState(ctx.stateDir).prs[key];
+    if (current && !current.rearmPending) markRearmPending(ctx, key);
+    throw new FleetError('PR fleet takeover-label cleanup did not converge across concurrent updates');
+  }
+  for (const arm of ownedRepairArms) clearRearmPending(ctx, key, arm);
 }
 
 /** True when the entry still belongs to the same takeover arm and has not been reset by a rearm. */
@@ -322,13 +383,19 @@ function escalationArmStillCurrent(entry: FleetEntry | undefined, expected: Flee
   return entry !== undefined && entry.armedAt === expected.armedAt && entry.rounds >= expected.rounds;
 }
 /** True when a comment carrying the marker was written since `since` (the marker is the once-per-escalation key). */
-function markerCommentSince(ctx: FleetContext, repo: string, pr: number, marker: string, since: string): boolean {
+function markerCommentSince(ctx: FleetContext, repo: string, pr: number, marker: string, arm: string, since: string): boolean {
   const view = parseJson<{ comments?: Array<{ body?: string; createdAt?: string }> }>(
     run(ctx, ['pr', 'view', String(pr), '--repo', repo, '--json', 'comments']),
     `pr view ${repo}#${pr}`,
   );
   const sinceMs = Date.parse(since);
-  return (view.comments ?? []).some((c) => (c.body ?? '').includes(marker) && Date.parse(c.createdAt ?? '') >= sinceMs);
+  return (view.comments ?? []).some((c) => {
+    const body = c.body ?? '';
+    if (!body.includes(marker)) return false;
+    const armMatch = /(?:^|\s)arm=([^\s]+)/.exec(body);
+    if (armMatch) return armMatch[1] === arm;
+    return Date.parse(c.createdAt ?? '') >= sinceMs;
+  });
 }
 
 function escalate(ctx: FleetContext, entry: FleetEntry): boolean {
@@ -344,11 +411,11 @@ function escalate(ctx: FleetContext, entry: FleetEntry): boolean {
 
   editLabel(ctx, entry.repo, entry.pr, '--add-label', FLEET_NEEDS_HUMAN_LABEL);
   if (!stillCurrent()) return discardStaleSideEffects();
-  const commented = markerCommentSince(ctx, entry.repo, entry.pr, NEEDS_HUMAN_MARKER, entry.armedAt);
+  const commented = markerCommentSince(ctx, entry.repo, entry.pr, NEEDS_HUMAN_MARKER, entry.armedAt, entry.armedAt);
   if (!stillCurrent()) return discardStaleSideEffects();
   if (!commented) {
     const body = [
-      NEEDS_HUMAN_MARKER,
+      `${NEEDS_HUMAN_MARKER} arm=${entry.armedAt}`,
       '',
       `Automated babysit stopped on this PR after ${entry.rounds} rounds, with ${entry.consecutiveFailures} failed rounds in a row. It is labelled \`${FLEET_NEEDS_HUMAN_LABEL}\` for a person to look at.`,
     ].join('\n');
@@ -822,15 +889,7 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
           // A rearm or newer release landed after this stale sweep passed its checks: honor the latest takeover state.
           const latest = readFleetState(ctx.stateDir).prs[key];
           if (latest?.takeover === true) {
-            const repairArm = latest.rearmPending ? undefined : markRearmPending(ctx, key);
-            editLabel(ctx, repo, candidate.pr, '--add-label', FLEET_TAKEOVER_LABEL);
-            const afterAdd = readFleetState(ctx.stateDir).prs[key];
-            if (afterAdd?.takeover === false) {
-              const cleanupArm = afterAdd.rearmPending ? undefined : markRearmPending(ctx, key);
-              removeLabelToleratingMissing(ctx, repo, candidate.pr, FLEET_TAKEOVER_LABEL);
-              if (cleanupArm !== undefined) clearRearmPending(ctx, key, cleanupArm);
-            }
-            if (repairArm !== undefined) clearRearmPending(ctx, key, repairArm);
+            reconcileTakeoverLabel(ctx, repo, candidate.pr, key);
           }
           outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'escalation changed while releasing; left armed' });
         } else {

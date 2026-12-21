@@ -516,6 +516,74 @@ describe('PR fleet record', () => {
     expect(fake.labels.get(12)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
   });
 
+  it('revalidates a fresh escalation after superseded-restoration cleanup removal', () => {
+    const at = Date.now();
+    const fake = fakeGh(() => at + 4000);
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress', at);
+    let stage: 'idle' | 'cleanupRemove' | 'restorationAdd' | 'secondRemove' | 'done' = 'idle';
+    const gh: GhRunner = (args) => {
+      const isEdit = args[0] === 'pr' && args[1] === 'edit';
+      const addNeeds = isEdit && args.includes('--add-label') && args.includes(FLEET_NEEDS_HUMAN_LABEL);
+      const removeNeeds = isEdit && args.includes('--remove-label') && args.includes(FLEET_NEEDS_HUMAN_LABEL);
+      if (stage === 'idle' && addNeeds) {
+        stage = 'cleanupRemove';
+        rearmFleetPr(ctxWith(fake.runner, at + 500), 'o/r', 12);
+      } else if (stage === 'cleanupRemove' && removeNeeds) {
+        stage = 'restorationAdd';
+        recordFleetRound(
+          { stateDir, gh: fake.runner, settings: { maxRounds: 1, autoReleaseDays: 3 }, now: at + 2000, enabled: true },
+          { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' },
+        );
+      } else if (stage === 'restorationAdd' && addNeeds) {
+        stage = 'secondRemove';
+        rearmFleetPr(ctxWith(fake.runner, at + 2500), 'o/r', 12);
+      } else if (stage === 'secondRemove' && removeNeeds) {
+        stage = 'done';
+        recordFleetRound(
+          { stateDir, gh: fake.runner, settings: { maxRounds: 1, autoReleaseDays: 3 }, now: at + 3000, enabled: true },
+          { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' },
+        );
+      }
+      return fake.runner(args);
+    };
+
+    record(gh, 8, 'progress', at + 1000);
+
+    expect(stage).toBe('done');
+    expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
+    expect(readFleetState(stateDir).prs['o/r#12'].rearmPending).toBeUndefined();
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect(fake.labels.get(12)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+  });
+
+  it('keys handoff comment deduplication to the originating arm', () => {
+    const at = Date.now();
+    const fake = fakeGh(() => at + 1000);
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress', at);
+    let rearmed = false;
+    const gh: GhRunner = (args) => {
+      if (!rearmed && args[0] === 'pr' && args[1] === 'comment') {
+        rearmed = true;
+        rearmFleetPr(ctxWith(fake.runner, at + 500), 'o/r', 12);
+      }
+      return fake.runner(args);
+    };
+
+    record(gh, 8, 'progress', at);
+    expect(rearmed).toBe(true);
+
+    recordFleetRound(
+      { stateDir, gh: fake.runner, settings: { maxRounds: 1, autoReleaseDays: 3 }, now: at + 10 * 24 * 60 * 60 * 1000, enabled: true },
+      { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' },
+    );
+
+    const comments = (fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER));
+    expect(comments).toHaveLength(2);
+    expect(comments[0].body).toContain(`arm=${new Date(at).toISOString()}`);
+    expect(comments[1].body).toContain(`arm=${new Date(at + 500).toISOString()}`);
+    expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
+  });
+
   it('converges after rearm during stale-cleanup restoration and a failed compensating removal', () => {
     const at = Date.now();
     const fake = fakeGh(() => at + 3000);
@@ -1499,6 +1567,58 @@ describe('PR fleet sweep', () => {
     expect(readFleetState(stateDir).prs['o/r#95'].takeover).toBe(false);
     expect(readFleetState(stateDir).prs['o/r#95'].rearmPending).toBeUndefined();
     expect([...(live.get(95) ?? [])]).toEqual([FLEET_NEEDS_HUMAN_LABEL]);
+  });
+
+  it('restores takeover when a rearm lands during stale-sweep cleanup removal', () => {
+    mkdirSync(stateDir, { recursive: true });
+    const oldArm = new Date(NOW - 30 * DAY).toISOString();
+    const oldNeeds = new Date(NOW - 4 * DAY).toISOString();
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: {
+      'o/r#93': {
+        repo: 'o/r', pr: 93, rounds: 8, lastRound: 8, lastVerdict: 'progress', consecutiveFailures: 0,
+        takeover: true, armedAt: oldArm, needsHumanAt: oldNeeds, releasedAt: null,
+      },
+    } }));
+    const live = new Map([[93, new Set(BOTH)]]);
+    const base = sweepRunner(new Map([[93, BOTH]]), live, []);
+    let stage: 'idle' | 'remove' | 'add' | 'cleanup' | 'done' = 'idle';
+    const rewrite = (patch: Record<string, unknown>) => {
+      const state = readFleetState(stateDir);
+      state.prs['o/r#93'] = { ...state.prs['o/r#93'], ...patch } as FleetState['prs'][string];
+      writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
+    };
+    const runner: GhRunner = (args) => {
+      const isEdit = args[0] === 'pr' && args[1] === 'edit';
+      const addTakeover = isEdit && args.includes('--add-label') && args.includes(FLEET_TAKEOVER_LABEL);
+      const removeTakeover = isEdit && args.includes('--remove-label') && args.includes(FLEET_TAKEOVER_LABEL);
+      if (stage === 'idle' && removeTakeover) {
+        stage = 'remove';
+        rewrite({
+          armedAt: new Date(NOW + 1000).toISOString(), needsHumanAt: new Date(NOW + 500).toISOString(),
+          takeover: true, releasedAt: null,
+        });
+      } else if (stage === 'remove' && addTakeover) {
+        stage = 'add';
+        rewrite({ takeover: false, releasedAt: new Date(NOW + 2000).toISOString() });
+      } else if (stage === 'add' && removeTakeover) {
+        stage = 'cleanup';
+        rewrite({
+          takeover: true, armedAt: new Date(NOW + 3000).toISOString(),
+          needsHumanAt: null, releasedAt: null, rearmPending: false,
+        });
+      } else if (stage === 'cleanup' && addTakeover) {
+        stage = 'done';
+      }
+      return base(args);
+    };
+
+    const outcomes = sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW, enabled: true }, 'o/r');
+
+    expect(stage).toBe('done');
+    expect(outcomes).toEqual([expect.objectContaining({ pr: 93, action: 'skipped' })]);
+    expect(readFleetState(stateDir).prs['o/r#93']).toMatchObject({ takeover: true, needsHumanAt: null });
+    expect(readFleetState(stateDir).prs['o/r#93'].rearmPending).toBeUndefined();
+    expect(live.get(93)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
   });
 
   it('retains a repair claim when released takeover reconciliation is exhausted', () => {
