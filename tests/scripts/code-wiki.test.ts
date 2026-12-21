@@ -279,6 +279,40 @@ describe('code-wiki verify-wiki.mjs', () => {
     expect(report).toEqual({ ok: true, problems: [] });
   });
 
+  it('reports a Key Files bullet whose path has an unknown top-level directory', () => {
+    writeWiki({ auth: '# Module: auth\n\n## Key Files\n\n- [`libs/auth/login.ts`](libs/auth/login.ts) - login\n' });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report?.problems).toEqual([{ file: 'modules/auth.md', line: 5, kind: 'path_missing' }]);
+  });
+
+  it('does not check a list item outside the Key Files section', () => {
+    writeWiki({ auth: '# Module: auth\n\n## Public API\n\n- `libs/auth/login.ts` - login\n' });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('accepts a flowchart decision node whose label holds a comparison', () => {
+    writeWiki({ auth: '# Module: auth\n\n```mermaid\nflowchart TD\n    B{is n>0?} -->|yes| C[Done]\n```\n' });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('checks citations that start with . or ./ against the repository', () => {
+    writeFile(join(repo, '.github', 'workflows', 'ci.yml'), 'name: ci\n');
+    writeWiki({
+      auth: '# Module: auth\n\nCI `.github/workflows/ci.yml:1`, gone `.github/workflows/nope.yml:1`, entry `./src/auth/auth.ts:999`.\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report?.problems).toEqual([
+      { file: 'modules/auth.md', line: 3, kind: 'path_missing' },
+      { file: 'modules/auth.md', line: 3, kind: 'line_out_of_range' },
+    ]);
+  });
+
   it('checks citations only on module pages, not on the README', () => {
     writeWiki({ readme: '# Demo\n\nSee `src/auth/missing.ts:3`.\n\n| Module | Purpose |\n|---|---|\n| [`auth`](modules/auth.md) | Login |\n' });
     const { status, report } = run();

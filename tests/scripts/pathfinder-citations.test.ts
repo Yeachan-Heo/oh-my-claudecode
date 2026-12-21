@@ -854,6 +854,26 @@ describe('pathfinder check-citations.mjs', () => {
     expect(report.problems).toContainEqual(expect.objectContaining({ file, kind }));
   });
 
+  it('checks a citation that starts with . or ./ against the repository', () => {
+    mkdirSync(join(repo, '.github', 'workflows'), { recursive: true });
+    writeFileSync(join(repo, '.github', 'workflows', 'ci.yml'), 'name: ci\n');
+    writeArtifacts({ features: '# Features\n\n- CI: `.github/workflows/ci.yml:1`\n- Entry: `./src/a.ts:11`\n' });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report.problems).toEqual([{ file: '00-features.md', line: 4, kind: 'line-out-of-range' }]);
+  });
+
+  it('reports the uncited nodes of a Mermaid block that is still open at the end of the file', () => {
+    writeArtifacts({
+      flowchart: '# Start flow\n\nEntry `src/a.ts:3`.\n\n```mermaid\nflowchart TD\n  A[Uncited Start] --> B[Uncited End]\n',
+    });
+    const { report } = run();
+    expect(report.problems).toEqual([
+      { file: join('01-flowcharts', 'main.md'), line: 7, kind: 'node-no-citation' },
+      { file: join('01-flowcharts', 'main.md'), line: 7, kind: 'node-no-citation' },
+    ]);
+  });
+
   it('points at the artifact file and the line where the bad citation is', () => {
     writeArtifacts({ features: '# Features\n\n- Start: `src/a.ts:3`\n- Bad: `src/a.ts:11`\n' });
     const { report } = run();
