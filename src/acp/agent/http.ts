@@ -1,11 +1,12 @@
 /**
- * `omc serve`: the agent engine behind a local HTTP API. It listens on 127.0.0.1 only, and every
- * /v1 route needs OMC_SERVE_TOKEN as a bearer token. A run keeps its events in memory, so an SSE
+ * `omc serve`: the agent engine behind a local HTTP API. It listens on 127.0.0.1 only, and every route
+ * except GET /health needs OMC_SERVE_TOKEN as a bearer token. A run keeps its events in memory, so an SSE
  * client that connects late still receives all of them.
  */
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { redactTokens } from '../../notifications/redact.js';
 import { AcpError } from '../jsonrpc.js';
 import { assertAcpAgentEnabled, serveToken } from './config.js';
 import { type AgentEvent, AgentSession, type PermissionRequest, type StopReason } from './engine.js';
@@ -15,6 +16,8 @@ export interface ServeOptions {
   env?: NodeJS.ProcessEnv;
   /** Working directory of the sessions. Default: the process working directory. */
   cwd?: string;
+  /** Timers for keep-alive comments, jobs and approval timeouts. Default: the process timers. */
+  scheduler?: Scheduler;
 }
 
 export interface ServeHandle {
@@ -23,12 +26,52 @@ export interface ServeHandle {
   close(): Promise<void>;
 }
 
+/** The timers the server uses. Tests replace them with a clock they advance by hand. */
+export interface Scheduler {
+  setInterval(callback: () => void, ms: number): unknown;
+  clearInterval(handle: unknown): void;
+  setTimeout(callback: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+/** Process timers, unref'd: the listening socket keeps the process alive, the timers must not. */
+const systemScheduler: Scheduler = {
+  setInterval: (callback, ms) => setInterval(callback, ms).unref(),
+  clearInterval: (handle) => clearInterval(handle as NodeJS.Timeout),
+  setTimeout: (callback, ms) => setTimeout(callback, ms).unref(),
+  clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout),
+};
+
+/** A keep-alive comment every 10 seconds keeps an idle chat stream open through proxies. */
+const KEEP_ALIVE_MS = 10_000;
+
+/** A tool use waits this long for a decision, then it is denied. */
+const APPROVAL_TIMEOUT_MS = 300_000;
+
+/** Longest tool input shown in an approval request. */
+const PREVIEW_CHARS = 500;
+
 type Json = Record<string, unknown>;
+
+/** The one model this server offers. A request's `model` field is echoed back, not looked up. */
+const MODEL_ID = 'omc';
+
+/** Tools a chat or responses turn may use without asking. */
+const READ_ONLY_TOOLS: ReadonlySet<string> = new Set(['Read', 'Grep', 'Glob']);
 
 /** Largest request body accepted, in bytes. */
 const MAX_BODY_BYTES = 1024 * 1024;
 
 type RunState = 'running' | 'completed' | 'failed' | 'cancelled';
+
+interface Job {
+  id: string;
+  intervalSeconds: number;
+  prompt: string;
+  handle: unknown;
+  /** Why the last tick could not start its run. Undefined while the ticks start. */
+  lastError?: string;
+}
 
 interface Run {
   id: string;
@@ -60,7 +103,7 @@ export async function startServe(options: ServeOptions): Promise<ServeHandle> {
   const token = serveToken(env);
   if (!token) throw new AcpError('ACP_SERVE_TOKEN_MISSING', 'OMC_SERVE_TOKEN must be set: omc serve only runs with a bearer token');
 
-  const app = new ServeApp(token, options.cwd ?? process.cwd());
+  const app = new ServeApp(token, options.cwd ?? process.cwd(), options.scheduler ?? systemScheduler);
   const server = createServer((req, res) => void app.handle(req, res));
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
@@ -73,24 +116,36 @@ export async function startServe(options: ServeOptions): Promise<ServeHandle> {
 class ServeApp {
   private readonly runs = new Map<string, Run>();
   private readonly named = new Map<string, AgentSession>();
+  /** Answers of requests with an Idempotency-Key, by scope and key. */
+  private readonly replies = new Map<string, Promise<Json>>();
+  /** The session that produced each response, so previous_response_id can continue it. */
+  private readonly responses = new Map<string, AgentSession>();
+  private readonly jobs = new Map<string, Job>();
+  private closing = false;
 
   constructor(
     private readonly token: string,
     private readonly cwd: string,
+    private readonly scheduler: Scheduler,
   ) {}
 
   async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const method = req.method ?? 'GET';
+      if (method === 'GET' && url.pathname === '/health') return send(res, 200, { status: 'ok' });
       if (!this.authorized(req)) {
         send(res, 401, { error: { code: 'unauthorized', message: 'a valid bearer token is required' } });
         return;
       }
-      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-      const method = req.method ?? 'GET';
       const parts = url.pathname.split('/').filter((part) => part !== '');
       if (method === 'GET' && url.pathname === '/v1/capabilities') return send(res, 200, capabilities());
+      if (method === 'GET' && url.pathname === '/v1/models') return send(res, 200, models());
       if (method === 'POST' && url.pathname === '/v1/runs') return await this.createRun(req, res);
       if (method === 'POST' && url.pathname === '/v1/chat/completions') return await this.chatCompletion(req, res);
+      if (method === 'POST' && url.pathname === '/v1/responses') return await this.responsesCompletion(req, res);
+      if (method === 'POST' && url.pathname === '/api/jobs') return await this.createJob(req, res);
+      if (method === 'GET' && url.pathname === '/api/jobs') return send(res, 200, { jobs: [...this.jobs.values()].map(jobView) });
       if (parts.length === 4 && parts[0] === 'v1' && parts[1] === 'runs') {
         const run = this.runs.get(parts[2]);
         if (run) {
@@ -114,9 +169,12 @@ class ServeApp {
 
   /** Ends the sessions and the listening socket, and drops the open connections. */
   async close(server: Server): Promise<void> {
+    this.closing = true;
     // A running turn is interrupted first, so the SDK does not keep working after the server is gone.
     for (const run of this.runs.values()) if (run.state === 'running') void run.session.cancel().catch(() => undefined);
     for (const session of this.named.values()) session.close();
+    for (const session of this.responses.values()) session.close();
+    for (const job of this.jobs.values()) this.scheduler.clearInterval(job.handle);
     for (const run of this.runs.values()) if (run.ownsSession) run.session.close();
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
@@ -165,7 +223,7 @@ class ServeApp {
           const [name, data] = eventFrame(event);
           emit(run, name, data);
         },
-        onPermission: (request) => askApproval(run, request),
+        onPermission: (request) => askApproval(run, request, this.scheduler),
       })
       .then(
         (stopReason) => finish(run, stopReason),
@@ -195,8 +253,7 @@ class ServeApp {
     const decision = requireString(body, 'decision');
     if (decision !== 'allow' && decision !== 'deny') throw new HttpError(400, 'invalid_decision', 'decision must be allow or deny');
     const decide = run.approvals.get(approvalId);
-    if (!decide) throw new HttpError(404, 'approval_not_found', `no pending approval ${approvalId}`);
-    run.approvals.delete(approvalId);
+    if (!decide) throw new HttpError(409, 'approval_not_pending', `no pending approval ${approvalId}`);
     decide(decision === 'allow');
     send(res, 200, { status: 'recorded' });
   }
@@ -219,66 +276,212 @@ class ServeApp {
     send(res, 200, { status: 'cancelling' });
   }
 
-  /** One-shot chat: a fresh session per request. Tools that need approval are denied (no approval channel). */
+  /**
+   * One chat request. X-OMC-Session-Id continues a named session; without it the request gets a fresh one.
+   * Idempotency-Key replays the stored answer of a finished request that used the same key.
+   */
   private async chatCompletion(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const body = await readJson(req);
-    const messages = Array.isArray(body.messages) ? (body.messages as unknown[]) : [];
-    const last = [...messages].reverse().find((message) => isRecord(message) && message.role === 'user' && typeof message.content === 'string');
-    if (!isRecord(last)) throw new HttpError(400, 'invalid_messages', 'messages must contain a user message with string content');
-    const model = typeof body.model === 'string' ? body.model : 'omc';
+    const sessionName = sessionHeader(req);
+    const prompt = chatPrompt(body.messages, sessionName !== undefined);
+    const model = typeof body.model === 'string' ? body.model : MODEL_ID;
     const id = `chatcmpl-${randomUUID()}`;
     const created = Math.floor(Date.now() / 1000);
-    const session = new AgentSession({ cwd: this.cwd });
-    // A client that goes away stops its turn: nobody reads the rest of it.
+    if (body.stream === true) {
+      const progress = body.tool_progress_events !== false;
+      return this.withSession(sessionName, res, false, (session) => this.streamChat(res, session, prompt, { id, created, model, progress }));
+    }
+    const keyed = typeof req.headers['idempotency-key'] === 'string' && req.headers['idempotency-key'] !== '';
+    return this.idempotent(req, res, 'chat', () =>
+      this.withSession(sessionName, res, keyed, async (session) => {
+        let content = '';
+        await this.runPrompt(session, prompt, (event) => {
+          if (event.type === 'text') content += event.text;
+        });
+        return { id, object: 'chat.completion', created, model, choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }] };
+      }),
+    );
+  }
+
+  /** A job starts one run of its prompt every interval. Jobs live only as long as the server. */
+  private async createJob(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const body = await readJson(req);
+    const interval = body.interval_seconds;
+    if (typeof interval !== 'number' || !Number.isInteger(interval) || interval < 1) {
+      throw new HttpError(400, 'invalid_body', 'interval_seconds must be a whole number of seconds, at least 1');
+    }
+    const prompt = requireString(body, 'prompt');
+    const job: Job = { id: `job_${randomUUID()}`, intervalSeconds: interval, prompt, handle: undefined };
+    job.handle = this.scheduler.setInterval(() => this.tickJob(job), interval * 1000);
+    this.jobs.set(job.id, job);
+    send(res, 201, { job_id: job.id, interval_seconds: interval });
+  }
+
+  /** One tick starts one run in a fresh session. A tick that cannot start is kept on the job; the next tick tries again. */
+  private tickJob(job: Job): void {
+    try {
+      this.startRun(new AgentSession({ cwd: this.cwd }), job.prompt, true);
+      job.lastError = undefined;
+    } catch (error) {
+      job.lastError = errorMessage(error);
+    }
+  }
+
+  /**
+   * POST /v1/responses. previous_response_id continues the session that answered it, and `conversation` names
+   * a session as X-OMC-Session-Id does. A session that answered stays open for later requests.
+   */
+  private async responsesCompletion(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const body = await readJson(req);
+    if (body.stream === true) throw new HttpError(400, 'unsupported_stream', 'stream is not supported on /v1/responses');
+    const previous = optionalString(body, 'previous_response_id');
+    const conversation = optionalString(body, 'conversation');
+    if (previous !== undefined && conversation !== undefined) {
+      throw new HttpError(400, 'conflicting_session', 'name either previous_response_id or conversation, not both');
+    }
+    const prompt = responsesPrompt(body.input, previous !== undefined || conversation !== undefined);
+    const model = typeof body.model === 'string' ? body.model : MODEL_ID;
+    const created = Math.floor(Date.now() / 1000);
+    return this.idempotent(req, res, 'responses', async () => {
+      const fresh = previous === undefined && conversation === undefined;
+      const session = previous !== undefined ? this.answeredBy(previous) : conversation !== undefined ? this.namedSession(conversation) : new AgentSession({ cwd: this.cwd });
+      if (session.busy) throw new HttpError(409, 'session_busy', 'the session is running a prompt');
+      let text = '';
+      try {
+        await this.runPrompt(session, prompt, (event) => {
+          if (event.type === 'text') text += event.text;
+        });
+      } catch (error) {
+        if (fresh) session.close();
+        throw error;
+      }
+      const id = `resp_${randomUUID()}`;
+      this.responses.set(id, session);
+      return {
+        id,
+        object: 'response',
+        created_at: created,
+        status: 'completed',
+        model,
+        output: [
+          { id: `msg_${randomUUID()}`, type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text, annotations: [] }] },
+        ],
+        output_text: text,
+      };
+    });
+  }
+
+  private answeredBy(responseId: string): AgentSession {
+    const session = this.responses.get(responseId);
+    if (!session) throw new HttpError(404, 'previous_response_not_found', `no response ${responseId}`);
+    return session;
+  }
+
+  /**
+   * Runs `work` in the named session, or in a fresh session that is closed afterwards. A client that goes away
+   * stops its turn, because nobody reads the rest of it. With `keepOnDisconnect` the turn runs on, so that a
+   * retry can read the answer; closing the server stops it either way.
+   */
+  private async withSession<T>(
+    sessionName: string | undefined,
+    res: ServerResponse,
+    keepOnDisconnect: boolean,
+    work: (session: AgentSession) => Promise<T>,
+  ): Promise<T> {
+    const session = sessionName === undefined ? new AgentSession({ cwd: this.cwd }) : this.namedSession(sessionName);
+    if (session.busy) throw new HttpError(409, 'session_busy', 'the session is running a prompt');
     res.on('close', () => {
-      if (!res.writableFinished) void session.cancel().catch(() => undefined);
+      if (!res.writableFinished && (!keepOnDisconnect || this.closing)) void session.cancel().catch(() => undefined);
     });
     try {
-      if (body.stream === true) {
-        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
-        try {
-          await session.prompt(last.content as string, {
-            onEvent: (event) => {
-              if (event.type === 'text') streamFrame(res, JSON.stringify(chunk(id, created, model, { content: event.text }, null)));
-            },
-            onPermission: () => Promise.resolve(false),
-          });
-          streamFrame(res, JSON.stringify(chunk(id, created, model, {}, 'stop')));
-        } catch (error) {
-          // The status line is already sent, so a failed turn ends the stream with an error frame.
-          streamFrame(res, JSON.stringify({ error: { message: errorMessage(error), type: 'turn_failed' } }));
-        }
-        streamFrame(res, '[DONE]');
-        res.end();
-        return;
-      }
-      let content = '';
-      await session.prompt(last.content as string, {
-        onEvent: (event) => {
-          if (event.type === 'text') content += event.text;
-        },
-        onPermission: () => Promise.resolve(false),
-      });
-      send(res, 200, {
-        id,
-        object: 'chat.completion',
-        created,
-        model,
-        choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
-      });
+      return await work(session);
     } finally {
-      session.close();
+      if (sessionName === undefined) session.close();
     }
+  }
+
+  /** Sends the answer of `work`. A key seen before gets the same answer again, and `work` does not run twice. */
+  private async idempotent(req: IncomingMessage, res: ServerResponse, scope: string, work: () => Promise<Json>): Promise<void> {
+    const key = req.headers['idempotency-key'];
+    if (typeof key !== 'string' || key === '') {
+      send(res, 200, await work());
+      return;
+    }
+    const slot = `${scope}:${key}`;
+    let reply = this.replies.get(slot);
+    if (reply === undefined) {
+      reply = work();
+      this.replies.set(slot, reply);
+      void reply.catch(() => {
+        this.replies.delete(slot);
+      });
+    }
+    send(res, 200, await reply);
+  }
+
+  /**
+   * Streams a chat turn as chat.completion.chunk frames. With `progress`, each tool use is also sent as an
+   * omc.tool.progress event carrying the tool name, not its input.
+   */
+  private async streamChat(
+    res: ServerResponse,
+    session: AgentSession,
+    prompt: string,
+    out: { id: string; created: number; model: string; progress: boolean },
+  ): Promise<void> {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+    const keepAlive = this.scheduler.setInterval(() => {
+      if (!res.destroyed) res.write(': keep-alive\n\n');
+    }, KEEP_ALIVE_MS);
+    try {
+      await this.runPrompt(session, prompt, (event) => {
+        if (event.type === 'text') {
+          streamFrame(res, JSON.stringify(chunk(out.id, out.created, out.model, { content: event.text }, null)));
+        } else if (event.type === 'tool_call' && out.progress && !res.destroyed) {
+          res.write(`event: omc.tool.progress\ndata: ${JSON.stringify({ id: event.id, name: event.name })}\n\n`);
+        }
+      });
+      streamFrame(res, JSON.stringify(chunk(out.id, out.created, out.model, {}, 'stop')));
+    } catch (error) {
+      // The status line is already sent, so a failed turn ends the stream with an error frame.
+      streamFrame(res, JSON.stringify({ error: { message: errorMessage(error), type: 'turn_failed' } }));
+    } finally {
+      this.scheduler.clearInterval(keepAlive);
+    }
+    streamFrame(res, '[DONE]');
+    res.end();
+  }
+
+  /** A chat or responses turn. Read-only tools run; any other tool is denied, as dontAsk would deny it. */
+  private async runPrompt(session: AgentSession, prompt: string, onEvent: (event: AgentEvent) => void): Promise<void> {
+    await session.prompt(prompt, {
+      onEvent,
+      onPermission: (request) => Promise.resolve(READ_ONLY_TOOLS.has(request.toolName)),
+    });
   }
 }
 
-/** A run asks the client to decide one tool use; the decision comes back through POST /approval. */
-function askApproval(run: Run, request: PermissionRequest): Promise<boolean> {
+/**
+ * A run asks the client to decide one tool use; the decision comes back through POST /approval. Without a
+ * decision within APPROVAL_TIMEOUT_MS the tool is denied. The event carries a redacted preview of the input.
+ */
+function askApproval(run: Run, request: PermissionRequest, scheduler: Scheduler): Promise<boolean> {
   const approvalId = randomUUID();
   return new Promise<boolean>((resolve) => {
-    run.approvals.set(approvalId, resolve);
-    emit(run, 'approval.requested', { approval_id: approvalId, tool: request.toolName, input: request.input });
+    const decide = (allowed: boolean): void => {
+      scheduler.clearTimeout(timer);
+      run.approvals.delete(approvalId);
+      resolve(allowed);
+    };
+    const timer = scheduler.setTimeout(() => decide(false), APPROVAL_TIMEOUT_MS);
+    run.approvals.set(approvalId, decide);
+    emit(run, 'approval.requested', { approval_id: approvalId, tool: request.toolName, preview: previewOf(request.input) });
   });
+}
+
+/** The tool input as a client may read it: tokens redacted, cut to PREVIEW_CHARS characters. */
+function previewOf(input: Json): string {
+  return redactTokens(JSON.stringify(input)).slice(0, PREVIEW_CHARS);
 }
 
 function finish(run: Run, outcome: StopReason | Error): void {
@@ -318,21 +521,85 @@ function chunk(id: string, created: number, model: string, delta: Json, finishRe
   return { id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta, finish_reason: finishReason }] };
 }
 
+/**
+ * The prompt for a chat request. A new conversation folds all its messages into one prompt. A continued
+ * session already holds its history, so only the last user message is sent.
+ */
+function chatPrompt(messages: unknown, continuing: boolean): string {
+  if (!Array.isArray(messages) || messages.length === 0) throw new HttpError(400, 'invalid_messages', 'messages must be a non-empty array');
+  const turns = messages.map((message: unknown) => {
+    if (!isRecord(message) || typeof message.role !== 'string') throw new HttpError(400, 'invalid_messages', 'every message needs a role');
+    const text = contentText(message.content);
+    if (text === undefined) throw new HttpError(400, 'invalid_messages', 'message content must be a string or a list of text parts');
+    return { role: message.role, text };
+  });
+  const last = turns[turns.length - 1];
+  if (last.role !== 'user') throw new HttpError(400, 'invalid_messages', 'the last message must come from the user');
+  if (continuing || turns.length === 1) return last.text;
+  return turns.map((turn) => `${turn.role}: ${turn.text}`).join('\n\n');
+}
+
+/** Text of a message's content: a string, or the text parts of a list. Undefined for any other shape. */
+function contentText(content: unknown): string | undefined {
+  if (content === undefined || content === null) return '';
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return undefined;
+  return content.map((part: unknown) => (isRecord(part) && typeof part.text === 'string' ? part.text : '')).join('\n');
+}
+
+/** The prompt for a responses request: a string input is the prompt, a list of messages goes through chatPrompt. */
+function responsesPrompt(input: unknown, continuing: boolean): string {
+  if (typeof input === 'string' && input !== '') return input;
+  if (Array.isArray(input)) return chatPrompt(input, continuing);
+  throw new HttpError(400, 'invalid_input', 'input must be a non-empty string or a list of messages');
+}
+
+/** The session a request names with X-OMC-Session-Id, or undefined when it names none. */
+function sessionHeader(req: IncomingMessage): string | undefined {
+  const value = req.headers['x-omc-session-id'];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || value === '') throw new HttpError(400, 'invalid_session', 'X-OMC-Session-Id must be a non-empty string');
+  return value;
+}
+
+function models(): Json {
+  return { object: 'list', data: [{ id: MODEL_ID, object: 'model', created: 0, owned_by: 'omc' }] };
+}
+
 function capabilities(): Json {
   return {
     schema_version: '1.0',
     kind: 'serve',
     engine: 'claude-agent-sdk',
     endpoints: [
+      'GET /health',
       'GET /v1/capabilities',
+      'GET /v1/models',
       'POST /v1/runs',
       'GET /v1/runs/:id/events',
       'POST /v1/runs/:id/approval',
       'POST /v1/runs/:id/steer',
       'POST /v1/runs/:id/stop',
       'POST /v1/chat/completions',
+      'POST /v1/responses',
+      'POST /api/jobs',
+      'GET /api/jobs',
     ],
-    features: { streaming: true, approvals: true, steer: true, chat_completions: true },
+    features: { streaming: true, approvals: true, steer: true, chat_completions: true, responses: true, jobs: true },
+    settings: {
+      approval_timeout_seconds: APPROVAL_TIMEOUT_MS / 1000,
+      keep_alive_seconds: KEEP_ALIVE_MS / 1000,
+      read_only_tools: [...READ_ONLY_TOOLS],
+      jobs_persist_across_restarts: false,
+    },
+  };
+}
+
+function jobView(job: Job): Json {
+  return {
+    job_id: job.id,
+    interval_seconds: job.intervalSeconds,
+    ...(job.lastError !== undefined ? { last_error: job.lastError } : {}),
   };
 }
 
