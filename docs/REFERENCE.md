@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (117 Total)](#skills-117-total)
+- [Skills (118 Total)](#skills-118-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -142,6 +142,8 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | -------------------------- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `OMC_STATE_DIR`            | _(unset)_            | Centralized state directory. When set, OMC stores state at `$OMC_STATE_DIR/{project-id}/` instead of `{worktree}/.omc/`. This preserves state across worktree deletions. The project identifier is derived from the git remote URL (or worktree path for local-only repos). |
 | `OMC_AFK_INCLUDE_USER_SETTINGS` | `0` | Set to `1` to load user-level settings and hooks in factory chain links and `omc ralph afk`; see the AFK settings note below. |
+| `OMC_RALPH_WORKER_MODEL` | _(unset)_ | Model for the worker sessions of `omc ralph loop` when `--worker-model` is not given. The loop is registered only with `OMC_RALPH_LOOP=1`. |
+| `OMC_RALPH_LOOP` | `0` | Set to `1` to register `omc ralph loop`: up to 20 iterations, each a fresh worker session and then a read-only reviewer session. A SHIP ends the loop only when `omc ralph verify` passes for that iteration. Unset, the subcommand does not exist. |
 | `OMC_BRIDGE_SCRIPT`        | _(auto-detected)_    | Path to the Python bridge script                                                                                                                                                                                                                                            |
 | `OMC_PARALLEL_EXECUTION`   | `true`               | Enable/disable parallel agent execution                                                                                                                                                                                                                                     |
 | `OMC_CODEX_DEFAULT_MODEL`  | _(provider default)_ | Default model for Codex CLI workers                                                                                                                                                                                                                                         |
@@ -367,7 +369,11 @@ Multi-plan layout, enabled by `--plan-id <id>` or `--auto-plan-id` on `omc ultra
 .omc/ultragoal/plans/{planId}/ledger.jsonl
 ```
 
-`--auto-plan-id` derives `{epochMs}-{slug}` from the brief title, so two parallel sessions running `omc ultragoal create-goals --auto-plan-id ...` never collide. Subsequent commands (`status`, `add-goal`, `complete-goals`, `checkpoint`, `record-review-blockers`) auto-resolve the plan when there is exactly one; when there are multiple, they require `--plan-id <id>`. `omc ultragoal list-plans` enumerates the available plan ids.
+`--auto-plan-id` derives `{epochMs}-{slug}` from the brief title, so two parallel sessions running `omc ultragoal create-goals --auto-plan-id ...` never collide. Subsequent commands (`status`, `add-goal`, `complete-goals`, `checkpoint`, `record-review-blockers`) auto-resolve the plan when there is exactly one; when there are multiple, they require `--plan-id <id>`. `omc ultragoal list-plans` enumerates the available plan ids. The plan a mutating command (`create-goals`, `add-goal`, `complete-goals`, `checkpoint`, `steer`, `classify-blocker`, `record-user-blocker`, `record-review-blockers`) resolves is recorded as `plan_id` in the session's ultragoal state once the command has succeeded (a refused command leaves `plan_id` unchanged), which the Stop hook reads to find the plan when several exist. `status` and `list-plans` do not record. The session is the first of `OMC_SESSION_ID` and `CLAUDE_CODE_SESSION_ID` (the session id Claude Code sets in Bash commands, with its aliases `CLAUDE_SESSION_ID` and `CLAUDECODE_SESSION_ID`) that has an active ultragoal state. Without either no `plan_id` is written, and with several plans the hooks fall back to the legacy directory, which holds no plan. `omc ralph afk` exports `OMC_SESSION_ID`.
+
+#### Ultragoal review blocker ceiling
+
+`OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS` caps the goals a plan holds in `review_blocked` status; opt-in: unset (or `0`) means no ceiling. The count is cumulative over the plan, not consecutive rounds. Only digits are a valid value: anything else gives no ceiling with one warning line on stderr. A refused round is kept in `ledger.jsonl` as a `final_review_failed` row with `"capped":true`, and with `OMC_JEV_STOP_PROGRESS=1` the Stop hook releases the turn on it, for the plan the session resolves: the `plan_id` in its state, else the legacy layout or the only plan under `plans/`. See [docs/ultragoal.md](ultragoal.md#review-blocker-ceiling).
 
 ### When to Re-run Setup
 
@@ -856,6 +862,36 @@ omc finalize require --session <id>
 - `omc finalize init` rewrites `.claude/omc.jsonc` as plain JSON, so comments in that file are not kept. Its section is written to the repository top-level config.
 - A pull request receipt (`requirePr`) is kept only while `check` sees the PR open at HEAD; any other answer, including a failed `gh`, clears it.
 
+### `omc operate`
+
+Drives a Claude session that runs in a tmux pane toward a goal. It sends nothing unless you run `start` or `resume`. The loop observes the pane, classifies it (`working`, `completed`, `stalled`, `awaiting_input`, `rate_limited`, `api_error`, `context_full`, `pane_dead`), repairs what is stuck within a budget, and lets the finalize gate decide completion.
+
+```bash
+omc operate observe --pane %7 [--json]                 # read-only: pane state, rate-limit analysis and linked session
+omc operate start --goal "<text>" [--pane %7] [--max-iterations 10] [--no-finalize] [--restart] [--detach]
+omc operate status [<id>] [--json]
+omc operate resume <id>
+omc operate stop <id>
+```
+
+- A pane is linked to a session through its SessionStart marker (`tmux_pane`, `tmux_socket` and `transcript_path` in `<omcRoot>/state/sessions/<id>/session-started.json`). `tmux_socket` is the tmux server the pane lives on: a pane id repeats across servers, so every call to the pane goes to that socket, and a marker without `tmux_socket` names no pane. Without `--pane`, `start` launches `claude` in a new pane and waits up to 30 s for a marker that was written after the launch. A pane without a marker, or whose marker names another session, is `blocked`, and nothing is sent. A marker from an earlier boot is never taken. Before each key the loop checks the marker, the pane pid, and that claude still runs in the pane; a pane that shows its shell is `blocked`.
+- `start` needs the `finalize` section of `.claude/omc.jsonc`. Without it, run `omc finalize init` or pass `--no-finalize`; a run with `--no-finalize` ends as `completed_unverified`, never `COMPLETE`.
+- Budget: `--max-iterations` (default 10 observations), 3 repairs per class and 8 in total. A send the pane did not take is not counted.
+- Repairs are fixed texts. `context_full` types `/compact` alone, since a command inside a sentence is only text. `awaiting_input` stops the run for you to answer in the pane. A rate limit is answered by the `omc wait` daemon when it runs; otherwise the loop sends the resume sequence once per limit screen. A quiet pane whose transcript cannot be read is `blocked`: the loop cannot tell that its turn ended.
+- Errors and questions count only in the last 6 non-empty lines of a quiet pane, and a turn that ended with assistant text is never classed `api_error` or `context_full`.
+- `--restart` replaces a pane that exited with `claude --resume <session>`. A receipt (session id, transcript size and hash of its last 64 KiB, git state) is written and read back first; without it nothing is restarted, and nothing is restarted when the transcript cannot be read.
+- State is kept in `<omcRoot>/state/operate/<id>.json`. `resume` continues any run that is not terminal (`complete`, `completed_unverified`, `budget_exhausted`, `pane_dead`), and refuses a run whose loop is still alive. `status` marks a running run whose loop is gone as stale.
+- `stop` writes a request file `<id>.stop` and leaves the state alone; the loop reads it at its next observation and `resume` removes it.
+
+Recording the pane frames of the four classes that a live session can show (`working`, `completed`, `awaiting_input`, `stalled`) into the operate corpus needs a logged-in Claude Code session. The `--state` names are kebab-case (`working`, `completed`, `awaiting-input`, `stalled`); the class in the manifest uses the underscore form (`awaiting_input`). Owner steps:
+
+```bash
+node scripts/record-pane-frames.mjs record --provider claude --cwd <project dir> --step 'wait:<regex>' ...
+node scripts/record-pane-frames.mjs extract --from <frames.txt> --state awaiting-input --source recorded --corpus src/operate/__tests__/fixtures/pane-frames
+```
+
+`extract` writes the frame to `<provider>/<version>/<state>.txt` and adds a manifest entry with a `state` key and no class. Then edit that entry by hand: rename `state` to `class` (underscore form), add `alive`, `pane_unchanged_ms`, `transcript_unchanged_ms` and `last_entry`, and delete the synthetic entry of the same class, so each class has exactly one frame.
+
 ### `omc lookout`
 
 Pre-flight danger scan for autonomous runs. Before an unattended effort starts (graph run, autopilot, launch, a multi-agent team), lookout scans the task briefing and the workspace state and reports machine-readable findings. Advisory by design: it never blocks, never mutates, and has no skip-file backdoor.
@@ -1213,7 +1249,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (117 Total)
+## Skills (118 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1264,6 +1300,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `drydock`                 | Shipyard harness scaffold: 4-pillar shared environment, --check drift audit    | `/oh-my-claudecode:drydock`                 |
 | `execute`                 | Carry an approved task through to working, verified code                       | `/oh-my-claudecode:execute`                |
 | `external-context`        | Parallel document-specialist research                                          | `/oh-my-claudecode:external-context`       |
+| `extragoal`               | External review gate: a read-only reviewer from another model family judges the branch diff (`omc extragoal review`) | `/oh-my-claudecode:extragoal`              |
 | `figure-it-out`           | Design a bespoke playbook for tasks no bundled skill fits                      | `/oh-my-claudecode:figure-it-out`           |
 | `fix-ci`                  | Classify CI failures (real/flaky/environmental) and fix the real ones          | `/oh-my-claudecode:fix-ci`                  |
 | `fix-merge-conflicts`     | Resolve conflicts preserving both sides' intent, non-interactively             | `/oh-my-claudecode:fix-merge-conflicts`     |

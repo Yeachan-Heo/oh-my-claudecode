@@ -54,6 +54,7 @@
     "./skills/drydock/",
     "./skills/execute/",
     "./skills/external-context/",
+    "./skills/extragoal/",
     "./skills/figure-it-out/",
     "./skills/fix-ci/",
     "./skills/fix-merge-conflicts/",

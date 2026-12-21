@@ -46,6 +46,7 @@ import { closeoutPath, isCloseoutSatisfied, isDeslopStatus, readCloseout, writeC
 import { executePlanActions, loadMapRecords, parseMapRef, planFromMap, renderActionOutcomes, renderMapPlan } from '../../factory/map-ingest.js';
 import { composeMapPrd, criteriaItems, finalizeMapRun, launchGate, mapRunTaskPrompt, readMapRunSidecar } from '../../factory/map-run.js';
 import { defaultSpawnFn, factoryLinkArgv } from '../../hooks/session-end/spawn-next.js';
+import { ralphLoopCommand } from './ralph-loop.js';
 import { MAX_VERIFY_COMMANDS, MAX_VERIFY_COMMAND_LENGTH, VERIFY_COMMAND_PATTERN } from '../../hooks/session-end/routing.js';
 
 /** Read-only git commands ralph's stale-PRD detection and gitGrep checks need. */
@@ -119,7 +120,7 @@ export function materializeRalphSkill(directory: string): SkillMaterialization |
   return { status: 'created', path: target };
 }
 
-function prepareRalphSkill(directory: string): SkillMaterialization | null {
+export function prepareRalphSkill(directory: string): SkillMaterialization | null {
   const materialized = materializeRalphSkill(directory);
   if (materialized?.status === 'diverged') {
     console.warn(`warning: ${materialized.path} differs from the bundled ralph skill — delete it to refresh, or keep it if the divergence is intentional`);
@@ -182,6 +183,17 @@ Examples:
       console.log(`cwd ${process.cwd()}; verify: ${(options.verify ?? []).length > 0 ? options.verify.join(', ') : '(none declared)'}`);
       if (materialized?.status === 'created') console.log(`ralph skill materialized: ${materialized.path} (consider gitignoring .claude/)`);
     });
+
+  // Iterated ralph (worker, then read-only reviewer, SHIP gated by verify). Off unless opted in.
+  if (process.env.OMC_RALPH_LOOP === '1') {
+    ralphLoopCommand(cmd, {
+      workerArgv: (task, sessionId) => ralphAfkArgv(task, [], sessionId),
+      prepareSkill: prepareRalphSkill,
+      gateCommands: loopGateCommands,
+      verify: (sessionId, directory, commands) => ralphVerify({ session: sessionId, trustedCommands: commands }, directory),
+      feedbackEnv: RALPH_AFK_FEEDBACK_ENV,
+    });
+  }
 
   cmd
     .command('verify')
@@ -455,6 +467,21 @@ export function resolveFeedbackTimeoutMs(raw?: string): number | null {
   return timeoutMs >= 1 ? timeoutMs : null;
 }
 
+/**
+ * Gate commands for `omc ralph loop`: the PRD's feedbackCommands as they stand
+ * before the first worker session (the project PRD or the omc-state PRD), through
+ * the AFK boundary check. The loop pins the command strings, not what they run:
+ * a command such as `npm test` still runs the package.json script, which a worker
+ * can rewrite. Package scripts are not read as a gate source.
+ */
+export function loopGateCommands(directory: string): { commands: string[]; prdError?: string } {
+  const prdPath = findPrdPath(directory);
+  if (!prdPath) return { commands: [] };
+  const { prd, error } = readPrdFromPath(prdPath);
+  if (error) return { commands: [], prdError: error };
+  return { commands: afkFeedbackCommands(prd?.feedbackCommands ?? []) };
+}
+
 /** Run one feedback command on the current tree and fingerprint its failures. */
 export function runFeedbackCommand(
   command: string,
@@ -624,7 +651,7 @@ export function ralphCloseout(
 }
 
 /** The verify action, extracted so tests can drive it directly. Exit code is the contract. */
-export function ralphVerify(options: { json?: boolean; session?: string; writeBaseline?: boolean; timeoutMs?: number; fresh?: boolean }, directory: string = process.cwd(), now: Date = new Date()): number {
+export function ralphVerify(options: { json?: boolean; session?: string; writeBaseline?: boolean; timeoutMs?: number; fresh?: boolean; trustedCommands?: string[] }, directory: string = process.cwd(), now: Date = new Date()): number {
   const stateRoot = getOmcRoot(directory);
   let sessionId = options.session ?? process.env.OMC_SESSION_ID ?? '';
   if (sessionId) {
@@ -655,7 +682,10 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
   const path = sessionId ? baselinePath(stateRoot, sessionId) : '';
   const readCurrentBaseline = () => (path ? readBaseline(path) : null);
   const baseline = readCurrentBaseline();
-  const resolution = resolveFeedbackCommands(directory, sessionId || undefined);
+  // The loop's SHIP gate passes its commands in: it must not read the session PRD, which the worker can rewrite.
+  const resolution: { commands: string[]; prdError?: string } = options.trustedCommands
+    ? { commands: options.trustedCommands }
+    : resolveFeedbackCommands(directory, sessionId || undefined);
   if (resolution.prdError) {
     console.error(`omc ralph verify: ${resolution.prdError}`);
     if (options.json) {

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { createHash } from "crypto";
 import { spawnSync } from "child_process";
 import * as fs from "fs";
@@ -7,6 +7,7 @@ import * as path from "path";
 import { pathToFileURL } from "url";
 // @ts-expect-error the hook helper module has no type declarations
 import { resolveOmcStateRoot } from "../../scripts/lib/state-root.mjs";
+import { recordSessionPlanId } from "../ultragoal/artifacts.js";
 
 const WORKTREE = process.cwd();
 
@@ -68,6 +69,14 @@ async function writeState(sid: string, extra: Record<string, unknown> = {}): Pro
   const state: Record<string, unknown> = { active: true, session_id: sid, project_path: PROJECT, claude_goal_objective: "test objective for the stop progress release", started_at: now, updated_at: now, current_phase: "executing", ...extra };
   fs.writeFileSync(path.join(dir, "ultragoal-state.json"), JSON.stringify(state));
   return root;
+}
+
+// Records the plan the way `omc ultragoal` does in a Claude Code Bash command: the host sets CLAUDE_CODE_SESSION_ID there and
+// OMC_SESSION_ID is not set (recordSessionPlanId, in the ultragoal state of the session).
+async function recordPlanId(sid: string, planId: string): Promise<void> {
+  process.env.OMC_STATE_DIR = STATE_DIR;
+  process.env.CLAUDE_CODE_SESSION_ID = sid;
+  try { recordSessionPlanId(PROJECT, planId); } finally { delete process.env.OMC_STATE_DIR; delete process.env.CLAUDE_CODE_SESSION_ID; }
 }
 
 async function writeToolError(sid: string, toolError: Record<string, unknown>): Promise<void> {
@@ -400,12 +409,13 @@ describe("persistent-mode Stop rows and the provider process", () => {
   });
 });
 
+const journalRows = (sid: string): Record<string, unknown>[] => {
+  const file = path.join(TMP, "logs", "denials.jsonl");
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>).filter((row) => row.session_id === sid);
+};
+
 describe("persistent-mode Stop background wait and context output", () => {
-  const journalRows = (sid: string): Record<string, unknown>[] => {
-    const file = path.join(TMP, "logs", "denials.jsonl");
-    if (!fs.existsSync(file)) return [];
-    return fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>).filter((row) => row.session_id === sid);
-  };
   const WAIT: Record<string, string> = { OMC_JEV_STOP_PROGRESS: "1", OMC_JEV_STOP_BACKGROUND_WAIT: "1" };
   const CONTEXT: Record<string, string> = { OMC_JEV_STOP_CONTEXT_OUTPUT: "1" };
 
@@ -490,6 +500,202 @@ describe("persistent-mode Stop background wait and context output", () => {
   });
 });
 
+describe("persistent-mode Stop progress with ultragoal steering", () => {
+  it("releases Stop at the seventh block when only annotate_ledger rows are added between the blocks", async () => {
+    const sid = "steer-annotate-only";
+    const ledger = path.join(await stateRoot(), "ultragoal", "ledger.jsonl");
+    await writeState(sid);
+    fs.mkdirSync(path.dirname(ledger), { recursive: true });
+    fs.writeFileSync(ledger, JSON.stringify({ ts: new Date().toISOString(), event: "plan_created", message: "1 goal(s) created" }) + "\n");
+    for (let i = 1; i <= 7; i++) {
+      const o = json(runHook({ OMC_JEV_STOP_PROGRESS: "1" }, sid, { transcript_path: writeTranscript(sid) }));
+      if (i < 7) {
+        expect(o.decision).toBe("block");
+      } else {
+        expect(o.decision).toBeUndefined();
+        expect(String(o.systemMessage ?? "")).toMatch(/after 7 Stop blocks without progress/);
+      }
+      fs.appendFileSync(ledger, JSON.stringify({ ts: new Date().toISOString(), event: "steering_accepted", steeringKind: "annotate_ledger", message: "retry logged" }) + "\n");
+    }
+  });
+});
+
+describe("persistent-mode Stop with a blocker classification", () => {
+  const SWITCH: Record<string, string> = { OMC_JEV_STOP_PROGRESS: "1" };
+  // The plans written here must not leak into the other Stop tests of this file.
+  afterEach(async () => {
+    fs.rmSync(path.join(await stateRoot(), "ultragoal"), { recursive: true, force: true });
+  });
+  // A plan with one goal in progress and the given ledger rows, in the legacy layout or under plans/<planId>.
+  async function writePlanWithLedger(rows: Array<Record<string, unknown>>, planId?: string): Promise<void> {
+    const root = await stateRoot();
+    const dir = planId ? path.join(root, "ultragoal", "plans", planId) : path.join(root, "ultragoal");
+    fs.mkdirSync(dir, { recursive: true });
+    const now = new Date().toISOString();
+    fs.writeFileSync(path.join(dir, "goals.json"), JSON.stringify({
+      version: 1, createdAt: now, updatedAt: now, briefPath: "brief.md", goalsPath: "goals.json", ledgerPath: "ledger.jsonl",
+      activeGoalId: "G001-first",
+      goals: [{ id: "G001-first", title: "First", objective: "Complete first milestone.", status: "in_progress", attempt: 1, createdAt: now, updatedAt: now }],
+    }));
+    fs.writeFileSync(path.join(dir, "ledger.jsonl"), rows.map((row) => JSON.stringify({ ts: now, ...row })).join("\n") + "\n");
+  }
+  const started = { event: "goal_started", goalId: "G001-first", status: "in_progress" };
+  const humanBlocked = { event: "blocker_classified", goalId: "G001-first", classification: "human_blocked", evidence: "the deploy key for staging is missing" };
+
+  it("releases Stop as an acknowledged exit when the last state change is a human_blocked classification", async () => {
+    const sid = "classified-human";
+    await writeState(sid);
+    await writePlanWithLedger([started, humanBlocked]);
+    const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
+    expect(o.decision).toBeUndefined();
+    expect(o.continue).toBe(true);
+    expect(journalRows(sid).some((row) => row.action === "stop-acknowledged-exit")).toBe(true);
+    expect((readState(await stateRoot(), sid).stopProgress as Record<string, unknown> | undefined)).toBeUndefined();
+  });
+
+  it("keeps blocking when the classification is resolvable", async () => {
+    const sid = "classified-resolvable";
+    await writeState(sid);
+    await writePlanWithLedger([started, { ...humanBlocked, classification: "resolvable" }]);
+    const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
+    expect(o.decision).toBe("block");
+  });
+
+  it("keeps blocking after a human_blocked classification that a goal_resumed row has made stale", async () => {
+    const sid = "classified-stale";
+    await writeState(sid);
+    await writePlanWithLedger([started, humanBlocked, { event: "goal_resumed", goalId: "G001-first" }]);
+    const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
+    expect(o.decision).toBe("block");
+  });
+
+  it("reads the classification of the only plan under plans/ when the state names no plan", async () => {
+    const sid = "classified-single-plan";
+    await writeState(sid);
+    await writePlanWithLedger([started, humanBlocked], "p1");
+    const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
+    expect(o.decision).toBeUndefined();
+    expect(o.continue).toBe(true);
+    expect(journalRows(sid).some((row) => row.action === "stop-acknowledged-exit")).toBe(true);
+  });
+
+  it("reads the plan named by plan_id that the CLI recorded in the state when several plans exist", async () => {
+    const sid = "classified-plan-id";
+    await writeState(sid);
+    await writePlanWithLedger([started, humanBlocked], "p1");
+    await writePlanWithLedger([started], "p2");
+    await recordPlanId(sid, "p1");
+    expect(readState(await stateRoot(), sid).plan_id).toBe("p1");
+    const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
+    expect(o.decision).toBeUndefined();
+    expect(o.continue).toBe(true);
+  });
+
+  it("blocks as before without the switch even with a human_blocked classification", async () => {
+    const sid = "classified-switch-off";
+    await writeState(sid);
+    await writePlanWithLedger([started, humanBlocked]);
+    const o = json(runHook({}, sid, { transcript_path: writeTranscript(sid) }));
+    expect(o.decision).toBe("block");
+    expect(journalRows(sid)).toEqual([]);
+  });
+
+  // A finished plan under plans/ (resolved: true) is the only plan. Without the switch and without plan_id the Stop judgement
+  // reads the legacy goals.json, which is absent here, so the block stays as before.
+  async function writeFinishedPlan(planIds: string[]): Promise<void> {
+    const root = await stateRoot();
+    fs.rmSync(path.join(root, "ultragoal", "plans"), { recursive: true, force: true });
+    for (const planId of planIds) {
+      const dir = path.join(root, "ultragoal", "plans", planId);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "goals.json"), JSON.stringify({ resolved: true, goals: [{ id: "G001-first", status: "complete" }] }));
+    }
+  }
+
+  it("keeps blocking without the switch when one finished plan is under plans/ and the state names no plan", async () => {
+    const sid = "single-finished-switch-off";
+    await writeState(sid);
+    await writeFinishedPlan(["p1"]);
+    const o = json(runHook({}, sid, { transcript_path: writeTranscript(sid) }));
+    expect(o.decision).toBe("block");
+  });
+
+  it("ends the Stop block with the switch when one finished plan is under plans/ and the state names no plan", async () => {
+    const sid = "single-finished-switch-on";
+    await writeState(sid);
+    await writeFinishedPlan(["p1"]);
+    const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
+    expect(o.decision).toBeUndefined();
+    expect(o.continue).toBe(true);
+  });
+
+  it("ends the Stop block without the switch when the state names a finished plan under plans/", async () => {
+    const sid = "plan-id-switch-off";
+    await writeState(sid);
+    await writeFinishedPlan(["p1", "p2"]);
+    await recordPlanId(sid, "p1");
+    expect(readState(await stateRoot(), sid).plan_id).toBe("p1");
+    const o = json(runHook({}, sid, { transcript_path: writeTranscript(sid) }));
+    expect(o.decision).toBeUndefined();
+    expect(o.continue).toBe(true);
+  });
+
+  it("blocks with the switch when several finished plans exist and the state names no plan", async () => {
+    const sid = "several-finished-no-plan-id";
+    await writeState(sid);
+    await writeFinishedPlan(["p1", "p2"]);
+    const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
+    expect(o.decision).toBe("block");
+  });
+
+  describe("with a final review round refused at the blocker ceiling", () => {
+    const refused = { event: "final_review_failed", goalId: "G001-first", status: "in_progress", capped: true, evidence: "two blockers remain after the fourth review" };
+
+    it("blocks without the progress switch even when the last review round was refused at the ceiling", async () => {
+      const sid = "capped-review-switch-off";
+      await writeState(sid);
+      await writePlanWithLedger([started, refused]);
+      const o = json(runHook({}, sid, { transcript_path: writeTranscript(sid) }));
+      expect(o.decision).toBe("block");
+    });
+
+    it("releases Stop with the progress switch when the last review round was refused at the ceiling", async () => {
+      const sid = "capped-review";
+      await writeState(sid);
+      await writePlanWithLedger([started, refused]);
+      const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
+      expect(o.decision).toBeUndefined();
+      expect(o.continue).toBe(true);
+      expect(String(o.systemMessage ?? "")).toMatch(/blocker ceiling/);
+    });
+
+    it("keeps the release after the goal is checkpointed as failed, the command the refusal names", async () => {
+      const sid = "capped-review-failed";
+      await writeState(sid);
+      await writePlanWithLedger([started, refused, { event: "goal_failed", goalId: "G001-first", status: "failed" }]);
+      const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
+      expect(o.decision).toBeUndefined();
+      expect(o.continue).toBe(true);
+    });
+
+    it("blocks again once a later row resumes the goal", async () => {
+      const sid = "capped-review-resumed";
+      await writeState(sid);
+      await writePlanWithLedger([started, refused, { event: "goal_started", goalId: "G001-first", status: "in_progress" }]);
+      const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
+      expect(o.decision).toBe("block");
+    });
+
+    it("blocks when the last review round was not refused at the ceiling", async () => {
+      const sid = "capped-review-not-capped";
+      await writeState(sid);
+      await writePlanWithLedger([started, { event: "final_review_failed", goalId: "G001-first", status: "review_blocked", evidence: "one blocker" }]);
+      const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
+      expect(o.decision).toBe("block");
+    });
+  });
+});
+
 describe("persistent-mode Stop progress with tool errors", () => {
   it("includes tool error retry guidance in the reason when a tool error is recorded", async () => {
     const sid = "tool-error-guidance";
@@ -512,5 +718,114 @@ describe("persistent-mode Stop progress with tool errors", () => {
     expect(String(o.reason ?? "")).toMatch(/\[TOOL ERROR - RETRY REQUIRED\]/);
     expect(String(o.reason ?? "")).toMatch(/test-tool/);
     expect(String(o.reason ?? "")).toMatch(/Connection failed/);
+  });
+});
+
+describe("persistent-mode cadence hint (OMC_CADENCE_HINT=1)", () => {
+  const CADENCE: Record<string, string> = { OMC_CADENCE_HINT: "1" };
+  const READ = { tool: "Read", input: { file_path: "/p/notes.md" } };
+  const GREP = { tool: "Grep", input: { pattern: "todo" } };
+
+  async function writeRalphState(sid: string): Promise<void> {
+    const root = await stateRoot();
+    const dir = path.join(root, "state", "sessions", sid);
+    fs.mkdirSync(dir, { recursive: true });
+    const now = new Date().toISOString();
+    fs.writeFileSync(path.join(dir, "ralph-state.json"), JSON.stringify({ active: true, session_id: sid, project_path: PROJECT, prompt: "write the report", iteration: 1, max_iterations: 100, started_at: now, updated_at: now }));
+  }
+
+  // The transcript of one continuation: its calls, each with a result row stamped now.
+  function writeCallsTranscript(sid: string, calls: Array<{ tool: string; input: Record<string, unknown> }>): string {
+    const rows = calls.flatMap((call, i) => {
+      const id = `${sid}-call-${Date.now()}-${i}`;
+      return [
+        JSON.stringify({ type: "assistant", timestamp: new Date().toISOString(), message: { content: [{ type: "tool_use", id, name: call.tool, input: call.input }] } }),
+        JSON.stringify({ type: "user", timestamp: new Date().toISOString(), message: { content: [{ type: "tool_result", tool_use_id: id, is_error: false, content: "ok" }] } }),
+      ];
+    });
+    const file = path.join(TRANSCRIPTS, sid + ".jsonl");
+    fs.writeFileSync(file, rows.join("\n") + "\n");
+    return file;
+  }
+
+  const cadenceLine = (reason: string): string => reason.split("\n").find((line) => line.startsWith("[CADENCE]")) ?? "";
+
+  it("appends the delivery cadence line to the third thin ralph continuation", async () => {
+    const sid = "cadence-thin";
+    await writeRalphState(sid);
+    const reasons: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const r = runHook(CADENCE, sid, { transcript_path: writeCallsTranscript(sid, [READ, GREP]) });
+      expect(r.status).toBe(0);
+      const o = json(r);
+      expect(o.decision).toBe("block");
+      reasons.push(String(o.reason ?? ""));
+    }
+    expect(reasons[0]).not.toContain("[CADENCE]");
+    expect(reasons[1]).not.toContain("[CADENCE]");
+    const line = cadenceLine(reasons[2]);
+    expect(line).toMatch(/^\[CADENCE\] 2 continuations without a saved file, test run or checkpoint\. /);
+    expect(line).toContain("(level=delivery)");
+    expect(Buffer.byteLength(line, "utf8")).toBeLessThanOrEqual(230);
+  });
+
+  it("resets the thin count when a continuation saves a new file", async () => {
+    const sid = "cadence-saved";
+    await writeRalphState(sid);
+    const saved = { tool: "Edit", input: { file_path: "/p/cadence-saved.md" } };
+    const events = [[READ], [READ], [saved], [READ], [READ]];
+    const reasons: string[] = [];
+    for (const calls of events) {
+      reasons.push(String(json(runHook(CADENCE, sid, { transcript_path: writeCallsTranscript(sid, calls) })).reason ?? ""));
+    }
+    expect(reasons.slice(0, 4).map((reason) => reason.includes("[CADENCE]"))).toEqual([false, false, false, false]);
+    expect(cadenceLine(reasons[4])).toMatch(/^\[CADENCE\] 2 continuations/);
+  });
+
+  it("writes no cadence state and no line without the switch", async () => {
+    const sid = "cadence-off";
+    await writeRalphState(sid);
+    let last = "";
+    for (let i = 0; i < 3; i++) {
+      last = String(json(runHook({}, sid, { transcript_path: writeCallsTranscript(sid, [READ]) })).reason ?? "");
+    }
+    expect(last).not.toContain("[CADENCE]");
+    const state = JSON.parse(fs.readFileSync(path.join(await stateRoot(), "state", "sessions", sid, "ralph-state.json"), "utf8"));
+    expect("cadence" in state).toBe(false);
+  });
+
+  it("adds the line to the ultragoal stop progress window with both switches on", async () => {
+    const sid = "cadence-ultragoal";
+    await writeState(sid);
+    const scenario = { OMC_JEV_STOP_PROGRESS: "1", OMC_CADENCE_HINT: "1" };
+    let last = "";
+    for (let i = 0; i < 3; i++) {
+      last = String(json(runHook(scenario, sid, { transcript_path: writeCallsTranscript(sid, [READ]) })).reason ?? "");
+    }
+    expect(cadenceLine(last)).toMatch(/^\[CADENCE\] 2 continuations/);
+  });
+
+  it("adds nothing to the ultragoal stop with the cadence switch alone (the window also needs OMC_JEV_STOP_PROGRESS=1)", async () => {
+    const sid = "cadence-ultragoal-alone";
+    await writeState(sid);
+    let last = "";
+    for (let i = 0; i < 3; i++) {
+      last = String(json(runHook(CADENCE, sid, { transcript_path: writeCallsTranscript(sid, [READ]) })).reason ?? "");
+    }
+    expect(last).not.toContain("[CADENCE]");
+  });
+
+  it("holds the cadence line while a tracked subagent runs and says so with a wait note", async () => {
+    const sid = "cadence-subagent";
+    await writeRalphState(sid);
+    const root = await stateRoot();
+    const now = new Date().toISOString();
+    fs.writeFileSync(path.join(root, "state", "sessions", sid, "subagent-tracking-state.json"), JSON.stringify({ agents: [{ agent_id: "a1", agent_type: "executor", status: "running", started_at: now }] }));
+    const o = json(runHook(CADENCE, sid, { transcript_path: writeCallsTranscript(sid, [READ]) }));
+    expect(o.continue).toBe(true);
+    expect(String(o.systemMessage ?? "")).toContain("[WAIT]");
+    expect(JSON.stringify(o)).not.toContain("[CADENCE]");
+    const plain = json(runHook({}, sid, { transcript_path: writeCallsTranscript(sid, [READ]) }));
+    expect(plain.systemMessage).toBeUndefined();
   });
 });

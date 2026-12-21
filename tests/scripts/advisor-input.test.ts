@@ -33,4 +33,19 @@ describe('advisor input: shown lines are keyed by file name', () => {
     const shown = shownFromPrompt('=== file toString ===\n5\tq\n=== file notes.md ===\n1\tn\n2\tm\n');
     expect(JSON.stringify(shown)).toBe('{"toString":[5],"notes.md":[1,2]}');
   });
+
+  it('a diff file whose name ends in a parenthetical keeps the whole name as its key', () => {
+    const shown = shownFromPrompt('=== diff file notes (draft) ===\n1\t+hello\n=== diff file foo (1) ===\n2\t+bye\n');
+    expect(JSON.stringify(shown)).toBe('{"notes (draft)":[1],"foo (1)":[2]}');
+  });
+
+  it('the builder suffixes (N lines), (untracked, N lines), (deleted) and (trimmed to the input budget) are stripped; a name ending in another parenthetical is not', () => {
+    const prompt = [
+      '=== file a.md (2 lines) ===', '1\tx', '2\ty',
+      '=== file b.md (untracked, 1 line) ===', '1\tz',
+      '=== diff file d.md (trimmed to the input budget) ===', '4\t+new',
+      '=== diff file notes (2 lines) ===', '7\t+q',
+    ].join('\n');
+    expect(Object.keys(shownFromPrompt(prompt))).toEqual(['a.md', 'b.md', 'd.md', 'notes (2 lines)']);
+  });
 });
