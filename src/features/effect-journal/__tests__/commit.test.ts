@@ -576,6 +576,19 @@ describe('effect_commit', () => {
     expect(effectFileCount(c, 'release')).toBe(0);
   });
 
+  it('rejects null or missing effect_id as invalid_input', async () => {
+    const c = freshCase();
+    const cases = [
+      { effect_kind: 'release', effect_id: null, args: { tag: 'v1' } },
+      { effect_kind: 'release', args: { tag: 'v1' } },
+    ] as unknown as Parameters<typeof effectCommit>[0][];
+    for (const input of cases) {
+      await expect(effectCommit(input, c.options())).resolves.toMatchObject({ ok: false, error: 'invalid_input' });
+    }
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 0, query: 0 });
+    expect(effectFileCount(c, 'release')).toBe(0);
+  });
+
   it('rejects an effect_id over the maximum length as invalid_input', async () => {
     const c = freshCase();
     await expect(
