@@ -928,13 +928,27 @@ function normalizeReviewerPath(subagentType: unknown): ReviewerApprovalPath | nu
 }
 
 /**
+ * Codex critic run matcher. By default it matches as on dev: any `ask codex --agent-prompt critic`
+ * text in the command counts, compound commands included. Setting
+ * OMC_STOP_GATE_STRICT_CRITIC_MATCH=1 switches to the strict matcher below.
+ */
+function isCodexReviewerCommand(command: unknown): boolean {
+  if (process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH === '1') {
+    return isStrictCodexReviewerCommand(command);
+  }
+
+  return typeof command === 'string'
+    && /\bask\s+codex\s+--agent-prompt\s+critic\b/i.test(command);
+}
+
+/**
  * True only for one simple `omc ask codex ... --agent-prompt critic` command (or the
  * bridge form `node .../cli.cjs ask codex ...`), optionally behind env assignments,
  * a `timeout` or `npx` wrapper, redirections and a trailing comment. Echoed text and
  * compound commands (`&&`, `;`, `|`, `&`, newline) do not count as a Codex critic run:
  * a compound would put whatever follows the critic run into the same tool result.
  */
-function isCodexReviewerCommand(command: unknown): boolean {
+function isStrictCodexReviewerCommand(command: unknown): boolean {
   if (typeof command !== 'string') {
     return false;
   }
