@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 const SKILL_DIR = join(import.meta.dirname, '../../skills/test-audit');
 const skillMd = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
 const campaignMd = readFileSync(join(SKILL_DIR, 'references/campaign.md'), 'utf8');
+const mutationMd = readFileSync(join(SKILL_DIR, 'references/mutation.md'), 'utf8');
 const ledgerMd = readFileSync(join(SKILL_DIR, 'references/ledger.md'), 'utf8');
 
 describe('test-audit skill', () => {
@@ -26,15 +27,15 @@ describe('test-audit skill', () => {
   });
 
   it('backs up each mutated file under a path-unique name and restores it in the same step', () => {
-    expect(skillMd).toContain('<repo-relative path with / replaced by __>.<sha256>');
-    expect(skillMd).toContain('mutation in progress');
-    expect(skillMd).toMatch(/Restore the file from the backup in this same step, even if the keeper run fails/);
-    expect(skillMd).not.toMatch(/copy it to `\.omc\/test-audit\/mutation\/`\./);
+    expect(mutationMd).toContain('<repo-relative path with / replaced by __>.<sha256>');
+    expect(mutationMd).toContain('mutation in progress');
+    expect(mutationMd).toMatch(/Restore the file from the backup in this same step, even if the keeper run fails/);
+    expect(mutationMd).not.toMatch(/copy it to `\.omc\/test-audit\/mutation\/`\./);
   });
 
   it('computes the backup digest before the mutation in progress line that names the backup', () => {
-    const digest = skillMd.indexOf('Compute the sha256 digest');
-    const marker = skillMd.indexOf('mutation in progress: <file> <backup>');
+    const digest = mutationMd.indexOf('Compute the sha256 digest');
+    const marker = mutationMd.indexOf('mutation in progress: <file> <backup>');
     expect(digest, 'digest step').toBeGreaterThanOrEqual(0);
     expect(marker, 'ledger marker').toBeGreaterThan(digest);
   });
@@ -45,8 +46,8 @@ describe('test-audit skill', () => {
   });
 
   it('serializes mutations across all agents with one lock taken before the first backup', () => {
-    expect(skillMd).toContain('.omc/test-audit/mutation.lock');
-    expect(skillMd.indexOf('.omc/test-audit/mutation.lock')).toBeLessThan(skillMd.indexOf('Compute the sha256 digest'));
+    expect(mutationMd).toContain('.omc/test-audit/mutation.lock');
+    expect(mutationMd.indexOf('.omc/test-audit/mutation.lock')).toBeLessThan(mutationMd.indexOf('Compute the sha256 digest'));
     expect(campaignMd).toContain('mutation.lock');
   });
 
