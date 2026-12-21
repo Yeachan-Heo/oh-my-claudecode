@@ -39,17 +39,6 @@ const allTools: ToolDef[] = [
 // Read OMC_DISABLE_TOOLS once at startup and filter tools accordingly
 const enabledTools: ToolDef[] = filterDisabledTools(allTools);
 
-// Convert to SDK tool format
-// The SDK's tool() expects a ZodRawShape directly (not wrapped in z.object())
-const sdkTools = enabledTools.map(t =>
-  tool(
-    t.name,
-    t.describe?.() ?? t.description,
-    t.schema as Parameters<typeof tool>[2],
-    async (args: unknown) => await t.handler(args)
-  )
-);
-
 /**
  * In-process MCP server exposing all OMC custom tools
  *
@@ -59,8 +48,27 @@ const sdkTools = enabledTools.map(t =>
 export const omcToolsServer = createSdkMcpServer({
   name: "t",
   version: "1.0.0",
-  tools: sdkTools
+  tools: []
 });
+
+// ListTools reads a registered tool's description on every request. A tool with describe() changes while the server
+// runs (ssh_exec lists the hosts of the registry), so keep description a getter instead of a string from startup.
+for (const t of enabledTools) {
+  const registered = omcToolsServer.instance.tool(
+    t.name,
+    t.describe?.() ?? t.description,
+    t.schema as Parameters<typeof tool>[2],
+    async (args: unknown) => await t.handler(args)
+  );
+  const describe = t.describe;
+  if (describe) {
+    Object.defineProperty(registered, 'description', {
+      get: () => describe(),
+      enumerable: true,
+      configurable: true,
+    });
+  }
+}
 
 /** Async callers share the same eagerly constructed ESM singleton. */
 export async function getOmcToolsServer() {

@@ -29,7 +29,8 @@ export const HOST_INFO_MARKER = 'OMC_HOSTINFO|';
 
 /**
  * POSIX hosts print "$OSTYPE|$SHELL|$BASH_VERSION" after the marker. A cmd host does not expand them, so the fallback prints
- * "%OS%|%COMSPEC%|" after the marker.
+ * "%OS%|%COMSPEC%|" after the marker. A cmd host keeps the quotes that echo was given around its text; markedLine accepts
+ * a quoted line too, so the marker is found there as well.
  */
 export const HOST_INFO_PROBE_COMMAND =
   `echo "${HOST_INFO_MARKER}$OSTYPE|$SHELL|$BASH_VERSION" 2>/dev/null || echo "${HOST_INFO_MARKER}%OS%|%COMSPEC%|"`;
@@ -46,11 +47,23 @@ export const POWERSHELL_PROBE_COMMAND = `Write-Output "${POWERSHELL_PROBE_MARKER
 const OS_VALUES: readonly string[] = ['windows', 'macos', 'linux', 'unknown'];
 const SHELL_VALUES: readonly string[] = ['bash', 'zsh', 'powershell', 'cmd', 'sh', 'unknown'];
 
+/** The line without surrounding quotes that cmd.exe keeps around an echo argument. */
+function unquotedLine(line: string): string {
+  const trimmed = line.trim();
+  if (trimmed.length >= 2) {
+    const quote = trimmed[0];
+    if ((quote === '"' || quote === "'") && trimmed.endsWith(quote)) {
+      return trimmed.slice(1, -1).trim();
+    }
+  }
+  return trimmed;
+}
+
 /** The rest of the first line of the output that starts with the marker, or undefined when no line does. */
 function markedLine(output: string, marker: string): string | undefined {
   const marked = output
     .split('\n')
-    .map((candidate) => candidate.trim())
+    .map(unquotedLine)
     .find((candidate) => candidate.startsWith(marker));
   return marked === undefined ? undefined : marked.slice(marker.length);
 }
