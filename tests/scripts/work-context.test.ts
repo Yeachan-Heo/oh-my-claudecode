@@ -47,6 +47,14 @@ describe('detectWorkContext', () => {
     expect(result.signals.knowledge_terms).toEqual(expect.arrayContaining(['summarize', 'interviews']));
   });
 
+  it('counts an overlapping stem match once, so one word is not medium confidence', () => {
+    const result = detectWorkContext({ prompt: 'literature', files: [], state: 'auto' });
+
+    expect(result.context).toBe('knowledge');
+    expect(result.confidence).toBe('low');
+    expect(result.signals.knowledge_terms).toEqual(['literature']);
+  });
+
   it('reads three dev terms in the prompt as dev with high confidence', () => {
     const result = detectWorkContext({ prompt: 'fix the failing test in the api endpoint', files: [], state: 'auto' });
 
@@ -163,6 +171,12 @@ describe('workContextNoteFor', () => {
   const devHigh = (): ReturnType<typeof detectWorkContext> =>
     detectWorkContext({ prompt: 'fix the failing test in the api endpoint', files: [], state: 'auto' });
   const lowConfidence = (): ReturnType<typeof detectWorkContext> => detectWorkContext({ files: [], state: 'auto' });
+
+  it('gives no note for a single word that matches overlapping stems', () => {
+    const root = omcRoot();
+    const single = detectWorkContext({ prompt: 'literature', files: [], state: 'auto' });
+    expect(workContextNoteFor(root, 'session-overlap', single)).toBe('');
+  });
 
   it('does not repeat the note after a low-confidence prompt between two knowledge prompts', () => {
     const root = omcRoot();

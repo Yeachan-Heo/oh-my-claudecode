@@ -11,13 +11,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getGlobalOmcStateRoot } from '../../utils/paths.js';
-
-export type WhatsNewAnswer = 'on' | 'off' | 'later';
-
-export interface WhatsNewLedger {
-  seenVersion: string;
-  answered: Record<string, WhatsNewAnswer>;
-}
+import type { WhatsNewLedger } from './types.js';
 
 const ANSWERS: readonly string[] = ['on', 'off', 'later'];
 

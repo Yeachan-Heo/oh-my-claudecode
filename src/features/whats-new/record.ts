@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { getRuntimePackageRoot } from '../../installer/index.js';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
-import type { WhatsNewEntry } from './manifest.js';
+import type { WhatsNewEntry } from './types.js';
 
 /** The switch is already set to another value in settings.json; nothing was written. */
 export class SwitchConflictError extends Error {}

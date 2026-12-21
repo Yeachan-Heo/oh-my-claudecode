@@ -5,10 +5,15 @@ import { dirname, join, resolve } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { whatsNewList, whatsNewRecord } from '../../../cli/commands/whats-new.js';
 import { getRuntimePackageVersion } from '../../../lib/version.js';
-import { ledgerPath, readLedger, writeLedger } from '../ledger.js';
-import { WHATS_NEW_MANIFEST, type WhatsNewEntry } from '../manifest.js';
-import { whatsNewNotice } from '../notice.js';
-import { buildWhatsNewReport } from '../report.js';
+import {
+  WHATS_NEW_MANIFEST,
+  buildWhatsNewReport,
+  ledgerPath,
+  readLedger,
+  whatsNewNotice,
+  writeLedger,
+  type WhatsNewEntry,
+} from '../index.js';
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../../..');
 const NOTICE_MODULE = join(REPO_ROOT, 'dist', 'notifications', 'index.js');

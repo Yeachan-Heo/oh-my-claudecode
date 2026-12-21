@@ -45,15 +45,14 @@ const DOC_EXTENSIONS = new Set(['.md', '.docx', '.pdf']);
 const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.java']);
 
 function findTerms(text, stems) {
-  const matchedStems = [];
-  const words = [];
+  const words = new Set();
   for (const stem of stems) {
     const found = text.match(new RegExp(`(?<!\\p{L})${stem}\\p{L}*`, 'gu'));
     if (!found) continue;
-    matchedStems.push(stem);
-    words.push(...found);
+    for (const word of found) words.add(word);
   }
-  return { count: matchedStems.length, words: [...new Set(words)] };
+  const uniqueWords = [...words];
+  return { count: uniqueWords.length, words: uniqueWords };
 }
 
 function fileSignals(files) {

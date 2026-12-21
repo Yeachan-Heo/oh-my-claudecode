@@ -5,13 +5,19 @@
  */
 
 import {
+  SwitchConflictError,
+  WHATS_NEW_MANIFEST,
   buildWhatsNewReport,
   defaultRequirementMet,
+  ledgerPath,
+  readLedger,
+  writeLedger,
+  writeSwitchToUserSettings,
+  type WhatsNewAnswer,
+  type WhatsNewEntry,
   type WhatsNewReport,
-} from '../../features/whats-new/report.js';
-import { ledgerPath, readLedger, writeLedger, type WhatsNewAnswer } from '../../features/whats-new/ledger.js';
-import { WHATS_NEW_MANIFEST, type WhatsNewEntry, type WhatsNewRequirement } from '../../features/whats-new/manifest.js';
-import { SwitchConflictError, writeSwitchToUserSettings } from '../../features/whats-new/record.js';
+  type WhatsNewRequirement,
+} from '../../features/whats-new/index.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
 
 export interface WhatsNewCommandOptions {

@@ -6,37 +6,7 @@
 
 import { getNotificationConfig } from '../../notifications/config.js';
 import { compareVersions } from '../../utils/semver-compare.js';
-import type { WhatsNewLedger } from './ledger.js';
-import type { WhatsNewEntry, WhatsNewRequirement } from './manifest.js';
-
-export interface WhatsNewOffer {
-  id: string;
-  env: string;
-  value: string;
-  summary: string;
-  new: boolean;
-}
-
-export interface WhatsNewBlocked {
-  id: string;
-  env: string;
-  summary: string;
-  requires: WhatsNewRequirement;
-}
-
-export interface WhatsNewReport {
-  currentVersion: string;
-  seenVersion: string;
-  offer: WhatsNewOffer[];
-  blocked: WhatsNewBlocked[];
-}
-
-export interface WhatsNewReportInput {
-  manifest: readonly WhatsNewEntry[];
-  ledger: WhatsNewLedger;
-  currentVersion: string;
-  requirementMet: (requirement: WhatsNewRequirement) => boolean;
-}
+import type { WhatsNewBlocked, WhatsNewOffer, WhatsNewReport, WhatsNewReportInput, WhatsNewRequirement } from './types.js';
 
 export function buildWhatsNewReport(input: WhatsNewReportInput): WhatsNewReport {
   const { manifest, ledger, currentVersion, requirementMet } = input;

@@ -92,7 +92,7 @@ export type {
   SlackSocketEnvelope,
 } from "./slack-socket.js";
 export { redactTokens } from "./redact.js";
-export { whatsNewNotice } from "../features/whats-new/notice.js";
+export { whatsNewNotice } from "../features/whats-new/index.js";
 export { reescalateStale } from "./escalation.js";
 
 import type {

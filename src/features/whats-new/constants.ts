@@ -7,19 +7,7 @@
  * until its requirement is met. A step that adds a new OMC_* switch adds its entry here.
  */
 
-export type WhatsNewDecision = 'required' | 'optional';
-
-export type WhatsNewRequirement = 'telegram-token';
-
-export interface WhatsNewEntry {
-  readonly id: string;
-  readonly env: string;
-  readonly value: string;
-  readonly since: string;
-  readonly summary: string;
-  readonly decision: WhatsNewDecision;
-  readonly requires?: WhatsNewRequirement;
-}
+import type { WhatsNewEntry } from './types.js';
 
 export const WHATS_NEW_MANIFEST: readonly WhatsNewEntry[] = [
   {
