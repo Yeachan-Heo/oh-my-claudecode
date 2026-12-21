@@ -1366,7 +1366,7 @@ async function main() {
         if (temp.tempCleanupMode() !== 'off') {
           const stateDir = join(await resolveOmcStateRoot(directory), 'state');
           for (const filePath of temp.tempPathsOfToolCall(toolName, toolInput, data.tool_response)) {
-            temp.trackTempFile({ stateDir, sessionId, filePath, scratchpadDir: data.scratchpad_dir, projectDir: directory });
+            temp.trackTempFile({ stateDir, sessionId, filePath, projectDir: directory });
           }
         }
       } catch { /* never breaks the hook */ }

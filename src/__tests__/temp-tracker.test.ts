@@ -70,7 +70,7 @@ describe('classifyTempFile', () => {
     expect(classifyTempFile(makeFile('scratch_e.md'))?.category).toBe('temp');
   });
 
-  it('rejects other names, symlinks, claude-* trees, scratchpad paths and paths outside the temp root', () => {
+  it('rejects other names, symlinks, claude-* trees and paths outside the temp root', () => {
     expect(classifyTempFile(makeFile('notes.md'))).toBeNull();
 
     const target = makeFile('test_target.py');
@@ -80,9 +80,6 @@ describe('classifyTempFile', () => {
 
     expect(classifyTempFile(makeFile('test_c.py', join(root, 'claude-1000')))).toBeNull();
 
-    const scratch = join(root, 'work', 'scratch-dir');
-    const inScratch = makeFile('test_s.py', scratch);
-    expect(classifyTempFile(inScratch, { scratchpadDir: scratch })).toBeNull();
 
     // The root must exist, or realpath fails and the null comes from a missing directory, not from the root check.
     const elsewhere = join(root, 'elsewhere');

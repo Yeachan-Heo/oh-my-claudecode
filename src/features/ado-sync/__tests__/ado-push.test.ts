@@ -306,7 +306,8 @@ describe('Azure DevOps client retries', () => {
     try {
       await new AdoClient(connection()).projects();
 
-      const waits = timers.mock.calls.map(([, ms]) => ms as number).filter((ms) => ms >= 1000 && ms < 4000);
+      // The two retries wait within [1000, 1500) and [2000, 3000); a timer outside that range is not the client's backoff.
+      const waits = timers.mock.calls.map(([, ms]) => ms as number).filter((ms) => ms >= 1000 && ms < 3000);
       expect(waits).toHaveLength(2);
       expect(waits[0]).toBeGreaterThanOrEqual(1000);
       expect(waits[0]).toBeLessThan(1500);

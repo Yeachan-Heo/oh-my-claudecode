@@ -24,7 +24,6 @@ All artifacts go in `.omc/design-audit/<YYYY-MM-DD>/` in the project being audit
 - `00-scope.md`: what is audited (path, URL, component), the primary user and task, constraints, reference designs.
 - `01-evidence.md`: evidence per principle, consolidated from the subagent reports.
 - `02-scorecard.json`: the scorecard the verdict script reads (format below).
-- `02-scorecard.md`: one justification line per principle, and the total.
 - `03-verdict.md`: the verdict the script printed, in one sentence, with the top three to five moves.
 - `04-handoff-prompt.md`: one fenced plan prompt for the verdict.
 
@@ -78,4 +77,4 @@ Write `04-handoff-prompt.md` containing exactly one fenced prompt for `/oh-my-cl
 
 ## Completion
 
-The audit is done when every artifact of the path it took exists: `00-scope.md` always; for NEW (Phases 1 and 2 skipped) `02-scorecard.json` and no evidence file; for REFINE and REDESIGN the evidence and the scorecard of Phases 1 and 2 as well. Also done when the script printed the verdict, the verdict in `03-verdict.md` matches the script, and the handoff prompt quotes it.
+The audit is done when the artifacts of the path it took exist. For NEW (Phases 1 and 2 skipped): `00-scope.md`, `02-scorecard.json`, `03-verdict.md` and `04-handoff-prompt.md`. For REFINE and REDESIGN also `01-evidence.md`, with the scorecard of Phase 2. In every case the script printed the verdict, the verdict in `03-verdict.md` matches it, and the handoff prompt quotes it.
