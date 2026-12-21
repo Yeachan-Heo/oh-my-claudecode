@@ -138,6 +138,11 @@ function removeShadowRef(root: string, nativeRef: string, timeoutMs: number): vo
   git(root, ['update-ref', '-d', `${CHECKPOINT_REF_PREFIX}${nativeRef}`], timeoutMs);
 }
 
+/** Restores the pin when a registry write fails after the ref was deleted, so the persisted holder is still meaningful. */
+function restoreShadowRef(root: string, nativeRef: string, timeoutMs: number): void {
+  git(root, ['update-ref', `${CHECKPOINT_REF_PREFIX}${nativeRef}`, nativeRef], timeoutMs);
+}
+
 /**
  * Removes a branch's worktree and its directory. A worktree already deleted by hand is pruned from git, and a partially
  * created one (a failing checkout hook) is removed from disk even when git no longer knows it.
@@ -203,6 +208,20 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
       return update((registry) => {
         const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`, { exclude: ownPaths });
         const nativeRef = runGit(['rev-parse', '--verify', `${shortId}^{commit}`]);
+        const gitlinks = runGit(['ls-tree', '-r', shortId])
+          .split('\n')
+          .filter((entry) => entry.startsWith('160000 '));
+        if (gitlinks.length > 0) {
+          try {
+            removeShadowRef(root, nativeRef, timeoutMs);
+          } catch {
+            // The checkout ref is not registered; the fidelity error is the one to report.
+          }
+          throw new SandboxError(
+            'fidelity_unavailable',
+            'the working tree has an embedded git repository; a filesystem snapshot would capture only its commit pointer, not its contents',
+          );
+        }
         const tree = runGit(['rev-parse', `${nativeRef}^{tree}`]);
         const descriptor: SandboxSnapshotDescriptor = {
           snapshot_id: shortId,
@@ -296,7 +315,18 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
         // Delete the ref before persisting the holder removal: if git refuses, the registry still records the holder and
         // a retry can finish the cleanup.
         if (gone) removeShadowRef(root, gone.native_ref, timeoutMs);
-        save(registry);
+        try {
+          save(registry);
+        } catch (error) {
+          if (gone) {
+            try {
+              restoreShadowRef(root, gone.native_ref, timeoutMs);
+            } catch {
+              // The registry write error is the one to report.
+            }
+          }
+          throw error;
+        }
         return true;
       });
     },
@@ -307,7 +337,18 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
         if (!found?.record.holders.includes(ownHolder)) return false;
         const gone = dropHolder(registry, found.ref, ownHolder);
         if (gone) removeShadowRef(root, gone.native_ref, timeoutMs);
-        save(registry);
+        try {
+          save(registry);
+        } catch (error) {
+          if (gone) {
+            try {
+              restoreShadowRef(root, gone.native_ref, timeoutMs);
+            } catch {
+              // The registry write error is the one to report.
+            }
+          }
+          throw error;
+        }
         return true;
       });
     },

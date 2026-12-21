@@ -84,6 +84,17 @@ describe('effect acceptance guard through the production hook entry', () => {
     expect(run.denied).toBe(false);
   });
 
+  it('allows a whole-tree git clean when no effect state exists', () => {
+    expect(runHook(BASH('git clean -fdx')).denied).toBe(false);
+  });
+
+  it('denies a whole-tree git clean that would remove effect state', () => {
+    writeRules([RELEASE_RULE]);
+    expect(runHook(BASH('git clean -fdx')).denied).toBe(true);
+    expect(runHook(BASH('git clean -fdx .')).denied).toBe(true);
+    expect(runHook(BASH('git clean -fdx src')).denied).toBe(false);
+  });
+
   it('denies a Bash call that a rule covers, and allows the same tool when no rule matches', () => {
     writeRules([RELEASE_RULE]);
 
@@ -175,13 +186,16 @@ describe('effect acceptance guard through the production hook entry', () => {
     expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path: target, dryRun: false } }).denied).toBe(true);
     expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path: target, dryRun: true } }).denied).toBe(false);
     for (const path of ['.omc', '.']) {
-      expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path, dryRun: false } }).denied, path).toBe(true);
-      expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path, dryRun: true } }).denied, path).toBe(false);
+      expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path, language: 'json', dryRun: false } }).denied, path).toBe(true);
+      expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path, language: 'typescript', dryRun: false } }).denied, path).toBe(false);
+      expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path, language: 'json', dryRun: true } }).denied, path).toBe(false);
     }
-    expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path: 'src', dryRun: false } }).denied).toBe(false);
-    expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path: '.omc/state/effects', dryRun: false } }).denied).toBe(true);
-    expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { dryRun: false } }).denied).toBe(true);
-    expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { dryRun: true } }).denied).toBe(false);
+    expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path: 'src', language: 'typescript', dryRun: false } }).denied).toBe(false);
+    expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path: '.omc/state/effects', language: 'json', dryRun: false } }).denied).toBe(true);
+    expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path: '.omc/state/effects', language: 'typescript', dryRun: false } }).denied).toBe(false);
+    expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { language: 'json', dryRun: false } }).denied).toBe(true);
+    expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { language: 'typescript', dryRun: false } }).denied).toBe(false);
+    expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { language: 'json', dryRun: true } }).denied).toBe(false);
     expect(runHook({ tool_name: 'TaskCreate', tool_input: { subject: 'ordinary task' } }).denied).toBe(false);
     expect(runHook({ tool_name: 'TodoWrite', tool_input: { todos: [] } }).denied).toBe(false);
   });

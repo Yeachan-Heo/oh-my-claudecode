@@ -3,7 +3,7 @@
 // rules file itself is owner-managed: a model call that writes it or the file it links to is denied, and so is a call
 // that would remove or forge the journal records it relies on.
 
-import { realpathSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { EFFECT_ACCEPT_RULES_FILE, findProtectedRule, isEffectRulesWrite, isGuardedToolName, loadEffectAcceptRules } from './effect-accept.mjs';
 
@@ -53,6 +53,26 @@ function shellTokens(command) {
     .map((token) => token.replace(/\/\*+$/, '').replace(/\/+$/, ''));
 }
 
+/** `git clean` with force and directories or ignored files, aimed at the whole working tree rather than a named path. */
+function isDirectoryWideCleanup(command) {
+  const tokens = shellTokens(command);
+  if (tokens[0] !== 'git' || tokens[1] !== 'clean') return false;
+  let force = false;
+  let directories = false;
+  let ignored = false;
+  let namedPath = false;
+  for (const token of tokens.slice(2)) {
+    if (token.startsWith('-')) {
+      if (token.includes('f') || token === '--force') force = true;
+      if (token.includes('d')) directories = true;
+      if (token.includes('x')) ignored = true;
+    } else if (token !== '.' && token !== './') {
+      namedPath = true;
+    }
+  }
+  return force && (directories || ignored) && !namedPath;
+}
+
 /** Whether a destructive command names the journal directory, one of its ancestors, or a record/permission below it. */
 function mentionsJournal(command, effectsDir, baseDir) {
   const effects = resolve(effectsDir);
@@ -74,6 +94,11 @@ function isMutating(toolName, input) {
     return ['file_path', 'notebook_path', 'path', 'target'].some((field) => typeof input[field] === 'string') || typeof input.dryRun === 'boolean';
   }
   return true;
+}
+
+/** Whether the tool can rewrite JSON: ast_grep_replace is limited to its language; other file tools are not. */
+function affectsJson(toolName, input) {
+  return toolName !== 'ast_grep_replace' || input.language === 'json';
 }
 
 /** The paths a mutating call can rewrite, or [] for a read-only tool. No path means the tool's working-directory default. */
@@ -102,7 +127,9 @@ function journalWriteReason(toolName, toolInput, effectsDir, baseDir) {
     const effectsReal = canonicalPath(effectsDir) ?? effectsDir;
     for (const value of targets) {
       const target = canonicalPath(resolvedTarget(value, baseDir)) ?? resolvedTarget(value, baseDir);
-      if (target === effectsReal || isWithin(effectsReal, target) || isDirectoryAncestor(target, effectsReal)) {
+      const atRoot = target === effectsReal && affectsJson(toolName, input);
+      const ancestor = isDirectoryAncestor(target, effectsReal) && affectsJson(toolName, input);
+      if (isWithin(effectsReal, target) || atRoot || ancestor) {
         return `[EFFECT GUARD] ${toolName} writes an effect journal record under ${effectsDir}. The journal is written only by effect_commit; a model-written receipt would be replayed without the provider.`;
       }
     }
@@ -133,7 +160,7 @@ function policyTargetReason(toolName, toolInput, rulesPath, baseDir) {
   if (targets.length > 0) {
     for (const value of targets) {
       const target = canonicalPath(resolvedTarget(value, baseDir)) ?? resolvedTarget(value, baseDir);
-      if (target === rulesReal || isDirectoryAncestor(target, rulesReal)) {
+      if (target === rulesReal || (isDirectoryAncestor(target, rulesReal) && affectsJson(toolName, input))) {
         return `[EFFECT GUARD] ${toolName} writes the target of ${EFFECT_ACCEPT_RULES_FILE}. The effect rules file is owner-managed: only the owner edits it.`;
       }
     }
@@ -157,6 +184,7 @@ function policyTargetReason(toolName, toolInput, rulesPath, baseDir) {
  * @returns {{ reason: string } | undefined}
  */
 export function evaluateEffectGuard(toolName, toolInput, omcRoot, baseDir) {
+  const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
   const rulesPath = join(omcRoot, EFFECT_ACCEPT_RULES_FILE);
   const targetWrite = policyTargetReason(toolName, toolInput, rulesPath, baseDir);
   if (targetWrite) return { reason: targetWrite };
@@ -169,6 +197,18 @@ export function evaluateEffectGuard(toolName, toolInput, omcRoot, baseDir) {
   }
   const journalWrite = journalWriteReason(toolName, toolInput, join(omcRoot, 'state', 'effects'), baseDir);
   if (journalWrite) return { reason: journalWrite };
+  if (
+    SHELL_TOOLS.has(toolName) &&
+    typeof input.command === 'string' &&
+    isDirectoryWideCleanup(input.command) &&
+    (existsSync(rulesPath) || existsSync(join(omcRoot, 'state', 'effects')))
+  ) {
+    return {
+      reason:
+        `[EFFECT GUARD] this ${toolName} call cleans the whole working tree, which would remove ${EFFECT_ACCEPT_RULES_FILE} ` +
+        'or the effect journal. Run it with an explicit path that does not contain owner-managed effect state.',
+    };
+  }
   if (!isGuardedToolName(toolName)) return undefined;
   const loaded = loadEffectAcceptRules(rulesPath);
   if (loaded.error) {

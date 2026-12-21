@@ -199,6 +199,31 @@ describe('local_worktree sandbox provider', () => {
     expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
   });
 
+  it('restores the checkpoint ref when saving the release fails', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const ref = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/omc/checkpoints/']).trim();
+    const temporary = `${registryPathFor(repo)}.${process.pid}.tmp`;
+    mkdirSync(temporary, { recursive: true });
+
+    expect(() => provider.release(snapshot.snapshot_id)).toThrow();
+    expect(git(repo, ['for-each-ref', '--format=%(refname)', 'refs/omc/checkpoints/']).trim()).toBe(ref);
+    expect(provider.list().snapshots.map((item) => item.snapshot_id)).toEqual([snapshot.snapshot_id]);
+
+    rmSync(temporary, { recursive: true, force: true });
+    expect(provider.release(snapshot.snapshot_id)).toBe(true);
+    expect(provider.list().snapshots).toEqual([]);
+  });
+
+  it('refuses a snapshot of an undeclared embedded git repository', () => {
+    initRepo(join(repo, 'vendor'));
+    const provider = createLocalWorktreeProvider(repo);
+    expect(codeOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toBe(
+      'fidelity_unavailable',
+    );
+    expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
+  });
+
   it('counts the holders of one checkpoint across linked worktrees', () => {
     // The same tree from both worktrees gives the same shadow commit; the shared registry must keep its ref until the
     // last worktree releases it.
