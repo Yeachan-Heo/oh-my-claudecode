@@ -14,7 +14,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import * as fsModule from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { defaultGhRunner, drainTrackedChild, TRACKED_GH_SCRIPT } from '../map-ingest.js';
+import { defaultGhRunner, drainTrackedChild, POSIX_TRACKED_GH_SCRIPT, TRACKED_GH_SCRIPT } from '../map-ingest.js';
+import { acquireFileLockSync, lockPathFor } from '../../lib/file-lock.js';
 import { getProcessStartIdentitySync, isProcessAlive } from '../../platform/index.js';
 import * as platform from '../../platform/index.js';
 
@@ -529,6 +530,45 @@ describe('tracked gh cleanup', () => {
       Object.defineProperty(process, 'platform', originalPlatform);
       if (oldPidFile === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
       else process.env.OMC_FLEET_GH_PID_FILE = oldPidFile;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('publishes a live POSIX shell fence before the identity helper finishes', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gh-posix-prepublish-'));
+    const pidFile = join(root, 'gh.pid');
+    writeFileSync(pidFile, 'pending');
+    const nodeBin = join(root, 'node-bin');
+    writeFileSync(nodeBin, '#!/bin/sh\nsleep 2\nexit 1\n');
+    chmodSync(nodeBin, 0o755);
+    const shell = spawn('sh', ['-c', POSIX_TRACKED_GH_SCRIPT, 'omc-gh', pidFile, nodeBin, 'helper']);
+    try {
+      let sidecar: unknown = null;
+      const deadline = Date.now() + 1000;
+      while (Date.now() < deadline) {
+        try {
+          const raw = readFileSync(pidFile, 'utf8');
+          if (raw.trim().startsWith('{')) {
+            sidecar = JSON.parse(raw);
+            break;
+          }
+        } catch { /* not published yet */ }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(sidecar).toMatchObject({ pid: shell.pid, start: null });
+      const lockPath = lockPathFor(join(root, 'data.json'));
+      const handle = acquireFileLockSync(lockPath, {
+        staleLockMs: 0,
+        incompleteGraceMs: 0,
+        relatedPidFiles: [pidFile],
+      });
+      expect(handle).toBeNull();
+    } finally {
+      try { shell.kill('SIGKILL'); } catch { /* gone */ }
+      await new Promise<void>((resolve) => {
+        if (shell.exitCode !== null || shell.signalCode !== null) resolve();
+        else shell.once('exit', () => resolve());
+      });
       rmSync(root, { recursive: true, force: true });
     }
   });

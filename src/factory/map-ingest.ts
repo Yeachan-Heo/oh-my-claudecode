@@ -68,12 +68,14 @@ const TRACKED_IDENTITY_SCRIPT = [
   "fs.renameSync(tmp, pidFile);",
 ].join('\n');
 
-// POSIX: publish the shell's identity, then exec gh in place so the tracked PID is the real gh process.
-const POSIX_TRACKED_GH_SCRIPT = [
+// POSIX: publish the shell's live PID before the identity helper runs, then exec gh in place so the tracked PID is the real gh process.
+/** @internal Exposed for tests. */
+export const POSIX_TRACKED_GH_SCRIPT = [
   'pid_file="$1"',
   'node_bin="$2"',
   'helper="$3"',
   'shift 3',
+  'printf \'{"pid":%s,"start":null}\' "$$" > "$pid_file.$$.tmp" && mv "$pid_file.$$.tmp" "$pid_file"',
   '"$node_bin" -e "$helper" "$$" "$pid_file" || exit 1',
   'exec gh "$@"',
 ].join('\n');
