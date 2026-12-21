@@ -824,7 +824,7 @@ function isAccountPoolGateway(baseUrl) {
   if (!(port >= 1 && port <= 65535)) return false;
   try {
     const url = new URL(String(baseUrl).trim());
-    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port === String(port);
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && (url.port || '80') === String(port);
   } catch {
     return false;
   }
@@ -1218,6 +1218,17 @@ ${notepadContext}
 
 ---
 `);
+    }
+
+    // Opt-in (OMC_ESCALATION=1): open escalations on the inbox route, plus stale re-escalation in the background.
+    if (process.env.OMC_ESCALATION === '1') {
+      try {
+        const { escalationStartContext } = await import(pathToFileURL(join(__dirname, 'lib', 'escalation-start.mjs')).href);
+        const escalation = escalationStartContext({ stateRoot: omcRoot });
+        if (escalation) messages.push(escalation);
+      } catch {
+        // A failure of the escalation store never breaks session start.
+      }
     }
 
     // Load root AGENTS.md if it exists (deepinit output - issue #613)
