@@ -1055,7 +1055,6 @@ function readParentLastUserMessage(transcriptPath, sessionId) {
       read += n;
     }
     const lines = buffer.toString('utf8', 0, read).split('\n');
-    let followedByLocalOutput = false;
     for (let i = lines.length - 1; i >= 0; i--) {
       let entry;
       try { entry = JSON.parse(lines[i]); } catch { continue; }
@@ -1065,13 +1064,6 @@ function readParentLastUserMessage(transcriptPath, sessionId) {
       const text = (typeof content === 'string' ? content : Array.isArray(content)
         ? content.filter((block) => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n')
         : '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
-      // A slash command keeps the text typed after it in <command-args>; that text is the user's message.
-      // A local command (such as /model) writes its output in the next entry, so its arguments are not a task.
-      const commandArgs = !followedByLocalOutput && (text.startsWith('<command-name>') || text.startsWith('<command-message>'))
-        ? /<command-args>([\s\S]*?)<\/command-args>/.exec(text)?.[1].trim()
-        : '';
-      followedByLocalOutput = text.startsWith('<local-command-stdout>') || text.startsWith('<local-command-stderr>');
-      if (commandArgs) return commandArgs.slice(0, PARENT_MESSAGE_MAX_CHARS);
       if (text && !PARENT_MESSAGE_SKIP_PREFIXES.some((prefix) => text.startsWith(prefix))) {
         return text.slice(0, PARENT_MESSAGE_MAX_CHARS);
       }
