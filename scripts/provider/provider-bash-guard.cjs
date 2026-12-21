@@ -105,7 +105,7 @@ function guardConfig(env = process.env) {
   };
 }
 
-const WRAPPERS = new Set(['env', 'exec', 'sudo', 'nohup', 'command', 'time', 'nice', 'stdbuf', 'setsid', 'xargs', 'timeout', 'builtin', 'ionice', 'chrt', 'taskset', 'script', 'eval', 'doas', 'su', 'runuser', 'unshare', 'watch', 'flock', 'strace', 'ltrace']);
+const WRAPPERS = new Set(['env', 'exec', 'sudo', 'nohup', 'command', 'time', 'nice', 'stdbuf', 'setsid', 'xargs', 'gxargs', 'timeout', 'gtimeout', 'gnice', 'builtin', 'busybox', 'coproc', 'ionice', 'chrt', 'taskset', 'script', 'eval', 'doas', 'su', 'runuser', 'unshare', 'watch', 'flock', 'strace', 'ltrace', 'chroot', 'nsenter', 'pkexec', 'systemd-run', 'firejail', 'bwrap', 'setpriv', 'prlimit', 'numactl', 'fakeroot', 'unbuffer', 'caffeinate', 'arch', 'sg', 'parallel', 'sem']);
 const SHELL_WORDS = new Set(['do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'coproc', 'time']);
 const OPTIONS_WITH_ARGUMENT = new Set(['-u', '-g', '-C', '-D', '-s', '-k', '-n', '-p', '-t', '-h', '-U', '-r', '-R', '-T', '-S', '-c']);
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
@@ -1226,10 +1226,20 @@ const withoutRedirects = (words) => {
 // taskset a CPU mask. Without the operand skip `flock lock bash -c script` names `lock` instead of the shell.
 const WRAPPER_SPECS = {
   timeout: { skip: 1, val: new Set(['-s', '--signal', '-k', '--kill-after']) },
+  gtimeout: { skip: 1, val: new Set(['-s', '--signal', '-k', '--kill-after']) },
   chrt: { skip: 1, val: new Set(['-T', '--sched-runtime', '-P', '--sched-period', '-D', '--sched-deadline']) },
   taskset: { skip: 1, val: new Set() },
   flock: { skip: 1, val: new Set(['-E', '--conflict-exit-code', '-w', '--timeout']) },
   script: { skip: 1, val: new Set(['-E', '--echo', '-I', '--log-in', '-O', '--log-out', '-B', '--log-io', '-T', '--log-timing']) },
+  chroot: { skip: 1, val: new Set(['--userspec', '--groups']) },
+  sg: { skip: 1, val: new Set() },
+  nsenter: { skip: 0, val: new Set(['-t', '--target', '-S', '--setuid', '-G', '--setgid', '-w', '--wd', '--root']) },
+  pkexec: { skip: 0, val: new Set(['--user']) },
+  'systemd-run': { skip: 0, val: new Set(['-u', '--unit', '-p', '--property', '--description', '--slice', '--working-directory', '--setenv', '--uid', '--gid', '--nice', '--on-calendar', '--timer-property', '--service-type']) },
+  bwrap: { skip: 0, val: new Set(['--bind', '--dev-bind', '--ro-bind', '--tmpfs', '--proc', '--dev', '--chdir', '--setenv', '--uid', '--gid', '--unshare-user-try']) },
+  setpriv: { skip: 0, val: new Set(['--reuid', '--regid', '--clear-groups', '--inh-caps', '--ambient-caps', '--bounding-set', '--selinux-label', '--apparmor-profile']) },
+  prlimit: { skip: 0, val: new Set(['--pid', '--output']) },
+  numactl: { skip: 0, val: new Set(['--membind', '--cpunodebind', '--physcpubind', '--preferred', '--interleave']) },
 };
 // The options of a wrapper whose value is a command text (GIT_WRAPPERS in scripts/lib/shell-wrappers.mjs): script -c runs the text through a shell, and the
 // command string is judged as a command, not hidden as an option value.
@@ -1239,8 +1249,10 @@ const WRAPPER_TEXT_OPTIONS = {
   script: { short: 'c', long: ['--command'] },
   su: { short: 'c', long: ['--command'] },
   runuser: { short: 'c', long: ['--command'] },
+  sg: { short: 'c', long: ['--command'] },
 };
-const WRAPPER_JOINED = new Set(['watch']); // the words after the options are one shell text (GIT_WRAPPERS.watch.joined)
+const WRAPPER_JOINED = new Set(['watch', 'sg', 'parallel', 'sem']); // the words after the options are one shell text (GIT_WRAPPERS.watch.joined)
+const BWRAP_BIND_OPTIONS = new Set(['--bind', '--dev-bind', '--ro-bind']);
 // The program word of a statement, after its assignments, shell words, wrappers and their options (the same skip as the scans below: a wrapper option may take its
 // operand, so `timeout 5 bash -c ...`, `flock lock bash -c ...` and `sudo -u root bash -c ...` name the shell, not the duration, the lock file or the user).
 const programWordInfo = (words) => {
@@ -1252,6 +1264,7 @@ const programWordInfo = (words) => {
       const wrapper = base(w);
       const spec = WRAPPER_SPECS[wrapper];
       const textSpec = WRAPPER_TEXT_OPTIONS[wrapper];
+      let shellText = false;
       let positional = spec ? spec.skip : 0;
       i++;
       while (i < words.length) {
@@ -1275,9 +1288,14 @@ const programWordInfo = (words) => {
         }
         if (/^-/.test(option)) {
           i++;
+          // sudo -s/-i/--login/--shell makes the remaining words a shell text (sudo -s 'echo changed > .git/config'); it is a flag, not an option value
+          if (wrapper === 'sudo' && (/^-[A-Za-z]*[is][A-Za-z]*$/.test(option) || option === '--login' || option === '--shell')) { shellText = true; continue; }
           // the options of command, builtin and time are flags, whatever the same letter means to another wrapper (command -p bash -c 'script')
           const takesValue = eq <= 0 && (OPTIONS_WITH_ARGUMENT.has(option) || (spec && spec.val.has(option)));
-          if (takesValue && i < words.length && wrapper !== 'command' && wrapper !== 'builtin' && wrapper !== 'time') i++;
+          if (takesValue && i < words.length && wrapper !== 'command' && wrapper !== 'builtin' && wrapper !== 'time') {
+            i++;
+            if (wrapper === 'bwrap' && BWRAP_BIND_OPTIONS.has(option) && i < words.length) i++; // these bwrap options take source and destination
+          }
           continue;
         }
         if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(option)) { i++; continue; }
@@ -1288,7 +1306,7 @@ const programWordInfo = (words) => {
         if (/^\d+[smhd]?$/.test(option)) { i++; continue; }
         break;
       }
-      if (WRAPPER_JOINED.has(wrapper)) {
+      if (shellText || WRAPPER_JOINED.has(wrapper)) {
         if (i < words.length) texts.push(words.slice(i).join(' '));
         return { name: '', index: -1, texts };
       }

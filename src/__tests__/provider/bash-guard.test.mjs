@@ -1067,6 +1067,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       "sed -i 'e echo changed > .git/config' src", "sed -i -e 'e echo changed > /tmp/task/.git/config' src", "A='hello world' bash <<'EOF'\ncp src .git/config\nEOF",
       "bash</dev/null -c 'echo changed > .git/config'", "echo \"$(case x in y) \\: esac;; x) cp src .git/config;; esac)\"",
       "sed -i 's/a/echo changed > .git/config/e' src", "$\\\n\"bash\" -c 'echo changed > .git/config'",
+      "parallel 'echo changed > .git/config' ::: x", "sudo -s 'echo changed > .git/config'", "chroot / bash -c 'echo changed > .git/config'", "sg root -c 'echo changed > .git/config'",
+      "busybox sh -c 'echo changed > .git/config'", "bwrap --dev-bind / / sh -c 'echo changed > .git/config'",
     ])).toEqual([]);
     expect(passedOf([
       'ls 2>/dev/null', 'ls 2>&1', 'git status 2>&1', 'git status >&2', 'echo hi >&2', 'npm test >&/tmp/out.log', 'cat < /dev/null', '2>/dev/null ls', 'exec 2>/dev/null git status',
@@ -1091,6 +1093,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       "bash <<'EOF'\necho hi", "cat <<'EOF'\ncp src .git/config", "rsync -e 'ssh -p 22' src host:out", "rsync -e ssh src host:out",
       "bash \\\n-s <<'EOF'\necho hi\nEOF", `$"bash" -c 'ls'`,
       "sed -i 's/a/b/' src", "sed -i 'e echo hi' src", "sed 's/e/> .git/config/' src", "sed -i 's/a/echo hi/e' src", "A='hello world' bash <<'EOF'\necho hi\nEOF", "bash</dev/null -c 'ls'", "echo \"$(case x in y) \\: esac;; x) ls;; esac)\"", "$\\\n\"bash\" -c 'ls'",
+      "parallel 'echo hi' ::: x", "sudo -s 'echo hi'", "chroot / bash -c 'ls'", "sg root -c 'ls'", "busybox sh -c 'ls'", "bwrap --dev-bind / / sh -c 'ls'",
     ])).toEqual([]);
   });
 });
