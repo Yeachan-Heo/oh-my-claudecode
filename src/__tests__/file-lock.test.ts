@@ -272,6 +272,29 @@ describe('file-lock', () => {
       }
     });
 
+    it('should ignore a completed sidecar marker whose removal failed', () => {
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+      const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        const childPidFile = join(testDir, 'test.lock.child');
+        const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+        writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+        writeFileSync(childPidFile, JSON.stringify({
+          pid: 999999998, start: 'ticks:1', cleanupPending: false,
+        }));
+
+        const handle = acquireFileLockSync(lockPath, opts);
+        expect(handle).not.toBeNull();
+        expect(spawnSyncMock.mock.calls.some((c) => c[0] === 'powershell')).toBe(false);
+        releaseFileLockSync(handle!);
+      } finally {
+        Object.defineProperty(process, 'platform', originalPlatform);
+        spawnSyncMock.mockClear();
+      }
+    });
+
     it('should retain the lock when the Windows CIM descendant probe reports an error with status 0', () => {
       const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
       const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;

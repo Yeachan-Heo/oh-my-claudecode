@@ -137,7 +137,9 @@ function hasLiveRelatedProcess(pidFiles: string[] | undefined, incompleteGraceMs
       let start: string | null = null;
       let token: string | null = null;
       try {
-        const parsed = JSON.parse(raw) as { pid?: unknown; start?: unknown; token?: unknown } | null;
+        const parsed = JSON.parse(raw) as { pid?: unknown; start?: unknown; token?: unknown; cleanupPending?: unknown } | null;
+        // An explicit completed marker is not an ownership fence even if its removal failed.
+        if (parsed && typeof parsed === 'object' && parsed.cleanupPending === false) continue;
         if (parsed && typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0) {
           pid = parsed.pid;
           if (typeof parsed.start === "string" && parsed.start.length > 0) start = parsed.start;
