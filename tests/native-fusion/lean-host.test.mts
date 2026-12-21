@@ -25,9 +25,14 @@ const env = (extra: NodeJS.ProcessEnv = {}) => {
   delete values.NODE_TEST_CONTEXT;
   return values;
 };
-const cli = (args: string[], extra: NodeJS.ProcessEnv = {}) => spawnSync(
+// A real TLC invocation pays a JVM start plus the full model check: about 24 s on a Windows
+// runner, so the 30 s default leaves almost no headroom. Callers that run real TLC pass the
+// wider budget; every other invocation keeps the fast failure bound.
+const CLI_TIMEOUT = 30_000;
+const TLC_TIMEOUT = 120_000;
+const cli = (args: string[], extra: NodeJS.ProcessEnv = {}, timeout = CLI_TIMEOUT) => spawnSync(
   process.execPath, [...runtime, path.join(scripts, "statechart.ts"), ...args],
-  { cwd: root, env: env(extra), encoding: "utf8", timeout: 30_000 },
+  { cwd: root, env: env(extra), encoding: "utf8", timeout },
 );
 const temporary = async (fn: (dir: string) => unknown | Promise<unknown>) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omc-lean-host-"));
@@ -324,7 +329,7 @@ for (const [name, exit] of [["Login", 0], ["FirstRule", 1]] as const) {
       const result = cli([
         path.join(source, `${name}.tla`),
         ...(fs.existsSync(view) ? ["--view", view] : []), "--out", out,
-      ], { JAVA: path.join(scripts, "test/java.ts"), TLA2TOOLS: "tla2tools.jar", STATECHART_REPLAY: source });
+      ], { JAVA: path.join(scripts, "test/java.ts"), TLA2TOOLS: "tla2tools.jar", STATECHART_REPLAY: source }, TLC_TIMEOUT);
       assert.equal(result.status, exit, result.stderr);
       assert.equal(result.stderr, "");
       assert.match(result.stdout, /Wrote /);
@@ -348,7 +353,7 @@ test("a file that appears during the worker run survives and prevents publicatio
     ].join("\n"));
     const result = cli([path.join(source, "Login.tla"), "--view", view, "--out", out], {
       JAVA: path.join(scripts, "test/java.ts"), TLA2TOOLS: "tla2tools.jar", STATECHART_REPLAY: source,
-    });
+    }, TLC_TIMEOUT);
     assert.equal(result.status, 2, result.stderr);
     assert.match(result.stderr, /appeared while the check ran/);
     assert.doesNotMatch(result.stdout, /Wrote /);
