@@ -554,11 +554,71 @@
       "class": "internal"
     },
     {
+      "name": "OMC_MEMORY_CAPTURE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_CAPTURE_EVERY_N",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_CONFLICT_POLICY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_EXTERNAL_CONFIG",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MEMORY_GUARD",
+      "class": "public"
+    },
+    {
       "name": "OMC_MEMORY_INDEX",
       "class": "public"
     },
     {
+      "name": "OMC_MEMORY_JUDGE_API",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_JUDGE_KEY_ENV",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_JUDGE_MODE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_JUDGE_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_JUDGE_URL",
+      "class": "public"
+    },
+    {
       "name": "OMC_MEMORY_MMR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_RECALL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_RECALL_GATE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_RERANK_THRESHOLD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_UTILITY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_RERANK_URL",
       "class": "public"
     },
     {
@@ -655,6 +715,10 @@
     },
     {
       "name": "OMC_OBSERVER_MAX_CALLS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OFF_RECORD",
       "class": "public"
     },
     {
@@ -1270,7 +1334,15 @@
       "class": "public"
     },
     {
+      "name": "OMC_WIKI_CLAIMS",
+      "class": "public"
+    },
+    {
       "name": "OMC_WIKI_GRAPH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WIKI_HISTORY",
       "class": "public"
     },
     {

@@ -29,6 +29,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Archive](#archive) — Lists and reads zip archives (opt-in with `OMC_ENABLE_TOOLS=archive`)
 - [Mermaid](#mermaid) — Renders Mermaid diagrams to text (opt-in with `OMC_ENABLE_TOOLS=mermaid`)
 - [GitHub](#github) — Reads GitHub issues and pull requests through the gh CLI (opt-in with `OMC_ENABLE_TOOLS=github`)
+- [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
 - [SQLite](#sqlite) — Read-only SQLite database access (opt-in with `OMC_ENABLE_TOOLS=sqlite`)
@@ -39,6 +40,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Hindsight](#hindsight) — Memory server tools (opt-in, `OMC_ENABLE_TOOLS=hindsight`)
 - [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
 - [SSH](#ssh) — Runs commands on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh`)
+- [SSH Exec](#ssh-exec) — Runs commands on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
 ---
@@ -842,7 +844,7 @@ Without `verdicts`, returns a deterministic sample of up to 50 relations with th
 
 #### `wiki_merge`
 
-`wiki_merge` lists duplicate candidates with their evidence and a confidence; it changes nothing and takes no arguments besides `workingDirectory`. Merging is not available in this build.
+`op="propose"` lists duplicate candidates with their evidence and a confidence; it changes nothing. `op="apply"` refuses unless the pairs are listed in `approved` and `OMC_WIKI_HISTORY=1` is set. With `OMC_WIKI_HISTORY=1` each approved pair is merged with the same merge as `wiki_lifecycle`: the first page of the pair stays and the second is archived.
 
 ### Memory index (`OMC_MEMORY_INDEX=1`)
 
@@ -865,7 +867,52 @@ Vectors are optional. Set `OMC_EMBED_URL` (an `https` URL, or `http` on `127.0.0
 
 If `better-sqlite3` or FTS5 is not available, the index is skipped with one warning and `wiki_query` uses the keyword scan. `omc memory index` exits with 1 and points to `omc memory diagnose`, which says which part is missing. A file that is not a readable database is rebuilt on the next search.
 
+### Write guard (`OMC_MEMORY_GUARD=1`)
+
+Set `OMC_MEMORY_GUARD=1` when the MCP server starts. Every memory write (`wiki_ingest`, `wiki_add`, `project_memory_write`, `project_memory_add_note`, `project_memory_add_directive`, and the three `notepad_write_*` tools that write a section) is judged against the stored items of the same tags or category: `duplicate`, `refines`, `merge` (same wiki title), `conflict`, or `clear`. The judge is lexical: it calls no model, so paraphrases with no shared words are not found. The result ends with a `Memory guard:` line for any verdict other than `clear`.
+
+`OMC_MEMORY_CONFLICT_POLICY` decides what a conflict does. `manual_review` (default) keeps both writes and sets `conflicted: true` and `conflict_with` on both sides. `newest_wins` keeps the new write and replaces the older side: a wiki page is superseded (it needs `OMC_WIKI_HISTORY=1`), a note or directive is removed. `append_only` and `auto_reinforce` keep both writes with no flags. Notepad sections cannot carry flags, so a notepad write only reports its verdict. An unknown value is an error.
+
+With the guard on, `memory_conflicts {action: list}` lists the open conflicts, and `memory_conflicts {action: resolve, id, other?, resolution}` settles one: `confirm` keeps `id` and replaces the other side, `contract` withdraws `id`, `revise` rewrites `id` with `content` (a wiki page also needs a `title`), and `allow` keeps both for these exact texts (`.omc/memory/conflict-allowlist.json` holds their sha256). `other` may be left out when `id` has one open conflict. The session start summary shows the open count. Resolving a wiki page needs `OMC_WIKI_HISTORY=1`.
+
+With the guard on, `memory_blacklist {action: add, pattern, kind: substring|regex, sweep?}` refuses every later memory write and restore whose text contains the pattern (case-insensitive for a substring; a regex is at most 256 characters and must pass safe-regex). The refusal names the entry as `BLACKLISTED:<id>`. `sweep: true` also deletes the stored pages, notes and directives that match. `list` shows the entries (`.omc/memory/blacklist.json`); `remove {id}` deletes one.
+
+### Memory utility (`OMC_MEMORY_UTILITY=1`)
+
+Set `OMC_MEMORY_UTILITY=1` when the MCP server starts and the hooks run with it too. Each recorded observation is one row in `.omc/memory/utility/observations.jsonl` (ids, label and evidence tier only), and the reducer rebuilds `.omc/memory/utility/projection.json` from them after every row. `memory_feedback {id, verdict: helpful|harmful|outdated, note?}` records the owner's verdict on one item (`wiki:<slug>`, `note:<timestamp>`, `directive:<timestamp>`, `claim:<id>`); `outdated` counts as harmful, and `note` is not stored. The tool carries `anthropic/requiresUserInteraction`, so the host asks the owner to confirm every call. An owner correction written from the prompt needs `OMC_MEMORY_RECALL=on` or `shadow` (see `docs/HOOKS.md`).
+
+With the switch on, `wiki_query` (with `OMC_MEMORY_INDEX=1`) multiplies each page's score by `clamp(1 + 0.5 x utility x confidence, 0.5, 1.5)`. Only the item's own evidence counts; set observations never change an item. An item whose utility is -0.5 or lower with confidence 0.6 or more is attenuated: automatic recall leaves it out, `wiki_lint` reports it as `low-utility`, and nothing is deleted. `omc memory utility [--json]` lists the conclusions.
+
+### History (`OMC_WIKI_HISTORY=1`)
+
+Set `OMC_WIKI_HISTORY=1` when the MCP server starts. A write that replaces a page keeps the replaced bytes in `.omc/wiki/.history/<slug>/<revision>.md`, with a row in `index.jsonl`, and the page carries a `revision` number. At most 50 stored versions are kept per page; older ones fold into one range that reads report as `retention_window`. Without the switch, pages are written as before and no history is kept.
+
+With the switch on:
+
+- `wiki_read`, `wiki_query` and `wiki_list` take `knownAsOf` (the version recorded at or before that instant) and `asOf` (the version that holds at that world time, from `valid_from` and `valid_until`). `wiki_read` also takes `revision`. A read states a `verdict` (`value`, `no_recorded_assertion`, `withdrawn`, `ended` or `not_retained`) and a coverage line that names any gap (`before_retained_history` or `retention_window`). These reads do not use the memory index.
+- `wiki_history` lists the stored versions of a page, newest first.
+- `wiki_lifecycle` runs `correct` (a new page replaces one, which becomes superseded), `withdraw`, `supersede` (one page replaces up to 25), `merge` (the page named by `other` moves to `.omc/wiki/archive/` and its links point to `page`) and `undo` (reverts the request named by `target`). `expectedRevision` must match the page revision, or nothing is written. A repeated `requestId` returns the stored receipt from `.omc/wiki/.receipts/`.
+- `wiki_query` and `wiki_list` leave out superseded and withdrawn pages unless `includeInactive` is true. `index.md` lists active pages only.
+- `wiki_delete` removes a page together with its history.
+- `omc memory history <slug> [--as-of <time>] [--known-as-of <time>]` prints the versions, or the verdict and coverage for a time.
+- `lintWiki` reports `superseded-link` (a link to a superseded page, with its replacement) and `validity-expired` (an active page whose `valid_until` has passed).
+
 ---
+
+### Claims (`OMC_WIKI_CLAIMS=1`)
+
+Set `OMC_WIKI_CLAIMS=1` when the MCP server starts. A claim is a statement about a wiki page that rests on evidence. Each claim is a file under `.omc/wiki/claims/`, and each evidence descriptor is a file under `.omc/wiki/evidence/`. Claims are not pages and are not listed as pages.
+
+With the switch on:
+
+- `wiki_evidence` attaches a file (its sha256 is stored, and the file is copied when it is 1 MiB or less) or a reference (`url`, `session`, `command`, `page`). `get` returns the record with its state: `ok`, `drift` (the file changed after attach), `missing` or `not-hashed`. `reconcile` lists the drifted and missing files; with `dryRun: false` it stores the current hashes.
+- `wiki_claim` runs `add`, `annotate` (`reaffirms`, `updates` or `contradicts`), `correct`, `withdraw` and `get`. Writes need a `requestId` and return a receipt; a repeated request id returns the same receipt. `add` needs at least one evidence id and returns `reuse:<id>` when the subject already has the same statement as an active claim.
+- `.omc/wiki/ontology.json` may add claim kinds (`claim_kinds`) and relation types (`relation_types`). While the file exists, writes must pass `expectedOntologyFingerprint`, which `wiki_status` returns. A relation claim's `relation_type` must be a row of the `## Relations` table of `SCHEMA.md` when that table exists.
+- `wiki_claims` searches the active claims in the modes `auto`, `raw-claim`, `source-evidence`, `find-person` and `route-question`.
+- `wiki_timeline` lists the active claims by `occurred_at`, `recorded_at`, `updated_at` or `due_at`, grouped by day or by source.
+- `wiki_status` returns the ontology fingerprint, the counts, and the evidence that drifted or went missing.
+- `wiki_lint` adds `claim-contradiction` (two active claims of one subject and kind with different statements and no `reaffirms` link), `claim-health` (no evidence, drift, missing file, or past `expires_at`) and `privacy-review` (a claim with recall fields that rests on private evidence). `wiki_lint {writeReports: true}` and `omc memory report` write `.omc/wiki/reports/lint.md`.
+- With `OMC_WIKI_GRAPH=1`, active relation claims are edges of `wiki_graph`.
 
 ## Task List
 
@@ -1098,6 +1145,8 @@ Memory tools over a Hindsight memory server. They are registered only when the `
 
 Set `OMC_REPO_MAP=1` to register the `repo_map` tool on the standalone MCP server and the in-process server when the server starts. It is off by default. The tool prints the definitions of a folder (file, line, signature) ranked by how often other files use them, cut to a token budget (`budget_tokens`, default 1024, maximum 4096). Focus files and recently changed git files rank first. At most 1,000 source files are read. When a folder has more, the header says `Capped at 1000 source files: N of M read (per language counts)`: the cap is spread round-robin across the languages, each language in path order, with focus and recently changed files taken first. Parsing needs the native `@ast-grep/napi` runtime; without it the tool returns the install hint instead of an error. `OMC_DISABLE_TOOLS=repo-map` hides the tool.
 
+---
+
 ## SQLite
 
 Read-only access to SQLite database files. Registered only when the `sqlite` group is enabled; see [Enabling Tool Groups](#enabling-tool-groups).
@@ -1115,6 +1164,8 @@ sqlite_read(path="data/app.db", query="SELECT name FROM users")
 
 The file must start with the SQLite header. The engine is `node:sqlite` when the Node version has it (22.13 and later), otherwise `better-sqlite3`; if neither loads, the result says to run `npm rebuild better-sqlite3`. The query runs in a child process with a 10-second limit: a query past the limit returns a timed-out error and the process is killed, so a query that never ends stops. The result is capped at 16 KB and framed as untrusted data. With `security.restrictToolPaths` on, the path must lie inside the project.
 
+---
+
 ## Mermaid
 
 Renders a Mermaid diagram to plain text for the terminal. Opt-in: registered only when `mermaid` is named in `OMC_ENABLE_TOOLS`.
@@ -1124,6 +1175,9 @@ Renders a Mermaid diagram to plain text for the terminal. Opt-in: registered onl
 #### `render_mermaid`
 
 Renders Mermaid source with beautiful-mermaid. Takes `mermaid` (up to 20000 characters) and an optional `config` (`useAscii`, `paddingX`, `paddingY`, `boxBorderPadding`; the spacing values are 0 to 20). The renderer runs in the tool worker with a 15 second limit. The arguments are checked before the render: a diagram over the limit or a spacing value out of range returns an error. The result is capped at 16 KB; the full text is saved to `.omc/artifacts/mermaid/<hash>.txt`, and the last line of the result gives that path. The header line of the diagram must stand alone: `graph LR; A --> B` is rejected, `graph LR` followed by a newline is accepted.
+
+---
+
 ## Archive
 
 Reads zip, tar and tar.gz archives without unpacking them to disk. Opt-in: registered only when `archive` is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)).
@@ -1141,6 +1195,8 @@ archive_read(path="dist/build.zip")
 archive_read(path="dist/build.zip", entry="docs/readme.txt")
 archive_read(path="dist/build.zip", entry="docs/readme.txt", offset=200, limit=50)
 ```
+
+---
 
 ## GitHub
 
@@ -1162,6 +1218,8 @@ Views are stored as files with mode `0600` in `github-cache/` under `CLAUDE_PLUG
 |----------|---------|-------------|
 | `OMC_GITHUB_CACHE_SOFT_TTL_SEC` | `300` | Seconds a stored view is returned without a refresh. An older view is returned and refreshed in the background. |
 | `OMC_GITHUB_CACHE_HARD_TTL_SEC` | `604800` | Seconds after which a stored view is not used any more; the next read fetches it again, and the sweep removes it (at most once an hour). |
+
+---
 
 ## Telegram
 
@@ -1316,6 +1374,28 @@ Views are stored as files with mode `0600` in `github-cache/` under `CLAUDE_PLUG
 | `OMC_GITHUB_CACHE_HARD_TTL_SEC` | `604800` | Seconds after which a stored view is not used any more; the next read fetches it again, and the sweep removes it (at most once an hour). |
 
 ## SSH
+
+---
+
+Hosts come from two files: `ssh-hosts.json` in the OMC config root (user) and `ssh-hosts.json` in the project's OMC state root (`.omc/` in a git repository). Each entry is checked on every read. When both files name a host, the user entry wins and the project entry is skipped with a warning.
+
+### Registry commands
+
+`omc ssh` writes both registry files. `omc ssh list` reads them.
+
+```bash
+omc ssh add prod example.com --user deploy --port 2222 --key ~/.ssh/id_deploy
+omc ssh add prod example.com --trust-host       # fetch the host key, show its fingerprint, ask first
+omc ssh add staging staging.example.com --scope project
+omc ssh list
+omc ssh remove prod
+```
+
+`add` refuses a name that is already in the same registry. `--trust-host` adds the key to `~/.ssh/known_hosts` only after a yes; a no leaves the registry and known_hosts unchanged. `--scope` is `user` by default; `list` shows both registries.
+
+---
+
+## SSH Exec
 
 Runs commands on hosts from the ssh host registry. Registered only when `OMC_ENABLE_TOOLS` names `ssh` (see [Enabling Tool Groups](#enabling-tool-groups)).
 

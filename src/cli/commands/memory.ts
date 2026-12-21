@@ -5,6 +5,11 @@
 
 import { existsSync, rmSync } from 'fs';
 import { appendLog, deletePage, getWikiDir, listPages, readPage } from '../../hooks/wiki/storage.js';
+import { historyEnabled } from '../../hooks/wiki/history.js';
+import { claimsEnabled } from '../../hooks/wiki/claims.js';
+import { lintWiki } from '../../hooks/wiki/lint.js';
+import { writeLintReport } from '../../hooks/wiki/lint-report.js';
+import { formatPageHistory, listPageVersions, readPastPage } from '../../hooks/wiki/past-time.js';
 import {
   collectMemoryDocs,
   memoryIndexEnabled,
@@ -152,6 +157,60 @@ export async function memoryForgetCommand(
     });
     logger.log(`deleted ${filename}`);
   }
+  return 0;
+}
+
+/**
+ * `omc memory history <slug> [--as-of <time>] [--known-as-of <time>]`: the stored versions of a page;
+ * with a time, the verdict and coverage of the version that answers it. Needs OMC_WIKI_HISTORY=1.
+ */
+export async function memoryHistoryCommand(
+  root: string,
+  slug: string,
+  options: { asOf?: string; knownAsOf?: string },
+  logger: LoggerLike = console,
+): Promise<number> {
+  if (!historyEnabled()) {
+    logger.error('omc memory history needs OMC_WIKI_HISTORY=1');
+    return 1;
+  }
+  const filename = slug.endsWith('.md') ? slug : `${slug}.md`;
+  if (options.asOf === undefined && options.knownAsOf === undefined) {
+    const versions = listPageVersions(root, filename);
+    if (versions.length === 0) {
+      logger.error(`Wiki page not found: ${filename}`);
+      return 1;
+    }
+    logger.log(formatPageHistory(filename, versions));
+    return 0;
+  }
+  for (const value of [options.asOf, options.knownAsOf]) {
+    if (value !== undefined && Number.isNaN(Date.parse(value))) {
+      logger.error(`Not a date: ${value}`);
+      return 1;
+    }
+  }
+  const read = readPastPage(root, filename, options);
+  if (!read) {
+    logger.error(`Wiki page not found: ${filename}`);
+    return 1;
+  }
+  logger.log(`**Verdict:** ${read.verdict}${read.revision === null ? '' : ` | **Revision:** ${read.revision}`}`);
+  logger.log(read.coverage.summary);
+  if (read.page) logger.log(read.page.content.trimEnd());
+  return 0;
+}
+
+/**
+ * `omc memory report`: the wiki lint, with the claim checks, written to .omc/wiki/reports/lint.md; prints the path.
+ * Needs OMC_WIKI_CLAIMS=1.
+ */
+export async function memoryReportCommand(root: string, logger: LoggerLike = console): Promise<number> {
+  if (!claimsEnabled()) {
+    logger.error('omc memory report needs OMC_WIKI_CLAIMS=1');
+    return 1;
+  }
+  logger.log(writeLintReport(root, lintWiki(root)));
   return 0;
 }
 

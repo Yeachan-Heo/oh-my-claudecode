@@ -9,7 +9,7 @@ import { runWikiGraph } from '../hooks/wiki/graph.js';
 import { runWikiRelationAudit } from '../hooks/wiki/audit.js';
 import { runWikiMerge } from '../hooks/wiki/merge.js';
 import type { ToolDefinition } from './types.js';
-import { resolveWikiRoot } from './wiki-tools.js';
+import { resolveWikiRoot } from './wiki-root.js';
 
 // ============================================================================
 // wiki_graph
@@ -116,11 +116,18 @@ export const wikiRelationAuditTool: ToolDefinition<{
 // ============================================================================
 
 export const wikiMergeTool: ToolDefinition<{
+  op: z.ZodEnum<['propose', 'apply']>;
+  approved: z.ZodOptional<z.ZodArray<z.ZodObject<{ a: z.ZodString; b: z.ZodString }>>>;
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'wiki_merge',
-  description: 'List duplicate wiki page candidates (graph mode) with their evidence and a confidence. Nothing is changed; merging is not available.',
+  description: 'Find and merge duplicate wiki pages (graph mode). op "propose" lists candidate pairs with evidence and a confidence; nothing is changed. op "apply" merges only pairs listed in approved, and needs OMC_WIKI_HISTORY=1.',
   schema: {
+    op: z.enum(['propose', 'apply']).describe('propose lists candidates; apply merges approved pairs'),
+    approved: z.array(z.object({
+      a: z.string().describe('First page filename'),
+      b: z.string().describe('Second page filename'),
+    })).optional().describe('Pairs the user approved, for apply'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args) => {
@@ -132,7 +139,9 @@ export const wikiMergeTool: ToolDefinition<{
           isError: true,
         };
       }
-      const text = runWikiMerge(resolved.root);
+      const text = args.op === 'propose'
+        ? runWikiMerge(resolved.root, { op: 'propose' })
+        : runWikiMerge(resolved.root, { op: 'apply', approved: args.approved ?? [] });
       return { content: [{ type: 'text' as const, text }] };
     } catch (error) {
       return {

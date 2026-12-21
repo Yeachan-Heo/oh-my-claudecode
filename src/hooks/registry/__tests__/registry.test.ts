@@ -97,7 +97,11 @@ describe('hook registry — derivation from installed hooks.json (#3707)', () =>
     const sessionEnd = registry.filter((e) => e.event === 'SessionEnd');
     expect(sessionEnd.length).toBeGreaterThan(0);
     for (const entry of sessionEnd) expect(entry.async).toBe(true);
-    const stop = registry.filter((e) => e.event === 'Stop');
+    // The memory capture hook is the only asynchronous Stop entry.
+    const stop = registry.filter(
+      (e) => e.event === 'Stop' && e.entrypoint !== 'memory-capture.mjs',
+    );
+    expect(stop.length).toBeGreaterThan(0);
     for (const entry of stop) expect(entry.async).toBe(false);
   });
 });

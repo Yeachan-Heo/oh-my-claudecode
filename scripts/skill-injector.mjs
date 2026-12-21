@@ -216,6 +216,9 @@ async function learnedSkillsContext(data) {
   const rawSessionId = resolveHookSessionId(data);
   const sessionId = validateSessionId(rawSessionId) ?? (data.session_id || data.sessionId || 'unknown');
 
+  // `omc: no-recall <prompt>` (OMC_OFF_RECORD=1): this prompt gets no learned skill.
+  if (offRecordSwitchOn() && isNoRecallPrompt(prompt)) return '';
+
   const matchingSkills = findMatchingSkills(prompt, directory, sessionId);
 
   // Record skill activations to flow trace (best-effort)
@@ -230,7 +233,8 @@ async function learnedSkillsContext(data) {
 
   if (matchingSkills.length === 0) return '';
   const sanitize = await loadContextText();
-  return formatSkillsMessage(matchingSkills, sanitize);
+  const envelope = await loadEnvelope();
+  return formatSkillsMessage(matchingSkills, sanitize, envelope);
 }
 
 // Top-of-mind is off unless one of its sources is set. Its module is loaded only then, so with the switches off this

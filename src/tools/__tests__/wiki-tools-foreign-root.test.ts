@@ -142,7 +142,7 @@ describe('wiki tools foreign-repository workingDirectory (#3858)', () => {
     const results = [
       { name: 'wiki_graph', result: await wikiGraphTool.handler({ op: 'export', workingDirectory: foreignRepo }) },
       { name: 'wiki_relation_audit', result: await wikiRelationAuditTool.handler({ workingDirectory: foreignRepo }) },
-      { name: 'wiki_merge', result: await wikiMergeTool.handler({ workingDirectory: foreignRepo }) },
+      { name: 'wiki_merge', result: await wikiMergeTool.handler({ op: 'propose', workingDirectory: foreignRepo }) },
     ];
 
     for (const { name, result } of results) {

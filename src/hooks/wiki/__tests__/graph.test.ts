@@ -4,7 +4,7 @@
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fsp from 'fs/promises';
-import { readFileSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
 import path from 'path';
 import os from 'os';
 import { ingestKnowledge } from '../ingest.js';
@@ -111,7 +111,7 @@ describe('wiki frontmatter keeps graph fields and unknown keys (sub-step a)', ()
     expect(serializePage({ filename: 'alice.md', frontmatter: parsed!.frontmatter, content: parsed!.content })).toBe(raw);
   });
 
-  it('keeps a hand-written merged_from line as an unknown line, since no operation writes that key', () => {
+  it('keeps a hand-written unknown key line as an unknown line, since no operation writes that key', () => {
     const raw = [
       '---',
       'title: "Alice"',
@@ -123,7 +123,7 @@ describe('wiki frontmatter keeps graph fields and unknown keys (sub-step a)', ()
       'category: reference',
       'confidence: medium',
       'schemaVersion: 1',
-      'merged_from: ["seu.md"]',
+      'reviewer_notes: ["seu.md"]',
       '---',
       '',
       '# Alice',
@@ -132,8 +132,8 @@ describe('wiki frontmatter keeps graph fields and unknown keys (sub-step a)', ()
 
     const parsed = parseFrontmatter(raw);
 
-    expect(parsed?.frontmatter).not.toHaveProperty('merged_from');
-    expect(parsed?.frontmatter.extra).toEqual(['merged_from: ["seu.md"]']);
+    expect(parsed?.frontmatter).not.toHaveProperty('reviewer_notes');
+    expect(parsed?.frontmatter.extra).toEqual(['reviewer_notes: ["seu.md"]']);
     expect(serializePage({ filename: 'alice.md', frontmatter: parsed!.frontmatter, content: parsed!.content })).toBe(raw);
   });
 
@@ -1297,7 +1297,7 @@ describe('wiki_merge propose (sub-step g)', () => {
   });
 
   it('proposes the SEU pair with its evidence and a confidence', () => {
-    const text = runWikiMerge(tempDir);
+    const text = runWikiMerge(tempDir, { op: 'propose' });
 
     expect(text).toContain('seu.md');
     expect(text).toContain('southeast-university.md');
@@ -1307,7 +1307,7 @@ describe('wiki_merge propose (sub-step g)', () => {
   });
 
   it('drops a same-name pair whose neighbours are disjoint', () => {
-    const text = runWikiMerge(tempDir);
+    const text = runWikiMerge(tempDir, { op: 'propose' });
 
     expect(text).not.toContain('acme-a.md');
   });
@@ -1327,7 +1327,7 @@ describe('wiki_merge propose (sub-step g)', () => {
     page('acme-d.md', 'Acme Corp', ['org'], ['ben.md']);
     page('directory.md', 'Directory', ['directory'], ['acme-c.md', 'acme-d.md']);
 
-    const text = runWikiMerge(tempDir);
+    const text = runWikiMerge(tempDir, { op: 'propose' });
 
     expect(text.split('\n').some(line => line.includes('acme-c.md') && line.includes('acme-d.md') && line.includes('shared neighbours: directory.md'))).toBe(true);
   });
@@ -1344,7 +1344,7 @@ describe('wiki_merge propose (sub-step g)', () => {
       content: '\n# Southeast Y University\n',
     });
 
-    const text = runWikiMerge(tempDir);
+    const text = runWikiMerge(tempDir, { op: 'propose' });
 
     expect(text.split('\n').some(line => line.includes('seu-y.md') && line.includes('southeast-y.md'))).toBe(true);
   });
@@ -1361,7 +1361,7 @@ describe('wiki_merge propose (sub-step g)', () => {
       content: '\n# Acme\n',
     });
 
-    const text = runWikiMerge(tempDir);
+    const text = runWikiMerge(tempDir, { op: 'propose' });
 
     expect(text.split('\n').some(line => line.includes('acme-e.md') && line.includes('acme-f.md') && line.includes('confidence: high'))).toBe(true);
   });
@@ -1378,7 +1378,7 @@ describe('wiki_merge propose (sub-step g)', () => {
       content: '\n# Southeast University X\n',
     });
 
-    const text = runWikiMerge(tempDir);
+    const text = runWikiMerge(tempDir, { op: 'propose' });
 
     expect(text.split('\n').some(line => line.includes('seu-x.md') && line.includes('southeast-x.md') && line.includes('confidence: low'))).toBe(true);
   });
@@ -1395,7 +1395,7 @@ describe('wiki_merge propose (sub-step g)', () => {
       content: '\n# Москва\n',
     });
 
-    expect(runWikiMerge(tempDir)).toContain('same name "Москва"');
+    expect(runWikiMerge(tempDir, { op: 'propose' })).toContain('same name "Москва"');
   });
 
   it('does not take "C++" and "C#" for one name', () => {
@@ -1410,7 +1410,7 @@ describe('wiki_merge propose (sub-step g)', () => {
       content: '\n# C#\n',
     });
 
-    const text = runWikiMerge(tempDir);
+    const text = runWikiMerge(tempDir, { op: 'propose' });
 
     expect(text.split('\n').filter(line => line.includes('cpp.md') || line.includes('csharp.md'))).toHaveLength(0);
   });
@@ -1418,17 +1418,45 @@ describe('wiki_merge propose (sub-step g)', () => {
   it('says so when no two pages share a name, alias or subsequence', () => {
     for (const filename of ['seu.md', 'southeast-university.md', 'acme-a.md', 'acme-b.md']) deletePage(tempDir, filename);
 
-    expect(runWikiMerge(tempDir)).toBe('no merge candidates');
+    expect(runWikiMerge(tempDir, { op: 'propose' })).toBe('no merge candidates');
   });
 
   it('refuses the merge proposals when graph mode is off', () => {
     delete process.env.OMC_WIKI_GRAPH;
 
-    expect(() => runWikiMerge(tempDir)).toThrow(/graph mode off/);
+    expect(() => runWikiMerge(tempDir, { op: 'propose' })).toThrow(/graph mode off/);
   });
 
-  it('exposes wiki_merge without an apply op or an approval argument', () => {
-    expect(Object.keys(wikiMergeTool.schema)).toEqual(['workingDirectory']);
+  it('exposes wiki_merge with a propose or apply op and an approval list', () => {
+    expect(Object.keys(wikiMergeTool.schema)).toEqual(['op', 'approved', 'workingDirectory']);
+  });
+
+  it('refuses apply without an explicit approval', () => {
+    expect(() => runWikiMerge(tempDir, { op: 'apply', approved: [] })).toThrow(/not approved/);
+  });
+
+  it('refuses apply of an approved pair without OMC_WIKI_HISTORY', () => {
+    expect(() => runWikiMerge(tempDir, {
+      op: 'apply',
+      approved: [{ a: 'seu.md', b: 'southeast-university.md' }],
+    })).toThrow(/requires OMC_WIKI_HISTORY/);
+  });
+
+  it('merges an approved pair when OMC_WIKI_HISTORY is set, archiving the second page into the first', () => {
+    process.env.OMC_WIKI_HISTORY = '1';
+    try {
+      const text = runWikiMerge(tempDir, {
+        op: 'apply',
+        approved: [{ a: 'seu.md', b: 'southeast-university.md' }],
+      });
+
+      expect(text).toContain('southeast-university.md');
+      expect(readPage(tempDir, 'southeast-university.md')).toBeNull();
+      expect(existsSync(path.join(tempDir, '.omc', 'wiki', 'archive', 'southeast-university.md'))).toBe(true);
+      expect(readPage(tempDir, 'seu.md')?.frontmatter.merged_from).toEqual(['southeast-university.md']);
+    } finally {
+      delete process.env.OMC_WIKI_HISTORY;
+    }
   });
 });
 

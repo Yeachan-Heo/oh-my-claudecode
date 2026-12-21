@@ -38,6 +38,11 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // - Trusted Worker hooks and trusted SessionEnd hooks run as Worker threads inside run.cjs: 1 process.
 // - Any other hook: run.cjs spawns the script (Linux: 2 processes in total).
 //   On Windows run.cjs first spawns a supervisor (--generic-child-supervisor) that spawns the script: 3.
+// PreToolUse counts memory-write-guard.mjs (default off, a separate hook process) on top of its two Worker hooks: +2 on Linux, +3 on Windows.
+// PostToolUse counts post-tool-grep-context.mjs (OMC_GREP_CONTEXT=1, default off) and memory-utility-posttool.mjs (OMC_MEMORY_UTILITY, default off, async) on top of its three Worker hooks: +2 each on Linux, +3 each on Windows.
+// memory-recall.mjs (OMC_MEMORY_RECALL, default off) is a separate hook process on UserPromptSubmit, PreCompact and PostCompact: +2 each on Linux, +3 on Windows.
+// PostToolUseFailure counts memory-utility-posttool.mjs (OMC_MEMORY_UTILITY, default off, async; registered for Bash failures) on top of post-tool-use-failure.mjs: +2 on Linux, +3 on Windows.
+// Stop counts memory-capture.mjs (OMC_MEMORY_CAPTURE, default off, async), a separate hook process: +2 on Linux, +3 on Windows.
 // Counts are exact so that a change in hooks.json or in the runner's trusted lists shows up here.
 // The pins count hook processes started by run.cjs, not the detached children session-start.mjs forks itself
 // (deferLegacyToolFailureCleanup, deferToolFailureCleanupStabilization and refreshUpdateCacheInBackground spawn them).
@@ -153,13 +158,14 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.resolveHookTimeoutMs(notice, ['failure'])).toEqual({ event: 'StopFailure', timeoutMs: 5000 });
   });
 
-  it('registers only the state-checkpoint script on PreCompact', () => {
-    // Claude Code discards PreCompact systemMessage/continue and feeds stdout to the summarizer,
-    // so the memory and wiki scripts (which print that JSON) must stay out of this event.
+  it('registers only the state-checkpoint script and the recall list on PreCompact', () => {
+    // Claude Code discards PreCompact systemMessage/continue and feeds stdout to the summarizer, so the scripts that
+    // print that JSON must stay out of this event. The recall script prints plain text here (the list of items it
+    // injected), never JSON, and is the only addition.
     const targets = (HOOKS.hooks.PreCompact ?? [])
       .flatMap(entry => entry.hooks)
       .map(hook => hook.args?.at(-1)?.replace(`${PLUGIN_ROOT_VAR}/`, ''));
 
-    expect(targets).toEqual(['scripts/pre-compact.mjs']);
+    expect(targets).toEqual(['scripts/pre-compact.mjs', 'scripts/memory-recall.mjs']);
   });
 });
