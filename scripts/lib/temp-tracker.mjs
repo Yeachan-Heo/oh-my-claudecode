@@ -83,7 +83,7 @@ export function classifyTempFile(filePath, { tmpRoot = tmpdir(), scratchpadDir, 
     if (scratchpadDir && isInside(realpathOr(scratchpadDir), path)) return null;
     if (projectDir && isInside(realpathOr(projectDir), path)) return null;
     if (inGitTree(root, path)) return null;
-    return { category, path, inode: stat.ino, size: stat.size };
+    return { category, path, inode: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs };
   } catch {
     return null;
   }
@@ -170,11 +170,19 @@ export function trackTempFile({ stateDir, sessionId, filePath, tmpRoot, scratchp
   if (!hit) return false;
   const file = sessionFile(stateDir, sessionId);
   const data = readTempTracked(file);
-  if (data.entries.some((entry) => entry.path === hit.path)) return false;
+  const tracked = data.entries.find((entry) => entry.path === hit.path);
+  if (tracked) {
+    if (tracked.inode === hit.inode && tracked.size === hit.size && tracked.mtimeMs === hit.mtimeMs) return false;
+    // The path was created again, so the row takes the identity of the file now on disk.
+    Object.assign(tracked, { inode: hit.inode, size: hit.size, mtimeMs: hit.mtimeMs, trackedAt: now.toISOString() });
+    writeTempTracked(file, { endedAt: null, entries: data.entries });
+    return true;
+  }
   data.entries.push({
     path: hit.path,
     inode: hit.inode,
     size: hit.size,
+    mtimeMs: hit.mtimeMs,
     category: hit.category,
     trackedAt: now.toISOString(),
     sessionId,
@@ -240,6 +248,9 @@ function dropReason(entry) {
   }
   if (!stat.isFile()) return 'not a regular file';
   if (stat.ino !== entry.inode) return 'inode changed';
+  // An inode number is reused on many filesystems, so a replaced file is recognised by its content metadata too.
+  if (stat.size !== entry.size) return 'size changed';
+  if (entry.mtimeMs !== undefined && stat.mtimeMs !== entry.mtimeMs) return 'mtime changed';
   if (realpathOr(entry.path) !== entry.path) return 'path moved';
   return null;
 }
