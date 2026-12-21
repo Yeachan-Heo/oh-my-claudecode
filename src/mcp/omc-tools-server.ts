@@ -36,7 +36,7 @@ const interopTools: ToolDef[] = interopToolsEnabled
   ? tagCategory(getInteropTools() as unknown as ToolDef[], TOOL_CATEGORIES.INTEROP)
   : [];
 
-// The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first.
+// The standalone registry's tools, with their categories and the OMC_TASK_LIST and OMC_OUTPUT_INDEX opt-ins, come first.
 const allTools: ToolDef[] = [
   ...(registryTools as unknown as ToolDef[]),
   ...interopTools,
@@ -137,6 +137,7 @@ interface ToolNameFilterOptions {
   includeAgentResult?: boolean;
   includeDesktop?: boolean;
   includeReportMetric?: boolean;
+  includeOutput?: boolean;
 }
 
 function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategory> {
@@ -157,6 +158,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
     includeAgentResult = true,
     includeDesktop = true,
     includeReportMetric = true,
+    includeOutput = true,
   } = options || {};
 
   const excludedCategories = new Set<ToolCategory>();
@@ -176,6 +178,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
   if (!includeAgentResult) excludedCategories.add(TOOL_CATEGORIES.AGENT_RESULT);
   if (!includeDesktop) excludedCategories.add(TOOL_CATEGORIES.DESKTOP);
   if (!includeReportMetric) excludedCategories.add(TOOL_CATEGORIES.REPORT_METRIC);
+  if (!includeOutput) excludedCategories.add(TOOL_CATEGORIES.OUTPUT);
   return excludedCategories;
 }
 

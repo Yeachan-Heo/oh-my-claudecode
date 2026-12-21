@@ -1,0 +1,4 @@
+Claude Code
+⏺ Reading the parser module
+✻ Thinking… (esc to interrupt)
+❯ 

@@ -14,6 +14,7 @@ import { agentResultTool } from './agent-result-tools.js';
 import { repoMapTool } from './repo-map-tools.js';
 import { agentYieldTool } from './agent-yield-tools.js';
 import { reportMetricTool } from './report-metric-tools.js';
+import { outputTools } from './output-tools.js';
 import { zodToJsonSchema } from './zod-json-schema.js';
 import { buildOptInTools } from './opt-in-tools.js';
 import { desktopTools, desktopToolsEnabled } from './desktop/index.js';
@@ -50,6 +51,8 @@ export const allCustomTools: GenericToolDefinition[] = [
   ...(process.env.OMC_AGENT_YIELD === '1' ? [agentYieldTool as unknown as GenericToolDefinition] : []),
   // The report_metric tool joins the aggregate only when OMC_REPORT_METRIC=1 is set when the module loads, as the agent-result tool does.
   ...(process.env.OMC_REPORT_METRIC === '1' ? [reportMetricTool as unknown as GenericToolDefinition] : []),
+  // Opt-in: the output tools are part of this aggregate only when OMC_OUTPUT_INDEX=1 is set when the module loads.
+  ...(process.env.OMC_OUTPUT_INDEX === '1' ? outputTools as unknown as GenericToolDefinition[] : []),
   // Opt-in groups (OMC_ENABLE_TOOLS): empty unless a group is named.
   ...(buildOptInTools(process.env) as unknown as GenericToolDefinition[]),
   // Opt-in, as the task-list tool above: the desktop tools are part of this aggregate only when OMC_DESKTOP=1 is set.

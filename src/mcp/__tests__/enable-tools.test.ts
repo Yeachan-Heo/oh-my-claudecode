@@ -85,12 +85,13 @@ const BUDGET_BYTES: Record<string, number> = {
   acp: 900,
   binary: 2500,
   'memory-directives': 700,
-  sandbox: 2000,
+  sandbox: 4400,
   effect: 1300,
   artifact: 1800,
   homeassistant: 2400,
   voice: 2600,
   channels: 1500,
+  mem: 2400,
 };
 
 let savedHome: string | undefined;

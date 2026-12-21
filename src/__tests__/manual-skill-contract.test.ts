@@ -13,6 +13,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'bot-webhook-ui', maxBytes: 4000 },
   { name: 'co-change', maxBytes: 6000 },
   { name: 'data-analysis', maxBytes: 4500 },
+  { name: 'follow-through', maxBytes: 4096 },
   { name: 'goal-draft', maxBytes: 9500 },
   { name: 'instructions-promote', maxBytes: 3072 },
   { name: 'mcp-call', maxBytes: 4096 },

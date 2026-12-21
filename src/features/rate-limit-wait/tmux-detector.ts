@@ -489,7 +489,7 @@ export function listTmuxPanes(): TmuxPane[] {
  * Returns false for dead panes, invalid pane IDs, and when tmux is unavailable.
  * Intentionally synchronous so it can be used in fire-and-forget hook paths.
  */
-export function isPaneAlive(paneId: string): boolean {
+export function isPaneAlive(paneId: string, socket?: string): boolean {
   if (!isTmuxAvailable()) {
     return false;
   }
@@ -498,7 +498,7 @@ export function isPaneAlive(paneId: string): boolean {
   }
   try {
     const result = tmuxExec(
-      ['display-message', '-t', paneId, '-p', '#{pane_dead}'],
+      onSocket(socket, ['display-message', '-t', paneId, '-p', '#{pane_dead}']),
       { stripTmux: true, stdio: 'pipe', timeout: 3000 },
     );
     return result.trim() === '0';
@@ -550,8 +550,8 @@ function capturePaneContentStrict(paneId: string, lines: number, socket?: string
   }
 }
 
-export function capturePaneContent(paneId: string, lines = 15): string {
-  return capturePaneContentStrict(paneId, lines) ?? '';
+export function capturePaneContent(paneId: string, lines = 15, socket?: string): string {
+  return capturePaneContentStrict(paneId, lines, socket) ?? '';
 }
 
 /**
@@ -724,7 +724,7 @@ export function revalidateBlockedPanes(
  * @param paneId - The tmux pane ID
  * @returns Whether the command was sent successfully
  */
-export function sendResumeSequence(paneId: string): boolean {
+export function sendResumeSequence(paneId: string, socket?: string): boolean {
   if (!isTmuxAvailable()) {
     return false;
   }
@@ -742,7 +742,7 @@ export function sendResumeSequence(paneId: string): boolean {
 
   try {
     // Send "1" to select the first option (typically "Continue" or similar)
-    tmuxExec(['send-keys', '-t', paneId, '1', 'Enter'], {
+    tmuxExec(onSocket(socket, ['send-keys', '-t', paneId, '1', 'Enter']), {
       stripTmux: true,
       timeout: 2000,
     });
@@ -1067,6 +1067,14 @@ function paneProviderRunning(paneId: string, socket?: string, server?: string): 
   } catch {
     return null;
   }
+}
+
+/**
+ * Whether the provider still runs in a pane of the server on `socket` (see paneProviderRunning): true, false for a pane
+ * that shows its shell with nothing else in the foreground or a dead pane, null when that cannot be told.
+ */
+export function providerRunningInPane(paneId: string, socket?: string): boolean | null {
+  return paneProviderRunning(paneId, socket);
 }
 
 /**

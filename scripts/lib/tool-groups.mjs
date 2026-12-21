@@ -24,6 +24,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'agent-result': 'agent-result',
   'repo-map': 'repo-map',
   'agent': 'agent',
+  'output': 'output',
   'report-metric': 'report-metric',
   'sqlite': 'sqlite',
   'mermaid': 'mermaid',
@@ -45,6 +46,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'artifact': 'artifact',
   'homeassistant': 'homeassistant',
   'voice': 'voice',
+  'mem': 'mem',
   'channels': 'channels',
 };
 
@@ -69,6 +71,7 @@ const OPT_IN_GROUPS = [
   'artifact',
   'homeassistant',
   'voice',
+  'mem',
   'channels',
 ];
 

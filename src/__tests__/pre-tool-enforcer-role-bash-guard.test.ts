@@ -226,4 +226,17 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(callTool('Monitor', { command: 'rm x' }, EXPLORE))).toBe('deny');
     expect(verdictOf(callTool('Monitor', { command: 'tail -f log.txt' }, EXPLORE))).toBe('allow');
   });
+
+  it('deny: a python or node sandbox run is refused for a guarded role; its bash run is read under the profile', () => {
+    const sandbox = (language: string, code: string, agentType: string) => callTool('mcp__t__sandbox_run', { language, code }, agentType);
+    expect(verdictOf(sandbox('python', "open('src/a.ts','w').write('x')", EXPLORE))).toBe('deny');
+    expect(verdictOf(sandbox('node', "require('fs').writeFileSync('a.txt','x')", VERIFIER))).toBe('deny');
+    expect(verdictOf(sandbox('bash', 'echo x > src/a.ts', EXPLORE))).toBe('deny');
+    expect(verdictOf(sandbox('bash', 'ls', EXPLORE))).toBe('allow');
+    expect(verdictOf(sandbox('python', '1+1', SCIENTIST))).toBe('deny');
+    expect(verdictOf(sandbox('node', '1+1', EXPLORE))).toBe('deny');
+    expect(verdictOf(sandbox('bash', 'rm -rf src', VERIFIER))).toBe('deny');
+    expect(verdictOf(callTool('mcp__t__sandbox_batch', { commands: ['rm -rf src'] }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('mcp__t__sandbox_batch', { commands: ['ls'] }, EXPLORE))).toBe('allow');
+  });
 });
