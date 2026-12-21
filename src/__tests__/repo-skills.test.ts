@@ -1,4 +1,4 @@
-import { spawnSync } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
@@ -125,6 +125,19 @@ function runCollector(fakeDir: string, args: string[], cwd?: string, env: NodeJS
     cwd,
     encoding: 'utf8',
     env: { ...process.env, OMC_STATE_DIR: '', PATH: `${fakeDir}${delimiter}${process.env.PATH ?? ''}`, ...env },
+  });
+}
+
+function runCollectorAsync(fakeDir: string, args: string[]) {
+  return new Promise<{ status: number | null; stderr: string }>((resolvePromise, reject) => {
+    const child = spawn(process.execPath, [COLLECTOR, ...args], {
+      env: { ...process.env, OMC_STATE_DIR: '', PATH: `${fakeDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    let stderr = '';
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
+    child.stdout.resume();
+    child.once('error', reject);
+    child.once('close', (status) => resolvePromise({ status, stderr }));
   });
 }
 
@@ -272,6 +285,50 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     const files = repoDirs.map((dir) => readRows(join(seriesRoot, dir, 'metrics-timeseries.csv')));
     expect(files).toContainEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
     expect(files).toContainEqual([CSV_HEADER, '2026-12-16,1,1,0,,1']);
+  });
+
+  it('rejects missing option values and unknown arguments without running gh or touching output', () => {
+    const argDir = join(root, 'gh-args');
+    writeFakeGh(argDir, { open: THREE_OPEN_PRS, merged: [] });
+    const out = join(root, 'args.csv');
+    writeFileSync(out, 'OLD\n');
+    const missing = runCollector(argDir, ['--out', out, '--date']);
+    expect(missing.status).toBe(2);
+    expect(missing.stderr).toContain('missing value for --date');
+    const unknown = runCollector(argDir, ['--out', out, '--unknown', 'value']);
+    expect(unknown.status).toBe(2);
+    expect(unknown.stderr).toContain('unknown argument: --unknown');
+    expect(readFileSync(out, 'utf8')).toBe('OLD\n');
+    expect(existsSync(join(argDir, 'args.log'))).toBe(false);
+  });
+
+  it('serializes concurrent first runs so the CSV gets one header', async () => {
+    const out = join(root, 'concurrent.csv');
+    const results = await Promise.all(
+      Array.from({ length: 8 }, () => runCollectorAsync(okDir, ['--out', out, '--date', '2026-12-16'])),
+    );
+    for (const result of results) expect(result.status, result.stderr).toBe(0);
+    const rows = readRows(out);
+    expect(rows.filter((row) => row === CSV_HEADER)).toHaveLength(1);
+    expect(rows).toHaveLength(9);
+  });
+
+  it('namespaces the default series by GH_REPO when it selects another repository', () => {
+    const repo = join(root, 'gh-repo-override');
+    mkdirSync(repo, { recursive: true });
+    expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+    const resultA = runCollector(okDir, ['--date', '2026-12-16'], repo, { GH_REPO: 'acme/alpha' });
+    const resultB = runCollector(okDir, ['--date', '2026-12-16'], repo, { GH_REPO: 'acme/beta' });
+    expect(resultA.status, resultA.stderr).toBe(0);
+    expect(resultB.status, resultB.stderr).toBe(0);
+    const seriesRoot = join(repo, '.omc', 'repo-health');
+    const repoDirs = readdirSync(seriesRoot).sort();
+    expect(repoDirs).toHaveLength(2);
+    expect(repoDirs.some((dir) => dir.startsWith('acme_alpha-'))).toBe(true);
+    expect(repoDirs.some((dir) => dir.startsWith('acme_beta-'))).toBe(true);
+    for (const dir of repoDirs) {
+      expect(readRows(join(seriesRoot, dir, 'metrics-timeseries.csv'))).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    }
   });
 
   it('exits 2 and writes nothing for an impossible date', () => {

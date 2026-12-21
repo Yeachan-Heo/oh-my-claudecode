@@ -13,7 +13,7 @@ Analyze the repository's health metrics over time and report what matters most. 
 
 ## Data
 
-- The metrics series is `repo-health/<repo-id>/metrics-timeseries.csv` under the OMC state root (`.omc/` in the repository), with the header `date,open_issues,open_prs,prs_merged_7d,median_pr_merge_hours_7d,untriaged_issues`. `<repo-id>` is derived from the repository root, so sibling repositories that share a `.omc-workspace` state root keep separate series.
+- The metrics series is `repo-health/<repo-id>/metrics-timeseries.csv` under the OMC state root (`.omc/` in the repository), with the header `date,open_issues,open_prs,prs_merged_7d,median_pr_merge_hours_7d,untriaged_issues`. `<repo-id>` is derived from `GH_REPO` when set or the repository root, so different repositories that share a state root keep separate series.
 - Append today's row with the collector (`--out FILE` writes to another file):
 
   ```bash

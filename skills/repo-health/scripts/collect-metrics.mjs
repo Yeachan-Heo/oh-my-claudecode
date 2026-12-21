@@ -5,14 +5,14 @@
 // Usage: node collect-metrics.mjs [--out FILE] [--date YYYY-MM-DD]
 // Default FILE: repo-health/<repo-id>/metrics-timeseries.csv under the OMC state root, which is
 // resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or the git root).
-// <repo-id> is derived from the repository root so sibling repositories sharing a workspace state root stay separate.
+// <repo-id> is derived from GH_REPO when set or the repository root, so different repositories sharing a state root stay separate.
 // Merge windows are UTC days: the 7 days that end on --date. The default --date is today in UTC.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
 // Exit codes: 0 row appended; 2 bad arguments, bad date, gh failure, truncated list, or write failure.
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, statSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -30,6 +30,12 @@ function utcToday() {
 }
 
 function repoIdentity(directory) {
+  const ghRepo = process.env.GH_REPO?.trim();
+  if (ghRepo) {
+    const name = ghRepo.replace(/[^a-zA-Z0-9_-]/g, '_') || 'repo';
+    const hash = createHash('sha256').update(ghRepo.toLowerCase()).digest('hex').slice(0, 8);
+    return `${name}-${hash}`;
+  }
   let root = resolve(directory);
   try {
     root = execFileSync('git', ['rev-parse', '--show-toplevel'], {
@@ -96,7 +102,7 @@ function buildRow(date) {
   const { start, end, startDay } = windowBounds(date);
   const issues = ghList(['issue', 'list', '--state', 'open', '--json', 'number,labels']);
   const openPulls = ghList(['pr', 'list', '--state', 'open', '--json', 'number']);
-  // merged:>= is a day filter; the exact window is applied below on mergedAt.
+  // merged: is a day range filter; the exact UTC window is applied below on mergedAt.
   const mergedPulls = ghList([
     'pr', 'list', '--state', 'merged', '--search', `merged:${startDay}..${date}`, '--json', 'number,createdAt,mergedAt',
   ]);
@@ -112,10 +118,35 @@ function buildRow(date) {
   return [date, issues.length, openPulls.length, merged.length, median(hours), untriaged].join(',');
 }
 
+function acquireFileLock(lockPath) {
+  const deadline = Date.now() + 5000;
+  const waitState = new Int32Array(new SharedArrayBuffer(4));
+  while (true) {
+    try {
+      const fd = openSync(lockPath, 'wx');
+      closeSync(fd);
+      return;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      try {
+        if (Date.now() - statSync(lockPath).mtimeMs > 30000) unlinkSync(lockPath);
+      } catch {}
+      if (Date.now() >= deadline) throw new Error(`timed out waiting for lock: ${lockPath}`);
+      Atomics.wait(waitState, 0, 0, 10);
+    }
+  }
+}
+
 function appendRow(out, row) {
   mkdirSync(dirname(out), { recursive: true });
-  const needsHeader = !existsSync(out) || statSync(out).size === 0;
-  appendFileSync(out, `${needsHeader ? `${HEADER}\n` : ''}${row}\n`);
+  const lockPath = `${out}.lock`;
+  acquireFileLock(lockPath);
+  try {
+    const needsHeader = !existsSync(out) || statSync(out).size === 0;
+    appendFileSync(out, `${needsHeader ? `${HEADER}\n` : ''}${row}\n`);
+  } finally {
+    try { unlinkSync(lockPath); } catch {}
+  }
 }
 
 async function main(argv) {
