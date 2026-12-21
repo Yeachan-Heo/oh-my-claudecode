@@ -663,6 +663,8 @@ export {
   // Beads Context
   getBeadsInstructions,
   getBeadsContextConfig,
+  registerBeadsContext,
+  clearBeadsContext,
   BEADS_INSTRUCTIONS,
   BEADS_RUST_INSTRUCTIONS,
   type TaskTool,

@@ -224,18 +224,19 @@ describe('learn-codebase list-sources.mjs --done', () => {
     expect(existsSync(join(repo, 'src', '.omc'))).toBe(false);
   });
 
-  it('leaves the whole state directory of a workspace out of the listing, not only the progress file', () => {
-    const workspace = mkdtempSync(join(tmpdir(), 'learn-codebase-ws-state-'));
-    dirs.push(workspace);
-    writeFileSync(join(workspace, '.omc-workspace'), '');
-    writeFileSync(join(workspace, 'a.ts'), 'export const a = 1;\n');
-    mkdirSync(join(workspace, '.omc', 'state'), { recursive: true });
-    writeFileSync(join(workspace, '.omc', 'state', 'toolprune.json'), '{}\n');
-    // No OMC_STATE_DIR: the state root of the workspace is <workspace>/.omc.
-    const r = run(workspace, ['--next', '100'], null);
+  it('leaves the whole state root of a directory out of the listing, not only the progress file', () => {
+    const dir = makeRepo();
+    // Outside git the state root is OMC_STATE_DIR/non-git, and it sits inside the directory the script walks. Only the progress
+    // file used to be left out, so the other files of the root were listed as sources.
+    const root = join(stateOf(dir), 'non-git');
+    mkdirSync(join(root, 'other'), { recursive: true });
+    writeFileSync(join(root, 'session-state.json'), '{}\n');
+    writeFileSync(join(root, 'other', 'note.md'), 'x\n');
 
-    expect(r.status, r.stderr).toBe(0);
-    expect((JSON.parse(r.stdout) as Next).next.map((f) => f.path)).toEqual(['a.ts']);
+    const n = nextOf(dir);
+
+    expect(n.next.map((f) => f.path)).toEqual(['a.ts', 'c.md', 'my notes.md']);
+    expect(n.files_text).toBe(3);
   });
 });
 

@@ -35,6 +35,8 @@ let remote: Map<number, Remote>;
 let forbidden: Set<number>;
 /** A failure the query answers with instead of its ids; null answers normally. */
 let failQuery: FakeResponse | null = null;
+/** The token cannot list the projects (403): a 404 of a work item is then not a confirmed deletion. */
+let projectsDenied = false;
 
 function processEnv(): NodeJS.ProcessEnv {
   return {
@@ -72,6 +74,9 @@ const ONE_ITEM = /^\/Alpha\/_apis\/wit\/workitems\/(\d+)$/;
 
 function serviceRoute(): (request: FakeRequest) => FakeResponse | undefined {
   return (request) => {
+    if (request.method === 'GET' && request.path === '/_apis/projects') {
+      return projectsDenied ? { status: 403, json: { message: 'no access' } } : { status: 200, json: { count: 1, value: [{ name: PROJECT }] } };
+    }
     if (failQuery && request.method === 'POST' && request.path.endsWith('/wit/wiql')) return failQuery;
     if (request.method === 'POST' && request.path === `/${PROJECT}/_apis/wit/wiql`) {
       return { status: 200, json: { workItems: [...remote.keys()].map((id) => ({ id, url: '' })) } };
@@ -117,6 +122,7 @@ beforeEach(async () => {
   remote = new Map([[1, { id: 1, rev: 3, title: 'Alpha', state: 'Active', changed: '2026-12-01T10:00:00Z' }]]);
   forbidden = new Set();
   failQuery = null;
+  projectsDenied = false;
   server = await startFakeAdo(serviceRoute());
 });
 
@@ -203,7 +209,7 @@ describe('omc tasks ado sync', () => {
     const result = await sync(sid, { reconcile: true });
 
     expect(result.code).toBe(0);
-    expect(result.stdout).toContain('#1');
+    expect(result.stdout).toContain('deleted #1');
     expect(mainList(sid).find((item) => item.content === 'Alpha')?.status).toBe('abandoned');
     expect(writes()).toHaveLength(before);
   });
@@ -226,6 +232,21 @@ describe('omc tasks ado sync', () => {
     expect(result.stdout).toContain('host tasks');
     expect(writes()).toHaveLength(before);
     expect(mainList(sid).some((item) => item.id !== undefined)).toBe(true);
+    expect(readFileSync(join(LOGS, 'ado', sid, 'main.links.json'), 'utf8')).toContain('"id": 1');
+  });
+
+  it('keeps the link and the task of a 404 when the token cannot list the project, and warns', async () => {
+    const sid = session();
+    await sync(sid);
+    remote.delete(1);
+    projectsDenied = true;
+
+    const result = await sync(sid, { reconcile: true });
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('warning #1');
+    expect(result.stdout).not.toContain('deleted #1');
+    expect(mainList(sid).find((item) => item.content === 'Alpha')?.status).toBe('in_progress');
     expect(readFileSync(join(LOGS, 'ado', sid, 'main.links.json'), 'utf8')).toContain('"id": 1');
   });
 

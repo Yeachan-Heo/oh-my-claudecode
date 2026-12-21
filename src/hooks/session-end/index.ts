@@ -15,7 +15,7 @@ import { spawnSessionEndWorker } from './worker.js';
 import { agentResultRetentionDays, sweepAgentResults } from './agent-result-retention.js';
 import { getSessionEndStalePrdWarning } from '../ralph/stale-prd.js';
 import { isValidTeamInstanceId, isValidLeaderSessionId } from '../../team/types.js';
-import { sweepTempCleanup, tempCleanupMode } from '../../../scripts/lib/temp-tracker.mjs';
+import { sweepTempCleanup } from '../../../scripts/lib/temp-tracker.mjs';
 
 export interface SessionEndInput {
   session_id: string;
@@ -984,7 +984,8 @@ export async function runForegroundSessionEndCleanup(directory: string, sessionI
   cleanupSessionStartedMarker(directory, sessionId);
   const outcome: Record<string, unknown> = { removedTransientFiles: removed, completedAt: new Date().toISOString() };
   // Only mode clean adds the key: with the switch off the outcome keeps the shape it had before temp tracking.
-  if (tempCleanupMode() === 'clean') outcome.tempCleanup = cleanupTrackedTempFiles(directory, sessionId);
+  // The literal name keeps this read in the OMC_* inventory, which scans src/ for literal reads.
+  if (process.env.OMC_TEMP_CLEANUP === 'clean') outcome.tempCleanup = cleanupTrackedTempFiles(directory, sessionId);
   if (persistResult) {
     const completed = completeForegroundCleanup(directory, sessionId, outcome);
     if (!completed) throw new Error('foreground-cleanup-result-not-durable');

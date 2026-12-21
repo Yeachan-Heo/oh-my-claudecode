@@ -9,10 +9,13 @@ import {
   getBeadsInstructions,
   getBeadsContextConfig,
   buildBeadsContext,
+  registerBeadsContext,
+  clearBeadsContext,
   BEADS_INSTRUCTIONS,
   BEADS_RUST_INSTRUCTIONS,
 } from '../index.js';
 import { getOMCConfig } from '../../../features/auto-update.js';
+import { contextCollector } from '../../../features/context-injector/index.js';
 
 const mockGetOMCConfig = vi.mocked(getOMCConfig);
 
@@ -174,5 +177,24 @@ describe('beads-context', () => {
         }
       },
     );
+  });
+
+  describe('registerBeadsContext and clearBeadsContext', () => {
+    it('injects the instructions of the configured tool for the session, and clears them', () => {
+      mockGetOMCConfig.mockReturnValue({ silentAutoUpdate: false, taskTool: 'beads' });
+
+      expect(registerBeadsContext('beads-reg-session')).toBe(true);
+      expect(contextCollector.getEntryCount('beads-reg-session')).toBe(1);
+
+      clearBeadsContext('beads-reg-session');
+      expect(contextCollector.getEntryCount('beads-reg-session')).toBe(0);
+    });
+
+    it('injects nothing for the builtin tool', () => {
+      mockGetOMCConfig.mockReturnValue({ silentAutoUpdate: false, taskTool: 'builtin' });
+
+      expect(registerBeadsContext('beads-builtin-session')).toBe(false);
+      expect(contextCollector.getEntryCount('beads-builtin-session')).toBe(0);
+    });
   });
 });

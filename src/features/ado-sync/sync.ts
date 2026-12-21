@@ -320,8 +320,9 @@ export async function pullList(
 }
 
 /**
- * One sync's turn of the reconciliation scan: every linked work item is read. A deleted one (404) drops its link and its task becomes
- * abandoned; one the token cannot read (403) is reported and kept. The scan runs when `force` is set or when the syncs since the last
+ * One sync's turn of the reconciliation scan: every linked work item is read. A 404 drops the link and makes the task abandoned only when
+ * the token can list the project: the service also answers 404 to a token without access, so an unconfirmed 404 is a warning and the
+ * link stays. One the token cannot read (403) is reported and kept. The scan runs when `force` is set or when the syncs since the last
  * scan reach the interval (the counter is kept in the link file). A dry run neither counts nor scans.
  */
 export async function reconcileLinks(
@@ -348,16 +349,34 @@ export async function reconcileLinks(
   const gone = new Set<string>();
   let scanned = 0;
   let unreadable = 0;
+  let unconfirmed = 0;
   let failed = 0;
+  // Asked once, on the first 404: a failed or refused listing counts as no access.
+  let projectReadable: boolean | null = null;
+  const canReadProject = async (): Promise<boolean> => {
+    if (projectReadable === null) {
+      try {
+        projectReadable = (await client.projects()).includes(project);
+      } catch {
+        projectReadable = false;
+      }
+    }
+    return projectReadable;
+  };
   for (const [key, link] of Object.entries(file.links)) {
     try {
       await client.workItem(project, link.id);
       scanned += 1;
     } catch (error) {
       if (error instanceof AdoError && error.status === 404) {
-        delete file.links[key];
-        gone.add(key);
-        lines.push(`deleted #${link.id}: the service has no such work item, so its task is abandoned`);
+        if (await canReadProject()) {
+          delete file.links[key];
+          gone.add(key);
+          lines.push(`deleted #${link.id}: the service has no such work item, so its task is abandoned`);
+        } else {
+          unconfirmed += 1;
+          lines.push(`warning #${link.id}: the service answered 404 and the access to project ${project} is not confirmed, so the link and the task are kept`);
+        }
       } else if (error instanceof AdoError && error.status === 403) {
         unreadable += 1;
         lines.push(`unreadable #${link.id}: the service refused to return it`);
@@ -384,7 +403,7 @@ export async function reconcileLinks(
     }
   }
   writeLinks(path, file);
-  const summary = `Reconciled ${scanned} linked work items: ${gone.size} deleted, ${unreadable} unreadable`;
+  const summary = `Reconciled ${scanned} linked work items: ${gone.size} deleted, ${unreadable} unreadable, ${unconfirmed} not confirmed`;
   return { code: failed > 0 ? 1 : 0, stdout: [...lines, summary].join('\n') };
 }
 
