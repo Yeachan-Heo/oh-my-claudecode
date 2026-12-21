@@ -4,9 +4,12 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as esbuild from 'esbuild';
 
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { compressDiscoverCommand, compressStatsCommand } from '../cli/commands/compress.js';
@@ -204,5 +207,37 @@ describe('omc compress stats --discover', () => {
       log.mockRestore();
       error.mockRestore();
     }
+  });
+});
+
+describe('the bash-history probe', () => {
+  const MODULE = fileURLToPath(new URL('../../scripts/lib/bash-history.mjs', import.meta.url));
+
+  it('prints the calls of a transcript when the module is started directly', () => {
+    const file = join(root, 'probe.jsonl');
+    writeFileSync(file, '');
+    const output = execFileSync(process.execPath, [MODULE, '--list', file], { encoding: 'utf8', timeout: 20_000 });
+    expect(JSON.parse(output)).toEqual({ paired: true, calls: [] });
+  });
+
+  // The options of scripts/build-cli.mjs: one CommonJS file, import.meta.url replaced by the file URL of that file.
+  it('builds into a CommonJS bundle and does not run when that bundle starts', async () => {
+    const bundle = join(realpathSync(root), 'cli.cjs');
+    await esbuild.build({
+      stdin: {
+        contents: `import { claudeProjectDir } from ${JSON.stringify(MODULE)};\nconsole.log(claudeProjectDir('/a/b', '/h'));\n`,
+        resolveDir: dirname(MODULE),
+      },
+      bundle: true,
+      platform: 'node',
+      target: 'node18',
+      format: 'cjs',
+      outfile: bundle,
+      banner: { js: 'const importMetaUrl = require("url").pathToFileURL(__filename);' },
+      define: { 'import.meta.url': 'importMetaUrl' },
+      logLevel: 'silent',
+    });
+    const output = execFileSync(process.execPath, [bundle, '--version'], { encoding: 'utf8', timeout: 20_000 });
+    expect(output.trim()).toBe(join('/h', '.claude', 'projects', '-a-b'));
   });
 });

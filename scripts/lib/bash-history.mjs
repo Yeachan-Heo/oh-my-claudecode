@@ -68,8 +68,7 @@ export function groupUncutCalls(calls, isCut, { minBytes = 1024, limit = 20 } = 
     .slice(0, limit);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const args = process.argv.slice(2);
+async function probe(args) {
   if (args[0] !== '--list' || args.length < 2) {
     console.error('usage: node scripts/lib/bash-history.mjs --list <transcript.jsonl>...');
     process.exit(2);
@@ -77,4 +76,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const calls = await listBashCalls(args.slice(1));
   const paired = calls.every((call) => call.resultBytes !== null);
   console.log(JSON.stringify({ paired, calls }, null, 2));
+}
+
+// bridge/cli.cjs bundles this module as CommonJS, where a top-level await does not build and import.meta.url is the URL of the
+// bundle itself, so the probe also checks the file name it was started as.
+if (process.argv[1] && basename(process.argv[1]) === 'bash-history.mjs' && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  void probe(process.argv.slice(2));
 }
