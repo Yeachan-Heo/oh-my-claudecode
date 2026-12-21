@@ -26,8 +26,9 @@
  */
 
 import process from 'node:process';
-import { existsSync, readFileSync } from 'fs';
+import { existsSync, readFileSync, realpathSync } from 'fs';
 import { resolve } from 'path';
+import { fileURLToPath } from 'node:url';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import {
@@ -56,7 +57,7 @@ import {
 } from './lib/shell-options.mjs';
 import { GIT_WRAPPERS, longOption, wrapperTakesValue } from './lib/shell-wrappers.mjs';
 
-const LABELS = {
+export const LABELS = {
   push: 'git push',
   hardReset: 'git reset --hard',
   clean: 'git clean -f',
@@ -562,6 +563,9 @@ function commandStart(tokens) {
   return text === undefined ? null : { executable: 'text', index: tokens.length, text };
 }
 
+// The config keys that name the work tree or the repository a git command acts on (git reads config keys without regard to case).
+const LOCATION_CONFIG = /^core\.(worktree|bare)(=|$)/i;
+
 function gitInvocation(tokens) {
   const command = commandStart(tokens);
   if (!command) return null;
@@ -574,18 +578,30 @@ function gitInvocation(tokens) {
   if (command.executable === 'omc') return omcInvocation(tokens, command);
   if (command.executable !== 'git') return null;
   let index = command.index + 1;
-  // The directory options in the order git reads them: -C and --work-tree, each with its value.
+  // The directory options in the order git reads them: each -C with its value. --work-tree is not one: it moves the work tree, while the
+  // repository that runs is still the one found from the directory (or named by --git-dir, which makes the target uncertain below).
   const chdirs = [];
+  // --git-dir names a repository apart from the directory: the directory read for the target is not the repository that runs.
+  let gitDir = false;
+  // --work-tree names the tree that reset --hard, clean, checkout . and restore . act on, which the directory does not show. A core.worktree or
+  // core.bare config value, given by -c or --config-env, names the same tree or repository, so it sets the same flag.
+  let workTree = false;
 
   while (index < tokens.length && tokens[index].startsWith('-')) {
     if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
+    if (tokens[index] === '--git-dir' || tokens[index].startsWith('--git-dir=')) gitDir = true;
+    if (tokens[index] === '--work-tree' || tokens[index].startsWith('--work-tree=')) workTree = true;
+    if (tokens[index] === '-c' || tokens[index] === '--config-env') {
+      if (LOCATION_CONFIG.test(tokens[index + 1] ?? '')) workTree = true;
+    } else if (tokens[index].startsWith('--config-env=') && LOCATION_CONFIG.test(tokens[index].slice('--config-env='.length))) {
+      workTree = true;
+    }
     if (GIT_GLOBAL_VALUE_OPTIONS.has(tokens[index])) {
       // Under xargs the value and the subcommand after it can be the input: `git -C` with the input `. push` is `git -C . push`.
       if (index + 1 >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
-      if (tokens[index] === '-C' || tokens[index] === '--work-tree') chdirs.push(tokens[index + 1]);
+      if (tokens[index] === '-C') chdirs.push(tokens[index + 1]);
       index += 2;
     } else {
-      if (tokens[index].startsWith('--work-tree=')) chdirs.push(tokens[index].slice('--work-tree='.length));
       index += 1;
     }
   }
@@ -595,7 +611,7 @@ function gitInvocation(tokens) {
   if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
   if (command.xargs && isReplaced(tokens[index], command.replace)) return { label: XARGS_LABEL };
   if (!chargeScan(tokens.length - index)) return { label: OVERSIZED_LABEL };
-  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs };
+  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs, gitDir, workTree };
 }
 
 // The omc command discards work in three forms: `checkpoint rollback --force` (it restores the tree and the index and removes the files made after the
@@ -943,10 +959,21 @@ function destructiveCommandLabel(command, cwd) {
 // A path that is read as written: no expansion, no home, no glob, not empty, and not an option of cd (cd -P, cd -).
 const LITERAL_PATH = /^[^-$`~*?[{][^$`~*?[{]*$/;
 
+// A variable that points git at another repository or work tree. Set before git, or exported, it changes the repository the push or merge targets.
+const GIT_LOCATION_ENV = /^GIT_(DIR|WORK_TREE)=/;
+
+// A location variable set before the command word (GIT_DIR=... cmd, env GIT_DIR=... cmd) makes the command read another repository: git and gh alike.
+function setsGitLocation(tokens, command) {
+  return tokens.slice(0, command.index).some((word) => GIT_LOCATION_ENV.test(word));
+}
+
 function gitTarget(tokens) {
   const invocation = gitInvocation(tokens);
   return invocation && invocation.subcommand !== undefined ? invocation : null;
 }
+
+// The labels that discard or rewrite the work tree: a --work-tree or core.worktree option moves the tree they act on.
+const WORK_TREE_LABELS = new Set([LABELS.hardReset, LABELS.clean, LABELS.checkout, LABELS.restore]);
 
 function destructiveTarget(label, tokens, location) {
   const command = commandStart(tokens);
@@ -956,7 +983,10 @@ function destructiveTarget(label, tokens, location) {
   if (invocation === null) return { label, dir: location.dir, gitArgs: null, targetUncertain: true };
   let dir = location.dir;
   // Under xargs the input can add words to the command (its arguments, a clean option): the arguments read here may not be the ones that run.
-  let uncertain = location.uncertain || invocation.xargs === true;
+  let uncertain = location.uncertain || invocation.xargs === true || invocation.gitDir === true;
+  // A push and a branch deletion read the repository, not the work tree, so --work-tree leaves their target certain (see gitInvocation).
+  if (invocation.workTree === true && WORK_TREE_LABELS.has(label)) uncertain = true;
+  if (setsGitLocation(tokens, command)) uncertain = true;
   for (const value of invocation.chdirs) {
     if (LITERAL_PATH.test(value)) dir = resolve(dir, value);
     else uncertain = true;
@@ -967,12 +997,95 @@ function destructiveTarget(label, tokens, location) {
 // The directory after a top-level command: cd and pushd move it to their literal path, and anything else that moves it (popd, a cd
 // without a literal path) leaves it unknown.
 function moveLocation(location, tokens, grouped) {
+  // A variable that points git elsewhere (export GIT_DIR=..., or GIT_DIR=... on its own) changes the repository of the commands after it.
+  if (tokens.some((word) => GIT_LOCATION_ENV.test(word))) return { dir: location.dir, uncertain: true };
   if (tokens[0] === 'cd' || tokens[0] === 'pushd') {
     if (grouped || tokens[1] === undefined || !LITERAL_PATH.test(tokens[1])) return { dir: location.dir, uncertain: true };
     return { dir: resolve(location.dir, tokens[1]), uncertain: location.uncertain };
   }
   if (tokens[0] === 'popd') return { dir: location.dir, uncertain: true };
   return location;
+}
+
+// Every label the command carries, not only the first one. The delivery check (scripts/delivery-check-hook.mjs) uses it to find a push
+// or a merge in a chain such as `npm test && git push`. It never blocks anything: the guard above keeps its own verdict.
+export const MERGE_LABEL = 'gh pr merge';
+
+// gh options that take the repository as the next word (or with =): -R and --repo.
+const GH_VALUE_OPTIONS = new Set(['-R', '--repo']);
+
+// `gh pr merge` behind the wrappers (env, sudo, time, command), with gh's options (-R o/r, --repo=o/r) before pr and between pr and merge.
+function isGhPrMerge(tokens) {
+  const command = commandStart(tokens);
+  if (!command || (command.executable !== 'gh' && command.executable !== 'gh.exe')) return false;
+  const skipOptions = (from) => {
+    let index = from;
+    while (index < tokens.length && tokens[index].startsWith('-')) index += GH_VALUE_OPTIONS.has(tokens[index]) ? 2 : 1;
+    return index;
+  };
+  const pr = skipOptions(command.index + 1);
+  return tokens[pr] === 'pr' && tokens[skipOptions(pr + 1)] === 'merge';
+}
+
+export function commandLabels(command) {
+  const labels = [];
+  const add = (label) => {
+    if (label && !labels.includes(label)) labels.push(label);
+  };
+  const previousBudget = activeBudget;
+  activeBudget = freshBudget();
+  try {
+    const commands = shellCommands(command);
+    for (let index = 0; index < commands.length; index += 1) {
+      const tokens = commands[index];
+      const nestedCommand = shellCommand(tokens);
+      if (nestedCommand !== null) {
+        if (nestedCommand.includes(OVERSIZED)) add(OVERSIZED_LABEL);
+        else appendAll(commands, shellCommands(nestedCommand));
+      }
+      add(destructiveLabel(tokens));
+      if (isGhPrMerge(tokens)) add(MERGE_LABEL);
+    }
+    activeBudget = freshBudget();
+    add(parsedDestructiveLabel(command));
+    return labels;
+  } finally {
+    activeBudget = previousBudget;
+  }
+}
+
+// The pushes and merges of a command, each with the directory it runs in: { stage, dir, targetUncertain }, stage push or merge. The directory is read
+// as destructiveCommandLabel reads the directory of a destructive command (cd, pushd, git -C). A push or merge nested in a shell text, or one after a
+// command that moves the directory in a way this reading does not follow, has an uncertain directory. The delivery check (delivery-check-hook.mjs)
+// runs its check in each of these directories.
+export function deliveryTargets(command, cwd) {
+  const found = [];
+  const previousBudget = activeBudget;
+  activeBudget = freshBudget();
+  try {
+    const commands = shellCommands(command);
+    const topLevel = commands.length;
+    const grouped = /[()|]/.test(command);
+    let location = { dir: cwd, uncertain: false };
+    for (let index = 0; index < commands.length; index += 1) {
+      const tokens = commands[index];
+      const nestedCommand = shellCommand(tokens);
+      // An oversized text is not read here; commandLabels reports it, and the delivery check refuses a command with a label it does not know.
+      if (nestedCommand !== null && !nestedCommand.includes(OVERSIZED)) appendAll(commands, shellCommands(nestedCommand));
+      const nested = index >= topLevel;
+      if (destructiveLabel(tokens) === LABELS.push) {
+        const target = nested ? { dir: location.dir, targetUncertain: true } : destructiveTarget(LABELS.push, tokens, location);
+        found.push({ stage: 'push', dir: target.dir, targetUncertain: target.targetUncertain });
+      } else if (isGhPrMerge(tokens)) {
+        const uncertain = nested || location.uncertain || setsGitLocation(tokens, commandStart(tokens));
+        found.push({ stage: 'merge', dir: location.dir, targetUncertain: uncertain });
+      }
+      if (!nested) location = moveLocation(location, tokens, grouped);
+    }
+    return found;
+  } finally {
+    activeBudget = previousBudget;
+  }
 }
 
 // The value of a word as bash reads it: quote removal as wordValue does it, and each $'...' part decoded by ansiValue. A part that
@@ -1181,4 +1294,13 @@ function preservedNote(snapshot) {
   return `Dirty worktree preserved at ${snapshot.path}${ref}.`;
 }
 
-await main();
+// Entry-point check: importing this module (the delivery check reads commandLabels) must not run the guard or read stdin.
+function isEntryPoint() {
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) await main();

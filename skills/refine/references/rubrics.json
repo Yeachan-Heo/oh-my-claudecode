@@ -1,0 +1,57 @@
+{
+  "source": "claude-octopus config/refinement-rubrics.md (MIT); PRD categories from claude-octopus commands/prd-score.md (MIT)",
+  "scale": { "min": 0, "max": 4 },
+  "criterionMinimum": 3,
+  "aggregateTarget": 95,
+  "profiles": {
+    "plan": {
+      "criteria": [
+        { "name": "Outcome and scope", "weight": 20 },
+        { "name": "Dependency and sequence correctness", "weight": 25 },
+        { "name": "Feasibility and ownership", "weight": 20 },
+        { "name": "Acceptance and verification", "weight": 25 },
+        { "name": "Risks and recovery", "weight": 10 }
+      ]
+    },
+    "code-change": {
+      "criteria": [
+        { "name": "Correctness", "weight": 35 },
+        { "name": "Security and data integrity", "weight": 25 },
+        { "name": "Reliability and maintainability", "weight": 20 },
+        { "name": "Tests and acceptance evidence", "weight": 20 }
+      ]
+    },
+    "prose-proposal": {
+      "criteria": [
+        { "name": "Audience and purpose", "weight": 20 },
+        { "name": "Factual support", "weight": 30 },
+        { "name": "Reasoning and completeness", "weight": 25 },
+        { "name": "Clarity and structure", "weight": 25 }
+      ]
+    },
+    "visual-artifact": {
+      "criteria": [
+        { "name": "Task and audience fit", "weight": 25 },
+        { "name": "Hierarchy and readability", "weight": 25 },
+        { "name": "Accessibility", "weight": 25 },
+        { "name": "Rendered consistency and interaction evidence", "weight": 25 }
+      ]
+    },
+    "general-artifact": {
+      "criteria": [
+        { "name": "Purpose fit", "weight": 25 },
+        { "name": "Correctness and evidence", "weight": 30 },
+        { "name": "Completeness and usability", "weight": 25 },
+        { "name": "Clarity and constraints", "weight": 20 }
+      ]
+    },
+    "prd": {
+      "criteria": [
+        { "name": "AI-specific optimization", "weight": 25 },
+        { "name": "Traditional PRD core", "weight": 25 },
+        { "name": "Implementation clarity", "weight": 30 },
+        { "name": "Completeness", "weight": 20 }
+      ]
+    }
+  }
+}

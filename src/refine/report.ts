@@ -1,0 +1,91 @@
+/**
+ * Report of one run: report.md for people and trajectory.json for machines. Both are built from the run files
+ * (run.json, iterations.jsonl, assessments/) and call no model.
+ */
+
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { ITERATIONS_FILE, loadRun, readRows, type RunRecord } from './ledger.js';
+import type { JudgeAssessment, JudgePairAssessment } from './judges.js';
+
+interface IterationRow {
+  round: number;
+  kind: 'original' | 'candidate' | 'best';
+  pairId: string;
+  sha256: string;
+  verdict: string;
+  kept: boolean;
+  reason: string;
+  conservative: number | null;
+  failing: number | null;
+  blockers: number | null;
+  disagreement: number | null;
+  targetMet: boolean;
+  judges?: Array<{ provider?: string; ok?: boolean; error?: string; failingCriteria?: string[]; unverifiedCriteria?: string[] }>;
+}
+
+function criterionTable(dir: string, pairId: string): string[] {
+  const path = join(dir, 'assessments', `${pairId}.json`);
+  if (!existsSync(path)) return ['(assessment file not found)'];
+  const assessment = JSON.parse(readFileSync(path, 'utf8')) as JudgePairAssessment;
+  const judges = assessment.judges.filter((judge): judge is Extract<JudgeAssessment, { ok: true }> => judge.ok);
+  if (judges.length === 0) return ['(no judge returned a score)'];
+  const names = judges[0]?.criteria.map((criterion) => criterion.id) ?? [];
+  const header = `| criterion | ${judges.map((judge) => judge.provider).join(' | ')} |`;
+  const rule = `|---|${judges.map(() => '---').join('|')}|`;
+  const rows = names.map((name) => {
+    const cells = judges.map((judge) => {
+      const found = judge.criteria.find((criterion) => criterion.id === name);
+      return found?.score === null || found === undefined ? 'null' : String(found.score);
+    });
+    return `| ${name} | ${cells.join(' | ')} |`;
+  });
+  return [header, rule, ...rows];
+}
+
+function summaryRow(row: IterationRow): string {
+  const score = row.conservative === null ? '-' : String(row.conservative);
+  return `| ${row.round} | ${row.kind} | ${row.verdict} | ${score} | ${row.failing ?? '-'} | ${row.blockers ?? '-'} | ${row.kept ? 'kept' : 'not kept'} | ${row.reason} |`;
+}
+
+export function writeReport(runDir: string): { reportPath: string; trajectoryPath: string } {
+  const run: RunRecord = loadRun(runDir);
+  const rows = readRows<IterationRow>(runDir, ITERATIONS_FILE);
+  const original = [...rows].reverse().find((row) => row.kind === 'original');
+  const best = [...rows].reverse().find((row) => row.kept && row.kind !== 'original') ?? original;
+  const unverified = new Set<string>();
+  for (const row of rows) {
+    for (const judge of row.judges ?? []) for (const name of judge.unverifiedCriteria ?? []) unverified.add(name);
+  }
+
+  const lines: string[] = [
+    `# Refine report: ${run.runId}`,
+    '',
+    `- Profile: ${run.profile}, goal ${run.goal}, rubric version ${run.rubricVersion} (sha256 ${run.rubricSha256})`,
+    `- Judges: ${run.judges.join(', ')}`,
+    `- Stop reason: ${run.stop ? run.stop.reason : 'none yet'}`,
+    `- Run directory: ${runDir}`,
+    '',
+    '## Rounds',
+    '',
+    '| round | kind | verdict | conservative | failing | blockers | kept | reason |',
+    '|---|---|---|---|---|---|---|---|',
+    ...rows.map(summaryRow),
+    '',
+  ];
+  if (original) {
+    lines.push(`## Original (round ${original.round})`, '', ...criterionTable(runDir, original.pairId), '');
+  }
+  if (best) {
+    lines.push(`## Best kept (round ${best.round}, ${best.kind})`, '', ...criterionTable(runDir, best.pairId), '');
+  }
+  lines.push('## Unverified criteria', '');
+  lines.push(unverified.size === 0 ? 'None.' : [...unverified].map((name) => `- ${name}`).join('\n'));
+  lines.push('', 'Applying the best copy over the original is the user decision; this report does not apply it.', '');
+
+  const reportPath = join(runDir, 'report.md');
+  const trajectoryPath = join(runDir, 'trajectory.json');
+  writeFileSync(reportPath, lines.join('\n'));
+  writeFileSync(trajectoryPath, `${JSON.stringify(rows, null, 2)}\n`);
+  return { reportPath, trajectoryPath };
+}

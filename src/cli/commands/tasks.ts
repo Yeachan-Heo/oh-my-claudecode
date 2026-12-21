@@ -58,11 +58,20 @@ function compareKeys(a: string, b: string): number {
   return a < b ? -1 : 1;
 }
 
+/** `blocked: <type>` for a task whose gate is not satisfied yet; '' otherwise. */
+function gateBlock(item: TaskListItem): string {
+  const gate = (item as { gate?: { type?: string; state?: string; until?: string } }).gate;
+  if (gate === undefined || gate.state === 'satisfied') return '';
+  // A timer whose time has come is satisfied whatever state was stored (the same comparison as `omc gate check`).
+  if (gate.type === 'timer' && gate.state !== 'failed' && Date.parse(gate.until ?? '') <= Date.now()) return '';
+  return `  blocked: ${gate.type}${gate.state === 'failed' ? ' (failed)' : ''}`;
+}
+
 function renderList(record: TaskListRecord): string {
   const done = record.items.filter((item: TaskListItem) => item.status === 'completed').length;
   const header = `${record.agent}  agent_type: ${record.agent_type ?? '-'}  updated: ${record.updated}  Tasks ${done}/${record.items.length} done`;
   const rows = record.items.map(
-    (item, index) => `  ${index + 1}. ${STATUS_MARKS[item.status] ?? UNKNOWN_MARK} ${item.content}`,
+    (item, index) => `  ${index + 1}. ${STATUS_MARKS[item.status] ?? UNKNOWN_MARK} ${item.content}${gateBlock(item)}`,
   );
   return [header, ...rows].join('\n');
 }

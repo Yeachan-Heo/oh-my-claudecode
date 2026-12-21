@@ -7,10 +7,12 @@
 
 import { Command, type CommanderError } from 'commander';
 import chalk from 'chalk';
+import { ZodError } from 'zod';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   canonicalJson,
+  GraphDescriptorValidationError,
   parseSealedGraphDescriptor,
   sealGraphDescriptor,
 } from '../graph/descriptor.js';
@@ -23,6 +25,7 @@ import {
 import type { HumanAskRequest, RunOptions, RunResult } from '../graph/runtime/types.js';
 import { createStdinApprovalGate } from '../graph/runtime/approval.js';
 import {
+  createGatePrompter,
   createHumanAskPrompter,
   createRemoteApprovalGate,
   listPendingApprovals,
@@ -33,6 +36,7 @@ import type { PendingApprovalRecord } from '../graph/runtime/remote-approval.js'
 import { listRunArtifacts } from '../graph/runtime/human-ask-files.js';
 import { fenceText } from '../notifications/formatter.js';
 import { createAsciiProgressReporter } from '../graph/runtime/progress.js';
+import { outputRouteEnabled } from '../graph/runtime/runner.js';
 import { resolveRunDirHandle } from '../graph/runtime/run-dir.js';
 import { runGraphGc } from '../graph/runtime/run-gc.js';
 import { readRunStatus } from '../graph/runtime/run-status.js';
@@ -53,6 +57,9 @@ function errorMessage(error: unknown): string {
  * frozen EXIT_CODES surface.
  */
 const CRASH_EXIT_CODE = 70;
+
+/** `omc graph validate` exit code for a draft descriptor that fails validation (CLI-only). */
+const INVALID_DESCRIPTOR_EXIT_CODE = 2;
 
 function fail(message: string, code: number): void {
   console.error(chalk.red(`Error: ${message}`));
@@ -89,6 +96,72 @@ function questionMessage(request: HumanAskRequest, record: PendingApprovalRecord
     `Deadline: ${record.deadline_at ?? 'unknown'}`,
     `Answer: \`omc graph approvals answer ${record.run_id} ${record.activation_id} --input answer.json\``,
   ].join('\n');
+}
+
+/** Issues of a rejected draft: the descriptor's own list, zod paths, or the raw message. */
+function descriptorIssues(error: unknown): string[] {
+  if (error instanceof GraphDescriptorValidationError) return [...error.issues];
+  if (error instanceof ZodError) {
+    return error.issues.map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`);
+  }
+  return [errorMessage(error)];
+}
+
+/**
+ * Deterministic warnings for a valid draft. Built-in executors emit a route only with OMC_GRAPH_OUTPUT_ROUTE=on, so
+ * conditional and back_edge edges end in route_required without it; human and gate nodes wait for a person or for gh.
+ */
+function validationWarnings(sealed: SealedGraphDescriptor, descriptorPath: string): string[] {
+  const warnings: string[] = [];
+  const routeFromOutput = outputRouteEnabled();
+  for (const edge of sealed.edges) {
+    if (edge.kind === 'conditional' || edge.kind === 'back_edge') {
+      warnings.push(
+        routeFromOutput
+          ? `route_required: edge ${edge.id} (${edge.kind}) needs a route: built-in executors take it from a ROUTE: or SCORE: line of the node result (OMC_GRAPH_OUTPUT_ROUTE=on)`
+          : `route_required: edge ${edge.id} (${edge.kind}) needs a route from a custom executor; built-in executors never emit one unless OMC_GRAPH_OUTPUT_ROUTE=on`,
+      );
+    }
+  }
+  for (const node of sealed.nodes) {
+    if (node.kind === 'human-approval') {
+      warnings.push(`node ${node.id} (human-approval) must run interactively: ! omc graph run ${descriptorPath}`);
+    } else if (node.kind === 'human-ask') {
+      warnings.push(
+        `node ${node.id} (human-ask) waits for an answer: omc graph approvals answer; --suspend-when-blocked exits 22 while it waits`,
+      );
+    } else if (node.kind === 'gate') {
+      warnings.push(`node ${node.id} (gate) waits for its condition; a missing or unauthenticated gh keeps a gh gate open`);
+    }
+  }
+  return warnings;
+}
+
+/** Checks a draft descriptor without running it: exit 0 with its seal digest, or exit 2 with the issues. */
+function validateDescriptor(descriptorPath: string): void {
+  let source: string;
+  try {
+    source = readFileNoFollow(descriptorPath);
+  } catch (error) {
+    fail(`cannot read descriptor file "${descriptorPath}": ${errorMessage(error)}`, 1);
+    return;
+  }
+
+  let sealed: SealedGraphDescriptor;
+  try {
+    sealed = sealGraphDescriptor(JSON.parse(source));
+  } catch (error) {
+    console.error(`invalid graph descriptor "${descriptorPath}":`);
+    for (const issue of descriptorIssues(error)) console.error(`  - ${issue}`);
+    process.exitCode = INVALID_DESCRIPTOR_EXIT_CODE;
+    return;
+  }
+
+  console.log(`Valid graph descriptor ${sealed.run_id}`);
+  console.log(`descriptor_hash ${sealed.descriptor_hash}`);
+  for (const warning of validationWarnings(sealed, descriptorPath)) {
+    console.log(`warning: ${warning}`);
+  }
 }
 
 async function loadSealedDescriptor(
@@ -259,12 +332,32 @@ async function runAction(
     },
   });
 
+  // Gates read files and gh; an escalating gate that fails or expires posts one line to the approval-request channel.
+  const gatePrompter = createGatePrompter({
+    runsRoot,
+    runId: sealed.run_id,
+    notifier: async (message) => {
+      const { notify } = await import('../notifications/index.js');
+      await notify('approval-request', {
+        sessionId: sealed.run_id,
+        question: message,
+        message,
+        projectPath: process.cwd(),
+        reason: 'graph gate',
+        // No approval reference: a chat reply is not an approval decision, so it must not be typed into the pane that runs the graph.
+        tmuxPaneId: '',
+        tmuxSession: '',
+      });
+    },
+  });
+
   const signal = installGraphSignalCleanup();
   const options: RunOptions = {
     runsRoot,
     executors: [new CommandNodeExecutor(), new AgentNodeExecutor()],
     prompter,
     askPrompter,
+    gatePrompter,
     suspendWhenBlocked: approvalOptions.suspendWhenBlocked,
     reporter: createAsciiProgressReporter(),
     // AbortSignal only when OMC_GRAPH_SIGNAL_CLEANUP=1 (see installGraphSignalCleanup).
@@ -292,6 +385,7 @@ async function runAction(
  * Returns the `graph` command:
  *
  *   omc graph run <descriptorPath> [--runs-root <dir>]
+ *   omc graph validate <descriptorPath>
  */
 export function graphCommand(): Command {
   const command = new Command('graph');
@@ -373,6 +467,21 @@ Exit codes:
         await runAction(descriptorPath, options.runsRoot, options);
       },
     );
+
+  command
+    .command('validate <descriptorPath>')
+    .description('Check a draft graph descriptor without running it and print its seal digest')
+    .addHelpText(
+      'after',
+      `
+Exit codes:
+  0   valid (warnings may follow)
+  1   descriptor file cannot be read
+  2   invalid descriptor (issues listed)`,
+    )
+    .action((descriptorPath: string) => {
+      validateDescriptor(descriptorPath);
+    });
 
   const approvals = command
     .command('approvals')

@@ -22,29 +22,36 @@ import { artifactProviders } from './artifact/providers.js';
 import { conflictTools } from './conflict-tools.js';
 import { testReportTools } from './test-report-tools.js';
 import { buildWebSearchTools } from './web-search-tools.js';
+import { sqliteTools } from './sqlite-tools.js';
+import { telegramTools } from './telegram-tools.js';
+import { sshTools } from './ssh-tools.js';
+import { reportFindingsTool } from './review-findings-tools.js';
+import { secretTools } from './secret-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
 
 /** One short line per opt-in group, shown in the server instructions while the group is enabled. */
 const GROUP_INSTRUCTIONS: Record<string, string> = {
-  [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read reads SQLite databases, read-only.',
-  [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid renders Mermaid diagrams to text.',
-  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read lists and reads zip files.',
-  [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list and conflict_resolve handle merge conflicts.',
-  [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, pull requests and diffs.',
+  [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read, read-only SQLite.',
+  [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid draws diagrams as text.',
+  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read reads zip, tar, tar.gz.',
+  [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list, conflict_resolve: merge conflicts.',
+  [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, PRs, diffs.',
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends a project file to a chat.',
-  [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph answers questions about the code index.',
-  [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain and _reflect use a memory server.',
+  [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries the code index.',
+  [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain, _reflect: memory server.',
   [TOOL_CATEGORIES.RESEARCH]: 'research: research_ledger.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
-  [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent and returns its reply.',
-  [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary in Ghidra; others use it.',
-  [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive removes a directive by id.',
+  [TOOL_CATEGORIES.ACP]: 'acp: acp_run prompts an external coding agent once.',
+  [TOOL_CATEGORIES.BINARY]: 'binary: binary_open loads a binary in Ghidra first.',
+  [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive deletes by id.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list, _delete publish files to public URLs.',
   [TOOL_CATEGORIES.TEST_REPORT]: 'testreport: test_report_import, _query: Vitest JSON.',
   [TOOL_CATEGORIES.WEB]: 'web: web_search returns untrusted text.',
+  [TOOL_CATEGORIES.REVIEW]: 'review: report_findings records review findings.',
+  [TOOL_CATEGORIES.SECRETS]: 'secrets: secret_request/list/delete; no tool returns a value.',
 };
 
 /**
@@ -89,6 +96,20 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.WEB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(buildWebSearchTools(env), TOOL_CATEGORIES.WEB) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SQLITE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(sqliteTools as unknown as ToolDef[], TOOL_CATEGORIES.SQLITE)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.TELEGRAM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(telegramTools, TOOL_CATEGORIES.TELEGRAM)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SSH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(sshTools as unknown as ToolDef[], TOOL_CATEGORIES.SSH)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.REVIEW, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory([reportFindingsTool as unknown as ToolDef], TOOL_CATEGORIES.REVIEW)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SECRETS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(secretTools as unknown as ToolDef[], TOOL_CATEGORIES.SECRETS) : []),
   ];
 }
 

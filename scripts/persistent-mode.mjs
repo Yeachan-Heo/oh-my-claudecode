@@ -13,7 +13,6 @@ import {
   existsSync,
   readFileSync,
   readdirSync,
-  mkdirSync,
   unlinkSync,
   statSync,
   realpathSync,
@@ -29,6 +28,7 @@ import { homedir } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
 import { isJevShadowOptedIn, jevLastModel, jevLastRequestId, jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from "./lib/jev-shadow.mjs";
 import { ProgressState, classifyTranscript, isAcknowledgedBlockedExit, MAX_BLOCKS_WITHOUT_PROGRESS } from "./lib/jev-progress.mjs";
+import { currentBlockerClassification, hasPlanId, isCappedReviewRefusalCurrent, ultragoalPlanDir, ultragoalPlanTerminal } from "./lib/ultragoal-plan.mjs";
 import { JEV_POINTS } from "./lib/jev-points.mjs";
 import { isYesProbability } from "./lib/jev-answers.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
@@ -194,7 +194,7 @@ process.on("unhandledRejection", (error) => {
   forceSafeExit(`[persistent-mode] Unhandled rejection: ${error?.message || error}`);
 });
 const { advanceWorkflowOnStop, isValidWorkflowDescriptor, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, refreshWorkflowBoundaryForCommit, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } = await import(pathToFileURL(join(__dirname, "lib", "workflow-profile-runtime.mjs")).href);
-const { acquireStateFileLockSync, atomicWriteFileSync, getStateFileLockFailureMessage, isExclusiveStateLockingAvailable, isStateFileLockingSupported, releaseStateFileLockSync, withStateFileLockSync } = await import(pathToFileURL(join(__dirname, "lib", "atomic-write.mjs")).href);
+const { acquireStateFileLockSync, atomicWriteFileSync, getStateFileLockFailureMessage, isExclusiveStateLockingAvailable, releaseStateFileLockSync, withStateFileLockSync } = await import(pathToFileURL(join(__dirname, "lib", "atomic-write.mjs")).href);
 
 const { getClaudeConfigDir } = await import(pathToFileURL(join(__dirname, "lib", "config-dir.mjs")).href);
 const { readStdin } = await import(
@@ -966,7 +966,7 @@ function normalizePath(p) {
   if (!p) return "";
   let normalized = resolve(p);
   normalized = normalize(normalized);
-  normalized = normalized.replace(/[\/\\]+$/, "");
+  normalized = normalized.replace(/[/\\]+$/, "");
   if (process.platform === "win32") {
     normalized = normalized.toLowerCase();
   }
@@ -1186,14 +1186,11 @@ function isUltragoalTerminalState(state, omcRoot) {
   const phase = normalizePhaseValue(state.current_phase ?? state.phase ?? state.status);
   if (phase && ULTRAGOAL_TERMINAL_PHASES.has(phase)) return true;
 
-  const plan = readJsonFile(join(omcRoot, "ultragoal", "goals.json"));
-  if (!plan || typeof plan !== "object") return false;
-  if (plan.aggregateCompletion?.status === "complete") return true;
-  if (!Array.isArray(plan.goals) || plan.goals.length === 0) return false;
-  return plan.goals.every((goal) => {
-    const status = normalizePhaseValue(goal?.status);
-    return status === "complete" || status === "review_blocked";
-  });
+  // The plan-aware judgement (the plan the state names, or the only plan under plans/, and the plan's own verdict) runs with
+  // OMC_JEV_STOP_PROGRESS=1 or when the state names a plan. Otherwise the legacy goals.json decides, as before.
+  const planAware = stopProgressEnabled() || hasPlanId(state.plan_id);
+  const planDir = planAware ? ultragoalPlanDir(omcRoot, state.plan_id) : join(omcRoot, "ultragoal");
+  return ultragoalPlanTerminal(readJsonFile(join(planDir, "goals.json")), planAware);
 }
 
 function getUltragoalObjective(state, omcRoot) {
@@ -1307,11 +1304,28 @@ function readStopProgressState(state) {
   };
 }
 
+// Ledger events that change the state of a goal. Notes (annotate_ledger, rejected steering) and
+// blocker classifications are not progress: a series of notes must not reset the Stop block counter.
+const GOAL_STATE_CHANGE_EVENTS = new Set(["goal_started", "goal_completed", "goal_failed", "goal_review_blocked"]);
+
+function countLedgerGoalStateChanges(ledgerText) {
+  let count = 0;
+  for (const line of ledgerText.split("\n")) {
+    if (!line.trim()) continue;
+    let entry;
+    try { entry = JSON.parse(line); } catch { continue; }
+    if (!entry || typeof entry !== "object") continue;
+    if (GOAL_STATE_CHANGE_EVENTS.has(entry.event)) count += 1;
+    else if (entry.event === "steering_accepted" && entry.steeringKind !== "annotate_ledger") count += 1;
+  }
+  return count;
+}
+
 // The work-state hash: git status over the paths this session saved plus
-// the ultragoal ledger checkpoint count. Guard denials are out of the hash
+// the count of goal state changes in the plan ledger. Guard denials are out of the hash
 // (a denial is not progress). The previous parts are kept past a git error
 // or timeout, and only a successful read replaces a part.
-function workStateHash(directory, omcRoot, sessionPaths, previous) {
+function workStateHash(directory, planDir, sessionPaths, previous) {
   const prev = (previous && typeof previous === "object" && !Array.isArray(previous)) ? previous : {};
   let gitPart = typeof prev.git === "string" ? prev.git : "";
   let ledgerPart = typeof prev.ledger === "string" ? prev.ledger : "";
@@ -1323,8 +1337,8 @@ function workStateHash(directory, omcRoot, sessionPaths, previous) {
     } catch { /* git missing or failing: the previous part stays */ }
   }
   try {
-    const ledger = readFileSync(join(omcRoot, "ultragoal", "ledger.jsonl"), "utf8");
-    ledgerPart = "ledger=" + (ledger.split("\n").filter((l) => l.trim()).length);
+    const ledger = readFileSync(join(planDir, "ledger.jsonl"), "utf8");
+    ledgerPart = "ledger=" + countLedgerGoalStateChanges(ledger);
   } catch { /* no ledger: the previous part stays */ }
   return {
     hash: createHash("sha256").update([gitPart, ledgerPart].join("\n")).digest("hex").slice(0, 16),
@@ -1895,6 +1909,23 @@ async function nativeIncompleteTaskIds(sessionId) {
   }
 }
 
+// A task that waits for a gate is not open work while the event is still awaited. The state is written by `omc gate check --tasks`.
+// A timer waits until its time only when that time is within TIMER_WAIT_HORIZON_MS from now, unless the gate check has settled it (satisfied,
+// failed or expired). A later timer counts as open work, so a far-future timer cannot hide the task. A GitHub gate waits only once a check has
+// seen it open: a gate that nobody checked does not hide the task, so an agent cannot park its own work behind a gate no one evaluates.
+// The gate is read only with OMC_GRAPH_WAITS=1.
+const TIMER_WAIT_HORIZON_MS = 24 * 60 * 60 * 1000;
+
+function gateWaits(gate) {
+  if (process.env.OMC_GRAPH_WAITS !== "1" || gate === undefined) return false;
+  if (gate.type === "timer") {
+    if (gate.state === "satisfied" || gate.state === "failed" || gate.state === "expired") return false;
+    const remaining = Date.parse(gate.until) - Date.now();
+    return remaining > 0 && remaining <= TIMER_WAIT_HORIZON_MS;
+  }
+  return gate.state === "open";
+}
+
 // The reason of the task-list Stop reminder, or null when this Stop is released. The reminders are counted in the marks of the session per
 // version of the main list (its `updates`), so a change of the list starts the count again and one version gets at most STOP_REMINDERS_MAX blocks.
 async function taskListStopReminder(data, sessionId) {
@@ -1911,6 +1942,7 @@ async function taskListStopReminder(data, sessionId) {
   let native = null;
   for (const [index, item] of record.items.entries()) {
     if (item.status !== "pending" && item.status !== "in_progress") continue;
+    if (gateWaits(item.gate)) continue;
     if (item.id !== undefined) {
       native ??= await nativeIncompleteTaskIds(sessionId);
       if (!native.has(item.id)) continue;
@@ -2344,6 +2376,12 @@ async function main() {
           // Progress release (opt-in): the acknowledged blocked exit and a block
           // series with the progress condition replace the silent reinforcement
           // loop. With the switch off, the original block below runs unchanged.
+          // A final review round refused at the blocker ceiling (itself opt-in): the remaining blockers are for the user, so
+          // the turn ends here. The ledger row written by record-review-blockers is the marker.
+          if (isCappedReviewRefusalCurrent(ultragoalPlanDir(omcRoot, ultragoal.state.plan_id))) {
+            emit({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released: the final review blocker ceiling is reached; hand the remaining blockers to the user." });
+            return;
+          }
           const maxReinforcements = ultragoal.state.max_reinforcements || 50;
           const progressState = readStopProgressState(ultragoal.state);
 
@@ -2366,11 +2404,22 @@ async function main() {
             return;
           }
 
+          // A current human_blocked classification of the active goal is the same kind of exit: the agent has triaged the
+          // blocker as one only the user can clear. Only the audit trail is written; the classification never closes the goal.
+          const planDir = ultragoalPlanDir(omcRoot, ultragoal.state.plan_id);
+          const activeGoalId = readJsonFile(join(planDir, "goals.json"))?.activeGoalId;
+          if (currentBlockerClassification(planDir, activeGoalId) === "human_blocked") {
+            writeStopReleaseRow({ action: "stop-acknowledged-exit", totalBlocks: progressState.totalBlocks }, sessionId, stateDir, maxReinforcements);
+            writeStopEndRow("blocked-with-reason", progressState.totalBlocks, sessionId, stateDir);
+            emit({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released: the blocker is classified human_blocked; the block counter is not spent." });
+            return;
+          }
+
           // The progress condition: the call classifier between the blocks
           // (the accumulator gains this window's saved paths before the hash
           // reads them) plus the work-state hash over the session's saved paths.
           const classification = classifySinceBlock(data.transcript_path || data.transcriptPath || "", progressState.ts, progressState.progress);
-          const stateHash = workStateHash(directory, omcRoot, progressState.progress.state().paths, progressState.parts);
+          const stateHash = workStateHash(directory, planDir, progressState.progress.state().paths, progressState.parts);
           const newHash = stateHash.hash;
           const progressObserved = classification.progress || (Boolean(progressState.hash) && newHash !== progressState.hash);
 

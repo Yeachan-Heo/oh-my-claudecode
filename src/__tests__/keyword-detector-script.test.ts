@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -2052,4 +2052,100 @@ describe('Magic Keywords table in docs/REFERENCE.md', () => {
       expect(output.hookSpecificOutput?.additionalContext ?? '').toContain(marker);
     },
   );
+});
+
+describe('keyword-detector quota horizon (OMC_QUOTA_HORIZON=1)', () => {
+  const fixtures: string[] = [];
+  afterAll(() => {
+    for (const dir of fixtures) rmSync(dir, { recursive: true, force: true });
+  });
+
+  function quotaFixture(): string {
+    const cwd = mkdtempSync(join(tmpdir(), 'quota-horizon-hook-'));
+    fixtures.push(cwd);
+    mkdirSync(join(cwd, '.omc', 'ultragoal'), { recursive: true });
+    writeFileSync(join(cwd, '.omc', 'ultragoal', 'goals.json'), JSON.stringify({
+      version: 1,
+      goals: [
+        { id: 'g1', title: 'Parse the header', status: 'complete' },
+        { id: 'g2', title: 'Write the importer', status: 'in_progress' },
+        { id: 'g3', title: 'Document the importer', status: 'pending' },
+      ],
+    }));
+    return cwd;
+  }
+
+  function writeHudCache(cwd: string, sessionId: string, fiveHour: number, resetsInMinutes: number): string {
+    const dir = join(cwd, '.omc', 'state', 'sessions', sessionId);
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'hud-stdin-cache.json');
+    const resetsAtSeconds = Math.floor((Date.now() + resetsInMinutes * 60_000) / 1000);
+    writeFileSync(file, JSON.stringify({
+      session_id: sessionId,
+      rate_limits: { five_hour: { used_percentage: fiveHour, resets_at: resetsAtSeconds }, seven_day: { used_percentage: 30 } },
+    }));
+    return file;
+  }
+
+  const contextOf = (output: ReturnType<typeof runKeywordDetector>) => output.hookSpecificOutput?.additionalContext ?? '';
+  const SWITCH = { OMC_QUOTA_HORIZON: '1' };
+
+  it('adds one bounded packet with the core goal, the 5h figure and the reset time', () => {
+    const cwd = quotaFixture();
+    writeHudCache(cwd, 's1', 78, 42);
+    const context = contextOf(runKeywordDetector('hello there', cwd, 's1', SWITCH));
+    expect(context).toContain('[QUOTA HORIZON]');
+    expect(context).toContain('5h 78%');
+    expect(context).toContain('resets in 42 min');
+    expect(context).toContain('Core goal: g2 Write the importer');
+    expect(Buffer.byteLength(context.trim(), 'utf8')).toBeLessThanOrEqual(700);
+  });
+
+  it('sends nothing for the same state on the next prompt', () => {
+    const cwd = quotaFixture();
+    writeHudCache(cwd, 's1', 78, 42);
+    expect(contextOf(runKeywordDetector('hello there', cwd, 's1', SWITCH))).toContain('[QUOTA HORIZON]');
+    expect(contextOf(runKeywordDetector('hello again', cwd, 's1', SWITCH))).toBe('');
+  });
+
+  it('sends a critical packet when the 5h figure moves from 78% to 95%', () => {
+    const cwd = quotaFixture();
+    writeHudCache(cwd, 's1', 78, 42);
+    runKeywordDetector('hello there', cwd, 's1', SWITCH);
+    writeHudCache(cwd, 's1', 95, 42);
+    const context = contextOf(runKeywordDetector('hello again', cwd, 's1', SWITCH));
+    expect(context).toContain('critical');
+    expect(context).toContain('5h 95%');
+  });
+
+  it('falls back to the usage cache when the session has no HUD cache', () => {
+    const cwd = quotaFixture();
+    const configDir = mkdtempSync(join(tmpdir(), 'quota-horizon-claude-'));
+    fixtures.push(configDir);
+    const pluginDir = join(configDir, 'plugins', 'oh-my-claudecode');
+    mkdirSync(pluginDir, { recursive: true });
+    writeFileSync(join(pluginDir, '.usage-cache-anthropic.json'), JSON.stringify({
+      timestamp: Date.now(),
+      data: { fiveHourPercent: 78, fiveHourResetsAt: new Date(Date.now() + 42 * 60_000).toISOString() },
+    }));
+    const context = contextOf(runKeywordDetector('hello there', cwd, 's1', { ...SWITCH, CLAUDE_CONFIG_DIR: configDir }));
+    expect(context).toContain('[QUOTA HORIZON]');
+    expect(context).toContain('5h 78%');
+  });
+
+  it('sends nothing when both sources are older than 15 minutes', () => {
+    const cwd = quotaFixture();
+    const file = writeHudCache(cwd, 's1', 78, 42);
+    const old = new Date(Date.now() - 16 * 60_000);
+    utimesSync(file, old, old);
+    const output = runKeywordDetector('hello there', cwd, 's1', SWITCH);
+    expect(contextOf(output)).toBe('');
+    expect(output.suppressOutput).toBe(true);
+  });
+
+  it('sends nothing without the switch', () => {
+    const cwd = quotaFixture();
+    writeHudCache(cwd, 's1', 95, 42);
+    expect(contextOf(runKeywordDetector('hello there', cwd, 's1', {}))).toBe('');
+  });
 });

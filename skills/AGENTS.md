@@ -44,6 +44,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `deepinit/SKILL.md` | deepinit | Generate hierarchical AGENTS.md |
 | `research/SKILL.md` | research | Investigate an open question and return grounded, sourced findings |
 | `external-context/SKILL.md` | external-context | Invoke parallel document-specialist agents for external web searches and documentation lookup |
+| `extragoal/SKILL.md` | extragoal | External review gate for a finished branch: a read-only reviewer from another model family judges the diff (user-invoked only) |
 | `autoresearch/SKILL.md` | autoresearch | Stateful single-mission improvement loop with strict evaluator contract and markdown decision logs |
 | `trace/SKILL.md` | trace | Evidence-driven tracing lane orchestrating competing tracer hypotheses |
 
@@ -85,6 +86,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `debug/SKILL.md` | debug | Diagnose the current OMC session or repo state using logs, traces, state, and focused reproduction |
 | `goal-draft/SKILL.md` | goal-draft | Explicit-only: drafts a `/goal` condition the evaluator can judge, checked by `omc goal check`; the user applies it |
 | `graph/SKILL.md` | graph | Deterministic orchestration graph runtime — declarative DAG pipelines with journal-based crash recovery |
+| `graph-design/SKILL.md` | graph-design | Manual interview that designs a graph descriptor, accepted before saving; validates it with `omc graph validate`, never runs it |
 | `remember/SKILL.md` | remember | Review reusable project knowledge and decide what belongs in project memory, notepad, or durable docs |
 | `self-improve/SKILL.md` | self-improve | Autonomous evolutionary code improvement engine with tournament selection |
 | `wiki/SKILL.md` | wiki | LLM Wiki — persistent markdown knowledge base that compounds across sessions |

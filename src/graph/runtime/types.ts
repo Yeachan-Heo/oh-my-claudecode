@@ -11,6 +11,8 @@ import type {
   GraphApprovalDecision,
   GraphCommittedTransition,
   GraphHumanAnswer,
+  GateOutcome,
+  GraphGateNode,
   GraphHumanAskField,
   GraphNode,
   GraphNodeKind,
@@ -240,6 +242,28 @@ export interface HumanAskPrompter {
   close(request: HumanAskRequest): void;
 }
 
+/** One gate waiting on an outside event (gate node). */
+export interface GateRequest {
+  readonly run_id: string;
+  readonly node_id: string;
+  readonly activation_id: string;
+  readonly title: string;
+  readonly gate: GraphGateNode["gate"];
+  readonly timeout_ms: number;
+  readonly escalate: boolean;
+}
+
+/**
+ * Gate source: `open` records the wait once, `poll` reports a settled outcome
+ * or null while the gate stays open, `close` retires the wait after the runner
+ * has committed the outcome.
+ */
+export interface GatePrompter {
+  open(request: GateRequest, nowMs: number): void;
+  poll(request: GateRequest, nowMs: number): GateOutcome | null;
+  close(request: GateRequest): void;
+}
+
 /** Consumes progress events; progress.ts renders ASCII, tests collect events. */
 export interface ProgressReporter {
   onEvent(event: RuntimeProgressEvent): void;
@@ -254,7 +278,7 @@ export type RuntimeProgressEvent =
   | { readonly type: "run_started"; readonly run_id: string; readonly goal: string }
   | { readonly type: "replayed"; readonly records: number; readonly epoch: number }
   | { readonly type: "activation_started"; readonly node_id: string; readonly attempt_no: number }
-  | { readonly type: "node_result"; readonly node_id: string; readonly outcome: "succeeded" | "failed" | "approved" | "denied" | "answered" | "expired" | "join_resolved" }
+  | { readonly type: "node_result"; readonly node_id: string; readonly outcome: "succeeded" | "failed" | "approved" | "denied" | "answered" | "expired" | "join_resolved" | "gated" }
   | { readonly type: "run_ended"; readonly terminal: "succeeded" | "failed" | "suspended"; readonly summary: string };
 
 /** Injectable I/O + collaborators for the runner (tests pass fakes). */
@@ -265,6 +289,10 @@ export interface RunOptions {
   readonly prompter: HumanApprovalPrompter;
   /** Required only when the descriptor has human-ask nodes. */
   readonly askPrompter?: HumanAskPrompter;
+  /** Required only when the descriptor has gate nodes. */
+  readonly gatePrompter?: GatePrompter;
+  /** Poll cadence for open gates (default: each gate node's poll_interval_ms). */
+  readonly gatePollIntervalMs?: number;
   readonly reporter?: ProgressReporter;
   readonly signal?: AbortSignal;
   /** Clock for human-ask deadlines (default Date.now). */

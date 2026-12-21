@@ -218,13 +218,21 @@ export function applyTools(projectDir, tools) {
     const existing = new Set(current.deny);
     const added = [...new Set(tools)].filter((tool) => !existing.has(tool));
     if (added.length === 0) return { ok: true, added };
-    // The record of ownership is written first: if the settings write then fails, the record names rules that are not in the
-    // settings, and restore removes only the rules that are there. The other order would leave rules in the user's settings that
-    // no record names, so restore could not remove them.
-    const ownTools = [...new Set([...owned.tools, ...added])];
-    writeFileAtomic(join(projectDir, STATE_RELATIVE), `${JSON.stringify({ schemaVersion: 1, tools: ownTools }, null, 2)}\n`);
     const settings = { ...current.settings, permissions: { ...(current.settings.permissions ?? {}), deny: [...current.deny, ...added] } };
-    writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
+    const statePath = join(projectDir, STATE_RELATIVE);
+    const stateExisted = existsSync(statePath);
+    const stateText = (tools) => `${JSON.stringify({ schemaVersion: 1, tools }, null, 2)}\n`;
+    // The record of the rules is written first: when it fails, the settings are not touched. Rules that are not in the settings are harmless to
+    // restore, because restore removes only the rules the settings hold.
+    writeFileAtomic(statePath, stateText([...new Set([...owned.tools, ...added])]));
+    try {
+      writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
+    } catch (error) {
+      // The settings were not written: the record goes back to what it was, so it lists only rules this module added.
+      if (stateExisted) writeFileAtomic(statePath, stateText(owned.tools));
+      else rmSync(statePath, { force: true });
+      throw error;
+    }
     return { ok: true, added };
   } catch (error) {
     return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}` };

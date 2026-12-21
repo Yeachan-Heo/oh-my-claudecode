@@ -107,6 +107,26 @@
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/git-guardrails.mjs"
             ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "if": "Bash(*git *)",
+            "timeout": 600,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/delivery-check-hook.mjs"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "if": "Bash(*gh *)",
+            "timeout": 600,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/delivery-check-hook.mjs"
+            ]
           }
         ]
       }

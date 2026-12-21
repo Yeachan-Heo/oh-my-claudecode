@@ -8,7 +8,15 @@ export interface TaskListItem {
   /** The group the task belongs to (the heading of TODO.md); set only by the task list tool. */
   phase?: string;
   id?: string;
+  /** The event the task waits for; `state` is set only by `omc gate check --tasks`. */
+  gate?: TaskListGate;
 }
+
+/** The gate of a task: a timer until a time, a GitHub Actions run, or a pull request. */
+export type TaskListGate =
+  | { type: 'timer'; until: string; state?: 'satisfied' | 'open' | 'failed' }
+  | { type: 'gh_run'; id: string; state?: 'satisfied' | 'open' | 'failed' }
+  | { type: 'gh_pr'; number: number; state?: 'satisfied' | 'open' | 'failed' };
 
 /** The list of one agent as the reader returns it. */
 export interface TaskListRecord {
@@ -66,6 +74,10 @@ export function hookEnv(data: { cwd?: unknown } | null | undefined, env?: NodeJS
 export function recordListCall(data: TaskListCallInput, env?: NodeJS.ProcessEnv, now?: number): TaskListRecord | null;
 /** The list of one agent with the events not yet folded; null without a list. */
 export function readList(sessionId: string, key: string, env?: NodeJS.ProcessEnv): TaskListRecord | null;
+/** The list of a list file (no lock, no write): its fold with the events not yet folded; null without a list. */
+export function readListFile(path: string, env?: NodeJS.ProcessEnv): TaskListRecord | null;
+/** Sets the gate state of the gated items of a list file under its lock; true when the file was written. */
+export function setGateStates(path: string, stateOf: (gate: TaskListGate) => TaskListGate['state'] | undefined, env?: NodeJS.ProcessEnv): boolean;
 export function skipped(eventToken: string, env?: NodeJS.ProcessEnv): boolean;
 /** Why the task list tool's call is refused by the list it meets, or null when the list takes it. */
 export function updateRejection(items: TaskListItem[], input: unknown): string | null;
