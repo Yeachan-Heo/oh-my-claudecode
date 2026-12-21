@@ -222,6 +222,7 @@ test("capture CLI forwards SIGINT shutdown to the detached gh process tree", { t
 test("capture CLI bounds a slow gh with its timeout and reports a typed failure", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "omc-watch-capture-"));
   try {
+    const started = Date.now();
     const { result } = run(dir, {
       view: { 7: view(7) }, threads: { 7: [threadPage([])] }, rollup: { 7: [rollupPage("ci")] },
       delayMs: 2_000,
@@ -232,6 +233,11 @@ test("capture CLI bounds a slow gh with its timeout and reports a typed failure"
     assert.equal(failure.reason, "read-failure");
     assert.equal(failure.failure.kind, "command-exit");
     assert.equal(failure.failure.code, 124);
+    if (process.platform === "win32") {
+      // The CLI must not linger on the kill-grace timer after taskkill has
+      // terminated the fixture tree and released its working directory.
+      assert.ok(Date.now() - started < 3_000, `timed-out capture CLI lingered ${Date.now() - started}ms`);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

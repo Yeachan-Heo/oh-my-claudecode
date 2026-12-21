@@ -15,7 +15,7 @@
  * Mechanism credit: the review-thread pagination and check resolution shapes
  * derive from pstack's watch-pr `GhGitHubReader` (see docs/CREDITS.md).
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { WatchQueryError } from './runner.js';
 import {
   parseWatchObservation,
@@ -83,12 +83,13 @@ function prefixBytes(text: string, limit: number): string {
 function terminateTree(child: ChildProcess, signal: NodeJS.Signals): void {
   if (process.platform === 'win32') {
     if (child.pid === undefined) return;
-    try {
-      // taskkill /T walks the live tree; killing the root first would orphan descendants.
-      const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-      killer.on('error', () => {});
-      killer.unref();
-    } catch {
+    // taskkill /T walks the live tree; killing the root first would orphan
+    // descendants. Run it synchronously so no helper process outlives the
+    // stop path still holding the caller's working directory.
+    const killed = spawnSync('taskkill.exe', ['/pid', String(child.pid), '/T', '/F'], {
+      stdio: 'ignore', timeout: 5_000, windowsHide: true,
+    });
+    if (killed.error || (killed.status !== 0 && killed.status !== 128)) {
       try { child.kill(signal); } catch { /* already exited */ }
     }
     return;
@@ -127,6 +128,7 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
     let retained = 0;
     let stop: GhCommandResult['stop'];
     let settled = false;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
     function settle(code: number, error?: unknown): void {
       if (settled) return;
       settled = true;
@@ -145,7 +147,18 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
       if (stop !== undefined || settled) return;
       stop = reason;
       terminateTree(child, 'SIGTERM');
-      setTimeout(() => {
+      graceTimer = setTimeout(() => {
+        graceTimer = undefined;
+        if (process.platform === 'win32') {
+          // taskkill /T /F already terminated the whole tree synchronously.
+          if (!settled) {
+            terminateTree(child, 'SIGKILL');
+            settle(EXIT_STOP[reason]);
+          }
+          return;
+        }
+        // POSIX keeps the SIGKILL escalation even after the leader closed so
+        // descendants that ignore SIGTERM are still reached.
         terminateTree(child, 'SIGKILL');
         if (!settled) settle(EXIT_STOP[reason]);
       }, killGraceMs);
@@ -164,6 +177,10 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
     signal?.addEventListener('abort', onAbort, { once: true });
     const cleanup = () => {
       clearTimeout(timer);
+      if (process.platform === 'win32' && graceTimer !== undefined) {
+        clearTimeout(graceTimer);
+        graceTimer = undefined;
+      }
       signal?.removeEventListener('abort', onAbort);
     };
     child.stdout.setEncoding('utf8');
