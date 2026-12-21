@@ -111,11 +111,11 @@ function restoreShadowRef(root: string, nativeRef: string): void {
 
 function isRegisteredWorktree(root: string, location: string): boolean {
   const target = canonicalPath(location);
-  return git(root, ['worktree', 'list', '--porcelain'])
-    .split('\n')
-    .some((line) => {
-      if (!line.startsWith('worktree ')) return false;
-      const candidate = line.slice('worktree '.length);
+  return git(root, ['worktree', 'list', '--porcelain', '-z'])
+    .split('\0')
+    .some((field) => {
+      if (!field.startsWith('worktree ')) return false;
+      const candidate = field.slice('worktree '.length);
       return candidate === location || canonicalPath(candidate) === target;
     });
 }
@@ -132,8 +132,10 @@ function removeBranchWorktree(root: string, location: string): void {
 
 export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
   const root = repoToplevel(cwd);
-  const registryKey = registryKeyFor(root);
   const registryPath = registryPathFor(root);
+  // Namespace snapshot refs by the resolved registry path: different worktrees or OMC_STATE_DIR roots may share a
+  // Git root and still need distinct checkpoint refs for the same tree and commit second.
+  const refNamespace = createHash('sha256').update(registryPath).digest('hex').slice(0, 16);
   const sandboxesRoot = resolveOmcPath('sandboxes', root);
   // The sandbox's own files must not enter a snapshot, or a fork would restore them into the branch.
   const ownPaths = [sandboxesRoot, dirname(registryPath)]
@@ -153,9 +155,10 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
     snapshot(handle: SandboxHandle, request: SnapshotRequest): SandboxSnapshotDescriptor {
       assertSnapshotRequest(handle, request.target_tier, 'filesystem_only');
       return update((registry) => {
-        // Include the registry key in the label: linked worktrees share refs/omc/checkpoints/, and the label keeps
-        // their otherwise identical commits (same tree, parent, and second) on separate refs.
-        const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}:${registryKey}`, { exclude: ownPaths });
+        // Include the registry namespace in the label: linked worktrees and separate state dirs share
+        // refs/omc/checkpoints/, and the label keeps their otherwise identical commits (same tree, parent, and second)
+        // on separate refs.
+        const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}:${refNamespace}`, { exclude: ownPaths });
         const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
         const existing = registry.snapshots[nativeRef];
         try {

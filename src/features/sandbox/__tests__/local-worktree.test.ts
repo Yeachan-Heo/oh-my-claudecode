@@ -233,6 +233,104 @@ describe('local_worktree sandbox provider', () => {
     expect(provider.list().branches).toEqual([]);
   });
 
+  it('restores the shadow ref and keeps records when release cannot save the registry', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const blocker = `${registryPathFor(repo)}.${process.pid}.tmp`;
+    mkdirSync(dirname(blocker), { recursive: true });
+    mkdirSync(blocker);
+    try {
+      expect(() => provider.release(snapshot.snapshot_id)).toThrow();
+    } finally {
+      rmSync(blocker, { recursive: true, force: true });
+    }
+
+    expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toContain(snapshot.snapshot_id);
+    expect(provider.list().snapshots.map((item) => item.snapshot_id)).toEqual([snapshot.snapshot_id]);
+    expect(provider.release(snapshot.snapshot_id)).toBe(true);
+    expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
+  });
+
+  it('restores the shadow ref and keeps records when destroy cannot save the registry', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+    expect(provider.release(snapshot.snapshot_id)).toBe(true);
+    const blocker = `${registryPathFor(repo)}.${process.pid}.tmp`;
+    mkdirSync(dirname(blocker), { recursive: true });
+    mkdirSync(blocker);
+    try {
+      expect(() => provider.destroy(branch.branch_isolation_id)).toThrow();
+    } finally {
+      rmSync(blocker, { recursive: true, force: true });
+    }
+
+    expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toContain(snapshot.snapshot_id);
+    expect(provider.list().branches.map((item) => item.branch_isolation_id)).toEqual([branch.branch_isolation_id]);
+    expect(provider.list().snapshots.map((item) => item.snapshot_id)).toEqual([snapshot.snapshot_id]);
+    expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+    expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
+    expect(provider.list()).toEqual({ snapshots: [], branches: [] });
+  });
+
+  it('keeps refs apart for registries under different OMC_STATE_DIR roots', () => {
+    const stateParent = mkdtempSync(join(tmpdir(), 'omc-sandbox-state-'));
+    const stateA = join(stateParent, 'a');
+    const stateB = join(stateParent, 'b');
+    mkdirSync(stateA);
+    mkdirSync(stateB);
+    const previousStateDir = process.env.OMC_STATE_DIR;
+    try {
+      process.env.OMC_STATE_DIR = stateA;
+      const providerA = createLocalWorktreeProvider(repo);
+      process.env.OMC_STATE_DIR = stateB;
+      const providerB = createLocalWorktreeProvider(repo);
+      if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previousStateDir;
+
+      let snapshotA!: ReturnType<typeof providerA.snapshot>;
+      let snapshotB!: ReturnType<typeof providerB.snapshot>;
+      withFixedCommitClock(() => {
+        snapshotA = providerA.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+        snapshotB = providerB.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      });
+
+      expect(snapshotA.snapshot_id).not.toBe(snapshotB.snapshot_id);
+      expect(providerA.release(snapshotA.snapshot_id)).toBe(true);
+      expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toContain(snapshotB.snapshot_id);
+      const branch = providerB.fork(snapshotB.snapshot_id);
+      expect(readFileSync(join(branch.location, 'a.txt'), 'utf8')).toBe('original\n');
+      providerB.destroy(branch.branch_isolation_id);
+      expect(providerB.release(snapshotB.snapshot_id)).toBe(true);
+    } finally {
+      if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previousStateDir;
+      rmSync(stateParent, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('unregisters a branch worktree whose path contains a newline', () => {
+    const stateParent = mkdtempSync(join(tmpdir(), 'omc-sandbox-newline-'));
+    const stateDir = join(stateParent, 'state\nline');
+    mkdirSync(stateDir);
+    const previousStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = stateDir;
+    try {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+      expect(branch.location).toContain('\n');
+
+      expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+      expect(git(repo, ['worktree', 'list', '--porcelain', '-z'])).not.toContain(branch.location);
+      expect(provider.release(snapshot.snapshot_id)).toBe(true);
+    } finally {
+      if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previousStateDir;
+      rmSync(stateParent, { recursive: true, force: true });
+    }
+  });
+
   it('keeps the shadow ref of another linked worktree when a snapshot is released', () => {
     const linkedParent = mkdtempSync(join(tmpdir(), 'omc-sandbox-linked-'));
     const linked = join(linkedParent, 'linked');
