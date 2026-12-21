@@ -297,6 +297,10 @@ export interface TtsDirectives {
 const TEXT_BLOCK = /\[\[tts:text\]\]([\s\S]*?)\[\[\/tts:text\]\]/g;
 const DIRECTIVE = /\[\[tts:([^\]]*)\]\]/g;
 const DIRECTIVE_KEYS = ["voice", "model", "speed", "language"] as const;
+/** Keys that are parsed and kept, but the voice engine does not use them yet. */
+const UNUSED_DIRECTIVE_KEYS: readonly string[] = ["model", "speed", "language"];
+/** A voice name from a reply: no path, no option, no space. */
+const VOICE_NAME = /^\w[\w.-]*$/;
 /** Stands in for a removed directive or block until its line is judged. */
 const REMOVED = "\u0000";
 
@@ -314,6 +318,9 @@ function applyDirective(body: string, overrides: TtsOverrides): void {
       console.warn(`[tts] directive key "${key}" is not supported; ignored`);
       continue;
     }
+    if (UNUSED_DIRECTIVE_KEYS.includes(key)) {
+      console.warn(`[tts] directive ${key} is kept, but the voice engine does not use it yet`);
+    }
     if (key === "speed") {
       const speed = Number(value);
       if (Number.isFinite(speed) && speed > 0) overrides.speed = speed;
@@ -322,6 +329,10 @@ function applyDirective(body: string, overrides: TtsOverrides): void {
     }
     if (value === "") {
       console.warn(`[tts] directive ${key} has no value; ignored`);
+      continue;
+    }
+    if (key === "voice" && !VOICE_NAME.test(value)) {
+      console.warn(`[tts] directive voice "${value}" is not a plain voice name; ignored`);
       continue;
     }
     overrides[key as "voice" | "model" | "language"] = value;
@@ -388,13 +399,20 @@ export function parseTtsDirectives(text: string): TtsDirectives {
   };
 }
 
-/** Cuts speech text to `max` characters: after the last sentence end that fits, else at a word boundary. */
+/**
+ * Cuts speech text to `max` characters: after the last sentence end in the second half of the limit, else at a word
+ * boundary. The sentence end is read from the whole text, so a dot at the edge of the limit inside a number is not one.
+ */
 export function cutSpeechText(text: string, max: number): string {
   if (text.length <= max) return text;
-  const head = text.slice(0, max);
   let end = -1;
-  for (const match of head.matchAll(/[.!?…](?=\s|$)/g)) end = match.index + 1;
-  if (end > 0) return head.slice(0, end);
+  for (const match of text.matchAll(/[.!?…](?=\s|$)/g)) {
+    const after = match.index + 1;
+    if (after > max) break;
+    if (after > max / 2) end = after;
+  }
+  if (end > 0) return text.slice(0, end);
+  const head = text.slice(0, max);
   const space = head.search(/\s\S*$/);
   return space > 0 ? head.slice(0, space) : head;
 }

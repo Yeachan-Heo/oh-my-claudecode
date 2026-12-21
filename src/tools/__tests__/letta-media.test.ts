@@ -373,6 +373,16 @@ describe('letta video provider of video_generate', () => {
     });
   });
 
+  it('aborts a request when the job is interrupted', async () => {
+    fetchMock.mockResolvedValueOnce(jsonReply({ status: 'in_progress' }));
+    const stop = new AbortController();
+
+    await lettaVideoAdapter.poll({ base: BASE, id: 'vid1' }, { env: env(), signal: stop.signal });
+    stop.abort();
+
+    expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true);
+  });
+
   it('reports an expired job with its error text', async () => {
     fetchMock.mockResolvedValueOnce(jsonReply({ status: 'expired', error: 'x' }));
 

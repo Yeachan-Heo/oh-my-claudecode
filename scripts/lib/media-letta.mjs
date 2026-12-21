@@ -18,6 +18,9 @@ const PARAM_SETS = {
 };
 const FAILED_STATES = ['failed', 'cancelled', 'expired'];
 
+// One request ends after this long, as the requests of the other media providers do.
+const REQUEST_TIMEOUT_MS = 300_000;
+
 /**
  * An HTTP failure with its status only, so no part of the request (the key included) reaches a message. A failed POST is
  * never retryable: a repeat of POST /v1/videos after a 429 or 5xx could create a second paid video for one job.
@@ -26,7 +29,8 @@ function httpError(message, status, method) {
   return Object.assign(new Error(message), { status, retryable: method !== 'POST' && (status === 429 || status >= 500) });
 }
 
-async function lettaRequest(settings, method, path, body) {
+async function lettaRequest(settings, method, path, body, signal) {
+  const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   const response = await fetch(lettaUrl(settings, path), {
     method,
     headers: {
@@ -34,6 +38,8 @@ async function lettaRequest(settings, method, path, body) {
       ...(body === undefined ? {} : { 'content-type': 'application/json' }),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
+    // The caller's signal stops the request when the job is interrupted.
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   if (!response.ok) throw httpError(`Letta video request failed (${response.status})`, response.status, method);
   try {
@@ -48,11 +54,11 @@ function videoRoute(id) {
 }
 
 /** The parameters the request sends: only the ones the caller set, and each one from the model's own set. */
-async function checkedParams(settings, model, params) {
+async function checkedParams(settings, model, params, signal) {
   const sent = {};
   const requested = Object.keys(PARAM_SETS).filter((key) => params[key] !== undefined);
   if (requested.length === 0) return sent;
-  const list = await lettaRequest(settings, 'GET', '/v1/videos/models');
+  const list = await lettaRequest(settings, 'GET', '/v1/videos/models', undefined, signal);
   const entry = Array.isArray(list.data) ? list.data.find((item) => item?.id === model) : undefined;
   if (!entry) throw new Error(`Letta does not list the video model ${model}`);
   for (const key of requested) {
@@ -76,19 +82,19 @@ export const lettaVideoAdapter = {
       return false;
     }
   },
-  async start({ kind, prompt, params = {}, config, env }) {
+  async start({ kind, prompt, params = {}, config, env, signal }) {
     if (kind !== 'video') throw new Error('letta provides video only');
     if (env.OMC_VIDEO_PROVIDER !== 'letta') throw new Error('letta is used only with OMC_VIDEO_PROVIDER=letta');
     const settings = lettaSettings(env);
     const model = config.models.video.letta ?? LETTA_VIDEO_MODEL;
-    const sent = await checkedParams(settings, model, params);
-    const reply = await lettaRequest(settings, 'POST', '/v1/videos', { model, prompt, ...sent });
+    const sent = await checkedParams(settings, model, params, signal);
+    const reply = await lettaRequest(settings, 'POST', '/v1/videos', { model, prompt, ...sent }, signal);
     if (typeof reply.id !== 'string' || reply.id === '') throw new Error('Letta reply has no id');
     return { base: settings.baseUrl, id: reply.id };
   },
-  async poll(handle, { env }) {
+  async poll(handle, { env, signal }) {
     const settings = { baseUrl: handle.base, apiKey: lettaSettings(env).apiKey };
-    const reply = await lettaRequest(settings, 'GET', videoRoute(handle.id));
+    const reply = await lettaRequest(settings, 'GET', videoRoute(handle.id), undefined, signal);
     if (reply.status === 'completed') return { state: 'done' };
     if (FAILED_STATES.includes(reply.status)) {
       return { state: 'failed', error: typeof reply.error === 'string' ? reply.error : String(reply.status) };

@@ -23,15 +23,17 @@ const SPOKEN_TEXT_FILE = /^voice-speech-[0-9a-f-]+\.txt$/;
  * and the spoken text file (src/voice/tts.ts). The speech is stopped only while the pid still has that identity:
  * a reused pid belongs to another process. The text file is removed either way, because the runner that wrote it
  * is gone once the record names a pid without that identity. A record of two lines, from before the text path was
- * recorded, has no text file to remove.
+ * recorded, has no text file to remove. A `pending` identity (the start-identity lookup has not finished) is left
+ * alone: the pid cannot be verified, and the record is what keeps a second engine from starting over that runner.
  */
 function interruptSpeech(stateRoot) {
   const pidPath = join(stateRoot, VOICE_SPEAKER_PID_FILE);
   if (!existsSync(pidPath)) return;
   const [pidText = '', identity = '', textPath = ''] = readFileSync(pidPath, 'utf8').split('\n');
+  const startIdentity = identity.trim();
+  if (startIdentity === 'pending') return;
   rmSync(pidPath, { force: true });
   const pid = Number.parseInt(pidText, 10);
-  const startIdentity = identity.trim();
   if (Number.isInteger(pid) && pid > 0 && startIdentity !== '' && processStartIdentity(pid) === startIdentity) {
     stopSpeechTree(pid);
   }

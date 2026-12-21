@@ -27,9 +27,9 @@ import { sshTools } from './ssh-tools.js';
 import { researchCompleteTool, researchExecTool, researchStartTool } from './research-notebook-tools.js';
 import { imageTools } from './image/tool.js';
 import { mediaToolsFor } from './media/tool.js';
+import { musicTools } from './media/music.js';
 import { visionTools } from './vision/index.js';
 import { ttsTools } from './tts/tool.js';
-import { musicTools } from './media/music.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;

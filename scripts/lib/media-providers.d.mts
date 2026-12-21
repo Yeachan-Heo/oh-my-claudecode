@@ -54,9 +54,16 @@ export interface MediaAdapter<H = unknown> {
     params?: MediaParams;
     config: MediaConfig;
     env: MediaEnv;
+    signal?: AbortSignal;
   }): Promise<H>;
-  poll(handle: H, context: { env: MediaEnv; config?: MediaConfig; kind?: MediaKind }): Promise<MediaPollResult>;
-  download(handle: H, context: { env: MediaEnv; kind: MediaKind; config: MediaConfig }): Promise<MediaDownload>;
+  poll(
+    handle: H,
+    context: { env: MediaEnv; config?: MediaConfig; kind?: MediaKind; signal?: AbortSignal },
+  ): Promise<MediaPollResult>;
+  download(
+    handle: H,
+    context: { env: MediaEnv; kind: MediaKind; config: MediaConfig; signal?: AbortSignal },
+  ): Promise<MediaDownload>;
   cancel?(handle: H): Promise<void> | void;
 }
 

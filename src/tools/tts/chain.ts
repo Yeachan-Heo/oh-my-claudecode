@@ -171,26 +171,29 @@ export async function runSpeechChain(job: SpeechJob, chain: readonly TtsProvider
       }
       throw error;
     }
+    let reply: SpeechReply;
     try {
-      const reply = await call.send();
-      const size = writeAudio(job.file, reply.audio);
-      attempts.push(`${provider}: saved (${call.detail})`);
-      const outcome: SpeechOutcome = { file: job.file, bytes: size, provider, codec: job.codec, attempts };
-      if (reply.timing) {
-        // The audio is paid for and on disk, so a timing file that cannot be written is reported beside it
-        // and the chain stops here.
-        const timingFile = timingSiblingOf(job.file);
-        try {
-          writeSidecar(timingFile, `${JSON.stringify(reply.timing, null, 2)}\n`);
-          outcome.timingFile = timingFile;
-        } catch (error) {
-          outcome.timingError = messageOf(error);
-        }
-      }
-      return outcome;
+      reply = await call.send();
     } catch (error) {
       attempts.push(`${provider}: failed: ${maskSecrets(messageOf(error), call.secret)}`);
+      continue;
     }
+    // A local write error is not a provider failure: it stops the chain, so the same text is not synthesized again.
+    const size = writeAudio(job.file, reply.audio);
+    attempts.push(`${provider}: saved (${call.detail})`);
+    const outcome: SpeechOutcome = { file: job.file, bytes: size, provider, codec: job.codec, attempts };
+    if (reply.timing) {
+      // The audio is paid for and on disk, so a timing file that cannot be written is reported beside it
+      // and the chain stops here.
+      const timingFile = timingSiblingOf(job.file);
+      try {
+        writeSidecar(timingFile, `${JSON.stringify(reply.timing, null, 2)}\n`);
+        outcome.timingFile = timingFile;
+      } catch (error) {
+        outcome.timingError = messageOf(error);
+      }
+    }
+    return outcome;
   }
   throw new Error(`No speech provider produced the audio: ${attempts.join('; ')}`);
 }
