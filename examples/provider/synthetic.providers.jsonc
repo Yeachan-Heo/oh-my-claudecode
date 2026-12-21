@@ -1,0 +1,26 @@
+// Preset for the Synthetic endpoint (Anthropic Messages API, base URL without /v1), for scripts/provider.
+// Copy to ~/.config/claude-omc/providers.jsonc (or point OMC_PROVIDER_PROFILES_FILE at it),
+// then replace the key source with your own. Only the values shown here are
+// preset values; every other field takes the neutral default (docs/PROVIDER-WORKERS.md).
+{
+  "defaultProfile": "synthetic",
+  "profiles": {
+    "synthetic": {
+      "baseUrl": "https://api.synthetic.new/anthropic",
+      // One key source: file, env or command. The file must contain only the key.
+      "apiKey": { "file": "~/.config/claude-omc/keys/synthetic.key" },
+      "models": {
+        "opus": { "id": "hf:MiniMaxAI/MiniMax-M3" },
+        "sonnet": { "id": "hf:MiniMaxAI/MiniMax-M3" },
+        "haiku": { "id": "hf:MiniMaxAI/MiniMax-M3" },
+        "default": "sonnet"
+      },
+      "modelIdPrefixes": ["hf:MiniMaxAI/"],
+      "roles": ["executor"],
+      "limits": {
+        // Equal to the number of concurrent sessions in the provider plan.
+        "maxSessions": 4
+      }
+    }
+  }
+}

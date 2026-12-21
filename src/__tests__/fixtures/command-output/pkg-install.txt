@@ -1,0 +1,18 @@
+Lockfile is up to date, resolution step is skipped
+Progress: resolved 1, reused 0, downloaded 0, added 0
+Progress: resolved 118, reused 0, downloaded 0, added 0
+Progress: resolved 240, reused 0, downloaded 20, added 0
+Progress: resolved 402, reused 0, downloaded 96, added 0
+Progress: resolved 402, reused 0, downloaded 188, added 0
+Progress: resolved 402, reused 0, downloaded 301, added 0
+Progress: resolved 402, reused 0, downloaded 355, added 0
+Progress: resolved 402, reused 0, downloaded 402, added 0
+Progress: resolved 402, reused 0, downloaded 402, added 120
+Progress: resolved 402, reused 0, downloaded 402, added 300
+Progress: resolved 402, reused 0, downloaded 402, added 402, done
+
+dependencies:
++ vitest 2.1.8
++ typescript 5.7.2
+
+Done in 9.4s

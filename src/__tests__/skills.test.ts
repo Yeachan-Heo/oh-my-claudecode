@@ -134,6 +134,7 @@ describe('Builtin Skills', () => {
         'architecture-survey',
         'arena',
         'ask',
+        'aside',
         'ask-navigator',
         'autopilot',
         'autoresearch',
@@ -174,11 +175,13 @@ describe('Builtin Skills', () => {
         'how',
         'hud',
         'in-your-own-words',
+        'import-session',
         'intent',
         'interrogate',
         'ketchup',
         'ketchup-video',
         'km',
+        'knowledge-agent',
         'launch',
         'learn-codebase',
         'loft',
@@ -187,6 +190,8 @@ describe('Builtin Skills', () => {
         'map',
         'minimal-code-discipline',
         'minimal-prose-discipline',
+        'mem-search',
+        'mobile-qa',
         'models',
         'omc-doctor',
         'omc-plan',
@@ -214,6 +219,7 @@ describe('Builtin Skills', () => {
         'sdd',
         'screenpipe',
         'self-improve',
+        'session-audit',
         'session-flow',
         'sharpen',
         'stacked-delivery',
@@ -226,9 +232,11 @@ describe('Builtin Skills', () => {
         'tdd',
         'teach',
         'team',
+        'team-report',
         'technical-writing',
         'trace',
         'typescript-best-practices',
+        'ui-design-qa',
         'ultragoal',
         'verify',
         'video-pipeline',
@@ -1026,12 +1034,14 @@ describe('Builtin Skills', () => {
       expect(names).toContain('drydock');
       expect(names).toContain('ask');
       expect(names).toContain('ask-navigator');
+      expect(names).toContain('aside');
       expect(names).toContain('autopilot');
       expect(names).toContain('autoresearch');
       expect(names).toContain('cancel');
       expect(names).toContain('configure-notifications');
       expect(names).toContain('execute');
       expect(names).toContain('self-improve');
+      expect(names).toContain('session-audit');
       expect(names).toContain('session-flow');
       expect(names).toContain('ultragoal');
       expect(names).toContain('omc-plan');

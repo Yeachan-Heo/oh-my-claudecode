@@ -2,6 +2,14 @@
   "about": "OMC_* environment variables read by production code under src/ (literal process.env reads including through local aliases, defaulted bindings, typed environment parameters, local readers, constants and iterated literal lists). class: public when README.md or docs/ mention the name, internal otherwise. Review the class per name; the test tests/lint/omc-env-inventory.test.ts fails on any read missing from this list and on any listed name that is no longer read.",
   "variables": [
     {
+      "name": "OMC_ACCOUNTS_GUARD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACCOUNTS_PROFILE",
+      "class": "public"
+    },
+    {
       "name": "OMC_ACCOUNTS_STATE_DIR",
       "class": "public"
     },
@@ -102,11 +110,23 @@
       "class": "public"
     },
     {
+      "name": "OMC_AUTO_MEMORY",
+      "class": "public"
+    },
+    {
       "name": "OMC_BG_JOBS_GATE",
       "class": "public"
     },
     {
       "name": "OMC_BRIDGE_SCRIPT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CI_EVIDENCE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CLAUDE_CONFIG_DIR",
       "class": "public"
     },
     {
@@ -127,6 +147,10 @@
     },
     {
       "name": "OMC_CONTENT_RULES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CRASH_REPO",
       "class": "public"
     },
     {
@@ -258,6 +282,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_FINALIZE",
+      "class": "public"
+    },
+    {
       "name": "OMC_FREE_MEMORY_THRESHOLD",
       "class": "public"
     },
@@ -299,6 +327,14 @@
     },
     {
       "name": "OMC_GRAPH_WAITS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GREP_CONTEXT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GREP_GRAPH",
       "class": "public"
     },
     {
@@ -554,6 +590,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_NOTIFY_LAST_REPLY",
+      "class": "public"
+    },
+    {
       "name": "OMC_NOTIFY_PROFILE",
       "class": "internal"
     },
@@ -566,6 +606,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_OBSERVATIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVER_MAX_CALLS",
+      "class": "public"
+    },
+    {
       "name": "OMC_OPENCLAW",
       "class": "public"
     },
@@ -575,6 +623,10 @@
     },
     {
       "name": "OMC_OPENCLAW_DEBUG",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OUTPUT_INDEX",
       "class": "public"
     },
     {
@@ -642,6 +694,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_PRECOMPACT_MODES",
+      "class": "public"
+    },
+    {
       "name": "OMC_PRECOMPACT_PUBLISHER_IMPORT",
       "class": "internal"
     },
@@ -651,6 +707,10 @@
     },
     {
       "name": "OMC_PRESERVE_MAX_BYTES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PRIVATE_TAGS",
       "class": "public"
     },
     {
@@ -684,6 +744,10 @@
     {
       "name": "OMC_RALPH_VERIFY_TIMEOUT_SECONDS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_RALPLAN_INTENT",
+      "class": "public"
     },
     {
       "name": "OMC_RECOVERY_GATE_SPEC",
@@ -758,6 +822,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_REPORT_METRIC",
+      "class": "public"
+    },
+    {
       "name": "OMC_ROUTING_DEFAULT_TIER",
       "class": "internal"
     },
@@ -806,6 +874,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SESSION_RESOURCES",
+      "class": "public"
+    },
+    {
       "name": "OMC_SESSION_START_CONTEXT_BUDGET",
       "class": "public"
     },
@@ -840,6 +912,14 @@
     {
       "name": "OMC_SLACK_WEBHOOK_URL",
       "class": "internal"
+    },
+    {
+      "name": "OMC_SMITHERY_API_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SSH_BIN",
+      "class": "public"
     },
     {
       "name": "OMC_STATE_DIR",
@@ -915,6 +995,10 @@
     },
     {
       "name": "OMC_TEAM_READY_TIMEOUT_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_REPORT",
       "class": "internal"
     },
     {
@@ -1095,6 +1179,10 @@
     },
     {
       "name": "OMC_TRUSTED_CLI_DIRS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TRUST_PROJECT_SKILLS",
       "class": "public"
     },
     {

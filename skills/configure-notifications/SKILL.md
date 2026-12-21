@@ -860,6 +860,7 @@ RAW FIELDS:
   {{projectName}}    - Project directory basename
   {{reason}}         - Stop/end reason
   {{activeMode}}     - Active OMC mode name
+  {{lastAssistantMessage}} - Last assistant reply, first 1500 chars (session-idle, verbosity with pane tail; only with OMC_NOTIFY_LAST_REPLY=1, otherwise empty)
   {{question}}       - Question text (ask-user-question only)
   {{agentName}}      - Agent name (agent-call only)
   {{agentType}}      - Agent type (agent-call only)

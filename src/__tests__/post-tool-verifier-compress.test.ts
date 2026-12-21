@@ -1,0 +1,269 @@
+/**
+ * Compression of tool results in the PostToolUse hook (OMC_COMPRESS_OUTPUT=1|shadow): composeToolOutput cuts the text of a
+ * default tool (Bash stdout, a string result of WebFetch, Grep or Glob) after masking, stores the masked original and
+ * replaces the result. `shadow` only counts. The hook process writes one savings row per compressed call and drops rows
+ * older than 30 days when it writes.
+ */
+
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import process from 'node:process';
+import { fileURLToPath } from 'node:url';
+
+// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
+import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
+import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
+
+const HOOK_PATH = fileURLToPath(new URL('../../scripts/post-tool-verifier.mjs', import.meta.url));
+const KEY = 'sk-ant-api03-a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6';
+const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
+const SWITCHES = ['OMC_COMPRESS_OUTPUT', 'OMC_COMPRESS_TOOLS', 'OMC_REDACT_TOOL_OUTPUT'] as const;
+
+// About 60 KB of distinct lines with an error line and a summary line; the key sits in the middle, where the cut drops it.
+const bigLog = () => {
+  const lines = Array.from({ length: 700 }, (_, i) => `${i} ${'x'.repeat(80)} ok`);
+  lines[300] = `ANTHROPIC_API_KEY=${KEY}`;
+  lines[350] = 'ERROR: connection refused on port 5432';
+  lines[699] = '3 failed, 997 passed in 41.2s';
+  return lines.join('\n');
+};
+
+const bashResult = (stdout: string) => ({ stdout, stderr: 'warn: slow', interrupted: false, isImage: false });
+
+// `git status` with 40 modified and 40 untracked files: about 2.6 KB, so the generic compressor leaves it alone.
+const gitStatusOutput = () => {
+  const modified = Array.from({ length: 40 }, (_, i) => `\tmodified:   src/module${i % 4}/file-${i}.ts`);
+  const untracked = Array.from({ length: 40 }, (_, i) => `\tnotes/week-${i}.md`);
+  return [
+    'On branch main',
+    '',
+    'Changes not staged for commit:',
+    '  (use "git add <file>..." to update what will be committed)',
+    ...modified,
+    '',
+    'Untracked files:',
+    '  (use "git add <file>..." to include in what will be committed)',
+    ...untracked,
+    '',
+    'no changes added to commit (use "git add" and/or "git commit -a")',
+    '',
+  ].join('\n');
+};
+
+let stateDir = '';
+let home = '';
+let stateRoot = '';
+let savedEnv: Record<string, string | undefined> = {};
+
+beforeAll(async () => {
+  stateDir = mkdtempSync(join(tmpdir(), 'omc-compress-state-'));
+  home = mkdtempSync(join(tmpdir(), 'omc-compress-home-'));
+  savedEnv = Object.fromEntries(['OMC_STATE_DIR', ...SWITCHES].map((name) => [name, process.env[name]]));
+  process.env.OMC_STATE_DIR = stateDir;
+  for (const name of SWITCHES) delete process.env[name];
+  stateRoot = await resolveOmcStateRoot(home);
+});
+
+afterAll(() => {
+  for (const [name, value] of Object.entries(savedEnv)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  rmSync(stateDir, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+});
+
+const withEnv = <T>(env: Record<string, string>, fn: () => T): T => {
+  for (const name of SWITCHES) delete process.env[name];
+  Object.assign(process.env, env);
+  try {
+    return fn();
+  } finally {
+    for (const name of SWITCHES) delete process.env[name];
+  }
+};
+
+const compressed = (data: Record<string, unknown>, env: Record<string, string>) =>
+  withEnv(env, () => composeToolOutput(data, '', { stateRoot }));
+
+const savingsPath = () => join(stateRoot, 'state', 'compress', 'savings.jsonl');
+
+const runHook = (input: Record<string, unknown>, env: Record<string, string> = {}) => {
+  const out = execFileSync('node', [HOOK_PATH], {
+    cwd: home,
+    input: JSON.stringify({ hook_event_name: 'PostToolUse', cwd: home, ...input }),
+    encoding: 'utf-8',
+    maxBuffer: 64 * 1024 * 1024,
+    env: {
+      ...process.env,
+      HOME: home,
+      USERPROFILE: home,
+      OMC_STATE_DIR: stateDir,
+      CLAUDE_PLUGIN_ROOT: '',
+      DISABLE_OMC: '',
+      OMC_SKIP_HOOKS: '',
+      OMC_REDACT_TOOL_OUTPUT: '',
+      OMC_COMPRESS_OUTPUT: '',
+      OMC_COMPRESS_TOOLS: '',
+      ...env,
+    },
+    timeout: 20_000,
+  });
+  return JSON.parse(out);
+};
+
+describe('composeToolOutput: the replacement of a Bash result', () => {
+  it('cuts stdout to at most 9 KiB and keeps stderr, interrupted and isImage', () => {
+    const response = bashResult(bigLog());
+    const out = compressed({ tool_name: 'Bash', session_id: 'sess-1', agent_id: 'a1', tool_response: response }, { OMC_COMPRESS_OUTPUT: '1' });
+
+    expect(out.updatedToolOutput).toBeDefined();
+    expect(bytes(out.updatedToolOutput.stdout)).toBeLessThanOrEqual(9 * 1024);
+    expect(out.updatedToolOutput.stdout).toContain('[omc-compressed: ');
+    expect(out.updatedToolOutput.stdout).toContain('ERROR: connection refused on port 5432');
+    expect(out.updatedToolOutput.stderr).toBe(response.stderr);
+    expect(out.updatedToolOutput.interrupted).toBe(false);
+    expect(out.updatedToolOutput.isImage).toBe(false);
+    expect(Object.keys(out.updatedToolOutput).sort()).toEqual(['interrupted', 'isImage', 'stderr', 'stdout']);
+  });
+
+  it('stores the original with the key masked, under the session of the call', () => {
+    compressed({ tool_name: 'Bash', session_id: 'sess-store', tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: '1' });
+    const dir = join(stateRoot, 'state', 'compress', 'sess-store');
+    const files = readdirSync(dir).filter((name) => name.endsWith('.txt'));
+
+    expect(files).toHaveLength(1);
+    const original = readFileSync(join(dir, files[0]), 'utf8');
+    expect(original).not.toContain(KEY);
+    expect(original).toContain('ERROR: connection refused on port 5432');
+  });
+
+  it('with the shadow switch changes nothing and counts the saving with the agent', () => {
+    const out = compressed({ tool_name: 'Bash', session_id: 'sess-shadow', agent_id: 'a1', tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
+
+    expect(out.updatedToolOutput).toBeUndefined();
+    expect(out.savings).toHaveLength(1);
+    expect(out.savings[0]).toMatchObject({ agent: 'a1', tool: 'Bash', kind: 'log', shadow: true });
+    expect(out.savings[0].before - out.savings[0].after).toBeGreaterThan(40_000);
+  });
+
+  it('returns no replacement and no saving without the switch', () => {
+    const out = compressed({ tool_name: 'Bash', tool_response: bashResult(bigLog()) }, {});
+    expect(out.updatedToolOutput).toBeUndefined();
+    expect(out.savings).toEqual([]);
+  });
+
+  it('keeps a Read result whatever the switch says', () => {
+    const out = compressed({ tool_name: 'Read', tool_response: bigLog() }, { OMC_COMPRESS_OUTPUT: '1' });
+    expect(out.updatedToolOutput).toBeUndefined();
+  });
+
+  it('keeps the result and the message when the original cannot be stored', () => {
+    const blocker = join(stateDir, 'not-a-directory');
+    writeFileSync(blocker, 'x');
+    const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () =>
+      composeToolOutput({ tool_name: 'Bash', session_id: 's', tool_response: bashResult(bigLog()) }, 'message', { stateRoot: blocker }),
+    );
+    expect(out.updatedToolOutput).toBeUndefined();
+    expect(out.message).toBe('message');
+  });
+});
+
+describe('composeToolOutput: the command filter of a Bash result', () => {
+  it('cuts a git status result with its filter and names the filter in the saving', () => {
+    const data = { tool_name: 'Bash', session_id: 'sess-filter', tool_input: { command: 'git status' }, tool_response: bashResult(gitStatusOutput()) };
+    const out = compressed(data, { OMC_COMPRESS_OUTPUT: '1' });
+
+    expect(out.updatedToolOutput.stdout).toContain('modified (40):');
+    expect(out.updatedToolOutput.stdout).toContain('kind=filter');
+    expect(out.updatedToolOutput.stdout).toContain('[omc-compressed: ');
+    expect(out.savings).toEqual([expect.objectContaining({ tool: 'Bash', kind: 'filter', rule: 'git-status', shadow: false })]);
+  });
+
+  it('keeps a piped git status as it is, because the filter is not chosen for it', () => {
+    const data = { tool_name: 'Bash', session_id: 'sess-piped', tool_input: { command: 'git status | tail -3' }, tool_response: bashResult(gitStatusOutput()) };
+    const out = compressed(data, { OMC_COMPRESS_OUTPUT: '1' });
+
+    expect(out.updatedToolOutput).toBeUndefined();
+    expect(out.savings).toEqual([]);
+  });
+
+  it('counts the filter saving in shadow mode without a replacement', () => {
+    const data = { tool_name: 'Bash', session_id: 'sess-filter-shadow', tool_input: { command: 'git status' }, tool_response: bashResult(gitStatusOutput()) };
+    const out = compressed(data, { OMC_COMPRESS_OUTPUT: 'shadow' });
+
+    expect(out.updatedToolOutput).toBeUndefined();
+    expect(out.savings).toEqual([expect.objectContaining({ kind: 'filter', rule: 'git-status', shadow: true })]);
+  });
+});
+
+describe('composeToolOutput: the other default tools and OMC_COMPRESS_TOOLS', () => {
+  it('cuts a string result of WebFetch, Grep and Glob', () => {
+    for (const tool_name of ['WebFetch', 'Grep', 'Glob']) {
+      const out = compressed({ tool_name, session_id: 'sess-tools', tool_response: bigLog() }, { OMC_COMPRESS_OUTPUT: '1' });
+      expect(out.updatedToolOutput, tool_name).toEqual(expect.stringContaining('[omc-compressed: '));
+    }
+  });
+
+  it('keeps an object result of a default tool whose shape is not known', () => {
+    const out = compressed({ tool_name: 'Grep', tool_response: { content: bigLog() } }, { OMC_COMPRESS_OUTPUT: '1' });
+    expect(out.updatedToolOutput).toBeUndefined();
+  });
+
+  it('compresses an MCP tool only when OMC_COMPRESS_TOOLS names it', () => {
+    const data = { tool_name: 'mcp__srv__search', tool_response: bigLog() };
+    expect(compressed(data, { OMC_COMPRESS_OUTPUT: '1' }).updatedToolOutput).toBeUndefined();
+    const named = compressed(data, { OMC_COMPRESS_OUTPUT: '1', OMC_COMPRESS_TOOLS: 'mcp__srv__search' });
+    expect(named.updatedToolOutput).toEqual(expect.stringContaining('[omc-compressed: '));
+  });
+});
+
+describe('the hook process', () => {
+  it('writes one saving row per compressed call and no replacement in shadow mode', () => {
+    const out = runHook({ tool_name: 'Bash', session_id: 'hook-shadow', agent_id: 'a1', tool_input: { command: 'cat big.log' }, tool_response: bashResult(bigLog()) }, { OMC_STATE_DIR: stateDir, OMC_COMPRESS_OUTPUT: 'shadow' });
+    expect(out.hookSpecificOutput?.updatedToolOutput).toBeUndefined();
+
+    const rows = readFileSync(savingsPath(), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    expect(rows.filter((row) => row.session === 'hook-shadow')).toHaveLength(1);
+    expect(rows.at(-1)).toMatchObject({ session: 'hook-shadow', agent: 'a1', tool: 'Bash', kind: 'log', rule: null, shadow: true });
+    expect(typeof rows.at(-1).ts).toBe('string');
+  });
+
+  it('writes the filter id as the rule of the saving row', () => {
+    runHook({ tool_name: 'Bash', session_id: 'hook-rule', tool_input: { command: 'git status' }, tool_response: bashResult(gitStatusOutput()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
+
+    const rows = readFileSync(savingsPath(), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    expect(rows.filter((row) => row.session === 'hook-rule')).toEqual([expect.objectContaining({ kind: 'filter', rule: 'git-status' })]);
+  });
+
+  it('replaces stdout with the switch on and writes no row when the switch is off', () => {
+    const on = runHook({ tool_name: 'Bash', session_id: 'hook-on', tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: '1' });
+    expect(bytes(on.hookSpecificOutput.updatedToolOutput.stdout)).toBeLessThanOrEqual(9 * 1024);
+
+    const before = existsSync(savingsPath()) ? readFileSync(savingsPath(), 'utf8') : '';
+    const off = runHook({ tool_name: 'Bash', session_id: 'hook-off', tool_response: bashResult(bigLog()) });
+    expect(off.hookSpecificOutput?.updatedToolOutput).toBeUndefined();
+    expect(existsSync(savingsPath()) ? readFileSync(savingsPath(), 'utf8') : '').toBe(before);
+  });
+
+  it('drops rows older than 30 days when it writes the log', () => {
+    mkdirSync(join(stateRoot, 'state', 'compress'), { recursive: true });
+    const old = new Date(Date.now() - 40 * 24 * 3600 * 1000).toISOString();
+    const recent = new Date(Date.now() - 2 * 24 * 3600 * 1000).toISOString();
+    writeFileSync(savingsPath(), [
+      JSON.stringify({ ts: old, session: 'old', agent: null, tool: 'Bash', kind: 'log', rule: null, before: 60000, after: 3000, shadow: true }),
+      JSON.stringify({ ts: recent, session: 'recent', agent: null, tool: 'Bash', kind: 'log', rule: null, before: 60000, after: 3000, shadow: true }),
+      '',
+    ].join('\n'));
+
+    runHook({ tool_name: 'Bash', session_id: 'hook-retention', tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
+
+    const sessions = readFileSync(savingsPath(), 'utf8').trim().split('\n').map((line) => JSON.parse(line).session);
+    expect(sessions).not.toContain('old');
+    expect(sessions).toContain('recent');
+    expect(sessions).toContain('hook-retention');
+  });
+});
