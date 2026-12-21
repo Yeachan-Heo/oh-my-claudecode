@@ -96,4 +96,11 @@ describe('verify tree drift guard', () => {
       }
     }
   });
+
+  it('gives every ralph.json transition owned by scripts/persistent-mode.mjs a test, not only not_applicable', () => {
+    for (const node of loadTree('ralph.json').nodes) {
+      if (!node.owner.startsWith('scripts/persistent-mode.mjs#')) continue;
+      expect(node.evidence.some((leaf) => leaf.type === 'test'), node.id).toBe(true);
+    }
+  });
 });
