@@ -85,17 +85,35 @@ function callKey(call) {
   return hash32(`${String(call?.tool ?? "")}|${JSON.stringify(input ?? null).slice(0, 500)}`);
 }
 
+function normalizePath(text) {
+  // Dot segments, empty segments and repeated separators collapse, so "/p/./a.md"
+  // and "/p/a.md" name the same saved file. Both "/" and "\" separate segments.
+  // A Windows drive root ("C:\" or "C:/") is kept as the root. Relative paths stay relative.
+  const drive = /^[A-Za-z]:[\\/]/.test(text) ? text.slice(0, 2) : "";
+  const rest = text.slice(drive.length);
+  const absolute = /^[\\/]/.test(rest);
+  const out = [];
+  for (const seg of rest.split(/[\\/]/)) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === ".." && out.length > 0 && out[out.length - 1] !== "..") out.pop();
+    else if (seg === ".." && absolute) continue;
+    else out.push(seg);
+  }
+  const joined = out.join("/");
+  if (drive) return `${drive}/${joined}`;
+  return absolute ? `/${joined}` : (joined || ".");
+}
 function savePaths(input) {
   // The saved paths of a write call: the file-path field, the notebook-path
-  // field and every element of an edits list.
+  // field and every element of an edits list, each normalized.
   const w = (input && typeof input === "object") ? input : {};
   const paths = [];
   for (const field of ["file_path", "notebook_path"]) {
-    if (typeof w[field] === "string" && w[field].trim()) paths.push(w[field].trim());
+    if (typeof w[field] === "string" && w[field].trim()) paths.push(normalizePath(w[field].trim()));
   }
   if (Array.isArray(w.edits)) {
     for (const e of w.edits) {
-      if (e && typeof e.file_path === "string" && e.file_path.trim()) paths.push(e.file_path.trim());
+      if (e && typeof e.file_path === "string" && e.file_path.trim()) paths.push(normalizePath(e.file_path.trim()));
     }
   }
   return paths;
@@ -116,15 +134,15 @@ function carriesDenialMarker(text) {
 }
 function isTestSummary(text) {
   // A summary is a number followed by "passed"/"passing" or "failed"/
-  // "failing", optionally with the word "tests" in between, case-insensitive.
-  return /\b\d+\s+(?:tests\s+)?(?:passed|passing|failed|failing)\b/i.test(String(text ?? ""));
+  // "failing", optionally with the word "test" or "tests" in between, case-insensitive.
+  return /\b\d+\s+(?:tests?\s+)?(?:passed|passing|failed|failing)\b/i.test(String(text ?? ""));
 }
 function testCounts(text) {
   // The first matching summary in the text yields the passing and failing
   // counts; both null when no summary is found.
   const s = String(text ?? "");
-  const pass = s.match(/\b(\d+)\s+(?:tests\s+)?(?:passed|passing)\b/i);
-  const fail = s.match(/\b(\d+)\s+(?:tests\s+)?(?:failed|failing)\b/i);
+  const pass = s.match(/\b(\d+)\s+(?:tests?\s+)?(?:passed|passing)\b/i);
+  const fail = s.match(/\b(\d+)\s+(?:tests?\s+)?(?:failed|failing)\b/i);
   return {
     passing: pass ? Number(pass[1]) : null,
     failing: fail ? Number(fail[1]) : null,
