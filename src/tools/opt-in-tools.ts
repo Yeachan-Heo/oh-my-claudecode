@@ -41,7 +41,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends project files to chat.',
   [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries the code index.',
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain, _reflect use memory server.',
-  [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, _exec, _complete and research_ledger keep a notebook.',
+  [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, research_exec, research_complete, research_ledger keep notes.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs commands on registered hosts.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image and make_gif make and edit images and GIFs.',
   [TOOL_CATEGORIES.ACP]: 'acp: acp_run prompts an external coding agent, returns its reply.',
