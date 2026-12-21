@@ -307,9 +307,10 @@ describe('curation plan and apply (sub-step b)', () => {
     expect(readdirSync(skillCuratorPaths().archiveDir)).toHaveLength(1);
   });
 
-  it('reserves an archive name under the archive lock, so concurrent archives cannot overwrite one another', () => {
+  it('reserves an archive name under the curator lifecycle lock, so concurrent archives cannot overwrite one another', () => {
     const path = writeUserSkill('guarded', 'extracted', NOW - 90 * DAY);
-    const lock = acquireFileLockSync(lockPathFor(join(skillCuratorPaths().archiveDir, 'archive')));
+    mkdirSync(skillCuratorPaths().root, { recursive: true });
+    const lock = acquireFileLockSync(lockPathFor(join(skillCuratorPaths().root, 'lifecycle')));
     expect(lock).not.toBeNull();
     try {
       expect(() => archiveSkill(path, NOW)).toThrow(/file lock/);
