@@ -29,6 +29,17 @@ function selectColumns(text, wanted) {
 
 const table = (wanted) => (text) => selectColumns(text, wanted);
 
+const KUBECTL_POD_COLUMNS = 'NAME READY STATUS RESTARTS AGE';
+
+// Only the default pod table is cut. A namespaced, wide or other-kind table, and output of several tables (a blank line
+// between them), passes unchanged: the cut would drop the namespace, the IP or the port.
+function kubectlGet(text) {
+  const lines = text.replace(/\n+$/, '').split('\n');
+  const columns = [...(lines[0] ?? '').matchAll(/\S+(?: \S+)*/g)].map((match) => match[0]).join(' ');
+  if (columns !== KUBECTL_POD_COLUMNS || lines.some((line) => line.trim() === '')) return text;
+  return selectColumns(text, ['NAME', 'READY', 'STATUS', 'RESTARTS']);
+}
+
 export const DOCKER_FILTERS = [
   {
     id: 'docker-ps',
@@ -45,7 +56,7 @@ export const DOCKER_FILTERS = [
   {
     id: 'kubectl-get',
     match: /^kubectl get(\s|$)/,
-    apply: table(['NAME', 'READY', 'STATUS', 'RESTARTS']),
+    apply: kubectlGet,
     fixtures: [{ file: 'kubectl-get.txt', command: 'kubectl get pods -n web' }],
   },
   {

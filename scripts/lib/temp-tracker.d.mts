@@ -52,6 +52,7 @@ export declare function sweepTempCleanup(options: {
   now?: Date;
   dryRun?: boolean;
   max?: number;
+  tmpRoot?: string;
 }): { deleted: string[]; candidates: string[] };
 
 export declare function forgetTempPath(options: { stateDir: string; filePath: string }): number;

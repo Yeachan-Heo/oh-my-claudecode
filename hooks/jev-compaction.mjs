@@ -298,7 +298,7 @@ const CWD_MS = 200;
 // Up to BATCH * MAX_REQUESTS = 240 results are scored per compaction. A 40-question request took
 // 1.4-2.9 s against the production endpoint; the deadlines leave room for a slow answer and keep the
 // whole decision under TOTAL_MS, after which the built-in summary runs instead.
-const BATCH = 40;
+export const BATCH = 40;
 const MAX_REQUESTS = 6;
 const REQUEST_MS = 6000;
 // The window of Jev for the questions about blocks: the size in BYTES of the request body (UTF-8). The API refused a body of about 66 KB and took 56 KB, so 40000 stays
@@ -4466,12 +4466,14 @@ async function drainJevUsage(record, pending, scoring = true, withCosts = false)
   for (const s of still) pending.slots.delete(s);
 }
 
-// Score 0-1 from an answer on the four levels (0-3), else undefined.
+// Score 0-1 from an answer on the four levels (0-3), else undefined. An answer the local server marked truncated has no score.
 function scoreOf(answer) {
   const max = COMPACTION_HOOK.main.criteria.length - 1;
   const s = answerScore(answer, 0, max);
   return s === undefined ? undefined : s / max;
 }
+// The score of one answer, for the tests of the truncated mark.
+export const scoreOfAnswer = (answer) => scoreOf(answer);
 
 // Every record names the module this process loaded: module_rev is the sha256 of the module file (the digest sha256sum prints), read
 // once per process through $.fs from the module's own URL, else from CLAUDE_PLUGIN_ROOT/hooks; null when neither can be read. A running
@@ -5874,7 +5876,7 @@ const jsonBytes = (text) => (text ? utf8Bytes(JSON.stringify(text)) : 0);
 // `shared` the wording and the levels stand once in the state of a request (`block_assessment`) and the question of a block names the block and the short names of the levels.
 const BLOCK_LEVEL_NAMES = COMPACTION_HOOK.blocks.levels.map((what) => what.split(':')[0]);
 const sharedWording = (text) => text.replace(/\bthe block\b/, 'the block named in the question');
-function blockQuestion(name, mode = 'full') {
+export function blockQuestion(name, mode = 'full') {
   if (mode === 'shared') return { type: 'score', instructions: COMPACTION_HOOK.blocks.sharedInstructionsTemplate.replaceAll('<NAME>', () => name), criteria: BLOCK_LEVEL_NAMES };
   return {
     type: 'score',

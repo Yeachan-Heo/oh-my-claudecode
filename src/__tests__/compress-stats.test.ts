@@ -96,6 +96,19 @@ describe('omc compress stats', () => {
     expect(JSON.parse(result.out)).toMatchObject({ rows: 3, before: 85000, after: 29000, saved: 56000, pct: 65.9 });
   });
 
+  it('counts shadow rows apart and leaves them out of the saved totals', () => {
+    writeLog([
+      row({ before: 60000, after: 6000 }),
+      row({ before: 40000, after: 1000, shadow: true }),
+    ]);
+
+    const result = capture(() => compressStatsCommand({ json: true }, project, NOW));
+
+    expect(JSON.parse(result.out)).toMatchObject({ rows: 1, before: 60000, after: 6000, saved: 54000, shadow: 1 });
+    const text = capture(() => compressStatsCommand({}, project, NOW));
+    expect(text.out).toContain('shadow calls (not replaced, left out of the totals): 1');
+  });
+
   it('drops rows older than the retention when the log is next written', () => {
     writeLog([rowAgedDays(40, { before: 40000, after: 1000 }), row({ before: 6000, after: 1000 })]);
 
@@ -117,8 +130,8 @@ describe('omc compress stats', () => {
 
     expect(result.code).toBe(0);
     expect(JSON.parse(result.out).groups).toEqual([
-      { key: 'a1', rows: 2, before: 80000, after: 24000, saved: 56000, pct: 70 },
-      { key: 'a2', rows: 1, before: 5000, after: 5000, saved: 0, pct: 0 },
+      { key: 'a1', rows: 2, before: 80000, after: 24000, saved: 56000, pct: 70, shadow: 0 },
+      { key: 'a2', rows: 1, before: 5000, after: 5000, saved: 0, pct: 0, shadow: 0 },
     ]);
   });
 
@@ -140,6 +153,36 @@ describe('omc compress stats', () => {
     expect(window.err).toContain('--since');
     expect(group.code).toBe(1);
     expect(group.err).toContain('--by');
+  });
+
+  it('takes the window edges 1d and 30d and rejects 0d, 31d, a bare number and an empty value', () => {
+    for (const since of ['1d', '30d']) {
+      expect(capture(() => compressStatsCommand({ since }, project, NOW)).code).toBe(0);
+    }
+    for (const since of ['0d', '31d', '7', 'd', '']) {
+      const result = capture(() => compressStatsCommand({ since }, project, NOW));
+      expect(result.code).toBe(1);
+      expect(result.err).toContain('--since');
+    }
+  });
+
+  it('skips a broken line and a row without numeric sizes, and counts the good rows only', () => {
+    mkdirSync(dirname(logPath()), { recursive: true });
+    writeFileSync(
+      logPath(),
+      [
+        JSON.stringify(row({ before: 6000, after: 1000 })),
+        '{"ts": "2026-12-18T09:00:00Z", "before": ',
+        JSON.stringify(row({ before: 'many', after: 1 })),
+        JSON.stringify(row({ before: 2000, after: 500 })),
+        '',
+      ].join('\n'),
+    );
+
+    const result = capture(() => compressStatsCommand({ json: true }, project, NOW));
+
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.out)).toMatchObject({ rows: 2, before: 8000, after: 1500, saved: 6500 });
   });
 
   it('reads a missing log as no calls and a zero percentage', () => {
@@ -247,6 +290,18 @@ describe('omc compress simulate', () => {
 
     expect(result.code).toBe(0);
     expect(JSON.parse(result.out)).toMatchObject({ tool: 'Read', kind: 'none', saved: 0 });
+  });
+
+  it('cuts a JSON array as the hook does, although a JSON cut names a stored original', () => {
+    const file = join(dir, 'rows.json');
+    writeFileSync(file, JSON.stringify(Array.from({ length: 1000 }, (_, i) => ({ id: i, name: `job-${i}`, status: 'ok' }))));
+
+    const result = capture(() => compressSimulateCommand(file, { json: true }));
+
+    expect(result.code).toBe(0);
+    const parsed = JSON.parse(result.out);
+    expect(parsed.kind).toBe('json');
+    expect(parsed.saved).toBeGreaterThan(0);
   });
 
   it('fails with exit code 1 on a missing file', () => {
