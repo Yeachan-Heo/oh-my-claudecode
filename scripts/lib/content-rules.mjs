@@ -21,7 +21,7 @@ import { withStateFileLockSync } from './state-lock.mjs';
 import { isAuthenticationError, isContextLimitStop, isUserAbort } from './stop-reasons.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './state-root.mjs';
 import { contextKeysOf, exitCodeOf, intentOf, judgeKeysHold, judgeKeysOf, recentCallsOf, whenHolds, whenIsValid } from './content-rule-when.mjs';
-import { readTranscript } from './transcript-reader.mjs';
+import { readTranscriptTail } from './transcript-reader.mjs';
 import { classifierIsValid, judgeRule } from './content-rule-judge.mjs';
 
 /** Bytes of one rule text in a deny reason, a Stop reason or a remind text. */
@@ -255,20 +255,22 @@ async function readCallContext(rules, { directory, transcriptPath }) {
   const keys = new Set(rules.flatMap((rule) => contextKeysOf(rule.metadata.when)));
   const context = {};
   if (keys.has('intent') || keys.has('recent_calls')) {
+    // Null when the transcript cannot be read: the keys then do not hold, instead of holding for an empty transcript.
     const entries = await transcriptEntries(transcriptPath);
-    if (keys.has('intent')) context.intent = intentOf(entries);
-    if (keys.has('recent_calls')) context.recentCalls = recentCallsOf(entries);
+    if (entries !== null && keys.has('intent')) context.intent = intentOf(entries);
+    if (entries !== null && keys.has('recent_calls')) context.recentCalls = recentCallsOf(entries);
   }
   if (keys.has('goal')) context.goal = await activeGoalObjective(directory);
   return context;
 }
 
 async function transcriptEntries(transcriptPath) {
-  if (!transcriptPath) return [];
+  if (!transcriptPath) return null;
   try {
-    return (await readTranscript(transcriptPath)).entries;
+    // The last user message and the last tool calls are at the end; a whole large transcript is not parsed on every call.
+    return (await readTranscriptTail(transcriptPath)).entries;
   } catch {
-    return [];
+    return null;
   }
 }
 

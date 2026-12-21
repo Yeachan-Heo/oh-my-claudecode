@@ -942,7 +942,12 @@ function checkpointLanes(cwd: string): ValidationLane[] | undefined {
 }
 
 function assertFinalizeReceipts(cwd: string): void {
-  const commands = readProjectFinalizeSection(cwd)?.commands;
+  let commands;
+  try {
+    commands = readProjectFinalizeSection(cwd)?.commands;
+  } catch (error) {
+    throw new UltragoalError(`Final completion needs a readable finalize config: ${error instanceof Error ? error.message : String(error)}`);
+  }
   if (!Array.isArray(commands) || commands.length === 0) return;
   const missing = missingCommandReceipts(repoState(cwd, getOmcRoot(cwd)), commands, checkpointLanes(cwd)) as Array<{ reason: string }>;
   if (missing.length === 0) return;

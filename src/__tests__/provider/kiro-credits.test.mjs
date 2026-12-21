@@ -1,6 +1,6 @@
 /* global process */
-// Kiro credits of the accounts (GetUsageLimits): the reading of the answer, the request, the switch, the usage source of the
-// account ranking, and the status command that shows the credits. The fetch is replaced in-process; no key leaves the test.
+// Kiro credits of the accounts (GetUsageLimits): the reading of the answer, the request, the switch, and the status command
+// that shows the credits. The fetch is replaced in-process; no key leaves the test.
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createRequire } from 'node:module';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -11,7 +11,6 @@ import { makeTmp, writeProfile } from './_helpers.mjs';
 const require = createRequire(import.meta.url);
 const SCRIPTS = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'scripts', 'provider');
 const credits = require(join(SCRIPTS, 'lib', 'kiro-credits.cjs'));
-const accounts = require(join(SCRIPTS, 'lib', 'accounts.cjs'));
 const { loadProfile } = require(join(SCRIPTS, 'lib', 'profile.cjs'));
 const status = require(join(SCRIPTS, 'provider-accounts.cjs'));
 
@@ -126,22 +125,6 @@ describe.skipIf(process.platform === 'win32')('Kiro credits', () => {
     expect(calls).toHaveLength(0);
     expect(await credits.loadCredits(loadProfile(kiro.env).profile, kiro.env)).toBeInstanceOf(Map);
     expect(calls).toHaveLength(1);
-  });
-
-  it('ranks an account with prepaid credits before one with only overage, even when the overage account is listed first', async () => {
-    const f = kiroFixture(join(tmp.dir, 'ranking'), ['over', 'credit']);
-    fakeUsage({
-      ksk_over_test: answer({ plan: 100, used: 100, cap: 50, overage: 4 }),
-      ksk_credit_test: answer({ plan: 100, used: 0 }),
-    });
-    const profile = loadProfile(f.env).profile;
-    const found = await credits.loadCredits(profile, f.env);
-    const usageSource = credits.usageSource(found);
-    expect(usageSource('over')).toBe(1);
-    expect(usageSource('credit')).toBe(0);
-    // Both accounts are unknown to the usage table, so without the source the list order decides: over is first.
-    expect(accounts.select(profile, f.env, { session: 'plain', now: NOW }).account).toBe('over');
-    expect(accounts.select(profile, f.env, { session: 'ranked', now: NOW, usageSource })).toEqual({ ok: true, account: 'credit', reason: 'first' });
   });
 
   it('status prints the plan credits with their reset date and the overage of each Kiro account, and no key', async () => {

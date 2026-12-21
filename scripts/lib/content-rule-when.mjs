@@ -26,9 +26,13 @@ const COMPARISON = /^(>=|<=|!=|==|>|<|=)?\s*(-?\d+(?:\.\d+)?)$/;
 /** Keys that read a judge's answer: `noul.<name>` and `score.<name>` compare a number, `class.<name>` a choice. */
 const JUDGE_KEY = /^(noul|score|class)\.([A-Za-z0-9_-]+)$/;
 
-/** The exit code of a Bash result, from its `Exit code N` text, or undefined when the text has none. */
+/**
+ * The exit code of a Bash result, from a line `Exit code N` (or `Error: Exit code N`, the host's form of a failure), or
+ * undefined when the text has none. A result that succeeded carries no code, so `exit_code: "0"` never holds: only a
+ * failure has a code to read.
+ */
 export function exitCodeOf(text) {
-  const match = /Exit code (\d+)/.exec(text);
+  const match = /^(?:Error: )?Exit code (\d+)\s*$/m.exec(text);
   return match ? Number(match[1]) : undefined;
 }
 
@@ -153,7 +157,8 @@ function keyHolds(key, value, call) {
     case 'goal':
       return typeof call.goal === 'string' && call.goal !== '' && patternOf(value).test(call.goal);
     case 'recent_calls':
-      return recentCallsHold(value, call.recentCalls ?? []);
+      // Undefined when the transcript could not be read: the count is then unknown, and the key does not hold.
+      return Array.isArray(call.recentCalls) && recentCallsHold(value, call.recentCalls);
     default:
       return false;
   }

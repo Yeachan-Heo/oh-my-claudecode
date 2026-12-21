@@ -2,10 +2,12 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   changeWindowAdvisory,
+  changeWindowNow,
   formatInstant,
+  introducesCommit,
   isBlocked,
   nextEligibleAt,
   normalizeConfig,
@@ -24,44 +26,50 @@ import {
 
 const LEDGER = join('.omc', 'change-window', 'ledger.jsonl');
 const LOCATOR = join('.omc', 'change-window', 'locator.json');
-const NOW = 'OMC_CHANGE_WINDOW_NOW';
 
 // Wednesday 2026-12-16 13:00 in Asia/Shanghai is inside the window `mon-fri 10:00-21:00`; the window ends at 21:00 there.
 const INSIDE = '2026-12-16T05:00:00Z';
 const AFTER = '2026-12-16T14:00:00Z';
 
 const dirs: string[] = [];
-let savedNow: string | undefined;
+// The repositories and worktrees that carry the test clock: setNow writes the same instant into each of them.
+let clockRoots: string[] = [];
 
 beforeEach(() => {
-  savedNow = process.env[NOW];
-});
-
-afterEach(() => {
-  if (savedNow === undefined) delete process.env[NOW];
-  else process.env[NOW] = savedNow;
+  clockRoots = [];
 });
 
 afterAll(() => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
 });
 
+// The window reads this file only under NODE_ENV=test, so no environment variable reaches the git hooks.
 function setNow(iso: string): void {
-  process.env[NOW] = iso;
+  for (const root of clockRoots) {
+    mkdirSync(join(root, '.omc', 'change-window'), { recursive: true });
+    writeFileSync(join(root, '.omc', 'change-window', 'clock'), iso);
+  }
+}
+
+// The global and system git config of the machine is not part of the test: a core.hooksPath or a hook template there would
+// change what the window sees as the previous hook.
+function isolatedGitEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
 }
 
 function git(cwd: string, args: string[]): string {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: isolatedGitEnv() });
 }
 
 function gitResult(cwd: string, args: string[], input?: string) {
-  const result = spawnSync('git', args, { cwd, encoding: 'utf8', input });
+  const result = spawnSync('git', args, { cwd, encoding: 'utf8', input, env: isolatedGitEnv() });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
 function makeRepo(): string {
   const dir = mkdtempSync(join(tmpdir(), 'omc-change-window-'));
   dirs.push(dir);
+  clockRoots.push(dir);
   git(dir, ['init', '-q']);
   git(dir, ['config', 'user.email', 'owner@example.test']);
   git(dir, ['config', 'user.name', 'Owner']);
@@ -150,7 +158,20 @@ describe('change window install and uninstall', () => {
     expect(gitResult(repo, ['config', '--get', 'core.hooksPath']).status).toBe(1);
   });
 
-  it('writes the locator with mode 0600', () => {
+  it('says on install that the SessionStart notice needs OMC_CHANGE_WINDOW=1 when the switch is unset', () => {
+    const repo = makeRepo();
+    const saved = process.env.OMC_CHANGE_WINDOW;
+    delete process.env.OMC_CHANGE_WINDOW;
+    try {
+      const { lines, out } = captured();
+      expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out })).toBe(0);
+      expect(lines.join('\n')).toContain('OMC_CHANGE_WINDOW=1');
+    } finally {
+      if (saved !== undefined) process.env.OMC_CHANGE_WINDOW = saved;
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('writes the locator with mode 0600', () => {
     const repo = makeRepo();
     expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
     expect(statSync(join(repo, LOCATOR)).mode & 0o777).toBe(0o600);
@@ -176,7 +197,7 @@ describe('change window install and uninstall', () => {
   });
 });
 
-describe('change window git hooks', () => {
+describe.skipIf(process.platform === 'win32')('change window git hooks', () => {
   it('blocks a commit inside the window, runs the previous hook after it passes, and keeps one pending change', () => {
     const repo = makeRepo();
     writeExecutable(join(repo, 'old', 'hooks', 'post-commit'), '#!/bin/sh\necho ran > marker\n');
@@ -260,18 +281,126 @@ describe('change window git hooks', () => {
     expect(ledgerEntries(repo)).toHaveLength(0);
   });
 
+  it('a blocked push stays pending after reconcile until the remote-tracking ref holds the pushed commit', () => {
+    const repo = makeRepo();
+    const remote = mkdtempSync(join(tmpdir(), 'omc-change-window-remote-'));
+    dirs.push(remote);
+    git(remote, ['init', '-q', '--bare']);
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+    git(repo, ['remote', 'add', 'origin', remote]);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    setNow(INSIDE);
+    expect(gitResult(repo, ['push', '-q', 'origin', 'HEAD:refs/heads/main']).status).not.toBe(0);
+    const { out } = captured();
+    expect(changeWindowReconcile({ cwd: repo, out })).toBe(0);
+    expect(ledgerEntries(repo)[0].state).toBe('pending');
+
+    setNow(AFTER);
+    expect(gitResult(repo, ['push', '-q', 'origin', 'HEAD:refs/heads/main']).status).toBe(0);
+    expect(changeWindowReconcile({ cwd: repo, out })).toBe(0);
+    expect(ledgerEntries(repo)[0].state).toBe('landed');
+  });
+
+  it('a commit made in a linked worktree is refused when the window is installed in another worktree', () => {
+    const repo = makeRepo();
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+
+    // The linked worktree is created before the window: a window-installed repository refuses the ref update that creates it.
+    const worktree = join(mkdtempSync(join(tmpdir(), 'omc-change-window-linked-')), 'side');
+    dirs.push(join(worktree, '..'));
+    git(repo, ['worktree', 'add', '-q', '-b', 'side', worktree]);
+    clockRoots.push(worktree);
+    writeFileSync(join(worktree, 'b.txt'), 'b');
+    git(worktree, ['add', 'b.txt']);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    setNow(INSIDE);
+    const refused = gitResult(worktree, ['commit', '-q', '-m', 'second']);
+    expect(refused.status).toBe(1);
+    expect(refused.stderr).toContain('change window');
+  });
+
+  it('a --no-verify commit in a linked worktree without config is refused by reference-transaction inside the window', () => {
+    const repo = makeRepo();
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+
+    const worktree = join(mkdtempSync(join(tmpdir(), 'omc-change-window-linked-')), 'side');
+    dirs.push(join(worktree, '..'));
+    git(repo, ['worktree', 'add', '-q', '-b', 'side', worktree]);
+    clockRoots.push(worktree);
+    writeFileSync(join(worktree, 'b.txt'), 'b');
+    git(worktree, ['add', 'b.txt']);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    // --no-verify skips pre-commit, so only the reference-transaction hook can refuse the new commit.
+    // git exits 128 when a reference-transaction hook refuses a commit, so the test checks that the commit failed and HEAD did not move.
+    const headBefore = git(worktree, ['rev-parse', 'HEAD']);
+    setNow(INSIDE);
+    const refused = gitResult(worktree, ['commit', '-q', '--no-verify', '-m', 'second']);
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain('change window');
+    expect(git(worktree, ['rev-parse', 'HEAD'])).toBe(headBefore);
+  });
+
+  it('git worktree add works with the window installed, inside the window and outside it', () => {
+    const repo = makeRepo();
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    // The new worktree has no window config, and its reset moves no new commit: git must not refuse it.
+    const parent = mkdtempSync(join(tmpdir(), 'omc-change-window-add-'));
+    dirs.push(parent);
+    setNow(INSIDE);
+    const inside = gitResult(repo, ['worktree', 'add', '-q', '-b', 'inside', join(parent, 'inside')]);
+    expect(inside.status, inside.stderr).toBe(0);
+    setNow(AFTER);
+    const outside = gitResult(repo, ['worktree', 'add', '-q', '--detach', join(parent, 'outside')]);
+    expect(outside.status, outside.stderr).toBe(0);
+    expect(ledgerEntries(repo)).toHaveLength(0);
+  });
+
+  it('a hook wrapper whose entry is missing names the uninstall command and refuses the operation', () => {
+    const repo = makeRepo();
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+    const wrapper = join(repo, '.omc', 'change-window', 'hooks', 'pre-commit');
+    const body = readFileSync(wrapper, 'utf8').replace(/'[^']*change-window-hook\.mjs'/, "'/nonexistent/change-window-hook.mjs'");
+    writeFileSync(wrapper, body);
+
+    const run = spawnSync('sh', [wrapper], { cwd: repo, encoding: 'utf8', input: '', env: isolatedGitEnv() });
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain('omc change-window uninstall');
+  });
+
+  it('introduces no commit for a symbolic ref update of HEAD', () => {
+    const repo = makeRepo();
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+
+    expect(introducesCommit(repo, `${'0'.repeat(40)} ref:refs/heads/main HEAD\n`)).toBe(false);
+  });
+
   it('strict mode routes SSH pushes through a wrapper that refuses them inside the window only', () => {
     const repo = makeRepo();
     git(repo, ['config', 'core.sshCommand', 'echo routed']);
     expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, mode: 'strict', out: captured().out })).toBe(0);
     const wrapper = join(repo, '.omc', 'change-window', 'ssh');
-    const env = { ...process.env, [NOW]: INSIDE };
+    setNow(INSIDE);
 
-    const fetch = spawnSync(wrapper, ['host', "git-upload-pack 'repo'"], { cwd: repo, env, encoding: 'utf8' });
+    const fetch = spawnSync(wrapper, ['host', "git-upload-pack 'repo'"], { cwd: repo, encoding: 'utf8' });
     expect(fetch.status).toBe(0);
     expect(fetch.stdout).toContain('routed host');
 
-    const push = spawnSync(wrapper, ['host', "git-receive-pack 'repo'"], { cwd: repo, env, encoding: 'utf8' });
+    const push = spawnSync(wrapper, ['host', "git-receive-pack 'repo'"], { cwd: repo, encoding: 'utf8' });
     expect(push.status).toBe(1);
     expect(push.stdout).not.toContain('routed');
 
@@ -303,6 +432,26 @@ describe('change window ledger lifecycle', () => {
     expect(changeWindowResolve({ cwd: repo, id, as: 'dropped', out: captured().out })).toBe(0);
     expect(ledgerEntries(repo)[0].state).toBe('dropped');
     expect(changeWindowResolve({ cwd: repo, id: 'missing', as: 'landed', out: captured().out })).toBe(1);
+  });
+});
+
+describe('change window clock', () => {
+  it('reads the clock file of the repository under NODE_ENV=test', () => {
+    const repo = makeRepo();
+    setNow(INSIDE);
+    expect(changeWindowNow(repo)).toBe(Date.parse(INSIDE));
+  });
+
+  it('ignores OMC_CHANGE_WINDOW_NOW, which git hooks would inherit', () => {
+    const repo = makeRepo();
+    const saved = process.env.OMC_CHANGE_WINDOW_NOW;
+    process.env.OMC_CHANGE_WINDOW_NOW = INSIDE;
+    try {
+      expect(Math.abs(changeWindowNow(repo) - Date.now())).toBeLessThan(60_000);
+    } finally {
+      if (saved === undefined) delete process.env.OMC_CHANGE_WINDOW_NOW;
+      else process.env.OMC_CHANGE_WINDOW_NOW = saved;
+    }
   });
 });
 

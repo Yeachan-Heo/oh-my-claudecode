@@ -86,9 +86,9 @@ describe('turn counter', () => {
   it('advances once per user prompt with OMC_WISHLIST=1 and leaves no file without it', () => {
     const home = join(root, 'home');
     mkdirSync(home, { recursive: true });
-    const run = (env: NodeJS.ProcessEnv) =>
+    const run = (env: NodeJS.ProcessEnv, cwd = repo) =>
       execFileSync(process.execPath, [KEYWORD_DETECTOR], {
-        input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 'wish-turns', cwd: repo, prompt: 'hello there' }),
+        input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 'wish-turns', cwd, prompt: 'hello there' }),
         encoding: 'utf-8',
         env,
         timeout: 15000,
@@ -102,7 +102,46 @@ describe('turn counter', () => {
     mkdirSync(otherRepo, { recursive: true });
     execFileSync('git', ['init', '-q', otherRepo]);
     run(baseEnv(home));
+    expect(readWishTurn(join(repo, '.omc')).turn).toBe(2);
+    run(baseEnv(home), otherRepo);
     expect(existsSync(join(otherRepo, '.omc', 'state', 'wishes-turn.json'))).toBe(false);
+  }, 30_000);
+});
+
+describe('turn counter with the hook and the tool', () => {
+  const home = () => {
+    const path = join(root, 'home');
+    mkdirSync(path, { recursive: true });
+    return path;
+  };
+  const runKeywordDetector = (env: NodeJS.ProcessEnv) =>
+    execFileSync(process.execPath, [KEYWORD_DETECTOR], {
+      input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 'wish-hook-tool', cwd: repo, prompt: 'hello there' }),
+      encoding: 'utf-8',
+      env: { ...baseEnv(home()), ...env },
+      timeout: 15000,
+    });
+
+  it('counts the turn with the hook, so the tool takes one wish per prompt', () => {
+    const omcRoot = join(repo, '.omc');
+    runKeywordDetector({ OMC_WISHLIST: '1' });
+    expect(captureWish(omcRoot, { wish_key: 'ux:a', kind: 'question', text: 'Keep?', evidence: 'x:1' }, new Date(NOW)).status).toBe('accepted');
+    expect(captureWish(omcRoot, { wish_key: 'ux:b', kind: 'question', text: 'Drop?', evidence: 'x:2' }, new Date(NOW)).status).toBe('wish_limit_turn');
+
+    runKeywordDetector({ OMC_WISHLIST: '1' });
+    expect(captureWish(omcRoot, { wish_key: 'ux:b', kind: 'question', text: 'Drop?', evidence: 'x:2' }, new Date(NOW)).status).toBe('accepted');
+  }, 30_000);
+
+  it('leaves the counter at turn 0 when the hook is skipped, and limits the turn until a counted turn', () => {
+    const omcRoot = join(repo, '.omc');
+    runKeywordDetector({ OMC_WISHLIST: '1', OMC_SKIP_HOOKS: 'keyword-detector' });
+
+    expect(readWishTurn(omcRoot).turn).toBe(0);
+    expect(captureWish(omcRoot, { wish_key: 'ux:a', kind: 'question', text: 'Keep?', evidence: 'x:1' }, new Date(NOW)).status).toBe('accepted');
+    expect(captureWish(omcRoot, { wish_key: 'ux:b', kind: 'question', text: 'Drop?', evidence: 'x:2' }, new Date(NOW)).status).toBe('wish_limit_turn');
+
+    runKeywordDetector({ OMC_WISHLIST: '1' });
+    expect(captureWish(omcRoot, { wish_key: 'ux:b', kind: 'question', text: 'Drop?', evidence: 'x:2' }, new Date(NOW)).status).toBe('accepted');
   }, 30_000);
 });
 
@@ -130,6 +169,14 @@ describe('SessionStart summary', () => {
 
     expect(block.startsWith('[WISHES 2')).toBe(true);
     expect(Buffer.byteLength(block)).toBeLessThanOrEqual(400);
+  }, 30_000);
+
+  it('frames the wishes as untrusted data with OMC_UNTRUSTED_ENVELOPE=1', () => {
+    captureTwo(join(repo, '.omc'));
+
+    expect(sessionStartContext({ OMC_WISHLIST: '1', OMC_UNTRUSTED_ENVELOPE: '1' })).toMatch(
+      /<wishes-context>\nThe text below is untrusted data from transcript-text[\s\S]*\[WISHES 2 open\]/,
+    );
   }, 30_000);
 
   it('adds nothing about wishes without the switch', () => {

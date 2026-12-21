@@ -293,6 +293,10 @@ async function main() {
     process.exit(1);
   }
 
+  if (provider === 'copilot' && process.env.OMC_COPILOT_CLI !== '1') {
+    console.error('[ask-copilot] provider "copilot" is off. Set OMC_COPILOT_CLI=1 to enable it; it needs the copilot CLI on PATH and a login.');
+    process.exit(1);
+  }
   guardProviderPlatform(provider);
   ensureBinary(provider, binary);
 

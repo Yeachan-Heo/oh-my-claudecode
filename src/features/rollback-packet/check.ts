@@ -17,7 +17,6 @@ import {
   PROVIDER_STEP_KINDS,
   ROLLBACK_PACKET_SCHEMA_VERSION,
   rollbackPacketSchema,
-  type RollbackPacket,
 } from "./schema.js";
 
 export interface PacketFinding {
@@ -27,9 +26,17 @@ export interface PacketFinding {
   readonly message: string;
 }
 
+/** The organization markers and allowed URLs of the public boundary configuration (regular expression strings). */
+export interface PublicTextOptions {
+  orgMarkers: string[];
+  allowedUrls: string[];
+}
+
 export interface CheckOptions {
   /** True when `omc rollback-packet link` has linked a commit to this packet's goal. */
   readonly goalLinked: boolean;
+  /** The public boundary settings of the text checks; when not given, only the built-in categories apply. */
+  readonly publicText?: PublicTextOptions;
 }
 
 const CODE_BY_TEXT_CATEGORY: Readonly<Record<string, string>> = {
@@ -37,6 +44,9 @@ const CODE_BY_TEXT_CATEGORY: Readonly<Record<string, string>> = {
   [CATEGORY_CREDENTIAL]: "credential_value",
   [CATEGORY_ORG_MARKER]: "org_marker",
 };
+
+/** The finding codes that come from a text check: a refused packet names these codes, never the matched text. */
+export const TEXT_FINDING_CODES: ReadonlySet<string> = new Set(Object.values(CODE_BY_TEXT_CATEGORY));
 
 function collectStrings(value: unknown, path: string, out: Array<[string, string]>): void {
   if (typeof value === "string") {
@@ -50,13 +60,15 @@ function collectStrings(value: unknown, path: string, out: Array<[string, string
   }
 }
 
-function checkText(packet: RollbackPacket, findings: PacketFinding[]): void {
+// Scans the document as it was read, not the parsed packet: the schema drops the fields it does not name, and a credential
+// in one of them must still be found.
+function checkText(raw: object, publicText: PublicTextOptions | undefined, findings: PacketFinding[]): void {
   const strings: Array<[string, string]> = [];
-  for (const [key, value] of Object.entries(packet)) {
+  for (const [key, value] of Object.entries(raw)) {
     if (key !== "boundary") collectStrings(value, key, strings);
   }
   for (const [path, value] of strings) {
-    for (const hit of classifyPrivateText(value, PUBLIC_BOUNDARY_CATEGORIES)) {
+    for (const hit of classifyPrivateText(value, PUBLIC_BOUNDARY_CATEGORIES, publicText)) {
       findings.push({ code: CODE_BY_TEXT_CATEGORY[hit.category], path, message: hit.reason });
     }
   }
@@ -122,6 +134,6 @@ export function checkRollbackPacketData(raw: unknown, options: CheckOptions): Pa
     }
   }
 
-  checkText(packet, findings);
+  checkText(raw, options.publicText, findings);
   return findings;
 }

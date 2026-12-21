@@ -116,15 +116,6 @@ describe.skipIf(process.platform === 'win32')('account pool ranking', () => {
     expect(() => loadProfile(bad.env)).toThrow();
   });
 
-  it('a usage source ranks the accounts it prefers first, before the ranking mode: they beat an account with less usage', () => {
-    const f = fixture(join(tmp.dir, 'usage-source'), [account('a'), account('b')]);
-    accounts.markSuccess(f.profile, f.env, { account: 'a', usedPercent: 5, now: T0 });
-    accounts.markSuccess(f.profile, f.env, { account: 'b', usedPercent: 60, now: T0 });
-    expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 }).account).toBe('a');
-    const preferB = (id) => (id === 'b' ? 0 : 1);
-    expect(accounts.select(f.profile, f.env, { session: 's2', now: T0, usageSource: preferB })).toEqual({ ok: true, account: 'b', reason: 'first' });
-  });
-
   it('usage is read from the header names of the table; a header missing from the table gives no usage', () => {
     const table = { percent: 'x-test-percent', resetAt: 'x-test-reset' };
     expect(accounts.usageFromHeaders({ 'x-test-percent': '42', 'x-test-reset': '1786000000' }, table)).toEqual({

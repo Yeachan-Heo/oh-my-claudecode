@@ -82,6 +82,7 @@ describe('wish_capture registration', () => {
 
 describe('wish_capture replies', () => {
   it('accepts A, answers A again with duplicate, and refuses B in the same turn with isError', async () => {
+    advanceWishTurn(toolOmcRoot());
     const accepted = await call(captureA);
     expect(statusOf(accepted)).toBe('accepted');
     expect(accepted.isError).toBeUndefined();
