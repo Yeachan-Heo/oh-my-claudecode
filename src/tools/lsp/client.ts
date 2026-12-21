@@ -983,17 +983,17 @@ export class LspClient {
    * their server clients, so a document another session opened must not keep its stale snapshot when
    * the file has changed. Unchanged documents keep their existing version and diagnostics.
    */
-  private async refreshOpenDocument(filePath: string, key: string): Promise<void> {
+  private async refreshOpenDocument(filePath: string, key: string): Promise<boolean> {
     const sentText = this.openTexts.get(key);
     const hostUri = this.openDocuments.get(key);
-    if (sentText === undefined || hostUri === undefined) return;
+    if (sentText === undefined || hostUri === undefined) return false;
 
     this.throwIfTerminal();
     if (!existsSync(filePath)) {
       throw new Error(`File not found: ${filePath}`);
     }
     const content = readFileSync(filePath, 'utf-8');
-    if (content === sentText) return;
+    if (content === sentText) return false;
 
     const child = this.process;
     const connectionGeneration = this.connectionGeneration;
@@ -1015,6 +1015,7 @@ export class LspClient {
 
       this.assertCurrentConnection(child, connectionGeneration);
       this.throwIfTerminal();
+      return true;
     } catch (error) {
       if (this.openTexts.get(key) === content) {
         this.openTexts.set(key, sentText);
@@ -1063,6 +1064,8 @@ export class LspClient {
    */
   async refreshOpenDocuments(skipFilePath?: string): Promise<void> {
     const skipKey = skipFilePath === undefined ? undefined : documentKey(skipFilePath);
+    const openUris = [...this.openDocuments.values()];
+    let refreshedAny = false;
     for (const key of [...this.openDocuments.keys()]) {
       if (key === skipKey) continue;
       await this.queueDocumentOperation(key, async () => {
@@ -1071,10 +1074,19 @@ export class LspClient {
         const filePath = fileURLToPath(hostUri);
         if (!existsSync(filePath)) {
           await this.closeTransientDocument(filePath);
+          refreshedAny = true;
           return;
         }
-        await this.refreshOpenDocument(filePath, key);
+        if (await this.refreshOpenDocument(filePath, key)) {
+          refreshedAny = true;
+        }
       });
+    }
+    if (refreshedAny) {
+      // A changed dependency can alter diagnostics for every open importer, not only the file that changed.
+      for (const hostUri of openUris) {
+        this.diagnostics.delete(uriKey(hostUri));
+      }
     }
   }
 
@@ -1286,7 +1298,6 @@ export class LspClient {
    * Only call when supportsPullDiagnostics is true.
    */
   async pullDiagnostics(filePath: string): Promise<Diagnostic[]> {
-    await this.refreshOpenDocuments(filePath);
     const uri = this.toServerUri(this.openedUri(filePath));
     const result = await this.request<{ kind?: string; items?: Array<Record<string, unknown>> }>(
       'textDocument/diagnostic',

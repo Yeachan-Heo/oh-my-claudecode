@@ -776,6 +776,94 @@ describe('LspClient disk-backed document refresh', () => {
       rmSync(workspace, { recursive: true });
     }
   });
+
+  it('invalidates cached importer diagnostics after a retained dependency changes', async () => {
+    vi.useFakeTimers();
+    const workspace = tempWorkspace();
+    const importer = join(workspace, 'a.ts');
+    const dependency = join(workspace, 'b.ts');
+    writeFileSync(importer, "import { value } from './b';\nconst probe: string = value;\n");
+    writeFileSync(dependency, "export const value = 'old';\n");
+    const stdin = Object.assign(new EventEmitter(), { write: vi.fn(() => true) });
+    const client = new LspClient(workspace, SERVER_CONFIG);
+    (client as unknown as { process: { stdin: typeof stdin } }).process = { stdin };
+    const state = client as unknown as {
+      diagnostics: Map<string, unknown[]>;
+      handleNotification: (notification: Record<string, unknown>) => void;
+    };
+    const importerUri = pathToFileURL(importer).href;
+
+    try {
+      const openImporter = client.openDocument(importer);
+      await vi.advanceTimersByTimeAsync(100);
+      await openImporter;
+      const openDependency = client.openDocument(dependency);
+      await vi.advanceTimersByTimeAsync(100);
+      await openDependency;
+      state.diagnostics.set(importerUri, []);
+
+      writeFileSync(dependency, "export const value = 'fresh';\n");
+      await client.openDocument(importer);
+      expect(state.diagnostics.has(importerUri)).toBe(false);
+
+      let settled = false;
+      const waiting = client.waitForDiagnostics(importer, 5_000).then(() => {
+        settled = true;
+      });
+      await Promise.resolve();
+      expect(settled).toBe(false);
+
+      const diagnostic = {
+        range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+        severity: 1,
+        message: 'type error',
+      };
+      state.handleNotification({
+        jsonrpc: '2.0',
+        method: 'textDocument/publishDiagnostics',
+        params: { uri: importerUri, version: 1, diagnostics: [diagnostic] },
+      });
+      await waiting;
+
+      expect(settled).toBe(true);
+      expect(client.getDiagnostics(importer)).toEqual([diagnostic]);
+    } finally {
+      vi.useRealTimers();
+      rmSync(workspace, { recursive: true });
+    }
+  });
+});
+
+describe('LspClient concurrent pull diagnostics', () => {
+  it('does not deadlock workers that hold different document queues', async () => {
+    const client = new LspClient('/tmp', SERVER_CONFIG);
+    vi.spyOn(client as unknown as { ensureDocumentOpen: (file: string) => Promise<void> }, 'ensureDocumentOpen')
+      .mockResolvedValue();
+    vi.spyOn(client as unknown as { closeTransientDocument: (file: string) => Promise<void> }, 'closeTransientDocument')
+      .mockResolvedValue();
+    const request = vi.spyOn(
+      client as unknown as { request: (...args: unknown[]) => Promise<unknown> },
+      'request'
+    ).mockResolvedValue({ kind: 'full', items: [] });
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+
+    try {
+      const result = await Promise.race([
+        Promise.all([
+          client.withOpenDocument('/tmp/a.ts', () => client.pullDiagnostics('/tmp/a.ts')),
+          client.withOpenDocument('/tmp/b.ts', () => client.pullDiagnostics('/tmp/b.ts')),
+        ]),
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(() => reject(new Error('diagnostics deadlocked')), 500);
+        }),
+      ]);
+
+      expect(result).toEqual([[], []]);
+      expect(request).toHaveBeenCalledTimes(2);
+    } finally {
+      if (timeout) clearTimeout(timeout);
+    }
+  });
 });
 
 describe('LspClient diagnostic versions', () => {
