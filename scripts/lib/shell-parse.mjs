@@ -785,14 +785,55 @@ export function wordText(word) {
   return word.parts.map((p) => (p.kind === 'lit' ? p.text : '\u0000')).join('');
 }
 
-// Text of a word after quote removal. Expansions give '' unless src (the text the word was cut from) is passed, which keeps them
-// as written: a here-document delimiter is taken literally ($EOF is the delimiter "$EOF"). Command names need no src.
+function unescapeLiteralQuote(text) {
+  let value = '';
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === '\\' && index + 1 < text.length) {
+      const next = text[index + 1];
+      if (next === '\n') {
+        index += 1;
+        continue;
+      }
+      value += next;
+      index += 1;
+      continue;
+    }
+    value += char;
+  }
+  return value;
+}
+
+function unescapeDoubleQuote(text) {
+  let value = '';
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === '\\' && index + 1 < text.length) {
+      const next = text[index + 1];
+      if (next === '\n') {
+        index += 1;
+        continue;
+      }
+      if (next === '$' || next === '`' || next === '"' || next === '\\') {
+        value += next;
+        index += 1;
+        continue;
+      }
+    }
+    value += char;
+  }
+  return value;
+}
+
+// Text of a word after quote removal, with a backslash-newline continuation removed as Bash removes it. Expansions give '' unless
+// src (the text the word was cut from) is passed, which keeps them as written: a here-document delimiter is taken literally ($EOF
+// is the delimiter "$EOF"). Command names need no src.
 export function wordValue(word, src) {
   const written = (q) => (src === undefined ? '' : src.slice(q.start, q.end));
   return word.parts.map((p) => {
-    if (p.kind === 'lit') return p.text.replace(/\\(.)/gs, '$1');
+    if (p.kind === 'lit') return unescapeLiteralQuote(p.text);
     if (p.kind === 'single' || p.kind === 'ansi') return p.text;
-    if (p.kind === 'double') return p.parts.map((q) => (q.kind === 'lit' ? q.text.replace(/\\([$`"\\\n])/g, '$1') : written(q))).join('');
+    if (p.kind === 'double') return p.parts.map((q) => (q.kind === 'lit' ? unescapeDoubleQuote(q.text) : written(q))).join('');
     return written(p);
   }).join('');
 }

@@ -70,7 +70,14 @@ function gate({ directory, omcRoot, sessionId, data, reentry, ultragoalActive })
   const message = messageTail(data);
   if (QUESTION_END_RE.test(message) || !claimsCompletion(message)) return null;
 
-  const verdict = evaluateFinalizeFromReceipts(directory, { omcRoot, config: readProjectFinalizeSection(directory) });
+  let config;
+  try {
+    config = readProjectFinalizeSection(directory);
+  } catch (error) {
+    // The release stays fail-open; the message says the config was not read, so the owner is not told that nothing is configured.
+    return release(boundReason(`[OMC] finalize: ${error instanceof Error ? error.message : String(error)}. Completion is not checked until the file is fixed.`));
+  }
+  const verdict = evaluateFinalizeFromReceipts(directory, { omcRoot, config });
   if (verdict.verdict === 'NOT_CONFIGURED') {
     return release('[OMC] finalize: no finalize commands are configured, so completion is not checked. Run `omc finalize init`.');
   }

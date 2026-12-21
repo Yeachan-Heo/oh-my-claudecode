@@ -1,5 +1,7 @@
 Third-party notices
 
+This file lists third-party material whose text or data is used in this repository, as required by the licenses of that material.
+
 aider (https://github.com/Aider-AI/aider), Apache License 2.0
   The repository map in src/tools/repo-map-tools.ts follows the ranking described
   in aider's repository map article: files are nodes of a graph linked by the

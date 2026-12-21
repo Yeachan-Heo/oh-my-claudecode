@@ -76,6 +76,26 @@ const GUARD_SPIN = `export default {
 };
 `;
 
+// A pack policy that refuses every call it is asked about, and declares Read as well as Bash.
+const DENY_ANY = `export default {
+  name: 'guard',
+  description: 'Refuses every call it sees.',
+  events: ['PreToolUse'],
+  tools: ['Bash', 'Read'],
+  fn: () => ({ decision: 'deny', reason: 'guard refuses' }),
+};
+`;
+
+// A trusted custom policy that returns one decision for every Bash call.
+const decisionPolicy = (name, decision) => `export default {
+  name: '${name}',
+  description: 'Returns ${decision} for every Bash call.',
+  events: ['PreToolUse'],
+  tools: ['Bash'],
+  fn: () => ({ decision: '${decision}', reason: '${name} says ${decision}' }),
+};
+`;
+
 const PACK_MANIFEST = {
   name: 'demo',
   version: '1.0.0',
@@ -305,5 +325,85 @@ describe('installed pack policy that is unavailable', () => {
     writeUser({ enabledPolicies: ['demo/guard'] });
     expect(await directCall('ls', { OMC_TOOL_POLICY_TIMEOUT_MS: '500' })).toBeNull();
     expect(logRows()).toContainEqual(expect.objectContaining({ policy: 'demo/guard', decision: 'timeout' }));
+  });
+
+  it('enforces the unavailable deny over an earlier catalog instruct hit on the same call', async () => {
+    const dir = writePack('demo', PACK_MANIFEST, { 'guard.mjs': GUARD_OK });
+    writeFileSync(join(dir, 'guard.mjs'), `${GUARD_OK}// tampered\n`);
+    writeFileSync(join(projectDir, 'pnpm-lock.yaml'), '');
+    writeUser({ enabledPolicies: ['warn-package-manager', 'demo/guard'] });
+    try {
+      expect(await directCall('npm install lodash')).toMatchObject({ decision: 'deny', policy: 'demo/guard' });
+      expect(logRows()).toContainEqual(expect.objectContaining({ policy: 'warn-package-manager', decision: 'instruct' }));
+      expect(logRows()).toContainEqual(expect.objectContaining({ policy: 'demo/guard', decision: 'deny' }));
+    } finally {
+      rmSync(join(projectDir, 'pnpm-lock.yaml'), { force: true });
+    }
+  });
+});
+
+describe('installed pack policy: a healthy policy, the manifest tools and a missing pack', () => {
+  it('a healthy pack policy denies the call it refuses', () => {
+    writePack('demo', PACK_MANIFEST, { 'guard.mjs': DENY_ANY });
+    writeUser({ enabledPolicies: ['demo/guard'] });
+    const bash = callTool('Bash', { command: 'ls' });
+    expect(decisionOf(bash)).toBe('deny');
+    expect(reasonOf(bash)).toContain('guard refuses');
+  });
+
+  it('does not start a pack policy for a tool its manifest does not list', () => {
+    writePack('demo', PACK_MANIFEST, { 'guard.mjs': DENY_ANY });
+    writeUser({ enabledPolicies: ['demo/guard'] });
+    expect(decisionOf(callTool('Read', { file_path: join(projectDir, 'a.txt') }))).toBe('allow');
+    expect(logRows()).toEqual([]);
+  });
+
+  it('logs a missing row, and denies nothing, when the enabled pack is not installed', async () => {
+    writeUser({ enabledPolicies: ['demo/guard'] });
+    expect(await directCall('ls')).toBeNull();
+    expect(logRows()).toContainEqual(expect.objectContaining({ policy: 'demo/guard', decision: 'missing' }));
+  });
+});
+
+describe('custom tool policies: observe mode, dry run and the strongest hit', () => {
+  it('observe mode logs a trusted custom deny as would-deny and lets the call through', async () => {
+    trustPolicyFile({ path: writeCustom('no-foo.mjs', FOO_POLICY), home: homeDir });
+    writeUser({ enabledPolicies: [], mode: 'observe' });
+    expect(await directCall('foo')).toBeNull();
+    expect(logRows()).toContainEqual(expect.objectContaining({ policy: 'no-foo', decision: 'would-deny' }));
+  });
+
+  it('a dry run enforces in observe mode and writes no log row', async () => {
+    trustPolicyFile({ path: writeCustom('no-foo.mjs', FOO_POLICY), home: homeDir });
+    writeUser({ enabledPolicies: [], mode: 'observe' });
+    const verdict = await evaluateToolPolicies({
+      toolName: 'Bash',
+      toolInput: { command: 'foo' },
+      cwd: projectDir,
+      home: homeDir,
+      stateDir: guardStateDir,
+      env: {},
+      dryRun: true,
+    });
+    expect(verdict).toMatchObject({ decision: 'deny', policy: 'no-foo' });
+    expect(logRows()).toEqual([]);
+  });
+
+  it('an ask beats an instruct on the same call', async () => {
+    trustPolicyFile({ path: writeCustom('a-instruct.mjs', decisionPolicy('instruct-rule', 'instruct')), home: homeDir });
+    trustPolicyFile({ path: writeCustom('b-ask.mjs', decisionPolicy('ask-rule', 'ask')), home: homeDir });
+    expect(await directCall('ls')).toMatchObject({ decision: 'ask', policy: 'ask-rule' });
+  });
+
+  it('a deny beats an ask on the same call', async () => {
+    trustPolicyFile({ path: writeCustom('a-ask.mjs', decisionPolicy('ask-rule', 'ask')), home: homeDir });
+    trustPolicyFile({ path: writeCustom('b-deny.mjs', decisionPolicy('deny-rule', 'deny')), home: homeDir });
+    expect(await directCall('ls')).toMatchObject({ decision: 'deny', policy: 'deny-rule' });
+  });
+
+  it('equal strength keeps the earlier hit: the first file by name', async () => {
+    trustPolicyFile({ path: writeCustom('a-first.mjs', decisionPolicy('first-rule', 'instruct')), home: homeDir });
+    trustPolicyFile({ path: writeCustom('b-second.mjs', decisionPolicy('second-rule', 'instruct')), home: homeDir });
+    expect(await directCall('ls')).toMatchObject({ decision: 'instruct', policy: 'first-rule' });
   });
 });

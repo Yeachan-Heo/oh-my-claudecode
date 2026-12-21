@@ -4,7 +4,8 @@
 // signature as tool-loop-warning.mjs). A new prompt id starts over. The call that reaches the warn count gets a note.
 // In stop mode the call that reaches the stop count is refused, and the refusal ends the turn (continue:false). A failure
 // series that ends in stop mode marks its call as stopped (markLoopGuardStopped): that call is refused until the prompt
-// changes. A read streak and an edit spiral only add notes.
+// changes or a write tool (Edit, Write, MultiEdit, NotebookEdit) goes through. Without a prompt id no mark is stored, since
+// the mark could then never end. A read streak and an edit spiral only add notes.
 //
 // The count idea and the turn stop come from openclaw docs/tools/loop-detection.md (MIT): the count compares the call, not
 // its result, so failed calls count too. The read streak comes from qwen-code docs/design/tool-exploration-convergence.md
@@ -234,6 +235,8 @@ export async function evaluateLoopGuard(data, directory, env = process.env) {
       if (state.stoppedSig && sig === state.stoppedSig) result.deny = stoppedDeny(tool, hint);
       else if (state.count >= config.stopAt) result.deny = countDeny(tool, state.count, hint);
     }
+    // A write that goes through changes the state the failed call ran on, so the series mark is cleared.
+    if (WRITE_TOOLS.has(tool) && !result.deny) state.stoppedSig = '';
     return result;
   });
   if (!outcome) return null;
@@ -255,8 +258,10 @@ export async function markLoopGuardStopped(data, directory, env = process.env) {
   const tool = typeof data?.tool_name === 'string' ? data.tool_name : '';
   if (!tool) return;
   const path = await statePathOf(data, directory);
-  if (!path) return;
+  // Without a prompt id the mark could never end (it lasts until the prompt changes), so no mark is stored.
   const promptId = typeof data.prompt_id === 'string' ? data.prompt_id : '';
+  if (!promptId) return;
+  if (!path) return;
   const sig = callSignature(tool, data.tool_input ?? {});
   updateState(path, promptId, (state) => {
     state.stoppedSig = sig;

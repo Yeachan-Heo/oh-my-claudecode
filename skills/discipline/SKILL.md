@@ -19,7 +19,7 @@ Discipline mode is off by default. It adds advisory gates and one Stop gate: whe
 ## What it does
 
 - Session start adds a `<discipline>` block with the seven gates: plan (skill `plan`, `deep-interview`), verify (`verify`), review (`review`), response to review, root cause (`trace`), knowledge work (`remember`), and comparison by criteria.
-- After a successful Edit, Write, MultiEdit or NotebookEdit, the session counts an edit.
+- After a successful Edit, Write, MultiEdit or notebook edit, the session counts an edit.
 - After a successful test, lint or typecheck command run directly (no pipe, `||`, `;` or `&&`), the session counts a passing check.
 - The Stop gate blocks a completion claim (English, Russian or Korean) while an edit has no passing check after it.
 

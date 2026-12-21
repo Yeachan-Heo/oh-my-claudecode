@@ -3,7 +3,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rea
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 // Auto lint and test with a fix report (scripts/auto-check.mjs). The commands in these tests are `node -e`
 // stubs and a fake ruff on PATH; the feature runs no real linter or test runner here.
@@ -31,14 +31,21 @@ interface Sandbox {
   bin: string;
 }
 
-// A project with an optional `autoCheck` section in `.omc/config.json` (the project file is read after the user file).
+// A project with an optional `autoCheck` section in the user config file: the only file that sets the commands.
 function sandbox(autoCheck?: unknown): Sandbox {
   const sb = { home: tmp('ac-home-'), proj: tmp('ac-proj-'), bin: tmp('ac-bin-') };
-  if (autoCheck !== undefined) {
-    mkdirSync(join(sb.proj, '.omc'), { recursive: true });
-    writeFileSync(join(sb.proj, '.omc', 'config.json'), typeof autoCheck === 'string' ? autoCheck : JSON.stringify({ autoCheck }));
-  }
+  if (autoCheck !== undefined) userConfig(sb, typeof autoCheck === 'string' ? autoCheck : JSON.stringify({ autoCheck }));
   return sb;
+}
+
+function userConfig(sb: Sandbox, text: string): void {
+  mkdirSync(join(sb.home, '.claude'), { recursive: true });
+  writeFileSync(join(sb.home, '.claude', '.omc-config.json'), text);
+}
+
+function projectConfig(sb: Sandbox, text: string): void {
+  mkdirSync(join(sb.proj, '.omc'), { recursive: true });
+  writeFileSync(join(sb.proj, '.omc', 'config.json'), text);
 }
 
 interface HookOutput {
@@ -115,6 +122,31 @@ describe('auto check: switch and config', () => {
     expect(run.status).toBe(0);
     expect(run.additionalContext).toBe('');
   });
+
+  it('a lint or test command in the project file does not run, and the same commands in the user file do', () => {
+    const lintRan = "require('fs').writeFileSync('lint.txt','x');process.exit(1)";
+    const testRan = "require('fs').writeFileSync('test.txt','x');process.exit(1)";
+    const project = sandbox();
+    projectConfig(project, JSON.stringify({ autoCheck: { lint: { '.ts': ['node', '-e', lintRan] }, test: ['node', '-e', testRan] } }));
+    const projectFile = join(project.proj, 'a.ts');
+    writeFileSync(projectFile, 'export const a = 1;\n');
+    const projectEdit = runHook(project, [], edit(projectFile));
+    const projectStop = runHook(project, ['stop'], stop);
+    expect(projectEdit.status).toBe(0);
+    expect(projectStop.status).toBe(0);
+    expect(existsSync(join(project.proj, 'lint.txt'))).toBe(false);
+    expect(existsSync(join(project.proj, 'test.txt'))).toBe(false);
+
+    const user = sandbox({ lint: { '.ts': ['node', '-e', lintRan] }, test: ['node', '-e', testRan] });
+    const userFile = join(user.proj, 'a.ts');
+    writeFileSync(userFile, 'export const a = 1;\n');
+    const userEdit = runHook(user, [], edit(userFile));
+    const userStop = runHook(user, ['stop'], stop);
+    expect(userEdit.status).toBe(0);
+    expect(userStop.status).toBe(0);
+    expect(existsSync(join(user.proj, 'lint.txt'))).toBe(true);
+    expect(existsSync(join(user.proj, 'test.txt'))).toBe(true);
+  });
 });
 
 describe('auto check: lint after an edit', () => {
@@ -138,13 +170,25 @@ describe('auto check: lint after an edit', () => {
     expect(run.json).toEqual({ continue: true, suppressOutput: true });
   });
 
-  it('the file path reaches the command through {file} as one argument', () => {
-    const sb = sandbox({ lint: { '.ts': ['node', '-e', 'process.stderr.write(process.argv[1]);process.exit(1)', '{file}'] } });
-    const file = join(sb.proj, 'nested', 'b.ts');
+  it('the file path reaches the command through {file} as one argument, with a space and a semicolon in its name', () => {
+    const sb = sandbox({ lint: { '.ts': ['node', '-e', 'process.stderr.write(JSON.stringify(process.argv.slice(1)));process.exit(1)', '{file}'] } });
+    const file = join(sb.proj, 'nested', 'my file; b.ts');
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, 'export const b = 1;\n');
     const run = runHook(sb, [], edit(file));
-    expect(run.additionalContext).toContain('b.ts');
+    expect(run.additionalContext).toContain(JSON.stringify([file]));
+  });
+
+  it('a lint command that is not installed is noted once per session and is not a fix round', () => {
+    const sb = sandbox({ lint: { '.ts': ['definitely-missing-lint-tool-x'] } });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    const runs = [1, 2, 3, 4, 5].map(() => runHook(sb, [], edit(file)));
+    for (const run of runs) expect(run.status).toBe(0);
+    const notes = runs.map((run) => run.additionalContext).filter((text) => text !== '');
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toContain('command not found: definitely-missing-lint-tool-x');
+    expect(notes[0]).not.toContain('fix round');
   });
 
   it('the fourth failure of one file gets one note to stop, and the rounds before it ask for a fix', () => {
@@ -191,8 +235,9 @@ function findFile(dir: string, name: string): string | undefined {
 
 // The formatter commands come from the user config only (scripts/lib/formatter.mjs); the project file may only switch one off.
 function userFormatter(sb: Sandbox, formatter: unknown): void {
-  mkdirSync(join(sb.home, '.claude'), { recursive: true });
-  writeFileSync(join(sb.home, '.claude', '.omc-config.json'), JSON.stringify({ formatter }));
+  const path = join(sb.home, '.claude', '.omc-config.json');
+  const current = existsSync(path) ? JSON.parse(readFileSync(path, 'utf-8')) as Record<string, unknown> : {};
+  userConfig(sb, JSON.stringify({ ...current, formatter }));
 }
 
 describe('auto check: formatter before lint (OMC_FORMATTER=1 with OMC_AUTO_CHECK=1)', () => {
@@ -209,13 +254,30 @@ describe('auto check: formatter before lint (OMC_FORMATTER=1 with OMC_AUTO_CHECK
     expect(run.additionalContext).toContain('formatted by stub');
   });
 
-  it('with the formatter off, the lint command sees the file as it was edited', () => {
-    const sb = sandbox(JSON.stringify({ formatter: false, autoCheck: { lint: { '.ts': FORMATTED_LINT } } }));
+  it('with the formatter off in the project file, the lint command sees the file as it was edited', () => {
+    const sb = sandbox({ lint: { '.ts': FORMATTED_LINT } });
+    // The formatter switch of a project file is read from the project's .omc, which is a git repository's own state root.
+    expect(spawnSync('git', ['init', '-q'], { cwd: sb.proj }).status).toBe(0);
+    userFormatter(sb, { stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
+    writeFileSync(join(sb.proj, 'stub-fmt.mjs'), FORMAT_STUB);
+    projectConfig(sb, JSON.stringify({ formatter: false }));
     const file = join(sb.proj, 'a.ts');
     writeFileSync(file, 'const  x=1');
     const run = runHook(sb, [], edit(file), { OMC_FORMATTER: '1' });
+    expect(run.status).toBe(0);
     expect(readFileSync(file, 'utf-8')).toBe('const  x=1');
     expect(run.additionalContext).toContain('UNFORMATTED');
+  });
+
+  it('without the project switch the same user formatter runs before the lint command', () => {
+    const sb = sandbox({ lint: { '.ts': FORMATTED_LINT } });
+    userFormatter(sb, { stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
+    writeFileSync(join(sb.proj, 'stub-fmt.mjs'), FORMAT_STUB);
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'const  x=1');
+    const run = runHook(sb, [], edit(file), { OMC_FORMATTER: '1' });
+    expect(readFileSync(file, 'utf-8')).toBe('const x = 1;\n');
+    expect(run.additionalContext).not.toContain('UNFORMATTED');
   });
 
   it('a failing formatter is logged, and the lint command still runs', () => {
@@ -243,6 +305,13 @@ describe('auto check: formatter before lint (OMC_FORMATTER=1 with OMC_AUTO_CHECK
 });
 
 describe('auto check: syntax report when no lint command is set', () => {
+  beforeAll(() => {
+    const built = join(REPO_ROOT, 'dist', 'features', 'enclosing-symbol', 'index.js');
+    if (!existsSync(built) || !readFileSync(built, 'utf-8').includes('syntaxErrorLines')) {
+      throw new Error(`the syntax report tests need a current build: run npm run build (${built} is missing or lacks syntaxErrorLines)`);
+    }
+  });
+
   it('a Python file that does not parse gets a report with its line number', () => {
     const sb = sandbox();
     const file = join(sb.proj, 'bad.py');
@@ -263,12 +332,13 @@ describe('auto check: syntax report when no lint command is set', () => {
 
   it('without ast-grep the report is left out and the hook exits 0', () => {
     // The scripts and the symbol module are copied into a directory with no node_modules: the ast-grep import fails there.
-    const root = tmp('ac-noast-');
-    cpSync(join(REPO_ROOT, 'scripts'), join(root, 'scripts'), { recursive: true });
-    cpSync(join(REPO_ROOT, 'dist', 'features', 'enclosing-symbol'), join(root, 'dist', 'features', 'enclosing-symbol'), { recursive: true });
     const sb = sandbox();
     const file = join(sb.proj, 'bad.py');
     writeFileSync(file, 'def f(:\n    pass\n');
+    expect(runHook(sb, [], edit(file, 'Write')).additionalContext).toMatch(/line 1\b/);
+    const root = tmp('ac-noast-');
+    cpSync(join(REPO_ROOT, 'scripts'), join(root, 'scripts'), { recursive: true });
+    cpSync(join(REPO_ROOT, 'dist', 'features', 'enclosing-symbol'), join(root, 'dist', 'features', 'enclosing-symbol'), { recursive: true });
     const run = runHook(sb, [], edit(file, 'Write'), { CLAUDE_PLUGIN_ROOT: root }, join(root, 'scripts', 'auto-check.mjs'));
     expect(run.status).toBe(0);
     expect(run.additionalContext).toBe('');
@@ -287,6 +357,19 @@ describe('auto check: test run on Stop', () => {
     expect(run.status).toBe(0);
     expect(run.decision).toBe('block');
     expect(run.reason).toContain('FAIL x');
+  });
+
+  it('a test command that is not installed does not block the Stop and is noted once', () => {
+    const sb = sandbox({ test: ['definitely-missing-test-tool-x'] });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file));
+    const run = runHook(sb, ['stop'], stop);
+    expect(run.status).toBe(0);
+    expect(run.decision).toBeUndefined();
+    expect(run.json?.systemMessage).toContain('definitely-missing-test-tool-x');
+    runHook(sb, [], edit(file));
+    expect(runHook(sb, ['stop'], stop).json?.systemMessage).toBeUndefined();
   });
 
   it('a Stop without an edit since the last run does not run the test command', () => {

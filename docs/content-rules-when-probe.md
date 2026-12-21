@@ -17,7 +17,7 @@ Status: not run. The probe needs a logged-in Claude Code session on a host, so t
    ```
 
 3. In the session, ask the agent to run `bash -c 'echo a; exit 1'` with the Bash tool, and then `bash -c 'echo a; exit 0'`.
-4. Read `probe.jsonl`. Each line holds the event, the tool, the result shape, the result keys, whether the text carries `Exit code N`, and the failure payload shape. The file never holds the result text.
+4. Read `probe.jsonl`. Each line holds the event, the tool, the result shape, the result keys, whether the text carries `Exit code N`, whether the failure payload (`error`) carries `Exit code N` (`error_exit_code_text`), and the failure payload shape. The file never holds the result text.
 5. Record the result in the table below.
 
 ## Checks
@@ -27,6 +27,7 @@ Status: not run. The probe needs a logged-in Claude Code session on a host, so t
 | a | for `exit 1`, does a PostToolUse line with `exit_code_text: true` arrive? | owner |
 | b | for `exit 1`, does a PostToolUseFailure line arrive instead, with no PostToolUse line? | owner |
 | c | for `exit 0`, does a PostToolUse line arrive with `exit_code_text: false`? | owner |
+| d | for `exit 1`, does a PostToolUseFailure line arrive with `error_exit_code_text: true`? | owner |
 
 ## Decision rule
 

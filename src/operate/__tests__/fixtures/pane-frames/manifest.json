@@ -60,10 +60,10 @@
     "source": "synthetic",
     "origin": "src/operate/classify.ts:API_ERROR_PATTERN",
     "alive": true,
-    "pane_unchanged_ms": 0,
-    "transcript_unchanged_ms": 0,
+    "pane_unchanged_ms": 200000,
+    "transcript_unchanged_ms": 200000,
     "last_entry": "other",
-    "note": "API error line from the provider."
+    "note": "API error line from the provider, on a quiet pane."
   },
   {
     "file": "context-full.txt",
@@ -71,10 +71,10 @@
     "source": "synthetic",
     "origin": "src/operate/classify.ts:CONTEXT_FULL_PATTERN",
     "alive": true,
-    "pane_unchanged_ms": 0,
-    "transcript_unchanged_ms": 0,
+    "pane_unchanged_ms": 200000,
+    "transcript_unchanged_ms": 200000,
     "last_entry": "other",
-    "note": "Prompt too long on screen."
+    "note": "Prompt too long on screen, on a quiet pane."
   },
   {
     "file": "pane-dead.txt",

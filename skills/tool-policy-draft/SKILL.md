@@ -21,5 +21,5 @@ Use this when the user wants a tool call refused, or asked about, by a rule of t
 ## Rules
 
 - Never run `trust` on the user's behalf.
-- A policy file can import Node built-ins only. It runs in a worker that ends after `OMC_TOOL_POLICY_TIMEOUT_MS` (default 3000 ms); an error or a timeout allows the call and logs a row.
+- A policy file can import Node built-ins only, and it is not sandboxed: it runs with full user rights (files, processes, network). Trusting it or adding a pack means running that code. It runs in a worker that ends after `OMC_TOOL_POLICY_TIMEOUT_MS` (default 3000 ms); an error or a timeout allows the call and logs a row.
 - Do not edit the switch files to enable a catalog policy unless the user asks for it.

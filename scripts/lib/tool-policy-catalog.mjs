@@ -4,8 +4,8 @@
 // instruct. Which policies run, with which parameters, and in which mode is read by tool-policy.mjs.
 //
 // Names and descriptions follow failproofai docs-old/built-in-policies.mdx (MIT). The careful-mode rules (the rm exceptions,
-// the SQL words, kubectl delete) follow claude-octopus .cursor-plugin/commands/octo-careful.md (MIT). The text is ported, no
-// code is copied. The git commands (push --force, reset --hard, clean -f) are not here: scripts/git-guardrails.mjs has them.
+// the SQL words, kubectl delete) follow the idea of claude-octopus .cursor-plugin/commands/octo-careful.md (MIT); the text here is
+// written for this repository. The git commands (push --force, reset --hard, clean -f) are not here: scripts/git-guardrails.mjs has them.
 
 import { existsSync, realpathSync } from 'fs';
 import { isAbsolute, join, relative, resolve, sep } from 'path';
@@ -16,6 +16,7 @@ import { DEV_WRAPPERS } from './shell-wrappers.mjs';
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const SHELLS = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh']);
 const INTERPRETERS = new Set(['python', 'python3', 'perl', 'ruby', 'node']);
+const FETCHERS = new Set(['curl', 'wget', 'fetch']);
 const SHELL_COMMAND_OPTION = /^-[a-zA-Z]*c[a-zA-Z]*$/;
 const SQL_CLIENTS = new Set(['psql', 'mysql', 'mariadb', 'sqlite3']);
 const SQL_DESTRUCTIVE = /\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE)\b|\bDELETE\s+FROM\b(?![\s\S]*\bWHERE\b)/i;
@@ -41,6 +42,7 @@ const hasExpansion = (parts) =>
       part.kind === 'cmdsub' ||
       part.kind === 'backtick' ||
       part.kind === 'arith' ||
+      part.kind === 'procsub' ||
       (part.kind === 'double' && hasExpansion(part.parts)),
   );
 
@@ -117,7 +119,8 @@ function shellCommandText(words) {
 }
 
 // Reads a Bash text into pipelines: its own commands, the commands of its substitutions, and the commands of its bash -c texts.
-// Returns false when the tokenizer reports an error (an unterminated quote, a nesting too deep to read).
+// Returns false when the tokenizer reports an error (an unterminated quote), or when a bash -c text in it is unreadable: one
+// nested deeper than MAX_NESTED is not read, so it counts as unreadable too.
 function readBash(text, pipelines, depth) {
   const parsed = tokenizeBash(text);
   if (parsed.errors.length > 0) return false;
@@ -127,17 +130,19 @@ function readBash(text, pipelines, depth) {
   walkBashParts(parsed.tokens, (part) => {
     if (part.tokens) collect(part.tokens, part.kind === 'backtick' ? part.text.replace(/\\([`\\$])/g, '$1') : text, heredoc, found);
   });
+  let readable = true;
   for (const pipeline of found) {
     pipelines.push(pipeline);
-    if (depth >= MAX_NESTED) continue;
     for (const command of pipeline) {
       const inner = shellCommandText(command.words);
-      if (inner !== null && !readBash(inner, pipelines, depth + 1)) {
+      if (inner === null) continue;
+      if (depth >= MAX_NESTED || !readBash(inner, pipelines, depth + 1)) {
         pipelines.push([{ words: [{ value: null, dynamic: true }], heredoc: '' }]);
+        readable = false;
       }
     }
   }
-  return true;
+  return readable;
 }
 
 // The pipelines of a Bash text (see readBash). unreadable is true when the tokenizer cannot read the text.
@@ -145,6 +150,20 @@ export function bashPipelines(text) {
   const pipelines = [];
   const readable = readBash(text, pipelines, 0);
   return { pipelines, unreadable: !readable };
+}
+
+// The text a hit log keeps of a Bash call: the names of its commands, never their arguments, so a token in an argument is not written
+// down. An unreadable text is kept as its byte count only.
+export function bashLogText(bash, text) {
+  if (bash.unreadable) return `<unreadable command, ${Buffer.byteLength(text, 'utf8')} bytes>`;
+  const names = [];
+  for (const pipeline of bash.pipelines) {
+    for (const command of pipeline) {
+      const { name } = commandOf(command.words);
+      if (name) names.push(name);
+    }
+  }
+  return names.join(' ').slice(0, 300);
 }
 
 // Each simple command of a Bash text as commandOf reads it, with the heredoc text of its text.
@@ -167,8 +186,11 @@ const deny = (reason) => ({ decision: 'deny', reason });
 const isRecursiveFlag = (arg) => arg === '--recursive' || (typeof arg === 'string' && /^-[^-]/.test(arg) && /[rR]/.test(arg));
 const isRmTarget = (arg) => arg !== '--' && (arg === null || !arg.startsWith('-'));
 
+// The last part of a path, with a Windows separator as well as a slash.
+const baseName = (path) => path.split(/[\\/]/).pop();
+
 const isEnvFile = (path) => {
-  const base = path.split('/').pop();
+  const base = baseName(path);
   return (base === '.env' || base.startsWith('.env.')) && !base.endsWith('.example');
 };
 
@@ -232,16 +254,19 @@ export const POLICIES = [
     'block-curl-pipe-sh',
     'remote',
     BASH,
-    'Refuses input piped into a shell or an interpreter, such as curl ... | sh.',
+    'Refuses input piped into a shell or an interpreter, such as curl ... | sh, and a download run through $(...) or <(...) in a shell.',
     ({ bash }) => {
+      const reason = 'input piped into a shell or an interpreter runs code nobody read; save it to a file and read it first';
+      const isRunner = (command) => SHELLS.has(commandOf(command.words).name) || INTERPRETERS.has(commandOf(command.words).name);
       for (const pipeline of bash?.pipelines ?? []) {
-        const fed = pipeline.slice(1).some((command) => {
-          const { name } = commandOf(command.words);
-          return SHELLS.has(name) || INTERPRETERS.has(name);
-        });
-        if (fed) return deny('input piped into a shell or an interpreter runs code nobody read; save it to a file and read it first');
+        if (pipeline.slice(1).some(isRunner)) return deny(reason);
       }
-      return ALLOW;
+      // A shell or an interpreter that takes a substituted or unreadable word (bash -c "$(curl ...)", bash <(curl ...)) in a text that fetches.
+      const fetches = [...eachCommand(bash)].some((command) => FETCHERS.has(command.name));
+      const runsSubstitution = (bash?.pipelines ?? []).some((pipeline) =>
+        pipeline.some((command) => isRunner(command) && command.words.some((word) => word.dynamic === true || word.value === null)),
+      );
+      return fetches && runsSubstitution ? deny(reason) : ALLOW;
     },
   ),
   policy(
@@ -294,12 +319,12 @@ export const POLICIES = [
       if (toolName === 'Bash') {
         for (const c of eachCommand(bash)) {
           const arg = c.args.find((value) => typeof value === 'string' && isEnvFile(value));
-          if (arg !== undefined) return deny(`the secrets file ${arg.split('/').pop()} is refused`);
+          if (arg !== undefined) return deny(`the secrets file ${baseName(arg)} is refused`);
         }
         return ALLOW;
       }
       const path = [toolInput.file_path, toolInput.path].find((value) => typeof value === 'string');
-      return path !== undefined && isEnvFile(path) ? deny(`the secrets file ${path.split('/').pop()} is refused`) : ALLOW;
+      return path !== undefined && isEnvFile(path) ? deny(`the secrets file ${baseName(path)} is refused`) : ALLOW;
     },
   ),
   policy('block-outside-project', 'workspace', WRITE, 'Refuses writes that reach outside the project root.', ({ toolInput, cwd }) => {

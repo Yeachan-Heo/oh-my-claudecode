@@ -44,15 +44,24 @@ export function deferredLine(sources) {
 
 /**
  * Combines the answers of the sources. `results` is ordered by PRIMARY_ORDER; each item is `{ source, status, output }`
- * where `output` is the parsed JSON of the hook or null. One block is passed through as it is. Several blocks give the
- * block of the highest-priority source with the deferred line. System messages of all sources are joined.
+ * where `output` is the parsed JSON of the hook or null. A source that stops the agent (`continue: false`, with or without
+ * a stopReason, such as a workflow that failed its integrity check) wins over the blocks and is passed through as it is,
+ * so the agent does not go on; the first such source in PRIMARY_ORDER is the one. One block is passed through with the
+ * joined system messages of all sources. Several blocks give the block of the highest-priority source with the deferred
+ * line. System messages of all sources are joined.
  */
 export function combineStopOutputs(results) {
+  const stop = results.find((result) => result.output?.continue === false);
+  if (stop) return stop.output;
   const blocks = results.filter((result) => result.output?.decision === 'block');
   const systemMessages = results
     .map((result) => result.output?.systemMessage)
     .filter((message) => typeof message === 'string' && message.length > 0);
-  if (blocks.length === 1) return blocks[0].output;
+  if (blocks.length === 1) {
+    return systemMessages.length > 0
+      ? { ...blocks[0].output, systemMessage: systemMessages.join('\n') }
+      : blocks[0].output;
+  }
   if (blocks.length === 0) {
     return systemMessages.length > 0
       ? { continue: true, systemMessage: systemMessages.join('\n') }

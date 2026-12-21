@@ -8,7 +8,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildAllTools } from '../../mcp/tool-registry.js';
-import { codegraphTool, runCodegraphCli } from '../codegraph-tools.js';
+import { codegraphTool, killActiveCodegraphChildren, runCodegraphCli } from '../codegraph-tools.js';
 
 let projectRoot = '';
 
@@ -36,6 +36,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  killActiveCodegraphChildren();
   if (savedBin === undefined) delete process.env.OMC_CODEGRAPH_BIN;
   else process.env.OMC_CODEGRAPH_BIN = savedBin;
   process.env.PATH = savedPath;
@@ -68,8 +69,65 @@ if (${options.sleepMs ?? 0} > 0) setTimeout(finish, ${options.sleepMs ?? 0}); el
   return argvFile;
 }
 
+/**
+ * A launcher CLI: it spawns a SIGTERM-ignoring descendant and then waits, like a wrapper that does not replace itself
+ * with the CLI. Killing only the launcher leaves the descendant behind.
+ */
+function launcherCli(label: string): { file: string; launcherPidFile: string; descendantPidFile: string } {
+  const file = join(dir, `launcher-${label}`);
+  const launcherPidFile = join(dir, `launcher-${label}.launcher.pid`);
+  const descendantPidFile = join(dir, `launcher-${label}.descendant.pid`);
+  writeFileSync(
+    file,
+    `#!/usr/bin/env node
+const { spawn } = require('child_process');
+const fs = require('fs');
+const descendant = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+fs.writeFileSync(${JSON.stringify(launcherPidFile)}, String(process.pid));
+fs.writeFileSync(${JSON.stringify(descendantPidFile)}, String(descendant.pid));
+process.on('SIGTERM', () => {});
+setInterval(() => {}, 1000);
+`,
+  );
+  chmodSync(file, 0o755);
+  return { file, launcherPidFile, descendantPidFile };
+}
+
+/** A launcher that exits at once, leaving the CLI it spawned to run on its own. */
+function earlyExitLauncherCli(label: string): { file: string; descendantPidFile: string } {
+  const file = join(dir, `early-launcher-${label}`);
+  const descendantPidFile = join(dir, `early-launcher-${label}.descendant.pid`);
+  writeFileSync(
+    file,
+    `#!/usr/bin/env node
+const { spawn } = require('child_process');
+const fs = require('fs');
+const descendant = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+fs.writeFileSync(${JSON.stringify(descendantPidFile)}, String(descendant.pid));
+process.exit(0);
+`,
+  );
+  chmodSync(file, 0o755);
+  return { file, descendantPidFile };
+}
+
 function calledWith(argvFile: string): string[] | undefined {
   return existsSync(argvFile) ? (JSON.parse(readFileSync(argvFile, 'utf8')) as string[]) : undefined;
+}
+
+/** True while the process exists and is not a zombie (signal 0 still succeeds for a zombie on Linux). */
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat[stat.lastIndexOf(')') + 2] !== 'Z';
+  } catch {
+    return true;
+  }
 }
 
 describe('codegraph tool registration', () => {
@@ -227,6 +285,35 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     expect(result.content[0].text).toContain('codegraph sync');
   });
 
+  it('normalizes filePath, file, null and fallback changedOnDisk entries in stale-index warnings', async () => {
+    const ref = { name: 'a', kind: 'function', filePath: 'a.ts', startLine: 12 };
+    const changedOnDisk = [
+      { filePath: 'path-entry.ts' },
+      { file: 'file-entry.ts' },
+      null,
+      { unexpected: 'shape' },
+      'plain.ts',
+    ];
+    const payloads: Array<[Record<string, unknown>, Record<string, unknown>]> = [
+      [{ op: 'callers', target: 'helper' }, { symbol: 'helper', callers: [ref], changedOnDisk }],
+      [{ op: 'callees', target: 'helper' }, { symbol: 'helper', callees: [ref], changedOnDisk }],
+      [
+        { op: 'impact', target: 'helper' },
+        { symbol: 'helper', depth: 1, nodeCount: 1, edgeCount: 1, affected: [ref], changedOnDisk },
+      ],
+    ];
+    for (const [input, payload] of payloads) {
+      fakeCli({ stdout: JSON.stringify(payload) });
+      const result = await run(input);
+      const text = result.content[0].text;
+      expect(result.isError).toBeUndefined();
+      expect(text).toContain('These files changed after the last index');
+      for (const expected of ['path-entry.ts', 'file-entry.ts', 'null', '{"unexpected":"shape"}', 'plain.ts']) {
+        expect(text).toContain(expected);
+      }
+    }
+  });
+
   it('suggests a larger limit only while the limit is below 100', async () => {
     const callers = Array.from({ length: 20 }, (_, i) => ({ name: `c${i}`, kind: 'function', filePath: 'a.ts', startLine: i + 1 }));
     const stdout = JSON.stringify({ symbol: 'helper', total: 150, truncated: true, callers });
@@ -245,6 +332,41 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('database is locked');
     expect(result.content[0].text).not.toContain('codegraph init');
+  });
+
+  it('reports an empty answer as no output', async () => {
+    fakeCli({ stdout: '' });
+    const result = await run({ op: 'callers', target: 'foo' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('returned no output');
+  });
+
+  it('reports a search answer that is not a list of symbols', async () => {
+    fakeCli({ stdout: JSON.stringify({ node: { name: 'foo' } }) });
+    const result = await run({ op: 'search', target: 'foo' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('search returned no list of symbols');
+  });
+
+  it('reports a callers answer that has no callers list', async () => {
+    fakeCli({ stdout: JSON.stringify({ symbol: 'foo' }) });
+    const result = await run({ op: 'callers', target: 'foo' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('has no list "callers"');
+  });
+
+  it('reports a null answer as no object', async () => {
+    fakeCli({ stdout: 'null' });
+    const result = await run({ op: 'callees', target: 'foo' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('returned no object');
+  });
+
+  it('reports a scalar answer as no object', async () => {
+    fakeCli({ stdout: '42' });
+    const result = await run({ op: 'status' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('returned no object');
   });
 
   it('passes the requested limit to callers and callees', async () => {
@@ -289,6 +411,44 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     expect(result.content[0].text).toContain('truncated');
   });
 
+  it('renders successful empty impact responses and keeps stale-index warnings', async () => {
+    const cases: Array<{ affected?: unknown[]; stale?: boolean }> = [
+      { affected: [], stale: true },
+      {},
+    ];
+    for (const { affected, stale } of cases) {
+      fakeCli({
+        stdout: JSON.stringify({
+          symbol: 'foo',
+          depth: 2,
+          nodeCount: 0,
+          edgeCount: 0,
+          ...(affected === undefined ? {} : { affected }),
+          ...(stale ? { changedOnDisk: [{ filePath: 'a.ts' }] } : {}),
+        }),
+      });
+      const result = await run({ op: 'impact', target: 'foo' });
+      const text = result.content[0].text;
+      expect(result.isError).toBeUndefined();
+      expect(text).toContain('Impact of changing "foo" (depth 2): 0 node(s), 0 edge(s) affected.');
+      expect(text).toContain('--- UNTRUSTED CLI RESPONSE (codegraph:impact) ---');
+      expect(text).not.toContain('Affected:');
+      if (stale) {
+        expect(text).toContain('These files changed after the last index');
+        expect(text).toContain('a.ts');
+      }
+    }
+  });
+
+  it('renders blank explore output as the no-results answer inside the untrusted frame', async () => {
+    fakeCli({ stdout: '  \n  ' });
+    const result = await run({ op: 'explore', target: 'how does auth work' });
+    const text = result.content[0].text;
+    expect(result.isError).toBeUndefined();
+    expect(text).toContain('No exploration results for "how does auth work".');
+    expect(text).toContain('--- UNTRUSTED CLI RESPONSE (codegraph:explore) ---');
+  });
+
   it('renders the not-initialized status', async () => {
     fakeCli({ stdout: JSON.stringify({ initialized: false, projectPath: '/p' }) });
     const result = await run({ op: 'status' });
@@ -312,6 +472,61 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     expect(result.content[0].text).toContain('files: 3, nodes: 4, edges: 5');
   });
 
+  it('renders index languages and omits empty or absent lists', async () => {
+    fakeCli({
+      stdout: JSON.stringify({
+        initialized: true,
+        projectPath: '/p',
+        fileCount: 1,
+        nodeCount: 1,
+        edgeCount: 1,
+        languages: ['typescript', 'python'],
+      }),
+    });
+    expect((await run({ op: 'status' })).content[0].text).toContain('languages: typescript, python');
+    for (const languages of [[], undefined]) {
+      fakeCli({
+        stdout: JSON.stringify({
+          initialized: true,
+          projectPath: '/p',
+          fileCount: 1,
+          nodeCount: 1,
+          edgeCount: 1,
+          ...(languages === undefined ? {} : { languages }),
+        }),
+      });
+      expect((await run({ op: 'status' })).content[0].text).not.toContain('languages:');
+    }
+  });
+
+  it('shows pending sync counts only while the index is behind', async () => {
+    fakeCli({
+      stdout: JSON.stringify({
+        initialized: true,
+        projectPath: '/p',
+        fileCount: 3,
+        nodeCount: 4,
+        edgeCount: 5,
+        pendingChanges: { added: 1, modified: 2, removed: 3 },
+      }),
+    });
+    const behind = await run({ op: 'status' });
+    expect(behind.content[0].text).toContain('pending sync: +1 ~2 -3');
+
+    fakeCli({
+      stdout: JSON.stringify({
+        initialized: true,
+        projectPath: '/p',
+        fileCount: 3,
+        nodeCount: 4,
+        edgeCount: 5,
+        pendingChanges: { added: 0, modified: 0, removed: 0 },
+      }),
+    });
+    const current = await run({ op: 'status' });
+    expect(current.content[0].text).not.toContain('pending sync');
+  });
+
   it('caps the answer, frame included, to 24 KB', async () => {
     fakeCli({ stdout: 'x'.repeat(100 * 1024) });
     const result = await run({ op: 'explore', target: 'large' });
@@ -326,10 +541,155 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     expect(result.content[0].text).toContain('npm i -g @colbymchenry/codegraph');
   });
 
+  it('kills the descendants of a launcher at the deadline, not only the launcher', async () => {
+    if (!POSIX) return;
+    const { file, descendantPidFile } = launcherCli('deadline');
+    await expect(runCodegraphCli(file, [], dir, 300)).rejects.toThrow(/timed out/);
+    const pid = Number(readFileSync(descendantPidFile, 'utf8'));
+    await vi.waitFor(() => expect(processAlive(pid)).toBe(false), { timeout: 3000 });
+  });
+
+  it('kills the descendants of a launcher on MCP shutdown', async () => {
+    if (!POSIX) return;
+    const { file, descendantPidFile } = launcherCli('shutdown');
+    const running = runCodegraphCli(file, [], dir);
+    await vi.waitFor(() => expect(existsSync(descendantPidFile)).toBe(true));
+    killActiveCodegraphChildren();
+    await running;
+    const pid = Number(readFileSync(descendantPidFile, 'utf8'));
+    await vi.waitFor(() => expect(processAlive(pid)).toBe(false), { timeout: 3000 });
+  });
+
+  it('kills the descendants of a launcher that exits before them', async () => {
+    if (!POSIX) return;
+    const { file, descendantPidFile } = earlyExitLauncherCli('early');
+    const result = await runCodegraphCli(file, [], dir);
+    expect(result.code).toBe(0);
+    const pid = Number(readFileSync(descendantPidFile, 'utf8'));
+    await vi.waitFor(() => expect(processAlive(pid)).toBe(false), { timeout: 3000 });
+  });
+
+  it('kills a running query through the Windows taskkill branch and its startup-error fallback', async () => {
+    const pidFile = join(dir, 'win-branch.pid');
+    const file = join(dir, 'win-branch-cli');
+    writeFileSync(
+      file,
+      `#!/usr/bin/env node\nrequire('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nprocess.on('SIGTERM', () => {});\nsetInterval(() => {}, 1000);\n`,
+    );
+    chmodSync(file, 0o755);
+    const running = runCodegraphCli(file, [], dir);
+    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true));
+    // On Windows taskkill ends the tree; elsewhere taskkill is missing and the startup-error fallback kills the child.
+    killActiveCodegraphChildren('win32');
+    await running;
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    await vi.waitFor(() => expect(processAlive(pid)).toBe(false), { timeout: 3000 });
+  });
+
+  it('kills a running query on MCP shutdown, so no CLI is orphaned', async () => {
+    if (!POSIX) return;
+    const pidFile = join(dir, 'active-cli.pid');
+    const file = join(dir, 'active-cli');
+    writeFileSync(
+      file,
+      `#!/usr/bin/env node\nrequire('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nprocess.on('SIGTERM', () => {});\nsetInterval(() => {}, 1000);\n`,
+    );
+    chmodSync(file, 0o755);
+    // The default 60 s deadline must not end this run: the shutdown kill does.
+    const running = runCodegraphCli(file, [], dir);
+    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true));
+    killActiveCodegraphChildren();
+    const result = await running;
+    expect(result.stderr).toContain('terminated by signal SIGKILL');
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    await vi.waitFor(() => expect(processAlive(pid)).toBe(false), { timeout: 3000 });
+  });
+
+  it('rejects a CLI that writes more than 8 MiB to stdout, so the answer is never held whole', async () => {
+    const file = join(dir, 'huge-stdout-cli');
+    writeFileSync(file, '#!/usr/bin/env node\nprocess.stdout.write("x".repeat(9 * 1024 * 1024));\n');
+    chmodSync(file, 0o755);
+    await expect(runCodegraphCli(file, [], dir)).rejects.toThrow(/output is too large/);
+  });
+
+  it('rejects a CLI that writes more than 8 MiB to stderr', async () => {
+    const file = join(dir, 'huge-stderr-cli');
+    writeFileSync(file, '#!/usr/bin/env node\nprocess.stderr.write("x".repeat(9 * 1024 * 1024));\n');
+    chmodSync(file, 0o755);
+    await expect(runCodegraphCli(file, [], dir)).rejects.toThrow(/output is too large/);
+  });
+
+  it('kills a CLI that passes the 8 MiB process output limit, with no child left behind', async () => {
+    if (!POSIX) return;
+    const pidFile = join(dir, 'huge-cli.pid');
+    const file = join(dir, 'huge-cli');
+    writeFileSync(
+      file,
+      `#!/usr/bin/env node\nrequire('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nsetInterval(() => process.stdout.write('x'.repeat(64 * 1024)), 1);\n`,
+    );
+    chmodSync(file, 0o755);
+    await expect(runCodegraphCli(file, [], dir)).rejects.toThrow(/output is too large/);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    await vi.waitFor(() => expect(processAlive(pid)).toBe(false), { timeout: 3000 });
+  });
+
+  it('reports an oversized CLI answer as a bounded error, not as output', async () => {
+    const file = join(dir, 'huge-answer-cli');
+    writeFileSync(file, '#!/usr/bin/env node\nprocess.stdout.write("x".repeat(9 * 1024 * 1024));\n');
+    chmodSync(file, 0o755);
+    process.env.OMC_CODEGRAPH_BIN = file;
+    const result = await run({ op: 'status' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('output is too large');
+    expect(Buffer.byteLength(result.content[0].text)).toBeLessThan(1024);
+  });
+
   it('stops a CLI that runs past the time limit', async () => {
     const file = join(dir, 'slow-cli');
     writeFileSync(file, '#!/usr/bin/env node\nsetTimeout(() => {}, 10000);\n');
     chmodSync(file, 0o755);
     await expect(runCodegraphCli(file, [], dir, 200)).rejects.toThrow(/timed out/);
+  });
+
+  it('still settles the deadline when the CLI ignores SIGTERM, and kills it', async () => {
+    if (!POSIX) return;
+    const pidFile = join(dir, 'stubborn-cli.pid');
+    const file = join(dir, 'stubborn-cli');
+    writeFileSync(
+      file,
+      `#!/usr/bin/env node\nrequire('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nprocess.on('SIGTERM', () => {});\nsetInterval(() => {}, 1000);\n`,
+    );
+    chmodSync(file, 0o755);
+    const started = Date.now();
+    await expect(runCodegraphCli(file, [], dir, 300)).rejects.toThrow(/timed out/);
+    expect(Date.now() - started).toBeLessThan(5000);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    await vi.waitFor(() => expect(processAlive(pid)).toBe(false), { timeout: 3000 });
+  });
+
+  it('resolves a signal termination as a diagnostic run, not as a raw error', async () => {
+    if (!POSIX) return;
+    const file = join(dir, 'signal-cli');
+    writeFileSync(file, '#!/usr/bin/env node\nprocess.stderr.write("boom");\nprocess.kill(process.pid, "SIGKILL");\n');
+    chmodSync(file, 0o755);
+    const runResult = await runCodegraphCli(file, [], dir);
+    expect(runResult.code).not.toBe(0);
+    expect(runResult.stderr).toContain('terminated by signal SIGKILL');
+  });
+
+  it('frames and caps the diagnostics of a CLI killed by a signal, so a crash cannot escape the trust boundary', async () => {
+    if (!POSIX) return;
+    const file = join(dir, 'crashing-cli');
+    writeFileSync(
+      file,
+      '#!/usr/bin/env node\nprocess.stderr.write("boom" + "x".repeat(200 * 1024));\nprocess.kill(process.pid, "SIGKILL");\n',
+    );
+    chmodSync(file, 0o755);
+    process.env.OMC_CODEGRAPH_BIN = file;
+    const result = await run({ op: 'status' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('terminated by signal SIGKILL');
+    expect(result.content[0].text).toContain('--- UNTRUSTED CLI RESPONSE (codegraph:status) ---');
+    expect(Buffer.byteLength(result.content[0].text)).toBeLessThanOrEqual(24 * 1024);
   });
 });

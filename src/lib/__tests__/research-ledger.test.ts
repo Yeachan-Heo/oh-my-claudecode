@@ -102,6 +102,32 @@ describe('validateResearchPlanItem', () => {
     const result = validateResearchPlanItem(item({ confidence: 'certain' as ResearchPlanItem['confidence'] }));
     expect(result.errors).toContain('confidence must be one of: low, medium, high');
   });
+
+  it.each(['claim', 'confidence', 'unknowns', 'evidenceNeeded', 'sourceConflictPolicy', 'dropCondition', 'verifierChecks'])(
+    'rejects an item without %s',
+    (field) => {
+      const incomplete = { ...item() } as Record<string, unknown>;
+      delete incomplete[field];
+      const result = validateResearchPlanItem(incomplete as Partial<ResearchPlanItem>);
+      expect(result.valid).toBe(false);
+      expect(result.errors.some((error) => error.includes(field))).toBe(true);
+    },
+  );
+
+  it.each([
+    ['missing claim', (plan: Record<string, unknown>) => delete plan.claim, 'claim must be a non-empty string'],
+    ['blank claim', (plan: Record<string, unknown>) => { plan.claim = '   '; }, 'claim must be a non-empty string'],
+    ['blank unknowns element', (plan: Record<string, unknown>) => { plan.unknowns = ['ok', ' ']; }, 'unknowns[1] must be a non-empty string'],
+    ['blank evidenceNeeded element', (plan: Record<string, unknown>) => { plan.evidenceNeeded = ['']; }, 'evidenceNeeded[0] must be a non-empty string'],
+    ['blank counterexampleQueries element', (plan: Record<string, unknown>) => { plan.counterexampleQueries = [' ']; }, 'counterexampleQueries[0] must be a non-empty string'],
+    ['blank verifierChecks element', (plan: Record<string, unknown>) => { plan.verifierChecks = ['']; }, 'verifierChecks[0] must be a non-empty string'],
+  ])('rejects an item with %s', (_, mutate, message) => {
+    const incomplete = { ...item() } as Record<string, unknown>;
+    mutate(incomplete);
+    const result = validateResearchPlanItem(incomplete as Partial<ResearchPlanItem>);
+    expect(result.valid).toBe(false);
+    expect(result.errors).toContain(message);
+  });
 });
 
 describe('validateResearchEvidenceEntry', () => {
@@ -116,5 +142,21 @@ describe('validateResearchEvidenceEntry', () => {
       'source must be a non-empty string',
       'verdict must be one of: support, contradict, uncertain',
     ]);
+  });
+
+  it('rejects an entry without confidence', () => {
+    const result = validateResearchEvidenceEntry({ source: 'a', verdict: 'support' });
+    expect(result.valid).toBe(false);
+    expect(result.errors).toContain('confidence must be one of: low, medium, high');
+  });
+
+  it.each<[string, Record<string, unknown>, string]>([
+    ['unknown confidence', { source: 'a', confidence: 'certain', verdict: 'support' }, 'confidence must be one of: low, medium, high'],
+    ['missing source', { confidence: 'high', verdict: 'support' }, 'source must be a non-empty string'],
+    ['missing verdict', { source: 'a', confidence: 'high' }, 'verdict must be one of: support, contradict, uncertain'],
+  ])('rejects an entry with %s', (_, entry, message) => {
+    const result = validateResearchEvidenceEntry(entry as Partial<ResearchEvidenceEntry>);
+    expect(result.valid).toBe(false);
+    expect(result.errors).toContain(message);
   });
 });

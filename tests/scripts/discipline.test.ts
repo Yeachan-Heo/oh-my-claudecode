@@ -6,12 +6,12 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { evaluateEndGates } from '../../scripts/lib/end-gates.mjs';
-import { DISCIPLINE_DIRECTIVE, disciplineOn, isVerifyCommand } from '../../scripts/lib/discipline.mjs';
+import { DISCIPLINE_DIRECTIVE, disciplineOn, isVerifyCommand, recordDisciplineEvent } from '../../scripts/lib/discipline.mjs';
 
 const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const RUN_CJS = join('scripts', 'run.cjs');
@@ -130,8 +130,54 @@ describe('isVerifyCommand', () => {
     'ls -la',
     'echo tsc',
     '',
+    'eslint --version',
+    'npx tsc --version',
+    'eslint --help',
+    'jest --listTests',
+    'pytest --collect-only',
+    'npx vitest --watch',
   ])('does not count %j', (command) => {
     expect(isVerifyCommand(command)).toBe(false);
+  });
+});
+
+describe('edits that count', () => {
+  it('does not count an edit of a Markdown file or of .omc state, and counts an edit of source', () => {
+    const path = join(dir, 'discipline.json');
+    recordDisciplineEvent(path, { toolName: 'Edit', filePath: join(ws, 'docs', 'plan.md') });
+    recordDisciplineEvent(path, { toolName: 'Write', filePath: join(ws, '.omc', 'plans', 'x.json') });
+    expect(existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {}).not.toHaveProperty('lastEditSeq');
+    recordDisciplineEvent(path, { toolName: 'Edit', filePath: join(ws, 'src', 'a.ts') });
+    expect(JSON.parse(readFileSync(path, 'utf8')).lastEditSeq).toBe(1);
+  });
+});
+
+describe('the discipline gate in the end gates', () => {
+  it('blocks a completion claim, a re-entrant Stop and a message that asks a question, until MAX_BLOCKS_PER_EDIT blocks', () => {
+    const omcRoot = join(dir, 'omc');
+    const path = join(omcRoot, 'state', 'sessions', SID, 'discipline.json');
+    mkdirSync(join(omcRoot, 'state', 'sessions', SID), { recursive: true });
+    recordDisciplineEvent(path, { toolName: 'Edit', filePath: join(ws, 'src', 'a.ts') });
+    const saved = process.env.OMC_DISCIPLINE;
+    process.env.OMC_DISCIPLINE = '1';
+    try {
+      const gate = (overrides: Record<string, unknown>) => evaluateEndGates({
+        directory: ws,
+        omcRoot,
+        sessionId: SID,
+        data: { last_assistant_message: 'Done.' },
+        reentry: false,
+        ultragoalActive: false,
+        ...overrides,
+      });
+      expect(gate({})).toMatchObject({ decision: 'block' });
+      expect(gate({ reentry: true })).toMatchObject({ decision: 'block' });
+      expect(gate({ data: { last_assistant_message: 'Done with the change, shall I run the tests?' } })).toMatchObject({ decision: 'block' });
+      expect(gate({})).toBeNull();
+    } finally {
+      if (saved === undefined) delete process.env.OMC_DISCIPLINE;
+      else process.env.OMC_DISCIPLINE = saved;
+    }
   });
 });
 
@@ -158,6 +204,18 @@ describe('Stop gate after PostToolUse counters', () => {
     POST_BASH('npx vitest run', ON);
     expect(stop('Fixed the bug.')).toBeNull();
     expect(stop('Here is the analysis')).toBeNull();
+
+    POST_EDIT(ON);
+    expect(stop('Fixed the bug.')).toMatchObject({ decision: 'block' });
+  });
+
+  it('releases the stop after three blocks for one edit, and a new edit blocks again', () => {
+    process.env.OMC_DISCIPLINE = '1';
+    POST_EDIT(ON);
+    expect(stop('Fixed the bug.')).toMatchObject({ decision: 'block' });
+    expect(stop('Fixed the bug.')).toMatchObject({ decision: 'block' });
+    expect(stop('Fixed the bug.')).toMatchObject({ decision: 'block' });
+    expect(stop('Fixed the bug.')).toBeNull();
 
     POST_EDIT(ON);
     expect(stop('Fixed the bug.')).toMatchObject({ decision: 'block' });
