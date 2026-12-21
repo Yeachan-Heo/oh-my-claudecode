@@ -525,7 +525,6 @@ function lexShell(text) {
       tooDeep = openAt;
       return limit;
     }
-    if (record) open(SUB, openAt);
     const cache = record ? rawCloseCache() : null;
     const cached = cache ? cache[openAt] : 0;
     let end;
@@ -538,6 +537,11 @@ function lexShell(text) {
     }
     if (end < limit && text[end] === ')') {
       if (record) {
+        if (stack.length >= LEX_MAX_DEPTH) {
+          tooDeep = openAt;
+          return limit;
+        }
+        open(SUB, openAt);
         recordNestedSubs(openAt + 1, end);
         shut(end);
       }
@@ -757,6 +761,10 @@ function lexShell(text) {
     let regexOperand = false;
     while (k < limit) {
       const ch = text[k];
+      if (ch === '#' && !regexOperand && isLogicalWordBoundary(at, k)) {
+        while (k < limit && text[k] !== '\n' && text[k] !== '\r') k++;
+        continue;
+      }
       if (ch === '\\') { k += 2; continue; }
       if (ch === "'") {
         k++;
@@ -1069,6 +1077,37 @@ function lexShell(text) {
     let q = p;
     let name = '';
     let quote = 0;
+    const decodeAnsiC = (start) => {
+      let r = start + 1;
+      if (r >= limit) return { value: '', end: limit };
+      const esc = text[r];
+      const simple = { a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '\\': '\\', "'": "'", '"': '"', '?': '?' };
+      if (Object.prototype.hasOwnProperty.call(simple, esc)) return { value: simple[esc], end: r + 1 };
+      if (esc >= '0' && esc <= '7') {
+        let m = r;
+        while (m < limit && m < r + 3 && text[m] >= '0' && text[m] <= '7') m++;
+        const code = parseInt(text.slice(r, m), 8) & 0xff;
+        return { value: code === 0 ? '' : String.fromCharCode(code), end: m };
+      }
+      if (esc === 'x') {
+        let m = r + 1;
+        while (m < limit && m < r + 3 && /[0-9A-Fa-f]/.test(text[m])) m++;
+        if (m > r + 1) return { value: String.fromCharCode(parseInt(text.slice(r + 1, m), 16)), end: m };
+        return { value: 'x', end: r + 1 };
+      }
+      if (esc === 'u' || esc === 'U') {
+        const max = esc === 'u' ? 4 : 8;
+        let m = r + 1;
+        while (m < limit && m < r + 1 + max && /[0-9A-Fa-f]/.test(text[m])) m++;
+        if (m > r + 1) {
+          const cp = parseInt(text.slice(r + 1, m), 16);
+          if (cp > 0 && cp <= 0x10ffff) return { value: String.fromCodePoint(cp), end: m };
+        }
+        return { value: esc, end: r + 1 };
+      }
+      if (esc === 'c' && r + 1 < limit) return { value: String.fromCharCode(text.charCodeAt(r + 1) & 31), end: r + 2 };
+      return { value: esc, end: r + 1 };
+    };
     while (q < limit) {
       const ch = text[q];
       if (quote === 1) {
@@ -1087,7 +1126,11 @@ function lexShell(text) {
         if (ch === "'") { quote = 0; q++; } else if (ch === '\\' && q + 1 < limit) {
           if (text[q + 1] === '\n' || text[q + 1] === '\r') {
             q += text[q + 1] === '\r' && text[q + 2] === '\n' ? 3 : 2;
-          } else { name += text[q + 1]; q += 2; }
+          } else {
+            const decoded = decodeAnsiC(q);
+            name += decoded.value;
+            q = decoded.end;
+          }
         } else { name += ch; q++; }
         continue;
       }

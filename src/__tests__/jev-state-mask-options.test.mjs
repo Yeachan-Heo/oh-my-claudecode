@@ -1268,6 +1268,25 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asText(text)).not.toContain(SECRET);
   });
 
+  it('skips shell comments before accepting conditional closers', () => {
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $([[ a == a # ]] ; case x in${newline}]]; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $([[ a == a # ]] ; case x in${newline}]]; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('decodes ANSI-C escapes before validating a coprocess name', () => {
+    const slash = String.fromCharCode(92);
+    expect(asText(`command $(coproc $'${slash}116AME' case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`)).not.toContain(SECRET);
+  });
+
+  it('keeps quoted heredoc data out of substitution scope recording', () => {
+    const newline = String.fromCharCode(10);
+    const input = `curl $(cat >/dev/null <<'EOF'${newline}$(case x in)${newline}EOF${newline}printf https://example.com/${newline}) -U user:${SECRET}`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
   it.each([
     [`Authorization: Bearer ${SECRET}`, 'Authorization: Bearer ***'],
     [`authorization:bearer ${SECRET}`, 'authorization:bearer ***'],
