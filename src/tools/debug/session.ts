@@ -64,6 +64,7 @@ export class DebugSession {
   private outputStart = 0;
   private outputHeadOffset = 0;
   private outputBytes = 0;
+  private readonly stoppedThreads = new Map<number, string | undefined>();
   private disposing: Promise<void> | null = null;
 
   private constructor(adapter: string, cwd: string, client: DapClient) {
@@ -81,12 +82,19 @@ export class DebugSession {
       onClose: () => session?.handleClientClosed(),
     });
     session = new DebugSession(spec.name, spec.cwd, client);
+    // The child can fail on nextTick, before this await resumes, so the onClose observer may have seen no session yet.
+    if (client.isClosed) session.handleClientClosed();
     return session;
   }
 
   /** The client closed for good: no later stop or output can arrive, so do not keep reporting a live program. */
   private handleClientClosed(): void {
     this.state = 'terminated';
+    this.clearStops();
+  }
+
+  private clearStops(): void {
+    this.stoppedThreads.clear();
     this.stoppedThreadId = undefined;
     this.stopReason = undefined;
   }
@@ -103,26 +111,42 @@ export class DebugSession {
   handleEvent(event: DapEvent): void {
     const body = (event.body ?? {}) as Record<string, unknown>;
     switch (event.event) {
-      case 'stopped':
+      case 'stopped': {
+        const reason = typeof body.reason === 'string' ? body.reason : 'unknown';
+        const threadId = typeof body.threadId === 'number' ? body.threadId : undefined;
+        if (threadId === undefined) this.stoppedThreads.clear();
+        else this.stoppedThreads.set(threadId, reason);
         this.state = 'stopped';
-        if (typeof body.threadId === 'number') this.stoppedThreadId = body.threadId;
-        this.stopReason = typeof body.reason === 'string' ? body.reason : 'unknown';
+        this.stoppedThreadId = threadId;
+        this.stopReason = reason;
         this.frames = [];
         return;
+      }
       case 'continued': {
         // DAP says an omitted allThreadsContinued means true; only an explicit false is per-thread.
         const allThreads = body.allThreadsContinued !== false;
         const threadId = typeof body.threadId === 'number' ? body.threadId : undefined;
-        // A continued event for one thread leaves a stop on another thread in place.
-        if (allThreads || threadId === undefined || this.stoppedThreadId === undefined || threadId === this.stoppedThreadId) {
+        if (allThreads) {
+          this.clearStops();
           this.state = 'running';
-          this.stoppedThreadId = undefined;
-          this.stopReason = undefined;
+          return;
+        }
+        if (threadId === undefined) return;
+        this.stoppedThreads.delete(threadId);
+        if (this.stoppedThreads.size === 0) {
+          this.clearStops();
+          this.state = 'running';
+        } else if (this.stoppedThreadId === threadId) {
+          // Fall back to the most recent remaining stop, so a different stopped thread stays visible.
+          const [lastId, lastReason] = [...this.stoppedThreads.entries()].at(-1)!;
+          this.stoppedThreadId = lastId;
+          this.stopReason = lastReason;
         }
         return;
       }
       case 'terminated':
         this.state = 'terminated';
+        this.clearStops();
         // The adapter can stay up until it is disconnected; dispose is idempotent and keeps the captured output.
         retireSession(this);
         return;
@@ -130,6 +154,7 @@ export class DebugSession {
         // The process ended, not the DAP session: output and a terminated event can still follow, so keep the client
         // open until terminated (or the idle check or shutdown) closes it.
         this.state = 'terminated';
+        this.clearStops();
         return;
       case 'output':
         if (typeof body.output === 'string') this.appendOutput(body.output);

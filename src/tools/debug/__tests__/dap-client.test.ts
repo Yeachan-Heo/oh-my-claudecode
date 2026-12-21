@@ -367,6 +367,24 @@ describe('DAP client over stdio', () => {
     expect(client.isClosed).toBe(false);
   });
 
+  it('still tears down when the onClose observer throws', async () => {
+    const pidFile = join(work, 'throwing-close.pid');
+    const client = await spawnDapClient(spec('throwing-close', [join(work, 'silent-with-pid.mjs'), pidFile]), {
+      onClose: () => {
+        throw new Error('observer failed');
+      },
+    });
+    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true));
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    const pending = client.request('initialize', {}, 5_000);
+
+    (client as unknown as { reader: { emit: (event: string, error: Error) => void } }).reader.emit('error', new Error('boom'));
+
+    await expect(pending).rejects.toThrow('DAP transport failed: boom');
+    expect(client.isClosed).toBe(true);
+    await vi.waitFor(() => expect(isRunning(pid)).toBe(false), { timeout: 5_000 });
+  });
+
   it('rejects pending work on a transport error and stops the adapter', async () => {
     const pidFile = join(work, 'transport-error.pid');
     const client = await start(spec('transport-error', [join(work, 'silent-with-pid.mjs'), pidFile]));

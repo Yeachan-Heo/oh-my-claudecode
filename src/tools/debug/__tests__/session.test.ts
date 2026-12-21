@@ -321,6 +321,19 @@ describe('debug session', () => {
     expect(currentSession()).toBeNull();
   });
 
+  it('keeps an earlier stopped thread when the latest stop resumes', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    session.handleEvent({ event: 'stopped', body: { reason: 'breakpoint', threadId: 7 } });
+    session.handleEvent({ event: 'stopped', body: { reason: 'step', threadId: 8 } });
+    session.handleEvent({ event: 'continued', body: { threadId: 8, allThreadsContinued: false } });
+
+    expect(session.state).toBe('stopped');
+    expect(session.stoppedThreadId).toBe(7);
+    expect(session.stopReason).toBe('breakpoint');
+  });
+
   it('marks the session terminated when the client closes without a DAP event', async () => {
     const session = await DebugSession.open(spec);
     setActiveSession(session);
@@ -332,6 +345,21 @@ describe('debug session', () => {
     expect(session.stoppedThreadId).toBeUndefined();
     expect(session.stopReason).toBeUndefined();
     expect(session.isLive).toBe(false);
+  });
+
+  it('reconciles a client that closed before the session is constructed', async () => {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const session = await DebugSession.open({
+      name: 'missing-adapter',
+      command: join(work, 'missing-adapter'),
+      args: [],
+      cwd: work,
+      connectMode: 'stdio',
+    });
+
+    expect(session).toBeDefined();
+    await vi.waitFor(() => expect(session.client.isClosed).toBe(true), { timeout: 2_000 });
+    expect(session.state).toBe('terminated');
   });
 
   it('does not leave a rejected fire-and-forget disposal unhandled', async () => {

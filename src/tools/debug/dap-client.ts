@@ -234,8 +234,12 @@ export class DapClient {
   dispose(): Promise<void> {
     this.disposing ??= (async () => {
       this.close(`DAP adapter ${this.name} was disposed`);
-      if (this.socketDir) rmSync(this.socketDir, { recursive: true, force: true });
-      await this.stopChild();
+      try {
+        if (this.socketDir) rmSync(this.socketDir, { recursive: true, force: true });
+      } finally {
+        // The child-exit barrier must hold even when directory cleanup fails, so shutdown can wait for it.
+        await this.stopChild();
+      }
     })();
     return this.disposing;
   }
