@@ -246,6 +246,9 @@ export async function runOperate(initial: OperateState, options: RunOperateOptio
       saveOperateState(options.omcRoot, state);
       // Give the resumed session time to draw its prompt before the continuation is typed in.
       await clock.sleep(pollMs);
+      // The continuation is a send like any other: the respawned pane must still run claude before it gets text.
+      const continuationProblem = sendProblem(state, options.omcRoot);
+      if (continuationProblem !== null) return finish('blocked', continuationProblem);
       const sent = sendToPaneOutcome(state.paneId, REPAIR_PROMPTS.pane_dead, true, socketOf(state));
       state.lastSend = sent;
       if (sent === 'unconfirmed') return finish('blocked', 'the continuation prompt may be partly typed into the pane; check the pane');
