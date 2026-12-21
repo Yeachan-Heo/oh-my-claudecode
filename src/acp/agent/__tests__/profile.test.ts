@@ -123,7 +123,7 @@ describe('profile of the ACP agent (E26b-07 step 7)', () => {
     expectNoError(await agent.request('session/new', { cwd: tempDir, mcpServers: [] }));
 
     const options = queryControls[0].options;
-    expect(options.permissionMode).toBe('acceptEdits');
+    expect(options.permissionMode).toBe('default');
     expect(options.model).toBeUndefined();
     expect(options.systemPrompt).not.toContain('## Role');
     await agent.close();

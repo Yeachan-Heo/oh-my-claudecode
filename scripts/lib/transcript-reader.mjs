@@ -17,7 +17,7 @@ import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -130,7 +130,9 @@ export async function transcriptStats(file) {
   };
 }
 
-if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+// bridge/cli.cjs bundles this module as CommonJS, where import.meta.url is the URL of the bundle itself, so the probe also
+// checks the file name it was started as; without that every omc run, hooks included, would end with the probe usage error.
+if (process.argv[1] && basename(process.argv[1]) === 'transcript-reader.mjs' && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
   const [flag, file] = process.argv.slice(2);
   if (flag !== '--stats' || !file) {
     process.stderr.write('usage: transcript-reader.mjs --stats <file.jsonl>\n');

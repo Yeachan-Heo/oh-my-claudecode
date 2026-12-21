@@ -91,7 +91,7 @@ Incoming lines larger than `OMC_ACP_MAX_MESSAGE_BYTES` (default 64 MiB) end the 
 
 `omc acp agent --profile <name>` applies a model profile from `modelProfiles` to every session. Its `main`
 model is the session model. Its `permissionMode` (`default`, `acceptEdits`, `plan` or `dontAsk`) replaces the
-default `acceptEdits`. Its `role` names an OMC agent, for example `executor`, whose prompt is added to the
+mode `default` that a session otherwise starts in. Its `role` names an OMC agent, for example `executor`, whose prompt is added to the
 system prompt. An unknown profile or role, and a malformed profile, stops the agent before it serves the editor.
 Other profiles in the config are not checked until a session selects them. The profile is read from the directory
 the process starts in (the editor's workspace, for most editors), not from each session's `cwd`.
