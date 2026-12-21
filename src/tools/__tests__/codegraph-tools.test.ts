@@ -662,6 +662,53 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     }
   }, 40_000);
 
+  it('falls back to killing the child when synchronous exit cleanup cannot start taskkill', async () => {
+    if (!POSIX) return;
+    const pidFile = join(dir, 'win-sync-fallback.pid');
+    const file = join(dir, 'win-sync-fallback-cli');
+    writeFileSync(
+      file,
+      `#!${process.execPath}\nrequire('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nprocess.on('SIGTERM', () => {});\nsetInterval(() => {}, 1000);\n`,
+    );
+    chmodSync(file, 0o755);
+    const emptyPath = join(dir, 'empty-path');
+    mkdirSync(emptyPath);
+    const script = `
+      Object.defineProperty(process, 'platform', { value: 'win32' });
+      const { existsSync } = await import('node:fs');
+      const { runCodegraphCli } = await import('./src/tools/codegraph-tools.ts');
+      runCodegraphCli(${JSON.stringify(file)}, [], ${JSON.stringify(dir)}).catch(() => {});
+      const started = Date.now();
+      const timer = setInterval(() => {
+        if (existsSync(${JSON.stringify(pidFile)})) {
+          clearInterval(timer);
+          process.exit(0);
+        }
+        if (Date.now() - started > 10000) process.exit(2);
+      }, 20);
+    `;
+    const host = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '--eval', script], {
+      cwd: PROJECT_ROOT,
+      env: { ...process.env, PATH: emptyPath },
+      stdio: 'ignore',
+    });
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      host.on('error', reject);
+      host.on('exit', (code) => resolve(code));
+    });
+    expect(exitCode).toBe(0);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    try {
+      await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
+    } finally {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Already gone when cleanup works.
+      }
+    }
+  });
+
   it('kills a running query on MCP shutdown, so no CLI is orphaned', async () => {
     if (!POSIX) return;
     const pidFile = join(dir, 'active-cli.pid');

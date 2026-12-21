@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -153,7 +154,12 @@ describe('createOmcSession workingDirectory', () => {
     const sessionB = fresh.createOmcSession({ workingDirectory: projectB });
     const sessionA = fresh.createOmcSession();
     type SessionServer = {
-      instance: { _registeredTools: Record<string, { handler: (args: unknown) => Promise<{ isError?: boolean }> }> };
+      instance: {
+        _registeredTools: Record<
+          string,
+          { handler: (args: unknown) => Promise<{ content: Array<{ text: string }>; isError?: boolean }> }
+        >;
+      };
     };
     const callCodegraph = (session: { queryOptions: { options: { mcpServers: Record<string, unknown> } } }) => {
       const server = session.queryOptions.options.mcpServers['t'] as unknown as SessionServer;
@@ -163,8 +169,26 @@ describe('createOmcSession workingDirectory', () => {
     expect((await callCodegraph(sessionB)).isError).toBeFalsy();
     expect((await callCodegraph(sessionA)).isError).toBeFalsy();
 
+    const repo = join(workspace, 'repo');
+    mkdirSync(repo);
+    execFileSync('git', ['init', '-q', repo], { stdio: 'ignore' });
+    const subdir = join(repo, 'packages', 'sub');
+    mkdirSync(subdir, { recursive: true });
+    const sessionSubdir = fresh.createOmcSession({ workingDirectory: subdir });
+    expect((await callCodegraph(sessionSubdir)).isError).toBeFalsy();
+
     const calls = readFileSync(logFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
-    expect(calls[0]).toEqual({ cwd: projectB, argv: ['status', projectB, '--json'] });
-    expect(calls[1]).toEqual({ cwd: projectA, argv: ['status', projectA, '--json'] });
+    expect(calls).toEqual([
+      { cwd: projectB, argv: ['status', projectB, '--json'] },
+      { cwd: projectA, argv: ['status', projectA, '--json'] },
+      { cwd: repo, argv: ['status', repo, '--json'] },
+    ]);
+
+    const invalidResult = await callCodegraph(
+      fresh.createOmcSession({ workingDirectory: join(workspace, 'missing-dir') }),
+    );
+    expect(invalidResult.isError).toBe(true);
+    expect(invalidResult.content[0].text).toContain("does not exist or is not accessible");
+    expect(readFileSync(logFile, 'utf8').trim().split('\n')).toHaveLength(3);
   });
 });

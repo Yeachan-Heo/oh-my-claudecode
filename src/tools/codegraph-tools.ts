@@ -83,9 +83,15 @@ function killChildTree(child: ChildProcess, platform: NodeJS.Platform = process.
     // Windows has no process groups: taskkill ends the tree.
     if (sync) {
       // An exit listener cannot await a child process, so the kill must finish synchronously.
+      let failed = false;
       try {
-        spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 2_000 });
+        const result = spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 2_000 });
+        // spawnSync reports a missing taskkill or timeout in the result instead of throwing.
+        failed = Boolean(result.error) || result.status !== 0;
       } catch {
+        failed = true;
+      }
+      if (failed) {
         try {
           child.kill('SIGKILL');
         } catch {
