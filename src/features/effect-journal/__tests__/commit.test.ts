@@ -316,6 +316,20 @@ describe('effect_commit', () => {
     expect(readEffectRecord(c.stateDir, 'release', 'e14')?.state).toBe('accepted');
   });
 
+  it('queries without another accept when another caller moved a new record to dispatched', async () => {
+    const c = freshCase();
+    const input = { effect_kind: 'release', effect_id: 'e27', args: { tag: 'v1' } };
+    const bindingSha256 = sha256Hex(canonicalJson({ effect_kind: 'release', args: { tag: 'v1' }, session_id: 'session-1' }));
+    journalHook.afterCreate = () => {
+      journalHook.afterCreate = undefined;
+      transitionEffect({ stateDir: c.stateDir, scope: 'release', key: 'e27', bindingSha256, to: 'dispatched' });
+    };
+
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: false, error: 'outcome_unknown' });
+    expect(readEffectRecord(c.stateDir, 'release', 'e27')?.state).toBe('outcome_unknown');
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 0, query: 1 });
+  });
+
   it('does not send accept when another caller settled the record after it was created', async () => {
     const c = freshCase();
     const input = { effect_kind: 'release', effect_id: 'e17', args: { tag: 'v1' } };
@@ -471,6 +485,13 @@ describe('effect_commit', () => {
 
     expect(await effectCommit(input, c.options())).toMatchObject({ ok: true, decision: 'rejected', replayed: true });
     expect(readEffectRecord(c.stateDir, 'release', 'e18')?.state).toBe('rejected');
+  });
+
+  it('returns invalid_input from owner resolution for a lone-surrogate effect id', () => {
+    const c = freshCase();
+    expect(
+      resolveEffectByOwner({ stateDir: c.stateDir, effectId: '\ud800', decision: 'accepted', stdinIsTTY: true }),
+    ).toMatchObject({ ok: false, error: 'invalid_input' });
   });
 
   it('hashes the same normalized JSON that is sent for nested non-plain values', async () => {

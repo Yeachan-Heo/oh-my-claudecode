@@ -123,6 +123,9 @@ export function resolveEffectByOwner(input: {
   if (!input.stdinIsTTY) {
     return { ok: false, error: 'owner_decision_required', message: 'run this command from a terminal: only the owner settles an effect' };
   }
+  if (!EffectKeySchema.safeParse(input.effectId).success) {
+    return { ok: false, error: 'invalid_input', message: 'effectId must be valid Unicode without lone surrogates' };
+  }
   const found = findEffectRecordsByKey(input.stateDir, input.effectId);
   if (found.length === 0) return { ok: false, error: 'effect_not_found', message: `no record for effect ${input.effectId}` };
   if (found.length > 1) {
