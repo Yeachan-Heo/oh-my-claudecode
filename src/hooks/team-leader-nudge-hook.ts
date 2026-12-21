@@ -150,6 +150,8 @@ export async function checkLeaderStaleness(params: {
   if (workers.length === 0) return { ...notStale, reason: 'no_workers' };
 
   const staleThresholdMs = resolveLeaderStaleMs();
+  // Opt-in: the dead-worker staleness rules run only when OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS=1.
+  const deadWorkerRulesEnabled = process.env.OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS === '1';
   let idleWorkerCount = 0;
   let aliveWorkerCount = 0;
   let idleAliveWorkerCount = 0;
@@ -221,7 +223,7 @@ export async function checkLeaderStaleness(params: {
 
   // Leader should step in if the team has reached a terminal task state and all workers are idle.
   // Dead workers do not count against it: all alive workers idle is enough (see the rules below).
-  const allAliveWorkersIdle = aliveWorkerCount > 0 && idleAliveWorkerCount === aliveWorkerCount;
+  const allAliveWorkersIdle = deadWorkerRulesEnabled && aliveWorkerCount > 0 && idleAliveWorkerCount === aliveWorkerCount;
   if ((idleWorkerCount === totalWorkerCount || allAliveWorkersIdle) && activeTaskCount === 0 && (completedTaskCount + failedTaskCount) > 0) {
     return {
       stale: true,
@@ -274,7 +276,7 @@ export async function checkLeaderStaleness(params: {
 
   // Dead workers (heartbeat.alive === false) never report or pick up work, so they must not
   // hide a team whose alive workers are all idle, or a team with no alive worker left.
-  if (aliveWorkerCount > 0 && idleAliveWorkerCount === aliveWorkerCount && activeTaskCount > 0) {
+  if (deadWorkerRulesEnabled && aliveWorkerCount > 0 && idleAliveWorkerCount === aliveWorkerCount && activeTaskCount > 0) {
     return {
       stale: true,
       reason: `all_alive_workers_idle_with_active_tasks:alive=${aliveWorkerCount},active=${activeTaskCount}`,
@@ -290,7 +292,7 @@ export async function checkLeaderStaleness(params: {
     };
   }
 
-  if (aliveWorkerCount === 0 && activeTaskCount > 0) {
+  if (deadWorkerRulesEnabled && aliveWorkerCount === 0 && activeTaskCount > 0) {
     return {
       stale: true,
       reason: `no_alive_workers_with_active_tasks:total=${totalWorkerCount},active=${activeTaskCount}`,
