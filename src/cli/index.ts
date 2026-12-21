@@ -75,6 +75,8 @@ import {
 } from './commands/jev-onnx.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { verifyPrCommand } from './commands/verify-pr.js';
+import { compressSimulateCommand, compressStatsCommand } from './commands/compress.js';
+import { advisorCommand } from './commands/advisor.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { publicCheckCommand } from './commands/public-check.js';
 import { secretsCheckCommand } from './commands/secrets.js';
@@ -91,6 +93,7 @@ import { sessionExportCommand } from './commands/session-export.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
 import { captureTerminalCommand } from './commands/capture-terminal.js';
 import { sessionImportCommand } from './commands/session-import.js';
+import { reviewNotifyDrainCommand, reviewNotifySendCommand, reviewNotifyStatusCommand } from './commands/review-notify.js';
 import { sessionGradeCommand, sessionGradesCommand } from './commands/session-grade.js';
 import {
   sessionArchiveCommand,
@@ -102,6 +105,8 @@ import {
 import { annotateRenderCommand } from './commands/annotate.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
+import { operateObserve, operateResume, operateStart, operateStatus, operateStop } from './commands/operate.js';
+import { OPERATE_DEFAULTS } from '../operate/state.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
@@ -149,6 +154,7 @@ import { watchCommand } from './commands/watch.js';
 import { channelCommand } from './commands/channel.js';
 import { msgraphCommand } from './commands/msgraph.js';
 import { channelsCommand } from './commands/channels.js';
+import { commitmentsCommand } from './commands/commitments.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -311,6 +317,7 @@ program
   .action(async (args: string[]) => {
     process.exitCode = await asideCommand(args || []);
   });
+
 // Document export: renders a Markdown file with a local pandoc (the doc-delivery skill runs it after the user confirms the text).
 const docsCmd = program
   .command('docs')
@@ -2020,6 +2027,37 @@ consentCmd
   });
 
 /**
+ * Review-notify command - a Lark/Feishu mention of the reviewer GitHub has just been asked (OMC_REVIEW_NOTIFY=1)
+ */
+const reviewNotifyCmd = program
+  .command('review-notify')
+  .description('Send a verified Lark/Feishu mention to the reviewer that GitHub has just been asked')
+  .addHelpText('after', `\nConfig: review-notify.json in the OMC state dir, mode 0600 (not run on Windows). Enable with OMC_REVIEW_NOTIFY=1.\n\nExamples:\n  $ omc review-notify send --request-result result.json --reviewer-summary "Checks the parser"\n  $ omc review-notify drain\n  $ omc review-notify status`);
+
+reviewNotifyCmd
+  .command('send')
+  .description('Send the notification for a reviewer-plan request result ("-" reads stdin)')
+  .requiredOption('--request-result <file>', 'Result of reviewer-plan.mjs request --execute')
+  .option('--reviewer-summary <text>', 'Short summary of the change for the reviewer')
+  .action(async (options) => {
+    process.exit(await reviewNotifySendCommand(options));
+  });
+
+reviewNotifyCmd
+  .command('drain')
+  .description('Send the queued notifications whose delivery window is open')
+  .action(async () => {
+    process.exit(await reviewNotifyDrainCommand());
+  });
+
+reviewNotifyCmd
+  .command('status')
+  .description('Show the latest status of every recorded notification')
+  .action(() => {
+    process.exit(reviewNotifyStatusCommand());
+  });
+
+/**
  * Doctor command - Diagnostic tools
  */
 const doctorCmd = program
@@ -2236,6 +2274,41 @@ Examples:
 
 // Deep PR verification in a container (switch: OMC_ENABLE_VERIFY_PR=1).
 verifyPrCommand(program);
+
+// Tool-result compression: the savings log of OMC_COMPRESS_OUTPUT, and a dry run of the cut on a file.
+const compressCmd = program
+  .command('compress')
+  .description('Tool-result compression: savings log and dry run of the cut');
+
+compressCmd
+  .command('stats')
+  .description('Show the bytes saved by the tool-result compression (reads the savings log only)')
+  .option('--since <window>', 'today, or a number of days from 1d to 30d (default 7d)')
+  .option('--by <field>', 'group the totals by tool, kind, rule or agent')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc compress stats                          Savings of the last 7 days
+  $ omc compress stats --since today --by tool  Today's savings per tool
+  $ omc compress stats --since 30d --json       Savings of the last 30 days as JSON`)
+  .action((options) => {
+    process.exit(compressStatsCommand(options));
+  });
+
+compressCmd
+  .command('simulate <file>')
+  .description('Show what the generic cut would save on a file (writes nothing; command filters are not simulated)')
+  .option('--tool <name>', 'tool whose result the file is (default Bash)')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc compress simulate build.log             Kind and sizes of the generic cut of a Bash result
+  $ omc compress simulate page.html --tool WebFetch --json
+
+Command filters (git, cargo, ...) run before the generic cut in the hook; simulate does not run them.`)
+  .action((file, options) => {
+    process.exit(compressSimulateCommand(file, options));
+  });
 
 // Knowledge Work context mode: dev, knowledge or auto (the keyword hook's note needs OMC_KNOWLEDGE_MODE=1).
 const kmCmd = program
@@ -2617,6 +2690,65 @@ program
   });
 
 /**
+ * `omc operate` — drives a Claude session in a tmux pane toward a goal, with a repair budget and the finalize gate.
+ */
+const operateCmd = program
+  .command('operate')
+  .description('Drive a Claude session in a tmux pane toward a goal (observe, start, status, resume, stop)');
+
+operateCmd
+  .command('observe')
+  .description('Print the pane state, rate-limit analysis and the session linked to a pane; sends nothing')
+  .requiredOption('--pane <id>', 'tmux pane id, for example %7')
+  .option('--json', 'print the observation as JSON')
+  .action((options) => {
+    process.exitCode = operateObserve({ cwd: process.cwd(), pane: options.pane, json: options.json === true });
+  });
+
+operateCmd
+  .command('start')
+  .description('Send a goal to a Claude session and drive it until the finalize gate passes or the budget is spent')
+  .requiredOption('--goal <text>', 'the goal the session must reach')
+  .option('--pane <id>', 'tmux pane of a running session; without it claude starts in a new pane')
+  .option('--max-iterations <n>', 'observations before the window closes', (value: string) => Number(value), OPERATE_DEFAULTS.maxIterations)
+  .option('--no-finalize', 'end a completed session as completed_unverified instead of requiring the finalize gate')
+  .option('--restart', 'restart a pane that exited, after a receipt of the session is written')
+  .option('--detach', 'run the loop in a detached process')
+  .action(async (options) => {
+    process.exitCode = await operateStart({
+      cwd: process.cwd(),
+      goal: options.goal,
+      pane: options.pane,
+      maxIterations: options.maxIterations,
+      noFinalize: options.finalize === false,
+      restart: options.restart === true,
+      detach: options.detach === true,
+    });
+  });
+
+operateCmd
+  .command('status [id]')
+  .description('Show one operate run, or every saved run')
+  .option('--json', 'print JSON')
+  .action((id: string | undefined, options) => {
+    process.exitCode = operateStatus({ cwd: process.cwd(), id, json: options.json === true });
+  });
+
+operateCmd
+  .command('resume <id>')
+  .description('Continue a run that stopped in a state that can be resumed')
+  .action(async (id: string) => {
+    process.exitCode = await operateResume({ cwd: process.cwd(), id });
+  });
+
+operateCmd
+  .command('stop <id>')
+  .description('Ask a running loop to end at its next observation')
+  .action((id: string) => {
+    process.exitCode = operateStop({ cwd: process.cwd(), id });
+  });
+
+/**
  * Ralphthon command - Autonomous hackathon lifecycle
  *
  * Deep-interview generates PRD, ralph loop executes tasks,
@@ -2768,6 +2900,7 @@ program.addCommand(mcpCommand());
 program.addCommand(instructionsCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
+program.addCommand(advisorCommand());
 program.addCommand(webchatCommand());
 program.addCommand(notifyCommand());
 program.addCommand(watchCommand());
@@ -2777,6 +2910,7 @@ program.addCommand(serveCommand());
 program.addCommand(observeCommand());
 program.addCommand(msgraphCommand());
 program.addCommand(buildPolicyCommand());
+program.addCommand(commitmentsCommand());
 
 /**
  * Returns the fully-configured commander program.

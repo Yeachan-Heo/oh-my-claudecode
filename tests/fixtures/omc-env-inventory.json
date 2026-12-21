@@ -466,6 +466,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_FOLLOW_THROUGH",
+      "class": "public"
+    },
+    {
       "name": "OMC_FREE_MEMORY_THRESHOLD",
       "class": "public"
     },
@@ -1030,6 +1034,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_OUTPUT_INDEX",
+      "class": "public"
+    },
+    {
       "name": "OMC_PANEL_QUOTA_END_CODES",
       "class": "public"
     },
@@ -1262,6 +1270,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_REVIEW_NOTIFY",
+      "class": "internal"
+    },
+    {
       "name": "OMC_ROOM_EVENTS",
       "class": "internal"
     },
@@ -1439,6 +1451,14 @@
     },
     {
       "name": "OMC_STATE_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_STORED_SOURCE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_STORED_SOURCE_MAX_BYTES",
       "class": "public"
     },
     {

@@ -1,0 +1,33 @@
+=== RUN   TestParseEmpty
+--- PASS: TestParseEmpty (0.00s)
+=== RUN   TestParseNested
+--- PASS: TestParseNested (0.00s)
+=== RUN   TestParseQuoted
+--- PASS: TestParseQuoted (0.00s)
+=== RUN   TestParseUnicode
+--- PASS: TestParseUnicode (0.00s)
+=== RUN   TestStoreAppend
+--- PASS: TestStoreAppend (0.01s)
+=== RUN   TestStoreCompact
+--- PASS: TestStoreCompact (0.02s)
+=== RUN   TestStoreReopen
+--- PASS: TestStoreReopen (0.00s)
+=== RUN   TestWireDecode
+--- PASS: TestWireDecode (0.00s)
+=== RUN   TestWireEncode
+--- PASS: TestWireEncode (0.00s)
+=== RUN   TestPoolCap
+--- PASS: TestPoolCap (0.00s)
+=== RUN   TestPoolTimeout
+    pool_test.go:58: waited 2.001s, want under 2s
+--- FAIL: TestPoolTimeout (2.01s)
+=== RUN   TestSinkOrder
+--- PASS: TestSinkOrder (0.00s)
+=== RUN   TestSinkRetry
+--- PASS: TestSinkRetry (0.00s)
+FAIL
+FAIL	example.com/omc/internal/pool	2.184s
+ok  	example.com/omc/internal/store	0.412s
+ok  	example.com/omc/internal/wire	0.108s
+?   	example.com/omc/internal/tokens	[no test files]
+FAIL

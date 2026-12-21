@@ -144,8 +144,8 @@ function sanitizeTree(dir: string): void {
 
 /** Fetches the commit by its SHA when the round clone does not hold it (the base commit usually does not). */
 function ensureCommit(clone: string, repo: string, sha: string): void {
-  if (spawnSync('git', ['-C', clone, 'cat-file', '-e', `${sha}^{commit}`]).status === 0) return;
-  must(spawnSync('git', ['-C', clone, 'fetch', '-q', `https://github.com/${repo}.git`, sha], { encoding: 'utf8' }), 'git fetch');
+  if (spawnSync('git', ['-C', clone, 'cat-file', '-e', `${sha}^{commit}`], { windowsHide: true }).status === 0) return;
+  must(spawnSync('git', ['-C', clone, 'fetch', '-q', `https://github.com/${repo}.git`, sha], { encoding: 'utf8', windowsHide: true }), 'git fetch');
 }
 
 /** Writes the sanitized tree of one arm: `git archive` of its commit, extracted, symlinks removed, poms stripped. */
@@ -156,7 +156,7 @@ function materializeSource(roundDir: string, context: PrepareContext, arm: JavaA
   const dest = sourceDir(roundDir, arm);
   rmSync(dest, { recursive: true, force: true });
   mkdirSync(dest, { recursive: true });
-  const archive = spawnSync('git', ['-C', clone, 'archive', '--format=tar', sha], { maxBuffer: MAX_BUFFER });
+  const archive = spawnSync('git', ['-C', clone, 'archive', '--format=tar', sha], { maxBuffer: MAX_BUFFER, windowsHide: true });
   must(archive, 'git archive');
   must(spawnSync('tar', ['-x', '-f', '-', '-C', dest], { input: archive.stdout, maxBuffer: MAX_BUFFER }), 'tar extract');
   sanitizeTree(dest);

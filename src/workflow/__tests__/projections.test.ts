@@ -43,8 +43,8 @@ describe('registry projections — canonical JSON and digest', () => {
 describe('registry projections — drift check against installed surfaces', () => {
   it('matches the repository skills/ and commands/ surface exactly', () => {
     const installed = enumerateInstalledSurfaces(process.cwd());
-    // The installed tree currently contains 124 skill directories (accounts, agent-mailbox, webchat, task-list, annotate, session-audit, agent-topology, standup, video-pipeline, goal-draft, agent-quality, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder and screenpipe added; km, doc-delivery and whats-new added with the work context mode, the docs export and the decision ledger; aside, ui-design-qa, import-session, migrate-config, streamdeck-cmux, instructions-promote, mcp-call and verify-pr added) and 22 commands.
-    expect(installed.skills.length).toBe(124);
+    // The installed tree currently contains 127 skill directories (accounts, agent-mailbox, webchat, task-list, annotate, session-audit, agent-topology, standup, video-pipeline, goal-draft, agent-quality, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder and screenpipe added; km, doc-delivery and whats-new added with the work context mode, the docs export and the decision ledger; aside, ui-design-qa, import-session, migrate-config, streamdeck-cmux, instructions-promote, mcp-call, verify-pr, mem-search, pr-reviewers and follow-through added) and 22 commands.
+    expect(installed.skills.length).toBe(127);
     expect(installed.commands.length).toBe(22);
     const drift = checkProjectionDrift(installed);
     expect(drift.unregistered).toEqual([]);

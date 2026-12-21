@@ -88,6 +88,7 @@ import {
   openIngressQueue,
   type IngressQueue,
 } from "./ingress-queue.js";
+import { noteFollowThroughMessage, noteFollowThroughText } from "../features/commitments/inbox.js";
 import {
   recordStartupFailure,
   startupVerdict,
@@ -1558,7 +1559,7 @@ let discordBackoffUntil = 0;
 /**
  * Poll Discord for new replies and inject them.
  */
-async function pollDiscord(
+export async function pollDiscord(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
@@ -1624,24 +1625,21 @@ async function pollDiscord(
     const sorted = [...messages].reverse();
 
     for (const msg of sorted) {
+      const inbound: InboundMessage = {
+        platform: "discord-bot",
+        chat: config.discordChannelId ?? "",
+        senderId: msg.author.id,
+        sender: msg.author.username ?? msg.author.id,
+        messageId: msg.id,
+        text: msg.content,
+      };
+      // Captured only from an authorized author, as the other platforms capture only their authorized senders or chat
+      if (config.authorizedDiscordUserIds.includes(msg.author.id)) noteFollowThroughMessage(inbound, log);
       // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
       const repliedTo = msg.message_reference?.message_id
         ? lookupByMessageId("discord-bot", msg.message_reference.message_id)
         : null;
-      if (
-        !repliedTo &&
-        routeInbound(
-          {
-            platform: "discord-bot",
-            chat: config.discordChannelId ?? "",
-            senderId: msg.author.id,
-            sender: msg.author.username ?? msg.author.id,
-            messageId: msg.id,
-            text: msg.content,
-          },
-          config,
-        )
-      ) {
+      if (!repliedTo && routeInbound(inbound, config)) {
         state.discordLastMessageId = msg.id;
         writeDaemonState(state);
         continue;
@@ -1849,6 +1847,9 @@ export async function pollTelegram(
         continue;
       }
 
+      const inbound = telegramInbound(msg);
+      // Captured only from the configured chat, the only chat the listener is authorized for on Telegram
+      if (String(msg.chat.id) === config.telegramChatId) noteFollowThroughMessage(inbound, log);
       // An album is one update per photo, all with one media_group_id. The first update of the album handles it all.
       const albumId: string | undefined = channelMediaEnabled() ? msg.media_group_id : undefined;
       if (albumId !== undefined) {
@@ -1866,7 +1867,7 @@ export async function pollTelegram(
       const repliedTo = msg.reply_to_message?.message_id
         ? lookupByMessageId("telegram", String(msg.reply_to_message.message_id))
         : null;
-      if (!repliedTo && routeInbound(telegramInbound(msg), config)) {
+      if (!repliedTo && routeInbound(inbound, config)) {
         state.telegramLastUpdateId = update.update_id;
         writeDaemonState(state);
         continue;
@@ -2504,6 +2505,15 @@ async function handleFeishuMessage(
     return;
   }
 
+  noteFollowThroughText(
+    "lk",
+    msg.chat_id,
+    msg.message_id,
+    senderId,
+    msg.msg_type === "text" ? (parseFeishuText(msg.body?.content) ?? "") : "",
+    log,
+  );
+
   // Only messages that mention the bot are taken (see pollFeishu)
   if (!Array.isArray(msg.mentions) || msg.mentions.length === 0) {
     return;
@@ -2668,22 +2678,18 @@ async function pollLoop(): Promise<void> {
             // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
             const threadRoot =
               event.thread_ts && event.thread_ts !== event.ts ? event.thread_ts : undefined;
+            const inbound: InboundMessage = {
+              platform: "slack-bot",
+              chat: slackChannelId,
+              thread: threadRoot,
+              senderId: event.user,
+              sender: event.user,
+              messageId: event.ts,
+              text: event.text,
+            };
+            noteFollowThroughMessage(inbound, log);
             const repliedTo = threadRoot ? lookupByMessageId("slack-bot", threadRoot) : null;
-            if (
-              !repliedTo &&
-              routeInbound(
-                {
-                  platform: "slack-bot",
-                  chat: slackChannelId,
-                  thread: threadRoot,
-                  senderId: event.user,
-                  sender: event.user,
-                  messageId: event.ts,
-                  text: event.text,
-                },
-                config,
-              )
-            ) {
+            if (!repliedTo && routeInbound(inbound, config)) {
               return;
             }
 

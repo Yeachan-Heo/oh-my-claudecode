@@ -184,6 +184,25 @@ describe('plugin shipping surface transaction', () => {
     );
   });
 
+  it('fails closed when a reachable module names the repo map refresh bundle and it is absent', async () => {
+    const fixture = createFixture();
+    writeFileSync(
+      join(fixture.root, 'bridge', 'mcp-server.cjs'),
+      "require('./mcp-helper.cjs');\nconst { join } = require('node:path');\njoin(__dirname, 'bridge', 'repo-map-refresh.cjs');\n",
+    );
+    const module = await shippingSurface;
+
+    const result = run(fixture.root, 'verify');
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(
+      'required generated runtime file is missing: bridge/repo-map-refresh.cjs',
+    );
+
+    writeFileSync(join(fixture.root, 'bridge', 'repo-map-refresh.cjs'), 'module.exports = true;\n');
+    expect(module.inspectPluginShippingSurface(fixture.root).requiredPaths).toContain('bridge/repo-map-refresh.cjs');
+  });
+
   it('discovers an ignored and untracked generated entrypoint after a build', async () => {
     const fixture = createFixture({ trackCli: false });
     const module = await shippingSurface;

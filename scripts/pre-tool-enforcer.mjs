@@ -24,6 +24,7 @@ import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
 import { evaluateReadBudget } from './lib/read-budget-preflight.mjs';
+import { writeReadSkeleton } from './lib/code-skeleton.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import {
   EFFECT_ACCEPT_RULES_FILE,
@@ -55,6 +56,7 @@ import { openContentRules, preToolContentDecision } from './lib/content-rules.mj
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 import { writeDeckEntry } from './lib/deck-events.mjs';
+import { SANDBOX_TOOL_PATTERN, sandboxImportDenial, sandboxRuns } from './lib/sandbox-guard.mjs';
 import { isGuardedSource, isTddSkill, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
 
@@ -3418,6 +3420,28 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
   } catch { return null; }
 }
 
+// Sandbox guard (sandbox_run, sandbox_batch, always on): a python or node program that imports a module on the deny list is refused, and
+// a bash run is refused when the Bash intercept (OMC_BASH_INTERCEPT) would refuse the same command. The role profiles of a sandbox
+// bash run are in evaluateRoleBashGuard. Fail-open: an error here passes the call.
+function evaluateSandboxGuard(toolName, data, stateDir) {
+  if (!SANDBOX_TOOL_PATTERN.test(toolName)) return null;
+  try {
+    const rules = bashInterceptRules().rules;
+    for (const run of sandboxRuns(toolName, data.tool_input ?? data.toolInput)) {
+      const reason = sandboxImportDenial(run.language, run.code) ?? (run.language === 'bash' ? denyBashCommand(run.code, rules)?.reason : null);
+      if (!reason) continue;
+      appendGuardLogRow(data, toolName, stateDir, 'sandbox-guard', { decision: 'deny', reason: reason.slice(0, 300) });
+      return {
+        continue: true,
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
+      };
+    }
+  } catch (error) {
+    appendGuardLogRow(data, toolName, stateDir, 'sandbox-guard', { decision: 'error', reason: String(error?.message ?? error).slice(0, 300) });
+  }
+  return null;
+}
+
 // Opt-in role Bash guard (OMC_ROLE_BASH_GUARD=shadow|deny; roles in OMC_ROLE_BASH_GUARD_ROLES, see role-bash-guard.mjs). A call of a
 // role in the map that the profile judges adds one row to role-bash-guard.jsonl: allow, would-deny (shadow) or deny (deny mode,
 // which refuses the call). Tools the profile does not judge, and calls without a listed agent_type, add no row.
@@ -3588,6 +3612,28 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
   };
 }
 
+// Opt-in effect acceptance (OMC_EFFECT_ACCEPT=1). A call that performs a protected effect is refused with a pointer to
+// effect_commit, which sends the effect to the provider. The model cannot edit the rules file. With an invalid rules file,
+// shell and MCP calls are refused, because their effects cannot be checked.
+function evaluateEffectAccept(toolName, data, omcRoot) {
+  const toolInput = data?.tool_input ?? data?.toolInput ?? {};
+  const refuse = (reason) => ({
+    continue: true,
+    hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
+  });
+  if (isEffectRulesWrite(toolName, toolInput)) {
+    return refuse('[EFFECT ACCEPT] The effect rules file is not writable by the model; the owner edits it.');
+  }
+  const loaded = loadEffectAcceptRules(join(omcRoot, EFFECT_ACCEPT_RULES_FILE));
+  if (loaded.error) {
+    if (!isGuardedToolName(toolName)) return null;
+    return refuse(`[EFFECT ACCEPT] The effect rules file is invalid (${loaded.error}); shell and MCP calls are refused until the owner fixes it.`);
+  }
+  const rule = findProtectedRule(loaded.rules, toolName, toolInput);
+  if (!rule) return null;
+  return refuse(`[EFFECT ACCEPT] ${toolName} performs the protected effect "${rule.effect_kind}" directly. Call effect_commit with effect_kind "${rule.effect_kind}", a unique effect_id and the arguments of the effect instead.`);
+}
+
 // Opt-in standing consents (OMC_STANDING_CONSENTS=1): the consent log is out of the model's reach. It sits in the Claude config
 // directory, which acceptEdits writes without a prompt, so a write there could grant a consent. The name is the one of
 // src/lib/standing-consents.ts. A write to the log (or a link to it), or a Bash, PowerShell or Monitor command that names
@@ -3619,28 +3665,6 @@ function evaluateConsentLogGuard(toolName, data, directory) {
       },
     };
   } catch { return null; }
-}
-
-// Opt-in effect acceptance (OMC_EFFECT_ACCEPT=1). A call that performs a protected effect is refused with a pointer to
-// effect_commit, which sends the effect to the provider. The model cannot edit the rules file. With an invalid rules file,
-// shell and MCP calls are refused, because their effects cannot be checked.
-function evaluateEffectAccept(toolName, data, omcRoot) {
-  const toolInput = data?.tool_input ?? data?.toolInput ?? {};
-  const refuse = (reason) => ({
-    continue: true,
-    hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
-  });
-  if (isEffectRulesWrite(toolName, toolInput)) {
-    return refuse('[EFFECT ACCEPT] The effect rules file is not writable by the model; the owner edits it.');
-  }
-  const loaded = loadEffectAcceptRules(join(omcRoot, EFFECT_ACCEPT_RULES_FILE));
-  if (loaded.error) {
-    if (!isGuardedToolName(toolName)) return null;
-    return refuse(`[EFFECT ACCEPT] The effect rules file is invalid (${loaded.error}); shell and MCP calls are refused until the owner fixes it.`);
-  }
-  const rule = findProtectedRule(loaded.rules, toolName, toolInput);
-  if (!rule) return null;
-  return refuse(`[EFFECT ACCEPT] ${toolName} performs the protected effect "${rule.effect_kind}" directly. Call effect_commit with effect_kind "${rule.effect_kind}", a unique effect_id and the arguments of the effect instead.`);
 }
 
 async function main() {
@@ -3826,6 +3850,13 @@ async function main() {
       emitPreToolUseOutput(acpRunDeny, data);
       return;
     }
+    const sandboxDeny = evaluateSandboxGuard(toolName, data, stateDir);
+    if (sandboxDeny) {
+      sandboxDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('sandbox-guard', sandboxDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(sandboxDeny, data);
+      return;
+    }
+
     // Opt-in root search guard (OMC_ROOT_SEARCH_GUARD=1): refuses recursive searches of the filesystem root and of the home directory
     // in Grep, Glob and Bash calls. Fail-open: any error here leaves the hook behaving as without the guard.
     if (process.env.OMC_ROOT_SEARCH_GUARD === '1' && (toolName === 'Grep' || toolName === 'Glob' || toolName === 'Bash')) {
@@ -4317,13 +4348,44 @@ async function main() {
     // existed as prose in agents/explore.md. A full-file Read of an oversized file
     // is warned once and denied afterwards; targeted reads, small files,
     // allowlisted paths, and OMC_READ_BUDGET=off pass through.
-    const readBudget = evaluateReadBudget({
+    let readBudget = evaluateReadBudget({
       toolName,
       toolInput: data.toolInput || data.tool_input || {},
       stateDir,
       loadOmcConfig,
       cwd: directory,
     });
+    // OMC_READ_SKELETON=1 (see read-budget-preflight.mjs): the read is redirected to the skeleton file. When no skeleton can be
+    // written, the read falls back to the warn-then-deny gate below.
+    if (readBudget?.decision === 'skeleton') {
+      const toolInput = data.toolInput || data.tool_input || {};
+      const displayName = relative(directory, readBudget.path) || readBudget.path;
+      let skeletonPath = null;
+      try {
+        skeletonPath = writeReadSkeleton(readBudget.path, omcRoot, displayName);
+      } catch {
+        // An unreadable file or an unwritable state root leaves the read to the gate below.
+      }
+      if (skeletonPath) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            updatedInput: { ...toolInput, file_path: skeletonPath },
+            additionalContext: `[OMC READ SKELETON] ${displayName} is large, so this read shows its skeleton. Bodies longer than 5 lines are elided; each marker gives the original range and the Read offset/limit that shows it. Edit the original file.`,
+          },
+        }, data);
+        return;
+      }
+      readBudget = evaluateReadBudget({
+        toolName,
+        toolInput,
+        stateDir,
+        allowSkeleton: false,
+        loadOmcConfig,
+        cwd: directory,
+      });
+    }
     if (readBudget?.decision === 'block') {
       emitPreToolUseOutput({
         continue: true,

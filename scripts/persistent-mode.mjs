@@ -39,6 +39,7 @@ import { isAuthenticationError, isContextLimitStop, isUserAbort } from './lib/st
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
 import { stalledWaiters, stalledWaitersNotice } from "./lib/stalled-waiters.mjs";
 import { evaluateEndGates } from "./lib/end-gates.mjs";
+import { advisorEnabled, takeAdvisorStopBlock } from "./lib/advisor.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -2785,6 +2786,14 @@ async function main() {
       if (endGate.decision !== "block") writeChildRalphRelease();
       emit(endGate);
       return;
+    }
+    // Opt-in advisor (OMC_ADVISOR=1): a blocker note of this session holds the Stop once (scripts/lib/advisor.mjs).
+    if (advisorEnabled()) {
+      const advisorBlock = takeAdvisorStopBlock(stateDir, sessionIdRaw);
+      if (advisorBlock) {
+        emit({ decision: "block", reason: advisorBlock });
+        return;
+      }
     }
 
     // No blocking needed

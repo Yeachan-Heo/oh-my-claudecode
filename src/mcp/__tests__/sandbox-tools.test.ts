@@ -5,7 +5,7 @@ import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { buildAllTools } from '../tool-registry.js';
 
-const SANDBOX_TOOL_NAMES = ['sandbox_destroy', 'sandbox_fork', 'sandbox_list', 'sandbox_release', 'sandbox_snapshot'];
+const SANDBOX_TOOL_NAMES = ['sandbox_batch', 'sandbox_destroy', 'sandbox_fork', 'sandbox_list', 'sandbox_release', 'sandbox_run', 'sandbox_snapshot', 'store_add'];
 
 function sandboxToolNames(env: Record<string, string | undefined>): string[] {
   return buildAllTools(env)
@@ -20,7 +20,7 @@ describe('sandbox tool group', () => {
     expect(sandboxToolNames({ OMC_ENABLE_TOOLS: 'sqlite' })).toEqual([]);
   });
 
-  it('registers its five tools when OMC_ENABLE_TOOLS names sandbox', () => {
+  it('registers the tools of both sandbox families when OMC_ENABLE_TOOLS names sandbox', () => {
     expect(sandboxToolNames({ OMC_ENABLE_TOOLS: 'sandbox' })).toEqual(SANDBOX_TOOL_NAMES);
   });
 

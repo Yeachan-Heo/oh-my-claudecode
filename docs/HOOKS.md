@@ -212,6 +212,15 @@ Opt-in with `OMC_PLAN_REMINDER=1` (off by default). A plan that `ExitPlanMode` n
 - **Clear.** Only the pointer (path, title, modification time, up to 300 characters, no content), and only for a plan changed within `OMC_PLAN_REMINDER_CLEAR_HOURS` (default 12).
 - **Refusals.** `compact` and `resume` sources give nothing; the marker is written only once the final context carries the block. The 300 ms source deadline and the start budget apply.
 
+### Repo map at session start (`scripts/lib/repo-map-start.mjs`)
+
+Opt-in with `OMC_REPO_MAP_START=1` (off by default; without it the start context is unchanged). The block is `<repo-map>`: the ranked definitions of the working directory, the same map the `repo_map` tool prints, cut to `OMC_REPO_MAP_START_TOKENS` tokens (default `1024`, at most `4096`; other values fall back to the default). Focus is the files changed in the recent git commits.
+
+- **Source.** The block is read from the cache that `repo_map` writes (`<state root>/state/repo-map/<hash>.json`). No source file is parsed at start. A cached file whose path, mtime or size no longer matches the disk is left out.
+- **Refresh.** A start with the switch on runs one detached child, the refresh bundle `bridge/repo-map-refresh.cjs` (built by `npm run build` from `src/tools/repo-map-refresh.ts`, with `zod` inlined), which calls `repo_map` over the directory, so the next session has the current map. The child stops itself after 2 minutes, and a folder has one refresh at a time (a lock beside the cache file, released when the child ends or after 10 minutes). `@ast-grep/napi` stays external and is resolved the way the bundle's banner resolves it: from the plugin root's `node_modules`, then on `NODE_PATH`, then in the global npm root. Where it resolves nowhere no child starts, the block keeps the cache it has, and the user is told once per plugin location, in the system message, that the refresh is off, with the command that installs the plugin's dependencies.
+- **Cold start.** With no cache the session gets no map block; the first session after the switch is turned on has none.
+- **Budget.** With the switch on the default context budget (`OMC_SESSION_START_CONTEXT_BUDGET`, 6000 characters) grows by the map budget plus 32 characters for the tags. An explicit `OMC_SESSION_START_CONTEXT_BUDGET` is used as it is. The block is kept only whole, after the advisories and before the workspace tree (`OMC_WORKSPACE_TREE`), and it sorts after the project memory and the notepad.
+
 ### PermissionRequest
 
 Fires when a permission request arises during Bash tool execution.
@@ -762,6 +771,7 @@ Opt-in rules for `Bash` calls, default off. `OMC_BASH_INTERCEPT` is a comma-sepa
 | `OMC_JEV_LOG_DIR` | `<state root>/state/jev` | Log directory of `bash-intercept.jsonl`. |
 
 Both kinds of rule read the same words as the role bash guard (`splitSimpleCommands`). A `$'...'` word is matched on its decoded value, so `$'\x63at' f.txt` is a `cat` read. A text with a `$'...'` word that does not decode is left alone, as any text the splitter cannot read is (see the role bash guard for the escapes); `producer $'x\ty' | tail -5` is not rewritten.
+The sandbox guard (always on for the `sandbox_run` and `sandbox_batch` tools, which exist only with `OMC_ENABLE_TOOLS=sandbox`) refuses a python or node program that imports a module on its deny list (`subprocess`, `socket`, `ctypes`, `pty`, `multiprocessing`, `shutil`, `posix` for python; `child_process`, `cluster`, `worker_threads`, `net`, `dgram`, `tls` for node), and a python program that calls a process-starting function of `os` (`os.system`, `os.popen`, `os.spawn*`, `os.exec*`, `os.fork`, or the same names imported from `os`). Statements after a `;` and lines ending in CRLF are read too. The check reads the program text only, so it is a best-effort check and not a sandbox boundary. A bash run is judged by the Bash intercept rules above and by the role profile of the calling agent, as the same command would be. A python or node run is refused for a calling agent with a role profile (`OMC_ROLE_BASH_GUARD=deny`), because the profile cannot read a program in those languages. Each refusal writes one row with point `sandbox-guard` to the guard log.
 
 Refusing rules stop the call with a reason that names the tool to use instead:
 
@@ -879,23 +889,6 @@ The denial text names the active mode, the plans directory, and the `/oh-my-clau
 
 Limits: the guard checks only the four write tools, so a `Bash` command can still write. A memory directory of a project that has no entry under `projects/` yet is not in the roots.
 
-#### TDD Guard (`pre-tool-enforcer.mjs`, `post-tool-verifier.mjs`, `post-tool-use-failure.mjs`)
-
-Opt-in guard for test-first work (`scripts/lib/tdd-guard.mjs`). A write to a source file is refused until the session shows the test step that comes first. Source files are the common source extensions (`.ts`, `.js`, `.py`, `.go`, `.rs`, and so on); test files (a `.test.` or `.spec.` name, or a `test`, `tests`, `__tests__`, `spec`, `e2e`, `__mocks__` or `fixtures` directory), configuration files (`*.config.*`), declaration files (`*.d.ts`), Markdown and files under `.omc/` are never refused. A file outside the project directory is not refused.
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `OMC_TDD_GUARD` | (unset) | `1` (order) and `strict` apply only after the session invoked the `tdd` skill through a model Skill-tool call. A skill started with a slash command is not that call and does not arm them; use `always` or `always-strict` for that case. `always` (order) and `always-strict` apply from the start of the session. Any other value leaves the guard off. |
-| `OMC_TDD_GUARD_MODEL` | (unset) | Only `1` turns on the model check after the rule check. It runs only after the `tdd` skill was invoked. |
-| `OMC_TDD_GUARD_CLAUDE_BIN` | `claude` on `PATH` | The claude executable of the model check. Set by the test suite to a stub; use it to point the check at another binary. |
-
-Order mode (`1`, `always`): a source write passes only when a test file was edited after the last green test run. With no green run on record, a test edit alone is enough; with neither a test edit nor a green run, the write is refused and the refusal says no test file was edited yet.
-
-Strict mode (`strict`, `always-strict`): a source write passes when a red test run is newer than the last test edit and the last green run. The refusal says to run the test and watch it fail, and to run it without a pipe.
-
-A test run is one test command with no shell operator: a pipe, `||`, `;`, `&` or a subshell records nothing. A leading `cd <dir> &&` is allowed. The accepted forms are `npm test`, `npm run test[:x]`, `pnpm`/`yarn`/`bun` `test` or `run test[:x]`, `npx`/`bunx` or `pnpm exec` with a runner (`vitest`, `jest`), `vitest`, `jest`, `pytest`, `python -m pytest`, `uv run pytest`, `go test`, `cargo test`, `make test`, `mvn test`, `./gradlew test`, `dotnet test`, `deno test`, `node --test`, `phpunit`, `rspec`. A failed run records red when the event is `PostToolUseFailure`, or when the output carries Claude Code's `Error: Exit code N` line (a text such as `exit code: 1` inside a passing run does not count). Other test runners are not recognized: their runs record nothing. A run without a failure marker records green. The test edits are the successful `Write`, `Edit`, `MultiEdit` and `NotebookEdit` calls to test files, the same tools that the guard refuses. The guard records the skill arming, the test edits and the runs per session in `tdd-guard.json`; a refused write is counted by the denial counter under the guard name `tdd-guard`.
-
-The model check (`OMC_TDD_GUARD_MODEL=1`) asks one claude call, with no tools and no user or project settings, whether the change implements more than the failing test requires, implements behaviour without a failing test, or adds more than one new test at once. It has a time limit of 20 seconds. Any failure, timeout or unclear answer lets the write through, and a failure prints one `[tdd-guard] model check skipped` line on stderr. The child gets no provider credentials (`ANTHROPIC_*`, API keys and OAuth tokens are removed), so the check needs a claude login in its home directory; with an API key or token alone every call fails and the check never refuses a write.
 #### Public Boundary (`OMC_PUBLIC_BOUNDARY`)
 
 An opt-in guard against private text leaving the machine. It is off unless `OMC_PUBLIC_BOUNDARY=1`. The same check runs as the command `omc public-check` (see below).
@@ -963,6 +956,24 @@ The log is `consents.jsonl` in the Claude config directory (`CLAUDE_CONFIG_DIR`)
 The `PermissionRequest` matcher in `hooks/hooks.json` covers `Bash|Edit|Write|MultiEdit|NotebookEdit|WebFetch`.
 
 Limits: an `edit` consent names one path and a `webfetch` consent one host, with no patterns. The `edit` subject is the path as written under the working directory and is not resolved through links, unlike the log protection.
+
+#### TDD Guard (`pre-tool-enforcer.mjs`, `post-tool-verifier.mjs`, `post-tool-use-failure.mjs`)
+
+Opt-in guard for test-first work (`scripts/lib/tdd-guard.mjs`). A write to a source file is refused until the session shows the test step that comes first. Source files are the common source extensions (`.ts`, `.js`, `.py`, `.go`, `.rs`, and so on); test files (a `.test.` or `.spec.` name, or a `test`, `tests`, `__tests__`, `spec`, `e2e`, `__mocks__` or `fixtures` directory), configuration files (`*.config.*`), declaration files (`*.d.ts`), Markdown and files under `.omc/` are never refused. A file outside the project directory is not refused.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_TDD_GUARD` | (unset) | `1` (order) and `strict` apply only after the session invoked the `tdd` skill through a model Skill-tool call. A skill started with a slash command is not that call and does not arm them; use `always` or `always-strict` for that case. `always` (order) and `always-strict` apply from the start of the session. Any other value leaves the guard off. |
+| `OMC_TDD_GUARD_MODEL` | (unset) | Only `1` turns on the model check after the rule check. It runs only after the `tdd` skill was invoked. |
+| `OMC_TDD_GUARD_CLAUDE_BIN` | `claude` on `PATH` | The claude executable of the model check. Set by the test suite to a stub; use it to point the check at another binary. |
+
+Order mode (`1`, `always`): a source write passes only when a test file was edited after the last green test run. With no green run on record, a test edit alone is enough; with neither a test edit nor a green run, the write is refused and the refusal says no test file was edited yet.
+
+Strict mode (`strict`, `always-strict`): a source write passes when a red test run is newer than the last test edit and the last green run. The refusal says to run the test and watch it fail, and to run it without a pipe.
+
+A test run is one test command with no shell operator: a pipe, `||`, `;`, `&` or a subshell records nothing. A leading `cd <dir> &&` is allowed. The accepted forms are `npm test`, `npm run test[:x]`, `pnpm`/`yarn`/`bun` `test` or `run test[:x]`, `npx`/`bunx` or `pnpm exec` with a runner (`vitest`, `jest`), `vitest`, `jest`, `pytest`, `python -m pytest`, `uv run pytest`, `go test`, `cargo test`, `make test`, `mvn test`, `./gradlew test`, `dotnet test`, `deno test`, `node --test`, `phpunit`, `rspec`. A failed run records red when the event is `PostToolUseFailure`, or when the output carries Claude Code's `Error: Exit code N` line (a text such as `exit code: 1` inside a passing run does not count). Other test runners are not recognized: their runs record nothing. A run without a failure marker records green. The test edits are the successful `Write`, `Edit`, `MultiEdit` and `NotebookEdit` calls to test files, the same tools that the guard refuses. The guard records the skill arming, the test edits and the runs per session in `tdd-guard.json`; a refused write is counted by the denial counter under the guard name `tdd-guard`.
+
+The model check (`OMC_TDD_GUARD_MODEL=1`) asks one claude call, with no tools and no user or project settings, whether the change implements more than the failing test requires, implements behaviour without a failing test, or adds more than one new test at once. It has a time limit of 20 seconds. Any failure, timeout or unclear answer lets the write through, and a failure prints one `[tdd-guard] model check skipped` line on stderr. The child gets no provider credentials (`ANTHROPIC_*`, API keys and OAuth tokens are removed), so the check needs a claude login in its home directory; with an API key or token alone every call fails and the check never refuses a write.
 
 #### Team Runtime Variables
 
@@ -1165,6 +1176,39 @@ Registered under `Interrupt` and `StopFailure` in `hooks/hooks.json`. It records
 
 - Switch: `OMC_CHANNEL_STREAM`, empty by default. It names the parts of the stream to turn on, separated by commas: `progress`, `blocks`, `typing`.
 - Default off: `scripts/run.cjs` exits before it starts the script when the variable is unset or empty. Each event then starts only the runner's node process, with no child, no input read and no state written. With the switch set, the script runs as a child of the runner (two node processes per event on Linux, three on Windows).
+
+### Tool result compression (`post-tool-verifier.mjs`)
+
+Set `OMC_COMPRESS_OUTPUT` to `1` to have the PostToolUse hook cut a long tool result before the model sees it, or to `shadow` to only count the savings. Without the variable the hook answers as before.
+
+- The steps per call: masking (as above), then for a Bash command with a filter, the filter of `scripts/lib/command-filters/index.mjs`; then the cut of `scripts/lib/tool-output-compress.mjs`: a log, a search result or a diff keeps its first and last lines and the error and summary lines with their neighbours; a JSON result is a table (a marker names its original), minified text or a cut of items. A result that saves less than 20% and less than 1 KiB is left as it is, and so is a result above 2 MiB. A cut that runs past 2 seconds is left as it is; the check comes after the work and before an original is written.
+- The filters choose by the command text: `git status`, `git log`, `git diff`, `git show`, `gh pr view`, `gh pr checks`, `cargo test|build|check|clippy`, `jest`, `vitest`, `go test`, `npm|pnpm install`, `pytest`, `docker ps`, `docker images`, `kubectl get`, `make`, `find`, `ls -l`. A compound or piped command (`|`, `&&`, `;`, redirections, `$(`) and a command that starts with `rtk ` get no filter. A filter result is used when it saves at least 1 KiB and 20%; its saving row names the filter in `rule`, and the stored original is the same as for the generic cut. A filter runs on a result of up to 4 MiB.
+- Default tool: `Bash`, and only its `stdout` is cut. `WebFetch`, `Grep` and `Glob` are cut only when `OMC_COMPRESS_TOOLS` names them, and then only a string result; the shape of their results is not verified. `OMC_COMPRESS_TOOLS` adds tool names (comma-separated); an `mcp__` tool is cut only when it is named there. `Read`, `Edit`, `Write` and `NotebookEdit` are never cut.
+- `1`: the masked original is stored under `<state root>/state/compress/<session>/<sha12>.txt`, and the cut text ends with the marker `[omc-compressed: <before>→<after> B, kind=<kind>, original: <path>]`. The hook answers with `hookSpecificOutput.updatedToolOutput`, which replaces the tool result. A JSON result that is cut by items carries its marker and its original itself. A result that already carries the marker is never cut again.
+- `shadow`: nothing is replaced and nothing is stored. The savings are counted and logged, with the size the `1` mode writes (the original is named, not written).
+- The text is masked before it is cut and stored, also when `OMC_REDACT_TOOL_OUTPUT` is unset: the stored original and the replacement must not hold credentials.
+- Savings log: `<state root>/state/compress/savings.jsonl`, one JSON line per compressed call with `ts`, `session`, `agent`, `tool`, `kind`, `rule`, `before`, `after` and `shadow` (sizes in bytes). The log holds names and sizes, never the text. A row is appended without a lock. Once a day (or when `savings.jsonl.pruned` is missing) the log is pruned: rows older than 30 days are dropped, and so are the stored originals of sessions whose directory has not been written for 30 days. A row written during a prune can be lost. `rule` is `null` until the command filters and rule files name the rule that cut the result.
+- `omc compress stats [--since today|1d..30d] [--by tool|kind|rule|agent] [--json]` totals the log for the window (default 7 days) and groups it on request. `omc compress simulate <file> [--tool <name>] [--json]` runs the cut on a file (Bash by default) and prints its kind and sizes; it writes nothing. A percentage is the byte ratio of the tool results; tokens are bytes / 4 and approximate, and the saving on the bill is smaller.
+- Fail-open: a failure to store the original or any exception in the cut leaves the result as it was. The message of the hook is still written.
+- The host must accept a replacement of the result for each tool. Bash is the tool whose shape is documented and the only default tool; for WebFetch, Grep and Glob the shape probe (`OMC_PROBE_TOOL_RESPONSE`) has to confirm the shape on a live session before they are added by default.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_COMPRESS_OUTPUT` | (unset, off) | `1` replaces the cut results as described above; `shadow` only writes the savings log. Any other value leaves the results unchanged. |
+| `OMC_COMPRESS_TOOLS` | (unset) | Comma-separated tool names cut in addition to the default tools (`mcp__` tools only by this list). |
+| `OMC_OUTPUT_INDEX` | (unset, off) | `1` indexes the original of each cut result in the `output` index (7 days) and names its `sha` in the marker as `output_fetch {sha: <sha12>}`; the tools `output_search` and `output_fetch` read it (see [Output Index](TOOLS.md#output-index)). A JSON result is indexed, but its marker names no sha. |
+
+### Read skeleton (`read-budget-preflight.mjs`)
+
+Set `OMC_READ_SKELETON` to `1` to have a full `Read` of a large source file (over the read budget, without `offset` or `limit`) return the file's skeleton instead of the budget warning or denial. The skeleton is the same file with every function, method or Python `def` body longer than five lines replaced by a marker. The marker gives the original line range and the `Read` `offset` and `limit` that show the body. Imports and signatures stay; line numbers in the markers refer to the original file.
+
+- The skeleton is written to `<state root>/state/skeleton/<sha12>.<ext>` and the `Read` is redirected to it with `updatedInput.file_path`. It is a view: `Edit` still needs the original file.
+- Covered extensions: `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.py`. A file with nothing to elide, a file in another language, and a bare `cat` through `Bash` keep the budget gate.
+- The skeleton is used only when it parses with as many error nodes as the original. The parser is the `@ast-grep/napi` package; without it the budget gate applies.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_READ_SKELETON` | (unset, off) | `1` redirects a full `Read` of a large source file to its skeleton, as described above. Any other value keeps the read budget gate. |
 
 ## Magic Keywords
 

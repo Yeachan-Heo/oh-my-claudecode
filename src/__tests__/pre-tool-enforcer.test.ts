@@ -3396,6 +3396,33 @@ describe('pre-tool-enforcer read budget enforcement (issue #4054)', () => {
     expect(hook.permissionDecision).toBeUndefined();
   });
 
+  it('redirects a full read of a large source file to its skeleton behind OMC_READ_SKELETON', () => {
+    writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
+    const filePath = join(tempDir, 'big.ts');
+    const lines: string[] = [];
+    for (let f = 1; f <= 40; f++) {
+      lines.push(`export function fn${f}(a: number): number {`);
+      for (let i = 0; i < 72; i++) lines.push(`  const v${i} = a + ${i};`);
+      lines.push('  return a;', '}', '');
+    }
+    const source = `${lines.join('\n')}\n`;
+    writeFileSync(filePath, source);
+
+    const first = hookOutputOf(readFullFile(filePath, 'session-rb-skel', { OMC_READ_SKELETON: '1' }));
+    expect(first.permissionDecision).toBeUndefined();
+    const skeletonPath = String((first.updatedInput as Record<string, unknown>).file_path);
+    expect(skeletonPath).toMatch(/[\\/]skeleton[\\/][0-9a-f]{12}\.ts$/);
+    const skeleton = readFileSync(skeletonPath, 'utf-8');
+    expect(Buffer.byteLength(skeleton, 'utf8')).toBeLessThanOrEqual(Buffer.byteLength(source, 'utf8') / 4);
+    for (let f = 1; f <= 40; f++) {
+      expect(skeleton).toContain(`export function fn${f}(a: number): number {`);
+    }
+
+    const second = hookOutputOf(readFullFile(filePath, 'session-rb-skel', { OMC_READ_SKELETON: '1' }));
+    expect(second.permissionDecision).toBeUndefined();
+    expect(second.updatedInput).toBeDefined();
+  });
+
   it('gates a bare cat but allows piped, redirected, and ranged shell reads', () => {
     writeReadBudgetConfig({ maxLines: 50, mode: 'deny' });
     const filePath = writeFileWithLines('big.ts', 400);
