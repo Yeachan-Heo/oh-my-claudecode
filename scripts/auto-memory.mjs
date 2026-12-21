@@ -18,7 +18,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { readTranscript } from './lib/transcript-reader.mjs';
-import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { projectSkillsDir, resolveOmcStateRoot } from './lib/state-root.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { backgroundBackendOf, backgroundBatchSize, backgroundRefusal, completeInBackground } from './lib/background-model.mjs';
 import {
@@ -431,7 +431,7 @@ async function skills(words, project, force) {
       process.stderr.write(`no draft named ${name}\n`);
       return 1;
     }
-    const target = join(projectMemoryRootOf(project), '.omc', 'skills', `${name}.md`);
+    const target = join(projectSkillsDir(projectMemoryRootOf(project)), `${name}.md`);
     if (existsSync(target) && !force) {
       process.stderr.write(`${target} exists; use --force to replace it\n`);
       return 1;
