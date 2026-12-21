@@ -865,10 +865,11 @@ export const wikiLookupTool: ToolDefinition<{
         };
       }
       const root = resolved.root;
-      const wanted = args.name.trim().toLowerCase().replace(/\.md$/, '');
+      const wanted = args.name.trim().toLowerCase();
+      const wantedSlug = wanted.replace(/\.md$/, '');
       const found = readAllPages(root).filter(page => {
         const fm = page.frontmatter;
-        return page.filename.replace(/\.md$/, '').toLowerCase() === wanted
+        return page.filename.replace(/\.md$/, '').toLowerCase() === wantedSlug
           || fm.title.toLowerCase() === wanted
           || (fm.aliases ?? []).some(alias => alias.toLowerCase() === wanted);
       });

@@ -35,9 +35,10 @@ export async function memoryStatusCommand(root: string, logger: LoggerLike = con
   logger.log(`searched root: ${root}`);
   logger.log(`scope: ${process.env.OMC_MEMORY_SCOPE?.trim() || 'project'}`);
   logger.log(`vectors: ${vectors.state === 'off' ? 'off'
-    : vectors.state === 'paused' ? `paused (stored ${vectors.model}, configured ${vectors.configuredModel})`
-      : vectors.state === 'empty' ? `empty (configured ${vectors.configuredModel})`
-        : vectors.model ?? 'off'}`);
+    : vectors.state === 'unavailable' ? 'unavailable (better-sqlite3 or FTS5 is missing; run omc memory diagnose)'
+      : vectors.state === 'paused' ? `paused (stored ${vectors.model}, configured ${vectors.configuredModel})`
+        : vectors.state === 'empty' ? `empty (configured ${vectors.configuredModel})`
+          : vectors.model ?? 'off'}`);
   return 0;
 }
 
