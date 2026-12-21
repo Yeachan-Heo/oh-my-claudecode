@@ -184,6 +184,14 @@ describe('PR fleet record', () => {
     expect(() => record(fake.runner, 2, 'progress')).toThrow(FleetError);
   });
 
+  it('refuses a registry whose prs is an array instead of a record', () => {
+    const fake = fakeGh();
+    record(fake.runner, 1, 'progress');
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: [] }));
+    // An array accepts properties silently but JSON drops them: every later round would read rounds 1 again.
+    expect(() => record(fake.runner, 2, 'progress')).toThrow(/unexpected shape/);
+  });
+
   it('surfaces a failed gh call but keeps the escalation recorded, so the next round still stops', () => {
     const fake = fakeGh();
     for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
@@ -325,6 +333,29 @@ describe('PR fleet rearm', () => {
     expect(fake.labels.get(12)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
     expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
+  });
+
+  it('finishes a rearm whose final registry write failed', () => {
+    const fake = fakeGh();
+    escalate(fake.runner, Date.now());
+    let held: ReturnType<typeof acquireFileLockSync> = null;
+    const runner: GhRunner = (args) => {
+      const result = fake.runner(args);
+      // Hold the registry lock once the labels are already rearmed, so only the final write fails.
+      if (!held && args.includes('--remove-label') && args.includes(FLEET_NEEDS_HUMAN_LABEL)) {
+        held = acquireFileLockSync(lockPathFor(join(stateDir, 'pr-fleet.json')));
+      }
+      return result;
+    };
+    try {
+      expect(() => rearmFleetPr({ ...ctxWith(runner), stateLockTimeoutMs: 20 }, 'o/r', 12)).toThrow('Failed to acquire file lock');
+    } finally {
+      if (held) releaseFileLockSync(held);
+    }
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rearmPending: true });
+
+    recordFleetRound(ctxWith(fake.runner), { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 1, needsHumanAt: null, rearmPending: false });
   });
 
   it('refuses a PR with no fleet record', () => {

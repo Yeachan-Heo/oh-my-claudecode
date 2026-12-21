@@ -16,6 +16,7 @@ import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { randomUUID } from 'crypto';
+import { z } from 'zod';
 import { lockPathFor, acquireFileLockSync, releaseFileLockSync, withFileLockSync } from '../../lib/file-lock.js';
 import { type GhRunner } from '../../factory/map-ingest.js';
 
@@ -100,6 +101,8 @@ export interface FleetEntry {
    * never counts as the current one, however the clocks on either side moved.
    */
   generation?: string;
+  /** True after a rearm recorded its intent but before its final registry write landed; the next record finishes it. */
+  rearmPending?: boolean;
   releasedAt: string | null;
 }
 
@@ -107,6 +110,28 @@ export interface FleetState {
   version: 1;
   prs: Record<string, FleetEntry>;
 }
+
+/** The persisted registry, validated at the read boundary: a corrupt file is refused, never silently reset. */
+const fleetEntrySchema = z.object({
+  repo: z.string(),
+  pr: z.number().int().positive(),
+  rounds: z.number().int().nonnegative(),
+  lastRound: z.number().int().nonnegative(),
+  lastVerdict: z.enum(FLEET_VERDICTS),
+  consecutiveFailures: z.number().int().nonnegative(),
+  takeover: z.boolean(),
+  armedAt: z.string(),
+  needsHumanAt: z.string().nullable(),
+  escalationApplied: z.boolean().optional(),
+  generation: z.string().optional(),
+  rearmPending: z.boolean().optional(),
+  releasedAt: z.string().nullable(),
+});
+
+const fleetStateSchema = z.object({
+  version: z.literal(1),
+  prs: z.record(fleetEntrySchema),
+});
 
 export function prKey(repo: string, pr: number): string {
   // GitHub repository names are case-insensitive: `O/R` and `o/r` must name the same registry entry.
@@ -121,11 +146,12 @@ export function readFleetState(stateDir: string): FleetState {
   const path = statePath(stateDir);
   if (!existsSync(path)) return { version: 1, prs: {} };
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as FleetState;
-    if (parsed.version !== 1 || typeof parsed.prs !== 'object' || parsed.prs === null) {
+    const raw = JSON.parse(readFileSync(path, 'utf8')) as { prs?: unknown } | null;
+    // An array satisfies typeof "object" and z.record, and entries attached to it would be dropped by JSON.
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw) || Array.isArray(raw.prs)) {
       throw new Error('unexpected shape');
     }
-    return parsed;
+    return fleetStateSchema.parse(raw);
   } catch (error) {
     throw new FleetError(`cannot read ${path} (fix or remove it; a reset would lose the round counts): ${(error as Error).message}`);
   }
@@ -258,7 +284,12 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
 
 function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
   const key = prKey(input.repo, input.pr);
-  if (!readFleetState(ctx.stateDir).prs[key]) {
+  const stored = readFleetState(ctx.stateDir).prs[key];
+  if (stored?.rearmPending) {
+    // A rearm whose final registry write failed already changed the labels: finish the record it never stored.
+    applyRearmLabels(ctx, input.repo, input.pr);
+    storeRearmed(ctx, key, stored, ctx.now);
+  } else if (!stored) {
     ensureFleetLabels(ctx, input.repo);
     editLabel(ctx, input.repo, input.pr, '--add-label', FLEET_TAKEOVER_LABEL);
   }
@@ -539,6 +570,37 @@ function releaseStoppedPr(ctx: FleetContext, repo: string, pr: number, cutoff: n
   return { pr, action: 'released', reason: 'stopped longer than the limit' };
 }
 
+/** The GitHub side of a rearm: restore omc:takeover, then drop omc:needs-human. */
+function applyRearmLabels(ctx: FleetContext, repo: string, pr: number): void {
+  // The takeover comes back first: if the removal fails, the PR keeps both labels and still reads as escalated,
+  // instead of losing its only label and dropping out of list and sweep.
+  editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
+  const removed = ctx.gh(['pr', 'edit', String(pr), '--repo', repo, '--remove-label', FLEET_NEEDS_HUMAN_LABEL]);
+  if (removed.status !== 0 && !/404|not found/i.test(removed.stderr)) {
+    throw new FleetError(`gh pr edit failed:\n${removed.stderr.trim().slice(0, 400)}`);
+  }
+}
+
+/** Stores the armed entry a rearm leaves behind: counts reset, escalation cleared, a new generation. */
+function storeRearmed(ctx: FleetContext, key: string, base: FleetEntry, now: number): FleetEntry {
+  return updateFleetState(ctx, (state) => {
+    const rearmed: FleetEntry = {
+      ...(state.prs[key] ?? base),
+      rounds: 0,
+      consecutiveFailures: 0,
+      takeover: true,
+      armedAt: iso(now),
+      needsHumanAt: null,
+      escalationApplied: false,
+      rearmPending: false,
+      generation: randomUUID(),
+      releasedAt: null,
+    };
+    state.prs[key] = rearmed;
+    return rearmed;
+  });
+}
+
 /**
  * Clears an escalation after a person has looked at the PR: removes
  * omc:needs-human (a 404 is fine, the label is already gone), restores
@@ -552,29 +614,12 @@ export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): Fleet
     const entry = readFleetState(ctx.stateDir).prs[key];
     if (!entry) throw new FleetError(`no fleet record for ${key}`);
 
-    // The takeover comes back first: if the removal fails, the PR keeps both labels and still reads as escalated,
-    // instead of losing its only label and dropping out of list and sweep.
-    editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
-    const removed = ctx.gh(['pr', 'edit', String(pr), '--repo', repo, '--remove-label', FLEET_NEEDS_HUMAN_LABEL]);
-    if (removed.status !== 0 && !/404|not found/i.test(removed.stderr)) {
-      throw new FleetError(`gh pr edit failed:\n${removed.stderr.trim().slice(0, 400)}`);
-    }
-
-    return updateFleetState(ctx, (state) => {
-      const rearmed: FleetEntry = {
-        ...(state.prs[key] ?? entry),
-        rounds: 0,
-        consecutiveFailures: 0,
-        takeover: true,
-        armedAt: iso(ctx.now),
-        needsHumanAt: null,
-        escalationApplied: false,
-        // A new generation: the next escalation comments even if the old comment's clock is later than this rearm's.
-        generation: randomUUID(),
-        releasedAt: null,
-      };
-      state.prs[key] = rearmed;
-      return rearmed;
+    // Persist the intent first: if the final write fails, the next record finishes the rearm it started.
+    updateFleetState(ctx, (state) => {
+      state.prs[key] = { ...state.prs[key], rearmPending: true };
     });
+    applyRearmLabels(ctx, repo, pr);
+
+    return storeRearmed(ctx, key, entry, ctx.now);
   });
 }
