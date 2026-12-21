@@ -21,6 +21,11 @@
       "name": "empty input passes through",
       "input": "",
       "expected": ""
+    },
+    {
+      "name": "caps the process list at 30 and names the cut ones",
+      "input": "USER PID %CPU COMMAND\nroot 101 0.0 proc-01\nroot 102 0.0 proc-02\nroot 103 0.0 proc-03\nroot 104 0.0 proc-04\nroot 105 0.0 proc-05\nroot 106 0.0 proc-06\nroot 107 0.0 proc-07\nroot 108 0.0 proc-08\nroot 109 0.0 proc-09\nroot 110 0.0 proc-10\nroot 111 0.0 proc-11\nroot 112 0.0 proc-12\nroot 113 0.0 proc-13\nroot 114 0.0 proc-14\nroot 115 0.0 proc-15\nroot 116 0.0 proc-16\nroot 117 0.0 proc-17\nroot 118 0.0 proc-18\nroot 119 0.0 proc-19\nroot 120 0.0 proc-20\nroot 121 0.0 proc-21\nroot 122 0.0 proc-22\nroot 123 0.0 proc-23\nroot 124 0.0 proc-24\nroot 125 0.0 proc-25\nroot 126 0.0 proc-26\nroot 127 0.0 proc-27\nroot 128 0.0 proc-28\nroot 129 0.0 proc-29\nroot 130 0.0 proc-30\nroot 131 0.0 proc-31\nroot 132 0.0 proc-32",
+      "expected": "USER PID %CPU COMMAND\nroot 101 0.0 proc-01\nroot 102 0.0 proc-02\nroot 103 0.0 proc-03\nroot 104 0.0 proc-04\nroot 105 0.0 proc-05\nroot 106 0.0 proc-06\nroot 107 0.0 proc-07\nroot 108 0.0 proc-08\nroot 109 0.0 proc-09\nroot 110 0.0 proc-10\nroot 111 0.0 proc-11\nroot 112 0.0 proc-12\nroot 113 0.0 proc-13\nroot 114 0.0 proc-14\nroot 115 0.0 proc-15\nroot 116 0.0 proc-16\nroot 117 0.0 proc-17\nroot 118 0.0 proc-18\nroot 119 0.0 proc-19\nroot 120 0.0 proc-20\nroot 121 0.0 proc-21\nroot 122 0.0 proc-22\nroot 123 0.0 proc-23\nroot 124 0.0 proc-24\nroot 125 0.0 proc-25\nroot 126 0.0 proc-26\nroot 127 0.0 proc-27\nroot 128 0.0 proc-28\nroot 129 0.0 proc-29\n[… 3 lines elided …]"
     }
   ],
   "savings": {

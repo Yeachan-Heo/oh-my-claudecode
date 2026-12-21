@@ -25,6 +25,11 @@
       "name": "single line passthrough",
       "input": "128K\t.",
       "expected": "128K\t."
+    },
+    {
+      "name": "caps the listing at 40 and names the cut ones",
+      "input": "4.0K dir-01\n4.0K dir-02\n4.0K dir-03\n4.0K dir-04\n4.0K dir-05\n4.0K dir-06\n4.0K dir-07\n4.0K dir-08\n4.0K dir-09\n4.0K dir-10\n4.0K dir-11\n4.0K dir-12\n4.0K dir-13\n4.0K dir-14\n4.0K dir-15\n4.0K dir-16\n4.0K dir-17\n4.0K dir-18\n4.0K dir-19\n4.0K dir-20\n4.0K dir-21\n4.0K dir-22\n4.0K dir-23\n4.0K dir-24\n4.0K dir-25\n4.0K dir-26\n4.0K dir-27\n4.0K dir-28\n4.0K dir-29\n4.0K dir-30\n4.0K dir-31\n4.0K dir-32\n4.0K dir-33\n4.0K dir-34\n4.0K dir-35\n4.0K dir-36\n4.0K dir-37\n4.0K dir-38\n4.0K dir-39\n4.0K dir-40\n4.0K dir-41\n4.0K dir-42",
+      "expected": "4.0K dir-01\n4.0K dir-02\n4.0K dir-03\n4.0K dir-04\n4.0K dir-05\n4.0K dir-06\n4.0K dir-07\n4.0K dir-08\n4.0K dir-09\n4.0K dir-10\n4.0K dir-11\n4.0K dir-12\n4.0K dir-13\n4.0K dir-14\n4.0K dir-15\n4.0K dir-16\n4.0K dir-17\n4.0K dir-18\n4.0K dir-19\n4.0K dir-20\n4.0K dir-21\n4.0K dir-22\n4.0K dir-23\n4.0K dir-24\n4.0K dir-25\n4.0K dir-26\n4.0K dir-27\n4.0K dir-28\n4.0K dir-29\n4.0K dir-30\n4.0K dir-31\n4.0K dir-32\n4.0K dir-33\n4.0K dir-34\n4.0K dir-35\n4.0K dir-36\n4.0K dir-37\n4.0K dir-38\n4.0K dir-39\n4.0K dir-40\n[… 2 lines elided …]"
     }
   ],
   "savings": {

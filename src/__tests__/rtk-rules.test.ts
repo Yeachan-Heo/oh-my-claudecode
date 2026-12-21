@@ -5,13 +5,14 @@
  * of its own sample output.
  */
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { commandFilters, filterFor } from '../../scripts/lib/command-filters/index.mjs';
-import { applyCompressRules, parseRulesText } from '../../scripts/lib/compress-rules.mjs';
+import { applyChain, applyCompressRules, compileChain, parseRulesText } from '../../scripts/lib/compress-rules.mjs';
+import { loadRtkRules } from '../../scripts/lib/command-filters/rtk-rules.mjs';
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
 import { compressRulesTestCommand } from '../cli/commands/compress.js';
@@ -121,18 +122,29 @@ describe('stage order of the rtk methods', () => {
   });
 });
 
+// The user rules file lives under XDG_CONFIG_HOME, or under APPDATA on Windows: both point into the temporary directory.
+function isolateUserConfig(config: string): () => void {
+  const saved = { XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, APPDATA: process.env.APPDATA };
+  process.env.XDG_CONFIG_HOME = config;
+  process.env.APPDATA = config;
+  return () => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+}
+
 describe('omc compress rules test', () => {
   it('passes with the built-in rules alone', () => {
     const dir = mkdtempSync(join(tmpdir(), 'omc-rules-builtin-'));
-    const saved = process.env.XDG_CONFIG_HOME;
-    process.env.XDG_CONFIG_HOME = join(dir, 'config');
+    const restore = isolateUserConfig(join(dir, 'config'));
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     try {
       expect(compressRulesTestCommand({ cwd: dir })).toBe(0);
     } finally {
       log.mockRestore();
-      if (saved === undefined) delete process.env.XDG_CONFIG_HOME;
-      else process.env.XDG_CONFIG_HOME = saved;
+      restore();
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -140,8 +152,7 @@ describe('omc compress rules test', () => {
   it('exits 1 and names the rule and the test that fails', () => {
     const dir = mkdtempSync(join(tmpdir(), 'omc-rules-test-'));
     const config = join(dir, 'config');
-    const saved = process.env.XDG_CONFIG_HOME;
-    process.env.XDG_CONFIG_HOME = config;
+    const restore = isolateUserConfig(config);
     mkdirSync(join(config, 'claude-omc'), { recursive: true });
     writeFileSync(
       join(config, 'claude-omc', 'compress-rules.json'),
@@ -157,10 +168,123 @@ describe('omc compress rules test', () => {
     } finally {
       log.mockRestore();
       error.mockRestore();
-      if (saved === undefined) delete process.env.XDG_CONFIG_HOME;
-      else process.env.XDG_CONFIG_HOME = saved;
+      restore();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('line stages keep the line count and name the lines they cut', () => {
+  it('max_lines names the lines it cuts', () => {
+    expect(applyChain(compileChain(['ansi', { max_lines: 3 }]), 'a\nb\nc\nd\ne')).toBe('a\nb\nc\n[… 2 lines elided …]');
+  });
+
+  it('max_lines adds no marker when nothing is cut', () => {
+    expect(applyChain(compileChain([{ max_lines: 3 }]), 'a\nb\n')).toBe('a\nb\n');
+  });
+
+  it('tail_lines keeps the last lines of a text that ends with a newline', () => {
+    expect(applyChain(compileChain([{ tail_lines: 2 }]), 'a\nb\nc\n')).toBe('[… 1 lines elided …]\nb\nc\n');
+  });
+
+  it('cap counts the lines of a text that ends with a newline', () => {
+    expect(applyChain(compileChain([{ cap: { head: 1, tail: 1 } }]), 'a\nb\nc\nd\n')).toBe('a\n[… 2 lines elided …]\nd\n');
+  });
+});
+
+describe('rtk rules: command matches and the cut of the lines', () => {
+  it.each([
+    ['gcc -Wall -o main main.c', 'gcc'],
+    ['gcc-13 -c a.c', 'gcc'],
+    ['g++ -Wall -o app main.cpp', 'gcc'],
+    ['npx biome check src', 'biome'],
+    ['pnpm biome check src', 'biome'],
+    ['pnpm exec biome check src', 'biome'],
+    ['npx oxlint src', 'oxlint'],
+    ['pnpm oxlint src', 'oxlint'],
+    ['pnpm turbo run build', 'turbo'],
+    ['npx turbo run build', 'turbo'],
+    ['uvx ty check', 'ty'],
+    ['uv run ty check', 'ty'],
+    ['uvx basedpyright src', 'basedpyright'],
+    ['uv run basedpyright src', 'basedpyright'],
+  ])('%s is cut by the %s rule', (command, id) => {
+    expect(filterFor(command)?.id).toBe(id);
+  });
+
+  it('gcc names the warnings it cuts instead of dropping them silently', () => {
+    const warnings = Array.from({ length: 60 }, (_, i) => `main.c:${i + 1}:1: warning: unused variable`).join('\n');
+    const out = filterFor('gcc -Wall -o main main.c')?.apply(warnings);
+    expect(out?.split('\n')).toHaveLength(51);
+    expect(out?.endsWith('[… 10 lines elided …]')).toBe(true);
+  });
+
+  it('oxlint drops its timing and count lines before the result', () => {
+    expect(filterFor('oxlint src')?.apply('Finished in 12ms\nFound 2 warnings\nerror: bad\n')).toBe('error: bad');
+  });
+
+  it('markdownlint drops the blank lines of its output', () => {
+    expect(filterFor('markdownlint docs')?.apply('\ndocs/a.md:1:1 MD013 Line length\n\n')).toBe('docs/a.md:1:1 MD013 Line length');
+  });
+
+  it('ps cuts each process line at 120 characters', () => {
+    expect(filterFor('ps aux')?.apply('USER PID\n' + 'x'.repeat(200))).toBe('USER PID\n' + 'x'.repeat(120));
+  });
+});
+
+describe('rtk rule files: loader', () => {
+  it('compiles exclude_command as a lookahead and refuses a match without the ^ anchor', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-rtk-loader-'));
+    try {
+      const ruleText = (match: string) => JSON.stringify({
+        id: 'zz-tool',
+        source: 'rtk/src/filters/zz-tool.toml',
+        match_command: match,
+        exclude_command: 'zz-tool nope',
+        chain: ['ansi'],
+        tests: [{ name: 'passes', input: 'x', expected: 'x' }],
+        savings: { command: 'zz-tool run', file: 'rtk-df.txt' },
+      });
+      writeFileSync(join(dir, 'zz-tool.json'), ruleText('^zz-tool\\b'));
+      const [rule] = loadRtkRules(dir);
+      expect(rule.match.test('zz-tool run')).toBe(true);
+      expect(rule.match.test('zz-tool nope now')).toBe(false);
+      writeFileSync(join(dir, 'zz-tool.json'), ruleText('zz-tool\\b'));
+      expect(() => loadRtkRules(dir)).toThrow(/anchored with \^/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('rtk rules: lazy loading and a bad rule file', () => {
+  afterEach(() => {
+    vi.doUnmock('../../scripts/lib/command-filters/rtk-rules.mjs');
+    vi.resetModules();
+  });
+
+  it('reads the rtk rules on the first filter lookup, not at import', async () => {
+    vi.resetModules();
+    const load = vi.fn(() => []);
+    vi.doMock('../../scripts/lib/command-filters/rtk-rules.mjs', () => ({ rtkRules: load }));
+    const mod = await import('../../scripts/lib/command-filters/index.mjs');
+    expect(load).not.toHaveBeenCalled();
+    mod.filterFor('npx vitest run');
+    mod.filterFor('npx vitest run');
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it('a rule file that fails to load disables only the rtk rules', async () => {
+    vi.resetModules();
+    vi.doMock('../../scripts/lib/command-filters/rtk-rules.mjs', () => ({
+      rtkRules: () => {
+        throw new Error('bad rule file');
+      },
+    }));
+    const mod = await import('../../scripts/lib/command-filters/index.mjs');
+    expect(() => mod.filterFor('gcc -Wall -o main main.c')).not.toThrow();
+    expect(mod.filterFor('npx vitest run')).not.toBeNull();
+    expect(mod.filterFor('gcc -Wall -o main main.c')).toBeNull();
   });
 });
 

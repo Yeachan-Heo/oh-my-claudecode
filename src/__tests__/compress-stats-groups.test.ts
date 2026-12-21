@@ -1,6 +1,6 @@
 /**
  * `omc compress stats` with the day, week and month groups, the CSV output and `--discover`, which lists the Bash calls of
- * the session transcripts that no rule or filter cuts. The transcripts are written to a temporary home directory.
+ * the session transcripts that no rule or filter cuts. The transcripts are written to temporary home directories.
  */
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -11,19 +11,17 @@ import { dirname, join } from 'node:path';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { compressDiscoverCommand, compressStatsCommand } from '../cli/commands/compress.js';
 import { savingsLogPath } from '../../scripts/lib/compress-savings-log.mjs';
-import { claudeProjectDir } from '../../scripts/lib/bash-history.mjs';
+import { claudeProjectDir, listBashCalls } from '../../scripts/lib/bash-history.mjs';
 
 const NOW = Date.parse('2026-12-18T12:00:00Z');
 let project = '';
-let home = '';
+let root = '';
 let savedState: string | undefined;
 
 beforeAll(() => {
-  const root = mkdtempSync(join(tmpdir(), 'omc-stats-'));
+  root = mkdtempSync(join(tmpdir(), 'omc-stats-'));
   project = join(root, 'project');
-  home = join(root, 'home');
   mkdirSync(project, { recursive: true });
-  mkdirSync(home, { recursive: true });
   savedState = process.env.OMC_STATE_DIR;
   process.env.OMC_STATE_DIR = join(root, 'state');
 });
@@ -31,7 +29,7 @@ beforeAll(() => {
 afterAll(() => {
   if (savedState === undefined) delete process.env.OMC_STATE_DIR;
   else process.env.OMC_STATE_DIR = savedState;
-  rmSync(dirname(project), { recursive: true, force: true });
+  rmSync(root, { recursive: true, force: true });
 });
 
 const row = (ts: string, before: number, after: number, rule: string | null = null) => ({
@@ -46,11 +44,14 @@ const writeRows = (rows: unknown[]) => {
 
 const printed = (spy: { mock: { calls: unknown[][] } }) => spy.mock.calls.map((args) => args.join(' ')).join('\n');
 
+// The day, week and month groups are local (compress.ts), so the rows are made in local time: the same local day in any zone.
+const local = (day: number, hour: number) => new Date(2026, 11, day, hour).toISOString();
+
 // Two days of savings: 2026-12-16 has two calls, 2026-12-17 has one.
 const TWO_DAYS = [
-  row('2026-12-16T09:00:00Z', 1000, 400),
-  row('2026-12-16T15:00:00Z', 2000, 1000, 'uv-sync'),
-  row('2026-12-17T09:00:00Z', 500, 500),
+  row(local(16, 9), 1000, 400),
+  row(local(16, 15), 2000, 1000, 'uv-sync'),
+  row(local(17, 9), 500, 500),
 ];
 
 describe('omc compress stats --by day|week|month --csv', () => {
@@ -103,44 +104,105 @@ describe('omc compress stats --discover', () => {
     type: 'user', timestamp, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'x'.repeat(bytes) }] },
   });
 
-  const writeTranscript = (name: string, lines: string[]) => {
+  // Each test gets its own home directory, so no test reads the transcripts of another.
+  let homes = 0;
+  const freshHome = () => {
+    homes += 1;
+    const home = join(root, `home-${homes}`);
+    mkdirSync(home, { recursive: true });
+    return home;
+  };
+  const writeTranscript = (home: string, name: string, lines: string[]) => {
     const dir = claudeProjectDir(project, home);
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, name), lines.join('\n') + '\n');
   };
+  // The savings window is relative to the real clock, so the savings rows of the fallback are recent.
+  const recent = () => new Date(Date.now() - 60 * 60 * 1000).toISOString();
 
   it('lists the paired Bash calls without a rule or filter, largest first', async () => {
-    writeTranscript('session-a.jsonl', [
+    const home = freshHome();
+    writeTranscript(home, 'session-a.jsonl', [
       bashCall('t1', 'uv sync', '2026-12-17T10:00:00Z'),
       bashResult('t1', 4000, '2026-12-17T10:00:01Z'),
-      bashCall('t2', 'terraform plan', '2026-12-17T10:01:00Z'),
+      bashCall('t2', 'zz-unfiltered-tool run', '2026-12-17T10:01:00Z'),
       bashResult('t2', 9000, '2026-12-17T10:01:01Z'),
-      bashCall('t3', 'echo hi', '2026-12-17T10:02:00Z'),
-      bashResult('t3', 5, '2026-12-17T10:02:01Z'),
+      bashCall('t3', 'zz-other-tool task', '2026-12-17T10:01:30Z'),
+      bashResult('t3', 2000, '2026-12-17T10:01:31Z'),
+      bashCall('t4', 'echo hi', '2026-12-17T10:02:00Z'),
+      bashResult('t4', 5, '2026-12-17T10:02:01Z'),
     ]);
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     try {
       expect(await compressDiscoverCommand({ json: true }, { cwd: project, home })).toBe(0);
-      expect(JSON.parse(printed(log))).toEqual([{ command: 'terraform plan', calls: 1, bytes: 9000 }]);
+      expect(JSON.parse(printed(log))).toEqual([
+        { command: 'zz-unfiltered-tool run', calls: 1, bytes: 9000 },
+        { command: 'zz-other-tool task', calls: 1, bytes: 2000 },
+      ]);
     } finally {
       log.mockRestore();
     }
   });
 
-  it('falls back to the savings log rows with rule null when a call has no result', async () => {
-    const other = mkdtempSync(join(tmpdir(), 'omc-stats-unpaired-'));
+  it('counts the bytes of a large result without keeping its text', async () => {
+    const home = freshHome();
+    writeTranscript(home, 'session-big.jsonl', [
+      bashCall('big', 'zz-big-tool run', '2026-12-17T12:00:00Z'),
+      bashResult('big', 300_000, '2026-12-17T12:00:01Z'),
+    ]);
+    const file = join(claudeProjectDir(project, home), 'session-big.jsonl');
+    expect(await listBashCalls([file])).toEqual([
+      { ts: '2026-12-17T12:00:00Z', session: 'session-big', command: 'zz-big-tool run', resultBytes: 300_000 },
+    ]);
+  });
+
+  it('drops the calls without a result from the list and counts them on stderr', async () => {
+    const home = freshHome();
+    writeTranscript(home, 'session-c.jsonl', [
+      bashCall('t5', 'zz-unfiltered-tool run', '2026-12-17T13:00:00Z'),
+      bashResult('t5', 4000, '2026-12-17T13:00:01Z'),
+      bashCall('t6', 'make build', '2026-12-17T13:01:00Z'),
+    ]);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
-      writeTranscript('session-b.jsonl', [bashCall('t9', 'make build', '2026-12-17T11:00:00Z')]);
-      writeRows([row('2026-12-17T11:00:00Z', 3000, 3000), row('2026-12-17T11:01:00Z', 2000, 500, 'uv-sync')]);
-      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-      try {
-        expect(await compressDiscoverCommand({ json: false }, { cwd: project, home })).toBe(0);
-        expect(printed(log)).toContain('savings log');
-      } finally {
-        log.mockRestore();
-      }
+      expect(await compressDiscoverCommand({ json: true }, { cwd: project, home })).toBe(0);
+      expect(JSON.parse(printed(log))).toEqual([{ command: 'zz-unfiltered-tool run', calls: 1, bytes: 4000 }]);
+      expect(printed(error)).toContain('1 Bash call without a result in its transcript left out');
     } finally {
-      rmSync(other, { recursive: true, force: true });
+      log.mockRestore();
+      error.mockRestore();
+    }
+  });
+
+  it('falls back to the savings log rows with rule null when no call has a result', async () => {
+    const home = freshHome();
+    writeTranscript(home, 'session-b.jsonl', [bashCall('t9', 'make build', '2026-12-17T11:00:00Z')]);
+    writeRows([row(recent(), 3000, 3000), row(recent(), 2000, 500, 'uv-sync')]);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect(await compressDiscoverCommand({ json: true }, { cwd: project, home })).toBe(0);
+      expect(JSON.parse(printed(log))).toEqual([{ command: null, calls: 1, bytes: 3000 }]);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it.each([
+    [{ json: true, since: '7d' }],
+    [{ json: true, by: 'day' }],
+    [{ csv: true }],
+  ])('refuses %j with exit code 1, since it takes only --json', async (options) => {
+    const home = freshHome();
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(await compressDiscoverCommand(options, { cwd: project, home })).toBe(1);
+      expect(log).not.toHaveBeenCalled();
+      expect(printed(error)).toContain('--discover takes only --json');
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
     }
   });
 });

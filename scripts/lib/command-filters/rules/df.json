@@ -21,6 +21,11 @@
       "name": "empty input passes through",
       "input": "",
       "expected": ""
+    },
+    {
+      "name": "caps the lines at 20 and names the cut ones",
+      "input": "Filesystem 1K-blocks Used Use% Mounted on\ndisk01 1024 512 50% /mnt/01\ndisk02 1024 512 50% /mnt/02\ndisk03 1024 512 50% /mnt/03\ndisk04 1024 512 50% /mnt/04\ndisk05 1024 512 50% /mnt/05\ndisk06 1024 512 50% /mnt/06\ndisk07 1024 512 50% /mnt/07\ndisk08 1024 512 50% /mnt/08\ndisk09 1024 512 50% /mnt/09\ndisk10 1024 512 50% /mnt/10\ndisk11 1024 512 50% /mnt/11\ndisk12 1024 512 50% /mnt/12\ndisk13 1024 512 50% /mnt/13\ndisk14 1024 512 50% /mnt/14\ndisk15 1024 512 50% /mnt/15\ndisk16 1024 512 50% /mnt/16\ndisk17 1024 512 50% /mnt/17\ndisk18 1024 512 50% /mnt/18\ndisk19 1024 512 50% /mnt/19\ndisk20 1024 512 50% /mnt/20\ndisk21 1024 512 50% /mnt/21",
+      "expected": "Filesystem 1K-blocks Used Use% Mounted on\ndisk01 1024 512 50% /mnt/01\ndisk02 1024 512 50% /mnt/02\ndisk03 1024 512 50% /mnt/03\ndisk04 1024 512 50% /mnt/04\ndisk05 1024 512 50% /mnt/05\ndisk06 1024 512 50% /mnt/06\ndisk07 1024 512 50% /mnt/07\ndisk08 1024 512 50% /mnt/08\ndisk09 1024 512 50% /mnt/09\ndisk10 1024 512 50% /mnt/10\ndisk11 1024 512 50% /mnt/11\ndisk12 1024 512 50% /mnt/12\ndisk13 1024 512 50% /mnt/13\ndisk14 1024 512 50% /mnt/14\ndisk15 1024 512 50% /mnt/15\ndisk16 1024 512 50% /mnt/16\ndisk17 1024 512 50% /mnt/17\ndisk18 1024 512 50% /mnt/18\ndisk19 1024 512 50% /mnt/19\n[… 2 lines elided …]"
     }
   ],
   "savings": {
