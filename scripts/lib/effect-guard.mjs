@@ -65,11 +65,22 @@ function mentionsJournal(command, effectsDir, baseDir) {
   return false;
 }
 
-/** The path fields of a call that can rewrite them, or [] for a read-only tool or a dry-run preview. */
-function mutationTargets(toolName, input) {
-  const mutating = WRITE_TOOLS.has(toolName) || (MUTATING_TOOL.test(toolName) && input.dryRun !== true);
-  if (!mutating) return [];
-  return ['file_path', 'notebook_path', 'path', 'target'].filter((field) => typeof input[field] === 'string');
+/** Whether a call can rewrite a path; a dry-run preview cannot. */
+function isMutating(toolName, input) {
+  if (WRITE_TOOLS.has(toolName)) return true;
+  if (input.dryRun === true || !MUTATING_TOOL.test(toolName)) return false;
+  if (toolName.startsWith('mcp__')) {
+    // An MCP name such as mcp__calendar__create is not a file write unless it names a path or asks for a dry run.
+    return ['file_path', 'notebook_path', 'path', 'target'].some((field) => typeof input[field] === 'string') || typeof input.dryRun === 'boolean';
+  }
+  return true;
+}
+
+/** The paths a mutating call can rewrite, or [] for a read-only tool. No path means the tool's working-directory default. */
+function mutationTargets(toolName, input, baseDir) {
+  if (!isMutating(toolName, input)) return [];
+  const fields = ['file_path', 'notebook_path', 'path', 'target'].filter((field) => typeof input[field] === 'string');
+  return fields.length > 0 ? fields.map((field) => input[field]) : [baseDir];
 }
 
 /**
@@ -82,11 +93,11 @@ function mutationTargets(toolName, input) {
  */
 function journalWriteReason(toolName, toolInput, effectsDir, baseDir) {
   const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
-  const fields = mutationTargets(toolName, input);
-  if (fields.length > 0) {
+  const targets = mutationTargets(toolName, input, baseDir);
+  if (targets.length > 0) {
     const effectsReal = canonicalPath(effectsDir) ?? effectsDir;
-    for (const field of fields) {
-      const target = canonicalPath(resolvedTarget(input[field], baseDir)) ?? resolvedTarget(input[field], baseDir);
+    for (const value of targets) {
+      const target = canonicalPath(resolvedTarget(value, baseDir)) ?? resolvedTarget(value, baseDir);
       if (isWithin(effectsReal, target) || isDirectoryAncestor(target, effectsReal)) {
         return `[EFFECT GUARD] ${toolName} writes an effect journal record under ${effectsDir}. The journal is written only by effect_commit; a model-written receipt would be replayed without the provider.`;
       }
@@ -114,10 +125,10 @@ function policyTargetReason(toolName, toolInput, rulesPath, baseDir) {
   const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
   const rulesReal = canonicalPath(rulesPath) ?? resolve(rulesPath);
   const targetName = basename(rulesReal).toLowerCase();
-  const fields = mutationTargets(toolName, input);
-  if (fields.length > 0) {
-    for (const field of fields) {
-      const target = canonicalPath(resolvedTarget(input[field], baseDir)) ?? resolvedTarget(input[field], baseDir);
+  const targets = mutationTargets(toolName, input, baseDir);
+  if (targets.length > 0) {
+    for (const value of targets) {
+      const target = canonicalPath(resolvedTarget(value, baseDir)) ?? resolvedTarget(value, baseDir);
       if (target === rulesReal || isDirectoryAncestor(target, rulesReal)) {
         return `[EFFECT GUARD] ${toolName} writes the target of ${EFFECT_ACCEPT_RULES_FILE}. The effect rules file is owner-managed: only the owner edits it.`;
       }
