@@ -51,6 +51,16 @@ describe('test-audit skill', () => {
     expect(campaignMd).toContain('mutation.lock');
   });
 
+  it('removes the owner file before the lock directory, on release and on recovery', () => {
+    const rmdirLines = mutationMd.split('\n').filter((line) => line.includes('rmdir'));
+    expect(rmdirLines).toHaveLength(2);
+    for (const line of rmdirLines) {
+      const owner = line.indexOf('mutation.lock/owner');
+      expect(owner, line).toBeGreaterThanOrEqual(0);
+      expect(line.indexOf('rmdir'), line).toBeGreaterThan(owner);
+    }
+  });
+
   it('forbids deleting a test from a failing baseline', () => {
     expect(skillMd).toContain('failing baseline');
   });

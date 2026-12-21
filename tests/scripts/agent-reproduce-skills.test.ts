@@ -348,6 +348,104 @@ describe("normalize_trace.py Responses API items", () => {
   });
 });
 
+// Writes one capture line and returns its path. A body is either parsed JSON (`{ json }`) or raw text (`{ text }`).
+function requestTrace(file: string, body: { json: unknown } | { text: string }, url = "https://x/v1/messages"): string {
+  const path = join(work, file);
+  const request = { method: "POST", url, headers: {}, body };
+  writeFileSync(path, JSON.stringify({ request, response: { status_code: 200 } }) + "\n", "utf-8");
+  return path;
+}
+
+// Normalizes one capture and writes the result beside it, so compare_traces.py can read both sides.
+function normalizedFile(jsonl: string): string {
+  const result = run("python3", [NORMALIZE, jsonl]);
+  expect(result.status, result.stderr).toBe(0);
+  const out = jsonl.replace(/\.jsonl$/, ".json");
+  writeFileSync(out, result.stdout, "utf-8");
+  return out;
+}
+
+describe("normalize_trace.py bodies cut short at the capture limit", () => {
+  it("gives two different cut-off bodies different normalized requests, even at the same length", () => {
+    // "alpha" and "bravo" have the same length, so only the hash of the cut text can tell them apart.
+    const ref = normalizedFile(requestTrace("cut-ref.jsonl", { text: '{"model":"m","messages":[{"role":"user","content":"alpha' }));
+    const cand = normalizedFile(requestTrace("cut-cand.jsonl", { text: '{"model":"m","messages":[{"role":"user","content":"bravo' }));
+    const result = run("python3", [COMPARE, ref, cand]);
+    expect(result.status, result.stdout).toBe(1);
+    expect(result.stdout).toContain("body_text");
+  });
+
+  it("reports no difference for two identical cut-off bodies", () => {
+    const text = '{"model":"m","messages":[{"role":"user","content":"alpha';
+    const ref = normalizedFile(requestTrace("cut-same-ref.jsonl", { text }));
+    const cand = normalizedFile(requestTrace("cut-same-cand.jsonl", { text }));
+    const result = run("python3", [COMPARE, ref, cand]);
+    expect(result.status, result.stdout).toBe(0);
+  });
+});
+
+describe("normalize_trace.py tool schema definitions", () => {
+  function defsTrace(file: string, keyword: "$defs" | "definitions", definition: unknown): string {
+    const parameters = {
+      type: "object",
+      properties: { amount: { $ref: `#/${keyword}/Token` } },
+      required: ["amount"],
+      [keyword]: { Token: definition },
+    };
+    return requestTrace(
+      file,
+      { json: { model: "m", tools: [{ type: "function", function: { name: "set_limit", description: "Sets a limit.", parameters } }], messages: [{ role: "user", content: "go" }] } },
+      "https://x/v1/chat/completions",
+    );
+  }
+
+  it.each(["$defs", "definitions"] as const)("keeps the %s map, so a changed referenced type is a schema difference", (keyword) => {
+    const tag = keyword.replace("$", "");
+    const ref = normalizedFile(defsTrace(`${tag}-ref.jsonl`, keyword, { type: "string" }));
+    const cand = normalizedFile(defsTrace(`${tag}-cand.jsonl`, keyword, { type: "integer" }));
+    const result = run("python3", [COMPARE, ref, cand]);
+    expect(result.status, result.stdout).toBe(1);
+    expect(result.stdout).toContain("tool[set_limit].schema");
+  });
+
+  it.each(["$defs", "definitions"] as const)("reports no difference for identical %s maps", (keyword) => {
+    const tag = keyword.replace("$", "");
+    const ref = normalizedFile(defsTrace(`${tag}-same-ref.jsonl`, keyword, { type: "string" }));
+    const cand = normalizedFile(defsTrace(`${tag}-same-cand.jsonl`, keyword, { type: "string" }));
+    const result = run("python3", [COMPARE, ref, cand]);
+    expect(result.status, result.stdout).toBe(0);
+  });
+});
+
+describe("normalize_trace.py Responses API string input", () => {
+  function promptTrace(file: string, input: string): string {
+    return requestTrace(file, { json: { model: "gpt-test", stream: true, input } }, "https://x/v1/responses");
+  }
+
+  it("turns a string input into one user message", () => {
+    const result = run("python3", [NORMALIZE, promptTrace("prompt-one.jsonl", "hi")]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).requests[0].messages).toEqual([
+      { role: "user", type: null, content_hash: expect.any(String), content_len: 2 },
+    ]);
+  });
+
+  it("hashes the prompt, so a different string input is a content_hash difference", () => {
+    const ref = normalizedFile(promptTrace("prompt-ref.jsonl", "summarize the repo"));
+    const cand = normalizedFile(promptTrace("prompt-cand.jsonl", "delete the repo"));
+    const result = run("python3", [COMPARE, ref, cand]);
+    expect(result.status, result.stdout).toBe(1);
+    expect(result.stdout).toContain("messages[0].content_hash");
+  });
+
+  it("reports no difference for the same string input", () => {
+    const ref = normalizedFile(promptTrace("prompt-same-ref.jsonl", "summarize the repo"));
+    const cand = normalizedFile(promptTrace("prompt-same-cand.jsonl", "summarize the repo"));
+    const result = run("python3", [COMPARE, ref, cand]);
+    expect(result.status, result.stdout).toBe(0);
+  });
+});
+
 describe("run_with_mitm.sh", () => {
   it("exports proxy and CA variables to the wrapped command", async () => {
     const port = await freePort();
