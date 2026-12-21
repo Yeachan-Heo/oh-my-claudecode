@@ -160,11 +160,12 @@ function requireCapability(session: DebugSession, capability: string, label: str
   }
 }
 
-function spawnSpec(adapter: ResolvedAdapter, cwd: string): DapSpawnSpec {
+function spawnSpec(adapter: ResolvedAdapter, cwd: string, launch?: { program: string; args: string[] }): DapSpawnSpec {
+  const args = launch && adapter.programOnCommandLine ? [...adapter.args, launch.program, ...launch.args] : adapter.args;
   return {
     name: adapter.name,
     command: adapter.executable,
-    args: adapter.args,
+    args,
     cwd,
     connectMode: adapter.connectMode,
   };
@@ -232,13 +233,14 @@ async function launch(args: DebugArgs): Promise<string> {
       ? resolveAdapter(args.adapter, cwd, config)
       : resolveAdapterForProgram(programPath, cwd, config);
   checkProgramKind(programPath, adapter);
-  const session = await DebugSession.open(spawnSpec(adapter, cwd));
+  const programArgs = args.args ?? [];
+  const session = await DebugSession.open(spawnSpec(adapter, cwd, { program: programPath, args: programArgs }));
   setActiveSession(session);
   try {
     await handshake(
       session,
       'launch',
-      { ...adapter.launchDefaults, program: programPath, args: args.args ?? [], cwd },
+      { ...adapter.launchDefaults, program: programPath, args: programArgs, cwd },
       timeoutMs(args),
     );
   } catch (error) {

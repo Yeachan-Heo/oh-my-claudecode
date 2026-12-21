@@ -376,12 +376,18 @@ describe('LSP daemon ensure', () => {
     expect(spawns).toBe(0);
   });
 
-  it('the socket path changes with OMC_LSP_* settings and is stable otherwise', () => {
+  it('the socket path changes with OMC_LSP_* and OMC_PYTHON_LSP settings and is stable otherwise', () => {
+    delete process.env.OMC_PYTHON_LSP;
     process.env.OMC_LSP_IDLE_TIMEOUT_MS = '1000';
     const first = resolveLspDaemonPaths().socketPath;
     expect(resolveLspDaemonPaths().socketPath).toBe(first);
 
     process.env.OMC_LSP_IDLE_TIMEOUT_MS = '2000';
+    expect(resolveLspDaemonPaths().socketPath).not.toBe(first);
+
+    process.env.OMC_LSP_IDLE_TIMEOUT_MS = '1000';
+    expect(resolveLspDaemonPaths().socketPath).toBe(first);
+    process.env.OMC_PYTHON_LSP = 'basedpyright';
     expect(resolveLspDaemonPaths().socketPath).not.toBe(first);
   });
 });

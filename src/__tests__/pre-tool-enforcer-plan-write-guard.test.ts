@@ -997,6 +997,12 @@ describe('plan write guard covers the edit_file tool', () => {
     const input = '@@:open .omc/plans/x.md\n@@:find\n[src/a.js]\n@@:rep\n[src/b.js]';
     expect(verdictOf(callTool(EDIT_FILE, '', { input: { input } }))).toBe('allow');
   });
+
+  it('judges a hashline section and its MV after a find section', () => {
+    const header = '@@:open .omc/plans/x.md\n@@:find\nold\n@@:rep\nnew\n';
+    expect(verdictOf(callTool(EDIT_FILE, '', { input: { input: `${header}[src/a.js#ABCD]\nPUT 1.=1:\n+x` } }))).toBe('deny');
+    expect(verdictOf(callTool(EDIT_FILE, '', { input: { input: `${header}[.omc/plans/y.md#ABCD]\nMV src/a.js` } }))).toBe('deny');
+  });
 });
 
 describe('deep-interview skill releases its state before handoff', () => {

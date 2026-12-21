@@ -202,6 +202,16 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(callTool('edit_file', { input: '[README.md#ABCD]' }, SCIENTIST))).toBe('allow');
   });
 
+  it('deny: refuses debugger actions that run or change a program for the read-only profile only', () => {
+    const DEBUG = 'mcp__t__debug';
+    expect(verdictOf(callTool(DEBUG, { action: 'launch', program: 'script.py' }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('debug', { action: 'evaluate', expression: 'system("rm x")' }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('mcp__plugin_oh-my-claudecode_t__debug', { action: 'write_memory' }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool(DEBUG, { action: 'custom_request', command: 'x' }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool(DEBUG, { action: 'threads' }, EXPLORE))).toBe('allow');
+    expect(verdictOf(callTool(DEBUG, { action: 'launch', program: 'script.py' }, SCIENTIST))).toBe('allow');
+  });
+
   it('deny: refuses binary_edit and binary_script for the read-only profile only', () => {
     expect(verdictOf(callTool('mcp__t__binary_edit', { name: 'add', rename: 'sum' }, EXPLORE))).toBe('deny');
     expect(verdictOf(callTool('mcp__t__binary_script', { code: 'print(1)' }, EXPLORE))).toBe('deny');

@@ -293,6 +293,12 @@ const LSP_REPLACE_TOOL = /(^|__)lsp_replace_symbol$/;
 const LSP_RENAME_TOOL = /(^|__)lsp_rename$/;
 // The edit_file tool writes project files unless dry_run is true.
 const EDIT_FILE_TOOL = /(^|__)edit_file$/;
+// The debug tool can start or control a program and evaluate code; only its inspection actions are read-only.
+const DEBUG_TOOL = /(^|__)debug$/;
+const DEBUG_READONLY_ACTIONS = new Set([
+  'sessions', 'threads', 'stack_trace', 'scopes', 'variables', 'disassemble', 'read_memory', 'modules',
+  'loaded_sources', 'output', 'data_breakpoint_info',
+]);
 
 // Whether a profile judges a tool at all: Bash, Monitor and PowerShell always; the read-only profile also the file writers it refuses.
 export function roleGuardsTool(profile, toolName) {
@@ -300,13 +306,14 @@ export function roleGuardsTool(profile, toolName) {
   return profile === 'readonly' && (
     toolName === 'NotebookEdit' || toolName === 'MultiEdit' || /(^|__)ast_grep_replace$/.test(toolName) || EDIT_FILE_TOOL.test(toolName)
     || BINARY_WRITE_TOOL.test(toolName) || LSP_REPLACE_TOOL.test(toolName) || LSP_RENAME_TOOL.test(toolName)
+    || DEBUG_TOOL.test(toolName)
   );
 }
 
 // The verdict on one tool call of a role: { ok, reason }. Bash and Monitor run the command text under the profile. PowerShell is refused
 // in both profiles, because its text is not read. The read-only profile refuses the file writers, edit_file unless dry_run is true,
-// ast_grep_replace unless dryRun is true,
-// the binary tools that change the project or run code (binary_edit, binary_script), lsp_replace_symbol, and lsp_rename with apply true.
+// ast_grep_replace unless dryRun is true, the binary tools that change the project or run code (binary_edit, binary_script),
+// lsp_replace_symbol, lsp_rename with apply true, and the debug actions that are not pure inspection.
 export function evaluateRoleToolCall(profile, toolName, toolInput) {
   if (toolName === 'Bash' || toolName === 'Monitor') {
     return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile);
@@ -323,6 +330,10 @@ export function evaluateRoleToolCall(profile, toolName, toolInput) {
   if (profile === 'readonly' && LSP_REPLACE_TOOL.test(toolName)) return refuse(`${toolName} writes source files`);
   if (profile === 'readonly' && LSP_RENAME_TOOL.test(toolName) && toolInput?.apply === true) {
     return refuse(`${toolName} with apply true writes source files`);
+  }
+  if (profile === 'readonly' && DEBUG_TOOL.test(toolName)) {
+    const action = typeof toolInput?.action === 'string' ? toolInput.action : '';
+    if (!DEBUG_READONLY_ACTIONS.has(action)) return refuse(`${toolName} action ${action || '(missing)'} can run or change a debugged program`);
   }
   return ALLOW;
 }

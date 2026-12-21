@@ -34,6 +34,8 @@ export interface AdapterSpec {
   attachArguments: AttachArguments;
   acceptsDirectoryProgram: boolean;
   skipAttachRequest: boolean;
+  /** The adapter takes the debuggee program and its arguments as trailing command-line arguments on launch. */
+  programOnCommandLine?: boolean;
   /** What to install, shown when the adapter is missing. */
   installHint?: string;
 }
@@ -148,14 +150,16 @@ const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
   },
   rdbg: {
     command: 'rdbg',
-    args: ['--open', '--command', '--'],
-    connectMode: 'stdio',
+    // rdbg starts its DAP server over TCP and runs the debuggee given on its own command line (not in the launch request).
+    args: ['--open', '--host=127.0.0.1', `--port=${PORT_PLACEHOLDER}`, '--'],
+    connectMode: 'tcp',
     fileTypes: ['.rb', '.rake', '.gemspec'],
     rootMarkers: ['Gemfile', 'Rakefile', '.ruby-version'],
     launchDefaults: { type: 'rdbg' },
     attachDefaults: { type: 'rdbg' },
     acceptsDirectoryProgram: false,
     skipAttachRequest: false,
+    programOnCommandLine: true,
     attachArguments: genericAttachArguments,
     installHint: 'Install the debug gem: gem install debug.',
   },
@@ -210,6 +214,7 @@ export function loadAdapterConfig(projectRoot: string, userRoot: string): Adapte
       attachArguments: base?.attachArguments ?? genericAttachArguments,
       acceptsDirectoryProgram: entry.acceptsDirectoryProgram ?? base?.acceptsDirectoryProgram ?? false,
       skipAttachRequest: entry.skipAttachRequest ?? base?.skipAttachRequest ?? false,
+      programOnCommandLine: base?.programOnCommandLine ?? false,
     };
   }
 

@@ -5,7 +5,7 @@
  * nothing. An I/O error while the files are written can leave the sections written before it. The formats live in scripts/lib/edit-apply.mjs (ported from oh-my-pi, MIT).
  */
 
-import { closeSync, fstatSync, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync } from 'fs';
+import { closeSync, fstatSync, linkSync, lstatSync, readFileSync, realpathSync, unlinkSync } from 'fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { z } from 'zod';
 import { atomicReplaceUserFileSync, type UserFileSnapshot } from '../lib/atomic-write.js';
@@ -115,16 +115,26 @@ function staleMessage(path: string, current: string, lines: string[], anchors: S
   return `${path} changed since it was read. Current tag: [${path}#${current}]\n${rows.join('\n')}`;
 }
 
-// The lines (1-based) that the operations name: the lines they change, and the lines on either side of an insert.
+// The lines (1-based) that the operations name: the lines they change, and the lines on either side of an insert. Bounds are
+// checked before any range is expanded, so a malformed huge range cannot allocate before applyOps rejects it.
 function anchorsOf(ops: Op[], count: number): Set<number> {
   const anchors = new Set<number>();
   for (const op of ops) {
     if (op.type === 'range') {
+      if (!Number.isInteger(op.a) || !Number.isInteger(op.b) || op.a < 0 || op.a >= op.b || op.b > count) {
+        throw new EditError('out_of_range', `lines ${op.a + 1}..${op.b} are not in the file (${count} lines)`);
+      }
       for (let n = op.a + 1; n <= op.b; n++) anchors.add(n);
     } else if (op.type === 'insert') {
       const gap = op.gap === 'end' ? count : op.gap;
+      if (!Number.isInteger(gap) || gap < 0 || gap > count) {
+        throw new EditError('out_of_range', `insert at ${op.gap} is not in the file`);
+      }
       for (const n of [gap, gap + 1]) if (n >= 1 && n <= count) anchors.add(n);
     } else {
+      if (!Number.isInteger(op.line) || op.line < 1 || op.line > count) {
+        throw new EditError('out_of_range', `line ${op.line} is not in the file (${count} lines)`);
+      }
       anchors.add(op.line);
     }
   }
@@ -363,6 +373,19 @@ async function checkParse(plans: Plan[]): Promise<string[]> {
   return notes;
 }
 
+// Move a file without replacing an existing destination: link fails with EEXIST if another call created it after the check.
+function moveWithoutClobber(from: string, to: string): void {
+  try {
+    linkSync(from, to);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new EditError('path', `MV target already exists: ${to}`);
+    }
+    throw error;
+  }
+  unlinkSync(from);
+}
+
 // Writes each changed file in place of its old one, keeping its mode, owner and BOM. The snapshot taken at the read refuses a file
 // that changed since.
 function writePlans(plans: Plan[]): void {
@@ -372,7 +395,7 @@ function writePlans(plans: Plan[]): void {
   }
   for (const plan of plans) {
     if (plan.remove) unlinkSync(plan.real);
-    if (plan.moveTo !== null) renameSync(plan.real, plan.moveTo);
+    if (plan.moveTo !== null) moveWithoutClobber(plan.real, plan.moveTo);
   }
 }
 

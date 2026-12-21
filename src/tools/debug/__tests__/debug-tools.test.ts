@@ -3,9 +3,9 @@
  * at start-up; it speaks the DAP wire format on stdio and records every request it receives, so the tests can check
  * what the tool sent as well as what it returned.
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { delimiter, join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { debugTool } from '../tool.js';
 import { shutdownDebugSessions } from '../session.js';
@@ -641,6 +641,38 @@ describe('debug tool attach', () => {
   it('has no js-debug-adapter built-in', () => {
     expect(loadAdapterConfig(project, emptyHome).adapters).not.toHaveProperty('js-debug-adapter');
   });
+
+  it.runIf(process.platform !== 'win32')('launches rdbg with the program and its arguments on the command line', async () => {
+    const bin = mkdtempSync(join(tmpdir(), 'omc-rdbg-bin-'));
+    const log = join(bin, 'args.log');
+    const fake = join(bin, 'rdbg');
+    writeFileSync(
+      fake,
+      `#!${process.execPath}\nrequire('node:fs').appendFileSync(process.env.FAKE_RDBG_LOG, JSON.stringify(process.argv.slice(2)) + '\\n');\n`,
+    );
+    chmodSync(fake, 0o755);
+    writeFileSync(join(project, 'prog.rb'), 'puts 1\n');
+    const oldPath = process.env.PATH;
+    const oldLog = process.env.FAKE_RDBG_LOG;
+    try {
+      process.env.PATH = `${bin}${delimiter}${oldPath ?? ''}`;
+      process.env.FAKE_RDBG_LOG = log;
+      const launched = await call({ action: 'launch', program: 'prog.rb', cwd: project, args: ['--flag', 'x'] });
+      expect(launched.isError).toBe(true);
+      const args = JSON.parse(readFileSync(log, 'utf8').trim()) as string[];
+      expect(args).not.toContain('--command');
+      expect(args).toContain('--open');
+      expect(args.some((arg) => arg.startsWith('--port='))).toBe(true);
+      const separator = args.indexOf('--');
+      expect(separator).toBeGreaterThan(0);
+      expect(args.slice(separator + 1)).toEqual([join(project, 'prog.rb'), '--flag', 'x']);
+    } finally {
+      process.env.PATH = oldPath;
+      if (oldLog === undefined) delete process.env.FAKE_RDBG_LOG;
+      else process.env.FAKE_RDBG_LOG = oldLog;
+      rmSync(bin, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
 
 describe('debug tool adapter table', () => {

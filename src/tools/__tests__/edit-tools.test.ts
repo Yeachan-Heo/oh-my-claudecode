@@ -169,6 +169,15 @@ describe('edit_file', () => {
     expect(readFileSync(file('a.ts'), 'utf8')).toBe('const y = 2;\n');
   });
 
+  it('rejects an out-of-range hashline range before expanding its anchors', async () => {
+    const text = 'x\n';
+    writeFileSync(file('a.txt'), text);
+    const result = await edit(`[a.txt#${snapshotTag(text)}]\nCUT 1.=1000000000`);
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('out_of_range');
+    expect(readFileSync(file('a.txt'), 'utf8')).toBe(text);
+  });
+
   it('refuses a line that has no block to take with ambiguous_boundary', async () => {
     const text = 'const y = 2;\n\n';
     writeFileSync(file('a.ts'), text);
@@ -250,6 +259,20 @@ describe('edit_file', () => {
     expect(result.isError).toBe(true);
     expect(readFileSync(file('a.txt'), 'utf8')).toBe('a\n');
     expect(readFileSync(file('b.txt'), 'utf8')).toBe('b\n');
+  });
+
+  it('refuses concurrent moves onto the same destination without losing either file', async () => {
+    writeFileSync(file('a.txt'), 'a\n');
+    writeFileSync(file('b.txt'), 'b\n');
+    const results = await Promise.all([
+      edit(`[a.txt#${snapshotTag('a\n')}]\nMV c.txt`),
+      edit(`[b.txt#${snapshotTag('b\n')}]\nMV c.txt`),
+    ]);
+    expect(results.filter((result) => !result.isError)).toHaveLength(1);
+    const failed = results.find((result) => result.isError);
+    expect(failed?.text).toContain('path: MV target already exists');
+    expect(['a\n', 'b\n']).toContain(readFileSync(file('c.txt'), 'utf8'));
+    expect(existsSync(file('a.txt')) !== existsSync(file('b.txt'))).toBe(true);
   });
 
   it('refuses two sections that rename onto the same target', async () => {

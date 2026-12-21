@@ -224,6 +224,24 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     }
   });
 
+  it('consumes the values of pattern-search options before judging the search paths', () => {
+    for (const command of [
+      'rg -e / src',
+      'rg --regexp=/ src',
+      'rg -e / -g "*.ts" src',
+      'rg -g / -e foo src',
+      'rg -r / foo src',
+      'grep -r -e / src',
+      'grep -r --regexp / src',
+      'grep -r -m 5 foo src',
+    ]) {
+      expect(verdictOf(bash(command)), command).toBe('allow');
+    }
+    for (const command of ['rg -e foo /', 'rg -g "*.ts" foo /', 'rg -e foo -g "*.ts" /', 'rg -r x foo /', 'grep -r -e foo /', 'grep -r --regexp=foo /']) {
+      expect(verdictOf(bash(command)), command).toBe('deny');
+    }
+  });
+
   it('judges the roots that fd and fdfind read from --search-path and --base-directory', () => {
     for (const command of [
       'fd --search-path / foo',

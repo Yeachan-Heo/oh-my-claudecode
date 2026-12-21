@@ -119,12 +119,86 @@ function findOperands(args) {
 
 const positionals = (args) => args.filter((arg) => !isOption(arg.text));
 
+// Options that take the next word as their value (or a value after = or glued to a short flag). The scanner removes the
+// option and its value so a pattern or glob such as / is not mistaken for a search path.
+const GREP_VALUE_OPTIONS = {
+  short: new Set(['e', 'f', 'm', 'A', 'B', 'C', 'd', 'D']),
+  long: new Set([
+    '--regexp', '--file', '--max-count', '--label', '--binary-files', '--include', '--exclude',
+    '--exclude-from', '--exclude-dir', '--directories', '--devices', '--after-context', '--before-context',
+    '--context', '--group-separator',
+  ]),
+};
+const RG_VALUE_OPTIONS = {
+  short: new Set(['A', 'B', 'C', 'E', 'e', 'f', 'g', 'j', 'M', 'm', 'r', 't', 'T']),
+  long: new Set([
+    '--after-context', '--before-context', '--color', '--colors', '--context', '--context-separator',
+    '--dfa-size-limit', '--encoding', '--engine', '--field-context-separator', '--field-match-separator',
+    '--file', '--glob', '--iglob', '--ignore-file', '--max-columns', '--max-count', '--max-depth',
+    '--max-filesize', '--path-separator', '--pre', '--pre-glob', '--regex-size-limit', '--regexp',
+    '--replace', '--sort', '--sortr', '--threads', '--type', '--type-add', '--type-clear', '--type-not',
+  ]),
+};
+const AG_VALUE_OPTIONS = {
+  short: new Set(['A', 'B', 'C', 'G', 'g', 'm']),
+  long: new Set([
+    ...RG_VALUE_OPTIONS.long, '--after', '--before', '--depth', '--file-search-regex', '--ignore',
+    '--ignore-dir', '--path-to-ignore', '--pager', '--width', '--match', '--output',
+  ]),
+};
+
 // The operands of a pattern search (grep, rg, ag, ack): the first operand is the pattern, unless -e or -f gives one, or --files
-// lists files without a pattern.
-function patternOperands(args) {
-  const paths = positionals(args);
-  const patternGiven = args.some((arg) => /^(-e|-f|--regexp|--file)(=|$)/.test(arg.text));
-  const noPattern = args.some((arg) => arg.text === '--files');
+// lists files without a pattern. Option values are consumed by the scanner and never left among the operands.
+function scanPatternArgs(args, valueOptions) {
+  const filtered = [];
+  let patternGiven = false;
+  let noPattern = false;
+  let recursive = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const text = args[i].text;
+    if (text === '--') {
+      filtered.push(...args.slice(i + 1));
+      break;
+    }
+    if (!isOption(text)) {
+      filtered.push(args[i]);
+      continue;
+    }
+    if (text.startsWith('--')) {
+      const eq = text.indexOf('=');
+      const name = eq > 0 ? text.slice(0, eq) : text;
+      const inline = eq > 0 ? text.slice(eq + 1) : undefined;
+      if (name === '--regexp' || name === '--file') patternGiven = true;
+      if (name === '--files') noPattern = true;
+      if (name === '--recursive' || name === '--dereference-recursive') recursive = true;
+      if (name === '--directories' && (inline ?? args[i + 1]?.text) === 'recurse') recursive = true;
+      if (inline === undefined && valueOptions.long.has(name)) i += 1;
+      continue;
+    }
+    const body = text.slice(1);
+    let skipNext = false;
+    for (let j = 0; j < body.length; j += 1) {
+      const flag = body[j];
+      if (flag === 'r' || flag === 'R') recursive = true;
+      if (flag === 'e' || flag === 'f') patternGiven = true;
+      if (flag === 'd') {
+        const rest = body.slice(j + 1);
+        if ((rest || args[i + 1]?.text) === 'recurse') recursive = true;
+        if (rest === '') skipNext = true;
+        break;
+      }
+      if (valueOptions.short.has(flag)) {
+        if (body.slice(j + 1) === '') skipNext = true;
+        break;
+      }
+    }
+    if (skipNext) i += 1;
+  }
+  return { positionals: filtered, patternGiven, noPattern, recursive };
+}
+
+function patternOperands(args, valueOptions = RG_VALUE_OPTIONS) {
+  const { positionals: paths, patternGiven, noPattern } = scanPatternArgs(args, valueOptions);
   return patternGiven || noPattern ? paths : paths.slice(1);
 }
 
@@ -134,12 +208,11 @@ const recursiveLs = (arg) => arg.text === '--recursive' || (isShortCluster(arg.t
 
 // grep -d and --directories take a value: the word after them is neither the pattern nor a path. -d recurse (also as two words after
 // --directories, or --directories=recurse) makes the search recurse.
-const takesDirectories = (args, k) => k > 0 && (args[k - 1].text === '-d' || args[k - 1].text === '--directories');
 function grepOperands(args) {
-  const recursive = args.some(
-    (arg, k) => recursiveGrep(arg) || arg.text === '--directories=recurse' || (arg.text === 'recurse' && takesDirectories(args, k)),
-  );
-  return recursive ? patternOperands(args.filter((arg, k) => !takesDirectories(args, k))) : null;
+  const scanned = scanPatternArgs(args, GREP_VALUE_OPTIONS);
+  const recursive = scanned.recursive || args.some((arg) => recursiveGrep(arg));
+  if (!recursive) return null;
+  return scanned.patternGiven || scanned.noPattern ? scanned.positionals : scanned.positionals.slice(1);
 }
 
 // fd reads --search-path and --base-directory as the directories it searches, the value in the next word or after =. Those values are
@@ -169,9 +242,9 @@ const SEARCHERS = {
   find: findOperands,
   fd: fdOperands,
   fdfind: fdOperands,
-  rg: patternOperands,
-  ag: patternOperands,
-  ack: patternOperands,
+  rg: (args) => patternOperands(args, RG_VALUE_OPTIONS),
+  ag: (args) => patternOperands(args, AG_VALUE_OPTIONS),
+  ack: (args) => patternOperands(args, AG_VALUE_OPTIONS),
   grep: grepOperands,
   ls: (args) => (args.some(recursiveLs) ? positionals(args) : null),
   tree: positionals,
