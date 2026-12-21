@@ -1795,6 +1795,13 @@ This article argues that fake popularity signals damage trust in open source.`;
       expect(result.gatedKeywords).toContain('autopilot');
     });
 
+    it('should drop ultragoal from the ralplan redirect together with ralph', () => {
+      const result = applyRalplanGate(['ralph', 'ultragoal'], 'ralph: run ultragoal to fix this');
+      expect(result.gateApplied).toBe(true);
+      expect(result.keywords).toEqual(['ralplan']);
+      expect(result.gatedKeywords).toEqual(['ralph', 'ultragoal']);
+    });
+
     it('should not gate with force: escape hatch', () => {
       const result = applyRalplanGate(['ralph'], 'force: ralph fix this');
       expect(result.gateApplied).toBe(false);

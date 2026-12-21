@@ -2,7 +2,7 @@
  * parseEffectAcceptRules: a rules file is loaded whole or refused whole, and every refusal names the rule it failed on.
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -31,9 +31,14 @@ describe('effect acceptance rules file', () => {
     ['an array rule', JSON.stringify([[]]), 'rule 0: not an object'],
     ['an unknown field', JSON.stringify([{ ...valid, requires: 'strict' }]), 'rule 0: unknown field requires'],
     ['an empty tool', JSON.stringify([{ ...valid, tool: '' }]), 'rule 0: tool must be a non-empty string'],
+    ['a missing tool', JSON.stringify([{ match: 'gh release create', effect_kind: 'release' }]), 'rule 0: tool must be a non-empty string'],
+    ['a non-string tool', JSON.stringify([{ ...valid, tool: 5 }]), 'rule 0: tool must be a non-empty string'],
+    ['a missing match', JSON.stringify([{ tool: 'Bash', effect_kind: 'release' }]), 'rule 0: match must be a non-empty string'],
     ['a non-string match', JSON.stringify([{ ...valid, match: 1 }]), 'rule 0: match must be a non-empty string'],
     ['an empty match', JSON.stringify([{ ...valid, match: '' }]), 'rule 0: match must be a non-empty string'],
     ['a bad effect_kind', JSON.stringify([{ ...valid, effect_kind: 'Release Now' }]), 'rule 0: effect_kind is not valid'],
+    ['a missing effect_kind', JSON.stringify([{ tool: 'Bash', match: 'gh release create' }]), 'rule 0: effect_kind is not valid'],
+    ['a non-string effect_kind', JSON.stringify([{ ...valid, effect_kind: 5 }]), 'rule 0: effect_kind is not valid'],
     ['an unknown require value', JSON.stringify([{ ...valid, require: 'loose' }]), 'rule 0: require must be strict or explicit_no_blind_retry'],
     [
       'explicit_no_blind_retry without an owner authorization',
@@ -108,6 +113,22 @@ describe('effect acceptance rule matching', () => {
   it('searches the string values nested in the input', () => {
     expect(findProtectedRule([release], 'Bash', { args: { steps: ['echo', 'gh release create v1'] } })).toBe(release);
   });
+
+  it('ignores non-string fields of the input', () => {
+    const star = { tool: 'Bash', match: '*', effect_kind: 'shell' };
+    expect(findProtectedRule([release], 'Bash', { command: 'gh release create v1', retries: 3, dryRun: false, note: null })).toBe(release);
+    expect(findProtectedRule([release], 'Bash', { retries: 3, dryRun: false, note: null })).toBeUndefined();
+    expect(findProtectedRule([star], 'Bash', { retries: 3, dryRun: false, note: null })).toBe(star);
+  });
+
+  it('treats a null, undefined or non-object input as empty text', () => {
+    const star = { tool: 'Bash', match: '*', effect_kind: 'shell' };
+    for (const input of [null, undefined, 42, false]) {
+      expect(findProtectedRule([release], 'Bash', input)).toBeUndefined();
+      expect(findProtectedRule([star], 'Bash', input)).toBe(star);
+      expect(findProtectedRule([star], 'Write', input)).toBeUndefined();
+    }
+  });
 });
 
 describe('effect acceptance rules file writes', () => {
@@ -117,7 +138,10 @@ describe('effect acceptance rules file writes', () => {
     ['MultiEdit', { file_path: '/repo/.omc/effect-accept.json' }],
     ['NotebookEdit', { notebook_path: '/repo/.omc/effect-accept.json' }],
     ['Write', { path: '/repo/.omc/effect-accept.json' }],
+    ['Write', { file_path: '/repo/.omc/EFFECT-ACCEPT.JSON' }],
+    ['Edit', { file_path: '/repo/.omc/Effect-Accept.Json' }],
     ['Bash', { command: 'echo [] > .omc/effect-accept.json' }],
+    ['Bash', { command: 'echo [] > .omc/EFFECT-ACCEPT.JSON' }],
     ['PowerShell', { command: 'Set-Content .omc/effect-accept.json' }],
   ])('counts a %s call that writes the rules file', (tool, input) => {
     expect(isEffectRulesWrite(tool, input)).toBe(true);
@@ -127,6 +151,7 @@ describe('effect acceptance rules file writes', () => {
     expect(isEffectRulesWrite('Write', { file_path: '/repo/src/index.ts' })).toBe(false);
     expect(isEffectRulesWrite('Write', { file_path: '/repo/effect-accept.json/x.ts' })).toBe(false);
     expect(isEffectRulesWrite('Read', { file_path: '/repo/.omc/effect-accept.json' })).toBe(false);
+    expect(isEffectRulesWrite('Write', { file_path: '/repo/effect-accept.json.bak' })).toBe(false);
     expect(isEffectRulesWrite('Bash', { command: 'npm test' })).toBe(false);
     expect(isEffectRulesWrite('Write', null)).toBe(false);
     expect(isEffectRulesWrite('Bash', null)).toBe(false);
@@ -166,6 +191,23 @@ describe('effect acceptance rules loading', () => {
     mkdirSync(path);
     expect(loadEffectAcceptRules(path)).toStrictEqual({ rules: [], error: 'unreadable' });
   });
+
+  // An unsearchable parent makes the lookup fail with EACCES: that is not an absent file, so the policy must not be
+  // silently disabled. root ignores the mode bits, and Windows has no comparable check.
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'reports a rules file under an inaccessible parent as unreadable',
+    () => {
+      const locked = join(dir, 'locked');
+      mkdirSync(locked);
+      writeFileSync(join(locked, 'effect-accept.json'), JSON.stringify([rule]));
+      chmodSync(locked, 0o000);
+      try {
+        expect(loadEffectAcceptRules(join(locked, 'effect-accept.json'))).toStrictEqual({ rules: [], error: 'unreadable' });
+      } finally {
+        chmodSync(locked, 0o700);
+      }
+    },
+  );
 
   it('loads a valid file and refuses an invalid one whole', () => {
     const good = join(dir, 'good.json');

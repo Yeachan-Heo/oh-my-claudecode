@@ -13,50 +13,9 @@ import { existsSync, readFileSync, readdirSync } from 'fs';
 import { dirname, join } from 'path';
 import { atomicWriteJsonSync, ensureDirSync } from '../../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
-
-export type EffectState = 'intent' | 'dispatched' | 'accepted' | 'rejected' | 'no_change' | 'outcome_unknown';
-export type EffectDecision = 'accepted' | 'rejected' | 'no_change';
-
-export interface EffectReceipt {
-  decision: EffectDecision;
-  receipt_id: string | null;
-  projection: Record<string, unknown> | null;
-  source: 'provider' | 'owner';
-}
-
-export interface EffectRecord {
-  scope: string;
-  key: string;
-  binding_sha256: string;
-  state: EffectState;
-  receipt?: EffectReceipt;
-  updated_at: string;
-}
-
-export interface BeginResult {
-  status: 'created' | 'existing' | 'binding_conflict';
-  record: EffectRecord;
-}
-
-export interface TransitionResult {
-  status: 'updated' | 'unchanged' | 'binding_conflict';
-  changed: boolean;
-  record: EffectRecord;
-}
-
-const LOCK_TIMEOUT_MS = 10_000;
-
-// Which states a record may move to. A terminal state has no entry: once reached, the record is never changed.
-const TRANSITIONS: Record<EffectState, readonly EffectState[]> = {
-  intent: ['dispatched'],
-  dispatched: ['accepted', 'rejected', 'no_change', 'outcome_unknown'],
-  outcome_unknown: ['accepted', 'rejected', 'no_change'],
-  accepted: [],
-  rejected: [],
-  no_change: [],
-};
-
-const SCOPE_PATTERN = /^[A-Za-z0-9._-]+$/;
+import { EFFECT_LOCK_TIMEOUT_MS, EFFECT_TRANSITIONS } from './constants.js';
+import { EffectKeySchema, EffectScopeSchema } from './schemas.js';
+import type { BeginResult, EffectReceipt, EffectRecord, EffectState, TransitionResult } from './types.js';
 
 export function sha256Hex(text: string): string {
   return createHash('sha256').update(text).digest('hex');
@@ -66,12 +25,14 @@ export function isTerminalState(state: EffectState): boolean {
   return state === 'accepted' || state === 'rejected' || state === 'no_change';
 }
 
+/** Hash of a key that passed the schema check. */
+function effectKeyHash(key: string): string {
+  return sha256Hex(EffectKeySchema.parse(key));
+}
+
 /** Path of the record of one key in one scope: state/effects/<scope>/<sha256(key)>.json. */
 export function effectRecordPath(stateDir: string, scope: string, key: string): string {
-  if (!SCOPE_PATTERN.test(scope) || scope === '.' || scope === '..') {
-    throw new Error(`invalid effect scope: ${JSON.stringify(scope)}`);
-  }
-  return join(stateDir, 'effects', scope, `${sha256Hex(key)}.json`);
+  return join(stateDir, 'effects', EffectScopeSchema.parse(scope), `${effectKeyHash(key)}.json`);
 }
 
 export function readEffectRecord(stateDir: string, scope: string, key: string): EffectRecord | undefined {
@@ -80,9 +41,9 @@ export function readEffectRecord(stateDir: string, scope: string, key: string): 
 
 /** Every record of one key, across scopes. Used by the owner command, which gets the key without the scope. */
 export function findEffectRecordsByKey(stateDir: string, key: string): EffectRecord[] {
+  const fileName = `${effectKeyHash(key)}.json`;
   const root = join(stateDir, 'effects');
   if (!existsSync(root)) return [];
-  const fileName = `${sha256Hex(key)}.json`;
   const records: EffectRecord[] = [];
   for (const scope of readdirSync(root)) {
     const record = readRecordAt(join(root, scope, fileName));
@@ -120,7 +81,7 @@ export function beginEffect(input: { stateDir: string; scope: string; key: strin
 /**
  * Move a record to a new state under the lock. A terminal record is never changed. When bindingSha256 is given, a record
  * with another binding is left alone and reported as binding_conflict. The owner command omits the binding.
- * A move follows TRANSITIONS; `intent` is set only by beginEffect. A terminal state needs a receipt whose decision is that
+ * A move follows EFFECT_TRANSITIONS; `intent` is set only by beginEffect. A terminal state needs a receipt whose decision is that
  * state, and a non-terminal state takes no receipt.
  */
 export function transitionEffect(input: {
@@ -144,7 +105,7 @@ export function transitionEffect(input: {
       throw new Error(`terminal state ${input.to} needs a receipt with decision ${input.to}`);
     }
     if (!terminal && input.receipt) throw new Error(`state ${input.to} takes no receipt`);
-    if (!TRANSITIONS[record.state].includes(input.to)) {
+    if (!EFFECT_TRANSITIONS[record.state].includes(input.to)) {
       throw new Error(`no transition from ${record.state} to ${input.to}`);
     }
     const next: EffectRecord = {
@@ -165,5 +126,5 @@ function readRecordAt(path: string): EffectRecord | undefined {
 
 function withRecordLock<T>(path: string, fn: () => T): T {
   ensureDirSync(dirname(path));
-  return withFileLockSync(lockPathFor(path), fn, { timeoutMs: LOCK_TIMEOUT_MS });
+  return withFileLockSync(lockPathFor(path), fn, { timeoutMs: EFFECT_LOCK_TIMEOUT_MS });
 }
