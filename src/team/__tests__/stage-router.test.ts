@@ -321,5 +321,25 @@ describe('stage-router resolveRoleAssignment', () => {
       expect(snap.critic.fallback.provider).toBe('claude');
       expect(snap.critic.fallback.cliHome).toBeUndefined();
     });
+
+    it('refuses a CLI home of a config built in code whose directory is not absolute', () => {
+      const relative: PluginConfig = {
+        team: {
+          accounts: [{ id: 'codex-2', type: 'cli', key: { dir: 'codex-2' } }],
+          roleRouting: { critic: { provider: 'codex', account: 'codex-2' } } as TeamRoleRoutingConfig,
+        },
+      };
+      expect(() => buildResolvedRoutingSnapshot(relative)).toThrow(/team\.roleRouting\.critic\.account/);
+    });
+
+    it('refuses a CLI account id of a config built in code that is not id-shaped', () => {
+      const badId: PluginConfig = {
+        team: {
+          accounts: [{ id: '../x', type: 'cli', key: { dir: CODEX_2_DIR } }],
+          roleRouting: { critic: { provider: 'codex', account: '../x' } } as TeamRoleRoutingConfig,
+        },
+      };
+      expect(() => buildResolvedRoutingSnapshot(badId)).toThrow(/team\.roleRouting\.critic\.account/);
+    });
   });
 });
