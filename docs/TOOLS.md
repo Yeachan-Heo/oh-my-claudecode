@@ -518,6 +518,8 @@ ast_grep_search(pattern="const [$STATE, $SETTER] = useState($INIT)", lang="tsx")
 ast_grep_search(pattern="try { $$$ } catch($ERR) { $$$ }", lang="typescript")
 ```
 
+A directory search reads at most 1,000 files of the target language. When the directory has more, the output says `Searched 1000 of N ... (file limit reached; results may be incomplete)` and tells you to narrow `path`, so a `No matches found` line is not mistaken for a complete search. A result cut by `maxResults` says `Showing the first N match(es) (result limit reached; ...)`.
+
 #### `ast_grep_replace`
 
 Replaces code using structural AST patterns.

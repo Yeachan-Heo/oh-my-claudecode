@@ -232,27 +232,35 @@ export const EXT_TO_LANG: Record<string, string> = {
   ".yml": "yaml",
 };
 
+export interface FilesForLanguageResult {
+  /** The files to search, at most `maxFiles` of them. */
+  files: string[];
+  /** Every file of the language under the path, including files over the cap. */
+  totalFiles: number;
+  /** True when `totalFiles` is larger than `files.length`. */
+  truncated: boolean;
+}
+
 /**
- * Get files matching the language in a directory
+ * Get files matching the language in a directory. The walk still counts every
+ * matching file after the cap, so callers can tell that `maxFiles` cut the
+ * list short instead of presenting a partial list as complete.
  */
 export function getFilesForLanguage(
   dirPath: string,
   language: string,
   maxFiles = 1000,
-): string[] {
+): FilesForLanguageResult {
   const files: string[] = [];
+  let totalFiles = 0;
   const extensions = Object.entries(EXT_TO_LANG)
     .filter(([_, lang]) => lang === language)
     .map(([ext]) => ext);
 
   function walk(dir: string) {
-    if (files.length >= maxFiles) return;
-
     try {
       const entries = readdirSync(dir, { withFileTypes: true });
       for (const entry of entries) {
-        if (files.length >= maxFiles) return;
-
         const fullPath = join(dir, entry.name);
 
         // Skip common non-source directories
@@ -273,7 +281,8 @@ export function getFilesForLanguage(
         } else if (entry.isFile()) {
           const ext = extname(entry.name).toLowerCase();
           if (extensions.includes(ext)) {
-            files.push(fullPath);
+            totalFiles += 1;
+            if (files.length < maxFiles) files.push(fullPath);
           }
         }
       }
@@ -293,11 +302,30 @@ export function getFilesForLanguage(
   }
 
   if (stat.isFile()) {
-    return [resolvedPath];
+    return { files: [resolvedPath], totalFiles: 1, truncated: false };
   }
 
   walk(resolvedPath);
-  return files;
+  return { files, totalFiles, truncated: totalFiles > files.length };
+}
+
+/**
+ * Describe the files a tool searched. When the file cap cut the walk short,
+ * say how many files were skipped, so a "No matches found" result is not read
+ * as complete.
+ */
+function searchedFilesLine(
+  scope: FilesForLanguageResult,
+  language: string,
+  path: string,
+): string {
+  if (!scope.truncated) {
+    return `Searched ${scope.files.length} ${language} file(s) in ${path}`;
+  }
+  return (
+    `Searched ${scope.files.length} of ${scope.totalFiles} ${language} file(s) in ${path} ` +
+    `(file limit reached; results may be incomplete)\nNarrow "path" to search the rest.`
+  );
 }
 
 /**
@@ -396,7 +424,8 @@ Note: Patterns must be valid AST nodes for the language.`,
           ],
         };
       }
-      const files = getFilesForLanguage(validatedPath, language);
+      const scope = getFilesForLanguage(validatedPath, language);
+      const { files } = scope;
 
       if (files.length === 0) {
         return {
@@ -443,7 +472,7 @@ Note: Patterns must be valid AST nodes for the language.`,
           content: [
             {
               type: "text" as const,
-              text: `No matches found for pattern: ${pattern}\n\nSearched ${files.length} ${language} file(s) in ${path}\n\nTip: Ensure the pattern is a valid AST node. For example:\n- Use "function $NAME" not just "$NAME"\n- Use "console.log($X)" not "console.log"`,
+              text: `No matches found for pattern: ${pattern}\n\n${searchedFilesLine(scope, language, path)}\n\nTip: Ensure the pattern is a valid AST node. For example:\n- Use "function $NAME" not just "$NAME"\n- Use "console.log($X)" not "console.log"`,
             },
           ],
         };
@@ -455,11 +484,19 @@ Note: Patterns must be valid AST nodes for the language.`,
         : hits
             .map((hit) => `${hit.file}:${hit.startLine}\n${hit.body}`)
             .join("\n\n---\n\n");
+      const notices = [
+        ...(scope.truncated ? [searchedFilesLine(scope, language, path)] : []),
+        ...(hits.length >= maxResults
+          ? [
+              `Showing the first ${hits.length} match(es) (result limit reached; more matches may exist — raise maxResults or narrow "path")`,
+            ]
+          : []),
+      ].join("\n\n");
       return {
         content: [
           {
             type: "text" as const,
-            text: header + body,
+            text: header + body + (notices ? `\n\n${notices}` : ""),
           },
         ],
       };
@@ -531,7 +568,8 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
           ],
         };
       }
-      const files = getFilesForLanguage(validatedPath, language);
+      const scope = getFilesForLanguage(validatedPath, language);
+      const { files } = scope;
 
       if (files.length === 0) {
         return {
@@ -702,7 +740,7 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
           content: [
             {
               type: "text" as const,
-              text: `No matches found for pattern: ${pattern}\n\nSearched ${files.length} ${language} file(s) in ${path}`,
+              text: `No matches found for pattern: ${pattern}\n\n${searchedFilesLine(scope, language, path)}`,
             },
           ],
         };
@@ -730,6 +768,7 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
           : "";
 
       const notices = [
+        ...(scope.truncated ? [searchedFilesLine(scope, language, path)] : []),
         ...fallbackFiles.map((file) => `Written in place (rename refused): ${file}`),
         ...failed.map((f) => `Failed to write ${f.file}: ${f.message}`),
       ].join("\n");

@@ -118,7 +118,7 @@ function selectSourceFiles(
   priority: Set<string>,
 ): { selected: string[]; available: number; counts: [string, number][] } {
   const perLanguage = SYMBOL_LANGUAGES.map((lang) =>
-    getFilesForLanguage(root, lang, Number.POSITIVE_INFINITY).sort(),
+    getFilesForLanguage(root, lang, Number.POSITIVE_INFINITY).files.sort(),
   );
   const available = perLanguage.reduce((total, files) => total + files.length, 0);
 
