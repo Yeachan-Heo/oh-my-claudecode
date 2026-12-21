@@ -38,6 +38,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'ssh': 'ssh',
   'ssh-files': 'ssh-files',
   'image': 'image',
+  'desktop': 'desktop',
   'acp': 'acp',
   'binary': 'binary',
   'memory-directives': 'memory-directives',

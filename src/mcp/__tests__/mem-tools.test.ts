@@ -63,16 +63,19 @@ describe('mem tool group registration', () => {
     for (const name of MEM_NAMES) expect(names).not.toContain(name);
   });
 
-  it('registers the three tools under the mem category, read-only, when the group is enabled', () => {
+  it('registers the three tools under the mem category, not read-only (they write the index), when the group is enabled', () => {
     const tools = buildAllTools({ OMC_ENABLE_TOOLS: 'mem' }).filter((tool) => tool.category === TOOL_CATEGORIES.MEM);
     expect(tools.map((tool) => tool.name)).toEqual(MEM_NAMES);
-    for (const tool of tools) expect(tool.annotations?.readOnlyHint, tool.name).toBe(true);
+    for (const tool of tools) expect(tool.annotations?.readOnlyHint, tool.name).toBe(false);
   });
 
   it('hides the group when OMC_DISABLE_TOOLS names it too', () => {
     const tools = buildAllTools({ OMC_ENABLE_TOOLS: 'mem' });
     const listed = buildListToolsResponse('mem', tools).tools.map((tool) => tool.name);
     for (const name of MEM_NAMES) expect(listed).not.toContain(name);
+    // A positive control: the same listing without the disable list does contain the three tools.
+    const enabled = buildListToolsResponse(undefined, tools).tools.map((tool) => tool.name);
+    for (const name of MEM_NAMES) expect(enabled).toContain(name);
   });
 });
 

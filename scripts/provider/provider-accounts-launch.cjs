@@ -29,10 +29,10 @@ const { configDirOf, isAnthropicUrl } = require('./lib/env.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
 const { proxyDir, readClient } = require('./lib/proxy-state.cjs');
+const { withAccountsLock } = require('./lib/accounts.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 
 hardenWindowsExeSearch();
-const { withAccountsLock } = require('./lib/accounts.cjs');
 
 // Variables that take precedence over the subscription login (an API key, an auth token, an OAuth token): removed from the child environment.
 const CREDENTIAL_VARIABLES = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'];

@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -114,10 +115,6 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(nodeProcessesPerEvent('win32')).toEqual(EXPECTED_WINDOWS);
   });
 
-  it('registers no PostCompact hook: it would start node on every compaction with the switch off', () => {
-    expect(HOOKS.hooks).not.toHaveProperty('PostCompact');
-  });
-
   it('SubagentStop runs only the subagent tracker (its critic verdict runs in-process, no hook of its own)', () => {
     const targets = (HOOKS.hooks.SubagentStop ?? [])
       .flatMap(entry => entry.hooks)
@@ -143,6 +140,35 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.grepContextPreCheck(join(REPO_ROOT, 'scripts', 'post-tool-verifier.mjs'), {})).toBeNull();
   });
 
+  it('run.cjs exits before the grep context hook unless OMC_GREP_CONTEXT=1 (a hook child would answer continue)', () => {
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => key !== 'OMC_GREP_CONTEXT' && key !== 'DISABLE_OMC'),
+    );
+    const payload = JSON.stringify({
+      session_id: 'grep-budget',
+      cwd: REPO_ROOT,
+      tool_name: 'Bash',
+      tool_input: { command: 'grep -rn export src' },
+      tool_response: { stdout: '', stderr: '', interrupted: false, isImage: false },
+    });
+    const args = [join(REPO_ROOT, 'scripts', 'run.cjs'), join(REPO_ROOT, 'scripts', 'post-tool-grep-context.mjs')];
+    const run = (extra: Record<string, string>) => spawnSync(process.execPath, args, {
+      cwd: REPO_ROOT,
+      env: { ...env, CLAUDE_PLUGIN_ROOT: REPO_ROOT, ...extra },
+      input: payload,
+      encoding: 'utf-8',
+      timeout: 30_000,
+    });
+
+    const off = run({});
+    expect(off.status).toBe(0);
+    expect(off.stdout).toBe('');
+
+    const on = run({ OMC_GREP_CONTEXT: '1' });
+    expect(on.status).toBe(0);
+    expect(JSON.parse(on.stdout.trim())).toMatchObject({ continue: true });
+  });
+
   it('the account notice exits in run.cjs outside an account session, and only there', () => {
     const notice = join(REPO_ROOT, 'scripts', 'accounts-notice.mjs');
     expect(runner.accountsNoticePreCheck(notice, {})).toBe(0);
@@ -156,6 +182,10 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.resolveHookTimeoutMs(notice, ['prompt'])).toEqual({ event: 'UserPromptSubmit', timeoutMs: 30000 });
     expect(runner.resolveHookTimeoutMs(notice, ['stop'])).toEqual({ event: 'Stop', timeoutMs: 5000 });
     expect(runner.resolveHookTimeoutMs(notice, ['failure'])).toEqual({ event: 'StopFailure', timeoutMs: 5000 });
+  });
+
+  it('registers no PostCompact hook: it would start node on every compaction with the switch off', () => {
+    expect(HOOKS.hooks).not.toHaveProperty('PostCompact');
   });
 
   it('registers only the state-checkpoint script on PreCompact', () => {

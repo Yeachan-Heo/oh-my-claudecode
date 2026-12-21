@@ -1147,13 +1147,12 @@ function startHookTiming(targetPath, args) {
 // child process, since that module is ESM. Returns null when the hook runs. A tampered hook gives one of two outcomes: under warn a
 // stderr line and the hook still runs; under enforce a PreToolUse hook is refused with a permission decision, and any other hook is
 // skipped with a systemMessage. A failed check runs the hook (fail-open).
-const HOOK_INTEGRITY_GATE = join(__dirname, 'lib', 'hook-integrity.mjs');
 function hookIntegrityOutcome(targetPath) {
   const mode = String(process.env.OMC_HOOK_INTEGRITY ?? '').trim();
   if (mode !== 'warn' && mode !== 'enforce') return null;
   const pluginRoot = dirname(dirname(targetPath));
-  const gate = spawnSync(process.execPath, [HOOK_INTEGRITY_GATE, pluginRoot, targetPath], {
-    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000, windowsHide: true,
+  const gate = spawnSync(process.execPath, [join(__dirname, 'lib', 'hook-integrity.mjs'), pluginRoot, targetPath], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, windowsHide: true,
   });
   if (gate.status !== 0) return null;
   let verdict;

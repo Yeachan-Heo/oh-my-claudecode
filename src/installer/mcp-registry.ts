@@ -1324,16 +1324,21 @@ export function removeUnifiedMcpRegistryEntry(name: string): UnifiedMcpRegistryS
 }
 
 /**
- * The registry as the add and remove functions see it, read without writing: the
- * registry file, or the Claude config the registry would be bootstrapped from.
+ * Whether the registry holds this name, read the way the add and remove functions read it and without writing: the
+ * registry file as written (a corrupt file throws), or the Claude config the registry would be bootstrapped from.
  */
-export function readUnifiedMcpRegistry(): UnifiedMcpRegistry {
-  for (const registryPath of getUnifiedMcpRegistryPathCandidates()) {
-    if (existsSync(registryPath)) {
-      return loadRegistryFromDisk(registryPath);
-    }
-  }
-  return extractClaudeMcpRegistry(readJsonObject(getClaudeMcpConfigPath()));
+export function hasUnifiedMcpRegistryEntry(name: string): boolean {
+  const existingPath = getUnifiedMcpRegistryPathCandidates().find((candidate) => existsSync(candidate));
+  const registry = existingPath
+    ? readRawRegistryFileStrict(existingPath)
+    : extractClaudeMcpRegistry(readJsonObject(getClaudeMcpConfigPath()));
+  return Object.hasOwn(registry, name);
+}
+
+/** Whether the Claude MCP config still holds a server with this name. A server that the registry does not manage stays there. */
+export function claudeMcpConfigHasServer(name: string): boolean {
+  const servers = readJsonObject(getClaudeMcpConfigPath()).mcpServers;
+  return servers !== null && typeof servers === 'object' && !Array.isArray(servers) && Object.hasOwn(servers, name);
 }
 
 /**

@@ -35,6 +35,7 @@ export const TOOL_CATEGORIES = {
   SSH: 'ssh',
   SSH_FILES: 'ssh-files',
   IMAGE: 'image',
+  DESKTOP: 'desktop',
   AGENT: 'agent',
   ACP: 'acp',
   REPORT_METRIC: 'report-metric',

@@ -107,6 +107,8 @@ function collectJobs(policy: CiPolicy, attemptPath: string, gh: GhGet): CiBundle
 
 /** The pinned files: each path must be a regular file in the commit tree whose content has the pinned SHA-256. */
 function collectPins(policy: CiPolicy, repo: string, gh: GhGet): CiBundlePin[] {
+  // The step names of the bundle are the only link to the finalize command, so the workflow that defines them must be pinned too.
+  if (!Object.hasOwn(policy.pins, policy.workflowPath)) refuse(`the policy must pin its workflow file ${policy.workflowPath}`);
   const commit = asRecord(gh(`${repo}/git/commits/${policy.commit}`), 'the commit');
   if (commit.sha !== policy.commit) refuse('the commit object differs from the policy commit');
   const treeSha = asString(asRecord(commit.tree, 'the commit tree').sha, 'the commit tree');

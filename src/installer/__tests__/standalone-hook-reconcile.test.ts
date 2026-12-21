@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { readBaseline, verifyHookIntegrity } from '../../../scripts/lib/hook-integrity.mjs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 
 const originalClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
 const originalPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
@@ -61,20 +62,29 @@ function shippedStandaloneHookPayload(filename: string, location: 'hooks' | 'hoo
 // Shared helpers the installer copies from scripts/lib into hooks/lib.
 const STANDALONE_HOOK_LIB_FILES = [
   'atomic-write.mjs',
+  'beads-detect.mjs',
   'bounded-git-timeout.mjs',
   'cache-occupancy.mjs',
   'completion-claim.mjs',
   'config-dir.mjs',
+  'kernel-path.mjs',
   'model-routing-override-message.mjs',
   'plan-turn-guard.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
   'regular-file.mjs',
+  'session-guard.mjs',
+  'shell-options.mjs',
+  'shell-parse.mjs',
+  'shell-wrappers.mjs',
   'skill-entitlements.mjs',
   'state-root.mjs',
   'stdin.mjs',
   'utf8-bom.mjs',
   'windows-search.mjs',
+  'whats-new-manifest.mjs',
+  'whats-new-notice.mjs',
+  'work-context.mjs',
   'workflow-profile-runtime.mjs',
   'workflow-stage-prompts.mjs',
 ];
@@ -167,7 +177,63 @@ describe('install() standalone hook reconciliation', () => {
     }
   });
 
-  it('installs every ./lib helper that a shipped hook template imports', async () => {
+  it('wires the opt-in beads hint into the standalone SessionStart hook with and without a workspace marker', async () => {
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true, skipHud: true });
+    expect(result.success).toBe(true);
+    expect(existsSync(join(testClaudeDir, 'hooks', 'lib', 'beads-detect.mjs'))).toBe(true);
+
+    const repo = mkdtempSync(join(tmpdir(), 'omc-standalone-beads-'));
+    try {
+      mkdirSync(join(repo, '.beads'));
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      const runHook = (hookCwd: string, extraEnv: Record<string, string> = {}) => spawnSync(
+        process.execPath,
+        [join(testClaudeDir, 'hooks', 'session-start.mjs')],
+        {
+          cwd: hookCwd,
+          input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'standalone-beads', cwd: hookCwd }),
+          encoding: 'utf8',
+          timeout: 15_000,
+          env: {
+            ...process.env,
+            HOME: testHomeDir,
+            USERPROFILE: testHomeDir,
+            CLAUDE_CONFIG_DIR: testClaudeDir,
+            CLAUDE_PLUGIN_ROOT: '',
+            OMC_STATE_DIR: '',
+            OMC_NOTIFY: '0',
+            ...extraEnv,
+          },
+        },
+      );
+
+      const on = runHook(repo, { OMC_BEADS_DETECT: '1' });
+      expect(on.status, on.stderr).toBe(0);
+      const onOutput = JSON.parse(on.stdout.trim()) as { hookSpecificOutput?: { additionalContext?: string } };
+      expect(onOutput.hookSpecificOutput?.additionalContext ?? '').toContain('bd prime');
+
+      const off = runHook(repo);
+      expect(off.status, off.stderr).toBe(0);
+      const offOutput = JSON.parse(off.stdout.trim()) as { hookSpecificOutput?: { additionalContext?: string } };
+      expect(offOutput.hookSpecificOutput?.additionalContext ?? '').not.toContain('bd prime');
+
+      const noWorkspace = mkdtempSync(join(tmpdir(), 'omc-standalone-beads-noworkspace-'));
+      try {
+        mkdirSync(join(noWorkspace, '.beads'));
+        const noWorkspaceRun = runHook(noWorkspace, { OMC_BEADS_DETECT: '1' });
+        expect(noWorkspaceRun.status, noWorkspaceRun.stderr).toBe(0);
+        const noWorkspaceOutput = JSON.parse(noWorkspaceRun.stdout.trim()) as { hookSpecificOutput?: { additionalContext?: string } };
+        expect(noWorkspaceOutput.hookSpecificOutput?.additionalContext ?? '').toContain('bd prime');
+      } finally {
+        rmSync(noWorkspace, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('installs every ./lib helper that a shipped hook template imports, directly or through another helper', async () => {
     const { install } = await loadInstaller();
     const result = install({
       force: true,
@@ -186,7 +252,21 @@ describe('install() standalone hook reconciliation', () => {
     }
 
     expect(importedHelpers.size).toBeGreaterThan(0);
-    for (const filename of importedHelpers) {
+    // A helper imports other helpers (plan-turn-guard.mjs imports regular-file.mjs): the closure is what the hook needs at run time.
+    const pending = [...importedHelpers];
+    const closure = new Set<string>();
+    while (pending.length > 0) {
+      const filename = pending.pop()!;
+      if (closure.has(filename)) continue;
+      closure.add(filename);
+      const source = join(process.cwd(), 'scripts', 'lib', filename);
+      if (!existsSync(source)) continue; // state-lock.mjs is a bridge written by the installer, not a scripts/lib file
+      for (const match of readFileSync(source, 'utf-8').matchAll(/from\s+['"]\.\/([^'"]+)['"]/g)) {
+        pending.push(match[1]);
+      }
+    }
+    expect(closure.has('regular-file.mjs')).toBe(true);
+    for (const filename of closure) {
       expect(existsSync(join(testClaudeDir, 'hooks', 'lib', filename)), filename).toBe(true);
     }
   });
@@ -444,6 +524,71 @@ describe('install() standalone hook reconciliation', () => {
     } finally {
       rmSync(external, { recursive: true, force: true });
       rmSync(packageDir, { recursive: true, force: true });
+    }
+  });
+
+  it('installs the standalone escalation bridge and template delivers open escalations plus stale re-escalation', async () => {
+    const { install, provisionStandaloneEscalationStartBridge } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true });
+    expect(result.success).toBe(true);
+    expect(existsSync(join(testClaudeDir, 'hooks', 'lib', 'escalation-start.mjs'))).toBe(true);
+
+    const packageRoot = mkdtempSync(join(tmpdir(), 'omc-escalation-package-'));
+    try {
+      mkdirSync(join(packageRoot, 'scripts', 'lib'), { recursive: true });
+      const repoManifest = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf-8')) as { name: string; version: string };
+      writeFileSync(join(packageRoot, 'package.json'), JSON.stringify({ name: repoManifest.name, version: repoManifest.version, type: 'module' }));
+      for (const filename of ['state-lock.mjs', 'escalation-start.mjs', 'config-dir.mjs']) {
+        writeFileSync(
+          join(packageRoot, 'scripts', 'lib', filename),
+          readFileSync(join(process.cwd(), 'scripts', 'lib', filename), 'utf-8'),
+        );
+      }
+      const marker = join(packageRoot, 'reescalated.txt');
+      mkdirSync(join(packageRoot, 'dist', 'notifications'), { recursive: true });
+      writeFileSync(
+        join(packageRoot, 'dist', 'notifications', 'index.js'),
+        'import { writeFileSync } from "node:fs";\nexport async function reescalateStale(file) { writeFileSync(process.env.OMC_TEST_REESCALATE_MARKER, file); return []; }\n',
+      );
+      provisionStandaloneEscalationStartBridge(packageRoot, join(testClaudeDir, 'hooks', 'lib', 'escalation-start.mjs'));
+
+      const projectDir = join(packageRoot, 'project');
+      mkdirSync(join(projectDir, '.git'), { recursive: true });
+      const stateDir = join(projectDir, '.omc', 'state');
+      mkdirSync(stateDir, { recursive: true });
+      const raisedAt = new Date(Date.now() - 300 * 60_000).toISOString();
+      writeFileSync(join(stateDir, 'escalations.json'), JSON.stringify({
+        escalations: [{
+          id: 'esc-standalone', severity: 'HIGH', original_severity: 'HIGH', source: 'test', message: 'standalone escalation',
+          created_at: raisedAt, last_escalated_at: raisedAt, acked_at: null, reescalation_count: 0, closed_at: null,
+        }],
+      }));
+
+      const output = spawnSync(process.execPath, [join(testClaudeDir, 'hooks', 'session-start.mjs')], {
+        cwd: projectDir,
+        input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'esc-standalone', cwd: projectDir, source: 'startup' }),
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          CLAUDE_CONFIG_DIR: testClaudeDir,
+          OMC_ESCALATION: '1',
+          OMC_TEST_REESCALATE_MARKER: marker,
+        },
+        timeout: 30_000,
+      });
+      const parsed = JSON.parse(output.stdout.trim()) as { hookSpecificOutput?: { additionalContext?: string } };
+      const context = parsed.hookSpecificOutput?.additionalContext ?? '';
+      expect(context).toContain('[ESCALATIONS]');
+      expect(context).toContain('esc-standalone');
+
+      const deadline = Date.now() + 10_000;
+      while (!existsSync(marker) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      expect(existsSync(marker)).toBe(true);
+      expect(readFileSync(marker, 'utf8')).toMatch(/[\\/]\.omc[\\/]state[\\/]escalations\.json$/);
+    } finally {
+      rmSync(packageRoot, { recursive: true, force: true });
     }
   });
 });
@@ -1125,6 +1270,10 @@ describe('install() standalone hook integrity baseline', () => {
     'session-end.mjs',
     'session-start.mjs',
     ...STANDALONE_HOOK_LIB_FILES.map((file) => `lib/${file}`),
+    'find-node.sh',
+    'lib/config-dir.sh',
+    'lib/state-lock.mjs',
+    'lib/escalation-start.mjs',
   ].sort();
   let stateDir: string;
 
@@ -1162,7 +1311,7 @@ describe('install() standalone hook integrity baseline', () => {
     expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
 
     const hooksDir = join(testClaudeDir, 'hooks');
-    const stateRoot = getOmcRoot(process.cwd());
+    const stateRoot = getOmcRoot(hooksDir);
     const baselineDir = join(stateRoot, 'hook-integrity');
     const [baselineName] = readdirSync(baselineDir);
     expect(statSync(join(baselineDir, baselineName)).mode & 0o777).toBe(0o444);
@@ -1182,7 +1331,7 @@ describe('install() standalone hook integrity baseline', () => {
 
     const hooksDir = join(testClaudeDir, 'hooks');
     writeFileSync(join(hooksDir, 'keyword-detector.mjs'), '// changed\n');
-    const states = verifyHookIntegrity(hooksDir, getOmcRoot(process.cwd()));
+    const states = verifyHookIntegrity(hooksDir, getOmcRoot(hooksDir));
     expect(states.find((e) => e.rel === 'keyword-detector.mjs')?.state).toBe('Tampered');
     expect(states.filter((e) => e.state !== 'Verified').map((e) => e.rel)).toEqual(['keyword-detector.mjs']);
   });
@@ -1190,6 +1339,32 @@ describe('install() standalone hook integrity baseline', () => {
   it('stores no baseline while OMC_HOOK_INTEGRITY is unset', async () => {
     const { install } = await loadInstaller();
     expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
-    expect(existsSync(join(getOmcRoot(process.cwd()), 'hook-integrity'))).toBe(false);
+    expect(existsSync(join(getOmcRoot(join(testClaudeDir, 'hooks')), 'hook-integrity'))).toBe(false);
+  });
+
+  it('keeps the install successful and the hooks in place when the baseline cannot be stored', async () => {
+    process.env.OMC_HOOK_INTEGRITY = 'warn';
+    // A state directory below a regular file cannot be created, so the store fails after the hooks are copied.
+    const blocker = join(testHomeDir, 'blocker');
+    writeFileSync(blocker, 'not a directory');
+    process.env.OMC_STATE_DIR = join(blocker, 'state');
+    const { install } = await loadInstaller();
+    expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
+    expect(existsSync(join(testClaudeDir, 'hooks', 'keyword-detector.mjs'))).toBe(true);
+  });
+
+  it('verifies the stored baseline through the same state root as the installer, with and without OMC_STATE_DIR', async () => {
+    const { install } = await loadInstaller();
+    for (const stateDirValue of [stateDir, undefined]) {
+      if (stateDirValue === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = stateDirValue;
+      process.env.OMC_HOOK_INTEGRITY = 'warn';
+      expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
+      const hooksDir = join(testClaudeDir, 'hooks');
+      // `omc hook-integrity verify --root` resolves the state root from the hooks directory, not from the working directory.
+      const verifyRoot = await resolveOmcStateRoot(hooksDir);
+      expect(verifyRoot).toBe(getOmcRoot(hooksDir));
+      expect(verifyHookIntegrity(hooksDir, verifyRoot).every((e) => e.state === 'Verified')).toBe(true);
+    }
   });
 });

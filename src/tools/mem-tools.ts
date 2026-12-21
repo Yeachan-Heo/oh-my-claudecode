@@ -63,7 +63,7 @@ const memSearchSchema = {
 export const memSearchTool: ToolDefinition<typeof memSearchSchema> = {
   name: 'mem_search',
   description: 'Search prior transcripts. Step 1 of 3: returns row ids with time and title. Then mem_timeline for neighbours, mem_get for whole rows.',
-  annotations: { readOnlyHint: true, openWorldHint: false },
+  annotations: { readOnlyHint: false, openWorldHint: false },
   schema: memSearchSchema,
   handler: async (args) => {
     const parsed = z.object(memSearchSchema).safeParse(args);
@@ -95,7 +95,7 @@ const memTimelineSchema = {
 export const memTimelineTool: ToolDefinition<typeof memTimelineSchema> = {
   name: 'mem_timeline',
   description: 'Step 2 of 3: the rows around one mem_search id, in time order, as id, time, kind and title.',
-  annotations: { readOnlyHint: true, openWorldHint: false },
+  annotations: { readOnlyHint: false, openWorldHint: false },
   schema: memTimelineSchema,
   handler: async (args) => {
     const parsed = z.object(memTimelineSchema).safeParse(args);
@@ -123,7 +123,7 @@ const renderEntry = (entry: MemEntry): string =>
 export const memGetTool: ToolDefinition<typeof memGetSchema> = {
   name: 'mem_get',
   description: 'Step 3 of 3: whole rows by id, each cut at 8000 bytes. Read only the rows chosen in the earlier steps.',
-  annotations: { readOnlyHint: true, openWorldHint: false },
+  annotations: { readOnlyHint: false, openWorldHint: false },
   schema: memGetSchema,
   handler: async (args) => {
     const parsed = z.object(memGetSchema).safeParse(args);

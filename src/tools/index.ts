@@ -17,6 +17,7 @@ import { outputTools } from './output-tools.js';
 import { reportMetricTool } from './report-metric-tools.js';
 import { zodToJsonSchema } from './zod-json-schema.js';
 import { buildOptInTools } from './opt-in-tools.js';
+import { desktopTools, desktopToolsEnabled } from './desktop/index.js';
 
 export { lspTools } from './lsp-tools.js';
 export { astTools } from './ast-tools.js';
@@ -54,6 +55,8 @@ export const allCustomTools: GenericToolDefinition[] = [
   ...(process.env.OMC_REPORT_METRIC === '1' ? [reportMetricTool as unknown as GenericToolDefinition] : []),
   // Opt-in groups (OMC_ENABLE_TOOLS): empty unless a group is named.
   ...(buildOptInTools(process.env) as unknown as GenericToolDefinition[]),
+  // Opt-in, as the task-list tool above: the desktop tools are part of this aggregate only when OMC_DESKTOP=1 is set.
+  ...(desktopToolsEnabled() ? (desktopTools as unknown as GenericToolDefinition[]) : []),
 ];
 
 /**

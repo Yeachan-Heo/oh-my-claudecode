@@ -148,6 +148,35 @@ describe('untrusted-data envelope on the file text hook points', () => {
       }
     });
 
+    it('frames the wiki index as its own envelope and leaves the project memory after it, unframed, with the memory frame on', () => {
+      const { root, home } = tempProject('envelope-wiki-memory-');
+      try {
+        writeWikiPage(root, home);
+        const now = new Date().toISOString();
+        mkdirSync(join(root, '.omc'), { recursive: true });
+        writeFileSync(join(root, '.omc', 'project-memory.json'), JSON.stringify({
+          version: '1.0.0',
+          projectRoot: root,
+          lastScanned: now,
+          customNotes: [{ category: 'note', content: 'MEM-NOTE-7731', timestamp: now }],
+          userDirectives: [],
+          hotPaths: [],
+        }));
+        const input = { cwd: root, session_id: 'envelope-wiki-memory', hook_event_name: 'SessionStart' };
+        const context = runHook('session-start.mjs', input, home, { ...SWITCH_ON, OMC_PROJECT_MEMORY_FRAME: '1' })
+          .hookSpecificOutput.additionalContext as string;
+        // One envelope only: the wiki index. The memory has its own frame, and the envelope does not wrap it.
+        expect(context.split(FRAME).length - 1).toBe(1);
+        expect(context.indexOf(FRAME)).toBeLessThan(context.indexOf('Alpha'));
+        expect(context.indexOf(END)).toBeGreaterThan(context.indexOf('Alpha'));
+        // The memory block comes first and closes before the wiki envelope starts, so the envelope does not wrap it.
+        expect(context).toContain('<project-memory-context>');
+        expect(context.indexOf('</project-memory-context>')).toBeLessThan(context.indexOf(FRAME));
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
     it('drops the whole wiki block when it does not fit the budget by one character', () => {
       const { root, home } = tempProject('envelope-budget-');
       try {
