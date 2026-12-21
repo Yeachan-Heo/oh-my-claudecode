@@ -931,6 +931,7 @@ function rejectProjectTeamAccounts(projectConfig: PluginConfig): void {
   }
 }
 
+/**
  * Layer the selected named model profile over the merged files config.
  * Runs before env overrides, so OMC_TEAM_ROLE_OVERRIDES still wins.
  */

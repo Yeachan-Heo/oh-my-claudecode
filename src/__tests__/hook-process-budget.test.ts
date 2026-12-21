@@ -54,7 +54,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   PreCompact: 1,
   InstructionsLoaded: 2,
   Stop: 12, // workflow-drift-guard.mjs, persistent-mode.mjs, auto-commit.mjs, budget-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
-  StopFailure: 2,
+  StopFailure: 3,
   Interrupt: 2,
   SessionEnd: 1,
 };
@@ -72,7 +72,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   PreCompact: 1,
   InstructionsLoaded: 3,
   Stop: 17, // the same children as on Linux, each with its supervisor
-  StopFailure: 3,
+  StopFailure: 4,
   Interrupt: 3,
   SessionEnd: 1,
 };
