@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -165,6 +165,12 @@ describe('plugin shipping surface transaction', () => {
     expect(result.stderr).toContain(
       'required generated runtime file is missing: bridge/session-coordinator-mcp.cjs',
     );
+  });
+
+  it('ships the session coordinator bundle as a required package payload', () => {
+    const packageJson = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { files: string[] };
+
+    expect(packageJson.files).toContain('bridge/session-coordinator-mcp.cjs');
   });
 
   it('fails closed when a reachable generated module is missing', () => {
