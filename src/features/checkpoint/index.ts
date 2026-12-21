@@ -133,9 +133,18 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
         if (start < out.length) entries.push(out.subarray(start));
         return entries;
       };
+      const pathExists = (path: Buffer): boolean => {
+        try {
+          lstatSync(join(toplevel, path.toString("utf8")));
+          return true;
+        } catch {
+          return false;
+        }
+      };
       const tracked = splitNul(gitBytes(["ls-files", "-t", "-z"], { cwd: toplevel }))
-        // Skip-worktree entries stay as seeded from the real index; passing them to git add fails outside the cone.
-        .filter((entry) => entry.length >= 2 && entry[1] === 0x20 && entry[0] !== 0x53)
+        .filter((entry) => entry.length >= 2 && entry[1] === 0x20)
+        // An absent skip-worktree entry stays as seeded from the real index; a present one is staged normally.
+        .filter((entry) => entry[0] !== 0x53 || pathExists(entry.subarray(2)))
         .map((entry) => entry.subarray(2));
       const symlinkCache = new Map<string, boolean>();
       const hasSymlinkAncestor = (path: Buffer): boolean => {
@@ -156,14 +165,33 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
         }
         return false;
       };
+      const obsoleteTracked: Buffer[] = [];
+      const stagedTracked = tracked.filter((path) => {
+        if (isExcluded(path)) return false;
+        if (hasSymlinkAncestor(path)) {
+          obsoleteTracked.push(path);
+          return false;
+        }
+        return true;
+      });
       const paths = [
-        ...tracked,
-        ...splitNul(gitBytes(["ls-files", "--others", "--exclude-standard", "-z"], { cwd: toplevel })),
-      ].filter((path) => !isExcluded(path) && !hasSymlinkAncestor(path));
+        ...stagedTracked,
+        ...splitNul(gitBytes(["ls-files", "--others", "--exclude-standard", "-z"], { cwd: toplevel })).filter(
+          (path) => !isExcluded(path) && !hasSymlinkAncestor(path),
+        ),
+      ];
+      if (obsoleteTracked.length > 0) {
+        // A tracked path beneath a replacement symlink cannot be staged as a pathspec; remove its seeded entry.
+        gitBytes(["update-index", "-z", "--force-remove", "--stdin"], {
+          cwd: toplevel,
+          env: tmpIndexEnv,
+          input: Buffer.concat(obsoleteTracked.flatMap((path) => [path, Buffer.from([0])])),
+        });
+      }
       if (paths.length > 0) {
         const specs = join(tmpIndexDir, "pathspecs");
         writeFileSync(specs, Buffer.concat(paths.flatMap((path) => [path, Buffer.from([0])])));
-        git(["--literal-pathspecs", "add", "-A", "--sparse", `--pathspec-from-file=${specs}`, "--pathspec-file-nul"], {
+        git(["--literal-pathspecs", "add", "-A", `--sparse`, `--pathspec-from-file=${specs}`, "--pathspec-file-nul"], {
           cwd: toplevel,
           env: tmpIndexEnv,
         });
@@ -177,7 +205,7 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
       // Literal pathspecs keep configured names from being read as Git pathspec magic, and -f overrides the
       // up-to-date check so a concurrent change in an excluded checkout (such as a fork worktree) cannot fail it.
       const literalExclusions = options.exclude.map((path) => `:(literal)${path}`);
-      git(["rm", "-r", "--cached", "--quiet", "--ignore-unmatch", "-f", "--", ...literalExclusions], { cwd: toplevel, env: tmpIndexEnv });
+      git(["rm", "--sparse", "-r", "--cached", "--quiet", "--ignore-unmatch", "-f", "--", ...literalExclusions], { cwd: toplevel, env: tmpIndexEnv });
     }
     const tree = git(["write-tree"], { cwd: toplevel, env: tmpIndexEnv });
 

@@ -247,6 +247,65 @@ describe("snapshots seeded from the real index", () => {
     expect(tree).not.toContain(".omc");
   });
 
+  it("succeeds with an empty tree when only an excluded unborn checkout exists", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omc-checkpoint-"));
+    tempDirs.push(dir);
+    git(dir, ["init", "-q"]);
+    git(dir, ["config", "core.autocrlf", "false"]);
+    git(dir, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-q", "-m", "init"]);
+    const head = git(dir, ["rev-parse", "HEAD"]);
+    const unborn = join(dir, ".omc", "sandboxes", "dead");
+    mkdirSync(unborn, { recursive: true });
+    git(unborn, ["init", "-q"]);
+
+    const id = createCheckpoint(dir, "empty exclude", { exclude: [".omc/sandboxes"] });
+    expect(git(dir, ["ls-tree", "-r", "--name-only", id])).toBe("");
+    expect(git(dir, ["rev-parse", "HEAD"])).toBe(head);
+    expect(git(dir, ["ls-files", "--stage"])).toBe("");
+  });
+
+  it("stages a modified present skip-worktree file when exclusions are set", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "skip.txt"), "v1\n");
+    git(dir, ["add", "skip.txt"]);
+    commit(dir, "add skip");
+    git(dir, ["update-index", "--skip-worktree", "skip.txt"]);
+    writeFileSync(join(dir, "skip.txt"), "v2\n");
+
+    const id = createCheckpoint(dir, "skip present", { exclude: [".omc/sandboxes"] });
+    expect(git(dir, ["show", `${id}:skip.txt`])).toBe("v2");
+  });
+
+  it("removes a tracked excluded path outside the sparse cone", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, ".omc", "sandboxes"), { recursive: true });
+    writeFileSync(join(dir, ".omc", "sandboxes", ".gitkeep"), "x\n");
+    git(dir, ["add", ".omc/sandboxes/.gitkeep"]);
+    commit(dir, "add sandbox placeholder");
+    git(dir, ["sparse-checkout", "init", "--cone"]);
+    git(dir, ["sparse-checkout", "set", "--cone"]);
+
+    const id = createCheckpoint(dir, "sparse exclude", { exclude: [".omc/sandboxes"] });
+    const tree = git(dir, ["ls-tree", "-r", "--name-only", id]);
+    expect(tree).not.toContain(".omc/sandboxes/.gitkeep");
+  });
+
+  it.skipIf(process.platform === "win32")("removes tracked descendants beneath an ignored replacement symlink", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "src"));
+    writeFileSync(join(dir, "src", "main.txt"), "main\n");
+    appendFileSync(join(dir, ".gitignore"), "src\n");
+    git(dir, ["add", "-f", "src/main.txt", ".gitignore"]);
+    commit(dir, "add ignored src");
+    rmSync(join(dir, "src"), { recursive: true, force: true });
+    symlinkSync("base.txt", join(dir, "src"));
+
+    const id = createCheckpoint(dir, "ignored symlink", { exclude: [".omc/sandboxes"] });
+    const listing = git(dir, ["ls-tree", "-r", id]);
+    expect(listing).not.toContain("src/main.txt");
+    expect(listing).not.toMatch(/\tsrc$/m);
+  });
+
   it("leaves a tracked excluded path out of the checkpoint and keeps the real index", () => {
     const dir = makeRepo();
     writeFileSync(join(dir, "tracked-excluded.txt"), "tracked\n");
