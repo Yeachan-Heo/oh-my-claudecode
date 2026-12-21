@@ -273,12 +273,13 @@ function evaluateCompleted(evaluation, task, facts, warnings) {
     evaluation.status = vocab.STATUSES.UNKNOWN;
     evaluation.errors.push('success_without_changes: Status success with no changes and no execution (journal warning or files_changed 0)');
   }
-  // An announcement instead of execution or a permission question is an unfinished task, not success. A question counts
-  // anywhere in a valid document; an announcement counts in every value, except a Summary that states it is finished
-  // (a finished summary may mention an earlier promise).
-  const summaryDone = SUMMARY_DONE_PATTERN.test(fields[K.SUMMARY] ?? '');
-  const judged = Object.entries(fields).filter(([key]) => !(key === K.SUMMARY && summaryDone)).map(([, value]) => value).join('\n');
-  const claimPattern = matchedPattern(result, false) ?? matchedPattern(judged);
+  // An announcement instead of execution or a permission question is an unfinished task, not success. The heuristic
+  // runs on the whole result by default. With OMC_TASK_RESULT_SUMMARY_DONE_EXEMPT=1, a question still counts anywhere in
+  // a valid document, and an announcement does not count in a Summary that states it is finished (a finished summary
+  // may mention an earlier promise).
+  const exemptSummary = process.env.OMC_TASK_RESULT_SUMMARY_DONE_EXEMPT === '1' && SUMMARY_DONE_PATTERN.test(fields[K.SUMMARY] ?? '');
+  const judged = exemptSummary ? Object.entries(fields).filter(([key]) => key !== K.SUMMARY).map(([, value]) => value).join('\n') : result;
+  const claimPattern = exemptSummary ? matchedPattern(result, false) ?? matchedPattern(judged) : matchedPattern(judged);
   if (claimPattern && evaluation.status === vocab.STATUSES.SUCCESS) {
     evaluation.status = vocab.STATUSES.UNKNOWN;
     evaluation.errors.push(`the result has a promise or a question: ${claimPattern}`);
