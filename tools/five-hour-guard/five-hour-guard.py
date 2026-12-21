@@ -889,19 +889,20 @@ def display_declaration(words, assigned, functions=(), bash=True):
         return False
     if not names_one_of(names, {'declare', 'typeset', 'local', 'export', 'readonly'}):
         return False
+    display_flags = 'fF' if names_one_of(names, {'export', 'readonly'}) else 'pfF'   # export/readonly -p still assign supplied values
     for word in words[index + 1:]:
         if word == '--' or word == '-':
             break
         if word.startswith('+'):
             if not re.fullmatch(r'\+[A-Za-z]+', word):
                 return True
-            if any(c in word[1:] for c in 'pfF'):
+            if any(c in word[1:] for c in display_flags):
                 return True
             continue
         if word.startswith('-'):
             if not re.fullmatch(r'-[A-Za-z]+', word):
                 return True
-            if any(c in word[1:] for c in 'pfF'):
+            if any(c in word[1:] for c in display_flags):
                 return True
             continue
         break
@@ -2262,13 +2263,19 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                             prefix_mode = None
             row.append(frozenset(settled))
             name, equals, _value = word.partition('=')
-            if own and not isinstance(word, QuotedWord) and equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) and name not in prefix_names and (run is None or (assignment_builtin is not None and not display_only and wi > run)):
+            declaration_operand = run is not None and assignment_builtin is not None and not display_only and wi > run
+            if own and equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) and name not in prefix_names and (run is None or declaration_operand) and (not isinstance(word, QuotedWord) or declaration_operand):
                 if name not in readonly_names and not (name == 'PATH' and 'PATH' not in settled and any((m.group(1) or m.group(2) or m.group(5)) == 'PATH' for m in PARAMETER.finditer(_value))):   # a $PATH in the value is the PATH that the session has before this assignment: where no PATH is given before it, no PATH is known after it
                     settled.add(name)
             if own and not display_only:
                 settled.update(m.group(2) for m in PARAMETER.finditer(word) if m.group(3) in (':=', '=') and m.group(2) not in readonly_names)
-        if run is not None and words[run] == 'unset':
-            settled.difference_update(w for w in words[run + 1:] if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', w))   # (`unset -v NAME`: the option is no name)
+        if effective_run is not None:
+            try:
+                unset_names = program_names(words[effective_run], assigned)
+            except ScanIncomplete:
+                unset_names = [words[effective_run]]
+            if names_one_of(unset_names, {'unset'}):
+                settled.difference_update(w for w in words[effective_run + 1:] if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', w))   # (`unset -v NAME`: the option is no name)
         if (run is not None and words[run] in PATH_SETTERS) or unknown_run(words) or 'PATH' in words or any('=' in w and '$' in w.partition('=')[0] for w in words):   # (a name that a parameter gives, `declare "$R=bin"`, is set too)
             settled.discard('PATH')   # what they run may give PATH a value that no word here shows, and a bare PATH word is a name that a loop or a builtin may set: after them no PATH is known
         row.append(frozenset(settled))
