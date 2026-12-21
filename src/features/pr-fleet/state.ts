@@ -20,6 +20,7 @@ export const DAY_MS = 24 * 3600_000;
 const STATE_LOCK_TIMEOUT_MS = 10_000;
 const ACTIVE_ESCALATION_TOKENS = new Set<string>();
 const ACTIVE_RELEASE_TOKENS = new Set<string>();
+const ACTIVE_REPAIR_TOKENS = new Set<string>();
 
 function readProcessStartId(pid: number): string | undefined {
   if (process.platform !== 'linux') return undefined;
@@ -106,6 +107,8 @@ export interface FleetEntry {
   enrollmentPendingToken?: string;
   /** True while an escalation is in flight; needsHumanAt stays null until its label and comment complete. */
   escalationPending?: boolean;
+  /** In-flight escalation claim preserved when a rearm superseded its arm. */
+  supersededEscalation?: SupersededEscalationClaim;
   /** PID of the process holding the pending escalation, so a crashed recorder can be recovered safely. */
   escalationOwnerPid?: number;
   /** Per-process-instance token, so a reused PID is not mistaken for the original recorder. */
@@ -116,10 +119,26 @@ export interface FleetEntry {
   escalationPendingAt?: string;
 }
 
+export interface SupersededEscalationClaim {
+  ownerPid: number;
+  ownerToken?: string;
+  ownerStart?: string;
+  pendingAt?: string;
+  arm?: string;
+}
+
 export interface FleetState {
   version: 1;
   prs: Record<string, FleetEntry>;
 }
+
+const SupersededEscalationClaimSchema = z.object({
+  ownerPid: z.number().int(),
+  ownerToken: z.string().optional(),
+  ownerStart: z.string().optional(),
+  pendingAt: z.string().optional(),
+  arm: z.string().optional(),
+});
 
 const FleetEntrySchema = z.object({
   repo: z.string(),
@@ -139,6 +158,7 @@ const FleetEntrySchema = z.object({
   releasePendingToken: z.string().optional(),
   enrollmentPendingToken: z.string().optional(),
   escalationPending: z.boolean().optional(),
+  supersededEscalation: SupersededEscalationClaimSchema.optional(),
   escalationOwnerPid: z.number().int().optional(),
   escalationOwnerToken: z.string().optional(),
   escalationOwnerStart: z.string().optional(),
@@ -307,7 +327,7 @@ export function releaseReleaseLease(stateDir: string, token: string): void {
   rmSync(releaseLeasePath(stateDir, token), { force: true });
 }
 
-function leaseFileOwnerAlive(path: string, token: string): boolean {
+function leaseFileOwnerAlive(path: string, token: string, activeTokens: Set<string>): boolean {
   try {
     const lines = readFileSync(path, 'utf8').trim().split('\n');
     const pid = Number(lines[0]);
@@ -317,7 +337,7 @@ function leaseFileOwnerAlive(path: string, token: string): boolean {
       const liveStart = readProcessStartId(pid);
       return start !== undefined && liveStart !== undefined && liveStart === start;
     }
-    if (pid === process.pid) return ACTIVE_RELEASE_TOKENS.has(token);
+    if (pid === process.pid) return activeTokens.has(token);
     return isProcessAlive(pid);
   } catch {
     return false;
@@ -326,21 +346,55 @@ function leaseFileOwnerAlive(path: string, token: string): boolean {
 
 export function releaseClaimActive(stateDir: string, entry: FleetEntry): boolean {
   return entry.releasePending === true && entry.releasePendingToken !== undefined
-    && leaseFileOwnerAlive(releaseLeasePath(stateDir, entry.releasePendingToken), entry.releasePendingToken);
+    && leaseFileOwnerAlive(releaseLeasePath(stateDir, entry.releasePendingToken), entry.releasePendingToken, ACTIVE_RELEASE_TOKENS);
+}
+
+function repairLeasePath(stateDir: string, token: string): string {
+  return join(stateDir, `.pr-fleet-repair-${token}.lease`);
+}
+
+export function createRepairLease(stateDir: string, token: string): void {
+  mkdirSync(stateDir, { recursive: true });
+  ACTIVE_REPAIR_TOKENS.add(token);
+  try {
+    writeFileSync(repairLeasePath(stateDir, token), `${process.pid}\n${PROCESS_START_ID ?? ''}\n`);
+  } catch (error) {
+    ACTIVE_REPAIR_TOKENS.delete(token);
+    try { releaseRepairLease(stateDir, token); } catch { /* ignore */ }
+    throw error;
+  }
+}
+
+export function releaseRepairLease(stateDir: string, token: string): void {
+  ACTIVE_REPAIR_TOKENS.delete(token);
+  rmSync(repairLeasePath(stateDir, token), { force: true });
+}
+
+export function repairClaimActive(stateDir: string, entry: FleetEntry): boolean {
+  return entry.rearmPending === true && entry.rearmPendingToken !== undefined
+    && leaseFileOwnerAlive(repairLeasePath(stateDir, entry.rearmPendingToken), entry.rearmPendingToken, ACTIVE_REPAIR_TOKENS);
+}
+
+export function escalationOwnerIdentityAlive(
+  stateDir: string,
+  ownerPid: number,
+  ownerToken?: string,
+  ownerStart?: string,
+): boolean {
+  if (ownerPid === process.pid) {
+    return ownerToken !== undefined && ACTIVE_ESCALATION_TOKENS.has(ownerToken);
+  }
+  if (process.platform === 'linux') {
+    const liveStart = readProcessStartId(ownerPid);
+    if (ownerStart === undefined || liveStart === undefined || liveStart !== ownerStart) return false;
+  } else if (!isProcessAlive(ownerPid)) {
+    return false;
+  }
+  if (ownerToken === undefined) return true;
+  return existsSync(escalationLeasePath(stateDir, ownerToken));
 }
 
 export function escalationOwnerAlive(stateDir: string, entry: FleetEntry): boolean {
-  const owner = entry.escalationOwnerPid;
-  if (owner === undefined) return false;
-  if (owner === process.pid) {
-    return entry.escalationOwnerToken !== undefined && ACTIVE_ESCALATION_TOKENS.has(entry.escalationOwnerToken);
-  }
-  if (process.platform === 'linux') {
-    const liveStart = readProcessStartId(owner);
-    if (entry.escalationOwnerStart === undefined || liveStart === undefined || liveStart !== entry.escalationOwnerStart) return false;
-  } else if (!isProcessAlive(owner)) {
-    return false;
-  }
-  if (entry.escalationOwnerToken === undefined) return true;
-  return existsSync(escalationLeasePath(stateDir, entry.escalationOwnerToken));
+  if (entry.escalationOwnerPid === undefined) return false;
+  return escalationOwnerIdentityAlive(stateDir, entry.escalationOwnerPid, entry.escalationOwnerToken, entry.escalationOwnerStart);
 }
