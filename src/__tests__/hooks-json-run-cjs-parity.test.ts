@@ -26,7 +26,7 @@ interface HookCommand {
 interface HooksJson {
   hooks: Record<string, Array<{ matcher?: string; hooks: HookCommand[] }>>;
 }
-type Seed = 'project-memory' | 'rules' | 'learned' | 'update-cache' | 'accounts-journal';
+type Seed = 'project-memory' | 'project-directive' | 'rules' | 'learned' | 'update-cache' | 'accounts-journal';
 interface Scenario {
   id: string;
   script: string;
@@ -85,6 +85,14 @@ const SEEDS: Record<Seed, (home: string, proj: string) => void> = {
       structure: { isMonorepo: false, workspaces: [], mainDirectories: ['src'], gitBranches: null },
       customNotes: [], directoryMap: {}, hotPaths: [], userDirectives: [],
     })),
+  // The project memory of project-memory, with one high-priority directive for the top-of-mind block.
+  'project-directive': (home, proj) => {
+    SEEDS['project-memory'](home, proj);
+    const path = join(proj, '.omc', 'project-memory.json');
+    const memory = JSON.parse(readFileSync(path, 'utf-8'));
+    memory.userDirectives = [{ timestamp: 1, directive: 'Never use rm -rf', context: 'cleanup', source: 'explicit', priority: 'high' }];
+    writeFileSync(path, JSON.stringify(memory));
+  },
   rules: (_home, proj) =>
     write(join(proj, '.claude', 'rules', 'ts.md'), '---\npaths:\n  - "src/**/*.ts"\n---\n\nAlways use strict equality.\n'),
   learned: (home, proj) => {
@@ -108,6 +116,8 @@ const SCENARIOS: Scenario[] = [
   { id: 'kd-ralph', script: 'keyword-detector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'ralph: fix the failing test in src/a.ts until it passes' } },
   { id: 'kd-plain', script: 'keyword-detector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'what does src/a.ts do?' } },
   { id: 'si-match', script: 'skill-injector.mjs', seed: ['learned'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'I have a flaky vitest test with fake timers, help' } },
+  { id: 'tom-text', script: 'skill-injector.mjs', env: { OMC_TOP_OF_MIND_TEXT: 'Never push to main' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectOut: ['<top-of-mind>', 'Never push to main'] },
+  { id: 'tom-directives', script: 'skill-injector.mjs', seed: ['project-directive'], env: { OMC_TOP_OF_MIND_DIRECTIVES: '1' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectOut: ['<top-of-mind>', 'Never use rm -rf'] },
   { id: 'ss-startup', script: 'session-start.mjs', seed: ['update-cache'], env: { OMC_HOOK_BACKGROUND_CHILD: '1', OMC_NOTIFY: '0' }, payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
   { id: 'pte-bash-ls', script: 'pre-tool-enforcer.mjs', payload: pre('Bash', { command: 'ls -la', description: 'list' }) },
   { id: 'pte-agent', script: 'pre-tool-enforcer.mjs', payload: pre('Agent', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix src/a.ts' }) },

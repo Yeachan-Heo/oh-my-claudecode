@@ -1,0 +1,932 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { execFileSync } from 'child_process';
+import { createHash } from 'crypto';
+import { createServer, type Server } from 'node:http';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import Database from 'better-sqlite3';
+import {
+  wikiAddIndexTool,
+  wikiAddTool,
+  wikiIngestIndexTool,
+  wikiIngestTool,
+  wikiLookupTool,
+  wikiQueryIndexTool,
+  wikiQueryTool,
+  wikiReadIndexTool,
+  wikiToolsFor,
+} from '../../../tools/wiki-tools.js';
+import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
+import { ingestKnowledge } from '../ingest.js';
+import { readPage, resolvePageFilename, serializePage, writePage } from '../storage.js';
+import { WIKI_SCHEMA_VERSION } from '../types.js';
+import { collectMemoryDocs, searchMemoryWiki } from '../memory-index.js';
+import { saveProjectMemory } from '../../project-memory/storage.js';
+
+const ENV_KEYS = [
+  'OMC_MEMORY_INDEX', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE', 'OMC_STATE_DIR',
+  'OMC_MEMORY_MMR', 'OMC_MEMORY_WEIGHT_STATED', 'OMC_MEMORY_WEIGHT_UNKNOWN',
+  'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV', 'OMC_MEMORY_SCOPE', 'OMC_HOME',
+] as const;
+
+describe('memory index: FTS5 store, folding and switch', () => {
+  let root: string;
+  let originalCwd: string;
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    originalCwd = process.cwd();
+    for (const key of ENV_KEYS) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-a-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    process.chdir(root);
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    vi.restoreAllMocks();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const add = (title: string, content: string) => wikiAddTool.handler({ title, content, workingDirectory: root });
+  const query = (text: string) => wikiQueryTool.handler({ query: text, workingDirectory: root });
+  const titles = (text: string) => [...text.matchAll(/^### \d+\. (.*?) \(/gm)].map(m => m[1]);
+
+  async function addThreePages(): Promise<void> {
+    await add('Deploy produkcja', 'Krok wdrożenia na produkcję.');
+    await add('Deploy staging', 'Środowisko testowe.');
+    await add('Zażółć gęślą jaźń', 'Tekst bez słowa kluczowego.');
+  }
+
+  it('finds a page whose title has diacritics when the query is typed without them', async () => {
+    process.env.OMC_MEMORY_INDEX = '1';
+    await addThreePages();
+
+    const result = await query('zazolc gesla jazn');
+
+    expect(result.isError).toBeUndefined();
+    expect(titles(result.content[0].text)[0]).toBe('Zażółć gęślą jaźń');
+  });
+
+  it('ranks a title match above a page that has the word only in its content', async () => {
+    process.env.OMC_MEMORY_INDEX = '1';
+    await add('Notatki o wydaniu', 'Ten deploy wykonuje się ręcznie.');
+    await addThreePages();
+
+    const found = titles((await query('deploy')).content[0].text);
+
+    expect(found.slice(0, 2).sort()).toEqual(['Deploy produkcja', 'Deploy staging']);
+    expect(found.indexOf('Notatki o wydaniu')).toBeGreaterThan(found.indexOf('Deploy produkcja'));
+    expect(found.indexOf('Notatki o wydaniu')).toBeGreaterThan(found.indexOf('Deploy staging'));
+  });
+
+  it('keeps the switched-off answer: a query without folding finds nothing, as queryWiki does', async () => {
+    await addThreePages();
+
+    const result = await query('zazolc gesla jazn');
+
+    expect(result.content[0].text).toContain('No wiki pages match "zazolc gesla jazn".');
+  });
+
+  it('does not append query rows to log.md for a hundred indexed queries', async () => {
+    process.env.OMC_MEMORY_INDEX = '1';
+    await addThreePages();
+    await query('deploy');
+    const logBefore = readFileSync(join(root, '.omc', 'wiki', 'log.md'), 'utf-8');
+
+    for (let i = 0; i < 100; i++) await query('deploy');
+
+    expect(readFileSync(join(root, '.omc', 'wiki', 'log.md'), 'utf-8')).toBe(logBefore);
+  });
+
+  it('falls back to the keyword search with exactly one warning line when FTS5 is missing', async () => {
+    await addThreePages();
+    const switchedOff = await query('deploy');
+    process.env.OMC_MEMORY_INDEX = '1';
+    process.env.OMC_TEST_SQLITE_NO_FTS5 = '1';
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    const first = await query('deploy');
+    const second = await query('deploy');
+
+    expect(first.content[0].text).toBe(switchedOff.content[0].text);
+    expect(second.content[0].text).toBe(switchedOff.content[0].text);
+    const lines = warn.mock.calls.map(call => String(call[0])).filter(line => line.includes('FTS5'));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('npm rebuild better-sqlite3');
+  });
+
+  it('writes the index under .omc/state/index/memory.db', async () => {
+    process.env.OMC_MEMORY_INDEX = '1';
+    await addThreePages();
+
+    await query('deploy');
+
+    expect(existsSync(join(root, '.omc', 'state', 'index', 'memory.db'))).toBe(true);
+  });
+
+  it('rebuilds an index file that is not a database, instead of failing every query', async () => {
+    process.env.OMC_MEMORY_INDEX = '1';
+    await addThreePages();
+    mkdirSync(join(root, '.omc', 'state', 'index'), { recursive: true });
+    writeFileSync(join(root, '.omc', 'state', 'index', 'memory.db'), 'the file was cut off mid-write');
+
+    const result = await query('deploy');
+
+    expect(result.isError).toBeUndefined();
+    expect(titles(result.content[0].text)).toEqual(expect.arrayContaining(['Deploy produkcja', 'Deploy staging']));
+  });
+
+  it('keeps the derived index in rollback-journal mode, so it has no -wal sidecar to pair with a replaced file', async () => {
+    process.env.OMC_MEMORY_INDEX = '1';
+    await addThreePages();
+    await query('deploy');
+    const indexFile = join(root, '.omc', 'state', 'index', 'memory.db');
+
+    const db = new Database(indexFile, { readonly: true });
+    try {
+      expect(db.pragma('journal_mode', { simple: true })).toBe('delete');
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('memory index: match modes, wiki_lookup and aliases', () => {
+  let root: string;
+  let originalCwd: string;
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    originalCwd = process.cwd();
+    for (const key of ENV_KEYS) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    process.env.OMC_MEMORY_INDEX = '1';
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-b-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    process.chdir(root);
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const titles = (text: string) => [...text.matchAll(/^### \d+\. (.*?) \(/gm)].map(m => m[1]);
+
+  it('wiki_lookup returns the page whose alias matches the name, ignoring case', async () => {
+    await wikiAddIndexTool.handler({
+      title: 'Kubernetes',
+      content: 'Cluster orchestration notes.',
+      aliases: ['k8s'],
+      workingDirectory: root,
+    });
+
+    const result = await wikiLookupTool.handler({ name: 'K8S', workingDirectory: root });
+
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0].text).toContain('## Kubernetes');
+    expect(result.content[0].text).toContain('Cluster orchestration notes.');
+  });
+
+  it('wiki_lookup finds a page by its exact title and reports a miss', async () => {
+    await wikiAddIndexTool.handler({ title: 'Deploy produkcja', content: 'Steps.', workingDirectory: root });
+
+    expect((await wikiLookupTool.handler({ name: 'deploy produkcja', workingDirectory: root })).content[0].text)
+      .toContain('## Deploy produkcja');
+    expect((await wikiLookupTool.handler({ name: 'nieistnieje', workingDirectory: root })).content[0].text)
+      .toContain('No wiki page matches "nieistnieje".');
+  });
+
+  it('phrase mode does not match words that sit in separate sentences; all mode does', async () => {
+    await wikiAddIndexTool.handler({
+      title: 'Restart notes',
+      content: 'Rolling restarts are slow. Every update needs approval.',
+      workingDirectory: root,
+    });
+
+    const phrase = await wikiQueryIndexTool.handler({ query: 'rolling update', mode: 'phrase', workingDirectory: root });
+    const all = await wikiQueryIndexTool.handler({ query: 'rolling update', mode: 'all', workingDirectory: root });
+
+    expect(phrase.content[0].text).toContain('No wiki pages match "rolling update".');
+    expect(titles(all.content[0].text)).toEqual(['Restart notes']);
+  });
+
+  it('any mode, the default, matches a page with either word', async () => {
+    await wikiAddIndexTool.handler({ title: 'Rolling', content: 'Only rolling here.', workingDirectory: root });
+    await wikiAddIndexTool.handler({ title: 'Update', content: 'Only update here.', workingDirectory: root });
+
+    const result = await wikiQueryIndexTool.handler({ query: 'rolling update', workingDirectory: root });
+
+    expect(titles(result.content[0].text).sort()).toEqual(['Rolling', 'Update']);
+  });
+
+  it('keeps aliases on the page after wiki_add and after a later ingest into the same page', async () => {
+    await wikiAddIndexTool.handler({
+      title: 'Cache layer',
+      content: 'Memoised reads.',
+      aliases: ['memo'],
+      workingDirectory: root,
+    });
+    const filename = resolvePageFilename(root, 'Cache layer');
+    expect(readPage(root, filename)?.frontmatter.aliases).toEqual(['memo']);
+
+    ingestKnowledge(root, { title: 'Cache layer', content: 'More notes.', tags: [], category: 'reference' });
+
+    expect(readPage(root, filename)?.frontmatter.aliases).toEqual(['memo']);
+  });
+
+  it('wiki_ingest takes aliases with the switch on, merges them into an existing page, and drops blanks and repeats', async () => {
+    await wikiAddIndexTool.handler({
+      title: 'Cache layer',
+      content: 'Memoised reads.',
+      aliases: ['memo'],
+      workingDirectory: root,
+    });
+
+    const result = await wikiIngestIndexTool.handler({
+      title: 'Cache layer',
+      content: 'More notes.',
+      tags: [],
+      category: 'reference',
+      aliases: ['mem', ' memo ', 'MEM', '  '],
+      workingDirectory: root,
+    });
+
+    expect(result.isError).toBeUndefined();
+    expect(readPage(root, 'cache-layer.md')?.frontmatter.aliases).toEqual(['memo', 'mem']);
+    expect(Object.keys(wikiIngestTool.schema)).not.toContain('aliases');
+  });
+
+  it('stores an alias trimmed, so wiki_lookup finds it by the trimmed name', async () => {
+    await wikiAddIndexTool.handler({
+      title: 'Kubernetes',
+      content: 'Cluster orchestration.',
+      aliases: [' k8s '],
+      workingDirectory: root,
+    });
+
+    expect(readPage(root, 'kubernetes.md')?.frontmatter.aliases).toEqual(['k8s']);
+    expect((await wikiLookupTool.handler({ name: 'k8s', workingDirectory: root })).content[0].text)
+      .toContain('## Kubernetes');
+  });
+
+  it('ranks by BM25 term frequency: a page repeating one query word beats a page holding both words once', async () => {
+    await wikiAddIndexTool.handler({ title: 'Spam page', content: 'alpha alpha alpha alpha alpha alpha alpha alpha', workingDirectory: root });
+    await wikiAddIndexTool.handler({ title: 'Pair page', content: 'alpha beta notes', workingDirectory: root });
+    for (let i = 0; i < 9; i++) {
+      await wikiAddIndexTool.handler({ title: `Note ${i}`, content: 'beta note filler', workingDirectory: root });
+    }
+
+    const found = titles((await wikiQueryIndexTool.handler({ query: 'alpha beta', workingDirectory: root })).content[0].text);
+
+    expect(found[0]).toBe('Spam page');
+    expect(found.indexOf('Pair page')).toBeGreaterThan(0);
+  });
+
+  it('weights the title above the body: a page titled with the query word beats one repeating it six times in its body', async () => {
+    await wikiAddIndexTool.handler({ title: 'Deploy', content: 'Steps.', workingDirectory: root });
+    await wikiAddIndexTool.handler({ title: 'Release log', content: 'deploy deploy deploy deploy deploy deploy', workingDirectory: root });
+    for (let i = 0; i < 3; i++) {
+      await wikiAddIndexTool.handler({ title: `Lunch ${i}`, content: 'Soup.', workingDirectory: root });
+    }
+
+    const found = titles((await wikiQueryIndexTool.handler({ query: 'deploy', workingDirectory: root })).content[0].text);
+
+    expect(found).toEqual(['Deploy', 'Release log']);
+  });
+
+  it('weights an alias above the body: a page with the query word as its alias beats one repeating it six times in its body', async () => {
+    await wikiAddIndexTool.handler({ title: 'Ship', content: 'Steps.', aliases: ['deploy'], workingDirectory: root });
+    await wikiAddIndexTool.handler({ title: 'Release log', content: 'deploy deploy deploy deploy deploy deploy', workingDirectory: root });
+    for (let i = 0; i < 3; i++) {
+      await wikiAddIndexTool.handler({ title: `Lunch ${i}`, content: 'Soup.', workingDirectory: root });
+    }
+
+    const found = titles((await wikiQueryIndexTool.handler({ query: 'deploy', workingDirectory: root })).content[0].text);
+
+    expect(found).toEqual(['Ship', 'Release log']);
+  });
+
+  it('applies the tag filter before the candidate pool is cut, so a rare tag is found among many matches', async () => {
+    const dated = new Date().toISOString();
+    const frontmatter = (title: string, tags: string[]) => ({
+      title, tags, created: dated, updated: dated, sources: [], links: [], category: 'reference' as const,
+      confidence: 'medium' as const, schemaVersion: WIKI_SCHEMA_VERSION,
+    });
+    writePage(root, {
+      filename: 'rare-ops.md',
+      frontmatter: frontmatter('Rare ops', ['ops']),
+      content: '\nOne deploy note for the rotation.\n',
+    });
+    const wikiDir = join(root, '.omc', 'wiki');
+    for (let i = 0; i < 60; i++) {
+      writeFileSync(join(wikiDir, `bulk-${i}.md`), serializePage({
+        filename: `bulk-${i}.md`,
+        frontmatter: frontmatter(`Bulk ${i}`, ['bulk']),
+        content: '\nDeploy config, config rollout deploy config.\n',
+      }));
+    }
+    for (let i = 0; i < 139; i++) {
+      writeFileSync(join(wikiDir, `neutral-${i}.md`), serializePage({
+        filename: `neutral-${i}.md`,
+        frontmatter: frontmatter(`Neutral ${i}`, []),
+        content: '\nLunch menu and soup.\n',
+      }));
+    }
+
+    const result = await wikiQueryIndexTool.handler({
+      query: 'deploy config', tags: ['ops'], limit: 5, workingDirectory: root,
+    });
+
+    expect(titles(result.content[0].text)).toEqual(['Rare ops']);
+  });
+
+  it('registers wiki_lookup and the mode argument only when OMC_MEMORY_INDEX is on', () => {
+    const names = (memoryIndex: boolean) => wikiToolsFor(false, memoryIndex).map(tool => tool.name);
+
+    expect(names(false)).not.toContain('wiki_lookup');
+    expect(names(true)).toContain('wiki_lookup');
+    const queryTool = wikiToolsFor(false, true).find(tool => tool.name === 'wiki_query');
+    expect(Object.keys(queryTool?.schema ?? {})).toContain('mode');
+    expect(Object.keys(wikiQueryTool.schema)).not.toContain('mode');
+  });
+});
+
+describe('memory index: freshness, origin weight and MMR ranking', () => {
+  let root: string;
+  let originalCwd: string;
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    originalCwd = process.cwd();
+    for (const key of ENV_KEYS) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    process.env.OMC_MEMORY_INDEX = '1';
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-c-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    process.chdir(root);
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const files = (text: string) => [...text.matchAll(/\*\*File:\*\* (\S+)/g)].map(m => m[1]);
+  const query = (text: string, limit?: number) =>
+    wikiQueryIndexTool.handler({ query: text, limit, workingDirectory: root });
+  const DAY = 86_400_000;
+
+  it('ranks a page updated 400 days ago below an identical page updated now', async () => {
+    const body = 'Rollout checklist for the billing service.';
+    const now = new Date().toISOString();
+    const old = new Date(Date.now() - 400 * DAY).toISOString();
+    const page = (filename: string, updated: string) => ({
+      filename,
+      frontmatter: {
+        title: 'Rollout checklist', tags: [], created: updated, updated, sources: [], links: [],
+        category: 'reference' as const, confidence: 'medium' as const, schemaVersion: WIKI_SCHEMA_VERSION,
+      },
+      content: `\n# Rollout checklist\n\n${body}\n`,
+    });
+    // The old page sorts first by name, so the order can only come from the ranking.
+    writePage(root, page('a-old-checklist.md', old));
+    writePage(root, page('z-new-checklist.md', now));
+
+    expect(files((await query('rollout')).content[0].text)).toEqual(['z-new-checklist.md', 'a-old-checklist.md']);
+  });
+
+  it('ranks an auto-captured page below an identical hand-written page, and an env weight can flip it', async () => {
+    await wikiAddIndexTool.handler({ title: 'Hand notes', content: 'Cache eviction order.', workingDirectory: root });
+    await wikiAddIndexTool.handler({
+      title: 'Captured notes', content: 'Cache eviction order.', tags: ['auto-captured'], workingDirectory: root,
+    });
+
+    const byDefault = files((await query('eviction')).content[0].text);
+    process.env.OMC_MEMORY_WEIGHT_UNKNOWN = '1.5';
+    const withOverride = files((await query('eviction')).content[0].text);
+
+    expect(byDefault[0]).toBe('hand-notes.md');
+    expect(withOverride[0]).toBe('captured-notes.md');
+  });
+
+  it('keeps one of two near-identical pages and the different page at limit 2, and both near-identical pages with MMR off', async () => {
+    await wikiAddIndexTool.handler({
+      title: 'Retry backoff policy',
+      content: 'Retry with exponential backoff and jitter for each outbound payment call made by the service.',
+      workingDirectory: root,
+    });
+    await wikiAddIndexTool.handler({
+      title: 'Retry backoff policies',
+      content: 'Retry with exponential backoff and jitter for each outbound payment call made by this service.',
+      workingDirectory: root,
+    });
+    await wikiAddIndexTool.handler({
+      title: 'Retry budget',
+      content: 'Retry budget limits how many retries a client may spend on outbound payment calls within each rolling window of traffic, so a slow dependency cannot multiply the load.',
+      workingDirectory: root,
+    });
+
+    const backoff = (list: string[]) => list.filter(f => f.startsWith('retry-backoff-polic')).length;
+    const withMmr = files((await query('retry', 2)).content[0].text);
+    expect(withMmr).toHaveLength(2);
+    expect(backoff(withMmr)).toBe(1);
+    expect(withMmr.some(f => f.startsWith('retry-budget'))).toBe(true);
+
+    process.env.OMC_MEMORY_MMR = '0';
+    const withoutMmr = files((await query('retry', 2)).content[0].text);
+    expect(backoff(withoutMmr)).toBe(2);
+  });
+
+  it('gives a manual note and a directive stated weight and a learned note inferred weight in the index', async () => {
+    await saveProjectMemory(root, {
+      version: '1.0.0',
+      lastScanned: Date.now(),
+      projectRoot: root,
+      techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+      build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+      conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+      structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+      customNotes: [
+        { timestamp: 1, source: 'manual', category: 'env', content: 'Use pnpm.' },
+        { timestamp: 2, source: 'learned', category: 'env', content: 'Tests need Node 20.' },
+      ],
+      directoryMap: {},
+      hotPaths: [],
+      userDirectives: [{ timestamp: 3, directive: 'Keep the API stable', context: '', source: 'explicit', priority: 'high' }],
+    } as never);
+
+    const docs = await collectMemoryDocs(root);
+    const origin = (id: string) => docs.find(doc => doc.id === id)?.origin;
+
+    expect(origin('note:1')).toBe('stated');
+    expect(origin('note:2')).toBe('inferred');
+    expect(origin('directive:3')).toBe('stated');
+  });
+
+  it('rebuilds when a page is replaced by a copy with an older mtime, though the file count and newest mtime are unchanged', async () => {
+    const dated = (time: string) => ({
+      title: '', tags: [], created: time, updated: time, sources: [], links: [], category: 'reference' as const,
+      confidence: 'medium' as const, schemaVersion: WIKI_SCHEMA_VERSION,
+    });
+    const now = new Date().toISOString();
+    const old = new Date(Date.now() - 3 * DAY).toISOString();
+    writePage(root, {
+      filename: 'a-page.md',
+      frontmatter: { ...dated(old), title: 'Alpha page' },
+      content: '\n# Alpha page\n\nOld wording.\n',
+    });
+    writePage(root, {
+      filename: 'b-page.md',
+      frontmatter: { ...dated(now), title: 'Beta page' },
+      content: '\n# Beta page\n\nSteady.\n',
+    });
+    expect(files((await query('wording')).content[0].text)).toEqual(['a-page.md']);
+
+    const aPath = join(root, '.omc', 'wiki', 'a-page.md');
+    writeFileSync(aPath, serializePage({
+      filename: 'a-page.md',
+      frontmatter: { ...dated(old), title: 'Alpha page' },
+      content: '\n# Alpha page\n\nRestored copy.\n',
+    }));
+    const past = new Date(Date.now() - 3 * DAY);
+    utimesSync(aPath, past, past);
+
+    expect(files((await query('restored')).content[0].text)).toEqual(['a-page.md']);
+  });
+
+  it('stops returning a directive once its expiry has passed, with no source file changing', async () => {
+    const expiresAt = Date.now() + 60_000;
+    await saveProjectMemory(root, {
+      version: '1.0.0',
+      lastScanned: Date.now(),
+      projectRoot: root,
+      techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+      build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+      conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+      structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+      customNotes: [],
+      directoryMap: {},
+      hotPaths: [],
+      userDirectives: [{
+        timestamp: 9, directive: 'Freeze deploys', context: 'release week', source: 'explicit', priority: 'high', expiresAt,
+      }],
+    } as never);
+    const ids = async () => (await searchMemoryWiki(root, 'freeze', { kinds: ['directive'], limit: 5 }))?.matches
+      .map(match => match.doc.id);
+    expect(await ids()).toEqual(['directive:9']);
+
+    vi.spyOn(Date, 'now').mockReturnValue(expiresAt + 1);
+
+    expect(await ids()).toEqual([]);
+    expect((await wikiReadIndexTool.handler({ id: 'directive:9', workingDirectory: root })).isError).toBe(true);
+  });
+});
+
+describe('memory index: preview, citation and wiki_read by id', () => {
+  let root: string;
+  let originalCwd: string;
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    originalCwd = process.cwd();
+    for (const key of ENV_KEYS) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    process.env.OMC_MEMORY_INDEX = '1';
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-d-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    process.chdir(root);
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('previews a 2000-character page around a hit at its end and cites the file by its disk sha256', async () => {
+    // 1993 characters of filler, a space, then the hit: the hit starts at offset 1994 and the page is 2000 long.
+    const content = 'lorem ipsum '.repeat(200).slice(0, 1993) + ' needle';
+    expect(content).toHaveLength(2000);
+    writePage(root, {
+      filename: 'long-page.md',
+      frontmatter: {
+        title: 'Long page', tags: [], created: new Date().toISOString(), updated: new Date().toISOString(),
+        sources: [], links: [], category: 'reference', confidence: 'medium', schemaVersion: WIKI_SCHEMA_VERSION,
+      },
+      content,
+    });
+    const pageText = readFileSync(join(root, '.omc', 'wiki', 'long-page.md'));
+    const diskSha = createHash('sha256').update(pageText).digest('hex');
+
+    const result = await wikiQueryIndexTool.handler({ query: 'needle', workingDirectory: root });
+    const text = result.content[0].text;
+
+    expect(text).toContain('**Truncated:** true | **Full length:** 2000');
+    const preview = /\*\*Preview:\*\* (.*)/.exec(text)?.[1] ?? '';
+    expect(preview).toContain('needle');
+    expect(preview.length).toBeLessThanOrEqual(502);
+    const citation = JSON.parse(/\*\*Citation:\*\* (.*)/.exec(text)?.[1] ?? 'null');
+    expect(citation.sha256).toBe(diskSha);
+    expect(citation.path).toMatch(/long-page\.md$/);
+    expect(citation.snippet.length).toBeLessThanOrEqual(480);
+    expect(citation.snippet.startsWith('needle')).toBe(true);
+    expect(citation.offset).toBe(1994);
+  });
+
+  it('reads a wiki page by id and a project note by its note id through wiki_read', async () => {
+    await wikiAddIndexTool.handler({ title: 'Cache layer', content: 'Memoised reads.', workingDirectory: root });
+    await saveProjectMemory(root, {
+      version: '1.0.0',
+      lastScanned: Date.now(),
+      projectRoot: root,
+      techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+      build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+      conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+      structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+      customNotes: [{ timestamp: 5, source: 'manual', category: 'env', content: 'Use pnpm.' }],
+      directoryMap: {},
+      hotPaths: [],
+      userDirectives: [],
+    } as never);
+
+    const page = await wikiReadIndexTool.handler({ id: 'wiki:cache-layer', workingDirectory: root });
+    const note = await wikiReadIndexTool.handler({ id: 'note:5', workingDirectory: root });
+    const missing = await wikiReadIndexTool.handler({ id: 'note:999', workingDirectory: root });
+    const neither = await wikiReadIndexTool.handler({ workingDirectory: root });
+
+    expect(page.content[0].text).toContain('Memoised reads.');
+    expect(note.content[0].text).toContain('Use pnpm.');
+    expect(missing.isError).toBe(true);
+    expect(neither.isError).toBe(true);
+  });
+});
+
+describe('memory index: vectors behind OMC_EMBED_URL', () => {
+  let root: string;
+  let originalCwd: string;
+  let server: Server;
+  let url: string;
+  let requests: number;
+  let failing: boolean;
+  let attempts: number;
+  let longestInput: number;
+  let refusedRequests: number;
+  const saved: Record<string, string | undefined> = {};
+  /** A text containing this marker is refused with HTTP 400, as an endpoint does for an input it cannot take. */
+  const REFUSED_TEXT = 'REFUSED-TEXT';
+
+  /** Deterministic vectors: text about a rollout sits near the query word "canary"; anything else is far. */
+  function vectorFor(text: string): number[] {
+    if (/rollout/i.test(text)) return [1, 0, 0];
+    if (/canary/i.test(text)) return [0.9, 0.1, 0];
+    return [0, 1, 0];
+  }
+
+  beforeEach(async () => {
+    originalCwd = process.cwd();
+    for (const key of ENV_KEYS) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    requests = 0;
+    attempts = 0;
+    longestInput = 0;
+    refusedRequests = 0;
+    failing = false;
+    server = createServer((req, res) => {
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        attempts++;
+        if (failing) {
+          res.writeHead(500, { 'content-type': 'text/plain' });
+          res.end('overloaded');
+          return;
+        }
+        requests++;
+        const { input } = JSON.parse(body) as { input: string[] };
+        if (input.some(text => text.includes(REFUSED_TEXT))) {
+          refusedRequests++;
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end('{"error":"input is too long"}');
+          return;
+        }
+        longestInput = Math.max(longestInput, ...input.map(text => text.length));
+        const data = input.map((text, index) => ({ index, embedding: vectorFor(text) }));
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data }));
+      });
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    url = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}`;
+    process.env.OMC_MEMORY_INDEX = '1';
+    process.env.OMC_EMBED_URL = url;
+    process.env.OMC_EMBED_MODEL = 'model-one';
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-e-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    process.chdir(root);
+    clearWorktreeCache();
+  });
+
+  afterEach(async () => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    vi.restoreAllMocks();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const titles = (text: string) => [...text.matchAll(/^### \d+\. (.*?) \(/gm)].map(m => m[1]);
+  const addPages = async () => {
+    await wikiAddIndexTool.handler({ title: 'Release plan', content: 'Gradual rollout through the regional gateway.', workingDirectory: root });
+    await wikiAddIndexTool.handler({ title: 'Lunch menu', content: 'Soup and bread.', workingDirectory: root });
+  };
+
+  it('finds a page by a close vector when the query shares no word with it', async () => {
+    await addPages();
+
+    const result = await wikiQueryIndexTool.handler({ query: 'canary', workingDirectory: root });
+
+    expect(titles(result.content[0].text)[0]).toBe('Release plan');
+  });
+
+  // Runs before the tests that make the endpoint fail: the one warning per process is spent here.
+  it('answers with keyword results only, and warns once per process, when the endpoint answers 500', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    failing = true;
+    await addPages();
+
+    const keyword = await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+    const vector = await wikiQueryIndexTool.handler({ query: 'canary', workingDirectory: root });
+
+    expect(titles(keyword.content[0].text)).toEqual(['Release plan']);
+    expect(vector.content[0].text).toContain('No wiki pages match "canary".');
+    expect(vector.content[0].text).not.toContain('vector_paused');
+    const lines = warn.mock.calls.map(call => String(call[0])).filter(line => line.includes('embedding'));
+    expect(lines).toHaveLength(1);
+  });
+
+  it('fills the vectors of an index built while the endpoint failed, once the endpoint answers again', async () => {
+    failing = true;
+    await addPages();
+    await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+    failing = false;
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10 * 60_000);
+
+    const result = await wikiQueryIndexTool.handler({ query: 'canary', workingDirectory: root });
+
+    expect(titles(result.content[0].text)[0]).toBe('Release plan');
+  });
+
+  it('fills the vectors of an index built before OMC_EMBED_URL was set', async () => {
+    delete process.env.OMC_EMBED_URL;
+    delete process.env.OMC_EMBED_MODEL;
+    await addPages();
+    await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+    process.env.OMC_EMBED_URL = url;
+    process.env.OMC_EMBED_MODEL = 'model-one';
+
+    const result = await wikiQueryIndexTool.handler({ query: 'canary', workingDirectory: root });
+
+    expect(titles(result.content[0].text)[0]).toBe('Release plan');
+  });
+
+  it('skips the one text the endpoint refuses with 400, fills the other vectors, and does not send that text again', async () => {
+    await addPages();
+    await wikiAddIndexTool.handler({ title: 'Refused page', content: `${REFUSED_TEXT} Gradual notes.`, workingDirectory: root });
+
+    const result = await wikiQueryIndexTool.handler({ query: 'canary', workingDirectory: root });
+
+    expect(titles(result.content[0].text)[0]).toBe('Release plan');
+    const refusedSoFar = refusedRequests;
+    expect(refusedSoFar).toBeGreaterThan(0);
+
+    await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+
+    expect(refusedRequests).toBe(refusedSoFar);
+  });
+
+  it('sends at most 6000 characters of each text to the endpoint', async () => {
+    await wikiAddIndexTool.handler({ title: 'Long runbook', content: 'rollout '.repeat(5000), workingDirectory: root });
+
+    await wikiQueryIndexTool.handler({ query: 'canary', workingDirectory: root });
+
+    expect(longestInput).toBeGreaterThan(0);
+    expect(longestInput).toBeLessThanOrEqual(6000);
+  });
+
+  it('does not call a failing endpoint again within the retry window, so queries do not each wait for it', async () => {
+    failing = true;
+    await addPages();
+    await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+    const afterFirst = attempts;
+
+    await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+    await wikiQueryIndexTool.handler({ query: 'canary', workingDirectory: root });
+
+    expect(afterFirst).toBeGreaterThan(0);
+    expect(attempts).toBe(afterFirst);
+  });
+
+  it('says in the tool description that vectors are used when the endpoint is configured', () => {
+    const description = (vectors: boolean) =>
+      wikiToolsFor(false, true, vectors).find(tool => tool.name === 'wiki_query')?.description ?? '';
+
+    expect(description(true)).not.toContain('NO vector embeddings');
+    expect(description(false)).toContain('NO vector embeddings');
+  });
+
+  it('reports vector_paused after the model changes, and keyword search keeps working', async () => {
+    await addPages();
+    await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+    const before = requests;
+
+    process.env.OMC_EMBED_MODEL = 'model-two';
+    const paused = await wikiQueryIndexTool.handler({ query: 'canary', workingDirectory: root });
+    const keyword = await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+
+    expect(paused.content[0].text).toContain('vector_paused: true');
+    expect(requests).toBe(before);
+    expect(titles(keyword.content[0].text)).toEqual(['Release plan']);
+  });
+
+  it('uses keyword search only, with a warning, when OMC_EMBED_URL is not https or loopback', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    process.env.OMC_EMBED_URL = 'http://example.com:8080';
+    await addPages();
+
+    const result = await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+
+    expect(titles(result.content[0].text)).toEqual(['Release plan']);
+    expect(requests).toBe(0);
+    expect(warn.mock.calls.map(call => String(call[0])).some(line => line.includes('https'))).toBe(true);
+  });
+});
+
+describe('memory index: scopes project, global and project-tagged', () => {
+  let root: string;
+  let globalHome: string;
+  let originalCwd: string;
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    originalCwd = process.cwd();
+    for (const key of ENV_KEYS) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    process.env.OMC_MEMORY_INDEX = '1';
+    globalHome = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-g-home-')));
+    process.env.OMC_HOME = globalHome;
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-g-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    process.chdir(root);
+    clearWorktreeCache();
+    writePage(root, {
+      filename: 'project-note.md',
+      frontmatter: {
+        title: 'Project note', tags: [], created: new Date().toISOString(), updated: new Date().toISOString(),
+        sources: [], links: [], category: 'reference', confidence: 'medium', schemaVersion: WIKI_SCHEMA_VERSION,
+      },
+      content: '\nLocal deploy steps for this repository.\n',
+    });
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    vi.restoreAllMocks();
+    rmSync(root, { recursive: true, force: true });
+    rmSync(globalHome, { recursive: true, force: true });
+  });
+
+  /** A page in the global library, written by hand: the library is read-only for OMC. */
+  function addGlobalPage(filename: string, title: string, body: string): void {
+    const dir = join(globalHome, 'global-memory', 'wiki');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, filename), serializePage({
+      filename,
+      frontmatter: {
+        title, tags: [], created: new Date().toISOString(), updated: new Date().toISOString(),
+        sources: [], links: [], category: 'reference', confidence: 'medium', schemaVersion: WIKI_SCHEMA_VERSION,
+      },
+      content: `\n${body}\n`,
+    }));
+  }
+
+  const files = (text: string) => [...text.matchAll(/\*\*File:\*\* (\S+)/g)].map(m => m[1]);
+  const query = (text: string) => wikiQueryIndexTool.handler({ query: text, workingDirectory: root });
+
+  it('finds a global-library page with project-tagged, and does not find it with project', async () => {
+    addGlobalPage('shared-runbook.md', 'Shared runbook', 'Rotate the shared gateway token quarterly.');
+
+    process.env.OMC_MEMORY_SCOPE = 'project-tagged';
+    expect(files((await query('gateway')).content[0].text)).toEqual(['shared-runbook.md']);
+
+    process.env.OMC_MEMORY_SCOPE = 'project';
+    expect((await query('gateway')).content[0].text).toContain('No wiki pages match "gateway".');
+    delete process.env.OMC_MEMORY_SCOPE;
+    expect((await query('gateway')).content[0].text).toContain('No wiki pages match "gateway".');
+  });
+
+  it('with global, returns only the library page; the project page is left out', async () => {
+    addGlobalPage('shared-runbook.md', 'Shared runbook', 'Rotate the shared gateway token quarterly.');
+    process.env.OMC_MEMORY_SCOPE = 'global';
+
+    expect(files((await query('gateway')).content[0].text)).toEqual(['shared-runbook.md']);
+    expect((await query('deploy')).content[0].text).toContain('No wiki pages match "deploy".');
+  });
+
+  it('sees a library page added after the index was built, because the fingerprint covers the library', async () => {
+    process.env.OMC_MEMORY_SCOPE = 'project-tagged';
+    expect((await query('gateway')).content[0].text).toContain('No wiki pages match "gateway".');
+
+    addGlobalPage('late-runbook.md', 'Late runbook', 'The gateway was moved to the new cluster.');
+
+    expect(files((await query('gateway')).content[0].text)).toEqual(['late-runbook.md']);
+  });
+});

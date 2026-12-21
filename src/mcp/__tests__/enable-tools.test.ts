@@ -84,6 +84,7 @@ const BUDGET_BYTES: Record<string, number> = {
   image: 2600,
   acp: 900,
   binary: 2500,
+  'memory-directives': 700,
   artifact: 1800,
 };
 
@@ -117,6 +118,18 @@ describe('default registry', () => {
 
   it('keeps the default ListTools payload free of instructions', () => {
     expect(optInInstructions({})).toBeUndefined();
+  });
+
+  it('registers project_memory_remove_directive only when the memory-directives group is named', () => {
+    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('project_memory_remove_directive');
+    const enabled = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives' });
+    const removal = enabled.find((tool) => tool.name === 'project_memory_remove_directive');
+    expect(removal?.category).toBe('memory-directives');
+  });
+
+  it('hides project_memory_remove_directive when OMC_DISABLE_TOOLS names the memory-directives group too', () => {
+    const names = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives', OMC_DISABLE_TOOLS: 'memory-directives' }).map((tool) => tool.name);
+    expect(names).not.toContain('project_memory_remove_directive');
   });
 });
 

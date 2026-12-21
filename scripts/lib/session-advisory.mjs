@@ -1,5 +1,6 @@
 import process from 'node:process';
 import { resolveOmcStateRoot } from './state-root.mjs';
+import { loadContextText } from './context-text-loader.mjs';
 
 // Keep module loading and synchronous state reads off the SessionStart event loop.
 process.once('message', async ({ step, options, deadline }) => {
@@ -18,6 +19,9 @@ process.once('message', async ({ step, options, deadline }) => {
     } else if (step === 'repo-map') {
       const { repoMapStartBlock } = await import('./repo-map-start.mjs');
       result = repoMapStartBlock(options.directory, await resolveOmcStateRoot(options.directory), { budgetTokens: options.budgetTokens });
+    } else if (step === 'registers') {
+      const { currentBranch, projectRegistersStartBlock } = await import('./project-registers.mjs');
+      result = projectRegistersStartBlock(options.omcRoot, currentBranch(options.directory), await loadContextText());
     } else {
       options.stateRoot ??= await resolveOmcStateRoot(options.directory);
       if (step === 'stale') {
