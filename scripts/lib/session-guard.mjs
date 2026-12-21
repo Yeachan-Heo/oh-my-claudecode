@@ -11,6 +11,7 @@ import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './
 import {
   envSplitText,
   INPUT_TEXT,
+  isReplaced,
   POSIX_SHELL_OPTIONS,
   readShellOptions,
   replaceOption,
@@ -107,6 +108,18 @@ function isOpaque(token) {
   return opaque;
 }
 
+// Expansions whose value is not known before the command runs: unlike an ansi part, which decodedValue decodes (or refuses as null),
+// these can supply options, a subcommand, or SQL text at run time.
+const DYNAMIC_KINDS = new Set(['param', 'cmdsub', 'procsub', 'arith', 'backtick']);
+
+function isDynamic(token) {
+  let dynamic = false;
+  walkBashParts([token], (part) => {
+    if (DYNAMIC_KINDS.has(part.kind)) dynamic = true;
+  });
+  return dynamic;
+}
+
 // The value of a word as the shell reads it, when that is known before the command runs: quote removal, and the escapes of a $'...' text
 // decoded (ansiValue). null when a $'...' part does not decode or does not close.
 function decodedValue(token, source) {
@@ -142,7 +155,7 @@ function collectSegments(tokens, source, segments) {
         redirectionTarget = false;
         continue;
       }
-      current.push({ text: wordValue(token, source), value: decodedValue(token, source), opaque: isOpaque(token) });
+      current.push({ text: wordValue(token, source), value: decodedValue(token, source), opaque: isOpaque(token), dynamic: isDynamic(token) });
     } else if (token.type === 'redir') {
       if (!token.target) redirectionTarget = true;
     } else if (token.type === 'op') {
@@ -272,20 +285,26 @@ const isRecursiveRemoval = (arg) => longOption(['--recursive'], arg) !== undefin
 // A long force option, or a short option cluster that holds f (-f, -uf, -fu).
 const isForceOption = (arg) => arg === '--force' || arg.startsWith('--force-with-lease') || (/^-[^-]/.test(arg) && arg.includes('f'));
 
-// args: the decoded arguments, null for a $'...' text that does not decode. Such an argument could be a flag or the subcommand, so it is
-// unreadable where it can decide the label: before the subcommand, and among the arguments of push, reset and clean.
-function gitLabel(args) {
+// args: argument words, where value is null for an undecodable $'...' text and dynamic marks an expansion whose value is not known before
+// it runs. Such a word could be a flag or the subcommand, so it is unreadable where it can decide the label: before the subcommand, as the
+// subcommand, and among the arguments of push, reset and clean.
+function gitLabel(words) {
   let index = 0;
-  while (index < args.length && (args[index] === null || args[index].startsWith('-'))) {
-    if (args[index] === null) return UNREADABLE_LABEL;
-    index += GIT_VALUE_OPTIONS.has(args[index]) ? 2 : 1;
+  while (index < words.length) {
+    const value = readValue(words[index]);
+    if (value === null || words[index].dynamic) return UNREADABLE_LABEL;
+    if (!value.startsWith('-')) break;
+    index += GIT_VALUE_OPTIONS.has(value) ? 2 : 1;
   }
-  const subcommand = args[index];
-  const rest = args.slice(index + 1);
-  const hidden = rest.includes(null) ? UNREADABLE_LABEL : null;
-  const forced = rest.some((arg) => arg !== null && isForceOption(arg));
+  const subcommandWord = words[index];
+  if (subcommandWord && (subcommandWord.value === null || subcommandWord.dynamic)) return UNREADABLE_LABEL;
+  const subcommand = subcommandWord ? readValue(subcommandWord) : undefined;
+  const rest = words.slice(index + 1);
+  const hidden = rest.some((word) => readValue(word) === null || word.dynamic) ? UNREADABLE_LABEL : null;
+  const values = rest.map((word) => (word.dynamic ? null : readValue(word)));
+  const forced = values.some((arg) => arg !== null && isForceOption(arg));
   if (subcommand === 'push') return forced ? 'git push --force' : hidden;
-  if (subcommand === 'reset') return rest.includes('--hard') ? 'git reset --hard' : hidden;
+  if (subcommand === 'reset') return values.includes('--hard') ? 'git reset --hard' : hidden;
   if (subcommand === 'clean') return forced ? 'git clean -f' : hidden;
   return null;
 }
@@ -438,28 +457,39 @@ function classify(words, heredocs) {
   if (rest.length === 0) return null;
   const [command, ...argWords] = rest;
   if (command.opaque) return UNREADABLE_LABEL;
+  if (xargs && isReplaced(command.text, replace)) return UNREADABLE_LABEL;
   const name = command.text.split('/').pop();
   const args = argWords.map((word) => word.value);
   if (name === 'rm') {
     if (args.some((arg) => arg !== null && isRecursiveRemoval(arg))) return 'rm -r (recursive delete)';
+    let optionsEnded = false;
+    for (const word of argWords) {
+      if (!optionsEnded && word.value === '--') {
+        optionsEnded = true;
+        continue;
+      }
+      if (word.value === null) return UNREADABLE_LABEL;
+      if (!optionsEnded && word.dynamic) return UNREADABLE_LABEL;
+    }
     if (xargs) return UNREADABLE_LABEL;
-    return args.includes(null) ? UNREADABLE_LABEL : null;
+    return null;
   }
   if (name === 'git') {
-    const label = gitLabel(args);
+    const label = gitLabel(argWords);
     if (label) return label;
     return xargs ? UNREADABLE_LABEL : null;
   }
   if (SQL_CLIENTS.has(name)) {
-    // An ANSI-C SQL text that does not decode (a \n or a \t) is unreadable, as it is for rm and git: its text is not the one the client gets.
-    if (argWords.some((word) => word.value === null)) return UNREADABLE_LABEL;
+    // An ANSI-C SQL text that does not decode (a \n or a \t), or an expansion, is unreadable: its text is not the one the client gets.
+    if (argWords.some((word) => word.value === null || word.dynamic)) return UNREADABLE_LABEL;
+    if (heredocs.some((text) => text.includes(UNDECODED))) return UNREADABLE_LABEL;
     if ([...argWords.map(readValue), ...heredocs].some((text) => sqlDestructive(text, name))) {
       return 'SQL DROP, TRUNCATE or DELETE without WHERE';
     }
     return xargs ? UNREADABLE_LABEL : null;
   }
   if (SHELL_NAMES.has(name)) {
-    const shellTokens = [name, ...args.map((arg) => (arg === null ? UNDECODED : arg))];
+    const shellTokens = [name, ...argWords.map((word) => (word.value === null || word.dynamic ? UNDECODED : word.value))];
     const spec = SHELL_OPTIONS.get(name) ?? POSIX_SHELL_OPTIONS;
     const command = { index: 0, executable: name, xargs, replace };
     let scripted = false;
@@ -478,6 +508,43 @@ function classify(words, heredocs) {
   return null;
 }
 
+function hasDynamicParts(parts) {
+  let dynamic = false;
+  walkParts(parts, (part) => {
+    if (DYNAMIC_KINDS.has(part.kind)) dynamic = true;
+  });
+  return dynamic;
+}
+
+// Bash delivers an unquoted here-document after removing line continuations and the backslash escapes of \\, $ and `; a quoted
+// here-document is literal. Expansions in an unquoted body are not known before it runs and are marked unreadable for SQL checks.
+function normalizeHeredoc(doc) {
+  if (doc.quoted || !doc.body) return doc.body;
+  let text = '';
+  for (let index = 0; index < doc.body.length; index += 1) {
+    const char = doc.body[index];
+    if (char === '\\' && index + 1 < doc.body.length) {
+      const next = doc.body[index + 1];
+      if (next === '\n') {
+        index += 1;
+        continue;
+      }
+      if (next === '\r' && doc.body[index + 2] === '\n') {
+        index += 2;
+        continue;
+      }
+      if (next === '\\' || next === '$' || next === '`') {
+        text += next;
+        index += 1;
+        continue;
+      }
+    }
+    text += char;
+  }
+  if (doc.parts && hasDynamicParts(doc.parts)) text += UNDECODED;
+  return text;
+}
+
 // The label of a Bash command that the careful mode asks before running (a recursive rm, a forced git push, reset or clean,
 // an SQL statement that drops, truncates or deletes without WHERE, and the same inside a shell's -c text or a command
 // substitution), or null. A command the tokenizer cannot read, or with an expansion in a command name, is asked as well.
@@ -487,7 +554,7 @@ export function carefulLabel(command) {
   const segments = collectSegments(parsed.tokens, command, []);
   const heredocs = [];
   const addHeredoc = (doc) => {
-    heredocs.push(doc.body);
+    heredocs.push(normalizeHeredoc(doc));
     // A quoted here-document is inert; an unquoted one runs its substitutions while it is expanded.
     if (!doc.quoted && doc.parts) walkParts(doc.parts, collectPart);
   };
