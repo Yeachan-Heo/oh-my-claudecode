@@ -24,6 +24,6 @@ function markerCount(text: string): number {
  * already held is not counted.
  */
 export function redactImportedText(text: string): { value: string; redactions: number } {
-  const masked = maskSecrets(redactTokens(text, { tokenShapedAuthorization: true }), { keepGitHashes: true });
+  const masked = maskSecrets(redactTokens(text, { prose: true }), { keepGitHashes: true });
   return { value: masked, redactions: Math.max(0, markerCount(masked) - markerCount(text)) };
 }

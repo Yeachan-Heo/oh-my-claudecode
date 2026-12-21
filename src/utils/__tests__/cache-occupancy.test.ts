@@ -1066,7 +1066,7 @@ describe('cache occupancy registry', () => {
     ] as const;
     for (const [label, hook, payload] of entries) {
       rmSync(join(dir, '.omc'), { recursive: true, force: true });
-        const mod = await import('../../../scripts/lib/cache-occupancy.mjs');
+      const mod = await import('../../../scripts/lib/cache-occupancy.mjs');
       expect(mod.publishCacheOccupancy(pluginRoot, dir, process.pid, 'owner-start'), label).toBe(true);
       const registry = join(dir, '.omc', 'cache-occupancy');
       const file = join(registry, readdirSync(registry)[0]);

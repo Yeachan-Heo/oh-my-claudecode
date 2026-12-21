@@ -34,5 +34,3 @@ export function publishCacheOccupancy(
   probeTimeoutMs?: number,
 ): boolean;
 export function readOccupiedPluginRoots(configDir: string, options?: OccupancyOptions): OccupancyResult;
-/** Renews the record of the session that runs this hook; true when such a record exists. */
-export function renewCacheOccupancy(pluginRoot: string, configDir: string, pid?: number): boolean;

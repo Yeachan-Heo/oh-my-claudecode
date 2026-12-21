@@ -99,9 +99,6 @@ describe('alias-retirement registry', () => {
     // addition, not an alias retirement.
     // Raised 81 -> 83 canonical when statechart/ketchup-video shipped as
     // real skill directories; this is an addition, not an alias retirement.
-    // Raised 85 -> 86 canonical when accounts shipped as a real skill directory; this is an addition, not an alias retirement.
-    // Raised 86 -> 87 canonical when handoff shipped as a real skill
-    // directory; this is an addition, not an alias retirement.
     // Raised 87 -> 88 canonical when accounts (r2/kd-07) and task-list (#5629)
     // shipped as real skill directories; additions, not alias retirements.
     // Raised 88 -> 91 canonical when agent-topology, standup and video-pipeline
@@ -119,9 +116,11 @@ describe('alias-retirement registry', () => {
     // learn-codebase, beads, doc-sync, release-watch, plan-clusters,
     // design-audit, pathfinder and screenpipe shipped as real skill
     // directories; additions, not alias retirements.
-    // Raised 111 -> 116 canonical when aside, ui-design-qa, import-session,
-    // migrate-config and guard shipped as real skill directories (the reviewed
-    // base); additions, not alias retirements.
+    // Raised 111 -> 112 canonical when guard shipped as a real skill directory;
+    // an addition, not an alias retirement.
+    // Raised 112 -> 116 canonical when aside, ui-design-qa, import-session and
+    // migrate-config shipped as real skill directories; additions, not alias
+    // retirements.
     // Raised 116 -> 117 canonical when delegate shipped as a real skill
     // directory; an addition, not an alias retirement.
     const all = createBuiltinSkills();

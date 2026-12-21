@@ -135,4 +135,42 @@ describe("notification secrets helper", () => {
     expect(env.OMC_FACTORY_HMAC_SECRET).toBe("hmac-value");
     expect(env.OMC_UNLISTED).toBeUndefined();
   });
+
+  it("passes the Feishu app secret from the helper through secretsEnvironment()", async () => {
+    const { configDir } = sandbox('process.stdout.write("OMC_FEISHU_APP_SECRET=fs-secret\\n");', {});
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    vi.stubEnv("OMC_FEISHU_APP_SECRET", "");
+    const { secretsEnvironment } = await loadModules();
+    expect(secretsEnvironment().OMC_FEISHU_APP_SECRET).toBe("fs-secret");
+  });
+
+  it("keeps a telegram token set under the alias name, and does not let the helper's main name win over it", async () => {
+    const { configDir } = sandbox('process.stdout.write("OMC_TELEGRAM_BOT_TOKEN=helpertok\\n");', {});
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    vi.stubEnv("OMC_TELEGRAM_NOTIFIER_BOT_TOKEN", "envtok");
+    const { buildConfigFromEnv, secretsEnvironment } = await loadModules();
+    expect(buildConfigFromEnv(secretsEnvironment())?.telegram?.botToken).toBe("envtok");
+  });
+
+  it("reads the Feishu credentials from the env it is given, not from process.env", async () => {
+    const { buildConfigFromEnv } = await loadModules();
+    const config = buildConfigFromEnv({
+      OMC_FEISHU: "1",
+      OMC_FEISHU_APP_ID: "app",
+      OMC_FEISHU_APP_SECRET: "sec",
+      OMC_FEISHU_CHAT_ID: "chat",
+    } as NodeJS.ProcessEnv);
+    expect(config?.feishu?.appId).toBe("app");
+  });
+
+  it("does not run the helper when the notification config is invalid, because no value is read from it", async () => {
+    const box = sandbox(PRINT_TELEGRAM, {});
+    const written = JSON.parse(readFileSync(join(box.configDir, ".omc-config.json"), "utf8"));
+    written.notifications = { enabled: "yes" };
+    writeFileSync(join(box.configDir, ".omc-config.json"), JSON.stringify(written));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", box.configDir);
+    const { getNotificationConfig } = await loadModules();
+    expect(getNotificationConfig()).toBeNull();
+    expect(runs(box.counter)).toBe(0);
+  });
 });

@@ -25,11 +25,11 @@ export interface CheckOptions {
   security: () => SecurityConfig;
   /** The OMC state that the team and ingress rules read; the repository's configuration by default, read only when a rule names it. */
   omc?: OmcStateSource;
-  /** The team role that is checked: its worker profile and provider only. Without a role, every canonical role's worker profile and provider. */
+  /** The team role that is checked: its worker profile and provider only. Without a role, the configured roles' providers; with OMC_POLICY_ALL_ROLES=1, every canonical role's worker profile and provider. */
   role?: string;
 }
 
-type CheckContext = CheckOptions & { evidence: PolicyEvidence; omc: OmcStateSource };
+type CheckContext = CheckOptions & { evidence: PolicyEvidence; omc: OmcStateSource; allRoles: boolean };
 
 function finding(checkId: string, ocPath: string, message: string, fixHint: string): PolicyFinding {
   return { checkId, ocPath, message, fixHint };
@@ -124,8 +124,9 @@ function sandboxRules(ctx: CheckContext, section: NonNullable<PolicyDocument['sa
     ));
   }
   if (section.requireStrictAllowlist === true) {
-    const domains = effectiveSetting(ctx.evidence, ['sandbox', 'network', 'allowedDomains'])?.value;
-    if (!Array.isArray(domains) || domains.length === 0) {
+    // The domain list merges across sources; a bare wildcard allows every domain and is not an allow-list.
+    const domains = listAcrossSources(ctx.evidence, ['sandbox', 'network', 'allowedDomains']);
+    if (domains.length === 0 || domains.includes('*')) {
       findings.push(finding(
         'policy/sandbox-allowlist-missing',
         locate(ctx.evidence, ['sandbox', 'network', 'allowedDomains']),
@@ -211,7 +212,10 @@ function hookRules(ctx: CheckContext, section: NonNullable<PolicyDocument['hooks
   const findings: PolicyFinding[] = [];
   const commands = hookCommands(ctx.evidence);
   for (const required of section.requireCommands ?? []) {
-    if (!commands.some((hook) => hook.command.includes(required))) {
+    // The name must stand as a whole word in the command: "pre-tool-enforcer" does not match "pre-tool-enforcer-old".
+    const escaped = required.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const whole = new RegExp(`(^|[^A-Za-z0-9_-])${escaped}($|[^A-Za-z0-9_-])`);
+    if (!commands.some((hook) => whole.test(hook.command))) {
       findings.push(finding(
         'policy/hooks-required-missing',
         'policy.jsonc:hooks.requireCommands',
@@ -301,8 +305,10 @@ type RoleRouting = NonNullable<NonNullable<PolicyDocument['team']>['roleRouting'
 
 /** The provider of each role the policy checks: the role's entry, or claude where the role has none (the default). */
 function roleRoutingRules(ctx: CheckContext, section: RoleRouting, routing: Record<string, string>): PolicyFinding[] {
-  // Without a role, every canonical role is checked, so a role without an entry is checked on its default provider too.
-  const roles = ctx.role !== undefined ? [ctx.role] : [...new Set([...CANONICAL_TEAM_ROLES, ...Object.keys(routing)])];
+  // With OMC_POLICY_ALL_ROLES=1 and no role, every canonical role is checked, so a role without an entry is checked on its default provider too.
+  const roles = ctx.role !== undefined ? [ctx.role]
+    : ctx.allRoles ? [...new Set([...CANONICAL_TEAM_ROLES, ...Object.keys(routing)])]
+    : Object.keys(routing);
   const findings: PolicyFinding[] = [];
   for (const role of roles) {
     const provider = routing[role] ?? 'claude';
@@ -387,7 +393,9 @@ function ingressRules(reply: NonNullable<NonNullable<PolicyDocument['ingress']>[
 
 /** Every rule the policy names, run against the evidence. Findings are sorted by check id, then by path. */
 export function checkPolicy(policy: PolicyDocument, evidence: PolicyEvidence, options: CheckOptions): PolicyFinding[] {
-  const ctx: CheckContext = { evidence, security: options.security, omc: options.omc ?? defaultOmcState(evidence.cwd), role: options.role };
+  // A plain check (no role) reads every canonical role only under OMC_POLICY_ALL_ROLES=1; by default it reads the configured roles.
+  const allRoles = options.role === undefined && process.env.OMC_POLICY_ALL_ROLES === '1';
+  const ctx: CheckContext = { evidence, security: options.security, omc: options.omc ?? defaultOmcState(evidence.cwd), role: options.role, allRoles };
   // The global rules, with the scopes of the checked role merged in (the global rules alone without a role).
   const doc = effectiveDocument(policy, options.role === undefined ? undefined : { role: options.role });
   const findings: PolicyFinding[] = [];
@@ -404,9 +412,9 @@ export function checkPolicy(policy: PolicyDocument, evidence: PolicyEvidence, op
   if (roleRouting) {
     findings.push(...withEvidence('team.roleRouting', () => ctx.omc.roleRouting(), (routing) => roleRoutingRules(ctx, roleRouting, routing)));
   }
-  // The worker profile depends on the role: a checked role is checked alone; without one, every canonical role is checked
-  // under the profiles that its own scopes allow (the global ones included), so a plain check enforces the rule too.
-  const workerRoles: readonly string[] = options.role === undefined ? CANONICAL_TEAM_ROLES : [options.role];
+  // The worker profile depends on the role: a checked role is checked alone. Without one, the rule runs for every canonical
+  // role only under OMC_POLICY_ALL_ROLES=1, each under the profiles that its own scopes allow (the global ones included).
+  const workerRoles: readonly string[] = options.role !== undefined ? [options.role] : allRoles ? CANONICAL_TEAM_ROLES : [];
   let workersUnreadable = false;
   for (const role of workerRoles) {
     const allowedProfiles = effectiveDocument(policy, { role }).team?.workers?.allowPermissionProfiles;

@@ -25,7 +25,6 @@ import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } f
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
-import { beadsDetectMessage } from './lib/beads-detect.mjs';
 import {
   markStarReminderShown,
   readStarReminderState,
@@ -34,6 +33,7 @@ import {
   STAR_REMINDER_MESSAGE,
 } from './lib/star-reminder.mjs';
 import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
+import { beadsDetectMessage } from './lib/beads-detect.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -1998,11 +1998,12 @@ async function main() {
     if (guardMessage) userMessages.push(cleanBlock(guardMessage));
     const retiredIntent = await jevRetiredIntentAtSessionStart();
     if (retiredIntent) userMessages.push(retiredIntent);
-    const retiredPreflight = retiredAgentPreflightNotice();
-    if (retiredPreflight) userMessages.push(retiredPreflight);
     // Policy drift notice (OMC_POLICY_SESSION_CHECK=1): the configuration differs from the accepted policy state.
     const policyDrift = await policyDriftAtSessionStart(directory);
     if (policyDrift) userMessages.push(policyDrift);
+
+    const retiredPreflight = retiredAgentPreflightNotice();
+    if (retiredPreflight) userMessages.push(retiredPreflight);
 
     // On-request handoff (opt-in OMC_HANDOFF=1): a clear in the same host process injects the handoff file the session recorded.
     // The block is fitted after the other messages, and claimed only once the final context carries it (see below).

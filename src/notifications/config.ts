@@ -265,17 +265,17 @@ export function buildConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Notifi
   }
 
   // Feishu / Lark (app credentials + group chat). The switch is OMC_FEISHU=1, checked by isPlatformActivated.
-  const feishuAppId = process.env.OMC_FEISHU_APP_ID;
-  const feishuAppSecret = process.env.OMC_FEISHU_APP_SECRET;
-  const feishuChatId = process.env.OMC_FEISHU_CHAT_ID;
-  if (process.env.OMC_FEISHU === "1" && feishuAppId && feishuAppSecret && feishuChatId) {
+  const feishuAppId = env.OMC_FEISHU_APP_ID;
+  const feishuAppSecret = env.OMC_FEISHU_APP_SECRET;
+  const feishuChatId = env.OMC_FEISHU_CHAT_ID;
+  if (env.OMC_FEISHU === "1" && feishuAppId && feishuAppSecret && feishuChatId) {
     config.feishu = {
       enabled: true,
       appId: feishuAppId,
       appSecret: feishuAppSecret,
       chatId: feishuChatId,
-      domain: parseFeishuDomain(process.env.OMC_FEISHU_DOMAIN),
-      authorizedOpenIds: parseFeishuOpenIds(process.env.OMC_FEISHU_AUTHORIZED_OPEN_IDS),
+      domain: parseFeishuDomain(env.OMC_FEISHU_DOMAIN),
+      authorizedOpenIds: parseFeishuOpenIds(env.OMC_FEISHU_AUTHORIZED_OPEN_IDS),
     };
     hasAnyPlatform = true;
   }
@@ -575,8 +575,8 @@ export function shouldIncludeTmuxTail(verbosity: VerbosityLevel): boolean {
 export function getNotificationConfig(profileName?: string): NotificationConfig | null {
   const raw = readRawConfig();
   const effectiveProfile = profileName || process.env.OMC_NOTIFY_PROFILE;
-  // Platform secrets come from the process environment, plus the secrets helper when OMC_SECRETS_HELPER=1.
-  const env = secretsEnvironment();
+  // Platform secrets come from the process environment, plus the secrets helper when OMC_SECRETS_HELPER=1. The helper
+  // runs only once a path below needs the environment, so an invalid config returns before it.
 
   // Priority 0: Named profile from notificationProfiles
   if (effectiveProfile && raw) {
@@ -586,7 +586,7 @@ export function getNotificationConfig(profileName?: string): NotificationConfig 
       if (typeof profileConfig.enabled !== "boolean") {
         return null;
       }
-      return applyHookAndEnvMerge(profileConfig, env);
+      return applyHookAndEnvMerge(profileConfig, secretsEnvironment());
     }
     // Profile requested but not found — warn and fall through to default
     console.warn(
@@ -601,12 +601,12 @@ export function getNotificationConfig(profileName?: string): NotificationConfig 
       if (typeof notifications.enabled !== "boolean") {
         return null;
       }
-      return applyHookAndEnvMerge(notifications, env);
+      return applyHookAndEnvMerge(notifications, secretsEnvironment());
     }
   }
 
   // Priority 2: Environment variables (zero-config)
-  const envConfig = buildConfigFromEnv(env);
+  const envConfig = buildConfigFromEnv(secretsEnvironment());
   if (envConfig) return envConfig;
 
   // Priority 3: Legacy stopHookCallbacks migration

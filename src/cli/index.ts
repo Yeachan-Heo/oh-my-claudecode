@@ -52,6 +52,7 @@ import { escalateCommand } from './commands/escalate.js';
 import { acpCommand, reportAcpError } from './commands/acp.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
+import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { doctorPolicyCommand } from './commands/doctor-policy.js';
 import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
@@ -71,7 +72,6 @@ import {
 import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { publicCheckCommand } from './commands/public-check.js';
-import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
 import { secretsCheckCommand } from './commands/secrets.js';
 import { buildPolicyCommand } from './commands/policy.js';
 import { buildDelegateCommand } from './commands/delegate.js';
@@ -262,6 +262,18 @@ program
     await askCommand(args || []);
   });
 
+/**
+ * Aside command - Run the external Aside CLI (explicit opt-in; OMC never installs it)
+ */
+program
+  .command('aside [args...]')
+  .description('Run the external Aside CLI (exec, prompt, account, mcp, repl)')
+  .helpOption(false)
+  .allowUnknownOption()
+  .action(async (args: string[]) => {
+    process.exitCode = await asideCommand(args || []);
+  });
+
 // Document export: renders a Markdown file with a local pandoc (the doc-delivery skill runs it after the user confirms the text).
 const docsCmd = program
   .command('docs')
@@ -279,17 +291,6 @@ docsCmd
     process.exit(docsExportCommand(file, options));
   });
 
-/**
- * Aside command - Run the external Aside CLI (explicit opt-in; OMC never installs it)
- */
-program
-  .command('aside [args...]')
-  .description('Run the external Aside CLI (exec, prompt, account, mcp, repl)')
-  .helpOption(false)
-  .allowUnknownOption()
-  .action(async (args: string[]) => {
-    process.exitCode = await asideCommand(args || []);
-  });
 
 /**
  * Config command - Show or validate configuration
@@ -1426,20 +1427,6 @@ sessionCmd
   });
 
 /**
- * Skill curator command - status, curation, locks, archive and restore of learned skills
- */
-program
-  .command('skill-curator')
-  .description('Inspect and curate learned skills (see omc skill-curator help)')
-  .helpOption(false)
-  .allowUnknownOption(true)
-  .allowExcessArguments(true)
-  .argument('[args...]', 'skill-curator subcommand arguments')
-  .action((args: string[]) => {
-    process.exitCode = skillCuratorCommand(args ?? []);
-  });
-
-/**
  * Capture-terminal command - save a pane or saved ANSI text as UI and TUI review evidence
  */
 program
@@ -1480,6 +1467,20 @@ Examples:
   $ omc migrate --rollback <id>`)
   .action((options) => {
     process.exitCode = migrateCommand(options);
+  });
+
+/**
+ * Skill curator command - status, curation, locks, archive and restore of learned skills
+ */
+program
+  .command('skill-curator')
+  .description('Inspect and curate learned skills (see omc skill-curator help)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'skill-curator subcommand arguments')
+  .action((args: string[]) => {
+    process.exitCode = skillCuratorCommand(args ?? []);
   });
 
 /**
@@ -1534,6 +1535,30 @@ capabilitiesCmd
     process.exit(exitCode);
   });
 
+/**
+ * Temp file command - tracked temp files under OMC_TEMP_CLEANUP
+ */
+const tmpCmd = program
+  .command('tmp')
+  .description('Inspect and clean temp files tracked under OMC_TEMP_CLEANUP');
+
+const tmpActions: TmpAction[] = ['status', 'dry-run', 'clean'];
+for (const action of tmpActions) {
+  tmpCmd
+    .command(action)
+    .description(`${action} tracked temp files`)
+    .action(() => {
+      console.log(runTmpCommand(action, { cwd: process.cwd() }));
+    });
+}
+
+tmpCmd
+  .command('forget <path>')
+  .description('Stop tracking a file without deleting it')
+  .action((filePath: string) => {
+    console.log(runTmpCommand('forget', { cwd: process.cwd(), filePath }));
+  });
+
 program
   .command('public-check')
   .description('Report private text (credentials, local paths, organization markers) in tracked, staged or ranged content')
@@ -1569,30 +1594,6 @@ Examples:
   $ omc secrets check --json --helper`)
   .action((options) => {
     process.exit(secretsCheckCommand(options));
-  });
-
-/**
- * Temp file command - tracked temp files under OMC_TEMP_CLEANUP
- */
-const tmpCmd = program
-  .command('tmp')
-  .description('Inspect and clean temp files tracked under OMC_TEMP_CLEANUP');
-
-const tmpActions: TmpAction[] = ['status', 'dry-run', 'clean'];
-for (const action of tmpActions) {
-  tmpCmd
-    .command(action)
-    .description(`${action} tracked temp files`)
-    .action(() => {
-      console.log(runTmpCommand(action, { cwd: process.cwd() }));
-    });
-}
-
-tmpCmd
-  .command('forget <path>')
-  .description('Stop tracking a file without deleting it')
-  .action((filePath: string) => {
-    console.log(runTmpCommand('forget', { cwd: process.cwd(), filePath }));
   });
 
 /**

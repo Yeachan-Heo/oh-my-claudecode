@@ -15,11 +15,40 @@ export type CliAgentType = 'claude' | 'codex' | 'gemini' | 'cursor' | 'grok' | '
 const PERMISSION_WIDENING_FLAGS: ReadonlySet<string> = new Set([
   '--dangerously-skip-permissions',
   '--dangerously-bypass-approvals-and-sandbox',
+  '--allow-dangerously-skip-permissions',
   '--yolo',
+  '--full-auto',
+]);
+
+/** Options that set the permission mode, sandbox or approval policy. A profile owns them, so its launch drops them with their value. */
+const PERMISSION_VALUE_FLAGS: ReadonlySet<string> = new Set(['--permission-mode', '-s', '--sandbox', '-a', '--ask-for-approval']);
+
+const PERMISSION_VALUE_FLAG_INLINE = /^--(?:permission-mode|sandbox|ask-for-approval)=/;
+
+/** Claude options that take a list of values, so the next positional argument would be read as one more value. */
+const CLAUDE_VARIADIC_OPTIONS: ReadonlySet<string> = new Set([
+  '--allowedTools',
+  '--allowed-tools',
+  '--add-dir',
+  '--disallowedTools',
+  '--disallowed-tools',
+  '--mcp-config',
+  '--betas',
+  '--file',
 ]);
 
 function withoutWideningFlags(extraFlags: string[]): string[] {
-  return extraFlags.filter((flag) => !PERMISSION_WIDENING_FLAGS.has(flag));
+  const kept: string[] = [];
+  for (let i = 0; i < extraFlags.length; i++) {
+    const flag = extraFlags[i]!;
+    if (PERMISSION_WIDENING_FLAGS.has(flag) || PERMISSION_VALUE_FLAG_INLINE.test(flag)) continue;
+    if (PERMISSION_VALUE_FLAGS.has(flag)) {
+      i++;
+      continue;
+    }
+    kept.push(flag);
+  }
+  return kept;
 }
 
 export interface CliAgentContract {
@@ -514,12 +543,17 @@ export function buildValidatedWorkerLaunchDescriptor(
   appendedArgs: readonly string[] = [],
 ): WorkerLaunchDescriptor {
   const [binary, ...args] = buildWorkerArgv(agentType, config);
+  // Claude's variadic options take lists, so a positional prompt after them would be read as one more rule, directory
+  // or path. `--` ends the lists. This guard is defensive: no current caller appends a prompt for claude, and launches
+  // without a variadic option keep their argv.
+  const listEnd = agentType === 'claude' && appendedArgs.length > 0
+    && args.some(arg => CLAUDE_VARIADIC_OPTIONS.has(arg)) ? ['--'] : [];
   return validateWorkerLaunchDescriptor({
     schema_version: 1,
     provider: agentType,
     model: config.model ?? null,
     binary,
-    args: [...args, ...appendedArgs],
+    args: [...args, ...listEnd, ...appendedArgs],
   });
 }
 

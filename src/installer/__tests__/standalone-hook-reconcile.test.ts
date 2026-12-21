@@ -63,9 +63,14 @@ const STANDALONE_HOOK_LIB_FILES = [
   'bounded-git-timeout.mjs',
   'cache-occupancy.mjs',
   'config-dir.mjs',
+  'kernel-path.mjs',
   'model-routing-override-message.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
+  'session-guard.mjs',
+  'shell-options.mjs',
+  'shell-parse.mjs',
+  'shell-wrappers.mjs',
   'skill-entitlements.mjs',
   'state-root.mjs',
   'stdin.mjs',
@@ -718,7 +723,6 @@ describe('install() plugin-provided hook deduplication (#2252)', () => {
       'persistent-mode.mjs',
       'code-simplifier.mjs',
       'stop-continuation.mjs',
-      'workflow-drift-guard.mjs',
       'find-node.sh',
     ];
     for (const filename of legacyFiles) {

@@ -91,6 +91,7 @@ import {
   canonicalTeamStatePath,
   teamStateRoot as resolveTeamStateRoot,
 } from "./state-paths.js";
+import { parseWorkerPermissionSwitch } from "./worker-permissions.js";
 import { writeWorkerOverlay } from "./worker-bootstrap.js";
 import {
   ensureWorkerWorktree,
@@ -416,6 +417,13 @@ export async function scaleUpOwned(
       ok: false,
       error: `count must be a positive integer (got ${count})`,
     };
+  }
+
+  // An invalid permission switch fails here, before any worker is reserved or launched.
+  try {
+    parseWorkerPermissionSwitch(process.env.OMC_TEAM_WORKER_PERMISSIONS);
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
 
   const sanitized = sanitizeName(teamName);
@@ -1333,7 +1341,7 @@ export async function scaleUpOwned(
               cwd: workerCwd,
               resolvedBinaryPath: launchBinary,
               ...(canonical ? { role: canonical } : {}),
-              stateRoot: resolveTeamStateRoot(leaderCwd, sanitized),
+              stateRoot: teamStateRoot,
               ...(workerModel ? { model: workerModel } : {}),
               ...(workerReasoningEffort
                 ? { reasoningEffort: workerReasoningEffort }
