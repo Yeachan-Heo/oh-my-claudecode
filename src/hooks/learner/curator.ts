@@ -5,7 +5,7 @@
  * State lives under the global OMC state directory, outside every skill directory, so the skill finder never sees it.
  */
 
-import { appendFileSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync } from 'fs';
+import { appendFileSync, copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync } from 'fs';
 import { createHash } from 'crypto';
 import { basename, dirname, join } from 'path';
 
@@ -118,7 +118,9 @@ export function recordSkillUsage(paths: string[], now: number): void {
   if (paths.length === 0) return;
   updateUsage((usage) => {
     for (const path of paths) {
-      const record = usage[path] ?? newUsageRecord(now);
+      const existing = usage[path];
+      // An archived record belongs to the previous file at this path, not to a recreated skill.
+      const record = existing && existing.state !== 'archived' ? existing : newUsageRecord(now);
       record.injections += 1;
       record.lastInjected = now;
       record.state = 'active';
@@ -178,7 +180,9 @@ export function planCuration(
   config: CurationConfig = DEFAULT_CURATION_CONFIG,
 ): CurationEntry[] {
   return skills.map((skill): CurationEntry => {
-    const record = usage[skill.path];
+    const stored = usage[skill.path];
+    // A record left archived belongs to the file that was there before; a recreated skill gets a fresh idle/grace window.
+    const record = stored?.state === 'archived' ? undefined : stored;
     const lastUsed = record?.lastInjected ?? null;
     const idleFrom = Math.max(lastUsed ?? skill.mtimeMs, record?.restoredAt ?? 0, trackingStartedAt);
     const idleDays = (now - idleFrom) / DAY_MS;
@@ -363,10 +367,12 @@ export function applyCuration(entries: CurationEntry[], now: number): CurationRe
   if (entries.some((entry) => entry.decision === 'stale' || entry.decision === 'active')) {
     updateUsage((usage) => {
       for (const entry of entries) {
-        const record = usage[entry.path];
-        if (!record) continue;
+        const current = usage[entry.path];
+        if (!current) continue;
+        const record = current.state === 'archived' ? newUsageRecord(now) : current;
         if (entry.decision === 'stale') record.state = 'stale';
         else if (entry.decision === 'active') record.state = 'active';
+        usage[entry.path] = record;
       }
     });
   }
@@ -390,7 +396,8 @@ export function setSkillFlag(
   now: number,
 ): void {
   updateUsage((usage) => {
-    const record = usage[path] ?? newUsageRecord(now);
+    const existing = usage[path];
+    const record = existing && existing.state !== 'archived' ? existing : newUsageRecord(now);
     record[flag] = value;
     usage[path] = record;
   });

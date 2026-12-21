@@ -45,9 +45,10 @@ describe('repo-health skill', () => {
     expect(readSkill('repo-health')).toContain('gemini-cli/tools/gemini-cli-bot/.gemini/skills/metrics/SKILL.md');
   });
 
-  it('runs the collector through the host-substituted, quoted skill directory', () => {
+  it('runs the collector through the config-aware skill directory lookup', () => {
     const body = readSkill('repo-health');
-    expect(body).toContain('node "${CLAUDE_SKILL_DIR}/scripts/collect-metrics.mjs"');
+    expect(body).toContain('for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT:-}/skills/repo-health" "${OMC_PLUGIN_ROOT:-}/skills/repo-health"');
+    expect(body).toContain('node "$H/scripts/collect-metrics.mjs"');
     expect(body).not.toContain('{skill_dir}');
   });
 });

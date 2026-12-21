@@ -1,12 +1,13 @@
 /**
  * Skill curator: lists the learned skills on disk. Kept apart from curator.ts because the skill finder lives in
- * bridge.ts, which imports the usage counter from curator.ts.
+ * finder.ts, which uses the same config-aware user skill directory as the learner writer.
  */
 
 import { readFileSync, statSync } from 'fs';
 
-import { findSkillFiles, parseSkillFile } from './bridge.js';
+import { findSkillFiles } from './finder.js';
 import type { CuratorSkill, SkillSource } from './curator.js';
+import { parseSkillFile } from './bridge.js';
 
 const SOURCES: ReadonlySet<string> = new Set<SkillSource>(['extracted', 'promoted', 'manual']);
 

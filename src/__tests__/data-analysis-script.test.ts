@@ -207,9 +207,10 @@ describe('data-analysis skill text', () => {
     }
   });
 
-  it('runs the script through the host-substituted, quoted skill directory', () => {
+  it('runs the script through the skill directory lookup with a plugin-root fallback', () => {
     const skill = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
-    expect(skill).toContain('python3 "${CLAUDE_SKILL_DIR}/scripts/quick_query.py"');
+    expect(skill).toContain('for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT:-}/skills/data-analysis" "${OMC_PLUGIN_ROOT:-}/skills/data-analysis"');
+    expect(skill).toContain('python3 "$H/scripts/quick_query.py"');
     expect(skill).not.toContain('{skill_dir}');
   });
 

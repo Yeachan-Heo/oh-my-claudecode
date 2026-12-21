@@ -139,6 +139,15 @@ describe('usage counter (sub-step a)', () => {
 
     expect(() => markSkillsInjected('s1', [path], projectRoot)).not.toThrow();
   });
+
+  it('starts a fresh usage record when a recreated skill is injected over an archived record', () => {
+    const path = writeUserSkill('reborn', 'extracted', NOW);
+    writeUsage({ [path]: usageRecord({ state: 'archived', injections: 5, lastInjected: NOW - 31 * DAY }) });
+
+    recordSkillUsage([path], NOW);
+
+    expect(readSkillUsage()[path]).toMatchObject({ state: 'active', injections: 1, lastInjected: NOW, firstSeen: NOW });
+  });
 });
 
 describe('curation plan and apply (sub-step b)', () => {
@@ -232,6 +241,32 @@ describe('curation plan and apply (sub-step b)', () => {
     applyCuration(plan, NOW);
 
     expect(readSkillUsage()[path].state).toBe('stale');
+  });
+
+  it('gives a recreated skill at an archived path a fresh grace window instead of the predecessor timestamps', () => {
+    const path = writeUserSkill('recreated', 'extracted', NOW);
+    const archived = usageRecord({ state: 'archived', injections: 5, lastInjected: NOW - 31 * DAY });
+    writeUsage({ [path]: archived });
+
+    const [entry] = planCuration(
+      NOW,
+      [{ path, scope: 'user', source: 'extracted', mtimeMs: NOW }],
+      readSkillUsage(),
+      TRACKING_STARTED_AT,
+    );
+
+    expect(entry.decision).toBe('active');
+    expect(entry.reason).toContain('grace period');
+  });
+
+  it('resets an archived usage record when the replacement skill is applied', () => {
+    const path = writeUserSkill('reborn', 'extracted', NOW);
+    writeUsage({ [path]: usageRecord({ state: 'archived', injections: 5, lastInjected: NOW - 31 * DAY }) });
+    const plan = planCuration(NOW, [{ path, scope: 'user', source: 'extracted', mtimeMs: NOW }], readSkillUsage(), TRACKING_STARTED_AT);
+
+    applyCuration(plan, NOW);
+
+    expect(readSkillUsage()[path]).toMatchObject({ state: 'active', injections: 0, lastInjected: null });
   });
 });
 

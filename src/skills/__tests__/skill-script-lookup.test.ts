@@ -13,6 +13,8 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const SKILLS = [
   { name: 'standup', file: 'scripts/standup.mjs' },
   { name: 'video-pipeline', file: 'scripts/check-requirements.mjs' },
+  { name: 'data-analysis', file: 'scripts/quick_query.py' },
+  { name: 'repo-health', file: 'scripts/collect-metrics.mjs' },
 ];
 
 function lookupLine(name: string): string {

@@ -17,23 +17,18 @@ import {
   realpathSync,
 } from "fs";
 import { join, dirname, basename } from "path";
-import { homedir } from "os";
 import { OmcPaths, getOmcRoot } from "../../lib/worktree-paths.js";
 import { parseYamlMetadata } from "./parser.js";
 import { expandTriggers } from "./transliteration-map.js";
 import { stripLeadingUtf8Bom } from "../../utils/frontmatter.js";
+import { getClaudeConfigDir } from "../../utils/config-dir.js";
 import { getGlobalOmcConfigPath, getGlobalOmcConfigCandidates } from "../../utils/paths.js";
 import { isSkillCuratorEnabled, recordSessionStart, recordSkillUsage } from "./curator.js";
 
 export { recordSessionStart };
 
 // Re-export constants
-export const USER_SKILLS_DIR = join(
-  homedir(),
-  ".claude",
-  "skills",
-  "omc-learned",
-);
+export const USER_SKILLS_DIR = join(getClaudeConfigDir(), "skills", "omc-learned");
 // GLOBAL_SKILLS_DIR now respects OMC_HOME via getGlobalOmcConfigPath
 export const GLOBAL_SKILLS_DIR = getGlobalOmcConfigPath("skills");
 export const PROJECT_SKILLS_SUBDIR = OmcPaths.SKILLS;

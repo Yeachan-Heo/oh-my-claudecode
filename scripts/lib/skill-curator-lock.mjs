@@ -34,6 +34,28 @@ function globalOmcStateRoot(env) {
   return join(env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'omc');
 }
 
+function claudeConfigDir(env) {
+  const home = homedir();
+  const configured = env.CLAUDE_CONFIG_DIR?.trim();
+  if (!configured) return join(home, '.claude');
+  if (configured === '~') return home;
+  if (configured.startsWith('~/') || configured.startsWith('~\\')) return join(home, configured.slice(2));
+  return configured;
+}
+
+// The managed compatibility entry of a learned skill: a symlink to the source, or a copy when symlinks are unavailable.
+// Null when the locked path is not in the active profile's omc-learned directory.
+function compatEntryPath(lockedPath, env) {
+  const configDir = claudeConfigDir(env);
+  const learnedDir = join(configDir, 'skills', 'omc-learned');
+  const parent = dirname(lockedPath);
+  let name = null;
+  if (parent === learnedDir && lockedPath.endsWith('.md')) name = basename(lockedPath, '.md');
+  else if (basename(lockedPath) === 'SKILL.md' && dirname(parent) === learnedDir) name = basename(parent);
+  if (name === null) return null;
+  return join(configDir, 'skills', name, 'SKILL.md');
+}
+
 function readUsage(env) {
   try {
     const parsed = JSON.parse(readFileSync(join(globalOmcStateRoot(env), 'skill-curator', 'usage.json'), 'utf8'));
@@ -59,7 +81,12 @@ export function skillCuratorLockDeny(toolName, toolInput, cwd, env = process.env
   // compared by their real path.
   const real = canonicalPath(target);
   const usage = readUsage(env);
-  const locked = Object.keys(usage).some((key) => usage[key]?.locked === true && canonicalPath(key) === real);
+  const locked = Object.keys(usage).some((key) => {
+    if (usage[key]?.locked !== true) return false;
+    if (canonicalPath(key) === real) return true;
+    const compat = compatEntryPath(key, env);
+    return compat !== null && canonicalPath(compat) === real;
+  });
   if (!locked) return null;
   return `[SKILL CURATOR] "${target}" is a locked learned skill. Only the user unlocks it, with "omc skill-curator unlock <name>"; do not edit it.`;
 }

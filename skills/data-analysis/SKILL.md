@@ -27,11 +27,12 @@ python3 -c "import duckdb, polars"
 
 ## Compute before loading
 
-Push filters, projections, and aggregates into the query. Load a file into Python memory only when the result fits. For a one-off question, use the query script:
+Push filters, projections, and aggregates into the query. Load a file into Python memory only when the result fits. For a one-off question, resolve the skill directory, then use the query script:
 
 ```bash
-python3 "${CLAUDE_SKILL_DIR}/scripts/quick_query.py" data.csv "SELECT region, count(*) AS n FROM t GROUP BY region" --limit 50
-python3 "${CLAUDE_SKILL_DIR}/scripts/quick_query.py" data.csv --describe
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT:-}/skills/data-analysis" "${OMC_PLUGIN_ROOT:-}/skills/data-analysis"; do [ -f "$H/scripts/quick_query.py" ] && break; H=; done; [ -n "$H" ] || exit 1
+python3 "$H/scripts/quick_query.py" data.csv "SELECT region, count(*) AS n FROM t GROUP BY region" --limit 50
+python3 "$H/scripts/quick_query.py" data.csv --describe
 ```
 
 - The file is exposed as the view `t`; the reader is chosen by extension (`.csv`, `.parquet`, `.json`, `.jsonl`, `.ndjson`).

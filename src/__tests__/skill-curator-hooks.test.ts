@@ -137,6 +137,27 @@ describe('skill curator lock guard through a symlink', () => {
   });
 });
 
+describe('skill curator lock guard through a copied compatibility entry', () => {
+  it('denies Edit on the copied compat entry of a locked skill', () => {
+    const source = join(homeDir, '.claude', 'skills', 'omc-learned', 'locked-copy.md');
+    mkdirSync(dirname(source), { recursive: true });
+    writeFileSync(source, '---\nid: locked-copy\nname: locked-copy\ndescription: d\ntriggers: [x]\nsource: extracted\n---\n\n# locked-copy\n');
+    const savedHome = process.env.OMC_HOME;
+    process.env.OMC_HOME = omcHome;
+    setSkillFlag(source, 'locked', true, Date.now());
+    if (savedHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = savedHome;
+    const compat = join(homeDir, '.claude', 'skills', 'locked-copy', 'SKILL.md');
+    mkdirSync(dirname(compat), { recursive: true });
+    writeFileSync(compat, readFileSync(source, 'utf8'));
+
+    const result = runPreTool('Edit', compat, { OMC_SKILL_CURATOR: '1' });
+
+    expect(decisionOf(result)).toBe('deny');
+    expect(result.stdout).toMatch(/omc skill-curator unlock/);
+  });
+});
+
 describe('session start observation (review fix)', () => {
   it('records the observation run start on SessionStart when OMC_SKILL_CURATOR=1', () => {
     const sessionProject = join(tmp, 'session-project');

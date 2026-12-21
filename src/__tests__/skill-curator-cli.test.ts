@@ -6,8 +6,8 @@
 import { createHash } from 'crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { join, dirname } from 'path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { skillCuratorCommand } from '../cli/commands/skill-curator.js';
 import { archiveSkill, recordSkillUsage, skillCuratorPaths, type SkillUsageMap } from '../hooks/learner/curator.js';
@@ -406,6 +406,59 @@ describe('omc skill-curator (sub-step c)', () => {
       expect(out.join('\n')).toContain('readable');
     } finally {
       chmodSync(unreadable, 0o644);
+    }
+  });
+
+  it('uses CLAUDE_CONFIG_DIR for scanning, backups and archiving instead of the default profile', async () => {
+    const savedHome = process.env.HOME;
+    const savedUserProfile = process.env.USERPROFILE;
+    const savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    const defaultHome = join(tmp, 'default-home');
+    const activeConfig = join(tmp, 'active-profile');
+    const defaultSkill = join(defaultHome, '.claude', 'skills', 'omc-learned', 'alpha.md');
+    const activeSkill = join(activeConfig, 'skills', 'omc-learned', 'alpha.md');
+    mkdirSync(dirname(defaultSkill), { recursive: true });
+    mkdirSync(dirname(activeSkill), { recursive: true });
+    writeFileSync(defaultSkill, `${skillText('alpha', 'extracted')}# default profile\n`);
+    writeFileSync(activeSkill, `${skillText('alpha', 'extracted')}# active profile\n`);
+    process.env.HOME = defaultHome;
+    process.env.USERPROFILE = defaultHome;
+    process.env.CLAUDE_CONFIG_DIR = activeConfig;
+    vi.resetModules();
+    try {
+      const { skillCuratorCommand: command } = await import('../cli/commands/skill-curator.js');
+      const runDynamic = (args: string[]) => {
+        out = [];
+        err = [];
+        return command(args, { now: NOW, cwd: projectRoot, out: (line) => out.push(line), err: (line) => err.push(line) });
+      };
+
+      expect(runDynamic(['backup'])).toBe(0);
+      const backupRoot = skillCuratorPaths().backupsDir;
+      const [stamp] = readdirSync(backupRoot);
+      const copiedFiles: string[] = [];
+      const walk = (dir: string): void => {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          const full = join(dir, entry.name);
+          if (entry.isDirectory()) walk(full);
+          else copiedFiles.push(full);
+        }
+      };
+      walk(join(backupRoot, stamp));
+      expect(copiedFiles.some((file) => readFileSync(file, 'utf8').includes('# active profile'))).toBe(true);
+      expect(copiedFiles.some((file) => readFileSync(file, 'utf8').includes('# default profile'))).toBe(false);
+
+      expect(runDynamic(['archive', 'alpha'])).toBe(0);
+      expect(existsSync(activeSkill)).toBe(false);
+      expect(existsSync(defaultSkill)).toBe(true);
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+      if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = savedUserProfile;
+      if (savedClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = savedClaudeConfigDir;
+      vi.resetModules();
     }
   });
 });
