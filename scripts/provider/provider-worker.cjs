@@ -29,7 +29,7 @@ const { randomUUID } = require('node:crypto');
 const { homedir } = require('node:os');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { dirname, join } = require('node:path');
-const { ProfileError, accountsOf, loadProfile, stateDirOf, statePath } = require('./lib/profile.cjs');
+const { ProfileError, accountsOf, loadProfile, stateDirOf, statePath, subscriptionNeedsGateway } = require('./lib/profile.cjs');
 const { advisorControls, configDirOf, executorEnv, isForeignProvider, stripProviderEnv } = require('./lib/env.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
@@ -224,25 +224,31 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // The Read deny and ask rules of every settings source: the carried project rules (as written, with
   // their file), the user settings file (the child runs with
   // --setting-sources user, so the host judges its rules at tool time) and the host managed settings
-  // file (the host applies it above every other level and --setting-sources user does not switch it
-  // off). With a rule in any source the instruction pre-read reads no import, and carries a chain
+  // files (the base file and the managed-settings.d drop-ins; the host applies them above every other
+  // level and --setting-sources user does not switch them off). With a rule in any source the instruction pre-read reads no import, and carries a chain
   // file only when no Read rule can cover it by the segment test (readRuleCovers in instructions.cjs). A missing file
   // holds none; a file that cannot be judged refuses the start like a project settings file that
-  // cannot be judged. The managed path is the documented one per system, or
-  // OMC_PROVIDER_MANAGED_SETTINGS_FILE for a test or an installation.
+  // cannot be judged. The managed base path is the documented one per system, or
+  // OMC_PROVIDER_MANAGED_SETTINGS_FILE for a test or an installation; its managed-settings.d siblings count too.
   let readRules = [];
   if (onProvider) {
     try {
       readRules = [
         ...projectRestrictions.read,
         ...settingsLib.settingsReadRules(join(configDir, 'settings.json'), 'user'),
-        ...settingsLib.settingsReadRules(settingsLib.managedSettingsFile(env), 'managed'),
+        ...settingsLib.managedSettingsFiles(env).flatMap((file) => settingsLib.settingsReadRules(file, 'managed')),
       ];
     } catch (e) { record({ ...baseRow, session_id: null, result: RESULT.ABORTED_PROJECT_SETTINGS, reason: String((e && e.message) || e).slice(0, 200) }); fail(2, `${e && e.message || e}; worker start aborted`); }
   }
   let endpoint; let token;
   if (onProvider) {
     try { endpoint = resolveEndpoint(profile, env); } catch (e) { if (e instanceof ProfileError) fail(e.exit, `${e.message}; worker start aborted`); throw e; }
+    // With the account pool on, a subscription account is never written into a settings copy: without its gateway the start ends before any key is read.
+    if (!endpoint.viaProxy && subscriptionNeedsGateway(profile)) {
+      const reason = 'the profile has a subscription account (oauth-token): it starts only through the account gateway; worker start aborted';
+      record({ ...baseRow, session_id: null, result: RESULT.ABORTED_BAD_CONFIG, reason });
+      fail(3, reason);
+    }
     const read = settingsLib.readKey(profile, env, helperPath);
     if (read.error) { record({ role: `worker-${role}`, name: env.OMC_TEAM_WORKER, provider, result: RESULT.ABORTED_NO_KEY, session_id: null }); fail(3, read.error); }
     // Quota gate before the start of a provider worker: refusal with exit 4, no fallback to Claude, an event row as for a missing key.

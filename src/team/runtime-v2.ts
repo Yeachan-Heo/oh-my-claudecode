@@ -102,6 +102,11 @@ import {
 } from "./model-contract.js";
 import { resolvePreflightBinaryPath } from "./cli-detection.js";
 import {
+  assertWorkerBinaryAttested,
+  attestWorkerBinary,
+  type WorkerBinaryAttestation,
+} from "./binary-attestation.js";
+import {
   createTeamSession,
   spawnOwnedWorkerInPane,
   deliverStartupInbox,
@@ -2020,6 +2025,18 @@ export function promptModeRecoveryRequiresProgressEvidence(
   return promptMode && continuationCount > 0;
 }
 
+/** Kill an owned pane a launch would have used, and report whether its termination is proven. */
+async function settleOwnedPaneTermination(
+  ownership: WorkerPaneOwnership,
+): Promise<boolean> {
+  try {
+    await killOwnedWorkerPane(ownership);
+    return (await getOwnedWorkerLiveness(ownership)) === "dead";
+  } catch {
+    return false;
+  }
+}
+
 async function applyRequiredLayoutBeforeOwnedLaunch(
   sessionName: string,
   ownership: WorkerPaneOwnership,
@@ -2033,14 +2050,8 @@ async function applyRequiredLayoutBeforeOwnedLaunch(
         : {}),
     });
   } catch (error) {
-    let cleaned = false;
-    try {
-      await killOwnedWorkerPane(ownership);
-      cleaned = (await getOwnedWorkerLiveness(ownership)) === "dead";
-    } catch {
-      // Preserve the layout failure unless pane cleanup cannot be verified.
-    }
-    if (!cleaned) {
+    // Preserve the layout failure unless pane cleanup cannot be verified.
+    if (!(await settleOwnedPaneTermination(ownership))) {
       const cleanupError = new Error(
         `worker_layout_cleanup_unverified:${workerName}:${ownership.paneId}`,
       );
@@ -2050,6 +2061,7 @@ async function applyRequiredLayoutBeforeOwnedLaunch(
     throw error;
   }
 }
+
 
 interface UnresolvedStartupLaunch {
   name: string;
@@ -2156,6 +2168,12 @@ async function spawnV2Worker(
     }))
   )
     throw new Error("worker_pane_split_target_unverified");
+  // Attest before the split allocates a pane: a refusal then leaves no pane, so no launch record or pane cleanup is
+  // needed for the rejected launch.
+  assertWorkerBinaryAttested(
+    opts.agentType,
+    opts.launchDescriptor.binary_attestation,
+  );
   const split = await splitTeamWorkerPaneWithEvidence(
     splitTarget,
     splitDirection,
@@ -6758,6 +6776,9 @@ export async function startTeamV2(
   // assignments only. Unsupported, relative, missing, or untrusted selected
   // providers fail before any team state or multiplexer side effect is created.
   const resolvedBinaryPaths: Partial<Record<CliAgentType, string>> = {};
+  const resolvedBinaryAttestations: Partial<
+    Record<CliAgentType, WorkerBinaryAttestation>
+  > = {};
   const missingBinaryReasons: Array<{
     agentType: CliAgentType;
     reason: string;
@@ -6818,6 +6839,13 @@ export async function startTeamV2(
       .join(";");
     throw new Error(`cli_binary_preflight_failed:${missing}`);
   }
+  for (const agentType of effectiveAgentTypes) {
+    const attestation = attestWorkerBinary(
+      agentType,
+      resolvedBinaryPaths[agentType]!,
+    );
+    if (attestation) resolvedBinaryAttestations[agentType] = attestation;
+  }
 
   // Clean up any stale reservations from dead processes BEFORE acquiring the lifecycle lock.
   // This prevents nested lock acquisition and ensures old dead-owner reservations don't block startup.
@@ -6828,6 +6856,10 @@ export async function startTeamV2(
   }
 
   return withTeamInstanceLifecycleLock(leaderCwd, sanitized, async () => {
+    // A binary swapped after preflight is refused before any state exists.
+    for (const [agentType, attestation] of Object.entries(resolvedBinaryAttestations)) {
+      assertWorkerBinaryAttested(agentType, attestation);
+    }
     // Reserve the name before creating any state, worktree, pane, or provider
     // effect.  The reservation remains external and blocks same-name startup
     // until this incarnation is either fully activated or safely released.
@@ -7011,7 +7043,7 @@ export async function startTeamV2(
         const promptArgs = transportPrompt
           ? getPromptModeArgs(assignment.agentType, transportPrompt)
           : [];
-        const descriptor = buildValidatedWorkerLaunchDescriptor(
+        const builtDescriptor = buildValidatedWorkerLaunchDescriptor(
           assignment.agentType,
           {
             teamName: sanitized,
@@ -7023,6 +7055,10 @@ export async function startTeamV2(
           },
           promptArgs,
         );
+        const attestation = resolvedBinaryAttestations[assignment.agentType];
+        const descriptor: WorkerLaunchDescriptor = attestation
+          ? { ...builtDescriptor, binary_attestation: attestation }
+          : builtDescriptor;
         preparedLaunches.set(workerName, {
           agentType: assignment.agentType,
           ...(assignment.role ? { role: assignment.role } : {}),

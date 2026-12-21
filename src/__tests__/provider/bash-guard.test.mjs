@@ -312,6 +312,16 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(no.filter((c) => denied(respond(c, 'Bash', env)))).toEqual([]);
   });
 
+  it('the account launcher is a blocked provider command by default: by name, by launcher file, through node, by absolute path and in a shell', () => {
+    // provider-accounts-launch starts claude on the host login, so the default guard blocks it like provider-launch.
+    const env = { OMC_PROVIDER: 'acme' };
+    const yes = ['provider-accounts-launch', 'node scripts/provider/provider-accounts-launch.cjs', '/opt/omc/scripts/provider/provider-accounts-launch.cjs -p x', "bash -c 'node scripts/provider/provider-accounts-launch.cjs'", 'sudo -E node provider-accounts-launch.cjs'];
+    expect(yes.filter((c) => !denied(respond(c, 'Bash', env)))).toEqual([]);
+    expect(reasonOf(respond('node scripts/provider/provider-accounts-launch.cjs', 'Bash', env))).toMatch(/starting claude and its wrappers/);
+    const no = ['cat scripts/provider/provider-accounts-launch.cjs', 'echo provider-accounts-launch'];
+    expect(no.filter((c) => denied(respond(c, 'Bash', env)))).toEqual([]);
+  });
+
   it('the extra protected paths of the configuration are protected from writes (Bash and file tools), reading passes', () => {
     const dir = join(tmp.dir, 'extra-protected');
     const env = { ...ENV, OMC_PROVIDER_GUARD: js({ extraProtectedPaths: [dir] }), HOME: tmp.home };
@@ -350,12 +360,13 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(why('tmux kill-server')).toMatch(/instead end only what you started: kill its pid written as a number \(kill 4242\)/);
   });
   it('(26a) the exceptions are patterns on the whole command: kill [-SIGNAL] with literal numbers above 1, the omc team api channel, one plain read-only tmux call', () => {
-    const yes = ['kill 4242', 'kill 12345', 'kill 4242 4243', 'kill -9 4242', 'kill -TERM 4242', 'kill -0 4242', 'kill -s TERM 4242', 'kill -n 9 4242', '  kill 4242  ', KILL_CHANNEL, `omc team api claim-task --input '{"team_name":"kill-server-tmux","worker":"worker-1"}'`,
+    const yes = ['kill 4242', 'kill 12345', 'kill 4194304', 'kill -9 9999999', 'kill 4242 4243', 'kill -9 4242', 'kill -TERM 4242', 'kill -0 4242', 'kill -s TERM 4242', 'kill -n 9 4242', '  kill 4242  ', KILL_CHANNEL, `omc team api claim-task --input '{"team_name":"kill-server-tmux","worker":"worker-1"}'`,
       `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api read-task --input '{"a":"systemctl stop $x"}' --json`, 'tmux -V', 'tmux ls', 'tmux list-sessions -F "#{session_name}"', 'tmux display-message -p "#{session_name}"', 'tmux has-session -t psm_x', 'tmux list-panes -t other -F "#{pane_title}"', 'tmux show-options -t other', 'tmux show-options -g'];
     expect(passedOf(yes)).toEqual([]);
-    const no = ['kill -9 1', 'kill 1', 'kill 0', 'kill -9 -1', 'kill 4242 1', 'kill 4242 -1', 'kill 4242;', 'kill 4242 && ls', 'kill 4242 | cat', 'kill 4242 > out', 'kill $x', 'kill 4242 $x', 'ls; kill 4242', 'kill -s 4242', 'kill -9 4242 # note', `${KILL_CHANNEL}; kill 4242`, `omc team api send-message --input "$(kill 1)"`, `omc team api send-message --input '{}' --json && kill 4242`, 'tmux ls; kill 4242', 'tmux ls | head', 'tmux show-environment'];
+    const no = ['kill -9 1', 'kill 1', 'kill 0', 'kill -9 -1', 'kill 4294967295', 'kill -9 4294967297', 'kill 4294967296', 'kill 99999999999', 'kill 12345678', 'kill 4242 1', 'kill 4242 -1', 'kill 4242;', 'kill 4242 && ls', 'kill 4242 | cat', 'kill 4242 > out', 'kill $x', 'kill 4242 $x', 'ls; kill 4242', 'kill -s 4242', 'kill -9 4242 # note', `${KILL_CHANNEL}; kill 4242`, `omc team api send-message --input "$(kill 1)"`, `omc team api send-message --input '{}' --json && kill 4242`, 'tmux ls; kill 4242', 'tmux ls | head', 'tmux show-environment'];
     expect(refusedOf(no)).toEqual([]);
     expect(why(`omc team api send-message --input "$(kill 1)"`)).toMatch(/omc team api/);
+    expect(why('kill 12345678')).toMatch(/from 2 to 9999999/); // the refusal names the bound it enforces
   });
   it('(26a-capture) tmux capture-pane reads only the pane the worker runs in: a target is refused in every form, and the target-free form passes only while TMUX and TMUX_PANE are set', () => {
     const OWN = { ...ENV, TMUX: '/tmp/tmux-1000/default,1,0', TMUX_PANE: '%1' };
@@ -521,6 +532,10 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(why("$'printenv\\c@ignored'")).toMatch(/prints or names the environment/);
     expect(passedOf(["$'a\\nb'", "$'a\\tb'", "echo $'plain text'"])).toEqual([]);
     expect(passedOf(["$'printenv\\q'", "echo $'k\\cll'"])).toEqual([]);
+  });
+  it('(27h) a short \\u escape (one to four hex digits) and a short \\U escape (one to eight) are decoded as Bash decodes them: a u6b escape spells kill, a U6b escape spells kill, a u6e escape spells printenv; an echo of a decoded escape still passes', () => {
+    expect(refusedOf(["$'\\u6b'ill -9 -1", "$'\\U6b'ill 1", "pri$'\\u6e'tenv", "$'\\u65'nv", "$'\\u6b\\u69ll' 1"])).toEqual([]);
+    expect(denied(respond("echo $'\\u41'"))).toBe(false);
   });
   it('(26g) the answer is fast and fails closed on long input: thousands of words, deep quote nests and long chains', () => {
     const started = Date.now();
