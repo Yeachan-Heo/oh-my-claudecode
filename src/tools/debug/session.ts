@@ -65,6 +65,7 @@ export class DebugSession {
   private outputHeadOffset = 0;
   private outputBytes = 0;
   private readonly stoppedThreads = new Map<number, string | undefined>();
+  private allThreadsStopped = false;
   private disposing: Promise<void> | null = null;
 
   private constructor(adapter: string, cwd: string, client: DapClient) {
@@ -95,6 +96,7 @@ export class DebugSession {
 
   private clearStops(): void {
     this.stoppedThreads.clear();
+    this.allThreadsStopped = false;
     this.stoppedThreadId = undefined;
     this.stopReason = undefined;
   }
@@ -116,6 +118,7 @@ export class DebugSession {
         const threadId = typeof body.threadId === 'number' ? body.threadId : undefined;
         if (threadId === undefined) this.stoppedThreads.clear();
         else this.stoppedThreads.set(threadId, reason);
+        this.allThreadsStopped = body.allThreadsStopped === true;
         this.state = 'stopped';
         this.stoppedThreadId = threadId;
         this.stopReason = reason;
@@ -128,19 +131,28 @@ export class DebugSession {
         const threadId = typeof body.threadId === 'number' ? body.threadId : undefined;
         if (allThreads) {
           this.clearStops();
+          this.frames = [];
           this.state = 'running';
           return;
         }
         if (threadId === undefined) return;
         this.stoppedThreads.delete(threadId);
         if (this.stoppedThreads.size === 0) {
-          this.clearStops();
-          this.state = 'running';
+          if (this.allThreadsStopped) {
+            // Other threads are still stopped, but the adapter has not named one; do not claim the session is running.
+            this.stoppedThreadId = undefined;
+            this.stopReason = undefined;
+          } else {
+            this.clearStops();
+            this.state = 'running';
+          }
+          this.frames = [];
         } else if (this.stoppedThreadId === threadId) {
           // Fall back to the most recent remaining stop, so a different stopped thread stays visible.
           const [lastId, lastReason] = [...this.stoppedThreads.entries()].at(-1)!;
           this.stoppedThreadId = lastId;
           this.stopReason = lastReason;
+          this.frames = [];
         }
         return;
       }

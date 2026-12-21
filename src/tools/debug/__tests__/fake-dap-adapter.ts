@@ -13,6 +13,7 @@ import { createServer } from 'node:net';
 const args = process.argv.slice(2);
 // Stay alive on SIGTERM, as an adapter that has stopped answering DAP requests would: only SIGKILL ends it.
 if (args.includes('--ignore-sigterm')) process.on('SIGTERM', () => undefined);
+if (args.includes('--ignore-sigterm')) setInterval(() => {}, 1000);
 const pidFile = option('--pid-file');
 if (pidFile !== undefined) writeFileSync(pidFile, String(process.pid));
 if (args.includes('--stay-after-disconnect') || args.includes('--silent-disconnect')) setInterval(() => {}, 1000);

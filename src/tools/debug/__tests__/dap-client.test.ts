@@ -1,6 +1,6 @@
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { basename, join } from 'path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   DapTimeoutError,
@@ -143,6 +143,19 @@ writeFileSync(process.argv[2], String(process.pid));
 setInterval(() => {}, 1000);
 `;
 
+// A socket adapter that ignores SIGTERM and never exits on its own.
+const STUBBORN_SOCKET_ADAPTER = String.raw`
+import { writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+process.on('SIGTERM', () => {});
+setInterval(() => {}, 1000);
+writeFileSync(process.argv[3], String(process.pid));
+const server = createServer((socket) => {
+  socket.on('data', () => {});
+});
+server.listen(process.argv[2]);
+`;
+
 let work: string;
 let fakePath: string;
 const clients: DapClient[] = [];
@@ -163,6 +176,7 @@ beforeAll(() => {
   writeFileSync(join(work, 'deep-reverse-then-event.mjs'), DEEP_REVERSE_THEN_EVENT);
   writeFileSync(join(work, 'reverse-on-request.mjs'), REVERSE_ON_REQUEST);
   writeFileSync(join(work, 'silent-with-pid.mjs'), SILENT_WITH_PID);
+  writeFileSync(join(work, 'stubborn-socket.mjs'), STUBBORN_SOCKET_ADAPTER);
   writeFileSync(join(work, 'many-big-events.mjs'), MANY_BIG_EVENTS);
 });
 
@@ -189,7 +203,8 @@ function startFake(onEvent?: (event: DapEvent) => void): Promise<DapClient> {
 }
 
 function socketDirs(): string[] {
-  return readdirSync(tmpdir()).filter((name) => name.startsWith('omc-dap-'));
+  // Only mkdtemp's own `omc-dap-XXXXXX` names; other tests' work dirs use longer prefixes and run in parallel.
+  return readdirSync(tmpdir()).filter((name) => /^omc-dap-[A-Za-z0-9]{6}$/.test(name));
 }
 
 /** Whether the process is alive; signal 0 checks existence without sending a signal. */
@@ -646,7 +661,47 @@ describe('DAP client over a socket', () => {
       ).rejects.toThrow('did not accept a connection within');
 
       expect(isRunning(adapterPid(pidFile))).toBe(false);
-      expect(socketDirs().filter((name) => !before.includes(name))).toEqual([]);
+      const strip = (names: string[]): string[] => names.filter((name) => name !== basename(work));
+      expect(strip(socketDirs())).toEqual(strip(before));
+    },
+    20_000,
+  );
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'waits for the child before propagating a socket-cleanup failure',
+    async () => {
+      const pidFile = join(work, 'socket-cleanup.pid');
+      const client = await start(
+        spec(
+          'socket-cleanup',
+          [join(work, 'stubborn-socket.mjs'), SOCKET_PLACEHOLDER, pidFile],
+          'socket',
+        ),
+      );
+      await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true));
+      const pid = Number(readFileSync(pidFile, 'utf8'));
+      expect(isRunning(pid)).toBe(true);
+
+      const realDir = (client as unknown as { socketDir: string }).socketDir;
+      const badDir = mkdtempSync(join(tmpdir(), 'omc-bad-'));
+      writeFileSync(join(badDir, 'blocker'), 'x');
+      chmodSync(badDir, 0o500);
+      (client as unknown as { socketDir: string }).socketDir = badDir;
+      // The dispose below rejects by design; keep afterEach from awaiting the cached rejection again.
+      const index = clients.indexOf(client);
+      if (index >= 0) clients.splice(index, 1);
+
+      try {
+        const startedAt = Date.now();
+        await expect(client.dispose()).rejects.toThrow();
+        // The adapter ignores SIGTERM, so the rejection only arrives after the one-second SIGKILL barrier.
+        expect(Date.now() - startedAt).toBeGreaterThanOrEqual(900);
+        expect(isRunning(pid)).toBe(false);
+      } finally {
+        chmodSync(badDir, 0o700);
+        rmSync(badDir, { recursive: true, force: true });
+        rmSync(realDir, { recursive: true, force: true });
+      }
     },
     20_000,
   );

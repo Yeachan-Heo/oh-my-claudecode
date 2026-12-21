@@ -347,18 +347,45 @@ describe('debug session', () => {
     expect(session.isLive).toBe(false);
   });
 
+  it('keeps the session stopped when an all-thread stop resumes one thread', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    session.handleEvent({ event: 'stopped', body: { reason: 'breakpoint', threadId: 7, allThreadsStopped: true } });
+    session.handleEvent({ event: 'continued', body: { threadId: 7, allThreadsContinued: false } });
+
+    expect(session.state).toBe('stopped');
+    expect(session.stoppedThreadId).toBeUndefined();
+  });
+
+  it('clears cached frames when the tracked stop moves to another thread', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    session.handleEvent({ event: 'stopped', body: { reason: 'breakpoint', threadId: 7 } });
+    session.handleEvent({ event: 'stopped', body: { reason: 'step', threadId: 8 } });
+    session.frames = [{ id: 2, instructionPointerReference: '0x2' }];
+    session.handleEvent({ event: 'continued', body: { threadId: 8, allThreadsContinued: false } });
+
+    expect(session.stoppedThreadId).toBe(7);
+    expect(session.frames).toEqual([]);
+  });
+
   it('reconciles a client that closed before the session is constructed', async () => {
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    const session = await DebugSession.open({
-      name: 'missing-adapter',
-      command: join(work, 'missing-adapter'),
-      args: [],
-      cwd: work,
-      connectMode: 'stdio',
+    // Run open() inside the callback: the child error on nextTick then fires before open resumes.
+    const session = await new Promise<DebugSession>((resolve, reject) => {
+      setImmediate(() => {
+        DebugSession.open({
+          name: 'missing-adapter',
+          command: join(work, 'missing-adapter'),
+          args: [],
+          cwd: work,
+          connectMode: 'stdio',
+        }).then(resolve, reject);
+      });
     });
 
-    expect(session).toBeDefined();
-    await vi.waitFor(() => expect(session.client.isClosed).toBe(true), { timeout: 2_000 });
+    expect(session.client.isClosed).toBe(true);
     expect(session.state).toBe('terminated');
   });
 
