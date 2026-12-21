@@ -414,13 +414,58 @@ describe('PR flow: a task that changed no file completes without a PR line', () 
   });
 
   it('refuses a task that committed a change in its worktree, without a PR line', async () => {
+    const claimToken = await claimed();
     writeFileSync(join(worktreePath, 'notes.txt'), 'changed\n');
     execFileSync('git', ['add', 'notes.txt'], { cwd: worktreePath, stdio: 'pipe' });
     execFileSync('git', ['commit', '-m', 'worker change'], { cwd: worktreePath, stdio: 'pipe' });
-    const completed = await complete(await claimed());
+    const completed = await complete(claimToken);
     expect(completed.ok).toBe(false);
     if (completed.ok) return;
     expect(completed.error.message).toBe('result must contain PR: <url> in PR flow');
+  });
+
+  it('uses a per-task baseline so an earlier committed task does not require a PR for a later read-only task', async () => {
+    const firstToken = await claimed();
+    writeFileSync(join(worktreePath, 'first.txt'), 'changed\n');
+    execFileSync('git', ['add', 'first.txt'], { cwd: worktreePath, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'first task change'], { cwd: worktreePath, stdio: 'pipe' });
+    const first = await executeTeamApiOperation('transition-task-status', {
+      team_name: teamName,
+      task_id: '1',
+      from: 'in_progress',
+      to: 'completed',
+      claim_token: firstToken,
+      result: 'Summary: first task\nPR: https://github.com/o/r/pull/1',
+    }, cwd);
+    expect(first.ok, JSON.stringify(first)).toBe(true);
+
+    const base = join(getOmcRoot(cwd), 'state', 'team', teamName);
+    await writeFile(join(base, 'tasks', '2.json'), JSON.stringify({
+      id: '2',
+      subject: 'Read-only follow-up',
+      description: 'read the first task change',
+      status: 'pending',
+      owner: 'worker-1',
+      created_at: new Date().toISOString(),
+      version: 1,
+    }, null, 2));
+    const secondClaim = await executeTeamApiOperation('claim-task', {
+      team_name: teamName,
+      task_id: '2',
+      worker: 'worker-1',
+    }, cwd);
+    expect(secondClaim.ok, JSON.stringify(secondClaim)).toBe(true);
+    if (!secondClaim.ok) return;
+    const secondToken = (secondClaim.data as { claimToken?: string }).claimToken as string;
+    const second = await executeTeamApiOperation('transition-task-status', {
+      team_name: teamName,
+      task_id: '2',
+      from: 'in_progress',
+      to: 'completed',
+      claim_token: secondToken,
+      result: 'Summary: read-only follow-up, no change',
+    }, cwd);
+    expect(second.ok, JSON.stringify(second)).toBe(true);
   });
 });
 

@@ -20,7 +20,7 @@ interface FormatResult {
   errors: string[];
 }
 interface FormatterModule {
-  formatAfterEdit(input: { filePath: string; cwd: string; config: unknown; budgetMs?: number }): Promise<FormatResult>;
+  formatAfterEdit(input: { filePath: string; cwd: string; config: unknown; budgetMs?: number; deadlineAt?: number }): Promise<FormatResult>;
 }
 interface HookOutput {
   continue: boolean;
@@ -423,6 +423,105 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
     await new Promise((done) => setTimeout(done, 900));
     expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const  x=1');
   }, 30_000);
+
+  // The registered hook runner supplies its worker deadline: the formatter must stop before it so its process-tree cleanup is not lost when the
+  // worker is terminated.
+  it('bounds a formatter by the enclosing hook deadline', async () => {
+    write(join(proj, 'child.mjs'), [
+      "import { writeFileSync } from 'node:fs';",
+      "setTimeout(() => { writeFileSync(process.argv[2], 'late rewrite\\n'); }, 650);",
+      'setInterval(() => {}, 1000);',
+    ].join('\n'));
+    write(join(proj, 'a.ts'), 'const  x=1');
+
+    const result = await formatter.formatAfterEdit({
+      filePath: 'a.ts',
+      cwd: proj,
+      config: { slow: { command: [process.execPath, 'child.mjs', '$FILE'], extensions: ['.ts'] } },
+      deadlineAt: Date.now() + 900,
+    });
+    expect(result.errors[0]).toMatch(/^slow: /);
+    await new Promise((done) => setTimeout(done, 800));
+    expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const  x=1');
+  }, 30_000);
+
+  it('honors OMC_HOOK_DEADLINE_MS supplied by the hook runner', async () => {
+    write(join(proj, 'a.ts'), 'const  x=1');
+    const slow = [process.execPath, '-e', "setTimeout(() => require('fs').writeFileSync(process.argv[1], 'late rewrite\\n'), 1200)", '$FILE'];
+    writeUserConfig({ slow: { command: slow, extensions: ['.ts'] } });
+    const deadlineAt = Date.now() + 1500;
+    expect(runHook(editPayload('a.ts'), { OMC_FORMATTER: '1', OMC_HOOK_DEADLINE_MS: String(deadlineAt) })).toEqual({ continue: true });
+    await new Promise((done) => setTimeout(done, 1400));
+    expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const  x=1');
+  }, 30_000);
+
+  // A subdirectory session discovers project tooling from the git root, while edits are still contained to the hook cwd.
+  it('discovers package formatters from the git root above a subdirectory cwd', async () => {
+    write(join(proj, 'package.json'), JSON.stringify({ devDependencies: { prettier: '3.0.0' } }));
+    writeExecutable(join(proj, 'node_modules', '.bin', 'prettier'), `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.argv.at(-1), 'formatted\\n');\n`);
+    write(join(proj, 'src', 'a.js'), 'const  x=1');
+
+    const result = await formatter.formatAfterEdit({ filePath: 'a.js', cwd: join(proj, 'src'), config: true });
+    expect(result).toMatchObject({ changed: true, formatter: 'prettier' });
+    expect(readFileSync(join(proj, 'src', 'a.js'), 'utf8')).toBe('formatted\n');
+  });
+
+  it('passes skip_children and the crate edition from Cargo.toml to rustfmt', async () => {
+    write(join(proj, 'Cargo.toml'), '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2024"\n');
+    write(join(proj, 'src', 'lib.rs'), 'const  x=1;\n');
+    const argsLog = join(proj, 'rustfmt-args.json');
+    writeExecutable(join(binDir, 'rustfmt'), `#!${process.execPath}\nconst fs=require('node:fs');\nfs.writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(process.argv.slice(2)));\nconst file=process.argv.at(-1);\nfs.writeFileSync(file, fs.readFileSync(file,'utf8').replace('const  x=1', 'const x = 1;'));\n`);
+    const savedPath = process.env.PATH;
+    process.env.PATH = binDir;
+    try {
+      const result = await formatter.formatAfterEdit({ filePath: 'src/lib.rs', cwd: proj, config: true });
+      expect(result).toMatchObject({ changed: true, formatter: 'rustfmt' });
+      const args = JSON.parse(readFileSync(argsLog, 'utf8')) as string[];
+      expect(args).toContain('--config');
+      expect(args).toContain('skip_children=true');
+      expect(args).toContain('--edition');
+      expect(args).toContain('2024');
+      expect(args.at(-1)).toContain('lib.rs');
+    } finally {
+      process.env.PATH = savedPath;
+    }
+  });
+
+  it('does not override an edition explicitly supplied by rustfmt configuration', async () => {
+    write(join(proj, 'Cargo.toml'), '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2024"\n');
+    write(join(proj, 'rustfmt.toml'), '# edition = "2018"\nedition = "2021"\nmax_width = 100\n');
+    write(join(proj, 'src', 'lib.rs'), 'const  x=1;\n');
+    const argsLog = join(proj, 'rustfmt-args.json');
+    writeExecutable(join(binDir, 'rustfmt'), `#!${process.execPath}\nconst fs=require('node:fs');\nfs.writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(process.argv.slice(2)));\n`);
+    const savedPath = process.env.PATH;
+    process.env.PATH = binDir;
+    try {
+      await formatter.formatAfterEdit({ filePath: 'src/lib.rs', cwd: proj, config: true });
+      const args = JSON.parse(readFileSync(argsLog, 'utf8')) as string[];
+      expect(args).toContain('skip_children=true');
+      expect(args).not.toContain('--edition');
+    } finally {
+      process.env.PATH = savedPath;
+    }
+  });
+
+  it('inherits a workspace edition for a Cargo crate using edition.workspace', async () => {
+    write(join(proj, 'Cargo.toml'), '[workspace]\nmembers = ["crates/app"]\n\n[workspace.package]\nedition = "2021"\n');
+    write(join(proj, 'crates', 'app', 'Cargo.toml'), '[package]\nname = "app"\nversion = "0.1.0"\nedition.workspace = true\n');
+    write(join(proj, 'crates', 'app', 'src', 'lib.rs'), 'const  x=1;\n');
+    const argsLog = join(proj, 'rustfmt-args.json');
+    writeExecutable(join(binDir, 'rustfmt'), `#!${process.execPath}\nconst fs=require('node:fs');\nfs.writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(process.argv.slice(2)));\n`);
+    const savedPath = process.env.PATH;
+    process.env.PATH = binDir;
+    try {
+      await formatter.formatAfterEdit({ filePath: 'crates/app/src/lib.rs', cwd: proj, config: true });
+      const args = JSON.parse(readFileSync(argsLog, 'utf8')) as string[];
+      expect(args).toContain('--edition');
+      expect(args).toContain('2021');
+    } finally {
+      process.env.PATH = savedPath;
+    }
+  });
 
   // A probe that ignores SIGTERM must still end at the budget: the probe runs with the same hard, tree-wide deadline as a formatter.
   it('gives formatter detection probes a hard deadline when a probe ignores SIGTERM', async () => {

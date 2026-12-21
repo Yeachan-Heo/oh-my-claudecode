@@ -24,6 +24,9 @@ const BUILTINS = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.
 const FORMAT_BUDGET_MS = 2_000;
 const FORMAT_TIMEOUT_MS = 2_000;
 const PROBE_TIMEOUT_MS = 2_000;
+// A formatter started by the registered hook must stop before the hook runner's worker timeout, so its deadline keeps this cushion
+// from the enclosing worker deadline. That cushion covers finalizing the hook response after the formatter cleanup timer runs.
+const FORMAT_DEADLINE_CUSHION_MS = 500;
 // A .cmd or .bat file starts only through a shell, which spawnSync does not use here.
 const NEEDS_SHELL = /\.(?:cmd|bat)$/i;
 const ERROR_TEXT_CHARS = 200;
@@ -161,6 +164,18 @@ function findExecutable(name) {
   return null;
 }
 
+// The repository containing the hook cwd is the discovery boundary for project manifests, configs and node_modules. The hook cwd
+// itself remains the edit-containment directory: a subdirectory session must still reject edits outside its cwd.
+function projectRootOf(root) {
+  let dir = root;
+  for (;;) {
+    if (existsSync(join(dir, '.git'))) return dir;
+    const parent = dirname(dir);
+    if (parent === dir) return root;
+    dir = parent;
+  }
+}
+
 // Directories from the file's own directory up to the project root, nearest first.
 function ancestorsWithin(file, root) {
   const dirs = [];
@@ -204,6 +219,13 @@ function leftMs(deadline) {
   return Math.max(0, deadline - Date.now());
 }
 
+function hookDeadlineAt(value, envValue) {
+  const raw = value ?? envValue;
+  if (typeof raw === 'string' && !/^\d+$/.test(raw.trim())) return null;
+  const candidate = typeof raw === 'string' ? Number(raw.trim()) : raw;
+  return typeof candidate === 'number' && Number.isSafeInteger(candidate) && candidate > 0 ? candidate : null;
+}
+
 // spawnSync reads a timeout of 0 as no timeout, so a run always gets at least 1 ms.
 function timeoutWithin(capMs, deadline) {
   return Math.max(1, Math.min(capMs, leftMs(deadline)));
@@ -229,6 +251,102 @@ function readTextOrEmpty(path) {
   } catch {
     return '';
   }
+}
+
+function stripTomlComment(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote !== null) {
+      if (quote === '"' && ch === '\\') {
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '#') {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function unquoteTomlString(raw) {
+  const value = raw.trim();
+  if (value.length >= 2 && ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))) {
+    return value.slice(1, -1).trim();
+  }
+  return value;
+}
+
+function parseCargoManifest(text) {
+  let section = '';
+  let packageEdition = null;
+  let workspaceEdition = null;
+  let packageEditionFromWorkspace = false;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = stripTomlComment(rawLine).trim();
+    if (line === '') continue;
+    const header = /^\[([^\]]+)\]$/.exec(line);
+    if (header) {
+      section = header[1].trim();
+      continue;
+    }
+    if (section !== 'package' && section !== 'workspace.package') continue;
+    if (/^edition\s*\.\s*workspace\s*=\s*true$/.test(line)) {
+      if (section === 'package') packageEditionFromWorkspace = true;
+      continue;
+    }
+    const match = /^edition\s*=\s*(.+)$/.exec(line);
+    if (!match) continue;
+    const rawValue = match[1].trim();
+    if (/^\{\s*workspace\s*=\s*true\s*\}$/.test(rawValue)) {
+      if (section === 'package') packageEditionFromWorkspace = true;
+      continue;
+    }
+    const edition = unquoteTomlString(rawValue);
+    if (!edition) continue;
+    if (section === 'package') packageEdition = edition;
+    else workspaceEdition = edition;
+  }
+  return { packageEdition, workspaceEdition, packageEditionFromWorkspace };
+}
+
+function normalizedRustfmtEdition(value) {
+  if (typeof value !== 'string') return null;
+  const edition = value.trim();
+  return /^(?:2015|2018|2021|2024)$/.test(edition) ? edition : null;
+}
+
+function rustfmtConfigHasEdition(context) {
+  const path = nearestFile(['rustfmt.toml', '.rustfmt.toml'], context);
+  if (path === null) return false;
+  for (const rawLine of readTextOrEmpty(path).split(/\r?\n/)) {
+    if (/^edition\s*=/.test(stripTomlComment(rawLine).trim())) return true;
+  }
+  return false;
+}
+
+function cargoEditionFor(context) {
+  const manifest = nearestFile(['Cargo.toml'], context);
+  if (manifest === null) return null;
+  const own = parseCargoManifest(readTextOrEmpty(manifest));
+  if (own.packageEdition) return normalizedRustfmtEdition(own.packageEdition);
+  if (!own.packageEditionFromWorkspace) return null;
+  for (const dir of ancestorsWithin(manifest, context.root)) {
+    const candidate = join(dir, 'Cargo.toml');
+    if (!existsSync(candidate)) continue;
+    const workspaceEdition = parseCargoManifest(readTextOrEmpty(candidate)).workspaceEdition;
+    if (workspaceEdition) return normalizedRustfmtEdition(workspaceEdition);
+  }
+  return null;
+}
+
+function rustfmtEditionFor(context) {
+  // Rustfmt configuration is authoritative when it sets an edition; otherwise read the crate's Cargo manifest.
+  if (rustfmtConfigHasEdition(context)) return null;
+  return cargoEditionFor(context);
 }
 
 // A requirement sets `context.program` when it resolves the executable to run, and `context.manifestDir` when a project
@@ -282,8 +400,17 @@ async function planFor(entry, file, root, deadline) {
   const base = context.manifestDir ?? root;
   const relative = context.program === null && (command.startsWith('./') || command.startsWith('../'));
   const program = relative ? resolve(base, command) : context.program ?? command;
+  const argv = [program];
+  for (const arg of args) {
+    if (arg === '$RUSTFMT_EDITION_ARGS') {
+      const edition = rustfmtEditionFor(context);
+      if (edition !== null) argv.push('--edition', edition);
+    } else {
+      argv.push(arg.replaceAll('$FILE', file));
+    }
+  }
   return {
-    argv: [program, ...args].map((arg) => arg.replaceAll('$FILE', file)),
+    argv,
     environment: entry.environment ?? {},
     cwd: relative ? base : root,
   };
@@ -394,7 +521,7 @@ function realpathOrNull(path) {
  * lists one `name: reason` line per formatter that failed. `budgetMs` bounds the probes and the runs of the whole call. A file outside the project, under node_modules, not a regular
  * file, or with no matching formatter is left alone.
  */
-export async function formatAfterEdit({ filePath, cwd, config, budgetMs = FORMAT_BUDGET_MS }) {
+export async function formatAfterEdit({ filePath, cwd, config, budgetMs = FORMAT_BUDGET_MS, deadlineAt }) {
   const outcome = { changed: false, formatter: null, errors: [] };
   const entries = formatterEntries(config);
   if (entries.length === 0) return outcome;
@@ -412,20 +539,26 @@ export async function formatAfterEdit({ filePath, cwd, config, budgetMs = FORMAT
   } catch {
     return outcome;
   }
-  // The budget covers every candidate: once it is used up, the remaining candidates are not tried.
-  const deadline = Date.now() + budgetMs;
+  // Project manifests, node_modules and tool configuration are discovered from the git root above a subdirectory hook cwd.
+  const projectRoot = projectRootOf(root);
+  // The budget covers every candidate: once it is used up, the remaining candidates are not tried. When the registered hook runner
+  // supplies its worker deadline, the formatter budget is capped by what remains of it, leaving a cleanup cushion for the worker.
+  const now = Date.now();
+  const enclosingDeadline = hookDeadlineAt(deadlineAt, process.env.OMC_HOOK_DEADLINE_MS);
+  const ownDeadline = now + budgetMs;
+  const deadline = enclosingDeadline === null ? ownDeadline : Math.min(ownDeadline, enclosingDeadline - FORMAT_DEADLINE_CUSHION_MS);
   for (const entry of candidates) {
     if (leftMs(deadline) === 0) {
       outcome.errors.push(`${entry.name}: time budget used up`);
       break;
     }
-    const plan = await planFor(entry, file, root, deadline);
+    const plan = await planFor(entry, file, projectRoot, deadline);
     if (plan === null) continue;
     if (leftMs(deadline) === 0) {
       outcome.errors.push(`${entry.name}: time budget used up`);
       break;
     }
-    const run = await runFormatter(plan, root, deadline);
+    const run = await runFormatter(plan, projectRoot, deadline);
     if (!run.ok) outcome.errors.push(`${entry.name}: ${run.error}`);
     // An autocorrect tool can rewrite the file and still exit non-zero for an offense it cannot fix: the digest is read after every run.
     try {

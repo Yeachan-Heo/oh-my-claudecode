@@ -78,6 +78,7 @@ import {
   type PublishTaskRecoveryCheckpointInput,
 } from './task-recovery-checkpoint.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
+import { workerWorktreeHead } from './git-worktree.js';
 
 // Re-export types for consumers
 export type {
@@ -716,6 +717,12 @@ export async function teamClaimTask(
     taskFilePath: (tn: string, tid: string, c: string) => canonicalTaskFilePath(tn, tid, c),
     writeAtomic,
     launchAttemptId: process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID,
+    taskBaseline: async (ownerName) => {
+      const worker = config?.workers.find((entry) => entry.name === ownerName);
+      if (!worker?.worktree_path) return undefined;
+      const head = workerWorktreeHead(worker.worktree_path);
+      return head ? { worktree_baseline_commit: head } : undefined;
+    },
   });
 }
 

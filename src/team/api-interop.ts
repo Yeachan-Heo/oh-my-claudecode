@@ -82,13 +82,19 @@ const WRITE_TASK_CHECKPOINT_REQUEST_FIELDS = new Set([
 const READ_RECOVERY_RESULT_REQUEST_FIELDS = new Set(['team_name', 'request_id']);
 const PR_RESULT_LINE = /^PR: https:\/\/\S+/m;
 
-// Whether a task may have changed files: its owner's worktree changed since its base commit. A task whose worktree cannot be read may have
-// changed files, so it needs the PR line.
+// Whether a task may have changed files: its owner's worktree changed since this task's baseline (the worktree HEAD when the task was
+// claimed), so commits from an earlier task in a persistent worker are not attributed to a later read-only task. A task whose worktree or
+// baseline cannot be read may have changed files, so it needs the PR line.
 async function taskMayHaveChanges(teamName: string, taskId: string, config: TeamConfig, cwd: string): Promise<boolean> {
-  const owner = (await teamReadTask(teamName, taskId, cwd))?.owner;
+  const task = await teamReadTask(teamName, taskId, cwd);
+  const owner = task?.owner;
   const worker = config.workers.find((entry) => entry.name === owner);
   if (!worker?.worktree_repo_root || !worker.worktree_path) return true;
-  return workerWorktreeChanged(worker.worktree_repo_root, teamName, worker.name, worker.worktree_path) !== false;
+  const metadata = task?.metadata;
+  const baseline = typeof metadata?.worktree_baseline_commit === 'string' && metadata.worktree_baseline_commit.trim()
+    ? metadata.worktree_baseline_commit.trim()
+    : undefined;
+  return workerWorktreeChanged(worker.worktree_repo_root, teamName, worker.name, worker.worktree_path, baseline) !== false;
 }
 
 const RECOVERY_ERROR_CODES = new Set([

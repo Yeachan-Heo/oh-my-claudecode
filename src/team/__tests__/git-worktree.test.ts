@@ -286,6 +286,18 @@ describe('git-worktree', () => {
       writeFileSync(join(info.path, 'source.ts'), 'changed\n');
       expect(workerWorktreeChanged(repoDir, teamName, 'worker-readonly', info.path)).toBe(true);
     });
+
+    it('uses an explicit per-task baseline commit instead of the worktree creation commit', () => {
+      const info = createWorkerWorktree(teamName, 'worker-task-baseline', repoDir);
+      writeFileSync(join(info.path, 'source.ts'), 'changed\n');
+      execFileSync('git', ['add', 'source.ts'], { cwd: info.path, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'task A'], { cwd: info.path, stdio: 'pipe' });
+      const taskBase = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: info.path, encoding: 'utf-8' }).trim();
+      expect(workerWorktreeChanged(repoDir, teamName, 'worker-task-baseline', info.path)).toBe(true);
+      expect(workerWorktreeChanged(repoDir, teamName, 'worker-task-baseline', info.path, taskBase)).toBe(false);
+      writeFileSync(join(info.path, 'next.ts'), 'task B\n');
+      expect(workerWorktreeChanged(repoDir, teamName, 'worker-task-baseline', info.path, taskBase)).toBe(true);
+    });
   });
 
   describe('listTeamWorktrees', () => {

@@ -1019,6 +1019,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
         resolve(status);
       };
 
+      const deadlineAt = Date.now() + timeoutMs;
       timer = setTimeout(async () => {
         if (terminal) return;
         discardOutput = true;
@@ -1032,7 +1033,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
         await writeTimeoutDiagnostic(targetPath, manifestHook, timeoutMs, sink);
         sink.uninstall();
         resolve(0);
-      }, timeoutMs);
+      }, Math.max(0, deadlineAt - Date.now()));
 
       try {
         worker = new Worker(WORKER_STDIN_BOOTSTRAP, {
@@ -1040,7 +1041,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
           stdin: true,
           stdout: true,
           stderr: true,
-          env: process.env,
+          env: { ...process.env, OMC_HOOK_DEADLINE_MS: String(deadlineAt) },
           workerData: { omcWorkerTarget: pathToFileURL(targetPath).href },
         });
         if (process.stdin.readableEnded) worker.stdin.end();

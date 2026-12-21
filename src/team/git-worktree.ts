@@ -432,20 +432,33 @@ function readMetadata(repoRoot: string, teamName: string): WorktreeInfo[] {
   return readMetadataResult(repoRoot, teamName).entries;
 }
 
+/** The current HEAD commit of a worker worktree, used to record a per-task baseline when the task is claimed. */
+export function workerWorktreeHead(wtPath: string): string | undefined {
+  try {
+    if (!existsSync(wtPath)) return undefined;
+    return git(wtPath, ['rev-parse', '--verify', 'HEAD'], wtPath) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
- * Whether a worker worktree changed since the commit it started from: a tracked or untracked file differs, or a commit was made after that
- * commit. The root AGENTS.md is the worker overlay the leader installs (installWorktreeRootAgents), so it does not count. Undefined when the
- * base commit or the worktree cannot be read: the caller then treats the task as changed.
+ * Whether a worker worktree changed since its baseline commit: a tracked or untracked file differs, or a commit was made after that
+ * commit. A task baseline is the worker worktree's HEAD when the task was claimed; without one, the worktree creation commit is used.
+ * The root AGENTS.md is the worker overlay the leader installs (installWorktreeRootAgents), so it does not count. Undefined when the
+ * baseline commit or the worktree cannot be read: the caller then treats the task as changed.
  */
 export function workerWorktreeChanged(
   repoRoot: string,
   teamName: string,
   workerName: string,
   wtPath: string,
+  baseCommitOverride?: string,
 ): boolean | undefined {
   try {
-    const baseCommit = readMetadata(repoRoot, teamName).find((entry) => entry.workerName === workerName)?.baseCommit;
-    if (!baseCommit || !existsSync(wtPath)) return undefined;
+    if (!existsSync(wtPath)) return undefined;
+    const baseCommit = baseCommitOverride || readMetadata(repoRoot, teamName).find((entry) => entry.workerName === workerName)?.baseCommit;
+    if (!baseCommit) return undefined;
     // The root AGENTS.md is the leader-installed overlay and .omc/state/sessions is hook bookkeeping (read dedup and other session
     // state), neither of which is a worker change that needs a pull request.
     const excluded = ['--', '.', ':(exclude)AGENTS.md', ':(exclude).omc/state/sessions'];
