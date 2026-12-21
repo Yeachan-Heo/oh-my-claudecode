@@ -143,7 +143,9 @@
     "vitest": "^4.1.11"
   },
   "optionalDependencies": {
-    "mailauth": "^8.2.1"
+    "baileys": "7.0.0-rc14",
+    "mailauth": "^8.2.1",
+    "zca-js": "2.2.0"
   },
   "engines": {
     "node": "20.x || 22.x || 23.x || 24.x || 25.x || 26.x"
