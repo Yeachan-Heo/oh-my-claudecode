@@ -164,6 +164,21 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2', '2026-12-17,4,3,0,,2']);
   });
 
+  it('replaces the row when the same date is collected again, so one date stays one sample', () => {
+    const out = join(root, 'same-day.csv');
+    expect(runCollector(okDir, ['--out', out, '--date', '2026-12-16']).status).toBe(0);
+    expect(runCollector(okDir, ['--out', out, '--date', '2026-12-17']).status).toBe(0);
+
+    const result = runCollector(mergedDir, ['--out', out, '--date', '2026-12-16']);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([
+      CSV_HEADER,
+      '2026-12-16,4,1,2,17,2',
+      '2026-12-17,4,3,0,,2',
+    ]);
+  });
+
   it('counts merged pull requests and the median merge time inside the 7-day window', () => {
     const out = join(root, 'merged.csv');
     const result = runCollector(mergedDir, ['--out', out, '--date', '2026-12-16']);

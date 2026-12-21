@@ -113,9 +113,13 @@ function newUsageRecord(now: number): SkillUsageRecord {
   };
 }
 
-/** Counts one injection for each path. Called once per session and path by markSkillsInjected. */
+/**
+ * Counts one injection for each path. Called once per session and path by markSkillsInjected, and starts or continues
+ * the observation run, so the idle clock has a start after the first injection.
+ */
 export function recordSkillUsage(paths: string[], now: number): void {
   if (paths.length === 0) return;
+  noteObservation(now);
   updateUsage((usage) => {
     for (const path of paths) {
       const record = usage[path] ?? newUsageRecord(now);
@@ -398,7 +402,7 @@ export const SESSION_IDLE_MS = 2 * 60 * 60 * 1000;
 export interface CuratorSchedule {
   /** Epoch milliseconds of the last curation pass, or null before the first observation. */
   lastRunAt: number | null;
-  /** Epoch milliseconds of the most recent session start. Only read in this PR; no code here writes it yet. */
+  /** Epoch milliseconds of the most recent injection observation (a session start while the switch is on). */
   sessionStartAt: number | null;
   /**
    * Epoch milliseconds where the current observation run starts. Usage is recorded only while the switch is on, so a
@@ -429,6 +433,19 @@ export const OBSERVATION_GAP_MS = CURATION_INTERVAL_MS;
  */
 export function isObservationGap(schedule: CuratorSchedule, now: number): boolean {
   return schedule.sessionStartAt === null || now - schedule.sessionStartAt > OBSERVATION_GAP_MS;
+}
+
+/**
+ * Starts or continues the observation run on an injection event while the switch is on. The first injection opens the
+ * run at `now`; later ones keep its start and only move `sessionStartAt`. An observation gap starts a new run, so time
+ * that was never observed does not count as idle time.
+ */
+export function noteObservation(now: number): void {
+  if (!isSkillCuratorEnabled()) return;
+  const schedule = readSchedule();
+  const trackingStartedAt =
+    schedule.trackingStartedAt !== null && !isObservationGap(schedule, now) ? schedule.trackingStartedAt : now;
+  writeSchedule({ ...schedule, sessionStartAt: now, trackingStartedAt });
 }
 
 /**

@@ -1,16 +1,17 @@
 // Appends one repository health row to a metrics CSV for the repo-health skill.
 // Reads open issues and pull requests through the GitHub CLI (gh), which must be
 // installed and logged in. The file is written only after every gh call succeeds.
+// A rerun for a date that already has a row replaces that row, so one date is one sample.
 //
 // Usage: node collect-metrics.mjs [--out FILE] [--date YYYY-MM-DD]
 // Default FILE: repo-health/metrics-timeseries.csv under the OMC state root, which is
 // resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or the git root).
 // Merge windows are UTC days: the 7 days that end on --date.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
-// Exit codes: 0 row appended; 2 bad arguments, bad date, gh failure, truncated list, or write failure.
+// Exit codes: 0 row written; 2 bad arguments, bad date, gh failure, truncated list, or write failure.
 
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
@@ -100,10 +101,16 @@ function buildRow(date) {
   return [date, issues.length, openPulls.length, merged.length, median(hours), untriaged].join(',');
 }
 
-function appendRow(out, row) {
+// Writes the row for its date, replacing an existing row for the same date so a rerun is one sample, not a trend.
+function writeRow(out, row) {
   mkdirSync(dirname(out), { recursive: true });
-  const needsHeader = !existsSync(out) || statSync(out).size === 0;
-  appendFileSync(out, `${needsHeader ? `${HEADER}\n` : ''}${row}\n`);
+  const date = row.slice(0, row.indexOf(','));
+  const lines = existsSync(out) && statSync(out).size > 0 ? readFileSync(out, 'utf8').split(/\r?\n/) : [];
+  const rows = lines.filter((line) => line.length > 0 && line !== HEADER);
+  const index = rows.findIndex((line) => line.startsWith(`${date},`));
+  if (index >= 0) rows[index] = row;
+  else rows.push(row);
+  writeFileSync(out, `${[HEADER, ...rows].join('\n')}\n`);
 }
 
 async function main(argv) {
@@ -111,7 +118,7 @@ async function main(argv) {
     const options = parseArgs(argv);
     const row = buildRow(options.date);
     const out = options.out ?? join(await resolveOmcStateRoot(process.cwd()), 'repo-health', 'metrics-timeseries.csv');
-    appendRow(out, row);
+    writeRow(out, row);
     return 0;
   } catch (error) {
     process.stderr.write(`collect-metrics: ${error instanceof Error ? error.message : String(error)}\n`);

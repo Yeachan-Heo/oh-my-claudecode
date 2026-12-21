@@ -433,6 +433,40 @@ describe('restore and archive (review fix)', () => {
   });
 });
 
+describe('observation clock start (review fix)', () => {
+  it('starts the idle clock at the first observed injection instead of leaving it unset', () => {
+    expect(readSchedule().trackingStartedAt).toBeNull();
+
+    recordSkillUsage(['/u/N.md'], NOW);
+
+    expect(readSchedule().sessionStartAt).toBe(NOW);
+    expect(readSchedule().trackingStartedAt).toBe(NOW);
+    expect(idleClockStart(NOW + 5 * DAY)).toBe(NOW);
+  });
+
+  it('keeps the run start across injections and restarts it after an observation gap', () => {
+    recordSkillUsage(['/u/N.md'], NOW);
+    recordSkillUsage(['/u/N.md'], NOW + 3 * DAY);
+
+    expect(readSchedule().trackingStartedAt).toBe(NOW);
+    expect(readSchedule().sessionStartAt).toBe(NOW + 3 * DAY);
+    expect(idleClockStart(NOW + 3 * DAY)).toBe(NOW);
+
+    recordSkillUsage(['/u/N.md'], NOW + 11 * DAY);
+
+    expect(readSchedule().trackingStartedAt).toBe(NOW + 11 * DAY);
+    expect(readSchedule().sessionStartAt).toBe(NOW + 11 * DAY);
+  });
+
+  it('does not start the clock when the switch is off', () => {
+    delete process.env.OMC_SKILL_CURATOR;
+
+    recordSkillUsage(['/u/N.md'], NOW);
+
+    expect(readSchedule().trackingStartedAt).toBeNull();
+  });
+});
+
 describe('run schedule helpers (review fix)', () => {
   it('idle clock counts from the tracking start only while the switch is on and no gap was seen', () => {
     writeSchedule({ lastRunAt: null, sessionStartAt: NOW - HOUR, trackingStartedAt: NOW - 5 * DAY });
