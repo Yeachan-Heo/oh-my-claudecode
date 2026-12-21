@@ -114,6 +114,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_CODEGRAPH_BIN",
+      "class": "public"
+    },
+    {
       "name": "OMC_CODEX_DEFAULT_MODEL",
       "class": "public"
     },
@@ -306,6 +310,22 @@
       "class": "public"
     },
     {
+      "name": "OMC_HINDSIGHT_API_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_BANK",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_TIMEOUT_MS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_URL",
+      "class": "public"
+    },
+    {
       "name": "OMC_HOME",
       "class": "internal"
     },
@@ -398,6 +418,22 @@
       "class": "public"
     },
     {
+      "name": "OMC_JEV_ONNX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_ONNX_MAX_CHARS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_ONNX_MAX_LOADED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_ONNX_THREADS",
+      "class": "public"
+    },
+    {
       "name": "OMC_JEV_PROFILE",
       "class": "public"
     },
@@ -420,6 +456,10 @@
     {
       "name": "OMC_JOB_ID",
       "class": "internal"
+    },
+    {
+      "name": "OMC_KNOWLEDGE_MODE",
+      "class": "public"
     },
     {
       "name": "OMC_LOCK_DEBUG",
@@ -770,6 +810,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_SKILL_CURATOR",
+      "class": "public"
+    },
+    {
       "name": "OMC_SKIP_HOOKS",
       "class": "public"
     },
@@ -1080,6 +1124,10 @@
     {
       "name": "OMC_WEBHOOK",
       "class": "internal"
+    },
+    {
+      "name": "OMC_WHATS_NEW_NOTICE",
+      "class": "public"
     },
     {
       "name": "OMC_WORKER_BINARY_ATTEST",
