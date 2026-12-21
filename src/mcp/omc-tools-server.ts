@@ -7,7 +7,9 @@
  */
 
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
+import { resolve } from "path";
 import { getInteropTools } from "../interop/mcp-bridge.js";
+import { createSshTools } from "../tools/ssh-tools.js";
 import { TOOL_CATEGORIES, type ToolCategory } from "../constants/index.js";
 import { allTools as registryTools } from "./tool-registry.js";
 import { filterDisabledTools, tagCategory } from "./disable-tools.js";
@@ -39,35 +41,53 @@ const allTools: ToolDef[] = [
 // Read OMC_DISABLE_TOOLS once at startup and filter tools accordingly
 const enabledTools: ToolDef[] = filterDisabledTools(allTools);
 
+function createServer(tools: ToolDef[]) {
+  const server = createSdkMcpServer({
+    name: "t",
+    version: "1.0.0",
+    tools: []
+  });
+
+  // ListTools reads a registered tool's description on every request. A tool with describe() changes while the server
+  // runs (ssh_exec lists the hosts of the registry), so keep description a getter instead of a string from startup.
+  for (const t of tools) {
+    const registered = server.instance.tool(
+      t.name,
+      t.describe?.() ?? t.description,
+      t.schema as Parameters<typeof tool>[2],
+      async (args: unknown) => await t.handler(args)
+    );
+    const describe = t.describe;
+    if (describe) {
+      Object.defineProperty(registered, 'description', {
+        get: () => describe(),
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  return server;
+}
+
 /**
  * In-process MCP server exposing all OMC custom tools
  *
  * Tools will be available as mcp__t__<tool_name>.
  * Tools in disabled groups (via OMC_DISABLE_TOOLS) are excluded at startup.
  */
-export const omcToolsServer = createSdkMcpServer({
-  name: "t",
-  version: "1.0.0",
-  tools: []
-});
+export const omcToolsServer = createServer(enabledTools);
 
-// ListTools reads a registered tool's description on every request. A tool with describe() changes while the server
-// runs (ssh_exec lists the hosts of the registry), so keep description a getter instead of a string from startup.
-for (const t of enabledTools) {
-  const registered = omcToolsServer.instance.tool(
-    t.name,
-    t.describe?.() ?? t.description,
-    t.schema as Parameters<typeof tool>[2],
-    async (args: unknown) => await t.handler(args)
-  );
-  const describe = t.describe;
-  if (describe) {
-    Object.defineProperty(registered, 'description', {
-      get: () => describe(),
-      enumerable: true,
-      configurable: true,
-    });
+/**
+ * A server bound to a session's working directory. The shared singleton uses the process working directory; a session
+ * for another project reads that project's ssh host registry instead of the process working directory's registry.
+ */
+export function createOmcToolsServer(workingDirectory?: string) {
+  if (workingDirectory === undefined || resolve(workingDirectory) === resolve(process.cwd())) {
+    return omcToolsServer;
   }
+  const ssh = createSshTools(workingDirectory) as unknown as ToolDef[];
+  const tools = enabledTools.map((t) => (t.name === 'ssh_exec' && ssh[0] ? { ...t, ...ssh[0] } : t));
+  return createServer(tools);
 }
 
 /** Async callers share the same eagerly constructed ESM singleton. */

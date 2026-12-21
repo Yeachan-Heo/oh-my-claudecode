@@ -3,6 +3,7 @@
  * the registry while a session is active instead of staying at the list from startup.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -65,4 +66,40 @@ describe('omcToolsServer ssh_exec description', () => {
       await omcToolsServer.instance.close();
     }
   });
+
+  it('binds ssh_exec to the working directory given to createOmcSession', async () => {
+    const repoA = join(root, 'repo-a');
+    const repoB = join(root, 'repo-b');
+    for (const repo of [repoA, repoB]) {
+      mkdirSync(join(repo, '.omc'), { recursive: true });
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+    }
+    writeFileSync(
+      join(repoA, '.omc', 'ssh-hosts.json'),
+      JSON.stringify([{ name: 'prod', host: 'a.example.com' }]),
+    );
+    writeFileSync(
+      join(repoB, '.omc', 'ssh-hosts.json'),
+      JSON.stringify([{ name: 'prod', host: 'b.example.com' }]),
+    );
+    process.chdir(repoA);
+
+    const { createOmcSession } = await import('../../index.js');
+    const session = createOmcSession({ workingDirectory: repoB, skipConfigLoad: true, skipContextInjection: true });
+    const server = (session.queryOptions.options.mcpServers as unknown as Record<
+      string,
+      { instance: typeof import('../../mcp/omc-tools-server.js').omcToolsServer.instance }
+    >).t;
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test', version: '1.0.0' });
+    await Promise.all([server.instance.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const description = (await client.listTools()).tools.find((tool) => tool.name === 'ssh_exec')?.description ?? '';
+      expect(description).toContain('- prod (b.example.com) | unknown');
+      expect(description).not.toContain('a.example.com');
+    } finally {
+      await client.close();
+      await server.instance.close();
+    }
+  }, 30_000);
 });

@@ -14,7 +14,7 @@ import {
   type SshHostInfo,
 } from '../../lib/ssh-host-info.js';
 import { buildOptInTools } from '../opt-in-tools.js';
-import { resolveSshExecutable, sshTools } from '../ssh-tools.js';
+import { createSshTools, resolveSshExecutable, sshTools } from '../ssh-tools.js';
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 type SshTool = {
@@ -171,6 +171,29 @@ describe.skipIf(!posix)('ssh_exec with a fake ssh', () => {
     const result = await sshExec.handler({ host: 'prod', command: 'uptime' });
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('ssh could not connect');
+  });
+
+  it('reports a host-prefixed authentication rejection as a connection failure', async () => {
+    storeHostInfo({ os: 'linux', shell: 'bash' });
+    installFakeSsh("echo 'deploy@127.0.0.1: Permission denied (publickey).' >&2; exit 255");
+    const result = await sshExec.handler({ host: 'prod', command: 'uptime' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('ssh could not connect');
+  });
+
+  it('reads the project host registry of the working directory given to createSshTools', async () => {
+    const repoB = join(root, 'repo-b');
+    mkdirSync(repoB);
+    execFileSync('git', ['init', '-q'], { cwd: repoB });
+    mkdirSync(join(repoB, '.omc'));
+    writeUserHosts([]);
+    writeFileSync(join(repoB, '.omc', 'ssh-hosts.json'), JSON.stringify([{ name: 'prod', host: 'b.example.com' }]));
+    installFakeSsh('exit 0');
+    const bound = createSshTools(repoB)[0] as unknown as SshTool;
+    await bound.handler({ host: 'prod', command: 'uptime' });
+    const args = argv();
+    expect(args).toContain('b.example.com');
+    expect(args).not.toContain('deploy@example.com');
   });
 
   it('caps the output at 32 KB and says how many bytes were cut', async () => {

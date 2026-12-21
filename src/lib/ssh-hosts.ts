@@ -8,10 +8,10 @@
  */
 
 import { closeSync, fstatSync, readFileSync, statSync } from 'fs';
-import { isAbsolute, join } from 'path';
+import { isAbsolute, join, resolve } from 'path';
 import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { getGlobalOmcConfigRoot } from '../utils/paths.js';
-import { resolveOmcPath, validateWorkingDirectory } from './worktree-paths.js';
+import { getGitTopLevel, resolveOmcPath, validateWorkingDirectory } from './worktree-paths.js';
 
 // A registry file is small; a larger one is refused before it is read.
 const MAX_REGISTRY_BYTES = 64 * 1024;
@@ -98,15 +98,18 @@ export function userSshHostsPath(): string {
 
 /**
  * The project registry file, in the state root of the trusted project (the same gate as the other OMC state files).
- * Throws when there is no trusted project root.
+ * Throws when there is no trusted project root. A session that was created with its own working directory passes it
+ * here, so its project registry is read from that project instead of the process working directory.
  */
-export function projectSshHostsPath(): string {
-  return resolveOmcPath('ssh-hosts.json', validateWorkingDirectory());
+export function projectSshHostsPath(workingDirectory?: string): string {
+  if (workingDirectory === undefined) return resolveOmcPath('ssh-hosts.json', validateWorkingDirectory());
+  const resolved = resolve(workingDirectory);
+  return resolveOmcPath('ssh-hosts.json', getGitTopLevel(resolved) ?? resolved);
 }
 
-function projectSshHostsPathOrWarn(): string | undefined {
+function projectSshHostsPathOrWarn(workingDirectory?: string): string | undefined {
   try {
-    return projectSshHostsPath();
+    return projectSshHostsPath(workingDirectory);
   } catch (error) {
     console.error(`ssh host registry (project) skipped: ${error instanceof Error ? error.message : String(error)}`);
     return undefined;
@@ -176,10 +179,10 @@ function addFileHosts(hosts: Map<string, SshHost>, scope: SshHostScope, path: st
 }
 
 /** Every valid host: the user registry first, then the project registry without the names the user registry holds. */
-export function loadSshHosts(): SshHost[] {
+export function loadSshHosts(workingDirectory?: string): SshHost[] {
   const hosts = new Map<string, SshHost>();
   addFileHosts(hosts, 'user', userSshHostsPath());
-  const projectPath = projectSshHostsPathOrWarn();
+  const projectPath = projectSshHostsPathOrWarn(workingDirectory);
   if (projectPath !== undefined) addFileHosts(hosts, 'project', projectPath);
   return [...hosts.values()];
 }

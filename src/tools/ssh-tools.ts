@@ -35,7 +35,7 @@ const HOST_KEY_FAILED = 'Host key verification failed';
  * status alone does not make a run a connection failure.
  */
 const SSH_CONNECT_FAILURE_PATTERN =
-  /^(?:ssh: |ssh_exchange_identification:|kex_exchange_identification:|Host key verification failed\.|Permission denied \(|Connection (?:closed|refused|reset|timed out)|No route to host|Network is unreachable)/m;
+  /^(?:ssh: |ssh_exchange_identification:|kex_exchange_identification:|Host key verification failed\.|(?:\S+: )?Permission denied \(|Connection (?:closed|refused|reset|timed out)|No route to host|Network is unreachable)/m;
 
 const SSH_EXEC_DESCRIPTION = [
   'Runs one command on a host from the ssh host registry. Pass the registry name in host, never an address.',
@@ -190,13 +190,13 @@ function connectFailureMessage(name: string, stderr: string): string {
   return `ssh could not connect to "${name}" (exit code ${SSH_CONNECT_FAILED}).${detail}`;
 }
 
-async function sshExecHandler(args: unknown): Promise<ToolResult> {
+async function sshExecHandler(args: unknown, workingDirectory?: string): Promise<ToolResult> {
   const parsed = sshExecInput.safeParse(args);
   if (!parsed.success) {
     return toolError(`Invalid arguments: ${parsed.error.issues.map((issue) => issue.message).join('; ')}`);
   }
   const { host: name, command, cwd, timeout = 60 } = parsed.data;
-  const hosts = loadSshHosts();
+  const hosts = loadSshHosts(workingDirectory);
   const host = hosts.find((candidate) => candidate.name === name);
   if (!host) {
     const names = hosts.map((candidate) => candidate.name);
@@ -253,8 +253,8 @@ function hostPlatform(entry: SshHostEntry): string {
  * The host list, framed as data, then the fixed part. The list is cut so the whole description stays within
  * DESCRIPTION_LIMIT_CHARS, and the fixed part is never cut.
  */
-function describeSshExec(): string {
-  const hosts = loadSshHosts();
+function describeSshExec(workingDirectory?: string): string {
+  const hosts = loadSshHosts(workingDirectory);
   if (hosts.length === 0) {
     return `No hosts are registered. Add an entry to the ssh host registry (ssh-hosts.json).\n\n${SSH_EXEC_DESCRIPTION}`;
   }
@@ -271,13 +271,19 @@ function describeSshExec(): string {
   return `${HOST_LIST_HEADER}\n${list}\n\n${SSH_EXEC_DESCRIPTION}`;
 }
 
-export const sshTools: (ToolDefinition<typeof sshExecShape> & { describe: () => string })[] = [
-  {
-    name: 'ssh_exec',
-    description: SSH_EXEC_DESCRIPTION,
-    annotations: { openWorldHint: true, destructiveHint: true },
-    schema: sshExecShape,
-    handler: sshExecHandler,
-    describe: describeSshExec,
-  },
-];
+export function createSshTools(
+  workingDirectory?: string,
+): (ToolDefinition<typeof sshExecShape> & { describe: () => string })[] {
+  return [
+    {
+      name: 'ssh_exec',
+      description: SSH_EXEC_DESCRIPTION,
+      annotations: { openWorldHint: true, destructiveHint: true },
+      schema: sshExecShape,
+      handler: (args: unknown) => sshExecHandler(args, workingDirectory),
+      describe: () => describeSshExec(workingDirectory),
+    },
+  ];
+}
+
+export const sshTools = createSshTools();

@@ -17,7 +17,7 @@ import { resolve } from 'node:path';
 import { loadConfig, findContextFiles, loadContextFromFiles } from './config/loader.js';
 import { getAgentDefinitions, omcSystemPrompt } from './agents/definitions.js';
 import { getDefaultMcpServers, toSdkMcpFormat } from './mcp/servers.js';
-import { omcToolsServer, getOmcToolNames } from './mcp/omc-tools-server.js';
+import { createOmcToolsServer, getOmcToolNames } from './mcp/omc-tools-server.js';
 import { createMagicKeywordProcessor, detectMagicKeywords } from './features/magic-keywords.js';
 import { continuationSystemPromptAddition } from './features/continuation-enforcement.js';
 import { appendSkininthegamebrosGuidance } from './agents/skininthegamebros-guidance.js';
@@ -389,6 +389,7 @@ export function createOmcSession(options?: OmcOptions): OmcSession {
 
   // Create background task manager
   const backgroundTaskManager = createBackgroundTaskManager(state, config);
+  const omcToolsServerForSession = createOmcToolsServer(workingDirectory);
 
   return {
     queryOptions: {
@@ -398,7 +399,7 @@ export function createOmcSession(options?: OmcOptions): OmcSession {
         agents,
         mcpServers: {
           ...toSdkMcpFormat(externalMcpServers),
-          't': omcToolsServer as any
+          't': omcToolsServerForSession as any
         },
         allowedTools,
         permissionMode: 'acceptEdits'

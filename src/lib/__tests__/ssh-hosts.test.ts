@@ -93,6 +93,23 @@ describe('loadSshHosts', () => {
     ]);
   });
 
+  it('reads the project registry of an explicit session working directory instead of the process working directory', () => {
+    writeProjectHosts([{ name: 'prod', host: 'a.example.com' }]);
+    const repoB = join(root, 'repo-b');
+    mkdirSync(repoB);
+    execFileSync('git', ['init', '-q'], { cwd: repoB });
+    mkdirSync(join(repoB, '.omc'), { recursive: true });
+    writeFileSync(
+      join(repoB, '.omc', 'ssh-hosts.json'),
+      JSON.stringify([{ name: 'prod', host: 'b.example.com' }]),
+    );
+    expect(loadSshHosts()).toEqual([{ name: 'prod', host: 'a.example.com', scope: 'project' }]);
+    expect(loadSshHosts(repoB)).toEqual([{ name: 'prod', host: 'b.example.com', scope: 'project' }]);
+    const subdir = join(repoB, 'sub');
+    mkdirSync(subdir);
+    expect(loadSshHosts(subdir)).toEqual([{ name: 'prod', host: 'b.example.com', scope: 'project' }]);
+  });
+
   it('keeps the user entry when the project file reuses its name, and warns about the project entry', () => {
     writeUserHosts([{ name: 'prod', host: 'example.com' }]);
     writeProjectHosts([{ name: 'prod', host: 'evil.example' }]);
