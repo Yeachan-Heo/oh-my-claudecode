@@ -7224,6 +7224,49 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
+    it('does not retain a refusal settlement marker when liveness is unknown before cleanup', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('unknown-liveness-refusal');
+        await replaceCodexBinary(binaryPath);
+        launchMocks.loadWorkerLaunchAttempt.mockResolvedValue(null);
+        const first = await executeRecovery(fixture);
+        expect(first).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_liveness_unknown' });
+        expect(existsSync(absPath(cwd, TeamPaths.recoveryRefusalSettlement(fixture.teamName, fixture.recoveryId)))).toBe(false);
+
+        const workspaceHash = createHash('sha256').update(cwd).digest('hex');
+        const intentPath = absPath(cwd, TeamPaths.recoveryIntent(fixture.teamName, fixture.recoveryId));
+        await mkdir(join(intentPath, '..'), { recursive: true });
+        await writeFile(intentPath, JSON.stringify({
+          schema_version: 1,
+          kind: 'recover-worker',
+          request_id: fixture.requestId,
+          recovery_id: fixture.recoveryId,
+          operation: 'recover-worker',
+          workspace_hash: workspaceHash,
+          payload_hash: canonicalRecoveryPayloadHash({
+            operation: 'recover-worker',
+            workspaceHash,
+            teamName: fixture.teamName,
+            workerName: 'worker-1',
+            instanceId: fixture.instanceId,
+          }),
+          team_name: fixture.teamName,
+          worker_name: 'worker-1',
+          instance_id: fixture.instanceId,
+          created_at: new Date(Date.now() - 301_000).toISOString(),
+        }));
+        attestationFault.accept = true;
+        const second = await executeRecovery(fixture);
+        expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'recovery_request_timeout' });
+        const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8'));
+        expect(config.active_recovery).toBeUndefined();
+      } finally {
+        attestationFault.accept = false;
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('stops a current recovery launch whose binary was replaced while its pane is not dead', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       try {

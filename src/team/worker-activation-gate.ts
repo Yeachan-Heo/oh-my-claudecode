@@ -134,14 +134,22 @@ export async function runWorkerActivationGate(gate: RecoveryActivationGate): Pro
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         await invocation.cleanup().catch(() => undefined);
-        await writeAtomic(`${gate.runPath}.terminal`, {
+        const refusalTerminal = {
           ...expected,
           provider_pid: null,
           outcome: 'binary_attestation_failed',
           cleanup_verified: true,
           error: message,
           written_at: new Date().toISOString(),
-        }).catch(() => undefined);
+        };
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          try {
+            await writeAtomic(`${gate.runPath}.terminal`, refusalTerminal);
+            break;
+          } catch {
+            if (attempt < 4) await new Promise(resolve => setTimeout(resolve, 10 * (attempt + 1)));
+          }
+        }
         return { outcome: 'binary_attestation_failed' as const, error: message };
       }
     }

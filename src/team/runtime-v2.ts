@@ -32,6 +32,11 @@ import {
 } from "fs/promises";
 import { performance } from "perf_hooks";
 import {
+  parseRecoveryGateRefusalTerminal,
+  parseRecoveryPaneRollbackEvidence,
+  parseRecoveryPaneSplit,
+} from "./runtime-record-schemas.generated.js";
+import {
   TeamPaths,
   absPath,
   canonicalTeamStatePath,
@@ -3095,93 +3100,6 @@ async function paneProvenDead(ownership: WorkerPaneOwnership | null): Promise<bo
  * names none. Null when the markers cannot be read, which keeps the caller's failure transient.
  */
 const unpersistedRecoveryPaneIds = new Map<string, string>();
-type RecoveryPaneSplit = { pane_id: string | null };
-type RecoveryPaneRollbackEvidence = {
-  recovery_id: string;
-  pane_attempt_id: string;
-  pane_id: string | null;
-};
-type RecoveryGateRefusalTerminal = {
-  recovery_id: string;
-  worker_name: string;
-  replacement_generation: number;
-  pane_attempt_id: string;
-  launch_attempt_id: string;
-  launch_nonce: string;
-  outcome: "binary_attestation_failed";
-  cleanup_verified: true;
-  provider_pid: null;
-  error: string;
-  written_at: string;
-};
-
-function isNonEmptyText(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function parseRecoveryPaneSplit(value: unknown): RecoveryPaneSplit | null {
-  if (!isRecord(value)) return null;
-  const paneId = value.pane_id;
-  if (paneId === null || isNonEmptyText(paneId)) return { pane_id: paneId };
-  return null;
-}
-
-function parseRecoveryPaneRollbackEvidence(
-  value: unknown,
-): RecoveryPaneRollbackEvidence | null {
-  if (!isRecord(value)) return null;
-  if (
-    !isNonEmptyText(value.recovery_id) ||
-    !isNonEmptyText(value.pane_attempt_id) ||
-    !(value.pane_id === null || isNonEmptyText(value.pane_id))
-  )
-    return null;
-  return {
-    recovery_id: value.recovery_id,
-    pane_attempt_id: value.pane_attempt_id,
-    pane_id: value.pane_id,
-  };
-}
-
-function parseRecoveryGateRefusalTerminal(
-  value: unknown,
-): RecoveryGateRefusalTerminal | null {
-  if (!isRecord(value)) return null;
-  if (
-    !isNonEmptyText(value.recovery_id) ||
-    !isNonEmptyText(value.worker_name) ||
-    typeof value.replacement_generation !== "number" ||
-    !Number.isInteger(value.replacement_generation) ||
-    !isNonEmptyText(value.pane_attempt_id) ||
-    !isNonEmptyText(value.launch_attempt_id) ||
-    !isNonEmptyText(value.launch_nonce) ||
-    value.outcome !== "binary_attestation_failed" ||
-    value.cleanup_verified !== true ||
-    value.provider_pid !== null ||
-    typeof value.error !== "string" ||
-    !/^worker_binary_attestation_failed:[^:]+:[a-z_]+$/.test(value.error) ||
-    !isNonEmptyText(value.written_at) ||
-    !Number.isFinite(Date.parse(value.written_at))
-  )
-    return null;
-  return {
-    recovery_id: value.recovery_id,
-    worker_name: value.worker_name,
-    replacement_generation: value.replacement_generation,
-    pane_attempt_id: value.pane_attempt_id,
-    launch_attempt_id: value.launch_attempt_id,
-    launch_nonce: value.launch_nonce,
-    outcome: value.outcome,
-    cleanup_verified: value.cleanup_verified,
-    provider_pid: value.provider_pid,
-    error: value.error,
-    written_at: value.written_at,
-  };
-}
 
 async function readRecoveryPaneSplits(
   input: RecoverDeadWorkerOwnerInput,
@@ -5376,10 +5294,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       input,
       recoveryId,
     );
-    let refusalClaimSettlement =
-      refusalSettlementPending || workerBinaryAttestationRefused(launchDescriptor);
-    if (!refusalSettlementPending && refusalClaimSettlement)
-      await recordRecoveryRefusalSettlement(input, recoveryId);
+    let refusalClaimSettlement = refusalSettlementPending;
 
     const replacementGeneration =
       existingAttempt &&
@@ -7076,7 +6991,9 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               `${pending.gate.runPath}.terminal`,
               "utf8",
             ).catch(() => null);
-            let terminal: RecoveryGateRefusalTerminal | null = null;
+            let terminal: ReturnType<
+              typeof parseRecoveryGateRefusalTerminal
+            > = null;
             if (rawTerminal !== null) {
               try {
                 terminal = parseRecoveryGateRefusalTerminal(
