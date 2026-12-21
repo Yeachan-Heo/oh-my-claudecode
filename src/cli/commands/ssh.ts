@@ -97,10 +97,19 @@ function runCapture(
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    let interruptedBy: NodeJS.Signals | null = null;
+    let pendingReraise: NodeJS.Signals | null = null;
     let settled = false;
+    let terminationStarted = false;
+    let groupKillDone = false;
     let killTimer: NodeJS.Timeout | undefined;
     let fallbackTimer: NodeJS.Timeout | undefined;
+    const signalHandlers = new Map<NodeJS.Signals, () => void>();
     const timeoutMessage = (): string => `${stderr.trim()}${stderr.trim() ? '\n' : ''}timed out after ${timeoutMs}ms`;
+    const failureMessage = (): string =>
+      interruptedBy === null
+        ? timeoutMessage()
+        : `${stderr.trim()}${stderr.trim() ? '\n' : ''}cancelled by ${interruptedBy}`;
     const killChild = (signal: NodeJS.Signals): void => {
       if (child.pid && process.platform !== 'win32') {
         try {
@@ -112,29 +121,48 @@ function runCapture(
       }
       child.kill(signal);
     };
+    const removeSignalHandlers = (): void => {
+      for (const [signal, handler] of signalHandlers) process.off(signal, handler);
+      signalHandlers.clear();
+    };
+    const propagateInterruption = (): void => {
+      if (!settled || !groupKillDone || pendingReraise === null) return;
+      const signal = pendingReraise;
+      pendingReraise = null;
+      process.kill(process.pid, signal);
+    };
     const finish = (ok: boolean, detail = stderr): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (!timedOut && killTimer) clearTimeout(killTimer);
+      if (!timedOut && interruptedBy === null && killTimer) clearTimeout(killTimer);
       if (fallbackTimer) clearTimeout(fallbackTimer);
+      removeSignalHandlers();
       resolvePromise({ ok, stdout, stderr: detail });
+      propagateInterruption();
     };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killChild('SIGTERM');
+    const beginTermination = (initialSignal: NodeJS.Signals): void => {
+      if (terminationStarted) return;
+      terminationStarted = true;
+      killChild(initialSignal);
       killTimer = setTimeout(() => {
         killTimer = undefined;
         killChild('SIGKILL');
+        groupKillDone = true;
+        propagateInterruption();
         if (settled) return;
         fallbackTimer = setTimeout(() => {
           killChild('SIGKILL');
           child.stdin.destroy();
           child.stdout.destroy();
           child.stderr.destroy();
-          finish(false, timeoutMessage());
+          finish(false, failureMessage());
         }, COMMAND_KILL_FALLBACK_MS);
       }, COMMAND_KILL_GRACE_MS);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      beginTermination('SIGTERM');
     }, timeoutMs);
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
@@ -147,12 +175,25 @@ function runCapture(
       stderr += chunk;
     });
     child.on('error', (error) => {
-      finish(false, timedOut ? timeoutMessage() : errorMessage(error));
+      finish(false, timedOut || interruptedBy !== null ? failureMessage() : errorMessage(error));
     });
     child.on('close', (code) => {
-      if (timedOut) finish(false, timeoutMessage());
+      if (timedOut || interruptedBy !== null) finish(false, failureMessage());
       else finish(code === 0);
     });
+    if (process.platform !== 'win32') {
+      for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+        const handler = (): void => {
+          if (settled) return;
+          if (interruptedBy === null) interruptedBy = signal;
+          pendingReraise ??= signal;
+          clearTimeout(timer);
+          beginTermination(signal);
+        };
+        signalHandlers.set(signal, handler);
+        process.on(signal, handler);
+      }
+    }
     child.stdin.end(input);
   });
 }

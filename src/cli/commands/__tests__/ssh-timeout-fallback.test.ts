@@ -1,5 +1,5 @@
 /**
- * `omc ssh add --trust-host`: forced timeout cleanup when a probe pipe is held open after the direct child exits.
+ * `omc ssh add --trust-host`: forced timeout cleanup, stdin errors, and signal cancellation for probe processes.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'events';
@@ -73,7 +73,17 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-describe('omc ssh add --trust-host timeout fallback', () => {
+async function waitForNewListener(signal: NodeJS.Signals, existing: readonly unknown[]): Promise<() => void> {
+  const deadline = Date.now() + 1000;
+  do {
+    const added = process.listeners(signal).find((listener) => !existing.includes(listener));
+    if (added) return added as () => void;
+    await new Promise((resolveWait) => setTimeout(resolveWait, 5));
+  } while (Date.now() < deadline);
+  throw new Error(`no ${signal} listener was installed`);
+}
+
+describe.skipIf(process.platform === 'win32')('omc ssh add --trust-host timeout fallback', () => {
   it('settles through forced stream cleanup when capture pipes stay open', async () => {
     const confirm = vi.fn(async () => true);
     const started = Date.now();
@@ -95,6 +105,86 @@ describe('omc ssh add --trust-host timeout fallback', () => {
     expect(child?.stdout.destroyed).toBe(true);
     expect(child?.stderr.destroyed).toBe(true);
     expect(Date.now() - started).toBeLessThan(1500);
+  });
+
+  it.each(['SIGINT', 'SIGTERM'] as const)(
+    'forwards %s, cleans up handlers, and re-raises after bounded group kill',
+    async (signal) => {
+      const beforeSigint = [...process.listeners('SIGINT')];
+      const beforeSigterm = [...process.listeners('SIGTERM')];
+      const events: string[] = [];
+      spawnMock.onSpawn = (child) => {
+        child.kill = (killSignal?: NodeJS.Signals | number): boolean => {
+          events.push(`child:${String(killSignal)}`);
+          return true;
+        };
+      };
+      vi.spyOn(process, 'kill').mockImplementation(((_pid: number, killSignal?: string | number) => {
+        events.push(`self:${String(killSignal)}`);
+        return true;
+      }) as typeof process.kill);
+      const confirm = vi.fn(async () => true);
+      const pending = sshCommand({ confirm, commandTimeoutMs: 5000 }).parseAsync(
+        ['add', 'prod', 'example.com', '--trust-host'],
+        { from: 'user' },
+      );
+      const handler = await waitForNewListener(signal, signal === 'SIGINT' ? beforeSigint : beforeSigterm);
+      handler();
+      await pending;
+      const child = spawnMock.child;
+      expect(process.exitCode).toBe(1);
+      expect(errors.join('\n')).toContain('ssh-keyscan failed');
+      expect(errors.join('\n')).toContain(`cancelled by ${signal}`);
+      expect(confirm).not.toHaveBeenCalled();
+      expect(existsSync(join(root, 'home', '.ssh', 'known_hosts'))).toBe(false);
+      expect(existsSync(join(root, 'omc-home', 'ssh-hosts.json'))).toBe(false);
+      expect(events[0]).toBe(`child:${signal}`);
+      expect(events).toContain('child:SIGKILL');
+      expect(events.at(-1)).toBe(`self:${signal}`);
+      expect(child?.stdin.destroyed).toBe(true);
+      expect(child?.stdout.destroyed).toBe(true);
+      expect(child?.stderr.destroyed).toBe(true);
+      expect(process.listeners('SIGINT')).toEqual(beforeSigint);
+      expect(process.listeners('SIGTERM')).toEqual(beforeSigterm);
+    },
+  );
+
+  it('waits for group SIGKILL before re-raising when the wrapper closes immediately on signal', async () => {
+    const beforeSigint = [...process.listeners('SIGINT')];
+    const beforeSigterm = [...process.listeners('SIGTERM')];
+    const events: string[] = [];
+    spawnMock.onSpawn = (child) => {
+      child.kill = (killSignal?: NodeJS.Signals | number): boolean => {
+        events.push(`child:${String(killSignal)}`);
+        if (killSignal === 'SIGINT') queueMicrotask(() => child.emit('close', 0, null));
+        return true;
+      };
+    };
+    vi.spyOn(process, 'kill').mockImplementation(((_pid: number, killSignal?: string | number) => {
+      events.push(`self:${String(killSignal)}`);
+      return true;
+    }) as typeof process.kill);
+    const confirm = vi.fn(async () => true);
+    const pending = sshCommand({ confirm, commandTimeoutMs: 5000 }).parseAsync(
+      ['add', 'prod', 'example.com', '--trust-host'],
+      { from: 'user' },
+    );
+    const handler = await waitForNewListener('SIGINT', beforeSigint);
+    handler();
+    await pending;
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('cancelled by SIGINT');
+    expect(confirm).not.toHaveBeenCalled();
+    expect(existsSync(join(root, 'home', '.ssh', 'known_hosts'))).toBe(false);
+    expect(existsSync(join(root, 'omc-home', 'ssh-hosts.json'))).toBe(false);
+    expect(events).toEqual(['child:SIGINT']);
+    expect(process.listeners('SIGINT')).toEqual(beforeSigint);
+    expect(process.listeners('SIGTERM')).toEqual(beforeSigterm);
+    const deadline = Date.now() + 1000;
+    while (!events.includes('self:SIGINT') && Date.now() < deadline) {
+      await new Promise((resolveWait) => setTimeout(resolveWait, 10));
+    }
+    expect(events).toEqual(['child:SIGINT', 'child:SIGKILL', 'self:SIGINT']);
   });
 
   it.each([
