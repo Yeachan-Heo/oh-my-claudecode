@@ -17,14 +17,26 @@ import {
 describe.skipIf(process.platform === 'win32')('repo-health collector identity', () => {
   let root: string;
   let okDir: string;
+  const inheritedGhEnv: Record<string, string | undefined> = {};
 
   beforeAll(() => {
     root = mkdtempSync(join(tmpdir(), 'omc-repo-health-identity-'));
+    for (const key of ['GH_REPO', 'GH_HOST', 'GH_CONFIG_DIR']) inheritedGhEnv[key] = process.env[key];
+    delete process.env.GH_REPO;
+    delete process.env.GH_HOST;
+    const isolatedConfig = join(root, 'empty-gh-config');
+    mkdirSync(isolatedConfig, { recursive: true });
+    process.env.GH_CONFIG_DIR = isolatedConfig;
     okDir = join(root, 'gh-open');
     writeFakeGh(okDir, { open: THREE_OPEN_PRS, merged: [] });
   });
 
   afterAll(() => {
+    for (const key of ['GH_REPO', 'GH_HOST', 'GH_CONFIG_DIR']) {
+      const value = inheritedGhEnv[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -693,6 +705,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collector identity', 
       { name: 'invalid-host', remote: 'https://bad_host/example/alpha.git', host: 'bad_host' },
       { name: 'invalid-segment', remote: 'https://github.com/example/bad:name.git', host: '' },
       { name: 'malformed-url', remote: 'https://[invalid/example/alpha.git', host: '' },
+      { name: 'extra-url-path', remote: 'https://github.com/example/too/many', host: '' },
     ];
     for (const entry of cases) {
       const repo = join(workspace, entry.name);

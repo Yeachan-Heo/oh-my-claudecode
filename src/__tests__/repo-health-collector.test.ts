@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'child_process';
 import { createHash } from 'crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, delimiter, dirname, join } from 'path';
 import { pathToFileURL } from 'url';
@@ -26,9 +26,16 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
   let okDir: string;
   let mergedDir: string;
   let failDir: string;
+  const inheritedGhEnv: Record<string, string | undefined> = {};
 
   beforeAll(() => {
     root = mkdtempSync(join(tmpdir(), 'omc-repo-health-'));
+    for (const key of ['GH_REPO', 'GH_HOST', 'GH_CONFIG_DIR']) inheritedGhEnv[key] = process.env[key];
+    delete process.env.GH_REPO;
+    delete process.env.GH_HOST;
+    const isolatedConfig = join(root, 'empty-gh-config');
+    mkdirSync(isolatedConfig, { recursive: true });
+    process.env.GH_CONFIG_DIR = isolatedConfig;
     okDir = join(root, 'gh-open');
     mergedDir = join(root, 'gh-merged');
     failDir = join(root, 'gh-fail');
@@ -41,6 +48,11 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
   });
 
   afterAll(() => {
+    for (const key of ['GH_REPO', 'GH_HOST', 'GH_CONFIG_DIR']) {
+      const value = inheritedGhEnv[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -413,6 +425,66 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(lines.every((line) => line.includes('--repo ghe.example.com:8443/example/beta'))).toBe(true);
     const workspaceId = `ws-gh-config-port-${createHash('sha256').update('ws-gh-config-port').digest('hex').slice(0, 16)}`;
     const series = join(central, workspaceId, 'repo-health', idFromCanonical('ghe.example.com:8443/example/beta'), 'metrics-timeseries.csv');
+    expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('exits 2 for URL-form GH_REPO overrides with extra path components', () => {
+    const out = join(root, 'bad-gh-repo.csv');
+    const argsLog = join(root, 'bad-gh-repo.log');
+    const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16'], {
+      GH_REPO: 'https://github.com/example/beta/issues',
+      GH_HOST: '',
+      GH_ARGS_LOG: argsLog,
+    });
+    expect(result.status).toBe(2);
+    expect(result.stderr).toMatch(/invalid GH_REPO/);
+    expect(existsSync(out)).toBe(false);
+    expect(existsSync(argsLog)).toBe(false);
+  });
+
+  it('discovers gh config hosts from Windows AppData when platform is win32', () => {
+    const workspace = join(root, 'windows-config-workspace');
+    const central = join(root, 'windows-config-state');
+    const appData = join(root, 'windows-appdata');
+    const configDir = join(appData, 'GitHub CLI');
+    const repo = join(workspace, 'repo');
+    mkdirSync(configDir, { recursive: true });
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(configDir, 'hosts.yml'), 'ghe.example.com:\n    user: tester\n');
+    writeFileSync(join(workspace, '.omc-workspace'), JSON.stringify({ id: 'ws-windows-config' }));
+    expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+    const wrapper = join(root, 'windows-config-run.mjs');
+    writeFileSync(
+      wrapper,
+      `Object.defineProperty(process, 'platform', { value: 'win32' });\nawait import(${JSON.stringify(pathToFileURL(COLLECTOR).href)});\n`,
+    );
+    const winBin = join(root, 'windows-bin');
+    mkdirSync(winBin, { recursive: true });
+    writeFileSync(join(winBin, 'powershell'), '#!/bin/sh\necho 638000000000000000\n');
+    chmodSync(join(winBin, 'powershell'), 0o755);
+    const argsLog = join(root, 'windows-config.log');
+    const result = spawnSync(process.execPath, [wrapper, '--date', '2026-12-16'], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        OMC_STATE_DIR: central,
+        OMC_DISABLE_MULTIREPO: '',
+        GH_CONFIG_DIR: '',
+        XDG_CONFIG_HOME: '',
+        AppData: appData,
+        GH_REPO: 'example/alpha',
+        GH_HOST: '',
+        GH_ARGS_LOG: argsLog,
+        PATH: `${winBin}${delimiter}${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const lines = readFileSync(argsLog, 'utf8').trimEnd().split('\n');
+    expect(lines).toHaveLength(3);
+    expect(lines.every((line) => line.includes('--repo ghe.example.com/example/alpha'))).toBe(true);
+    const workspaceId = `ws-windows-config-${createHash('sha256').update('ws-windows-config').digest('hex').slice(0, 16)}`;
+    const series = join(central, workspaceId, 'repo-health', idFromCanonical('ghe.example.com/example/alpha'), 'metrics-timeseries.csv');
     expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 

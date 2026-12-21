@@ -133,8 +133,8 @@ function canonicalFromParts(host, path) {
   const normalizedHost = normalizeGhHost(host);
   if (!normalizedHost || !/^[a-z0-9.-]+(?::\d+)?$/.test(normalizedHost)) return '';
   const segments = path.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '').split('/').filter(Boolean);
-  if (segments.length < 2 || segments.some((segment) => !/^[a-z0-9._-]+$/i.test(segment) || segment === '.' || segment === '..')) return '';
-  return `${normalizedHost}/${segments.slice(-2).join('/').toLowerCase()}`;
+  if (segments.length !== 2 || segments.some((segment) => !/^[a-z0-9._-]+$/i.test(segment) || segment === '.' || segment === '..')) return '';
+  return `${normalizedHost}/${segments.join('/').toLowerCase()}`;
 }
 
 // Explicit GH_REPO / gh-resolved selectors accept [HOST/]OWNER/REPO plus supported repository URLs.
@@ -208,8 +208,10 @@ function remoteSortScore(name) {
 // then gh's remote order. That same repository is passed to every gh query.
 function effectiveGhRepository(cwd) {
   const defaultHost = ghDefaultHost();
-  const ghRepo = canonicalRepositorySelector(process.env.GH_REPO || '', defaultHost.host);
+  const rawGhRepo = (process.env.GH_REPO || '').trim();
+  const ghRepo = canonicalRepositorySelector(rawGhRepo, defaultHost.host);
   if (ghRepo) return { id: identifierFromCanonical(ghRepo), repo: ghRepo };
+  if (rawGhRepo) throw new Error(`invalid GH_REPO: ${rawGhRepo}`);
   const gitRoot = gitText(['rev-parse', '--show-toplevel'], cwd);
   if (!gitRoot) return { id: 'non-git', repo: '' };
   const knownHosts = new Set(['github.com']);
