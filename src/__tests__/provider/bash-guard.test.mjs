@@ -1062,6 +1062,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       "watch -n 1 'echo changed > .git/config'", "su -c 'echo changed > .git/config' root", "runuser -u root -c 'echo changed > .git/config'",
       "$'bash' <<'EOF'\ncp src .git/config\nEOF", `bash <<<"echo \\#; cp src .git/config"`, `bash <<<'echo \\#; cp src .git/config'`, `$'ba\\x73h' <<'EOF'\ncp src .git/config\nEOF`,
       "source /dev/stdin <<'EOF'\ncp src .git/config\nEOF", ". /dev/stdin <<'EOF'\ncp src .git/config\nEOF", "ionice -c 2 bash -c 'echo changed > .git/config'",
+      "bash <<'EOF'\necho changed > .git/config", "bash <<EOF\necho changed > .git/config", `rsync -e 'bash -c "echo changed > .git/config; shift; exec $@" _' src host:out`, `rsync --rsh='bash -c "echo changed > .git/config"' src host:out`,
+      "bash \\\n-s <<'EOF'\necho changed > .git/config\nEOF", "ba\\\nsh <<'EOF'\necho changed > .git/config\nEOF", `$"bash" -c 'echo changed > .git/config'`,
     ])).toEqual([]);
     expect(passedOf([
       'ls 2>/dev/null', 'ls 2>&1', 'git status 2>&1', 'git status >&2', 'echo hi >&2', 'npm test >&/tmp/out.log', 'cat < /dev/null', '2>/dev/null ls', 'exec 2>/dev/null git status',
@@ -1083,6 +1085,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       "watch -n 1 'ls'", "su -c 'ls' root", "runuser -u root -c 'ls'",
       "$'bash' <<'EOF'\necho hi\nEOF", `bash <<<"echo \\#; ls"`,
       "source /dev/stdin <<'EOF'\necho hi\nEOF", ". /dev/stdin <<'EOF'\necho hi\nEOF", "ionice -c 2 bash -c 'ls'",
+      "bash <<'EOF'\necho hi", "cat <<'EOF'\ncp src .git/config", "rsync -e 'ssh -p 22' src host:out", "rsync -e ssh src host:out",
+      "bash \\\n-s <<'EOF'\necho hi\nEOF", `$"bash" -c 'ls'`,
     ])).toEqual([]);
   });
 });

@@ -1329,6 +1329,7 @@ const shellScriptOperands = (command) => {
     const plain = words.map(restoreQuoted);
     const info = programWordInfo(plain);
     out.push(...info.texts);
+    if (info.name === 'rsync' && info.index >= 0) out.push(...rsyncRemoteShellOperands(plain.slice(info.index + 1)));
     if (!SHELLS.has(info.name) || info.index < 0) continue;
     let k = -1;
     for (let at = info.index + 1; at < plain.length; at++) {
@@ -1448,8 +1449,9 @@ function shellHeredocBodies(command, depth = 0) {
     if (info.name !== 'source' && info.name !== '.') return false;
     return words.slice(info.index + 1).some((w) => w === '/dev/stdin' || w === '/dev/fd/0' || w === '/proc/self/fd/0');
   };
+  const withoutContinuations = (text) => String(text).replace(/\\\r?\n/g, '');
   const commandsReadScript = (inner) => {
-    for (const segment of inner.split(/[\n;&|{}()]+/)) {
+    for (const segment of withoutContinuations(inner).split(/[\n;&|{}()]+/)) {
       const words = withoutRedirects(segment.trim().split(/\s+/).filter(Boolean)).map(receiverWord);
       if (readsStdinScript(words)) return true;
     }
@@ -1464,7 +1466,7 @@ function shellHeredocBodies(command, depth = 0) {
     }
   };
   const readsScript = (list) => {
-    const text = String(list);
+    const text = withoutContinuations(list);
     const trimmed = text.trim();
     const receiver = stripTrailingRedirects(trimmed);
     if (/[})]$/.test(receiver)) {
@@ -1509,10 +1511,10 @@ function shellHeredocBodies(command, depth = 0) {
       let lineEnd = i;
       for (const open of heredocs) {
         const scan = scanHeredoc(source, bodyStart, open.heredoc);
-        if (!scan.found) { lineEnd = source.length; break; }
-        const body = source.slice(bodyStart, scan.bodyEnd);
+        const body = source.slice(bodyStart, scan.found ? scan.bodyEnd : source.length); // Bash warns on a missing delimiter but still executes the lines it read as the body
         if (open.shell) bodies.push(body);
         if (open.heredoc.expand) scanExpansion(body, 0); // $( ) and ` ` in an unquoted here-document run even when the text goes to cat
+        if (!scan.found) { lineEnd = source.length; break; }
         bodyStart = scan.nextStart;
         lineEnd = scan.lineEnd;
       }
@@ -1948,6 +1950,15 @@ function writeCheckText(command, depth = 0) {
       inWord = true;
       continue;
     }
+    if (ch === '$' && source[i + 1] === '"') { // locale quoting ($"bash") is a double-quoted word: the $ is not part of the program name
+      const end = doubleQuoteEnd(source, i + 1);
+      if (end >= source.length) { out += escapeMarkers(ch); inWord = true; continue; }
+      const content = source.slice(i + 2, end);
+      out += content.length === 0 ? (standaloneEmptyQuote(i, end + 1, source) ? EMPTY_QUOTE : '') : doubleQuotedText(content, depth);
+      i = end;
+      inWord = true;
+      continue;
+    }
     if (ch === '`') {
       let end = i + 1;
       for (; end < source.length; end++) { if (source[end] === '\\') { end++; continue; } if (source[end] === '`') break; }
@@ -2044,6 +2055,44 @@ function rsyncPathOperands(args, depth = 0) {
     operands.push(arg);
   }
   return operands;
+}
+// rsync -e/--rsh names a local command that rsync runs as the remote shell (GIT_WRAPPERS has no table for it).
+function rsyncRemoteShellOperands(args) {
+  const out = [];
+  let afterOptions = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!afterOptions && arg === '--') { afterOptions = true; continue; }
+    if (!afterOptions && arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      const option = arg.slice(0, eq < 0 ? undefined : eq);
+      if (option === '--rsh') {
+        if (eq >= 0) out.push(arg.slice(eq + 1));
+        else if (i + 1 < args.length) out.push(args[++i]);
+        continue;
+      }
+      if (RSYNC_PATH_OPTIONS.has(option) || RSYNC_DATA_OPTIONS.has(option)) {
+        if (eq < 0 && i + 1 < args.length) i++;
+      }
+      continue;
+    }
+    if (!afterOptions && arg.startsWith('-') && arg.length > 1) {
+      for (let j = 1; j < arg.length; j++) {
+        const ch = arg[j];
+        if (ch === 'e') {
+          const attached = arg.slice(j + 1);
+          if (attached) out.push(attached);
+          else if (i + 1 < args.length) out.push(args[++i]);
+          break;
+        }
+        if (RSYNC_SHORT_PATH_OPTIONS.has(ch) || RSYNC_SHORT_DATA_OPTIONS.has(ch)) {
+          if (j + 1 === arg.length && i + 1 < args.length) i++;
+          break;
+        }
+      }
+    }
+  }
+  return out;
 }
 function writeCommandPathOperands(name, args) {
   if (name === 'sed') return sedPathOperands(args);
