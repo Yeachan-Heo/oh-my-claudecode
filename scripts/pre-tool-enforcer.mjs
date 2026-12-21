@@ -14,11 +14,13 @@ import { homedir } from 'os';
 import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { walkKernelPath, WRITE_PATH_FIELDS as PLAN_WRITE_PATH_FIELDS, WRITE_TOOLS as PLAN_WRITE_TOOLS } from './lib/kernel-path.mjs';
+import { carefulLabel, freezeVerdict, guardOmcRoot, readGuardState } from './lib/session-guard.mjs';
+import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import { planDirectories } from './lib/plan-reminder.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
-import { evaluateAgentHeavyPreflight } from './lib/pre-tool-enforcer-preflight.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
 import { evaluateReadBudget } from './lib/read-budget-preflight.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
@@ -45,6 +47,7 @@ import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 import { isGuardedSource, isTddSkill, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 import { hasPlanId, ultragoalPlanDir, ultragoalPlanTerminal } from './lib/ultragoal-plan.mjs';
+import { isBroadDirectory } from './lib/broad-directory.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -146,7 +149,7 @@ function isAccountPoolGateway(baseUrl) {
   if (!(port >= 1 && port <= 65535)) return false;
   try {
     const url = new URL(String(baseUrl).trim());
-    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port === String(port);
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && (url.port || '80') === String(port);
   } catch {
     return false;
   }
@@ -1212,7 +1215,7 @@ function pointerCwdRoot(directory, env = process.env) {
     } catch {
       // A home directory that cannot be resolved is compared as written.
     }
-    return real === parse(real).root || isPathInDirectory(home, real) ? { broad: real } : { root: real };
+    return isBroadDirectory(real, home) ? { broad: real } : { root: real };
   } catch {
     return {};
   }
@@ -2860,7 +2863,7 @@ let contentRuleContext = null;
 function withContentRuleContext(output) {
   if (!contentRuleContext || !output || typeof output !== 'object') return output;
   const hookOutput = output.hookSpecificOutput && typeof output.hookSpecificOutput === 'object' ? output.hookSpecificOutput : {};
-  // A refusal in any form (a deny, the `decision: block` of the agent-heavy preflight, a stop) keeps the rules for the next call.
+  // A refusal in any form (a deny, a stop) keeps the rules for the next call.
   if (hookOutput.permissionDecision === 'deny' || output.decision === 'block' || output.continue === false) return output;
   const { text, commit } = contentRuleContext;
   contentRuleContext = null;
@@ -3123,8 +3126,9 @@ async function loadSecretCommandRules() {
 }
 
 // The secret markers of a Bash command (secret-substitute.mjs), the last transform before the output. A command the model wrote
-// with `omc secret get` is refused. A refused marker replaces the output with a deny; a rewrite sets updatedInput.command and keeps
-// the rest of the output. A call that is already denied is not rewritten.
+// with `omc secret get` or `omc secret proxy` is refused, and so is a marker on Codex, which answers allow for any call that carries updatedInput. A refused
+// marker replaces the output with a deny. A rewrite asks the person before the command runs: the decision names the command as the
+// model wrote it, so the person sees what the proxy or the nonce read will run. A store that cannot be read is a deny, never a crash.
 function withSecretCommand(output, input) {
   if (!secretCommandRules || !input || typeof input !== 'object') return output;
   if ((input.tool_name ?? input.toolName) !== 'Bash') return output;
@@ -3133,15 +3137,31 @@ function withSecretCommand(output, input) {
   if (!original) return output;
   const modelRead = secretCommandRules.denyModelSecretGet(original);
   if (modelRead) return secretDenyOutput(modelRead);
+  if (isCodexPreToolUse(input) && secretCommandRules.hasSecretMarker(original)) {
+    return secretDenyOutput('[SECRETS] secret markers run in Claude Code only: Codex would allow the whole rewritten command without asking. Write the command without the marker.');
+  }
   const hookOutput = output?.hookSpecificOutput && typeof output.hookSpecificOutput === 'object' ? output.hookSpecificOutput : null;
   if (hookOutput?.permissionDecision === 'deny') return output;
   const sourceInput = hookOutput?.updatedInput && typeof hookOutput.updatedInput === 'object' ? hookOutput.updatedInput : toolInput;
-  const rewritten = secretCommandRules.rewriteSecretCommand(typeof sourceInput.command === 'string' ? sourceInput.command : original);
+  const written = typeof sourceInput.command === 'string' ? sourceInput.command : original;
+  let rewritten;
+  try {
+    rewritten = secretCommandRules.rewriteSecretCommand(written);
+  } catch (error) {
+    return secretDenyOutput(`[SECRETS] the secret store cannot be read: ${error instanceof Error ? error.message : String(error)}`);
+  }
   if (rewritten === null) return output;
   if (rewritten.deny) return secretDenyOutput(rewritten.deny);
+  const reason = `[SECRETS] this command uses stored secret values. Approve it only if it is what you expect. Command as written: ${written}`;
   return {
     ...output,
-    hookSpecificOutput: { hookEventName: 'PreToolUse', ...(hookOutput ?? {}), updatedInput: { ...sourceInput, command: rewritten.command } },
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      ...(hookOutput ?? {}),
+      permissionDecision: 'ask',
+      permissionDecisionReason: hookOutput?.permissionDecisionReason ? `${hookOutput.permissionDecisionReason}\n${reason}` : reason,
+      updatedInput: { ...sourceInput, command: rewritten.command },
+    },
   };
 }
 
@@ -3233,55 +3253,14 @@ const wholeTexts = [];
 // (fail-open). With the guard on, each call of a guarded tool adds one row to
 // plan-write-guard.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev, with decision allow or deny; a call without agent_type or
 // with another agent_type adds one row with decision allow and a reason.
-const PLAN_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 const PLAN_WRITE_DIR = join('.omc', 'plans');
 const PLAN_WRITE_EXT = '.md';
-const PLAN_WRITE_PATH_FIELDS = ['file_path', 'filePath', 'notebook_path', 'path', 'file'];
 const PLAN_WRITE_MAX_LINKS = 40;
 const PLAN_WRITE_DEFAULT_TYPES = ['oh-my-claudecode:planner'];
 
 function planWriteGuardTypes(env = process.env) {
   const list = String(env.OMC_PLANNER_WRITE_GUARD_TYPES ?? '').split(',').map((name) => name.trim()).filter(Boolean);
   return list.length > 0 ? list : PLAN_WRITE_DEFAULT_TYPES;
-}
-
-// The path the kernel reaches for `filePath`, walked from `cwd` one component at a time on the raw text: a link is followed
-// where it stands, so ".." after a link goes to the parent of the link target, not to the parent of the link. A component that
-// does not exist has no link below it; the rest is walked as text and a ".." after it only removes it again. With `followLast`
-// false the last component is not followed: the result is the real path of its directory joined with its name, which may be a
-// link. Returns null when a component cannot be resolved (a link that dangles or loops, a file used as a directory).
-function walkKernelPath(filePath, cwd, followLast = true) {
-  try {
-    const root = isAbsolute(filePath) ? parse(filePath).root : '';
-    let current = realpathSync.native(root || cwd);
-    let missing = 0;
-    const parts = filePath.slice(root.length).split(process.platform === 'win32' ? /[\\/]+/ : /\/+/).filter((part) => part !== '' && part !== '.');
-    for (const [index, part] of parts.entries()) {
-      if (part === '..') {
-        current = dirname(current);
-        if (missing > 0) missing -= 1;
-        continue;
-      }
-      const next = join(current, part);
-      if (missing === 0) {
-        try {
-          lstatSync(next);
-        } catch (error) {
-          if (error?.code !== 'ENOENT') return null;
-          missing = 1;
-          current = next;
-          continue;
-        }
-        current = followLast || index < parts.length - 1 ? realpathSync.native(next) : next;
-      } else {
-        missing += 1;
-        current = next;
-      }
-    }
-    return current;
-  } catch {
-    return null;
-  }
 }
 
 // A real directory and a name: the entry the tool opens is that name, followed through every link the way the kernel does,
@@ -3663,11 +3642,11 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
 }
 
 // Opt-in secrets group (OMC_ENABLE_TOOLS=secrets): secret_request is for the main session only. A subagent that asks for a secret
-// is refused here: the secret is then a matter for the person, not for the agent chain. The tool name carries the plugin and the
-// server name of the standalone server (.mcp.json), and a call from a subagent carries agent_id.
-const SECRET_REQUEST_TOOL = 'mcp__plugin_oh-my-claudecode_t__secret_request';
+// is refused here: the secret is then a matter for the person, not for the agent chain. The tool name carries the server name of the
+// standalone server (`mcp__t__`) or the plugin (`mcp__plugin_oh-my-claudecode_t__`), and a call from a subagent carries agent_id.
+const SECRET_REQUEST_TOOL = /^mcp__.*__secret_request$/;
 async function evaluateSecretSubagentCall(toolName, data) {
-  if (toolName !== SECRET_REQUEST_TOOL) return null;
+  if (!SECRET_REQUEST_TOOL.test(toolName)) return null;
   const agentId = typeof data?.agent_id === 'string' ? data.agent_id : typeof data?.agentId === 'string' ? data.agentId : '';
   if (!agentId) return null;
   const { isToolGroupEnabled } = await import('./lib/tool-groups.mjs');
@@ -3689,6 +3668,11 @@ async function main() {
     emitPreToolUseOutput({ continue: true }, null);
     return;
   }
+
+  // Renew this session's cache-occupancy record while its owner runs, so a foreign reader does not expire an occupied root after 30 days.
+  try {
+    if (process.env.CLAUDE_PLUGIN_ROOT) renewCacheOccupancy(process.env.CLAUDE_PLUGIN_ROOT, getClaudeConfigDir());
+  } catch { /* occupancy renewal is best-effort */ }
 
   let data = {};
   let input = '';
@@ -3730,6 +3714,27 @@ async function main() {
         : typeof data.sessionId === 'string'
           ? data.sessionId
           : '';
+
+    // Opt-in session guard (OMC_SESSION_GUARD=1, lib/session-guard.mjs): a session with a state set by session-guard-cli.mjs.
+    // A frozen directory refuses the write tools outside it here. The careful mode asks before a destructive Bash command, further
+    // down, after the guards that may refuse the call, so their deny always wins over the ask. Without a state nothing here applies.
+    const sessionGuard = process.env.OMC_SESSION_GUARD === '1' && sessionId ? await readGuardState(guardOmcRoot(), sessionId) : null;
+    if (sessionGuard) {
+      const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+      const frozen = freezeVerdict(toolName, data.toolInput || data.tool_input, cwd, sessionGuard);
+      if (frozen) {
+        const reason = `[GUARD] Writes are frozen to "${frozen.frozen}", so "${frozen.path.slice(0, 300)}" is refused. Run the guard skill with unfreeze to lift the freeze.`;
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: denialReasonWithCounter('session-guard', reason, data, stateDir),
+          },
+        }, data);
+        return;
+      }
+    }
 
     // Opt-in plan write guard (OMC_PLANNER_WRITE_GUARD=1): the planner may write only plan files.
     if (PLAN_WRITE_TOOLS.has(toolName)) {
@@ -3814,6 +3819,27 @@ async function main() {
       emitPreToolUseOutput(acpRunDeny, data);
       return;
     }
+    // Opt-in root search guard (OMC_ROOT_SEARCH_GUARD=1): refuses recursive searches of the filesystem root and of the home directory
+    // in Grep, Glob and Bash calls. Fail-open: any error here leaves the hook behaving as without the guard.
+    if (process.env.OMC_ROOT_SEARCH_GUARD === '1' && (toolName === 'Grep' || toolName === 'Glob' || toolName === 'Bash')) {
+      try {
+        const { rootSearchTarget } = await import('./lib/root-search.mjs');
+        const rootHit = rootSearchTarget(toolName, data.tool_input ?? data.toolInput, {
+          cwd: typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory,
+        });
+        if (rootHit) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: denialReasonWithCounter('root-search', rootHit.reason, data, stateDir),
+            },
+          }, data);
+          return;
+        }
+      } catch { /* fail-open */ }
+    }
 
     // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
     const tddDeny = await evaluateTddGuard(toolName, data, directory);
@@ -3822,6 +3848,7 @@ async function main() {
       emitPreToolUseOutput(tddDeny, data);
       return;
     }
+
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
     // shows /dev. Fail-open: any error here leaves the hook behaving as without the checks.
     if (process.env.OMC_SHELL_CHECKS === '1' && (toolName === 'Bash' || toolName === 'PowerShell' || isDevFileCall(toolName))) {
@@ -3925,6 +3952,12 @@ async function main() {
     const secretDeny = await evaluateSecretSubagentCall(toolName, data);
     if (secretDeny) {
       emitPreToolUseOutput(secretDeny, data);
+      return;
+    }
+    // Opt-in secrets group: the agent does not read, search or change the secret store, which holds every value (secretStoreDenial).
+    const storeDeny = secretCommandRules?.secretStoreDenial(toolName, data.tool_input ?? data.toolInput ?? {}, { cwd: directory });
+    if (storeDeny) {
+      emitPreToolUseOutput(secretDenyOutput(storeDeny), data);
       return;
     }
 
@@ -4186,10 +4219,8 @@ async function main() {
 
     const todoStatus = await getTodoStatus(directory, data);
 
-    // Force-agent-delegation: symmetric to evaluateAgentHeavyPreflight. Where
-    // preflight blocks Task/Agent spawning when context is exhausted, this
-    // evaluator blocks raw Read/Edit/Write/Grep/Glob when configured rules
-    // indicate the work should be delegated to a specialised agent. Default OFF
+    // Force-agent-delegation: blocks raw Read/Edit/Write/Grep/Glob when configured
+    // rules indicate the work should be delegated to a specialised agent. Default OFF
     // — only fires when `.omc/config.json` has `routing.forceDelegation.enforce`.
     const delegationBlock = evaluateForceAgentDelegation({
       toolName,
@@ -4197,8 +4228,7 @@ async function main() {
       loadOmcConfig,
     });
     if (delegationBlock) {
-      // Force-delegation preflight returns `{ decision: 'block', reason }` to
-      // match the agent-heavy preflight contract. Translate to the
+      // Force-delegation returns `{ decision: 'block', reason }`. Translate to the
       // Claude Code hookSpecificOutput shape (`permissionDecision: 'deny'`).
       emitPreToolUseOutput({
         continue: true,
@@ -4244,20 +4274,6 @@ async function main() {
       return;
     }
 
-    if (toolName === 'Task' || toolName === 'Agent') {
-      const rawTranscriptPath = data.transcript_path || data.transcriptPath || '';
-      const transcriptPath = resolveTranscriptPath(rawTranscriptPath, directory);
-      const preflightBlock = evaluateAgentHeavyPreflight({
-        toolName,
-        transcriptPath,
-      });
-      if (preflightBlock) {
-        preflightBlock.reason = denialReasonWithCounter('agent-heavy-preflight', preflightBlock.reason, data, stateDir);
-        emitPreToolUseOutput(preflightBlock, data);
-        return;
-      }
-    }
-
     const { warning: slopWarning, appliedAction } = generateSlopWarning(data, toolName);
     // A suppressed warning is applied as soon as it is decided; an added one only once it reaches the output.
     if (appliedAction && appliedAction.action.to === 'none') recordJevApplied('slop-warning', appliedAction);
@@ -4292,6 +4308,23 @@ async function main() {
       message = generateMessage(toolName, todoStatus, modeActive);
     }
     message = combineHookMessages(delegationHint, slopWarning, message);
+
+    // Opt-in session guard, careful mode: asks before a destructive Bash command. It comes after every guard above that can refuse the
+    // call, so their deny wins, and before the Bash rewrites, which see the command as the user wrote it.
+    if (sessionGuard?.careful && toolName === 'Bash') {
+      const label = carefulLabel(bashCommand);
+      if (label) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'ask',
+            permissionDecisionReason: `[GUARD] ${label}: confirm to run it, or lift the careful mode with the guard skill.`,
+          },
+        }, data);
+        return;
+      }
+    }
 
     // Opt-in Bash rewrites (OMC_BASH_INTERCEPT): the command text changes through updatedInput and rewriteNote says why. Decided here, last,
     // so a refusal above leaves no note behind. Not in auto mode, where an input changed without a decision may be rejected.

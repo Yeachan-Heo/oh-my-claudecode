@@ -11,6 +11,19 @@ import { getProjectIdentifier } from './worktree-paths.js';
 const DEFAULT_TIMEOUT_MS = 30_000;
 const REPLY_MAX_BYTES = 8 * 1024 * 1024;
 const ERROR_EXCERPT_CHARS = 300;
+
+/** A non-2xx reply. `excerpt` is already redacted; a tool frames it as untrusted before showing it. */
+export class HindsightHttpError extends Error {
+  readonly status: number;
+  readonly excerpt: string;
+
+  constructor(status: number, excerpt: string) {
+    super(`Hindsight returned HTTP ${status}`);
+    this.name = 'HindsightHttpError';
+    this.status = status;
+    this.excerpt = excerpt;
+  }
+}
 // A whole number of milliseconds that setTimeout accepts without overflow.
 const TIMEOUT_PATTERN = /^[1-9]\d{0,8}$/;
 
@@ -110,7 +123,7 @@ async function post(config: HindsightConfig, suffix: string, body: unknown): Pro
     const text = await readBounded(response);
     if (!response.ok) {
       const excerpt = redactHindsightText(text).slice(0, ERROR_EXCERPT_CHARS);
-      throw new Error(`Hindsight returned HTTP ${response.status}: ${excerpt}`);
+      throw new HindsightHttpError(response.status, excerpt);
     }
     if (text === '') return undefined;
     try {
@@ -130,7 +143,10 @@ async function post(config: HindsightConfig, suffix: string, body: unknown): Pro
 
 /** The body as text, refused (and cut off) as soon as it passes REPLY_MAX_BYTES. */
 async function readBounded(response: Response): Promise<string> {
-  if (Number(response.headers.get('content-length') ?? 0) > REPLY_MAX_BYTES) throw replyTooLarge();
+  if (Number(response.headers.get('content-length') ?? 0) > REPLY_MAX_BYTES) {
+    await response.body?.cancel();
+    throw replyTooLarge();
+  }
   if (!response.body) return '';
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];

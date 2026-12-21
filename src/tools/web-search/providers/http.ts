@@ -12,18 +12,22 @@ const REQUEST_TIMEOUT_MS = 15_000;
 const DIAGNOSTIC_CHARACTERS = 200;
 
 /**
- * Sends one request and returns the parsed JSON body. A network error, a timeout, a status outside 2xx or a body that is
- * not JSON is a WebSearchError. The text of an error is masked and bounded: a key value never appears in it.
+ * Sends one request and returns the parsed JSON body. A network error, a timeout, a redirect, a status outside 2xx or a
+ * body that is not JSON is a WebSearchError. A redirect is not followed, so the request never reaches another address
+ * than the one that was checked. The text of an error is masked and bounded: a key value never appears in it.
  */
 export async function requestJson(provider: WebProviderId, ctx: ProviderContext, url: string, init: FetchInit): Promise<unknown> {
   let response: FetchResponse;
   let text: string;
   try {
-    response = await ctx.fetchImpl(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+    response = await ctx.fetchImpl(url, { ...init, redirect: 'manual', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
     text = await response.text();
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     throw new WebSearchError(provider, `request failed: ${maskSecrets(reason, ctx.env)}`);
+  }
+  if (response.status >= 300 && response.status < 400) {
+    throw new WebSearchError(provider, `HTTP ${response.status}: redirects are not followed`, response.status);
   }
   if (!response.ok) {
     const detail = cleanHostText(maskSecrets(text, ctx.env), DIAGNOSTIC_CHARACTERS);

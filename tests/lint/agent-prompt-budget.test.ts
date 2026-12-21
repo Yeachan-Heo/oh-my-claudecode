@@ -3,17 +3,14 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 // Byte budget for every bundled agent prompt. Each limit is the file size at the last change that shrank it, so an agent
-// prompt can shrink but not grow. Lower a limit in the same change that shrinks its file. A limit that rises is an exception
-// and says why in a comment next to its entry.
+// prompt can shrink but not grow. Lower a limit in the same change that shrinks its file.
 const ROOT = join(__dirname, '..', '..');
 const AGENTS_DIR = join(ROOT, 'agents');
 
 const BUDGET_BYTES: Readonly<Record<string, number>> = {
   'analyst.md': 7730,
   'architect.md': 12093,
-  // Held at 17793, the size of this file before the review rounds change. The dev limit of 17665 needs a cut of default prompt
-  // text that is outside this change; the limit does not rise beyond the pre-change size.
-  'code-reviewer.md': 17793,
+  'code-reviewer.md': 17665,
   'code-simplifier.md': 6665,
   'critic.md': 23361,
   'debugger.md': 13060,

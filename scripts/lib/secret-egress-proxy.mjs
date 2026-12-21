@@ -1,19 +1,22 @@
 /* global URL */
 // Egress proxy for protected secrets (OMC_ENABLE_TOOLS=secrets). `omc secret proxy -- <command>` starts it on 127.0.0.1 for the
-// lifetime of one command and gives the command the variables NAME=__omc_secret_NAME__ and the proxy and CA settings. The proxy
+// lifetime of one command and gives the command the variables NAME=__omc_secret_NAME__ and the proxy settings (HTTP(S)_PROXY with the
+// run's own credential, which the proxy requires: 407 without it) and CA settings. The proxy
 // ends TLS with a leaf certificate from a local CA (openssl, ~/.omc/secrets/ca), replaces the placeholder with the real value in
-// headers and body only for a host in that secret's allowedHosts, and answers 403 for any other host. The value never reaches the
-// command's process. Each refusal and each substitution is one row in egress.jsonl: names, hosts and decisions, never a value.
+// headers and body only for a host in that secret's allowedHosts (any port of it), over https or plain http to a loopback host,
+// and answers 403 for a placeholder sent anywhere else. The value never reaches the command's process. Each refusal, error and
+// substitution is one row in egress.jsonl: names, hosts and decisions, never a value.
 
 import { Buffer } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TLSSocket } from 'node:tls';
-import { SecretError, loadEntries, secretsDir } from './secret-store.mjs';
+import { SecretError, loadEntries, secretsDir, withLock } from './secret-store.mjs';
 
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
 const SYSTEM_BUNDLES = [
@@ -23,8 +26,10 @@ const SYSTEM_BUNDLES = [
   '/usr/local/etc/openssl/cert.pem',
   '/opt/homebrew/etc/openssl@3/cert.pem',
 ];
+const AUTH_CHALLENGE = 'Basic realm="omc"';
 const HOP_BY_HOP = ['connection', 'proxy-connection', 'keep-alive', 'proxy-authorization', 'te', 'trailer', 'upgrade', 'transfer-encoding'];
 const EC_KEY = ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes'];
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 
 /** The placeholder a command sees in place of the value of NAME. */
 export function placeholderOf(name) {
@@ -71,22 +76,39 @@ export function diagnoseProxy(dir = secretsDir()) {
   };
 }
 
+// The CA key and certificate are made under private names and renamed into place, the key first. Callers hold the CA lock.
+function createCa(paths) {
+  const work = mkdtempSync(join(paths.ca, '.new-'));
+  try {
+    const key = join(work, 'ca.key');
+    const pem = join(work, 'ca.pem');
+    runOpenssl(['req', '-x509', ...EC_KEY, '-keyout', key, '-out', pem, '-days', '3650',
+      '-subj', '/CN=OMC secret egress CA', '-addext', 'basicConstraints=critical,CA:TRUE',
+      '-addext', 'keyUsage=critical,keyCertSign,cRLSign']);
+    chmodSync(key, 0o600);
+    renameSync(key, paths.key);
+    renameSync(pem, paths.pem);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
 /**
- * Makes the local CA (once) and the bundle that adds it to the system roots. The CA key is mode 0600. Throws a SecretError
- * that names the missing tool when openssl or the system bundle is absent.
+ * Makes the local CA (once) and the bundle that adds it to the system roots. The CA key is mode 0600. Two proxies that start
+ * together on a first use share one CA: creation is under a lock, and the bundle is replaced by a rename, so a running command
+ * never reads a half-written file. Throws a SecretError that names the missing tool when openssl or the system bundle is absent.
  */
 export function ensureCa(dir = secretsDir()) {
   const paths = caPaths(dir);
   mkdirSync(paths.ca, { recursive: true, mode: 0o700 });
-  if (!existsSync(paths.pem) || !existsSync(paths.key)) {
-    runOpenssl(['req', '-x509', ...EC_KEY, '-keyout', paths.key, '-out', paths.pem, '-days', '3650',
-      '-subj', '/CN=OMC secret egress CA', '-addext', 'basicConstraints=critical,CA:TRUE',
-      '-addext', 'keyUsage=critical,keyCertSign,cRLSign']);
-    chmodSync(paths.key, 0o600);
-  }
+  withLock(join(paths.ca, 'ca.lock'), () => {
+    if (!existsSync(paths.pem) || !existsSync(paths.key)) createCa(paths);
+  });
   const roots = systemBundle();
   if (!roots) throw new SecretError('no system CA bundle found: protected secrets need one (omc secret proxy doctor)');
-  writeFileSync(paths.bundle, `${readFileSync(roots, 'utf8')}\n${readFileSync(paths.pem, 'utf8')}`, { mode: 0o600 });
+  const tmp = `${paths.bundle}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${readFileSync(roots, 'utf8')}\n${readFileSync(paths.pem, 'utf8')}`, { mode: 0o600 });
+  renameSync(tmp, paths.bundle);
   return paths;
 }
 
@@ -111,6 +133,16 @@ function makeLeaf(paths, host) {
 
 const isHopByHop = (name) => HOP_BY_HOP.includes(name);
 
+// The host and port of a CONNECT line (`host:port`); the port defaults to 443.
+function connectTargetOf(authority) {
+  const index = authority.lastIndexOf(':');
+  if (index === -1) return { host: authority.toLowerCase(), port: 443 };
+  return { host: authority.slice(0, index).toLowerCase(), port: Number(authority.slice(index + 1)) || 443 };
+}
+
+// A header value that Node would refuse, or that a header cannot carry: a line break or a character above U+00FF.
+const badHeaderValue = (value) => /[\r\n]|[^\u0000-\u00ff]/.test(String(value));
+
 function replaceBytes(buffer, from, to) {
   const needle = Buffer.from(from);
   const replacement = Buffer.from(to);
@@ -128,11 +160,11 @@ function replaceBytes(buffer, from, to) {
 }
 
 /**
- * Starts the egress proxy for the named protected secrets. Returns { port, env, close, rows }: `env` is what the command runs
- * with. Tests pass `resolve` (host name -> { host, port }, where the upstream really is) and `upstreamCa` (the CA that signs
- * the upstream of a test server); the command line passes neither.
+ * Starts the egress proxy for the named protected secrets. Returns { port, env, close }: `env` is what the command runs with.
+ * Tests pass `resolve` (host and port -> where the upstream really is) and `upstreamCa` (the CA that signs the upstream of a
+ * test server); the command line passes neither, and the upstream is the host and port the command named.
  */
-export async function startEgressProxy({ dir = secretsDir(), names, resolve = {}, upstreamCa } = {}) {
+export async function startEgressProxy({ dir = secretsDir(), names, resolve = (host, port) => ({ host, port }), upstreamCa } = {}) {
   const selected = new Map();
   const entries = new Map(loadEntries(dir).map((entry) => [entry.name, entry]));
   for (const name of names) {
@@ -142,19 +174,27 @@ export async function startEgressProxy({ dir = secretsDir(), names, resolve = {}
     selected.set(name, entry);
   }
   const paths = ensureCa(dir);
+  // One credential per run, carried in HTTP(S)_PROXY: another local process that reaches the port cannot use the secrets.
+  const token = randomBytes(24).toString('hex');
+  const expectedAuth = `Basic ${Buffer.from(`omc:${token}`).toString('base64')}`;
   const leaves = new Map();
   const leafFor = (host) => {
     if (!leaves.has(host)) leaves.set(host, makeLeaf(paths, host));
     return leaves.get(host);
   };
+  // The log is best effort: a full disk must not stop the command, and the signal goes to the terminal instead.
   const logRow = (row) => {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    appendFileSync(join(dir, 'egress.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), ...row })}\n`, { mode: 0o600 });
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      appendFileSync(join(dir, 'egress.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), ...row })}\n`, { mode: 0o600 });
+    } catch (error) {
+      process.stderr.write(`omc secret: cannot write egress.jsonl (${error?.code ?? 'error'})\n`);
+    }
   };
 
   // Substitutes the placeholders of the selected names. A name whose placeholder is in the request for a host outside its
-  // allowedHosts refuses the whole request.
-  const substitute = (host, headers, body) => {
+  // allowedHosts, or over plain http to a host that is not loopback, refuses the whole request.
+  const substitute = (host, scheme, headers, body) => {
     const used = [];
     let nextBody = body;
     const headerEntries = Object.entries(headers);
@@ -162,7 +202,8 @@ export async function startEgressProxy({ dir = secretsDir(), names, resolve = {}
       const marker = placeholderOf(name);
       const inHeaders = headerEntries.some(([, value]) => String(value).includes(marker));
       if (!inHeaders && nextBody.indexOf(Buffer.from(marker)) === -1) continue;
-      if (!entry.allowedHosts.includes(host)) return { deny: name };
+      if (!entry.allowedHosts.includes(host)) return { name, deny: `${name} may not be sent to ${host}` };
+      if (scheme === 'http' && !LOOPBACK_HOSTS.has(host)) return { name, deny: `${name} may not be sent over plain http to ${host}: use https` };
       used.push(name);
     }
     for (const name of used) {
@@ -176,6 +217,20 @@ export async function startEgressProxy({ dir = secretsDir(), names, resolve = {}
     return { used, body: nextBody };
   };
 
+  const answer = (res, status, text) => {
+    if (res.headersSent) {
+      res.end();
+      return;
+    }
+    res.writeHead(status, { 'content-type': 'text/plain' });
+    res.end(text);
+  };
+
+  const answerUnauthorized = (res) => {
+    res.writeHead(407, { 'content-type': 'text/plain', 'proxy-authenticate': AUTH_CHALLENGE });
+    res.end('omc secret: the proxy needs its credential: the command gets it from HTTP_PROXY and HTTPS_PROXY\n');
+  };
+
   const forward = (req, res, { scheme, host, port, path }) => {
     const chunks = [];
     let size = 0;
@@ -186,57 +241,64 @@ export async function startEgressProxy({ dir = secretsDir(), names, resolve = {}
       else chunks.push(chunk);
     });
     req.on('end', () => {
-      if (tooLarge) {
-        res.writeHead(413, { 'content-type': 'text/plain' });
-        res.end('omc secret: the request body is larger than 16 MiB\n');
-        return;
-      }
-      const headers = {};
-      for (const [key, value] of Object.entries(req.headers)) {
-        if (!isHopByHop(key)) headers[key] = value;
-      }
-      const body = Buffer.concat(chunks);
-      const verdict = substitute(host, headers, body);
-      if (verdict.deny) {
-        logRow({ host, secret: verdict.deny, decision: 'deny', status: 403 });
-        res.writeHead(403, { 'content-type': 'text/plain' });
-        res.end(`omc secret: ${verdict.deny} may not be sent to ${host}\n`);
-        return;
-      }
-      if (verdict.used.length > 0) logRow({ host, secrets: verdict.used, decision: 'allow' });
-      const target = resolve[host] ?? { host, port };
-      const options = {
-        host: target.host,
-        port: target.port,
-        method: req.method,
-        path,
-        headers: { ...headers, 'content-length': String(verdict.body.length) },
-      };
-      let upstream;
-      if (scheme === 'https') {
-        upstream = httpsRequest({ ...options, servername: host, ca: upstreamCa }, (up) => {
+      try {
+        if (tooLarge) {
+          answer(res, 413, 'omc secret: the request body is larger than 16 MiB\n');
+          return;
+        }
+        const headers = {};
+        for (const [key, value] of Object.entries(req.headers)) {
+          if (!isHopByHop(key)) headers[key] = value;
+        }
+        const body = Buffer.concat(chunks);
+        const verdict = substitute(host, scheme, headers, body);
+        if (verdict.deny) {
+          logRow({ host, secret: verdict.name, decision: 'deny', status: 403 });
+          answer(res, 403, `omc secret: ${verdict.deny}\n`);
+          return;
+        }
+        if (verdict.used.length > 0 && Object.values(headers).some(badHeaderValue)) {
+          logRow({ host, secrets: verdict.used, decision: 'error', status: 502 });
+          answer(res, 502, 'omc secret: the secret cannot be sent in a header: its value has a line break or a character outside Latin-1\n');
+          return;
+        }
+        if (verdict.used.length > 0) logRow({ host, secrets: verdict.used, decision: 'allow' });
+        const target = resolve(host, port);
+        const defaultPort = scheme === 'https' ? 443 : 80;
+        const options = {
+          host: target.host,
+          port: target.port,
+          method: req.method,
+          path,
+          headers: { ...headers, host: port === defaultPort ? host : `${host}:${port}`, 'content-length': String(verdict.body.length) },
+        };
+        const onResponse = (up) => {
           res.writeHead(up.statusCode ?? 502, up.headers);
           up.pipe(res);
-        });
-      } else {
-        upstream = httpRequest(options, (up) => {
-          res.writeHead(up.statusCode ?? 502, up.headers);
-          up.pipe(res);
-        });
+        };
+        const upstream = scheme === 'https'
+          ? httpsRequest({ ...options, servername: host, ca: upstreamCa }, onResponse)
+          : httpRequest(options, onResponse);
+        upstream.on('error', () => answer(res, 502, 'omc secret: the upstream did not answer\n'));
+        upstream.end(verdict.body);
+      } catch {
+        logRow({ host, decision: 'error', status: 502 });
+        answer(res, 502, 'omc secret: the request could not be sent\n');
       }
-      upstream.on('error', () => {
-        if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain' });
-        res.end('omc secret: the upstream did not answer\n');
-      });
-      upstream.end(verdict.body);
     });
   };
 
-  // One HTTP handler serves both the decrypted CONNECT tunnels (the socket carries the host) and the plain absolute-URI requests.
+  // One HTTP handler serves both the decrypted CONNECT tunnels (the socket carries the host and port) and the plain
+  // absolute-URI requests.
   const handler = (req, res) => {
     const tunnelHost = req.socket.omcHost;
     if (tunnelHost) {
-      forward(req, res, { scheme: 'https', host: tunnelHost, port: 443, path: req.url });
+      forward(req, res, { scheme: 'https', host: tunnelHost, port: req.socket.omcPort, path: req.url });
+      return;
+    }
+    if (req.headers['proxy-authorization'] !== expectedAuth) {
+      logRow({ decision: 'deny', status: 407 });
+      answerUnauthorized(res);
       return;
     }
     let url;
@@ -254,19 +316,33 @@ export async function startEgressProxy({ dir = secretsDir(), names, resolve = {}
   const proxy = createHttpServer(handler);
   proxy.on('connect', (req, client, head) => {
     client.on('error', () => {});
-    const name = req.url.split(':')[0].toLowerCase();
+    if (req.headers['proxy-authorization'] !== expectedAuth) {
+      logRow({ decision: 'deny', status: 407 });
+      client.end(`HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: ${AUTH_CHALLENGE}\r\n\r\n`);
+      return;
+    }
+    const { host: name, port } = connectTargetOf(req.url);
+    let leaf;
+    try {
+      leaf = leafFor(name);
+    } catch (error) {
+      logRow({ host: name, decision: 'error', status: 502 });
+      process.stderr.write(`omc secret: no certificate for ${name}: ${error instanceof Error ? error.message : String(error)}\n`);
+      client.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+      return;
+    }
     client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
     if (head && head.length > 0) client.unshift(head);
-    const leaf = leafFor(name);
     const secure = new TLSSocket(client, { isServer: true, key: leaf.key, cert: leaf.cert });
     secure.omcHost = name;
+    secure.omcPort = port;
     secure.on('error', () => {});
     tunnels.emit('connection', secure);
   });
 
   await new Promise((resolveListen) => proxy.listen(0, '127.0.0.1', resolveListen));
   const { port } = proxy.address();
-  const proxyUrl = `http://127.0.0.1:${port}`;
+  const proxyUrl = `http://omc:${token}@127.0.0.1:${port}`;
   const bundle = paths.bundle;
   const env = {
     HTTPS_PROXY: proxyUrl,

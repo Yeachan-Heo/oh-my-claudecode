@@ -260,21 +260,34 @@ describe('report_findings', () => {
     expect(saved().verdict).toBe('REQUEST CHANGES');
   });
 
-  it('states the same verdict rule in the reviewer prompt', () => {
+  it('keeps the default approval criteria in the reviewer prompt, which an install without the review group sees', () => {
     const prompt = readFileSync(new URL('../../../agents/code-reviewer.md', import.meta.url), 'utf8');
 
-    expect(prompt).toContain('- **REQUEST CHANGES**: a CRITICAL or HIGH issue at HIGH confidence with no `outcome: fixed`');
-    expect(prompt).toContain('- **COMMENT**: no such issue, and at least one MEDIUM or LOW issue');
-    expect(prompt).toContain('- **APPROVE**: no such issue, and no MEDIUM or LOW issue');
-    expect(prompt).toContain('CRITICAL and HIGH issues at LOW confidence go under "Open Questions" and do not gate the verdict');
+    expect(prompt).toContain('- **APPROVE**: No CRITICAL or HIGH issues at HIGH confidence; minor improvements only');
+    expect(prompt).toContain('- **COMMENT**: Only LOW/MEDIUM issues, no blocking concerns');
+    expect(prompt).not.toContain('outcome: fixed');
   });
 
-  it('tells the reviewer prompt and the review skill to report the findings with the tool', () => {
+  it('tells the review skill to report the findings with the tool', () => {
     const sentence =
-      'If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes); a failed call is reported and never changes the review.';
-    for (const file of ['agents/code-reviewer.md', 'skills/review/SKILL.md']) {
-      expect(readFileSync(new URL(`../../../${file}`, import.meta.url), 'utf8'), file).toContain(sentence);
-    }
+      'If the `report_findings` tool is available, call it with the final findings (and again with outcomes after fixes); a failed call is reported and never changes the review. After a /clear, pass the `session` argument when the current session id is known: without it the call saves under the id the server started in, and the reply names that id.';
+    expect(readFileSync(new URL('../../../skills/review/SKILL.md', import.meta.url), 'utf8')).toContain(sentence);
+  });
+
+  it('saves under the session named in the session argument, and refuses a name that is not a file name', async () => {
+    await call({ findings: [lib], session: 'sess-2' });
+    expect(JSON.parse(readFileSync(join(reviewsDir, 'sess-2.json'), 'utf8')).reviewId).toBe('sess-2');
+    expect(existsSync(join(reviewsDir, 'sess-1.json'))).toBe(false);
+    const refused = await call({ findings: [lib], session: '../evil' });
+    expect(refused.isError).toBe(true);
+  });
+
+  it('says in the reply when it saved under the server start id, so a reviewer after /clear can pass session', async () => {
+    const withoutSession = await call({ findings: [lib] });
+    expect(withoutSession.content[0].text).toContain('sess-1');
+    expect(withoutSession.content[0].text).toContain('pass session');
+    const withSession = await call({ findings: [lib], session: 'sess-2' });
+    expect(withSession.content[0].text).not.toContain('pass session');
   });
 
   it('is registered only when OMC_ENABLE_TOOLS names the review group', () => {

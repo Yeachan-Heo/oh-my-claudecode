@@ -8,6 +8,12 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { reviewCommand } from '../review.js';
 import { reportFindingsTool } from '../../../tools/review-findings-tools.js';
+import { submitReview, type SubmitResult } from '../../../features/review-plan/index.js';
+
+vi.mock('../../../features/review-plan/index.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../features/review-plan/index.js')>()),
+  submitReview: vi.fn(),
+}));
 
 type ToolReply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
@@ -164,6 +170,37 @@ describe('omc review', () => {
 
     expect(process.exitCode).toBe(1);
     expect(await readFile(reviewFile(), 'utf8')).toBe(before);
+  });
+
+  describe('submit exit code', () => {
+    const submitted = (staleReviewDismissalFailures: number): SubmitResult => ({
+      posted: true,
+      dryRun: false,
+      event: 'COMMENT',
+      coverage: 'proven',
+      reviewId: 9,
+      staleReviewsDismissed: 0,
+      staleReviewDismissalFailures,
+      plannedDismissals: [],
+    });
+    const submit = () => reviewCommand(['submit', '7', '--repo', 'o/r', '--artifact', 'sess-1', '--plan', 'plan.json'], cwd);
+
+    it('exits 2 and still prints the posted review when a superseded review is not dismissed', async () => {
+      vi.mocked(submitReview).mockReturnValue(submitted(1));
+
+      await submit();
+
+      expect(process.exitCode).toBe(2);
+      expect(logged.join('\n')).toContain('"reviewId": 9');
+    });
+
+    it('exits 0 when every superseded review is dismissed or none is due', async () => {
+      vi.mocked(submitReview).mockReturnValue(submitted(0));
+
+      await submit();
+
+      expect(process.exitCode).toBeUndefined();
+    });
   });
 
   it('prints the usage and exits non-zero for an unknown subcommand', async () => {

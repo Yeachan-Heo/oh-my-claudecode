@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { baselineOf, judgeRound, recordAssessment, stopReason, type ScoredJudge } from '../accept.js';
 import type { JudgeAssessment } from '../judges.js';
-import { beginPair, initRun, loadRunRubric } from '../ledger.js';
+import { beginPair, correctRubric, initRun, loadRun, loadRunRubric, runStatus } from '../ledger.js';
 
 type Assessment = { pairId: string; sha256: string; judges: JudgeAssessment[] };
 
@@ -171,6 +171,7 @@ describe('recording an assessment', () => {
     const row = record({ runDir, round: 1, candidatePath: delivered, assessment: two, guardsPassed: true });
     expect(row.targetMet).toBe(true);
     expect(row.kept).toBe(true);
+    expect(loadRun(runDir).stop?.reason).toBe('target_met');
   });
 
   it('treats a judge that returned no score as incomplete, not as a score', () => {
@@ -186,5 +187,105 @@ describe('recording an assessment', () => {
     expect(row.verdict).toBe('incomplete');
     expect(row.kept).toBe(false);
     expect(row.progress).toBe(false);
+  });
+
+  const ok = (score: number) => ({ provider: 'claude', ok: true as const, criteria: allScores(score), blockers: [] });
+  const okPair = (score: number) => [ok(score), { ...ok(score), provider: 'codex' }];
+  // Scores of 3 and 4 alternate: above the baseline of 75, below the goal of 95, so a kept copy is not a target_met stop.
+  const mixed = () => ({
+    provider: 'claude',
+    ok: true as const,
+    criteria: names().map((name, index) => ({ id: name, score: index % 2 === 0 ? 4 : 3, evidence: 'e', reason: 'r' })),
+    blockers: [],
+  });
+  const mixedPair = () => [mixed(), { ...mixed(), provider: 'codex' }];
+  const writeDraft = (name: string, text: string) => {
+    const path = join(root, name);
+    writeFileSync(path, text);
+    return path;
+  };
+
+  it('stops with stall after two candidate rounds in a row without progress', () => {
+    for (const round of [1, 2]) {
+      const path = writeDraft(`stall-${round}.md`, `draft ${round}\n`);
+      record({ runDir, round, candidatePath: path, assessment: { pairId: `stall-${round}`, sha256: sha(path), judges: okPair(3) }, guardsPassed: true });
+    }
+    expect(loadRun(runDir).stop?.reason).toBe('stall');
+  });
+
+  it('stops at the round limit when an incomplete candidate round is the last one', () => {
+    const dir = initRun({ runsRoot: join(root, 'limit'), target: candidate, profile: 'plan', maxRounds: 2 }).dir;
+    record({ runDir: dir, round: 0, candidatePath: candidate, assessment: { pairId: 'limit-0', sha256: sha(candidate), judges: okPair(3) }, guardsPassed: true });
+    const first = writeDraft('limit-1.md', 'first\n');
+    record({ runDir: dir, round: 1, candidatePath: first, assessment: { pairId: 'limit-1', sha256: sha(first), judges: mixedPair() }, guardsPassed: true });
+    const second = writeDraft('limit-2.md', 'second\n');
+    const incomplete: Assessment = {
+      pairId: 'limit-2',
+      sha256: sha(second),
+      judges: [mixed(), { provider: 'codex', ok: false, error: 'timeout' }],
+    };
+    record({ runDir: dir, round: 2, candidatePath: second, assessment: incomplete, guardsPassed: true });
+    expect(loadRun(dir).stop?.reason).toBe('rounds');
+  });
+
+  it('refuses a candidate in a review-only run', () => {
+    const dir = initRun({ runsRoot: join(root, 'review'), target: candidate, profile: 'plan', reviewOnly: true }).dir;
+    record({ runDir: dir, round: 0, candidatePath: candidate, assessment: { pairId: 'review-0', sha256: sha(candidate), judges: okPair(3) }, guardsPassed: true });
+    const draft = writeDraft('review-1.md', 'review draft\n');
+    expect(() =>
+      record({ runDir: dir, round: 1, candidatePath: draft, assessment: { pairId: 'review-1', sha256: sha(draft), judges: okPair(4) }, guardsPassed: true }),
+    ).toThrow(/review-only/);
+  });
+
+  it('refuses a candidate until the original and the kept best are rescored after a correction', () => {
+    const kept = writeDraft('kept.md', 'kept text\n');
+    record({ runDir, round: 1, candidatePath: kept, assessment: { pairId: 'kept-1', sha256: sha(kept), judges: mixedPair() }, guardsPassed: true });
+    const current = loadRunRubric(runDir);
+    correctRubric(runDir, {
+      prevSha256: loadRun(runDir).rubricSha256,
+      reason: 'a criterion was misnamed',
+      rubric: { ...current, profile: 'plan-revised' },
+    });
+    expect(loadRun(runDir).rescoreRequired).toEqual(['original', 'best']);
+
+    const next = writeDraft('next.md', 'next draft\n');
+    const nextAssessment: Assessment = { pairId: 'next-2', sha256: sha(next), judges: mixedPair() };
+    expect(() => record({ runDir, round: 2, candidatePath: next, assessment: nextAssessment, guardsPassed: true })).toThrow(/rescore first/);
+
+    record({ runDir, round: 0, candidatePath: candidate, assessment: { pairId: 'orig-3', sha256: sha(candidate), judges: okPair(3) }, guardsPassed: true });
+    expect(loadRun(runDir).rescoreRequired).toEqual(['best']);
+    const bestRow = record({ runDir, round: 1, kind: 'best', candidatePath: kept, assessment: { pairId: 'best-4', sha256: sha(kept), judges: mixedPair() }, guardsPassed: true });
+    expect(bestRow.kind).toBe('best');
+    expect(loadRun(runDir).rescoreRequired).toEqual([]);
+    // A rescored best is a baseline, not a round: the round count stays at the one candidate that was tried.
+    expect(runStatus(runDir).rounds).toBe(1);
+    expect(() => record({ runDir, round: 2, candidatePath: next, assessment: { ...nextAssessment, pairId: 'next-5' }, guardsPassed: true })).not.toThrow(/rescore/);
+  });
+
+  it('clears the rescore of the best before the original when the best is rescored first', () => {
+    const kept = writeDraft('kept-first.md', 'kept first text\n');
+    record({ runDir, round: 1, candidatePath: kept, assessment: { pairId: 'kept-first-1', sha256: sha(kept), judges: mixedPair() }, guardsPassed: true });
+    correctRubric(runDir, {
+      prevSha256: loadRun(runDir).rubricSha256,
+      reason: 'a criterion was misnamed',
+      rubric: { ...loadRunRubric(runDir), profile: 'plan-revised' },
+    });
+    expect(loadRun(runDir).rescoreRequired).toEqual(['original', 'best']);
+
+    record({ runDir, round: 1, kind: 'best', candidatePath: kept, assessment: { pairId: 'best-first', sha256: sha(kept), judges: mixedPair() }, guardsPassed: true });
+    expect(loadRun(runDir).rescoreRequired).toEqual(['original']);
+
+    record({ runDir, round: 0, candidatePath: candidate, assessment: { pairId: 'orig-first', sha256: sha(candidate), judges: okPair(3) }, guardsPassed: true });
+    expect(loadRun(runDir).rescoreRequired).toEqual([]);
+  });
+
+  it('refuses an assessment whose criterion entry is not an object', () => {
+    const draft = writeDraft('null-criterion.md', 'null criterion\n');
+    const broken: Assessment = {
+      pairId: 'null-criterion',
+      sha256: sha(draft),
+      judges: [{ provider: 'claude', ok: true, criteria: [null as unknown as never], blockers: [] }, ok(4)],
+    };
+    expect(() => record({ runDir, round: 1, candidatePath: draft, assessment: broken, guardsPassed: true })).toThrow(/not an object/);
   });
 });

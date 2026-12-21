@@ -36,6 +36,7 @@ import type { PendingApprovalRecord } from '../graph/runtime/remote-approval.js'
 import { listRunArtifacts } from '../graph/runtime/human-ask-files.js';
 import { fenceText } from '../notifications/formatter.js';
 import { createAsciiProgressReporter } from '../graph/runtime/progress.js';
+import { outputRouteEnabled } from '../graph/runtime/runner.js';
 import { resolveRunDirHandle } from '../graph/runtime/run-dir.js';
 import { runGraphGc } from '../graph/runtime/run-gc.js';
 import { readRunStatus } from '../graph/runtime/run-status.js';
@@ -107,16 +108,18 @@ function descriptorIssues(error: unknown): string[] {
 }
 
 /**
- * Deterministic warnings for a valid draft. Built-in executors never emit a route, so
- * conditional and back_edge edges end in route_required; human and gate nodes wait for a
- * person or for gh.
+ * Deterministic warnings for a valid draft. Built-in executors emit a route only with OMC_GRAPH_OUTPUT_ROUTE=on, so
+ * conditional and back_edge edges end in route_required without it; human and gate nodes wait for a person or for gh.
  */
 function validationWarnings(sealed: SealedGraphDescriptor, descriptorPath: string): string[] {
   const warnings: string[] = [];
+  const routeFromOutput = outputRouteEnabled();
   for (const edge of sealed.edges) {
     if (edge.kind === 'conditional' || edge.kind === 'back_edge') {
       warnings.push(
-        `route_required: edge ${edge.id} (${edge.kind}) needs a route from a custom executor; built-in executors never emit one`,
+        routeFromOutput
+          ? `route_required: edge ${edge.id} (${edge.kind}) needs a route: built-in executors take it from a ROUTE: or SCORE: line of the node result (OMC_GRAPH_OUTPUT_ROUTE=on)`
+          : `route_required: edge ${edge.id} (${edge.kind}) needs a route from a custom executor; built-in executors never emit one unless OMC_GRAPH_OUTPUT_ROUTE=on`,
       );
     }
   }

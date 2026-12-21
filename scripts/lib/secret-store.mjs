@@ -2,20 +2,26 @@
 // Secrets store (OMC_ENABLE_TOOLS=secrets): one JSON file, mode 0600, in a 0700 directory under OMC_HOME (default ~/.omc).
 // Dependency-free, so the TypeScript CLI and tools and the hooks read the same rules. A value leaves this module only through
 // redeemNonce (the `omc secret get` path) and the output masking (secret-mask.mjs); listings never carry it.
+// Every change is a read-modify-write under a lock file (withLock), so two processes that write at once do not lose each other's update.
 
 import { Buffer } from 'node:buffer';
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 export const NAME_PATTERN = /^[A-Z][A-Z0-9_]{1,63}$/;
 export const KINDS = ['protected', 'env'];
-// A nonce lets one `omc secret get` read one value, once, within this window.
-export const NONCE_TTL_MS = 60_000;
+// A nonce lets one `omc secret get` read one value, once, within this window: the hook issues it before the person approves the
+// command that holds it, so the window is ten minutes.
+export const NONCE_TTL_MS = 10 * 60_000;
 const MAX_VALUE_BYTES = 64 * 1024;
 const MAX_REASON_CHARS = 500;
+// The pending requests kept: the newest. An agent that asks for many names cannot grow the store, which every hook reads.
+const MAX_REQUESTS = 32;
 const HOST_PATTERN = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+const LOCK_TIMEOUT_MS = 5_000;
+const LOCK_STALE_MS = 30_000;
 
 export class SecretError extends Error {}
 
@@ -31,6 +37,50 @@ function storeFile(dir) {
 
 function emptyStore() {
   return { version: 1, entries: [], requests: [], nonces: [] };
+}
+
+function sleepMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function lockAgeMs(lock) {
+  try {
+    return Date.now() - statSync(lock).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Runs `action` while holding the lock file `lock`, an exclusive file created with O_EXCL. A lock older than LOCK_STALE_MS was left
+ * by a process that died, and is taken over. A lock that stays busy for LOCK_TIMEOUT_MS is a SecretError that the caller reports.
+ */
+export function withLock(lock, action) {
+  mkdirSync(dirname(lock), { recursive: true, mode: 0o700 });
+  const started = Date.now();
+  for (;;) {
+    try {
+      closeSync(openSync(lock, 'wx', 0o600));
+      break;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      if (lockAgeMs(lock) > LOCK_STALE_MS) {
+        rmSync(lock, { force: true });
+        continue;
+      }
+      if (Date.now() - started > LOCK_TIMEOUT_MS) throw new SecretError('the secret store is busy: try again in a moment');
+      sleepMs(10);
+    }
+  }
+  try {
+    return action();
+  } finally {
+    rmSync(lock, { force: true });
+  }
+}
+
+function storeLock(dir) {
+  return join(dir, 'store.lock');
 }
 
 /** Reads the store. A missing file is an empty store; a file that does not parse or has the wrong shape is an error. */
@@ -104,12 +154,14 @@ export function setSecret(dir, { name, kind = 'protected', value, allowedHosts =
   if (typeof value !== 'string' || value.length === 0) throw new SecretError('the secret value is empty');
   if (Buffer.byteLength(value, 'utf8') > MAX_VALUE_BYTES) throw new SecretError('the secret value is larger than 64 KiB');
   const hosts = normalizeHosts(allowedHosts);
-  const data = readStore(dir);
-  const entry = { name, kind, value, allowedHosts: hosts, updatedAt: new Date(now).toISOString() };
-  data.entries = [...data.entries.filter((e) => e.name !== name), entry];
-  data.requests = data.requests.filter((r) => r.name !== name);
-  writeStore(dir, data);
-  return metadataOf(entry);
+  return withLock(storeLock(dir), () => {
+    const data = readStore(dir);
+    const entry = { name, kind, value, allowedHosts: hosts, updatedAt: new Date(now).toISOString() };
+    data.entries = [...data.entries.filter((e) => e.name !== name), entry];
+    data.requests = data.requests.filter((r) => r.name !== name);
+    writeStore(dir, data);
+    return metadataOf(entry);
+  });
 }
 
 /** Metadata of every stored secret, in the order they were stored. */
@@ -120,18 +172,21 @@ export function listSecrets(dir) {
 /** Removes NAME. Returns whether an entry existed. */
 export function deleteSecret(dir, name) {
   validateName(name);
-  const data = readStore(dir);
-  const before = data.entries.length;
-  data.entries = data.entries.filter((e) => e.name !== name);
-  data.nonces = data.nonces.filter((n) => n.name !== name);
-  if (data.entries.length === before) return false;
-  writeStore(dir, data);
-  return true;
+  return withLock(storeLock(dir), () => {
+    const data = readStore(dir);
+    const before = data.entries.length;
+    data.entries = data.entries.filter((e) => e.name !== name);
+    data.nonces = data.nonces.filter((n) => n.name !== name);
+    if (data.entries.length === before) return false;
+    writeStore(dir, data);
+    return true;
+  });
 }
 
 /**
  * Records that the agent asks for NAME. Returns `stored` with the metadata when the value is already there, otherwise
- * `pending` with the command that the person runs in a terminal. The value is never an input of this call.
+ * `pending` with the command that the person runs in a terminal: the hosts the agent gave are on that command, so the person sees
+ * them and sets them with the value. The value is never an input of this call.
  */
 export function requestSecret(dir, { name, reason = '', allowedHosts = [] }, now = Date.now()) {
   validateName(name);
@@ -139,12 +194,16 @@ export function requestSecret(dir, { name, reason = '', allowedHosts = [] }, now
     throw new SecretError(`reason must be one line of at most ${MAX_REASON_CHARS} characters`);
   }
   const hosts = normalizeHosts(allowedHosts);
-  const data = readStore(dir);
-  const entry = data.entries.find((e) => e.name === name);
-  if (entry) return { state: 'stored', ...metadataOf(entry) };
-  data.requests = [...data.requests.filter((r) => r.name !== name), { name, reason, allowedHosts: hosts, requestedAt: new Date(now).toISOString() }];
-  writeStore(dir, data);
-  return { state: 'pending', name, command: `omc secret set ${name}` };
+  return withLock(storeLock(dir), () => {
+    const data = readStore(dir);
+    const entry = data.entries.find((e) => e.name === name);
+    if (entry) return { state: 'stored', ...metadataOf(entry) };
+    data.requests = [...data.requests.filter((r) => r.name !== name), { name, reason, allowedHosts: hosts, requestedAt: new Date(now).toISOString() }]
+      .slice(-MAX_REQUESTS);
+    writeStore(dir, data);
+    const hostFlags = hosts.map((host) => ` --host ${host}`).join('');
+    return { state: 'pending', name, command: `omc secret set ${name}${hostFlags}` };
+  });
 }
 
 /**
@@ -152,13 +211,15 @@ export function requestSecret(dir, { name, reason = '', allowedHosts = [] }, now
  */
 export function issueNonce(dir, name, now = Date.now()) {
   validateName(name);
-  const data = readStore(dir);
-  if (!data.entries.some((e) => e.name === name)) throw new SecretError(`no secret named ${name}`);
-  const nonce = randomBytes(32).toString('base64url');
-  data.nonces = data.nonces.filter((n) => n.expiresAt > now);
-  data.nonces.push({ name, digest: digestOf(nonce), expiresAt: now + NONCE_TTL_MS });
-  writeStore(dir, data);
-  return nonce;
+  return withLock(storeLock(dir), () => {
+    const data = readStore(dir);
+    if (!data.entries.some((e) => e.name === name)) throw new SecretError(`no secret named ${name}`);
+    const nonce = randomBytes(32).toString('base64url');
+    data.nonces = data.nonces.filter((n) => n.expiresAt > now);
+    data.nonces.push({ name, digest: digestOf(nonce), expiresAt: now + NONCE_TTL_MS });
+    writeStore(dir, data);
+    return nonce;
+  });
 }
 
 function digestOf(nonce) {
@@ -173,15 +234,17 @@ export function redeemNonce(dir, name, nonce, now = Date.now()) {
   validateName(name);
   if (typeof nonce !== 'string' || nonce.length === 0) throw new SecretError('a nonce is required');
   const digest = digestOf(nonce);
-  const data = readStore(dir);
-  const index = data.nonces.findIndex((n) => n.name === name && n.digest === digest);
-  if (index === -1) throw new SecretError('the nonce is not valid for this secret or was already used');
-  const [spent] = data.nonces.splice(index, 1);
-  writeStore(dir, data);
-  if (spent.expiresAt <= now) throw new SecretError('the nonce has expired');
-  const entry = data.entries.find((e) => e.name === name);
-  if (!entry) throw new SecretError(`no secret named ${name}`);
-  return entry.value;
+  return withLock(storeLock(dir), () => {
+    const data = readStore(dir);
+    const index = data.nonces.findIndex((n) => n.name === name && n.digest === digest);
+    if (index === -1) throw new SecretError('the nonce is not valid for this secret or was already used');
+    const [spent] = data.nonces.splice(index, 1);
+    writeStore(dir, data);
+    if (spent.expiresAt <= now) throw new SecretError('the nonce has expired');
+    const entry = data.entries.find((e) => e.name === name);
+    if (!entry) throw new SecretError(`no secret named ${name}`);
+    return entry.value;
+  });
 }
 
 /** The stored values with their kind and hosts, for the hook and the proxy. Internal: never print the result. */

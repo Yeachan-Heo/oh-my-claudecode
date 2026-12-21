@@ -1,5 +1,7 @@
 # Phase 5: status, stop, report and the autoreason strategy
 
+`OMC_REFINE=1` registers `omc refine`; without it the command is unknown and the controller is not available (run steps 0-4 of the skill instead).
+
 Read this phase when the run has stopped, when the user asks for its state, or when two or more candidates
 compete and the rubric alone cannot separate them.
 

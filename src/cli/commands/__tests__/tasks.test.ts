@@ -192,6 +192,82 @@ describe('tasksCommand gated tasks', () => {
   });
 });
 
+describe('tasksCommand gated tasks with a timer whose time has come', () => {
+  const past = '2020-01-01T00:00:00Z';
+  const future = new Date(Date.now() + 3_600_000).toISOString();
+
+  function saveTimers(sid: string) {
+    L.recordListCall(
+      {
+        session_id: sid,
+        tool_name: LIST_TOOL,
+        tool_input: {
+          items: [
+            { content: 'Past timer', status: 'pending', gate: { type: 'timer', until: past } },
+            { content: 'Future timer', status: 'pending', gate: { type: 'timer', until: future } },
+          ],
+        },
+      },
+      env(),
+    );
+    return L.listPath(sid, L.MAIN, env()) as string;
+  }
+
+  it('shows no block for a timer in the past when no state is stored', async () => {
+    vi.stubEnv('OMC_GRAPH_WAITS', '1');
+    const sid = session();
+    saveTimers(sid);
+
+    const text = (await run({ session: sid })).stdout;
+
+    expect(text).toContain('Past timer');
+    expect(text).not.toContain('Past timer  blocked');
+    expect(text).toContain('Future timer  blocked: timer');
+  });
+
+  it('shows no block for a timer in the past whose stored state is open', async () => {
+    vi.stubEnv('OMC_GRAPH_WAITS', '1');
+    const sid = session();
+    const path = saveTimers(sid);
+    L.setGateStates(path, () => 'open', env());
+
+    const text = (await run({ session: sid })).stdout;
+
+    expect(text).not.toContain('Past timer  blocked');
+    expect(text).toContain('Future timer  blocked: timer');
+  });
+
+  it('keeps the failed state of a timer in the past, and blocks only that one', async () => {
+    vi.stubEnv('OMC_GRAPH_WAITS', '1');
+    const sid = session();
+    const path = saveTimers(sid);
+    L.setGateStates(path, (gate) => (gate.type === 'timer' && gate.until === past ? 'failed' : 'open'), env());
+
+    const text = (await run({ session: sid })).stdout;
+
+    expect(text).toContain('Past timer  blocked: timer (failed)');
+    expect(text).toContain('Future timer  blocked: timer');
+  });
+
+  it('shows a task whose timer has no readable time without a block, since the gate is not stored', async () => {
+    vi.stubEnv('OMC_GRAPH_WAITS', '1');
+    const sid = session();
+    L.recordListCall(
+      {
+        session_id: sid,
+        tool_name: LIST_TOOL,
+        tool_input: { items: [{ content: 'Bad timer', status: 'pending', gate: { type: 'timer', until: 'tomorrow' } }] },
+      },
+      env(),
+    );
+
+    const text = (await run({ session: sid })).stdout;
+
+    expect(text).toContain('Bad timer');
+    expect(text).not.toContain('Bad timer  blocked');
+  });
+});
+
 describe('tasksCommand edits of the main list (user edits)', () => {
   const seedMain = (sid: string, items: Array<{ content: string; status: string }> = [
     { content: 'Alpha', status: 'in_progress' },

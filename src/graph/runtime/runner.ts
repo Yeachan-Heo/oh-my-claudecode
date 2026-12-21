@@ -149,7 +149,7 @@ function sealedNode(
 }
 
 // Read on every call; only the exact value "on" enables output routing.
-function outputRouteEnabled(): boolean {
+export function outputRouteEnabled(): boolean {
   return String(process.env.OMC_GRAPH_OUTPUT_ROUTE ?? "").trim() === "on";
 }
 

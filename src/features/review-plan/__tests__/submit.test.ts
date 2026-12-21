@@ -3,7 +3,7 @@
  * Every gh call goes to an in-memory fake; no network and no real gh runs.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { submitReview, type GhResult, type GhRunner, type SubmitOptions, type SubmitResult } from '../submit.js';
@@ -24,7 +24,11 @@ interface Call {
 
 interface Hub {
   reviews: unknown[];
+  /** Pages of reviews (per_page 100); when absent, `reviews` is the only page. */
+  reviewPages?: unknown[][];
   threads: unknown[];
+  /** Pages of review threads; the cursor of page n is `n`. When absent, `threads` is the only page. */
+  threadPages?: Array<{ nodes: unknown[]; hasNextPage: boolean; endCursor: string | null }>;
   postStatus: number;
   dismissStatus: number;
 }
@@ -40,9 +44,16 @@ function fakeGh(hub: Hub, calls: Call[]): GhRunner {
     const key = args.join(' ');
     if (key === `api repos/${REPO}/pulls/${PR}`) return reply(0, JSON.stringify({ head: { sha: HEAD } }));
     if (key === 'api user') return reply(0, JSON.stringify({ login: BOT }));
-    if (key === `api repos/${REPO}/pulls/${PR}/reviews?per_page=100&page=1`) return reply(0, JSON.stringify(hub.reviews));
+    const reviewsPath = `api repos/${REPO}/pulls/${PR}/reviews?per_page=100&page=`;
+    if (key.startsWith(reviewsPath)) {
+      const pages = hub.reviewPages ?? [hub.reviews];
+      return reply(0, JSON.stringify(pages[Number(key.slice(reviewsPath.length)) - 1]));
+    }
     if (key.startsWith('api graphql ')) {
-      const reviewThreads = { pageInfo: { hasNextPage: false, endCursor: null }, nodes: hub.threads };
+      const cursor = args.find((arg) => arg.startsWith('cursor='));
+      const pages = hub.threadPages ?? [{ nodes: hub.threads, hasNextPage: false, endCursor: null }];
+      const page = pages[cursor === undefined ? 0 : Number(cursor.slice('cursor='.length))];
+      const reviewThreads = { pageInfo: { hasNextPage: page.hasNextPage, endCursor: page.endCursor }, nodes: page.nodes };
       return reply(0, JSON.stringify({ data: { repository: { pullRequest: { reviewThreads } } } }));
     }
     if (key === `api --method POST repos/${REPO}/pulls/${PR}/reviews --input -`) {
@@ -76,7 +87,7 @@ const humanOpenThread = { isResolved: false, comments: { nodes: [{ author: { log
 
 interface RunInput {
   hub?: Hub;
-  verdict?: 'COMMENT' | 'REQUEST CHANGES';
+  verdict?: 'APPROVE' | 'COMMENT' | 'REQUEST CHANGES';
   planHead?: string;
   uncovered?: string[];
   round?: number;
@@ -94,22 +105,22 @@ let reportFile: string;
 let artifactFile: string;
 let planFile: string;
 
-async function writeFixtures(verdict: 'COMMENT' | 'REQUEST CHANGES', planHead: string, uncovered: string[]): Promise<void> {
+async function writeFixtures(verdict: 'APPROVE' | 'COMMENT' | 'REQUEST CHANGES', planHead: string, uncovered: string[]): Promise<void> {
   reportFile = join(dir, 'report.md');
   artifactFile = join(dir, 'sess-1.json');
   planFile = join(dir, 'plan.json');
   await writeFile(reportFile, '## Review\n\nOne finding below.\n');
   const finding =
-    verdict === 'COMMENT'
-      ? { severity: 'LOW', file: 'src/a.ts', summary: 'Naming', shortSummary: 'Naming', failureScenario: 'Confusing name' }
-      : {
+    verdict === 'REQUEST CHANGES'
+      ? {
           severity: 'HIGH',
           confidence: 'HIGH',
           file: 'src/a.ts',
           summary: 'Crash',
           shortSummary: 'Crash',
           failureScenario: 'Crash on empty input',
-        };
+        }
+      : { severity: 'LOW', file: 'src/a.ts', summary: 'Naming', shortSummary: 'Naming', failureScenario: 'Confusing name' };
   await writeFile(
     artifactFile,
     JSON.stringify({
@@ -137,6 +148,7 @@ async function run(input: RunInput = {}): Promise<Run> {
     pr: PR,
     artifactFile,
     planFile,
+    cwd: dir,
     round: input.round ?? 2,
     dryRun: input.dryRun ?? false,
     gh: fakeGh(input.hub ?? hubWith(), calls),
@@ -232,9 +244,78 @@ describe('omc review submit', () => {
     const { result, calls } = await run({ dryRun: true });
 
     expect(result).toMatchObject({ posted: false, dryRun: true, event: 'COMMENT', plannedDismissals: [1] });
+    expect(result.bodyPreview).toEqual(['## Review', '', 'One finding below.']);
     expect(result.reviewId).toBeUndefined();
     expect(callsMatching(calls, '--method POST')).toHaveLength(0);
     expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
+  });
+
+  it('keeps an own marked review whose id is above the new review id', async () => {
+    const later = review(9, 'CHANGES_REQUESTED', BOT, `Blocking after the post.\n\n${ledger(1, OTHER_HEAD)}`);
+    const { result, calls } = await run({ hub: hubWith({ reviews: [R1, later] }) });
+
+    expect(result).toMatchObject({ posted: true, staleReviewsDismissed: 1 });
+    expect(callsMatching(calls, '--method PUT').map((call) => call.args.join(' '))).toEqual([
+      `api --method PUT repos/${REPO}/pulls/${PR}/reviews/1/dismissals --input -`,
+    ]);
+  });
+
+  it('reads every page of reviews and dismisses a candidate that is on page 2', async () => {
+    const page1 = Array.from({ length: 100 }, (_, index) => review(1000 + index, 'COMMENTED', 'alice', 'Comment.'));
+    const { result, calls } = await run({ hub: hubWith({ reviews: [], reviewPages: [page1, [R1]] }) });
+
+    expect(result).toMatchObject({ posted: true, staleReviewsDismissed: 1 });
+    expect(callsMatching(calls, '--method PUT')).toHaveLength(1);
+  });
+
+  it('counts an own open thread that is on a later page of review threads', async () => {
+    const hub = hubWith({
+      threadPages: [
+        { nodes: [], hasNextPage: true, endCursor: '1' },
+        { nodes: [ownOpenThread], hasNextPage: false, endCursor: null },
+      ],
+    });
+    const { result, calls } = await run({ hub });
+
+    expect(result).toMatchObject({ posted: true, staleReviewsDismissed: 0, staleReviewDismissalFailures: 0 });
+    expect(callsMatching(calls, 'cursor=1')).toHaveLength(1);
+    expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
+  });
+
+  it('posts an APPROVE review and dismisses nothing', async () => {
+    const { result, calls } = await run({ verdict: 'APPROVE' });
+
+    expect(result).toMatchObject({ posted: true, event: 'APPROVE', staleReviewsDismissed: 0 });
+    expect(callsMatching(calls, '--method POST')[0].input).toContain('"event":"APPROVE"');
+    expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
+  });
+
+  it('refuses a report that lies outside the project and calls no gh', async () => {
+    const outside = await mkdtemp(join(tmpdir(), 'omc-review-outside-'));
+    try {
+      await writeFixtures('COMMENT', HEAD, []);
+      const outsideReport = join(outside, 'token.md');
+      await writeFile(outsideReport, 'not for a public review\n');
+      const saved = JSON.parse(await readFile(artifactFile, 'utf8'));
+      await writeFile(artifactFile, JSON.stringify({ ...saved, reportPath: outsideReport }));
+      const calls: Call[] = [];
+      const options: SubmitOptions = {
+        repo: REPO,
+        pr: PR,
+        artifactFile,
+        planFile,
+        cwd: dir,
+        round: 2,
+        dryRun: false,
+        gh: fakeGh(hubWith(), calls),
+        warn: () => undefined,
+      };
+
+      expect(() => submitReview(options)).toThrow(/must lie under the project directory/);
+      expect(calls).toHaveLength(0);
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
   });
 
   it('keeps a candidate whose marker round is not below the current round', async () => {

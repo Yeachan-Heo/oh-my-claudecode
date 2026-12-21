@@ -297,7 +297,10 @@ describe('test_report_query', () => {
     const changed = readFileSync(snapshotPath, 'utf8').replace('"adapter"', '"adaptez"');
     writeFileSync(snapshotPath, changed);
     expect(errorCode(await query(corruptId, { kind: 'summary' }))).toBe('REPORT_UNAVAILABLE');
-    expect(errorCode(await importPath('reports/corrupt.json'))).toBe('REPORT_UNAVAILABLE');
+    const refused = await importPath('reports/corrupt.json');
+    expect(errorCode(refused)).toBe('REPORT_UNAVAILABLE');
+    expect(refused.content[0].text).toContain(`${corruptId}.json`);
+    expect(refused.content[0].text).toContain('Delete');
     expect(readFileSync(snapshotPath, 'utf8')).toBe(changed);
   });
 });

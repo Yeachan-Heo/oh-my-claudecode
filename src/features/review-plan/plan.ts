@@ -8,7 +8,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync, readlinkSync } from 'node:fs';
 import { join, posix } from 'node:path';
 
 export const UNIT_LINE_TARGET = 300;
@@ -33,10 +33,18 @@ const VENDORED_SEGMENTS = new Set(['node_modules', 'third_party', 'vendor', 'ven
 const GENERATED_MARKER = '@generated';
 const GENERATED_HEADER_LINES = 5;
 const GIT_MAX_BUFFER = 64 * 1024 * 1024;
+/** An untracked file above this size is not read whole; it is excluded as unreadable. */
+const UNTRACKED_READ_LIMIT = 1024 * 1024;
 
-export type ExclusionReason = 'lockfile' | 'binary' | 'generated' | 'vendored';
+/**
+ * `unreadable`: a directory (a nested repository), a file that cannot be read, or an untracked file over the read limit.
+ */
+export type ExclusionReason = 'lockfile' | 'binary' | 'generated' | 'vendored' | 'unreadable';
 
-/** One changed file with the facts the plan needs. `added` and `removed` count lines; `addedLines` is the added text. */
+/**
+ * One changed file with the facts the plan needs. `added` and `removed` count lines; `addedLines` is the added text.
+ * `unreadable` is set when the file has no text that the plan can read.
+ */
 export interface ChangedFile {
   path: string;
   added: number;
@@ -44,6 +52,7 @@ export interface ChangedFile {
   binary: boolean;
   generated: boolean;
   addedLines: string[];
+  unreadable?: boolean;
 }
 
 export interface ReviewUnit {
@@ -70,6 +79,7 @@ export interface ReviewPlan {
 export function exclusionReason(file: ChangedFile): ExclusionReason | undefined {
   if (LOCKFILES.has(posix.basename(file.path))) return 'lockfile';
   if (file.binary) return 'binary';
+  if (file.unreadable) return 'unreadable';
   if (file.generated) return 'generated';
   if (file.path.split('/').some((segment) => VENDORED_SEGMENTS.has(segment))) return 'vendored';
   return undefined;
@@ -166,7 +176,10 @@ export function planReview(head: string, files: ChangedFile[], maxUnits: number 
 
 export interface ReadReviewPlanOptions {
   cwd: string;
-  /** Revision to diff against. `HEAD` reviews the uncommitted change. */
+  /**
+   * Revision that the change starts from: the change is the diff from its merge-base with HEAD, working tree included.
+   * `HEAD` reviews the uncommitted change, untracked files included.
+   */
   base: string;
   maxUnits: number;
 }
@@ -179,7 +192,7 @@ export function validateBase(base: string): void {
 }
 
 function git(cwd: string, args: string[]): string {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: GIT_MAX_BUFFER });
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: GIT_MAX_BUFFER, windowsHide: true });
 }
 
 interface NumstatRow {
@@ -209,28 +222,32 @@ function parseNumstat(text: string): NumstatRow[] {
   return rows;
 }
 
-/** Maps each file of a `git diff -U0` patch to its added lines. Header lines are read only before the first hunk. */
-function parseAddedLines(patch: string): Map<string, string[]> {
-  const addedByPath = new Map<string, string[]>();
-  let current: string[] | undefined;
+/**
+ * Added lines of one tracked file against `base`, read from its own patch. The path is a literal pathspec, so a name with
+ * glob characters matches only that file, and no header of the patch is parsed: prefixes, quoting and colour do not matter.
+ */
+function addedLinesOf(root: string, base: string, path: string): string[] {
+  const patch = git(root, [
+    'diff',
+    '-U0',
+    '--no-renames',
+    '--no-color',
+    '--no-ext-diff',
+    '--no-textconv',
+    base,
+    '--',
+    `:(literal)${path}`,
+  ]);
+  const added: string[] = [];
   let inHunk = false;
   for (const line of patch.split('\n')) {
-    if (line.startsWith('diff --git ')) {
-      current = undefined;
-      inHunk = false;
-      continue;
-    }
     if (!inHunk) {
-      if (line.startsWith('@@')) inHunk = true;
-      else if (line.startsWith('+++ b/')) {
-        current = [];
-        addedByPath.set(line.slice('+++ b/'.length), current);
-      }
+      inHunk = line.startsWith('@@');
       continue;
     }
-    if (current !== undefined && line.startsWith('+')) current.push(line.slice(1));
+    if (line.startsWith('+')) added.push(line.slice(1));
   }
-  return addedByPath;
+  return added;
 }
 
 function hasGeneratedMarker(file: string): boolean {
@@ -243,22 +260,65 @@ function hasGeneratedMarker(file: string): boolean {
   return text.split('\n', GENERATED_HEADER_LINES).some((line) => line.includes(GENERATED_MARKER));
 }
 
+/** A changed file that the plan cannot read as text: it is excluded with the reason `unreadable`. */
+function unreadableFile(path: string): ChangedFile {
+  return { path, added: 0, removed: 0, binary: false, generated: false, addedLines: [], unreadable: true };
+}
+
+function readUntrackedFile(root: string, path: string): ChangedFile {
+  const full = join(root, path);
+  const stat = lstatSync(full);
+  const isLink = stat.isSymbolicLink();
+  if (stat.isDirectory() || (!isLink && stat.size > UNTRACKED_READ_LIMIT)) return unreadableFile(path);
+  // A symlink is hashed as its target path, so its target is read as the content and never followed.
+  const content = isLink ? Buffer.from(readlinkSync(full)) : readFileSync(full);
+  const binary = content.includes(0);
+  const text = binary ? '' : content.toString('utf8');
+  const lines = text === '' ? [] : text.replace(/\n$/, '').split('\n');
+  return {
+    path,
+    added: binary ? 0 : lines.length,
+    removed: 0,
+    binary,
+    generated: !binary && !isLink && hasGeneratedMarker(full),
+    addedLines: binary ? [] : lines,
+  };
+}
+
+/**
+ * `git diff` does not list untracked files, so each one not ignored is read as a new file: every line counts as added.
+ * Paths come from the repository root, as the paths of the tracked diff do, whatever the working directory. An entry
+ * that cannot be read (a nested repository is listed as a directory) is excluded, so it never fails the whole plan.
+ */
+function readUntracked(root: string): ChangedFile[] {
+  return git(root, ['ls-files', '--others', '--exclude-standard', '-z'])
+    .split('\0')
+    .filter((path) => path !== '')
+    .map((path) => {
+      try {
+        return readUntrackedFile(root, path);
+      } catch {
+        return unreadableFile(path);
+      }
+    });
+}
+
 /** Reads the change against `base` in the repository at `cwd` and plans its review. */
 export function readReviewPlan(options: ReadReviewPlanOptions): ReviewPlan {
   validateBase(options.base);
   const root = git(options.cwd, ['rev-parse', '--show-toplevel']).trim();
   const head = git(options.cwd, ['rev-parse', 'HEAD']).trim();
-  const numstat = git(options.cwd, ['diff', '--numstat', '-z', '--no-renames', options.base, '--']);
-  const patch = git(options.cwd, ['diff', '-U0', '--no-renames', options.base, '--']);
-  const addedByPath = parseAddedLines(patch);
+  // The change starts at the merge-base, so the commits that the base gained after the branch point stay out of the plan.
+  const start = git(options.cwd, ['merge-base', options.base, 'HEAD']).trim();
+  const numstat = git(options.cwd, ['diff', '--numstat', '-z', '--no-renames', start, '--']);
 
-  const files: ChangedFile[] = parseNumstat(numstat).map((row) => ({
+  const tracked: ChangedFile[] = parseNumstat(numstat).map((row) => ({
     path: row.path,
     added: row.added,
     removed: row.removed,
     binary: row.binary,
     generated: !row.binary && hasGeneratedMarker(join(root, row.path)),
-    addedLines: addedByPath.get(row.path) ?? [],
+    addedLines: row.binary ? [] : addedLinesOf(root, start, row.path),
   }));
-  return planReview(head, files, options.maxUnits);
+  return planReview(head, [...tracked, ...readUntracked(root)], options.maxUnits);
 }
