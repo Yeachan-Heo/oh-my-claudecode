@@ -9,11 +9,12 @@
 // Merge windows are UTC days: the 7 days that end on --date.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
 // A date that already has a row in the file is rejected (exit 2), so each date appears at most once.
-// Exit codes: 0 row appended; 2 bad arguments, bad date, duplicate date, gh failure, truncated list, or write failure.
+// Exit codes: 0 row appended; 2 bad arguments, bad date, duplicate date, gh failure, truncated list, lock acquisition failure, or write failure.
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -75,6 +76,53 @@ function gitText(args, cwd) {
   }
 }
 
+function normalizeGhHost(host) {
+  const hostname = host.trim().toLowerCase();
+  if (!hostname) return '';
+  if (hostname.endsWith('.github.com')) return 'github.com';
+  if (hostname.endsWith('.github.localhost')) return 'github.localhost';
+  if (hostname.endsWith('.ghe.com')) {
+    const before = hostname.slice(0, -'.ghe.com'.length);
+    const dot = before.lastIndexOf('.');
+    return `${dot >= 0 ? before.slice(dot + 1) : before}.ghe.com`;
+  }
+  return hostname;
+}
+
+function ghConfigDir() {
+  if (process.env.GH_CONFIG_DIR) return process.env.GH_CONFIG_DIR;
+  if (process.env.XDG_CONFIG_HOME) return join(process.env.XDG_CONFIG_HOME, 'gh');
+  const home = homedir();
+  if (process.platform === 'win32') return join(process.env.APPDATA || join(home, 'AppData', 'Roaming'), 'gh');
+  if (process.platform === 'darwin') return join(home, 'Library', 'Application Support', 'gh');
+  return join(home, '.config', 'gh');
+}
+
+function configuredGhHosts() {
+  const file = join(ghConfigDir(), 'hosts.yml');
+  if (!existsSync(file)) return [];
+  try {
+    const hosts = [];
+    for (const line of readFileSync(file, 'utf8').split(/\r?\n/)) {
+      const match = /^([^\s#][^:]*):\s*(?:#.*)?$/.exec(line);
+      if (!match) continue;
+      const host = match[1].trim().replace(/^['"]|['"]$/g, '');
+      if (host) hosts.push(host);
+    }
+    return hosts;
+  } catch {
+    return [];
+  }
+}
+
+function ghDefaultHost() {
+  const envHost = (process.env.GH_HOST || '').trim();
+  if (envHost) return { host: normalizeGhHost(envHost), source: 'env' };
+  const hosts = configuredGhHosts();
+  if (hosts.length === 1) return { host: normalizeGhHost(hosts[0]), source: 'config' };
+  return { host: 'github.com', source: 'default' };
+}
+
 // Canonical host/owner/repo for URLs, scp-like remotes, and GH_REPO values.
 function canonicalRepository(value, defaultHost) {
   const trimmed = value.trim();
@@ -105,9 +153,10 @@ function canonicalRepository(value, defaultHost) {
       return '';
     }
   }
+  const normalizedHost = normalizeGhHost(host);
   const segments = path.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '').split('/').filter(Boolean);
-  if (!host || segments.length < 2) return '';
-  return `${host.toLowerCase()}/${segments.slice(-2).join('/').toLowerCase()}`;
+  if (!normalizedHost || segments.length < 2) return '';
+  return `${normalizedHost}/${segments.slice(-2).join('/').toLowerCase()}`;
 }
 
 function identifierFromCanonical(canonical) {
@@ -151,18 +200,29 @@ function remoteSortScore(name) {
 // Resolve the effective gh repository once: GH_REPO, then gh-resolved remotes,
 // then gh's remote order. That same repository is passed to every gh query.
 function effectiveGhRepository(cwd) {
-  const defaultHost = (process.env.GH_HOST || 'github.com').trim().toLowerCase() || 'github.com';
-  const ghRepo = canonicalRepository(process.env.GH_REPO || '', defaultHost);
+  const defaultHost = ghDefaultHost();
+  const ghRepo = canonicalRepository(process.env.GH_REPO || '', defaultHost.host);
   if (ghRepo) return { id: identifierFromCanonical(ghRepo), repo: ghRepo };
   const gitRoot = gitText(['rev-parse', '--show-toplevel'], cwd);
   if (!gitRoot) return { id: 'non-git', repo: '' };
-  const remotes = readRemotes(gitRoot)
+  const knownHosts = new Set(['github.com']);
+  for (const host of configuredGhHosts()) {
+    const normalized = normalizeGhHost(host);
+    if (normalized) knownHosts.add(normalized);
+  }
+  if ((process.env.GH_HOST || '').trim()) knownHosts.add(defaultHost.host);
+  let remotes = readRemotes(gitRoot)
     .map((remote) => ({
       ...remote,
-      canonical: canonicalRepository(remote.fetchUrl, defaultHost) || canonicalRepository(remote.pushUrl, defaultHost),
+      canonical: canonicalRepository(remote.fetchUrl, defaultHost.host) || canonicalRepository(remote.pushUrl, defaultHost.host),
     }))
     .filter((remote) => remote.canonical)
-    .sort((left, right) => remoteSortScore(right.name) - remoteSortScore(left.name));
+    .filter((remote) => knownHosts.has(remote.canonical.split('/')[0]));
+  if (defaultHost.source !== 'default') {
+    const onDefaultHost = remotes.filter((remote) => remote.canonical.startsWith(`${defaultHost.host}/`));
+    if (defaultHost.source === 'env' || onDefaultHost.length > 0) remotes = onDefaultHost;
+  }
+  remotes.sort((left, right) => remoteSortScore(right.name) - remoteSortScore(left.name));
   const selected = remotes.find((remote) => remote.resolved);
   if (selected) {
     if (selected.resolved === 'base') {
@@ -272,14 +332,19 @@ async function main(argv) {
     if (hasDate(out, options.date)) throw new Error(`date already present in ${out}: ${options.date}`);
     const row = buildRow(options.date, repository.repo);
     mkdirSync(dirname(out), { recursive: true });
-    const locked = withStateFileLockSync(out, () => {
-      if (hasDate(out, options.date)) return 'duplicate';
+    let outcome = 'unavailable';
+    withStateFileLockSync(out, () => {
+      if (hasDate(out, options.date)) {
+        outcome = 'duplicate';
+        return outcome;
+      }
       appendRow(out, row);
-      return 'appended';
+      outcome = 'appended';
+      return outcome;
     });
-    if (!locked.acquired) throw new Error(`could not lock ${out}`);
-    if (locked.value === 'duplicate') throw new Error(`date already present in ${out}: ${options.date}`);
-    return 0;
+    if (outcome === 'duplicate') throw new Error(`date already present in ${out}: ${options.date}`);
+    if (outcome === 'appended') return 0;
+    throw new Error(`could not lock ${out}`);
   } catch (error) {
     process.stderr.write(`collect-metrics: ${error instanceof Error ? error.message : String(error)}\n`);
     return 2;
