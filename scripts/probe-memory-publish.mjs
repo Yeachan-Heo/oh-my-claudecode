@@ -10,6 +10,9 @@
 import { execFile } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const results = [];
 
@@ -42,7 +45,7 @@ function probeGbrain() {
   if (!process.env.OMC_MEMORY_PUBLISH_GBRAIN) return Promise.resolve(report('gbrain', true, 'switched off'));
   const bin = process.env.OMC_GBRAIN_BIN ?? 'gbrain';
   return new Promise(resolve => {
-    execFile(bin, ['list', '--json', '--limit', '1'], { timeout: 30_000 }, (error, stdout) => {
+    execFile(bin, ['list', '--json', '--limit', '1'], { timeout: 30_000, windowsHide: true }, (error, stdout) => {
       if (error) {
         report('gbrain', false, `${bin} list failed: ${error.code ?? error.message}`);
       } else {

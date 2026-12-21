@@ -9,6 +9,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { isProcessAlive } from '../../platform/index.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { resolveDaemonModulePath } from '../../utils/daemon-module-path.js';
+import { childEnv } from '../../utils/windows-search.js';
 
 const here = fileURLToPath(import.meta.url);
 
@@ -67,7 +68,8 @@ export function startPublishDrain(project: string, env: NodeJS.ProcessEnv = proc
       detached: true,
       stdio: 'ignore',
       cwd: project,
-      env: drainEnv(env),
+      env: childEnv(drainEnv(env)),
+      windowsHide: true,
     });
     child.on('error', error => {
       console.error(`[memory-publish] could not start the drain: ${error.message}`);
