@@ -148,6 +148,13 @@ function isWritable(item: MigrationItem, options: ApplyOptions): boolean {
     || (item.action === 'conflict' && options.overwrite);
 }
 
+/** A server named `__proto__` is never written: the registry readers drop that name, so rollback could not undo it. */
+const PROTO_NAME_REASON = 'the name __proto__ is not written: the registry readers do not carry it, so rollback could not undo it';
+
+function isProtoName(item: MigrationItem): boolean {
+  return item.kind === 'mcp' && item.name === '__proto__';
+}
+
 function toApplied(item: MigrationItem, reason?: string): AppliedItem {
   return {
     kind: item.kind,
@@ -162,6 +169,16 @@ function beforeEntryOf(entriesBefore: EntryBefore[], scope: MigrationScope, name
   return entriesBefore.find(entry => entry.scope === scope && entry.name === name)?.entry ?? null;
 }
 
+/** The entry under this name, own keys only: a server named `constructor` must not read Object.prototype. */
+function ownEntry(registry: UnifiedMcpRegistry | null, name: string): UnifiedMcpRegistryEntry | null {
+  return registry && Object.hasOwn(registry, name) ? registry[name] : null;
+}
+
+/** Stores an entry as an own key, never through an inherited property. */
+function setOwnEntry(registry: Record<string, unknown>, name: string, entry: unknown): void {
+  Object.defineProperty(registry, name, { value: entry, enumerable: true, writable: true, configurable: true });
+}
+
 /**
  * Writes the plan's items. The order is fixed: read the before state, persist
  * entries and copies before the first target write, write the targets, then
@@ -173,7 +190,7 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
   const stateDir = stateDirFor(id);
   const manifestPath = plan.scope === 'user' ? join(stateDir, MANIFEST_FILE) : manifestPathFor(id, plan.projectRoot);
 
-  const toWrite = plan.items.filter(item => isWritable(item, options));
+  const toWrite = plan.items.filter(item => isWritable(item, options) && !isProtoName(item));
   const projectItems = toWrite.filter(item => item.kind === 'mcp' && item.scope === 'project');
   const userItems = toWrite.filter(item => item.kind === 'mcp' && item.scope === 'user');
   const fileItems = toWrite.filter(item => item.kind !== 'mcp');
@@ -193,14 +210,14 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
     const doc = before ? readJsonObjectStrict(path) : {};
     const beforeEntries = extractClaudeMcpRegistry(doc);
     for (const item of projectItems) {
-      entriesBefore.push({ scope: 'project', name: item.name ?? '', entry: beforeEntries[item.name ?? ''] ?? null });
+      entriesBefore.push({ scope: 'project', name: item.name ?? '', entry: ownEntry(beforeEntries, item.name ?? '') });
     }
     projectTarget = { path, before, mode: modeOf(path), doc, beforeEntries };
   }
 
   const userBefore = userItems.length > 0 ? readUnifiedMcpRegistryStrict() : null;
   for (const item of userItems) {
-    entriesBefore.push({ scope: 'user', name: item.name ?? '', entry: userBefore?.[item.name ?? ''] ?? null });
+    entriesBefore.push({ scope: 'user', name: item.name ?? '', entry: ownEntry(userBefore, item.name ?? '') });
   }
 
   const fileBefore = new Map<string, Buffer | null>();
@@ -249,9 +266,9 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
         ...(isRecord(projectTarget.doc.mcpServers) ? projectTarget.doc.mcpServers : {}),
       };
       for (const item of projectItems) {
-        nextServers[item.name ?? ''] = item.entry;
         const name = item.name ?? '';
-        const before = projectTarget.beforeEntries[name];
+        setOwnEntry(nextServers, name, item.entry);
+        const before = ownEntry(projectTarget.beforeEntries, name);
         servers.push({ name, scope: 'project', sha256Before: before ? sha256Entry(before) : null, sha256After: sha256Entry(item.entry as UnifiedMcpRegistryEntry) });
       }
       atomicWriteJsonSync(projectTarget.path, { ...projectTarget.doc, mcpServers: nextServers });
@@ -273,8 +290,8 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
       const next: UnifiedMcpRegistry = { ...userBefore };
       for (const item of userItems) {
         const name = item.name ?? '';
-        next[name] = item.entry as UnifiedMcpRegistryEntry;
-        const before = userBefore[name];
+        setOwnEntry(next, name, item.entry);
+        const before = ownEntry(userBefore, name);
         servers.push({ name, scope: 'user', sha256Before: before ? sha256Entry(before) : null, sha256After: sha256Entry(item.entry as UnifiedMcpRegistryEntry) });
       }
       writeUnifiedMcpRegistry(next);
@@ -324,7 +341,7 @@ export function applyMigrationPlan(plan: MigrationPlan, options: ApplyOptions): 
 
   const skipped = plan.items
     .filter(item => !toWrite.includes(item))
-    .map(item => toApplied(item, item.reason));
+    .map(item => toApplied(item, isProtoName(item) ? PROTO_NAME_REASON : item.reason));
 
   return { id, manifestPath, written, skipped, sideEffects: plan.sideEffects };
 }
@@ -370,13 +387,13 @@ function rollbackProjectServers(
   const undone: ServerRecord[] = [];
 
   for (const record of records) {
-    const now = current[record.name];
+    const now = ownEntry(current, record.name);
     const hash = now ? sha256Entry(now) : null;
     if (hash === record.sha256After) {
       undone.push(record);
       const before = beforeEntryOf(entriesBefore, 'project', record.name);
       if (before) {
-        nextServers[record.name] = before;
+        setOwnEntry(nextServers, record.name, before);
         result.reverted.push(record.name);
       } else {
         delete nextServers[record.name];
@@ -416,13 +433,13 @@ function rollbackUserServers(
   const undone: ServerRecord[] = [];
 
   for (const record of records) {
-    const now = registry[record.name];
+    const now = ownEntry(registry, record.name);
     const hash = now ? sha256Entry(now) : null;
     if (hash === record.sha256After) {
       undone.push(record);
       const before = beforeEntryOf(entriesBefore, 'user', record.name);
       if (before) {
-        next[record.name] = before;
+        setOwnEntry(next, record.name, before);
         result.reverted.push(record.name);
       } else {
         delete next[record.name];
@@ -493,12 +510,12 @@ export function rollbackMigration(id: string, projectRoot: string): RollbackResu
 
     for (const file of manifest.files) {
       if (file.kind === 'mcp-config') {
-        // Unchanged: the whole file is restored, and so are its servers. Changed: its servers are checked one by one.
+        // Unchanged: the whole file is restored, and so are its servers. Changed: its servers are checked one by one below.
         if (mcpFileUnchanged) {
           restoreFile(file, stateDir, result);
           for (const server of manifest.servers.filter(item => item.scope === 'project')) settledServers.add(serverKey(server));
+          settledFiles.add(file.path);
         }
-        settledFiles.add(file.path);
         continue;
       }
       const now = readBytesOrNull(file.path);
@@ -516,6 +533,10 @@ export function rollbackMigration(id: string, projectRoot: string): RollbackResu
     const projectRecords = manifest.servers.filter(server => server.scope === 'project');
     if (!mcpFileUnchanged && projectRecords.length > 0) {
       rollbackProjectServers(projectRoot, projectRecords, entriesBefore, result, settledServers);
+    }
+    // A changed .mcp.json leaves the manifest only after its servers are rolled back, so a failure there keeps its record for a retry.
+    if (mcpFile && !mcpFileUnchanged) {
+      settledFiles.add(mcpFile.path);
     }
 
     const userRecords = manifest.servers.filter(server => server.scope === 'user');

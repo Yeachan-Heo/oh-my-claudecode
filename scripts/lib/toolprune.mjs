@@ -9,7 +9,7 @@
  * Every function here reads and writes files only; the hook and the CLI decide when to call them.
  */
 
-import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, existsSync, unlinkSync } from 'fs';
+import { mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, existsSync, unlinkSync } from 'fs';
 import { execFileSync } from 'child_process';
 import { homedir } from 'os';
 import { dirname, join, resolve } from 'path';
@@ -87,9 +87,9 @@ function workspaceRootOf(start) {
 /**
  * The project a directory belongs to: its workspace root, else its git top level, else the directory itself. The state
  * file, the settings file and the session statistics all use this one root, so a session run from a subdirectory of a
- * repository reads and writes the repository's entries, and SessionStart and the PostToolUse verifier agree on the key.
+ * repository reads and writes the repository's entries.
  */
-export function toolPruneProjectOf(directory) {
+function projectRootOf(directory) {
   // A missing or non-text directory falls back to the process directory, as the hooks do for their own input.
   const start = realpathOr(resolve(typeof directory === 'string' && directory !== '' ? directory : process.cwd()));
   const workspace = workspaceRootOf(start);
@@ -121,6 +121,27 @@ function positiveInteger(raw, fallback) {
 export function toolPruneMode(env = process.env) {
   const value = env.OMC_TOOLPRUNE;
   return value === 'propose' || value === 'apply' ? value : 'off';
+}
+
+/**
+ * The project key that a session's statistics and deny rules belong to: the project root (see projectRootOf) of
+ * CLAUDE_PROJECT_DIR when Claude Code sets it (hooks), else of the working directory of the Claude Code process (CLAUDE_PID,
+ * see claudeProcessDir), else of `directory`. The Bash tool gets CLAUDE_PID but not CLAUDE_PROJECT_DIR, and a `cd` moves the
+ * directory of a call but not the one of that process.
+ */
+export function toolPruneProjectKey(directory, env = process.env) {
+  return projectRootOf(env.CLAUDE_PROJECT_DIR || claudeProcessDir(env) || directory);
+}
+
+// The working directory of the Claude Code process named by CLAUDE_PID (Linux procfs only); null when it is not known.
+function claudeProcessDir(env) {
+  if (process.platform !== 'linux' || !/^[1-9]\d*$/.test(String(env.CLAUDE_PID || ''))) return null;
+  try {
+    const target = readlinkSync(`/proc/${env.CLAUDE_PID}/cwd`);
+    return target.endsWith(' (deleted)') ? null : target;
+  } catch {
+    return null; // no such process, no access: the next link of the chain
+  }
 }
 
 /** Sessions to look back over, calls a session needs to count, and the quiet window before SessionStart writes. */
@@ -290,7 +311,7 @@ export function restoreTools(projectDir) {
  */
 export function applyToolPruneAtSessionStart(directory, { env = process.env, statsFile, nowSec } = {}) {
   if (toolPruneMode(env) !== 'apply') return null;
-  const project = toolPruneProjectOf(directory);
+  const project = toolPruneProjectKey(directory, env);
   const thresholds = toolPruneThresholds(env);
   const stats = readStats(statsFile);
   if (!quietCheck(stats, project, { quietMinutes: thresholds.quietMinutes, nowSec }).ok) return null;

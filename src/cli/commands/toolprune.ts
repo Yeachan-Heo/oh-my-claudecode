@@ -5,7 +5,7 @@ import {
   readStats,
   restoreTools,
   toolPruneMode,
-  toolPruneProjectOf,
+  toolPruneProjectKey,
   toolPruneThresholds,
 } from '../../../scripts/lib/toolprune.mjs';
 
@@ -31,7 +31,7 @@ export interface ToolPruneCommandOptions {
 export function toolpruneCommand(args: string[], options: ToolPruneCommandOptions = {}): number {
   const env = options.env ?? process.env;
   // The same project root SessionStart and the statistics use, so `omc toolprune` from a subdirectory acts on the repository.
-  const project = toolPruneProjectOf(options.cwd ?? process.cwd());
+  const project = toolPruneProjectKey(options.cwd ?? process.cwd(), env);
   const mode = toolPruneMode(env);
   const thresholds = toolPruneThresholds(env);
   const stats = readStats(options.statsFile);

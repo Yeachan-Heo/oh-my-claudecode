@@ -130,7 +130,7 @@ export function planMcpItems(options: MigrationPlanOptions): MigrationItem[] {
       };
     }
 
-    const existing = target.entries[name];
+    const existing = Object.hasOwn(target.entries, name) ? target.entries[name] : undefined;
     if (!existing) {
       return { ...base, action: 'add', entry };
     }
