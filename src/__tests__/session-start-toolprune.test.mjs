@@ -13,11 +13,11 @@ import process from 'node:process';
 import { TOOLPRUNE_CANDIDATES } from '../../scripts/lib/toolprune.mjs';
 
 const SCRIPT_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'session-start.mjs');
-const SESSION_SEARCH = 'mcp__plugin_oh-my-claudecode_t__session_search';
-// Every candidate is used by the sessions except NotebookEdit and session_search, so those two are the proposal.
+const LSP_RENAME = 'mcp__plugin_oh-my-claudecode_t__lsp_rename';
+// Every candidate is used by the sessions except NotebookEdit and lsp_rename, so those two are the proposal.
 const USAGE = Object.fromEntries([
   ['Read', 20],
-  ...TOOLPRUNE_CANDIDATES.filter((tool) => tool !== 'NotebookEdit' && tool !== SESSION_SEARCH).map((tool) => [tool, 1]),
+  ...TOOLPRUNE_CANDIDATES.filter((tool) => tool !== 'NotebookEdit' && tool !== LSP_RENAME).map((tool) => [tool, 1]),
 ]);
 
 // A sandbox with a git project and a statistics file. `sessionCount` sessions of the project and `otherCount` sessions of another
@@ -99,15 +99,15 @@ describe('session-start tool pruning (OMC_TOOLPRUNE)', () => {
       const { context, settings } = runSessionStart(fixture, { OMC_TOOLPRUNE: 'apply' });
       expect(context).toContain('Tool pruning removed 2 unused tool(s)');
       expect(context).toContain('omc toolprune restore');
-      expect(settings.permissions.deny).toEqual(['NotebookEdit', SESSION_SEARCH]);
+      expect(settings.permissions.deny).toEqual(['NotebookEdit', LSP_RENAME]);
     });
   }, 120000);
 
   it('keeps the deny rule the user wrote, and records only the two tools this module added', () => {
     withFixture(makeFixture({ settings: { permissions: { deny: ['Bash(rm:*)'] } } }), (fixture) => {
       const { settings, state } = runSessionStart(fixture, { OMC_TOOLPRUNE: 'apply' });
-      expect(settings.permissions.deny).toEqual(['Bash(rm:*)', 'NotebookEdit', SESSION_SEARCH]);
-      expect(state.tools).toEqual(['NotebookEdit', SESSION_SEARCH]);
+      expect(settings.permissions.deny).toEqual(['Bash(rm:*)', 'NotebookEdit', LSP_RENAME]);
+      expect(state.tools).toEqual(['NotebookEdit', LSP_RENAME]);
     });
   }, 120000);
 
