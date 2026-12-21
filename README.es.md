@@ -30,9 +30,10 @@
 
 ## Mantenedores principales
 
-| Rol               | Nombre      | GitHub                                          |
-| ----------------- | ----------- | ----------------------------------------------- |
-| Creador y líder   | Yeachan Heo | [@Yeachan-Heo](https://github.com/Yeachan-Heo)  |
+| Rol                    | Nombre      | GitHub                                                   |
+| ---------------------- | ----------- | -------------------------------------------------------- |
+| Creador y líder        | Yeachan Heo | [@Yeachan-Heo](https://github.com/Yeachan-Heo)           |
+| Mantenedor principal   | Malric      | [@maciejdrazkowski](https://github.com/maciejdrazkowski) |
 
 ## Embajadores
 
