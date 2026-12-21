@@ -2142,6 +2142,26 @@ describe('keyword-detector script: review findings on dev (pasted blocks, typogr
     expect(context).toContain('[MAGIC KEYWORD: CANCEL]');
   });
 
+  // The echo that cancel writes for a typed stop: the stop is the first line of the request payload, with no blank line before it.
+  const cancelEcho = `[MAGIC KEYWORD: CANCEL]
+
+Skill routing detected: cancel
+Preferred invocation: /oh-my-claudecode:cancel
+
+User request (compact echo; original prompt remains authoritative):
+cancelomc
+
+IMPORTANT: Start the cancel workflow immediately. If the slash invocation is unavailable, read the SKILL.md at the fallback path instead of relying on this compact guide.`;
+
+  it.each([
+    ['script', SCRIPT_PATH],
+    ['template', TEMPLATE_PATH],
+  ])('does not arm cancel from a pasted cancel echo whose first payload line is the stop (%s)', (_label, detectorPath) => {
+    const { context } = detectInFreshCwd(cancelEcho, 'session-review-pasted-cancel-echo', detectorPath);
+
+    expect(context).not.toContain('[MAGIC KEYWORD: CANCEL]');
+  });
+
   it.each([
     'stopomc it keeps looping, why is it still running?',
     "cancelomc now, can't you see it loops?",
@@ -2277,6 +2297,24 @@ describe('keyword-detector script: review findings on dev (pasted blocks, typogr
       const { context } = detectInFreshCwd('stopomc it keeps looping, why is it still running?', 'session-review-cancel-gate-off', SCRIPT_PATH, env);
 
       expect(context).not.toContain('[MAGIC KEYWORD: CANCEL]');
+    });
+
+    it('starts ralph for the imperative "ralph fix src/auth.ts, ok?" as on dev', () => {
+      const { context } = detectInFreshCwd('ralph fix src/auth.ts, ok?', 'session-review-gate-off-imperative', SCRIPT_PATH, env);
+
+      expect(context).toContain('[MAGIC KEYWORD: RALPH]');
+    });
+
+    it('starts ralph for the comma before the question mark in "should I use ralph to fix src/auth.ts, ok?" as on dev', () => {
+      const { context } = detectInFreshCwd('should I use ralph to fix src/auth.ts, ok?', 'session-review-gate-off-comma', SCRIPT_PATH, env);
+
+      expect(context).toContain('[MAGIC KEYWORD: RALPH]');
+    });
+
+    it('arms the mid-sentence stop in "the parser is stuck, so cancelomc it now" as on dev', () => {
+      const { context } = detectInFreshCwd('the parser is stuck, so cancelomc it now', 'session-review-cancel-gate-off-mid', SCRIPT_PATH, env);
+
+      expect(context).toContain('[MAGIC KEYWORD: CANCEL]');
     });
   });
 });

@@ -691,6 +691,24 @@ describe('workflow-drift-guard Stop hook', () => {
     }
   });
 
+  it('blocks a completion claim that shares an auxiliary question clause with a question', () => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    for (const message of ['Should be fixed now, can you retry?', 'Have implemented all of it, want me to push?']) {
+      expect(runGuard({ hook_event_name: 'Stop', last_assistant_message: message, cwd }).decision).toBe('block');
+    }
+  });
+
+  it('passes an auxiliary question that makes no completion claim', () => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    for (const question of ['Should I push the branch?', 'Have you checked the other branch?']) {
+      expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: question, cwd }));
+    }
+  });
+
   it('treats a question closed by brackets, quotes or !? marks as a question', () => {
     const cwd = makeRepo();
     writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
