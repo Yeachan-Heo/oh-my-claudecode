@@ -151,10 +151,9 @@ export async function runHerdr(
   }).catch(
     (error: NodeJS.ErrnoException & { stdout?: string; stderr?: string }) => {
       const stderr = String(error.stderr ?? "");
-      const errorText =
-        stderr.trim() ||
-        stdoutErrorEnvelope(String(error.stdout ?? "")) ||
-        stderr;
+      const errorText = stderr.trim()
+        ? stderr
+        : stdoutErrorEnvelope(String(error.stdout ?? "")) || stderr;
       const detail = extractErrorDetail(errorText);
       const code =
         error.code === "ENOENT"
