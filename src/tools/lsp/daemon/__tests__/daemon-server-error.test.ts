@@ -44,7 +44,7 @@ describe('LSP daemon post-listen server errors', () => {
       expect(errorLog).toHaveBeenCalledWith('LSP daemon server error: post-listen failure');
 
       const connection = await connect(paths);
-      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false } })).resolves.toEqual({
         content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
       });
 

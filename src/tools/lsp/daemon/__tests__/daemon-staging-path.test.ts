@@ -165,7 +165,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
     await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
     const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
 
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false } })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
     expect(fs.existsSync(path.join(paths.dir, 'a'))).toBe(true);
@@ -182,7 +182,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
     await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
     const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
 
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false } })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
     expect(fs.readFileSync(path.join(paths.dir, '.0'), 'utf8')).toBe('keep-zero');
@@ -199,7 +199,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
 
     await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
     const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false } })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
 
@@ -231,7 +231,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
     cryptoControl.bytes = [0x11];
     await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
     const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false } })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
     expect(fs.lstatSync(stagingPath).isSymbolicLink()).toBe(true);
@@ -262,7 +262,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
     fs.rmSync(socketPath);
     await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
     const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false } })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
@@ -289,7 +289,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
     cryptoControl.bytes = [0];
     await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
     const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false } })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
@@ -321,7 +321,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
     expect(fs.existsSync(endpointA)).toBe(true);
     expect(fs.existsSync(endpointB)).toBe(true);
     const connection = await connect({ dir: paths.dir, socketPath: endpointB, pidPath: pidA });
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false } })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
@@ -349,7 +349,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
     cryptoControl.bytes = [0];
     await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
     const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false } })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
@@ -374,7 +374,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
 
       await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
       const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
-      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false } })).resolves.toEqual({
         content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
       });
       for (const other of others) {
@@ -409,7 +409,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
 
     await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
     const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false } })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
@@ -433,7 +433,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
     cryptoControl.bytes = [0x11];
     const first = await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
     const firstConnection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
-    await expect(firstConnection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(firstConnection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false } })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
     expect(fs.lstatSync(stalePath).ino).toBe(identity.ino);
@@ -455,7 +455,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
     cryptoControl.bytes = [0x11];
     await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
     const secondConnection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
-    await expect(secondConnection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(secondConnection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false } })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
     expect(fs.readFileSync(stalePath, 'utf8')).toBe('non-socket replacement');
@@ -477,7 +477,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
       cryptoControl.bytes = [0x11];
       await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
       const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
-      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false } })).resolves.toEqual({
         content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
       });
       expect(fs.existsSync(livePath)).toBe(true);
@@ -501,7 +501,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
         socketPath: path.join(paths.dir, 'jj'),
         pidPath: paths.pidPath,
       });
-      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false } })).resolves.toEqual({
         content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
       });
       expect(fs.readdirSync(envTmp)).toEqual([]);
@@ -537,7 +537,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
     cryptoControl.bytes = [1];
     await serve({ dir: paths.dir, socketPath: endpointA, pidPath: pidA }, [hoverTool()], undefined);
     const connection = await connect({ dir: paths.dir, socketPath: endpointA, pidPath: pidA });
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false } })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
@@ -607,7 +607,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
       expect(fs.existsSync(socketPath)).toBe(true);
       expect(fs.existsSync(pidA)).toBe(false);
       const connection = await connect({ dir: paths.dir, socketPath, pidPath: pidB });
-      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false } })).resolves.toEqual({
         content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
       });
     } finally {
@@ -653,7 +653,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
     cryptoControl.bytes = [0];
     await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
     const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false } })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
@@ -688,7 +688,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
     cryptoControl.bytes = [0];
     await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
     const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false } })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
@@ -718,7 +718,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
     expect(entries).toContain(path.basename(socketPath));
     expect(entries.filter((name) => name.startsWith('.'))).toHaveLength(1);
     const connection = await connect({ dir: paths.dir, socketPath, pidPath: pidA });
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false } })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
   });
@@ -746,7 +746,7 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
     cryptoControl.bytes = [0];
     await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
     const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
-    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { context: { cwd: '/work', groupedOutput: false } })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
     for (const candidate of candidates.slice(1)) {
