@@ -84,6 +84,27 @@ describe("createCheckpoint", () => {
     expect(listCheckpoints(dir)).toEqual([]);
   });
 
+  it("captures a materialized file a sparse checkout still marks skip-worktree", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "sub"), { recursive: true });
+    mkdirSync(join(dir, "other"), { recursive: true });
+    writeFileSync(join(dir, "sub", "included.txt"), "in\n");
+    writeFileSync(join(dir, "other", "tracked.txt"), "out\n");
+    git(dir, ["add", "."]);
+    git(dir, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "add dirs"]);
+    git(dir, ["sparse-checkout", "init", "--cone"]);
+    git(dir, ["sparse-checkout", "set", "sub"]);
+    // Materialized again and edited, but the index still marks it skip-worktree.
+    mkdirSync(join(dir, "other"), { recursive: true });
+    writeFileSync(join(dir, "other", "tracked.txt"), "edited\n");
+    git(dir, ["update-index", "--skip-worktree", "other/tracked.txt"]);
+
+    const id = createCheckpoint(dir, "materialized");
+
+    const tree = git(dir, ["rev-parse", `${id}^{tree}`]);
+    expect(git(dir, ["show", `${tree}:other/tracked.txt`])).toBe("edited");
+  });
+
   it("rejects a ref prefix outside refs/", () => {
     const dir = makeRepo();
     expect(() => createCheckpoint(dir, "x", { refPrefix: "heads/main/" })).toThrow(CheckpointError);

@@ -510,4 +510,24 @@ describe('local_worktree sandbox provider', () => {
       }
     });
   });
+
+  it('forks the files a sparse checkout keeps out of the parent', () => {
+    mkdirSync(join(repo, 'sub'), { recursive: true });
+    mkdirSync(join(repo, 'other'), { recursive: true });
+    writeFileSync(join(repo, 'sub', 'included.txt'), 'in\n');
+    writeFileSync(join(repo, 'other', 'tracked.txt'), 'out\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-q', '-m', 'add dirs']);
+    git(repo, ['sparse-checkout', 'init', '--cone']);
+    git(repo, ['sparse-checkout', 'set', 'sub']);
+    // Materialized again and edited, so the snapshot captures this content.
+    mkdirSync(join(repo, 'other'), { recursive: true });
+    writeFileSync(join(repo, 'other', 'tracked.txt'), 'edited\n');
+
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+
+    expect(readFileSync(join(branch.location, 'other', 'tracked.txt'), 'utf8')).toBe('edited\n');
+  });
 });

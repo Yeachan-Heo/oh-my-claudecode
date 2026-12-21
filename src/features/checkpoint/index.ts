@@ -18,9 +18,10 @@
  */
 
 import { execFileSync } from "child_process";
-import { mkdtempSync, rmSync } from "fs";
+import { mkdtempSync, rmSync, existsSync } from "fs";
 import { tmpdir } from "os";
-import { join } from "path";
+import { join, sep } from "path";
+import { z } from "zod";
 
 const GIT_TIMEOUT_MS = 60_000;
 /** `git ls-files --stage` prints a line per tracked file, past Node's 1 MiB default at about 10,000 files. */
@@ -93,7 +94,12 @@ function restoreSkippedEntries(toplevel: string, tmpIndexEnv: NodeJS.ProcessEnv)
   if (skipped.size === 0) return;
   const entries = nulRecords(gitBytes(["ls-files", "--stage", "-z"], { cwd: toplevel })).filter((record) => {
     const tab = record.indexOf(0x09);
-    return tab >= 0 && skipped.has(record.subarray(tab + 1).toString("hex"));
+    if (tab < 0) return false;
+    const path = record.subarray(tab + 1);
+    if (!skipped.has(path.toString("hex"))) return false;
+    // A file that was materialized and edited was already staged from the worktree; only a file the sparse checkout
+    // really keeps out of the working tree is restored from the index.
+    return !existsSync(Buffer.concat([Buffer.from(`${toplevel}${sep}`), path]));
   });
   if (entries.length === 0) return;
   gitBytes(["update-index", "-z", "--index-info"], {
@@ -136,6 +142,13 @@ export interface CheckpointOptions {
   readonly refPrefix?: string;
 }
 
+/** The inputs of a checkpoint, validated at runtime as the exported API requires. */
+const checkpointRequestSchema = z.object({
+  label: z.string().refine((value) => value.trim().length > 0, "checkpoint label must not be empty"),
+  exclude: z.array(z.string()).optional(),
+  refPrefix: z.string().regex(/^refs\/[^\s]+$/, "checkpoint ref prefix must be a ref under refs/").optional(),
+});
+
 /**
  * Snapshot the whole working tree (including untracked non-ignored files)
  * as a shadow commit and store it under refs/omc/checkpoints/.
@@ -143,13 +156,12 @@ export interface CheckpointOptions {
  * Returns the 12-char checkpoint id (abbreviated commit sha).
  */
 export function createCheckpoint(cwd: string, label: string, options: CheckpointOptions = {}): string {
-  if (typeof label !== "string" || label.trim().length === 0) {
-    throw new CheckpointError("checkpoint label must not be empty");
+  const request = checkpointRequestSchema.safeParse({ label, exclude: options.exclude, refPrefix: options.refPrefix });
+  if (!request.success) {
+    throw new CheckpointError(request.error.issues[0]?.message ?? "invalid checkpoint request");
   }
-  const refPrefix = options.refPrefix ?? REF_PREFIX;
-  if (!/^refs\/[^\s]+$/.test(refPrefix)) {
-    throw new CheckpointError(`checkpoint ref prefix "${refPrefix}" is not a ref under refs/`);
-  }
+  const { exclude, refPrefix: requestedPrefix } = request.data;
+  const refPrefix = requestedPrefix ?? REF_PREFIX;
   const toplevel = repoToplevel(cwd);
   // Build a tree from the live worktree using a temporary index so the
   // user's real index and HEAD are never touched.
@@ -179,8 +191,8 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
     // Drop the excluded paths from the temporary index only. An exclude pathspec would refuse a path the ignore rules
     // match, and `git rm --cached` is limited to the sparse cone, so the entries are listed from the index and removed
     // by name.
-    if (options.exclude && options.exclude.length > 0) {
-      const excluded = gitBytes(["ls-files", "-z", "--", ...options.exclude], { cwd: toplevel, env: tmpIndexEnv });
+    if (exclude && exclude.length > 0) {
+      const excluded = gitBytes(["ls-files", "-z", "--", ...exclude], { cwd: toplevel, env: tmpIndexEnv });
       if (excluded.length > 0) {
         gitBytes(["update-index", "--force-remove", "-z", "--stdin"], { cwd: toplevel, env: tmpIndexEnv, input: excluded });
       }

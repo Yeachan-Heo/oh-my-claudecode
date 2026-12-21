@@ -287,7 +287,10 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         try {
           // The add is inside the try too: a `post-checkout` hook that fails leaves the worktree registered and
           // populated while `git worktree add` exits nonzero, and nothing else would ever remove that checkout.
-          git(root, ['worktree', 'add', '--detach', location, found.ref]);
+          // The branch must hold every file the snapshot captured, so the parent's sparse patterns are not applied to
+          // it: a file outside the parent's cone, materialized and edited, is in the snapshot tree but would be left
+          // out of a sparse checkout here.
+          git(root, ['-c', 'core.sparseCheckout=false', 'worktree', 'add', '--detach', location, found.ref]);
           materializeSubmodules(location);
           found.record.holders.push(branchHolder(branchIsolationId));
           registry.branches[branchIsolationId] = {
