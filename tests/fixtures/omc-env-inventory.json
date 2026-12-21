@@ -334,6 +334,18 @@
       "class": "public"
     },
     {
+      "name": "OMC_FLEET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_FLEET_AUTO_RELEASE_DAYS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_FLEET_MAX_ROUNDS",
+      "class": "public"
+    },
+    {
       "name": "OMC_FREE_MEMORY_THRESHOLD",
       "class": "public"
     },
