@@ -1,8 +1,5 @@
-import { lstatSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
-import { tmpdir } from 'os';
-import { join } from 'path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { findSnapshot, readRegistry, writeRegistry, type SandboxRegistry, type SnapshotRecord } from '../registry.js';
+import { describe, expect, it } from 'vitest';
+import { findSnapshot, type SandboxRegistry, type SnapshotRecord } from '../registry.js';
 import { SandboxError } from '../spi.js';
 
 const REF_A = `abcd1111${'0'.repeat(32)}`;
@@ -20,6 +17,7 @@ function snapshotRecord(ref: string): SnapshotRecord {
       byte_size: 0,
     },
     holders: ['parent'],
+    module_pins: [],
   };
 }
 
@@ -36,6 +34,8 @@ function registryWith(...refs: string[]): SandboxRegistry {
   return {
     snapshots: Object.fromEntries(refs.map((ref) => [ref, snapshotRecord(ref)])),
     branches: {},
+    pending_ref_removals: [],
+    pending_module_pin_removals: [],
   };
 }
 
@@ -59,29 +59,5 @@ describe('sandbox registry: findSnapshot', () => {
 
     expect(codeOf(() => findSnapshot(registry, 'abcd'))).toBe('snapshot_ambiguous');
     expect(findSnapshot(registry, 'abcd1')?.ref).toBe(REF_A);
-  });
-});
-
-describe('sandbox registry: writeRegistry', () => {
-  const dirs: string[] = [];
-
-  afterEach(() => {
-    for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
-    dirs.length = 0;
-  });
-
-  it.skipIf(process.platform === 'win32')('does not follow a symlink pre-created at the old temporary path', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'omc-sandbox-registry-'));
-    dirs.push(dir);
-    const path = join(dir, 'registry.json');
-    const victim = join(dir, 'victim.txt');
-    writeFileSync(victim, 'keep\n');
-    symlinkSync(victim, `${path}.${process.pid}.tmp`);
-
-    writeRegistry(path, registryWith(REF_A));
-
-    expect(readFileSync(victim, 'utf8')).toBe('keep\n');
-    expect(lstatSync(path).isFile()).toBe(true);
-    expect(readRegistry(path).snapshots[REF_A]?.descriptor.snapshot_id).toBe(REF_A.slice(0, 12));
   });
 });

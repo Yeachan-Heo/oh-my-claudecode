@@ -1,30 +1,17 @@
 /**
- * Sandbox feature barrel: provider-neutral snapshot and fork SPI, the local_worktree provider and the repository registry.
+ * Sandbox snapshots and forks: the provider SPI and the local_worktree provider.
+ *
+ * A snapshot is a provider's resting copy of a sandbox; a fork is a branch that runs on one. Consumers take a
+ * provider from `createLocalWorktreeProvider` and drive it through `SandboxProvider`.
  */
+
 export {
   FIDELITY_TIERS,
-  PARENT_HOLDER,
-  branchHolder,
-} from './constants.js';
-export {
   SandboxError,
   assertSnapshotRequest,
   isTierAchievable,
 } from './spi.js';
-export {
-  dropHolder,
-  findSnapshot,
-  listProvider,
-  readRegistry,
-  writeRegistry,
-} from './registry.js';
-export {
-  LOCAL_WORKTREE_HANDLE,
-  createLocalWorktreeProvider,
-  registryPathFor,
-} from './local-worktree.js';
 export type {
-  BranchRecord,
   FidelityTier,
   SandboxBranchHandle,
   SandboxErrorCode,
@@ -32,8 +19,8 @@ export type {
   SandboxListing,
   SandboxProvider,
   SandboxProviderId,
-  SandboxRegistry,
   SandboxSnapshotDescriptor,
-  SnapshotRecord,
   SnapshotRequest,
-} from './types.js';
+} from './spi.js';
+
+export { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider, registryKeyFor, registryPathFor } from './local-worktree.js';

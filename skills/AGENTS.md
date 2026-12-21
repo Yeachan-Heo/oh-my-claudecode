@@ -94,6 +94,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | File | Skill | Purpose |
 |-----------|-------|---------|
 | `project-session-manager/SKILL.md` | project-session-manager (+ `psm` alias) | Isolated dev environments |
+| `repo-health/SKILL.md` | repo-health | Manual report-only review of a repository metrics series: trend, competing hypotheses with gh evidence, maintainer workload, blocking actor |
 | `release/SKILL.md` | release | Generic release assistant — analyzes repo CI/rules, caches in `.omc/RELEASE_RULE.md`, guides the release |
 ## For AI Agents
 
@@ -204,7 +205,7 @@ None - pure markdown files.
 | Planning | omc-plan, ralplan, deep-interview | "plan this", "interview me", "ouroboros" |
 | Exploration | deepinit, external-context, research | "deepinit", "research" |
 | Utility | skillify, cancel, hud, omc-doctor, omc-setup | "stop", "cancel" |
-| Domain | psm, release | psm context |
+| Domain | psm, release, doc-sync | psm context |
 
 ## Auto-Activation
 
