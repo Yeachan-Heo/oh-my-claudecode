@@ -17,6 +17,8 @@ export type NotificationEvent =
   | "ask-user-question"
   | "agent-call"
   | "approval-request"
+  | "escalation"
+  | "compact-start"
   | "human-ask"
   | "cron-output";
 
@@ -188,6 +190,8 @@ export interface NotificationConfig {
     "ask-user-question"?: EventNotificationConfig;
     "agent-call"?: EventNotificationConfig;
     "approval-request"?: EventNotificationConfig;
+    escalation?: EventNotificationConfig;
+    "compact-start"?: EventNotificationConfig;
     "human-ask"?: EventNotificationConfig;
     "cron-output"?: EventNotificationConfig;
   };
@@ -229,6 +233,8 @@ export interface NotificationPayload {
   iteration?: number;
   /** Max iterations (for stop events) */
   maxIterations?: number;
+  /** Trigger of a compaction (compact-start), as the host reports it */
+  compactTrigger?: "manual" | "auto";
   /** Approval-gate correlation for approval-request events */
   approval?: {
     /** Absolute runs root holding the run directory */

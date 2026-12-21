@@ -132,7 +132,8 @@ export type Token = WordToken | OpToken | RedirToken | CommentToken;
 
 /**
  * A here-document. body is the text between the operator line and the closing line; parts is set only for
- * an unquoted body.
+ * an unquoted body. unread is set on a nested here-document a substitution opened and closed before reading
+ * its body: the body that follows was not read.
  */
 export interface Heredoc extends Span {
   delimiter: string;
@@ -142,6 +143,7 @@ export interface Heredoc extends Span {
   body: string;
   terminated: boolean;
   nested: boolean;
+  unread?: boolean;
   parts?: Part[];
 }
 
