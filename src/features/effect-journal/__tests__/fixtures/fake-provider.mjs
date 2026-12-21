@@ -11,7 +11,8 @@
 // (accept and query answer a receipt whose projection contains 1e400), gated_describe (describe answers once the
 // describe-gate file exists), describe_mixed_shape (describe lists the strict guarantee with a non-string element),
 // describe_string_readback (describe declares readback as the string 'false'), invalid_utf8 (accept and query write
-// invalid UTF-8 inside the receipt_id string), truncated_utf8 (accept and query write an unfinished UTF-8 byte at EOF).
+// invalid UTF-8 inside the receipt_id string), truncated_utf8 (accept and query write an unfinished UTF-8 byte at EOF),
+// split_utf8 (accept writes a valid receipt with a multibyte character split across stdout chunks).
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers';
@@ -64,6 +65,12 @@ function writeTruncatedUtf8Response(effectId) {
   );
 }
 
+function writeSplitUtf8Response(effectId) {
+  const bytes = Buffer.from(`{"decision":"accepted","receipt_id":"r-€-${effectId}","projection":{}}`);
+  const cut = bytes.indexOf(0xe2) + 1;
+  process.stdout.write(bytes.subarray(0, cut), () => setTimeout(() => process.stdout.write(bytes.subarray(cut)), 50));
+}
+
 // The decision a mode settles on: rejected and no_change modes answer that decision, every other mode answers accepted.
 function decisionFor(m) {
   if (m.endsWith('rejected')) return 'rejected';
@@ -107,6 +114,8 @@ if (request.op === 'describe') {
     writeInvalidUtf8Response();
   } else if (mode === 'truncated_utf8') {
     writeTruncatedUtf8Response(request.effect_id);
+  } else if (mode === 'split_utf8') {
+    writeSplitUtf8Response(request.effect_id);
   } else if (mode === 'hang') {
     // Never answers: the caller's timeout ends the call.
     setTimeout(() => undefined, 5_000);
@@ -135,6 +144,8 @@ if (request.op === 'describe') {
     writeInvalidUtf8Response();
   } else if (mode === 'truncated_utf8') {
     writeTruncatedUtf8Response(request.effect_id);
+  } else if (mode === 'split_utf8') {
+    writeSplitUtf8Response(request.effect_id);
   } else if (mode === 'slow_query') setTimeout(() => respond({ decision: 'unknown' }), 400);
   else if (existsSync(storedPath)) respond(stored());
   else respond({ decision: 'unknown' });

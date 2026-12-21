@@ -561,6 +561,20 @@ describe('effect_commit', () => {
     expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 1 });
   });
 
+  it('accepts a provider receipt with a multibyte character split across chunks', async () => {
+    const c = freshCase();
+    setMode(c, 'split_utf8');
+    const input = { effect_kind: 'release', effect_id: 'e41', args: { tag: 'v1' } };
+
+    expect(await effectCommit(input, c.options())).toMatchObject({
+      ok: true,
+      decision: 'accepted',
+      receipt_id: 'r-€-e41',
+      replayed: false,
+    });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
+  });
+
   it('replays a terminal decision settled during an unconfirmed reread', async () => {
     const c = freshCase();
     const input = { effect_kind: 'release', effect_id: 'e18', args: { tag: 'v1' } };

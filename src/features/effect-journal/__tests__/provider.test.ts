@@ -171,6 +171,16 @@ describe('readProviderDecision', () => {
     });
   });
 
+  it('accepts a valid multibyte character split across stdout chunks', async () => {
+    const code = `const b = Buffer.from('{"decision":"accepted","receipt_id":"€","projection":{}}'); const i = b.indexOf(0xe2) + 1; process.stdout.write(b.subarray(0, i), () => setTimeout(() => process.stdout.write(b.subarray(i)), 50));`;
+    const command = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(code)}`;
+    const result = await callProvider(command, { op: 'accept' }, 5_000);
+    expect(result).toEqual({
+      ok: true,
+      value: { decision: 'accepted', receipt_id: '€', projection: {} },
+    });
+  });
+
   it.each([
     ['an unknown decision', { decision: 'unknown', receipt_id: 'r1', projection: {} }],
     ['a missing receipt', { decision: 'accepted', projection: {} }],
