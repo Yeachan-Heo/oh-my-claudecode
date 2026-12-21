@@ -186,8 +186,11 @@ describe('hook registry — selection and ordering', () => {
       'SessionStart',
       undefined,
     );
-    expect(sessionStartAll.map((e) => e.entrypoint)).toEqual([
-      'session-start.mjs',
+    expect(
+      sessionStartAll.map((e) => [e.entrypoint, e.timeoutMs, e.async]),
+    ).toEqual([
+      ['session-start.mjs', 5000, false],
+      ['session-archive.mjs', 30000, true],
     ]);
     const sessionStartInit = selectApplicableEntries(
       registry,
