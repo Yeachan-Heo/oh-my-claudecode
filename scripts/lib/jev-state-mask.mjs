@@ -1426,16 +1426,17 @@ function lexShell(text) {
           while (lineEnd < n && text[lineEnd] !== '\n' && text[lineEnd] !== '\r') lineEnd++;
           const rawLine = text.slice(k, lineEnd);
           const atNewline = lineEnd < n;
-          if (atNewline) marks.push(lineEnd, 0);
-          k = atNewline ? lineEnd + (text[lineEnd] === '\r' && text[lineEnd + 1] === '\n' ? 2 : 1) : n;
-          if (!quoted && atNewline) {
-            let backslashes = 0;
+          let backslashes = 0;
+          if (atNewline) {
             for (let p = rawLine.length - 1; p >= 0 && rawLine[p] === '\\'; p--) backslashes++;
-            if (backslashes % 2 === 1) {
-              line += rawLine.slice(0, -1);
-              if (k >= n) break;
-              continue;
-            }
+            // A heredoc line ending with an odd backslash continues onto the next line in the script it holds.
+            if (backslashes % 2 === 0) marks.push(lineEnd, 0);
+          }
+          k = atNewline ? lineEnd + (text[lineEnd] === '\r' && text[lineEnd + 1] === '\n' ? 2 : 1) : n;
+          if (!quoted && atNewline && backslashes % 2 === 1) {
+            line += rawLine.slice(0, -1);
+            if (k >= n) break;
+            continue;
           }
           line += rawLine;
           break;
@@ -2830,31 +2831,23 @@ function lexShell(text) {
   const scanContext = (start, end, flat, onWord, onBoundary, onQuote, onSub, serializedNewlines = false) => {
     let i = start;
     let atWordStart = true;
+    let inComment = false;
     while (i < end) {
       const c = text[i];
       if (c === ';' || c === '&' || c === '|' || c === '\n') {
         onBoundary?.(i);
         i++;
         atWordStart = true;
+        if (c === '\n') inComment = false;
         continue;
       }
       if (WHITE.test(c) || c === '\r' || c === ')') {
         i++;
         atWordStart = true;
+        if (c === '\r') inComment = false;
         continue;
       }
-      if (c === '#' && atWordStart) {
-        // A comment runs to its line ending; a trailing backslash does not continue it, and the line ending is still a boundary.
-        i++;
-        while (i < end && text[i] !== '\n' && text[i] !== '\r'
-          && !(serializedNewlines && text[i] === '\\' && (text[i + 1] === 'n' || text[i + 1] === 'r'))) i++;
-        if (serializedNewlines && i < end && text[i] === '\\') {
-          onBoundary?.(i);
-          i += 2;
-        }
-        atWordStart = true;
-        continue;
-      }
+      if (c === '#' && atWordStart && !inComment) inComment = true;
       if (flat) {
         if (c === '$' && i + 1 < end && text[i + 1] === '(') {
           if (close[i + 1] !== 0) {
@@ -3072,6 +3065,24 @@ function lexShell(text) {
           continue;
         }
         if (ch === '\\') {
+          if (inComment) {
+            // A comment runs to its line ending: a backslash before the ending is text and must not continue the line.
+            if (flat && serializedNewlines && (text[i + 1] === 'n' || text[i + 1] === 'r')) {
+              onBoundary?.(i);
+              i += 2;
+              inComment = false;
+              atWordStart = true;
+              break;
+            }
+            if (text[i + 1] === '\n' || text[i + 1] === '\r') {
+              i++;
+              break;
+            }
+            value += ch;
+            i++;
+            has = true;
+            continue;
+          }
           if (i + 1 < end) {
             if (flat && serializedNewlines && (text[i + 1] === 'n' || text[i + 1] === 'r')) {
               onBoundary?.(i);

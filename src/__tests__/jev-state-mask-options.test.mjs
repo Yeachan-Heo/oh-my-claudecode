@@ -1338,6 +1338,22 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('scans credentials in commented commands', () => {
+    for (const input of [
+      `# curl -U user:${SECRET}`,
+      `bash -c '# curl -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('preserves continued credential scopes in heredoc bodies', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      [`bash <<EOF`, `curl ${slash}`, `-U user:${SECRET} https://example.com`, 'EOF'].join(newline),
+      [`cat <<'EOF'`, `curl ${slash}`, `-U user:${SECRET} https://example.com`, 'EOF'].join(newline),
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
   it('restores command position after an arithmetic for header', () => {
     for (const input of [
       `command $(for ((i=0;i<1;i++)) do case x in x) :;; esac; done; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
