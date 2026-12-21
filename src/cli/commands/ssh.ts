@@ -14,6 +14,7 @@ import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { lockPathFor, withFileLock } from '../../lib/file-lock.js';
 import {
   loadSshHosts,
+  MAX_REGISTRY_BYTES,
   projectSshHostsPath,
   readSshHostFileEntries,
   userSshHostsPath,
@@ -60,6 +61,14 @@ async function withRegistryLock<T>(path: string, mutate: () => T): Promise<T> {
   return withFileLock(lockPathFor(path), mutate, { timeoutMs: REGISTRY_LOCK_TIMEOUT_MS });
 }
 
+/** Writes the entries only when the file the reader accepts will hold them. */
+function writeRegistryEntries(path: string, entries: unknown[]): void {
+  if (Buffer.byteLength(JSON.stringify(entries, null, 2), 'utf8') > MAX_REGISTRY_BYTES) {
+    throw new Error(`the ${path} registry would be larger than ${MAX_REGISTRY_BYTES} bytes`);
+  }
+  atomicWriteJsonSync(path, entries);
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -93,11 +102,16 @@ function runCapture(command: string, args: string[], input = ''): Promise<{ ok: 
   });
 }
 
+/** ssh-keyscan expects a bare IPv6 address, not the bracketed form used in ssh targets. */
+function scanHost(host: string): string {
+  return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+}
+
 /** The host key line that ssh-keyscan returns for the preferred key type. */
 async function fetchHostKey(entry: SshHostEntry): Promise<string> {
   const args = ['-T', '10', '-t', 'ed25519,ecdsa,rsa'];
   if (entry.port !== undefined) args.push('-p', String(entry.port));
-  args.push(entry.host);
+  args.push(scanHost(entry.host));
   const result = await runCapture('ssh-keyscan', args);
   if (!result.ok) throw new Error(`ssh-keyscan failed: ${result.stderr.trim() || 'no output'}`);
   const lines = result.stdout
@@ -215,10 +229,9 @@ export function sshCommand(options: SshCommandOptions = {}): Command {
         const path = registryPathFor(scope);
         const removed = await withRegistryLock(path, () => {
           const entries = readSshHostFileEntries(path);
-          const index = entries.findIndex((entry) => isEntryNamed(entry, name));
-          if (index === -1) return false;
-          entries.splice(index, 1);
-          atomicWriteJsonSync(path, entries);
+          const remaining = entries.filter((entry) => !isEntryNamed(entry, name));
+          if (remaining.length === entries.length) return false;
+          writeRegistryEntries(path, remaining);
           return true;
         });
         if (!removed) {
@@ -275,8 +288,7 @@ async function addHost(name: string, host: string, options: AddOptions, confirm:
   const added = await withRegistryLock(path, () => {
     const entries = readSshHostFileEntries(path);
     if (nameTaken(entries)) return false;
-    entries.push(check.entry);
-    atomicWriteJsonSync(path, entries);
+    writeRegistryEntries(path, [...entries, check.entry]);
     return true;
   });
   if (!added) return refuseTaken();

@@ -9,12 +9,13 @@
 
 import { closeSync, fstatSync, readFileSync, statSync } from 'fs';
 import { isAbsolute, join } from 'path';
+import { z } from 'zod';
 import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { getGlobalOmcConfigRoot } from '../utils/paths.js';
 import { resolveOmcPath, validateWorkingDirectory } from './worktree-paths.js';
 
-// A registry file is small; a larger one is refused before it is read.
-const MAX_REGISTRY_BYTES = 64 * 1024;
+// A registry file is small; a larger one is refused before it is read or written.
+export const MAX_REGISTRY_BYTES = 65_536;
 
 export type SshHostScope = 'user' | 'project';
 
@@ -36,13 +37,15 @@ export type SshEntryCheck = { ok: true; entry: SshHostEntry } | { ok: false; rea
 
 const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const ADDRESS_PATTERN = /^[A-Za-z0-9._:\[\]-]{1,253}$/;
+const NOT_OBJECT_REASON = 'the entry is not an object';
+const NAME_REASON = 'name must be 1 to 64 characters: letters, digits, "_" or "-"';
+const HOST_REASON = 'host must be 1 to 253 characters: letters, digits, ".", ":", "[", "]" or "-", and not start with "-"';
+const USER_REASON = 'user has the same form as host';
+const PORT_REASON = 'port must be an integer from 1 to 65535';
+const KEY_REASON = 'key must be an absolute path to an existing file';
 
-function isAddress(value: unknown): value is string {
-  return typeof value === 'string' && ADDRESS_PATTERN.test(value) && !value.startsWith('-');
-}
-
-function isKeyFile(value: unknown): value is string {
-  if (typeof value !== 'string' || !isAbsolute(value)) return false;
+function isKeyFile(value: string): boolean {
+  if (!isAbsolute(value)) return false;
   try {
     return statSync(value).isFile();
   } catch {
@@ -50,37 +53,37 @@ function isKeyFile(value: unknown): value is string {
   }
 }
 
+const address = (reason: string): z.ZodEffects<z.ZodString, string, string> =>
+  z.string({ required_error: reason, invalid_type_error: reason })
+    .regex(ADDRESS_PATTERN, reason)
+    .refine((value) => !value.startsWith('-'), reason);
+
+const sshHostEntrySchema = z.object(
+  {
+    name: z.string({ required_error: NAME_REASON, invalid_type_error: NAME_REASON }).regex(NAME_PATTERN, NAME_REASON),
+    host: address(HOST_REASON),
+    user: address(USER_REASON).optional(),
+    port: z
+      .number({ required_error: PORT_REASON, invalid_type_error: PORT_REASON })
+      .int(PORT_REASON)
+      .min(1, PORT_REASON)
+      .max(65_535, PORT_REASON)
+      .optional(),
+    key: z
+      .string({ required_error: KEY_REASON, invalid_type_error: KEY_REASON })
+      .refine(isKeyFile, KEY_REASON)
+      .optional(),
+  },
+  { invalid_type_error: NOT_OBJECT_REASON },
+);
+
 /** Checks one raw registry entry. A valid entry comes back with only the known fields. */
 export function validateSshHostEntry(value: unknown): SshEntryCheck {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return { ok: false, reason: 'the entry is not an object' };
+  const parsed = sshHostEntrySchema.safeParse(value);
+  if (!parsed.success) {
+    return { ok: false, reason: parsed.error.issues[0]?.message ?? NOT_OBJECT_REASON };
   }
-  const { name, host, user, port, key } = value as Record<string, unknown>;
-  if (typeof name !== 'string' || !NAME_PATTERN.test(name)) {
-    return { ok: false, reason: 'name must be 1 to 64 characters: letters, digits, "_" or "-"' };
-  }
-  if (!isAddress(host)) {
-    return {
-      ok: false,
-      reason: 'host must be 1 to 253 characters: letters, digits, ".", ":", "[", "]" or "-", and not start with "-"',
-    };
-  }
-  const entry: SshHostEntry = { name, host };
-  if (user !== undefined) {
-    if (!isAddress(user)) return { ok: false, reason: 'user has the same form as host' };
-    entry.user = user;
-  }
-  if (port !== undefined) {
-    if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
-      return { ok: false, reason: 'port must be an integer from 1 to 65535' };
-    }
-    entry.port = port;
-  }
-  if (key !== undefined) {
-    if (!isKeyFile(key)) return { ok: false, reason: 'key must be an absolute path to an existing file' };
-    entry.key = key;
-  }
-  return { ok: true, entry };
+  return { ok: true, entry: parsed.data };
 }
 
 /** The ssh arguments that name a host: connection options, then "--" and the target. The caller appends the command. */

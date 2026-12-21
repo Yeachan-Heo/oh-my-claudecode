@@ -170,6 +170,42 @@ describe('omc ssh add, list, remove', () => {
     expect(process.exitCode).toBeUndefined();
     expect(readRegistry(userRegistryPath())).toEqual([{ name: 'staging', host: 'staging.example.com' }]);
   });
+
+  it('removes every entry with the requested name when the registry has duplicates', async () => {
+    mkdirSync(join(root, 'omc-home'), { recursive: true });
+    writeFileSync(
+      userRegistryPath(),
+      JSON.stringify([
+        { name: 'prod', host: 'first.example.com' },
+        { name: 'prod', host: 'second.example.com' },
+      ]),
+    );
+    await run(['remove', 'prod']);
+    expect(process.exitCode).toBeUndefined();
+    expect(readRegistry(userRegistryPath())).toEqual([]);
+  });
+
+  it('refuses to write a registry that would grow past 64 KiB and leaves the file unchanged', async () => {
+    const entries: Array<{ name: string; host: string }> = [];
+    const sizeOf = (list: unknown[]): number => Buffer.byteLength(JSON.stringify(list, null, 2), 'utf8');
+    let index = 0;
+    while (sizeOf([...entries, { name: `host-${index}`, host: 'a'.repeat(150) }]) <= 64 * 1024) {
+      entries.push({ name: `host-${index}`, host: 'a'.repeat(150) });
+      index += 1;
+    }
+    while (sizeOf([...entries, { name: `host-${index}`, host: 'a' }]) <= 64 * 1024) {
+      entries.push({ name: `host-${index}`, host: 'a' });
+      index += 1;
+    }
+    const initial = JSON.stringify(entries, null, 2);
+    expect(sizeOf([...entries, { name: 'prod', host: 'example.com' }])).toBeGreaterThan(64 * 1024);
+    mkdirSync(join(root, 'omc-home'), { recursive: true });
+    writeFileSync(userRegistryPath(), initial);
+    await run(['add', 'prod', 'example.com']);
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('larger than 65536 bytes');
+    expect(readFileSync(userRegistryPath(), 'utf8')).toBe(initial);
+  });
 });
 
 describe.skipIf(!posix)('omc ssh add --trust-host', () => {
@@ -255,6 +291,31 @@ describe.skipIf(!posix)('omc ssh add --trust-host', () => {
       { name: 'staging', host: 'staging.example.com' },
       { name: 'prod', host: 'example.com' },
     ]);
+  });
+
+  it('refuses a name that another command registers while the confirmation is open', async () => {
+    await run(['add', 'prod', 'example.com', '--trust-host'], async () => {
+      mkdirSync(join(root, 'omc-home'), { recursive: true });
+      writeFileSync(userRegistryPath(), JSON.stringify([{ name: 'prod', host: 'other.example.com' }]));
+      return true;
+    });
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('"prod" is already registered');
+    expect(readRegistry(userRegistryPath())).toEqual([{ name: 'prod', host: 'other.example.com' }]);
+    expect(existsSync(knownHostsPath())).toBe(false);
+  });
+
+  it('strips brackets from an IPv6 literal when calling ssh-keyscan', async () => {
+    installFake(
+      'ssh-keyscan',
+      `printf "%s\\n" "$*" > "${join(root, 'scan-args')}"\nprintf '::1 ssh-ed25519 AAAAFAKE\\n'`,
+    );
+    await run(['add', 'loop', '[::1]', '--trust-host'], async () => true);
+    expect(process.exitCode).toBeUndefined();
+    const scanArgs = readFileSync(join(root, 'scan-args'), 'utf8');
+    expect(scanArgs.trim()).toBe('-T 10 -t ed25519,ecdsa,rsa ::1');
+    expect(scanArgs).not.toContain('[::1]');
+    expect(readRegistry(userRegistryPath())).toEqual([{ name: 'loop', host: '[::1]' }]);
   });
 
   it('refuses without a prompt when stdin is not a terminal and no confirm is given', async () => {

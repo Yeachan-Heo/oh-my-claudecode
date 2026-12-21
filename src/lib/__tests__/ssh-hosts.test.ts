@@ -76,6 +76,13 @@ describe('validateSshHostEntry', () => {
     const result = validateSshHostEntry(value);
     expect(result.ok).toBe(false);
   });
+
+  it('strips unknown fields from a valid entry', () => {
+    expect(validateSshHostEntry({ name: 'prod', host: 'example.com', extra: true })).toEqual({
+      ok: true,
+      entry: { name: 'prod', host: 'example.com' },
+    });
+  });
 });
 
 describe('loadSshHosts', () => {
