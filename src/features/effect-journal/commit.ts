@@ -11,6 +11,7 @@
 
 import { EFFECT_KIND_PATTERN, type EffectRule } from '../../../scripts/lib/effect-accept.mjs';
 import { callProvider, PROVIDER_TIMEOUT_MS, readProviderDecision, readProviderDescription } from './provider.js';
+import { EffectKeySchema, EffectScopeSchema } from './schemas.js';
 import {
   beginEffect,
   findEffectRecordsByKey,
@@ -66,13 +67,13 @@ interface Locator {
 }
 
 export async function effectCommit(input: EffectCommitInput, options: EffectCommitOptions): Promise<EffectCommitOutcome> {
-  const problem = inputProblem(input);
-  if (problem) return { ok: false, error: 'invalid_input', message: problem };
+  const checked = validateInput(input);
+  if (!checked.ok) return { ok: false, error: 'invalid_input', message: checked.problem };
   if (!options.providerCommand) {
     return { ok: false, error: 'provider_not_configured', message: 'OMC_EFFECT_PROVIDER_CMD is not set' };
   }
 
-  const binding = { effect_kind: input.effect_kind, args: input.args, session_id: options.sessionId ?? null };
+  const binding = { effect_kind: input.effect_kind, args: checked.args, session_id: options.sessionId ?? null };
   const locator: Locator = {
     stateDir: options.stateDir,
     scope: input.effect_kind,
@@ -190,22 +191,45 @@ async function qualifyProvider(locator: Locator, guarantee: string): Promise<Eff
   return { ok: false, error: 'provider_not_qualified', message: `the provider does not declare ${guarantee}; the effect was not sent` };
 }
 
-function inputProblem(input: EffectCommitInput): string | undefined {
-  if (typeof input.effect_kind !== 'string' || !EFFECT_KIND_PATTERN.test(input.effect_kind)) {
-    return 'effect_kind must be lowercase letters, digits, _ or -, starting with a letter';
+type ValidatedInput = { ok: true; args: Record<string, unknown> } | { ok: false; problem: string };
+
+/**
+ * Check the identifiers against the journal storage domain and normalize args through JSON, so the hash and the
+ * provider receive the same representation with no non-JSON objects of their own.
+ */
+function validateInput(input: EffectCommitInput): ValidatedInput {
+  if (
+    typeof input.effect_kind !== 'string' ||
+    !EFFECT_KIND_PATTERN.test(input.effect_kind) ||
+    !EffectScopeSchema.safeParse(input.effect_kind).success
+  ) {
+    return {
+      ok: false,
+      problem: 'effect_kind must be lowercase letters, digits, _ or -, starting with a letter, and not a reserved device name',
+    };
   }
-  if (typeof input.effect_id !== 'string' || input.effect_id === '' || input.effect_id.length > EFFECT_ID_MAX_CHARS) {
-    return `effect_id must be 1 to ${EFFECT_ID_MAX_CHARS} characters`;
+  if (
+    typeof input.effect_id !== 'string' ||
+    input.effect_id === '' ||
+    input.effect_id.length > EFFECT_ID_MAX_CHARS ||
+    !EffectKeySchema.safeParse(input.effect_id).success
+  ) {
+    return { ok: false, problem: `effect_id must be 1 to ${EFFECT_ID_MAX_CHARS} characters without lone surrogates` };
   }
-  if (input.args === null || typeof input.args !== 'object' || Array.isArray(input.args)) return 'args must be an object';
+  if (input.args === null || typeof input.args !== 'object' || Array.isArray(input.args)) {
+    return { ok: false, problem: 'args must be an object' };
+  }
   let text: string | undefined;
   try {
     text = JSON.stringify(input.args);
   } catch {
-    return 'args must be plain JSON';
+    return { ok: false, problem: 'args must be plain JSON' };
   }
-  if (Buffer.byteLength(text ?? '') > ARGS_MAX_BYTES) return `args must be at most ${ARGS_MAX_BYTES} bytes as JSON`;
-  return undefined;
+  if (text === undefined) return { ok: false, problem: 'args must be plain JSON' };
+  if (Buffer.byteLength(text) > ARGS_MAX_BYTES) {
+    return { ok: false, problem: `args must be at most ${ARGS_MAX_BYTES} bytes as JSON` };
+  }
+  return { ok: true, args: JSON.parse(text) as Record<string, unknown> };
 }
 
 /**
@@ -261,10 +285,11 @@ function unconfirmed(locator: Locator): EffectCommitOutcome {
       to: 'outcome_unknown',
     }).record;
   } catch (error) {
-    // The state graph refuses outcome_unknown -> outcome_unknown and intent -> outcome_unknown. Only the first is a state
-    // that is already right; anything else is a real error.
+    // The state graph refuses outcome_unknown -> outcome_unknown and intent -> outcome_unknown. The first is a state
+    // that is already right, or that another caller may have settled terminal after the refused move; anything else is
+    // a real error.
     const current = readEffectRecord(locator.stateDir, locator.scope, locator.key);
-    if (current?.state !== 'outcome_unknown') throw error;
+    if (!current || (current.state !== 'outcome_unknown' && !isTerminalState(current.state))) throw error;
     record = current;
   }
   if (isTerminalState(record.state)) return outcomeOf(record, true);

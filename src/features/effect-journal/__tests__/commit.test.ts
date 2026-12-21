@@ -12,16 +12,27 @@ import type { EffectRule } from '../../../../scripts/lib/effect-accept.mjs';
 import { canonicalJson, effectCommit, resolveEffectByOwner, type EffectCommitOptions } from '../commit.js';
 import { beginEffect, readEffectRecord, sha256Hex, transitionEffect } from '../journal.js';
 
-// Simulates another process winning the race after this caller wrote the intent record.
-const beginHook = vi.hoisted(() => ({ afterCreate: undefined as (() => void) | undefined }));
+// Simulates another process winning a race after this caller wrote the intent record or after a refused move.
+const journalHook = vi.hoisted(() => ({
+  afterCreate: undefined as (() => void) | undefined,
+  afterOutcomeUnknownRefusal: undefined as (() => void) | undefined,
+}));
 vi.mock('../journal.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../journal.js')>();
   return {
     ...actual,
     beginEffect: (input: Parameters<typeof actual.beginEffect>[0]) => {
       const result = actual.beginEffect(input);
-      if (result.status === 'created') beginHook.afterCreate?.();
+      if (result.status === 'created') journalHook.afterCreate?.();
       return result;
+    },
+    transitionEffect: (input: Parameters<typeof actual.transitionEffect>[0]) => {
+      try {
+        return actual.transitionEffect(input);
+      } catch (error) {
+        if (input.to === 'outcome_unknown') journalHook.afterOutcomeUnknownRefusal?.();
+        throw error;
+      }
     },
   };
 });
@@ -83,7 +94,8 @@ function effectFileCount(c: Case, scope: string): number {
 
 beforeEach(() => {
   cases = [];
-  beginHook.afterCreate = undefined;
+  journalHook.afterCreate = undefined;
+  journalHook.afterOutcomeUnknownRefusal = undefined;
 });
 
 afterEach(() => {
@@ -308,8 +320,8 @@ describe('effect_commit', () => {
     const c = freshCase();
     const input = { effect_kind: 'release', effect_id: 'e17', args: { tag: 'v1' } };
     const bindingSha256 = sha256Hex(canonicalJson({ effect_kind: 'release', args: { tag: 'v1' }, session_id: 'session-1' }));
-    beginHook.afterCreate = () => {
-      beginHook.afterCreate = undefined;
+    journalHook.afterCreate = () => {
+      journalHook.afterCreate = undefined;
       transitionEffect({ stateDir: c.stateDir, scope: 'release', key: 'e17', bindingSha256, to: 'dispatched' });
       transitionEffect({
         stateDir: c.stateDir,
@@ -386,6 +398,54 @@ describe('effect_commit', () => {
     });
     expect(await retry).toMatchObject({ ok: true, decision: 'rejected', replayed: true });
     expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 1 });
+  });
+
+  it('rejects identifiers outside the journal storage domain as invalid_input', async () => {
+    const c = freshCase();
+    await expect(effectCommit({ ...RELEASE_INPUT, effect_kind: 'con' }, c.options())).resolves.toMatchObject({
+      ok: false,
+      error: 'invalid_input',
+    });
+    await expect(effectCommit({ ...RELEASE_INPUT, effect_id: '\ud800' }, c.options())).resolves.toMatchObject({
+      ok: false,
+      error: 'invalid_input',
+    });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 0, query: 0 });
+  });
+
+  it('replays a terminal decision settled during an unconfirmed reread', async () => {
+    const c = freshCase();
+    const input = { effect_kind: 'release', effect_id: 'e18', args: { tag: 'v1' } };
+    setMode(c, 'garbage');
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: false, error: 'outcome_unknown' });
+
+    journalHook.afterOutcomeUnknownRefusal = () => {
+      journalHook.afterOutcomeUnknownRefusal = undefined;
+      transitionEffect({
+        stateDir: c.stateDir,
+        scope: 'release',
+        key: 'e18',
+        to: 'rejected',
+        receipt: { decision: 'rejected', receipt_id: null, projection: null, source: 'owner' },
+      });
+    };
+
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: true, decision: 'rejected', replayed: true });
+    expect(readEffectRecord(c.stateDir, 'release', 'e18')?.state).toBe('rejected');
+  });
+
+  it('hashes the same normalized JSON that is sent for nested non-plain values', async () => {
+    const c = freshCase();
+    const input = { effect_kind: 'release', effect_id: 'e19', args: { when: new Date('2026-01-01T00:00:00.000Z') } };
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: true, decision: 'accepted' });
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: true, decision: 'accepted', replayed: true });
+
+    const conflict = await effectCommit(
+      { ...input, args: { when: new Date('2026-02-02T00:00:00.000Z') } },
+      c.options(),
+    );
+    expect(conflict).toMatchObject({ ok: false, error: 'binding_conflict' });
+    expect(callCounts(c).accept).toBe(1);
   });
 
   it('stores the provider receipt and never the argument payload', async () => {
