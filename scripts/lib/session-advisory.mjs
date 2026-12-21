@@ -23,6 +23,9 @@ process.once('message', async ({ step, options, deadline }) => {
       } else if (step === 'reconcile') {
         const { runsReconciliationContext } = await import('../runs-reconciler.mjs');
         result = await runsReconciliationContext(options);
+      } else if (step === 'media') {
+        const { reportUndelivered } = await import('./media-jobs.mjs');
+        result = reportUndelivered(options.stateRoot);
       }
     }
   } catch {

@@ -23,6 +23,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [CodeGraph](#codegraph) — Code graph questions through the CodeGraph CLI (opt-in with `OMC_ENABLE_TOOLS=codegraph`)
 - [Desktop](#desktop) — Read a desktop window and act on its elements (opt-in with `OMC_DESKTOP=1`, Linux X11)
 - [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
+- [Research Notebook](#research-notebook) — Research runs with a notebook and Python execution (opt-in with `OMC_ENABLE_TOOLS=research`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
 - [Hindsight](#hindsight) — Memory server tools (opt-in, `OMC_ENABLE_TOOLS=hindsight`)
@@ -32,6 +33,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [GitHub](#github) — Reads GitHub issues and pull requests through the gh CLI (opt-in with `OMC_ENABLE_TOOLS=github`)
 - [Telegram](#telegram) — Sends a project file to the Telegram chat (opt-in with `OMC_ENABLE_TOOLS=telegram`)
 - [SSH](#ssh) — Runs commands on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh`)
+- [Image](#image) — Generates and edits images with a provider (opt-in with `OMC_ENABLE_TOOLS=image`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
 ---
@@ -1074,6 +1076,32 @@ Limits: 200 claims, 2000 evidence entries, 2000 characters per text field, 20 it
 
 ---
 
+## Research Notebook
+
+Notebook of a research run. A run is the folder `.omc/research/runs/<researchSessionID>/` with `run.json`, `notebook.ipynb` (nbformat 4) and `ledger.json` (see [Research Ledger](#research-ledger)). Registered only when the `research` group is enabled with `OMC_ENABLE_TOOLS=research`.
+
+#### `research_start`
+
+Starts a run with `researchSessionID`, `title` and `goal`. The optional `dataPath` is a file in the project, relative to the project root or absolute; a path outside the project is refused. A second start with the same `researchSessionID` is refused.
+
+#### `research_exec`
+
+Runs Python code (`code`) in the run, with an optional `timeout` in seconds (1 to 600, default 60). The code runs outside the `python_repl` sandbox: it can read files in the project and import modules. The project root is the working directory. Each run has one interpreter, so variables persist between calls of the same run. Each call adds one notebook cell: stdout is a stream output, and an exception is an error output. stderr of a successful call stays in the cell metadata. The result is capped at 16 KB.
+
+A call past its time limit stops the interpreter, and the state of the run is lost. The next call starts a new interpreter. A reply of more than 16 MiB stops the interpreter the same way. A cell keeps at most 1 MiB each of stdout, stderr, the error message and the traceback; the rest is cut with a `[truncated N characters]` marker. Without an interpreter (no `.venv` in the project and no `python3` on PATH) the call is refused with advice.
+
+`research_exec` is refused while the Python sandbox is on (the `pythonSandbox` setting, or `OMC_SECURITY=strict`), and the refusal names the setting. A run then uses `python_repl` only.
+
+#### `research_complete`
+
+Writes `report.md` in the run folder from the notebook: the title, the time, the number of cells, the `dataPath` if the run has one, the `summary` you pass, then each cell with its source and its output (output longer than 4000 characters is cut). `final=false` writes a draft, stops the interpreter and sets the run to `incomplete`; the next `research_exec` on that run makes it `active` again.
+
+`final=true` closes the run, and is refused unless both checks pass:
+
+- the notebook has at least `OMC_RESEARCH_MIN_RUNS` cells without an error output (default `1`; `0` turns the check off);
+- every claim of the ledger has an `accepted` or `rejected` verdict. The refusal names the `claimId` of each `uncertain` claim.
+
+A closed run refuses `research_exec` and `research_complete`.
 ## SQLite
 
 Read-only access to SQLite database files. Registered only when the `sqlite` group is enabled; see [Enabling Tool Groups](#enabling-tool-groups).
@@ -1224,6 +1252,59 @@ conflict_resolve(path="src/app.ts", block=2, hash="b04d7e11", content="@ours\n@t
 
 ---
 
+## Image
+
+Image generation through an image provider. It is registered only when the `image` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). It needs `OMC_IMAGE_PROVIDER` and `OMC_IMAGE_MODEL`: without them, each call returns an error that names the variable. Calls are refused when `disableExternalLLM` is set in the security configuration.
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_IMAGE_PROVIDER` | none (required) | Provider name: `openai`, `gemini`, `openrouter` or `alibaba`. |
+| `OMC_IMAGE_MODEL` | none (required) | Model id of the provider. For `openai` use `gpt-image-2.6-sunburst` or `gpt-image-2.6-flare`. An id without a slash is a Google model on `openrouter`. |
+| `OMC_IMAGE_API_KEY` | none | Key for the provider. When it is not set, the provider's own variable is used: `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` or `DASHSCOPE_API_KEY` (`alibaba`). Masked in error text. |
+| `OMC_IMAGE_BASE_URL` | the provider's API root | Base URL of the API. `https://` for any host; `http://` only for `localhost`, `127.0.0.1` or `::1`. |
+
+### Tools
+
+#### `generate_image`
+
+Generates an image from a prompt (subject, scene, style and the other fields of the schema). With `input_images` it edits: each source is a file inside the project (a relative path is taken from the project root) or an `https://` URL, up to 35 MiB each. A file outside the project and an `http://` URL are refused. The image is saved under `.omc/artifacts/images/` with mode `0600`, named by its content hash, and the path is returned. The image itself does not go into the model context. Each call has a 3 minute limit; a provider reply over 64 MB is refused. Provider text in errors is redacted, and the key is masked. The prose a provider writes with its images is returned inside an untrusted frame, cut to 4096 characters.
+
+The options `output_format`, `quality`, `background`, `complexity`, `count`, `output_compression`, `frame_count` and `frame_duration_ms` are only for the `openai` provider: another provider refuses a call that sets one of them. `input_images` takes at most 16 images per call. The `openai` provider uses the Images API only.
+
+Each provider takes only some of the size options, and a call that sets one it does not take is refused before any request: `aspect_ratio` is refused by `alibaba`, and `image_size` by `gemini` and `openrouter`. `image_size` is `1024x1024`, `1536x1024` or `1024x1536` for `openai`; `alibaba` takes `1024x1024` only, because its 2K size class does not keep the orientation of the other two. `openrouter` sends `aspect_ratio` as `image_config.aspect_ratio`, and asks for image output with `modalities: ["image", "text"]`, so the model must return images together with text: Gemini image models do. An image-only model is not supported by this provider.
+
+The default base URL of `alibaba` is the DashScope international host, `https://dashscope-intl.aliyuncs.com`, which takes a pay-as-you-go key. Pair it with `DASHSCOPE_API_KEY` and leave `OMC_IMAGE_BASE_URL` unset. A Token Plan key is not interchangeable with a pay-as-you-go key: keep it in `DASHSCOPE_API_KEY` (or `OMC_IMAGE_API_KEY`) and set `OMC_IMAGE_BASE_URL` to the API host of that Token Plan.
+
+---
+
+## Media
+
+The `media` group (`OMC_ENABLE_TOOLS=media`) adds `video_generate` and `music_generate`. Each tool has three actions. `generate` takes a `prompt` and returns a `job_id` at once; a detached worker runs the request. `status` takes a `job_id` and returns the job: its state (`queued`, `running`, `succeeded`, `failed`), the provider that answered, the attempts, and `outputPath` when the file is ready. `list` shows the latest jobs of that kind. A `generate` call with the same prompt while a job for it is queued or running returns the same `job_id`; a finished `music_generate` job is returned again for 120 s.
+
+A tool is registered only when a provider exists for its kind. Providers are set in the `media` section of `.omc-config.json` in the Claude config directory:
+
+```json
+{
+  "media": {
+    "maxMb": 16,
+    "falBaseUrl": "https://queue.fal.run",
+    "models": {
+      "video": { "primary": "fal", "fallbacks": ["command"], "timeoutMs": 300000, "fal": "<fal model id>" },
+      "music": { "command": ["/path/to/executable", "--flag"], "timeoutMs": 120000 }
+    }
+  }
+}
+```
+
+- `fal` uses the public queue of fal and needs `FAL_KEY` in the environment and the model id in `fal`.
+- `command` runs the executable without a shell. It gets `{"kind", "prompt"}` as JSON on stdin and must print `{"path": "<absolute file>"}` on stdout.
+
+The provider order is the `model` argument of the call, then `primary`, then `fallbacks`; without any of them, every provider that has its settings is tried in the order `fal`, `command`. A failed attempt passes the job to the next provider. The output is written to `.omc/media/<job_id>.<ext>`; a file over `maxMb` (16 by default) fails the job with `too_large`. A `music` timeout below 120 s is raised to 120 s. A `status` or `list` call never starts a request. `disableExternalLLM` refuses `generate`.
+
+---
+
 ## Enabling Tool Groups
 
 Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.
@@ -1232,7 +1313,7 @@ Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to regist
 export OMC_ENABLE_TOOLS="sqlite,github"
 ```
 
-While a group is enabled, the server sends one instructions line for it.
+The standalone server sends one instructions line, `Opt-in tool groups on: sqlite, mermaid`, that names each opt-in group that has at least one registered tool, in the table's order. The line names groups only; the tool names are in the ListTools response. A group that is disabled in `OMC_DISABLE_TOOLS` or has no registered tool is left out. When no group is listed, the server sends no instructions. The in-process server sends no instructions.
 
 | Group | Tools |
 |-------|-------|
@@ -1244,13 +1325,14 @@ While a group is enabled, the server sends one instructions line for it.
 | `telegram` | `telegram_send_file` |
 | `codegraph` | `codegraph` |
 | `hindsight` | `hindsight_recall`, `hindsight_retain`, `hindsight_reflect` |
-| `research` | `research_ledger` |
+| `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
 | `acp` | `acp_run` (also needs `OMC_ACP=1`) |
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
 | `memory-directives` | `project_memory_remove_directive` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
+| `media` | `video_generate`, `music_generate` (only with a configured provider) |
 
 ### Binary analysis (`binary`)
 

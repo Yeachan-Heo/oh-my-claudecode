@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
+import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
 import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
 import { escalationStartContext } from './lib/escalation-start.mjs';
@@ -1716,11 +1717,13 @@ async function runAbsorbedStep(step, options) {
   }
 }
 
-// Stale-run and run-reconciliation advisories for one state root. Each has its own budget; a step that fails or times out adds nothing.
+// Stale-run, run-reconciliation and unreported media-job advisories for one state root. Each has its own budget; a step that fails or times out adds nothing.
 async function absorbedAdvisoryMessages(location, sessionId) {
   const results = await Promise.allSettled([
     runAbsorbedStep('stale', { ...location, sessionId }),
     runAbsorbedStep('reconcile', location),
+    // The media step forks its own process, so it runs only with the media group on: the default path forks nothing extra.
+    ...(isToolGroupEnabled('media', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS) ? [runAbsorbedStep('media', location)] : []),
   ]);
   return results.flatMap((result) => (result.status === 'fulfilled' && result.value ? [result.value] : []));
 }

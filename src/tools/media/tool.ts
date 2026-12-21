@@ -1,0 +1,175 @@
+/**
+ * video_generate and music_generate: a generation starts as a background job. generate answers at once with the job_id;
+ * a detached worker (scripts/media-worker.mjs) runs it, and the wake hook and the status action report the result. Both
+ * tools are registered only with the `media` group (OMC_ENABLE_TOOLS) and only when some provider is configured for them.
+ */
+
+import { spawn } from 'node:child_process';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
+import type { ToolDef } from '../../mcp/tool-registry.js';
+import { isExternalLLMDisabled } from '../../lib/security-config.js';
+import { getOmcRoot, validateWorkingDirectory } from '../../lib/worktree-paths.js';
+import {
+  TERMINAL_STATES,
+  createJob,
+  findReusableJob,
+  listJobs,
+  readJob,
+  STALE_JOB_MARGIN_MS,
+  updateJob,
+  type MediaJob,
+  type MediaKind,
+} from '../../../scripts/lib/media-jobs.mjs';
+import { providerChain, readMediaConfig, timeoutFor } from '../../../scripts/lib/media-providers.mjs';
+
+type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+
+const WORKER = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'scripts', 'media-worker.mjs');
+const LIST_LIMIT = 20;
+
+const ok = (value: unknown): ToolResult => ({ content: [{ type: 'text', text: JSON.stringify(value) }] });
+const fail = (message: string): ToolResult => ({ content: [{ type: 'text', text: message }], isError: true });
+
+export const mediaShape = {
+  action: z
+    .enum(['generate', 'status', 'list'])
+    .describe('generate starts a job and returns its job_id; status reads one job by job_id; list shows the latest jobs'),
+  prompt: z.string().min(1).max(4000).optional().describe('What to generate (generate)'),
+  job_id: z.string().optional().describe('The job_id that generate returned (status)'),
+  model: z
+    .enum(['fal', 'command'])
+    .optional()
+    .describe('Provider to try first (generate); without it the configured order is used'),
+};
+
+const mediaInput = z.object(mediaShape);
+
+/** The job as the model sees it. The request prompt is not repeated. */
+function view(job: MediaJob) {
+  return {
+    job_id: job.id,
+    kind: job.kind,
+    status: job.status,
+    provider: job.provider,
+    outputPath: job.outputPath,
+    error: job.error,
+    delivered: job.delivered,
+    attempts: job.attempts.map(({ provider, status, error }) => ({ provider, status, error })),
+  };
+}
+
+/** The worker runs detached and unreferenced: the tool answers without waiting for it. */
+function startWorker(omcRoot: string, jobId: string): void {
+  const child = spawn(process.execPath, [WORKER, omcRoot, jobId], {
+    detached: process.platform !== 'win32',
+    stdio: 'ignore',
+    windowsHide: true,
+    env: process.env,
+  });
+  child.on('error', () => {
+    updateJob(omcRoot, jobId, { status: 'failed', error: 'worker_error', finishedAt: Date.now() });
+  });
+  child.unref();
+}
+
+/** The attempt budget of the kind plus the margin; undefined when the media settings cannot be read. */
+function liveMsOf(kind: MediaKind): number | undefined {
+  try {
+    return timeoutFor(kind, readMediaConfig()) + STALE_JOB_MARGIN_MS;
+  } catch {
+    return undefined;
+  }
+}
+
+async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
+  const input = mediaInput.safeParse(args);
+  if (!input.success) {
+    const details = input.error.issues.map((issue) => `${issue.path.join('.') || 'input'}: ${issue.message}`).join('; ');
+    return fail(`Invalid arguments: ${details}`);
+  }
+  const { action, prompt, job_id: jobId, model } = input.data;
+  const omcRoot = getOmcRoot(validateWorkingDirectory());
+
+  if (action === 'list') {
+    return ok({ jobs: listJobs(omcRoot, kind).slice(0, LIST_LIMIT).map(view) });
+  }
+
+  if (action === 'status') {
+    const job = readJob(omcRoot, jobId);
+    if (!job || job.kind !== kind) return fail(`No ${kind} job has this job_id.`);
+    // A queued or running job not updated within its attempt budget plus the margin has no live worker.
+    const liveMs = liveMsOf(kind);
+    if (liveMs !== undefined && !TERMINAL_STATES.includes(job.status) && Date.now() - job.updatedAt > liveMs) {
+      return ok(view(updateJob(omcRoot, job.id, { status: 'failed', error: 'worker_lost', finishedAt: Date.now() }) ?? job));
+    }
+    // A finished job is delivered once its result has been read here or by the wake hook.
+    const current = TERMINAL_STATES.includes(job.status) && !job.delivered ? updateJob(omcRoot, job.id, { delivered: true }) : job;
+    return ok(view(current ?? job));
+  }
+
+  if (isExternalLLMDisabled()) {
+    return fail(`${kind}_generate is refused: disableExternalLLM is set in the security configuration.`);
+  }
+  if (!prompt) return fail('generate needs a prompt.');
+
+  let config;
+  try {
+    config = readMediaConfig();
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : String(error));
+  }
+  const candidates = providerChain(kind, config, process.env, model);
+  if (candidates.length === 0) {
+    return fail(`No provider for ${kind}: set media.models.${kind}.fal with FAL_KEY, or media.models.${kind}.command.`);
+  }
+
+  // The same request for the same provider chain, whose worker updated it within the attempt budget plus the margin.
+  const existing = findReusableJob(omcRoot, kind, prompt, Date.now(), {
+    candidates,
+    liveMs: timeoutFor(kind, config) + STALE_JOB_MARGIN_MS,
+  });
+  if (existing) return ok({ job_id: existing.id, status: existing.status });
+
+  const job = createJob(omcRoot, { kind, prompt, candidates });
+  startWorker(omcRoot, job.id);
+  return ok({ job_id: job.id, status: job.status });
+}
+
+function mediaTool(kind: MediaKind, description: string): ToolDef {
+  return {
+    name: `${kind}_generate`,
+    description,
+    annotations: { openWorldHint: true },
+    schema: mediaShape,
+    handler: (args) => handleCall(kind, args),
+  };
+}
+
+export const videoGenerateTool = mediaTool(
+  'video',
+  'Generate a video from a prompt in the background. generate returns a job_id at once and the session is woken when the file is ready; status and list read the jobs.',
+);
+
+export const musicGenerateTool = mediaTool(
+  'music',
+  'Generate music from a prompt in the background. generate returns a job_id at once and the session is woken when the file is ready; status and list read the jobs.',
+);
+
+/**
+ * The media tools that have a provider in this environment. A video or music tool without one is left out of the list.
+ * A config file that does not parse keeps the tools, so their calls report the error.
+ */
+export function mediaToolsFor(env: Record<string, string | undefined>): ToolDef[] {
+  let config;
+  try {
+    config = readMediaConfig();
+  } catch {
+    return [videoGenerateTool, musicGenerateTool];
+  }
+  return [
+    ...(providerChain('video', config, env, undefined).length > 0 ? [videoGenerateTool] : []),
+    ...(providerChain('music', config, env, undefined).length > 0 ? [musicGenerateTool] : []),
+  ];
+}

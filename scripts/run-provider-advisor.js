@@ -7,7 +7,13 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import process from 'process';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
-import { PROVIDER_BINARIES, buildProviderArgs, resolveCopilotModel } from './lib/provider-args.mjs';
+import {
+  PROVIDER_BINARIES,
+  buildProviderArgs,
+  buildProviderEnv,
+  resolveCopilotModel,
+  shouldPipePromptViaStdin,
+} from './lib/provider-args.mjs';
 
 hardenWindowsExeSearch();
 
@@ -52,37 +58,6 @@ function parseTimeoutMs(provider, envVarName, defaultMs) {
 
 const ANTIGRAVITY_TIMEOUT_MS = parseTimeoutMs('antigravity', 'OMC_ANTIGRAVITY_TIMEOUT_MS', TIMEOUT_DEFAULT_MS);
 const MUSE_TIMEOUT_MS = parseTimeoutMs('muse', 'OMC_MUSE_TIMEOUT_MS', TIMEOUT_DEFAULT_MS);
-
-function shouldPipePromptViaStdin(provider, prompt) {
-  if (provider === 'codex' || provider === 'gemini') {
-    if (typeof prompt === 'string' && (prompt.includes('\n') || prompt.length > 500)) {
-      return true;
-    }
-
-    return SHOULD_USE_WINDOWS_SHELL;
-  }
-
-  // antigravity (`agy`): `-p` requires its prompt as an arg value and errors if
-  // the prompt is piped via stdin, so it never uses the stdin pipe path. Long /
-  // multiline prompts are safe as a single argv value (spawn without a shell).
-
-  // #3221: long/multiline/frontmatter prompts must not be passed to Claude as a
-  // raw argv value. Claude's CLI parses a leading `-`/`--`/`---` (YAML
-  // frontmatter) token as an option and either errors out or drops the prompt.
-  // Route those over stdin (`claude -p` reads the prompt from stdin). Short,
-  // single-line, non-option prompts keep the existing `-p <prompt>` behavior.
-  if (provider === 'claude') {
-    if (typeof prompt !== 'string') {
-      return false;
-    }
-
-    return prompt.includes('\n') || prompt.length > 500 || /^\s*-/.test(prompt);
-  }
-
-  // grok and muse (prompt file), cursor-agent (interactive stdin), and any other
-  // provider never pipe the prompt.
-  return false;
-}
 
 const ASK_ORIGINAL_TASK_ENV = 'OMC_ASK_ORIGINAL_TASK';
 const ASK_ORIGINAL_TASK_ENV_ALIAS = 'OMX_ASK_ORIGINAL_TASK';
@@ -131,25 +106,6 @@ function parseArgs(argv) {
   }
 
   return { provider, prompt: rest.join(' ').trim(), readOnly };
-}
-
-// Strip Claude session markers so provider advisors do not detect or inherit the active Claude Code session.
-const CLAUDE_SESSION_STRIPPED_ENV_VARS = new Set([
-  'CLAUDECODE',
-  'CLAUDE_SESSION_ID',
-  'CLAUDECODE_SESSION_ID',
-  'CLAUDE_CODE_ENTRYPOINT',
-]);
-const CODEX_STRIPPED_ENV_VARS = new Set(['RUST_LOG', 'RUST_BACKTRACE', 'RUST_LIB_BACKTRACE']);
-
-function buildProviderEnv(provider, env = process.env) {
-  const strippedEnvVars = provider === 'codex'
-    ? new Set([...CLAUDE_SESSION_STRIPPED_ENV_VARS, ...CODEX_STRIPPED_ENV_VARS])
-    : CLAUDE_SESSION_STRIPPED_ENV_VARS;
-
-  return Object.fromEntries(
-    Object.entries(env).filter(([key]) => !strippedEnvVars.has(key)),
-  );
 }
 
 // Antigravity (`agy`) headless print mode requires the prompt as an argv value
@@ -233,7 +189,7 @@ function resolveOriginalTask(prompt) {
   return prompt;
 }
 
-async function writeArtifact({ provider, originalTask, finalPrompt, rawOutput, exitCode }) {
+async function writeArtifact({ provider, originalTask, finalPrompt, rawOutput, exitCode, stdout, stderr }) {
   const root = process.cwd();
   const artifactDir = join(await resolveOmcStateRoot(root), 'artifacts', 'ask');
   const slug = slugify(originalTask);
@@ -276,6 +232,11 @@ async function writeArtifact({ provider, originalTask, finalPrompt, rawOutput, e
 
   await mkdir(artifactDir, { recursive: true });
   await writeFile(artifactPath, body, 'utf8');
+  // Same name with .json: the provider's own stdout and stderr, unwrapped, for callers that parse the answer. Written only
+  // when the caller asks for it (the extragoal gate sets OMC_ASK_ARTIFACT_JSON=1); plain `omc ask` runs leave no sidecar.
+  if (process.env.OMC_ASK_ARTIFACT_JSON === '1') {
+    await writeFile(artifactPath.replace(/\.md$/, '.json'), JSON.stringify({ provider, exitCode, stdout, stderr }), 'utf8');
+  }
   return artifactPath;
 }
 
@@ -373,6 +334,8 @@ async function main() {
     finalPrompt: prompt,
     rawOutput,
     exitCode,
+    stdout,
+    stderr,
   });
 
   console.log(artifactPath);

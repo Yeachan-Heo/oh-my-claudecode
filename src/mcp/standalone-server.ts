@@ -19,6 +19,7 @@ import type { CallToolRequest, CallToolResult } from '@modelcontextprotocol/sdk/
 import { registerStandaloneShutdownHandlers } from './standalone-shutdown.js';
 import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.js';
 import { terminateActiveGhProcesses } from '../lib/gh-process.js';
+import { stopAllResearchRunners } from '../lib/research-runner.js';
 import { buildListToolsResponse, getEnabledTools } from './tool-registry.js';
 import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
@@ -38,8 +39,8 @@ type StandaloneCallToolRequestRegistrar = (
   handler: StandaloneCallToolHandler,
 ) => void;
 
-// Opt-in groups add one instructions line each; the default server sends no instructions.
-const instructions = optInInstructions(process.env);
+// Opt-in groups with a registered tool add one index line naming them; the default server sends no instructions.
+const instructions = optInInstructions(getEnabledTools(process.env.OMC_DISABLE_TOOLS));
 // The ssh group changes its tool description while the server runs (the host list), so it declares listChanged.
 const sshGroupEnabled = isToolGroupEnabled(
   TOOL_CATEGORIES.SSH,
@@ -120,6 +121,11 @@ async function gracefulShutdown(signal: string): Promise<void> {
   }
   try {
     await cleanupOwnedBridgeSessions();
+  } catch {
+    // Best-effort — do not block exit
+  }
+  try {
+    await stopAllResearchRunners();
   } catch {
     // Best-effort — do not block exit
   }

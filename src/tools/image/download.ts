@@ -1,0 +1,126 @@
+/**
+ * Downloads an image from an https URL, for the input images of an edit.
+ *
+ * Each address is checked with validatePublicHttpUrl (src/utils/ssrf-guard.ts) before its request, and at every
+ * redirect. The request then connects to the address that passed the check: its lookup returns that address, so the
+ * name is not resolved a second time between the check and the connection.
+ */
+
+import https from 'node:https';
+import type { IncomingMessage } from 'node:http';
+import { isIP, type LookupFunction } from 'node:net';
+import { validatePublicHttpUrl, type AddressResolver } from '../../utils/ssrf-guard.js';
+import { IMAGE_MAX_BYTES, IMAGE_MAX_REDIRECTS } from './guard.js';
+import { inlineImageOf, MIME_BY_RASTER_FORMAT, rasterFormatOf } from './bytes.js';
+import type { InlineImage } from './types.js';
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+export interface DownloadOptions {
+  signal?: AbortSignal;
+  /** Resolves a host name for the address check. The default is the system resolver. */
+  resolver?: AddressResolver;
+}
+
+/** A lookup that returns `address`, whatever name the request asks for. */
+function lookupTo(address: string): LookupFunction {
+  const family = isIP(address);
+  return (_hostname, options, callback) => {
+    if (typeof options === 'object' && options.all) callback(null, [{ address, family }]);
+    else callback(null, address, family);
+  };
+}
+
+/** One GET to `url` that connects to `address`. Resolves with the response, whatever its status. */
+function requestOnce(url: string, address: string, signal: AbortSignal | undefined): Promise<IncomingMessage> {
+  return new Promise((resolve, reject) => {
+    const request = https.request(
+      url,
+      {
+        method: 'GET',
+        headers: { accept: 'image/png, image/jpeg, image/gif, image/webp', 'accept-encoding': 'identity' },
+        lookup: lookupTo(address),
+        signal,
+      },
+      resolve,
+    );
+    request.on('error', reject);
+    request.end();
+  });
+}
+
+/** The body as bytes. Refused, and the stream stopped, as soon as it passes IMAGE_MAX_BYTES. */
+async function readBounded(response: IncomingMessage): Promise<Buffer> {
+  const tooLarge = () => new Error('Image response exceeds the maximum size of 35 MiB.');
+  if (Number(response.headers['content-length'] ?? 0) > IMAGE_MAX_BYTES) {
+    response.destroy();
+    throw tooLarge();
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of response) {
+    const buffer = chunk as Buffer;
+    total += buffer.length;
+    if (total > IMAGE_MAX_BYTES) {
+      response.destroy();
+      throw tooLarge();
+    }
+    chunks.push(buffer);
+  }
+  return Buffer.concat(chunks);
+}
+
+const DATA_URL_PATTERN = /^data:[^;,]+;base64,([A-Za-z0-9+/=]+)$/;
+
+/**
+ * An image that a provider reply names by URL: a base64 data URL is decoded here, anything else is downloaded with the
+ * checks of downloadImage.
+ */
+export async function imageFromUrl(url: string, options: DownloadOptions = {}): Promise<InlineImage> {
+  const data = DATA_URL_PATTERN.exec(url)?.[1];
+  if (data !== undefined) return inlineImageOf(data);
+  return downloadImage(url, options);
+}
+
+/** The image at `url` as base64 data. Its MIME type comes from its bytes, not from the reply headers. */
+export async function downloadImage(url: string, options: DownloadOptions = {}): Promise<InlineImage> {
+  let current = url;
+  for (let redirects = 0; ; redirects++) {
+    let parsed: URL;
+    try {
+      parsed = new URL(current);
+    } catch {
+      throw new Error('Image URL is not a valid URL.');
+    }
+    if (parsed.protocol !== 'https:') throw new Error('Image URL must start with https://.');
+
+    const check = await validatePublicHttpUrl(current, { resolver: options.resolver });
+    if (!check.allowed) throw new Error(`Image URL refused: ${check.reason}`);
+
+    const response = await requestOnce(current, check.addresses[0], options.signal);
+    const status = response.statusCode ?? 0;
+    if (REDIRECT_STATUSES.has(status)) {
+      response.resume();
+      if (redirects >= IMAGE_MAX_REDIRECTS) {
+        throw new Error(`Image download followed more than ${IMAGE_MAX_REDIRECTS} redirects.`);
+      }
+      const location = response.headers.location;
+      if (!location) throw new Error('Image download redirect has no Location header.');
+      try {
+        current = new URL(location, current).toString();
+      } catch {
+        throw new Error('Image download redirect has an invalid Location header.');
+      }
+      continue;
+    }
+    if (status !== 200) {
+      response.resume();
+      throw new Error(`Image download failed with HTTP ${status}.`);
+    }
+
+    const bytes = await readBounded(response);
+    const format = rasterFormatOf(bytes);
+    if (!format) throw new Error('Image response is not a png, jpeg, gif or webp image.');
+    return { data: bytes.toString('base64'), mimeType: MIME_BY_RASTER_FORMAT[format] };
+  }
+}

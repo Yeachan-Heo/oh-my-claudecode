@@ -16,9 +16,12 @@ afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-/** Polls until `path` exists, so a test can wait for the child process to start its task. */
+/**
+ * Polls until `path` holds content, so a test can wait for the child process to start its task. A file that exists but
+ * is still empty is the child between creating and writing it, so the poll does not stop there.
+ */
 async function waitForFile(path: string): Promise<void> {
-  for (let attempt = 0; attempt < 200 && !existsSync(path); attempt++) {
+  for (let attempt = 0; attempt < 200 && !(existsSync(path) && readFileSync(path, 'utf8') !== ''); attempt++) {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
 }

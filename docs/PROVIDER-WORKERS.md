@@ -372,6 +372,25 @@ All switches below are off by default; without them the consultation behaves as 
 
 Exit codes: 0 delivered, 1 error of `claude` or an answer without the JSON result, 2 refusal (empty question, event, model, environment, path, limit, queue, role), 3 final gate not passed, 124 time limit, 127 no `claude` binary or it cannot start.
 
+## External review gate (`omc extragoal`)
+
+`omc extragoal review --base <branch> --provider <codex|gemini>` judges a finished branch against its merge-base. A reviewer from another model family runs in a fresh read-only session (`omc ask <provider> --read-only`). The command builds the input itself, with the `final` profile of the advisor (`GO` or `STOP`, the control token, and `file:line` citations that must point at shown lines). The verdict is read from the captured stdout of the provider, not from the Markdown artifact.
+
+Rounds: round 1 plus at most two re-sign rounds. Rounds 2 and 3 need `--dispositions <file.json>` with a `fixed` commit or a `rebutted` text for every earlier concern. The state is kept under `.omc/state/extragoal/<repo hash>/<branch>-<name>.json`, one file per repository and branch; `omc extragoal status` prints it.
+
+The gate runs `omc ask` with `OMC_ASK_ARTIFACT_JSON=1`. The advisor script then writes the provider's own run next to the Markdown artifact, as `<same name>.json` with `provider`, `exitCode`, `stdout` and `stderr`; the gate reads the verdict from its `stdout` and prints the end of its `stderr` when the run fails. A plain `omc ask` writes no such file.
+
+| Exit | Meaning |
+|---|---|
+| 0 | approved: GO with at least one valid citation |
+| 2 | configuration error: bad arguments, default branch, uncommitted changes, missing dispositions, provider not allowed |
+| 10 | changes requested: STOP |
+| 11 | no valid verdict: format, token, citations, or a stale diff (the reviewer changed the tree); the round is not used |
+| 12 | secret-like text in the diff: the provider was not called (the file is never sent; there is no waiver) |
+| 13 | round limit reached: escalate to the user |
+| 14 | review incomplete: a changed file is not shown to the reviewer in full (diff over the per-file budget, dropped, cut to the input budget, binary, a mode-only change or an empty file, a tracked file under `.omc/state` or `.omc/artifacts`, not named), or the whole prompt is over 100 000 bytes; the provider was not called and the files are named on stderr |
+
+Providers: `codex` and `gemini` have a verified read-only mode. `claude` is the authoring family and needs `--allow-same-family`; other providers are refused with exit 2, because `omc ask` runs the reviewer read-only only for codex, gemini and claude. The prompt is passed as one argument. The whole prompt, reviewer role included, must be at most 100 000 bytes; a larger one is not sent (exit 14). The input cap `OMC_PROVIDER_ADVISOR_CAP_INPUT` counts characters, not bytes. Tracked changes under `.omc/state` and `.omc/artifacts` are not part of the review and are refused with exit 14. The gate is not supported on Windows yet: a Windows command line holds about 32 000 characters.
 ## Account sessions (login mode)
 
 `scripts/provider/provider-accounts-launch.cjs` starts a Claude Code session on the subscription login of the host, with the requests sent through the local gateway of the profile (the account pool, `accountPool.enabled`). Start it with the profile named in the environment:

@@ -26,7 +26,7 @@ interface HookCommand {
 interface HooksJson {
   hooks: Record<string, Array<{ matcher?: string; hooks: HookCommand[] }>>;
 }
-type Seed = 'project-memory' | 'rules' | 'learned' | 'update-cache' | 'accounts-journal';
+type Seed = 'project-memory' | 'rules' | 'learned' | 'update-cache' | 'accounts-journal' | 'media-job';
 interface Scenario {
   id: string;
   script: string;
@@ -65,7 +65,14 @@ const KNOWN_EXCEPTIONS: Record<string, { event: string; matcher: string; reason:
 // For these the static check replaces the empty-stdin check.
 const STATIC_STDIN_ONLY = new Set(['workflow-drift-guard.mjs', 'code-simplifier.mjs']);
 
+const MEDIA_JOB_ID = '22222222-3333-4444-8555-666666666666';
+
 const SEEDS: Record<Seed, (home: string, proj: string) => void> = {
+  // A finished media job of this project: the wake hook reports it, marks it delivered and exits 2.
+  'media-job': (_home, proj) =>
+    write(join(proj, '.omc', 'state', 'media-jobs', `${MEDIA_JOB_ID}.json`), JSON.stringify({
+      id: MEDIA_JOB_ID, kind: 'video', status: 'succeeded', outputPath: join(proj, '.omc', 'media', 'out.mp4'), error: null, delivered: false,
+    })),
   // The pool journal of an account session: one change of this session, which the notice hooks show (their state directory is $HOME/acc).
   'accounts-journal': (home) =>
     write(join(home, 'acc', 'journal.jsonl'), `${JSON.stringify({ t: new Date(Date.now() - 86_400_000).toISOString(), session: SESSION_ID, from: 'a', to: 'b', model: null, reason: 'benched', reset: null, source: 'select' })}\n`),
@@ -105,6 +112,7 @@ const stop = (message: string, extra: Record<string, unknown> = {}) =>
 
 // One payload per hook command, relative to the sandbox project via `$PROJ`.
 const SCENARIOS: Scenario[] = [
+  { id: 'media-wake', script: 'media-wake.mjs', seed: ['media-job'], payload: post('mcp__plugin_oh-my-claudecode_t__video_generate', { action: 'generate', prompt: 'a red kite' }, { content: [{ type: 'text', text: JSON.stringify({ job_id: MEDIA_JOB_ID }) }] }) },
   { id: 'kd-ralph', script: 'keyword-detector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'ralph: fix the failing test in src/a.ts until it passes' } },
   { id: 'kd-plain', script: 'keyword-detector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'what does src/a.ts do?' } },
   { id: 'si-match', script: 'skill-injector.mjs', seed: ['learned'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'I have a flaky vitest test with fake timers, help' } },
