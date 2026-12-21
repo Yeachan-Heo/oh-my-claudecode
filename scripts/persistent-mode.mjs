@@ -22,6 +22,8 @@ import {
   closeSync,
 } from "fs";
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
+import { recordTurnCompleted } from './lib/coordinator-events.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "child_process";
 import { join, dirname, resolve, normalize, sep } from "path";
@@ -35,6 +37,7 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { isAuthenticationError, isContextLimitStop, isUserAbort } from './lib/stop-reasons.mjs';
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
 import { stalledWaiters, stalledWaitersNotice } from "./lib/stalled-waiters.mjs";
+import { evaluateEndGates } from "./lib/end-gates.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -200,6 +203,7 @@ const { getClaudeConfigDir } = await import(pathToFileURL(join(__dirname, "lib",
 const { readStdin } = await import(
   pathToFileURL(join(__dirname, "lib", "stdin.mjs")).href
 );
+const { speakStopReply } = await import(pathToFileURL(join(__dirname, "lib", "voice-speak.mjs")).href);
 const { resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, "lib", "state-root.mjs")).href);
 
 function readJsonFile(path) {
@@ -1859,8 +1863,15 @@ const wholeTexts = [];
 // With the switch on, every text that a Stop output carries is cleaned and bounded here, at the one place where the hook emits, so
 // that no branch (a delegation to the bridge, a fallback, a tool error notice, a workflow stage prompt) can skip it. With the
 // switch off the output is written as it is.
-function emit(output) {
+// The Stop input of this run, once it is read. A release (an output that lets the Stop through) ends the turn, and the turn is
+// recorded in the session coordinator's log from here, so every release path records it, not only the last one. A block never
+// ends the turn. turnEnds: false is for the one release that leaves the turn open (owned async work still running).
+let stopInput = null;
+function emit(output, { turnEnds = true } = {}) {
   console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(output, { whole: wholeTexts }) : output));
+  if (turnEnds && stopInput && output?.continue === true && output.decision !== "block") {
+    recordTurnCompleted(stopInput); // a no-op unless the session is coordinated or registered; never throws
+  }
 }
 
 // The reviewer prompt that the bridge composes quotes the original task, the completion claim and the earlier reviewer feedback
@@ -1948,6 +1959,7 @@ async function main() {
       writeSafeContinue();
       return;
     }
+    stopInput = data;
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
 
     // The stop_hook_active guard runs after the Ralph state read: a forced
@@ -2003,9 +2015,12 @@ async function main() {
     }
 
     if (hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, data)) {
-      emit({ continue: true, suppressOutput: true });
+      emit({ continue: true, suppressOutput: true }, { turnEnds: false });
       return;
     }
+
+    // Spoken reply (OMC_VOICE=1 only). Starts a detached speech process and returns at once.
+    await speakStopReply(data);
 
     // Read all mode states (session-scoped when sessionId provided)
     const ralph = readStateFileWithSession(
@@ -2096,6 +2111,12 @@ async function main() {
 
       // Finalize a mission that expired during the forced continuation.
       await checkAutoresearch(directory, stateSessionId, data);
+      // Finalize gate on re-entry: it releases with a message and never blocks (see the re-entry note above).
+      const reentryEndGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: true });
+      if (reentryEndGate) {
+        emit(reentryEndGate);
+        return;
+      }
       if (stopProgressEnabled()) {
         emit({ continue: true, suppressOutput: true, systemMessage: "[OMC] Stop released: Stop already handled this turn (stop_hook_active)." });
       } else {
@@ -2432,7 +2453,9 @@ async function main() {
             reason = errorGuidance + reason;
           }
 
-          emit(stopBlockOutput(reason));
+          // The finalize gate adds its reason to this block; it does not block on its own here.
+          const ultragoalGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false, ultragoalActive: true });
+          emit(stopBlockOutput(ultragoalGate?.decision === "block" ? `${reason}\n${ultragoalGate.reason}` : reason));
           return;
         }
         const newCount = (ultragoal.state.reinforcement_count || 0) + 1;
@@ -2466,7 +2489,9 @@ async function main() {
           reason = errorGuidance + reason;
         }
 
-        emit(stopBlockOutput(reason));
+        // The finalize gate adds its reason to this block; it does not block on its own here.
+        const ultragoalGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false, ultragoalActive: true });
+        emit(stopBlockOutput(ultragoalGate?.decision === "block" ? `${reason}\n${ultragoalGate.reason}` : reason));
         return;
       }
     }
@@ -2725,13 +2750,28 @@ async function main() {
       }
     }
 
+    // Finalize gate: a completion claim needs valid finalize receipts for HEAD (no-op unless OMC_FINALIZE=1).
+    const endGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false });
+    if (endGate) {
+      if (endGate.decision !== "block") writeChildRalphRelease();
+      emit(endGate);
+      return;
+    }
+
     // No blocking needed
+    // Channel stream (OMC_CHANNEL_STREAM): the turn ends here, before the cooldown, so every end reaches the reply daemon.
+    if (process.env.OMC_CHANNEL_STREAM) {
+      try {
+        (await import(new URL("./lib/progress-draft.mjs", import.meta.url).href)).recordChannelStreamRow("Stop", data, directory);
+      } catch { /* never breaks the hook */ }
+    }
     if (sessionId && shouldSendIdleNotification(stateDir)) {
       if (dispatchIdleNotificationInBackground(sessionId, directory, data.last_assistant_message)) {
         recordIdleNotificationSent(stateDir);
       }
     }
     // No mode blocked: a child Ralph that Jev released was what let this Stop through.
+    clearDeckEntry(data.session_id || data.sessionId); // the turn ended without a block: no action is pending (Stream Deck entry)
     writeChildRalphRelease();
     emit(await releaseOutput(directory, sessionId, hasValidSessionId));
   } catch (error) {

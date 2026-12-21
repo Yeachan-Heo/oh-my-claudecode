@@ -8,7 +8,7 @@ import { join } from "path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { getProcessStartIdentitySync } from "../../platform/process-utils.js";
-import { describeEngine, engineEnv, speak, splitArgv, stopSpeaking } from "../index.js";
+import { describeEngine, engineEnv, speak, splitArgv, stopSpeaking, synthesizeToFile } from "../tts.js";
 
 vi.mock("child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("child_process")>();
@@ -54,6 +54,88 @@ function isAlive(pid: number): boolean {
     return false;
   }
 }
+
+describe("synthesizeToFile", () => {
+  let dir: string;
+  let savedPath: string | undefined;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "omc-synth-"));
+    savedPath = process.env.PATH;
+    process.env.PATH = `${dir}:${savedPath ?? ""}`;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    process.env.PATH = savedPath;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("writes the WAV that the configured engine produces", async () => {
+    fakeEngine(dir, "fake-wav", 'printf "RIFF\\000\\000\\000\\000WAVEfmt \\020\\000\\000\\000" > "$2"; head -c 30 /dev/zero >> "$2"');
+    const wav = join(dir, "a.wav");
+
+    await synthesizeToFile("hi", wav, { env: { ...process.env, OMC_VOICE_TTS_WAV_CMD: "fake-wav {text_path} {audio_path}" } });
+
+    expect(existsSync(wav)).toBe(true);
+    expect(readFileSync(wav).subarray(0, 4).toString("latin1")).toBe("RIFF");
+  });
+
+  it("rejects when the engine exits non-zero", async () => {
+    fakeEngine(dir, "fail-wav", "exit 3");
+
+    await expect(
+      synthesizeToFile("hi", join(dir, "b.wav"), { env: { ...process.env, OMC_VOICE_TTS_WAV_CMD: "fail-wav {text_path} {audio_path}" } }),
+    ).rejects.toThrow(/exit code 3/);
+  });
+
+  it("refuses a template without {audio_path} before it runs the engine, so nothing is played", async () => {
+    fakeEngine(dir, "play-only", `touch ${join(dir, "ran")}`);
+
+    await expect(
+      synthesizeToFile("hi", join(dir, "c.wav"), { env: { ...process.env, OMC_VOICE_TTS_WAV_CMD: "play-only {text_path}" } }),
+    ).rejects.toThrow(/\{audio_path\}/);
+    expect(existsSync(join(dir, "ran"))).toBe(false);
+  });
+
+  it("does not render with OMC_VOICE_TTS_CMD, the speak template: a platform without a default engine needs OMC_VOICE_TTS_WAV_CMD", async () => {
+    fakeEngine(dir, "fake-wav", 'printf RIFFdata > "$2"');
+    const wav = join(dir, "e.wav");
+
+    await expect(
+      synthesizeToFile("hi", wav, { platform: "freebsd", env: { ...process.env, OMC_VOICE_TTS_CMD: "fake-wav {text_path} {audio_path}" } }),
+    ).rejects.toThrow(/OMC_VOICE_TTS_WAV_CMD/);
+    expect(existsSync(wav)).toBe(false);
+  });
+
+  it("uses the platform's file form when OMC_VOICE_TTS_WAV_CMD is unset, as before this change", async () => {
+    fakeEngine(dir, "say", 'while [ "$1" != "-o" ]; do shift; done; printf RIFFdata > "$2"');
+    const wav = join(dir, "f.wav");
+
+    await synthesizeToFile("hi", wav, { platform: "darwin", env: { ...process.env } });
+
+    expect(readFileSync(wav, "utf8")).toBe("RIFFdata");
+  });
+
+  it("ends an engine that runs past 60 seconds and rejects", async () => {
+    const started = join(dir, "started");
+    fakeEngine(dir, "hang-wav", `touch ${started}; exec sleep 30`);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const pending = synthesizeToFile("hi", join(dir, "d.wav"), {
+        env: { ...process.env, OMC_VOICE_TTS_WAV_CMD: "hang-wav {text_path} {audio_path}" },
+      });
+      pending.catch(() => {}); // handled below; keeps a failed start from becoming an unhandled rejection
+      // The engine must really be running before the clock moves, so the timeout ends the template's own process.
+      for (let i = 0; i < 2000 && !existsSync(started); i++) await new Promise((resolve) => setImmediate(resolve));
+      expect(existsSync(started)).toBe(true);
+      vi.advanceTimersByTime(60_000);
+      await expect(pending).rejects.toThrow(/time limit of 60000 ms/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe("speak", () => {
   let dir: string;
@@ -116,6 +198,15 @@ describe("speak", () => {
     speak("second", { env });
     await waitFor(() => !isAlive(firstEngine));
     expect(isAlive(firstEngine)).toBe(false);
+  });
+
+  it("refuses a speak template with {audio_path} before it starts an engine, and names OMC_VOICE_TTS_WAV_CMD", () => {
+    vi.mocked(spawn).mockClear();
+
+    expect(() => speak("hi", { env: { ...process.env, OMC_VOICE_TTS_CMD: "fake-tts {text_path} {audio_path}" } })).toThrow(
+      /OMC_VOICE_TTS_WAV_CMD/,
+    );
+    expect(spawn).not.toHaveBeenCalled();
   });
 
   it("does not start an engine for empty text", () => {

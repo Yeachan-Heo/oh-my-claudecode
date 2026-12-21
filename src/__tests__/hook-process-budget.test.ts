@@ -25,6 +25,7 @@ interface RunnerExports {
   resolveGenericChildCommand(targetPath: string, extraArgs: string[], platform: NodeJS.Platform): string[];
   accountsNoticePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   resolveHookTimeoutMs(targetPath: string, extraArgs: string[]): { event: string; timeoutMs: number } | null;
+  grepContextPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
 }
 
 const runner: RunnerExports = require('../../scripts/run.cjs');
@@ -44,8 +45,9 @@ const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 3,
   SessionStart: 6,
   PreToolUse: 2,
-  PermissionRequest: 1,
-  PostToolUse: 3,
+  PermissionRequest: 3,
+  Notification: 2,
+  PostToolUse: 5,
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
@@ -60,8 +62,9 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 3,
   SessionStart: 9,
   PreToolUse: 2,
-  PermissionRequest: 1,
-  PostToolUse: 3,
+  PermissionRequest: 4,
+  Notification: 3,
+  PostToolUse: 6,
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
@@ -142,6 +145,12 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.resolveHookTimeoutMs(notice, ['prompt'])).toEqual({ event: 'UserPromptSubmit', timeoutMs: 30000 });
     expect(runner.resolveHookTimeoutMs(notice, ['stop'])).toEqual({ event: 'Stop', timeoutMs: 5000 });
     expect(runner.resolveHookTimeoutMs(notice, ['failure'])).toEqual({ event: 'StopFailure', timeoutMs: 5000 });
+  it('starts no grep context child unless OMC_GREP_CONTEXT=1', () => {
+    const target = join(REPO_ROOT, 'scripts', 'post-tool-grep-context.mjs');
+    expect(runner.grepContextPreCheck(target, {})).toBe(0);
+    expect(runner.grepContextPreCheck(target, { OMC_GREP_CONTEXT: '0' })).toBe(0);
+    expect(runner.grepContextPreCheck(target, { OMC_GREP_CONTEXT: '1' })).toBeNull();
+    expect(runner.grepContextPreCheck(join(REPO_ROOT, 'scripts', 'post-tool-verifier.mjs'), {})).toBeNull();
   });
 
   it('registers only the state-checkpoint script on PreCompact', () => {

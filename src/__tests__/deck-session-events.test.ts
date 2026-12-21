@@ -1,0 +1,171 @@
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const SCRIPTS = join(REPO_ROOT, 'scripts');
+const SESSION_ID = 'deck-test-session-1';
+const SURFACE = 'surface-7f3a';
+const WORKSPACE = 'workspace-19c2';
+
+interface Sandbox {
+  root: string;
+  omcHome: string;
+  claudeConfigDir: string;
+}
+
+let sandbox: Sandbox;
+
+function enableDeck(enabled: boolean): void {
+  mkdirSync(sandbox.claudeConfigDir, { recursive: true });
+  writeFileSync(join(sandbox.claudeConfigDir, '.omc-config.json'), JSON.stringify({ deck: { enabled } }));
+}
+
+function entryPath(): string {
+  return join(sandbox.omcHome, 'state', 'deck', `${SESSION_ID}.json`);
+}
+
+function writeEntry(kind: string): void {
+  mkdirSync(join(sandbox.omcHome, 'state', 'deck'), { recursive: true });
+  writeFileSync(entryPath(), JSON.stringify({ id: 'evt-1', kind, session_id: SESSION_ID, cmux: { CMUX_SURFACE_ID: SURFACE } }));
+}
+
+function runHook(script: string, args: string[], payload: Record<string, unknown>, extraEnv: Record<string, string> = {}) {
+  const result = spawnSync(process.execPath, [join(SCRIPTS, script), ...args], {
+    cwd: sandbox.root,
+    input: JSON.stringify({ session_id: SESSION_ID, cwd: sandbox.root, ...payload }),
+    encoding: 'utf8',
+    timeout: 30_000,
+    env: {
+      PATH: `${dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin`,
+      HOME: sandbox.root,
+      OMC_HOME: sandbox.omcHome,
+      CLAUDE_CONFIG_DIR: sandbox.claudeConfigDir,
+      CLAUDE_PLUGIN_ROOT: REPO_ROOT,
+      CLAUDE_PROJECT_DIR: sandbox.root,
+      ...extraEnv,
+    },
+  });
+  if (result.status === null) throw new Error(`${script} did not exit: ${result.error?.message ?? result.signal}`);
+  return result;
+}
+
+const permissionPayload = { hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'npm publish' } };
+const cmuxEnv = { CMUX_SURFACE_ID: SURFACE, CMUX_WORKSPACE_ID: WORKSPACE };
+
+beforeEach(() => {
+  const root = mkdtempSync(join(tmpdir(), 'omc-deck-'));
+  sandbox = { root, omcHome: join(root, 'omc'), claudeConfigDir: join(root, 'claude') };
+});
+
+afterEach(() => {
+  rmSync(sandbox.root, { recursive: true, force: true });
+});
+
+describe('session-events deck entry (hook side)', () => {
+  it('writes a permission entry with the event id, the tool name and every CMUX variable when deck.enabled is true', () => {
+    enableDeck(true);
+    const result = runHook('session-events.mjs', ['deck'], permissionPayload, cmuxEnv);
+    expect(result.status).toBe(0);
+    const entry = JSON.parse(readFileSync(entryPath(), 'utf8'));
+    expect(entry.kind).toBe('permission');
+    expect(entry.tool_name).toBe('Bash');
+    expect(entry.session_id).toBe(SESSION_ID);
+    expect(typeof entry.id).toBe('string');
+    expect(entry.id.length).toBeGreaterThan(0);
+    expect(entry.cmux).toEqual({ CMUX_SURFACE_ID: SURFACE, CMUX_WORKSPACE_ID: WORKSPACE });
+    expect(typeof entry.host_pid).toBe('number');
+    expect(typeof entry.created_at).toBe('string');
+  });
+
+  it('writes nothing when deck.enabled is false or the config is absent', () => {
+    const absent = runHook('session-events.mjs', ['deck'], permissionPayload, cmuxEnv);
+    expect(absent.status).toBe(0);
+    expect(existsSync(entryPath())).toBe(false);
+
+    enableDeck(false);
+    const disabled = runHook('session-events.mjs', ['deck'], permissionPayload, cmuxEnv);
+    expect(disabled.status).toBe(0);
+    expect(existsSync(entryPath())).toBe(false);
+  });
+
+  it('writes an idle entry for a Notification with the idle_prompt matcher', () => {
+    enableDeck(true);
+    runHook('session-events.mjs', ['deck'], { hook_event_name: 'Notification', notification_type: 'idle_prompt' }, cmuxEnv);
+    expect(JSON.parse(readFileSync(entryPath(), 'utf8')).kind).toBe('idle');
+  });
+
+  it('writes nothing for a payload that is not a deck event', () => {
+    enableDeck(true);
+    runHook('session-events.mjs', ['deck'], { hook_event_name: 'PostToolUse', tool_name: 'Bash' }, cmuxEnv);
+    expect(existsSync(entryPath())).toBe(false);
+  });
+
+  it('masks secrets in the question text of an AskUserQuestion entry', async () => {
+    enableDeck(true);
+    const { writeDeckEntry } = await import('../../scripts/lib/deck-events.mjs');
+    const previous = { ...process.env };
+    try {
+      Object.assign(process.env, { OMC_HOME: sandbox.omcHome, CLAUDE_CONFIG_DIR: sandbox.claudeConfigDir, ...cmuxEnv });
+      writeDeckEntry({
+        sessionId: SESSION_ID,
+        kind: 'question',
+        toolName: 'AskUserQuestion',
+        question: 'Use token ghp_abcdefghijklmnopqrstuvwxyz0123456789 for the push?',
+        env: process.env,
+      });
+    } finally {
+      process.env = previous;
+    }
+    const entry = JSON.parse(readFileSync(entryPath(), 'utf8'));
+    expect(entry.kind).toBe('question');
+    expect(entry.question).not.toContain('ghp_abcdefghijklmnopqrstuvwxyz0123456789');
+    expect(entry.question).toContain('for the push?');
+  });
+});
+
+describe('session-events deck entry (cleanup in the existing hooks)', () => {
+  it('PostToolUse removes the entry; without an entry its output is unchanged', () => {
+    enableDeck(true);
+    const payload = { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, tool_response: { stdout: 'a', stderr: '', interrupted: false, isImage: false }, tool_use_id: 'toolu_1' };
+    const without = runHook('post-tool-verifier.mjs', [], payload);
+    writeEntry('permission');
+    const withEntry = runHook('post-tool-verifier.mjs', [], payload, cmuxEnv);
+    expect(existsSync(entryPath())).toBe(false);
+    expect(withEntry.stdout).toBe(without.stdout);
+    expect(withEntry.status).toBe(without.status);
+  });
+
+  it('UserPromptSubmit removes the entry', () => {
+    enableDeck(true);
+    writeEntry('permission');
+    const result = runHook('keyword-detector.mjs', [], { hook_event_name: 'UserPromptSubmit', prompt: 'what does src/a.ts do?' });
+    expect(result.status).toBe(0);
+    expect(existsSync(entryPath())).toBe(false);
+  });
+
+  it('Stop without a block removes the entry', () => {
+    enableDeck(true);
+    writeEntry('idle');
+    const result = runHook('persistent-mode.mjs', [], { hook_event_name: 'Stop', stop_hook_active: false, last_assistant_message: 'Done.' });
+    expect(result.status).toBe(0);
+    expect(existsSync(entryPath())).toBe(false);
+  });
+
+  it('AskUserQuestion writes a question entry through the pre-tool enforcer', () => {
+    enableDeck(true);
+    runHook('pre-tool-enforcer.mjs', [], {
+      hook_event_name: 'PreToolUse',
+      tool_name: 'AskUserQuestion',
+      tool_input: { questions: [{ question: 'Which branch to use?' }] },
+      tool_use_id: 'toolu_2',
+    }, cmuxEnv);
+    const entry = JSON.parse(readFileSync(entryPath(), 'utf8'));
+    expect(entry.kind).toBe('question');
+    expect(entry.tool_name).toBe('AskUserQuestion');
+    expect(entry.question).toContain('Which branch to use?');
+  });
+});

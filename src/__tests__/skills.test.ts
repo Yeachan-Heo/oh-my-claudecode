@@ -130,10 +130,12 @@ describe('Builtin Skills', () => {
         'agent-quality',
         'agent-topology',
         'ai-slop-cleaner',
+        'annotate',
         'architect',
         'architecture-survey',
         'arena',
         'ask',
+        'aside',
         'ask-navigator',
         'autopilot',
         'autoresearch',
@@ -190,6 +192,7 @@ describe('Builtin Skills', () => {
         'map',
         'minimal-code-discipline',
         'minimal-prose-discipline',
+        'migrate-config',
         'models',
         'omc-doctor',
         'omc-plan',
@@ -225,6 +228,7 @@ describe('Builtin Skills', () => {
         'statechart',
         'show-me-your-work',
         'skill',
+        'streamdeck-cmux',
         'skillify',
         'task-list',
         'tdd',
@@ -233,11 +237,13 @@ describe('Builtin Skills', () => {
         'technical-writing',
         'trace',
         'typescript-best-practices',
+        'ui-design-qa',
         'ultragoal',
         'verify',
         'verify-pr',
         'video-pipeline',
         'visual-verdict',
+        'webchat',
         'what-did-i-get-done',
         'whats-new',
         'why',
@@ -1031,6 +1037,7 @@ describe('Builtin Skills', () => {
       expect(names).toContain('drydock');
       expect(names).toContain('ask');
       expect(names).toContain('ask-navigator');
+      expect(names).toContain('aside');
       expect(names).toContain('autopilot');
       expect(names).toContain('autoresearch');
       expect(names).toContain('cancel');

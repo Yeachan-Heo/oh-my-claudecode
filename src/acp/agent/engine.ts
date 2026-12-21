@@ -1,0 +1,253 @@
+/**
+ * One conversation with the Claude Agent SDK. A single long-lived query() reads user messages from
+ * a queue, so a running turn can be interrupted (interrupt() needs streaming input) and steered.
+ * SDK messages become AgentEvents for the turn that is running; the protocol layers (ACP, HTTP)
+ * only translate those events.
+ */
+import {
+  type McpServerConfig,
+  type Options,
+  type PermissionMode,
+  type PermissionResult,
+  type Query,
+  query,
+  type SDKUserMessage,
+} from '@anthropic-ai/claude-agent-sdk';
+import { createOmcSession } from '../../index.js';
+import { AcpError } from '../jsonrpc.js';
+
+export type StopReason = 'end_turn' | 'cancelled' | 'max_turn_requests';
+
+export type AgentEvent =
+  | { type: 'text'; text: string }
+  | { type: 'tool_call'; id: string; name: string; input: unknown }
+  | { type: 'tool_call_update'; id: string; status: 'completed' | 'failed'; output?: string };
+
+export interface PermissionRequest {
+  toolUseId: string;
+  toolName: string;
+  input: Record<string, unknown>;
+}
+
+export interface TurnHandlers {
+  onEvent(event: AgentEvent): void;
+  /** Resolves true to let the tool run, false to deny it. */
+  onPermission(request: PermissionRequest): Promise<boolean>;
+}
+
+export interface AgentSessionOptions {
+  cwd: string;
+  /** Claude session id to continue (session/load). */
+  resume?: string;
+  mcpServers?: Record<string, McpServerConfig>;
+  /** Called once the SDK reports the Claude session id of this conversation. */
+  onSessionId?: (sessionId: string) => void;
+}
+
+interface Turn {
+  handlers: TurnHandlers;
+  resolve(stopReason: StopReason): void;
+  reject(error: Error): void;
+}
+
+type Block = Record<string, unknown>;
+
+export class AgentSession {
+  private readonly queue = new PromptQueue();
+  private readonly query: Query;
+  private readonly onSessionId: ((sessionId: string) => void) | undefined;
+  private turn: Turn | undefined;
+  private cancelling = false;
+  private ended: Error | undefined;
+  private sdkSessionId: string | undefined;
+
+  constructor(options: AgentSessionOptions) {
+    this.onSessionId = options.onSessionId;
+    const base = createOmcSession({ workingDirectory: options.cwd }).queryOptions.options;
+    const sdkOptions = {
+      ...base,
+      includePartialMessages: true,
+      canUseTool: (toolName: string, input: Block, extra: { toolUseID: string }) =>
+        this.permit(toolName, input, extra.toolUseID),
+      mcpServers: { ...base.mcpServers, ...options.mcpServers },
+      ...(options.resume !== undefined ? { resume: options.resume } : {}),
+    } as Options;
+    this.query = query({ prompt: this.queue, options: sdkOptions });
+    void this.pump();
+  }
+
+  /** True while a prompt is running. */
+  get busy(): boolean {
+    return this.turn !== undefined;
+  }
+
+  /** Sends a prompt and resolves with its stop reason when the SDK reports the result. */
+  prompt(text: string, handlers: TurnHandlers): Promise<StopReason> {
+    if (this.ended) return Promise.reject(this.ended);
+    if (this.turn) return Promise.reject(new AcpError('ACP_SESSION_BUSY', 'a prompt is already running in this session'));
+    return new Promise<StopReason>((resolve, reject) => {
+      this.turn = { handlers, resolve, reject };
+      this.queue.push(this.userMessage(text));
+    });
+  }
+
+  /** Adds text to the running turn; the SDK reads it as the next user message. */
+  steer(text: string): void {
+    if (!this.turn) throw new AcpError('ACP_NOT_RUNNING', 'no prompt is running to steer');
+    this.queue.push(this.userMessage(text));
+  }
+
+  /** Interrupts the running turn. Its prompt then resolves as cancelled. Resolves false when nothing runs. */
+  async cancel(): Promise<boolean> {
+    if (!this.turn) return false;
+    this.cancelling = true;
+    await this.query.interrupt();
+    return true;
+  }
+
+  async setMode(mode: PermissionMode): Promise<void> {
+    await this.query.setPermissionMode(mode);
+  }
+
+  /** Ends the input; the SDK closes the conversation once its turns finish. */
+  close(): void {
+    this.queue.close();
+  }
+
+  private userMessage(text: string): SDKUserMessage {
+    return {
+      type: 'user',
+      message: { role: 'user', content: text },
+      parent_tool_use_id: null,
+      session_id: this.sdkSessionId ?? '',
+    };
+  }
+
+  private async pump(): Promise<void> {
+    try {
+      for await (const message of this.query) this.dispatch(message);
+      this.fail(new AcpError('ACP_SESSION_ENDED', 'the Claude session ended'));
+    } catch (error) {
+      this.fail(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
+  private dispatch(raw: unknown): void {
+    const message = raw as Block;
+    const sessionId = message.session_id;
+    if (typeof sessionId === 'string' && sessionId !== '' && sessionId !== this.sdkSessionId) {
+      this.sdkSessionId = sessionId;
+      this.onSessionId?.(sessionId);
+    }
+    const turn = this.turn;
+    switch (message.type) {
+      case 'stream_event': {
+        const event = message.event as { type?: string; delta?: { type?: string; text?: unknown } } | undefined;
+        if (turn && event?.type === 'content_block_delta' && event.delta?.type === 'text_delta' && typeof event.delta.text === 'string') {
+          turn.handlers.onEvent({ type: 'text', text: event.delta.text });
+        }
+        return;
+      }
+      case 'assistant':
+        for (const block of contentBlocks(message)) {
+          if (turn && block.type === 'tool_use') {
+            turn.handlers.onEvent({ type: 'tool_call', id: String(block.id), name: String(block.name), input: block.input });
+          }
+        }
+        return;
+      case 'user':
+        for (const block of contentBlocks(message)) {
+          if (turn && block.type === 'tool_result') {
+            const output = outputText(block.content);
+            turn.handlers.onEvent({
+              type: 'tool_call_update',
+              id: String(block.tool_use_id),
+              status: block.is_error === true ? 'failed' : 'completed',
+              ...(output !== undefined ? { output } : {}),
+            });
+          }
+        }
+        return;
+      case 'result':
+        this.finishTurn(message);
+        return;
+    }
+  }
+
+  private finishTurn(message: Block): void {
+    const turn = this.turn;
+    if (!turn) return;
+    this.turn = undefined;
+    const cancelled = this.cancelling;
+    this.cancelling = false;
+    if (cancelled) turn.resolve('cancelled');
+    else if (message.subtype === 'error_max_turns') turn.resolve('max_turn_requests');
+    else if (message.is_error === true) turn.reject(new AcpError('ACP_TURN_FAILED', `the turn failed: ${String(message.subtype)}`));
+    else turn.resolve('end_turn');
+  }
+
+  private fail(error: Error): void {
+    this.ended = error;
+    const turn = this.turn;
+    if (!turn) return;
+    this.turn = undefined;
+    this.cancelling = false;
+    turn.reject(error);
+  }
+
+  /** Tool permission: the running turn decides; with no turn running the tool is denied. */
+  private async permit(toolName: string, input: Block, toolUseId: string): Promise<PermissionResult> {
+    const turn = this.turn;
+    if (!turn) return { behavior: 'deny', message: 'no prompt is running' };
+    const allowed = await turn.handlers.onPermission({ toolUseId, toolName, input }).catch(() => false);
+    return allowed ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: 'Denied by the client' };
+  }
+}
+
+function contentBlocks(message: Block): Block[] {
+  const content = (message.message as { content?: unknown } | undefined)?.content;
+  return Array.isArray(content) ? (content as Block[]) : [];
+}
+
+function outputText(content: unknown): string | undefined {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return undefined;
+  const text = (content as Block[])
+    .filter((block) => block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text as string)
+    .join('\n');
+  return text === '' ? undefined : text;
+}
+
+/** Messages waiting for the SDK to read them. The SDK reads with for await, so it is a pull queue. */
+class PromptQueue implements AsyncIterable<SDKUserMessage> {
+  private readonly items: SDKUserMessage[] = [];
+  private wake: (() => void) | undefined;
+  private closed = false;
+
+  push(message: SDKUserMessage): void {
+    this.items.push(message);
+    this.wake?.();
+    this.wake = undefined;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.wake?.();
+    this.wake = undefined;
+  }
+
+  async *[Symbol.asyncIterator](): AsyncGenerator<SDKUserMessage, void> {
+    for (;;) {
+      const next = this.items.shift();
+      if (next !== undefined) {
+        yield next;
+        continue;
+      }
+      if (this.closed) return;
+      await new Promise<void>((resolve) => {
+        this.wake = resolve;
+      });
+    }
+  }
+}

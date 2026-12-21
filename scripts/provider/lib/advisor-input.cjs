@@ -98,6 +98,13 @@ function verifyPath(raw, base, { realpathFn, env = process.env, platform = proce
   return { real };
 }
 
+// The refusal of a path that an answer may write: the name rules of verifyPath, for a path that may not exist yet (so there
+// is no realpath). rel is the slash-separated path relative to the worktree; the caller refuses symbolic links and paths
+// outside it. Returns the refusal reason, or null when the path may be written.
+function writeRefusal(raw, rel, env = process.env) {
+  return credentialRefusal(raw, env) ?? locationRefusal(rel);
+}
+
 // Question fields: a line `NAME: text` starts a field only when NAME is one of the template fields (TEMPLATE); other
 // lines such as `FAIL:` or `ERROR:` stay as content of the current field, and text before the first field (the
 // prologue) goes to the QUESTION field (it does not vanish). Returns { fields: {NAME: text}, order: [NAME, ...] }.
@@ -361,7 +368,7 @@ function buildInput({ env, question, planSection, context, token }) {
   let totalBytes = 0;
   let embeddedCount = 0;
   for (const { raw, real } of named) {
-    const rel = baseReal ? relative(baseReal, real) : real;
+    const rel = baseReal ? slashed(relative(baseReal, real), nodePath) : real;
     let st = null;
     try { st = statSync(real); } catch { st = null; }
     if (!st || !st.isFile()) return { refused: true, status: ADVISOR_STATUSES.REFUSED_PATH, message: `path ${raw} refused (not a regular file)` };
@@ -516,4 +523,4 @@ function compareDiffHash({ base, diffBase = 'HEAD', startHash, startHead = null,
   return false;
 }
 
-module.exports = { enabled, caps, parseFields, trimMaterial, verifyPath, embedFile, embedDiffFile, parseDiff, shownFromPrompt, buildInput, secretsInText, redactPatterns, collectTaskDiff, compareDiffHash, TEMPLATE, FIELD_NAMES, credentialPatterns };
+module.exports = { enabled, caps, parseFields, trimMaterial, verifyPath, writeRefusal, embedFile, embedDiffFile, parseDiff, shownFromPrompt, buildInput, secretsInText, redactPatterns, collectTaskDiff, compareDiffHash, TEMPLATE, FIELD_NAMES, credentialPatterns };

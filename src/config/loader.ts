@@ -34,6 +34,11 @@ import {
 } from "./models.js";
 import { normalizeDelegationRole } from "../features/delegation-routing/types.js";
 import { isDeprecatedMcpProvider } from "../features/delegation-routing/index.js";
+import {
+  listModelProfileNames,
+  pickModelProfileOverlay,
+  selectModelProfileName,
+} from "./model-profiles.js";
 
 /**
  * Default configuration.
@@ -926,6 +931,28 @@ function rejectProjectTeamAccounts(projectConfig: PluginConfig): void {
   }
 }
 
+ * Layer the selected named model profile over the merged files config.
+ * Runs before env overrides, so OMC_TEAM_ROLE_OVERRIDES still wins.
+ */
+function applyModelProfile(config: PluginConfig, envName: string | undefined): PluginConfig {
+  if (config.activeModelProfile !== undefined && typeof config.activeModelProfile !== "string") {
+    throw new Error("activeModelProfile must be a profile name (string)");
+  }
+  const name = selectModelProfileName(config, envName);
+  if (!name) return config;
+
+  const profile = config.modelProfiles?.[name];
+  if (!profile) {
+    const known = listModelProfileNames(config).join(", ") || "none defined";
+    if (envName?.trim()) {
+      console.warn(`[OMC] OMC_MODEL_PROFILE: unknown profile "${name}" (defined: ${known}); continuing without a profile.`);
+      return config;
+    }
+    throw new Error(`activeModelProfile "${name}" is not defined in modelProfiles (defined: ${known})`);
+  }
+  return deepMerge(config, pickModelProfileOverlay(profile));
+}
+
 export function loadConfig(workingDirectory?: string): PluginConfig {
   const paths = getConfigPaths(workingDirectory);
 
@@ -950,6 +977,9 @@ export function loadConfig(workingDirectory?: string): PluginConfig {
   // Workflow profiles are atomic definitions: project replaces a same-named user
   // profile instead of deep-merging its closed fields.
   config = composeAutopilotWorkflows(config, userConfig, projectConfig);
+
+  // Named model profile: layered over the files, under the environment overrides.
+  config = applyModelProfile(config, process.env.OMC_MODEL_PROFILE);
 
   // Merge environment variables (highest precedence); environment has no workflow
   // profile inputs and therefore cannot define or replace profiles.

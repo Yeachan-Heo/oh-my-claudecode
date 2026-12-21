@@ -88,6 +88,7 @@ const BUDGET_BYTES: Record<string, number> = {
   sandbox: 2000,
   effect: 1300,
   artifact: 1800,
+  channels: 1500,
 };
 
 let savedHome: string | undefined;

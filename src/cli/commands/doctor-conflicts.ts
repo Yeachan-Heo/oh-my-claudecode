@@ -625,6 +625,7 @@ export function checkConfigIssues(): ConflictReport['configIssues'] {
       'notifications',
       'notificationProfiles',
       'hudEnabled',
+      'starReminder',
       'claudeMdEnabled',
       'autoUpgradePrompt',
       'nodeBinary',

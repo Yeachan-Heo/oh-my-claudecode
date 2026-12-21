@@ -37,6 +37,7 @@ import {
 } from "../jev-resolve.mjs";
 import { privatePathMask } from "./jev-private-paths.mjs";
 import { noulProbability } from "./jev-answers.mjs";
+import { offRecordMarkedSync } from "./off-record-gate.mjs";
 
 const SWEEP_THROTTLE_MS = 60 * 60 * 1000; // 1 hour
 const ACTIVE_RESOLVER_TIMEOUT_BUFFER_MS = 500;
@@ -490,6 +491,8 @@ export function jevNoulOf(result, questionName) {
 export function recordJevShadow({ point, state, questions, heuristic, permissionMode, toolUseId, pointer, waitForAnswer = true }) {
   const mode = jevModeFor(point, process.env, permissionMode);
   if (mode === "off") return undefined;
+  // An off-record session sends nothing: as with the point off, no process starts and no record is written.
+  if (offRecordMarkedSync(jevSessionId)) return undefined;
   // Opt-in shared breaker: the resolver holds the call back itself and logs
   // it. While the breaker is open an active hook does not wait for that: the
   // resolver runs in the background as in shadow mode and the twin decides.

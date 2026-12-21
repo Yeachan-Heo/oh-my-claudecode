@@ -10,6 +10,7 @@ import { request as httpsRequest, type RequestOptions } from "https";
 import { connect as netConnect } from "net";
 import { connect as tlsConnect } from "tls";
 import { createReadStream, statSync } from "fs";
+import { basename } from "path";
 import { randomBytes } from "crypto";
 import type { Socket } from "net";
 import type {
@@ -40,6 +41,10 @@ import {
   invalidateTenantToken,
   sendText as sendFeishuText,
 } from "./feishu.js";
+import { handoffAllows } from "./platforms/handoff.js";
+import { channelMediaEnabled } from "./inbound-media.js";
+import { chunkBlock } from "./progress-draft.js";
+import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
 
 /** Per-request timeout for individual platform sends */
 const SEND_TIMEOUT_MS = 10_000;
@@ -51,6 +56,12 @@ const DISPATCH_TIMEOUT_MS = 15_000;
 
 /** Discord maximum content length */
 const DISCORD_MAX_CONTENT_LENGTH = 2000;
+
+/** Telegram's limit for one text message. */
+const TELEGRAM_MAX_TEXT_LENGTH = 4096;
+
+/** Slack's default limit for one text message, used when the config names none. */
+const SLACK_DEFAULT_TEXT_CHUNK_LIMIT = 8000;
 
 const TELEGRAM_API_HOST = "api.telegram.org";
 const TELEGRAM_API_PORT = 443;
@@ -199,16 +210,19 @@ function createTelegramProxyConnection(
   }) as RequestOptions["createConnection"];
 }
 
-function telegramRequestOptions(
+/**
+ * Request options for a JSON POST to a Telegram Bot API path: IPv4, the send timeout and the configured proxy.
+ * Used by sendTelegram and by the channel stream transport (channel-transports.ts).
+ */
+export function telegramApiRequestOptions(
+  path: string,
   bodyLength: number,
-  botToken: string,
-  timeoutMs: number = SEND_TIMEOUT_MS,
-  method: "sendMessage" | "sendDocument" = "sendMessage",
   contentType = "application/json",
+  timeoutMs: number = SEND_TIMEOUT_MS,
 ): RequestOptions {
   const options: RequestOptions = {
     hostname: TELEGRAM_API_HOST,
-    path: `/bot${botToken}/${method}`,
+    path,
     method: "POST",
     family: 4, // Force IPv4 - fetch/undici has IPv6 issues on some systems
     headers: {
@@ -224,6 +238,14 @@ function telegramRequestOptions(
   }
 
   return options;
+}
+
+function telegramRequestOptions(
+  bodyLength: number,
+  botToken: string,
+  timeoutMs: number = SEND_TIMEOUT_MS,
+): RequestOptions {
+  return telegramApiRequestOptions(`/bot${botToken}/sendMessage`, bodyLength, "application/json", timeoutMs);
 }
 
 /**
@@ -376,10 +398,22 @@ export async function sendDiscord(
 }
 
 /**
- * Send notification via Discord Bot API (token + channel ID).
- * Bot token and channel ID should be resolved in config layer.
+ * Send notification via Discord Bot API (token + channel ID). Bot token and channel ID should be resolved in config layer.
+ * With OMC_CHANNEL_MEDIA=1 a long text goes out as several messages, each with the mention; without it the text is cut
+ * to one message, as before.
  */
 export async function sendDiscordBot(
+  config: DiscordBotNotificationConfig,
+  payload: NotificationPayload,
+): Promise<NotificationResult> {
+  if (!channelMediaEnabled()) return sendDiscordBotText(config, payload);
+  const overhead = config.mention ? config.mention.length + 1 : 0;
+  return sendChunks(chunkBlock(payload.message, DISCORD_MAX_CONTENT_LENGTH - overhead), (text) =>
+    sendDiscordBotText(config, { ...payload, message: text }),
+  );
+}
+
+async function sendDiscordBotText(
   config: DiscordBotNotificationConfig,
   payload: NotificationPayload,
 ): Promise<NotificationResult> {
@@ -505,10 +539,38 @@ function postTelegram(botToken: string, message: Record<string, unknown>, timeou
 }
 
 /**
- * Send notification via Telegram bot API.
- * Uses native https module with IPv4 to avoid fetch/undici IPv6 connectivity issues.
+ * Sends the chunks of one text in order and stops at the first failure. The result is the last one sent.
+ */
+async function sendChunks(
+  chunks: readonly string[],
+  send: (text: string) => Promise<NotificationResult>,
+): Promise<NotificationResult> {
+  let result = await send(chunks[0] ?? "");
+  for (const text of chunks.slice(1)) {
+    if (!result.success) return result;
+    result = await send(text);
+  }
+  return result;
+}
+
+/**
+ * Send notification via Telegram bot API. With OMC_CHANNEL_MEDIA=1 a text longer than one message goes out in
+ * several messages, cut at line ends; without it the text goes out whole, as before.
  */
 export async function sendTelegram(
+  config: TelegramNotificationConfig,
+  payload: NotificationPayload,
+): Promise<NotificationResult> {
+  if (!channelMediaEnabled()) return sendTelegramText(config, payload);
+  return sendChunks(chunkBlock(payload.message, TELEGRAM_MAX_TEXT_LENGTH), (text) =>
+    sendTelegramText(config, { ...payload, message: text }),
+  );
+}
+
+/**
+ * One Telegram text message. Uses native https module with IPv4 to avoid fetch/undici IPv6 connectivity issues.
+ */
+async function sendTelegramText(
   config: TelegramNotificationConfig,
   payload: NotificationPayload,
 ): Promise<NotificationResult> {
@@ -565,13 +627,37 @@ export interface TelegramDocumentInput {
 }
 
 /**
- * Send a file to a Telegram chat with sendDocument. The file is streamed from disk as multipart/form-data, so it is
- * never held in memory. Each refusal (configuration, token, not a regular file, over the Bot API limit) sends no request.
- * Error texts never contain the bot token.
+ * Send a file to a Telegram chat with sendDocument. Error texts never contain the bot token.
  */
 export async function sendTelegramDocument(
   config: TelegramNotificationConfig,
   input: TelegramDocumentInput,
+): Promise<NotificationResult> {
+  return uploadTelegramFile(config, {
+    method: "sendDocument",
+    fileField: "document",
+    filePath: input.filePath,
+    fileName: input.fileName,
+    fields: input.caption ? [["caption", input.caption]] : [],
+  });
+}
+
+/** One file of a Telegram multipart upload. `fields` are sent after chat_id, in order. */
+interface TelegramFileUpload {
+  method: "sendDocument" | "sendVoice";
+  fileField: "document" | "voice";
+  filePath: string;
+  fileName: string;
+  fields: Array<[name: string, value: string]>;
+}
+
+/**
+ * Streams a file to a Telegram method as multipart/form-data, so it is never held in memory. Each refusal
+ * (configuration, token, not a regular file, over the Bot API limit) sends no request.
+ */
+async function uploadTelegramFile(
+  config: TelegramNotificationConfig,
+  upload: TelegramFileUpload,
 ): Promise<NotificationResult> {
   const fail = (error: string): NotificationResult => ({
     platform: "telegram",
@@ -588,7 +674,7 @@ export async function sendTelegramDocument(
 
   let size: number;
   try {
-    const stats = statSync(input.filePath);
+    const stats = statSync(upload.filePath);
     if (!stats.isFile()) return fail("Not a regular file");
     if (stats.size > TELEGRAM_MAX_DOCUMENT_BYTES) return fail("File is larger than 50 MiB");
     size = stats.size;
@@ -598,13 +684,13 @@ export async function sendTelegramDocument(
   }
 
   const boundary = `omc${randomBytes(16).toString("hex")}`;
-  const safeName = input.fileName.replace(/["\r\n]/g, "_");
+  const safeName = upload.fileName.replace(/["\r\n]/g, "_");
   const fieldPart = (name: string, value: string): string =>
     `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`;
   const head = Buffer.from(
     fieldPart("chat_id", config.chatId) +
-      (input.caption ? fieldPart("caption", input.caption) : "") +
-      `--${boundary}\r\nContent-Disposition: form-data; name="document"; filename="${safeName}"\r\n` +
+      upload.fields.map(([name, value]) => fieldPart(name, value)).join("") +
+      `--${boundary}\r\nContent-Disposition: form-data; name="${upload.fileField}"; filename="${safeName}"\r\n` +
       "Content-Type: application/octet-stream\r\n\r\n",
     "utf-8",
   );
@@ -612,11 +698,9 @@ export async function sendTelegramDocument(
 
   return new Promise<NotificationResult>((resolve) => {
     const req = httpsRequest(
-      telegramRequestOptions(
+      telegramApiRequestOptions(
+        `/bot${config.botToken}/${upload.method}`,
         head.length + size + tail.length,
-        config.botToken,
-        SEND_TIMEOUT_MS,
-        "sendDocument",
         `multipart/form-data; boundary=${boundary}`,
       ),
       (res) => {
@@ -649,7 +733,7 @@ export async function sendTelegramDocument(
 
     // Every path that ends the upload stops the file read too, so a failed request does not leave the file open.
     // `end` is the last byte, inclusive. An empty file has none: end 0 reads at most one byte, and the size check catches it.
-    const fileStream = createReadStream(input.filePath, { start: 0, end: Math.max(size - 1, 0) });
+    const fileStream = createReadStream(upload.filePath, { start: 0, end: Math.max(size - 1, 0) });
     let readBytes = 0;
     fileStream.on("data", (chunk: Buffer | string) => {
       readBytes += Buffer.byteLength(chunk);
@@ -694,6 +778,27 @@ export async function sendTelegramDocument(
     });
     req.write(head);
     fileStream.pipe(req, { end: false });
+  });
+}
+
+export interface TelegramVoiceInput {
+  /** Absolute path of an OGG/Opus file. The caller removes it after the send. */
+  oggPath: string;
+  /** Message id of the text notification this voice note answers. */
+  replyTo?: string;
+}
+
+/** Send an OGG/Opus file to a Telegram chat with sendVoice (a voice note). Error texts never contain the bot token. */
+export async function sendTelegramVoice(
+  config: TelegramNotificationConfig,
+  input: TelegramVoiceInput,
+): Promise<NotificationResult> {
+  return uploadTelegramFile(config, {
+    method: "sendVoice",
+    fileField: "voice",
+    filePath: input.oggPath,
+    fileName: basename(input.oggPath),
+    fields: input.replyTo ? [["reply_to_message_id", input.replyTo]] : [],
   });
 }
 
@@ -772,10 +877,23 @@ export async function sendSlack(
 }
 
 /**
- * Send notification via Slack Bot Web API (chat.postMessage).
- * Returns message timestamp (ts) as messageId for reply correlation.
+ * Send notification via Slack Bot Web API (chat.postMessage). Returns message timestamp (ts) as messageId for reply
+ * correlation. With OMC_CHANNEL_MEDIA=1 a long text goes out as several messages, each
+ * with the mention, of at most `textChunkLimit` characters (default 8000); without it the text goes out whole, as before.
  */
 export async function sendSlackBot(
+  config: SlackBotNotificationConfig,
+  payload: NotificationPayload,
+): Promise<NotificationResult> {
+  if (!channelMediaEnabled()) return sendSlackBotText(config, payload);
+  const limit = Math.max(1000, config.textChunkLimit ?? SLACK_DEFAULT_TEXT_CHUNK_LIMIT);
+  const overhead = composeSlackText("", config.mention).length;
+  return sendChunks(chunkBlock(payload.message, limit - overhead), (text) =>
+    sendSlackBotText(config, { ...payload, message: text }),
+  );
+}
+
+async function sendSlackBotText(
   config: SlackBotNotificationConfig,
   payload: NotificationPayload,
 ): Promise<NotificationResult> {
@@ -951,7 +1069,7 @@ export async function sendWebhook(
  * Get the effective platform config for an event.
  * Event-level config overrides top-level defaults.
  */
-function getEffectivePlatformConfig<T>(
+export function getEffectivePlatformConfig<T>(
   platform: NotificationPlatform,
   config: NotificationConfig,
   event: NotificationEvent,
@@ -1072,6 +1190,13 @@ export async function dispatchNotifications(
   );
   if (feishuConfig?.enabled && allowed("feishu")) {
     promises.push(sendFeishu(feishuConfig, payloadFor("feishu")));
+  }
+
+  // Chat adapters (platforms/): each one whose OMC_<ID>=1 switch is set sends the payload, unless its handoff gate
+  // holds it (the screen is unlocked, or locked for less than the idle time).
+  for (const adapter of platformAdapters()) {
+    if (!allowed(adapter.id) || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
+    promises.push(adapter.send(payloadFor(adapter.id)));
   }
 
   if (promises.length === 0) {

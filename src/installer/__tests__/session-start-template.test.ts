@@ -5,7 +5,6 @@ import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { provisionStandaloneStateLockBridge } from '../index.js';
-// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { publishCacheOccupancy } from '../../../scripts/lib/cache-occupancy.mjs';
 import { copyHookLibDir } from '../../__tests__/helpers/hook-lib.js';
 

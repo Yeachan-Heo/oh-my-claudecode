@@ -332,4 +332,101 @@ describe("reply config", () => {
     expect(runtime.discordBotToken).toBe("top-level-token");
     expect(runtime.discordChannelId).toBe("top-level-channel");
   });
+
+  it("reads chat routes and rejects a telegram route without allowFrom when the config is read", async () => {
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        events: {
+          "ask-user-question": {
+            telegram: { enabled: true, botToken: "tg-token", chatId: "tg-chat" },
+          },
+        },
+        reply: {
+          enabled: true,
+          routes: [{ platform: "telegram", chat: "123", target: { pane: "%7" }, allowFrom: ["42"] }],
+        },
+      },
+    });
+    const { getReplyConfig } = await import("../config.js");
+    expect(getReplyConfig()?.routes?.[0]).toMatchObject({ chat: "123", target: { pane: "%7" }, allowFrom: ["42"] });
+
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        events: {
+          "ask-user-question": {
+            telegram: { enabled: true, botToken: "tg-token", chatId: "tg-chat" },
+          },
+        },
+        reply: {
+          enabled: true,
+          routes: [{ platform: "telegram", chat: "123", target: { pane: "%7" } }],
+        },
+      },
+    });
+    vi.resetModules();
+    const { getReplyConfig: readAgain } = await import("../config.js");
+    expect(() => readAgain()).toThrow("telegram route needs allowFrom");
+  });
+
+  it("reads the X adapter config only when it is enabled", async () => {
+    const x = { enabled: true, botUserId: "777", accessToken: "token", allowFrom: ["111"] };
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        events: {
+          "ask-user-question": {
+            telegram: { enabled: true, botToken: "tg-token", chatId: "tg-chat" },
+          },
+        },
+        reply: { enabled: true, x },
+      },
+    });
+    const { getReplyConfig } = await import("../config.js");
+    expect(getReplyConfig()?.x).toMatchObject({ botUserId: "777", allowFrom: ["111"], dailyReadLimit: 100 });
+
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        events: {
+          "ask-user-question": {
+            telegram: { enabled: true, botToken: "tg-token", chatId: "tg-chat" },
+          },
+        },
+        reply: { enabled: true, x: { ...x, enabled: false } },
+      },
+    });
+    vi.resetModules();
+    const { getReplyConfig: readOff } = await import("../config.js");
+    expect(readOff()?.x).toBeUndefined();
+  });
+
+  it("reads rooms only while OMC_ROOM_EVENTS=1, and marks the route of a room message_tool", async () => {
+    delete process.env.OMC_ROOM_EVENTS;
+    const notifications = {
+      enabled: true,
+      events: {
+        "ask-user-question": {
+          telegram: { enabled: true, botToken: "tg-token", chatId: "tg-chat" },
+        },
+      },
+      reply: {
+        enabled: true,
+        routes: [{ platform: "telegram", chat: "-100", target: { pane: "%7" }, allowFrom: ["42"] }],
+        rooms: ["telegram:-100"],
+      },
+    };
+    mockConfigFile({ notifications });
+    const { getReplyConfig } = await import("../config.js");
+    expect(getReplyConfig()?.rooms).toEqual([]);
+    expect(getReplyConfig()?.routes?.[0].visibleReplies).toBe("auto");
+
+    process.env.OMC_ROOM_EVENTS = "1";
+    vi.resetModules();
+    mockConfigFile({ notifications });
+    const { getReplyConfig: readOn } = await import("../config.js");
+    expect(readOn()?.rooms).toEqual(["telegram:-100"]);
+    expect(readOn()?.routes?.[0].visibleReplies).toBe("message_tool");
+  });
 });
