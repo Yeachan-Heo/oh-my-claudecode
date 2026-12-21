@@ -458,6 +458,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_KEYWORD_QUESTION_GATE",
+      "class": "internal"
+    },
+    {
       "name": "OMC_KNOWLEDGE_MODE",
       "class": "public"
     },
