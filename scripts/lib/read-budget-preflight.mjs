@@ -51,6 +51,14 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, sta
 import { extname, isAbsolute, join, relative, resolve } from 'path';
 import { globToRegExp } from './glob.mjs';
 import { skeletonLanguage } from './code-skeleton.mjs';
+import {
+  HISTORY_BLOCK_BYTES,
+  HISTORY_CONTEXT_BYTES,
+  markShownInSession,
+  readGateHistoryOn,
+  shownInSession,
+  timelineText,
+} from './read-gate-history.mjs';
 
 const STATE_FILENAME = 'read-budget-warnings.json';
 const WARNING_RETENTION_SECONDS = 6 * 3600;
@@ -61,6 +69,8 @@ const DEFAULT_MAX_LINES = 1500;
 // partial view that reads like a complete answer.
 const DEFAULT_MAX_BYTES = 45000;
 const DEFAULT_MODE = 'warn-then-deny';
+// A file below the budget gets its observation timeline as context from this size on; smaller reads cost little.
+const HISTORY_CONTEXT_MIN_BYTES = 8 * 1024;
 // Above this size we stop decoding the file to count lines and report bytes.
 const HUGE_FILE_BYTES = 5 * 1024 * 1024;
 const READ_TOOL_NAMES = new Set(['Read', 'View']);
@@ -299,10 +309,11 @@ function remedy(displayPath) {
   );
 }
 
-function warnReason(displayPath, measurement, maxLines, maxBytes) {
+function warnReason(displayPath, measurement, maxLines, maxBytes, timeline) {
   return (
     `[OMC READ BUDGET] \`${displayPath}\` is ${describeSize(measurement, maxLines, maxBytes)}. ` +
     'This full read is allowed once. ' +
+    (timeline ? `${timeline}\n` : '') +
     `${remedy(displayPath)} ` +
     'Read caps its own output at 25,000 tokens, so a full read of a file this size returns a partial ' +
     'view that still reads like a complete answer. ' +
@@ -310,14 +321,60 @@ function warnReason(displayPath, measurement, maxLines, maxBytes) {
   );
 }
 
-function denyReason(displayPath, measurement, maxLines, maxBytes) {
+function denyReason(displayPath, measurement, maxLines, maxBytes, timeline) {
   return (
     `[OMC READ BUDGET] Denied: \`${displayPath}\` is ${describeSize(measurement, maxLines, maxBytes)} ` +
     'and this call has no `offset`/`limit`. ' +
+    (timeline ? `${timeline}\n` : '') +
     `${remedy(displayPath)} ` +
     'Allowlist verbatim-value paths via `context.readBudget.allowPaths`, raise ' +
     '`context.readBudget.maxLines`/`context.readBudget.maxBytes`, or disable with `OMC_READ_BUDGET=off`.'
   );
+}
+
+/**
+ * The observation timeline of a full Read of a file below the budget, as context for the main agent: once per file and session,
+ * from HISTORY_CONTEXT_MIN_BYTES on, without offset or limit, and never for a subagent read (agentId set). Null when nothing
+ * applies.
+ *
+ * @param {object} args
+ * @param {string} args.toolName - Claude Code tool name.
+ * @param {object} [args.toolInput] - Tool input payload.
+ * @param {string} [args.agentId] - Subagent id of the call; a subagent read gets no context.
+ * @param {string} [args.sessionId] - Session of the call; the once-per-session marker is keyed by it.
+ * @param {string} [args.stateDir] - Directory of the marker.
+ * @param {string} [args.cwd=process.cwd()] - Directory used to resolve relative paths.
+ * @param {object} [args.env=process.env]
+ * @param {(absolutePath: string) => Array<object> | null} [args.historyLookup] - Observation rows of the file.
+ * @returns {string | null}
+ */
+export function evaluateReadHistoryContext({
+  toolName,
+  toolInput,
+  agentId,
+  sessionId,
+  stateDir,
+  cwd = process.cwd(),
+  env = process.env,
+  historyLookup,
+} = {}) {
+  if (toolName !== 'Read' || agentId || !sessionId || !historyLookup || !readGateHistoryOn(env)) return null;
+  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  if (hasTargetedRange(input)) return null;
+  const rawPath = extractReadPath(input);
+  if (!rawPath) return null;
+  const absolutePath = isAbsolute(rawPath) ? resolve(rawPath) : resolve(cwd, rawPath);
+  try {
+    const stats = statSync(absolutePath);
+    if (!stats.isFile() || stats.size < HISTORY_CONTEXT_MIN_BYTES) return null;
+  } catch {
+    return null;
+  }
+  if (shownInSession(stateDir, sessionId, absolutePath)) return null;
+  const timeline = timelineText(historyLookup(absolutePath), HISTORY_CONTEXT_BYTES);
+  if (!timeline) return null;
+  markShownInSession(stateDir, sessionId, absolutePath);
+  return timeline;
 }
 
 /**
@@ -331,8 +388,10 @@ function denyReason(displayPath, measurement, maxLines, maxBytes) {
  * @param {Function} [args.loadOmcConfig] - Resolved OMC config loader.
  * @param {string} [args.cwd=process.cwd()] - Directory used to resolve relative paths.
  * @param {boolean} [args.allowSkeleton=true] - `false` keeps the warn-then-deny gate even when OMC_READ_SKELETON=1.
- * @returns {null | { decision: 'block' | 'warn', reason: string, path: string, lineCount: number,
- *   byteSize: number, trigger: 'bytes' | 'lines' }}
+ * @param {(absolutePath: string) => Array<object> | null} [args.historyLookup] - Observation rows of the file (see
+ *   read-gate-history.mjs); their timeline is quoted in the warning and the denial, and returned with a skeleton decision.
+ * @returns {null | { decision: 'block' | 'warn' | 'skeleton', reason: string, path: string, lineCount: number,
+ *   byteSize: number, trigger: 'bytes' | 'lines', history?: Array<object> | null }}
  */
 export function evaluateReadBudget({
   toolName,
@@ -342,6 +401,7 @@ export function evaluateReadBudget({
   loadOmcConfig,
   cwd = process.cwd(),
   allowSkeleton = true,
+  historyLookup,
 } = {}) {
   if (!toolName) return null;
   if ((env.OMC_READ_BUDGET || '').trim().toLowerCase() === 'off') return null;
@@ -376,20 +436,23 @@ export function evaluateReadBudget({
 
   const displayPath = relative(cwd, absolutePath).split('\\').join('/') || rawPath;
   const mode = resolveMode(cfg);
+  const history = historyLookup ? historyLookup(absolutePath) : null;
   const base = {
     path: absolutePath,
     lineCount: measurement.lineCount,
     byteSize: measurement.byteSize,
     trigger: measurement.trigger,
   };
-  const warn = { decision: 'warn', reason: warnReason(displayPath, measurement, maxLines, maxBytes), ...base };
-  const block = { decision: 'block', reason: denyReason(displayPath, measurement, maxLines, maxBytes), ...base };
 
   // OMC_READ_SKELETON=1: a full Read of a covered source file is redirected to its skeleton by the caller, which falls back to
   // the gate below when the file has nothing to elide.
   if (allowSkeleton && env.OMC_READ_SKELETON?.trim() === '1' && READ_TOOL_NAMES.has(toolName) && skeletonLanguage(absolutePath) !== null) {
-    return { decision: 'skeleton', reason: '', ...base };
+    return { decision: 'skeleton', reason: '', history, ...base };
   }
+
+  const timeline = timelineText(history, HISTORY_BLOCK_BYTES);
+  const warn = { decision: 'warn', reason: warnReason(displayPath, measurement, maxLines, maxBytes, timeline), ...base };
+  const block = { decision: 'block', reason: denyReason(displayPath, measurement, maxLines, maxBytes, timeline), ...base };
 
   if (mode === 'warn') return warn;
   if (mode === 'deny') return block;

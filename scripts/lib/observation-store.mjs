@@ -221,6 +221,21 @@ export function observationRows(db, limit = 1000) {
   ).all(limit);
 }
 
+// Rows that contain the path as a substring; the exact entries are picked from them. Bounds the work of one lookup.
+const FILE_CANDIDATE_ROWS = 500;
+
+/**
+ * Observations whose `files` list has `file` as one entry (entries are split on commas and line breaks), newest first, at most
+ * `limit`. `file` is compared as written, so the caller passes the realpath the observer stored.
+ */
+export function observationRowsForFile(db, file, limit = 15) {
+  return db.prepare(
+    'SELECT id, session, ts, type, title, files FROM observations WHERE instr(files, ?) > 0 ORDER BY ts DESC, id DESC LIMIT ?',
+  ).all(file, FILE_CANDIDATE_ROWS)
+    .filter((row) => row.files.split(/[,\n]/).some((entry) => entry.trim() === file))
+    .slice(0, limit);
+}
+
 /** Summaries, newest first. */
 export function summaryRows(db, limit = 1000) {
   return db.prepare(
