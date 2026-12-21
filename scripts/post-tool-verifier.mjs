@@ -545,7 +545,6 @@ const TDD_BACKGROUND_READ_SUCCESS_PATTERNS = [
   /\b(?:Test Files|Tests?|Spec Files|Test Suites?|Suites?)\s*:?\s*\d+\s+passed\b/i,
   /\b\d+\s+(?:passed|passing)\s+in\b/i,
   /\b\d+\s+passing\b/i,
-  /\bTest result: ok\./i,
   /\bAll tests passed\b/i,
   /\bBUILD SUCCESS\b/,
   /\bPassed!\b/,
@@ -555,6 +554,10 @@ const TDD_BACKGROUND_READ_SUCCESS_PATTERNS = [
 // while other packages are still running, so tdd-guard decides from the tracked command whether it completes the run.
 const TDD_BACKGROUND_GO_PACKAGE_SUCCESS = /^\s*ok\s+\S+\s+(?:\(cached\)|\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|s|m|h)(?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|s|m|h))*)(?:\s+\[[^\]]*\])?\s*$/m;
 const TDD_BACKGROUND_GO_PACKAGE_SUMMARY = /^\s*(?:ok|\?)\s+\S+/gm;
+// Cargo prints one `test result: ok.` summary per test binary; integration/doc targets can still be running after the
+// first library summary, so tdd-guard requires invocation completion before accepting these summaries.
+const TDD_BACKGROUND_CARGO_SUCCESS = /^\s*test result:\s*ok\..*$/im;
+const TDD_BACKGROUND_CARGO_SUMMARY = /^\s*test result:\s*ok\./gim;
 
 // TAP streams individual `ok N - name` lines before the run ends; only a plan/tests footer plus a positive pass
 // summary is whole-run completion evidence.
@@ -572,13 +575,17 @@ function tddBackgroundReadOutcome(rawResponse, fallbackText) {
     return { ...outcome, failed: true, terminal: true };
   }
   if (TDD_BACKGROUND_READ_SUCCESS_PATTERNS.some((pattern) => pattern.test(failureText)) || hasTapSuccessSummary(failureText)) {
-    return { ...outcome, failed: false, terminal: true, goPackageSuccess: false };
+    return { ...outcome, failed: false, terminal: true, goPackageSuccess: false, goPackageCount: 0, cargoResultSuccess: false, cargoResultCount: 0 };
   }
   if (TDD_BACKGROUND_GO_PACKAGE_SUCCESS.test(failureText)) {
     const goPackageCount = (failureText.match(TDD_BACKGROUND_GO_PACKAGE_SUMMARY) ?? []).length;
-    return { ...outcome, failed: false, terminal: true, goPackageSuccess: true, goPackageCount };
+    return { ...outcome, failed: false, terminal: true, goPackageSuccess: true, goPackageCount, cargoResultSuccess: false, cargoResultCount: 0 };
   }
-  return { ...outcome, failed: false, terminal: false, goPackageSuccess: false, goPackageCount: 0 };
+  if (TDD_BACKGROUND_CARGO_SUCCESS.test(failureText)) {
+    const cargoResultCount = (failureText.match(TDD_BACKGROUND_CARGO_SUMMARY) ?? []).length;
+    return { ...outcome, failed: false, terminal: true, goPackageSuccess: false, goPackageCount: 0, cargoResultSuccess: true, cargoResultCount };
+  }
+  return { ...outcome, failed: false, terminal: false, goPackageSuccess: false, goPackageCount: 0, cargoResultSuccess: false, cargoResultCount: 0 };
 }
 
 // Completed background-task notifications are shipped inside the session transcript; parse their task ids when
@@ -1626,7 +1633,9 @@ async function main() {
                 failed: outcome.failed,
                 goPackageSuccess: outcome.goPackageSuccess === true,
                 goPackageCount: outcome.goPackageCount ?? 0,
-                completedTasks: outcome.goPackageSuccess === true ? completedBackgroundTaskIds(data, directory) : null,
+                cargoResultSuccess: outcome.cargoResultSuccess === true,
+                cargoResultCount: outcome.cargoResultCount ?? 0,
+                completedTasks: outcome.goPackageSuccess === true || outcome.cargoResultSuccess === true ? completedBackgroundTaskIds(data, directory) : null,
               };
             }
           }
@@ -1637,7 +1646,7 @@ async function main() {
           const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
           if (backgroundLaunch) recordTddBackgroundTest(writePath, backgroundLaunch.taskId, backgroundLaunch.command, backgroundLaunch.outputPath);
           if (backgroundResult) tddFieldsOfTaskOutput(writePath, backgroundResult.taskId, { failed: backgroundResult.failed });
-          if (backgroundRead) tddFieldsOfBackgroundRead(writePath, backgroundRead.filePath, { failed: backgroundRead.failed, cwd: directory, goPackageSuccess: backgroundRead.goPackageSuccess, goPackageCount: backgroundRead.goPackageCount, completedTasks: backgroundRead.completedTasks });
+          if (backgroundRead) tddFieldsOfBackgroundRead(writePath, backgroundRead.filePath, { failed: backgroundRead.failed, cwd: directory, goPackageSuccess: backgroundRead.goPackageSuccess, goPackageCount: backgroundRead.goPackageCount, cargoResultSuccess: backgroundRead.cargoResultSuccess, cargoResultCount: backgroundRead.cargoResultCount, completedTasks: backgroundRead.completedTasks });
           if (fields.length > 0) recordTddFields(writePath, fields);
         }
       } catch { /* never breaks the hook */ }

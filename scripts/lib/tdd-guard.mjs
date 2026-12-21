@@ -11,7 +11,7 @@
 // State: one file per session, tdd-guard.json under the state root (resolveSessionStatePathsForHook). Every write takes the
 // state lock and is atomic. Each stamp is a millisecond time that is strictly greater than every stamp already in the file,
 // so two events in the same millisecond keep their order. The decision reads the file only. Every failure lets the call through.
-import { mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
 import { tokenizeBash, wordValue } from './shell-parse.mjs';
@@ -310,6 +310,7 @@ function goPackageDirsUnder(directory) {
     for (const entry of entries) {
       if (entry.isDirectory()) {
         if (entry.name === 'vendor' || entry.name === 'testdata' || entry.name.startsWith('.') || entry.name.startsWith('_')) continue;
+        if (existsSync(join(current, entry.name, 'go.mod'))) continue;
         walk(join(current, entry.name));
       } else if (entry.isFile() && entry.name.endsWith('.go')) {
         hasGo = true;
@@ -325,15 +326,7 @@ function expectedGoPackageCount(command, cwd) {
   const targets = goTestTargets(command);
   if (targets === null) return 0;
   if (targets.length === 0) return 1;
-  let effectiveCwd = cwd;
-  const source = command.trim();
-  const { tokens, errors } = tokenizeBash(source);
-  if (errors.length === 0 && tokens.length >= 3
-    && tokens[0].type === 'word' && wordValue(tokens[0], source) === 'cd'
-    && tokens[1].type === 'word'
-    && tokens[2].type === 'op' && tokens[2].value === '&&') {
-    effectiveCwd = resolve(cwd, String(wordValue(tokens[1], source) ?? ''));
-  }
+  const effectiveCwd = effectiveTestCwd(command, cwd);
   const dirs = new Set();
   const wildcardTargets = targets.filter((target) => target.includes('...'));
   const explicitTargets = targets.filter((target) => !target.includes('...'));
@@ -348,6 +341,58 @@ function expectedGoPackageCount(command, cwd) {
   }
   if (wildcardTargets.length > 0 && explicitTargets.length === 0 && dirs.size === 1 && [...dirs][0].startsWith('wildcard:')) return 0;
   return dirs.size;
+}
+
+function effectiveTestCwd(command, cwd) {
+  const source = command.trim();
+  const { tokens, errors } = tokenizeBash(source);
+  if (errors.length === 0 && tokens.length >= 3
+    && tokens[0].type === 'word' && wordValue(tokens[0], source) === 'cd'
+    && tokens[1].type === 'word'
+    && tokens[2].type === 'op' && tokens[2].value === '&&') {
+    return resolve(cwd, String(wordValue(tokens[1], source) ?? ''));
+  }
+  return cwd;
+}
+
+function cargoTestRoot(command, cwd) {
+  if (typeof command !== 'string') return null;
+  const source = command.trim();
+  const { tokens, errors } = tokenizeBash(source);
+  if (errors.length > 0) return null;
+  const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, source) ?? ''));
+  const cargoIndex = words.indexOf('cargo');
+  if (cargoIndex < 0 || words[cargoIndex + 1] !== 'test') return null;
+  let dir = effectiveTestCwd(source, cwd);
+  for (let i = 0; i < 12; i += 1) {
+    if (existsSync(join(dir, 'Cargo.toml'))) return dir;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return effectiveTestCwd(source, cwd);
+}
+
+function countCargoTargetsInDirectory(directory, acceptFile) {
+  let count = 0;
+  let entries;
+  try { entries = readdirSync(directory, { withFileTypes: true }); } catch { return 0; }
+  for (const entry of entries) {
+    if (entry.isFile() && acceptFile(entry.name)) count += 1;
+    else if (entry.isDirectory() && existsSync(join(directory, entry.name, 'main.rs'))) count += 1;
+  }
+  return count;
+}
+
+function expectedCargoSummaryCount(command, cwd) {
+  const root = cargoTestRoot(command, cwd);
+  if (!root) return 0;
+  let count = 0;
+  if (existsSync(join(root, 'src', 'lib.rs'))) count += 2; // library unit tests + doctest summary
+  if (existsSync(join(root, 'src', 'main.rs'))) count += 1;
+  count += countCargoTargetsInDirectory(join(root, 'src', 'bin'), (name) => name.endsWith('.rs'));
+  count += countCargoTargetsInDirectory(join(root, 'tests'), (name) => name.endsWith('.rs'));
+  return count;
 }
 
 /** Stores a background test command under its task id for a later TaskOutput or output-file read. */
@@ -453,7 +498,7 @@ export function tddFieldsOfTaskOutput(path, taskId, { failed }) {
 }
 
 /** Applies a Read of a tracked background output file in one locked transaction. */
-export function tddFieldsOfBackgroundRead(path, filePath, { failed, cwd = process.cwd(), goPackageSuccess = false, goPackageCount = 0, completedTasks = null }) {
+export function tddFieldsOfBackgroundRead(path, filePath, { failed, cwd = process.cwd(), goPackageSuccess = false, goPackageCount = 0, cargoResultSuccess = false, cargoResultCount = 0, completedTasks = null }) {
   if (!filePath) return [];
   try {
     let applied = [];
@@ -484,6 +529,14 @@ export function tddFieldsOfBackgroundRead(path, filePath, { failed, cwd = proces
         const expected = expectedGoPackageCount(matchedEntry.command, cwd);
         const got = Number.isSafeInteger(goPackageCount) && goPackageCount > 0 ? goPackageCount : 0;
         if (!notified && got < (expected > 0 ? expected : 2)) return;
+      }
+      if (fresh && cargoResultSuccess && !failed) {
+        const notified = completedTasks instanceof Set && completedTasks.has(matchedId);
+        if (!notified) {
+          const expected = expectedCargoSummaryCount(matchedEntry.command, cwd);
+          const got = Number.isSafeInteger(cargoResultCount) && cargoResultCount > 0 ? cargoResultCount : 0;
+          if (got < (expected > 0 ? expected : 2)) return;
+        }
       }
       const fields = fresh ? tddFieldsOfBash(matchedEntry.command, { failed }) : [];
       if (fresh) markBackgroundCompleted(state, matchedEntry);
