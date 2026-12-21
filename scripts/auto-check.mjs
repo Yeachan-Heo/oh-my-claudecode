@@ -22,6 +22,7 @@ import { dirname, join, relative, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { LINT_TIMEOUT_MS, lintArgvFor, readAutoCheckConfig } from './lib/auto-check-config.mjs';
 import { formatAfterEdit, loadFormatterSetting } from './lib/formatter.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
@@ -57,7 +58,8 @@ function lastLines(text, count) {
   return text.replace(/\s+$/, '').split('\n').slice(-count).join('\n');
 }
 
-// Runs an argv without a shell. A command that cannot start, is killed or exits non-zero has failed.
+// Runs an argv without a shell. A command that is not installed or runs out of time is a tool problem: `unavailable` is set
+// and the check is not a failure. A command that exits non-zero has failed.
 function runArgv(argv, cwd, timeout) {
   const result = spawnSync(argv[0], argv.slice(1), {
     cwd,
@@ -66,7 +68,8 @@ function runArgv(argv, cwd, timeout) {
     maxBuffer: 8 * 1024 * 1024,
     windowsHide: true,
   });
-  if (result.error?.code === 'ENOENT') return { failed: true, output: `command not found: ${argv[0]}` };
+  if (result.error?.code === 'ENOENT') return { unavailable: true, output: `command not found: ${argv[0]}` };
+  if (result.error?.code === 'ETIMEDOUT') return { unavailable: true, output: `timed out after ${timeout} ms: ${argv[0]}` };
   const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
   if (result.error) return { failed: true, output: `${output}\n${result.error.message}` };
   return { failed: result.status !== 0, output };
@@ -83,7 +86,15 @@ function readState(path) {
     files: parsed.files && typeof parsed.files === 'object' ? parsed.files : {},
     dirty: parsed.dirty === true,
     testFailures: Number.isInteger(parsed.testFailures) ? parsed.testFailures : 0,
+    noted: parsed.noted && typeof parsed.noted === 'object' ? parsed.noted : {},
   };
+}
+
+// A tool that cannot run is noted once per session under its key; the note carries no fix round and no Stop block.
+function toolNote(state, key, text) {
+  if (state.noted[key]) return '';
+  state.noted[key] = true;
+  return `[AUTO CHECK] ${text}`;
 }
 
 function writeState(path, state) {
@@ -137,7 +148,7 @@ async function postToolUse(data) {
   const state = readState(statePath);
   state.dirty = true;
 
-  const config = readAutoCheckConfig(cwd);
+  const config = readAutoCheckConfig();
   const argv = lintArgvFor(config, file);
   if (!argv) {
     writeState(statePath, state);
@@ -147,6 +158,11 @@ async function postToolUse(data) {
   }
 
   const lint = runArgv(argv, cwd, LINT_TIMEOUT_MS);
+  if (lint.unavailable) {
+    const note = toolNote(state, `lint:${argv[0]}`, `${lint.output}: the lint step is skipped for this session.`);
+    writeState(statePath, state);
+    return emitNotes([formatNote, note]);
+  }
   if (!lint.failed) {
     delete state.files[file];
     writeState(statePath, state);
@@ -170,11 +186,16 @@ async function stop(data) {
   const cwd = data.cwd || process.cwd();
   const statePath = await stateFileFor(cwd, data.session_id || data.sessionId || '');
   const state = readState(statePath);
-  const config = readAutoCheckConfig(cwd);
+  const config = readAutoCheckConfig();
   if (!config.test || !state.dirty) return emitContinue();
 
   state.dirty = false;
   const run = runArgv(config.test, cwd, config.testTimeoutMs);
+  if (run.unavailable) {
+    const note = toolNote(state, `test:${config.test[0]}`, `${run.output}: the test step is skipped for this session.`);
+    writeState(statePath, state);
+    return note ? emit({ continue: true, systemMessage: note }) : emitContinue();
+  }
   if (!run.failed) {
     state.testFailures = 0;
     writeState(statePath, state);
@@ -194,6 +215,7 @@ async function stop(data) {
 }
 
 async function main() {
+  hardenWindowsExeSearch();
   if (process.env.OMC_AUTO_CHECK !== '1') {
     emit({ continue: true });
     return;

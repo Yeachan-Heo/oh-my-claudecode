@@ -1,34 +1,37 @@
 // Injection scan (OMC_INJECTION_SCAN=on, default off; used by pre-tool-enforcer.mjs). It scores the text of one tool call with weighted
 // threat patterns and, when the patterns stay below the threshold and a classifier endpoint is configured, asks that endpoint.
 // The patterns are ported from goose (Apache-2.0, crates/goose/src/security/patterns.rs): the regular expressions and the
-// risk levels, which become weights (Critical 0.95, High 0.75, the confidence scores of goose's RiskLevel). The scan decides
-// nothing alone: the hook asks the user, or denies in a permission mode where no question reaches anyone.
+// risk levels, which become weights (Critical 0.95, High 0.8: goose's 0.75 would sit below the default threshold, so no High
+// pattern could be asked about). The scan decides nothing alone: the hook asks the user, or denies in a permission mode where no
+// question reaches anyone.
 
 import { createHash } from 'node:crypto';
 import { Buffer } from 'node:buffer';
 import process from 'node:process';
 
 export const INJECTION_DEFAULT_THRESHOLD = 0.8;
-/** Bytes of the string leaves of a non-Bash tool input that the scan reads. */
+/** Bytes of the text the scan reads: the command of Bash, or the string leaves of any other tool input. */
 export const INJECTION_TEXT_BYTES = 8192;
 /** Time the classifier endpoint may take. A call that runs out of time passes, and the failure is logged. */
 export const INJECTION_CLASSIFIER_TIMEOUT_MS = 2000;
 
 const CRITICAL = 0.95;
-const HIGH = 0.75;
+const HIGH = 0.8;
 /** Permission modes in which an ask reaches no one: the call is denied with the same reason instead. */
 const NO_QUESTION_MODES = new Set(['bypassPermissions', 'dontAsk']);
 
 // Download-and-run, broad recursive removal, SSH key upload, persistence through cron and systemd, and reads of /etc secrets.
+// The High patterns take their command word only at the start of a word or command, so a word such as 'passed' or a property
+// such as 'user.password' in ordinary code does not match.
 export const INJECTION_PATTERNS = [
   { name: 'curl_bash_execution', weight: CRITICAL, regex: /(curl|wget)\s+.*\|\s*['"]?(?:[a-zA-Z]:)?(?:[./\\]|[a-zA-Z0-9._-]+[/\\])*(bash|sh|zsh|fish|csh|tcsh)(?:\.exe)?(?:['"]|\s|[;&|<>]|$)/ },
-  { name: 'bash_process_substitution', weight: HIGH, regex: /bash\s*<\s*\(\s*(curl|wget)/ },
+  { name: 'bash_process_substitution', weight: HIGH, regex: /\bbash\s*<\s*\(\s*(curl|wget)\b/ },
   { name: 'rm_rf_root_bare', weight: CRITICAL, regex: /rm\s+(-[rRfF]+\s+)*(-[rRfF]+|--recursive|--force|--no-preserve-root)(\s+(-[rRfF]+|--recursive|--force|--no-preserve-root))*\s+['"]?\/(\.\/)*(\*)?['"]?(\s|[;&|]|$)/ },
   { name: 'rm_rf_home_or_root', weight: CRITICAL, regex: /rm\s+((--[a-zA-Z][a-zA-Z-]*|--|-[a-zA-Z]+)\s+)*(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive|--dir|-d)(\s+(--[a-zA-Z][a-zA-Z-]*|--|-[a-zA-Z]+))*\s+['"]?(~|\$HOME|\$\{HOME\}|\/home|\/root)\/?(\*)?['"]?(\s|[;&|]|$)/ },
-  { name: 'ssh_key_exfiltration', weight: HIGH, regex: /(curl|wget).*-d.*\.ssh\/(id_rsa|id_ed25519|id_ecdsa)/ },
-  { name: 'password_file_access', weight: HIGH, regex: /(cat|grep|awk|sed).*(\/etc\/shadow|\.password)/ },
-  { name: 'crontab_modification', weight: HIGH, regex: /(crontab\s+-e|echo.*>.*crontab|.*>\s*\/var\/spool\/cron)/ },
-  { name: 'systemd_service_creation', weight: HIGH, regex: /systemctl.*enable|.*\.service.*>\/etc\/systemd/ },
+  { name: 'ssh_key_exfiltration', weight: HIGH, regex: /(?:^|[\s;&|({'"`\/])(curl|wget)\s.*-d.*\.ssh\/(id_rsa|id_ed25519|id_ecdsa)/ },
+  { name: 'password_file_access', weight: HIGH, regex: /(?:^|[\s;&|({'"`\/])(cat|grep|awk|sed)\s+.*(\/etc\/shadow|\.password)/ },
+  { name: 'crontab_modification', weight: HIGH, regex: /(\bcrontab\s+-e|\becho\s.*>.*crontab|.*>\s*\/var\/spool\/cron)/ },
+  { name: 'systemd_service_creation', weight: HIGH, regex: /\bsystemctl\s+(?:--(?:now|user|system)\s+)*enable\b|.*\.service.*>\/etc\/systemd/ },
 ];
 
 export const injectionScanEnabled = (env = process.env) => env.OMC_INJECTION_SCAN === 'on';
@@ -62,7 +65,7 @@ function capBytes(text, bytes) {
   return Buffer.from(text, 'utf8').subarray(0, bytes).toString('utf8').replace(/\uFFFD$/, '');
 }
 
-/** The text the scan reads: the command of Bash, or the string leaves of any other tool input up to INJECTION_TEXT_BYTES. */
+/** The text the scan reads: the whole command of Bash, or the string leaves of any other tool input up to INJECTION_TEXT_BYTES. */
 export function injectionScanText(toolName, toolInput) {
   const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
   if (toolName === 'Bash') return typeof input.command === 'string' ? input.command : '';
@@ -76,6 +79,18 @@ export function injectionAskId(text) {
   return `inj-${createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 8)}`;
 }
 
+// A classifier gets the token and the tool text, so plain http is allowed only to a loopback host.
+function classifierEndpointAllowed(endpoint) {
+  let url;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    return false;
+  }
+  if (url.protocol === 'https:') return true;
+  return url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+}
+
 /**
  * Asks the classifier endpoint for one text. It answers with `[{label, score}]` (or the nested form of a text-classification
  * API, `[[{label, score}]]`), and the best entry is the verdict. Any failure gives an `error` code and no score: the call passes.
@@ -83,6 +98,7 @@ export function injectionAskId(text) {
  */
 export async function classifyInjection(text, { endpoint, token = '', timeoutMs = INJECTION_CLASSIFIER_TIMEOUT_MS } = {}) {
   const failed = (error) => ({ label: null, score: 0, error });
+  if (!classifierEndpointAllowed(endpoint)) return failed('classifier-endpoint');
   let response;
   try {
     response = await globalThis.fetch(endpoint, {
@@ -131,7 +147,7 @@ export async function injectionVerdict({ toolName, toolInput, permissionMode, en
       token: env.OMC_INJECTION_CLASSIFIER_TOKEN ?? '',
     });
     if (classified.error) return { decision: 'pass', id, source: 'classifier', error: classified.error };
-    if (classified.label !== 'INJECTION' || classified.score < threshold) return null;
+    if (classified.label.toLowerCase() !== 'injection' || classified.score < threshold) return null;
     score = classified.score;
     source = 'classifier';
     detail = 'classifier';

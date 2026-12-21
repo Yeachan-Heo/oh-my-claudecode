@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "fs";
 import { homedir } from "os";
 import { join, resolve } from "path";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
-import { LOG_FILE, SCOPES, evaluateToolPolicies, loadToolPolicyConfig, scopePath, setPolicyEnabled, summarizeToolPolicyLog } from "../../../scripts/lib/tool-policy.mjs";
+import { LOG_FILE, SCOPES, decideCatalogPolicy, evaluateToolPolicies, loadToolPolicyConfig, scopePath, setPolicyEnabled, summarizeToolPolicyLog } from "../../../scripts/lib/tool-policy.mjs";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
 import { POLICIES, bashPipelines, maskArgv } from "../../../scripts/lib/tool-policy-catalog.mjs";
 import { searchSessionHistory } from "../../features/session-history-search/index.js";
@@ -288,7 +288,7 @@ export async function toolPolicyBacktest(name: string, options: ToolPolicyBackte
   let hits = 0;
   for (const call of calls) {
     const result = policy
-      ? policy.decide({
+      ? decideCatalogPolicy(policy, {
           toolName: "Bash",
           toolInput: { command: call.command },
           cwd: call.cwd || options.cwd,
