@@ -947,6 +947,9 @@
     },
     {
       "name": "OMC_SMITHERY_API_KEY",
+      "class": "public"
+    },
+    {
       "name": "OMC_STANDING_CONSENTS",
       "class": "public"
     },
