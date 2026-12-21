@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (121 Total)](#skills-121-total)
+- [Skills (123 Total)](#skills-123-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -835,6 +835,27 @@ omc session discover --no-rtk
 - `adoption` is the share of calls whose command already starts with `rtk`
 - Subagent transcripts are reported apart as `podagenci` and do not change the main totals
 
+### `omc session archive | archived | restore | open | prune`
+
+```bash
+omc session archive --older-than 23d
+omc session archive <id> --move
+omc session archived --json
+omc session restore <id>
+omc session open <id>
+omc session prune --keep-days 90 --max-entries 500 --dry-run
+omc session search needle --include-archived
+```
+
+- Claude Code deletes transcripts after `cleanupPeriodDays` (default 30) without a message. `archive` keeps a gzip copy with metadata under the OMC state directory (`session-archive/<project>/`); the original stays unless `--move` is given
+- `archive` takes session ids, `--older-than <duration>` (`m`, `h`, `d`, `w`), or `--all-closed` (transcripts idle for at least one hour)
+- `archived` lists the archive newest first; `--query` filters by id, project, or first prompt
+- `restore` checks the SHA-256 of the archive before it writes anything, puts the original bytes back, and refuses to overwrite without `--force`; a mismatch exits with code 2
+- `open` unpacks a verified copy outside the Claude projects directory and prints the `claude --resume <path>` command
+- `prune` removes archives older than `--keep-days` and those beyond the newest `--max-entries`; it deletes only with `--yes` and previews with `--dry-run`
+- `search --include-archived` also searches the archive
+- Opt-in SessionStart hook: `OMC_SESSION_ARCHIVE=1` archives transcripts older than `cleanupPeriodDays` minus 7 days; it never changes or removes the originals
+
 ### `omc checkpoint`
 
 Workspace snapshot/rollback for autonomous runs, built on git "shadow commits": the full working tree (tracked, modified, and untracked non-ignored files) is captured into `refs/omc/checkpoints/` without touching HEAD, the index, or the worktree.
@@ -842,13 +863,36 @@ Workspace snapshot/rollback for autonomous runs, built on git "shadow commits": 
 ```bash
 omc checkpoint create --label "before ralph run"
 omc checkpoint list
-omc checkpoint rollback <id> --force
+omc checkpoint diff <id>
+omc checkpoint rollback <id> --path src/app.ts
+omc checkpoint rollback --turn 3 --force
+omc checkpoint prune
 ```
 
 - `create` never touches HEAD or the working tree; restore points appear only under `refs/omc/checkpoints/`
+- `diff` lists the paths that differ between a checkpoint and the working tree
 - `rollback` restores the worktree and index and removes files created after the snapshot (`git clean -fd` keeps ignored paths such as `node_modules`)
-- `rollback` refuses to discard uncommitted changes unless `--force` is passed
-- Requires a git repository; no external storage is involved
+- `rollback --path <p>` restores only the given paths and keeps the rest of the working tree
+- `rollback --turn <n>` uses the first automatic checkpoint of turn `n`
+- `rollback` refuses to discard uncommitted changes unless `--force` is passed (whole-tree rollback); every rollback first writes a `pre-rollback <id>` checkpoint
+- Requires a git repository for `create`; no external storage is involved
+
+#### Automatic checkpoints (`OMC_AUTO_CHECKPOINT=1`, default off)
+
+With `OMC_AUTO_CHECKPOINT=1`, the UserPromptSubmit and PreToolUse hooks take one checkpoint per turn and agent (label `auto t<turn> <agent>: <prompt>`) before the first `Write`, `Edit`, `MultiEdit`, `NotebookEdit` or `Bash` call. Subagent calls are covered too. The first checkpoint of a turn writes no new ref when the tree is unchanged since the previous checkpoint; later agents of the same turn always get their own. A snapshot takes at most 8 seconds; a failed snapshot never blocks the tool.
+
+- `OMC_AUTO_CHECKPOINT_KEEP` (default `50`): newest automatic checkpoints kept; older ones are pruned after each snapshot. Other labels are never pruned automatically.
+- `OMC_AUTO_CHECKPOINT_DAYS` (default `7`): automatic checkpoints older than this many days are pruned.
+- Outside a git repository, automatic checkpoints go to a shadow git directory under the OMC state root (`<OMC_HOME>/state/checkpoints/<project>.git`); the directory itself gets no `.git`.
+- `omc checkpoint list`, `diff` and `rollback` in a terminal read the shadow directory only when `OMC_AUTO_CHECKPOINT=1` is set in that shell too (the hooks get it from the `env` block of the settings file, a plain terminal does not). Without it, a directory outside git reports no checkpoints.
+- The `.omc/` state directory is never part of a snapshot and never removed by a rollback.
+
+#### Turn commits and `omc undo` (`OMC_AUTO_COMMIT=1`, default off)
+
+With `OMC_AUTO_COMMIT=1`, the first write of a turn saves the user's own dirty tracked files in a commit `chore(omc): save uncommitted changes`. At Stop (`scripts/auto-commit.mjs`) the files the turn changed are committed as `chore(omc): <prompt>` with `OMC-Session:` and `OMC-Turn:` trailers. Git hooks run on these commits. A refused commit leaves the files dirty and shows one notice per session.
+
+- `OMC_AUTO_COMMIT_DIRTY=off`: the user's dirty files are not saved apart; they stay out of the turn commit unless the turn changes them.
+- `omc undo [--yes]` removes the HEAD turn commit after a `pre-undo` checkpoint. It refuses a commit without the `OMC-Session:` trailer, a commit already in a remote branch, and a commit whose files have uncommitted changes. Without `--yes` it only shows the commit.
 
 ### `omc finalize`
 
@@ -1246,7 +1290,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (121 Total)
+## Skills (123 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1261,6 +1305,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `agent-doc-discipline`    | Writing-time discipline for agent-facing documents: checkable rules with a why, steps first, one meaning one home | `/oh-my-claudecode:agent-doc-discipline` |
 | `agent-quality`           | Manual checklist for a session that feels less capable: model, context pressure, compaction, memory, skills | `/oh-my-claudecode:agent-quality`           |
 | `agent-topology`          | Audit whether a multi-agent setup earns its coordination cost, boundary by boundary, against the single-expert null | `/oh-my-claudecode:agent-topology` |
+| `annotate`                | Act on numbered notes about a file or the last reply; needs `OMC_ANNOTATE=1` to render | `/oh-my-claudecode:annotate`               |
 | `architect`               | Parallel design exploration before cross-boundary code; decision with rejected alternatives | `/oh-my-claudecode:architect`             |
 | `architecture-survey`     | Shipyard survey: report ranked architecture-deepening candidates with evidence, never edit code | `/oh-my-claudecode:architecture-survey`     |
 | `arena`                   | N-candidate bakeoff: parallel attempts, cross-judge, pick by rubric, graft the best parts      | `/oh-my-claudecode:arena`                   |
@@ -1360,6 +1405,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `skillify`                | Extract a reusable skill from the current session                              | `/oh-my-claudecode:skillify`                |
 | `standup`                 | Cross-branch standup: branches talk in one shared room until they agree on a consolidation plan | `/oh-my-claudecode:standup` |
 | `statechart`              | Check a TLA+ model as a Mermaid statechart; shortest path to each broken rule  | `/oh-my-claudecode:statechart`              |
+| `streamdeck-cmux`         | Manual Stream Deck operator skill for interactive cmux sessions; answers through omc deck only | `/oh-my-claudecode:streamdeck-cmux` |
 | `team`                    | Coordinated multi-agent workflow                                               | `/oh-my-claudecode:team`                    |
 | `team-report`             | Team activity report from GitHub and Discord (manual; needs `OMC_TEAM_REPORT=1`) | `/oh-my-claudecode:team-report`             |
 | `teach`                   | Explain a subsystem by composing how and why, with a landing check             | `/oh-my-claudecode:teach`                   |
@@ -1532,7 +1578,8 @@ OMC registers hook scripts across Claude Code lifecycle events. For detailed doc
 | **UserPromptSubmit**   | `keyword-detector.mjs`, `skill-injector.mjs`                                                                      | 30s outer fuse per command; 8s, 12s trusted Worker limits |
 | **SessionStart**       | `session-start.mjs`, `setup-init.mjs` (init), `setup-maintenance.mjs` (maintenance) | 5s, 30s, 60s |
 | **PreToolUse**         | `pre-tool-enforcer.mjs`                                                                                           | 60s trusted Worker |
-| **PermissionRequest**  | `permission-handler.mjs` (Bash only)                                                                              | 5s trusted Worker |
+| **PermissionRequest**  | `permission-handler.mjs` (Bash only), `session-events.mjs deck` (every tool, while `deck.enabled` is on)                                                                              | 5s trusted Worker |
+| **Notification**       | `session-events.mjs deck` (matcher `idle_prompt`, while `deck.enabled` is on) | 5s |
 | **PostToolUse**        | `post-tool-verifier.mjs`, `project-memory-posttool.mjs` (Read, Write, Edit, Glob, Grep, Bash), `post-tool-rules-injector.mjs` | 10s, 3s, 3s trusted Workers |
 | **PostToolUseFailure** | `post-tool-use-failure.mjs`                                                                                       | 3s               |
 | **SubagentStart**      | `subagent-tracker.mjs start`                                                                                      | 3s               |
@@ -1816,6 +1863,30 @@ omc moa list [--json]                # Show the mixture-of-agents presets of the
 tail -20 .omc/state/agent-replay-*.jsonl
 ls .omc/sessions/*.json
 ```
+
+### Grade Sessions
+
+`omc session grade` stores a grade on a saved session. Graders judge its transcript; a CI job can store its own verdict instead.
+
+```bash
+omc session grade <id> --graders graders.json      # run a grader file (a JSON array) on the session
+omc session grade --all --since 24h --graders graders/   # every project session changed in the last 24 hours
+omc session grade <id> --grade pass --source ci --ref "$BUILD_URL"   # store a verdict from CI
+omc session grades <id> --json                     # read back the stored grades
+```
+
+A CI job can fix the session id before it starts Claude (`claude -p --session-id <uuid>`), run its own checks, and then store the verdict on that session:
+
+```bash
+SESSION=$(uuidgen)
+claude -p --session-id "$SESSION" "fix the failing test"
+# run the project's own checks, then:
+omc session grade "$SESSION" --grade pass --source ci --ref "$BUILD_URL"
+```
+
+A session whose transcript changed in the last 120 seconds is skipped (`skipped_active`), so grade after the session has ended (`--active-window <seconds>` changes the window). The same verdict again changes nothing (`unchanged`); another verdict replaces the stored one.
+
+Exit codes: with `--graders`, 0 when every grader passed and a session was graded or unchanged, 1 when a grader failed, 2 when nothing was graded or a transcript could not be read. With `--grade`, 0 when the verdict is stored or already stored, 2 when the session was skipped as active.
 
 ### HUD Presets
 

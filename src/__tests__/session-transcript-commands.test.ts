@@ -570,14 +570,14 @@ describe('transcript reader probe', () => {
 });
 
 describe('session history command surface', () => {
-  it('lists the nine session subcommands', async () => {
+  it('lists the session subcommands', async () => {
     // Importing the CLI parses argv unless the skip flag is set at import time.
     vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
     const { buildProgram } = await import('../cli/index.js');
     vi.unstubAllEnvs();
     const session = buildProgram().commands.find((command) => command.name() === 'session');
     expect(session?.commands.map((command) => command.name()).sort()).toEqual(
-      ['compare', 'discover', 'export', 'friction', 'import', 'search', 'timeline', 'turns', 'usage'],
+      ['archive', 'archived', 'compare', 'discover', 'export', 'friction', 'grade', 'grades', 'import', 'open', 'prune', 'restore', 'search', 'timeline', 'turns', 'usage']
     );
   });
 

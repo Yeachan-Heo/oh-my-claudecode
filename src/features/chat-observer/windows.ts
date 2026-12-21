@@ -1,0 +1,224 @@
+import { CONVERSATION_GAP_MS, DEFAULT_MAX_AGE_MS, DEFAULT_MAX_LINES, DEFAULT_QUIET_MS } from './constants.js';
+import type { ChatEvent } from './types.js';
+
+/**
+ * Groups chat events into windows, the unit the model reads. Rules follow the windowing of the claude-mem iMessage
+ * observer (docs/imessage-group-observer.md, Apache-2.0): a window is handed over after the chat is quiet for a
+ * while, when it holds enough lines, or when it is old enough; a long silence starts a new conversation.
+ * Edits, unsends and tapbacks change only the window that is still open. The collector is pure and takes the clock as
+ * an argument, so tests drive it without timers.
+ */
+
+export interface WindowOptions {
+  /** Hand a window over once its chat has been quiet this long. */
+  quietMs: number;
+  /** Hand a window over once it holds this many lines. */
+  maxLines: number;
+  /** Hand a window over once its first line is this old. */
+  maxAgeMs: number;
+  /** A silence this long ends a conversation. */
+  conversationGapMs: number;
+}
+
+export const DEFAULT_WINDOW_OPTIONS: WindowOptions = {
+  quietMs: DEFAULT_QUIET_MS,
+  maxLines: DEFAULT_MAX_LINES,
+  maxAgeMs: DEFAULT_MAX_AGE_MS,
+  conversationGapMs: CONVERSATION_GAP_MS,
+};
+
+export interface WindowLine {
+  id: string;
+  ts: number;
+  author: string;
+  kind: 'message' | 'reaction';
+  text: string;
+  /** For a reaction: the message it is on. */
+  targetId?: string;
+}
+
+export interface ChatWindow {
+  /** Identifies the chat and, for Slack, the thread. */
+  key: string;
+  chatId: string;
+  chatName: string;
+  thread?: string;
+  direct: boolean;
+  /** 1-based number of the conversation this window belongs to inside its chat. */
+  conversation: number;
+  /** Clock time when the window was opened. */
+  openedAt: number;
+  lines: WindowLine[];
+}
+
+export function windowKey(event: Pick<ChatEvent, 'chatId' | 'thread'>): string {
+  return JSON.stringify([event.chatId, event.thread ?? null]);
+}
+
+/** A window key is [chatId, thread]; a thread window has a thread. */
+function isThreadKey(key: string): boolean {
+  return (JSON.parse(key) as [string, string | null])[1] !== null;
+}
+
+interface ChatState {
+  open: ChatWindow | null;
+  conversation: number;
+  /** Clock time of the last change in this chat, open window or not. */
+  lastAt: number | null;
+}
+
+export class WindowCollector {
+  private readonly states = new Map<string, ChatState>();
+
+  constructor(private readonly options: WindowOptions) {}
+
+  /** Apply one event. Returns the windows that must be handed over now. */
+  add(event: ChatEvent, now: number): ChatWindow[] {
+    const key = windowKey(event);
+    const state = this.stateOf(key);
+    switch (event.kind) {
+      case 'message':
+        return this.addMessage(event, now, key, state);
+      case 'edit':
+        this.edit(event, now, state);
+        return [];
+      case 'unsend':
+        this.unsend(event, state);
+        return [];
+      case 'reaction':
+        this.react(event, now, state);
+        return [];
+      case 'unreaction':
+        this.unreact(event, state);
+        return [];
+      default:
+        return [];
+    }
+  }
+
+  /** Hand over the windows whose chat has gone quiet or that are too old. */
+  tick(now: number): ChatWindow[] {
+    const handed: ChatWindow[] = [];
+    for (const [key, state] of this.states) {
+      if (state.open && state.lastAt !== null && (now - state.lastAt >= this.options.quietMs || now - state.open.openedAt >= this.options.maxAgeMs)) {
+        handed.push(this.handOver(state));
+      }
+      // A closed thread that has been quiet for a conversation gap is forgotten; a chat keeps its conversation number.
+      if (!state.open && isThreadKey(key) && (state.lastAt === null || now - state.lastAt >= this.options.conversationGapMs)) {
+        this.states.delete(key);
+      }
+    }
+    return handed;
+  }
+
+  /** Hand over every open window, for a clean shutdown. */
+  drain(): ChatWindow[] {
+    const handed: ChatWindow[] = [];
+    for (const state of this.states.values()) {
+      if (state.open && state.open.lines.length > 0) handed.push(this.handOver(state));
+      else state.open = null;
+    }
+    return handed;
+  }
+
+  private stateOf(key: string): ChatState {
+    let state = this.states.get(key);
+    if (!state) {
+      state = { open: null, conversation: 1, lastAt: null };
+      this.states.set(key, state);
+    }
+    return state;
+  }
+
+  private addMessage(event: ChatEvent, now: number, key: string, state: ChatState): ChatWindow[] {
+    if (!state.open) {
+      if (state.lastAt !== null && now - state.lastAt >= this.options.conversationGapMs) state.conversation += 1;
+      state.open = {
+        key,
+        chatId: event.chatId,
+        chatName: event.chatName,
+        thread: event.thread,
+        direct: event.direct,
+        conversation: state.conversation,
+        openedAt: now,
+        lines: [],
+      };
+    }
+    state.open.lines.push({ id: event.id, ts: event.ts, author: event.author, kind: 'message', text: event.text });
+    state.lastAt = now;
+    if (state.open.lines.length >= this.options.maxLines) return [this.handOver(state)];
+    return [];
+  }
+
+  private edit(event: ChatEvent, now: number, state: ChatState): void {
+    const line = state.open?.lines.find(candidate => candidate.kind === 'message' && candidate.id === event.targetId);
+    if (!line) return;
+    line.text = event.text;
+    state.lastAt = now;
+  }
+
+  private unsend(event: ChatEvent, state: ChatState): void {
+    const open = state.open;
+    // Without a target there is no message to remove; the open window stays as it is.
+    if (!open || event.targetId === undefined) return;
+    // The message goes, and so do the tapbacks on it.
+    open.lines = open.lines.filter(line => line.id !== event.targetId && line.targetId !== event.targetId);
+    if (open.lines.length === 0) state.open = null;
+  }
+
+  private react(event: ChatEvent, now: number, state: ChatState): void {
+    const open = state.open;
+    if (!open || !open.lines.some(line => line.kind === 'message' && line.id === event.targetId)) return;
+    open.lines.push({ id: event.id, ts: event.ts, author: event.author, kind: 'reaction', text: event.text, targetId: event.targetId });
+    state.lastAt = now;
+  }
+
+  private unreact(event: ChatEvent, state: ChatState): void {
+    const open = state.open;
+    if (!open) return;
+    open.lines = open.lines.filter(line => !(line.kind === 'reaction'
+      && line.targetId === event.targetId && line.author === event.author && line.text === event.text));
+  }
+
+  private handOver(state: ChatState): ChatWindow {
+    const window = state.open!;
+    state.open = null;
+    return window;
+  }
+}
+
+/** Handed-over windows waiting for the model. A full queue refuses the newest window; an old one is skipped. */
+export class WindowQueue {
+  private readonly items: Array<{ window: ChatWindow; queuedAt: number }> = [];
+
+  constructor(
+    private readonly limit: number,
+    private readonly maxWaitMs: number,
+    private readonly log: (message: string) => void,
+  ) {}
+
+  get size(): number {
+    return this.items.length;
+  }
+
+  push(window: ChatWindow, now: number): boolean {
+    if (this.items.length >= this.limit) {
+      this.log('skipped a window: the queue is full');
+      return false;
+    }
+    this.items.push({ window, queuedAt: now });
+    return true;
+  }
+
+  take(now: number): ChatWindow | undefined {
+    for (;;) {
+      const item = this.items.shift();
+      if (!item) return undefined;
+      if (now - item.queuedAt > this.maxWaitMs) {
+        this.log('skipped a window that waited too long for the model');
+        continue;
+      }
+      return item.window;
+    }
+  }
+}

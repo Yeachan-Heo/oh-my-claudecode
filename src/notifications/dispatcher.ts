@@ -48,6 +48,8 @@ import {
   queueDelivery,
   resolveSecret,
 } from "./outbox.js";
+import { handoffAllows } from "./platforms/handoff.js";
+import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
 
 /** Per-request timeout for individual platform sends */
 const SEND_TIMEOUT_MS = 10_000;
@@ -207,16 +209,19 @@ function createTelegramProxyConnection(
   }) as RequestOptions["createConnection"];
 }
 
-function telegramRequestOptions(
+/**
+ * Request options for a JSON POST to a Telegram Bot API path: IPv4, the send timeout and the configured proxy.
+ * Used by sendTelegram and by the channel stream transport (channel-transports.ts).
+ */
+export function telegramApiRequestOptions(
+  path: string,
   bodyLength: number,
-  botToken: string,
-  timeoutMs: number = SEND_TIMEOUT_MS,
-  method: "sendMessage" | "sendDocument" = "sendMessage",
   contentType = "application/json",
+  timeoutMs: number = SEND_TIMEOUT_MS,
 ): RequestOptions {
   const options: RequestOptions = {
     hostname: TELEGRAM_API_HOST,
-    path: `/bot${botToken}/${method}`,
+    path,
     method: "POST",
     family: 4, // Force IPv4 - fetch/undici has IPv6 issues on some systems
     headers: {
@@ -232,6 +237,16 @@ function telegramRequestOptions(
   }
 
   return options;
+}
+
+function telegramRequestOptions(
+  bodyLength: number,
+  botToken: string,
+  timeoutMs: number = SEND_TIMEOUT_MS,
+  method: "sendMessage" | "sendDocument" = "sendMessage",
+  contentType = "application/json",
+): RequestOptions {
+  return telegramApiRequestOptions(`/bot${botToken}/${method}`, bodyLength, contentType, timeoutMs);
 }
 
 /**
@@ -1116,6 +1131,13 @@ export async function dispatchNotifications(
   );
   if (feishuConfig?.enabled && allowed("feishu")) {
     promises.push(sendFeishu(feishuConfig, payloadFor("feishu")));
+  }
+
+  // Chat adapters (platforms/): each one whose OMC_<ID>=1 switch is set sends the payload, unless its handoff gate
+  // holds it (the screen is unlocked, or locked for less than the idle time).
+  for (const adapter of platformAdapters()) {
+    if (!isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
+    promises.push(adapter.send(payloadFor(adapter.id)));
   }
 
   if (promises.length === 0) {

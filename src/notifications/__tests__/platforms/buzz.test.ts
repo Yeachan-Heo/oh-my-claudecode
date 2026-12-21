@@ -1,0 +1,249 @@
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { buzzSettings, nip10Parent, nip10Root, runBuzzInbound, sendBuzz } from "../../platforms/buzz.js";
+import { isAdapterActivated, platformAdapter } from "../../platforms/registry.js";
+import type { InboundMessage } from "../../inbound-router.js";
+import type { NotificationPayload } from "../../types.js";
+
+const SECRET = "3f0c9d2e8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d";
+const SELF = "1".repeat(64);
+const ALICE = "2".repeat(64);
+const HOME_CHANNEL = "chan-home";
+const OTHER_CHANNEL = "chan-other";
+const DM = "dm-1";
+
+interface FakeBuzz {
+  dir: string;
+  log: string;
+  sent: string;
+  path: string;
+}
+
+/**
+ * A `buzz` executable in a temporary directory. It answers the subcommands the adapter uses from JSON files, records its
+ * argv (and whether the key reached its environment) in a log, and stores stdin of `messages send` in a file.
+ */
+function fakeBuzz(options: { users?: unknown; dms?: unknown; messages?: Record<string, unknown>; failGet?: boolean } = {}): FakeBuzz {
+  const dir = mkdtempSync(join(tmpdir(), "omc-buzz-"));
+  const log = join(dir, "argv.log");
+  const sent = join(dir, "sent.txt");
+  const users = join(dir, "users.json");
+  const dms = join(dir, "dms.json");
+  writeFileSync(users, JSON.stringify(options.users ?? [{ pubkey: SELF, display_name: "omc" }]));
+  writeFileSync(dms, JSON.stringify(options.dms ?? []));
+  for (const [channel, events] of Object.entries(options.messages ?? {})) {
+    writeFileSync(join(dir, `get-${channel}.json`), JSON.stringify(events));
+  }
+  const script = `#!/bin/sh
+echo "$*" >> '${log}'
+if [ -n "$BUZZ_PRIVATE_KEY" ]; then echo key-in-environment >> '${log}'; fi
+case "$1 $2" in
+  "users get") cat '${users}' ;;
+  "dms list") cat '${dms}' ;;
+  "messages get")
+    ${options.failGet ? "exit 1" : `f='${dir}'/get-"$4".json; if [ -f "$f" ]; then cat "$f"; else echo '[]'; fi`} ;;
+  "messages send") cat > '${sent}'; echo '{"accepted":true,"event_id":"sent-1"}' ;;
+  *) exit 2 ;;
+esac
+`;
+  const bin = join(dir, "buzz");
+  writeFileSync(bin, script);
+  chmodSync(bin, 0o755);
+  return { dir, log, sent, path: dir };
+}
+
+function env(fake: FakeBuzz, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  return {
+    PATH: `${fake.path}:${process.env.PATH ?? ""}`,
+    OMC_BUZZ_RELAY_URL: "https://relay.example",
+    OMC_BUZZ_PRIVATE_KEY: SECRET,
+    OMC_BUZZ_HOME_CHANNEL: HOME_CHANNEL,
+    OMC_BUZZ_CHANNELS: OTHER_CHANNEL,
+    ...extra,
+  };
+}
+
+function chatEvent(id: string, pubkey: string, tags: string[][], content = "hello"): Record<string, unknown> {
+  return { id, pubkey, kind: 9, created_at: 1_700_000_000, content, tags };
+}
+
+const addressedToSelf = [["p", SELF]];
+
+const payload: NotificationPayload = {
+  event: "session-idle",
+  sessionId: "s1",
+  message: "Session is idle",
+  timestamp: "2026-12-18T00:00:00.000Z",
+};
+
+/** Run the inbound loop for a number of sweeps over every watched channel, then stop. */
+async function runSweeps(fakeEnv: NodeJS.ProcessEnv, sweeps: number, onMessage: (message: InboundMessage) => void, log = (_: string) => {}) {
+  const settings = buzzSettings(fakeEnv);
+  if (!settings) throw new Error("test settings missing");
+  const controller = new AbortController();
+  let slept = 0;
+  await runBuzzInbound({
+    settings,
+    onMessage,
+    signal: controller.signal,
+    log,
+    env: fakeEnv,
+    sleep: async () => {
+      slept += 1;
+      if (slept >= sweeps) controller.abort();
+    },
+  });
+}
+
+function collect(): { messages: InboundMessage[]; onMessage: (message: InboundMessage) => void } {
+  const messages: InboundMessage[] = [];
+  return { messages, onMessage: (message) => messages.push(message) };
+}
+
+describe("buzz settings and NIP-10 tags", () => {
+  it("is off without the relay URL or the private key, and reads the watched channels", () => {
+    expect(buzzSettings({ OMC_BUZZ_RELAY_URL: "https://relay.example" })).toBeNull();
+    expect(buzzSettings({ OMC_BUZZ_PRIVATE_KEY: SECRET })).toBeNull();
+    expect(buzzSettings(env(fakeBuzz(), { OMC_BUZZ_CHANNELS: " a , b " }))).toMatchObject({
+      relayUrl: "https://relay.example",
+      privateKey: SECRET,
+      homeChannel: HOME_CHANNEL,
+      channels: ["a", "b"],
+    });
+  });
+
+  it("reads the root and the direct parent of a reply, and treats a lone reply tag as the root", () => {
+    const reply = { tags: [["e", "root-1", "", "root"], ["e", "parent-1", "", "reply"]] };
+    expect(nip10Root(reply)).toBe("root-1");
+    expect(nip10Parent(reply)).toBe("parent-1");
+    const starter = { tags: [["e", "start-1", "", "reply"]] };
+    expect(nip10Root(starter)).toBe("start-1");
+    expect(nip10Parent(starter)).toBe("start-1");
+    expect(nip10Root({ tags: [] })).toBeUndefined();
+    expect(nip10Parent({ tags: [] })).toBeUndefined();
+  });
+});
+
+describe("buzz send", () => {
+  it("publishes the message from stdin and returns the event id from the receipt", async () => {
+    const fake = fakeBuzz();
+    const result = await sendBuzz(payload, env(fake));
+    expect(result).toEqual({ platform: "buzz", success: true, messageId: "sent-1" });
+    expect(readFileSync(fake.log, "utf-8")).toContain("messages send --channel chan-home --content -");
+    expect(readFileSync(fake.sent, "utf-8")).toBe("Session is idle");
+  });
+
+  it("never passes the private key in argv or logs it, while the child process gets it in its environment", async () => {
+    const fake = fakeBuzz();
+    await sendBuzz(payload, env(fake));
+    const log = readFileSync(fake.log, "utf-8");
+    expect(log).not.toContain(SECRET);
+    expect(log).toContain("key-in-environment");
+  });
+
+  it("replies to the thread root when the anchor is a message inside a thread", async () => {
+    const fake = fakeBuzz({ messages: { [HOME_CHANNEL]: [chatEvent("ev-thread", ALICE, [...addressedToSelf, ["e", "root-9", "", "root"], ["e", "parent-9", "", "reply"]])] } });
+    const fakeEnv = env(fake);
+    const { messages, onMessage } = collect();
+    await runSweeps(fakeEnv, 1, onMessage);
+    expect(messages).toHaveLength(1);
+    await sendBuzz({ ...payload, replyThread: "ev-thread" }, fakeEnv);
+    expect(readFileSync(fake.log, "utf-8")).toContain("messages send --channel chan-home --content - --reply-to root-9");
+  });
+
+  it("reports an error without a home channel, and when the CLI cannot start", async () => {
+    const fake = fakeBuzz();
+    const noHome = await sendBuzz(payload, env(fake, { OMC_BUZZ_HOME_CHANNEL: "" }));
+    expect(noHome.success).toBe(false);
+    const missing = await sendBuzz(payload, { ...env(fake), PATH: "/nonexistent-buzz-dir" });
+    expect(missing.success).toBe(false);
+    expect(missing.error).not.toContain(SECRET);
+  });
+});
+
+describe("buzz send with a CLI that exits without reading its input", () => {
+  it("reports a failed send instead of an unhandled pipe error", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omc-buzz-exit-"));
+    const path = join(dir, "buzz");
+    writeFileSync(path, "#!/bin/sh\nexit 3\n");
+    chmodSync(path, 0o755);
+    const result = await sendBuzz(
+      { ...payload, message: "x".repeat(1024 * 1024) },
+      { ...env(fakeBuzz()), PATH: `${dir}${delimiter}${process.env.PATH ?? ""}` },
+    );
+    expect(result.success).toBe(false);
+  });
+});
+
+describe("buzz inbound", () => {
+  it("delivers a channel message that addresses this identity by p-tag, with the sender and ids", async () => {
+    const fake = fakeBuzz({ messages: { [HOME_CHANNEL]: [chatEvent("ev-1", ALICE, addressedToSelf, "run the tests")] } });
+    const { messages, onMessage } = collect();
+    await runSweeps(env(fake), 1, onMessage);
+    expect(messages).toEqual([
+      expect.objectContaining({
+        platform: "buzz",
+        chat: HOME_CHANNEL,
+        senderId: ALICE,
+        sender: ALICE,
+        messageId: "ev-1",
+        text: "run the tests",
+        thread: undefined,
+        replyTo: undefined,
+      }),
+    ]);
+  });
+
+  it("drops a channel message that does not address this identity, and the identity's own messages", async () => {
+    const fake = fakeBuzz({
+      messages: {
+        [HOME_CHANNEL]: [chatEvent("ev-plain", ALICE, []), chatEvent("ev-own", SELF, addressedToSelf)],
+      },
+    });
+    const { messages, onMessage } = collect();
+    await runSweeps(env(fake), 1, onMessage);
+    expect(messages).toHaveLength(0);
+  });
+
+  it("delivers every direct message, without an address", async () => {
+    const fake = fakeBuzz({ dms: [{ dm_id: DM }], messages: { [DM]: [chatEvent("ev-dm", ALICE, [], "hi there")] } });
+    const { messages, onMessage } = collect();
+    await runSweeps(env(fake), 1, onMessage);
+    expect(messages).toEqual([expect.objectContaining({ chat: DM, messageId: "ev-dm", text: "hi there" })]);
+  });
+
+  it("delivers an event once across sweeps, by event id", async () => {
+    const fake = fakeBuzz({ messages: { [HOME_CHANNEL]: [chatEvent("ev-repeat", ALICE, addressedToSelf)] } });
+    const { messages, onMessage } = collect();
+    await runSweeps(env(fake), 3, onMessage);
+    expect(messages.filter((message) => message.messageId === "ev-repeat")).toHaveLength(1);
+  });
+
+  it("delivers a reply to a message the adapter sent, with the replied-to id", async () => {
+    const fake = fakeBuzz({ messages: { [HOME_CHANNEL]: [chatEvent("ev-answer", ALICE, [["e", "sent-1", "", "reply"]], "yes")] } });
+    const fakeEnv = env(fake);
+    await sendBuzz(payload, fakeEnv);
+    const { messages, onMessage } = collect();
+    await runSweeps(fakeEnv, 1, onMessage);
+    expect(messages).toEqual([expect.objectContaining({ messageId: "ev-answer", replyTo: "sent-1", text: "yes" })]);
+  });
+
+  it("logs a failed poll and keeps running without delivering anything", async () => {
+    const fake = fakeBuzz({ failGet: true });
+    const logs: string[] = [];
+    const { messages, onMessage } = collect();
+    await runSweeps(env(fake), 1, onMessage, (line) => logs.push(line));
+    expect(messages).toHaveLength(0);
+    expect(logs.some((line) => line.startsWith("WARN: buzz messages get failed"))).toBe(true);
+  });
+});
+
+describe("buzz registration", () => {
+  it("is a built-in adapter whose switch is OMC_BUZZ", () => {
+    expect(platformAdapter("buzz")?.id).toBe("buzz");
+    expect(isAdapterActivated("buzz", { OMC_BUZZ: "1" })).toBe(true);
+    expect(isAdapterActivated("buzz", { OMC_BUZZ: "0" })).toBe(false);
+  });
+});

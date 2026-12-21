@@ -55,6 +55,8 @@ import {
   ledgerStatusCommand,
   ledgerVerifyCommand,
 } from './commands/ledger.js';
+import { serveCommand } from './commands/serve.js';
+import { notifyCommand } from './commands/notify.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
@@ -95,6 +97,15 @@ import { captureTerminalCommand } from './commands/capture-terminal.js';
 import { sessionImportCommand } from './commands/session-import.js';
 import { sessionDiscoverCommand } from './commands/session-discover.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
+import { sessionGradeCommand, sessionGradesCommand } from './commands/session-grade.js';
+import {
+  sessionArchiveCommand,
+  sessionArchivedCommand,
+  sessionOpenCommand,
+  sessionPruneCommand,
+  sessionRestoreCommand,
+} from './commands/session-archive.js';
+import { annotateRenderCommand } from './commands/annotate.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
 import { ciEvidenceChallenge, ciEvidenceCollect, ciEvidenceSign, ciEvidenceVerify } from '../lib/ci-evidence/commands.js';
@@ -122,6 +133,7 @@ import { askCommand, ASK_USAGE } from './ask.js';
 import { asideCommand } from './aside.js';
 import { graphCommand } from './graph.js';
 import { checkpointCommand } from './checkpoint.js';
+import { undoCommand } from './undo.js';
 import { lookoutCommand } from './lookout.js';
 import { mcpFilterCommand } from './mcp-filter.js';
 import { intakeCommand } from './commands/intake.js';
@@ -130,6 +142,7 @@ import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
 import { teamReportCommand } from './commands/team-report.js';
 import { factoryCommand } from './commands/factory.js';
+import { observeCommand } from './commands/observe.js';
 import { sshCommand } from './commands/ssh.js';
 import { mcpCommand } from './commands/mcp-registry.js';
 import { mobileCommand } from './commands/mobile.js';
@@ -1369,6 +1382,31 @@ teleportCmd
     if (exitCode !== 0) process.exit(exitCode);
   });
 
+/**
+ * Annotate command - Turn notes on a file or on the last reply into feedback text
+ */
+const annotateCmd = program
+  .command('annotate')
+  .description('Turn notes on a file or on your last reply into feedback text (requires OMC_ANNOTATE=1)');
+
+annotateCmd
+  .command('render [parts...]')
+  .description('Print feedback for <file> <notes-file>, or for --last-reply <notes-file>')
+  .option('--last-reply', 'Annotate the last assistant reply of --session instead of a file')
+  .option('--session <id>', 'Session whose last assistant reply is annotated (with --last-reply)')
+  .option('--include-source', 'Include the annotated file text as a Source section')
+  .option('--context <file>', 'Include a file as generated context, marked as not instructions')
+  .action(async (parts: string[], options) => {
+    const code = await annotateRenderCommand({
+      parts,
+      lastReply: options.lastReply,
+      session: options.session,
+      includeSource: options.includeSource,
+      context: options.context,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
 
 /**
  * Session command - Search prior local session history
@@ -1394,6 +1432,7 @@ sessionCmd
   .option('--since <duration|date>', 'Only include matches since a duration (e.g. 7d, 24h) or absolute date')
   .option('--project <scope>', 'Project scope. Defaults to current project. Use "all" to search all local projects')
   .option('--workspace-only', 'Search only the active workspace history without parent or legacy fallback')
+  .option('--include-archived', 'Also search transcripts in the session archive (omc session archive)')
   .option('--json', 'Output results as JSON')
   .option('--case-sensitive', 'Match query case-sensitively')
   .option('--context <chars>', 'Approximate snippet context on each side of a match', integerOption(0), 120)
@@ -1408,6 +1447,7 @@ sessionCmd
       context: options.context,
       workingDirectory: process.cwd(),
       workspaceOnly: options.workspaceOnly,
+      includeArchived: options.includeArchived,
     });
   });
 
@@ -1560,6 +1600,57 @@ sessionCmd
     if (code !== 0) process.exit(code);
   });
 
+sessionCmd
+  .command('grade [target]')
+  .description('Grade a saved session with graders, or store a verdict from CI')
+  .option('--graders <path>', 'Grader file (JSON array) or a directory of grader files')
+  .option('--grade <verdict>', 'Store an external verdict: pass or fail (needs --source and --ref)')
+  .option('--source <name>', 'Who gave the verdict, e.g. ci')
+  .option('--ref <url>', 'Link to the check the verdict came from')
+  .option('--reason <text>', 'Why the verdict was given')
+  .option('--all', 'Grade every project transcript changed within --since')
+  .option('--since <duration|date>', 'With --all: transcripts changed since a duration (e.g. 24h) or a date')
+  .option('--active-window <seconds>', 'Skip a transcript changed within this many seconds', integerOption(0), 120)
+  .option('--json', 'Output the result as JSON')
+  .option('--out <file>', 'Also write the JSON result to a file')
+  .addHelpText('after', `\nExamples:\n  $ omc session grade <id> --graders graders.json\n  $ omc session grade --all --since 24h --graders graders/\n  $ omc session grade <id> --grade pass --source ci --ref <url>`)
+  .action(async (target: string | undefined, options) => {
+    const code = await sessionGradeCommand(target, {
+      graders: options.graders,
+      grade: options.grade,
+      source: options.source,
+      ref: options.ref,
+      reason: options.reason,
+      all: options.all,
+      since: options.since,
+      activeWindow: options.activeWindow,
+      json: options.json,
+      out: options.out,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('archive [ids...]')
+  .description('Copy session transcripts into the OMC archive (gzip and metadata); the original stays unless --move')
+  .option('--older-than <duration>', 'Archive transcripts idle for longer than a duration (e.g. 23d, 12h)')
+  .option('--all-closed', 'Archive transcripts idle for at least one hour')
+  .option('--move', 'Remove each original transcript once its archive is complete')
+  .action((ids: string[], options) => {
+    const code = sessionArchiveCommand(ids, options);
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('grades <id>')
+  .description('Show the grades stored for one session')
+  .option('--json', 'Output the stored grades as JSON')
+  .action(async (id: string, options) => {
+    const code = await sessionGradesCommand(id, { json: options.json, workingDirectory: process.cwd() });
+    if (code !== 0) process.exit(code);
+  });
+
 /**
  * Memory command - inspect and remove project memory directives
  */
@@ -1675,6 +1766,46 @@ Examples:
   $ omc migrate --rollback <id>`)
   .action((options) => {
     process.exitCode = migrateCommand(options);
+  });
+
+sessionCmd
+  .command('archived')
+  .description('List archived session transcripts, newest first')
+  .option('--json', 'Output as JSON')
+  .option('--query <text>', 'Only sessions whose id, project or title contains the text')
+  .option('--sort <key>', 'Sort key: archivedAt (newest first)', 'archivedAt')
+  .action((options) => {
+    const code = sessionArchivedCommand(options);
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('restore <id>')
+  .description('Restore an archived transcript to its original place after checking its SHA-256')
+  .option('--force', 'Overwrite the transcript when it already exists')
+  .action((id: string, options) => {
+    const code = sessionRestoreCommand(id, options);
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('open <id>')
+  .description('Unpack an archived transcript and print the claude --resume command for it')
+  .action((id: string) => {
+    const code = sessionOpenCommand(id);
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('prune')
+  .description('Delete archives older than --keep-days or beyond --max-entries (the newest are kept)')
+  .requiredOption('--keep-days <days>', 'Keep archives made within this many days', integerOption(0))
+  .requiredOption('--max-entries <count>', 'Keep at most this many of the newest archives', integerOption(0))
+  .option('--dry-run', 'Print the plan without deleting')
+  .option('--yes', 'Confirm the deletion')
+  .action((options) => {
+    const code = sessionPruneCommand({ keepDays: options.keepDays, maxEntries: options.maxEntries, dryRun: options.dryRun, yes: options.yes });
+    if (code !== 0) process.exit(code);
   });
 
 /**
@@ -2624,6 +2755,20 @@ program
   });
 
 /**
+ * Stream Deck control of interactive cmux sessions: status | reply (see docs/STREAMDECK.md)
+ */
+program
+  .command('deck [subcommand] [args...]')
+  .description('Stream Deck control: status | reply (see docs/STREAMDECK.md)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .action(async (subcommand: string | undefined, args: string[] | undefined) => {
+    const { deckCommand } = await import('./commands/deck.js');
+    process.exitCode = await deckCommand(subcommand, args ?? []);
+  });
+
+/**
  * Autoresearch command - hard-deprecated shim preserved only for migration messaging
  */
 program
@@ -2751,6 +2896,7 @@ program
  */
 program.addCommand(graphCommand());
 program.addCommand(checkpointCommand());
+program.addCommand(undoCommand());
 program.addCommand(lookoutCommand());
 program.addCommand(mcpFilterCommand());
 program.addCommand(intakeCommand());
@@ -2760,13 +2906,16 @@ if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
 if (process.env.OMC_TEAM_REPORT === '1') program.addCommand(teamReportCommand());
 program.addCommand(factoryCommand());
 program.addCommand(sshCommand());
-program.addCommand(mcpCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 if (process.env.OMC_MOBILE === '1') program.addCommand(mobileCommand());
 program.addCommand(buildPolicyCommand());
 program.addCommand(headroomCommand());
 program.addCommand(relayCommand());
+program.addCommand(mcpCommand());
+program.addCommand(serveCommand());
+program.addCommand(observeCommand());
+program.addCommand(notifyCommand());
 
 /**
  * Returns the fully-configured commander program.

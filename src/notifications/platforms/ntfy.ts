@@ -1,0 +1,226 @@
+/**
+ * ntfy adapter: publishes notifications to a topic and reads the topic's JSON stream for inbound messages.
+ * Settings come from the environment: OMC_NTFY_TOPIC, OMC_NTFY_SERVER_URL (default https://ntfy.sh),
+ * OMC_NTFY_TOKEN (Bearer token, or user:password for Basic), OMC_NTFY_PUBLISH_TOPIC, OMC_NTFY_MARKDOWN=1.
+ * The topic is the sender identity; the Title header is not used for authorization. Inbound needs OMC_NTFY_TOKEN:
+ * without a token the subscription is not opened, because on a public topic the name is the only secret. Allow-listing
+ * a topic trusts every publisher on it. Each publication carries the tag "omc"; inbound messages with that tag are
+ * this adapter's own output and are not delivered.
+ */
+
+import type { NotificationPayload, NotificationResult } from "../types.js";
+import type { InboundHandler, PlatformAdapter } from "./registry.js";
+
+/** ntfy caps one message at 4096 bytes; longer text is published as several messages. */
+export const NTFY_MAX_MESSAGE_BYTES = 4096;
+/** Tag on every publication; inbound messages carrying it were published by this adapter and are dropped. */
+const OWN_TAG = "omc";
+const DEFAULT_SERVER_URL = "https://ntfy.sh";
+/** Reconnect pauses after a failed subscribe, in milliseconds; the last value repeats. */
+const RETRY_DELAYS_MS = [2000, 5000, 10000, 30000, 60000];
+/** Statuses after which the subscription is not retried: the token or the topic is wrong. */
+const STOP_STATUSES = new Set([401, 404]);
+
+export interface NtfySettings {
+  serverUrl: string;
+  topic: string;
+  publishTopic: string;
+  token?: string;
+  markdown: boolean;
+}
+
+export function ntfySettings(env: NodeJS.ProcessEnv = process.env): NtfySettings | null {
+  const topic = env.OMC_NTFY_TOPIC?.trim();
+  if (!topic) return null;
+  return {
+    serverUrl: (env.OMC_NTFY_SERVER_URL?.trim() || DEFAULT_SERVER_URL).replace(/\/+$/, ""),
+    topic,
+    publishTopic: env.OMC_NTFY_PUBLISH_TOPIC?.trim() || topic,
+    token: env.OMC_NTFY_TOKEN?.trim() || undefined,
+    markdown: env.OMC_NTFY_MARKDOWN === "1",
+  };
+}
+
+/** Basic for "user:password", Bearer for an access token. */
+export function ntfyAuthorization(token: string | undefined): string | undefined {
+  if (!token) return undefined;
+  if (token.includes(":")) return `Basic ${Buffer.from(token, "utf-8").toString("base64")}`;
+  return `Bearer ${token}`;
+}
+
+/** Split text into publications of at most NTFY_MAX_MESSAGE_BYTES UTF-8 bytes, never inside a character. */
+export function splitForNtfy(text: string): string[] {
+  const parts: string[] = [];
+  let current = "";
+  let bytes = 0;
+  for (const character of text) {
+    const size = Buffer.byteLength(character, "utf8");
+    if (bytes + size > NTFY_MAX_MESSAGE_BYTES && current !== "") {
+      parts.push(current);
+      current = "";
+      bytes = 0;
+    }
+    current += character;
+    bytes += size;
+  }
+  parts.push(current);
+  return parts;
+}
+
+function requestHeaders(settings: NtfySettings): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const authorization = ntfyAuthorization(settings.token);
+  if (authorization) headers.Authorization = authorization;
+  return headers;
+}
+
+/** Publish the payload as one or more messages; stops at the first failed publication. */
+export async function sendNtfy(
+  payload: NotificationPayload,
+  env: NodeJS.ProcessEnv = process.env,
+  fetchImpl: typeof fetch = fetch,
+): Promise<NotificationResult> {
+  const settings = ntfySettings(env);
+  if (!settings) {
+    return { platform: "ntfy", success: false, error: "OMC_NTFY_TOPIC is not set" };
+  }
+  const url = `${settings.serverUrl}/${encodeURIComponent(settings.publishTopic)}`;
+  for (const part of splitForNtfy(payload.message)) {
+    const headers: Record<string, string> = {
+      ...requestHeaders(settings),
+      Title: payload.event,
+      Priority: "3",
+      Tags: OWN_TAG,
+    };
+    if (settings.markdown) headers["X-Markdown"] = "yes";
+    try {
+      const response = await fetchImpl(url, { method: "POST", headers, body: part });
+      if (!response.ok) {
+        return { platform: "ntfy", success: false, error: `ntfy publish failed: HTTP ${response.status}` };
+      }
+    } catch (error) {
+      return { platform: "ntfy", success: false, error: `ntfy publish failed: ${String(error)}` };
+    }
+  }
+  return { platform: "ntfy", success: true };
+}
+
+function delay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(resolve, ms);
+    signal.addEventListener("abort", () => {
+      clearTimeout(timer);
+      resolve();
+    }, { once: true });
+  });
+}
+
+export interface NtfyInboundOptions {
+  settings: NtfySettings;
+  onMessage: InboundHandler;
+  signal: AbortSignal;
+  log: (message: string) => void;
+  fetchImpl?: typeof fetch;
+  /** Waits between reconnects; injected by tests. */
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+}
+
+/** Read newline-delimited JSON from the stream and hand each "message" event to onMessage. */
+/** Read the JSON lines of a subscription; cursor.since follows the id of each event, so a reconnect resumes after it. */
+async function readEvents(
+  body: ReadableStream<Uint8Array>,
+  settings: NtfySettings,
+  onMessage: InboundHandler,
+  cursor: { since: string },
+): Promise<void> {
+  const decoder = new TextDecoder();
+  const reader = body.getReader();
+  let buffered = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffered += decoder.decode(value, { stream: true });
+    let newline = buffered.indexOf("\n");
+    while (newline >= 0) {
+      const line = buffered.slice(0, newline).trim();
+      buffered = buffered.slice(newline + 1);
+      newline = buffered.indexOf("\n");
+      if (line === "") continue;
+      let event: { id?: unknown; event?: unknown; message?: unknown; tags?: unknown };
+      try {
+        event = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (typeof event.id === "string") cursor.since = event.id;
+      if (event.event !== "message" || typeof event.message !== "string" || typeof event.id !== "string") continue;
+      if (Array.isArray(event.tags) && event.tags.includes(OWN_TAG)) continue;
+      onMessage({
+        platform: "ntfy",
+        chat: settings.topic,
+        senderId: settings.topic,
+        sender: settings.topic,
+        messageId: event.id,
+        text: event.message,
+      });
+    }
+  }
+}
+
+/**
+ * Keep one subscription to the topic open until the signal aborts. A 401 or 404 ends the loop with one log line;
+ * other failures reconnect after RETRY_DELAYS_MS.
+ */
+export async function runNtfyInbound(options: NtfyInboundOptions): Promise<void> {
+  const { settings, onMessage, signal, log } = options;
+  if (settings.token === undefined) {
+    log("WARN: ntfy inbound not started: OMC_NTFY_TOKEN is not set (inbound needs an access-controlled topic)");
+    return;
+  }
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const sleep = options.sleep ?? delay;
+  const url = `${settings.serverUrl}/${encodeURIComponent(settings.topic)}/json`;
+  // Start from now: messages published before the adapter started are not wanted; later reconnects resume after the last id.
+  const cursor = { since: String(Math.floor(Date.now() / 1000)) };
+  let failures = 0;
+  while (!signal.aborted) {
+    let response: Response;
+    try {
+      response = await fetchImpl(`${url}?since=${encodeURIComponent(cursor.since)}`, { headers: requestHeaders(settings), signal });
+    } catch (error) {
+      if (signal.aborted) return;
+      log(`WARN: ntfy subscribe failed: ${String(error)}`);
+      await sleep(RETRY_DELAYS_MS[Math.min(failures++, RETRY_DELAYS_MS.length - 1)], signal);
+      continue;
+    }
+    if (STOP_STATUSES.has(response.status)) {
+      log(`ERROR: ntfy subscription stopped: HTTP ${response.status}`);
+      return;
+    }
+    if (!response.ok || !response.body) {
+      log(`WARN: ntfy subscribe returned HTTP ${response.status}`);
+      await sleep(RETRY_DELAYS_MS[Math.min(failures++, RETRY_DELAYS_MS.length - 1)], signal);
+      continue;
+    }
+    failures = 0;
+    try {
+      await readEvents(response.body, settings, onMessage, cursor);
+    } catch (error) {
+      if (signal.aborted) return;
+      log(`WARN: ntfy stream interrupted: ${String(error)}`);
+    }
+    // A stream that ends on its own is reopened after the first pause, never in a tight loop.
+    await sleep(RETRY_DELAYS_MS[0], signal);
+  }
+}
+
+export const ntfyAdapter: PlatformAdapter = {
+  id: "ntfy",
+  send: (payload) => sendNtfy(payload),
+  async startInbound(onMessage, signal, log) {
+    const settings = ntfySettings();
+    if (!settings) return;
+    await runNtfyInbound({ settings, onMessage, signal, log });
+  },
+};

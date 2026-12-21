@@ -8,6 +8,7 @@ import { isMainThread } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { ownershipMode, releaseSession, resolveHostPid } from './lib/session-owner.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
 
 const fallback = { continue: true, suppressOutput: true };
 
@@ -19,6 +20,8 @@ export async function runSessionEndHook() {
   }
   // The observer of the project turns the queued tool calls of this session into observations, in the background.
   startObserverInBackground({ directory: frame.value.cwd });
+  // The Stream Deck entry of a session that ends is removed: no prompt of it can be answered any more.
+  clearDeckEntry(frame.value.session_id);
   // Session ownership (OMC_SESSION_OWNERSHIP): the owning host removes the owner file. No probe runs here: the SessionEnd
   // budget is short, so only the PID recorded in the file is compared.
   try {

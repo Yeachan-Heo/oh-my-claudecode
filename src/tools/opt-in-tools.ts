@@ -36,7 +36,7 @@ export type OptInEnv = Record<string, string | undefined>;
  *   ...(isToolGroupEnabled(TOOL_CATEGORIES.SQLITE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
  *     ? tagCategory(sqliteTools, TOOL_CATEGORIES.SQLITE) : []),
  */
-export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
+export function buildOptInTools(env: NodeJS.ProcessEnv = process.env): ToolDef[] {
   return [
     ...(isToolGroupEnabled(TOOL_CATEGORIES.SQLITE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(sqliteTools as unknown as ToolDef[], TOOL_CATEGORIES.SQLITE)
@@ -87,7 +87,7 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
 }
 
 /** Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1. */
-function groupOn(group: string, env: OptInEnv = process.env): boolean {
+function groupOn(group: string, env: NodeJS.ProcessEnv = process.env): boolean {
   if (!isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)) return false;
   return group !== TOOL_CATEGORIES.ACP || isAcpEnabled(env);
 }

@@ -18,6 +18,7 @@
   "bin": {
     "oh-my-claudecode": "bin/oh-my-claudecode.js",
     "omc": "bin/oh-my-claudecode.js",
+    "omc-acp": "bin/omc-acp.js",
     "omc-cli": "bridge/cli.cjs"
   },
   "files": [

@@ -29,6 +29,7 @@ import {
   renameSync,
 } from "fs";
 import { join } from "path";
+import { homedir, hostname } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
 import { spawn } from "child_process";
 import { randomUUID } from "crypto";
@@ -44,21 +45,35 @@ import {
 import {
   captureHerdrWorkerPane,
   HerdrError,
+  herdrSendKey,
   herdrSendPrompt,
   isHerdrWorkerAlive,
 } from "../team/herdr-session.js";
 import { isHerdrPaneId, resolveTeamMultiplexer } from "../team/tmux-session.js";
 import { getCurrentHerdrPaneId } from "./tmux.js";
+import { CHANNEL_TICK_MS, createDaemonChannelStream } from "./channel-stream.js";
 import {
   lookupByMessageId,
+  lookupBySessionId,
   lockRegistryIfEmpty,
   removeMessagesByPane,
   pruneStale,
   type SessionMapping,
 } from "./session-registry.js";
+import {
+  ChatActivation,
+  debounceMsFromEnv,
+  InboundBatcher,
+  resolveRoute,
+  type InboundMessage,
+} from "./inbound-router.js";
+import { pollXMentions } from "./x-poll.js";
+import { bindMessageToAdapter, decideAdapterMessage, MessageDeduper, senderAllowed } from "./platforms/inbound.js";
+import { isAdapterActivated, platformAdapter, platformAdapters } from "./platforms/registry.js";
+import { requestPairing } from "./platforms/pairing.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 
-import type { ReplyConfig } from "./types.js";
+import type { ReplyConfig, XReplyConfig } from "./types.js";
 import { parseMentionAllowedMentions } from "./config.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import {
@@ -115,6 +130,8 @@ const DAEMON_ENV_ALLOWLIST = [
   "TMUX_PANE",
   "HERDR_PANE_ID",
   "HERDR_BIN_PATH",
+  "OMC_CHANNEL_STREAM",
+  "OMC_CHANNEL_TYPING_INTERVAL_S",
   "TMPDIR",
   "TMP",
   "TEMP",
@@ -552,6 +569,207 @@ class RateLimiter {
 // Injection
 // ============================================================================
 
+// ============================================================================
+// Chat Routes (OMC_REPLY_ROUTES=1)
+// ============================================================================
+
+/** Routed messages wait here for their debounce; the activation then decides which texts are injected. */
+let routing: { batcher: InboundBatcher; activation: ChatActivation } | null = null;
+
+function chatRouting(): { batcher: InboundBatcher; activation: ChatActivation } {
+  if (!routing) {
+    routing = {
+      batcher: new InboundBatcher({ debounceMs: debounceMsFromEnv(), now: () => Date.now() }),
+      activation: new ChatActivation(),
+    };
+  }
+  return routing;
+}
+
+/**
+ * Hand a message that is not a reply to a registered notification to the route that covers it. Returns false when
+ * the switch is off or no route covers the message: the reply path then handles the message as before.
+ */
+function routeInbound(message: InboundMessage, config: ReplyListenerDaemonConfig): boolean {
+  if (process.env.OMC_REPLY_ROUTES !== "1" || !config.routes || config.routes.length === 0) return false;
+  if (message.text === "") return false;
+  const match = resolveRoute(message, config.routes, (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId);
+  if (!match) return false;
+  chatRouting().batcher.push(message, match);
+  return true;
+}
+
+/** Messages of the chat adapters that are already handled: a redelivered message is injected once. */
+const adapterDeduper = new MessageDeduper();
+
+/**
+ * Handle one message of a chat adapter: the sender gate, deduplication, then a reply to a registered notification
+ * (approval or injection) or the chat route. A message with no route is logged and injects nothing.
+ */
+async function handleAdapterMessage(
+  message: InboundMessage,
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+): Promise<void> {
+  const decision = decideAdapterMessage(message, {
+    routes: config.routes ?? [],
+    allowed: (platform, senderId) => senderAllowed(platform, senderId),
+    firstSeen: (platform, messageId) => adapterDeduper.firstSeen(`${platform}:${messageId}`),
+    lookupReply: (platform, messageId) => lookupByMessageId(platform, messageId),
+    paneOfSession: (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId,
+  });
+  switch (decision.action) {
+    case "drop":
+      log(`REJECTED ${message.platform} message ${message.messageId}: ${decision.reason}`);
+      if (decision.reason === "sender-not-allowed") {
+        const adapter = platformAdapter(message.platform);
+        if (adapter) {
+          requestPairing(adapter, message.senderId).catch((error) => {
+            log(`WARN: ${message.platform} pairing request failed: ${String(error)}`);
+          });
+        }
+      }
+      return;
+    case "none":
+      log(`${message.platform} message ${message.messageId} is not a reply and has no route; not injected`);
+      return;
+    case "route":
+      if (!routeInbound(message, config)) log(`WARN: ${message.platform} route ${decision.match.key} was not queued`);
+      return;
+    case "reply": {
+      const { mapping } = decision;
+      if (mapping.approvalRef) {
+        if (handleApprovalReply(mapping.approvalRef, message.text, message.platform) === null) {
+          log(`${message.platform} reply on approval message ${message.replyTo} was not a decision; ignored`);
+        }
+        return;
+      }
+      if (!rateLimiter.canProceed()) {
+        log(`WARN: Rate limit exceeded, dropping ${message.platform} message ${message.messageId}`);
+        state.errors++;
+        return;
+      }
+      const success = await injectReply(mapping.tmuxPaneId, message.text, message.platform, config, mapping);
+      if (success) state.messagesInjected++;
+      else state.errors++;
+      writeDaemonState(state);
+      return;
+    }
+  }
+}
+
+const ROUTE_PLATFORM_LABEL: Record<string, string> = {
+  telegram: "telegram",
+  "discord-bot": "discord",
+  "slack-bot": "slack",
+};
+
+/**
+ * Inject the routed texts that are due. The activation of each conversation decides which texts go into its pane;
+ * the rate limiter applies to every injection, as it does to replies.
+ */
+export async function deliverRoutedMessages(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: { canProceed(): boolean },
+): Promise<void> {
+  if (!routing) return;
+  for (const batch of routing.batcher.flush()) {
+    const { route, paneId } = batch.match;
+    // The limit is checked before consider(): consider() takes the batch out of the activation state, so a message dropped
+    // here could not be seen again.
+    if (!rateLimiter.canProceed()) {
+      log(`WARN: Rate limit exceeded, dropping routed message ${batch.messages[0].messageId}`);
+      state.errors++;
+      continue;
+    }
+    for (const text of routing.activation.consider(batch.match, batch.messages)) {
+      const success = await injectReply(paneId, text, ROUTE_PLATFORM_LABEL[route.platform] ?? route.platform, {
+        ...config,
+        maxMessageLength: route.maxInjectChars,
+      });
+      if (success) {
+        state.messagesInjected++;
+        setImmediate(() => nameSessionPane(paneId, batch.text));
+      } else {
+        state.errors++;
+      }
+    }
+  }
+}
+
+/**
+ * Poll the X mentions of the bot account on the configured interval. A poll still running is not started again, and
+ * a failed poll is logged without the token and retried at the next interval.
+ */
+function startXPolling(x: XReplyConfig): void {
+  let polling = false;
+  const poll = async (): Promise<void> => {
+    if (polling) return;
+    polling = true;
+    try {
+      await pollXMentions({
+        apiBase: "https://api.x.com",
+        botUserId: x.botUserId,
+        accessToken: x.accessToken,
+        allowFrom: x.allowFrom,
+        dailyReadLimit: x.dailyReadLimit,
+        guests: x.guests,
+        stateFile: join(DEFAULT_STATE_DIR, "x-poll-state.json"),
+        ownerCwd: homedir(),
+        claudeCommand: "claude",
+        now: () => new Date(),
+      });
+    } catch (error) {
+      log(`WARN: X poll failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+    } finally {
+      polling = false;
+    }
+  };
+  void poll();
+  setInterval(() => void poll(), x.pollIntervalMs);
+}
+
+/** Panes whose title was set by a routed request: only the first request of a pane names it. */
+const namedPanes = new Set<string>();
+
+/**
+ * Name a routed pane after the first sentence of its first request, at most 40 characters. A pane whose title is
+ * set to anything but the host name keeps it, so a title set by hand is never overwritten.
+ */
+function nameSessionPane(paneId: string, requestText: string): void {
+  if (namedPanes.has(paneId)) return;
+  namedPanes.add(paneId);
+  try {
+    const current = tmuxExec(["display-message", "-p", "-t", paneId, "#{pane_title}"], {
+      stripTmux: true,
+      timeout: 2000,
+    }).trim();
+    if (current !== "" && current !== hostname()) return;
+    const sentence = requestText.split(/[.!?\n]/)[0].trim();
+    const title = Array.from(sentence).slice(0, 40).join("").trim();
+    if (title === "") return;
+    tmuxExec(["select-pane", "-t", paneId, "-T", title], { stripTmux: true, timeout: 2000 });
+  } catch {
+    // The title is cosmetic: a pane that cannot be renamed keeps its name.
+  }
+}
+
+function telegramInbound(msg: any): InboundMessage {
+  const sender = msg.from ?? {};
+  return {
+    platform: "telegram",
+    chat: String(msg.chat.id),
+    thread: msg.message_thread_id === undefined ? undefined : String(msg.message_thread_id),
+    senderId: String(sender.id ?? ""),
+    sender: String(sender.username ?? sender.first_name ?? sender.id ?? ""),
+    messageId: String(msg.message_id),
+    text: msg.text ?? "",
+    replyToBot: msg.reply_to_message?.from?.is_bot === true,
+  };
+}
+
 /**
  * Inject reply text into a tmux pane after verification and sanitization.
  *
@@ -852,16 +1070,80 @@ export async function injectReplyIntoHerdrPane(
   }
 }
 
-async function injectReply(
+/**
+ * Whether the /stop reply command is enabled. Off unless OMC_REPLY_STOP is "1".
+ */
+function replyStopEnabled(): boolean {
+  return process.env.OMC_REPLY_STOP === "1";
+}
+
+/**
+ * True when a reply is exactly the /stop command, ignoring surrounding whitespace and letter case.
+ * @internal Exported for testing only.
+ */
+export function isStopCommand(text: string): boolean {
+  return text.trim().toLowerCase() === "/stop";
+}
+
+/**
+ * The confirmation sent back to the chat once a reply was delivered. A /stop that
+ * interrupted the session is confirmed as such; every other reply keeps the injection text.
+ * @internal Exported for testing only.
+ */
+export function replyConfirmationText(text: string): string {
+  return replyStopEnabled() && isStopCommand(text)
+    ? "Interrupt sent to the session."
+    : "Injected into Claude Code session.";
+}
+
+/**
+ * Send Escape to the session in a pane, which interrupts the current response or tool call.
+ * Herdr panes go through the agent surface; tmux panes through send-keys.
+ */
+export async function sendInterruptToPane(paneId: string): Promise<boolean> {
+  if (isHerdrPaneId(paneId)) {
+    try {
+      await herdrSendKey(paneId, "esc");
+      log(`Sent interrupt to herdr pane ${paneId}`);
+      return true;
+    } catch (error) {
+      log(`ERROR: Failed to send interrupt to herdr pane ${paneId}: ${herdrErrorText(error)}`);
+      return false;
+    }
+  }
+
+  try {
+    tmuxExec(["send-keys", "-t", paneId, "Escape"], {
+      stripTmux: true,
+      timeout: 2000,
+    });
+    log(`Sent interrupt to pane ${paneId}`);
+    return true;
+  } catch (error) {
+    log(
+      `ERROR: Failed to send interrupt to pane ${paneId}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return false;
+  }
+}
+
+/**
+ * Deliver one reply to the pane of its session.
+ * @internal Exported for testing only.
+ */
+export async function injectReply(
   paneId: string,
   text: string,
   platform: string,
   config: ReplyListenerDaemonConfig,
   mapping?: SessionMapping,
 ): Promise<boolean> {
+  const interrupt = replyStopEnabled() && isStopCommand(text);
+
   // Herdr pane ids (wN:pM) route to the Herdr agent surface; tmux panes
   // keep the send-keys path below.
   if (isHerdrPaneId(paneId)) {
+    if (interrupt) return sendInterruptToPane(paneId);
     return injectReplyIntoHerdrPane(paneId, text, platform, config, mapping);
   }
 
@@ -875,6 +1157,8 @@ async function injectReply(
     removeMessagesByPane(paneId);
     return false;
   }
+
+  if (interrupt) return sendInterruptToPane(paneId);
 
   const steps = buildReplyInjectionSteps(text, platform, config, mapping);
   const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
@@ -956,7 +1240,7 @@ async function pollDiscord(
 
     const messages = (await response.json()) as Array<{
       id: string;
-      author: { id: string };
+      author: { id: string; username?: string };
       content: string;
       message_reference?: { message_id: string };
     }>;
@@ -967,6 +1251,29 @@ async function pollDiscord(
     const sorted = [...messages].reverse();
 
     for (const msg of sorted) {
+      // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
+      const repliedTo = msg.message_reference?.message_id
+        ? lookupByMessageId("discord-bot", msg.message_reference.message_id)
+        : null;
+      if (
+        !repliedTo &&
+        routeInbound(
+          {
+            platform: "discord-bot",
+            chat: config.discordChannelId ?? "",
+            senderId: msg.author.id,
+            sender: msg.author.username ?? msg.author.id,
+            messageId: msg.id,
+            text: msg.content,
+          },
+          config,
+        )
+      ) {
+        state.discordLastMessageId = msg.id;
+        writeDaemonState(state);
+        continue;
+      }
+
       // Filter: message has message_reference (it's a reply)
       if (!msg.message_reference?.message_id) {
         // Still advance the offset
@@ -1081,7 +1388,7 @@ async function pollDiscord(
                 "Content-Type": "application/json",
               },
               body: JSON.stringify({
-                content: `${mentionPrefix}Injected into Claude Code session.`,
+                content: `${mentionPrefix}${replyConfirmationText(msg.content)}`,
                 message_reference: { message_id: msg.id },
                 allowed_mentions: feedbackAllowedMentions,
               }),
@@ -1112,7 +1419,7 @@ async function pollDiscord(
  * Poll Telegram for new replies and inject them.
  * Uses httpsRequest with family:4 to match sendTelegram() pattern.
  */
-async function pollTelegram(
+export async function pollTelegram(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
@@ -1171,6 +1478,16 @@ async function pollTelegram(
       const msg = update.message;
       if (!msg) {
         // Always advance offset even for non-message updates
+        state.telegramLastUpdateId = update.update_id;
+        writeDaemonState(state);
+        continue;
+      }
+
+      // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
+      const repliedTo = msg.reply_to_message?.message_id
+        ? lookupByMessageId("telegram", String(msg.reply_to_message.message_id))
+        : null;
+      if (!repliedTo && routeInbound(telegramInbound(msg), config)) {
         state.telegramLastUpdateId = update.update_id;
         writeDaemonState(state);
         continue;
@@ -1293,7 +1610,7 @@ async function pollTelegram(
         try {
           const replyBody = JSON.stringify({
             chat_id: config.telegramChatId,
-            text: "Injected into Claude Code session.",
+            text: replyConfirmationText(text),
             reply_to_message_id: msg.message_id,
           });
 
@@ -1582,6 +1899,8 @@ async function pollLoop(): Promise<void> {
     process.exit(1);
   }
 
+  if (config.x) startXPolling(config.x);
+
   const state = readDaemonState() || {
     isRunning: true,
     pid: process.pid,
@@ -1634,6 +1953,28 @@ async function pollLoop(): Promise<void> {
               log(
                 `REJECTED Slack message from unauthorized user ${event.user}`,
               );
+              return;
+            }
+
+            // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
+            const threadRoot =
+              event.thread_ts && event.thread_ts !== event.ts ? event.thread_ts : undefined;
+            const repliedTo = threadRoot ? lookupByMessageId("slack-bot", threadRoot) : null;
+            if (
+              !repliedTo &&
+              routeInbound(
+                {
+                  platform: "slack-bot",
+                  chat: slackChannelId,
+                  thread: threadRoot,
+                  senderId: event.user,
+                  sender: event.user,
+                  messageId: event.ts,
+                  text: event.text,
+                },
+                config,
+              )
+            ) {
               return;
             }
 
@@ -1728,14 +2069,34 @@ async function pollLoop(): Promise<void> {
     }
   }
 
+  // Chat adapters that take input (platforms/): each runs until shutdown.
+  const adapterAbort = new AbortController();
+  for (const adapter of platformAdapters()) {
+    if (!adapter.startInbound || !isAdapterActivated(adapter.id)) continue;
+    adapter
+      .startInbound(
+        (message) => {
+          handleAdapterMessage(bindMessageToAdapter(message, adapter.id), config, state, rateLimiter).catch((error) => {
+            log(`ERROR: ${adapter.id} message failed: ${String(error)}`);
+          });
+        },
+        adapterAbort.signal,
+        log,
+      )
+      .catch((error) => log(`ERROR: ${adapter.id} inbound stopped: ${String(error)}`));
+    log(`${adapter.id} adapter listener started`);
+  }
+
   // Graceful shutdown handlers
   const shutdown = () => {
+    adapterAbort.abort();
     log("Shutdown signal received");
     state.isRunning = false;
     if (slackSocket) {
       slackSocket.stop();
       slackSocket = null;
     }
+    if (channelStreamTimer) clearInterval(channelStreamTimer);
     writeDaemonState(state);
     removePidFile();
     process.exit(0);
@@ -1743,6 +2104,15 @@ async function pollLoop(): Promise<void> {
 
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
+
+  // Channel stream (OMC_CHANNEL_STREAM): progress drafts for the turns the hooks record. Its own timer, so the
+  // draft timings do not wait for the reply poll.
+  const channelStream = createDaemonChannelStream(config, process.env, log);
+  const channelStreamTimer = channelStream
+    ? setInterval(() => {
+        void channelStream.tick(Date.now());
+      }, CHANNEL_TICK_MS)
+    : null;
 
   // Prune stale registry entries on startup
   try {
@@ -1760,6 +2130,7 @@ async function pollLoop(): Promise<void> {
       await pollDiscord(config, state, rateLimiter);
       await pollTelegram(config, state, rateLimiter);
       await pollFeishu(config, state, rateLimiter);
+      await deliverRoutedMessages(config, state, rateLimiter);
 
       // Periodic prune (every hour)
       if (Date.now() - lastPruneAt > PRUNE_INTERVAL_MS) {

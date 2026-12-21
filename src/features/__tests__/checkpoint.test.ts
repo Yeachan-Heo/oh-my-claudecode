@@ -11,9 +11,12 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   CheckpointError,
+  checkpointIdForTurn,
   createCheckpoint,
+  diffCheckpoint,
   isWorktreeDirty,
   listCheckpoints,
+  pruneCheckpoints,
   rollbackToCheckpoint,
 } from "../checkpoint/index.js";
 
@@ -387,5 +390,125 @@ describe("snapshots seeded from the real index", () => {
 
     const id = createCheckpoint(dir, "first");
     expect(checkpointFiles(dir, id)).toEqual(["a.txt"]);
+  });
+});
+
+describe("skipIfUnchanged", () => {
+  it("returns the latest checkpoint id and writes no new ref when the tree is unchanged", () => {
+    const dir = makeRepo();
+    const first = createCheckpoint(dir, "turn 1");
+    const second = createCheckpoint(dir, "turn 2", { skipIfUnchanged: true });
+
+    expect(second).toBe(first);
+    expect(listCheckpoints(dir)).toHaveLength(1);
+  });
+
+  it("writes a new ref when the tree changed", () => {
+    const dir = makeRepo();
+    createCheckpoint(dir, "turn 1");
+    writeFileSync(join(dir, "base.txt"), "v2\n");
+    createCheckpoint(dir, "turn 2", { skipIfUnchanged: true });
+
+    expect(listCheckpoints(dir)).toHaveLength(2);
+  });
+});
+
+describe("diffCheckpoint", () => {
+  it("lists modified and new paths relative to the checkpoint", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "a.txt"), "v1\n");
+    git(dir, ["add", "a.txt"]);
+    commit(dir, "add a");
+    const id = createCheckpoint(dir, "P");
+
+    writeFileSync(join(dir, "a.txt"), "v2\n");
+    writeFileSync(join(dir, "b.txt"), "new\n");
+
+    const paths = diffCheckpoint(dir, id).map((entry) => entry.path);
+    expect(paths).toEqual(expect.arrayContaining(["a.txt", "b.txt"]));
+    expect(paths).not.toContain("base.txt");
+  });
+});
+
+describe("partial and full rollback with a pre-rollback point", () => {
+  function setupTwoVersions(): { dir: string; id: string } {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "a.txt"), "v1\n");
+    git(dir, ["add", "a.txt"]);
+    commit(dir, "add a");
+    const id = createCheckpoint(dir, "P");
+    writeFileSync(join(dir, "a.txt"), "v2\n");
+    writeFileSync(join(dir, "b.txt"), "new\n");
+    return { dir, id };
+  }
+
+  it("restores only the given path and keeps the other changes, without force", () => {
+    const { dir, id } = setupTwoVersions();
+
+    rollbackToCheckpoint(dir, id, false, { paths: ["a.txt"] });
+
+    expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("v1\n");
+    expect(readFileSync(join(dir, "b.txt"), "utf8")).toBe("new\n");
+  });
+
+  it("full rollback removes later files, records pre-rollback, and that point restores the later state", () => {
+    const { dir, id } = setupTwoVersions();
+
+    rollbackToCheckpoint(dir, id, true);
+    expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("v1\n");
+    expect(existsSync(join(dir, "b.txt"))).toBe(false);
+
+    const preRollback = listCheckpoints(dir).find((entry) => entry.label === `pre-rollback ${id}`);
+    expect(preRollback).toBeDefined();
+    rollbackToCheckpoint(dir, preRollback!.id, true);
+    expect(readFileSync(join(dir, "a.txt"), "utf8")).toBe("v2\n");
+    expect(readFileSync(join(dir, "b.txt"), "utf8")).toBe("new\n");
+  });
+});
+
+describe("pruneCheckpoints and checkpointIdForTurn", () => {
+  it("removes the oldest auto checkpoints beyond keep and leaves other labels alone", () => {
+    const dir = makeRepo();
+    createCheckpoint(dir, "manual");
+    for (let turn = 1; turn <= 3; turn++) {
+      writeFileSync(join(dir, "base.txt"), `v${turn + 1}\n`);
+      // Refs are ordered by commit time with one-second resolution: one second apart keeps the order of the turns.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
+      createCheckpoint(dir, `auto t${turn} main: task`);
+    }
+
+    const removed = pruneCheckpoints(dir, { prefix: "auto ", keep: 2, maxAgeMs: Number.MAX_SAFE_INTEGER });
+
+    expect(removed).toBe(1);
+    // The oldest auto checkpoint (t1) is the one removed; the newer two and the manual point stay.
+    const labels = listCheckpoints(dir).map((entry) => entry.label);
+    expect([...labels].sort()).toEqual(["auto t2 main: task", "auto t3 main: task", "manual"]);
+  });
+
+  it("takes an automatic point when the latest point is a manual one with the same tree", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "base.txt"), "v2\n");
+    createCheckpoint(dir, "auto t1 main: task");
+    writeFileSync(join(dir, "base.txt"), "v3\n");
+    createCheckpoint(dir, "manual");
+
+    createCheckpoint(dir, "auto t2 main: task", { skipIfUnchanged: true });
+
+    expect(listCheckpoints(dir).map((entry) => entry.label)).toContain("auto t2 main: task");
+  });
+
+  it("removes auto checkpoints older than maxAgeMs", () => {
+    const dir = makeRepo();
+    createCheckpoint(dir, "auto t1 main: task");
+    const removed = pruneCheckpoints(dir, { prefix: "auto ", keep: 50, maxAgeMs: 0 });
+    expect(removed).toBe(1);
+    expect(listCheckpoints(dir)).toHaveLength(0);
+  });
+
+  it("finds a checkpoint of a turn by its label, and fails when the turn has none", () => {
+    const dir = makeRepo();
+    const id = createCheckpoint(dir, "auto t2 main: task");
+    expect(checkpointIdForTurn(dir, 2)).toBe(id);
+    expect(() => checkpointIdForTurn(dir, 9)).toThrow(CheckpointError);
   });
 });

@@ -8,6 +8,9 @@
 import { readFileSync, existsSync } from "fs";
 import { join } from "path";
 import { getClaudeConfigDir } from "../utils/config-dir.js";
+import { parseReplyRoutes } from "./inbound-router.js";
+import { parseXReplyConfig } from "./x-poll.js";
+import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
 import type {
   FeishuNotificationConfig,
   NotificationConfig,
@@ -747,6 +750,14 @@ export function getEnabledPlatforms(
   checkPlatform("feishu");
   checkPlatform("webhook");
 
+  // Chat adapters are enabled by their OMC_<ID> switch. notify() dispatches only for a configured, enabled event, so the
+  // switch alone sends nothing; an event that disables notifications turns the adapters off too.
+  if (eventConfig?.enabled !== false) {
+    for (const adapter of platformAdapters()) {
+      if (isAdapterActivated(adapter.id)) platforms.push(adapter.id);
+    }
+  }
+
   return platforms;
 }
 
@@ -1008,6 +1019,9 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     replyRaw?.authorizedSlackUserIds,
   );
 
+  // Routes are validated here, so a route without allowFrom fails when the config is read, not on first message.
+  const routes = parseReplyRoutes(replyRaw?.routes);
+
   return {
     enabled: true,
     pollIntervalMs:
@@ -1022,5 +1036,7 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     includePrefix: process.env.OMC_REPLY_INCLUDE_PREFIX !== "false" && (replyRaw?.includePrefix !== false),
     authorizedDiscordUserIds,
     authorizedSlackUserIds,
+    routes,
+    x: parseXReplyConfig(replyRaw?.x),
   };
 }

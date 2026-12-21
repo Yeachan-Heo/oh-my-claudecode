@@ -32,6 +32,7 @@ import { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencySt
 import { readStdin } from './lib/stdin.mjs';
 import { stripPrivate } from './lib/private-tags.mjs';
 import { checkOwner, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
@@ -2448,6 +2449,7 @@ async function main() {
       console.log(JSON.stringify({ decision: 'block', reason: ownership.text }));
       return;
     }
+    clearDeckEntry(sessionId); // a prompt answers the pending permission, question or idle prompt (Stream Deck entry)
     if (ownership) attachSystemMessage(ownership.text);
     await attachJevDeliveryGuardMessage(data, omcRoot);
     attachTimeEnvelope(data, omcRoot);
@@ -2487,6 +2489,21 @@ async function main() {
       return;
     }
     if (recordSwitch.command === 'no-recall') attachNoRecallNote();
+
+    // Channel stream (OMC_CHANNEL_STREAM): the turn starts; the reply daemon draws its progress draft from these rows.
+    if (process.env.OMC_CHANNEL_STREAM) {
+      try {
+        (await import(new URL('./lib/progress-draft.mjs', import.meta.url).href)).recordChannelStreamRow('UserPromptSubmit', data, directory);
+      } catch { /* never breaks the hook */ }
+    }
+
+    // Opt-in automatic checkpoints and turn commits (OMC_AUTO_CHECKPOINT=1, OMC_AUTO_COMMIT=1): start the turn. Fail-open.
+    if (process.env.OMC_AUTO_CHECKPOINT === '1' || process.env.OMC_AUTO_COMMIT === '1') {
+      try {
+        const { onTurn } = await import('./lib/auto-checkpoint.mjs');
+        await onTurn({ sessionId, prompt, cwd: directory, stateDir: join(omcRoot, 'state') });
+      } catch { /* fail-open */ }
+    }
 
     // Named profiles are an explicit command surface. Handle them before generic
     // autopilot keyword activation so only a complete, validated state is written.

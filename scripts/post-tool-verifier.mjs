@@ -38,6 +38,7 @@ import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 import { toolPruneMode, toolPruneProjectKey } from './lib/toolprune.mjs';
 import { claimForegroundNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1498,6 +1499,8 @@ async function main() {
     const toolOutput = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
     const { clipped: clippedToolOutput, wasTruncated } = clipToolOutputForAnalysis(toolName, toolOutput);
     const sessionId = data.session_id || data.sessionId || 'unknown';
+    // The finished tool answers its own pending permission or question only; a parallel call leaves another entry in place.
+    clearDeckEntry(data.session_id || data.sessionId, { toolUseId: data.tool_use_id || data.toolUseId || null, toolName: data.tool_name || data.toolName || null });
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
     const directory = data.cwd || data.directory || process.cwd();
     const toolInput = data.tool_input || data.toolInput || {};
@@ -1585,6 +1588,13 @@ async function main() {
             temp.trackTempFile({ stateDir, sessionId, filePath, projectDir: directory });
           }
         }
+      } catch { /* never breaks the hook */ }
+    }
+
+    // Channel stream (OMC_CHANNEL_STREAM): one tool row for the reply daemon's progress draft.
+    if (process.env.OMC_CHANNEL_STREAM) {
+      try {
+        (await import(new URL('./lib/progress-draft.mjs', import.meta.url).href)).recordChannelStreamRow('PostToolUse', data, directory);
       } catch { /* never breaks the hook */ }
     }
 

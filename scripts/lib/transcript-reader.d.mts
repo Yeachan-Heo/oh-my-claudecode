@@ -9,9 +9,10 @@ export interface TranscriptEntry {
   toolUseId: string | null;
   target: string | null;
   command: string | null;
+  input: Record<string, unknown> | null;
   text: string | null;
   chars: number;
-  isError: boolean;
+  isError: boolean | null;
   usage: Record<string, unknown> | null;
   messageId: string | null;
   isSidechain: boolean;
@@ -23,6 +24,8 @@ export interface TranscriptRead {
   entries: TranscriptEntry[];
   skipped: number;
   records: number;
+  lastAssistantText: string | null;
+  filesTouched: string[];
 }
 
 export interface TranscriptStats {

@@ -45,17 +45,19 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // (deferLegacyToolFailureCleanup, deferToolFailureCleanupStabilization and refreshUpdateCacheInBackground spawn them).
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 3,
-  SessionStart: 6,
+  SessionStart: 8,
   PreToolUse: 3,
-  PermissionRequest: 1,
+  PermissionRequest: 3,
+  Notification: 2,
   PostToolUse: 6,
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
   PreCompact: 1,
   InstructionsLoaded: 2,
-  Stop: 10, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
-  StopFailure: 1,
+  Interrupt: 2,
+  StopFailure: 3,
+  Stop: 12, // workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout
   SessionEnd: 1,
   // ConfigChange runs policy-config-change.mjs on every settings change, also with OMC_POLICY_SESSION_CHECK off (the
   // switch is read inside the script, after node and run.cjs start). The cost is counted here on purpose.
@@ -64,17 +66,19 @@ const EXPECTED_LINUX: Record<string, number> = {
 
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 3,
-  SessionStart: 9,
+  SessionStart: 12,
   PreToolUse: 3,
-  PermissionRequest: 1,
+  PermissionRequest: 4,
+  Notification: 3,
   PostToolUse: 7,
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
   PreCompact: 1,
   InstructionsLoaded: 3,
-  Stop: 14, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
-  StopFailure: 1,
+  Interrupt: 3,
+  StopFailure: 4,
+  Stop: 17, // workflow-drift-guard.mjs, code-simplifier.mjs and auto-commit.mjs run as children so they can be killed on timeout
   SessionEnd: 1,
   ConfigChange: 3,
 };
