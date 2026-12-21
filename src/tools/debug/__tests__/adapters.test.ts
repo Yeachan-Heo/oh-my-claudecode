@@ -133,6 +133,41 @@ describe('dap.json of the project and of the user', () => {
     expect(gdb.launchDefaults).toEqual({ stopOnEntry: true, stopAtBeginningOfMainSubprogram: true });
   });
 
+  it('keeps the user launch and attach settings for built-in overrides and custom adapters', () => {
+    const userRoot = join(work, 'user-settings');
+    mkdirSync(userRoot, { recursive: true });
+    writeFileSync(
+      join(userRoot, 'dap.json'),
+      JSON.stringify({
+        adapters: {
+          gdb: {
+            launchDefaults: { stopOnEntry: false },
+            attachDefaults: { remote: true },
+            acceptsDirectoryProgram: true,
+            skipAttachRequest: true,
+          },
+          custom: {
+            command: 'custom-debugger',
+            launchDefaults: { customLaunch: 1 },
+            attachDefaults: { customAttach: 2 },
+            acceptsDirectoryProgram: true,
+            skipAttachRequest: true,
+          },
+        },
+      }),
+    );
+    const { gdb, custom } = loadAdapterConfig(join(work, 'no-project'), userRoot).adapters;
+
+    expect(gdb.launchDefaults).toEqual({ stopOnEntry: false });
+    expect(gdb.attachDefaults).toEqual({ remote: true });
+    expect(gdb.acceptsDirectoryProgram).toBe(true);
+    expect(gdb.skipAttachRequest).toBe(true);
+    expect(custom.launchDefaults).toEqual({ customLaunch: 1 });
+    expect(custom.attachDefaults).toEqual({ customAttach: 2 });
+    expect(custom.acceptsDirectoryProgram).toBe(true);
+    expect(custom.skipAttachRequest).toBe(true);
+  });
+
   it('has no js-debug-adapter built-in', () => {
     expect(loadAdapterConfig(join(work, 'no-project'), join(work, 'no-user-file')).adapters).not.toHaveProperty(
       'js-debug-adapter',
@@ -398,7 +433,7 @@ describe('finding an adapter command', () => {
     const savedPath = process.env.PATH;
     setEnv('PATH', dir);
     try {
-      expect(findExecutable('fakegdb', work)).toBeNull();
+      expect(asPlatform('linux', () => findExecutable('fakegdb', work))).toBeNull();
     } finally {
       setEnv('PATH', savedPath);
     }
