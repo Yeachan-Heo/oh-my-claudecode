@@ -274,6 +274,17 @@ describe('start', () => {
     expect(existsSync(statePathOf(TAG))).toBe(false);
   });
 
+  it('rejects malformed --probe-json with exit 2, no stdout, no gh calls, and no state or lock', () => {
+    fakeGh({});
+    const r = runScript(['start', '--repo', 'o/r', '--tag', TAG, '--probe-json', '[not-json']);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('--probe-json must be a JSON array of strings');
+    expect(r.stdout).toBe('');
+    expect(existsSync(join(work, 'gh.log'))).toBe(false);
+    expect(existsSync(statePathOf(TAG))).toBe(false);
+    expect(existsSync(`${statePathOf(TAG)}.lock`)).toBe(false);
+  });
+
   it('peels an annotated tag chain to its commit', () => {
     const outerTag = 'c'.repeat(40);
     const innerTag = 'd'.repeat(40);

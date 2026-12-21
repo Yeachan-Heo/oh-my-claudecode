@@ -551,13 +551,24 @@ function checkDuplicationSections(file, lines, problems, ctx) {
   const flush = () => {
     if (heading !== null && keys.size < 2) problems.push({ file, line: heading, kind: 'duplication-needs-two' });
   };
-  let inFence = false;
+  let fenceChar = null;
+  let fenceLength = 0;
   lines.forEach((text, index) => {
-    if (FENCE.test(text)) {
-      inFence = !inFence;
+    const fence = text.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (fenceChar === null) {
+      if (fence && !(fence[1][0] === '`' && fence[2].includes('`'))) {
+        fenceChar = fence[1][0];
+        fenceLength = fence[1].length;
+        return;
+      }
+    } else {
+      if (fence && fence[1][0] === fenceChar && fence[1].length >= fenceLength && fence[2].trim() === '') {
+        fenceChar = null;
+        fenceLength = 0;
+      }
       return;
     }
-    if (!inFence && HEADING.test(text)) {
+    if (HEADING.test(text)) {
       flush();
       heading = index + 1;
       keys = new Set();

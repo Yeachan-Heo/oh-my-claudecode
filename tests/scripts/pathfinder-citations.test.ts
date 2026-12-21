@@ -453,6 +453,30 @@ describe('pathfinder check-citations.mjs', () => {
     );
   });
 
+  it('tracks the opening fence delimiter and length in duplication reports', () => {
+    writeArtifacts({
+      duplication: [
+        '# Duplication',
+        '',
+        '````markdown',
+        '```ts',
+        'example()',
+        '```',
+        '````',
+        '',
+        '### Duplicate concern',
+        '',
+        '- `src/a.ts:1` reads the config',
+        '',
+      ].join('\n'),
+    });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report.problems).toContainEqual(
+      expect.objectContaining({ file: '02-duplication-report.md', kind: 'duplication-needs-two' }),
+    );
+  });
+
   it('counts differently spelled paths to the same line as one duplication location', () => {
     writeArtifacts({
       duplication: '# Duplication\n\n### Config readers\n\n- `src/a.ts:1` reads the config\n- `./src/a.ts:1` reads the config again\n',
