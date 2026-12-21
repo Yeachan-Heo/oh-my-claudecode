@@ -7,8 +7,6 @@
  * @see https://github.com/Yeachan-Heo/oh-my-claudecode/issues/1162
  */
 
-type TokenRule = readonly [pattern: RegExp, replacement: string];
-
 // The regex rules, in the order they run, each with its replacement: the captured head stays visible and the
 // rest of the match becomes ****. The rules run in three groups: the group before the Bearer/Bot rules, those rules, and the
 // group after them. A reply (redactReplyTokens) swaps the Bearer/Bot rules for a token-shaped one and keeps the other groups.
@@ -35,7 +33,6 @@ const AUTH_VALUE_RULES: ReadonlyArray<TokenRule> = [
 const PROSE_AUTH_VALUE_RULES: ReadonlyArray<TokenRule> = [
   [/(authorization["']?\s*[:=]\s*["']?(?:bearer|bot)\s+)\S+/gi, '$1****'],
 ];
-
 // The same in a reply (prose): the value must have the shape of a token, so `chatbot framework` or `telegram bot handler` stay as they are.
 const REPLY_AUTH_VALUE_RULES: ReadonlyArray<TokenRule> = [
   [/\b((?:Bearer|Bot)\s+)[A-Za-z0-9._+/=~-]{20,}/gi, '$1****'],

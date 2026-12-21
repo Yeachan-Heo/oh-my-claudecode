@@ -1,7 +1,9 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
-import { mkdirSync } from "fs";
+import { mkdirSync, rmSync } from "fs";
 import type { EventEmitter } from "events";
 import { parseReplyRoutes } from "../inbound-router.js";
+import { ingressQueuePath } from "../channel-state.js";
+import { registerMessage } from "../session-registry.js";
 import {
   deliverRoutedMessages,
   pollTelegram,
@@ -193,5 +195,48 @@ describe("pane titles for routed sessions", () => {
     await settle();
 
     expect(tmuxExec).not.toHaveBeenCalledWith(expect.arrayContaining(["select-pane"]), expect.anything());
+  });
+});
+
+describe("the Telegram offset with the ingress queue on", () => {
+  beforeEach(() => {
+    process.env.OMC_CHANNELS_OPS = "1";
+  });
+
+  afterEach(() => {
+    delete process.env.OMC_CHANNELS_OPS;
+  });
+
+  it("does not advance the offset when the reply cannot be queued", async () => {
+    registerMessage({
+      platform: "telegram",
+      messageId: "500",
+      sessionId: "s1",
+      tmuxPaneId: "%7",
+      tmuxSessionName: "main",
+      event: "session-idle",
+      createdAt: new Date().toISOString(),
+    });
+    // A directory where the queue file belongs makes the queue fail to open, so the enqueue throws
+    mkdirSync(ingressQueuePath(), { recursive: true });
+    telegram.updates.push({
+      update_id: 9,
+      message: {
+        message_id: 501,
+        chat: { id: -1 },
+        from: { id: 42, username: "user42" },
+        text: "yes",
+        reply_to_message: { message_id: 500 },
+      },
+    });
+    const state = daemonState();
+
+    try {
+      await pollTelegram(daemonConfig(), state, rateLimiter);
+      expect(state.telegramLastUpdateId).toBeNull();
+      expect(state.errors).toBe(1);
+    } finally {
+      rmSync(ingressQueuePath(), { recursive: true, force: true });
+    }
   });
 });

@@ -142,6 +142,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_CHANNELS_OPS",
+      "class": "public"
+    },
+    {
       "name": "OMC_CHANNEL_ALLOWED_SENDERS",
       "class": "public"
     },
