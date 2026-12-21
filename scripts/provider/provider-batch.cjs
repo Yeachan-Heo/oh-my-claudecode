@@ -18,6 +18,9 @@ const { BatchError } = require('./lib/batch-plan.cjs');
 const { batchRoot } = require('./lib/batch-ledger.cjs');
 const engine = require('./lib/batch-engine.cjs');
 const anthropic = require('./lib/batch-client-anthropic.cjs');
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 
 // Wires by the name batch.wireApi takes. DEFAULT_WIRE is the wire used when batch.wireApi is absent; none is the default yet.
 const WIRES = Object.freeze({ [anthropic.name]: anthropic });
