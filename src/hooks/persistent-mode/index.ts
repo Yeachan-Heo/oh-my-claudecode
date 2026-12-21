@@ -17,6 +17,7 @@ import { getHardMaxIterations } from '../../lib/security-config.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getGlobalOmcConfigCandidates } from '../../utils/paths.js';
 import { resolveToWorktreeRoot, resolveSessionStatePaths, getOmcRoot } from '../../lib/worktree-paths.js';
+import { tokenizeBash, wordValue } from '../../../scripts/lib/shell-parse.mjs';
 import {
   captureModeStateCleanup,
   captureStateFileGeneration,
@@ -125,6 +126,12 @@ const TERMINAL_WORKFLOW_PHASES = new Set([
   'done',
   'stopped',
 ]);
+/**
+ * Non-blocking results that only report an inactive or terminal mode. Such a result
+ * releases the stop for its own mode, but resolvePersistentModeBlock still asks the
+ * lower-priority modes first and returns it only when none of them blocks.
+ */
+const inactiveModeResults = new WeakSet<PersistentModeResult>();
 
 /** Deterministic test-only publication between request consumption and cleanup. */
 function forceTerminalCleanupReplacementForTest(): void {
@@ -455,6 +462,11 @@ function readPendingWakeupState(directory: string, sessionId?: string): Array<Re
 function hasPendingScheduledWakeup(directory: string, sessionId?: string): boolean {
   const now = Date.now();
   return readPendingWakeupState(directory, sessionId).some((state) => {
+    // A deactivated or non-pending wakeup is not owned async work, whatever its due time says.
+    if (state.active === false || state.pending === false) {
+      return false;
+    }
+
     const status = typeof state.status === 'string' ? state.status.toLowerCase() : '';
     if (['completed', 'complete', 'cancelled', 'canceled', 'failed', 'expired'].includes(status)) {
       return false;
@@ -783,6 +795,9 @@ export function recordIdleNotificationSent(
 
 /** Max bytes to read from the tail of a transcript for architect approval detection. */
 const TRANSCRIPT_TAIL_BYTES = 32 * 1024; // 32 KB
+// The thinking-only classifier reads a wider tail, so a turn with a large tool_result or long
+// thinking blocks still reaches its user record. Only a window that ends before that record counts as truncated.
+const TURN_CLASSIFY_TAIL_BYTES = 1024 * 1024; // 1 MB
 /**
  * Max bytes to scan when looking for a reviewer-authored approval marker.
  *
@@ -878,7 +893,7 @@ type ReviewerOutput = {
   at: number | null;
 };
 
-const REVIEWER_TASK_TOOL_NAMES = new Set(['Task', 'proxy_Task', 'Agent']);
+const REVIEWER_TASK_TOOL_NAMES = new Set(['Task', 'proxy_Task', 'Agent', 'proxy_Agent']);
 const REVIEWER_COMMAND_TOOL_NAMES = new Set(['Bash', 'proxy_Bash']);
 /**
  * Cheap line filter before JSON.parse. Reviewer attribution needs a Task
@@ -912,9 +927,80 @@ function normalizeReviewerPath(subagentType: unknown): ReviewerApprovalPath | nu
   return null;
 }
 
+/**
+ * True only for one simple `omc ask codex ... --agent-prompt critic` command (or the
+ * bridge form `node .../cli.cjs ask codex ...`), optionally behind env assignments,
+ * a `timeout` or `npx` wrapper, redirections and a trailing comment. Echoed text and
+ * compound commands (`&&`, `;`, `|`, `&`, newline) do not count as a Codex critic run:
+ * a compound would put whatever follows the critic run into the same tool result.
+ */
 function isCodexReviewerCommand(command: unknown): boolean {
-  return typeof command === 'string'
-    && /\bask\s+codex\s+--agent-prompt\s+critic\b/i.test(command);
+  if (typeof command !== 'string') {
+    return false;
+  }
+
+  const parsed = tokenizeBash(command);
+  if (parsed.errors.length > 0) {
+    return false;
+  }
+
+  const words: string[] = [];
+  let redirectTarget = false;
+  for (const token of parsed.tokens) {
+    if (token.type === 'comment') {
+      continue;
+    }
+    if (token.type === 'redir') {
+      // A here-document delimiter is part of the operator token; other redirections take the next word.
+      redirectTarget = token.value !== '<<' && token.value !== '<<-';
+      continue;
+    }
+    if (token.type !== 'word') {
+      return false;
+    }
+    if (redirectTarget) {
+      redirectTarget = false;
+      continue;
+    }
+    words.push(wordValue(token, command));
+  }
+
+  let start = 0;
+  while (start < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[start] ?? '')) {
+    start++;
+  }
+  if (words[start] === 'timeout') {
+    start++;
+    while (words[start]?.startsWith('-')) {
+      start++;
+    }
+    start++;
+  } else if (words[start] === 'npx') {
+    start++;
+    while (words[start]?.startsWith('-')) {
+      start++;
+    }
+  }
+
+  const argv = words.slice(start);
+  const executable = argv[0]?.split(/[\\/]/).pop()?.toLowerCase();
+  let askIndex = -1;
+  if (executable === 'omc' || executable === 'omc.cmd' || executable === 'omc.exe') {
+    askIndex = 1;
+  } else if (argv[0] === 'node' && argv[1]?.endsWith('cli.cjs')) {
+    askIndex = 2;
+  }
+  if (askIndex < 0 || argv[askIndex] !== 'ask' || argv[askIndex + 1] !== 'codex') {
+    return false;
+  }
+
+  const args = argv.slice(askIndex + 2);
+  return args.some((word, index) => {
+    if (word === '--agent-prompt') {
+      return args[index + 1]?.toLowerCase() === 'critic';
+    }
+    return word.toLowerCase() === '--agent-prompt=critic';
+  });
 }
 
 function extractTranscriptText(content: unknown): string {
@@ -1047,28 +1133,55 @@ function checkReviewerAuthoredApprovalInMessages(
   return outputs.some((output) => detectArchitectApproval(output.text, verificationState));
 }
 
+type TranscriptUsage = {
+  context_window?: unknown;
+  input_tokens?: unknown;
+};
+
+type TranscriptUsageEntry = {
+  context_window?: unknown;
+  usage?: TranscriptUsage;
+  message?: { context_window?: unknown; usage?: TranscriptUsage };
+} | null;
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
 function estimateTranscriptContextPercent(transcriptPath?: string): number {
   if (!transcriptPath || !existsSync(transcriptPath)) {
     return 0;
   }
 
   try {
-    const content = readTranscriptTail(transcriptPath);
-    const windowMatches = [...content.matchAll(/"context_window"\s{0,5}:\s{0,5}(\d+)/g)];
-    const inputMatches = [...content.matchAll(/"input_tokens"\s{0,5}:\s{0,5}(\d+)/g)];
-    const lastWindow = windowMatches.at(-1)?.[1];
-    const lastInput = inputMatches.at(-1)?.[1];
+    // Newest value wins for each field, taken separately: the window and the input count may
+    // sit on different records. Only JSON fields of a record count, so keys inside tool
+    // arguments cannot decide the stop.
+    const lines = readTranscriptTailLines(transcriptPath);
+    let contextWindow: number | undefined;
+    let inputTokens: number | undefined;
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      const line = lines[index]?.trim();
+      if (!line) continue;
 
-    if (!lastWindow || !lastInput) {
-      return 0;
+      let entry: TranscriptUsageEntry;
+      try {
+        entry = JSON.parse(line) as TranscriptUsageEntry;
+      } catch {
+        continue;
+      }
+
+      const usage = entry?.message?.usage ?? entry?.usage;
+      contextWindow ??= finiteNumber(usage?.context_window)
+        ?? finiteNumber(entry?.message?.context_window)
+        ?? finiteNumber(entry?.context_window);
+      inputTokens ??= finiteNumber(usage?.input_tokens);
+      if (contextWindow !== undefined && inputTokens !== undefined) break;
     }
 
-    const contextWindow = parseInt(lastWindow, 10);
-    const inputTokens = parseInt(lastInput, 10);
-    if (!Number.isFinite(contextWindow) || contextWindow <= 0 || !Number.isFinite(inputTokens)) {
+    if (contextWindow === undefined || contextWindow <= 0 || inputTokens === undefined) {
       return 0;
     }
-
     return Math.round((inputTokens / contextWindow) * 100);
   } catch {
     return 0;
@@ -1770,14 +1883,17 @@ function userRecordHasToolResult(content: unknown): boolean {
  */
 function classifyLastAssistantTurn(transcriptPath: string): ThinkingOnlyClassification {
   let lines: string[];
+  let truncated: boolean;
   try {
-    lines = readTranscriptTailLines(transcriptPath);
+    lines = readTranscriptTailLines(transcriptPath, TURN_CLASSIFY_TAIL_BYTES);
+    truncated = statSync(transcriptPath).size > TURN_CLASSIFY_TAIL_BYTES;
   } catch {
     return 'indeterminate';
   }
 
   let sawAssistant = false;
   let hasThinking = false;
+  let sawUserBoundary = false;
 
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     const line = lines[index]?.trim();
@@ -1820,6 +1936,7 @@ function classifyLastAssistantTurn(transcriptPath: string): ThinkingOnlyClassifi
         return 'tool_use';
       }
       // A real user message marks the start of the most recent assistant turn.
+      sawUserBoundary = true;
       break;
     }
 
@@ -1827,6 +1944,9 @@ function classifyLastAssistantTurn(transcriptPath: string): ThinkingOnlyClassifi
   }
 
   if (!sawAssistant) return 'indeterminate';
+  // A truncated window that never reached a user record may have cut off the rest of
+  // this turn (for example a large tool_result), so it cannot be confirmed thinking-only.
+  if (truncated && !sawUserBoundary) return 'indeterminate';
   return hasThinking ? 'thinking_only' : 'indeterminate';
 }
 
@@ -1918,11 +2038,13 @@ async function checkTeamPipeline(
 
   if (!teamState.active) {
     writeStopBreaker(workingDir, 'team-pipeline', 0, sessionId);
-    return {
+    const inactive: PersistentModeResult = {
       shouldBlock: false,
       message: '',
       mode: 'team'
     };
+    inactiveModeResults.add(inactive);
+    return inactive;
   }
 
 
@@ -2129,12 +2251,21 @@ async function checkAutoresearch(
   const phase = typeof state.current_phase === 'string'
     ? state.current_phase.trim().toLowerCase()
     : '';
-  if (phase === 'completed' || phase === 'failed' || phase === 'stopped' || phase === 'cancelled') {
-    return {
+  if (
+    phase === 'complete'
+    || phase === 'completed'
+    || phase === 'canceled'
+    || phase === 'cancelled'
+    || phase === 'failed'
+    || phase === 'stopped'
+  ) {
+    const terminal: PersistentModeResult = {
       shouldBlock: false,
       message: '',
       mode: 'autoresearch',
     };
+    inactiveModeResults.add(terminal);
+    return terminal;
   }
 
   const deadlineMs = getAutoresearchDeadlineMs(state);
@@ -2248,7 +2379,9 @@ async function checkRalplan(
   const currentPhase = getNormalizedRalplanPhase(state as unknown as Record<string, unknown>);
   if (currentPhase && RALPLAN_TERMINAL_PHASES.has(currentPhase)) {
     writeStopBreaker(workingDir, 'ralplan', 0, sessionId);
-    return { shouldBlock: false, message: '', mode: 'ralplan' };
+    const terminal: PersistentModeResult = { shouldBlock: false, message: '', mode: 'ralplan' };
+    inactiveModeResults.add(terminal);
+    return terminal;
   }
 
 
@@ -2597,33 +2730,41 @@ async function resolvePersistentModeBlock(
     if (autopilotResult) return autopilotResult;
   }
 
+  // An inactive or terminal mode below is only a fallback: the lower-priority modes still get to block.
+  let inactiveFallback: PersistentModeResult | null = null;
+
   // Priority 1.6: Autoresearch (stateful single-mission runtime)
   const autoresearchResult = await checkAutoresearch(sessionId, workingDir, cancelInProgress);
   if (autoresearchResult) {
-    return autoresearchResult;
+    if (!inactiveModeResults.has(autoresearchResult)) return autoresearchResult;
+    inactiveFallback ??= autoresearchResult;
   }
 
   // Priority 1.7: Ralplan (standalone consensus planning)
   // Ralplan consensus loops (Planner/Architect/Critic) need hard-blocking.
   // When ralplan runs under ralph, checkRalphLoop() handles it (Priority 1).
-  // Return ANY non-null result (including circuit breaker shouldBlock=false with message).
+  // Return ANY non-null result (including circuit breaker shouldBlock=false with message),
+  // except an inactive or terminal one, which is kept as the fallback.
   // Suppressed when the ralplan slot is tombstoned so noisy re-handoff stops
   // on completion until the tombstone TTL expires or a fresh slot reopens.
   if (!tombstonedWorkflowModes.has('ralplan')) {
     const ralplanResult = await checkRalplan(sessionId, workingDir, cancelInProgress);
     if (ralplanResult) {
-      return ralplanResult;
+      if (!inactiveModeResults.has(ralplanResult)) return ralplanResult;
+      inactiveFallback ??= ralplanResult;
     }
   }
 
   // Priority 1.8: Team Pipeline (standalone team mode)
   // When team runs without ralph, this provides stop-hook blocking.
   // When team runs with ralph, checkRalphLoop() handles it (Priority 1).
-  // Return ANY non-null result (including circuit breaker shouldBlock=false with message).
+  // Return ANY non-null result (including circuit breaker shouldBlock=false with message),
+  // except an inactive or terminal one, which is kept as the fallback.
   if (!tombstonedWorkflowModes.has('team')) {
     const teamResult = await checkTeamPipeline(sessionId, workingDir, cancelInProgress);
     if (teamResult) {
-      return teamResult;
+      if (!inactiveModeResults.has(teamResult)) return teamResult;
+      inactiveFallback ??= teamResult;
     }
   }
 
@@ -2647,8 +2788,8 @@ async function resolvePersistentModeBlock(
     // If skill-state module is unavailable, skip gracefully
   }
 
-  // No blocking needed
-  return {
+  // No blocking needed. An inactive or terminal mode result is reported here when nothing else blocked.
+  return inactiveFallback ?? {
     shouldBlock: false,
     message: '',
     mode: 'none'
