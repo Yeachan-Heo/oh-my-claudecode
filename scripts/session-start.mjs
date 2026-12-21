@@ -9,6 +9,7 @@
 import { existsSync, readFileSync, readdirSync, rmSync, mkdirSync, writeFileSync, symlinkSync, lstatSync, readlinkSync, unlinkSync, renameSync, statSync } from 'fs';
 import { fork, spawn } from 'child_process';
 import { performance } from 'node:perf_hooks';
+import { loadRecallBridge } from './lib/recall-bridge.mjs';
 import { join, dirname, basename, resolve, relative, isAbsolute } from 'path';
 import { homedir } from 'os';
 import { createRequire } from 'node:module';
@@ -1791,11 +1792,13 @@ const indivisibleMessages = new Set();
 // off the two read the memory that is saved. The run advisories do not read the memory and run alongside the rescan.
 // The workspace layout block (opt-in, see workspaceTreeBlock) and the repo map block (opt-in, see repoMapStartEnabled) are
 // returned apart: the main path fits them after the advisories. The beads hint comes last and is opt-in (OMC_BEADS_DETECT=1), so
-// under a tight budget it is the first advisory cut.
-async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules }) {
+// under a tight budget it is the first advisory cut. The external context is a remote request that does not read the memory:
+// it starts before the rescan, so the rescan does not take its time from the budget.
+async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules, deadline }) {
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
   // Opt-in (OMC_ESCALATION=1): the open escalations of the project, read in-process (one small file).
   const escalation = process.env.OMC_ESCALATION === '1' ? openEscalationsMessage(omcRoot) : null;
+  const externalPending = settledStep(externalStartMessage(directory, deadline));
   await settledStep(runAbsorbedStep('rescan', { directory, sessionId }));
   const treeEnabled = workspaceTreeEnabled(data.source);
   const repoMapEnabled = repoMapStartEnabled();
@@ -1805,7 +1808,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
     const { refreshRepoMapInBackground } = await import('./lib/repo-map-start.mjs');
     refreshRepoMapInBackground(directory, getRuntimeBaseDir(), { stateRoot: omcRoot });
   }
-  const [wiki, summary, autoMemory, tree, repoMap, beads, observations] = await Promise.all([
+  const [wiki, summary, autoMemory, tree, repoMap, beads, observations, external] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
     autoMemoryMessage(directory),
@@ -1813,12 +1816,13 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
     repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
     settledStep(beadsDetectMessage({ cwd: directory, env: process.env })),
     observationIndexMessage(omcRoot),
+    externalPending,
   ]);
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
   const observationMessage = observations && envelopeText ? envelopeText.untrustedEnvelopeAround(observations, 'file-content') : observations;
   if (observationMessage && envelopeText) indivisibleMessages.add(observationMessage);
-  return { advisories: [wikiMessage, summary, autoMemory, escalation, observationMessage, ...(await runs), beads].filter(Boolean), tree, repoMap };
+  return { advisories: [wikiMessage, summary, autoMemory, escalation, observationMessage, external, ...(await runs), beads].filter(Boolean), tree, repoMap };
 }
 
 // The [ESCALATIONS] block, or null. A failure of the escalation store never breaks session start.
@@ -1856,6 +1860,19 @@ async function workspaceTreeBlock(directory, projectMemoryModules) {
   const tree = await runAbsorbedStep('tree', { directory, deadlineMs: WORKSPACE_TREE_BUDGET_MS, skipPaths });
   return tree?.full ? tree : null;
 }
+
+// The external memory context at session start (OMC_MEMORY_EXTERNAL_CONFIG with the claude-mem provider): one request for the
+// project, cut off at the session start deadline. The bridge returns the text already framed as untrusted data, or null.
+async function externalStartMessage(directory, deadline) {
+  if (!process.env.OMC_MEMORY_EXTERNAL_CONFIG) return null;
+  const bridge = loadRecallBridge();
+  if (!bridge) return null;
+  const budgetMs = Math.min(EXTERNAL_START_MAX_MS, deadline - Date.now());
+  if (budgetMs <= 0) return null;
+  return bridge.sessionStartExternal({ cwd: directory, env: process.env, budgetMs });
+}
+
+const EXTERNAL_START_MAX_MS = 3000;
 
 // The observation index (OMC_OBSERVATIONS=1): the newest observations of the project. Null without the switch, the store or rows.
 async function observationIndexMessage(omcRoot) {
@@ -2614,7 +2631,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // Advisories absorbed from the standalone SessionStart hooks (see workspaceAdvisoryMessages). They run after the
     // restore is claimed, so a slow advisory cannot delay the publisher work. Their text is kept only when the whole
     // context, restore included, still fits, so a slow or failing step drops only its own text.
-    const { advisories: workspaceAdvisories, tree, repoMap } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    const { advisories: workspaceAdvisories, tree, repoMap } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules, deadline: sessionStartDeadline });
     const advisories = [...workspaceAdvisories, await whatsNewNoticeMessage()].filter(Boolean);
     if (advisories.length > 0) {
       const withAdvisories = [...messages, ...advisories];

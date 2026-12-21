@@ -46,10 +46,16 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // Counts are exact so that a change in hooks.json or in the runner's trusted lists shows up here.
 // The pins count hook processes started by run.cjs, not the detached children session-start.mjs forks itself
 // (deferLegacyToolFailureCleanup, deferToolFailureCleanupStabilization and refreshUpdateCacheInBackground spawn them).
+// PreToolUse counts memory-bridge-pretool.mjs (OMC_OBSERVATIONS=1, default off) and memory-write-guard.mjs (OMC_MEMORY_GUARD=1,
+// default off) on top of its two Worker hooks: +2 on Linux, +3 on Windows. Each reads its own stdin and writes its own decision,
+// so neither is merged into pre-tool-enforcer.mjs (a Worker that writes its PreToolUse output on several paths). Both processes
+// start for every matching tool call, whatever the switch.
+// PostToolUse counts observation-capture.mjs (OMC_OBSERVATIONS=1 or OMC_MEMORY_REMOTE_INGEST=1, default off) on top of its three
+// Worker hooks: +2 on Linux, +3 on Windows. It is async and starts for every tool call, whatever the switch.
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 3,
   SessionStart: 6,
-  PreToolUse: 4,
+  PreToolUse: 6,
   PermissionRequest: 1,
   PostToolUse: 7,
   PostToolUseFailure: 2,
@@ -65,7 +71,7 @@ const EXPECTED_LINUX: Record<string, number> = {
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 3,
   SessionStart: 9,
-  PreToolUse: 5,
+  PreToolUse: 8,
   PermissionRequest: 1,
   PostToolUse: 9,
   PostToolUseFailure: 3,
