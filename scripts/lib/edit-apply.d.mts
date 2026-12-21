@@ -7,8 +7,9 @@ export class EditError extends Error {
 }
 
 /**
- * One operation on the original lines: a range (0-based, half-open), an insert at a gap, or a block (PUT N*, CUT N*) that
- * the caller resolves to a range before applyOps.
+ * One operation on the original lines: a range (0-based, half-open), an insert at a gap, or a block (PUT N*, CUT N*). N names the
+ * line the block starts at; which lines the block covers is not defined in this module. applyOps refuses a block with a parse
+ * error, so the caller resolves each block to a range first.
  */
 export type Op =
   | { type: 'range'; a: number; b: number; body: string[] }
@@ -37,8 +38,13 @@ export interface FindSection {
 }
 
 export function snapshotTag(text: string): string;
-export function splitLines(text: string): { lines: string[]; trailingNewline: boolean };
-export function joinLines(lines: string[], trailingNewline: boolean): string;
+export interface LineLayout {
+  trailingNewline: boolean;
+  eol: '\n' | '\r\n';
+}
+
+export function splitLines(text: string): { lines: string[] } & LineLayout;
+export function joinLines(lines: string[], layout: LineLayout): string;
 export function moveDestination(rest: string): string;
 export function parseInput(text: string): InputSection[];
 export function parseHashline(body: string[]): HashlineSection;

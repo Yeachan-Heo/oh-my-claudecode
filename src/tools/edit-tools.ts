@@ -44,7 +44,7 @@ Find operations (no line numbers, no tag):
   @@:find, old lines, @@:repn, new lines      every match; a bare identifier matches whole words
   @@:find, old lines, @@:before|@@:after, raw lines
   A … row on the old side captures the lines it skips; put … on the new side to reuse them.
-  A source row that starts with @@: is written with one more leading backslash.
+  A source row that starts with @@: or [ is written with one more leading backslash.
 
 Every section is checked before any file is written. dry_run shows the result and writes nothing.`;
 
@@ -60,7 +60,6 @@ const UTF8_BOM = '\uFEFF';
 interface Plan {
   path: string;
   real: string;
-  eol: string;
   /** The text without a leading BOM; `bom` says whether the file had one, and writePlans puts it back. */
   before: string;
   after: string | null;
@@ -104,10 +103,6 @@ function readTarget(path: string): { real: string; text: string; bom: boolean; s
   }
   const bom = decoded.startsWith(UTF8_BOM);
   return { real, text: bom ? decoded.slice(1) : decoded, bom, snapshot };
-}
-
-function eolOf(content: string): string {
-  return content.includes('\r\n') ? '\r\n' : '\n';
 }
 
 // The lines around the anchors of the edit, for the model to retry with the current tag and no extra read.
@@ -201,11 +196,11 @@ async function planHashline(path: string, tag: string, body: string[]): Promise<
   const parsed = parseHashline(body);
   const target = readTarget(path);
   const current = snapshotTag(target.text);
-  const { lines, trailingNewline } = splitLines(target.text);
+  const layout = splitLines(target.text);
+  const { lines } = layout;
   const plan: Plan = {
     path,
     real: target.real,
-    eol: eolOf(target.text),
     before: target.text,
     after: null,
     bom: target.bom,
@@ -221,7 +216,7 @@ async function planHashline(path: string, tag: string, body: string[]): Promise<
   }
   // A pure rename (MV alone) changes no content: the file keeps its text and only moves.
   if (!parsed.rem && (parsed.ops.length > 0 || parsed.mv === null)) {
-    plan.after = joinLines(applyOps(lines, await resolveBlocks(path, target.text, parsed.ops)), trailingNewline);
+    plan.after = joinLines(applyOps(lines, await resolveBlocks(path, target.text, parsed.ops)), layout);
   }
   if (parsed.mv !== null) plan.moveTo = destinationOf(parsed.mv);
   return plan;
@@ -230,12 +225,12 @@ async function planHashline(path: string, tag: string, body: string[]): Promise<
 function planFind(body: string[]): Plan {
   const parsed = parseFind(body);
   const target = readTarget(parsed.path);
-  const { lines, trailingNewline } = splitLines(target.text);
-  const after = joinLines(applyOps(lines, compileFind(lines, parsed)), trailingNewline);
+  const layout = splitLines(target.text);
+  const { lines } = layout;
+  const after = joinLines(applyOps(lines, compileFind(lines, parsed)), layout);
   return {
     path: parsed.path,
     real: target.real,
-    eol: eolOf(target.text),
     before: target.text,
     after,
     bom: target.bom,
@@ -373,8 +368,7 @@ async function checkParse(plans: Plan[]): Promise<string[]> {
 function writePlans(plans: Plan[]): void {
   for (const plan of plans) {
     if (plan.after === null) continue;
-    const body = plan.eol === '\r\n' ? plan.after.replace(/\n/g, '\r\n') : plan.after;
-    atomicReplaceUserFileSync(plan.real, (plan.bom ? UTF8_BOM : '') + body, plan.snapshot);
+    atomicReplaceUserFileSync(plan.real, (plan.bom ? UTF8_BOM : '') + plan.after, plan.snapshot);
   }
   for (const plan of plans) {
     if (plan.remove) unlinkSync(plan.real);
