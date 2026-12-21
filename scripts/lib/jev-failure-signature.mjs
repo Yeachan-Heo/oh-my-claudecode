@@ -49,6 +49,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
   const commentSpans = new Map();
   const arrayAssignmentOpens = new Map();
   const assignmentSubscripts = new Map();
+  let assignmentSubscriptRanges = null;
   const compoundBodyOpens = new Map();
   const casePatternOpens = new Set();
   const caseArmClosers = new Set();
@@ -341,8 +342,24 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     }
   };
   const inAssignmentSubscript = (index) => {
-    for (const [start, end] of assignmentSubscripts) {
-      if (index >= start && index <= end) return true;
+    if (assignmentSubscriptRanges === null) {
+      const ranges = [];
+      const sorted = [...assignmentSubscripts.entries()].sort((a, b) => a[0] - b[0]);
+      for (const [start, end] of sorted) {
+        const last = ranges[ranges.length - 1];
+        if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+        else ranges.push([start, end]);
+      }
+      assignmentSubscriptRanges = ranges;
+    }
+    let lo = 0;
+    let hi = assignmentSubscriptRanges.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const [start, end] = assignmentSubscriptRanges[mid];
+      if (index < start) hi = mid - 1;
+      else if (index > end) lo = mid + 1;
+      else return true;
     }
     return false;
   };
@@ -1802,7 +1819,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         } else if (ch === '"') {
           top.paramQuote = null;
         } else if (ch === '`' && escapeChar === '\\') {
-          stack.push({ quote: 'none', paren: false, backtick: true, start: out.length });
+          stack.push({ quote: 'none', paren: false, backtick: true, inDouble: true, start: out.length });
           backtickDepth++;
           wordStart = true;
         } else if (ch === '$') {
@@ -1851,7 +1868,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           wordStart = true;
         }
       } else if (ch === '`' && escapeChar === '\\') {
-        stack.push({ quote: 'none', paren: false, backtick: true, start: out.length });
+        stack.push({ quote: 'none', paren: false, backtick: true, inDouble: top.paramEnclosingDouble === true, start: out.length });
         backtickDepth++;
         wordStart = true;
       } else if (shell === 'Bash' && !top.paramEnclosingDouble && (ch === '<' || ch === '>') && command[i + 1] === '(') {
@@ -1874,12 +1891,17 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         i += next === '\r' ? 2 : 1;
         continue;
       }
-      if (backtickDepth > 0 && shell === 'Bash' && next === '\\') {
+      if (backtickDepth > 0 && shell === 'Bash' && (next === '\\' || next === '"')) {
         let run = 1;
         while (command[i + run] === '\\') run++;
         const after = command[i + run];
-        const outerSpecial = after === '$' || after === '`' || after === '\\';
-        const childBackslashes = outerSpecial ? Math.floor(run / 2) : Math.floor((run + 1) / 2);
+        let childBackslashes = run;
+        for (const frame of stack) {
+          if (!frame.backtick) continue;
+          const special = after === '$' || after === '`' || after === '\\'
+            || (after === '"' && frame.inDouble === true);
+          childBackslashes = special ? Math.floor(childBackslashes / 2) : Math.floor((childBackslashes + 1) / 2);
+        }
         flushSpace();
         if (childBackslashes % 2 === 1
           && (after === '"' || after === "'" || after === '`' || after === '$')) {
@@ -1913,7 +1935,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           flushSpace();
           appendOut(ch + next); // the child shell removes this backslash; let the backtick open its context
           i++;
-          stack.push({ quote: 'none', paren: false, backtick: true, nestedBacktick: true, start: out.length });
+          stack.push({ quote: 'none', paren: false, backtick: true, nestedBacktick: true, inDouble: top.quote === 'double', start: out.length });
           backtickDepth++;
           wordStart = true;
         }
@@ -1946,7 +1968,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         }
       } else if (ch === '`' && escapeChar === '\\') {
         appendOut(ch);
-        stack.push({ quote: 'none', paren: false, backtick: true, start: out.length });
+        stack.push({ quote: 'none', paren: false, backtick: true, inDouble: true, start: out.length });
         backtickDepth++;
         wordStart = true;
       } else {

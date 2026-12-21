@@ -1156,6 +1156,16 @@ describe('errorSeriesKey', () => {
     expect(result.key).toMatch(/^Bash\|[0-9a-f]{16}\|[0-9a-f]{16}$/);
   });
 
+  it('does not rescan every assignment subscript for comments in a glob substitution', () => {
+    const elements = Array.from({ length: 18000 }, (_, i) => `[${i}]=x`).join(' ');
+    const comments = Array.from({ length: 18000 }, (_, i) => `# c${i}`).join('\n');
+    const command = `a=(${elements}); x=@($(# start\n${comments}\nprintf done))`;
+    const started = Date.now();
+    const result = errorSeriesKey('Bash', { command }, 'Exit code 1');
+    expect(Date.now() - started).toBeLessThan(1500);
+    expect(result.key).toMatch(/^Bash\|[0-9a-f]{16}\|[0-9a-f]{16}$/);
+  });
+
   it('normalizes leading and trailing whitespace inside unquoted substitutions', () => {
     const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
     expect(exit('test -f $(pwd)/missing')).toBe(exit('test -f $( pwd)/missing'));
@@ -1248,6 +1258,11 @@ describe('errorSeriesKey', () => {
     const escapedDollarBacktick = 'x=`printf "%s" "\\$(printf "/__omc_missing__a  b")"`; test -f "$x"';
     expect(exit(escapedDollarBacktick)).not.toBe(exit(escapedDollarBacktick.replace('a  b', 'a b')));
     expect(exit(escapedDollarBacktick)).toBe(exit(escapedDollarBacktick.replace('; test', ';   test')));
+    const backslash = '\\';
+    const nestedBacktickDollar = 'echo banner; echo "`echo "' + backslash + '`echo "' + backslash.repeat(3) + '$(echo "a  b")' + '"' + backslash + '`"`"; false';
+    expect(exit(nestedBacktickDollar)).not.toBe(exit(nestedBacktickDollar.replace('a  b', 'a b')));
+    const quotedBacktickQuote = 'echo "`echo ' + backslash + '"a  b"' + backslash + '`"';
+    expect(exit(quotedBacktickQuote)).not.toBe(exit(quotedBacktickQuote.replace('a  b', 'a b')));
     // A backslash-LF joined substitution opener is parsed before quote frames.
     const joinedSubstitution = 'x="$\\\n(printf "%s" "/__omc_missing__a  b")"; test -f "$x"';
     expect(exit(joinedSubstitution)).toBe(exit('x="$(printf "%s" "/__omc_missing__a  b")"; test -f "$x"'));
