@@ -662,4 +662,12 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(result.status).toBe(2);
     expect(existsSync(out)).toBe(false);
   });
+
+  it('exits 2 and writes nothing for a malformed date', () => {
+    const out = join(root, 'bad-format.csv');
+    const result = runCollector(okDir, ['--out', out, '--date', '2026/12/16']);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('invalid --date: 2026/12/16');
+    expect(existsSync(out)).toBe(false);
+  });
 });
