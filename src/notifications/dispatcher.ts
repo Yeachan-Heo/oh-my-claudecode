@@ -243,7 +243,7 @@ export function telegramApiRequestOptions(
 function telegramRequestOptions(
   bodyLength: number,
   botToken: string,
-  method: "sendMessage" | "sendDocument" | "sendVoice" = "sendMessage",
+  method: "sendMessage" | TelegramFileUpload["method"] = "sendMessage",
   contentType = "application/json",
   timeoutMs: number = SEND_TIMEOUT_MS,
 ): RequestOptions {
