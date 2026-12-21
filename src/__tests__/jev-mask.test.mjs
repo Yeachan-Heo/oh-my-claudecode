@@ -1334,3 +1334,14 @@ describe('the two copies of maskSecrets', () => {
     expect(shellSource).toContain(keyRule.replace("'$1***$2')", "'$1***')"));
   });
 });
+
+describe('URL password in jev-mask.mjs and shell-checks.mjs: an empty user, a slash, an @ inside', () => {
+  it.each([
+    ['redis://:swordfish9@127.0.0.1:6379/0', 'redis://:***@127.0.0.1:6379/0'],
+    ['https://ada:sword/fish9@example.com', 'https://ada:***@example.com'],
+    ['https://ada:pa@ss@example.com', 'https://ada:***@example.com'],
+  ])('masks the password in %s in both copies', (text, asked) => {
+    expect(maskSecrets(text)).toBe(asked);
+    expect(shellChecksMaskSecrets(text)).toBe(asked);
+  });
+});

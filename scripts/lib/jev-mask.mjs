@@ -28,7 +28,7 @@ export function maskSecrets(text, { keepGitHashes = false } = {}) {
   return maskRules(maskPrivateKeys(maskSplitValues(text)), [
     // [pattern, what of a match stays (a length, or a function of the match; by default its first group), what replaces the rest].
     // URL credentials, headers, flags and the word rules that need a marker:
-    [/(\/\/[^/\s:@]*:)[^/\s@]+(?=@)/g],
+    [/(\/\/[^/\s:@]*:)(?:[^\s@]|@(?=[^\s@]{0,1024}@)){1,1024}(?=@)/g],
     [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*)(?:(?:bearer|basic|token)\s*)?)[^\s"']+/gi],
     [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|\s*:\s*))[^\r\n"']+/gi],
     [/\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi],
@@ -133,7 +133,7 @@ const NAMED_VALUE = new RegExp(String.raw`((?:api[_-]?key|access[_-]?key|client[
 // value rules read it (their whitespace crosses the line break), so this rule reads only the rest. Linear: every line is read once.
 const SPLIT_BREAK = /(\r\n?|[\n\u0085\u2028\u2029]|(?<!\\)\\+(?:(?:r\\+)?[nr]|u(?:00(?:0[a-dA-D]|85)|202[89])))/;
 const SPLIT_KEYWORD = String.raw`(?=[A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|CREDENTIALS?))[A-Za-z0-9_]+`;
-const SPLIT_NAME = new RegExp(String.raw`(?:^|[^\p{L}\p{N}_])(?=${SPLIT_KEYWORD}\b["'\]]*[^\S\n]*[:=])${SPLIT_KEYWORD}\b["'\]]*[^\S\n]*[:=](?![^\S\n]*(?:[^\s"'&;|)]|\\*["'][^\S\n]*\S))`, 'iu');
+const SPLIT_NAME = new RegExp(String.raw`(?:^|[^\p{L}\p{N}_])(?=${SPLIT_KEYWORD}\b["'\]]*[^\S\n]*[:=])${SPLIT_KEYWORD}\b["'\]]*[^\S\n]*[:=](?![^\S\n]*(?:(?!\\+$)[^\s"'&;|)]|\\*["'][^\S\n]*\S))`, 'iu');
 const SPLIT_NOT_VALUE = /^[^\S\n]*(?:#{1,6}(?:\s|$)|-{3,}|[A-Za-z][A-Za-z0-9_.-]*:(?:\s|$))/;
 const SPLIT_VALUE_RUN = /[^\s"'&;|()]+/g;
 const SPLIT_VALUE_WORD = /[\p{L}\p{N}]/u;
@@ -396,7 +396,7 @@ export { maskSplitValues };
 // field names in other languages, no keyword assignment rule and no rule for names that are not environment names. No rule matches
 // across a line end, so a text cut after a line end masks the same as the whole text (the tool-result masker scans long results in parts).
 const HIGH_CONFIDENCE_RULES = [
-  [/(\/\/[^/\s:@]*:)[^/\s@]+(?=@)/g],
+  [/(\/\/[^/\s:@]*:)(?:[^\s@]|@(?=[^\s@]{0,1024}@)){1,1024}(?=@)/g],
   [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*)(?:(?:bearer|basic|token)[ \t]*)?)[^\s"']+/gi],
   [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*))[^\r\n"']+/gi],
   [/(\bbearer[ \t]+)[A-Za-z0-9._~+/=-]{8,}/gi],
