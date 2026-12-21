@@ -531,10 +531,18 @@ const WORKER_MODEL_ENV_ALLOWLIST = [
   'HERDR_BIN_PATH',
 ] as const;
 
+// The account session of the lead (the seven keys that provider-accounts-launch adds to its settings file, ANTHROPIC_BASE_URL is
+// in the shared list): a Claude worker of the account pool joins the same gateway session. The client token is a gateway token, not an account key.
 const CLAUDE_WORKER_ENV_ALLOWLIST = [
   'CLAUDE_CONFIG_DIR',
   'CLAUDE_SECURESTORAGE_CONFIG_DIR',
   'CLAUDE_CODE_EFFORT_LEVEL',
+  'ANTHROPIC_CUSTOM_HEADERS',
+  'OMC_ACCOUNT_POOL',
+  'OMC_ALLOW_LOOPBACK_PROXY_PORT',
+  'OMC_ACCOUNTS_STATE_DIR',
+  'OMC_ACCOUNTS_PROFILE',
+  'OMC_ACCOUNTS_GUARD',
 ] as const;
 
 export function getWorkerEnv(
