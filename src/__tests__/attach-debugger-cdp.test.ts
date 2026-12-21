@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CDP_BREAK = join(REPO_ROOT, 'skills', 'attach-debugger', 'scripts', 'cdp-break.mjs');
 const PERF_PROFILE = join(REPO_ROOT, 'scripts', 'perf-profile.mjs');
+const CI_WORKFLOW = join(REPO_ROOT, '.github', 'workflows', 'ci.yml');
 const NODE_MAJOR = Number(process.versions.node.split('.')[0]);
 // cdp-break.mjs uses the global WebSocket, which exists from Node 22.
 const NODE_BELOW_22 = NODE_MAJOR < 22;
@@ -282,5 +283,13 @@ describe('attach-debugger cdp-break.mjs (real Node inspector, no fake)', () => {
     });
     expect(run.status).toBe(2);
     expect(run.stderr).toContain('requires Node 22');
+  });
+
+  it('runs the probe tests in a ci.yml job on Node 22 or newer', () => {
+    // The `test` job runs Node 20, where the probe tests above are skipped; another job must run them.
+    const jobs = readFileSync(CI_WORKFLOW, 'utf8').split(/^(?=  [A-Za-z][\w-]*:\s*$)/m);
+    const job = jobs.find((block) => block.includes('src/__tests__/attach-debugger-cdp.test.ts'));
+    expect(job, 'no ci.yml job runs the probe tests').toBeDefined();
+    expect(job).toMatch(/node-version:\s*'(2[2-9]|[3-9]\d)'/);
   });
 });
