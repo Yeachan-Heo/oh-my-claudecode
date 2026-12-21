@@ -16,6 +16,11 @@ export const POSITIONAL = /\$(?:[0-9@*]|\{[0-9@*])/;
 export const envSplitText = (text) => text.replace(/\\(.)/gs, (pair, c) => (c === '_' ? ' ' : pair));
 export const shellWord = (word) => `'${word.replace(/'/g, "'\\''")}'`;
 export const isReplaced = (word, replace) => word.includes('{') || (replace !== undefined && word.includes(replace));
+// A plain {name} word (no quotes, no escapes): bash reads it as a descriptor variable when a redirection follows it.
+export const isDescriptorName = (token) =>
+  token.parts.length === 1 &&
+  token.parts[0].kind === 'lit' &&
+  /^\{[A-Za-z_][A-Za-z0-9_]*\}$/.test(token.parts[0].text);
 
 // The replace string of xargs for the option word a: -I STR (the rest of the word, or the next word: next), -i[STR] and --replace[=STR] (STR is {} when
 // none is given). An unambiguous prefix of --replace (--rep=@) is that option too, as getopt_long reads it. Undefined when a is not one of them.

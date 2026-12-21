@@ -40,6 +40,7 @@ import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './
 import {
   envSplitText,
   INPUT_TEXT,
+  isDescriptorName,
   isReplaced,
   POSITIONAL,
   POSIX_SHELL_OPTIONS,
@@ -988,15 +989,6 @@ function moveLocation(location, tokens, grouped) {
   }
   if (tokens[0] === 'popd') return { dir: location.dir, uncertain: true };
   return location;
-}
-
-// A plain {name} word (no quotes, no escapes): bash reads it as a descriptor variable when a redirection follows it.
-function isDescriptorName(token) {
-  return (
-    token.parts.length === 1 &&
-    token.parts[0].kind === 'lit' &&
-    /^\{[A-Za-z_][A-Za-z0-9_]*\}$/.test(token.parts[0].text)
-  );
 }
 
 // The value of a word as bash reads it: quote removal as wordValue does it, and each $'...' part decoded by ansiValue. A part that
