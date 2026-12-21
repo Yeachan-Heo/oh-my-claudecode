@@ -118,6 +118,29 @@ function removeBranchWorktree(root: string, location: string): void {
   rmSync(location, { recursive: true, force: true });
 }
 
+/**
+ * Nested git repositories in a snapshot tree that are no declared submodule. Git stores such a directory as a gitlink
+ * only, and a fork cannot materialize it without a submodule declaration, so the branch would hold an empty directory.
+ */
+function embeddedRepositories(root: string, tree: string): string[] {
+  const declared = new Set<string>();
+  if (existsSync(join(root, '.gitmodules'))) {
+    try {
+      for (const line of git(root, ['config', '--file', join(root, '.gitmodules'), '--get-regexp', '^submodule\..*\.path$']).split('\n')) {
+        const path = line.slice(line.indexOf(' ') + 1);
+        if (path) declared.add(path);
+      }
+    } catch {
+      // No declared path: every gitlink is an embedded repository.
+    }
+  }
+  return git(root, ['ls-tree', '-r', '-z', tree])
+    .split('\0')
+    .filter((entry) => entry.startsWith('160000 '))
+    .map((entry) => entry.slice(entry.indexOf('\t') + 1))
+    .filter((path) => !declared.has(path));
+}
+
 /** A worktree add leaves submodule directories empty, so a fork materializes them before it reports success. */
 function materializeSubmodules(location: string): void {
   if (!existsSync(join(location, '.gitmodules'))) return;
@@ -239,6 +262,13 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         const existing = registry.snapshots[nativeRef];
         try {
           const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`]);
+          const embedded = embeddedRepositories(root, tree);
+          if (embedded.length > 0) {
+            throw new SandboxError(
+              'embedded_repository',
+              `nested repository ${embedded[0]} is not a declared submodule, so a fork cannot restore it`,
+            );
+          }
           const descriptor: SandboxSnapshotDescriptor = {
             snapshot_id: shortId,
             parent_sandbox_id: handle.sandbox_id,

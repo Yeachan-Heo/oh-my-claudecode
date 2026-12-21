@@ -110,6 +110,27 @@ describe("createCheckpoint", () => {
     expect(() => createCheckpoint(dir, "x", { refPrefix: "heads/main/" })).toThrow(CheckpointError);
   });
 
+  it("captures a live replacement of a sparse-excluded directory", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "outside"), { recursive: true });
+    writeFileSync(join(dir, "outside", "child.txt"), "child\n");
+    mkdirSync(join(dir, "sub"), { recursive: true });
+    writeFileSync(join(dir, "sub", "included.txt"), "in\n");
+    git(dir, ["add", "."]);
+    git(dir, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "add dirs"]);
+    git(dir, ["sparse-checkout", "init", "--cone"]);
+    git(dir, ["sparse-checkout", "set", "sub"]);
+    // The excluded directory is replaced by a regular file while its old child stays skip-worktree.
+    rmSync(join(dir, "outside"), { recursive: true, force: true });
+    writeFileSync(join(dir, "outside"), "replacement\n");
+
+    const id = createCheckpoint(dir, "replacement");
+
+    const tree = git(dir, ["rev-parse", `${id}^{tree}`]);
+    expect(git(dir, ["show", `${tree}:outside`])).toBe("replacement");
+    expect(git(dir, ["ls-tree", "-r", "--name-only", tree]).split("\n")).not.toContain("outside/child.txt");
+  });
+
   const posixIt = process.platform === "win32" ? it.skip : it;
 
   posixIt("keeps a non-UTF-8 filename outside the sparse cone", () => {

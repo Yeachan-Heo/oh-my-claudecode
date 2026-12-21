@@ -511,6 +511,32 @@ describe('local_worktree sandbox provider', () => {
     });
   });
 
+  it('refuses a snapshot of an embedded repository', () => {
+    // An untracked nested checkout becomes a gitlink in the tree, and no submodule declaration lets a fork restore it.
+    const embedded = join(repo, 'embedded');
+    mkdirSync(embedded);
+    git(embedded, ['init', '-q']);
+    git(embedded, ['config', 'user.email', 'owner@example.invalid']);
+    git(embedded, ['config', 'user.name', 'owner']);
+    writeFileSync(join(embedded, 'nested.txt'), 'nested\n');
+    git(embedded, ['add', 'nested.txt']);
+    git(embedded, ['commit', '-q', '-m', 'nested']);
+    const provider = createLocalWorktreeProvider(repo);
+
+    expect(codeOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toBe('embedded_repository');
+    expect(git(repo, ['for-each-ref', 'refs/omc/sandboxes/'])).toBe('');
+  });
+
+  it('snapshots while a sandbox checkout is on an orphan branch', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+    // The checkout has no commit, so a staging pass that visited it would fail the next snapshot.
+    git(branch.location, ['switch', '--orphan', 'orphan-branch']);
+
+    expect(provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }).snapshot_id).toMatch(/^[0-9a-f]{12}$/);
+  });
+
   it('forks the files a sparse checkout keeps out of the parent', () => {
     mkdirSync(join(repo, 'sub'), { recursive: true });
     mkdirSync(join(repo, 'other'), { recursive: true });
