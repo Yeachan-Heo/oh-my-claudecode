@@ -134,6 +134,56 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     }
     return limit;
   };
+  const findAssignmentSubscriptEnd = (open, limit) => {
+    let depth = 1;
+    let j = open + 1;
+    for (; j < limit; j++) {
+      const d = command[j];
+      if (d === '\\') {
+        j++;
+        continue;
+      }
+      if (d === '$' && command[j + 1] === "'") {
+        j += 2;
+        while (j < limit) {
+          if (command[j] === '\\') {
+            j += 2;
+            continue;
+          }
+          if (command[j] === "'") break;
+          j++;
+        }
+        continue;
+      }
+      if (d === '`' || (d === '$' && (command[j + 1] === '(' || command[j + 1] === '{'))) {
+        j = skipSubstitution(j, limit) - 1;
+        continue;
+      }
+      if (d === "'") {
+        j++;
+        while (j < limit && command[j] !== "'") j++;
+        continue;
+      }
+      if (d === '"') {
+        j++;
+        while (j < limit) {
+          if (command[j] === '\\') {
+            j += 2;
+            continue;
+          }
+          if (command[j] === '"') break;
+          j++;
+        }
+        continue;
+      }
+      if (d === '[') depth++;
+      else if (d === ']') {
+        depth--;
+        if (depth === 0) break;
+      }
+    }
+    return j < limit && command[j] === ']' ? j : -1;
+  };
   const markAssignmentSubscripts = (start, end) => {
     for (let k = start + 1; k < end - 1; k++) {
       const c = command[k];
@@ -178,54 +228,8 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         continue;
       }
       if (c !== '[') continue;
-      let depth = 1;
-      let j = k + 1;
-      for (; j < end; j++) {
-        const d = command[j];
-        if (d === '\\') {
-          j++;
-          continue;
-        }
-        if (d === '$' && command[j + 1] === "'") {
-          j += 2;
-          while (j < end) {
-            if (command[j] === '\\') {
-              j += 2;
-              continue;
-            }
-            if (command[j] === "'") break;
-            j++;
-          }
-          continue;
-        }
-        if (d === '`' || (d === '$' && (command[j + 1] === '(' || command[j + 1] === '{'))) {
-          j = skipSubstitution(j, end) - 1;
-          continue;
-        }
-        if (d === "'") {
-          j++;
-          while (j < end && command[j] !== "'") j++;
-          continue;
-        }
-        if (d === '"') {
-          j++;
-          while (j < end) {
-            if (command[j] === '\\') {
-              j += 2;
-              continue;
-            }
-            if (command[j] === '"') break;
-            j++;
-          }
-          continue;
-        }
-        if (d === '[') depth++;
-        else if (d === ']') {
-          depth--;
-          if (depth === 0) break;
-        }
-      }
-      if (j >= end || command[j] !== ']') continue;
+      const j = findAssignmentSubscriptEnd(k, end);
+      if (j < 0) continue;
       let after = j + 1;
       if (command[after] === '+') after++;
       if (command[after] !== '=') {
@@ -235,6 +239,12 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       assignmentSubscripts.set(k, j);
       k = j;
     }
+  };
+  const inAssignmentSubscript = (index) => {
+    for (const [start, end] of assignmentSubscripts) {
+      if (index >= start && index <= end) return true;
+    }
+    return false;
   };
   if (shell === 'PowerShell') {
     try {
@@ -286,6 +296,17 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           prevEnd = endAbs;
           const open = cases[cases.length - 1];
           if (token.type === 'word') {
+            if (atCommandStart) {
+              let nameEnd = startAbs;
+              while (nameEnd < command.length && /[A-Za-z0-9_]/.test(command[nameEnd])) nameEnd++;
+              if (nameEnd > startAbs && command[nameEnd] === '[') {
+                const close = findAssignmentSubscriptEnd(nameEnd, command.length);
+                if (close >= 0) {
+                  const after = command[close + 1] === '+' ? close + 2 : close + 1;
+                  if (command[after] === '=') assignmentSubscripts.set(nameEnd, close);
+                }
+              }
+            }
             const lit = joinedLiteral(token);
             if (lit === ']]' && conditionalDepth > 0 && conditionalRegexDepth === 0) {
               conditionalClosePositions.add(startAbs);
@@ -857,7 +878,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         const next = command[j + 1];
         if (next !== '\n') wordStart = false;
         j += 2;
-      } else if (ch === '#' && openChar !== '{' && wordStart) {
+      } else if (ch === '#' && openChar !== '{' && wordStart && !inAssignmentSubscript(j)) {
         let end = command.indexOf('\n', j);
         if (end === -1) end = command.length;
         if (openChar === '`') {
@@ -1079,7 +1100,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         } else if (ch === ' ' || ch === '\t' || ch === '\n' || (ch === '\r' && shell === 'PowerShell')) {
           top.buf += ch;
           sub.wordStart = true;
-        } else if (ch === '#' && sub.kind !== 'brace' && sub.wordStart) {
+        } else if (ch === '#' && sub.kind !== 'brace' && sub.wordStart && !inAssignmentSubscript(i)) {
           let end = command.indexOf('\n', i);
           if (end === -1) end = command.length;
           if (sub.kind === 'backtick') {
@@ -1766,7 +1787,13 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
   const finalTop = stack[stack.length - 1];
   // An unterminated regex operand (open bracket, no `]]`) is still part of the command.
   if (finalTop.quote === 'regex') return out + (finalTop.buf ?? '');
-  return finalTop.quote === 'none' ? out.replace(/\n+$/, '') : out;
+  if (finalTop.quote === 'none') {
+    for (const [, end] of literalSpans) {
+      if (end === command.length) return out;
+    }
+    return out.replace(/\n+$/, '');
+  }
+  return out;
 };
 
 // The whole command with insignificant whitespace collapsed: `cd x && grep a` and `grep b`

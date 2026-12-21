@@ -391,6 +391,13 @@ describe('errorSeriesKey', () => {
     const hashArrayKey = 'echo banner; declare -A a=([#one]=x); declare -p a; false';
     expect(exit(hashArrayKey)).not.toBe(exit(hashArrayKey.replace('#one', '#two')));
     expect(exit(hashArrayKey)).toBe(exit(hashArrayKey.replace('; declare -p', ';   declare -p')));
+    const directArrayAssignment = 'echo banner; declare -A a; a[foo  bar]=x; declare -p a; false';
+    expect(exit(directArrayAssignment)).not.toBe(exit(directArrayAssignment.replace('foo  bar', 'foo bar')));
+    expect(exit(directArrayAssignment)).toBe(exit(directArrayAssignment.replace('; declare -p', ';   declare -p')));
+    const directArrayAppend = 'echo banner; declare -A a; a[foo  bar]+=x; declare -p a; false';
+    expect(exit(directArrayAppend)).not.toBe(exit(directArrayAppend.replace('foo  bar', 'foo bar')));
+    expect(exit(directArrayAppend)).toBe(exit(directArrayAppend.replace('; declare -p', ';   declare -p')));
+    expect(exit('echo banner; a[foo  bar')).toBe(exit('echo banner; a[foo bar'));
     const quotedArrayElement = 'echo banner; declare -A a=(["v\\"q" [foo  bar]=x); declare -p a; false';
     expect(exit(quotedArrayElement)).not.toBe(exit(quotedArrayElement.replace('[foo  bar]', '[foo bar]')));
     expect(exit(quotedArrayElement)).toBe(exit(quotedArrayElement.replace('; declare -p', ';   declare -p')));
@@ -632,6 +639,12 @@ describe('errorSeriesKey', () => {
     const heredocRegexChild = "echo banner; [[ x =~ \"$(cat <<'EOF'\na" + bs + "\nb\nEOF\n)\" ]] && echo matched; false";
     const heredocRegexJoined = "echo banner; [[ x =~ \"$(cat <<'EOF'\nab\nEOF\n)\" ]] && echo matched; false";
     expect(exit(heredocRegexChild)).not.toBe(exit(heredocRegexJoined));
+    const regexSubscriptChild = 'echo banner; [[ \'foo #one\' =~ "$(declare -A a=([foo #one]=x); echo "${!a[@]}")" ]] && echo matched; false';
+    expect(exit(regexSubscriptChild)).not.toBe(exit(regexSubscriptChild.replace('[foo #one]', '[foo #two]')));
+    expect(exit(regexSubscriptChild)).toBe(exit(regexSubscriptChild.replace('; false', ';   false')));
+    const paramSubscriptChild = 'echo banner; echo ${x:-$(declare -A a=([foo #one]=x); echo "${!a[@]}")}; false';
+    expect(exit(paramSubscriptChild)).not.toBe(exit(paramSubscriptChild.replace('[foo #one]', '[foo #two]')));
+    expect(exit(paramSubscriptChild)).toBe(exit(paramSubscriptChild.replace('; false', ';   false')));
     // Backtick substitutions inside regex operands keep their own quote context.
     const regexBacktickChild = 'echo banner; [[ "&&  x" =~ "`printf "&&  x"`" ]] && echo matched; false';
     expect(exit(regexBacktickChild)).not.toBe(exit(regexBacktickChild.replace('printf "&&  x"', 'printf "&& x"')));
@@ -940,6 +953,14 @@ describe('errorSeriesKey', () => {
     expect(exit(lookupSubstSubscript)).toBe(exit(lookupSubstSubscript.replace('; false', ';   false')));
     const lookupSubscriptAnsi = "declare -A a=([$'$(printf foo  bar)']=x); echo banner; echo \"${a[$'$(printf foo  bar)']:-missing}\"; false";
     expect(exit(lookupSubscriptAnsi)).not.toBe(exit(lookupSubscriptAnsi.replace("$'$(printf foo  bar)'", "$'$(printf foo bar)'")));
+    const truncatedLookupSubstitutions = [
+      ['echo ${a[$(printf foo', 'echo ${a[$(printf baz'],
+      ['echo ${a[${x:-foo', 'echo ${a[${x:-baz'],
+      ['echo ${a[`printf foo', 'echo ${a[`printf baz'],
+    ];
+    for (const [first, second] of truncatedLookupSubstitutions) {
+      expect(exit(first)).not.toBe(exit(second));
+    }
     const nestedPatternValue = "v='$(printf foo  bar)'; unset w; echo banner; printf '<%s>\\n' \"${v#${w:-'$(printf foo  bar)'}}\"; false";
     expect(exit(nestedPatternValue)).not.toBe(exit(nestedPatternValue.replace("w:-'$(printf foo  bar)'", "w:-'$(printf foo bar)'")));
     expect(exit(nestedPatternValue)).toBe(exit(nestedPatternValue.replace('; false', ';   false')));
@@ -1096,6 +1117,9 @@ describe('errorSeriesKey', () => {
     const backtickKept = "echo `python3 - <<'PY'\nif False:\n    raise ValueError('first')\nraise ValueError('last')\nPY\n`";
     const backtickDedented = "echo `python3 - <<'PY'\nif False:\nraise ValueError('first')\nraise ValueError('last')\nPY\n`";
     expect(exit(backtickKept)).not.toBe(exit(backtickDedented));
+    const openHeredoc = "echo banner; cat <<'EOF'; false\na\n";
+    expect(exit(openHeredoc)).not.toBe(exit(openHeredoc + '\n'));
+    expect(exit(openHeredoc)).toBe(exit(openHeredoc.replace('echo banner;', 'echo   banner;')));
   });
 
   it('keeps Bash ANSI-C string quoting distinct from ordinary single quotes', () => {
