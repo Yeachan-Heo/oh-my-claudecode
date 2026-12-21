@@ -119,13 +119,24 @@ describe('finalize end gate', () => {
     expect(changed.systemMessage).toBeTruthy();
   });
 
-  it('a malformed project config is not an error: the gate releases with the not-configured message', () => {
+  it('a malformed project config releases the stop and says that the file cannot be read', () => {
     const { repo, omcRoot } = makeProject();
     writeFileSync(join(repo, '.claude', 'omc.jsonc'), '{ "finalize": ');
     requireFinalize(omcRoot, 's9');
     const out = evaluateEndGates({ directory: repo, omcRoot, sessionId: 's9', data: CLAIM, reentry: false });
     expect(out).toMatchObject({ continue: true, suppressOutput: true });
-    expect(out.systemMessage).toContain('no finalize commands are configured');
+    expect(out.systemMessage).toContain('cannot be read');
+    expect(out.systemMessage).not.toContain('no finalize commands are configured');
+  });
+
+  it('a session in a subdirectory is checked against the section at the repository top-level', () => {
+    const { repo, omcRoot } = makeProject();
+    const sub = join(repo, 'packages', 'app');
+    mkdirSync(sub, { recursive: true });
+    requireFinalize(omcRoot, 's13');
+    const out = evaluateEndGates({ directory: sub, omcRoot, sessionId: 's13', data: CLAIM, reentry: false });
+    expect(out).toMatchObject({ decision: 'block' });
+    expect(out.reason).toContain('unit');
   });
 
   it('an ultragoal stop in a session without a session directory blocks and creates the gate file', () => {

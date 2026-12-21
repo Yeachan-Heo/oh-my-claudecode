@@ -22,9 +22,10 @@
  */
 
 import { execFileSync } from "child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
-import { dirname, join, resolve } from "path";
+import { dirname, join, resolve, sep } from "path";
+import { z } from "zod";
 import { getProjectIdentifier } from "../../lib/worktree-paths.js";
 import { getGlobalOmcStateRoot } from "../../utils/paths.js";
 
@@ -57,7 +58,22 @@ export interface CheckpointOptions {
   readonly skipIfUnchanged?: boolean;
   /** Soft limit for the whole snapshot, in milliseconds. */
   readonly timeoutMs?: number;
+  /** Paths relative to the repository toplevel that the checkpoint leaves out, whatever the ignore rules say. */
+  readonly exclude?: readonly string[];
+  /**
+   * Namespace the shadow commit is published under: it is stored at `<refPrefix><commit>`. Defaults to
+   * `refs/omc/checkpoints/`, where `list` and rollback look. A caller that keeps its own holders names its own
+   * namespace, so dropping its last holder never deletes a ref another caller relies on.
+   */
+  readonly refPrefix?: string;
 }
+
+/** The inputs of a checkpoint, validated at runtime as the exported API requires. */
+const checkpointRequestSchema = z.object({
+  label: z.string().refine((value) => value.trim().length > 0, "checkpoint label must not be empty"),
+  exclude: z.array(z.string()).optional(),
+  refPrefix: z.string().regex(/^refs\/[^\s]+$/, "checkpoint ref prefix must be a ref under refs/").optional(),
+});
 
 /** A git invocation context: the directory and environment every git call of one operation uses. */
 interface Repo {
@@ -105,6 +121,82 @@ function git(repo: Repo, args: readonly string[], options: GitOptions = {}): str
 /** A plain repository context: the enclosing git toplevel, with the process environment. */
 function plainRepo(cwd: string): Repo {
   return { cwd, env: process.env, shadow: false };
+}
+
+/** Whether the repository uses a sparse checkout, whose cone refuses a staged path outside it. */
+function isSparseCheckout(repo: Repo): boolean {
+  try {
+    return git(repo, ["config", "--bool", "core.sparseCheckout"]) === "true";
+  } catch {
+    // Unset: the key is absent, not false.
+    return false;
+  }
+}
+
+/** Whether a live file or symlink replaced one of `path`'s ancestor directories in the working tree. */
+function ancestorReplaced(toplevel: string, path: Buffer): boolean {
+  for (let index = path.indexOf(0x2f); index >= 0; index = path.indexOf(0x2f, index + 1)) {
+    const ancestor = Buffer.concat([Buffer.from(`${toplevel}${sep}`), path.subarray(0, index)]);
+    const stats = lstatSync(ancestor, { throwIfNoEntry: false });
+    if (stats && !stats.isDirectory()) return true;
+  }
+  return false;
+}
+
+/**
+ * Re-applies the entries a sparse checkout keeps out of the working tree. The temporary index is seeded without the
+ * skip-worktree flag, so `git add -A --sparse` reads those absent files as deletions; the snapshot keeps the content
+ * the real index holds for them. Paths stay raw bytes: a name need not be UTF-8, and re-encoding it would change it.
+ */
+function restoreSkippedEntries(repo: Repo, tmpIndexEnv: NodeJS.ProcessEnv): void {
+  const toplevel = repo.cwd;
+  const skipped = new Set(
+    nulRecords(gitBytes(repo, ["ls-files", "-z", "-t"]))
+      // "S " marks a skip-worktree entry; the path follows the two-byte tag.
+      .filter((record) => record[0] === 0x53 && record[1] === 0x20)
+      .map((record) => record.subarray(2).toString("hex")),
+  );
+  if (skipped.size === 0) return;
+  const entries = nulRecords(gitBytes(repo, ["ls-files", "--stage", "-z", "--", ".", OMC_STATE_EXCLUDE])).filter((record) => {
+    const tab = record.indexOf(0x09);
+    if (tab < 0) return false;
+    const path = record.subarray(tab + 1);
+    if (!skipped.has(path.toString("hex"))) return false;
+    // A file that was materialized and edited was already staged from the worktree; only a file the sparse checkout
+    // really keeps out of the working tree is restored from the index.
+    if (existsSync(Buffer.concat([Buffer.from(`${toplevel}${sep}`), path]))) return false;
+    // A directory replaced by a live file or symlink was staged as that replacement; restoring its old descendants
+    // would evict it from the index.
+    return !ancestorReplaced(toplevel, path);
+  });
+  if (entries.length === 0) return;
+  gitBytes(repo, ["update-index", "-z", "--index-info"], {
+    env: tmpIndexEnv,
+    input: Buffer.concat(entries.map((record) => Buffer.concat([record, Buffer.from([0])]))),
+  });
+}
+
+/** The NUL-separated records of a `git ... -z` output, kept as raw bytes. */
+function nulRecords(output: Buffer): Buffer[] {
+  const records: Buffer[] = [];
+  let start = 0;
+  for (let index = 0; index < output.length; index += 1) {
+    if (output[index] !== 0) continue;
+    records.push(output.subarray(start, index));
+    start = index + 1;
+  }
+  if (start < output.length) records.push(output.subarray(start));
+  return records;
+}
+
+/** Whether the ignore rules already cover `path`, so staging skips it without an exclude pathspec. */
+function isIgnored(repo: Repo, path: string): boolean {
+  try {
+    git(repo, ["check-ignore", "--quiet", "--", path]);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Resolve the enclosing repository toplevel; throws outside git. */
@@ -156,7 +248,7 @@ function resolveRepo(cwd: string, shadowFallback: boolean, deadline?: number): R
 /**
  * Build a tree object from the live worktree with a temporary index, so the user's real index and HEAD are never touched.
  */
-function snapshotTree(repo: Repo): string {
+function snapshotTree(repo: Repo, exclude: readonly string[] = []): string {
   const tmpIndexDir = mkdtempSync(join(tmpdir(), "omc-checkpoint-"));
   try {
     const tmpIndexEnv = { ...repo.env, GIT_INDEX_FILE: join(tmpIndexDir, "index") };
@@ -170,7 +262,28 @@ function snapshotTree(repo: Repo): string {
     // Tracked .omc files are left out too: the exclude below keeps them out of the tree, so they stay out of the seed.
     const trackedEntries = gitBytes(repo, ["ls-files", "--stage", "-z", "--", ".", OMC_STATE_EXCLUDE]);
     gitBytes(repo, ["update-index", "-z", "--index-info"], { env: tmpIndexEnv, input: trackedEntries });
-    git(repo, ["add", "-A", "--", ".", OMC_STATE_EXCLUDE], { env: tmpIndexEnv });
+    // A sparse checkout's cone refuses a path outside it, and the sandbox's own files sit outside the cone whenever
+    // `.omc/` is not part of it. Staging with `--sparse` allows them, and the exclusions are applied while staging so
+    // an excluded path is never visited at all: a sandbox worktree with no commit checked out would otherwise fail the
+    // add. The files the checkout leaves out are then put back from the real index: without their skip-worktree flag,
+    // staging would have recorded them as deletions.
+    const sparse = isSparseCheckout(repo);
+    // An exclude pathspec makes a matching path explicit to `git add`, which then refuses one the ignore rules cover; only
+    // the excludes the ignore rules do not already cover need it, and only those can be visited and trip the staging.
+    const exclusions = exclude.filter((path) => !isIgnored(repo, path)).map((path) => `:(exclude)${path}`);
+    git(repo, ["add", "-A", ...(sparse ? ["--sparse"] : []), "--", ".", OMC_STATE_EXCLUDE, ...exclusions], {
+      env: tmpIndexEnv,
+    });
+    if (sparse) restoreSkippedEntries(repo, tmpIndexEnv);
+    // Drop the excluded paths from the temporary index only. An exclude pathspec would refuse a path the ignore rules
+    // match, and `git rm --cached` is limited to the sparse cone, so the entries are listed from the index and removed
+    // by name.
+    if (exclude.length > 0) {
+      const excluded = gitBytes(repo, ["ls-files", "-z", "--", ...exclude], { env: tmpIndexEnv });
+      if (excluded.length > 0) {
+        gitBytes(repo, ["update-index", "--force-remove", "-z", "--stdin"], { env: tmpIndexEnv, input: excluded });
+      }
+    }
     return git(repo, ["write-tree"], { env: tmpIndexEnv });
   } finally {
     rmSync(tmpIndexDir, { recursive: true, force: true });
@@ -200,8 +313,8 @@ function listRefs(repo: Repo): RefEntry[] {
 }
 
 /** The newest checkpoint commit whose label starts with the family (when given), or undefined when none exists. */
-function latestCheckpointSha(repo: Repo, family?: string): string | undefined {
-  const raw = git(repo, ["for-each-ref", "--format=%(objectname)%09%(subject)", "--sort=-creatordate", REF_PREFIX]);
+function latestCheckpointSha(repo: Repo, family?: string, refPrefix: string = REF_PREFIX): string | undefined {
+  const raw = git(repo, ["for-each-ref", "--format=%(objectname)%09%(subject)", "--sort=-creatordate", refPrefix]);
   for (const line of raw.split("\n")) {
     const [sha, subject = ""] = line.split("\t");
     if (sha && (family === undefined || subject.replace(/^omc checkpoint: /, "").startsWith(family))) return sha;
@@ -213,16 +326,18 @@ function latestCheckpointSha(repo: Repo, family?: string): string | undefined {
  * Write a shadow commit of the worktree under its checkpoint ref. Returns the full sha. With skipIfUnchanged, an
  * unchanged tree returns the latest checkpoint instead, and no ref is written.
  */
-function snapshotCommit(repo: Repo, label: string, skipIfUnchanged: boolean): string {
-  if (typeof label !== "string" || label.trim().length === 0) {
-    throw new CheckpointError("checkpoint label must not be empty");
-  }
+function snapshotCommit(
+  repo: Repo,
+  label: string,
+  options: { skipIfUnchanged?: boolean; exclude?: readonly string[]; refPrefix?: string } = {},
+): string {
+  const { skipIfUnchanged = false, exclude, refPrefix = REF_PREFIX } = options;
   const subject = label.replace(/\s+/g, " ").trim();
-  const tree = snapshotTree(repo);
+  const tree = snapshotTree(repo, exclude);
 
   if (skipIfUnchanged) {
     // Only the newest automatic checkpoint counts for an automatic one: a manual point never stands in for a turn.
-    const latest = latestCheckpointSha(repo, subject.startsWith("auto ") ? "auto " : undefined);
+    const latest = latestCheckpointSha(repo, subject.startsWith("auto ") ? "auto " : undefined, refPrefix);
     if (latest && git(repo, ["rev-parse", `${latest}^{tree}`]) === tree) return latest;
   }
 
@@ -236,7 +351,7 @@ function snapshotCommit(repo: Repo, label: string, skipIfUnchanged: boolean): st
   }
   const parentArgs = hasHead ? ["-p", "HEAD"] : [];
   const commit = git(repo, [...SHADOW_IDENTITY, "commit-tree", tree, ...parentArgs, "-m", `omc checkpoint: ${subject}`]);
-  git(repo, ["update-ref", `${REF_PREFIX}${commit}`, commit]);
+  git(repo, ["update-ref", `${refPrefix}${commit}`, commit]);
   return commit;
 }
 
@@ -247,9 +362,14 @@ function snapshotCommit(repo: Repo, label: string, skipIfUnchanged: boolean): st
  * Returns the 12-char checkpoint id (abbreviated commit sha).
  */
 export function createCheckpoint(cwd: string, label: string, options: CheckpointOptions = {}): string {
+  const request = checkpointRequestSchema.safeParse({ label, exclude: options.exclude, refPrefix: options.refPrefix });
+  if (!request.success) {
+    throw new CheckpointError(request.error.issues[0]?.message ?? "invalid checkpoint request");
+  }
   const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
   const repo = resolveRepo(cwd, options.shadowFallback === true, deadline);
-  return snapshotCommit(repo, label, options.skipIfUnchanged === true).slice(0, 12);
+  const { exclude, refPrefix } = request.data;
+  return snapshotCommit(repo, label, { skipIfUnchanged: options.skipIfUnchanged === true, exclude, refPrefix }).slice(0, 12);
 }
 
 export interface CheckpointEntry {
@@ -374,7 +494,7 @@ export function rollbackToCheckpoint(
     );
   }
 
-  snapshotCommit(repo, `pre-rollback ${checkpointId}`, false);
+  snapshotCommit(repo, `pre-rollback ${checkpointId}`);
 
   if (paths.length > 0) {
     git(repo, ["restore", "--source", full, "--staged", "--worktree", "--", ...paths]);
