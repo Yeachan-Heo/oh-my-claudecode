@@ -13,13 +13,17 @@ import { allTools as registryTools } from "./tool-registry.js";
 import { filterDisabledTools, tagCategory } from "./disable-tools.js";
 export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js";
 
+export interface OmcToolContext {
+  workingDirectory?: string;
+}
+
 // Type for our tool definitions
 interface ToolDef {
   name: string;
   description: string;
   category?: ToolCategory;
   schema: Record<string, unknown>;
-  handler: (args: unknown) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
+  handler: (args: unknown, context?: OmcToolContext) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
 }
 
 
@@ -38,16 +42,25 @@ const allTools: ToolDef[] = [
 // Read OMC_DISABLE_TOOLS once at startup and filter tools accordingly
 const enabledTools: ToolDef[] = filterDisabledTools(allTools);
 
-// Convert to SDK tool format
-// The SDK's tool() expects a ZodRawShape directly (not wrapped in z.object())
-const sdkTools = enabledTools.map(t =>
-  tool(
-    t.name,
-    t.description,
-    t.schema as Parameters<typeof tool>[2],
-    async (args: unknown) => await t.handler(args)
-  )
-);
+// Convert to SDK tool format; the optional context carries session-scoped values such as the working directory.
+const buildSdkTools = (context?: OmcToolContext) =>
+  enabledTools.map(t =>
+    tool(
+      t.name,
+      t.description,
+      t.schema as Parameters<typeof tool>[2],
+      async (args: unknown) => await t.handler(args, context)
+    )
+  );
+
+/** Build an in-process MCP server whose tool handlers receive the given session context. */
+export function createOmcToolsServer(context?: OmcToolContext) {
+  return createSdkMcpServer({
+    name: "t",
+    version: "1.0.0",
+    tools: buildSdkTools(context)
+  });
+}
 
 /**
  * In-process MCP server exposing all OMC custom tools
@@ -55,11 +68,19 @@ const sdkTools = enabledTools.map(t =>
  * Tools will be available as mcp__t__<tool_name>.
  * Tools in disabled groups (via OMC_DISABLE_TOOLS) are excluded at startup.
  */
-export const omcToolsServer = createSdkMcpServer({
-  name: "t",
-  version: "1.0.0",
-  tools: sdkTools
-});
+export const omcToolsServer = createOmcToolsServer({ workingDirectory: process.cwd() });
+
+const sessionToolsServers = new Map<string, ReturnType<typeof createOmcToolsServer>>([[process.cwd(), omcToolsServer]]);
+
+/** The in-process server bound to a session's captured working directory (shared per directory). */
+export function getOmcToolsServerForWorkingDirectory(workingDirectory: string) {
+  let server = sessionToolsServers.get(workingDirectory);
+  if (server === undefined) {
+    server = createOmcToolsServer({ workingDirectory });
+    sessionToolsServers.set(workingDirectory, server);
+  }
+  return server;
+}
 
 /** Async callers share the same eagerly constructed ESM singleton. */
 export async function getOmcToolsServer() {
@@ -93,6 +114,7 @@ interface ToolNameFilterOptions {
   includeWiki?: boolean;
   includeTaskList?: boolean;
   includeAgentResult?: boolean;
+  includeDesktop?: boolean;
 }
 
 function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategory> {
@@ -111,6 +133,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
     includeWiki = true,
     includeTaskList = true,
     includeAgentResult = true,
+    includeDesktop = true,
   } = options || {};
 
   const excludedCategories = new Set<ToolCategory>();
@@ -128,6 +151,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
   if (!includeWiki) excludedCategories.add(TOOL_CATEGORIES.WIKI);
   if (!includeTaskList) excludedCategories.add(TOOL_CATEGORIES.TASK_LIST);
   if (!includeAgentResult) excludedCategories.add(TOOL_CATEGORIES.AGENT_RESULT);
+  if (!includeDesktop) excludedCategories.add(TOOL_CATEGORIES.DESKTOP);
   return excludedCategories;
 }
 

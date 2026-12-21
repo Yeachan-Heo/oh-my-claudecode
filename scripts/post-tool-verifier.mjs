@@ -16,7 +16,7 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
-import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
@@ -29,6 +29,9 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
+import { claimForegroundNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
+import { toolPruneMode } from './lib/toolprune.mjs';
+import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -272,7 +275,7 @@ function saveStats(stats) {
 }
 
 // Update stats for this session
-function updateStats(toolName, sessionId) {
+function updateStats(toolName, sessionId, projectRoot) {
   const stats = loadStats();
 
   if (!Object.hasOwn(stats.sessions, sessionId) || !isRecord(stats.sessions[sessionId])) {
@@ -289,6 +292,7 @@ function updateStats(toolName, sessionId) {
   session.last_tool = toolName;
   session.total_calls = (session.total_calls || 0) + 1;
   session.updated_at = Math.floor(Date.now() / 1000);
+  if (typeof projectRoot === 'string' && projectRoot.length > 0) session.project = projectRoot;
 
   const sessionEntries = Object.entries(stats.sessions);
   if (sessionEntries.length > MAX_SESSION_STATS) {
@@ -1205,17 +1209,87 @@ function listReplyOutput(text) {
   return { updatedToolOutput: [{ type: 'text', text }] };
 }
 
+// The question of a foreground agent: the Agent result whose first text block starts with `NEED: ...`. A background
+// launch has no report yet; its question comes with the SubagentStop of the agent.
+function foregroundNeed(toolName, toolInput, rawResponse) {
+  if (!isAgentDelegationTool(toolName) || isBackgroundToolInvocation(toolInput)) return null;
+  if (!isRecord(rawResponse) || rawResponse.status === 'async_launched') return null;
+  if (typeof rawResponse.agentId !== 'string' || rawResponse.agentId === '') return null;
+  const block = Array.isArray(rawResponse.content)
+    ? rawResponse.content.find((item) => isRecord(item) && item.type === 'text' && typeof item.text === 'string')
+    : undefined;
+  const need = parseNeed(block?.text);
+  return need ? { agentId: rawResponse.agentId, ...need } : null;
+}
+
+// The reminders of the agent questions (OMC_SUBAGENT_QUESTIONS=1), each reported once. A foreground agent's question is
+// also recorded when the agent stops; this result reports it unless a hand-over of the main conversation already did. The questions of background
+// agents that ended since the last PostToolUse of the main conversation are handed over here; a PostToolUse inside an
+// agent leaves them for the parent.
+async function subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, maxChars = Infinity) {
+  // Best-effort, like the other opt-in steps: a failure here (for example an unresolvable state root) must not drop the
+  // rest of the hook's output, the masked tool output above all.
+  try {
+    const sessionId = data.session_id || data.sessionId;
+    const hasSession = typeof sessionId === 'string' && sessionId !== '';
+    const inSubagent = Boolean(data.agent_id || data.agentId);
+    let sessionDir;
+    if (hasSession) {
+      try {
+        const { writePath } = await resolveSessionStatePathsForHook(directory, 'subagent-need', sessionId);
+        sessionDir = dirname(writePath);
+      } catch {
+        // An invalid session id has no state directory; a foreground result can still report its own NEED.
+      }
+    }
+    const reminders = [];
+    let used = 0;
+    const pushReminder = (reminder) => {
+      const cost = reminder.length + (reminders.length > 0 ? 3 : 0);
+      if (used + cost > maxChars) return false;
+      reminders.push(reminder);
+      used += cost;
+      return true;
+    };
+    const foreground = foregroundNeed(toolName, toolInput, rawResponse);
+    if (!inSubagent && foreground) {
+      const reminder = needReminder(foreground);
+      // Claim only what fits: an overflow question stays pending for a later PostToolUse instead of being lost.
+      if (reminder.length <= maxChars && (!sessionDir || claimForegroundNeed(sessionDir, foreground.agentId))) {
+        pushReminder(reminder);
+      }
+    }
+    if (!inSubagent && sessionDir) {
+      const remaining = maxChars === Infinity
+        ? Infinity
+        : Math.max(0, maxChars - used - (reminders.length > 0 ? 3 : 0));
+      for (const need of takeSubagentNeeds(sessionDir, remaining)) reminders.push(needReminder(need));
+    }
+    return reminders.join(' | ');
+  } catch {
+    return '';
+  }
+}
+
 const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
 
 /**
- * Composes what the hook returns beside its analysis, with OMC_REDACT_TOOL_OUTPUT=1: the message, masked with the profile of
- * the result, and the replacement of the tool result, present only when masking changed something. Each part is skipped on its
- * own failure, with a notice and a log row, and the other parts still apply. Returns `{ message, updatedToolOutput, rows }`;
- * `rows` are the redaction log rows the caller writes. A tool in NO_REPLACE keeps its result and gets a notice instead.
+ * Composes what the hook returns beside its analysis, in a fixed order. (1) The text of the content rules (OMC_CONTENT_RULES) is
+ * added to the message; the rules read the original result, which the caller passes in `contentRules` already matched. (2) With
+ * OMC_REDACT_TOOL_OUTPUT=1 the message, now with that text, is masked with the profile of the result. (3) The replacement of the
+ * tool result is present only when masking changed something. Each part is skipped on its own failure, with a notice and a log
+ * row, and the other parts still apply. Returns `{ message, updatedToolOutput, rows }`; `rows` are the redaction log rows the caller
+ * writes. A tool in NO_REPLACE keeps its result and gets a notice instead. `contentRules` is `{ text, commit }` or null; commit runs
+ * once the text is part of the message.
  */
-export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS } = {}) {
+export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null } = {}) {
   const composed = { message, updatedToolOutput: undefined, rows: [] };
-  if (process.env.OMC_REDACT_TOOL_OUTPUT !== '1') return composed;
+  const text = contentRules?.text ? combineMessages(message, contentRules.text) : message;
+  if (contentRules?.text) contentRules.commit();
+  if (process.env.OMC_REDACT_TOOL_OUTPUT !== '1') {
+    composed.message = text;
+    return composed;
+  }
 
   const toolName = data.tool_name || data.toolName || '';
   const rawResponse = data.tool_response || data.toolOutput || '';
@@ -1237,12 +1311,44 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   }
 
   try {
-    composed.message = maskHighConfidenceSecrets(message);
+    composed.message = maskHighConfidenceSecrets(text);
   } catch {
     if (!notices.includes(REDACT_FAILED_NOTICE)) notices.push(REDACT_FAILED_NOTICE);
   }
   composed.message = combineMessages(composed.message, ...notices);
   return composed;
+}
+
+// Opt-in structured result (OMC_AGENT_YIELD=1): after an Agent call that returned, the value its subagent yielded through agent_yield is
+// added to the context of the parent, at most 4 KB, with the way to read the full value (agent_result with structured: true, OMC_AGENT_RESULT=1). The record is
+// the one the PreToolUse hook wrote (scripts/lib/agent-yield.mjs). Undefined when the subagent yielded nothing or the switch is off.
+const AGENT_YIELD_CONTEXT_MAX_BYTES = 4096;
+
+async function agentYieldMessage(toolName, data, rawResponse, directory) {
+  if (process.env.OMC_AGENT_YIELD !== '1' || (toolName !== 'Agent' && toolName !== 'Task')) return undefined;
+  const agentId = typeof rawResponse?.agentId === 'string' ? rawResponse.agentId : '';
+  if (!agentId) return undefined;
+  try {
+    const { hookSessionId } = await import('./lib/agent-result-store.mjs');
+    const { readYieldRecord, structuredOf, yieldRecordFile } = await import('./lib/agent-yield.mjs');
+    const file = yieldRecordFile(await resolveOmcStateRoot(directory), hookSessionId(data), agentId);
+    const structured = file === undefined ? undefined : structuredOf(readYieldRecord(file));
+    if (structured === undefined) return undefined;
+    // Masked as the rest of the context is with OMC_REDACT_TOOL_OUTPUT=1, before the cut: a token cut in half would not be masked.
+    const json = process.env.OMC_REDACT_TOOL_OUTPUT === '1' ? maskHighConfidenceSecrets(JSON.stringify(structured)) : JSON.stringify(structured);
+    const truncated = Buffer.byteLength(json, 'utf8') > AGENT_YIELD_CONTEXT_MAX_BYTES;
+    // The cut is by bytes; a character split by the cut decodes as U+FFFD at the end, and that is dropped.
+    const value = truncated
+      ? Buffer.from(json, 'utf8').subarray(0, AGENT_YIELD_CONTEXT_MAX_BYTES).toString('utf8').replace(/\uFFFD+$/, '')
+      : json;
+    // The full value is read back only through agent_result, which exists with OMC_AGENT_RESULT=1; without it the cut is final.
+    const saved = process.env.OMC_AGENT_RESULT === '1'
+      ? ` The full result is saved: read it with agent_result (id ${agentId}, structured: true).`
+      : '';
+    return `Structured result of agent ${agentId} (agent_yield): ${value}${truncated ? ' ...(cut)' : ''}${saved}`;
+  } catch {
+    return undefined;
+  }
 }
 
 async function main() {
@@ -1349,8 +1455,21 @@ async function main() {
       } catch { /* best-effort: never breaks the hook */ }
     }
 
-    // Update session statistics
-    const toolCount = updateStats(toolName, sessionId);
+    // Opt-in temp tracking (OMC_TEMP_CLEANUP=track|clean): record the test and temp files this call created. The module loads only when the switch is set.
+    if (process.env.OMC_TEMP_CLEANUP && sessionId !== 'unknown') {
+      try {
+        const temp = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'lib', 'temp-tracker.mjs')).href);
+        if (temp.tempCleanupMode() !== 'off') {
+          const stateDir = join(await resolveOmcStateRoot(directory), 'state');
+          for (const filePath of temp.tempPathsOfToolCall(toolName, toolInput, data.tool_response)) {
+            temp.trackTempFile({ stateDir, sessionId, filePath, scratchpadDir: data.scratchpad_dir, projectDir: directory });
+          }
+        }
+      } catch { /* never breaks the hook */ }
+    }
+
+    // Update session statistics. The project path is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
+    const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : directory);
 
     // Append Bash commands to ~/.bash_history for terminal recall
     if ((toolName === 'Bash' || toolName === 'bash') && getBashHistoryConfig()) {
@@ -1393,26 +1512,65 @@ async function main() {
       }
     }
 
+    // Opt-in content rules (OMC_CONTENT_RULES=1, content-rules.mjs): matched on the original result here, and their text joins the
+    // message inside composeToolOutput, before the masking.
+    // A failure of the content rules never skips the rest of this hook (the message, the redaction).
+    let contentRules = null;
+    if (contentRulesEnabled()) {
+      try {
+        const contentSession = await openContentRules({
+          directory,
+          sessionId,
+          agentId: data.agent_id || data.agentId || '',
+          stateDir: join(await resolveOmcStateRoot(directory), 'state'),
+        });
+        if (contentSession) contentRules = postToolContentDecision(contentSession, { toolName, toolInput, toolResponseTexts: toolResponseTexts(rawResponse) });
+      } catch { /* the content rules are skipped for this call */ }
+    }
+
     // Generate contextual message, then compose it with the tool result (masking, see composeToolOutput)
+    const baseMessage = combineMessages(
+      generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {
+        wasTruncated,
+        rawLength: toolOutput.length,
+        structuredWriteSuccess,
+        structuredWriteFailure,
+        toolInput,
+      }),
+      await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
+    );
+    // Build response - use hookSpecificOutput.additionalContext for PostToolUse
+    const yieldMessage = await agentYieldMessage(toolName, data, rawResponse, directory);
+    // cleanHookOutput bounds additionalContext to HOOK_OUTPUT_MAX_CHARS. Pending questions are claimed only up to the
+    // room left beside the rest of this answer, so a question that a bound would cut was never marked as handed over.
+    const needMessageBudget = contextText
+      ? Math.max(
+          0,
+          contextText.HOOK_OUTPUT_MAX_CHARS
+            - baseMessage.length
+            - (contentRules?.text?.length ?? 0)
+            - (listOutput?.additionalContext?.length ?? 0)
+            - (yieldMessage?.length ?? 0)
+            - 11
+            - 1024,
+        )
+      : Infinity;
     const composed = composeToolOutput(
       data,
       combineMessages(
-        generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {
-          wasTruncated,
-          rawLength: toolOutput.length,
-          structuredWriteSuccess,
-          structuredWriteFailure,
-          toolInput,
-        }),
-        await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
+        baseMessage,
+        process.env.OMC_SUBAGENT_QUESTIONS === '1'
+          ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory, needMessageBudget)
+          : '',
       ),
+      { contentRules },
     );
 
-    // Build response - use hookSpecificOutput.additionalContext for PostToolUse
     const response = { continue: true };
     const hookOutput = {};
-    const additionalContext = combineMessages(composed.message, listOutput?.additionalContext);
+    const additionalContext = [combineMessages(composed.message, listOutput?.additionalContext), yieldMessage].filter(Boolean).join('\n\n');
     if (additionalContext) hookOutput.additionalContext = additionalContext;
+
     if (composed.updatedToolOutput !== undefined) hookOutput.updatedToolOutput = composed.updatedToolOutput;
     if (listOutput) {
       const { additionalContext: _additionalContext, ...listFields } = listOutput;

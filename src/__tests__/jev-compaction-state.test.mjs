@@ -24,7 +24,7 @@ import * as writers from '../../scripts/lib/context-text-sanitize.mjs';
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const NODE = process.execPath;
 const tmp = mkdtempSync(join(tmpdir(), 'jev-compaction-state-'));
-afterAll(() => { try { rmSync(tmp, { recursive: true, force: true }); } catch { /* Windows may hold a file briefly */ } });
+afterAll(() => { try { rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch { /* Windows may hold a file briefly */ } });
 
 let n = 0;
 function setup() {

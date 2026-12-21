@@ -47,10 +47,14 @@ import {
   waitDetectCommand
 } from './commands/wait.js';
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
+import { escalateCommand } from './commands/escalate.js';
+import { acpCommand, reportAcpError } from './commands/acp.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
+import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
+import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -58,8 +62,11 @@ import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
+import { plansCommand, plansCommandEnabled } from './commands/plans.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
+import { moaCommand, MOA_HELP } from './commands/moa.js';
+import { toolpruneCommand, TOOLPRUNE_HELP } from './commands/toolprune.js';
 import {
   teleportCommand,
   teleportListCommand,
@@ -74,8 +81,14 @@ import { askCommand, ASK_USAGE } from './ask.js';
 import { graphCommand } from './graph.js';
 import { checkpointCommand } from './checkpoint.js';
 import { lookoutCommand } from './lookout.js';
+import { mcpFilterCommand } from './mcp-filter.js';
 import { intakeCommand } from './commands/intake.js';
+import { rtkCheckCommand } from './commands/rtk-check.js';
+import { goalCommand } from './commands/goal.js';
+import { cronCommand } from './commands/cron.js';
 import { factoryCommand } from './commands/factory.js';
+import { sshCommand } from './commands/ssh.js';
+import { registerTermCommand } from './commands/term.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -162,6 +175,7 @@ program
   .name('omc')
   .description('Multi-agent orchestration system for Claude Agent SDK')
   .version(version)
+  .enablePositionalOptions()
   .allowUnknownOption()
   .action(defaultAction);
 
@@ -1088,6 +1102,8 @@ waitCmd
     });
   });
 
+program.addCommand(escalateCommand());
+
 
 /**
  * Teleport command - Quick worktree creation
@@ -1288,6 +1304,30 @@ capabilitiesCmd
   });
 
 /**
+ * Temp file command - tracked temp files under OMC_TEMP_CLEANUP
+ */
+const tmpCmd = program
+  .command('tmp')
+  .description('Inspect and clean temp files tracked under OMC_TEMP_CLEANUP');
+
+const tmpActions: TmpAction[] = ['status', 'dry-run', 'clean'];
+for (const action of tmpActions) {
+  tmpCmd
+    .command(action)
+    .description(`${action} tracked temp files`)
+    .action(() => {
+      console.log(runTmpCommand(action, { cwd: process.cwd() }));
+    });
+}
+
+tmpCmd
+  .command('forget <path>')
+  .description('Stop tracking a file without deleting it')
+  .action((filePath: string) => {
+    console.log(runTmpCommand('forget', { cwd: process.cwd(), filePath }));
+  });
+
+/**
  * Doctor command - Diagnostic tools
  */
 const doctorCmd = program
@@ -1301,6 +1341,7 @@ Examples:
   $ omc doctor conflicts                        Check for plugin conflicts
   $ omc doctor team-routing                     Probe /team role-routing provider CLIs
   $ omc doctor jev                              Check the Jev key, endpoint and model
+  $ omc doctor binary                           Check Ghidra, the JDK and pyghidra for the binary tools
   $ omc doctor --team-routing                   Same as above (flag form)
   $ omc doctor --plugin-dir /path/to/plugin     Run diagnostics against a specific plugin dir`)
   .hook('preAction', (thisCommand) => {
@@ -1341,6 +1382,19 @@ Examples:
   .action(async (options, command) => {
     applyPluginDirOption(options.pluginDir);
     const exitCode = await doctorConflictsCommand({ ...options, json: command.optsWithGlobals().json });
+    process.exit(exitCode);
+  });
+
+doctorCmd
+  .command('binary')
+  .description('Check the Ghidra install, the JDK and pyghidra that the binary tools need (runs no analysis)')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor binary                           Check Ghidra, the JDK and pyghidra
+  $ omc doctor binary --json                    Output the checks as JSON`)
+  .action(async (_options, command) => {
+    const exitCode = await doctorBinaryCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
   });
 
@@ -1386,6 +1440,9 @@ planCmd
   .action((file: string, options: { checkboxOnly?: boolean }) => {
     planAttestCommand(file, options);
   });
+
+// Named Claude Code sessions driven from the shell (omc term run, init, info).
+registerTermCommand(program);
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
 ralphCommand(program);
@@ -1529,39 +1586,51 @@ program
   .description('Render the opt-in mission board snapshot for the current workspace')
   .option('--json', 'Print raw mission-board JSON')
   .option('-s, --session <id>', 'Restrict the snapshot to a single session id')
+  .option('--serve', 'Serve the live mission board over HTTP (needs OMC_MISSION_BOARD_SERVE=1)')
+  .option('--port <port>', 'Port for --serve; 0 picks a free port', integerOption(0, 65535), 0)
+  .option('--host <host>', 'Address for --serve; a non-loopback address needs --token', '127.0.0.1')
+  .option('--token <token>', 'Token every --serve request must present (Bearer header or token query parameter)')
   .action(async (options) => {
-    const {
-      discoverTeamMissionBoardState,
-      listMissionBoardSessionIds,
-      mergeMissionBoardStates,
-      refreshMissionBoardState,
-      renderMissionBoard,
-    } = await import('../hud/mission-board.js');
-
-    const config = {
-      enabled: true,
-      maxMissions: 5,
-      maxAgentsPerMission: 8,
-      maxTimelineEvents: 8,
-      persistCompletedForMinutes: 20,
-    };
     const cwd = process.cwd();
+
+    if (options.serve) {
+      if (process.env.OMC_MISSION_BOARD_SERVE !== '1') {
+        console.error(chalk.red('Error: --serve needs OMC_MISSION_BOARD_SERVE=1'));
+        process.exitCode = 1;
+        return;
+      }
+      const { startMissionBoardServer } = await import('../hud/mission-board-serve.js');
+      try {
+        const board = await startMissionBoardServer(cwd, {
+          host: options.host,
+          port: options.port,
+          token: options.token,
+          session: options.session,
+          onError: (error) => console.error(chalk.yellow(`mission board: ${error instanceof Error ? error.message : String(error)}`)),
+        });
+        console.log(`Mission board: ${board.url}`);
+      } catch (error) {
+        console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
+        process.exitCode = 1;
+      }
+      return;
+    }
+
+    const { renderMissionBoard } = await import('../hud/mission-board.js');
+    const {
+      collectMissionBoardSnapshot,
+      listSnapshotSessionIds,
+      MISSION_BOARD_SNAPSHOT_CONFIG,
+    } = await import('../hud/mission-board-serve.js');
 
     // This command has no [CC] stdin, so session ids must come from persisted
     // snapshots. With none, discover teams in memory rather than using a
     // process-scoped session id that would create disposable state on every read.
-    const sessionIds = options.session
-      ? [options.session]
-      : listMissionBoardSessionIds(cwd).slice(0, 5);
+    const sessionIds = options.session ? [options.session] : listSnapshotSessionIds(cwd);
 
     let state;
     try {
-      state = sessionIds.length === 0
-        ? discoverTeamMissionBoardState(cwd, config)
-        : mergeMissionBoardStates(
-          sessionIds.map((sessionId) => refreshMissionBoardState(cwd, config, sessionId)),
-          config,
-        );
+      state = collectMissionBoardSnapshot(cwd, sessionIds);
     } catch (error) {
       console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
       process.exitCode = 1;
@@ -1573,7 +1642,7 @@ program
       return;
     }
 
-    const lines = renderMissionBoard(state, config);
+    const lines = renderMissionBoard(state, MISSION_BOARD_SNAPSHOT_CONFIG);
 
     console.log(lines.length > 0 ? lines.join('\n') : '(no active missions)');
   });
@@ -1681,14 +1750,48 @@ program
     await aliasRetirementCommand(args ?? []);
   });
 
+program
+  .command('toolprune')
+  .description('Propose and apply deny rules for tools this project never uses (OMC_TOOLPRUNE)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'toolprune subcommand arguments')
+  .addHelpText('after', `\n${TOOLPRUNE_HELP}`)
+  .action((args: string[]) => {
+    process.exitCode = toolpruneCommand(args ?? []);
+  });
+
+/**
+ * Mixture-of-agents presets of the provider proxy (claude-moa-<preset>)
+ */
+program
+  .command('moa')
+  .description('Mixture-of-agents presets of the provider proxy')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'moa subcommand arguments')
+  .addHelpText('after', `\n${MOA_HELP}`)
+  .action((args: string[]) => {
+    moaCommand(args ?? []);
+  });
+
 /**
  * Graph command - Execute sealed graph descriptors (graph runtime v2)
  */
 program.addCommand(graphCommand());
 program.addCommand(checkpointCommand());
 program.addCommand(lookoutCommand());
+program.addCommand(mcpFilterCommand());
 program.addCommand(intakeCommand());
+program.addCommand(rtkCheckCommand());
+program.addCommand(goalCommand());
+if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
 program.addCommand(factoryCommand());
+program.addCommand(sshCommand());
+program.addCommand(acpCommand());
+if (plansCommandEnabled()) program.addCommand(plansCommand());
 
 /**
  * Returns the fully-configured commander program.
@@ -1719,6 +1822,10 @@ if (hookArg) {
   // CLI is also spawned as a child process from tests (e.g. cli-boot.test.ts),
   // and child processes inherit VITEST from the parent vitest worker, which
   // would cause the CLI to silently exit with no output.
+  // `omc acp` actions are async and reject with AcpError: a one-line report instead of a stack. Any other rejection stays fatal.
+  process.on('unhandledRejection', (error) => {
+    if (!reportAcpError(error)) throw error;
+  });
   try {
     program.parse();
   } catch (error) {
