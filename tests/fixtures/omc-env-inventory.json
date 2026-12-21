@@ -14,6 +14,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_ACP_AGENT",
+      "class": "public"
+    },
+    {
       "name": "OMC_ACP_MAX_MESSAGE_BYTES",
       "class": "public"
     },
@@ -654,6 +658,26 @@
       "class": "internal"
     },
     {
+      "name": "OMC_OBSERVER",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVER_MAX_AGE_MS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVER_MAX_MSGS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVER_QUIET_MS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVER_SLACK_TOKEN",
+      "class": "public"
+    },
+    {
       "name": "OMC_OPENCLAW",
       "class": "public"
     },
@@ -906,6 +930,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SERVE_TOKEN",
+      "class": "public"
+    },
+    {
       "name": "OMC_SESSIONEND_CLEANUP_BUDGET_MS",
       "class": "internal"
     },
@@ -1126,6 +1154,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEMP_CLEANUP",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE",
       "class": "internal"
     },
@@ -1215,10 +1247,6 @@
     },
     {
       "name": "OMC_TEST_REGISTRY_DIR",
-      "class": "internal"
-    },
-    {
-      "name": "OMC_TEMP_CLEANUP",
       "class": "internal"
     },
     {

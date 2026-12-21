@@ -52,7 +52,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
  *   ...(isToolGroupEnabled(TOOL_CATEGORIES.SQLITE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
  *     ? tagCategory(sqliteTools, TOOL_CATEGORIES.SQLITE) : []),
  */
-export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
+export function buildOptInTools(env: NodeJS.ProcessEnv = process.env): ToolDef[] {
   return [
     ...(isToolGroupEnabled(TOOL_CATEGORIES.HINDSIGHT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(hindsightTools, TOOL_CATEGORIES.HINDSIGHT)
@@ -96,7 +96,7 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
 }
 
 /** Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1. */
-function groupOn(group: string, env: OptInEnv = process.env): boolean {
+function groupOn(group: string, env: NodeJS.ProcessEnv = process.env): boolean {
   if (!isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)) return false;
   return group !== TOOL_CATEGORIES.ACP || isAcpEnabled(env);
 }
@@ -105,7 +105,7 @@ function groupOn(group: string, env: OptInEnv = process.env): boolean {
  * Server instructions for the enabled opt-in groups: one line per enabled group, in OPT_IN_GROUPS order.
  * undefined when no opt-in group is enabled, so the default server sends no instructions.
  */
-export function optInInstructions(env: OptInEnv = process.env): string | undefined {
+export function optInInstructions(env: NodeJS.ProcessEnv = process.env): string | undefined {
   const lines = OPT_IN_GROUPS.filter((group) => groupOn(group, env)).map((group) => GROUP_INSTRUCTIONS[group]);
   return lines.length > 0 ? lines.join('\n') : undefined;
 }
