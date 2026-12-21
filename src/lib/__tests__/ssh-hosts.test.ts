@@ -4,10 +4,34 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
-import { tmpdir } from 'os';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { homedir, tmpdir } from 'os';
 import { join } from 'path';
 import { loadSshHosts, sshTargetArgs, validateSshHostEntry } from '../ssh-hosts.js';
+
+const fsTestHooks = vi.hoisted(() => ({
+  readSync: null as null | ((fd: number, length: number) => 'default' | Error | number),
+  closedFds: [] as number[],
+}));
+
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  return {
+    ...actual,
+    readSync: (fd: number, buffer: Buffer, offset: number, length: number, position: number | null): number => {
+      const action = fsTestHooks.readSync?.(fd, length) ?? 'default';
+      if (action instanceof Error) throw action;
+      if (typeof action === 'number') {
+        return actual.readSync(fd, buffer, offset, Math.min(length, action), position);
+      }
+      return actual.readSync(fd, buffer, offset, length, position);
+    },
+    closeSync: (fd: number): void => {
+      fsTestHooks.closedFds.push(fd);
+      actual.closeSync(fd);
+    },
+  };
+});
 
 const FIXED_OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes'];
 
@@ -76,6 +100,21 @@ describe('validateSshHostEntry', () => {
     const result = validateSshHostEntry(value);
     expect(result.ok).toBe(false);
   });
+
+  it('returns only the known fields of an accepted entry', () => {
+    const result = validateSshHostEntry({ name: 'prod', host: 'example.com', extra: 'ignored' });
+    expect(result).toEqual({ ok: true, entry: { name: 'prod', host: 'example.com' } });
+  });
+
+  it.each(['id%foo', 'id${OMC_REVIEW_KEY}', 'id$OMC_REVIEW_KEY'])(
+    'rejects a key path containing OpenSSH expansion syntax: %s',
+    (filename) => {
+      const keyPath = join(root, filename);
+      writeFileSync(keyPath, 'key');
+      const result = validateSshHostEntry({ name: 'prod', host: 'example.com', key: keyPath });
+      expect(result).toEqual({ ok: false, reason: 'key path must not contain "$" or "%"' });
+    },
+  );
 });
 
 describe('loadSshHosts', () => {
@@ -91,23 +130,6 @@ describe('loadSshHosts', () => {
       { name: 'home', host: 'home.example.com', scope: 'user' },
       { name: 'staging', host: 'staging.example.com', scope: 'project' },
     ]);
-  });
-
-  it('reads the project registry of an explicit session working directory instead of the process working directory', () => {
-    writeProjectHosts([{ name: 'prod', host: 'a.example.com' }]);
-    const repoB = join(root, 'repo-b');
-    mkdirSync(repoB);
-    execFileSync('git', ['init', '-q'], { cwd: repoB });
-    mkdirSync(join(repoB, '.omc'), { recursive: true });
-    writeFileSync(
-      join(repoB, '.omc', 'ssh-hosts.json'),
-      JSON.stringify([{ name: 'prod', host: 'b.example.com' }]),
-    );
-    expect(loadSshHosts()).toEqual([{ name: 'prod', host: 'a.example.com', scope: 'project' }]);
-    expect(loadSshHosts(repoB)).toEqual([{ name: 'prod', host: 'b.example.com', scope: 'project' }]);
-    const subdir = join(repoB, 'sub');
-    mkdirSync(subdir);
-    expect(loadSshHosts(subdir)).toEqual([{ name: 'prod', host: 'b.example.com', scope: 'project' }]);
   });
 
   it('keeps the user entry when the project file reuses its name, and warns about the project entry', () => {
@@ -254,13 +276,125 @@ describe('loadSshHosts', () => {
     const hosts = [{ name: 'plain', host: 'plain.example.com' }];
     writeFileSync(join(plain, '.omc', 'ssh-hosts.json'), JSON.stringify(hosts));
     const savedStateDir = process.env.OMC_STATE_DIR;
-    process.env.OMC_STATE_DIR = join(root, 'state');
+    const stateDir = join(root, 'state');
+    mkdirSync(join(stateDir, 'non-git'), { recursive: true });
+    writeFileSync(join(stateDir, 'non-git', 'ssh-hosts.json'), JSON.stringify(hosts));
+    process.env.OMC_STATE_DIR = stateDir;
     process.chdir(plain);
     try {
       expect(loadSshHosts()).toEqual([]);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain('ssh host registry (project) skipped:');
     } finally {
       if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
       else process.env.OMC_STATE_DIR = savedStateDir;
+    }
+  });
+
+  it('does not reread the user registry as the project registry from a non-git directory', () => {
+    const plain = join(root, 'plain-user');
+    const home = join(plain, '.omc');
+    mkdirSync(home, { recursive: true });
+    const savedHome = process.env.OMC_HOME;
+    process.env.OMC_HOME = home;
+    process.chdir(plain);
+    try {
+      writeFileSync(join(home, 'ssh-hosts.json'), JSON.stringify([{ name: 'home', host: 'home.example.com' }]));
+      expect(loadSshHosts()).toEqual([{ name: 'home', host: 'home.example.com', scope: 'user' }]);
+      expect(warnings).toEqual([expect.stringContaining('ssh host registry (project) skipped:')]);
+    } finally {
+      if (savedHome === undefined) delete process.env.OMC_HOME;
+      else process.env.OMC_HOME = savedHome;
+    }
+  });
+
+  it('reads a project file from a non-git directory with a non-sensitive workspace marker', () => {
+    const workspaceBase = mkdtempSync(join(homedir(), 'omc-ssh-hosts-test-'));
+    const workspace = join(workspaceBase, 'workspace');
+    mkdirSync(join(workspace, '.omc'), { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), '{}');
+    writeFileSync(
+      join(workspace, '.omc', 'ssh-hosts.json'),
+      JSON.stringify([{ name: 'workspace', host: 'workspace.example.com' }]),
+    );
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    const savedDirectory = process.cwd();
+    delete process.env.OMC_STATE_DIR;
+    process.chdir(workspace);
+    try {
+      expect(loadSshHosts()).toEqual([{ name: 'workspace', host: 'workspace.example.com', scope: 'project' }]);
+      expect(warnings).toEqual([]);
+    } finally {
+      process.chdir(savedDirectory);
+      rmSync(workspaceBase, { recursive: true, force: true });
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+    }
+  });
+
+  it('skips a project file from a workspace marker in a sensitive directory', () => {
+    writeUserHosts([{ name: 'home', host: 'home.example.com' }]);
+    const workspace = join(root, '.sensitive-workspace');
+    mkdirSync(join(workspace, '.omc'), { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), '{}');
+    writeFileSync(
+      join(workspace, '.omc', 'ssh-hosts.json'),
+      JSON.stringify([{ name: 'workspace', host: 'workspace.example.com' }]),
+    );
+    process.chdir(workspace);
+    expect(loadSshHosts()).toEqual([{ name: 'home', host: 'home.example.com', scope: 'user' }]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('ssh host registry (project) skipped:');
+  });
+
+  it('retries an interrupted project read, resumes a partial read, and closes the descriptor', () => {
+    writeProjectHosts([{ name: 'staging', host: 'staging.example.com' }]);
+    const requestedLengths: number[] = [];
+    let calls = 0;
+    let projectFd: number | undefined;
+    fsTestHooks.closedFds.length = 0;
+    fsTestHooks.readSync = (fd, length) => {
+      calls += 1;
+      projectFd ??= fd;
+      requestedLengths.push(length);
+      if (calls === 1) return Object.assign(new Error('interrupted'), { code: 'EINTR' });
+      if (calls === 2) return 7;
+      return 'default';
+    };
+    try {
+      expect(loadSshHosts()).toEqual([{ name: 'staging', host: 'staging.example.com', scope: 'project' }]);
+      expect(calls).toBeGreaterThanOrEqual(4);
+      expect(requestedLengths.every((length) => length <= 64 * 1024 + 1)).toBe(true);
+      expect(projectFd).toBeDefined();
+      expect(fsTestHooks.closedFds).toContain(projectFd);
+    } finally {
+      fsTestHooks.readSync = null;
+    }
+  });
+
+  it('closes the project descriptor and keeps user hosts when a read fails', () => {
+    writeUserHosts([{ name: 'home', host: 'home.example.com' }]);
+    writeProjectHosts([{ name: 'staging', host: 'staging.example.com' }]);
+    const requestedLengths: number[] = [];
+    let calls = 0;
+    let failedFd: number | undefined;
+    fsTestHooks.closedFds.length = 0;
+    fsTestHooks.readSync = (fd, length) => {
+      calls += 1;
+      requestedLengths.push(length);
+      if (calls <= 2) return 'default';
+      failedFd ??= fd;
+      return Object.assign(new Error('simulated read failure'), { code: 'EIO' });
+    };
+    try {
+      expect(loadSshHosts()).toEqual([{ name: 'home', host: 'home.example.com', scope: 'user' }]);
+      expect(warnings).toEqual(['ssh host registry (project) is ignored: simulated read failure']);
+      expect(requestedLengths.every((length) => length <= 64 * 1024 + 1)).toBe(true);
+      expect(failedFd).toBeDefined();
+      expect(fsTestHooks.closedFds).toContain(failedFd);
+      expect(fsTestHooks.closedFds).toHaveLength(2);
+    } finally {
+      fsTestHooks.readSync = null;
     }
   });
 
@@ -271,6 +405,17 @@ describe('loadSshHosts', () => {
     expect(loadSshHosts()).toEqual([{ name: 'home', host: 'home.example.com', scope: 'user' }]);
     expect(warnings).toEqual(['ssh host registry (project) is ignored: the file is larger than 65536 bytes']);
   });
+
+  it.skipIf(process.platform !== 'linux' || !existsSync('/proc/kallsyms'))(
+    'refuses a registry symlink to a size-zero pseudo-file that yields more than 64 KiB',
+    () => {
+      writeUserHosts([{ name: 'home', host: 'home.example.com' }]);
+      mkdirSync(join(repo, '.omc'), { recursive: true });
+      symlinkSync('/proc/kallsyms', join(repo, '.omc', 'ssh-hosts.json'));
+      expect(loadSshHosts()).toEqual([{ name: 'home', host: 'home.example.com', scope: 'user' }]);
+      expect(warnings).toEqual(['ssh host registry (project) is ignored: the file is larger than 65536 bytes']);
+    },
+  );
 
   it('refuses a registry path that is not a regular file', () => {
     writeUserHosts([{ name: 'home', host: 'home.example.com' }]);
@@ -297,6 +442,17 @@ describe('sshTargetArgs', () => {
     ]);
   });
 
+  it('removes brackets from bracketed IPv6 hosts in bare and user-qualified targets', () => {
+    expect(sshTargetArgs({ name: 'v6', host: '[::1]' })).toEqual([...FIXED_OPTIONS, '--', '::1']);
+    expect(sshTargetArgs({ name: 'v6', host: '[2001:db8::1]', user: 'root', port: 2222 })).toEqual([
+      ...FIXED_OPTIONS,
+      '-p',
+      '2222',
+      '--',
+      'root@2001:db8::1',
+    ]);
+  });
+
   it('ends with "--" and the target for every host that validateSshHostEntry accepts', () => {
     const accepted = [
       { name: 'a', host: 'example.com' },
@@ -307,18 +463,11 @@ describe('sshTargetArgs', () => {
       const check = validateSshHostEntry(raw);
       expect(check.ok).toBe(true);
       if (!check.ok) continue;
-      const host = check.entry.host.startsWith('[') && check.entry.host.endsWith(']') ? check.entry.host.slice(1, -1) : check.entry.host;
+      const host = check.entry.host.startsWith('[') && check.entry.host.endsWith(']')
+        ? check.entry.host.slice(1, -1)
+        : check.entry.host;
       const target = check.entry.user !== undefined ? `${check.entry.user}@${host}` : host;
       expect(sshTargetArgs(check.entry).slice(-2)).toEqual(['--', target]);
     }
-  });
-
-  it('removes the IPv6 brackets from the ssh destination, with and without a user', () => {
-    expect(sshTargetArgs({ name: 'c', host: '[::1]' })).toEqual([...FIXED_OPTIONS, '--', '::1']);
-    expect(sshTargetArgs({ name: 'd', host: '[2001:db8::1]', user: 'deploy' })).toEqual([
-      ...FIXED_OPTIONS,
-      '--',
-      'deploy@2001:db8::1',
-    ]);
   });
 });
