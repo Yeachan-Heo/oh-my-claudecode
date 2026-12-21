@@ -337,7 +337,7 @@ describe('defaultGhRunner tracking', () => {
       stateDir, gh: makeRunner(initialCalls), settings: { maxRounds: 8 }, now: Date.now(), enabled: true, stateLockTimeoutMs: 100,
     };
     recordFleetRound(baseCtx, { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
-    const digest = createHash('sha256').update('o/r#12').digest('hex').slice(0, 24);
+    const digest = createHash('sha256').update('github.com/o/r#12').digest('hex').slice(0, 24);
     const pidFile = join(stateDir, 'pr-fleet-locks', `${digest}.lock.child`);
 
     const oldPath = process.env.PATH;
@@ -400,7 +400,7 @@ describe('defaultGhRunner tracking', () => {
       const rearmed = rearmFleetPr({ ...baseCtx, gh: makeRunner(retryCalls), stateLockTimeoutMs: 100 }, 'o/r', 12);
       expect(retryCalls.length).toBeGreaterThan(0);
       expect(rearmed.rearmPendingAt).toBeNull();
-      expect(readFleetState(stateDir).prs['o/r#12'].rearmPendingAt).toBeNull();
+      expect(readFleetState(stateDir).prs['github.com/o/r#12'].rearmPendingAt).toBeNull();
       expect(existsSync(marker)).toBe(false);
     } finally {
       if (childPid !== null) {
@@ -451,7 +451,7 @@ describe('defaultGhRunner tracking', () => {
     for (let round = 1; round <= 7; round++) {
       recordFleetRound(baseCtx, { repo: 'o/r', pr: 12, round, verdict: 'progress' });
     }
-    const digest = createHash('sha256').update('o/r#12').digest('hex').slice(0, 24);
+    const digest = createHash('sha256').update('github.com/o/r#12').digest('hex').slice(0, 24);
     const pidFile = join(stateDir, 'pr-fleet-locks', `${digest}.lock.child`);
 
     const oldPath = process.env.PATH;
@@ -540,10 +540,10 @@ describe('defaultGhRunner tracking', () => {
     for (let round = 1; round <= 7; round++) {
       recordFleetRound(baseCtx, { repo: 'o/r', pr: 12, round, verdict: 'progress' });
     }
-    const digest = createHash('sha256').update('o/r#12').digest('hex').slice(0, 24);
+    const digest = createHash('sha256').update('github.com/o/r#12').digest('hex').slice(0, 24);
     const pidFile = join(stateDir, 'pr-fleet-locks', `${digest}.lock.child`);
     mkdirSync(join(stateDir, 'pr-fleet-locks'), { recursive: true });
-    writeFileSync(pidFile, JSON.stringify({ pid: 2147483647, start: 'dead', cleanupPending: false }));
+    writeFileSync(pidFile, JSON.stringify({ pid: 2147483647, start: 'ticks:1', cleanupPending: false }));
 
     const rmMock = fsModule.rmSync as unknown as ReturnType<typeof vi.fn>;
     const actualRm = rmMock.getMockImplementation() as (...args: unknown[]) => unknown;

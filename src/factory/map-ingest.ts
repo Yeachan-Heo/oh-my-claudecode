@@ -157,6 +157,10 @@ const TRACKED_GH_SCRIPT = [
   "}",
 ].join('\n');
 
+function ticksOf(identity: string | null): string | null {
+  return identity ? /^(?:ticks:)?(\d+)$/.exec(identity)?.[1] ?? null : null;
+}
+
 function isProcessLive(pid: number): boolean {
   if (!isProcessAlive(pid)) return false;
   try {
@@ -295,16 +299,25 @@ export function drainTrackedChild(pidFile: string, expectedToken: string, scanTo
     if (!tokenConfirmed) confirmed = false;
     const remainingTokenProcesses = findTokenProcesses(tokenToUse);
     if (!killedDirect && !identityMismatch && !identityUnverified && process.platform === 'win32' && pid !== null && (remainingTokenProcesses === null || remainingTokenProcesses.length === 0)) {
-      const cmd = `$ErrorActionPreference = 'Stop'; $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" -ErrorAction Stop); foreach ($child in $children) { Stop-Process -Id $child.ProcessId -Force -ErrorAction SilentlyContinue }; foreach ($child in $children) { Wait-Process -Id $child.ProcessId -Timeout 5 -ErrorAction SilentlyContinue }`;
-      try {
-        const cleanup = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', cmd], {
-          encoding: 'utf8', timeout: 5000, windowsHide: true,
-        });
-        if (cleanup.status !== 0 || cleanup.error || cleanup.signal || (cleanup.stderr ?? '').trim().length > 0) confirmed = false;
-        // Without procfs the token scan cannot prove absence; the successful descendant cleanup does.
-        else if (remainingTokenProcesses === null && confirmedByDirect) confirmed = true;
-      } catch {
+      const startTicks = ticksOf(start);
+      if (startTicks === null) {
         confirmed = false;
+      } else {
+        const filters = [
+          `$_.ProcessId -ne ${pid}`,
+          `$_.CreationDate -ne $null -and ([DateTime]$_.CreationDate).ToUniversalTime().Ticks -ge ${startTicks}`,
+        ];
+        const cmd = `$ErrorActionPreference = 'Stop'; $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" -ErrorAction Stop | Where-Object { ${filters.join(' -and ')} }); foreach ($child in $children) { Stop-Process -Id $child.ProcessId -Force -ErrorAction SilentlyContinue }; foreach ($child in $children) { Wait-Process -Id $child.ProcessId -Timeout 5 -ErrorAction SilentlyContinue }`;
+        try {
+          const cleanup = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', cmd], {
+            encoding: 'utf8', timeout: 5000, windowsHide: true,
+          });
+          if (cleanup.status !== 0 || cleanup.error || cleanup.signal || (cleanup.stderr ?? '').trim().length > 0) confirmed = false;
+          // Without procfs the token scan cannot prove absence; the successful descendant cleanup does.
+          else if (remainingTokenProcesses === null && confirmedByDirect) confirmed = true;
+        } catch {
+          confirmed = false;
+        }
       }
     }
   }

@@ -553,7 +553,7 @@ Registry of the PRs that babysit keeps moving, and escalation to a human when ba
 
 ### State
 
-The registry lives at `pr-fleet.json` in the OMC state directory passed as `FleetContext.stateDir` (normally `.omc/state/pr-fleet.json`) as `{ version: 1, prs: Record<string, FleetEntry> }`, keyed by `repo#pr` (`prKey`). The loader validates the registry and every entry with Zod and requires each registry key to equal `repo#pr` of its entry; a corrupt, non-object, array-shaped, incomplete or identity-mismatched registry throws `FleetError` rather than resetting or rewriting the round counts. Reads, changes and writes are serialized under a file lock and written atomically, so a concurrent `omc fleet` process does not lose entries.
+The registry lives at `pr-fleet.json` in the OMC state directory passed as `FleetContext.stateDir` (normally `.omc/state/pr-fleet.json`) as `{ version: 1, prs: Record<string, FleetEntry> }`, keyed by `HOST/OWNER/REPO#pr` (`prKey`, with `github.com` as the default or `GH_HOST`-resolved host). The loader validates the registry and every entry with Zod and requires each registry key to equal `HOST/OWNER/REPO#pr` of its entry; a corrupt, non-object, array-shaped, incomplete or identity-mismatched registry throws `FleetError` rather than resetting or rewriting the round counts. Reads, changes and writes are serialized under a file lock and written atomically, so a concurrent `omc fleet` process does not lose entries.
 
 ### API
 

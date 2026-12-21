@@ -38,22 +38,23 @@ const FAILURE_VERDICTS: ReadonlySet<FleetVerdict> = new Set<FleetVerdict>(['bloc
 
 export class FleetError extends Error {}
 
-/** Canonicalize gh's `--repo [HOST/]OWNER/REPO` spelling; github.com is the implicit default host. */
-export function canonicalRepo(repo: string): string {
+/** Canonicalize gh's `--repo [HOST/]OWNER/REPO` spelling with the resolved host always explicit. */
+export function canonicalRepo(repo: string, env: NodeJS.ProcessEnv = process.env): string {
   const parts = repo.trim().split('/');
+  let host: string;
+  let owner: string;
+  let name: string;
   if (parts.length === 2) {
-    const [owner, name] = parts;
-    if (!owner || !name) throw new FleetError(`repo must be OWNER/REPO or HOST/OWNER/REPO, got "${repo}"`);
-    return `${owner.toLowerCase()}/${name.toLowerCase()}`;
+    host = env.GH_HOST?.trim().toLowerCase() || 'github.com';
+    [owner, name] = parts;
+  } else if (parts.length === 3) {
+    [host, owner, name] = parts;
+    host = host.toLowerCase();
+  } else {
+    throw new FleetError(`repo must be OWNER/REPO or HOST/OWNER/REPO, got "${repo}"`);
   }
-  if (parts.length === 3) {
-    const [host, owner, name] = parts;
-    if (!host || !owner || !name) throw new FleetError(`repo must be OWNER/REPO or HOST/OWNER/REPO, got "${repo}"`);
-    const canonicalHost = host.toLowerCase();
-    const path = `${owner.toLowerCase()}/${name.toLowerCase()}`;
-    return canonicalHost === 'github.com' ? path : `${canonicalHost}/${path}`;
-  }
-  throw new FleetError(`repo must be OWNER/REPO or HOST/OWNER/REPO, got "${repo}"`);
+  if (!host || !owner || !name) throw new FleetError(`repo must be OWNER/REPO or HOST/OWNER/REPO, got "${repo}"`);
+  return `${host}/${owner.toLowerCase()}/${name.toLowerCase()}`;
 }
 
 /** The feature is off unless OMC_FLEET is exactly "1". */

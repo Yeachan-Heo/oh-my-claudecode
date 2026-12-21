@@ -108,7 +108,7 @@ describe('PR fleet record', () => {
 
     record(fake.runner, 2, 'progress');
     expect(fake.calls.filter((c) => c[0] === 'label' && c[1] === 'create')).toHaveLength(2);
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 2, lastRound: 2, takeover: true, needsHumanAt: null });
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({ rounds: 2, lastRound: 2, takeover: true, needsHumanAt: null });
   });
 
   it('enrolls a PR when gh reports that a fleet label already exists', () => {
@@ -119,7 +119,7 @@ describe('PR fleet record', () => {
       : fake.runner(args));
     record(gh, 1, 'progress');
     expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 1, takeover: true });
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({ rounds: 1, takeover: true });
   });
 
   it('keeps a round recorded for the same PR while its escalation makes gh calls', () => {
@@ -136,7 +136,7 @@ describe('PR fleet record', () => {
       return result;
     };
     record(gh, 8, 'progress');
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 9, needsHumanAt: expect.any(String) });
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({ rounds: 9, needsHumanAt: expect.any(String) });
   });
 
   it('refuses to record or rearm while the switch is off, before any gh call', () => {
@@ -157,12 +157,12 @@ describe('PR fleet record', () => {
     const markerComments = (fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER));
     expect(markerComments).toHaveLength(1);
     expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL]));
-    expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
+    expect(readFleetState(stateDir).prs['github.com/o/r#12'].needsHumanAt).not.toBeNull();
 
     record(fake.runner, 9, 'progress');
     expect(fake.calls.filter((c) => c[0] === 'pr' && c[1] === 'edit' && c.includes(FLEET_NEEDS_HUMAN_LABEL))).toHaveLength(1);
     expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
-    expect(readFleetState(stateDir).prs['o/r#12'].rounds).toBe(9);
+    expect(readFleetState(stateDir).prs['github.com/o/r#12'].rounds).toBe(9);
   });
 
   it('escalates after three failed rounds in a row and a success resets the streak', () => {
@@ -172,11 +172,11 @@ describe('PR fleet record', () => {
     record(fake.runner, 3, 'ready');
     record(fake.runner, 4, 'blocked');
     record(fake.runner, 5, 'failed');
-    expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).toBeNull();
+    expect(readFleetState(stateDir).prs['github.com/o/r#12'].needsHumanAt).toBeNull();
 
     record(fake.runner, 6, 'failed');
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 6, consecutiveFailures: 3 });
-    expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({ rounds: 6, consecutiveFailures: 3 });
+    expect(readFleetState(stateDir).prs['github.com/o/r#12'].needsHumanAt).not.toBeNull();
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
   });
 
@@ -186,7 +186,7 @@ describe('PR fleet record', () => {
     record(fake.runner, 1, 'progress', start);
     // Simulate a registry that lost its escalation flag but kept the PR's comment.
     const state = registry();
-    state.prs['o/r#12'] = { ...state.prs['o/r#12'], rounds: 7 };
+    state.prs['github.com/o/r#12'] = { ...state.prs['github.com/o/r#12'], rounds: 7 };
     writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
     fake.comments.set(12, [{ body: NEEDS_HUMAN_MARKER, createdAt: new Date(start + 1000).toISOString() }]);
 
@@ -198,14 +198,14 @@ describe('PR fleet record', () => {
   it('retries a pending escalation without duplicating its arm-tagged comment', () => {
     const fake = fakeGh();
     for (let round = 1; round <= 8; round++) record(fake.runner, round, 'progress');
-    const completed = registry().prs['o/r#12'];
+    const completed = registry().prs['github.com/o/r#12'];
     expect(completed.needsHumanAt).not.toBeNull();
     expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
 
     // Simulate exiting after posting the arm-tagged comment but before persisting needsHumanAt.
     const pending = registry();
-    pending.prs['o/r#12'] = {
-      ...pending.prs['o/r#12'],
+    pending.prs['github.com/o/r#12'] = {
+      ...pending.prs['github.com/o/r#12'],
       needsHumanAt: null,
       escalationPendingAt: new Date().toISOString(),
     };
@@ -215,7 +215,7 @@ describe('PR fleet record', () => {
     record(fake.runner, 9, 'waiting');
     expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
     expect(fake.calls.slice(callCount).some((c) => c[0] === 'pr' && c[1] === 'comment')).toBe(false);
-    expect(registry().prs['o/r#12']).toMatchObject({
+    expect(registry().prs['github.com/o/r#12']).toMatchObject({
       armId: completed.armId,
       needsHumanAt: expect.any(String),
       escalationPendingAt: null,
@@ -247,7 +247,7 @@ describe('PR fleet record', () => {
     const fake = fakeGh();
     mkdirSync(stateDir, { recursive: true });
     const path = join(stateDir, 'pr-fleet.json');
-    const raw = JSON.stringify({ version: 1, prs: { 'o/r#12': { repo: 'o/r', pr: 12 } } });
+    const raw = JSON.stringify({ version: 1, prs: { 'github.com/o/r#12': { repo: 'o/r', pr: 12 } } });
     writeFileSync(path, raw);
 
     expect(() => readFleetState(stateDir)).toThrow(FleetError);
@@ -263,7 +263,7 @@ describe('PR fleet record', () => {
     const raw = JSON.stringify({
       version: 1,
       prs: {
-        'o/r#12': {
+        'github.com/o/r#12': {
           repo: 'o/r', pr: 13, rounds: 1, lastRound: 1, lastVerdict: 'progress', consecutiveFailures: 0,
           takeover: true, armId: 'arm-13', armedAt: new Date().toISOString(),
           needsHumanAt: null, escalationPendingAt: null, rearmPendingAt: null,
@@ -295,15 +295,36 @@ describe('PR fleet record', () => {
     recordFleetRound(ctxWith(fake.runner), { repo: 'GitHub.com/O/R', pr: 12, round: 1, verdict: 'progress' });
     recordFleetRound(ctxWith(fake.runner), { repo: 'o/r', pr: 12, round: 2, verdict: 'progress' });
     const state = readFleetState(stateDir);
-    expect(Object.keys(state.prs)).toEqual(['o/r#12']);
-    expect(state.prs['o/r#12']).toMatchObject({ repo: 'o/r', rounds: 2 });
-    expect(fake.calls.filter((c) => c.includes('--repo')).every((c) => c[c.indexOf('--repo') + 1] === 'o/r')).toBe(true);
+    expect(Object.keys(state.prs)).toEqual(['github.com/o/r#12']);
+    expect(state.prs['github.com/o/r#12']).toMatchObject({ repo: 'github.com/o/r', rounds: 2 });
+    expect(fake.calls.filter((c) => c.includes('--repo')).every((c) => c[c.indexOf('--repo') + 1] === 'github.com/o/r')).toBe(true);
 
     const rearmed = rearmFleetPr(ctxWith(fake.runner), 'github.com/O/R', 12);
-    expect(rearmed).toMatchObject({ repo: 'o/r', rounds: 0, rearmPendingAt: null });
+    expect(rearmed).toMatchObject({ repo: 'github.com/o/r', rounds: 0, rearmPendingAt: null });
     expect(() => recordFleetRound(ctxWith(fake.runner), {
       repo: 'not-a-repo', pr: 12, round: 1, verdict: 'progress',
     })).toThrow(/OWNER\/REPO/);
+  });
+
+  it('resolves unqualified repos against GH_HOST while preserving explicit hosts', () => {
+    const oldHost = process.env.GH_HOST;
+    process.env.GH_HOST = 'git.corp.example';
+    try {
+      const fake = fakeGh();
+      recordFleetRound(ctxWith(fake.runner), { repo: 'github.com/o/r', pr: 12, round: 1, verdict: 'progress' });
+      recordFleetRound(ctxWith(fake.runner), { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
+      expect(Object.keys(readFleetState(stateDir).prs).sort()).toEqual([
+        'git.corp.example/o/r#12',
+        'github.com/o/r#12',
+      ]);
+      const repos = fake.calls
+        .filter((c) => c.includes('--repo'))
+        .map((c) => c[c.indexOf('--repo') + 1]);
+      expect(new Set(repos)).toEqual(new Set(['github.com/o/r', 'git.corp.example/o/r']));
+    } finally {
+      if (oldHost === undefined) delete process.env.GH_HOST;
+      else process.env.GH_HOST = oldHost;
+    }
   });
 
   it('marks escalation pending before its gh calls so a concurrent record cannot comment twice', () => {
@@ -322,10 +343,10 @@ describe('PR fleet record', () => {
     };
 
     record(gh, 8, 'progress');
-    expect(nestedState?.prs['o/r#12']).toMatchObject({ escalationPendingAt: expect.any(String), needsHumanAt: null });
+    expect(nestedState?.prs['github.com/o/r#12']).toMatchObject({ escalationPendingAt: expect.any(String), needsHumanAt: null });
     expect(fake.calls.filter((c) => c[0] === 'pr' && c[1] === 'edit' && c.includes(FLEET_NEEDS_HUMAN_LABEL))).toHaveLength(1);
     expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({
       rounds: 9,
       needsHumanAt: expect.any(String),
       escalationPendingAt: null,
@@ -335,7 +356,7 @@ describe('PR fleet record', () => {
   it('does not reclaim an effects lock while its tracked gh child is alive', () => {
     const fake = fakeGh();
     for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
-    const lockPath = effectsLockPath(stateDir, 'o/r#12');
+    const lockPath = effectsLockPath(stateDir, 'github.com/o/r#12');
     const childPidFile = `${lockPath}.child`;
     mkdirSync(join(stateDir, 'pr-fleet-locks'), { recursive: true });
     writeFileSync(lockPath, JSON.stringify({ pid: 2147483647, timestamp: 0 }));
@@ -343,7 +364,7 @@ describe('PR fleet record', () => {
 
     record(fake.runner, 8, 'progress');
     expect(fake.calls.filter((c) => c[0] === 'pr' && c[1] === 'edit' && c.includes(FLEET_NEEDS_HUMAN_LABEL))).toHaveLength(0);
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({
       needsHumanAt: null,
       escalationPendingAt: expect.any(String),
     });
@@ -351,7 +372,7 @@ describe('PR fleet record', () => {
     writeFileSync(childPidFile, JSON.stringify({ pid: 2147483647, start: 'dead' }));
     record(fake.runner, 9, 'waiting');
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({
       needsHumanAt: expect.any(String),
       escalationPendingAt: null,
     });
@@ -360,7 +381,7 @@ describe('PR fleet record', () => {
   it('reclaims an effects lock when the tracked child PID was reused by another process', () => {
     const fake = fakeGh();
     for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
-    const lockPath = effectsLockPath(stateDir, 'o/r#12');
+    const lockPath = effectsLockPath(stateDir, 'github.com/o/r#12');
     const childPidFile = `${lockPath}.child`;
     mkdirSync(join(stateDir, 'pr-fleet-locks'), { recursive: true });
     writeFileSync(lockPath, JSON.stringify({ pid: 2147483647, timestamp: 0 }));
@@ -369,7 +390,7 @@ describe('PR fleet record', () => {
     record(fake.runner, 8, 'progress');
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
     expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({
       needsHumanAt: expect.any(String),
       escalationPendingAt: null,
     });
@@ -378,13 +399,13 @@ describe('PR fleet record', () => {
   it('does not reap a freshly created incomplete effects lock payload', () => {
     const fake = fakeGh();
     for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
-    const lockPath = effectsLockPath(stateDir, 'o/r#12');
+    const lockPath = effectsLockPath(stateDir, 'github.com/o/r#12');
     mkdirSync(join(stateDir, 'pr-fleet-locks'), { recursive: true });
     writeFileSync(lockPath, '');
 
     record(fake.runner, 8, 'progress');
     expect(fake.calls.filter((c) => c[0] === 'pr' && c[1] === 'edit' && c.includes(FLEET_NEEDS_HUMAN_LABEL))).toHaveLength(0);
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({
       needsHumanAt: null,
       escalationPendingAt: expect.any(String),
     });
@@ -392,7 +413,7 @@ describe('PR fleet record', () => {
     rmSync(lockPath);
     record(fake.runner, 9, 'waiting');
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({
       needsHumanAt: expect.any(String),
       escalationPendingAt: null,
     });
@@ -401,12 +422,12 @@ describe('PR fleet record', () => {
   it('resumes a pending escalation after the previous owner died holding the effects lock', () => {
     const fake = fakeGh();
     for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
-    const lockPath = effectsLockPath(stateDir, 'o/r#12');
+    const lockPath = effectsLockPath(stateDir, 'github.com/o/r#12');
     mkdirSync(join(stateDir, 'pr-fleet-locks'), { recursive: true });
     writeFileSync(lockPath, JSON.stringify({ pid: 2147483647, timestamp: 0 }));
     const state = registry();
-    state.prs['o/r#12'] = {
-      ...state.prs['o/r#12'],
+    state.prs['github.com/o/r#12'] = {
+      ...state.prs['github.com/o/r#12'],
       rounds: 8,
       escalationPendingAt: new Date().toISOString(),
     };
@@ -414,7 +435,7 @@ describe('PR fleet record', () => {
 
     record(fake.runner, 9, 'waiting');
     expect(existsSync(lockPath)).toBe(false);
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({
       rounds: 9,
       needsHumanAt: expect.any(String),
       escalationPendingAt: null,
@@ -432,7 +453,7 @@ describe('PR fleet record', () => {
     record(fake.runner, 1, 'failed');
     record(fake.runner, 2, 'failed');
     expect(() => record(failComment, 3, 'failed')).toThrow(/forbidden/);
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({
       rounds: 3,
       consecutiveFailures: 3,
       needsHumanAt: null,
@@ -442,7 +463,7 @@ describe('PR fleet record', () => {
     expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(0);
 
     record(fake.runner, 4, 'waiting');
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({
       rounds: 4,
       consecutiveFailures: 0,
       needsHumanAt: expect.any(String),
@@ -459,14 +480,14 @@ describe('PR fleet record', () => {
         ? { status: 1, stdout: '', stderr: 'forbidden' }
         : fake.runner(args);
     expect(() => record(failing, 8, 'progress')).toThrow(/forbidden/);
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({
       rounds: 8,
       needsHumanAt: null,
       escalationPendingAt: expect.any(String),
     });
 
     record(fake.runner, 9, 'progress');
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({
       needsHumanAt: expect.any(String),
       escalationPendingAt: null,
     });
@@ -502,7 +523,7 @@ describe('PR fleet rearm', () => {
     const entry = rearmFleetPr(ctxWith(fake.runner), 'o/r', 12);
 
     expect(entry).toMatchObject({ rounds: 0, consecutiveFailures: 0, takeover: true, needsHumanAt: null });
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 0, needsHumanAt: null, takeover: true });
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({ rounds: 0, needsHumanAt: null, takeover: true });
     const removes = fake.calls.filter((c) => c[0] === 'pr' && c[1] === 'edit' && c.includes('--remove-label') && c.includes(FLEET_NEEDS_HUMAN_LABEL));
     expect(removes).toHaveLength(1);
     expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
@@ -555,7 +576,7 @@ describe('PR fleet rearm', () => {
 
     expect(() => rearmFleetPr(ctxWith(failing), 'o/r', 12)).toThrow(/forbidden/);
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({
       rounds: 8,
       needsHumanAt: expect.any(String),
       rearmPendingAt: expect.any(String),
@@ -563,7 +584,7 @@ describe('PR fleet rearm', () => {
 
     recordFleetRound(ctxWith(fake.runner), { repo: 'o/r', pr: 12, round: 9, verdict: 'progress' });
     expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({
       rounds: 1,
       lastRound: 9,
       needsHumanAt: null,
@@ -573,14 +594,14 @@ describe('PR fleet rearm', () => {
   });
 
   it('refuses a PR with no fleet record', () => {
-    expect(() => rearmFleetPr(ctxWith(fakeGh().runner), 'o/r', 99)).toThrow(/no fleet record for o\/r#99/);
+    expect(() => rearmFleetPr(ctxWith(fakeGh().runner), 'o/r', 99)).toThrow(/no fleet record for github\.com\/o\/r#99/);
   });
 
   it('serializes rearm against an in-flight escalation for the same PR', () => {
     const fake = fakeGh();
     for (let round = 1; round <= 7; round++) recordFleetRound(ctxWith(fake.runner), { repo: 'o/r', pr: 12, round, verdict: 'progress' });
     // Another process holds the per-PR effects lock while it escalates this PR.
-    const held = acquireFileLockSync(effectsLockPath(stateDir, 'o/r#12'), { staleLockMs: 0 });
+    const held = acquireFileLockSync(effectsLockPath(stateDir, 'github.com/o/r#12'), { staleLockMs: 0 });
     expect(held).not.toBeNull();
     try {
       recordFleetRound(ctxWith(fake.runner), { repo: 'o/r', pr: 12, round: 8, verdict: 'progress' });
@@ -598,7 +619,7 @@ describe('PR fleet rearm', () => {
     recordFleetRound(ctxWith(fake.runner), { repo: 'o/r', pr: 12, round: 9, verdict: 'waiting' });
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
     expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({
       rounds: 9,
       needsHumanAt: expect.any(String),
       escalationPendingAt: null,
@@ -624,8 +645,8 @@ describe('PR fleet registry under concurrent writers', () => {
   function recordOtherPr(): void {
     const path = join(stateDir, 'pr-fleet.json');
     const state: FleetState = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) as FleetState : { version: 1, prs: {} };
-    state.prs['o/r#9'] = {
-      repo: 'o/r', pr: 9, rounds: 1, lastRound: 1, lastVerdict: 'progress', consecutiveFailures: 0,
+    state.prs['github.com/o/r#9'] = {
+      repo: 'github.com/o/r', pr: 9, rounds: 1, lastRound: 1, lastVerdict: 'progress', consecutiveFailures: 0,
       takeover: true, armId: 'arm-9', armedAt: new Date(NOW).toISOString(), needsHumanAt: null, escalationPendingAt: null, rearmPendingAt: null,
     };
     mkdirSync(stateDir, { recursive: true });
@@ -641,7 +662,7 @@ describe('PR fleet registry under concurrent writers', () => {
     };
     recordFleetRound({ stateDir, gh: runner, settings: SETTINGS, now: NOW, enabled: true }, { repo: 'o/r', pr: 5, round: 1, verdict: 'progress' });
 
-    expect(Object.keys(readFleetState(stateDir).prs).sort()).toEqual(['o/r#5', 'o/r#9']);
+    expect(Object.keys(readFleetState(stateDir).prs).sort()).toEqual(['github.com/o/r#5', 'github.com/o/r#9']);
   });
 
   it('refuses a record while another process holds the registry lock, and writes nothing', () => {

@@ -313,7 +313,7 @@ describe('tracked gh cleanup', () => {
           '-e',
           `setTimeout(() => require('fs').writeFileSync(${JSON.stringify(marker)}, 'ran'), 700)`,
         ], { stdio: 'ignore' });
-        writeFileSync(targetPidFile, JSON.stringify({ pid: 999999999, start: 'dead', token }));
+        writeFileSync(targetPidFile, JSON.stringify({ pid: 999999999, start: 'ticks:1', token }));
         return { status: 7, stdout: '', stderr: 'wrapper failed', output: [], pid: 1, signal: null };
       }
       return actualSpawnSync(...args);
@@ -372,7 +372,7 @@ describe('tracked gh cleanup', () => {
           '-e',
           `setTimeout(() => require('fs').writeFileSync(${JSON.stringify(marker)}, 'ran'), 10000)`,
         ], { stdio: 'ignore' });
-        writeFileSync(targetPidFile, JSON.stringify({ pid: 999999999, start: 'dead', token }));
+        writeFileSync(targetPidFile, JSON.stringify({ pid: 999999999, start: 'ticks:1', token }));
         return { status: 7, stdout: '', stderr: 'wrapper failed', output: [], pid: 1, signal: null };
       }
       return actualSpawnSync(...args);
@@ -471,7 +471,7 @@ describe('tracked gh cleanup', () => {
       if (args[0] === process.execPath && Array.isArray(args[1]) && args[1][0] === '-e' && String(args[1][1]).includes('OMC_FLEET_GH_TOKEN')) {
         const targetPidFile = String(args[1][2]);
         const token = (args[2] as { env?: NodeJS.ProcessEnv } | undefined)?.env?.OMC_FLEET_GH_TOKEN;
-        writeFileSync(targetPidFile, JSON.stringify({ pid: 999999999, start: 'dead', token }));
+        writeFileSync(targetPidFile, JSON.stringify({ pid: 999999999, start: 'ticks:1', token }));
         return { status: 7, stdout: '', stderr: 'wrapper failed', output: [], pid: 1, signal: null };
       }
       return actualSpawnSync(...args);
@@ -484,6 +484,8 @@ describe('tracked gh cleanup', () => {
       expect(sidecar.cleanupPending).toBe(true);
       expect(cleanupCommand).toContain("$ErrorActionPreference = 'Stop'");
       expect(cleanupCommand).toContain('-ErrorAction Stop');
+      expect(cleanupCommand).toContain('CreationDate');
+      expect(cleanupCommand).toContain('-ge 1');
     } finally {
       readdirMock.mockImplementation(actualReaddir);
       spawnSyncMock.mockImplementation(actualSpawnSync);
