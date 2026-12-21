@@ -236,3 +236,20 @@ test("capture CLI bounds a slow gh with its timeout and reports a typed failure"
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("capture CLI releases the timed-out fixture working directory before settling", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "omc-watch-capture-"));
+  try {
+    const { result } = run(dir, {
+      view: { 7: view(7) }, threads: { 7: [threadPage([])] }, rollup: { 7: [rollupPage("ci")] },
+      delayMs: 2_000,
+    }, ["--repo", "example/project", "--pr", "7", "--timeout", "1"]);
+    // On Windows an unawaited taskkill keeps its inherited working directory
+    // locked after timeout; settlement must wait until the process tree exits.
+    assert.notEqual(result.status, 0);
+    rmSync(dir, { recursive: true, force: true });
+    assert.equal(existsSync(dir), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
