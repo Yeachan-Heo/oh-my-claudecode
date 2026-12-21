@@ -140,7 +140,8 @@ export interface StopContext {
   content?: unknown;
 }
 
-function getStopReasonFields(context?: StopContext): string[] {
+// The generic `reason` field is opt-out: substring checks on it match unrelated text (e.g. "4032" contains "403").
+function getStopReasonFields(context?: StopContext, includeGenericReason = true): string[] {
   if (!context) return [];
 
   return [
@@ -148,15 +149,28 @@ function getStopReasonFields(context?: StopContext): string[] {
     context.stopReason,
     context.end_turn_reason,
     context.endTurnReason,
-    context.reason,
+    ...(includeGenericReason ? [context.reason] : []),
   ]
+    .map((value: unknown) => (typeof value === 'number' ? String(value) : value))
     .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
     .map((value) => value.toLowerCase().replace(/[\s-]+/g, '_'));
 }
 
+/**
+ * First non-empty reason field, normalised like getStopReasonFields.
+ * Keeps the snake_case-before-camelCase precedence without letting an empty
+ * field hide a populated one.
+ */
+function firstStopReasonValue(...values: unknown[]): string {
+  const value = values.find(
+    (item): item is string => typeof item === 'string' && item.trim().length > 0
+  );
+  return value ? value.toLowerCase().replace(/[\s-]+/g, '_') : '';
+}
+
 const STOP_CONTEXT_TAIL_BYTES = 32 * 1024;
 const STOP_CONTEXT_VALUE_MAX_CHARS = 8 * 1024;
-const TOOL_RESULT_FILE_POINTER_PATTERN = /(?:^|[\s"'`(\[{<])(?:\.{0,2}\/)?tool-results\/[A-Za-z0-9._-]+\.txt(?:$|[\s"'`)\]}>:,.])/i;
+const TOOL_RESULT_FILE_POINTER_PATTERN = /(?:^|[\s"'`(\[{<])(?:[^\s"'`(\[{<>]*\/)?tool-results\/[A-Za-z0-9._-]+\.txt(?:$|[\s"'`)\]}>:,.])/i;
 const TOOL_RESULT_REDIRECT_MARKER_PATTERNS = [
   /\btool[_ -]?result\b.{0,160}\b(?:too large|oversi[sz]e[dt]?|exceeds?|exceeded|truncated|redirect(?:ed)?|saved|written)\b/i,
   /\b(?:too large|oversi[sz]e[dt]?|exceeds?|exceeded|truncated|redirect(?:ed)?|saved|written)\b.{0,160}\btool[_ -]?result\b/i,
@@ -307,8 +321,8 @@ export function isUserAbort(context?: StopContext): boolean {
   const substringPatterns = ['user_cancel', 'user_interrupt', 'ctrl_c', 'manual_stop'];
 
   // Support both snake_case and camelCase field names
-  const reason = (context.stop_reason ?? context.stopReason ?? '').toLowerCase();
-  const endTurnReason = (context.end_turn_reason ?? context.endTurnReason ?? '').toLowerCase();
+  const reason = firstStopReasonValue(context.stop_reason, context.stopReason, context.reason);
+  const endTurnReason = firstStopReasonValue(context.end_turn_reason, context.endTurnReason);
 
   const matchesAbort = (value: string): boolean =>
     exactPatterns.some(p => value === p) ||
@@ -337,8 +351,6 @@ export function isExplicitCancelCommand(context?: StopContext): boolean {
     }
   }
 
-  const reason = (context.stop_reason ?? context.stopReason ?? '').toLowerCase();
-  const endTurnReason = (context.end_turn_reason ?? context.endTurnReason ?? '').toLowerCase();
   const explicitReasonPatterns = [
     /^cancel$/,
     /^cancelled$/,
@@ -347,7 +359,7 @@ export function isExplicitCancelCommand(context?: StopContext): boolean {
     /^cancel_force$/,
     /^force_cancel$/,
   ];
-  if (explicitReasonPatterns.some((pattern) => pattern.test(reason) || pattern.test(endTurnReason))) {
+  if (getStopReasonFields(context).some((value) => explicitReasonPatterns.some((pattern) => pattern.test(value)))) {
     return true;
   }
 
@@ -394,9 +406,6 @@ export function isContextLimitStop(context?: StopContext): boolean {
 export function isRateLimitStop(context?: StopContext): boolean {
   if (!context) return false;
 
-  const reason = (context.stop_reason ?? context.stopReason ?? '').toLowerCase();
-  const endTurnReason = (context.end_turn_reason ?? context.endTurnReason ?? '').toLowerCase();
-
   const rateLimitPatterns = [
     'rate_limit', 'rate_limited', 'ratelimit',
     'too_many_requests', '429',
@@ -407,7 +416,7 @@ export function isRateLimitStop(context?: StopContext): boolean {
     'overloaded', 'capacity',
   ];
 
-  return rateLimitPatterns.some(p => reason.includes(p) || endTurnReason.includes(p));
+  return getStopReasonFields(context, false).some((value) => rateLimitPatterns.some(p => value.includes(p)));
 }
 
 /**
@@ -471,11 +480,8 @@ export const AUTHENTICATION_ERROR_PATTERNS = [
 export function isAuthenticationError(context?: StopContext): boolean {
   if (!context) return false;
 
-  const reason = (context.stop_reason ?? context.stopReason ?? '').toLowerCase();
-  const endTurnReason = (context.end_turn_reason ?? context.endTurnReason ?? '').toLowerCase();
-
-  return AUTHENTICATION_ERROR_PATTERNS.some((pattern) => (
-    reason.includes(pattern) || endTurnReason.includes(pattern)
+  return getStopReasonFields(context, false).some((value) => (
+    AUTHENTICATION_ERROR_PATTERNS.some((pattern) => value.includes(pattern))
   ));
 }
 
@@ -487,7 +493,7 @@ function getTodoFilePaths(sessionId?: string, directory?: string): string[] {
   const paths: string[] = [];
 
   // Session-specific todos
-  if (sessionId) {
+  if (sessionId && isValidSessionId(sessionId)) {
     paths.push(join(claudeDir, 'sessions', sessionId, 'todos.json'));
     paths.push(join(claudeDir, 'todos', `${sessionId}.json`));
   }
@@ -564,11 +570,8 @@ function isIncomplete(todo: Todo): boolean {
  */
 export function getTaskDirectory(sessionId: string): string {
   // Claude Code's documented task-list identity override takes precedence.
-  const override = process.env.CLAUDE_CODE_TASK_LIST_ID;
-  const identity =
-    typeof override === 'string' && override.trim() && isValidSessionId(override)
-      ? override.trim()
-      : sessionId;
+  const override = process.env.CLAUDE_CODE_TASK_LIST_ID?.trim();
+  const identity = override && isValidSessionId(override) ? override : sessionId;
   // Security: validate identity before constructing path
   if (!isValidSessionId(identity)) {
     return ''; // Return empty string for invalid sessions

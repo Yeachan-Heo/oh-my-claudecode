@@ -70,6 +70,22 @@ describe('isUserAbort', () => {
     expect(isUserAbort({ stop_reason: 'auto_interrupt' })).toBe(false);
   });
 
+  it('should match hyphenated user-cancel stop reasons', () => {
+    expect(isUserAbort({ stop_reason: 'user-cancel' })).toBe(true);
+  });
+
+  it('should read the reason field', () => {
+    expect(isUserAbort({ reason: 'user_cancel' })).toBe(true);
+  });
+
+  it('should fall through an empty stop_reason to stopReason', () => {
+    expect(isUserAbort({ stop_reason: '', stopReason: 'cancel' })).toBe(true);
+  });
+
+  it('should not throw on a numeric stop reason', () => {
+    expect(isUserAbort({ stop_reason: 401 as unknown as string })).toBe(false);
+  });
+
   it('should return false for empty stop reason', () => {
     expect(isUserAbort({ stop_reason: '' })).toBe(false);
   });

@@ -24,6 +24,11 @@ describe('isAuthenticationError (fix #1308 - OAuth expiry loop)', () => {
     expect(isAuthenticationError({ endTurnReason: 'token_expired' })).toBe(true);
   });
 
+  it('matches hyphenated and spaced stop reasons', () => {
+    expect(isAuthenticationError({ stop_reason: 'authentication-error' })).toBe(true);
+    expect(isAuthenticationError({ stop_reason: 'Invalid Token' })).toBe(true);
+  });
+
   it('is case insensitive', () => {
     expect(isAuthenticationError({ stop_reason: 'UNAUTHORIZED' })).toBe(true);
     expect(isAuthenticationError({ stopReason: 'AUTHENTICATION_ERROR' })).toBe(true);
@@ -38,5 +43,13 @@ describe('isAuthenticationError (fix #1308 - OAuth expiry loop)', () => {
   it('handles null values safely', () => {
     const context: StopContext = { stop_reason: null as unknown as string };
     expect(isAuthenticationError(context)).toBe(false);
+  });
+
+  it('does not throw on a numeric HTTP status and matches it', () => {
+    expect(isAuthenticationError({ stop_reason: 401 as unknown as string })).toBe(true);
+  });
+
+  it('does not read the generic reason field', () => {
+    expect(isAuthenticationError({ reason: 'finished 4032 lines' })).toBe(false);
   });
 });

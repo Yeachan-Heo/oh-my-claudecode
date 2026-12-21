@@ -2,6 +2,24 @@ import { describe, it, expect } from 'vitest';
 import { isRateLimitStop, isScheduledWakeupStop, type StopContext } from '../index.js';
 
 describe('isRateLimitStop (fix #777 - ralph infinite retry loop)', () => {
+  it('should match hyphenated and spaced stop reasons', () => {
+    expect(isRateLimitStop({ stop_reason: 'rate-limit' })).toBe(true);
+    expect(isRateLimitStop({ stop_reason: 'Rate Limited' })).toBe(true);
+  });
+
+  it('should fall through an empty stop_reason to stopReason', () => {
+    expect(isRateLimitStop({ stop_reason: '', stopReason: 'rate_limit' })).toBe(true);
+  });
+
+  it('should not read the generic reason field', () => {
+    expect(isRateLimitStop({ reason: 'rate_limit' })).toBe(false);
+    expect(isRateLimitStop({ reason: 'Task complete: capacity planning done' })).toBe(false);
+  });
+
+  it('should not throw on a numeric HTTP status and should match it', () => {
+    expect(isRateLimitStop({ stop_reason: 429 as unknown as string })).toBe(true);
+  });
+
   it('should return false for undefined context', () => {
     expect(isRateLimitStop()).toBe(false);
   });
