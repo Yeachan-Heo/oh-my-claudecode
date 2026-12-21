@@ -1319,6 +1319,25 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('restores command position after an arithmetic for header', () => {
+    for (const input of [
+      `command $(for ((i=0;i<1;i++)) do case x in x) :;; esac; done; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $(for ((i=0;i<1;i++)) do case x in x) :;; esac; done; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('skips a process substitution operand in a conditional', () => {
+    for (const input of [
+      `curl $([[ a == <(printf a)]] || case == case && in == in ]]; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $([[ a == <(printf a)]] || case == case && in == in ]]; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('resets ANSI-C name truncation for each segment', () => {
+    const slash = String.fromCharCode(92);
+    expect(asText(`command $(coproc $'${slash}0-'$'NAME' case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`)).not.toContain(SECRET);
+  });
+
   it('keeps a quoted reserved word as a coprocess name', () => {
     for (const input of [
       `command $(coproc "case" case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,

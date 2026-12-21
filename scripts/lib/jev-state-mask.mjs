@@ -442,7 +442,7 @@ function lexShell(text) {
   };
   // Parser state for each command region (the top and every $( ), ` ` and ( ) region).
   const makeShellState = (pendingHeredocs, arrayData = false) => ({
-    commandStart: true, atWordStart: true, cases: [], timePrefix: false, pendingHeredocs, groupOpen: -1, functionPending: false, redirectionPending: false, redirectionWord: false, redirectionSaved: false, arrayData,
+    commandStart: true, atWordStart: true, cases: [], timePrefix: false, pendingHeredocs, groupOpen: -1, functionPending: false, forPending: false, redirectionPending: false, redirectionWord: false, redirectionSaved: false, arrayData,
   });
   const shellStates = [makeShellState([])];
   const shellState = () => shellStates[shellStates.length - 1];
@@ -809,6 +809,14 @@ function lexShell(text) {
       if (opener >= 0 && text[opener] === '(' && text[opener + 1] === '(') { k = skipRawArithmetic(opener + 2, limit, record); expansionEnds.add(k); continue; }
       if (opener >= 0 && text[opener] === '(') { k = skipRawSub(opener, limit, record); expansionEnds.add(k); continue; }
       if (opener >= 0 && text[opener] === '{') { k = skipRawParameter(opener + 1, limit, record); continue; }
+      if (ch === '<' || ch === '>') {
+        const p = skipContinuations(k + 1, limit);
+        if (p < limit && text[p] === '(') {
+          k = skipRawParen(p + 1, limit, record);
+          expansionEnds.add(k);
+          continue;
+        }
+      }
       if (regexOperand) {
         if (ch === '[') {
           k++;
@@ -1187,7 +1195,7 @@ function lexShell(text) {
       }
       if (ch === "'") { quote = 1; quotedName = true; q++; continue; }
       if (ch === '"') { quote = 2; quotedName = true; q++; continue; }
-      if (ch === '$' && text[q + 1] === "'") { quote = 3; quotedName = true; q += 2; continue; }
+      if (ch === '$' && text[q + 1] === "'") { quote = 3; quotedName = true; truncated = false; q += 2; continue; }
       if (/[\s;&|()<>]/.test(ch)) break;
       name += ch;
       q++;
@@ -1661,6 +1669,9 @@ function lexShell(text) {
       if (second < n && text[second] === '(') {
         consumeWord(state);
         state.atWordStart = false;
+        // `for ((...)) do` needs no separator, so the header leaves command position for `do`
+        state.commandStart = state.forPending;
+        state.forPending = false;
         i = skipRawArithmetic(second + 1);
         continue;
       }
@@ -1784,6 +1795,7 @@ function lexShell(text) {
       }
       if (token === 'case' && wasCommandStart) state.cases.push({ state: 'start', start: false });
       state.commandStart = wasCommandStart && /^(?:then|do|else|elif|if|while|until|time|coproc)$/.test(token);
+      state.forPending = token === 'for' && wasCommandStart;
       if (token === 'time' && wasCommandStart) state.timePrefix = true;
       if (state.cases.length > 0 && state.cases[state.cases.length - 1].state === 'pattern') state.commandStart = false;
       state.atWordStart = false;
@@ -1874,6 +1886,7 @@ function lexShell(text) {
     let atWordStart = true;
     let timePrefix = false;
     let functionPending = false;
+    let forPending = false;
     let redirectionPending = false;
     let redirectionPendingDepth = 0;
     let redirectionWord = false;
@@ -2222,7 +2235,9 @@ function lexShell(text) {
         const p = skipContinuations(j + 1, end);
         if (p < end && text[p] === '(') {
           atWordStart = false;
-          commandStart = false;
+          // `for ((...)) do` needs no separator, so the header leaves command position for `do`
+          commandStart = forPending;
+          forPending = false;
           j = skipArithmetic(p + 1, 2);
           wordJoinAt[j] = 1;
           continue;
@@ -2500,6 +2515,7 @@ function lexShell(text) {
         }
         if (token === 'case' && wasCommandStart) cases.push({ state: 'start', depth, patternStart: false });
         commandStart = wasCommandStart && /^(?:then|do|else|elif|if|while|until|time|coproc)$/.test(token);
+        forPending = token === 'for' && wasCommandStart;
         if (token === 'time' && wasCommandStart) timePrefix = true;
         if (cases.length > 0 && cases[cases.length - 1].state === 'pattern' && cases[cases.length - 1].depth === depth) commandStart = false;
         atWordStart = false;
