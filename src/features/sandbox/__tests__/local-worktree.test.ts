@@ -187,6 +187,8 @@ describe('local_worktree sandbox provider', () => {
   });
 
   it('forks every captured file of a sparse checkout', () => {
+    // A legacy shared setting must move to the worktree config before the extension is enabled.
+    git(repo, ['config', 'core.bare', 'false']);
     git(repo, ['sparse-checkout', 'set', '--no-cone', '/a.txt']);
     const provider = createLocalWorktreeProvider(repo);
     const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
@@ -200,7 +202,26 @@ describe('local_worktree sandbox provider', () => {
     writeFileSync(join(branch.location, 'b.txt'), 'edited in the fork\n');
     git(branch.location, ['add', '-A']);
     expect(git(branch.location, ['diff', '--cached', '--name-only'])).toContain('b.txt');
+    // Enabling per-worktree config must not make the parent worktree unusable.
+    expect(git(repo, ['rev-parse', '--show-toplevel'])).toBe(repo);
     provider.destroy(branch.branch_isolation_id);
+  });
+
+  it('refuses to destroy a branch that contains a live worktree', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+    const child = join(branch.location, 'child');
+    git(repo, ['worktree', 'add', '--detach', child, 'HEAD']);
+
+    try {
+      expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('branch_has_descendants');
+      expect(existsSync(join(child, 'a.txt'))).toBe(true);
+    } finally {
+      git(repo, ['worktree', 'remove', '--force', child]);
+    }
+
+    expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
   });
 
   it('rejects an untracked embedded Git repository', () => {

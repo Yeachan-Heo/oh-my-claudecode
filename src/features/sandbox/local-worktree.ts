@@ -192,6 +192,40 @@ function isSparseCheckout(root: string, timeoutMs?: number): boolean {
   }
 }
 
+/** Worktrees registered strictly below `parent`: removing the parent directory would delete their files too. */
+function descendantWorktrees(root: string, parent: string, timeoutMs?: number): string[] {
+  const listing = git(root, ['worktree', 'list', '--porcelain'], timeoutMs);
+  return listing
+    .split('\n')
+    .filter((line) => line.startsWith('worktree '))
+    .map((line) => line.slice('worktree '.length))
+    .filter((path) => isInside(parent, path));
+}
+
+/**
+ * Enables per-worktree config, moving `core.bare` and `core.worktree` out of the shared config first. Without the
+ * move, enabling the extension applies those settings to every linked worktree and can make them appear bare.
+ */
+function enableWorktreeConfig(root: string, timeoutMs?: number): void {
+  const shared = (key: string): string | undefined => {
+    try {
+      return git(root, ['config', '--local', '--get', key], timeoutMs);
+    } catch {
+      return undefined;
+    }
+  };
+  const settings = [
+    ['core.bare', shared('core.bare')],
+    ['core.worktree', shared('core.worktree')],
+  ] as const;
+  git(root, ['config', 'extensions.worktreeConfig', 'true'], timeoutMs);
+  for (const [key, value] of settings) {
+    if (value === undefined) continue;
+    git(root, ['config', '--worktree', key, value], timeoutMs);
+    git(root, ['config', '--local', '--unset', key], timeoutMs);
+  }
+}
+
 /**
  * Fills a fork with every path the snapshot holds. A sparse checkout would otherwise leave files outside its cone
  * out of the branch, and their skip-worktree bits would hide later edits, so those bits are cleared too.
@@ -199,7 +233,7 @@ function isSparseCheckout(root: string, timeoutMs?: number): boolean {
 function materializeWorktree(root: string, location: string, ref: string, timeoutMs?: number): void {
   // Per-worktree config turns sparsity off for the fork without changing the parent; a sparse fork would silently
   // ignore edits to the files materialized below.
-  git(root, ['config', 'extensions.worktreeConfig', 'true'], timeoutMs);
+  enableWorktreeConfig(root, timeoutMs);
   git(location, ['config', '--worktree', 'core.sparseCheckout', 'false'], timeoutMs);
   git(location, ['restore', '--ignore-skip-worktree-bits', '--source', ref, '--worktree', '--', '.'], timeoutMs);
   const skipWorktree = git(location, ['ls-files', '-v', '-z'], timeoutMs)
@@ -385,6 +419,13 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
         // through a symlink placed in it.
         if (!isInsideResolved(sandboxesRoot, branch.location)) {
           throw new SandboxError('unsafe_branch_location', `branch ${branchIsolationId} is recorded at ${branch.location}, outside ${sandboxesRoot}; not removing it`);
+        }
+        const descendants = descendantWorktrees(root, branch.location, gitTimeoutMs);
+        if (descendants.length > 0) {
+          throw new SandboxError(
+            'branch_has_descendants',
+            `branch ${branchIsolationId} contains live worktrees: ${descendants.join(', ')}; destroy them first`,
+          );
         }
         removeBranchWorktree(root, branch.location, gitTimeoutMs);
         delete registry.branches[branchIsolationId];

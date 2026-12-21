@@ -627,7 +627,8 @@ provider.list(): SandboxListing;
 - A fork of a sparse checkout disables sparsity for its own worktree and materializes every captured file, so the
   branch behaves like a normal checkout without changing the parent.
 - `destroy` refuses a registry location outside `.omc/sandboxes/`, including a symlink that resolves outside it
-  (`unsafe_branch_location`).
+  (`unsafe_branch_location`), and refuses a branch that contains another live worktree (`branch_has_descendants`),
+  because removing the branch directory would delete the child's files.
 - `gitTimeoutMs` bounds every git call (default 60 s); a blocking checkout hook fails the command with `git_failed`
   instead of stalling the MCP server.
 
