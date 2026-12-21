@@ -591,6 +591,15 @@ function checkPipelineAutopilot(
   const tracking = readPipelineTracking(state);
   if (!tracking) return null;
 
+  // A failed stage is neither complete nor active: report it, never as complete.
+  if (tracking.stages[tracking.currentStageIndex]?.status === "failed") {
+    return {
+      shouldBlock: false,
+      message: "[AUTOPILOT FAILED] Pipeline stage failed.",
+      phase: "failed",
+    };
+  }
+
   const currentAdapter = getCurrentStageAdapter(tracking);
   if (!currentAdapter) {
     // No more stages — pipeline is complete
@@ -616,6 +625,15 @@ function checkPipelineAutopilot(
       sessionId,
     );
 
+    // Check "failed" first: a failed stage returns no adapter, and must not read as complete.
+    if (nextPhase === "failed") {
+      return {
+        shouldBlock: false,
+        message: "[AUTOPILOT FAILED] Pipeline stage transition failed.",
+        phase: "failed",
+      };
+    }
+
     if (!nextAdapter || nextPhase === "complete") {
       // Pipeline complete
       transitionPhase(directory, "complete", sessionId);
@@ -624,14 +642,6 @@ function checkPipelineAutopilot(
         message:
           "[AUTOPILOT COMPLETE] All pipeline stages finished successfully!",
         phase: "complete",
-      };
-    }
-
-    if (nextPhase === "failed") {
-      return {
-        shouldBlock: false,
-        message: "[AUTOPILOT FAILED] Pipeline stage transition failed.",
-        phase: "failed",
       };
     }
 
