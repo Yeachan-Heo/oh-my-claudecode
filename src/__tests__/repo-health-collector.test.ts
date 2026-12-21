@@ -63,6 +63,14 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
+  it('initializes a pre-existing empty CSV with one header and one row', () => {
+    const out = join(root, 'empty.csv');
+    writeFileSync(out, '');
+    const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(out, 'utf8')).toBe(`${CSV_HEADER}\n2026-12-16,4,3,0,,2\n`);
+  });
+
   it('adds a record separator when the existing CSV has no trailing newline', () => {
     const out = join(root, 'no-newline.csv');
     writeFileSync(out, `${CSV_HEADER}\n2026-12-15,4,3,0,,1`);

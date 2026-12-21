@@ -736,4 +736,39 @@ describe.skipIf(process.platform === 'win32')('repo-health collector identity', 
       expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
     }
   });
+
+  it('selects a repository from the push URL when the fetch URL is local', () => {
+    const workspace = join(root, 'push-url-workspace');
+    const central = join(root, 'push-url-state');
+    const configDir = join(root, 'push-url-config');
+    const repo = join(workspace, 'repo');
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), JSON.stringify({ id: 'ws-push-url' }));
+    expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+    expect(spawnSync('git', ['-C', repo, 'remote', 'add', 'origin', join(workspace, 'local-repo.git')]).status).toBe(0);
+    expect(spawnSync('git', ['-C', repo, 'remote', 'set-url', '--push', 'origin', 'https://github.com/example/push-target.git']).status).toBe(0);
+    const argsLog = join(root, 'push-url.log');
+    const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        OMC_STATE_DIR: central,
+        OMC_DISABLE_MULTIREPO: '',
+        GH_CONFIG_DIR: configDir,
+        GH_REPO: '',
+        GH_HOST: '',
+        GH_ARGS_LOG: argsLog,
+        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const lines = readFileSync(argsLog, 'utf8').trimEnd().split('\n');
+    expect(lines).toHaveLength(3);
+    expect(lines.every((line) => line.includes('--repo github.com/example/push-target'))).toBe(true);
+    const workspaceId = `ws-push-url-${createHash('sha256').update('ws-push-url').digest('hex').slice(0, 16)}`;
+    const series = join(central, workspaceId, 'repo-health', idFromCanonical('github.com/example/push-target'), 'metrics-timeseries.csv');
+    expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
 });
