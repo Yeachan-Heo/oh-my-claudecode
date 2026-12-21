@@ -23,12 +23,12 @@ import {
   type RuleFilePaths,
 } from '../../../scripts/lib/compress-rules.mjs';
 import { readRegularFile } from '../../../scripts/lib/regular-file.mjs';
+import { compressToolOutput } from '../../../scripts/lib/tool-output-compress.mjs';
 import {
   COMPRESS_MIN_INPUT_BYTES,
   COMPRESS_MIN_SAVED_BYTES,
   COMPRESS_MIN_SAVED_RATIO,
-  compressToolOutput,
-} from '../../../scripts/lib/tool-output-compress.mjs';
+} from '../../../scripts/lib/tool-output-cut.mjs';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** The savings log keeps 30 days of rows, so a window cannot reach further back. */

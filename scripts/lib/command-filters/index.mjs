@@ -7,7 +7,7 @@
 
 import { Buffer } from 'node:buffer';
 
-import { COMPRESS_MIN_SAVED_BYTES, COMPRESS_MIN_SAVED_RATIO } from '../tool-output-compress.mjs';
+import { COMPRESS_MIN_SAVED_BYTES, COMPRESS_MIN_SAVED_RATIO } from '../tool-output-cut.mjs';
 import { CARGO_FILTERS } from './cargo.mjs';
 import { DOCKER_FILTERS } from './docker.mjs';
 import { GIT_FILTERS } from './git.mjs';
