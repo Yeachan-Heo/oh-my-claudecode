@@ -1,7 +1,7 @@
 /**
  * Sub-step a of the memory bundle: export, offline lint and import of the project memory set.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryExportCommand, memoryImportCommand, memoryLintCommand } from '../../../cli/commands/memory-bundle.js';
@@ -113,8 +113,8 @@ describe('omc memory export, lint and import', () => {
     const bundle = join(target, 'B');
     await memoryExportCommand({ project: src, out: bundle });
 
-    const empty = join(target, 'B2');
-    mkdirSync(empty);
+    // A repository of its own: a non-git directory would resolve to the state root that every test file of the run shares.
+    const empty = tempDir('omc-bundle-empty-');
     expect(await memoryImportCommand(bundle, { project: empty, dryRun: true })).toBe(0);
     expect(logged.join('\n')).toContain('would write 6');
     expect(existsSync(getOmcRoot(empty))).toBe(false);
