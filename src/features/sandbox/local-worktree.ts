@@ -131,7 +131,7 @@ function treeByteSize(root: string, tree: string, timeoutMs?: number): number {
  * Submodules whose worktree holds content a shadow commit cannot capture. A snapshot records a submodule as its
  * gitlink only, so modified tracked files or untracked files inside it would be missing from a fork.
  */
-function dirtySubmodules(root: string, timeoutMs?: number): string[] {
+function dirtySubmodules(root: string, excludes: readonly string[], timeoutMs?: number): string[] {
   // porcelain v2 marks a submodule with S<c><m><u>: c is a different checked-out commit (the gitlink records it, so
   // it is reproducible), m is modified tracked content and u is untracked content (neither is).
   const status = git(root, ['status', '--porcelain=v2', '-z', '--ignore-submodules=none'], timeoutMs);
@@ -142,7 +142,11 @@ function dirtySubmodules(root: string, timeoutMs?: number): string[] {
     const fields = record.split(' ');
     const sub = fields[2] ?? '';
     if (sub.length !== 4 || !sub.startsWith('S')) continue;
-    if (sub[2] !== '.' || sub[3] !== '.') dirty.push(fields.slice(8).join(' '));
+    if (sub[2] !== '.' || sub[3] !== '.') {
+      const path = fields.slice(8).join(' ');
+      // The provider's own checkouts are excluded from snapshots, so their state is not a dirty submodule.
+      if (!excludes.some((exclude) => path === exclude || path.startsWith(`${exclude}/`))) dirty.push(path);
+    }
   }
   return dirty;
 }
@@ -151,8 +155,12 @@ function dirtySubmodules(root: string, timeoutMs?: number): string[] {
  * Initialized submodules whose checked-out commit no remote-tracking ref contains. A fork initializes a submodule
  * from its remote, so a commit that exists only in the local clone cannot be fetched there.
  */
-function unpublishedSubmodules(root: string, timeoutMs?: number): string[] {
-  const listing = git(root, ['submodule', 'status', '--recursive'], timeoutMs);
+function unpublishedSubmodules(root: string, excludes: readonly string[], timeoutMs?: number): string[] {
+  // A managed checkout staged as a gitlink has no .gitmodules mapping, which makes an unscoped submodule status
+  // fail; the exclude pathspec keeps those provider-owned paths out of the preflight.
+  const args = ['submodule', 'status', '--recursive'];
+  if (excludes.length > 0) args.push('--', '.', ...excludes.map((path) => `:(exclude)${path}`));
+  const listing = git(root, args, timeoutMs);
   const unpublished: string[] = [];
   for (const line of listing.split('\n')) {
     // " <sha> <path> (<describe>)" for an initialized submodule; a leading '-' means uninitialized.
@@ -303,14 +311,14 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
       // registering the parent holder under one registry lock keeps that release from landing between them, which
       // would leave a listed snapshot whose ref is already gone.
       return update((registry) => {
-        const dirty = dirtySubmodules(root, gitTimeoutMs);
+        const dirty = dirtySubmodules(root, ownPaths, gitTimeoutMs);
         if (dirty.length > 0) {
           throw new SandboxError(
             'dirty_submodule',
             `submodule worktree has changes a snapshot cannot capture: ${dirty.join(', ')}; commit or stash them, then snapshot again`,
           );
         }
-        const unpublished = unpublishedSubmodules(root, gitTimeoutMs);
+        const unpublished = unpublishedSubmodules(root, ownPaths, gitTimeoutMs);
         if (unpublished.length > 0) {
           throw new SandboxError(
             'unpublished_submodule',

@@ -246,6 +246,17 @@ describe('local_worktree sandbox provider', () => {
     expect(listCheckpoints(repo)).toEqual([]);
   });
 
+  it('snapshots after ordinary staging recorded a managed checkout as a gitlink', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+    // With `.omc` unignored, an ordinary `git add -A` records the managed checkout as an unmapped gitlink.
+    git(repo, ['add', '-A']);
+
+    expect(provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }).snapshot_id).toMatch(/^[0-9a-f]{12}$/);
+    expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+  });
+
   it('rejects a fork of an unknown snapshot', () => {
     const provider = createLocalWorktreeProvider(repo);
     expect(codeOf(() => provider.fork('ffffffffffff'))).toBe('snapshot_not_found');
@@ -358,8 +369,12 @@ describe('local_worktree sandbox provider', () => {
   it.skipIf(process.platform === 'win32')('bounds a git call that a blocking checkout hook holds', async () => {
     const provider = createLocalWorktreeProvider(repo);
     const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
-    const pidFile = join(repo, 'hook.pid');
-    writeFileSync(join(repo, '.git', 'hooks', 'post-checkout'), `#!/bin/sh\necho $$ > "${pidFile}"\nsleep 30\n`, { mode: 0o755 });
+    const heartbeat = join(repo, 'hook.heartbeat');
+    writeFileSync(
+      join(repo, '.git', 'hooks', 'post-checkout'),
+      `#!/bin/sh\nwhile :; do echo tick >> "${heartbeat}"; sleep 0.1; done\n`,
+      { mode: 0o755 },
+    );
     const bounded = createLocalWorktreeProvider(repo, { gitTimeoutMs: 1000 });
 
     let message = '';
@@ -370,10 +385,14 @@ describe('local_worktree sandbox provider', () => {
     }
 
     expect(message).toContain('timed out after 1000 ms');
-    // The hook runs in git's process group, so the timeout must take the hook down with it.
-    const hookPid = Number(readFileSync(pidFile, 'utf8').trim());
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(() => process.kill(hookPid, 0)).toThrow();
+    // The hook runs in git's process group, so the timeout must take the hook down with it. A heartbeat that stops
+    // growing proves the hook is not executing, whether it was reaped or left as a zombie.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const first = existsSync(heartbeat) ? readFileSync(heartbeat, 'utf8').length : 0;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const second = existsSync(heartbeat) ? readFileSync(heartbeat, 'utf8').length : 0;
+    expect(first).toBeGreaterThan(0);
+    expect(second).toBe(first);
     const worktrees = git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter((line) => line.startsWith('worktree '));
     expect(worktrees).toHaveLength(1);
     expect(bounded.list().branches).toEqual([]);
