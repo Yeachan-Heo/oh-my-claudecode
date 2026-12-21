@@ -58,6 +58,12 @@ async function readJsonFileState<T>(filePath: string): Promise<JsonFileState<T>>
   }
 }
 
+/** A manifest that parses to a non-object (for example `null`) is corrupt state, not a value. */
+async function readManifestFileState(filePath: string): Promise<JsonFileState<TeamManifestV2>> {
+  const state = await readJsonFileState<TeamManifestV2>(filePath);
+  return state.kind === 'value' && !isRecord(state.value) ? { kind: 'invalid' } : state;
+}
+
 async function writeAtomic(filePath: string, data: string): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
@@ -478,13 +484,13 @@ async function assertPersistedConfigPathBinding(teamName: string, cwd: string, i
       ? validateRevisionedTeamConfig(state.value, teamName)
       : validateLegacyTeamConfig(state.value, teamName);
     if (!valid) throw new Error('invalid_persisted_state');
-    const manifestState = await readJsonFileState<TeamManifestV2>(absPath(cwd, TeamPaths.manifest(teamName)));
+    const manifestState = await readManifestFileState(absPath(cwd, TeamPaths.manifest(teamName)));
     if (manifestState.kind === 'invalid') throw new Error('invalid_persisted_state');
     if (manifestState.kind === 'value') assertMatchingProjectionIdentity(valid, manifestState.value);
     return;
   }
   if (!includeManifestWhenAbsent) return;
-  const manifestState = await readJsonFileState<TeamManifestV2>(absPath(cwd, TeamPaths.manifest(teamName)));
+  const manifestState = await readManifestFileState(absPath(cwd, TeamPaths.manifest(teamName)));
   if (manifestState.kind === 'invalid') throw new Error('invalid_persisted_state');
   if (manifestState.kind === 'value' && !validateLegacyTeamConfig(configFromManifest(normalizeTeamManifest(manifestState.value)), teamName)) {
     throw new Error('invalid_persisted_state');
@@ -494,9 +500,10 @@ async function assertPersistedConfigPathBinding(teamName: string, cwd: string, i
 export async function readTeamConfig(teamName: string, cwd: string): Promise<TeamConfig | null> {
   const [configState, manifestState] = await Promise.all([
     readJsonFileState<TeamConfig>(absPath(cwd, TeamPaths.config(teamName))),
-    readJsonFileState<TeamManifestV2>(absPath(cwd, TeamPaths.manifest(teamName))),
+    readManifestFileState(absPath(cwd, TeamPaths.manifest(teamName))),
   ]);
   if (configState.kind === 'invalid') throw new Error('invalid_persisted_state');
+  if (manifestState.kind === 'invalid') throw new Error('invalid_persisted_state');
   const config = configState.kind === 'value' ? configState.value : null;
   const manifest = manifestState.kind === 'value' ? normalizeTeamManifest(manifestState.value) : null;
   if (manifest) assertValidTmuxServerIdentity(manifest.tmux_server_identity);
@@ -507,10 +514,13 @@ export async function readTeamConfig(teamName: string, cwd: string): Promise<Tea
     return canonicalizeTeamConfigWorkers(revisioned);
   }
   if (config && !validateLegacyTeamConfig(config, teamName)) throw new Error('invalid_persisted_state');
-  if (manifestState.kind === 'invalid') throw new Error('invalid_persisted_state');
   if (!config && !manifest) return null;
   if (!manifest) return config ? canonicalizeTeamConfigWorkers(config) : null;
-  if (!config) return canonicalizeTeamConfigWorkers(configFromManifest(manifest));
+  if (!config) {
+    const fromManifest = configFromManifest(manifest);
+    if (!validateLegacyTeamConfig(fromManifest, teamName)) throw new Error('invalid_persisted_state');
+    return canonicalizeTeamConfigWorkers(fromManifest);
+  }
   return canonicalizeTeamConfigWorkers({
     ...configFromManifest(manifest),
     ...config,
@@ -525,7 +535,7 @@ export async function readTeamConfig(teamName: string, cwd: string): Promise<Tea
 export async function readRevisionedTeamConfig(teamName: string, cwd: string): Promise<{ config: TeamConfig; stateRevision: number } | null> {
   const [state, manifestState] = await Promise.all([
     readJsonFileState<TeamConfig>(absPath(cwd, TeamPaths.config(teamName))),
-    readJsonFileState<TeamManifestV2>(absPath(cwd, TeamPaths.manifest(teamName))),
+    readManifestFileState(absPath(cwd, TeamPaths.manifest(teamName))),
   ]);
   if (state.kind === 'invalid') throw new Error('invalid_persisted_state');
   if (state.kind === 'missing') return null;
@@ -562,7 +572,7 @@ export async function migrateTeamConfigRevision(teamName: string, cwd: string): 
         return { config: canonicalizeTeamConfigWorkers(revisioned), stateRevision: revisioned.state_revision! };
       }
     } else {
-      const manifestState = await readJsonFileState<TeamManifestV2>(absPath(cwd, TeamPaths.manifest(teamName)));
+      const manifestState = await readManifestFileState(absPath(cwd, TeamPaths.manifest(teamName)));
       if (manifestState.kind === 'invalid') throw new Error('invalid_persisted_state');
       if (manifestState.kind === 'missing') return null;
       current = configFromManifest(normalizeTeamManifest(manifestState.value));
@@ -748,6 +758,8 @@ export async function saveTeamConfigAtRevision(
   if (typeof config.state_revision !== 'number' || !Number.isSafeInteger(config.state_revision)) {
     throw new Error('invalid_persisted_state');
   }
+  // A write must advance the revision it was read at; equal or lower revisions would make the CAS a no-op or a rollback.
+  if (config.state_revision <= expectedRevision) throw new Error('stale_state_revision');
   // Shape-validate the proposed config with fences already carrying their intended revision
   // numbers (callers set state_revision on fences). Do NOT align yet — alignment before
   // ownership comparison would launder foreign fences onto a matching revision.
@@ -776,7 +788,7 @@ export async function saveTeamConfigAtRevision(
 }
 
 export async function readTeamManifest(teamName: string, cwd: string): Promise<TeamManifestV2 | null> {
-  const state = await readJsonFileState<TeamManifestV2>(absPath(cwd, TeamPaths.manifest(teamName)));
+  const state = await readManifestFileState(absPath(cwd, TeamPaths.manifest(teamName)));
   if (state.kind === 'invalid') throw new Error('invalid_persisted_state');
   if (state.kind === 'missing') return null;
   const manifest = normalizeTeamManifest(state.value);
