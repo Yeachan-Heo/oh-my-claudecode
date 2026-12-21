@@ -88,6 +88,12 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         commandStart = false;
         continue;
       }
+      if (heredocCloserSpans.has(j)) {
+        j = heredocCloserSpans.get(j);
+        wordStart = false;
+        commandStart = false;
+        continue;
+      }
       const c = command[j];
       if (executable && c === '#' && wordStart) {
         const newline = command.indexOf('\n', j);
@@ -127,8 +133,8 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         commandStart = false;
         continue;
       }
-      if (c === '$' && command[j + 1] === "'") {
-        j += 2;
+      if (c === '$' && command[skipAssignmentContinuations(j + 1)] === "'") {
+        j = skipAssignmentContinuations(j + 1) + 1;
         while (j < limit) {
           if (command[j] === '\\') {
             j += 2;
@@ -223,8 +229,8 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         j++;
         continue;
       }
-      if (d === '$' && command[j + 1] === "'") {
-        j += 2;
+      if (d === '$' && command[skipAssignmentContinuations(j + 1)] === "'") {
+        j = skipAssignmentContinuations(j + 1) + 1;
         while (j < limit) {
           if (command[j] === '\\') {
             j += 2;
@@ -277,8 +283,8 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         k++;
         continue;
       }
-      if (c === '$' && command[k + 1] === "'") {
-        k += 2;
+      if (c === '$' && command[skipAssignmentContinuations(k + 1)] === "'") {
+        k = skipAssignmentContinuations(k + 1) + 1;
         while (k < limit) {
           if (command[k] === '\\') {
             k += 2;
@@ -409,7 +415,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       };
       let pendingHeredocStart = -1;
       for (const heredoc of parsed.heredocs) {
-        const hStart = pendingHeredocStart >= 0 && heredoc.start < pendingHeredocStart
+        const hStart = pendingHeredocStart >= 0 && (heredoc.redirStart ?? heredoc.start) < pendingHeredocStart
           ? pendingHeredocStart
           : heredoc.start;
         const hEnd = logicalHeredocEnd(heredoc, hStart);
@@ -821,8 +827,8 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           if (ch === '"') quote = null;
           continue;
         }
-        if (ch === '$' && command[k + 1] === "'") {
-          k += 2;
+        if (ch === '$' && command[skipAssignmentContinuations(k + 1)] === "'") {
+          k = skipAssignmentContinuations(k + 1) + 1;
           while (k < end) {
             if (command[k] === '\\') {
               k += 2;

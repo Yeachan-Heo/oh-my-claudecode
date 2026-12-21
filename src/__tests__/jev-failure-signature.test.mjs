@@ -427,6 +427,15 @@ describe('errorSeriesKey', () => {
     const operatorTokenSubscriptPrefix = 'echo banner; declare -A a; a[x;;& y]=v a[foo  bar]=w; declare -p a; false';
     expect(exit(operatorTokenSubscriptPrefix)).not.toBe(exit(operatorTokenSubscriptPrefix.replace('foo  bar', 'foo bar')));
     expect(exit(operatorTokenSubscriptPrefix)).toBe(exit(operatorTokenSubscriptPrefix.replace('; declare -p', ';   declare -p')));
+    const directAnsiContinuationSubscript = "echo banner; declare -A a; a[$\\\n'can\\'t]'  key]=x; declare -p a; false";
+    expect(exit(directAnsiContinuationSubscript)).not.toBe(exit(directAnsiContinuationSubscript.replace('  key]=', ' key]=')));
+    expect(exit(directAnsiContinuationSubscript)).toBe(exit(directAnsiContinuationSubscript.replace('; declare -p', ';   declare -p')));
+    const compoundAnsiContinuationSubscript = "echo banner; declare -A a=([$\\\n'can\\'t]'  key]=x); declare -p a; false";
+    expect(exit(compoundAnsiContinuationSubscript)).not.toBe(exit(compoundAnsiContinuationSubscript.replace('  key]=', ' key]=')));
+    expect(exit(compoundAnsiContinuationSubscript)).toBe(exit(compoundAnsiContinuationSubscript.replace('; declare -p', ';   declare -p')));
+    const lookupAnsiContinuationSubscript = "echo banner; declare -A a; echo ${a[$\\\n'can\\'t]'  key]}; false";
+    expect(exit(lookupAnsiContinuationSubscript)).not.toBe(exit(lookupAnsiContinuationSubscript.replace('  key]', ' key]')));
+    expect(exit(lookupAnsiContinuationSubscript)).toBe(exit(lookupAnsiContinuationSubscript.replace('; false', ';   false')));
     const singleQuotedBackslashSubscript = "echo banner; declare -A a=(['foo\\'  bar]=x); declare -p a; false";
     expect(exit(singleQuotedBackslashSubscript)).not.toBe(exit(singleQuotedBackslashSubscript.replace("foo\\'  bar", "foo\\' bar")));
     expect(exit(singleQuotedBackslashSubscript)).toBe(exit(singleQuotedBackslashSubscript.replace('; declare -p', ';   declare -p')));
@@ -1067,6 +1076,9 @@ describe('errorSeriesKey', () => {
     const heredocInSubscriptChild = "echo banner; declare -A a; a[\"$(cat <<'E'\n)\nE\n)\"  key]=x; declare -p a; false";
     expect(exit(heredocInSubscriptChild)).not.toBe(exit(heredocInSubscriptChild.replace('"  key]=', '" key]=')));
     expect(exit(heredocInSubscriptChild)).toBe(exit(heredocInSubscriptChild.replace('; declare -p', ';   declare -p')));
+    const heredocCloserInSubscript = "echo banner; declare -A a=([\"$(cat <<'E)\"]'\nbody\nE)\"]\n)\"  key]=x); declare -p a; false";
+    expect(exit(heredocCloserInSubscript)).not.toBe(exit(heredocCloserInSubscript.replace('"  key]=', '" key]=')));
+    expect(exit(heredocCloserInSubscript)).toBe(exit(heredocCloserInSubscript.replace('; declare -p', ';   declare -p')));
     const paddedSubscriptChild = 'echo banner; declare -A a=(["$( case x in x) printf "%s" "]" ;; esac)"  key]=x); declare -p a; false';
     expect(exit(paddedSubscriptChild)).not.toBe(exit(paddedSubscriptChild.replace('"  key]=', '" key]=')));
     expect(exit(paddedSubscriptChild)).toBe(exit(paddedSubscriptChild.replace('; declare -p', ';   declare -p')));
@@ -1311,6 +1323,8 @@ describe('errorSeriesKey', () => {
     expect(exit(quotedGlobProcessSub)).not.toBe(exit('echo banner; [[ x == @("<(printf  x)") ]]; false'));
     const multiHeredoc = 'echo banner; cat <<A <<B\nx\\\nA\nfoo  bar\nA\nbaz  bar\nB\nfalse';
     expect(exit(multiHeredoc)).not.toBe(exit(multiHeredoc.replace('baz  bar', 'baz bar')));
+    const backwardPendingHeredoc = 'echo banner; cat <<A <<B\nx\nA\\\n\nbaz  bar\nB\nfalse';
+    expect(exit(backwardPendingHeredoc)).not.toBe(exit(backwardPendingHeredoc.replace('baz  bar', 'baz bar')));
     const quotedDelimiter = 'echo banner; cat <<\'E"\'\nbody\nE"\nprintf "%s\\n" "foo  bar"\nfalse';
     expect(exit(quotedDelimiter)).not.toBe(exit(quotedDelimiter.replace('foo  bar', 'foo bar')));
     const emptyQuotedHeredoc = 'echo banner; cat <<\'E"\'\nE"\nprintf \'%s\\n\' "foo  bar"\nfalse';
