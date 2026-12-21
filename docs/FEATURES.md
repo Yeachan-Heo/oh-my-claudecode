@@ -10,6 +10,7 @@
 5. [Task List](#task-list)
 6. [Team Task Escalation Marker](#team-task-escalation-marker)
 7. [Provider Session Slots and the Pool Hold](#provider-session-slots-and-the-pool-hold)
+8. [Effect Journal](#effect-journal)
 
 ---
 
@@ -549,3 +550,64 @@ starts), `provider-task.cjs` (read-only start check); operator documentation in
 - Markers of dead holders, of holders past the age limit that name no identity, and of holders whose start names another life of their pid are cleaned up by the next taker: every marker is validated on its own freshly read content at cleanup time, so the pool unlocks itself after a holder that died without its release, and the live set a taker reads back is scanned after that cleanup, so a marker published while the taker read the directory refuses it instead of being missed.
 - A marker or a slot file may name the start identity of its process (field 22 of `/proc/<pid>/stat` on Linux, the start time `ps` reports on macOS, the .NET start time ticks on Windows; null where no identity is readable): it stands until an identity read at the named pid names another start, so a recycled pid neither keeps a dead pause in force nor inherits the exemption of its previous life, and a slot of a recycled pid frees the capacity again. An identity the reader cannot read back (a probe that fails or times out, a procfs that hides the pid) proves nothing: the record is then judged by the pid alone, so a failed probe never deletes the marker of a live holder or frees the slot of a live session. A scan reads the identities of all records it judges with one probe of the platform (`startIdentities`), so the critical section under the slot lock stays within a few probe timeouts however many slots stand. Records without the field, from an older writer or a host where no identity is readable, are judged by the pid alone, and only they by the slot age limit: a record that names the start of its owner stands as long as the owner lives in that life, however old it is, so a pause held for weeks (the weekly pause the guard extends at successive resets) does not age out under a holder that keeps running.
 - The holder command (`provider-slot-hold`) is in the default blocked commands of the worker Bash guard (`guard.blockedCommands`), so a worker cannot run the holder and keep the pool blocked with a live stdin.
+
+## Effect Journal
+
+One record per protected effect key under `<stateDir>/effects/<scope>/<sha256(key)>.json`, written under a cross-process
+file lock before the provider is called. A record stores the scope, the key, its binding hash, the state and the
+provider's receipt only; argument payloads are never written, and a terminal record is never changed again.
+
+### API
+
+```ts
+import { beginEffect, transitionEffect, readEffectRecord, findEffectRecordsByKey, effectRecordPath } from './features/effect-journal/index.js';
+
+beginEffect({ stateDir, scope, key, bindingSha256 }): BeginResult;
+transitionEffect({ stateDir, scope, key, bindingSha256?, to, receipt? }): TransitionResult;
+readEffectRecord(stateDir, scope, key): EffectRecord | undefined;
+findEffectRecordsByKey(stateDir, key): EffectRecord[];
+effectRecordPath(stateDir, scope, key): string;
+```
+
+- `BeginResult.status` is `created`, `existing` or `binding_conflict`; `TransitionResult.status` is `updated`,
+  `unchanged` or `binding_conflict`.
+- `beginEffect` writes the `intent` record or returns the record that already holds the key. The same key with another
+  binding is reported as `binding_conflict` and nothing is written.
+- The owner command (which has no binding) omits `bindingSha256` on `transitionEffect`. A record with another binding is
+  left alone and reported as `binding_conflict`.
+
+### States and transitions
+
+`intent → dispatched → accepted | rejected | no_change | outcome_unknown`, and `outcome_unknown → accepted | rejected |
+no_change`. `intent` is written only by `beginEffect`. A terminal transition needs a receipt whose `decision` is that
+state, and a non-terminal state takes no receipt; `accepted`, `rejected` and `no_change` never change again, so a replay
+returns the stored decision and receipt.
+
+A scope is canonical lower case, matches `[a-z0-9][a-z0-9_-]*` (no dots, which Windows would strip) and is not a Win32
+device name (`con`, `nul`, `com1` and so on), so two scopes cannot share a directory on a case-insensitive filesystem.
+A key is a string without unpaired UTF-16 surrogates: a lone surrogate would encode as U+FFFD and alias another key's
+record, so it is refused.
+
+### Usage example
+
+```ts
+const begun = beginEffect({ stateDir, scope: 'release', key: 'tag-v1', bindingSha256 });
+if (begun.status === 'binding_conflict') throw new Error('the key is bound to another effect');
+
+// A retry may find the record left at any earlier step of this same effect.
+const state = begun.record.state;
+if (state === 'intent') {
+  transitionEffect({ stateDir, scope: 'release', key: 'tag-v1', bindingSha256, to: 'dispatched' });
+}
+if (state === 'intent' || state === 'dispatched' || state === 'outcome_unknown') {
+  transitionEffect({
+    stateDir,
+    scope: 'release',
+    key: 'tag-v1',
+    bindingSha256,
+    to: 'accepted',
+    receipt: { decision: 'accepted', receipt_id, projection, source: 'provider' },
+  });
+}
+// accepted, rejected and no_change are terminal: read the stored receipt instead of moving the record again.
+```

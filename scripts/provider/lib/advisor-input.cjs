@@ -55,14 +55,19 @@ const caseless = (re) => (re.flags.includes('i') ? re : new RegExp(re.source, `$
 // resolves symlinks but keeps the short spelling, so sensitive-name checks would miss the long name.
 const realpathFor = (platform) => (platform === 'win32' && typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync);
 // Components refused under the worktree (like the file guard); key files: .env and variants (.env, .env.name),
-// certificates and PEM keys (*.pem), OpenSSH keys (id_rsa and id_rsa.name).
+// certificates and PEM keys (*.pem), OpenSSH keys (id_rsa and id_rsa.name). Both compare without case on every platform.
 const FORBIDDEN_COMPONENTS = new Set(['.git', '.claude', '.omc']);
 const KEY_NAME_PATTERN = /^\.env(\.|$)|\.pem$|^id_rsa(\.|$)/;
+// Windows drops trailing dots and spaces from a name (`.git.` and `.env ` are `.git` and `.env`), so they are dropped before
+// the comparison; the 8.3 short names (GIT~1) are expanded by the native realpath of win32, not here.
+const trimTrailing = (name) => name.replace(/[. ]+$/, '');
 // A reserve for the trimming marker, so a result with the marker added does not exceed the cap.
 const MARKER_RESERVE = 64;
 
 // Verification of the path of a named file: the credential pattern on the raw path, then realpath (symlinks resolved),
-// which must lie under realpath(the base directory); the components .git/.claude/.omc under the base are refused.
+// which must lie under realpath(the base directory); the credential pattern again on the resolved path (a symlink target
+// or an 8.3 alias can spell a protected name the raw form hid); the components .git/.claude/.omc under the base and the
+// key names are refused without case (and without trailing dots or spaces on win32).
 // Fail-closed: a path that cannot be resolved, is inaccessible or is outside the base is a refusal. Returns { real } or
 // { refusal: reason }.
 function verifyPath(raw, base, { realpathFn, env = process.env, platform = process.platform } = {}) {
@@ -81,12 +86,15 @@ function verifyPath(raw, base, { realpathFn, env = process.env, platform = proce
   // The resolved path can spell a credential name that the raw form hid (a Windows 8.3 alias, a symlink target).
   if (credentials.some((re) => caseless(re).test(real))) return { refusal: 'credential pattern (login of the host, copies of the session settings, provider key and profile files)' };
   const rel = pathApi.relative(baseReal, real);
-  // A case-insensitive Windows file system opens `.ENV.LOCAL` and `sub/.OMC/state` via the same paths, and realpath keeps the
-  // requested casing, so fold the components and basename before the sensitive-name checks. NTFS also opens `.env::$DATA`
-  // and `.env:name` as the file `.env` and realpath keeps the stream suffix, so cut each component at its first colon.
-  const foldCase = platform === 'win32' ? (x) => x.toLowerCase().replace(/:.*/s, '') : (x) => x;
-  if (rel.split(platform === 'win32' ? /[\\/]/ : '/').some((x) => FORBIDDEN_COMPONENTS.has(foldCase(x)))) return { refusal: 'component .git, .claude or .omc (shared repository state and session configuration)' };
-  if (KEY_NAME_PATTERN.test(foldCase(pathApi.basename(rel)))) return { refusal: 'key file (.env*, *.pem, id_rsa*)' };
+  // The names compare without case on every platform: Windows and macOS file systems open `.GIT` as `.git`, and realpath
+  // keeps the requested casing. Windows also drops trailing dots and spaces (`.git.` is `.git`, `.env ` is `.env`) and
+  // opens `.env::$DATA` and `.env:name` as `.env` while realpath keeps the stream suffix, so a Windows name cuts both.
+  const foldName = (name) => {
+    const lower = name.toLowerCase();
+    return platform === 'win32' ? trimTrailing(lower).replace(/:.*/s, '') : lower;
+  };
+  if (rel.split(platform === 'win32' ? /[\\/]/ : '/').some((x) => FORBIDDEN_COMPONENTS.has(foldName(x)))) return { refusal: 'component .git, .claude or .omc (shared repository state and session configuration)' };
+  if (KEY_NAME_PATTERN.test(foldName(pathApi.basename(rel)))) return { refusal: 'key file (.env*, *.pem, id_rsa*)' };
   return { real };
 }
 
