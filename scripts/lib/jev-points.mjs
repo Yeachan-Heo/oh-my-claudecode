@@ -78,7 +78,6 @@ export const POINT_PRIORITY = {
   'simplifier-trigger': 'low',
   'context-pruning': 'low',
   compaction: 'medium',
-  'content-rule-judge': 'medium',
 };
 
 /** Share of the minute's limit a priority may use under OMC_JEV_MAX_RPM. */
