@@ -107,14 +107,11 @@ describe('every Node entry point hardens the Windows executable search', () => {
     'scripts/provider/provider-hook-need.cjs': 'hook; no child_process import',
     'scripts/provider/provider-hook-rescue.cjs': 'hook; no child_process import',
     'scripts/provider/provider-key-helper.cjs': 'spawns child processes; hardening is a separate change',
-    'scripts/provider/provider-launch.cjs': 'spawns child processes; hardening is a separate change',
     'scripts/provider/provider-proxy.mjs': 'spawns child processes; hardening is a separate change',
     'scripts/provider/provider-quota-guard.cjs': 'spawns child processes; hardening is a separate change',
     'scripts/provider/provider-quota.cjs': 'no child_process import',
-    'scripts/provider/provider-slot-hold.cjs': 'no child_process import',
     'scripts/provider/provider-task-log.cjs': 'spawns child processes; hardening is a separate change',
     'scripts/provider/provider-team.cjs': 'spawns child processes; hardening is a separate change',
-    'scripts/provider/provider-worker.cjs': 'spawns child processes; hardening is a separate change',
   };
 
   function entryPoints(): string[] {
