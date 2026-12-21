@@ -5,7 +5,7 @@
 
 import { execFileSync } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
-import { existsSync, readdirSync, realpathSync, rmSync, type Dirent } from 'fs';
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, readdirSync, realpathSync, rmSync, type Dirent } from 'fs';
 import { homedir, userInfo } from 'os';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
@@ -58,17 +58,35 @@ export function registryPathFor(root: string): string {
 /** Registry locks live outside every checkout and independent of per-process temporary-directory settings. */
 export function sandboxLockPathFor(registryPath: string): string {
   const key = createHash('sha256').update(canonicalPath(registryPath)).digest('hex');
-  let home: string;
-  try {
-    home = userInfo().homedir;
-  } catch {
-    home = homedir();
-  }
   const scope =
     typeof process.getuid === 'function'
       ? `uid-${process.getuid()}`
       : createHash('sha256').update(process.env.USER ?? process.env.USERNAME ?? 'user').digest('hex').slice(0, 16);
-  return join(home, '.omc', 'sandbox-locks', scope, `${key}.lock`);
+  const candidates: string[] = [];
+  try {
+    candidates.push(join(userInfo().homedir, '.omc', 'sandbox-locks', scope));
+  } catch {
+    // Fall through to the environment home.
+  }
+  try {
+    const home = homedir();
+    if (home) candidates.push(join(home, '.omc', 'sandbox-locks', scope));
+  } catch {
+    // Fall through to the shared temporary root.
+  }
+  const usable = (dir: string): boolean => {
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      accessSync(dir, fsConstants.W_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const homeRoot = candidates.find(usable);
+  if (homeRoot) return join(homeRoot, `${key}.lock`);
+  const tmpBase = process.platform === 'win32' ? process.env.TEMP ?? process.env.TMP ?? homedir() : '/tmp';
+  return join(tmpBase, `omc-sandbox-locks-${scope}`, `${key}.lock`);
 }
 
 /** Whether `path` is strictly below `parent`. */
@@ -104,6 +122,7 @@ function git(cwd: string, args: readonly string[]): string {
 function gitInDir(gitDir: string, args: readonly string[]): string {
   try {
     return execFileSync('git', ['--git-dir', gitDir, ...args], {
+      cwd: gitDir,
       encoding: 'utf8',
       maxBuffer: GIT_MAX_BUFFER_BYTES,
       windowsHide: true,
@@ -112,6 +131,13 @@ function gitInDir(gitDir: string, args: readonly string[]): string {
     const detail = String((error as { stderr?: unknown }).stderr ?? '').trim() || (error as Error).message;
     throw new SandboxError('git_failed', `git ${args[0]} failed: ${detail}`);
   }
+}
+
+/** Runs git from the checkout when it exists, or from its surviving git directory for cleanup. */
+function gitAt(root: string, gitDir: string | undefined, args: readonly string[]): string {
+  if (existsSync(root)) return git(root, args);
+  if (gitDir && existsSync(gitDir)) return gitInDir(gitDir, args);
+  return git(root, args);
 }
 
 function repoToplevel(cwd: string): string {
@@ -151,32 +177,32 @@ function restoreShadowRef(root: string, nativeRef: string, gitDir?: string): voi
   }
 }
 
-function registeredWorktrees(root: string): string[] {
-  return git(root, ['worktree', 'list', '--porcelain', '-z'])
+function registeredWorktrees(root: string, gitDir?: string): string[] {
+  return gitAt(root, gitDir, ['worktree', 'list', '--porcelain', '-z'])
     .split('\0')
     .filter((field) => field.startsWith('worktree '))
     .map((field) => field.slice('worktree '.length));
 }
 
-function isRegisteredWorktree(root: string, location: string): boolean {
+function isRegisteredWorktree(root: string, location: string, gitDir?: string): boolean {
   const target = canonicalPath(location);
-  return registeredWorktrees(root).some((candidate) => candidate === location || canonicalPath(candidate) === target);
+  return registeredWorktrees(root, gitDir).some((candidate) => candidate === location || canonicalPath(candidate) === target);
 }
 
 /** Removes only a branch's worktree registration and its directory, never pruning other worktrees. */
-function removeBranchWorktree(root: string, location: string): void {
+function removeBranchWorktree(root: string, location: string, gitDir?: string): void {
   // git worktree remove also unregisters a missing directory; only call it when this location is registered,
   // so failures such as a locked worktree propagate instead of being mistaken for an absent registration.
-  if (isRegisteredWorktree(root, location)) {
-    git(root, ['worktree', 'remove', '--force', location]);
+  if (isRegisteredWorktree(root, location, gitDir)) {
+    gitAt(root, gitDir, ['worktree', 'remove', '--force', location]);
   }
   rmSync(location, { recursive: true, force: true });
 }
 
 /** Refuses to remove a checkout that contains another registered worktree, such as a nested sandbox. */
-function assertNoNestedWorktrees(root: string, location: string): void {
+function assertNoNestedWorktrees(root: string, location: string, gitDir?: string): void {
   const outer = canonicalPath(location);
-  for (const candidate of registeredWorktrees(root)) {
+  for (const candidate of registeredWorktrees(root, gitDir)) {
     const inner = canonicalPath(candidate);
     if (inner !== outer && isInside(outer, inner)) {
       throw new SandboxError(
@@ -458,19 +484,19 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         ) {
           throw new SandboxError('unsafe_branch_location', `branch ${branchIsolationId} is recorded at ${branch.location}, outside ${sandboxesRoot}; not removing it`);
         }
-        assertNoNestedWorktrees(root, branch.location);
+        assertNoNestedWorktrees(root, branch.location, gitCommonDir);
         const nestedLocks = lockNestedSandboxes(branch.location);
         try {
-          removeBranchWorktree(root, branch.location);
+          removeBranchWorktree(root, branch.location, gitCommonDir);
           delete registry.branches[branchIsolationId];
           const gone = dropHolder(registry, branch.snapshot_ref, branchHolder(branchIsolationId));
-          if (gone) removeShadowRef(root, gone.native_ref, gone.git_common_dir);
+          if (gone) removeShadowRef(root, gone.native_ref, gone.git_common_dir ?? gitCommonDir);
           try {
             save(registry);
           } catch (error) {
             if (gone) {
               try {
-                restoreShadowRef(root, gone.native_ref, gone.git_common_dir);
+                restoreShadowRef(root, gone.native_ref, gone.git_common_dir ?? gitCommonDir);
               } catch {
                 // The save error is the one to report.
               }
@@ -489,13 +515,13 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         const found = findSnapshot(registry, snapshotId);
         if (!found?.record.holders.includes(PARENT_HOLDER)) return false;
         const gone = dropHolder(registry, found.ref, PARENT_HOLDER);
-        if (gone) removeShadowRef(root, gone.native_ref, gone.git_common_dir);
+        if (gone) removeShadowRef(root, gone.native_ref, gone.git_common_dir ?? gitCommonDir);
         try {
           save(registry);
         } catch (error) {
           if (gone) {
             try {
-              restoreShadowRef(root, gone.native_ref, gone.git_common_dir);
+              restoreShadowRef(root, gone.native_ref, gone.git_common_dir ?? gitCommonDir);
             } catch {
               // The save error is the one to report.
             }

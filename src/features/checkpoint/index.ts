@@ -210,10 +210,10 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
     // Drop the excluded paths from the temporary index only. An exclude pathspec would refuse a path the ignore rules
     // match, so removal from the index is the form that works whatever the ignore rules say.
     if (options.exclude && options.exclude.length > 0) {
-      // Literal pathspecs keep configured names from being read as Git pathspec magic, and -f overrides the
-      // up-to-date check so a concurrent change in an excluded checkout (such as a fork worktree) cannot fail it.
-      const literalExclusions = options.exclude.map((path) => `:(literal)${path}`);
-      git(["rm", "--sparse", "-r", "--cached", "--quiet", "--ignore-unmatch", "-f", "--", ...literalExclusions], { cwd: toplevel, env: tmpIndexEnv });
+      // Literal pathspecs keep configured names from being read as Git pathspec magic independently of an inherited
+      // GIT_LITERAL_PATHSPECS setting, and -f overrides the up-to-date check so a concurrent change in an excluded
+      // checkout (such as a fork worktree) cannot fail it.
+      git(["--literal-pathspecs", "rm", "--sparse", "-r", "--cached", "--quiet", "--ignore-unmatch", "-f", "--", ...options.exclude], { cwd: toplevel, env: tmpIndexEnv });
     }
     const tree = git(["write-tree"], { cwd: toplevel, env: tmpIndexEnv });
 

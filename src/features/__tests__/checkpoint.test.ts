@@ -416,6 +416,25 @@ describe("snapshots seeded from the real index", () => {
     expect(tree).not.toContain(`${literal}/keep.txt`);
   });
 
+  it("excludes tracked paths when GIT_LITERAL_PATHSPECS is inherited", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, "leave-out"));
+    writeFileSync(join(dir, "leave-out", "private.txt"), "private\n");
+    git(dir, ["add", "leave-out"]);
+    commit(dir, "add excluded tracked path");
+    const previous = process.env.GIT_LITERAL_PATHSPECS;
+    process.env.GIT_LITERAL_PATHSPECS = "1";
+    try {
+      const id = createCheckpoint(dir, "literal env exclude", { exclude: ["leave-out"] });
+      const tree = git(dir, ["ls-tree", "-r", "--name-only", id]);
+      expect(tree).toContain("base.txt");
+      expect(tree).not.toContain("leave-out/private.txt");
+    } finally {
+      if (previous === undefined) delete process.env.GIT_LITERAL_PATHSPECS;
+      else process.env.GIT_LITERAL_PATHSPECS = previous;
+    }
+  });
+
   it("keeps a submodule that is not checked out", () => {
     const dir = makeRepo();
     // As after a clone without --recurse-submodules: a gitlink and an empty directory.
