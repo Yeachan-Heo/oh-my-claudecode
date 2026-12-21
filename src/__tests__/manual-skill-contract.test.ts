@@ -7,12 +7,17 @@ const ROOT = join(import.meta.dirname, '..', '..');
 // Manually invoked skills (`disable-model-invocation: true`), one per line,
 // sorted by name. `maxBytes` caps the SKILL.md size.
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
+  { name: 'actions-audit', maxBytes: 7000 },
   { name: 'blue-green-deploy', maxBytes: 6000 },
+  { name: 'bot-webhook-ui', maxBytes: 4000 },
   { name: 'co-change', maxBytes: 6000 },
+  { name: 'data-analysis', maxBytes: 4500 },
   { name: 'goal-draft', maxBytes: 9500 },
   { name: 'instructions-promote', maxBytes: 3072 },
   { name: 'mcp-call', maxBytes: 4096 },
   { name: 'pr-program', maxBytes: 8192 },
+  { name: 'repo-health', maxBytes: 6000 },
+  { name: 'screenpipe', maxBytes: 4096 },
   { name: 'verify-pr', maxBytes: 8192 },
 ];
 
@@ -48,4 +53,31 @@ describe('manual skill contract', () => {
       expect(Buffer.byteLength(text, 'utf8')).toBeLessThan(maxBytes);
     });
   }
+});
+
+describe('actions-audit --report-only and decision log', () => {
+  const text = readFileSync(join(ROOT, 'skills', 'actions-audit', 'SKILL.md'), 'utf8');
+
+  it('writes the decision log under the OMC state root, only when the decision file is ignored', () => {
+    expect(text).toContain('.omc/state/actions-audit/decisions.md');
+    expect(text).toContain('git check-ignore -q .omc/state/actions-audit/decisions.md');
+    expect(text).toContain('git add -p <file>');
+    expect(text).not.toContain('git add <file>`');
+    expect(text).not.toContain('.omc/actions-audit/decisions.md');
+  });
+
+  it('skips the unstage and log steps under --report-only', () => {
+    expect(text).toContain('Without `--report-only`, unstage');
+    expect(text).toContain('Without `--report-only`, append');
+  });
+
+  it('rejects under --report-only when an item fails, and names no claude -p consumer', () => {
+    expect(text).toContain('when `--report-only` is set and any item fails');
+    expect(text).not.toContain('claude -p');
+  });
+
+  it('leaves version-controlled project skills under .omc/skills/ staged', () => {
+    expect(text).toContain('except the version-controlled `.omc/skills/`');
+    expect(text).toContain('A version-controlled generated companion that the build verifies stays staged');
+  });
 });

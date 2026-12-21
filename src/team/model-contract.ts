@@ -12,6 +12,7 @@ import { customProviderFingerprint, getCustomProviderContract } from './custom-p
 import { parseCodexJsonlOutput } from './cli-output-parsers.js';
 import {
   buildContainerRemoveArgv,
+  WORKER_ENV_NAMES,
   buildContainerRunArgv,
   containerNameFor,
   containerRuntimeOfDescriptor,
@@ -533,6 +534,7 @@ function resolveGitCommonDir(cwd: string): string | undefined {
     encoding: 'utf8',
     timeout: 5000,
     stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
   });
   if (result.status !== 0) return undefined;
   const commonDir = result.stdout.trim();
@@ -541,7 +543,9 @@ function resolveGitCommonDir(cwd: string): string | undefined {
 
 /**
  * Launch descriptor for a worker in a container. The descriptor binary is the runtime, and the
- * provider runs inside the image under its contract name, so no host provider path is pinned.
+ * provider runs inside the image under its contract name, so this descriptor pins no host provider path.
+ * The team start and scale-up still validate and attest the host provider binary before they call this,
+ * so the provider must also be installed on the host.
  */
 function buildContainerWorkerLaunchDescriptor(
   runtime: ContainerRuntime,
@@ -570,7 +574,7 @@ function buildContainerWorkerLaunchDescriptor(
     image: containerConfig.image,
     workspace: config.cwd,
     ...(gitCommonDir ? { gitCommonDir } : {}),
-    envNames: containerConfig.envNames,
+    envNames: [...new Set([...WORKER_ENV_NAMES, ...containerConfig.envNames])],
     mounts: containerConfig.mounts,
     maskGit: containerConfig.maskGit,
     ...(containerConfig.network ? { network: containerConfig.network } : {}),
