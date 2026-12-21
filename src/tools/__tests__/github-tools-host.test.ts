@@ -862,6 +862,130 @@ describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
     expect(existsSync(path)).toBe(false);
   });
 
+  it('bounds a due sweep with one shared deadline across held locks', async () => {
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    for (let index = 1; index <= 3; index += 1) {
+      const name = `${String(index).repeat(64)}.json`;
+      writeFileSync(join(cacheDir, name), JSON.stringify({ fetchedAt: T0 - 5_000, text: `expired ${index}` }));
+      writeFileSync(join(cacheDir, `${name}.lock`), 'held-writer', { mode: 0o600 });
+    }
+    process.env.OMC_GITHUB_CACHE_HARD_TTL_SEC = '1';
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.resetModules();
+    const { buildOptInTools } = await import('../opt-in-tools.js');
+    const sweepTool = buildOptInTools({ OMC_ENABLE_TOOLS: 'github' }).find((t) => t.name === 'github_view') as unknown as GithubTool;
+    vi.setSystemTime(T0 + 100);
+    const started = performance.now();
+    const result = await sweepTool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const elapsed = performance.now() - started;
+    expect(firstLine(result)).toBe('Cached: 0s ago');
+    expect(elapsed).toBeGreaterThan(1_500);
+    expect(elapsed).toBeLessThan(4_000);
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining('could not remove a stored view: timed out waiting for the view cache lock'),
+    );
+  });
+
+  it.each([
+    ['main lock', 'zero'],
+    ['main lock', 'throw'],
+    ['reaper lock', 'zero'],
+    ['reaper lock', 'throw'],
+  ] as const)('cleans up after a %s token write %s failure', async (lockKind, failure) => {
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const path = join(cacheDir, file);
+    const lock = join(cacheDir, `${file}.lock`);
+    const reap = `${lock}.reap`;
+    const targetPath = lockKind === 'main lock' ? lock : reap;
+    vi.resetModules();
+    const actualFs = await vi.importActual<typeof import('fs')>('fs');
+    const fdPaths = new Map<number, string>();
+    const closed = new Set<number>();
+    let capturedFd: number | undefined;
+    let failed = false;
+    vi.doMock('fs', () => ({
+      ...actualFs,
+      openSync: (target: Parameters<typeof actualFs.openSync>[0], ...rest: unknown[]) => {
+        const fd = (actualFs.openSync as (...args: unknown[]) => number)(target, ...rest);
+        fdPaths.set(fd, String(target));
+        return fd;
+      },
+      writeSync: (fd: number, buffer: unknown, ...rest: unknown[]) => {
+        if (!failed && fdPaths.get(fd) === targetPath) {
+          failed = true;
+          capturedFd = fd;
+          if (failure === 'throw') throw new Error('simulated token write failure');
+          return 0;
+        }
+        return (actualFs.writeSync as (...args: unknown[]) => number)(fd, buffer, ...rest);
+      },
+      closeSync: (fd: number) => {
+        closed.add(fd);
+        return actualFs.closeSync(fd);
+      },
+    }));
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      delete process.env.FAKE_GH_ISSUE_DELAY_MS;
+      process.env.FAKE_GH_ISSUE_BODY = 'live before retry';
+      const { buildOptInTools } = await import('../opt-in-tools.js');
+      const loaded = buildOptInTools({ OMC_ENABLE_TOOLS: 'github' }).find((t) => t.name === 'github_view') as unknown as GithubTool;
+      const result = await loaded.handler({ kind: 'issue', number: 1, repo: 'a/b', refresh: true });
+      expect(firstLine(result)).toBe('Fetched live');
+      expect(result.isError).toBeFalsy();
+      expect(textOf(result)).toContain('live before retry');
+      expect(failed).toBe(true);
+      expect(capturedFd).toBeDefined();
+      expect(closed.has(capturedFd as number)).toBe(true);
+      expect(existsSync(lock)).toBe(false);
+      expect(existsSync(reap)).toBe(false);
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          failure === 'throw' ? 'simulated token write failure' : 'view cache lock token write failed',
+        ),
+      );
+    } finally {
+      vi.doUnmock('fs');
+      vi.resetModules();
+    }
+    process.env.FAKE_GH_ISSUE_BODY = 'persisted after failure';
+    const { buildOptInTools: buildAfter } = await import('../opt-in-tools.js');
+    const recovered = buildAfter({ OMC_ENABLE_TOOLS: 'github' }).find((t) => t.name === 'github_view') as unknown as GithubTool;
+    const again = await recovered.handler({ kind: 'issue', number: 1, repo: 'a/b', refresh: true });
+    expect(firstLine(again)).toBe('Fetched live');
+    expect(JSON.parse(readFileSync(path, 'utf8')).text).toContain('persisted after failure');
+    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(reap)).toBe(false);
+  });
+
+  it('retains publication ordering after a newer view is removed by an independent TTL sweep', async () => {
+    process.env.OMC_GITHUB_CACHE_SOFT_TTL_SEC = '0';
+    process.env.OMC_GITHUB_CACHE_HARD_TTL_SEC = '600';
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const path = join(cacheDir, file);
+    vi.setSystemTime(T0 + 301_000);
+    process.env.FAKE_GH_ISSUE_BODY = 'older A snapshot';
+    process.env.FAKE_GH_ISSUE_DELAY_MS = '700';
+    const stale = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    expect(firstLine(stale)).toBe('Cached: 5m ago (refreshing in background)');
+    await vi.waitFor(() => expect(callsOf('issue')).toHaveLength(2));
+    vi.setSystemTime(T0 + 301_500);
+    process.env.FAKE_GH_ISSUE_DELAY_MS = '0';
+    process.env.FAKE_GH_ISSUE_BODY = 'newer B snapshot';
+    const newer = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b', refresh: true });
+    expect(firstLine(newer)).toBe('Fetched live');
+    expect(textOf(newer)).toContain('newer B snapshot');
+    expect(JSON.parse(readFileSync(path, 'utf8')).text).toContain('newer B snapshot');
+    // Another process with a shorter hard TTL removes B's payload; the ordering fence must survive.
+    rmSync(path, { force: true });
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    expect(existsSync(path)).toBe(false);
+  });
+
   it('rejects stdout and stderr overflows without publishing cache', async () => {
     process.env.FAKE_GH_BODY_BYTES = String(33 * 1024 * 1024);
     const stdoutOverflow = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });

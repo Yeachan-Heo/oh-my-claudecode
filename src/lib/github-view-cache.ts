@@ -441,7 +441,7 @@ function readStoredView(dir: string, file: string): StoredView | undefined {
 }
 
 /** Best effort: a view that cannot be stored is still returned, and the reason goes to stderr. */
-function writeStoredView(dir: string, file: string, view: StoredView, fence: LockFence): void {
+function writeStoredView(dir: string, file: string, view: StoredView, fence: LockFence): boolean {
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     chmodSync(dir, 0o700);
@@ -450,8 +450,56 @@ function writeStoredView(dir: string, file: string, view: StoredView, fence: Loc
         if (!fence.owned()) throw new Error('view cache lock ownership was lost before publication');
       },
     });
+    return true;
   } catch (error) {
     console.error(`github_view: the view was not stored: ${message(error)}`);
+    return false;
+  }
+}
+
+interface StoredOrder {
+  startedAt: number;
+  order?: string;
+}
+
+function storedOrderPath(dir: string, file: string): string {
+  return join(`${dir}-orders`, file);
+}
+
+function isStoredOrder(value: unknown): value is StoredOrder {
+  const order = value as Partial<StoredOrder> | null;
+  return (
+    typeof order === 'object' &&
+    order !== null &&
+    typeof order.startedAt === 'number' &&
+    (order.order === undefined || (typeof order.order === 'string' && /^\d+$/.test(order.order)))
+  );
+}
+
+function readStoredOrder(dir: string, file: string): StoredOrder | undefined {
+  try {
+    const value: unknown = JSON.parse(readFileSync(storedOrderPath(dir, file), 'utf8'));
+    return isStoredOrder(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Stored beside (not in) the view directory, so expiring a payload never removes the cross-process publication fence. */
+function writeStoredOrder(dir: string, file: string, order: StoredOrder, fence: LockFence): boolean {
+  try {
+    const orderDir = `${dir}-orders`;
+    mkdirSync(orderDir, { recursive: true, mode: 0o700 });
+    chmodSync(orderDir, 0o700);
+    atomicWriteJsonSync(storedOrderPath(dir, file), order, {
+      beforeRename: () => {
+        if (!fence.owned()) throw new Error('view cache lock ownership was lost before publication');
+      },
+    });
+    return true;
+  } catch (error) {
+    console.error(`github_view: the view ordering was not stored: ${message(error)}`);
+    return false;
   }
 }
 
@@ -473,17 +521,23 @@ async function sweepIfDue(dir: string, hardMs: number, now: number): Promise<voi
   } catch {
     return; // no directory yet: nothing is stored
   }
+  const sweepDeadline = performance.now() + LOCK_TIMEOUT_MS;
   for (const file of files) {
     if (!VIEW_FILE.test(file)) continue;
     const stored = readStoredView(dir, file);
     if (stored !== undefined && now - stored.fetchedAt <= hardMs) continue;
     try {
-      await withFileLock(dir, file, () => {
-        // Re-check under the publication lock: another process may have replaced the expired view.
-        const latest = readStoredView(dir, file);
-        if (latest !== undefined && Date.now() - latest.fetchedAt <= hardMs) return;
-        removeStoredView(dir, file);
-      });
+      await withFileLock(
+        dir,
+        file,
+        () => {
+          // Re-check under the publication lock: another process may have replaced the expired view.
+          const latest = readStoredView(dir, file);
+          if (latest !== undefined && Date.now() - latest.fetchedAt <= hardMs) return;
+          removeStoredView(dir, file);
+        },
+        sweepDeadline,
+      );
     } catch (error) {
       console.error(`github_view: could not remove a stored view: ${message(error)}`);
     }
@@ -639,12 +693,15 @@ interface LockFence {
   owned(): boolean;
 }
 
-async function withFileLock<T>(dir: string, file: string, fn: (fence: LockFence) => T): Promise<T> {
+async function withFileLock<T>(
+  dir: string,
+  file: string,
+  fn: (fence: LockFence) => T,
+  deadline = performance.now() + LOCK_TIMEOUT_MS,
+): Promise<T> {
   const lock = join(dir, `${file}.lock`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
-  const start = performance.now();
-  const deadline = start + LOCK_TIMEOUT_MS;
   for (;;) {
     const token = newLockToken();
     if (createOwnedLock(lock, token)) {
@@ -683,26 +740,31 @@ async function publishIfLatest(dir: string, file: string, claim: FetchClaim, tex
       if (Date.now() - claim.startedAt > hardTtlMs()) return false;
       // Another process may have published a later-started fetch while this one was running; never roll it back.
       const existing = readStoredView(dir, file);
-      const existingStarted = existing?.fetchStartedAt ?? existing?.fetchedAt;
-      if (existingStarted !== undefined) {
-        if (existingStarted > claim.startedAt) return false;
-        if (
-          existingStarted === claim.startedAt &&
-          existing?.fetchOrder !== undefined &&
-          BigInt(existing.fetchOrder) > BigInt(claim.order)
-        ) {
+      const storedOrder = readStoredOrder(dir, file);
+      const fences: StoredOrder[] = [];
+      if (existing !== undefined) {
+        fences.push({ startedAt: existing.fetchStartedAt ?? existing.fetchedAt, order: existing.fetchOrder });
+      }
+      if (storedOrder !== undefined) fences.push(storedOrder);
+      for (const known of fences) {
+        if (known.startedAt > claim.startedAt) return false;
+        if (known.startedAt === claim.startedAt && known.order !== undefined && BigInt(known.order) > BigInt(claim.order)) {
           return false;
         }
       }
       // A paused owner may have lost its expired lock to a reclaimer; do not write through a stale fence.
       if (!fence.owned()) return false;
-      writeStoredView(
-        dir,
-        file,
-        { fetchedAt: Date.now(), fetchStartedAt: claim.startedAt, fetchOrder: claim.order, text },
-        fence,
-      );
-      return true;
+      if (
+        !writeStoredView(
+          dir,
+          file,
+          { fetchedAt: Date.now(), fetchStartedAt: claim.startedAt, fetchOrder: claim.order, text },
+          fence,
+        )
+      ) {
+        return false;
+      }
+      return writeStoredOrder(dir, file, { startedAt: claim.startedAt, order: claim.order }, fence);
     });
   } catch (error) {
     console.error(`github_view: the view was not stored: ${message(error)}`);
