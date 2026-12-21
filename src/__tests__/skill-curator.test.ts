@@ -108,6 +108,26 @@ describe('usage counter (sub-step a)', () => {
     expect(readSkillUsage()[path].injections).toBe(2);
   });
 
+  it('counts a session once even after the one-hour reinjection cache expires', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(NOW);
+      const path = writeUserSkill('delta', 'extracted', NOW - DAY);
+
+      markSkillsInjected('s1', [path], projectRoot);
+      expect(readSkillUsage()[path].injections).toBe(1);
+
+      vi.setSystemTime(NOW + 61 * 60 * 1000);
+      markSkillsInjected('s1', [path], projectRoot);
+      expect(readSkillUsage()[path].injections).toBe(1);
+
+      markSkillsInjected('s2', [path], projectRoot);
+      expect(readSkillUsage()[path].injections).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('writes no usage file without OMC_SKILL_CURATOR=1', () => {
     delete process.env.OMC_SKILL_CURATOR;
     const path = writeUserSkill('beta', 'extracted', NOW);

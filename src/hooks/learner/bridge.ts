@@ -336,11 +336,12 @@ export function markSkillsInjected(
 
   writeSessionState(projectRoot, state);
 
-  // The usage counter counts a path once per session: only paths not yet injected in this session.
+  // The usage counter counts a path once per session: only paths not yet injected in this session. The curator
+  // record also keeps the counted session ids, so a session that reappears after this cache's TTL is still counted once.
   const freshPaths = [...new Set(paths)].filter((path) => !existing.includes(path));
   if (freshPaths.length > 0 && isSkillCuratorEnabled()) {
     try {
-      recordSkillUsage(freshPaths, now);
+      recordSkillUsage(freshPaths, now, sessionId);
     } catch {
       // Usage counting is best-effort and must never break the injection hook.
     }

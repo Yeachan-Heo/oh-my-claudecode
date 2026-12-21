@@ -27,6 +27,8 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 export interface SkillUsageRecord {
   /** Number of sessions in which the skill was injected. */
   injections: number;
+  /** Session ids already counted in `injections`, so a repeat injection after the reinjection cache expires is not counted twice. */
+  countedSessions?: string[];
   /** Epoch milliseconds of the first recorded injection. */
   firstSeen: number;
   /** Epoch milliseconds of the last injection, or null when never injected. */
@@ -113,13 +115,22 @@ function newUsageRecord(now: number): SkillUsageRecord {
   };
 }
 
-/** Counts one injection for each path. Called once per session and path by markSkillsInjected. */
-export function recordSkillUsage(paths: string[], now: number): void {
+/** Counts one injection for each path and session. Called once per session and path by markSkillsInjected. */
+export function recordSkillUsage(paths: string[], now: number, sessionId?: string): void {
   if (paths.length === 0) return;
   updateUsage((usage) => {
     for (const path of paths) {
       const record = usage[path] ?? newUsageRecord(now);
-      record.injections += 1;
+      if (sessionId === undefined) {
+        record.injections += 1;
+      } else {
+        const counted = Array.isArray(record.countedSessions) ? record.countedSessions : [];
+        if (!counted.includes(sessionId)) {
+          record.injections += 1;
+          counted.push(sessionId);
+          record.countedSessions = counted;
+        }
+      }
       record.lastInjected = now;
       record.state = 'active';
       usage[path] = record;

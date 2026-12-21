@@ -3,18 +3,20 @@
 // installed and logged in. The file is written only after every gh call succeeds.
 //
 // Usage: node collect-metrics.mjs [--out FILE] [--date YYYY-MM-DD]
-// Default FILE: repo-health/metrics-timeseries.csv under the OMC state root, which is
+// Default FILE: repo-health/<repository>/metrics-timeseries.csv under the OMC state root, which is
 // resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or the git root).
+// The repository directory keeps sibling repositories apart in a shared multi-repo workspace state root.
 // Default --date: the current UTC date. Merge windows are UTC days: the 7 days that end on --date.
 // A repeat run for a date replaces that date's row instead of appending a duplicate.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
 // Exit codes: 0 row written; 2 bad arguments, bad date, gh failure, truncated list, or write failure.
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
-import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
 
@@ -53,6 +55,39 @@ function windowBounds(date) {
   return { start, end, startDay: new Date(start).toISOString().slice(0, 10) };
 }
 
+function gitText(args, cwd) {
+  try {
+    return execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+      timeout: 5000,
+      env: { ...process.env, LC_ALL: 'C' },
+    }).trim();
+  } catch {
+    return '';
+  }
+}
+
+// Stable repository identity from the origin URL (or the primary repository root when there is no remote).
+function repositoryIdentity(cwd) {
+  const gitRoot = gitText(['rev-parse', '--show-toplevel'], cwd);
+  let primaryRoot = gitRoot;
+  let source = gitRoot;
+  if (gitRoot) {
+    const commonDir = gitText(['rev-parse', '--path-format=absolute', '--git-common-dir'], gitRoot);
+    if (basename(commonDir) === '.git' && !commonDir.includes('/.git/modules/')) primaryRoot = dirname(commonDir);
+    source = gitText(['remote', 'get-url', 'origin'], gitRoot) || primaryRoot;
+  } else {
+    primaryRoot = resolve(cwd);
+    source = primaryRoot;
+  }
+  const dirName = basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_');
+  const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
+  return `${dirName}-${hash}`;
+}
+
 function ghJson(args) {
   const stdout = execFileSync('gh', args, {
     encoding: 'utf8',
@@ -83,9 +118,10 @@ function buildRow(date) {
   const { start, end, startDay } = windowBounds(date);
   const issues = ghList(['issue', 'list', '--state', 'open', '--json', 'number,labels']);
   const openPulls = ghList(['pr', 'list', '--state', 'open', '--json', 'number']);
-  // merged:>= is a day filter; the exact window is applied below on mergedAt.
+  // The remote search is bounded to the window days, so older weeks are not blocked by later merges; the exact
+  // window is applied below on mergedAt.
   const mergedPulls = ghList([
-    'pr', 'list', '--state', 'merged', '--search', `merged:>=${startDay}`, '--json', 'number,createdAt,mergedAt',
+    'pr', 'list', '--state', 'merged', '--search', `merged:${startDay}..${date}`, '--json', 'number,createdAt,mergedAt',
   ]);
   const merged = mergedPulls.filter((pull) => {
     if (!pull.mergedAt) return false;
@@ -127,7 +163,8 @@ async function main(argv) {
   try {
     const options = parseArgs(argv);
     const row = buildRow(options.date);
-    const out = options.out ?? join(await resolveOmcStateRoot(process.cwd()), 'repo-health', 'metrics-timeseries.csv');
+    const cwd = process.cwd();
+    const out = options.out ?? join(await resolveOmcStateRoot(cwd), 'repo-health', repositoryIdentity(cwd), 'metrics-timeseries.csv');
     appendRow(out, row);
     return 0;
   } catch (error) {
