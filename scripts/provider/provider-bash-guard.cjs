@@ -384,7 +384,9 @@ const EMPTY_QUOTE = '\x1e'; // an empty quoted argument: kept as a word so argv 
 const QUOTED_META = /[;&|(){}`$<>]/;
 // `case` and `esac` are reserved words only where a command starts, and the keywords before a command keep that position: `echo esac` and `cat > esac` pass `esac`
 // as an argument, and popping the case there would let the `)` of the next pattern close the substitution (case x in y) echo esac ;; x) cp src .git/config;; esac).
-const CASE_KEYWORDS = new Set(['case', 'in', 'esac', 'if', 'then', 'elif', 'else', 'fi', 'while', 'until', 'do', 'done', 'for', 'select', 'time', 'coproc', '!', '{', '}']);
+// `for` and `select` keep no command position after them: the word that follows is the loop variable (`for esac in ...`), so it is no reserved word
+// (the reserved-word position of scripts/lib/shell-parse.mjs leaves `for` out for the same reason).
+const CASE_KEYWORDS = new Set(['case', 'in', 'esac', 'if', 'then', 'elif', 'else', 'fi', 'while', 'until', 'do', 'done', 'time', 'coproc', '!', '{', '}']);
 // The end of a `${...}` parameter expansion: its word may hold `)` and `}` as data (${x:-)}, ${x:-$(a)}), so the matching `}` is found with the quoted spans and the
 // escapes of the word skipped, and no substitution boundary is read inside it.
 function parameterExpansionEnd(source, openBrace) {
@@ -932,20 +934,43 @@ const withoutRedirects = (words) => {
   }
   return out;
 };
+// The wrappers whose command follows positional operands, and the options that consume the next word as their value (the same counts as
+// GIT_WRAPPERS in scripts/lib/shell-wrappers.mjs): flock and script take a lock or output operand, timeout and chrt a duration or priority,
+// taskset a CPU mask. Without the operand skip `flock lock bash -c script` names `lock` instead of the shell.
+const WRAPPER_SPECS = {
+  timeout: { skip: 1, val: new Set(['-s', '--signal', '-k', '--kill-after']) },
+  chrt: { skip: 1, val: new Set(['-T', '--sched-runtime', '-P', '--sched-period', '-D', '--sched-deadline']) },
+  taskset: { skip: 1, val: new Set() },
+  flock: { skip: 1, val: new Set(['-E', '--conflict-exit-code', '-w', '--timeout']) },
+  script: { skip: 1, val: new Set(['-E', '--echo', '-I', '--log-in', '-O', '--log-out', '-B', '--log-io', '-T', '--log-timing']) },
+};
 // The program word of a statement, after its assignments, shell words, wrappers and their options (the same skip as the scans below: a wrapper option may take its
-// operand, so `timeout 5 bash -c ...` and `sudo -u root bash -c ...` name the shell, not the duration or the user).
+// operand, so `timeout 5 bash -c ...`, `flock lock bash -c ...` and `sudo -u root bash -c ...` name the shell, not the duration, the lock file or the user).
 const programWord = (words) => {
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w) || SHELL_WORDS.has(w)) continue;
     if (WRAPPERS.has(base(w))) {
       const wrapper = base(w);
+      const spec = WRAPPER_SPECS[wrapper];
+      let positional = spec ? spec.skip : 0;
       i++;
-      while (i < words.length && (/^-/.test(words[i]) || /^\d+[smhd]?$/.test(words[i]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]))) {
+      while (i < words.length) {
         const option = words[i];
-        i++;
-        // the options of command, builtin and time are flags, whatever the same letter means to another wrapper (command -p bash -c 'script')
-        if (OPTIONS_WITH_ARGUMENT.has(option) && i < words.length && wrapper !== 'command' && wrapper !== 'builtin' && wrapper !== 'time') i++;
+        if (/^-/.test(option)) {
+          i++;
+          // the options of command, builtin and time are flags, whatever the same letter means to another wrapper (command -p bash -c 'script')
+          const takesValue = OPTIONS_WITH_ARGUMENT.has(option) || (spec && spec.val.has(option));
+          if (takesValue && i < words.length && wrapper !== 'command' && wrapper !== 'builtin' && wrapper !== 'time') i++;
+          continue;
+        }
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(option)) { i++; continue; }
+        if (spec) {
+          if (positional > 0) { positional--; i++; continue; }
+          break;
+        }
+        if (/^\d+[smhd]?$/.test(option)) { i++; continue; }
+        break;
       }
       i--;
       continue;
@@ -976,9 +1001,10 @@ const shellScriptOperands = (command) => {
     for (const ch of restoreQuoted(words[k]).slice(1)) if (ch === 'o' || ch === 'O') index++;
     while (index < words.length) {
       const word = restoreQuoted(words[index]);
-      if (!/^-/.test(word)) break;
+      if (word === '--') { index++; break; } // end of the shell options: the next word is the script also when it starts with - or +
+      if (!/^[+-]/.test(word)) break; // a + option turns a shell flag off (bash -c +e 'script')
       index++;
-      if (/^-[A-Za-z]*[oO][A-Za-z]*$/.test(word) || /^--(?:rcfile|init-file)$/.test(word)) index++; // an option of the shell that follows -c takes its own operand (bash -c -o pipefail 'script', -eo too)
+      if (/^[+-][A-Za-z]*[oO][A-Za-z]*$/.test(word) || /^--(?:rcfile|init-file)$/.test(word)) index++; // an option of the shell that follows -c takes its own operand (bash -c -o pipefail 'script', -eo too)
     }
     if (index < words.length) out.push(restoreQuoted(words[index]));
   }
@@ -996,12 +1022,45 @@ const findActionTexts = (command) => {
   }
   return out;
 };
+// The body and end of a backtick substitution starting at its opening backtick; the body has Bash's one-level unescaping of \\, \` and \$.
+function backtickSpan(source, start) {
+  let end = start + 1;
+  while (end < source.length) {
+    if (source[end] === '\\') { end += 2; continue; }
+    if (source[end] === '`') break;
+    end++;
+  }
+  const closed = end < source.length;
+  return { body: source.slice(start + 1, closed ? end : source.length).replace(/\\([\\`$])/g, '$1'), end: closed ? end : source.length };
+}
+// The body and end of a $( ) substitution at `dollar`, with backslash-newline removed before the opening parenthesis; null when the dollar starts no substitution.
+function commandSubSpan(source, dollar) {
+  let open = dollar + 1;
+  while (source[open] === '\\' && source[open + 1] === '\n') open += 2;
+  if (source[open] !== '(') return null;
+  const close = commandSubEnd(source, open);
+  return { body: source.slice(open + 1, close < source.length ? close : source.length), end: close };
+}
 // A heredoc or a here-string written for a shell is a script: `bash <<'EOF' ... EOF` and `bash <<<'echo hi'` run the text as stdin, so the text is scanned as a
 // command of its own. The heredocs are found with the reader of the text scanner; the statement before the operator is read to its program word (wrappers and redirects
-// skipped) to know whether a shell receives the text (cat <<EOF prints it, no script).
-function shellHeredocBodies(command) {
+// skipped) to know whether a shell receives the text (cat <<EOF prints it, no script). Command substitutions and backticks run inside double quotes and inside the
+// body of an unquoted heredoc, whatever command receives the text, so their command lists and fed sources are scanned recursively.
+function shellHeredocBodies(command, depth = 0) {
+  if (depth > 8) throw new Error('command substitution nesting limit reached');
   const source = String(command);
   const bodies = [];
+  const collect = (text) => { if (text) for (const body of shellHeredocBodies(text, depth + 1)) bodies.push(body); };
+  // The substitutions of an expandable span: a double-quoted word (`quote` is `"`) or the body of an unquoted here-document (no quote). Returns the index of the closing quote, or the end.
+  const scanExpansion = (text, start, quote) => {
+    for (let p = start; p < text.length; p++) {
+      const c = text[p];
+      if (c === '\\') { p++; continue; }
+      if (c === '`') { const span = backtickSpan(text, p); collect(span.body); p = span.end; continue; }
+      if (c === '$') { const span = commandSubSpan(text, p); if (span) { collect(span.body); p = span.end; continue; } }
+      if (quote && c === quote) return p;
+    }
+    return text.length;
+  };
   const readsScript = (list) => {
     const words = withoutRedirects(String(list).split(/[\n;&|]/).pop().trim().split(/\s+/).filter(Boolean)).map((w) => w.replace(/["'\\]/g, ''));
     return { words, shell: SHELLS.has(programWord(words)) && !words.some((w) => /^-[A-Za-z]*c[A-Za-z]*$/.test(w)) };
@@ -1016,8 +1075,12 @@ function shellHeredocBodies(command) {
   for (let i = 0; i < source.length; i++) {
     const ch = source[i];
     if (ch === '\\') { i++; continue; }
-    if (ch === "'" || ch === '"') { // a quoted span is data: no operator and no comment starts inside it (echo "<<'EOF'" prints text)
-      for (i++; i < source.length; i++) { if (ch === '"' && source[i] === '\\') { i++; continue; } if (source[i] === ch) break; }
+    if (ch === "'") { // a single-quoted span is data: no operator, comment or substitution starts inside it
+      for (i++; i < source.length && source[i] !== "'"; i++);
+      continue;
+    }
+    if (ch === '"') { // a double-quoted span hides the operators and comments, but its $( ) and ` ` run
+      i = scanExpansion(source, i + 1, '"');
       continue;
     }
     if (ch === '#' && (i === lineStart || /[ \t;&|()]/.test(source[i - 1]))) { // a comment runs to the end of the line
@@ -1032,7 +1095,9 @@ function shellHeredocBodies(command) {
       for (const open of heredocs) {
         const scan = scanHeredoc(source, bodyStart, open.heredoc);
         if (!scan.found) { lineEnd = source.length; break; }
-        if (open.shell) bodies.push(source.slice(bodyStart, scan.bodyEnd));
+        const body = source.slice(bodyStart, scan.bodyEnd);
+        if (open.shell) bodies.push(body);
+        if (open.heredoc.expand) scanExpansion(body, 0); // $( ) and ` ` in an unquoted here-document run even when the text goes to cat
         bodyStart = scan.nextStart;
         lineEnd = scan.lineEnd;
       }
@@ -1041,10 +1106,19 @@ function shellHeredocBodies(command) {
       i = lineEnd;
       continue;
     }
+    if (ch === '`') { const span = backtickSpan(source, i); collect(span.body); i = span.end; continue; }
+    if (ch === '$') { const span = commandSubSpan(source, i); if (span) { collect(span.body); i = span.end; continue; } }
+    if ((ch === '<' || ch === '>') && source[i + 1] === '(') { // a process substitution runs its command list
+      const close = commandSubEnd(source, i + 1);
+      collect(source.slice(i + 2, close < source.length ? close : source.length));
+      i = close;
+      continue;
+    }
     if (ch !== '<' || source[i + 1] !== '<') continue;
     if (source[i + 2] === '<') { // a here-string is literal text: its word (quoted or bare) is the script the shell reads
       let j = i + 3;
       while (source[j] === ' ' || source[j] === '\t') j++;
+      const operandStart = j;
       // the operand is the concatenation of its quoted spans and bare characters (<<<'a''b' is the word ab)
       let word = '';
       for (let k = j; k < source.length; k++) {
@@ -1057,6 +1131,7 @@ function shellHeredocBodies(command) {
         j = k + 1;
       }
       if (word && receives(source.slice(lineStart, i), source.slice(j))) bodies.push(word);
+      collect(source.slice(operandStart, j)); // substitutions in the word run before the here-string reaches its receiver
       i = j - 1;
       continue;
     }
