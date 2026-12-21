@@ -18,6 +18,8 @@ const ARCHIVE_DIR = 'session-archive';
 const META_LOG = 'archive-meta.jsonl';
 const OPEN_DIR = 'open';
 const DAY_MS = 86_400_000;
+// --move refuses a transcript changed this recently: its session may still be running.
+const MOVE_ACTIVE_WINDOW_MS = 10 * 60_000;
 const TITLE_MAX_CHARS = 120;
 // Encoded project directory names: Claude Code replaces every non-alphanumeric character with "-".
 const PROJECT_DIR_NAME = /^[A-Za-z0-9-]+$/;
@@ -166,22 +168,51 @@ function titleOf(transcript: string): string | null {
   return null;
 }
 
+// Reads an archive file back and checks that it unpacks to the bytes it was written from, before --move removes anything.
+function verifyWritten(file: string, bytes: Uint8Array): void {
+  if (sha256Hex(gunzipSync(readFileSync(file))) !== sha256Hex(bytes)) {
+    throw new SessionArchiveError('integrity', `archive does not match its source, original kept: ${file}`);
+  }
+}
+
 function archiveOne(transcript: TranscriptFile, move: boolean): ArchiveMeta {
   const { sessionId, project } = transcript;
+  const source = statSync(transcript.filePath);
+  if (move && Date.now() - source.mtimeMs < MOVE_ACTIVE_WINDOW_MS) {
+    throw new SessionArchiveError('invalid', `session changed within the last 10 minutes, --move refused: ${sessionId}`);
+  }
   const bytes = readFileSync(transcript.filePath);
   const gz = gzipSync(bytes);
   const dir = join(archiveRoot(), project);
   mkdirSync(dir, { recursive: true });
-  atomicWriteFileSync(join(dir, `${sessionId}.jsonl.gz`), gz);
+  const gzFile = join(dir, `${sessionId}.jsonl.gz`);
+  atomicWriteFileSync(gzFile, gz);
+  if (move) verifyWritten(gzFile, bytes);
+  // Only the files archived here are removed by --move; anything else in the session directory stays.
+  const removable = [{ filePath: transcript.filePath, size: source.size, mtimeMs: source.mtimeMs }];
 
   const subagents = subagentFiles(project, sessionId).map(({ name, filePath }) => {
+    const subSource = statSync(filePath);
     const subBytes = readFileSync(filePath);
     const subGz = gzipSync(subBytes);
     const subDir = join(dir, sessionId, 'subagents');
     mkdirSync(subDir, { recursive: true });
-    atomicWriteFileSync(join(subDir, `${name}.gz`), subGz);
+    const subGzFile = join(subDir, `${name}.gz`);
+    atomicWriteFileSync(subGzFile, subGz);
+    if (move) verifyWritten(subGzFile, subBytes);
+    removable.push({ filePath, size: subSource.size, mtimeMs: subSource.mtimeMs });
     return { name, bytes: subBytes.length, sha256: sha256Hex(subBytes), archiveSha256: sha256Hex(subGz) };
   });
+
+  // A file written after it was read is not in the archive: nothing is listed as archived, and every original is kept.
+  if (move) {
+    for (const file of removable) {
+      const now = statSync(file.filePath);
+      if (now.size !== file.size || now.mtimeMs !== file.mtimeMs) {
+        throw new SessionArchiveError('integrity', `changed while archiving, original kept: ${file.filePath}`);
+      }
+    }
+  }
 
   const meta: ArchiveMeta = {
     sessionId,
@@ -197,9 +228,9 @@ function archiveOne(transcript: TranscriptFile, move: boolean): ArchiveMeta {
   atomicWriteJsonSync(join(dir, `${sessionId}.meta.json`), meta);
   appendFileSync(join(archiveRoot(), META_LOG), `${JSON.stringify(meta)}\n`);
 
+  // Only the originals of this archive are removed, after its meta file and log line are written.
   if (move) {
-    rmSync(transcript.filePath, { force: true });
-    rmSync(join(projectsRoot(), project, sessionId), { recursive: true, force: true });
+    for (const file of removable) rmSync(file.filePath, { force: true });
   }
   return meta;
 }

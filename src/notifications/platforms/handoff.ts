@@ -2,6 +2,8 @@
  * Handoff gate of a chat adapter. Without handoff settings the adapter forwards every notification. With them,
  * a notification goes out only when the screen has been locked for longer than the idle time, or when the presence
  * command exits 0. The settings come from OMC_<ID>_HANDOFF_IDLE_SECONDS and OMC_<ID>_HANDOFF_PRESENCE_CMD.
+ * The lock start is kept only while later dispatches still see the lock: a lock that starts and ends between two
+ * dispatches leaves the older start in the state file until a dispatch sees the screen unlocked.
  */
 
 import { existsSync, readFileSync } from "node:fs";
@@ -20,10 +22,32 @@ export interface PresenceSensor {
   presenceCommandOk(command: string): boolean;
 }
 
-export const defaultPresenceSensor: PresenceSensor = {
+/** A probe answer is reused this long, so the adapters of one dispatch share one probe instead of one each. */
+const PROBE_REUSE_MS = 2000;
+
+/** Wraps a sensor so that a probe runs again only after PROBE_REUSE_MS; the screen probe and each command have their own answer. */
+export function cachedPresenceSensor(sensor: PresenceSensor, now: () => number = Date.now): PresenceSensor {
+  let locked = { at: Number.NEGATIVE_INFINITY, value: false };
+  const commands = new Map<string, { at: number; value: boolean }>();
+  return {
+    isScreenLocked: () => {
+      if (now() - locked.at >= PROBE_REUSE_MS) locked = { at: now(), value: sensor.isScreenLocked() };
+      return locked.value;
+    },
+    presenceCommandOk: (command) => {
+      const hit = commands.get(command);
+      if (hit && now() - hit.at < PROBE_REUSE_MS) return hit.value;
+      const value = sensor.presenceCommandOk(command);
+      commands.set(command, { at: now(), value });
+      return value;
+    },
+  };
+}
+
+export const defaultPresenceSensor: PresenceSensor = cachedPresenceSensor({
   isScreenLocked: () => isScreenLocked(),
   presenceCommandOk: (command) => presenceCommandOk(command),
-};
+});
 
 /** Handoff settings of a platform, or undefined when handoff is not configured (forward only). */
 export function handoffSettings(platform: string, env: NodeJS.ProcessEnv = process.env): HandoffSettings | undefined {

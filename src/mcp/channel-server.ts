@@ -298,7 +298,13 @@ export async function runChannelServer(options: RunChannelServerOptions): Promis
       const limit = new Promise<void>((resolve) => {
         cap = setTimeout(resolve, SHUTDOWN_WAIT_MS);
       });
-      const closing = Promise.all([inboxPolled, options.onShutdown?.()]);
+      // A throwing shutdown callback is logged and does not keep the server from ending.
+      const shutdown = Promise.resolve()
+        .then(() => options.onShutdown?.())
+        .catch((error: unknown) => {
+          console.error(`[omc-channel] shutdown: ${errorText(error)}`);
+        });
+      const closing = Promise.all([inboxPolled, shutdown]);
       void Promise.race([closing, limit]).then(() => {
         clearTimeout(cap);
         stop(reason);

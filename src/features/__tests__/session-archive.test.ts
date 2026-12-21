@@ -102,7 +102,10 @@ describe('omc session archive, archived, restore', () => {
 
     const idle = writeTranscript(OTHER, 0);
     expect(existsSync(idle)).toBe(true);
+    // A closed transcript that was never archived: --all-closed must archive it, and must not archive the idle one.
+    writeTranscript('closed-session', 30);
     expect(sessionArchiveCommand([], { allClosed: true }, logger())).toBe(0);
+    expect(existsSync(join(archiveDir, PROJECT, 'closed-session.meta.json'))).toBe(true);
     expect(existsSync(join(archiveDir, PROJECT, `${OTHER}.meta.json`))).toBe(false);
   });
 
@@ -111,6 +114,23 @@ describe('omc session archive, archived, restore', () => {
     expect(sessionArchiveCommand([SESSION], { move: true }, logger())).toBe(0);
     expect(existsSync(original)).toBe(false);
     expect(existsSync(join(archiveDir, PROJECT, `${SESSION}.jsonl.gz`))).toBe(true);
+  });
+
+  it('removes with --move only the files that were archived and keeps the rest of the session directory', () => {
+    const original = writeTranscript(SESSION, 25);
+    const toolResult = join(projectDir, SESSION, 'tool-results', 'out.txt');
+    mkdirSync(join(projectDir, SESSION, 'tool-results'), { recursive: true });
+    writeFileSync(toolResult, 'not an archived file');
+    expect(sessionArchiveCommand([SESSION], { move: true }, logger())).toBe(0);
+    expect(existsSync(original)).toBe(false);
+    expect(readFileSync(toolResult, 'utf-8')).toBe('not an archived file');
+  });
+
+  it('refuses --move for a transcript changed within the last 10 minutes and keeps it', () => {
+    const original = writeTranscript(SESSION, 0);
+    expect(sessionArchiveCommand([SESSION], { move: true }, logger())).toBe(2);
+    expect(existsSync(original)).toBe(true);
+    expect(existsSync(join(archiveDir, PROJECT, `${SESSION}.meta.json`))).toBe(false);
   });
 
   it('archives subagent transcripts next to the session', () => {
@@ -232,6 +252,16 @@ describe('omc session prune', () => {
 });
 
 describe('session archive hook', () => {
+  it('reads cleanupPeriodDays from settings.json: a 14 day retention archives a 10 day old transcript', () => {
+    writeSettings(14);
+    writeTranscript(SESSION, 10);
+    vi.stubEnv('OMC_SESSION_ARCHIVE', '1');
+
+    // The cutoff is 14 - 7 = 7 days: the 10 day old transcript is archived; the default of 30 would have skipped it.
+    expect(runSessionArchiveHook()).toMatchObject({ enabled: true, archived: 1, errors: [] });
+    expect(existsSync(join(archiveDir, PROJECT, `${SESSION}.meta.json`))).toBe(true);
+  });
+
   it('archives transcripts older than the retention minus 7 days when the switch is on', () => {
     writeSettings(30);
     writeTranscript(SESSION, 25);

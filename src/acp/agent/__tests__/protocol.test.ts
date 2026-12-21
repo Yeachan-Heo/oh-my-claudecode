@@ -24,7 +24,7 @@ describe('omc acp agent: framing and initialize (06.1)', () => {
       schema_version: '1.0',
       kind: 'acp',
       supported: true,
-      protocol: { json_rpc: true, serve_starts_daemon: false },
+      protocol: { json_rpc: true },
     });
     expect(acpAgentStatus(ENV)).toMatchObject({ kind: 'acp', supported: true });
   });

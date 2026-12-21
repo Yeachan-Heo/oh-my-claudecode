@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   NTFY_MAX_MESSAGE_CHARS,
+  ntfyAdapter,
   ntfyAuthorization,
+  ntfyInboundWarnings,
   runNtfyInbound,
   sendNtfy,
   splitForNtfy,
@@ -62,6 +64,8 @@ describe("ntfy publish", () => {
     expect(headers.Authorization).toBe("Bearer tk_x");
     expect(headers.Title).toBe("session-idle");
     expect(headers["X-Markdown"]).toBeUndefined();
+    expect(headers.Tags).toBe("omc-own");
+    expect(init.signal).toBeDefined();
   });
 
   it("reports a failed publication without publishing the rest", async () => {
@@ -128,5 +132,134 @@ describe("ntfy inbound", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect(log).toHaveBeenCalledTimes(1);
     expect(onMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe("ntfy inbound warnings", () => {
+  const base: NtfySettings = {
+    serverUrl: "https://ntfy.sh",
+    topic: "omc-topic",
+    publishTopic: "omc-topic",
+    markdown: false,
+  };
+
+  it("warns that the topic is the sender check, and names a missing token, without a token", () => {
+    const warnings = ntfyInboundWarnings(base);
+
+    expect(warnings).toHaveLength(2);
+    expect(warnings[0]).toContain("Reserve the topic");
+    expect(warnings[1]).toContain("without OMC_NTFY_TOKEN");
+  });
+
+  it("still warns about the topic with a token, because the token only authenticates this client", () => {
+    const warnings = ntfyInboundWarnings({ ...base, token: "tk_x" });
+
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("Reserve the topic");
+  });
+
+  it("names a missing token on a private server too", () => {
+    const warnings = ntfyInboundWarnings({ ...base, serverUrl: "https://ntfy.example" });
+
+    expect(warnings).toHaveLength(2);
+    expect(warnings[1]).toContain("without OMC_NTFY_TOKEN");
+  });
+
+  it("no longer warns about echoed publications, because own publications are dropped", () => {
+    const warnings = ntfyInboundWarnings({ ...base, token: "tk_x", publishTopic: "omc-topic" });
+
+    expect(warnings.join("\n")).not.toContain("PUBLISH_TOPIC");
+  });
+
+  it("logs the warnings when inbound starts", async () => {
+    process.env.OMC_NTFY_TOPIC = "omc-topic";
+    process.env.OMC_NTFY_SERVER_URL = "https://ntfy.example";
+    process.env.OMC_NTFY_TOKEN = "tk_x";
+    const controller = new AbortController();
+    controller.abort();
+    const log = vi.fn();
+    try {
+      await ntfyAdapter.startInbound?.(() => {}, controller.signal, log);
+    } finally {
+      delete process.env.OMC_NTFY_TOPIC;
+      delete process.env.OMC_NTFY_SERVER_URL;
+      delete process.env.OMC_NTFY_TOKEN;
+    }
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("Reserve the topic"));
+  });
+});
+
+describe("ntfy inbound delivery", () => {
+  const settings: NtfySettings = {
+    serverUrl: "https://ntfy.example",
+    topic: "omc-topic",
+    publishTopic: "omc-topic",
+    token: "tk_x",
+    markdown: false,
+  };
+
+  it("drops a message tagged as OMC's own publication and passes the rest", async () => {
+    const controller = new AbortController();
+    const received: string[] = [];
+    const fetchImpl = vi.fn(async () =>
+      streamResponse([
+        `{"id":"m3","time":3,"event":"message","topic":"omc-topic","message":"own","tags":["omc-own"]}\n`,
+        `{"id":"m4","time":4,"event":"message","topic":"omc-topic","message":"from the owner"}\n`,
+      ]),
+    );
+    await runNtfyInbound({
+      settings,
+      signal: controller.signal,
+      log: () => {},
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => {},
+      onMessage: (message) => {
+        received.push(message.text);
+        controller.abort();
+      },
+    });
+    expect(received).toEqual(["from the owner"]);
+  });
+
+  it("reconnects from the last message id with since", async () => {
+    const controller = new AbortController();
+    const urls: string[] = [];
+    const fetchImpl = vi.fn(async (url: string) => {
+      urls.push(url);
+      if (urls.length === 1) {
+        return streamResponse([`{"id":"m2","time":2,"event":"message","topic":"omc-topic","message":"first"}\n`]);
+      }
+      controller.abort();
+      return streamResponse([]);
+    });
+    await runNtfyInbound({
+      settings,
+      signal: controller.signal,
+      log: () => {},
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => {},
+      onMessage: () => {},
+    });
+    expect(urls).toEqual(["https://ntfy.example/omc-topic/json", "https://ntfy.example/omc-topic/json?since=m2"]);
+  });
+
+  it("reconnects when the stream stays silent past the idle limit", async () => {
+    const controller = new AbortController();
+    const log = vi.fn();
+    const fetchImpl = vi.fn(async () => {
+      if (fetchImpl.mock.calls.length >= 3) controller.abort();
+      return new Response(new ReadableStream<Uint8Array>({ start() {} }), { status: 200 });
+    });
+    await runNtfyInbound({
+      settings,
+      signal: controller.signal,
+      log,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => {},
+      idleMs: 10,
+      onMessage: () => {},
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("no event"));
   });
 });

@@ -99,10 +99,21 @@ export async function dedicatedLines(credentials: PhotonProjectCredentials, opti
   const now = options.now ?? Date.now;
   let data = await issueImessageTokens(credentials, options);
   let fetchedAt = now();
+  let renewing: Promise<void> | undefined;
   const current = async (): Promise<PhotonTokenData> => {
-    if (now() - fetchedAt >= data.expiresIn * 1000 * RENEW_AT_FRACTION) {
-      data = await issueImessageTokens(credentials, options);
-      fetchedAt = now();
+    // A token without a usable lifetime is renewed every minute, rather than never.
+    const lifetimeMs = Number.isFinite(data.expiresIn) && data.expiresIn > 0 ? data.expiresIn * 1000 * RENEW_AT_FRACTION : 60_000;
+    if (now() - fetchedAt >= lifetimeMs) {
+      // Lines that need a token at the same time share one request.
+      renewing ??= issueImessageTokens(credentials, options)
+        .then((fresh) => {
+          data = fresh;
+          fetchedAt = now();
+        })
+        .finally(() => {
+          renewing = undefined;
+        });
+      await renewing;
     }
     return data;
   };

@@ -1,8 +1,10 @@
 /**
  * Actions of the message_channel tool. A configured chat (Telegram, Discord bot, Slack bot, or a chat adapter)
  * takes send, react and upload-file, addressed by `target`, which must be the chat the config names. A chat of a
- * source takes a reply, addressed by `chat_id`, only when the session emitted that chat id. Every call goes through
- * an HttpClient, so tests answer it at the HTTP level. Tokens come from the notification config, never from the model.
+ * source takes a reply, addressed by `chat_id`, only when the session emitted that chat id. A chat adapter takes send
+ * only, when its OMC_<ID>=1 switch is set; the handoff gate does not apply to a send the model makes. Every call goes
+ * through an HttpClient, so tests answer it at the HTTP level. Tokens come from the notification config, never from the
+ * model.
  */
 
 import { randomBytes } from 'crypto';
@@ -16,7 +18,7 @@ import { resolveToolFile } from '../tools/tool-output.js';
 import type { HttpClient, HttpResponse } from './channel-transports.js';
 import { slackEscape } from './channel-transports.js';
 import { sendTelegramDocument } from './dispatcher.js';
-import { platformAdapter } from './platforms/registry.js';
+import { isAdapterActivated, platformAdapter } from './platforms/registry.js';
 import { redactTokens } from './redact.js';
 import type { NotificationConfig, NotificationPayload } from './types.js';
 
@@ -101,6 +103,7 @@ export async function runChannelAction(request: ChannelActionRequest, deps: Chan
   const adapter = platformAdapter(request.channel);
   if (adapter) {
     if (request.action !== 'send') throw new Error(`chat adapter ${request.channel} supports only send`);
+    if (!isAdapterActivated(request.channel)) throw new Error(`${request.channel} is not enabled`);
     const payload: NotificationPayload = {
       event: 'script-message',
       sessionId: 'message-channel',
@@ -199,7 +202,7 @@ function unsupported(request: ChannelActionRequest): never {
  * A project file for an upload. It must lie inside the project, must not be a key or secret file, and must be a
  * regular file; with `limitBytes` it must not be larger. A refusal names the reason and reads nothing.
  */
-function projectFile(media: string | undefined, limitBytes?: number): { filePath: string; name: string; size: number } {
+export function projectFile(media: string | undefined, limitBytes?: number): { filePath: string; name: string; size: number } {
   if (media === undefined || media === '') throw new Error('upload-file needs media: a project file path');
   try {
     const root = validateWorkingDirectory();
@@ -309,6 +312,7 @@ async function discordAction(request: ChannelActionRequest, http: HttpClient, ch
     }
     case 'react': {
       const messageId = requireField(request.messageId, 'messageId');
+      if (!/^\d+$/.test(messageId)) throw new Error('messageId must be a Discord message id: digits only');
       const emoji = requireField(request.emoji, 'emoji');
       await call(request.remove ? 'DELETE' : 'PUT', `${base}/messages/${messageId}/reactions/${encodeURIComponent(emoji)}/@me`);
       return request.remove ? 'removed reaction' : 'reacted';
