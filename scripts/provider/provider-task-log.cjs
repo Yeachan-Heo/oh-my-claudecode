@@ -207,7 +207,11 @@ const parseShortstat = (text) => {
 // is an ancestor of HEAD, then the merge-base with HEAD.
 const SHA_RE = /^[0-9a-f]{40,}$/;
 const sanitizeName = (name) => String(name).replace(/[^a-zA-Z0-9-]/g, '');
-const isAncestor = (ancestor, descendant, cwd, env, opts) => git(['merge-base', '--is-ancestor', ancestor, descendant], cwd, env, opts).code === 0;
+const ancestry = (ancestor, descendant, cwd, env, opts) => {
+  const r = git(['merge-base', '--is-ancestor', ancestor, descendant], cwd, env, opts);
+  return r.code === 0 ? true : (r.code === 1 ? false : null);
+};
+const isAncestor = (ancestor, descendant, cwd, env, opts) => ancestry(ancestor, descendant, cwd, env, opts) === true;
 // Mirrors findWorkspaceRoot of src/lib/worktree-paths.ts (the walk stops before $HOME).
 const findWorkspaceRoot = (startDir, env) => {
   if (env.OMC_DISABLE_MULTIREPO === '1') return null;
@@ -402,11 +406,12 @@ const firstParentBase = (branch, cwd, env, opts) => {
   return isAncestor(parent.out, branch, cwd, env, opts) ? parent.out : null;
 };
 const branchReflogEntries = (branch, cwd, env, opts, limit = 200) => {
-  const r = git(['reflog', 'show', '--format=%H%x00%gs', '-n', String(limit), `refs/heads/${branch}`], cwd, env, opts);
+  const r = git(['reflog', 'show', '--date=unix', '--format=%H%x00%gD%x00%gs', '-n', String(limit), `refs/heads/${branch}`], cwd, env, opts);
   if (r.code !== 0) return null;
   const entries = r.out.split('\n').filter(Boolean).map((line) => {
-    const [sha, subject = ''] = line.split('\u0000');
-    return { sha, subject };
+    const [sha, selector = '', subject = ''] = line.split('\u0000');
+    const at = /@\{(\d+)\}$/.exec(selector);
+    return { sha, subject, at: at ? Number(at[1]) : null };
   });
   return entries.length > 0 ? entries : null;
 };
@@ -415,31 +420,70 @@ const currentBranchName = (cwd, env, opts) => {
   return r.code === 0 && r.out ? r.out : null;
 };
 const isLeaderSyncMergeSubject = (subject, leader) => Boolean(leader) && [`merge ${leader}:`, `merge refs/heads/${leader}:`, `merge origin/${leader}:`, `merge remotes/origin/${leader}:`].some((prefix) => subject.startsWith(prefix));
-// A pull whose source ref is the leader branch (`pull [<opts>] <remote> <leader>: ...`), not a feature branch.
-const isLeaderSyncPullSubject = (subject, leader) => {
-  if (!leader || !/^pull /.test(subject)) return false;
+// The ref a `pull [<opts>] <remote> [<refspec>]` reflog subject names (before the outcome colon).
+const pullSourceRef = (subject) => {
   const colon = subject.lastIndexOf(':');
-  const ref = (colon > 0 ? subject.slice(0, colon) : subject).trim().split(/\s+/).pop() || '';
-  return ref === leader || ref === `refs/heads/${leader}` || ref === `origin/${leader}` || ref === `remotes/origin/${leader}` || ref.endsWith(`/${leader}`);
+  return (colon > 0 ? subject.slice(0, colon) : subject).trim().split(/\s+/).pop() || '';
 };
-const leaderStates = (leader, cwd, env, opts) => {
-  if (!leader) return null;
-  const r = git(['reflog', 'show', '--format=%H', `refs/heads/${leader}`], cwd, env, opts);
-  return r.code === 0 ? r.out.split(/\s+/).filter(Boolean) : null;
+// The ref a `merge [<commit>...]` reflog subject names (before the outcome colon).
+const mergeSourceRef = (subject) => {
+  const m = /^merge ([^:]+):/.exec(subject);
+  return m ? m[1].trim() : '';
 };
-// Any recorded leader state (including the current tip) that contains sha, for explicit leader SHA imports.
-const isLeaderStateCommit = (sha, leader, cwd, env, opts) => {
+// A pull whose source is the leader branch itself or one of its verified remote-tracking refs. A feature branch named
+// `feature/main` is not a leader sync merely because it ends in the leader name.
+const isLeaderSyncPullSubject = (subject, leader, cwd, env, opts) => {
+  if (!leader || !/^pull /.test(subject)) return false;
+  const ref = pullSourceRef(subject);
+  if (ref === leader || ref === `refs/heads/${leader}`) return true;
+  if (!ref) return false;
+  const remotes = git(['remote'], cwd, env, opts);
+  if (remotes.code !== 0) return false;
+  return remotes.out.split(/\s+/).filter(Boolean).some((remote) => {
+    if (ref !== `${remote}/${leader}` && ref !== `remotes/${remote}/${leader}` && ref !== `refs/remotes/${remote}/${leader}`) return false;
+    const verified = git(['rev-parse', '--verify', '--quiet', `refs/remotes/${remote}/${leader}`], cwd, env, opts);
+    return verified.code === 0;
+  });
+};
+const leaderReflogEntries = (leader, cwd, env, opts) => (leader ? branchReflogEntries(leader, cwd, env, opts) : null);
+const leaderStateContains = (sha, state, cwd, env, opts) => Boolean(state) && SHA_RE.test(state.sha) && (state.sha === sha || isAncestor(sha, state.sha, cwd, env, opts));
+const isCommitActionSubject = (subject) => /^(commit( \(amend\)| \(cherry-pick\)| \(revert\))?|cherry-pick|revert|am):/.test(subject);
+const sameWorkerRef = (ref, workerBranch) => Boolean(workerBranch) && (ref === workerBranch || ref === `refs/heads/${workerBranch}` || ref === `origin/${workerBranch}` || ref === `remotes/origin/${workerBranch}` || ref === `refs/remotes/origin/${workerBranch}`);
+// Whether a leader reflog state was introduced by importing this worker branch (by name, by a fast-forward to a commit
+// contained in it, or by a deferred merge of it). Such a state is worker provenance, not leader history.
+const leaderEntryImportsWorker = (entry, cwd, env, opts, ctx = {}) => {
+  const workerBranch = ctx.workerBranch || ctx.branch;
+  if (!entry || !workerBranch) return false;
+  const subject = entry.subject;
+  const ref = /^merge /.test(subject) ? mergeSourceRef(subject) : (/^pull /.test(subject) ? pullSourceRef(subject) : '');
+  if (sameWorkerRef(ref, workerBranch)) return true;
+  if (isCommitActionSubject(subject)) return false;
+  if (/Fast-forward/i.test(subject) && ctx.branchTip && isAncestor(entry.sha, ctx.branchTip, cwd, env, opts)) return true;
+  if ((/^commit \(merge\):/.test(subject) || /Merge made by/i.test(subject)) && ctx.branchTip) {
+    const imported = pullImportedCommit(entry.sha, cwd, env, opts);
+    if (imported && isAncestor(imported, ctx.branchTip, cwd, env, opts)) return true;
+  }
+  return false;
+};
+// Leader provenance at the import event: the oldest recorded leader state containing sha must not be an import of this
+// worker branch, and it must not have been recorded after the worker action. Later leader ancestry (for example a
+// fast-forward to the worker branch) must not retroactively turn worker work into inherited leader history.
+const isLeaderStateBefore = (sha, leader, cwd, env, opts, ctx = {}) => {
   if (!SHA_RE.test(sha)) return false;
-  const states = leaderStates(leader, cwd, env, opts);
-  return Boolean(states) && states.some((state) => state === sha || isAncestor(sha, state, cwd, env, opts));
-};
-// A leader state older than the newest leader reflog entry: proves the commit was leader history before the current
-// integration moved the leader branch, so a later fast-forward/merge of worker work does not retroactively make it
-// inherited.
-const isEarlierLeaderState = (sha, leader, cwd, env, opts) => {
-  if (!SHA_RE.test(sha)) return false;
-  const states = leaderStates(leader, cwd, env, opts);
-  return Boolean(states) && states.slice(1).some((state) => state === sha || isAncestor(sha, state, cwd, env, opts));
+  const entries = leaderReflogEntries(leader, cwd, env, opts);
+  if (!entries) return false;
+  // A task read from the worker branch itself cannot identify the leader branch by name; preserve the established
+  // fallback that an older state of the current branch was inherited before the newest integration.
+  const workerBranch = ctx.workerBranch || ctx.branch;
+  if (workerBranch && leader === workerBranch) return entries.slice(1).some((state) => leaderStateContains(sha, state, cwd, env, opts));
+  let introduction = null;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (leaderStateContains(sha, entries[i], cwd, env, opts)) { introduction = entries[i]; break; }
+  }
+  if (!introduction) return false;
+  if (leaderEntryImportsWorker(introduction, cwd, env, opts, ctx)) return false;
+  if (ctx.at != null && introduction.at != null && introduction.at > ctx.at) return false;
+  return true;
 };
 // A leader import is a merge whose imported parent is the leader state at integration (the tip before the leader moved to
 // mergeSha, or any earlier leader commit) and whose tree adds nothing to that parent: a worker that edits before
@@ -472,47 +516,46 @@ const pullImportedCommit = (sha, cwd, env, opts) => {
 // proven by the leader's reflog or imported parent) keeps the worker history on its first parent, so a chain step
 // through it lands on the pre-merge worker tip. The fast-forward wording belongs to merge/pull actions only: in
 // `commit (merge): <message>` the rest is the user's message.
-const isInheritedMergeReflogEntry = (sha, subject, leader, mergeSha, cwd, env, opts) => {
+const isInheritedMergeReflogEntry = (sha, subject, leader, mergeSha, cwd, env, opts, ctx = {}) => {
   const pullAction = isPullAction(subject);
   const mergeAction = /^merge /.test(subject);
   if (!/^(merge |commit \(merge\):)/.test(subject) && !pullAction) return false;
   if (mergeAction || pullAction) {
     if (/Already up to date/i.test(subject)) return true;
     if (/Fast-forward/i.test(subject)) {
-      if (isLeaderSyncMergeSubject(subject, leader) || isLeaderSyncPullSubject(subject, leader)) return true;
-      const m = /^merge ([0-9a-f]{7,40}):/.exec(subject);
-      if (m && isLeaderStateCommit(sha, leader, cwd, env, opts)) return true;
-      return isEarlierLeaderState(sha, leader, cwd, env, opts);
+      if (isLeaderSyncMergeSubject(subject, leader) || isLeaderSyncPullSubject(subject, leader, cwd, env, opts)) return true;
+      return isLeaderStateBefore(sha, leader, cwd, env, opts, ctx);
     }
   }
   if (mergeAction && isLeaderSyncMergeSubject(subject, leader)) return true;
   if (pullAction) {
     const imported = pullImportedCommit(sha, cwd, env, opts);
-    return (Boolean(imported) && isEarlierLeaderState(imported, leader, cwd, env, opts)) || isLeaderSyncPullSubject(subject, leader);
+    return (Boolean(imported) && isLeaderStateBefore(imported, leader, cwd, env, opts, ctx)) || isLeaderSyncPullSubject(subject, leader, cwd, env, opts);
   }
   return isLeaderImportMerge(sha, mergeSha, leader, cwd, env, opts);
 };
-const isWorkerMergeReflogEntry = (sha, subject, leader, mergeSha, cwd, env, opts) => (/^(merge |commit \(merge\):)/.test(subject) || isPullAction(subject)) && !isInheritedMergeReflogEntry(sha, subject, leader, mergeSha, cwd, env, opts);
-const isDirectWorkerReflogEntry = (sha, subject, leader, mergeSha, cwd, env, opts) => /^(commit( \(amend\)| \(cherry-pick\)| \(revert\))?|cherry-pick|revert|am):/.test(subject) || isWorkerMergeReflogEntry(sha, subject, leader, mergeSha, cwd, env, opts);
+const isWorkerMergeReflogEntry = (sha, subject, leader, mergeSha, cwd, env, opts, ctx = {}) => (/^(merge |commit \(merge\):)/.test(subject) || isPullAction(subject)) && !isInheritedMergeReflogEntry(sha, subject, leader, mergeSha, cwd, env, opts, ctx);
+const isDirectWorkerReflogEntry = (sha, subject, leader, mergeSha, cwd, env, opts, ctx = {}) => /^(commit( \(amend\)| \(cherry-pick\)| \(revert\))?|cherry-pick|revert|am):/.test(subject) || isWorkerMergeReflogEntry(sha, subject, leader, mergeSha, cwd, env, opts, ctx);
 // `rebase (finish)` re-points the branch at a rewritten tip and refers back to the pre-rebase tip, which can be another
 // `rebase (finish)` or an inherited leader merge after consecutive rewrites: follow the chain to the entry that created
 // the rewritten commits. A `reset:` before the rewrite keeps the target commit's own provenance (only the commits above
 // it were discarded).
-const isWorkerReflogEntry = (entries, index, leader, mergeSha, cwd, env, opts) => {
+const isWorkerReflogEntry = (entries, index, leader, mergeSha, cwd, env, opts, ctx = {}) => {
   const entry = entries[index];
   if (!entry) return false;
-  if (isDirectWorkerReflogEntry(entry.sha, entry.subject, leader, mergeSha, cwd, env, opts)) return true;
+  const entryCtx = { ...ctx, at: entry.at };
+  if (isDirectWorkerReflogEntry(entry.sha, entry.subject, leader, mergeSha, cwd, env, opts, entryCtx)) return true;
   if (REWRITE_REFLOG_RE.test(entry.subject)) {
     const onto = rewriteTarget(entry.subject);
     // A rebase that skipped every conflicting commit leaves the tip at its inherited target: ownership of the
     // discarded attempt must not propagate.
     if (onto && entry.sha === onto) return false;
-    return isWorkerReflogEntry(entries, index + 1, leader, mergeSha, cwd, env, opts);
+    return isWorkerReflogEntry(entries, index + 1, leader, mergeSha, cwd, env, opts, ctx);
   }
-  if (isInheritedMergeReflogEntry(entry.sha, entry.subject, leader, mergeSha, cwd, env, opts)) return isWorkerReflogEntry(entries, index + 1, leader, mergeSha, cwd, env, opts);
+  if (isInheritedMergeReflogEntry(entry.sha, entry.subject, leader, mergeSha, cwd, env, opts, entryCtx)) return isWorkerReflogEntry(entries, index + 1, leader, mergeSha, cwd, env, opts, ctx);
   if (/^reset: /.test(entry.subject)) {
     const target = entries.findIndex((e, i) => i > index && e.sha === entry.sha);
-    return target > index && isWorkerReflogEntry(entries, target, leader, mergeSha, cwd, env, opts);
+    return target > index && isWorkerReflogEntry(entries, target, leader, mergeSha, cwd, env, opts, ctx);
   }
   return false;
 };
@@ -522,16 +565,36 @@ const rewriteTarget = (subject) => {
   const m = REWRITE_REFLOG_RE.test(subject) && / onto ([0-9a-f]{40})$/.exec(subject);
   return m ? m[1] : null;
 };
-const withinWorkerRewrite = (sha, entries, leader, tip, cwd, env, opts) => entries.some((entry, i) => {
+const withinWorkerRewrite = (sha, entries, leader, tip, cwd, env, opts, ctx = {}) => entries.some((entry, i) => {
   const onto = rewriteTarget(entry.subject);
-  return Boolean(onto) && sha !== onto && isWorkerReflogEntry(entries, i, leader, tip, cwd, env, opts) && isAncestor(onto, sha, cwd, env, opts) && isAncestor(sha, entry.sha, cwd, env, opts);
+  return Boolean(onto) && sha !== onto && isWorkerReflogEntry(entries, i, leader, tip, cwd, env, opts, ctx) && isAncestor(onto, sha, cwd, env, opts) && isAncestor(sha, entry.sha, cwd, env, opts);
 });
-const boundaryIncludesWorkerCommits = (boundary, branch, wtBase, cwd, env, opts) => {
+// The commit range a branch reflog entry contributed to the worker branch: everything after the previous recorded branch
+// state through the entry tip. A feature fast-forward therefore covers the whole imported feature history, not only the
+// final tip that the reflog records.
+const workerContributionRange = (entries, index, leader, tip, cwd, env, opts, ctx = {}) => {
+  const entry = entries[index];
+  if (!entry || !SHA_RE.test(entry.sha) || REWRITE_REFLOG_RE.test(entry.subject)) return null;
+  const entryCtx = { ...ctx, at: entry.at };
+  if (!isDirectWorkerReflogEntry(entry.sha, entry.subject, leader, tip, cwd, env, opts, entryCtx)) return null;
+  const previous = entries[index + 1]?.sha;
+  if (!SHA_RE.test(previous) || previous === entry.sha) return null;
+  return { from: previous, to: entry.sha };
+};
+const withinWorkerContribution = (sha, entries, leader, tip, cwd, env, opts, ctx = {}) => entries.some((entry, i) => {
+  const range = workerContributionRange(entries, i, leader, tip, cwd, env, opts, ctx);
+  if (!range || sha === range.from) return false;
+  if (!isAncestor(range.from, sha, cwd, env, opts) || !isAncestor(sha, range.to, cwd, env, opts)) return false;
+  // A leader commit inside an imported range was inherited at import time, not worker work.
+  return !isLeaderStateBefore(sha, leader, cwd, env, opts, { ...ctx, at: entry.at });
+});
+const boundaryIncludesWorkerCommits = (boundary, branch, branchTip, wtBase, cwd, env, opts) => {
   const entries = branchReflogEntries(branch, cwd, env, opts);
   if (entries) {
     const leader = currentBranchName(cwd, env, opts);
-    const provenance = entries.some(({ sha }, index) => SHA_RE.test(sha) && isWorkerReflogEntry(entries, index, leader, boundary, cwd, env, opts) && isAncestor(sha, boundary, cwd, env, opts) && !isAncestor(sha, wtBase, cwd, env, opts));
-    return provenance || (SHA_RE.test(boundary) && withinWorkerRewrite(boundary, entries, leader, boundary, cwd, env, opts));
+    const ctx = { branch, branchTip, wtBase };
+    const provenance = entries.some(({ sha }, index) => SHA_RE.test(sha) && isWorkerReflogEntry(entries, index, leader, boundary, cwd, env, opts, { ...ctx, at: entries[index].at }) && isAncestor(sha, boundary, cwd, env, opts) && !isAncestor(sha, wtBase, cwd, env, opts));
+    return provenance || withinWorkerContribution(boundary, entries, leader, branchTip, cwd, env, opts, ctx) || (SHA_RE.test(boundary) && withinWorkerRewrite(boundary, entries, leader, branchTip, cwd, env, opts, ctx));
   }
   const r = git(['rev-list', '--parents', '-n', '1', boundary], cwd, env, opts);
   if (r.code !== 0) return false;
@@ -545,8 +608,9 @@ const branchTipInheritedFromLeader = (branch, branchTip, cwd, env, opts) => {
   const entries = branchReflogEntries(branch, cwd, env, opts);
   if (!entries || entries[0].sha !== branchTip) return false;
   const leader = currentBranchName(cwd, env, opts);
-  if (REWRITE_REFLOG_RE.test(entries[0].subject)) return !isWorkerReflogEntry(entries, 0, leader, branchTip, cwd, env, opts);
-  if (/^(merge |pull )/.test(entries[0].subject)) return isInheritedMergeReflogEntry(entries[0].sha, entries[0].subject, leader, branchTip, cwd, env, opts);
+  const ctx = { branch, branchTip };
+  if (REWRITE_REFLOG_RE.test(entries[0].subject)) return !isWorkerReflogEntry(entries, 0, leader, branchTip, cwd, env, opts, ctx);
+  if (/^(merge |pull )/.test(entries[0].subject)) return isInheritedMergeReflogEntry(entries[0].sha, entries[0].subject, leader, branchTip, cwd, env, opts, { ...ctx, at: entries[0].at });
   if (/^commit \(merge\):/.test(entries[0].subject)) return isLeaderImportMerge(entries[0].sha, branchTip, leader, cwd, env, opts);
   return /^(reset:|branch:|pull |checkout: removing)/.test(entries[0].subject);
 };
@@ -560,8 +624,10 @@ const rebaseTargetBase = (branch, wtBase, branchTip, cwd, env, opts) => {
   const m = entry && / onto ([0-9a-f]{40})$/.exec(entry.subject);
   if (!m || m[1] === wtBase) return null;
   const leader = currentBranchName(cwd, env, opts);
-  if (entries.some(({ sha }, i) => sha === m[1] && isWorkerReflogEntry(entries, i, leader, branchTip, cwd, env, opts))
-    || withinWorkerRewrite(m[1], entries, leader, branchTip, cwd, env, opts)) return null;
+  const ctx = { branch, branchTip, wtBase };
+  if (entries.some(({ sha }, i) => sha === m[1] && isDirectWorkerReflogEntry(sha, entries[i].subject, leader, branchTip, cwd, env, opts, { ...ctx, at: entries[i].at }))
+    || withinWorkerContribution(m[1], entries, leader, branchTip, cwd, env, opts, ctx)
+    || withinWorkerRewrite(m[1], entries, leader, branchTip, cwd, env, opts, ctx)) return null;
   return isAncestor(wtBase, m[1], cwd, env, opts) && isAncestor(m[1], branchTip, cwd, env, opts) ? m[1] : null;
 };
 // The leader state the branch contains: the newest commit on HEAD's first-parent history that the branch contains,
@@ -573,7 +639,13 @@ const inheritedBaseline = (branch, wtBase, branchTip, cwd, env, opts) => {
   if (r.code !== 0) return null;
   const entries = branchReflogEntries(branch, cwd, env, opts);
   const leader = currentBranchName(cwd, env, opts);
-  const workerOwned = (sha) => Boolean(entries) && (entries.some((entry, i) => entry.sha === sha && isWorkerReflogEntry(entries, i, leader, branchTip, cwd, env, opts)) || withinWorkerRewrite(sha, entries, leader, branchTip, cwd, env, opts));
+  const ctx = { branch, branchTip, wtBase };
+  // Ownership of the sync tip itself, not merely its ancestry: an inherited leader sync tip is a leader baseline even
+  // when earlier worker commits are reachable below it.
+  const workerOwned = (sha) => Boolean(entries) && (
+    entries.some((entry) => entry.sha === sha && isDirectWorkerReflogEntry(entry.sha, entry.subject, leader, branchTip, cwd, env, opts, { ...ctx, at: entry.at }))
+    || withinWorkerContribution(sha, entries, leader, branchTip, cwd, env, opts, ctx)
+    || withinWorkerRewrite(sha, entries, leader, branchTip, cwd, env, opts, ctx));
   // A merge on HEAD's first-parent history is a valid baseline only when it is a leader merge: a worker/integration
   // merge has a worker-owned non-first parent (or cannot be classified without readable reflog provenance).
   const integrationMerge = (sha) => {
@@ -582,8 +654,9 @@ const inheritedBaseline = (branch, wtBase, branchTip, cwd, env, opts) => {
     const parents = rParents.out.split(/\s+/).filter(Boolean);
     if (parents.length <= 2) return false;
     if (!entries) return true;
-    return parents.slice(2).some((parent) => entries.some((entry, i) => entry.sha === parent && isWorkerReflogEntry(entries, i, leader, branchTip, cwd, env, opts))
-      || withinWorkerRewrite(parent, entries, leader, branchTip, cwd, env, opts));
+    return parents.slice(2).some((parent) => withinWorkerContribution(parent, entries, leader, branchTip, cwd, env, opts, ctx)
+      || withinWorkerRewrite(parent, entries, leader, branchTip, cwd, env, opts, ctx)
+      || entries.some((entry) => entry.sha === parent && isDirectWorkerReflogEntry(entry.sha, entry.subject, leader, branchTip, cwd, env, opts, { ...ctx, at: entry.at })));
   };
   for (const sha of r.out.split(/\s+/).filter(Boolean)) {
     if (!SHA_RE.test(sha) || sha === branchTip || workerOwned(sha) || integrationMerge(sha)) continue;
@@ -599,7 +672,9 @@ const inheritedBase = (branch, wtBase, branchTip, cwd, env, opts) => {
   const baseline = inheritedBaseline(branch, wtBase, branchTip, cwd, env, opts);
   if (!target) return baseline;
   if (!baseline) return target;
-  return isAncestor(target, baseline, cwd, env, opts) ? baseline : target;
+  const order = ancestry(target, baseline, cwd, env, opts);
+  // A failed ordering probe cannot select the older target: keep the inherited leader baseline.
+  return order === null ? baseline : (order ? baseline : target);
 };
 const gitPart = (team, worker, cwd, status, env, opts, startSha) => {
   const out = { branch: null, base_sha: null, files_changed: null, added: null, removed: null, success_without_changes: false };
@@ -615,12 +690,12 @@ const gitPart = (team, worker, cwd, status, env, opts, startSha) => {
     const boundary = firstParentBase(branch, cwd, env, opts);
     if (boundary && wtBase !== boundary) {
       if (boundary === branchTip) {
-        const workerCommits = boundaryIncludesWorkerCommits(boundary, branch, wtBase, cwd, env, opts);
+        const workerCommits = boundaryIncludesWorkerCommits(boundary, branch, branchTip, wtBase, cwd, env, opts);
         baseSha = !workerCommits && branchTipInheritedFromLeader(branch, branchTip, cwd, env, opts)
           ? boundary
           : (workerCommits && inheritedBase(branch, wtBase, branchTip, cwd, env, opts)) || wtBase;
       } else if (isAncestor(wtBase, boundary, cwd, env, opts)) {
-        baseSha = boundaryIncludesWorkerCommits(boundary, branch, wtBase, cwd, env, opts)
+        baseSha = boundaryIncludesWorkerCommits(boundary, branch, branchTip, wtBase, cwd, env, opts)
           ? inheritedBase(branch, wtBase, branchTip, cwd, env, opts) || wtBase
           : boundary;
       } else if (isAncestor(boundary, wtBase, cwd, env, opts)) baseSha = wtBase;
