@@ -834,6 +834,26 @@ describe.skipIf(!POSIX)('sweep', () => {
     expect(out.done).toBe(false);
   });
 
+  it.each([
+    { name: 'a non-array payload', issuesPages: '{}' },
+    { name: 'a non-array page', issuesPages: '[{}]' },
+  ])('reports new-issues unavailable for issue responses with $name and still runs custom probes', ({ issuesPages }) => {
+    fakeGh({ runs: GREEN_RUNS, issuesPages });
+    const marker = join(work, 'issue-page-probe.txt');
+    const probe = [process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1')`];
+    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200, probes: [probe] });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    expect(surfaceOf(out, 'new-issues')).toMatchObject({ status: 'unavailable' });
+    expect(surfaceOf(out, 'new-issues').evidence).toContain('gh api issues returned no issue pages');
+    expect(surfaceOf(out, 'probe-1')).toMatchObject({ status: 'ok', evidence: 'exit:0' });
+    expect(existsSync(marker)).toBe(true);
+    expect(out.coverage_gaps).toEqual(['new-issues']);
+    expect(out.done).toBe(false);
+  });
+
   it('keeps the watch open and checks other surfaces when fetching CI runs fails after tag resolution', () => {
     fakeGh({ runsError: 'gh: HTTP 500', issues: JSON.stringify([]) });
     writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200 });

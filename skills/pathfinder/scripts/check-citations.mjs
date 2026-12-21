@@ -206,9 +206,9 @@ function stripEdgeLabels(text) {
     out += char;
   }
   return out
-    .replace(/--\s+[\s\S]+?\s+-->/g, ' --> ')
-    .replace(/==\s+[\s\S]+?\s+==>/g, ' ==> ')
-    .replace(/-[.]\s+[\s\S]+?\s+[.]->/g, ' -.-> ');
+    .replace(/(?<!-)--\s+[\s\S]+?\s+-->/g, ' --> ')
+    .replace(/(?<!=)==\s+[\s\S]+?\s+==>/g, ' ==> ')
+    .replace(/(?<![-.])-[.]\s+[\s\S]+?\s+[.]->/g, ' -.-> ');
 }
 
 function maskMermaidStructures(text) {
@@ -362,6 +362,10 @@ function maskNodeDefs(text, defs) {
   return out + text.slice(last);
 }
 
+function isLabelFreeProperty(label) {
+  return label.startsWith('@{') && !/\blabel\s*:/i.test(label);
+}
+
 function parseMermaidBlock(text, startLine, block, ctx) {
   const statements = splitMermaidStatements(text, startLine);
   const edgeIds = new Set();
@@ -384,7 +388,12 @@ function parseMermaidBlock(text, startLine, block, ctx) {
     const nodeMatches = findNodeDefs(withoutClasses);
     for (const match of nodeMatches) {
       if (edgeIds.has(match.id) && match.label.startsWith('@{')) continue;
-      block.defs.push({ id: match.id, line: statement.line, cited: citations(match.label, ctx).length > 0 });
+      block.defs.push({
+        id: match.id,
+        line: statement.line,
+        cited: citations(match.label, ctx).length > 0,
+        labelFree: isLabelFreeProperty(match.label),
+      });
     }
     const withoutNodeDefs = maskNodeDefs(withoutClasses, nodeMatches);
     // Drop node labels and edge operators, then read the remaining node ids.
@@ -400,9 +409,21 @@ function parseMermaidBlock(text, startLine, block, ctx) {
 
 function closeMermaidBlock(file, block, problems) {
   const defined = new Set();
+  const defsById = new Map();
   for (const def of block.defs) {
     defined.add(def.id);
-    if (!def.cited) problems.push({ file, line: def.line, kind: 'node-no-citation' });
+    if (!defsById.has(def.id)) defsById.set(def.id, []);
+    defsById.get(def.id).push(def);
+  }
+  for (const defs of defsById.values()) {
+    const concrete = defs.filter((def) => !def.labelFree);
+    if (concrete.length === 0) {
+      problems.push({ file, line: defs[0].line, kind: 'node-no-citation' });
+      continue;
+    }
+    for (const def of concrete) {
+      if (!def.cited) problems.push({ file, line: def.line, kind: 'node-no-citation' });
+    }
   }
   const reported = new Set();
   for (const ref of block.refs) {

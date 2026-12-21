@@ -237,6 +237,53 @@ describe('pathfinder check-citations.mjs', () => {
     },
   );
 
+  it.each(['A --- B --> C', 'A === B ==> C', 'A -.- B -.-> C'])(
+    'does not strip chained open edges as inline labels: %s',
+    (chain) => {
+      writeArtifacts({
+        flowchart: [
+          '```mermaid',
+          'flowchart TD',
+          '  A["Start<br/>src/a.ts:1"]',
+          '  C["Done<br/>src/a.ts:3"]',
+          `  ${chain}`,
+          '```',
+          '',
+        ].join('\n'),
+      });
+      const { status, report } = run();
+      expect(status).toBe(1);
+      expect(report.problems).toContainEqual(
+        expect.objectContaining({ file: join('01-flowcharts', 'main.md'), line: 5, kind: 'node-no-citation' }),
+      );
+    },
+  );
+
+  it('preserves a cited node across a label-free property update', () => {
+    writeArtifacts({
+      flowchart: [
+        '```mermaid',
+        'flowchart TD',
+        '  A["Start<br/>src/a.ts:1"]',
+        '  A@{ shape: rect }',
+        '```',
+        '',
+      ].join('\n'),
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A@{ shape: rect }\n```\n',
+    });
+    const missing = run();
+    expect(missing.status).toBe(1);
+    expect(missing.report.problems).toContainEqual(
+      expect.objectContaining({ file: join('01-flowcharts', 'main.md'), kind: 'node-no-citation' }),
+    );
+  });
+
   it.each([
     ['subroutine', 'A[["Evaluate items[i]<br/>src/a.ts:1"]]'],
     ['double-circle', 'A(("call(items[i])<br/>src/a.ts:1"))'],
