@@ -103,6 +103,8 @@ export interface FleetEntry {
   generation?: string;
   /** True after a rearm recorded its intent but before its final registry write landed; the next record finishes it. */
   rearmPending?: boolean;
+  /** GitHub's time for the comment that announced this stop, when the stop was imported from another state root. */
+  notifiedAt?: string | null;
   releasedAt: string | null;
 }
 
@@ -125,6 +127,7 @@ const fleetEntrySchema = z.object({
   escalationApplied: z.boolean().optional(),
   generation: z.string().optional(),
   rearmPending: z.boolean().optional(),
+  notifiedAt: z.string().datetime().nullable().optional(),
   releasedAt: z.string().datetime().nullable(),
 });
 
@@ -319,8 +322,10 @@ function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
       // A stop whose comment is on GitHub but whose label is gone was rearmed elsewhere: this registry follows.
       // A stop that never reached GitHub keeps its record, so the failed label or comment still gets its retry.
       const evidence = latestEscalationCommentAt(ctx, input.repo, input.pr);
-      // Only a comment written for this stop is evidence of a rearm: an older generation's marker is not.
-      if (evidence !== null && evidence >= Date.parse(stored.needsHumanAt) - COMMENT_CLOCK_TOLERANCE_MS) {
+      // Only a comment written for this stop is evidence of a rearm: an older generation's marker is not. An imported
+      // stop dates its notification by GitHub's clock; a local one can only be compared with its own stop time.
+      const stopMark = Date.parse(stored.notifiedAt ?? stored.needsHumanAt);
+      if (evidence !== null && evidence >= stopMark - COMMENT_CLOCK_TOLERANCE_MS) {
         storeRearmed(ctx, key, stored, ctx.now);
       }
     }
@@ -604,7 +609,10 @@ function releaseStoppedPr(ctx: FleetContext, repo: string, pr: number, cutoff: n
   run(ctx, ['pr', 'comment', String(pr), '--repo', repo, '--body', body]);
   editLabel(ctx, repo, pr, '--remove-label', FLEET_TAKEOVER_LABEL);
   const after = readPrLabels(ctx, repo, pr);
-  if (!after.has(FLEET_NEEDS_HUMAN_LABEL)) {
+  const afterStop = latestEscalationCommentAt(ctx, repo, pr);
+  // A rearm removes the escalation label; a fresh escalation adds a newer comment. Either way the removal above is
+  // no longer bound to the stop this sweep decided to release, so the takeover goes back.
+  if (!after.has(FLEET_NEEDS_HUMAN_LABEL) || (afterStop !== null && escalatedAt !== null && afterStop > escalatedAt)) {
     // A rearm in another state root removed the escalation label while this release ran: honour it and put the
     // takeover back, rather than leaving the PR with no fleet label at all.
     editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
@@ -633,7 +641,7 @@ function latestEscalationCommentAt(ctx: FleetContext, repo: string, pr: number):
 /** Imports a stop GitHub records (another state root escalated the PR) so this registry reports and clears it too. */
 function adoptRemoteEscalation(ctx: FleetContext, key: string, repo: string, pr: number, now: number): FleetEntry {
   // GitHub is read before the registry lock: a 60 s gh call inside it would time out every other writer.
-  const notified = latestEscalationCommentAt(ctx, repo, pr) !== null;
+  const notifiedAt = latestEscalationCommentAt(ctx, repo, pr);
   return updateFleetState(ctx, (state) => {
     const base: FleetEntry = state.prs[key] ?? {
       repo,
@@ -652,7 +660,9 @@ function adoptRemoteEscalation(ctx: FleetContext, key: string, repo: string, pr:
     state.prs[key] = {
       ...base,
       needsHumanAt: iso(now),
-      escalationApplied: notified,
+      escalationApplied: notifiedAt !== null,
+      // A remote stop keeps GitHub's time for its notification: a rearm elsewhere leaves that comment behind.
+      notifiedAt: notifiedAt === null ? null : iso(notifiedAt),
       rearmPending: false,
     };
     return state.prs[key];
@@ -682,6 +692,7 @@ function storeRearmed(ctx: FleetContext, key: string, base: FleetEntry, now: num
       needsHumanAt: null,
       escalationApplied: false,
       rearmPending: false,
+      notifiedAt: null,
       generation: randomUUID(),
       releasedAt: null,
     };
