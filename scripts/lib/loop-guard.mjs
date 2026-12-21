@@ -83,12 +83,14 @@ export function loopGuardConfig(env = process.env) {
 /**
  * OMC_LOOP_GUARD_AGENTS: comma-separated `type=mode[:warnAt[:stopAt]]` entries, the type matched exactly. Returns a Map from
  * type to { mode, warnAt, stopAt } (a count that is not given is undefined), or null when the list is malformed. An empty
- * list is an empty Map. A malformed list is ignored as a whole, never per entry.
+ * list is an empty Map. A malformed list is ignored as a whole, never per entry. In stop mode the refusal drops the notes, so a
+ * warn count that is not below the effective stop count can never show a note: such an entry is malformed too.
  */
-function parseAgentOverrides(value) {
+function parseAgentOverrides(value, env) {
   const text = String(value ?? '').trim();
   const entries = new Map();
   if (!text) return entries;
+  const global = loopGuardConfig(env);
   for (const segment of text.split(',')) {
     const entry = segment.trim();
     const eq = entry.indexOf('=');
@@ -98,11 +100,10 @@ function parseAgentOverrides(value) {
     const [mode, ...counts] = entry.slice(eq + 1).split(':');
     if (!AGENT_OVERRIDE_MODES.has(mode) || counts.length > 2) return null;
     if (!counts.every((count) => POSITIVE_INTEGER.test(count))) return null;
-    entries.set(type, {
-      mode,
-      warnAt: counts[0] === undefined ? undefined : Number(counts[0]),
-      stopAt: counts[1] === undefined ? undefined : Number(counts[1]),
-    });
+    const warnAt = counts[0] === undefined ? undefined : Number(counts[0]);
+    const stopAt = counts[1] === undefined ? undefined : Number(counts[1]);
+    if (mode === 'stop' && (warnAt ?? global.warnAt) >= (stopAt ?? global.stopAt)) return null;
+    entries.set(type, { mode, warnAt, stopAt });
   }
   return entries;
 }
@@ -113,7 +114,7 @@ function parseAgentOverrides(value) {
  */
 export function resolveGuardSettings(agentType, env = process.env) {
   const global = loopGuardConfig(env);
-  const entry = typeof agentType === 'string' && agentType ? parseAgentOverrides(env.OMC_LOOP_GUARD_AGENTS)?.get(agentType) : undefined;
+  const entry = typeof agentType === 'string' && agentType ? parseAgentOverrides(env.OMC_LOOP_GUARD_AGENTS, env)?.get(agentType) : undefined;
   if (!entry) return global;
   return {
     ...global,
@@ -250,7 +251,7 @@ function spiralVerdict(tool, file, sessionId) {
  */
 export async function evaluateLoopGuard(data, directory, env = process.env) {
   const list = String(env.OMC_LOOP_GUARD_AGENTS ?? '').trim();
-  if (list && parseAgentOverrides(list) === null) await journalInvalidAgents(list, directory);
+  if (list && parseAgentOverrides(list, env) === null) await journalInvalidAgents(list, directory);
   const config = resolveGuardSettings(data?.agent_type, env);
   if (config.mode === 'off') return null;
   const tool = typeof data?.tool_name === 'string' ? data.tool_name : '';
