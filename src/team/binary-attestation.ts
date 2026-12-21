@@ -1,21 +1,21 @@
-import { lstatSync, realpathSync, statSync, type BigIntStats } from 'fs';
-import { dirname } from 'path';
-import { z } from 'zod';
+import { lstatSync, readlinkSync, statSync, type BigIntStats } from 'fs';
+import { dirname, isAbsolute, resolve, sep } from 'path';
 
 /**
  * Identity attestation for a resolved worker CLI binary.
  *
  * Path checks in model-contract.ts only prove where a binary was found. This
- * module records what the file is (dev:ino, size, mtime) and who can change
- * the directories that hold it, then re-checks that identity before each
- * worker spawn. Gated by OMC_WORKER_BINARY_ATTEST=1.
+ * module records what the file is (dev:ino, size, mtime), which directories and
+ * links the launch path passes through, and who can change each of them, then
+ * re-checks that identity before each worker spawn. Gated by
+ * OMC_WORKER_BINARY_ATTEST=1.
  */
 
 export type BinaryAttestationRefusal =
   | 'owner_untrusted'
   | 'file_writable_by_others'
-  | 'ancestor_symlink'
-  | 'ancestor_writable';
+  | 'ancestor_writable'
+  | 'symlink_limit';
 
 export type BinaryAttestationCode =
   | BinaryAttestationRefusal
@@ -42,22 +42,6 @@ export interface AttestedBinary {
 }
 
 export type WorkerBinaryAttestation = AttestedBinary | { status: 'skipped_platform' };
-
-export const workerBinaryAttestationSchema: z.ZodType<WorkerBinaryAttestation> = z.discriminatedUnion('status', [
-  z.object({
-    status: z.literal('attested'),
-    path: z.string(),
-    realpath: z.string(),
-    dev: z.string(),
-    ino: z.string(),
-    uid: z.number(),
-    mode: z.number(),
-    size: z.string(),
-    mtimeNs: z.string(),
-    chain: z.array(z.object({ path: z.string(), dev: z.string(), ino: z.string() })),
-  }),
-  z.object({ status: z.literal('skipped_platform') }),
-]);
 
 export class BinaryAttestationRefusedError extends Error {
   constructor(readonly code: BinaryAttestationCode) {
@@ -94,40 +78,81 @@ export function isWritableAncestor(stat: Pick<BigIntStats, 'mode' | 'gid'>, uid:
   return (stat.mode & 0o020n) !== 0n && !isUserPrivateGroup(stat.gid, uid);
 }
 
-function ancestorsOf(file: string): string[] {
-  const dirs: string[] = [];
-  for (let dir = dirname(file); ; dir = dirname(dir)) {
-    dirs.unshift(dir);
-    if (dirname(dir) === dir) return dirs;
+/** The kernel's own limit (Linux MAXSYMLINKS); a longer chain is refused instead of followed. */
+export const SYMLINK_HOP_LIMIT = 40;
+
+/**
+ * Resolve `launchPath` one component at a time and check everything the resolution passes through. A real directory
+ * must be owned by root or the current user, and unless it is sticky it must not be writable by others, nor by its
+ * group unless that group is the user's private group (see isUserPrivateGroup). A symlink must be owned by root or the
+ * current user: its owner can replace it even in a sticky directory. Each directory and link is recorded in the chain,
+ * so verification sees a replaced one. A chain longer than SYMLINK_HOP_LIMIT is refused.
+ */
+function resolveAttestedPath(launchPath: string): {
+  realpath: string;
+  chain: BinaryAttestationChainEntry[];
+} {
+  const chain: BinaryAttestationChainEntry[] = [];
+  const recorded = new Set<string>();
+  const record = (path: string, stat: BigIntStats): void => {
+    if (recorded.has(path)) return;
+    recorded.add(path);
+    chain.push({ path, dev: stat.dev.toString(), ino: stat.ino.toString() });
+  };
+  const uid = process.getuid?.();
+  // The root is the first directory of every absolute path: check and record it like the ones the walk reaches.
+  const root = lstatSync(sep, { bigint: true });
+  assertTrustedOwner(root.uid);
+  if (isWritableAncestor(root, uid)) refuse('ancestor_writable');
+  record(sep, root);
+  const absolute = isAbsolute(launchPath) ? launchPath : resolve(launchPath);
+  const queue = absolute.split(sep).filter((part) => part !== '' && part !== '.');
+  let current: string = sep;
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const part = queue.shift()!;
+    if (part === '..') {
+      current = dirname(current);
+      continue;
+    }
+    const next = current === sep ? `${sep}${part}` : `${current}${sep}${part}`;
+    const stat = lstatSync(next, { bigint: true });
+    if (stat.isSymbolicLink()) {
+      assertTrustedOwner(stat.uid);
+      record(next, stat);
+      hops += 1;
+      if (hops > SYMLINK_HOP_LIMIT) refuse('symlink_limit');
+      const target = readlinkSync(next);
+      if (isAbsolute(target)) current = sep;
+      queue.unshift(...target.split(sep).filter((segment) => segment !== '' && segment !== '.'));
+      continue;
+    }
+    // The last component is the binary itself: its own identity is checked by the caller.
+    if (queue.length > 0) {
+      assertTrustedOwner(stat.uid);
+      if (isWritableAncestor(stat, uid)) refuse('ancestor_writable');
+      record(next, stat);
+    }
+    current = next;
   }
+
+  return { realpath: current, chain };
 }
 
 /**
- * Attest the binary at `binaryPath`. The target is `realpathSync` of the path
- * (a symlink to an npm package is allowed). The binary itself must not be
- * writable by group or others. Every directory from the root down to the
- * target's parent must be a real directory owned by root or the current user.
- * Unless it has the sticky bit, such a directory must not be writable by others,
- * and must not be writable by its group unless that group is the user's private
- * group (see isUserPrivateGroup). Throws BinaryAttestationRefusedError with the
- * refusal code.
+ * Attest the binary at `binaryPath`. A symlink to an npm package is allowed. The binary itself must not be writable by
+ * group or others, and every directory and symlink of the launch path must pass the checks of resolveAttestedPath: a
+ * writer of a directory that holds a link, or a foreign owner of the link, could retarget it after the check and the
+ * spawn would start an unchecked executable. Throws BinaryAttestationRefusedError with the refusal code.
  */
 export function attestBinary(binaryPath: string): WorkerBinaryAttestation {
   if (process.platform === 'win32') return { status: 'skipped_platform' };
 
-  const realpath = realpathSync(binaryPath);
+  const { realpath, chain } = resolveAttestedPath(binaryPath);
   const file = statSync(realpath, { bigint: true });
   assertTrustedOwner(file.uid);
   if ((file.mode & 0o022n) !== 0n) refuse('file_writable_by_others');
-
-  const chain: BinaryAttestationChainEntry[] = [];
-  for (const dir of ancestorsOf(realpath)) {
-    const stat = lstatSync(dir, { bigint: true });
-    if (stat.isSymbolicLink()) refuse('ancestor_symlink');
-    assertTrustedOwner(stat.uid);
-    if (isWritableAncestor(stat, process.getuid?.())) refuse('ancestor_writable');
-    chain.push({ path: dir, dev: stat.dev.toString(), ino: stat.ino.toString() });
-  }
 
   return {
     status: 'attested',
@@ -180,8 +205,29 @@ export function verifyAttestation(attestation: WorkerBinaryAttestation): void {
   }
 }
 
+/**
+ * Validate a persisted attestation. Hand-written on purpose: the plugin and hook dist is loaded without node_modules
+ * (tests/integration/plugin-hud-node-modules-free.test.ts), and this module is part of that closure, so it cannot import
+ * zod like the rest of src does.
+ */
 export function isWorkerBinaryAttestation(value: unknown): value is WorkerBinaryAttestation {
-  return workerBinaryAttestationSchema.safeParse(value).success;
+  if (!value || typeof value !== 'object') return false;
+  const record = value as Record<string, unknown>;
+  if (record.status === 'skipped_platform') return true;
+  return record.status === 'attested'
+    && typeof record.path === 'string'
+    && typeof record.realpath === 'string'
+    && typeof record.dev === 'string'
+    && typeof record.ino === 'string'
+    && typeof record.uid === 'number'
+    && typeof record.mode === 'number'
+    && typeof record.size === 'string'
+    && typeof record.mtimeNs === 'string'
+    && Array.isArray(record.chain)
+    && record.chain.every(entry => {
+      const link = entry as Record<string, unknown> | null;
+      return !!link && typeof link.path === 'string' && typeof link.dev === 'string' && typeof link.ino === 'string';
+    });
 }
 
 export function isWorkerBinaryAttestEnabled(env: NodeJS.ProcessEnv = process.env): boolean {

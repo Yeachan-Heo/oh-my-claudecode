@@ -5979,9 +5979,9 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(mocks.sendToWorker).not.toHaveBeenCalled();
   });
 
-  describe('worker binary attestation (OMC_WORKER_BINARY_ATTEST)', () => {
+  describe.skipIf(process.platform === 'win32')('worker binary attestation (OMC_WORKER_BINARY_ATTEST)', () => {
     async function startWithBinaryReplacedAfterPreflight(
-      swapAt: 'before_lifecycle_lock' | 'before_first_spawn' = 'before_first_spawn',
+      swapAt: 'before_lifecycle_lock' | 'before_first_spawn' | 'none' = 'before_first_spawn',
     ): Promise<Error | undefined> {
       cwd = await mkdtempFixture('omc-runtime-v2-binary-attest-');
       const binDir = join(cwd, 'bin');
@@ -5996,12 +5996,18 @@ describe('runtime v2 startup inbox dispatch', () => {
         await chmod(`${binaryPath}.new`, 0o755);
         await rename(`${binaryPath}.new`, binaryPath);
       };
-      if (swapAt === 'before_lifecycle_lock') {
+      if (swapAt === 'none') {
+        // No swap: the attested binary stays as it was, so an enabled launch must proceed.
+      } else if (swapAt === 'before_lifecycle_lock') {
         // Runs after preflight attestation, before the lock body reserves any state.
         mocks.beforeLifecycleLock = replaceBinary;
       } else {
-        // Runs after preflight and before the first worker spawn: a same-path swap.
-        mocks.applyMainVerticalLayout.mockImplementationOnce(replaceBinary);
+        // Runs after preflight and after the lifecycle lock, on the split-target check that precedes the recheck: a
+        // same-path swap.
+        mocks.workerPaneBelongsToOwnedProviderTarget.mockImplementationOnce(async () => {
+          await replaceBinary();
+          return true;
+        });
       }
       const { startTeamV2 } = await import('../runtime-v2.js');
       try {
@@ -6024,6 +6030,19 @@ describe('runtime v2 startup inbox dispatch', () => {
         const error = await startWithBinaryReplacedAfterPreflight();
         expect(error?.message).toContain('worker_binary_attestation_failed:codex:binary_replaced');
         expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+        expect(existsSync(absPath(cwd, TeamPaths.config('dispatch-team')))).toBe(false);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('refuses before the split allocates a pane, so no pane is left behind', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const error = await startWithBinaryReplacedAfterPreflight();
+        expect(error?.message).toContain('worker_binary_attestation_failed:codex:binary_replaced');
+        expect(mocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+        expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
         expect(existsSync(absPath(cwd, TeamPaths.config('dispatch-team')))).toBe(false);
       } finally {
         vi.unstubAllEnvs();
@@ -7277,6 +7296,17 @@ describe('runtime v2 startup inbox dispatch', () => {
         expect(existsSync(absPath(cwd, TeamPaths.config('dispatch-team')))).toBe(false);
       } finally {
         mocks.beforeLifecycleLock = undefined;
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('starts an unchanged attested binary when the switch is on', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const error = await startWithBinaryReplacedAfterPreflight('none');
+        expect(error).toBeUndefined();
+        expect(mocks.spawnOwnedWorkerInPane).toHaveBeenCalled();
+      } finally {
         vi.unstubAllEnvs();
       }
     });

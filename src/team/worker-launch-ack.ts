@@ -14,7 +14,7 @@ import { atomicWriteJson } from '../lib/atomic-write.js';
 import { lockPathFor, withFileLock } from '../lib/file-lock.js';
 import { checkHostLoadGate } from '../lib/host-load-gate.js';
 import { isHerdrPaneId } from './pane-id.js';
-import { assertWorkerBinaryAttested, workerBinaryAttestationSchema, type WorkerBinaryAttestation } from './binary-attestation.js';
+import { assertWorkerBinaryAttested, isWorkerBinaryAttestation, type WorkerBinaryAttestation } from './binary-attestation.js';
 import { gzipSync } from 'node:zlib';
 import { z } from 'zod';
 
@@ -849,7 +849,7 @@ export function buildWorkerLaunchBootstrapSpec(
   options: { releaseAfterSpawn?: boolean; providerEnv?: NodeJS.ProcessEnv | Record<string, string>; platform?: NodeJS.Platform; binaryAttestation?: WorkerBinaryAttestation } = {},
 ): WorkerLaunchBootstrapSpec {
   if (!isValidIdentity(attempt)) throw new Error('worker_launch_attempt_identity_invalid');
-  if (options.binaryAttestation !== undefined && !workerBinaryAttestationSchema.safeParse(options.binaryAttestation).success) {
+  if (options.binaryAttestation !== undefined && !isWorkerBinaryAttestation(options.binaryAttestation)) {
     throw new Error('worker_launch_binary_attestation_invalid');
   }
   // The Windows supervisor runs a batch provider through cmd.exe; refuse an
@@ -2062,7 +2062,7 @@ function isValidBootstrapSpec(
     && isExactText(spec.provider_argv[0])
     && spec.provider_argv.slice(1).every(argument => typeof argument === 'string')
     && isValidProviderEnvironment(spec.provider_env, platform)
-    && (spec.binary_attestation === undefined || workerBinaryAttestationSchema.safeParse(spec.binary_attestation).success)
+    && (spec.binary_attestation === undefined || isWorkerBinaryAttestation(spec.binary_attestation))
     && typeof spec.cwd === 'string'
     && spec.cwd.length > 0
     && Number.isSafeInteger(spec.decision_timeout_ms)
