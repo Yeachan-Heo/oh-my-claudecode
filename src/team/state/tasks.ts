@@ -371,6 +371,7 @@ export async function transitionTaskStatus(
       delegation_compliance: to === 'completed' ? delegationCompliance ?? v.delegation_compliance : v.delegation_compliance,
       ...(escalation !== undefined ? { escalation: escalation ?? undefined } : {}),
       claim: undefined,
+      last_claim_launch_attempt_id: v.claim.launch_attempt_id,
       version: v.version + 1,
       ...(terminalData && 'metadata' in terminalData && terminalData.metadata
         ? { metadata: { ...(v.metadata ?? {}), ...terminalData.metadata } }
