@@ -872,25 +872,27 @@ function inExtraPaths(path, config, home = homedir()) {
 }
 // A Bash command that writes to the supervision or to a .git component: a write command (or sed -i) with a protected path among the arguments, or a redirect (>, >>) with a protected target.
 // A heuristic like the parser above: interpreters (python -c, node -e), scripts and variables are not seen.
+// A redirect operator (>, >>, >|, >&, &>, &>>, <>, with an optional fd number) and the word that follows it as its target.
+const REDIRECT_TARGET = /(?:&>>|&>|(?<!\d)(?:\d*<>|\d*>>|\d*>[|&]?))\s*([^\s;&|()<>{}`]+)/g;
 function bashWritesSupervision(command, config = guardConfig()) {
   const text = String(command).replace(/"[^"]*"|'[^']*'/g, (q) => keepWord(q)).replace(/["'\\]/g, ''); // the same word boundaries as the kill parser above: a quoted write target keeps its name whole (tee '/home/u/.claude/settings local.json')
-  const segments = text.split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   const isProtected = (x) => writesSupervision(x) || inExtraPaths(x, config);
+  // The target of a redirect is the word after its operator, also when it is glued to the operator (>|path, >&path, 1<>path, 2>path). The split below
+  // cuts at | and &, so the operators are read on the whole text, before the split.
+  for (const [, target] of text.matchAll(REDIRECT_TARGET)) {
+    if (isProtected(target)) return `write to the supervision configuration (redirect to ${target})`;
+    if (writesGit(target)) return `write to a .git component of the repository (redirect to ${target}); a hook written by the worker would run at the lead's next commit`;
+  }
+  const segments = text.split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   for (const segment of segments) {
     const t = segment.trim().split(/\s+/).filter(Boolean);
     if (!t.length) continue;
     const name = base(t[0]);
     const writes = WRITE_COMMANDS.has(name) || (name === 'sed' && t.some((x) => /^-{1,2}i/.test(x)));
-    if (writes && t.slice(1).some((x) => isProtected(x))) return `write to the supervision configuration (command ${name})`;
-    if (writes && t.slice(1).some((x) => writesGit(x))) return `write to a .git component of the repository (command ${name}); a hook written by the worker would run at the lead's next commit`;
-    for (let i = 0; i < t.length; i++) {
-      const m = t[i].match(/^(\d*)(>>|>)(.*)$/);
-      if (m) {
-        const target = m[3] || t[i + 1] || '';
-        if (target && isProtected(target)) return `write to the supervision configuration (redirect to ${target})`;
-        if (target && writesGit(target)) return `write to a .git component of the repository (redirect to ${target}); a hook written by the worker would run at the lead's next commit`;
-      }
-    }
+    // dd writes to the file of its of= operand, so the path after of= is the one checked
+    const operands = t.slice(1).map((x) => (name === 'dd' && x.startsWith('of=') ? x.slice(3) : x));
+    if (writes && operands.some((x) => isProtected(x))) return `write to the supervision configuration (command ${name})`;
+    if (writes && operands.some((x) => writesGit(x))) return `write to a .git component of the repository (command ${name}); a hook written by the worker would run at the lead's next commit`;
   }
   return null;
 }
