@@ -538,79 +538,117 @@ function stripBlockquotePrefixes(line, count) {
   return rest;
 }
 
+function parseListItemPrefix(line) {
+  let rest = line;
+  let width = 0;
+  for (;;) {
+    const match = rest.match(/^( {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+)(.*)$/);
+    if (match === null) return { content: rest, width };
+    width += match[1].length;
+    rest = match[2];
+  }
+}
+
 function checkFlowchartLabels(file, lines, problems, ctx) {
   let block = null;
   let outerFenceChar = null;
   let outerFenceLength = 0;
   let outerFenceDepth = 0;
+  let outerFenceListIndent = 0;
   let fenceChar = null;
   let fenceLength = 0;
   let fenceDepth = 0;
-  let content = '';
+  let fenceListIndent = 0;
+  let blockContent = '';
   let contentStart = 0;
   let flowchartBlocks = 0;
+  let listIndent = 0;
+  const closeBlock = () => {
+    parseMermaidBlock(blockContent, contentStart, block, ctx);
+    closeMermaidBlock(file, block, problems);
+    block = null;
+    fenceChar = null;
+    fenceLength = 0;
+    fenceDepth = 0;
+    fenceListIndent = 0;
+    blockContent = '';
+  };
   lines.map(parseBlockquoteLine).forEach((node, index) => {
-    const text = node.content;
+    const bqCandidate = (depth) => (depth > 0 ? stripBlockquotePrefixes(node.raw, depth) : node.raw);
     if (block !== null) {
       if (fenceDepth > 0 && node.depth < fenceDepth) {
-        parseMermaidBlock(content, contentStart, block, ctx);
-        closeMermaidBlock(file, block, problems);
-        block = null;
-        fenceChar = null;
-        fenceLength = 0;
-        fenceDepth = 0;
-        content = '';
+        closeBlock();
       } else {
-        const candidate = fenceDepth > 0 ? stripBlockquotePrefixes(node.raw, fenceDepth) : node.raw;
-        const fence = candidate.match(FENCE_LINE);
-        if (fence && fence[1][0] === fenceChar && fence[1].length >= fenceLength && fence[2].trim() === '') {
-          parseMermaidBlock(content, contentStart, block, ctx);
-          closeMermaidBlock(file, block, problems);
-          block = null;
-          fenceChar = null;
-          fenceLength = 0;
-          fenceDepth = 0;
-          content = '';
+        const candidate = bqCandidate(fenceDepth);
+        if (fenceListIndent > 0 && candidate.trim() !== '' && !candidate.startsWith(' '.repeat(fenceListIndent))) {
+          closeBlock();
         } else {
-          content += `${candidate}\n`;
+          const lineCandidate = fenceListIndent > 0 ? candidate.slice(fenceListIndent) : candidate;
+          const fence = lineCandidate.match(FENCE_LINE);
+          if (fence && fence[1][0] === fenceChar && fence[1].length >= fenceLength && fence[2].trim() === '') {
+            closeBlock();
+          } else {
+            blockContent += `${lineCandidate}\n`;
+          }
+          return;
         }
-        return;
       }
     }
     if (outerFenceChar !== null) {
-      if (!(outerFenceDepth > 0 && node.depth < outerFenceDepth)) {
-        const candidate = outerFenceDepth > 0 ? stripBlockquotePrefixes(node.raw, outerFenceDepth) : node.raw;
-        const fence = candidate.match(FENCE_LINE);
-        if (fence && fence[1][0] === outerFenceChar && fence[1].length >= outerFenceLength && fence[2].trim() === '') {
+      if (outerFenceDepth > 0 && node.depth < outerFenceDepth) {
+        outerFenceChar = null;
+        outerFenceLength = 0;
+        outerFenceDepth = 0;
+        outerFenceListIndent = 0;
+      } else {
+        const candidate = bqCandidate(outerFenceDepth);
+        if (outerFenceListIndent > 0 && candidate.trim() !== '' && !candidate.startsWith(' '.repeat(outerFenceListIndent))) {
           outerFenceChar = null;
           outerFenceLength = 0;
           outerFenceDepth = 0;
+          outerFenceListIndent = 0;
+        } else {
+          const lineCandidate = outerFenceListIndent > 0 ? candidate.slice(outerFenceListIndent) : candidate;
+          const fence = lineCandidate.match(FENCE_LINE);
+          if (fence && fence[1][0] === outerFenceChar && fence[1].length >= outerFenceLength && fence[2].trim() === '') {
+            outerFenceChar = null;
+            outerFenceLength = 0;
+            outerFenceDepth = 0;
+            outerFenceListIndent = 0;
+          }
+          return;
         }
-        return;
       }
-      outerFenceChar = null;
-      outerFenceLength = 0;
-      outerFenceDepth = 0;
     }
-    const fence = text.match(FENCE_LINE);
+    const nodeText = node.content;
+    const listItem = parseListItemPrefix(nodeText);
+    const leadingSpaces = nodeText.match(/^ */)[0].length;
+    if (listItem.width > 0) listIndent = listItem.width;
+    else if (nodeText.trim() !== '' && leadingSpaces < listIndent) listIndent = 0;
+    const listPrefixWidth =
+      listItem.width > 0 ? listItem.width : listIndent > 0 && leadingSpaces >= listIndent ? listIndent : 0;
+    const containerText = listPrefixWidth > 0 ? nodeText.slice(listPrefixWidth) : nodeText;
+    const fence = containerText.match(FENCE_LINE);
     if (!fence) return;
-    const open = text.match(MERMAID_OPEN);
+    const open = containerText.match(MERMAID_OPEN);
     if (open) {
       block = { defs: [], refs: [], subgraphs: new Set() };
       flowchartBlocks += 1;
       fenceChar = open[1][0];
       fenceLength = open[1].length;
       fenceDepth = node.depth;
-      content = '';
+      fenceListIndent = listPrefixWidth;
+      blockContent = '';
       contentStart = index + 2;
     } else {
       outerFenceChar = fence[1][0];
       outerFenceLength = fence[1].length;
       outerFenceDepth = node.depth;
+      outerFenceListIndent = listPrefixWidth;
     }
   });
   if (block !== null) {
-    parseMermaidBlock(content, contentStart, block, ctx);
+    parseMermaidBlock(blockContent, contentStart, block, ctx);
     closeMermaidBlock(file, block, problems);
   }
   return flowchartBlocks;

@@ -282,12 +282,12 @@ function riskyHeadings(text) {
       riskyTitle(heading[1]);
       continue;
     }
-    if (line.trim() === '' || setextUnderline.test(line)) continue;
+    if (line.trim() === '' || setextUnderline.test(containerLine)) continue;
     const paragraph = [line.trim()];
     let j = i + 1;
     let setext = false;
     while (j < lines.length) {
-      if (setextUnderline.test(lines[j])) {
+      if (setextUnderline.test(normalizeListContinuation(lines[j], listIndent))) {
         setext = true;
         break;
       }

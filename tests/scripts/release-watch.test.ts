@@ -265,6 +265,17 @@ describe('start', () => {
     expect(second.stderr).toContain('already exists');
   });
 
+  it.each(['owner/..', '../repo', 'owner/.', './repo', 'owner/repo/extra', 'not-a-repo'])('rejects invalid --repo %s before calling gh or writing state', (repo) => {
+    fakeGh({});
+    const r = runScript(['start', '--repo', repo, '--tag', TAG]);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('--repo must be OWNER/REPO');
+    expect(r.stdout).toBe('');
+    expect(existsSync(join(work, 'gh.log'))).toBe(false);
+    expect(existsSync(statePathOf(TAG))).toBe(false);
+    expect(existsSync(`${statePathOf(TAG)}.lock`)).toBe(false);
+  });
+
   it('accepts a shorter --window-hours and records the completion deadline', () => {
     fakeGh({});
     const r = runScript(['start', '--repo', 'o/r', '--tag', TAG, '--window-hours', '6']);
