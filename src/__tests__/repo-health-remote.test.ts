@@ -10,6 +10,7 @@ import {
   THREE_OPEN_PRS,
   idFromCanonical,
   readRows,
+  repositoryId,
   writeFakeGh,
 } from './helpers/repo-health-fixtures.js';
 
@@ -50,6 +51,8 @@ describe.skipIf(process.platform === 'win32')('repo-health remote protocol and c
       { name: 'git-ssh', upstream: 'git+ssh://git@github.com/example/beta.git', expected: 'github.com/example/beta' },
       { name: 'git-https', upstream: 'git+https://github.com/example/beta.git', expected: 'github.com/example/beta' },
       { name: 'unknown', upstream: 'ssh+git://github.com/example/beta.git', expected: 'github.com/example/alpha' },
+      { name: 'empty-segment', upstream: 'https://github.com/example//beta.git', expected: 'github.com/example/alpha' },
+      { name: 'empty-scp-segment', upstream: 'git@github.com:example//beta.git', expected: 'github.com/example/alpha' },
     ];
     for (const entry of cases) {
       const workspace = join(root, `scheme-workspace-${entry.name}`);
@@ -84,6 +87,46 @@ describe.skipIf(process.platform === 'win32')('repo-health remote protocol and c
       const series = join(central, workspaceId, 'repo-health', idFromCanonical(entry.expected), 'metrics-timeseries.csv');
       expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
     }
+  });
+
+  it('shares fallback identity between a no-remote primary checkout and linked worktree', () => {
+    const workspace = join(root, 'no-remote-worktree-workspace');
+    const central = join(root, 'no-remote-worktree-state');
+    const repo = join(workspace, 'repo');
+    const worktree = join(workspace, 'repo-worktree');
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), JSON.stringify({ id: 'ws-no-remote-worktree' }));
+    expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+    writeFileSync(join(repo, 'README.md'), 'init\n');
+    expect(spawnSync('git', ['-C', repo, 'add', 'README.md']).status).toBe(0);
+    expect(spawnSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'init']).status).toBe(0);
+    expect(spawnSync('git', ['-C', repo, 'worktree', 'add', '-q', '-b', 'wt', worktree]).status).toBe(0);
+    const run = (cwd: string, date: string) => spawnSync(process.execPath, [COLLECTOR, '--date', date], {
+      cwd,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        OMC_STATE_DIR: central,
+        OMC_DISABLE_MULTIREPO: '',
+        GH_REPO: '',
+        GH_HOST: '',
+        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+    const primary = run(repo, '2026-12-16');
+    expect(primary.status, primary.stderr).toBe(0);
+    const duplicate = run(worktree, '2026-12-16');
+    expect(duplicate.status).toBe(2);
+    expect(duplicate.stderr).toMatch(/date already present/);
+    const nextDay = run(worktree, '2026-12-17');
+    expect(nextDay.status, nextDay.stderr).toBe(0);
+    const workspaceId = `ws-no-remote-worktree-${createHash('sha256').update('ws-no-remote-worktree').digest('hex').slice(0, 16)}`;
+    const series = join(central, workspaceId, 'repo-health', repositoryId(repo), 'metrics-timeseries.csv');
+    expect(readRows(series)).toEqual([
+      CSV_HEADER,
+      '2026-12-16,4,3,0,,2',
+      '2026-12-17,4,3,0,,2',
+    ]);
   });
 
   it('falls back when hosts.yml cannot be read', () => {

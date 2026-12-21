@@ -110,7 +110,7 @@ export function normalizeGhHost(host: string): string {
 function canonicalFromParts(host: string, path: string): string {
   const normalizedHost = normalizeGhHost(host);
   if (!normalizedHost || !/^[a-z0-9.-]+(?::\d+)?$/.test(normalizedHost)) return '';
-  const segments = path.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '').split('/').filter(Boolean);
+  const segments = path.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '').split('/');
   if (segments.length !== 2 || segments.some((segment) => !/^[a-z0-9._-]+$/i.test(segment) || segment === '.' || segment === '..')) return '';
   return `${normalizedHost}/${segments.join('/').toLowerCase()}`;
 }
