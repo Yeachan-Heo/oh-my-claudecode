@@ -122,6 +122,25 @@ describe('captureTerminalCommand --from-file', () => {
     expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toContain('Authorization header is required for this call');
   });
 
+  it('drops an OSC hyperlink payload so a credential in its URL never reaches the evidence files', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(
+      fixture,
+      '\x1b[31msee \x1b]8;;https://example.test/?api_key=sk-abcdefghijklmnop1234\x07link\x1b]8;;\x07 end\x1b[0m\n',
+    );
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain('abcdefghijklmnop1234');
+    }
+    const ansi = readFileSync(join(out, 'terminal-ansi.txt'), 'utf8');
+    expect(ansi).toContain('\x1b[31m');
+    expect(ansi).not.toContain('\x1b]');
+  });
+
   it('masks a secret that an escape sequence splits, and writes no colour for that capture', async () => {
     const dir = tempDir();
     const fixture = join(dir, 'in.ans');

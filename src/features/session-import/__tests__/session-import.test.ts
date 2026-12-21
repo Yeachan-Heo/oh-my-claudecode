@@ -161,6 +161,52 @@ describe('session import: Codex rollout', () => {
     expect(document).not.toContain('environment_context');
   });
 
+  it('keeps earlier response-item turns when later turns are event-message mirrors', () => {
+    const source = join(root, 'partly-mirrored.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        responseMessage('user', 'Earlier requirement'),
+        responseMessage('assistant', 'Earlier answer'),
+        mirror('user_message', 'Later requirement'),
+        mirror('agent_message', 'Later answer'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result).toMatchObject({ messages: 4, quarantined: 0, truncated: false });
+    const document = readFileSync(result.documentPath, 'utf8');
+    for (const text of ['Earlier requirement', 'Earlier answer', 'Later requirement', 'Later answer']) {
+      expect(document.split(text).length - 1, text).toBe(1);
+    }
+  });
+
+  it('matches response items to event mirrors per message within the same role', () => {
+    const source = join(root, 'mixed-mirror.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        responseMessage('user', 'First question'),
+        responseMessage('assistant', 'First answer'),
+        responseMessage('user', 'Second question'),
+        mirror('user_message', 'Second question'),
+        responseMessage('assistant', 'Second answer'),
+        mirror('agent_message', 'Second answer'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result).toMatchObject({ messages: 4, quarantined: 0, truncated: false });
+    const document = readFileSync(result.documentPath, 'utf8');
+    for (const text of ['First question', 'First answer', 'Second question', 'Second answer']) {
+      expect(document.split(text).length - 1, text).toBe(1);
+    }
+  });
+
   it('reads the response items of a rollout with no event messages and skips its preambles', () => {
     const source = join(root, 'response-only.jsonl');
     writeFileSync(

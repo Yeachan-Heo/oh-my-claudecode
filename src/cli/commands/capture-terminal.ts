@@ -252,14 +252,22 @@ function writeEvidence(out: string, capture: TerminalCapture): void {
 /** The escape sequences stripAnsi removes: they are not text for the masking. */
 const ESCAPE_SEQUENCE = /(\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))/;
 
+/** The only escape sequences the masked ANSI evidence keeps: SGR colour and style codes. */
+const SGR_SEQUENCE = /^\x1b\[[0-9;]*m$/;
+
 /**
  * Masks the text between the escape sequences, not the whole ANSI text: an escape is a word boundary for the masking
- * rules, so masking the whole text would turn `\x1b[31mWORD` into `\x1b[***`. The sequences stay as they are.
+ * rules, so masking the whole text would turn `\x1b[31mWORD` into `\x1b[***`. SGR sequences stay as they are; every
+ * other escape sequence is dropped, because its payload (an OSC 8 hyperlink URL, for example) is not part of the plain
+ * text that masking sees and could carry a credential into the ANSI evidence.
  */
 function maskAnsiText(ansi: string): string {
   return ansi
     .split(ESCAPE_SEQUENCE)
-    .map((part, index) => (index % 2 === 0 ? maskSecrets(part) : part))
+    .map((part, index) => {
+      if (index % 2 === 0) return maskSecrets(part);
+      return SGR_SEQUENCE.test(part) ? part : '';
+    })
     .join('');
 }
 

@@ -68,22 +68,64 @@ function readRolloutLines(text: string): RolloutLine[] {
   return rows;
 }
 
-/**
- * The roles that the file carries as event messages: `user_message` gives user, `agent_message` gives assistant. Some Codex
- * versions write each message twice, as a response item and as an event_msg mirror, so a role with event messages is read
- * from them only. A role with no event messages is read from its response items.
- */
-function eventMirroredRoles(rows: RolloutLine[]): Set<string> {
-  const roles = new Set<string>();
-  for (const { record } of rows) {
-    if (record?.type !== 'event_msg' || !isRecord(record.payload)) continue;
-    if (record.payload.type === 'user_message') roles.add('user');
-    if (record.payload.type === 'agent_message') roles.add('assistant');
-  }
-  return roles;
+type MessageRole = 'user' | 'assistant';
+
+interface RolloutMessage {
+  role: MessageRole;
+  text: string;
 }
 
-/** Parse a Codex rollout JSONL transcript. See `eventMirroredRoles` for which record family gives each role's messages. */
+/** A response item's conversation message, or undefined for a non-message item, another role, or a user preamble. */
+function responseMessage(record: Record<string, unknown>): RolloutMessage | undefined {
+  const payload = record.payload;
+  if (!isRecord(payload) || payload.type !== 'message') return undefined;
+  const role = payload.role;
+  if (role !== 'user' && role !== 'assistant') return undefined;
+  const text = textFromContent(payload.content);
+  if (role === 'user' && isCodexPreamble(text)) return undefined;
+  return { role, text };
+}
+
+/** The conversation message of a `user_message` or `agent_message` event, or undefined for another event type. */
+function eventMessage(payload: Record<string, unknown>): RolloutMessage | undefined {
+  if (payload.type !== 'user_message' && payload.type !== 'agent_message') return undefined;
+  return {
+    role: payload.type === 'user_message' ? 'user' : 'assistant',
+    text: typeof payload.message === 'string' ? payload.message : '',
+  };
+}
+
+/**
+ * Some Codex versions write each message twice, as a response item and as an event_msg mirror; a file can also mix
+ * mirrored turns with turns recorded in only one family. The two copies of a message carry the same role and text, so
+ * count each family per role and trimmed text and keep as many occurrences as the larger count. Reading the first
+ * occurrence keeps unmirrored turns from either family while importing each mirrored message once.
+ */
+function messageQuotas(rows: RolloutLine[]): Map<string, number> {
+  const responseCounts = new Map<string, number>();
+  const eventCounts = new Map<string, number>();
+  const add = (counts: Map<string, number>, message: RolloutMessage): void => {
+    const key = `${message.role}\u0000${message.text.trim()}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  };
+  for (const { record } of rows) {
+    if (!record) continue;
+    if (record.type === 'response_item') {
+      const message = responseMessage(record);
+      if (message) add(responseCounts, message);
+    } else if (record.type === 'event_msg' && isRecord(record.payload)) {
+      const message = eventMessage(record.payload);
+      if (message) add(eventCounts, message);
+    }
+  }
+  const quotas = new Map<string, number>();
+  for (const key of new Set([...responseCounts.keys(), ...eventCounts.keys()])) {
+    quotas.set(key, Math.max(responseCounts.get(key) ?? 0, eventCounts.get(key) ?? 0));
+  }
+  return quotas;
+}
+
+/** Parse a Codex rollout JSONL transcript. See `messageQuotas` for how response items and event_msg mirrors are joined. */
 export function parseCodexRollout(text: string): ParsedImport {
   const builder = new ConversationBuilder();
   let sourceSessionId: string | undefined;
@@ -91,7 +133,14 @@ export function parseCodexRollout(text: string): ParsedImport {
   let cwd: string | undefined;
 
   const rows = readRolloutLines(text);
-  const mirroredRoles = eventMirroredRoles(rows);
+  const quotas = messageQuotas(rows);
+  const claimMessage = (message: RolloutMessage): boolean => {
+    const key = `${message.role}\u0000${message.text.trim()}`;
+    const remaining = quotas.get(key) ?? 0;
+    if (remaining <= 0) return false;
+    quotas.set(key, remaining - 1);
+    return true;
+  };
 
   for (const { number: recordNumber, line, record } of rows) {
     if (!record) {
@@ -122,14 +171,10 @@ export function parseCodexRollout(text: string): ParsedImport {
         builder.mapped++;
         switch (payload.type) {
           case 'message': {
-            // Developer and system prompts are provider framing, not conversation. A role that has event messages in the
-            // file is read from them, so its response item messages are not read again.
-            const role = payload.role;
-            if ((role === 'user' || role === 'assistant') && !mirroredRoles.has(role)) {
-              const messageText = textFromContent(payload.content);
-              const preamble = role === 'user' && isCodexPreamble(messageText);
-              if (!preamble) builder.pushMessage(role, messageText);
-            }
+            // Developer and system prompts are provider framing, not conversation. A mirrored message is emitted once,
+            // and a response item with no event_msg counterpart still contributes its turn.
+            const message = responseMessage(record);
+            if (message && claimMessage(message)) builder.pushMessage(message.role, message.text);
             break;
           }
           case 'reasoning':
@@ -182,13 +227,12 @@ export function parseCodexRollout(text: string): ParsedImport {
         }
         switch (payload.type) {
           case 'user_message':
+          case 'agent_message': {
             builder.mapped++;
-            builder.pushMessage('user', typeof payload.message === 'string' ? payload.message : '');
+            const message = eventMessage(payload);
+            if (message && claimMessage(message)) builder.pushMessage(message.role, message.text);
             break;
-          case 'agent_message':
-            builder.mapped++;
-            builder.pushMessage('assistant', typeof payload.message === 'string' ? payload.message : '');
-            break;
+          }
           case 'agent_reasoning':
           case 'agent_reasoning_delta':
           case 'agent_reasoning_raw_content':
