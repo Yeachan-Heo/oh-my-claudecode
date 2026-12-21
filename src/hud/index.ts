@@ -197,6 +197,21 @@ export function _getSummaryProcessPid(): number | null {
 }
 
 /**
+ * Whether the HUD spawns the session summary now. Debounced: the cache must be absent or older than 60 seconds, so the
+ * HUD does not spawn a child on every poll (every ~1s); the child script still checks turn-count freshness itself.
+ * An off-record session sends nothing, so its summary is not generated (OMC_OFF_RECORD=1 and the session is switched off).
+ * @internal Exported for tests.
+ */
+export function sessionSummarySpawnDue(
+  sessionId: string,
+  sessionSummary: SessionSummaryState | null,
+  now: number,
+): boolean {
+  const stale = !sessionSummary?.generatedAt || now - new Date(sessionSummary.generatedAt).getTime() > 60_000;
+  return stale && !offRecordMarkedSync(sessionId);
+}
+
+/**
  * Spawn the session-summary script in the background to generate/update summary.
  * Fire-and-forget: does not block HUD rendering.
  * Guards against duplicate spawns by tracking the last spawn timestamp.
@@ -517,15 +532,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       const omcStateDir = join(getOmcRoot(cwd), "state");
       sessionSummary = readSessionSummary(omcStateDir, currentSessionId);
 
-      // Debounce: only spawn script if cache is absent or older than 60 seconds.
-      // This prevents spawning a child process on every HUD poll (every ~1s).
-      // The child script still checks turn-count freshness internally.
-      const shouldSpawn =
-        !sessionSummary?.generatedAt ||
-        Date.now() - new Date(sessionSummary.generatedAt).getTime() > 60_000;
-
-      // An off-record session sends nothing, so its summary is not generated (OMC_OFF_RECORD=1 and the session is switched off).
-      if (shouldSpawn && !offRecordMarkedSync(currentSessionId)) {
+      if (sessionSummarySpawnDue(currentSessionId, sessionSummary, Date.now())) {
         spawnSessionSummaryScript(
           resolvedTranscriptPath,
           omcStateDir,

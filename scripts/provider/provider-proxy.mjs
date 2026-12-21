@@ -62,7 +62,7 @@ import zlib from 'node:zlib';
 
 const require = createRequire(import.meta.url);
 const { mask } = require('./lib/redact.cjs');
-const { ProfileError, accountsOf, loadProfile, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
+const { ProfileError, accountsOf, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
 const proxyState = require('./lib/proxy-state.cjs');
 const accountsLib = require('./lib/accounts.cjs');
 const { obtainKey, keySourcesOf } = require('./lib/key-source.cjs');

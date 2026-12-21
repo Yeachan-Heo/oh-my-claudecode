@@ -11,10 +11,11 @@ import { Command, Option } from 'commander';
 import chalk from 'chalk';
 import type { UnifiedMcpRegistryEntry } from '../../installer/mcp-registry.js';
 import { defaultIntakeRunner, type IntakeRunner } from './intake.js';
-import { hasMcpServer, removeMcpServer, writeMcpServer, type McpServerScope } from './mcp-registry.js';
+import { hasMcpServer, removeMcpServer, setMcpServer, type McpServerScope } from './mcp-registry.js';
 
 const MOBILE_PACKAGE = '@qwen-code/mobile-mcp';
-const MOBILE_PACKAGE_VERSION = '0.20.1';
+// The newest version on npm (`npm view @qwen-code/mobile-mcp versions`). A version that is not published makes npx fail to start the server.
+const MOBILE_PACKAGE_VERSION = '0.1.5';
 const MOBILE_SERVER_NAME = 'mobile';
 const COORDINATE_SPACE_ENV = 'MOBILE_MCP_COORDINATE_SPACE';
 
@@ -51,9 +52,8 @@ function toolAnswers(runner: IntakeRunner, cmd: string, args: string[]): boolean
 }
 
 /**
- * Checks the host tools for one platform. A missing required tool exits 1. go-ios is
- * needed only for real iOS devices, and an unresolved npm package is only a warning,
- * because npx downloads the package on first start.
+ * Checks the host tools for one platform. A missing required tool exits 1, and so does a pinned package that npm cannot
+ * resolve, because npx then cannot start the server. go-ios is needed only for real iOS devices.
  */
 export function runMobileDoctor(
   options: MobileDoctorOptions,
@@ -81,10 +81,11 @@ export function runMobileDoctor(
   }
 
   const pinned = `${MOBILE_PACKAGE}@${MOBILE_PACKAGE_VERSION}`;
-  if (!toolAnswers(runner, 'npm', ['view', pinned, 'version'])) {
+  const resolves = toolAnswers(runner, 'npm', ['view', pinned, 'version']);
+  if (!resolves) {
     console.log(`warning: npm cannot resolve ${pinned}; npx cannot start the mobile server.`);
   }
-  return missingRequired ? 1 : 0;
+  return missingRequired || !resolves ? 1 : 0;
 }
 
 function printFailure(error: unknown): number {
@@ -96,13 +97,11 @@ function printFailure(error: unknown): number {
 export async function runMobileEnable(options: MobileEnableOptions): Promise<number> {
   const scope = options.scope ?? 'project';
   try {
-    if (hasMcpServer(scope, MOBILE_SERVER_NAME)) {
-      if (!options.force) {
-        throw new Error(`${MOBILE_SERVER_NAME} is already configured in the ${scope} scope; pass --force to replace it. Nothing was changed.`);
-      }
-      await removeMcpServer(scope, MOBILE_SERVER_NAME);
+    const replaces = hasMcpServer(scope, MOBILE_SERVER_NAME);
+    if (replaces && !options.force) {
+      throw new Error(`${MOBILE_SERVER_NAME} is already configured in the ${scope} scope; pass --force to replace it. Nothing was changed.`);
     }
-    console.log(await writeMcpServer(scope, MOBILE_SERVER_NAME, mobileServerConfig(options.normalized ?? false)));
+    console.log(await setMcpServer(scope, MOBILE_SERVER_NAME, mobileServerConfig(options.normalized ?? false), replaces));
     if (scope === 'project') {
       console.log('Claude Code asks you to approve project servers from .mcp.json the first time it starts them.');
     }

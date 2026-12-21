@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { IntakeExecResult, IntakeRunner } from '../../cli/commands/intake.js';
@@ -49,8 +49,45 @@ describe('scheduleTeamReport', () => {
     expect(install?.input).toContain('# omc-cron:team-report-week');
 
     const script = readFileSync(join(cwd, '.omc', 'cron-scripts', 'team-report-week.sh'), 'utf8');
-    expect(script).toContain('omc team-report generate --period week --org acme');
+    expect(script).toContain("'/usr/bin/node' '/opt/omc/cli.js' team-report generate --period week --org acme");
     expect(script).toContain('export OMC_TEAM_REPORT=1');
+  });
+
+  it('runs the node and CLI that registered the job, and carries the scheduling PATH for gh', () => {
+    vi.stubEnv('PATH', '/opt/gh/bin:/usr/bin:/bin');
+    scheduleTeamReport({ cwd, period: 'week', orgs: ['acme'], repos: [] }, env());
+
+    const script = readFileSync(join(cwd, '.omc', 'cron-scripts', 'team-report-week.sh'), 'utf8');
+    expect(script).toContain("export PATH='/opt/gh/bin:/usr/bin:/bin'");
+    expect(script).toContain("'/usr/bin/node' '/opt/omc/cli.js' team-report generate");
+    vi.unstubAllEnvs();
+  });
+
+  it('writes no export PATH on win32, where the scheduled task keeps the user PATH, and still runs the node and CLI', () => {
+    vi.stubEnv('PATH', 'C:\\Windows\\system32;C:\\Program Files\\GitHub CLI');
+    const calls: string[] = [];
+    const runner: IntakeRunner = (cmd) => {
+      calls.push(cmd);
+      if (cmd !== 'schtasks') throw new Error(`unexpected host command in test: ${cmd}`);
+      return { status: 0, stdout: '', stderr: '' } satisfies IntakeExecResult;
+    };
+    const result = scheduleTeamReport({ cwd, period: 'day', orgs: ['acme'], repos: [] }, { ...env(), platform: 'win32', runner });
+
+    expect(result.exitCode).toBe(0);
+    expect(calls).toEqual(['schtasks']);
+    const script = readFileSync(join(cwd, '.omc', 'cron-scripts', 'team-report-day.sh'), 'utf8');
+    expect(script).not.toContain('export PATH');
+    expect(script).toContain("'/usr/bin/node' '/opt/omc/cli.js' team-report generate --period day --org acme");
+    vi.unstubAllEnvs();
+  });
+
+  it('refuses a node path with a single quote and writes neither script nor crontab entry', () => {
+    const result = scheduleTeamReport({ cwd, period: 'week', orgs: ['acme'], repos: [] }, { ...env(), execPath: "/opt/a'b/node" });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.message).toContain('cannot be written');
+    expect(host.calls).toHaveLength(0);
+    expect(existsSync(join(cwd, '.omc', 'cron-scripts', 'team-report-week.sh'))).toBe(false);
   });
 
   it('registers the job as a cron job that saves its output locally', () => {

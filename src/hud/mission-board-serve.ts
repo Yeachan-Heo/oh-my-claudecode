@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { redactReplyTokens } from '../notifications/redact.js';
+import { redactTokens } from '../notifications/redact.js';
 import {
   discoverTeamMissionBoardState,
   listMissionBoardSessionIds,
@@ -35,7 +35,7 @@ export function listSnapshotSessionIds(directory: string): string[] {
 
 /**
  * Snapshot of the given sessions, each read with the team missions and merged. With no session ids, the team missions
- * alone. Nothing is written. Every string of the snapshot passes through redactReplyTokens, so the snapshot that
+ * alone. Nothing is written. Every string of the snapshot passes through redactTokens, so the snapshot that
  * `omc mission-board` prints and the one the live board serves carry no tokens.
  */
 export function collectMissionBoardSnapshot(directory: string, sessionIds: string[]): MissionBoardState {
@@ -55,7 +55,7 @@ export function collectMissionBoardSnapshot(directory: string, sessionIds: strin
  * tokens) are masked too.
  */
 function redactStrings<T>(value: T): T {
-  if (typeof value === 'string') return redactReplyTokens(value) as T;
+  if (typeof value === 'string') return redactTokens(value, { tokenShapedAuthorization: true }) as T;
   if (Array.isArray(value)) return value.map((item) => redactStrings(item)) as T;
   if (value !== null && typeof value === 'object') {
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactStrings(item)])) as T;
@@ -92,7 +92,7 @@ interface ChangeEvent {
 /**
  * Read-only HTTP view of the mission board: `/` (HTML), `/snapshot` (JSON) and `/events` (SSE).
  * One poller reads the workspace; it bumps the event id and pushes a `change` event when the
- * hash of any mission changes. The poller only reads; every served string passes through redactReplyTokens.
+ * hash of any mission changes. The poller only reads; every served string passes through redactTokens.
  */
 export async function startMissionBoardServer(
   directory: string,

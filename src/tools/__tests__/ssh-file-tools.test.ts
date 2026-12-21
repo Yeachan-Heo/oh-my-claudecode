@@ -13,6 +13,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -21,6 +22,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { buildAllTools, buildListToolsResponse } from '../../mcp/tool-registry.js';
 import { buildOptInTools } from '../opt-in-tools.js';
+import { REMOTE_COMMAND } from '../ssh/remote.js';
 import { sshFileTools } from '../ssh-file-tools.js';
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
@@ -227,6 +229,61 @@ describe.skipIf(!posix)('ssh file tools against a fake ssh', () => {
     expect(result.content[0].text).not.toContain('build/out.txt');
     expect(result.content[0].text).toContain('incomplete: false');
   });
+
+  it('refuses a write whose missing parts climb out of the root, and creates no directory outside it', async () => {
+    const result = await tool('ssh_write').handler({ host: 'prod', path: 'nope/../../newdir/sub/f.txt', content: 'x\n' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('outside_root');
+    expect(existsSync(join(base, 'newdir'))).toBe(false);
+  });
+
+  it('refuses a write whose missing part is climbed past through a link, and writes nothing outside the root', async () => {
+    const outside = join(base, 'outside');
+    mkdirSync(outside);
+    symlinkSync(outside, join(rootDir, 'link'));
+    const result = await tool('ssh_write').handler({ host: 'prod', path: 'nope/../link/f.txt', content: 'x\n' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('outside_root');
+    expect(readdirSync(outside)).toEqual([]);
+  });
+
+  it('refuses a write whose path resolves to the root itself, and leaves no temporary file beside the root', async () => {
+    for (const path of ['x/..', 'a/b/../..']) {
+      const result = await tool('ssh_write').handler({ host: 'prod', path, content: 'secret\n' });
+      expect(result.isError, path).toBe(true);
+      expect(result.content[0].text, path).toContain('outside_root');
+    }
+    expect(readdirSync(base).filter((name) => name.startsWith('.omc-ssh-'))).toEqual([]);
+    expect(readdirSync(rootDir)).toEqual([]);
+  });
+
+  it('keeps the LF lines of a file that has one CRLF line, and changes only the matched text', async () => {
+    writeFileSync(join(rootDir, 'mixed.txt'), 'alpha\nbeta\r\ngamma\n');
+    const edited = await tool('ssh_edit').handler({ host: 'prod', path: 'mixed.txt', old_text: 'alpha', new_text: 'omega' });
+    expect(edited.isError).toBeFalsy();
+    expect(readFileSync(join(rootDir, 'mixed.txt'), 'utf8')).toBe('omega\nbeta\r\ngamma\n');
+  });
+
+  it('respects .gitignore when the root is a subdirectory of a git repository', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: base });
+    writeFileSync(join(base, '.gitignore'), 'node_modules/\n');
+    mkdirSync(join(rootDir, 'node_modules'));
+    writeFileSync(join(rootDir, 'node_modules', 'vendor.txt'), 'needle vendored\n');
+    mkdirSync(join(rootDir, 'src'));
+    writeFileSync(join(rootDir, 'src', 'app.txt'), 'needle here\n');
+    const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'needle' });
+    expect(result.content[0].text).toContain('src/app.txt:1: needle here');
+    expect(result.content[0].text).not.toContain('node_modules');
+  });
+
+  it('stops a search whose regex runs past its time budget, and reports it truncated', () => {
+    writeFileSync(join(rootDir, 'slow.txt'), `${'a'.repeat(30)}!\n`);
+    const request = { op: 'search', root: rootDir, pattern: '(a+)+$', search_seconds: 1 };
+    const output = execFileSync('sh', ['-c', REMOTE_COMMAND], { input: `${JSON.stringify(request)}\n`, encoding: 'utf8', timeout: 30_000 });
+    const reply = JSON.parse(output.trim().split('\n').pop() ?? '{}') as { ok: boolean; truncated: boolean };
+    expect(reply.ok).toBe(true);
+    expect(reply.truncated).toBe(true);
+  }, 40_000);
 
   it('refuses a host without a root, with the advice to add one', async () => {
     registerHosts([{ name: 'bare', host: 'example.com' }]);

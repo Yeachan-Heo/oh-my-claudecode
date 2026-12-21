@@ -405,30 +405,6 @@ describe('StopFailure rows and the files they share: rotation of failures.jsonl 
     expect(existsSync(join(cursors, 'fresh-session'))).toBe(true);
     expect(existsSync(join(cursors, 'old-session'))).toBe(false);
   });
-});
-
-describe('StopFailure rows and the files they share: rotation of failures.jsonl and the sweep of cursors/', () => {
-  let tmp;
-  let counter = 0;
-  beforeAll(() => {
-    tmp = makeTmp('accounts-notice-files-');
-  });
-  afterAll(() => tmp.cleanup());
-
-  function fixture() {
-    counter += 1;
-    const dir = join(tmp.dir, `c${counter}`);
-    const home = join(dir, 'home');
-    const accounts = join(dir, 'state', 'accounts');
-    mkdirSync(home, { recursive: true, mode: 0o700 });
-    mkdirSync(accounts, { recursive: true, mode: 0o700 });
-    const env = { PATH: process.env.PATH, HOME: home, OMC_ACCOUNTS_STATE_DIR: accounts };
-    const run = (payload) => {
-      const r = spawnSync(process.execPath, [HOOK], { input: json(payload), env, encoding: 'utf8', timeout: 45000 });
-      return { status: r.status, out: r.stdout, err: r.stderr };
-    };
-    return { accounts, run };
-  }
 
   it('a swept cursor does not repeat the changes of its session: with no cursor, only the changes of the sweep window are shown', () => {
     const f = fixture();

@@ -17,6 +17,8 @@ const RTK_COMMAND = /^\s*rtk(\s|$)/;
 const FAMILY_LIMIT = 10;
 
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+// A subcommand is kept only when it is a plain word; a path, a URL or a token with credentials is never printed.
+const SUBCOMMAND = /^[a-z][a-z0-9-]*$/;
 const SEPARATORS: ReadonlySet<string> = new Set([';', ';;', ';&', ';;&', '&&', '||', '|', '|&', '&', '(', ')', '\n']);
 const SUBCOMMAND_TOOLS: ReadonlySet<string> = new Set(['git', 'npm', 'pnpm', 'cargo', 'go', 'docker']);
 // Options that take a value before the subcommand, such as git -C DIR or docker --context NAME.
@@ -24,7 +26,15 @@ const VALUE_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   git: ['-C', '-c', '--git-dir', '--work-tree', '--namespace'],
   docker: ['-H', '--host', '--context', '--config', '-c', '-l', '--log-level'],
   pnpm: ['-C', '--dir', '-F', '--filter'],
+  npm: ['--prefix', '-w', '--workspace', '--registry'],
+  cargo: ['--manifest-path', '--target-dir', '--config', '--color'],
 };
+// Shell words that open or close a construct and are not commands themselves: a for or case header, fi, done, esac, a brace.
+const HEADER_KEYWORDS: ReadonlySet<string> = new Set(['for', 'select', 'case', 'function', 'in', 'fi', 'done', 'esac', '}']);
+// Shell words that only lead a command: the command after them is the family.
+const LEADING_KEYWORDS: ReadonlySet<string> = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '!', '{', 'time']);
+// Commands that change the shell state or the directory. They take no result bytes when a segment also runs a command.
+const STATE_FAMILIES: ReadonlySet<string> = new Set(['cd', 'pushd', 'popd', 'export', 'set', 'unset']);
 
 const baseName = (word: string): string => word.replace(/\/+$/, '').split('/').pop() ?? word;
 
@@ -57,25 +67,26 @@ function familyOf(words: string[]): string {
       continue;
     }
     if (words[i].startsWith('-')) continue;
-    return `${name} ${words[i]}`;
+    return SUBCOMMAND.test(words[i]) ? `${name} ${words[i]}` : name;
   }
   return name;
 }
 
 // Whether rtk rewrites each of the CLASSIFY_LIMIT heaviest distinct commands, keyed by command text. Commands that already start with
-// rtk are not asked. Null when rtk gives no answer for the first command asked (rtk is not on PATH).
-export function rewritableVerdicts(calls: ReadonlyArray<{ command: string; resultBytes: number }>): Map<string, boolean> | null {
+// rtk are not asked. A command whose answer failed (rtk timed out or crashed) is kept with the value null, not as false. Null overall
+// when rtk gives no answer for the first command asked (rtk is not on PATH).
+export function rewritableVerdicts(calls: ReadonlyArray<{ command: string; resultBytes: number }>): Map<string, boolean | null> | null {
   const weight = new Map<string, number>();
   for (const call of calls) weight.set(call.command, (weight.get(call.command) ?? 0) + call.resultBytes);
   const heaviest = [...weight.entries()]
     .filter(([command]) => !RTK_COMMAND.test(command))
     .sort(([a, weightA], [b, weightB]) => weightB - weightA || (a < b ? -1 : 1))
     .slice(0, CLASSIFY_LIMIT);
-  const verdicts = new Map<string, boolean>();
+  const verdicts = new Map<string, boolean | null>();
   for (const [command] of heaviest) {
     const { code } = classifyWithRtk(command);
     if (code === null && verdicts.size === 0) return null;
-    verdicts.set(command, REWRITABLE_CODES.has(code));
+    verdicts.set(command, code === null ? null : REWRITABLE_CODES.has(code));
   }
   return verdicts;
 }
@@ -84,7 +95,7 @@ export interface FamilyTotal {
   name: string;
   // Simple commands of this family; a joined command counts once per segment.
   commands: number;
-  // Result bytes of the calls whose first segment is this family.
+  // Result bytes of the calls whose first segment that is not a state change (cd, export, ...) is this family.
   bytes: number;
 }
 
@@ -93,6 +104,10 @@ export interface DiscoverTotals {
   resultBytes: number;
   rewritable: number | null;
   rewritableBytes: number | null;
+  // Distinct commands, rtk excluded, of all the calls; with more than CLASSIFY_LIMIT only the heaviest were asked.
+  distinct: number;
+  // Asked commands rtk gave no answer for; null when rtk was not asked.
+  unanswered: number | null;
   // Share of the calls whose command already starts with rtk.
   adoption: number;
   families: FamilyTotal[];
@@ -107,7 +122,7 @@ export interface DiscoverReport extends DiscoverTotals {
 // are null when verdicts is null (rtk was not asked).
 export function discoverTotals(
   calls: ReadonlyArray<{ command: string; resultBytes: number }>,
-  verdicts: Map<string, boolean> | null,
+  verdicts: Map<string, boolean | null> | null,
 ): DiscoverTotals {
   let resultBytes = 0;
   let adopted = 0;
@@ -122,18 +137,23 @@ export function discoverTotals(
       rewritableBytes += call.resultBytes;
     }
     const names = commandFamilies(call.command);
+    // The bytes go to the first family that does real work, so `cd repo && npm test` is counted under npm.
+    const byteFamily = names.findIndex((name) => !STATE_FAMILIES.has(name));
     for (let index = 0; index < names.length; index += 1) {
       const total = families.get(names[index]) ?? { name: names[index], commands: 0, bytes: 0 };
       total.commands += 1;
-      if (index === 0) total.bytes += call.resultBytes;
+      if (index === (byteFamily === -1 ? 0 : byteFamily)) total.bytes += call.resultBytes;
       families.set(names[index], total);
     }
   }
+  const distinct = new Set(calls.map((call) => call.command).filter((command) => !RTK_COMMAND.test(command))).size;
   return {
     commands: calls.length,
     resultBytes,
     rewritable: verdicts === null ? null : rewritable,
     rewritableBytes: verdicts === null ? null : rewritableBytes,
+    distinct,
+    unanswered: verdicts === null ? null : [...verdicts.values()].filter((value) => value === null).length,
     adoption: calls.length === 0 ? 0 : adopted / calls.length,
     families: [...families.values()]
       .sort((a, b) => b.bytes - a.bytes || (a.name < b.name ? -1 : 1))
@@ -146,9 +166,12 @@ function formatBytes(count: number): string {
 }
 
 export function formatDiscover(report: DiscoverReport): string {
+  // A lower bound when only the heaviest commands were asked, and the commands rtk did not answer are named as such.
   const rewritable = report.rewritable === null
     ? 'not checked (rtk not on PATH or --no-rtk)'
-    : `${report.rewritable} commands, ${formatBytes(report.rewritableBytes ?? 0)}`;
+    : `${report.rewritable} commands, ${formatBytes(report.rewritableBytes ?? 0)}`
+      + (report.unanswered ? `, ${report.unanswered} not answered by rtk` : '')
+      + (report.distinct > CLASSIFY_LIMIT ? ` (first ${CLASSIFY_LIMIT} of ${report.distinct} distinct commands asked)` : '');
   const lines = [
     `sessions: ${report.sessions}`,
     `commands: ${report.commands}, result ${formatBytes(report.resultBytes)}`,
@@ -176,8 +199,10 @@ export function commandFamilies(command: string): string[] {
     }
   }
   const families: string[] = [];
-  for (const words of segments) {
-    if (words.length === 0) continue;
+  for (const segment of segments) {
+    let words = segment;
+    while (words.length > 0 && LEADING_KEYWORDS.has(words[0])) words = words.slice(1);
+    if (words.length === 0 || HEADER_KEYWORDS.has(words[0])) continue;
     const simple = commandWords(words);
     families.push(simple.length === 0 ? ASSIGNMENT_FAMILY : familyOf(simple));
   }

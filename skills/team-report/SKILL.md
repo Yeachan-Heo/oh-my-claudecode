@@ -24,8 +24,9 @@ the commands from the project directory.
      error text and stop. Do not retry with guessed scopes.
 2. **Read the counts.** Use the `totals`, `people`, `repos` and `warnings`
    fields of the JSON. Write 3 to 6 plain sentences: who committed how much,
-   which repositories moved, how many pull requests and issues were touched,
-   and every warning as a caveat.
+   which repositories moved, how many pull requests and issues were opened,
+   and every warning as a caveat. Commits count by commit date, and bot accounts
+   are not counted. A warning names a repository whose data was skipped.
    - Use only numbers present in the JSON. Name only people listed in `people`.
    - Do not quote commit messages, pull request titles or Discord text.
 3. **Save the summary.** Write the sentences to a file, for example

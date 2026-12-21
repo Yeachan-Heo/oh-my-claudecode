@@ -1,6 +1,6 @@
 ---
 name: mobile-qa
-description: "Check a mobile app on an Android device or iOS simulator through the mobile MCP server: find the control, act, and screenshot again as evidence. Manual only; needs omc mobile enable."
+description: "Check a mobile app on an Android device or iOS simulator through the mobile MCP server: find the control, act, and screenshot again as evidence. Manual only; needs OMC_MOBILE=1 and omc mobile enable."
 disable-model-invocation: true
 ---
 
@@ -10,7 +10,7 @@ Run a QA pass over a mobile app screen by screen. Every result is based on a scr
 
 <Use_When>
 - The user asks to test, reproduce, or screenshot a flow on a device or simulator.
-- `omc mobile enable` has been run and the `mobile` MCP server is connected.
+- `OMC_MOBILE=1 omc mobile enable` has been run and the `mobile` MCP server is connected.
 </Use_When>
 
 <Steps>
