@@ -120,6 +120,8 @@ Fires when the user submits a prompt.
 
 Runs on all user input (`matcher: "*"`). When the keyword detector finds keywords like "ralph" or "autopilot", it injects the corresponding skill invocation instruction via `additionalContext`. Parallel work is invoked explicitly with `/oh-my-claudecode:team` and is not auto-detected.
 
+`skill-injector.mjs` matches skills stored in the project (`.omc/skills` and `.agents/skills`) by default. Set `OMC_TRUST_PROJECT_SKILLS=0` (or `false`, `off`, `no`; any case, spaces ignored) to match only the user-level skills; a project skill is then not injected, and it still appears in the skill list of the MCP tools. Any other value, or unset, keeps project skills on.
+
 The 30s timeout is a per-command outer host fuse that includes launcher startup before `run.cjs`. Once the runner reaches its exact trusted Worker branch, `keyword-detector.mjs` is limited to 8s and `skill-injector.mjs` to 12s; lower manifest limits are never extended. A command that never reaches `run.cjs` can consume its full 30s outer fuse. The host schedules the two commands externally, so this does not claim an aggregate prompt latency.
 
 Plan attestation notice (`OMC_PLAN_ATTEST_GUARD=1`, off by default): `keyword-detector.mjs` runs its check only when the variable is exactly `1`. With the switch off it loads nothing extra, starts no process and writes nothing. With the switch on, it compares every plan in the project's attestation registry (written by `omc plan attest <file>`) with the current file text and adds a `[PLAN CHANGED]` note to `additionalContext`, once per changed version per session. The note is recorded in `state/sessions/<session>/plan-attest-notified.json`; the hook never writes the registry.
@@ -303,7 +305,7 @@ The thresholds come from the TokenEconomizer README (MIT). The probe of the toke
 
 ### Temp file tracking (`OMC_TEMP_CLEANUP`)
 
-Off unless `OMC_TEMP_CLEANUP` is `track` or `clean`. The `PostToolUse` verifier records a file when a `Write` call created it (the response is of type `create`; an overwrite is not tracked) or when a `Bash` `mktemp` call printed its path, and the file lies under `os.tmpdir()` and is named like a test (`test_*`, `*.test.*`) or a temp file (`tmp_*`, `*.tmp`, `scratch_*`). A default `mktemp` name (`tmp.XXXXXXXXXX`) matches none of these names, so it is not tracked; a template with a `tmp_` prefix (`mktemp /tmp/tmp_name.XXXX`) is. Never tracked: a file in the project (the hook's `cwd`, or a directory with a `.git` entry on the way up to the temp directory), in the scratchpad, under a `claude-*` directory, or a symlink. The tracking state is `<project>/.omc/state/sessions/<session>/temp-tracked.json`; decisions are appended to `temp-cleanup.log` in the same directory.
+Off unless `OMC_TEMP_CLEANUP` is `track` or `clean`. The `PostToolUse` verifier records a file when a `Write` call created it (the response is of type `create`; an overwrite is not tracked) or when a `Bash` `mktemp` call printed its path, and the file lies under `os.tmpdir()` and is named like a test (`test_*`, `*.test.*`) or a temp file (`tmp_*`, `*.tmp`, `scratch_*`). A default `mktemp` name (`tmp.XXXXXXXXXX`) matches none of these names, so it is not tracked; a template with a `tmp_` prefix (`mktemp /tmp/tmp_name.XXXX`) is. Never tracked: a file in the project (the hook's `cwd`, or a directory with a `.git` entry on the way up to the temp directory), under a `claude-*` directory (the session scratchpad is one), or a symlink. The tracking state is `<project>/.omc/state/sessions/<session>/temp-tracked.json`; decisions are appended to `temp-cleanup.log` in the same directory.
 
 - `track` only records.
 - `clean` also deletes at `SessionEnd`: the tracked test files of the ending session, the test files of sessions that ended with files left, and the tracked temp files older than seven days (at most 200 per run).
@@ -425,6 +427,10 @@ Fires when a session ends.
 | `session-end.mjs` | Saves session summary, sends callback notifications | 30s |
 
 Saves agent activity, token usage, and other session data to `.omc/sessions/`. If configured, sends completion notifications via Discord, Telegram, or Slack.
+
+#### Last reply in session-idle notifications (`OMC_NOTIFY_LAST_REPLY`)
+
+Opt-in. Set `OMC_NOTIFY_LAST_REPLY=1` to send the first 1500 characters of the last assistant reply in the `session-idle` notification, token-redacted, and in the `{{lastAssistantMessage}}` template variable. The reply is sent only at a verbosity that shows the tmux pane tail (every level except `minimal`); it then replaces the tail. The reply is shown in a code block, so its Markdown does not break the message (a ``` inside the reply is written as `'''`). The reply leaves the machine with the message, so it stays off by default. With the variable unset, the payload and the message are the same as before the switch existed: the pane tail is sent and no reply is sent. The template variable renders empty while the switch is off.
 
 #### Key-shape redaction (`src/notifications/redact.ts`)
 
@@ -783,6 +789,25 @@ The rules are found from the working directory up to the git root (outside git, 
 
 The log `content-rules.jsonl` (in `OMC_JEV_LOG_DIR`, or the `jev` state directory) holds the rule path, the reason and the session: no rule text, no matched text. Reasons: `host-loaded-dir`, `invalid-field`, `invalid-condition`, `unsafe-condition`, `unreadable`, `timeout`, `call-budget`, `text-truncated` and `dist-missing`.
 
+#### Session Guard (`pre-tool-enforcer.mjs`, `session-guard-cli.mjs`)
+
+Opt-in guard for one Claude Code session, set with the `guard` skill (`/oh-my-claudecode:guard`), which runs `scripts/session-guard-cli.mjs`. With `OMC_SESSION_GUARD=1` and a state for the session, the hook applies two rules:
+
+- Freeze. A `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call whose target the kernel does not reach inside the frozen directory is denied. Links are followed the way the kernel follows them, and a path that cannot be resolved is denied. The reason names the frozen directory.
+- Careful mode. A `Bash` call that runs a destructive command gets `ask`, and the user decides. The commands: `rm` with a recursive flag; `git push` with `--force`, `--force-with-lease` or a short option cluster that holds `f` (`-f`, `-uf`); `git reset --hard`; `git clean` with `-f`; and SQL `DROP TABLE|DATABASE|SCHEMA`, `TRUNCATE` or `DELETE FROM` without `WHERE` in the same statement (statements are split at `;`), in the arguments or here-document of `psql`, `mysql`, `mariadb` or `sqlite3`. The same commands are checked inside a `sh -c` or `bash -c` text and inside a command substitution, and after the reserved words that lead a command (`do`, `then`, `else`, `{`, `!`, and the others of the shell's list), so a loop or a conditional does not hide them. A command the tokenizer cannot read, or whose name holds an expansion (`$RM -rf x`), gets `ask` too. Other Bash text, such as `echo "rm -rf x"`, is not a command.
+
+The state is `<state dir>/guard/<session id>.json` with `careful`, `freeze` and `since`, where the state dir is `<OMC_STATE_DIR or ~/.omc>/state`: the same folder whatever the working directory, so a `cd` into another repository keeps the state. The session id is `CLAUDE_CODE_SESSION_ID`, the `session_id` of the hook input. A call of another session, or a session without a state, is not judged.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_SESSION_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. It is read from the environment that starts Claude Code, so it is set before the session starts. |
+
+The CLI (`scripts/session-guard-cli.mjs`, run as `node scripts/session-guard-cli.mjs <command>`): `guard <dir>` turns on careful mode and freezes `<dir>` (a bare `<dir>` is the same); `careful`; `freeze <dir>`; `unfreeze` (lifts the freeze, keeps careful mode); `off`; `status`. It prints the resolved directory. When `OMC_SESSION_GUARD` is not `1` in its environment, it prints a `WARNING:` line, because the hook enforces nothing then. Without `CLAUDE_CODE_SESSION_ID`, or with a missing directory, it exits 2 and leaves the state as it was.
+
+Probe: whether the `ask` reaches the user under `bypassPermissions` and in a background subagent. Not run yet; it needs a logged-in Claude Code session. `scripts/session-guard-probe.sh` starts that session. Until the outcome is recorded, `ask` is the variant in both places. If the probe shows no prompt in a background subagent, the variant changes to `deny` there.
+
+Limits, by design. The guard protects against mistakes, not against the model: a model that runs the CLI can call `off` itself. The careful `ask` comes after the other PreToolUse guards of this hook that can refuse a call (planner, role Bash, content rules, shell checks), so their deny wins; a call they allow gets the `ask`. The freeze covers the four write tools only: a `Bash` command can still write outside the directory. Not read by the careful mode: SQL that reaches a client through a pipe or a file (`echo 'DROP TABLE t' | psql`, `psql -f x.sql`, `psql < x.sql`), a command run by `eval`, and a command run by `find -exec` or `find -delete`. A statement that reaches `psql` through a heredoc is read; one that comes from another command's output is not.
+
 #### Generated File Guard (`pre-tool-enforcer.mjs`)
 
 Opt-in guard against editing generated files by hand. With `OMC_GENERATED_FILE_GUARD=1`, a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call is denied when its target is a generated file. The target is the first non-blank path field of the call (`file_path`, `filePath`, `notebook_path`, `path` or `file`), resolved against the call's `cwd`. A file is generated when its name matches a known generator output (for example `*.pb.go`, `*_pb2.py`, `*.g.dart`, `zz_generated*.go`), or when a comment in its leading header carries a generator marker such as `DO NOT EDIT`, `@generated` or `auto-generated`. The header is the comment lines before the first code line, within the first 1024 bytes and 40 lines; a shebang line does not end it. A marker on a later line, or after code, does not count. A file that is missing or cannot be read is not refused.
@@ -808,6 +833,91 @@ While the guard applies, the call may write only inside these roots: the OMC sta
 The denial text names the active mode, the plans directory, and the `/oh-my-claudecode:cancel` command that ends planning. Each own denial adds one row with `point` `plan-phase-write-guard` to `plan-write-guard.jsonl` (`OMC_JEV_LOG_DIR`, or `<state root>/state/jev`). With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `plan-phase-write-guard`.
 
 Limits: the guard checks only the four write tools, so a `Bash` command can still write. A memory directory of a project that has no entry under `projects/` yet is not in the roots.
+
+#### Public Boundary (`OMC_PUBLIC_BOUNDARY`)
+
+An opt-in guard against private text leaving the machine. It is off unless `OMC_PUBLIC_BOUNDARY=1`. The same check runs as the command `omc public-check` (see below).
+
+What it checks before a write that sends text out:
+
+- `gh issue`, `gh pr`, `gh release` and `gh gist` writes (`create`, `edit`, `comment`, `review`): the values of `--body`, `--title`, `--notes`, the file of `--body-file` and the files of `gh gist create`, read up to 256 KiB each.
+- `git push`: the added lines and the commit messages of `@{push}..HEAD`, when the remote matches `publicBoundary.publicRemotes`. The git calls are bounded by 2000 ms. A push whose upstream or diff cannot be read in time is not denied. `git commit -m` is not checked: a local commit does not leave the machine, and `git push` checks its message.
+- GitHub MCP writes (`mcp__<server>__<tool>` where the server name holds `github` and the tool name starts with `create`, `add`, `update`, `push` or `merge`): the top-level `body`, `title`, `message`, `content` and `description` values.
+
+The categories, all from the text owner `scripts/lib/public-safe-text.mjs`:
+
+| Category | What it recognizes |
+|----------|--------------------|
+| `credential` | A credential label (`Bearer`, `token`, `password`, `secret`) with a value, an `Authorization` header or assignment, a `Basic` value, a provider token shape (a `gh_`, `sk-`, `AKIA` prefix and similar), URL userinfo, a `PRIVATE KEY` block. |
+| `local_path` | An absolute path under `/Users`, `/home`, `/private`, `/tmp`, `/var`, `/etc` and similar roots, a Windows drive path or a UNC share. A home-relative `~/` path and a `path:` locator are not recognized by default. |
+| `org_marker` | A configured expression from `publicBoundary.orgMarkers`. None by default. |
+| `remote_location` | An `https://` or `file://` address. Recognized by the owner, not part of the public-boundary policy. |
+| `credential_word` | A bare `Bearer`, `password` or `secret` word. Recognized by the owner, not part of the public-boundary policy. |
+
+The policy rejects the first three categories (`credential`, `local_path`, `org_marker`). A plain URL and a bare credential word are not private here, so a documentation link is not denied.
+
+The denial reason names the category and the line, for example `[PUBLIC BOUNDARY] pushed diff of notes.md holds local_path at line 3`. It never contains the matched text.
+
+Configuration (`.omc-config.json` in the Claude config directory, section `publicBoundary`):
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `orgMarkers` | `[]` | Regular expressions that mark organization-internal text. |
+| `allowPrivateDocUrls` | `[]` | Regular expressions of documentation URLs that are not private: a matching `http(s)` URL is not read by any rule. |
+| `publicRemotes` | `[]` | Address patterns (`*` matches any run of characters) of remotes that the `git push` check covers. An empty list covers every remote. |
+
+An invalid section (a key that is not a list of strings, or an expression that does not compile) makes every checked write deny with a reason that says so. `omc public-check` exits with code 2 instead.
+
+`omc public-check` reads the same rules without a write:
+
+- `omc public-check` (default `--tracked`): the tracked files of the repository, binary files skipped. A tracked file under `.omc/state/` is reported by its path, since OMC state is not meant to be committed.
+- `omc public-check --staged`: the added lines of the staged diff.
+- `omc public-check --range <rev>`: the added lines of the diff against a revision, including the working tree.
+- `--json` prints `{ ok, findings }` with the file, line, category and reason of each finding. Text output prints `file:line category`.
+
+Exit codes: `0` clean, `1` findings, `2` error (not a repository, unreadable file, invalid configuration, more than one source).
+
+Limits, all by design. The guard covers the commands above only; a private text sent by `curl`, another CLI or a plain `Bash` command is not checked. The `git push` check relies on the upstream (`@{push}`): a push without an upstream is not checked. The owner is pattern-based: a secret in a shape it does not know is not recognized. The guard does not depend on the other pre-tool switches.
+
+#### Standing Consents (`permission-handler`, `pre-tool-enforcer.mjs`, `omc consent`)
+
+Opt-in advance approval of one exact subject, for a `PermissionRequest` that the host would otherwise show the user. With `OMC_STANDING_CONSENTS=1`:
+
+- A `Bash` command whose full text equals a consent is allowed. Shell metacharacters or extra text make it a different command, so no consent covers it.
+- An `Edit`, `Write`, `MultiEdit` or `NotebookEdit` call whose resolved path equals an `edit` consent is allowed.
+- A `WebFetch` call whose URL host equals a `webfetch` consent is allowed.
+
+A consent is granted only from a terminal: `omc consent grant --bash <command> | --edit <path> | --webfetch <host>`, with `--max-uses N` (default 1), `--ttl 2h` (optional term) and `--global` (every project, not only the current one). The command needs an interactive stdin and a typed `yes`; without a TTY it exits 2 and records nothing. `omc consent list` shows each grant with its status and use count; `omc consent revoke <id>` ends a grant.
+
+A use is recorded under the consent-log lock before the allow is returned, so a failed or interrupted call still spends one use. A log that cannot be locked within one second decides nothing, and the normal permission flow asks. Deny rules still apply: a `PermissionRequest` exists only when the host would ask.
+
+The log is `consents.jsonl` in the Claude config directory (`CLAUDE_CONFIG_DIR`), never in a project. The model cannot write it: with the same switch, `pre-tool-enforcer.mjs` denies `Write`, `Edit`, `MultiEdit` and `NotebookEdit` to the log (links followed), and a `Bash` command that names the log or runs `omc consent grant`.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_STANDING_CONSENTS` | (unset) | Only `1` enables consent use and the log protection. Any other value leaves them off. |
+
+The `PermissionRequest` matcher in `hooks/hooks.json` covers `Bash|Edit|Write|MultiEdit|NotebookEdit|WebFetch`.
+
+Limits: an `edit` consent names one path and a `webfetch` consent one host, with no patterns. The `edit` subject is the path as written under the working directory and is not resolved through links, unlike the log protection.
+
+#### TDD Guard (`pre-tool-enforcer.mjs`, `post-tool-verifier.mjs`, `post-tool-use-failure.mjs`)
+
+Opt-in guard for test-first work (`scripts/lib/tdd-guard.mjs`). A write to a source file is refused until the session shows the test step that comes first. Source files are the common source extensions (`.ts`, `.js`, `.py`, `.go`, `.rs`, and so on); test files (a `.test.` or `.spec.` name, or a `test`, `tests`, `__tests__`, `spec`, `e2e`, `__mocks__` or `fixtures` directory), configuration files (`*.config.*`), declaration files (`*.d.ts`), Markdown and files under `.omc/` are never refused. A file outside the project directory is not refused.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_TDD_GUARD` | (unset) | `1` (order) and `strict` apply only after the session invoked the `tdd` skill through a model Skill-tool call. A skill started with a slash command is not that call and does not arm them; use `always` or `always-strict` for that case. `always` (order) and `always-strict` apply from the start of the session. Any other value leaves the guard off. |
+| `OMC_TDD_GUARD_MODEL` | (unset) | Only `1` turns on the model check after the rule check. It runs only after the `tdd` skill was invoked. |
+| `OMC_TDD_GUARD_CLAUDE_BIN` | `claude` on `PATH` | The claude executable of the model check. Set by the test suite to a stub; use it to point the check at another binary. |
+
+Order mode (`1`, `always`): a source write passes only when a test file was edited after the last green test run. With no green run on record, a test edit alone is enough; with neither a test edit nor a green run, the write is refused and the refusal says no test file was edited yet.
+
+Strict mode (`strict`, `always-strict`): a source write passes when a red test run is newer than the last test edit and the last green run. The refusal says to run the test and watch it fail, and to run it without a pipe.
+
+A test run is one test command with no shell operator: a pipe, `||`, `;`, `&` or a subshell records nothing. A leading `cd <dir> &&` is allowed. The accepted forms are `npm test`, `npm run test[:x]`, `pnpm`/`yarn`/`bun` `test` or `run test[:x]`, `npx`/`bunx` or `pnpm exec` with a runner (`vitest`, `jest`), `vitest`, `jest`, `pytest`, `python -m pytest`, `uv run pytest`, `go test`, `cargo test`, `make test`, `mvn test`, `./gradlew test`, `dotnet test`, `deno test`, `node --test`, `phpunit`, `rspec`. A failed run records red when the event is `PostToolUseFailure`, or when the output carries Claude Code's `Error: Exit code N` line (a text such as `exit code: 1` inside a passing run does not count). Other test runners are not recognized: their runs record nothing. A run without a failure marker records green. The test edits are the successful `Write`, `Edit`, `MultiEdit` and `NotebookEdit` calls to test files, the same tools that the guard refuses. The guard records the skill arming, the test edits and the runs per session in `tdd-guard.json`; a refused write is counted by the denial counter under the guard name `tdd-guard`.
+
+The model check (`OMC_TDD_GUARD_MODEL=1`) asks one claude call, with no tools and no user or project settings, whether the change implements more than the failing test requires, implements behaviour without a failing test, or adds more than one new test at once. It has a time limit of 20 seconds. Any failure, timeout or unclear answer lets the write through, and a failure prints one `[tdd-guard] model check skipped` line on stderr. The child gets no provider credentials (`ANTHROPIC_*`, API keys and OAuth tokens are removed), so the check needs a claude login in its home directory; with an API key or token alone every call fails and the check never refuses a write.
 
 #### Team Runtime Variables
 
@@ -895,12 +1005,12 @@ Manages permanent project-level memory.
 - **Related hooks**:
   - `project-memory-session.mjs` (run by `session-start.mjs`): Rescans and saves project memory when session starts
   - `project-memory-posttool.mjs` (PostToolUse): Updates memory after tool use
-- **Reference frame (opt-in)**: With `OMC_PROJECT_MEMORY_FRAME=1` or `true`, the memory summary injected at SessionStart starts with a `[REFERENCE ONLY]` paragraph: the summary is heuristic and not current truth, and the current task and the user's latest instruction take precedence. The summary is built with its identifiers (hot paths, build commands) written exactly and its prose cleaned, as described under the opt-in text cleaning below, and the frame is added after that. This weakens the duty to keep user directives after compaction, which is why it is a separate switch and off by default. Without the variable the summary is unchanged. SessionStart runs the built `dist` files. With a build that predates this change, it keeps the bare summary even with the variable on. A release build contains this path.
+- **Reference frame (opt-in)**: With `OMC_PROJECT_MEMORY_FRAME=1` or `true`, the memory summary injected at SessionStart starts with a `[REFERENCE ONLY]` paragraph: the summary is heuristic and not current truth, and the current task and the user's latest instruction take precedence. The summary is built with its identifiers (hot paths, build commands) written exactly and its prose cleaned, as described under the opt-in text cleaning below, and the frame is added after that. This weakens the duty to keep user directives after compaction, which is why it is a separate switch. Without the variable, or with any other value, the summary is unchanged. SessionStart runs the built `dist` files. With a build that predates this change, it keeps the bare summary even with the frame on. A release build contains this path.
 - **Multi-session contract**: Both writers acquire `withProjectMemoryLock` (see `src/lib/file-lock.ts`) before reading or rewriting `project-memory.json`. Concurrent sessions in the same workspace serialize through this lock, so lost-update races between parallel Claude sessions are impossible. See `tests/integration/concurrent-project-memory.test.ts` for the regression guard.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OMC_PROJECT_MEMORY_FRAME` | (unset) | `1` or `true` adds the `[REFERENCE ONLY]` frame to the memory summary. Any other value leaves it unchanged. |
+| `OMC_PROJECT_MEMORY_FRAME` | (unset, off) | `1` or `true` adds the `[REFERENCE ONLY]` frame to the memory summary. Unset or any other value leaves the summary unchanged. |
 
 Two types of data are stored in project-memory:
 
@@ -934,7 +1044,17 @@ Session Start
 
 ---
 
+### Autonomous project memory (`OMC_AUTO_MEMORY`, opt-in)
+
+Set `OMC_AUTO_MEMORY=1` to have SessionStart start a background rebuild of the project memory from earlier sessions (the detached `scripts/auto-memory.mjs` child; the hook does not wait for it). The commands and the store are described under `omc memory` in `REFERENCE.md`. The `[AUTO MEMORY]` block is the summary of the store. With the untrusted-data envelope on and the project memory frame off, the summary is framed as transcript text. The default is off; without the variable SessionStart adds no block and starts no rebuild.
+
+### Conflict hint (`OMC_CONFLICT_HINT`, opt-in)
+
+Set `OMC_CONFLICT_HINT=1` to have `post-tool-rules-injector.mjs` name the git conflict blocks of a file that a Read opens. The hint is one line, `Merge conflict markers: N conflicts in <path>, at L<start>-<end>, ...`, placed before the rules and the directory context. It lists the first ten blocks and counts the rest. It is added only when the Read starts at line 1 (`offset` empty or 1), the file is a regular file of at most 2 MB, and the text contains `<<<<<<< `. The line ends with the conflict tools (`conflict_list`, `conflict_resolve`) when the `conflict` group is on with `OMC_ENABLE_TOOLS`, and with the `fix-merge-conflicts` skill otherwise. The default is off; without the variable the hook output is the same as before. The hook script reads this variable, and it is not in the environment inventory.
+
 ### Opt-in text cleaning (`scripts/lib/context-text-sanitize.mjs`)
+
+**Untrusted-data envelope (opt-in).** The file text that four hooks copy into their messages is framed as data, not instructions: the directory context and the rules (`post-tool-rules-injector.mjs`, `post-tool-directory-context-injector.mjs`), the descriptors of skills with `scope: 'project'` (`skill-injector.mjs`), and the wiki index at SessionStart (`session-start.mjs`, in the parent process). The frame is four lines, the same as the TaskOutput envelope: it says the text is untrusted data from `file-content`, and it ends with `[end of untrusted data]`. A closing marker inside the text is escaped first. The frame is added after the text is cut, and it counts against the hook's budget: the rules and directory output stays within 9000 characters, a project descriptor stays within its 1000 characters, and a wiki block at SessionStart is never cut, so it is left out whole when it does not fit. The notepad and the project memory block do not get the frame (the project memory has its own frame, see `OMC_PROJECT_MEMORY_FRAME`). Set `OMC_UNTRUSTED_ENVELOPE` to `1` or `true` to turn it on; the variable is read by the scripts only, not by `src/`, so it is not in the environment inventory. Unset, empty or any other value leaves the output as it was before the envelope existed. The eval harness passes only `EVAL_*` variables, so `EVAL_OMC_UNTRUSTED_ENVELOPE` is read when `OMC_UNTRUSTED_ENVELOPE` is unset. The frame is written around cleaned text when `OMC_CONTEXT_TEXT_SANITIZE` is on; the two switches are independent.
 
 Set `OMC_CONTEXT_TEXT_SANITIZE` to `1` or `true` to clean the text that hooks copy into their messages from files, transcripts, state files and process output. Without the variable the hooks write the same text as before. Each hook listed below loads the module only when the variable is on. The project memory formatter loads the module only in the framed path, and the default summary does not depend on it (see `OMC_PROJECT_MEMORY_FRAME` above).
 
@@ -942,7 +1062,7 @@ The cleaning is fail-open: if `scripts/lib/context-text-sanitize.mjs` cannot be 
 
 The text that a hook writes is cleaned in one place, where the hook emits it, so that no branch can skip the cleaning: an early return, a delegation to the bridge or to a module in `dist`, a fallback, an error notice or a refusal. `persistent-mode.mjs` writes every Stop output through `emit()`, `pre-tool-enforcer.mjs` every PreToolUse output through `emitPreToolUseOutput()`, and `post-tool-verifier.mjs` cleans its one output before it writes it. `runs-reconciler.mjs` and `stale-run-reporter.mjs` are SessionStart advisories: each returns its cleaned text to `session-start.mjs`, which writes that text into its own SessionStart output. `cleanHookOutput` cleans only the text fields of an output (`reason`, `message`, `systemMessage`, `stopReason`, and `additionalContext` and `permissionDecisionReason` of `hookSpecificOutput`) and copies every other field (`decision`, `permissionDecision`, `updatedInput`, the flags) as it is; it also cuts each text to 20000 characters, keeping the start (40 %) and the end, with a line that counts the omitted characters. A value that the model has to give back in full is not cut: the `/goal` objective that the enforcer and the Stop hook show (the enforcer compares the objective that is typed back), and the story id of the approval tag. The last place of such a value is kept whole and the 20000 characters apply to the text around it, so a text that holds one can be longer than 20000 characters by the length of the value, the same as with the switch off, where nothing is cut (`capText` and `cleanHookOutput` take the values as `whole`). `session-start.mjs` cleans the parts one by one instead, because its context carries envelopes whose tags a block-wide cleaning would neutralize: the version drift message, the update notice, the Jev messages and the numbers of the restored Ralph loop (each cut to 20 characters), and the messages for the user are cut to 20000 characters. The context itself keeps its own budget (`OMC_SESSION_START_CONTEXT_BUDGET`, 6000 characters by default). A section that does not fit in what is left of that budget is cut by whole lines when `OMC_CONTEXT_TEXT_SANITIZE` or `OMC_PROJECT_MEMORY_FRAME` is on, so a path or a command is never left half written: the closing tag of the section stays, and when not even its first line fits, the omission notice is written instead. With both switches off it is cut by characters, as before.
 
-- Control, format and bidi characters and the other invisible characters of the set (see `scripts/lib/context-text-sanitize.mjs`) become spaces; in multi-line blocks line feed and tab are kept. The closing markers of the envelopes (`</notepad-context>`, `</session-restore>`, `</project-memory-context>`, `</mnemosyne>`, `</skill-metadata>`) and both `<system-reminder>` tags have their `<` replaced by `<\`, so cleaned text cannot close an envelope early. This goes beyond removing invisible characters.
+- Control, format and bidi characters and the other invisible characters of the set (see `scripts/lib/context-text-sanitize.mjs`) become spaces; in multi-line blocks line feed and tab are kept. The closing markers of the envelopes (`</notepad-context>`, `</session-restore>`, `</project-memory-context>`, `</auto-memory-context>`, `</mnemosyne>`, `</skill-metadata>`) and both `<system-reminder>` tags have their `<` replaced by `<\`, so cleaned text cannot close an envelope early. This goes beyond removing invisible characters.
 - Identifiers and prose are written differently. A name that a message gives the model to open, run, type or pass to a tool (a file name or path, an agent name, a skill path, a session id, a command) is an identifier: it is never cleaned, because cleaning would turn a name with a removed character into a name that does not exist. It is written exactly, and when it contains a removed character, the start of a marker above or a leading double quote, as a double-quoted JSON string with `\uXXXX` escapes (one escape per UTF-16 unit) that decodes to the exact name. A limit on an identifier counts its written form, after the escapes, and a name over the limit is replaced by the notice `[identifier of N characters not shown]`, never cut: a part of a name is another name. Text that is cut to a budget is cut at a line, so the line of an identifier is whole or gone, and the cut text ends with a line `…`. The prose around the identifiers is cleaned, and cleaning a block that already holds written identifiers leaves them as they are. A block that another module composes (a header, a notice or a list around the text of a document) is handled by the hook that cleans it: the hook asks the module for the names it wrote, through read-only accessors that mark nothing as injected, writes every occurrence of such a name in the block as an identifier, and cleans the rest. When a name was written as a JSON string, the block ends with one line that says to decode it. A name that the text already puts in double quotes (an attribute value such as `story-id="..."`) is replaced together with its quotes, because the written form is a quoted string itself. A built module without the accessor leaves the block cleaned as a whole, as before.
 - `post-tool-verifier.mjs`: the whole message is cleaned and cut to 20000 characters where it is written. The TaskOutput summary is wrapped in an untrusted-output envelope (a closing marker inside the output is escaped). Running agent names are identifiers: written exactly, a name over 80 characters as the notice; at most 10 are listed, the rest as `+N more`; the counts are cleaned. A running agent entry without `agent_type` is listed as `unknown` with or without the switch; before, it dropped the whole summary.
 - `code-simplifier.mjs`: the simplifier is told to open each modified file, so a name is never cleaned or cut. A name that contains a character the cleaning removes (or the start of a marker above) or that starts with a double quote is written as a double-quoted JSON string with `\uXXXX` escapes, which decodes to the exact name, and the message says so; every other name is written exactly as git prints it.

@@ -1,0 +1,89 @@
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { updateRegistry } from '../registry.js';
+import { readEvents } from '../events.js';
+import { callCoordinatorTool } from '../tools.js';
+import { coordinatorStateDir } from '../paths.js';
+
+// The artifact reader works under <worktree root>/.omc for the directory a session runs in. The repository is a real
+// git repository so that the worktree root is the test directory itself.
+const CALL = { mutations: true };
+const KEY = 'artifacts-key';
+let repo: string;
+const saved: Record<string, string | undefined> = {};
+
+beforeAll(() => {
+  repo = mkdtempSync(join(tmpdir(), 'coordinator-artifacts-'));
+  spawnSync('git', ['init', '-q'], { cwd: repo });
+  mkdirSync(join(repo, '.omc', 'artifacts'), { recursive: true });
+  mkdirSync(join(repo, '.omc', 'plans'), { recursive: true });
+  writeFileSync(join(repo, '.omc', 'plans', 'plan.md'), '# plan\n');
+  writeFileSync(join(repo, '.omc', 'artifacts', 'report.txt'), 'report body\n');
+  saved.OMC_HOME = process.env.OMC_HOME;
+  process.env.OMC_HOME = join(repo, 'omc-home');
+});
+
+afterAll(() => {
+  if (saved.OMC_HOME === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = saved.OMC_HOME;
+  rmSync(repo, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  rmSync(coordinatorStateDir(), { recursive: true, force: true });
+  updateRegistry((entries) => ({
+    entries: [...entries.filter((entry) => entry.key !== KEY), {
+      key: KEY, id: 'eeeeeeee', sessionId: null, settingsPath: null, cwd: repo, idempotencyKey: null, name: 'a', profile: null,
+      registered: false, forked: false, createdAt: '', updatedAt: '',
+    }],
+    value: undefined,
+  }));
+});
+
+describe('read_artifacts', () => {
+  it('masks a secret that a session wrote into an artifact before the controller reads it', async () => {
+    writeFileSync(join(repo, '.omc', 'artifacts', 'leak.txt'), 'token ghp_abcdefghijklmnop123 in the notes\n');
+    const result = await callCoordinatorTool('read_artifacts', { session: KEY, path: 'artifacts/leak.txt' }, CALL);
+    expect(result).toMatchObject({ ok: true });
+    expect(JSON.stringify(result)).not.toContain('ghp_abcdefghijklmnop');
+    rmSync(join(repo, '.omc', 'artifacts', 'leak.txt'), { force: true });
+  });
+
+  it('lists the files under artifacts and plans of the session worktree', async () => {
+    const result = await callCoordinatorTool('read_artifacts', { session: KEY }, CALL);
+    expect(result).toMatchObject({ ok: true });
+    const paths = (result as { data: { files: Array<{ path: string }> } }).data.files.map((file) => file.path).sort();
+    expect(paths).toEqual(['artifacts/report.txt', 'plans/plan.md']);
+  });
+
+  it('reads one file by its relative path', async () => {
+    const result = await callCoordinatorTool('read_artifacts', { session: KEY, path: 'plans/plan.md' }, CALL);
+    expect(result).toMatchObject({ ok: true, data: { path: 'plans/plan.md', content: '# plan\n' } });
+  });
+
+  it('a path that climbs out with .. or a symbolic link out of the root is path_not_allowed', async () => {
+    expect(await callCoordinatorTool('read_artifacts', { session: KEY, path: '../../etc/passwd' }, CALL)).toMatchObject({ error: { code: 'path_not_allowed' } });
+    const outside = join(repo, 'outside.txt');
+    writeFileSync(outside, 'secret\n');
+    symlinkSync(outside, join(repo, '.omc', 'artifacts', 'link.txt'));
+    expect(await callCoordinatorTool('read_artifacts', { session: KEY, path: 'artifacts/link.txt' }, CALL)).toMatchObject({ error: { code: 'path_not_allowed' } });
+  });
+
+  it('a file over 256 KiB is file_too_large', async () => {
+    writeFileSync(join(repo, '.omc', 'artifacts', 'big.bin'), Buffer.alloc(300 * 1024, 'a'));
+    expect(await callCoordinatorTool('read_artifacts', { session: KEY, path: 'artifacts/big.bin' }, CALL)).toMatchObject({ error: { code: 'file_too_large' } });
+    rmSync(join(repo, '.omc', 'artifacts', 'big.bin'));
+  });
+});
+
+describe('report_status', () => {
+  it('writes the note to the event log of the session', async () => {
+    const result = await callCoordinatorTool('report_status', { session: KEY, note: 'halfway through the migration' }, CALL);
+    expect(result).toMatchObject({ ok: true, data: { recorded: true } });
+    expect(readEvents(KEY, 0, 100).map((event) => [event.type, event.note])).toEqual([['status', 'halfway through the migration']]);
+    expect(existsSync(join(coordinatorStateDir(), 'events'))).toBe(true);
+  });
+});

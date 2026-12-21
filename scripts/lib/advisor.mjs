@@ -1,0 +1,312 @@
+/**
+ * The session advisor (OMC_ADVISOR=1). A detached `claude -p` run reads the increment of the main session transcript and
+ * writes its verdict to an inbox; the next PostToolUse of that session shows a CORRECTION, and a blocker holds one Stop.
+ *
+ * Everything lives under <stateDir>/advisor/: state.json (counters, offset, last error), run.lock (one run at a time),
+ * inbox.jsonl (the verdicts, appended by the run only) and delivered.jsonl (which notes were shown or held a Stop, appended by
+ * the hooks only, so no file is rewritten by two writers). Nothing is created while the switch is off.
+ */
+
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
+import { dirname, join } from 'path';
+import { spawn } from 'child_process';
+import { fileURLToPath } from 'url';
+
+const MINUTE_MS = 60 * 1000;
+const LIB_DIR = dirname(fileURLToPath(import.meta.url));
+
+export const ADVISOR_DIR = 'advisor';
+export const RUN_SCRIPT = join(LIB_DIR, '..', 'advisor-run.mjs');
+/** A run that failed is not started again before this much time has passed. */
+export const RETRY_AFTER_ERROR_MS = 10 * MINUTE_MS;
+/** A lock older than this belongs to a run that died; a live run is cut off by its own timeout well before. */
+export const LOCK_STALE_MS = 20 * MINUTE_MS;
+export const NOTE_MAX_BYTES = 600;
+export const SEVERITIES = Object.freeze(['nit', 'concern', 'blocker']);
+export const VERDICTS = Object.freeze(['NO_CHANGE', 'CORRECTION']);
+
+const LOCK_FILE = 'run.lock';
+const STATE_FILE = 'state.json';
+const INBOX_FILE = 'inbox.jsonl';
+const DELIVERED_FILE = 'delivered.jsonl';
+
+const EMPTY_STATE = Object.freeze({
+  toolsSinceRun: 0,
+  lastRunAt: null,
+  offset: 0,
+  runs: 0,
+  costUsd: 0,
+  lastError: null,
+  lastErrorAt: null,
+});
+
+/** The switch: exactly 1 turns the advisor on; any other value, unset included, leaves it off. */
+export function advisorEnabled(env = process.env) {
+  return env.OMC_ADVISOR === '1';
+}
+
+/** Settings of the advisor from the environment; a value that is not a positive number (or a whole number) falls back. */
+export function advisorConfig(env = process.env) {
+  return {
+    everyMinutes: positiveNumber(env.OMC_ADVISOR_EVERY_MIN, 20),
+    everyTools: wholeNumber(env.OMC_ADVISOR_EVERY_TOOLS, 0),
+    model: String(env.OMC_ADVISOR_MODEL ?? '').trim(),
+    maxUsd: positiveNumber(env.OMC_ADVISOR_MAX_USD, 0.25),
+    claudeBin: String(env.OMC_ADVISOR_CLAUDE_BIN ?? '').trim() || 'claude',
+  };
+}
+
+function positiveNumber(value, fallback) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : fallback;
+}
+
+function wholeNumber(value, fallback) {
+  const number = Number(value);
+  return Number.isInteger(number) && number >= 0 ? number : fallback;
+}
+
+export function advisorDir(stateDir) {
+  return join(stateDir, ADVISOR_DIR);
+}
+
+/** The longest prefix of the text that is at most maxBytes in UTF-8, cut between characters. */
+export function capBytes(text, maxBytes) {
+  let out = '';
+  let bytes = 0;
+  for (const char of String(text)) {
+    const size = Buffer.byteLength(char, 'utf8');
+    if (bytes + size > maxBytes) break;
+    out += char;
+    bytes += size;
+  }
+  return out;
+}
+
+export function appendInboxEntry(dir, entry) {
+  mkdirSync(dir, { recursive: true });
+  appendFileSync(join(dir, INBOX_FILE), `${JSON.stringify(entry)}\n`);
+}
+
+function readInbox(dir) {
+  let text;
+  try {
+    text = readFileSync(join(dir, INBOX_FILE), 'utf8');
+  } catch {
+    return [];
+  }
+  const entries = [];
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      entries.push(JSON.parse(line));
+    } catch {
+      // A line that does not parse is skipped; the entries around it stay.
+    }
+  }
+  return entries;
+}
+
+/** The keys of the deliveries so far: `note <id>` once a PostToolUse showed the note, `stop <id>` once a Stop was held by it. */
+function readDelivered(dir) {
+  let text;
+  try {
+    text = readFileSync(join(dir, DELIVERED_FILE), 'utf8');
+  } catch {
+    return new Set();
+  }
+  return new Set(text.split('\n').map((line) => line.trim()).filter(Boolean));
+}
+
+/** The inbox with the delivery flags: read (shown on a PostToolUse) and stopBlocked (held a Stop). */
+export function readAdvisorInbox(dir) {
+  const delivered = readDelivered(dir);
+  return readInbox(dir).map((entry) => ({
+    ...entry,
+    read: delivered.has(`note ${entry.id}`),
+    stopBlocked: delivered.has(`stop ${entry.id}`),
+  }));
+}
+
+/** Appends delivery keys; the inbox itself is never rewritten, so a run that appends a note cannot lose it. */
+function markDelivered(dir, keys) {
+  appendFileSync(join(dir, DELIVERED_FILE), keys.map((key) => `${key}\n`).join(''));
+}
+
+/** The session's notes not shown yet, each shown once: returns their lines and records them as shown, or null when there is none. */
+export function takeAdvisorNotes(stateDir, sessionId) {
+  const dir = advisorDir(stateDir);
+  const delivered = readDelivered(dir);
+  const keys = [];
+  const lines = [];
+  for (const entry of readInbox(dir)) {
+    const key = `note ${entry.id}`;
+    if (delivered.has(key) || entry.sessionId !== sessionId) continue;
+    keys.push(key);
+    lines.push(`[ADVISOR ${entry.severity}] ${capBytes(entry.note, NOTE_MAX_BYTES)}`);
+  }
+  if (keys.length === 0) return null;
+  markDelivered(dir, keys);
+  return lines.join('\n');
+}
+
+/** The session's blockers not holding a Stop yet, each holding one: returns the Stop reason and records them, or null when there is none. */
+export function takeAdvisorStopBlock(stateDir, sessionId) {
+  const dir = advisorDir(stateDir);
+  const delivered = readDelivered(dir);
+  const keys = [];
+  const lines = [];
+  for (const entry of readInbox(dir)) {
+    const key = `stop ${entry.id}`;
+    if (entry.severity !== 'blocker' || delivered.has(key) || entry.sessionId !== sessionId) continue;
+    keys.push(key);
+    lines.push(`[ADVISOR blocker] ${capBytes(entry.note, NOTE_MAX_BYTES)}`);
+  }
+  if (keys.length === 0) return null;
+  markDelivered(dir, keys);
+  return `${lines.join('\n')}\nAddress the review note before ending the turn.`;
+}
+
+export function readAdvisorState(dir) {
+  try {
+    return { ...EMPTY_STATE, ...JSON.parse(readFileSync(join(dir, STATE_FILE), 'utf8')) };
+  } catch {
+    return { ...EMPTY_STATE };
+  }
+}
+
+/** Read-modify-write of state.json; the change sees the state as it is on disk now. */
+export function updateAdvisorState(dir, change) {
+  mkdirSync(dir, { recursive: true });
+  const current = readAdvisorState(dir);
+  const next = { ...current, ...change(current) };
+  writeAtomic(join(dir, STATE_FILE), `${JSON.stringify(next, null, 2)}\n`);
+  return next;
+}
+
+function writeAtomic(path, text) {
+  const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(temp, text);
+  renameSync(temp, path);
+}
+
+/**
+ * A review is due when the main session made at least one tool call since the last run and either the tool count
+ * (OMC_ADVISOR_EVERY_TOOLS, 0 = off) or the time since the last run (OMC_ADVISOR_EVERY_MIN) has reached its limit.
+ * A run that failed holds the next one for RETRY_AFTER_ERROR_MS.
+ */
+export function isRunDue(state, now, config) {
+  if (state.toolsSinceRun < 1) return false;
+  if (state.lastErrorAt !== null && now - state.lastErrorAt < RETRY_AFTER_ERROR_MS) return false;
+  if (config.everyTools > 0 && state.toolsSinceRun >= config.everyTools) return true;
+  return state.lastRunAt !== null && now - state.lastRunAt >= config.everyMinutes * MINUTE_MS;
+}
+
+function readLock(dir) {
+  const path = join(dir, LOCK_FILE);
+  if (!existsSync(path)) return null;
+  try {
+    const lock = JSON.parse(readFileSync(path, 'utf8'));
+    return { pid: Number(lock.pid) || 0, startedAt: Number(lock.startedAt) || 0 };
+  } catch {
+    // Written by a launcher that has not finished writing it: its file time stands for the start.
+    return { pid: 0, startedAt: statSync(path).mtimeMs };
+  }
+}
+
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+function lockIsStale(lock, now) {
+  if (now - lock.startedAt > LOCK_STALE_MS) return true;
+  return lock.pid > 0 && !processAlive(lock.pid);
+}
+
+export function runInProgress(dir, now = Date.now()) {
+  const lock = readLock(dir);
+  return lock !== null && !lockIsStale(lock, now);
+}
+
+/** Takes the run lock with an exclusive create; a stale lock is removed and taken once more. */
+function acquireRunLock(dir, now) {
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, LOCK_FILE);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      closeSync(openSync(path, 'wx'));
+      return true;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      const lock = readLock(dir);
+      if (lock && !lockIsStale(lock, now)) return false;
+      rmSync(path, { force: true });
+    }
+  }
+  return false;
+}
+
+function writeRunLock(dir, pid, now) {
+  writeAtomic(join(dir, LOCK_FILE), `${JSON.stringify({ pid, startedAt: now })}\n`);
+}
+
+export function releaseRunLock(dir) {
+  rmSync(join(dir, LOCK_FILE), { force: true });
+}
+
+function recordLaunchError(dir, now, message) {
+  updateAdvisorState(dir, () => ({ lastError: { at: new Date(now).toISOString(), message }, lastErrorAt: now }));
+}
+
+/**
+ * Starts one detached run for the job. The job is a JSON file the run reads and removes; the run gets the environment of this
+ * process. Returns false when another run holds the lock.
+ */
+export function startAdvisorRun({ dir, job, env, now }) {
+  if (!acquireRunLock(dir, now)) return false;
+  const jobPath = join(dir, `job-${process.pid}-${now}.json`);
+  try {
+    writeFileSync(jobPath, JSON.stringify(job));
+    const child = spawn(process.execPath, [RUN_SCRIPT, jobPath], { detached: true, stdio: 'ignore', env: { ...env }, windowsHide: true });
+    child.on('error', (error) => {
+      releaseRunLock(dir);
+      rmSync(jobPath, { force: true });
+      recordLaunchError(dir, Date.now(), `advisor run did not start: ${error.code || error.message}`);
+    });
+    if (child.pid === undefined) {
+      releaseRunLock(dir);
+      rmSync(jobPath, { force: true });
+      recordLaunchError(dir, now, 'advisor run did not start');
+      return false;
+    }
+    child.unref();
+    writeRunLock(dir, child.pid, now);
+  } catch {
+    releaseRunLock(dir);
+    rmSync(jobPath, { force: true });
+    recordLaunchError(dir, now, 'advisor run did not start');
+    return false;
+  }
+  updateAdvisorState(dir, () => ({ toolsSinceRun: 0, lastRunAt: now }));
+  return true;
+}
+
+/**
+ * Called for every PostToolUse of the main session (not of a subagent). Counts the call and starts a review when one is due.
+ * Returns true when a run was started.
+ */
+export function onMainToolCall({ stateDir, directory, transcriptPath, sessionId, env = process.env, now = Date.now() }) {
+  if (!advisorEnabled(env)) return false;
+  const dir = advisorDir(stateDir);
+  const state = updateAdvisorState(dir, (current) => ({
+    toolsSinceRun: current.toolsSinceRun + 1,
+    lastRunAt: current.lastRunAt ?? now,
+  }));
+  if (!transcriptPath || !isRunDue(state, now, advisorConfig(env)) || runInProgress(dir, now)) return false;
+  return startAdvisorRun({ dir, job: { stateDir, directory, transcriptPath, sessionId: sessionId || '' }, env, now });
+}

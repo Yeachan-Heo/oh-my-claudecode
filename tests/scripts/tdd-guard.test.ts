@@ -1,0 +1,378 @@
+/**
+ * TDD guard (OMC_TDD_GUARD). The PreToolUse hook refuses a write to a source file until the session has a test edit newer
+ * than its last green run; the PostToolUse hook records the test edits. Both run through the production entries
+ * `node scripts/run.cjs scripts/<hook>` with the payload on stdin, in a sandbox HOME and a project directory `ws`.
+ */
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
+const RUN_CJS = join('scripts', 'run.cjs');
+const CHILD_TIMEOUT_MS = 30000;
+const SID = 'tdd-guard-session';
+
+let dir: string;
+let ws: string;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'tdd-guard-'));
+  ws = join(dir, 'ws');
+  mkdirSync(join(ws, 'src'), { recursive: true });
+  writeFileSync(join(ws, 'src', 'a.ts'), 'export const a = 1;\n');
+});
+
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+interface HookRun {
+  denied: boolean;
+  reason: string;
+  detail: string;
+}
+
+/** One hook on stdin in the project `ws`. The sandbox HOME keeps the state of the run inside the temporary directory. */
+function runHook(script: string, payload: Record<string, unknown>, env: Record<string, string> = {}): HookRun {
+  const run = spawnSync(process.execPath, [RUN_CJS, join('scripts', script)], {
+    cwd: REPO,
+    encoding: 'utf8',
+    input: JSON.stringify({ session_id: SID, cwd: ws, ...payload }),
+    env: { PATH: process.env.PATH ?? '', HOME: dir, OMC_JEV_LOG_DIR: dir, OMC_JEV_QUIET: '1', ...env },
+    timeout: CHILD_TIMEOUT_MS,
+  });
+  const detail = run.error?.message ?? run.stderr;
+  let output: { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } } = {};
+  try {
+    output = JSON.parse(run.stdout.trim());
+  } catch {
+    return { denied: false, reason: '', detail: `stdout is not one JSON object: ${run.stdout} ${detail}` };
+  }
+  const specific = output.hookSpecificOutput;
+  return { denied: specific?.permissionDecision === 'deny', reason: specific?.permissionDecisionReason ?? '', detail };
+}
+
+const PRE_EDIT = (file: string) => runHook('pre-tool-enforcer.mjs', { tool_name: 'Edit', tool_input: { file_path: file, old_string: 'a', new_string: 'b' } }, TDD_ALWAYS);
+const PRE_SKILL_TDD = (env: Record<string, string>) => runHook('pre-tool-enforcer.mjs', { tool_name: 'Skill', tool_input: { skill: 'tdd' } }, env);
+/** A successful Edit, as the PostToolUse hook receives it. */
+const POST_EDIT_OK = (file: string, env: Record<string, string>) => runHook('post-tool-verifier.mjs', {
+  hook_event_name: 'PostToolUse',
+  tool_name: 'Edit',
+  tool_input: { file_path: file, old_string: 'a', new_string: 'b' },
+  tool_response: { success: true },
+}, env);
+
+/** The same hook run, asynchronously, so that two of them can write the state at the same time. */
+function runHookAsync(script: string, payload: Record<string, unknown>, env: Record<string, string>): Promise<HookRun> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [RUN_CJS, join('scripts', script)], {
+      cwd: REPO,
+      env: { PATH: process.env.PATH ?? '', HOME: dir, OMC_JEV_LOG_DIR: dir, OMC_JEV_QUIET: '1', ...env },
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', () => {
+      try {
+        const output = JSON.parse(stdout.trim());
+        resolve({ denied: output.hookSpecificOutput?.permissionDecision === 'deny', reason: output.hookSpecificOutput?.permissionDecisionReason ?? '', detail: stderr });
+      } catch {
+        resolve({ denied: false, reason: '', detail: `stdout: ${stdout} stderr: ${stderr}` });
+      }
+    });
+    child.stdin.end(JSON.stringify({ session_id: SID, cwd: ws, ...payload }));
+  });
+}
+
+/** A PostToolUse of a Bash command with the given tool response (a string). */
+const POST_BASH = (command: string, response: string, env: Record<string, string>) => runHook('post-tool-verifier.mjs', {
+  hook_event_name: 'PostToolUse',
+  tool_name: 'Bash',
+  tool_input: { command },
+  tool_response: response,
+}, env);
+/** A PostToolUseFailure of a Bash command: Claude Code reports a non-zero exit this way. */
+const FAIL_BASH = (command: string, env: Record<string, string>) => runHook('post-tool-use-failure.mjs', {
+  hook_event_name: 'PostToolUseFailure',
+  tool_name: 'Bash',
+  tool_input: { command },
+  error: 'Error: Exit code 1',
+  is_interrupt: false,
+}, env);
+
+const TDD_ALWAYS = { OMC_TDD_GUARD: 'always' };
+const TDD_ORDER = { OMC_TDD_GUARD: '1' };
+const ORDER_REFUSAL = 'write the failing test first';
+// Test commands of the forms that isTestCommand accepts (scripts/lib/tdd-guard.mjs), one per form.
+const TEST_FORMS = [
+  'npm run test',
+  'pnpm run test:unit',
+  'yarn run test',
+  'bun run test',
+  'pnpm exec vitest run',
+  'uv run pytest',
+  'make test',
+  'mvn test',
+  './gradlew test',
+  'dotnet test',
+  'deno test',
+  'node --test',
+  'cd pkg && npm test',
+];
+
+describe('TDD guard, order mode (OMC_TDD_GUARD=always) through the production hook entries', () => {
+  it('refuses an Edit of a source file before any test edit', () => {
+    const run = PRE_EDIT('src/a.ts');
+    expect(run.denied, `permissionDecision is deny; ${run.detail}`).toBe(true);
+    expect(run.reason).toContain(ORDER_REFUSAL);
+  });
+
+  it('says that no test file was edited yet when there is no green run and no test edit', () => {
+    const run = PRE_EDIT('src/a.ts');
+    expect(run.denied, `refused; ${run.detail}`).toBe(true);
+    expect(run.reason).toContain('no test file was edited yet');
+  });
+
+  it('an Edit of a test file passes and does not open the way for the source file', () => {
+    expect(PRE_EDIT('src/a.test.ts').denied, 'the test file is allowed').toBe(false);
+    const run = PRE_EDIT('src/a.ts');
+    expect(run.denied, 'the source file is still refused').toBe(true);
+    expect(run.reason).toContain(ORDER_REFUSAL);
+  });
+
+  it('after a successful PostToolUse Edit of a test file the source file passes', () => {
+    const post = POST_EDIT_OK('src/a.test.ts', TDD_ALWAYS);
+    expect(post.detail, `the PostToolUse hook ends: ${post.detail}`).toBe('');
+    expect(PRE_EDIT('src/a.ts').denied, 'the source file is allowed after the test edit').toBe(false);
+  });
+
+  it('after a successful PostToolUse MultiEdit of a test file the source file passes', () => {
+    const post = runHook('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'MultiEdit',
+      tool_input: { file_path: 'src/a.test.ts', edits: [{ old_string: 'a', new_string: 'b' }] },
+      tool_response: { success: true },
+    }, TDD_ALWAYS);
+    expect(post.detail, `the PostToolUse hook ends: ${post.detail}`).toBe('');
+    expect(PRE_EDIT('src/a.ts').denied, 'MultiEdit is a write the guard counts: the source file is allowed').toBe(false);
+  });
+
+  it('after a successful PostToolUse NotebookEdit of a test notebook the source file passes', () => {
+    const post = runHook('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'NotebookEdit',
+      tool_input: { notebook_path: 'tests/a.ipynb', new_source: 'x = 1' },
+      tool_response: { success: true },
+    }, TDD_ALWAYS);
+    expect(post.detail, `the PostToolUse hook ends: ${post.detail}`).toBe('');
+    expect(PRE_EDIT('src/a.ts').denied, 'NotebookEdit is a write the guard counts: the source file is allowed').toBe(false);
+  });
+
+  it('allows a Markdown file, a file under test/ and vite.config.ts, and refuses none of them', () => {
+    expect(PRE_EDIT('README.md').denied, 'README.md is not a source file').toBe(false);
+    expect(PRE_EDIT('test/x.js').denied, 'test/x.js is a test path').toBe(false);
+    expect(PRE_EDIT('vite.config.ts').denied, 'vite.config.ts is excluded as a config file').toBe(false);
+  });
+});
+
+describe('TDD guard, green and red runs recorded by the PostToolUse hooks (order mode, always)', () => {
+  const PASS = 'Test Files 1 passed (1)\n Tests 6 passed (6)';
+  const FAILED_OUTPUT = 'Error: Exit code 1\n FAIL  src/a.test.ts > a > adds\n Tests 1 failed (1)';
+  /** A test file was edited: the next code write is allowed, until a green run. */
+  const editTest = () => POST_EDIT_OK('src/a.test.ts', TDD_ALWAYS);
+
+  it('a successful test run after the test edit records green, so the next code write is refused', () => {
+    editTest();
+    expect(PRE_EDIT('src/a.ts').denied, 'before the run the source file is allowed').toBe(false);
+    POST_BASH('npx vitest run', PASS, TDD_ALWAYS);
+    const run = PRE_EDIT('src/a.ts');
+    expect(run.denied, `after the green run ${run.detail}`).toBe(true);
+    expect(run.reason).toContain(ORDER_REFUSAL);
+  });
+
+  it('the next test edit after a green run opens the way for the source file again', () => {
+    editTest();
+    POST_BASH('npx vitest run', PASS, TDD_ALWAYS);
+    editTest();
+    expect(PRE_EDIT('src/a.ts').denied, 'a new test edit allows the source file').toBe(false);
+  });
+
+  it.each(TEST_FORMS)('the test form %s records a green run', (command) => {
+    editTest();
+    POST_BASH(command, PASS, TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, `${command} records green, so the source file is refused again`).toBe(true);
+  });
+
+  it.each([
+    ['a pipe', 'npx vitest run | tee log'],
+    ['|| true', 'npm test || true'],
+    ['a semicolon after the test command', 'npm test; echo done'],
+    ['a command that is not a test run', 'ls'],
+  ])('%s after the test edit records no green run', (_label, command) => {
+    editTest();
+    POST_BASH(command, PASS, TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, `${command} leaves the file unmarked`).toBe(false);
+  });
+
+  it('a test run whose output shows a failure records red, not green', () => {
+    editTest();
+    POST_BASH('npx vitest run', FAILED_OUTPUT, TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'no green run: the source file is still allowed').toBe(false);
+  });
+
+  it('a failed test run (PostToolUseFailure) records red, not green', () => {
+    editTest();
+    FAIL_BASH('npx vitest run', TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'no green run: the source file is still allowed').toBe(false);
+  });
+
+  it('two processes that write the state at the same time leave a valid file with both stamps', async () => {
+    const [edit, green] = await Promise.all([
+      runHookAsync('post-tool-verifier.mjs', { hook_event_name: 'PostToolUse', tool_name: 'Edit', tool_input: { file_path: 'src/a.test.ts', old_string: 'a', new_string: 'b' }, tool_response: { success: true } }, TDD_ALWAYS),
+      runHookAsync('post-tool-verifier.mjs', { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'npx vitest run' }, tool_response: PASS }, TDD_ALWAYS),
+    ]);
+    expect(edit.detail, 'the first process ends cleanly').toBe('');
+    expect(green.detail, 'the second process ends cleanly').toBe('');
+    const state = JSON.parse(readFileSync(findStateFile(), 'utf8')) as Record<string, unknown>;
+    expect(typeof state.lastTestEditAt, 'the test edit stamp survives').toBe('number');
+    expect(typeof state.lastGreenAt, 'the green stamp survives').toBe('number');
+  });
+});
+
+/** The one tdd-guard.json that the hooks wrote in the sandbox. */
+function findStateFile(): string {
+  const found: string[] = [];
+  const walk = (path: string): void => {
+    for (const entry of readdirSync(path, { withFileTypes: true })) {
+      const child = join(path, entry.name);
+      if (entry.isDirectory()) walk(child);
+      else if (entry.name === 'tdd-guard.json') found.push(child);
+    }
+  };
+  walk(dir);
+  expect(found, 'exactly one tdd-guard.json in the sandbox').toHaveLength(1);
+  return found[0];
+}
+
+describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the production hook entries', () => {
+  const STRICT = { OMC_TDD_GUARD: 'always-strict' };
+  const PASS = 'Test Files 1 passed (1)\n Tests 6 passed (6)';
+  const FAILED_OUTPUT = 'Error: Exit code 1\n FAIL  src/a.test.ts > a > adds\n Tests 1 failed (1)';
+  const STRICT_TEXT = 'run the test and watch it fail';
+  const editTest = () => POST_EDIT_OK('src/a.test.ts', STRICT);
+  const preEditSource = () => runHook('pre-tool-enforcer.mjs', { tool_name: 'Edit', tool_input: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' } }, STRICT);
+
+  it('refuses a source write after a test edit until a red run, and the refusal says to run the test without a pipe', () => {
+    editTest();
+    const run = preEditSource();
+    expect(run.denied, `no red run yet ${run.detail}`).toBe(true);
+    expect(run.reason).toContain(STRICT_TEXT);
+    expect(run.reason).toContain('pipe');
+    expect(run.reason).toContain('npm run test');
+  });
+
+  it.each(TEST_FORMS)('the test form %s records a red run after a failure', (command) => {
+    editTest();
+    FAIL_BASH(command, STRICT);
+    expect(preEditSource().denied, `${command} records red, so the source file passes`).toBe(false);
+  });
+
+  it('a passing run whose output says exit code: 1 in the middle of a line is not a red run', () => {
+    editTest();
+    POST_BASH('npx vitest run', `${PASS}\n returns exit code: 1 on bad input`, STRICT);
+    expect(preEditSource().denied, 'no red run: the source write stays refused').toBe(true);
+  });
+
+  it('a failed test run (PostToolUseFailure) after the test edit lets the source write pass', () => {
+    editTest();
+    FAIL_BASH('npx vitest run', STRICT);
+    expect(preEditSource().denied, 'the red run is newer than the test edit').toBe(false);
+  });
+
+  it('a failure in the output of a PostToolUse test run is red as well', () => {
+    editTest();
+    POST_BASH('npx vitest run', FAILED_OUTPUT, STRICT);
+    expect(preEditSource().denied, 'the red run from the output is newer than the test edit').toBe(false);
+  });
+
+  it('a piped failing run is not a red run: the source write stays refused', () => {
+    editTest();
+    POST_BASH('npx vitest run | tee log', FAILED_OUTPUT, STRICT);
+    const run = preEditSource();
+    expect(run.denied, 'no red run was recorded').toBe(true);
+    expect(run.reason).toContain(STRICT_TEXT);
+  });
+
+  it('after a green run the source write is refused again until the next test edit and a red run', () => {
+    editTest();
+    FAIL_BASH('npx vitest run', STRICT);
+    expect(preEditSource().denied, 'red: the source write passes').toBe(false);
+    POST_BASH('npx vitest run', PASS, STRICT);
+    expect(preEditSource().denied, 'green is newer than red: refused').toBe(true);
+    editTest();
+    expect(preEditSource().denied, 'a new test edit is not a red run yet: refused').toBe(true);
+    FAIL_BASH('npx vitest run', STRICT);
+    expect(preEditSource().denied, 'the new red run lets the source write pass').toBe(false);
+  });
+});
+
+describe('TDD guard, arming by the tdd skill (OMC_TDD_GUARD=1)', () => {
+  it('allows an Edit of a source file while the tdd skill was not invoked', () => {
+    const run = runHook('pre-tool-enforcer.mjs', { tool_name: 'Edit', tool_input: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' } }, TDD_ORDER);
+    expect(run.denied, `no skill, no refusal; ${run.detail}`).toBe(false);
+  });
+
+  it('refuses an Edit of a source file once the tdd skill was invoked in the session', () => {
+    PRE_SKILL_TDD(TDD_ORDER);
+    const run = runHook('pre-tool-enforcer.mjs', { tool_name: 'Edit', tool_input: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' } }, TDD_ORDER);
+    expect(run.denied, `refused with the skill; ${run.detail}`).toBe(true);
+    expect(run.reason).toContain(ORDER_REFUSAL);
+  });
+});
+
+describe('TDD guard, switch off (OMC_TDD_GUARD unset, empty, true or 0)', () => {
+  const STATE_FILE = 'tdd-guard.json';
+  const PASS = 'Test Files 1 passed (1)\n Tests 6 passed (6)';
+  const OFF: Array<[string, Record<string, string>]> = [
+    ['unset', {}],
+    ['empty', { OMC_TDD_GUARD: '' }],
+    ['true', { OMC_TDD_GUARD: 'true' }],
+    ['0', { OMC_TDD_GUARD: '0' }],
+  ];
+
+  /** Every tdd-guard.json below the sandbox, the project directory included. */
+  function stateFiles(root: string): string[] {
+    const found: string[] = [];
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      const path = join(root, entry.name);
+      if (entry.isDirectory()) found.push(...stateFiles(path));
+      else if (entry.name === STATE_FILE) found.push(path);
+    }
+    return found;
+  }
+
+  it.each(OFF)('with OMC_TDD_GUARD %s the tdd skill arms nothing and a source Edit is not refused', (_label, env) => {
+    PRE_SKILL_TDD(env);
+    expect(stateFiles(dir), 'the skill call records no state').toEqual([]);
+    const run = runHook('pre-tool-enforcer.mjs', { tool_name: 'Edit', tool_input: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' } }, env);
+    expect(run.denied, `the guard is off; ${run.detail}`).toBe(false);
+  });
+
+  it.each(OFF)('with OMC_TDD_GUARD %s the PostToolUse and PostToolUseFailure hooks write no tdd-guard.json', (_label, env) => {
+    POST_EDIT_OK('src/a.test.ts', env);
+    POST_BASH('npx vitest run', PASS, env);
+    FAIL_BASH('npx vitest run', env);
+    expect(stateFiles(dir), 'no state file was written').toEqual([]);
+  });
+
+  it('the same hook calls with OMC_TDD_GUARD=1 do write the state file, so the check above can fail', () => {
+    POST_EDIT_OK('src/a.test.ts', TDD_ORDER);
+    POST_BASH('npx vitest run', PASS, TDD_ORDER);
+    expect(stateFiles(dir).length, 'the state file is written when the switch is on').toBeGreaterThan(0);
+  });
+});
