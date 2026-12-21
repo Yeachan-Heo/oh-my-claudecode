@@ -90,17 +90,17 @@ export function pidClaimLockName(pidPath: string): string {
  * replaced once. A file that names a live daemon fails the start.
  */
 async function claimPidFile(pidPath: string, content: string): Promise<void> {
-  try {
-    fs.writeFileSync(pidPath, content, { mode: 0o600, flag: 'wx' });
-    return;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-  }
-  // Only one process may re-read, reject or replace an existing pid file at a time. Without this lock two processes
-  // recovering the same stale file can each unlink it after the other has already written the live record.
+  // Every pid-file publication - including the first write on fresh paths - is serialized with stale-pid cleanup, so
+  // cleanup and a direct daemon start cannot race each other.
   const lock = new SessionLock(pidClaimLockName(pidPath));
   await lock.acquire();
   try {
+    try {
+      fs.writeFileSync(pidPath, content, { mode: 0o600, flag: 'wx' });
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
     const current = readPidRecord(pidPath);
     if (current && (await isProcessAlive(current.pid, current.startTime))) {
       throw new Error(`an LSP daemon is already running as pid ${current.pid}`);

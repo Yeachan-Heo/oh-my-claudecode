@@ -5,8 +5,9 @@ import * as path from 'path';
 import { randomUUID } from 'crypto';
 import { fileURLToPath } from 'url';
 import { getRuntimeDir, getSessionLockPath } from '../../../python-repl/paths.js';
+import { SessionLock } from '../../../python-repl/session-lock.js';
 import { LspDaemonConnection, LspDaemonUnavailableError } from '../client.js';
-import { startLspDaemonServer } from '../server.js';
+import { pidClaimLockName, startLspDaemonServer, type LspDaemonServer } from '../server.js';
 import {
   assertSocketOwner,
   ensureLspDaemonConnection,
@@ -218,6 +219,66 @@ describe('LSP daemon ensure', () => {
     expect(directSettled).toBe(true);
     expect(connection.pid).toBe(process.pid);
     expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
+  }, 20_000);
+
+  it('a first-time daemon start waits for the pid-claim gate before publishing its pid file', async () => {
+    const paths = pathsIn('first-claim-gate');
+    const lock = new SessionLock(pidClaimLockName(paths.pidPath));
+    await lock.acquire();
+
+    let settled = false;
+    let server: LspDaemonServer | undefined;
+    const start = startLspDaemonServer({
+      socketPath: paths.socketPath,
+      pidPath: paths.pidPath,
+      tools: [hoverTool()],
+    }).then(
+      (started) => {
+        settled = true;
+        server = started;
+        servers.push(started);
+        return started;
+      },
+      (error) => {
+        settled = true;
+        throw error;
+      },
+    );
+
+    let settledBeforeRelease = true;
+    let pidBeforeRelease = true;
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      settledBeforeRelease = settled;
+      pidBeforeRelease = fs.existsSync(paths.pidPath);
+    } finally {
+      await lock.release();
+    }
+    await start;
+
+    expect(settledBeforeRelease).toBe(false);
+    expect(pidBeforeRelease).toBe(false);
+    expect(server).toBeDefined();
+    expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
+  }, 20_000);
+
+  it('a pipe start follows the endpoint recorded by the winning daemon', async () => {
+    const paths = pathsIn('pipe-winner');
+    const winnerEndpoint = path.join(paths.dir, 'winner.sock');
+    const losingEndpoint = path.join(paths.dir, 'loser.sock');
+
+    const connection = await ensureLspDaemonConnection({
+      paths,
+      entryPath: fileURLToPath(import.meta.url),
+      nextPipeName: () => losingEndpoint,
+      spawnDaemon: () => {
+        void serve({ ...paths, socketPath: winnerEndpoint }, [hoverTool()]).catch(() => undefined);
+      },
+    });
+    connections.push(connection);
+
+    expect(connection.pid).toBe(process.pid);
+    expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).socketPath).toBe(winnerEndpoint);
   }, 20_000);
 
   it('the default detached launcher starts the bundled daemon, attaches, and stops it', async () => {

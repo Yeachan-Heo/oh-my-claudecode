@@ -190,13 +190,20 @@ function spawnDetachedDaemon(entryPath: string, endpoint: string, pidPath: strin
 
 async function waitForDaemon(
   endpoint: string,
+  pidPath: string,
   checkSocketOwner: (socketPath: string) => void,
   pipe: boolean,
 ): Promise<LspDaemonConnection> {
   const deadline = Date.now() + START_TIMEOUT_MS;
   for (;;) {
-    const connection = await tryAttach(endpoint, checkSocketOwner, pipe);
-    if (connection) return connection;
+    // On a pipe, a direct start can win the pid file with its own endpoint while the spawned daemon loses. Follow the
+    // endpoint recorded by the winner so this caller still attaches to the reachable daemon.
+    const endpoints = pipe ? [readPidRecord(pidPath)?.socketPath, endpoint] : [endpoint];
+    for (const candidate of new Set(endpoints)) {
+      if (!candidate) continue;
+      const connection = await tryAttach(candidate, checkSocketOwner, pipe);
+      if (connection) return connection;
+    }
     if (Date.now() >= deadline) {
       throw new LspDaemonUnavailableError(`LSP daemon did not accept connections within ${START_TIMEOUT_MS} ms`);
     }
@@ -249,7 +256,7 @@ async function attachOrStart(options: EnsureOptions): Promise<LspDaemonConnectio
     ensurePrivateDir(paths.dir);
     const endpoint = nextPipeName ? nextPipeName() : paths.socketPath;
     (options.spawnDaemon ?? ((started: string) => spawnDetachedDaemon(options.entryPath, started, paths.pidPath)))(endpoint);
-    return await waitForDaemon(endpoint, checkSocketOwner, pipe);
+    return await waitForDaemon(endpoint, paths.pidPath, checkSocketOwner, pipe);
   } finally {
     await lock.release();
   }
