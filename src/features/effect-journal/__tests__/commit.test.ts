@@ -426,6 +426,17 @@ describe('effect_commit', () => {
     expect(effectFileCount(c, 'release')).toBe(0);
   });
 
+  it('records outcome_unknown when the provider projection is too deep to store', async () => {
+    const c = freshCase();
+    setMode(c, 'deep_projection');
+    const input = { effect_kind: 'release', effect_id: 'e22', args: { tag: 'v1' } };
+
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: false, error: 'outcome_unknown' });
+    expect(readEffectRecord(c.stateDir, 'release', 'e22')?.state).toBe('outcome_unknown');
+    expect(await effectCommit(input, c.options())).toMatchObject({ ok: false, error: 'outcome_unknown' });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 1 });
+  });
+
   it('replays a terminal decision settled during an unconfirmed reread', async () => {
     const c = freshCase();
     const input = { effect_kind: 'release', effect_id: 'e18', args: { tag: 'v1' } };

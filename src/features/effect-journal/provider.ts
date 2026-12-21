@@ -12,6 +12,8 @@ import type { EffectDecision } from './types.js';
 
 export const PROVIDER_TIMEOUT_MS = 60_000;
 const MAX_OUTPUT_CHARS = 64 * 1024;
+/** A receipt projection deeper than this cannot be serialized safely when the receipt is stored. */
+const MAX_PROJECTION_DEPTH = 64;
 /** Time a provider tree gets between SIGTERM and SIGKILL after a timeout. */
 const KILL_GRACE_MS = 2_000;
 
@@ -126,8 +128,23 @@ export function readProviderDecision(value: unknown): ProviderDecision | undefin
   const { decision, receipt_id: receiptId, projection } = value;
   if (decision !== 'accepted' && decision !== 'rejected' && decision !== 'no_change') return undefined;
   if (typeof receiptId !== 'string' || receiptId === '' || receiptId.length > 200) return undefined;
-  if (!isRecord(projection)) return undefined;
+  if (!isRecord(projection) || !isWithinDepth(projection, MAX_PROJECTION_DEPTH)) return undefined;
   return { decision, receipt_id: receiptId, projection };
+}
+
+/** Iterative depth check: a deeply nested JSON value must not overflow the stack while being inspected. */
+function isWithinDepth(root: unknown, maxDepth: number): boolean {
+  const stack: Array<{ value: unknown; depth: number }> = [{ value: root, depth: 0 }];
+  while (stack.length > 0) {
+    const { value, depth } = stack.pop() as { value: unknown; depth: number };
+    if (depth > maxDepth) return false;
+    if (Array.isArray(value)) {
+      for (const item of value) stack.push({ value: item, depth: depth + 1 });
+    } else if (isRecord(value)) {
+      for (const item of Object.values(value)) stack.push({ value: item, depth: depth + 1 });
+    }
+  }
+  return true;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

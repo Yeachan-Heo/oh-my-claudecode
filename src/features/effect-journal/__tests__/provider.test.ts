@@ -121,6 +121,12 @@ describe('readProviderDecision', () => {
     });
   });
 
+  it('refuses a projection nested deeper than a receipt can be serialized', () => {
+    let projection: Record<string, unknown> = { leaf: 1 };
+    for (let i = 0; i < 5_000; i += 1) projection = { next: projection };
+    expect(readProviderDecision({ decision: 'accepted', receipt_id: 'r1', projection })).toBeUndefined();
+  });
+
   it.each([
     ['an unknown decision', { decision: 'unknown', receipt_id: 'r1', projection: {} }],
     ['a missing receipt', { decision: 'accepted', projection: {} }],
