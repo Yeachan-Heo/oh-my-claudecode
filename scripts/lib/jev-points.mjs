@@ -58,6 +58,7 @@ export const POINT_DEFAULT_EXCERPT_CHARS = {
   'learner-extraction': 2000,
   'loop-continuation': 2000,
   compaction: 4000,
+  'slop-warning': 4000,
 };
 
 /**
