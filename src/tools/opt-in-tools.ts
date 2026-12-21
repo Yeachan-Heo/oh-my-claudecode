@@ -18,6 +18,11 @@ import { githubTools } from './github-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
+import { sqliteTools } from './sqlite-tools.js';
+import { telegramTools } from './telegram-tools.js';
+import { sshTools } from './ssh-tools.js';
+import { reportFindingsTool } from './review-findings-tools.js';
+import { secretTools } from './secret-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -26,7 +31,7 @@ export type OptInEnv = Record<string, string | undefined>;
 const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.SQLITE]: 'sqlite: sqlite_read reads SQLite databases, read-only.',
   [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid renders Mermaid diagrams to text.',
-  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read lists and reads zip files.',
+  [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read lists and reads zip, tar and tar.gz files.',
   [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list and conflict_resolve handle merge conflicts.',
   [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, pull requests and diffs.',
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends a project file to a chat.',
@@ -38,6 +43,8 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent and returns its reply.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra; the other binary tools work on it.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
+  [TOOL_CATEGORIES.REVIEW]: 'review: report_findings records review findings.',
+  [TOOL_CATEGORIES.SECRETS]: 'secrets: secret_request/list/delete; no tool returns a value.',
 };
 
 /**
@@ -71,6 +78,20 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
       : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SQLITE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(sqliteTools as unknown as ToolDef[], TOOL_CATEGORIES.SQLITE)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.TELEGRAM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(telegramTools, TOOL_CATEGORIES.TELEGRAM)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SSH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(sshTools as unknown as ToolDef[], TOOL_CATEGORIES.SSH)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.REVIEW, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory([reportFindingsTool as unknown as ToolDef], TOOL_CATEGORIES.REVIEW)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SECRETS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(secretTools as unknown as ToolDef[], TOOL_CATEGORIES.SECRETS) : []),
   ];
 }
 

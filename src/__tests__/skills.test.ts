@@ -163,6 +163,7 @@ describe('Builtin Skills', () => {
         'drydock',
         'execute',
         'external-context',
+        'extragoal',
         'figure-it-out',
         'fix-ci',
         'fix-merge-conflicts',

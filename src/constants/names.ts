@@ -39,6 +39,8 @@ export const TOOL_CATEGORIES = {
   ACP: 'acp',
   BINARY: 'binary',
   ARTIFACT: 'artifact',
+  REVIEW: 'review',
+  SECRETS: 'secrets',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 
