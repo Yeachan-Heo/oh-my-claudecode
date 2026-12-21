@@ -6,11 +6,29 @@ import type { GhRunner } from '../../../factory/map-ingest.js';
 
 const cryptoMock = vi.hoisted(() => ({ forcedUUID: undefined as string | undefined }));
 const lockMock = vi.hoisted(() => ({ beforeLock: undefined as (() => void) | undefined }));
+const fsMock = vi.hoisted(() => ({ partialPath: undefined as string | undefined }));
 vi.mock('crypto', async (importOriginal) => {
   const actual = await importOriginal<typeof import('crypto')>();
   return {
     ...actual,
     randomUUID: () => cryptoMock.forcedUUID ?? actual.randomUUID(),
+  };
+});
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  const write = actual.writeFileSync as (...args: unknown[]) => void;
+  return {
+    ...actual,
+    writeFileSync: (path: unknown, data: unknown, options?: unknown) => {
+      const target = String(path);
+      if (fsMock.partialPath && target.includes(fsMock.partialPath)) {
+        fsMock.partialPath = undefined;
+        write(path, `${process.pid}\n`);
+        throw new Error('ENOSPC: partial lease write');
+      }
+      if (options === undefined) write(path, data);
+      else write(path, data, options);
+    },
   };
 });
 vi.mock('../../../lib/file-lock.js', async (importOriginal) => {
@@ -2006,6 +2024,84 @@ describe('PR fleet sweep', () => {
     expect(recovered.releasePending).toBeUndefined();
     expect(recovered.releasePendingToken).toBeUndefined();
     expect(live.get(86)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+  });
+
+  it('does not clear a newer repair token during release recovery', () => {
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: {
+      'o/r#83': {
+        repo: 'o/r', pr: 83, rounds: 8, lastRound: 8, lastVerdict: 'progress', consecutiveFailures: 0,
+        takeover: true, armedAt: new Date(NOW).toISOString(), armToken: 'arm-repair-token',
+        needsHumanAt: null, releasedAt: null, releasePending: true, releasePendingToken: 'dead-release',
+      },
+    } }));
+    const live = new Map([[83, new Set<string>()]]);
+    const base = sweepRunner(new Map(), live, []);
+    let raced = false;
+    let failCleanup = false;
+    const runner: GhRunner = (args) => {
+      const addTakeover = args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label')
+        && args.includes(FLEET_TAKEOVER_LABEL);
+      const removeNeeds = args[0] === 'pr' && args[1] === 'edit' && args.includes('--remove-label')
+        && args.includes(FLEET_NEEDS_HUMAN_LABEL);
+      if (!raced && addTakeover) {
+        raced = true;
+        const state = readFleetState(stateDir);
+        const entry = state.prs['o/r#83'];
+        delete entry.rearmPending;
+        delete entry.rearmPendingToken;
+        delete entry.enrollmentPendingToken;
+        state.prs['o/r#83'] = { ...entry, rearmPending: true, rearmPendingToken: 'newer-repair' };
+        writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
+        live.get(83)?.add(FLEET_NEEDS_HUMAN_LABEL);
+        failCleanup = true;
+      } else if (failCleanup && removeNeeds) {
+        failCleanup = false;
+        return { status: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' };
+      }
+      return base(args);
+    };
+
+    sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW + 1000, enabled: true }, 'o/r');
+
+    const entry = readFleetState(stateDir).prs['o/r#83'];
+    expect(entry.releasePending).toBeUndefined();
+    expect(entry.rearmPending).toBe(true);
+    expect(entry.rearmPendingToken).toBe('newer-repair');
+
+    const healthy = sweepRunner(new Map(), live, []);
+    sweepFleetPrs({ stateDir, gh: healthy, settings: SETTINGS, now: NOW + 2000, enabled: true }, 'o/r');
+    expect(readFleetState(stateDir).prs['o/r#83'].rearmPending).toBeUndefined();
+    expect(live.get(83)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+    expect(live.get(83)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
+  });
+
+  it('removes a partial release lease when lease initialization fails', () => {
+    writeStopped({ 82: 4 });
+    const live = new Map([[82, new Set(BOTH)]]);
+    const base = sweepRunner(new Map([[82, BOTH]]), live, []);
+    const healthy = sweepRunner(new Map(), live, []);
+    cryptoMock.forcedUUID = 'release-partial-fail';
+    fsMock.partialPath = '.pr-fleet-release-release-partial-fail.lease';
+    try {
+      expect(() => sweepFleetPrs(
+        { stateDir, gh: base, settings: SETTINGS, now: NOW, enabled: true }, 'o/r',
+      )).toThrow(/ENOSPC/);
+    } finally {
+      cryptoMock.forcedUUID = undefined;
+      fsMock.partialPath = undefined;
+    }
+    expect(existsSync(join(stateDir, '.pr-fleet-release-release-partial-fail.lease'))).toBe(false);
+    expect(readFleetState(stateDir).prs['o/r#82']).toMatchObject({
+      takeover: true, releasePending: true, releasePendingToken: 'release-partial-fail',
+    });
+    expect(live.get(82)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+
+    sweepFleetPrs({ stateDir, gh: healthy, settings: SETTINGS, now: NOW + 1000, enabled: true }, 'o/r');
+    const recovered = readFleetState(stateDir).prs['o/r#82'];
+    expect(recovered.releasePending).toBeUndefined();
+    expect(recovered.releasePendingToken).toBeUndefined();
+    expect(live.get(82)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
   });
 
   it('reclaims a same-PID release lease whose stored process start is stale', () => {

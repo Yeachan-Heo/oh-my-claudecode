@@ -11,355 +11,75 @@
  * corrupt file is an error, never a silent reset (a reset would lose the round
  * counts that decide escalation).
  */
-
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
-import { join } from 'path';
-import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
-import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { randomUUID } from 'crypto';
-import { z } from 'zod';
-import { isProcessAlive } from '../../platform/index.js';
-import { type GhRunner } from '../../factory/map-ingest.js';
+import {
+  AUTO_RELEASE_LIMIT,
+  AUTO_RELEASE_MARKER,
+  CONSECUTIVE_FAILURE_LIMIT,
+  DAY_MS,
+  FAILURE_VERDICTS,
+  FLEET_NEEDS_HUMAN_LABEL,
+  FLEET_TAKEOVER_LABEL,
+  FleetError,
+  NEEDS_HUMAN_MARKER,
+  PROCESS_START_ID,
+  activateEscalationToken,
+  armIdentity,
+  clearEnrollmentPending,
+  clearRearmPending,
+  createEscalationLease,
+  createReleaseLease,
+  deactivateEscalationToken,
+  escalationOwnerAlive,
+  hasActiveEscalation,
+  iso,
+  normalizedRepoKey,
+  prKey,
+  readFleetState,
+  releaseClaimActive,
+  releaseEscalationLease,
+  releaseReleaseLease,
+  repairIdentity,
+  updateFleetState,
+  withFleetStateLock,
+  writeFleetState,
+  type FleetContext,
+  type FleetEntry,
+  type FleetVerdict,
+} from './state.js';
+import {
+  assertFleetEnabled,
+  editLabel,
+  ensureFleetLabels,
+  fetchTakeoverPrs,
+  hasFleetLabels,
+  parseJson,
+  removeLabelToleratingMissing,
+  run,
+} from './github.js';
 
-export const FLEET_TAKEOVER_LABEL = 'omc:takeover';
-export const FLEET_NEEDS_HUMAN_LABEL = 'omc:needs-human';
-export const NEEDS_HUMAN_MARKER = '<!-- omc-fleet needs-human -->';
-export const AUTO_RELEASE_MARKER = '<!-- omc-fleet auto-release -->';
-
-const DEFAULT_MAX_ROUNDS = 8;
-const DEFAULT_AUTO_RELEASE_DAYS = 3;
-const CONSECUTIVE_FAILURE_LIMIT = 3;
-/** Takeovers released by one sweep at most. */
-export const AUTO_RELEASE_LIMIT = 3;
-const DAY_MS = 24 * 3600_000;
-const STATE_LOCK_TIMEOUT_MS = 10_000;
-const ACTIVE_ESCALATION_TOKENS = new Set<string>();
-const ACTIVE_RELEASE_TOKENS = new Set<string>();
-
-function readProcessStartId(pid: number): string | undefined {
-  if (process.platform !== 'linux') return undefined;
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    const afterComm = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/);
-    return afterComm[19];
-  } catch {
-    return undefined;
-  }
-}
-
-const PROCESS_START_ID = readProcessStartId(process.pid);
-
-export const FLEET_VERDICTS = ['progress', 'waiting', 'ready', 'blocked', 'failed'] as const;
-export type FleetVerdict = (typeof FLEET_VERDICTS)[number];
-const FAILURE_VERDICTS: ReadonlySet<FleetVerdict> = new Set<FleetVerdict>(['blocked', 'failed']);
-
-export class FleetError extends Error {}
-
-/** The feature is off unless OMC_FLEET is exactly "1". */
-export function fleetEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env.OMC_FLEET === '1';
-}
-
-export interface FleetSettings {
-  maxRounds: number;
-  autoReleaseDays: number;
-}
-
-function readPositive(raw: string | undefined, name: string, fallback: number, integer: boolean): number {
-  if (raw === undefined || raw === '') return fallback;
-  const value = Number(raw);
-  if (!Number.isFinite(value) || value <= 0 || (integer && !Number.isInteger(value))) {
-    throw new FleetError(`${name} must be a positive ${integer ? 'integer' : 'number'}, got "${raw}"`);
-  }
-  return value;
-}
-
-/** Unset variables take the defaults; a malformed value is refused, not guessed. */
-export function readFleetSettings(env: NodeJS.ProcessEnv = process.env): FleetSettings {
-  return {
-    maxRounds: readPositive(env.OMC_FLEET_MAX_ROUNDS, 'OMC_FLEET_MAX_ROUNDS', DEFAULT_MAX_ROUNDS, true),
-    autoReleaseDays: readPositive(env.OMC_FLEET_AUTO_RELEASE_DAYS, 'OMC_FLEET_AUTO_RELEASE_DAYS', DEFAULT_AUTO_RELEASE_DAYS, false),
-  };
-}
-
-export interface FleetContext {
-  /** Directory holding pr-fleet.json (the OMC state directory, resolved by the caller). */
-  stateDir: string;
-  gh: GhRunner;
-  settings: FleetSettings;
-  /** Set by the caller from fleetEnabled(). Recording and rearming refuse to run while it is false. */
-  enabled: boolean;
-  now: number;
-  /** How long a registry write waits for the lock. Defaults to 10 s; tests shorten it. */
-  stateLockTimeoutMs?: number;
-}
-
-export interface FleetEntry {
-  repo: string;
-  pr: number;
-  rounds: number;
-  lastRound: number;
-  lastVerdict: FleetVerdict;
-  consecutiveFailures: number;
-  takeover: boolean;
-  /** When the takeover began or was last re-armed; comments older than this do not count. */
-  armedAt: string;
-  /** Unique generation identity for each arm, independent of armedAt timestamps. */
-  armToken?: string;
-  /** When the PR was escalated to a human; null while babysit still works on it. */
-  needsHumanAt: string | null;
-  releasedAt: string | null;
-  /** True while rearmFleetPr is finishing its label edits; the next round reconciles labels if it failed midway. */
-  rearmPending?: boolean;
-  /** True while a sweep's takeover-label removal is in flight; reconciliation restores/deletes the label if it failed midway. */
-  releasePending?: boolean;
-  /** Operation token pairing releasePending with its liveness lease. */
-  releasePendingToken?: string;
-  /** Token identifying this entry's own initial-enrollment repair claim. */
-  enrollmentPendingToken?: string;
-  /** True while an escalation is in flight; needsHumanAt stays null until its label and comment complete. */
-  escalationPending?: boolean;
-  /** PID of the process holding the pending escalation, so a crashed recorder can be recovered safely. */
-  escalationOwnerPid?: number;
-  /** Per-process-instance token, so a reused PID is not mistaken for the original recorder. */
-  escalationOwnerToken?: string;
-  /** Process start identifier paired with escalationOwnerPid on platforms that expose one. */
-  escalationOwnerStart?: string;
-  /** When the pending escalation stopped the PR; recovery keeps this timestamp for the auto-release age. */
-  escalationPendingAt?: string;
-}
-
-export interface FleetState {
-  version: 1;
-  prs: Record<string, FleetEntry>;
-}
-
-const FleetEntrySchema = z.object({
-  repo: z.string(),
-  pr: z.number().int(),
-  rounds: z.number().int(),
-  lastRound: z.number().int(),
-  lastVerdict: z.enum(FLEET_VERDICTS),
-  consecutiveFailures: z.number().int(),
-  takeover: z.boolean(),
-  armedAt: z.string(),
-  armToken: z.string().optional(),
-  needsHumanAt: z.string().nullable(),
-  releasedAt: z.string().nullable(),
-  rearmPending: z.boolean().optional(),
-  releasePending: z.boolean().optional(),
-  releasePendingToken: z.string().optional(),
-  enrollmentPendingToken: z.string().optional(),
-  escalationPending: z.boolean().optional(),
-  escalationOwnerPid: z.number().int().optional(),
-  escalationOwnerToken: z.string().optional(),
-  escalationOwnerStart: z.string().optional(),
-  escalationPendingAt: z.string().optional(),
-});
-
-const FleetStateSchema = z.object({
-  version: z.literal(1),
-  prs: z.record(z.string(), FleetEntrySchema),
-});
-
-function normalizedRepoKey(repo: string): string {
-  return repo.trim().toLowerCase();
-}
-
-export function prKey(repo: string, pr: number): string {
-  return `${normalizedRepoKey(repo)}#${pr}`;
-}
-
-function statePath(stateDir: string): string {
-  return join(stateDir, 'pr-fleet.json');
-}
-
-function normalizedEntryPriority(entry: FleetEntry): number {
-  if (entry.takeover === true && entry.needsHumanAt !== null) return 4;
-  if (entry.takeover === true && entry.escalationPending === true) return 3;
-  if (entry.takeover === true) return 2;
-  if (entry.needsHumanAt !== null || entry.escalationPending === true) return 1;
-  return 0;
-}
-
-/** Pick the entry that preserves an active escalation when normalized repository keys collide. */
-function preferNormalizedEntry(candidate: FleetEntry, current: FleetEntry): boolean {
-  const candidatePriority = normalizedEntryPriority(candidate);
-  const currentPriority = normalizedEntryPriority(current);
-  if (candidatePriority !== currentPriority) return candidatePriority > currentPriority;
-  if (candidate.needsHumanAt !== null && current.needsHumanAt !== null) {
-    return Date.parse(candidate.needsHumanAt) < Date.parse(current.needsHumanAt);
-  }
-  return candidate.rounds > current.rounds;
-}
-
-export function readFleetState(stateDir: string): FleetState {
-  const path = statePath(stateDir);
-  if (!existsSync(path)) return { version: 1, prs: {} };
-  try {
-    const parsed = FleetStateSchema.safeParse(JSON.parse(readFileSync(path, 'utf8')) as unknown);
-    if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? 'unexpected shape');
-    const prs: Record<string, FleetEntry> = {};
-    for (const entry of Object.values(parsed.data.prs)) {
-      const normalized = prKey(entry.repo, entry.pr);
-      const current = prs[normalized];
-      if (current === undefined || preferNormalizedEntry(entry, current)) prs[normalized] = entry;
-    }
-    return { version: 1, prs };
-  } catch (error) {
-    throw new FleetError(`cannot read ${path} (fix or remove it; a reset would lose the round counts): ${(error as Error).message}`);
-  }
-}
-
-function writeFleetState(stateDir: string, state: FleetState): void {
-  mkdirSync(stateDir, { recursive: true });
-  atomicWriteJsonSync(statePath(stateDir), state);
-}
-
-/**
- * Read, change and write the registry under one lock, so a write from another `omc fleet` process is not lost. The
- * change must not wait on GitHub: callers do their gh calls outside it.
- */
-function withFleetStateLock<T>(ctx: FleetContext, fn: () => T): T {
-  return withFileLockSync(lockPathFor(statePath(ctx.stateDir)), fn, { timeoutMs: ctx.stateLockTimeoutMs ?? STATE_LOCK_TIMEOUT_MS });
-}
-
-function updateFleetState<T>(ctx: FleetContext, update: (state: FleetState) => T): T {
-  return withFleetStateLock(ctx, () => {
-    const state = readFleetState(ctx.stateDir);
-    const result = update(state);
-    writeFleetState(ctx.stateDir, state);
-    return result;
-  });
-}
-
-function iso(ms: number): string {
-  return new Date(ms).toISOString();
-}
-
-/** Run one gh call; a non-zero status is an error carrying gh's own diagnostics. */
-function run(ctx: FleetContext, args: string[]): string {
-  const result = ctx.gh(args);
-  if (result.status !== 0) {
-    throw new FleetError(`gh ${args.slice(0, 2).join(' ')} failed:\n${result.stderr.trim().slice(0, 400)}`);
-  }
-  return result.stdout;
-}
-
-function parseJson<T>(text: string, what: string): T {
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    throw new FleetError(`cannot parse gh output for ${what}`);
-  }
-}
-
-/**
- * Creates the two fleet labels. Each label is created directly rather than looked up first: a label list is capped and
- * can miss a label that exists, so "already exists" is the answer that means the label is in place.
- */
-function ensureFleetLabels(ctx: FleetContext, repo: string): void {
-  for (const label of [FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL]) {
-    const result = ctx.gh(['label', 'create', label, '--repo', repo, '--color', '7c7c7c']);
-    if (result.status !== 0 && !/already exists/i.test(result.stderr)) {
-      throw new FleetError(`gh label create failed:\n${result.stderr.trim().slice(0, 400)}`);
-    }
-  }
-}
-
-function assertFleetEnabled(ctx: FleetContext): void {
-  if (!ctx.enabled) throw new FleetError('the PR fleet is off; set OMC_FLEET=1 to use it');
-}
-
-function editLabel(ctx: FleetContext, repo: string, pr: number, flag: '--add-label' | '--remove-label', label: string): void {
-  run(ctx, ['pr', 'edit', String(pr), '--repo', repo, flag, label]);
-}
-
-function removeLabelToleratingMissing(ctx: FleetContext, repo: string, pr: number, label: string): void {
-  const removed = ctx.gh(['pr', 'edit', String(pr), '--repo', repo, '--remove-label', label]);
-  if (removed.status !== 0 && !/404|not found/i.test(removed.stderr)) {
-    throw new FleetError(`gh pr edit failed:\n${removed.stderr.trim().slice(0, 400)}`);
-  }
-}
-
-function hasActiveEscalation(entry: FleetEntry | undefined): boolean {
-  return entry !== undefined && (entry.needsHumanAt !== null || entry.escalationPending === true);
-}
-
-function armIdentity(entry: Pick<FleetEntry, 'armToken' | 'armedAt'>): string {
-  return entry.armToken ?? entry.armedAt;
-}
-
-function escalationLeasePath(stateDir: string, token: string): string {
-  return join(stateDir, `.pr-fleet-escalation-${token}.lease`);
-}
-
-function createEscalationLease(stateDir: string, token: string): void {
-  mkdirSync(stateDir, { recursive: true });
-  writeFileSync(escalationLeasePath(stateDir, token), `${process.pid}\n${PROCESS_START_ID ?? ''}\n`);
-}
-
-function releaseEscalationLease(stateDir: string, token: string): void {
-  rmSync(escalationLeasePath(stateDir, token), { force: true });
-}
-
-function releaseLeasePath(stateDir: string, token: string): string {
-  return join(stateDir, `.pr-fleet-release-${token}.lease`);
-}
-
-function createReleaseLease(stateDir: string, token: string): void {
-  mkdirSync(stateDir, { recursive: true });
-  ACTIVE_RELEASE_TOKENS.add(token);
-  try {
-    writeFileSync(releaseLeasePath(stateDir, token), `${process.pid}\n${PROCESS_START_ID ?? ''}\n`);
-  } catch (error) {
-    ACTIVE_RELEASE_TOKENS.delete(token);
-    throw error;
-  }
-}
-
-function releaseReleaseLease(stateDir: string, token: string): void {
-  ACTIVE_RELEASE_TOKENS.delete(token);
-  rmSync(releaseLeasePath(stateDir, token), { force: true });
-}
-
-function leaseFileOwnerAlive(path: string, token: string): boolean {
-  try {
-    const lines = readFileSync(path, 'utf8').trim().split('\n');
-    const pid = Number(lines[0]);
-    if (!Number.isInteger(pid) || pid <= 0) return false;
-    const start = lines[1] || undefined;
-    if (process.platform === 'linux') {
-      const liveStart = readProcessStartId(pid);
-      return start !== undefined && liveStart !== undefined && liveStart === start;
-    }
-    if (pid === process.pid) return ACTIVE_RELEASE_TOKENS.has(token);
-    return isProcessAlive(pid);
-  } catch {
-    return false;
-  }
-}
-
-function releaseClaimActive(stateDir: string, entry: FleetEntry): boolean {
-  return entry.releasePending === true && entry.releasePendingToken !== undefined
-    && leaseFileOwnerAlive(releaseLeasePath(stateDir, entry.releasePendingToken), entry.releasePendingToken);
-}
-
-function escalationOwnerAlive(stateDir: string, entry: FleetEntry): boolean {
-  const owner = entry.escalationOwnerPid;
-  if (owner === undefined) return false;
-  if (owner === process.pid) {
-    return entry.escalationOwnerToken !== undefined && ACTIVE_ESCALATION_TOKENS.has(entry.escalationOwnerToken);
-  }
-  if (process.platform === 'linux') {
-    const liveStart = readProcessStartId(owner);
-    if (entry.escalationOwnerStart === undefined || liveStart === undefined || liveStart !== entry.escalationOwnerStart) return false;
-  } else if (!isProcessAlive(owner)) {
-    return false;
-  }
-  if (entry.escalationOwnerToken === undefined) return true;
-  return existsSync(escalationLeasePath(stateDir, entry.escalationOwnerToken));
-}
+export {
+  AUTO_RELEASE_LIMIT,
+  FLEET_NEEDS_HUMAN_LABEL,
+  FLEET_TAKEOVER_LABEL,
+  FLEET_VERDICTS,
+  FleetError,
+  NEEDS_HUMAN_MARKER,
+  AUTO_RELEASE_MARKER,
+  fleetEnabled,
+  readFleetSettings,
+  prKey,
+  readFleetState,
+} from './state.js';
+export type {
+  FleetContext,
+  FleetEntry,
+  FleetSettings,
+  FleetState,
+  FleetVerdict,
+} from './state.js';
+export { listFleetPrs, resolveFleetRepo } from './github.js';
+export type { FleetListRow, FleetPrState } from './github.js';
 
 function markRearmPending(ctx: FleetContext, key: string): string | undefined {
   return withFleetStateLock(ctx, () => {
@@ -367,9 +87,11 @@ function markRearmPending(ctx: FleetContext, key: string): string | undefined {
     const current = state.prs[key];
     if (!current || current.rearmPending) return undefined;
     current.rearmPending = true;
+    const token = randomUUID();
+    current.rearmPendingToken = token;
     delete current.enrollmentPendingToken;
     writeFleetState(ctx.stateDir, state);
-    return armIdentity(current);
+    return token;
   });
 }
 
@@ -422,9 +144,7 @@ function reconcileReleasePending(ctx: FleetContext, repo: string, pr: number, ke
     const current = state.prs[key];
     if (!current?.releasePending) return undefined;
     if (ownedToken !== undefined && current.releasePendingToken === ownedToken) {
-      if (!existsSync(releaseLeasePath(ctx.stateDir, ownedToken))) {
-        createReleaseLease(ctx.stateDir, ownedToken);
-      }
+      createReleaseLease(ctx.stateDir, ownedToken);
       return ownedToken;
     }
     if (releaseClaimActive(ctx.stateDir, current)) return undefined;
@@ -547,7 +267,7 @@ function recoverPendingEscalation(ctx: FleetContext, repo: string, pr: number, k
     if (!current?.escalationPending || escalationOwnerAlive(ctx.stateDir, current)) return undefined;
     current.escalationOwnerPid = process.pid;
     const token = randomUUID();
-    ACTIVE_ESCALATION_TOKENS.add(token);
+    activateEscalationToken(token);
     current.escalationOwnerToken = token;
     if (PROCESS_START_ID !== undefined) current.escalationOwnerStart = PROCESS_START_ID;
     else delete current.escalationOwnerStart;
@@ -555,7 +275,7 @@ function recoverPendingEscalation(ctx: FleetContext, repo: string, pr: number, k
       writeFleetState(ctx.stateDir, state);
       createEscalationLease(ctx.stateDir, token);
     } catch (error) {
-      ACTIVE_ESCALATION_TOKENS.delete(token);
+      deactivateEscalationToken(token);
       try { releaseEscalationLease(ctx.stateDir, token); } catch { /* ignore */ }
       throw error;
     }
@@ -611,7 +331,9 @@ function runEscalation(ctx: FleetContext, repo: string, pr: number, key: string,
           cleanupLabel = true;
           if (!current.rearmPending) {
             current.rearmPending = true;
-            ownedCleanupArm = armIdentity(current);
+            const repairToken = randomUUID();
+            current.rearmPendingToken = repairToken;
+            ownedCleanupArm = repairToken;
           }
         }
         dirty = true;
@@ -619,7 +341,9 @@ function runEscalation(ctx: FleetContext, repo: string, pr: number, key: string,
         cleanupLabel = true;
         if (!current.rearmPending) {
           current.rearmPending = true;
-          ownedCleanupArm = armIdentity(current);
+          const repairToken = randomUUID();
+          current.rearmPendingToken = repairToken;
+          ownedCleanupArm = repairToken;
           dirty = true;
         }
       }
@@ -632,7 +356,7 @@ function runEscalation(ctx: FleetContext, repo: string, pr: number, key: string,
     throw error;
   } finally {
     if (ownerToken !== undefined) {
-      ACTIVE_ESCALATION_TOKENS.delete(ownerToken);
+      deactivateEscalationToken(ownerToken);
       releaseEscalationLease(ctx.stateDir, ownerToken);
     }
   }
@@ -677,6 +401,7 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
           needsHumanAt: null,
           releasedAt: null,
           rearmPending: true,
+          rearmPendingToken: armToken,
           enrollmentPendingToken: armToken,
         };
       }
@@ -735,7 +460,7 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
       current.escalationPending = true;
       current.escalationOwnerPid = process.pid;
       const token = randomUUID();
-      ACTIVE_ESCALATION_TOKENS.add(token);
+      activateEscalationToken(token);
       current.escalationOwnerToken = token;
       if (PROCESS_START_ID !== undefined) current.escalationOwnerStart = PROCESS_START_ID;
       else delete current.escalationOwnerStart;
@@ -744,7 +469,7 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
         writeFleetState(ctx.stateDir, state);
         createEscalationLease(ctx.stateDir, token);
       } catch (error) {
-        ACTIVE_ESCALATION_TOKENS.delete(token);
+        deactivateEscalationToken(token);
         try { releaseEscalationLease(ctx.stateDir, token); } catch { /* ignore */ }
         throw error;
       }
@@ -756,195 +481,12 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
   return entry;
 }
 
-export type FleetPrState = 'working' | 'conflicting' | 'ci-red' | 'idle' | 'needs-human';
-
-export interface FleetListRow {
-  repo: string;
-  pr: number;
-  title: string;
-  state: FleetPrState;
-}
-
-interface GhFleetPr {
-  number: number;
-  title: string;
-  labels: Array<{ name: string }>;
-  mergeable?: string;
-  mergeStateStatus?: string;
-  statusCheckRollup?: Array<{ conclusion?: string; state?: string }>;
-}
-
-interface TakeoverPrNode {
-  number: number;
-  title?: string;
-  mergeable?: string;
-  mergeStateStatus?: string;
-  labels?: { nodes?: Array<{ name?: string }> } | null;
-  commits?: {
-    nodes?: Array<{
-      commit?: {
-        statusCheckRollup?: {
-          state?: string | null;
-          contexts?: { nodes?: Array<{ conclusion?: string | null; state?: string | null }> } | null;
-        } | null;
-      } | null;
-    } | null> | null;
-  } | null;
-}
-
-interface TakeoverPrsResponse {
-  data?: {
-    repository?: {
-      pullRequests?: {
-        pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
-        nodes?: TakeoverPrNode[];
-      };
-    };
-  };
-  errors?: Array<{ message?: string }>;
-}
-
-function takeoverPrsQuery(includeListFields: boolean): string {
-  const fields = includeListFields
-    ? `
-        number
-        title
-        mergeable
-        mergeStateStatus
-        labels(first: 100) { nodes { name } }
-        commits(last: 1) {
-          nodes {
-            commit {
-              statusCheckRollup {
-                state
-                contexts(first: 100) { nodes { ... on CheckRun { conclusion } ... on StatusContext { state } } }
-              }
-            }
-          }
-        }`
-    : `
-        number
-        labels(first: 100) { nodes { name } }`;
-  return `query($owner: String!, $name: String!, $after: String) {
-  repository(owner: $owner, name: $name) {
-    pullRequests(first: 100, after: $after, states: OPEN, labels: ["${FLEET_TAKEOVER_LABEL}"], orderBy: { field: CREATED_AT, direction: DESC }) {
-      pageInfo { hasNextPage endCursor }
-      nodes {${fields}
-      }
-    }
-  }
-}`;
-}
-
-const LIST_TAKEOVER_PRS_QUERY = takeoverPrsQuery(true);
-const SWEEP_TAKEOVER_PRS_QUERY = takeoverPrsQuery(false);
-
-function splitRepo(repo: string): { owner: string; name: string } {
-  const parts = repo.split('/');
-  if (parts.length !== 2 || !parts[0] || !parts[1]) {
-    throw new FleetError(`repo must be owner/name, got "${repo}"`);
-  }
-  return { owner: parts[0], name: parts[1] };
-}
-
-function toFleetPr(node: TakeoverPrNode): GhFleetPr {
-  const rollup = node.commits?.nodes?.[0]?.commit?.statusCheckRollup;
-  const checks = (rollup?.contexts?.nodes ?? []).flatMap((check) => {
-    const result: { conclusion?: string; state?: string } = {};
-    if (check.conclusion) result.conclusion = check.conclusion;
-    if (check.state) result.state = check.state;
-    return [result];
-  });
-  // The contexts connection above is capped at 100; the aggregate rollup state still covers the rest of a large matrix.
-  if (rollup?.state) checks.push({ state: rollup.state });
-  return {
-    number: node.number,
-    title: node.title ?? '',
-    labels: (node.labels?.nodes ?? []).flatMap((label) => (label.name ? [{ name: label.name }] : [])),
-    mergeable: node.mergeable,
-    mergeStateStatus: node.mergeStateStatus,
-    statusCheckRollup: checks,
-  };
-}
-
-/** All open PRs carrying omc:takeover, following GitHub's cursor pagination past any single-page cap. */
-function fetchTakeoverPrs(ctx: FleetContext, repo: string, includeListFields: boolean): GhFleetPr[] {
-  const { owner, name } = splitRepo(repo);
-  const query = includeListFields ? LIST_TAKEOVER_PRS_QUERY : SWEEP_TAKEOVER_PRS_QUERY;
-  const prs: GhFleetPr[] = [];
-  const seenCursors = new Set<string>();
-  let after: string | undefined;
-  for (;;) {
-    const args = ['api', 'graphql', '-f', `query=${query}`, '-f', `owner=${owner}`, '-f', `name=${name}`];
-    if (after) args.push('-f', `after=${after}`);
-    const response = parseJson<TakeoverPrsResponse>(run(ctx, args), `pr list ${repo}`);
-    if (response.errors?.length) {
-      throw new FleetError(`gh api graphql failed for pr list ${repo}: ${response.errors[0]?.message ?? 'unknown error'}`);
-    }
-    const connection = response.data?.repository?.pullRequests;
-    if (!connection) throw new FleetError(`cannot parse gh output for pr list ${repo}`);
-    for (const node of connection.nodes ?? []) {
-      if (typeof node.number === 'number') prs.push(toFleetPr(node));
-    }
-    if (!connection.pageInfo?.hasNextPage) break;
-    const next = connection.pageInfo.endCursor;
-    if (!next || seenCursors.has(next)) {
-      throw new FleetError(`pr list ${repo} pagination made no progress`);
-    }
-    seenCursors.add(next);
-    after = next;
-  }
-  return prs;
-}
-const FAILED_CHECK_CONCLUSIONS: ReadonlySet<string> = new Set(['FAILURE', 'TIMED_OUT', 'CANCELLED', 'STARTUP_FAILURE', 'ACTION_REQUIRED']);
-const FAILED_CHECK_STATES: ReadonlySet<string> = new Set(['FAILURE', 'ERROR']);
-
-/**
- * One state per PR, first match wins: needs-human (escalated), conflicting
- * (CONFLICTING or DIRTY), ci-red (a failed check), idle (no record, or the last
- * round was a wait), working (otherwise).
- */
-function classifyFleetPr(pr: GhFleetPr, entry: FleetEntry | undefined): FleetPrState {
-  if (pr.labels.some((label) => label.name === FLEET_NEEDS_HUMAN_LABEL)) return 'needs-human';
-  if (pr.mergeable === 'CONFLICTING' || pr.mergeStateStatus === 'DIRTY') return 'conflicting';
-  const red = (pr.statusCheckRollup ?? []).some(
-    (check) => FAILED_CHECK_CONCLUSIONS.has(check.conclusion ?? '') || FAILED_CHECK_STATES.has(check.state ?? ''),
-  );
-  if (red) return 'ci-red';
-  if (!entry || entry.lastVerdict === 'waiting') return 'idle';
-  return 'working';
-}
-
-/** Repository for a command without --repo: the one gh resolves in the working directory. */
-export function resolveFleetRepo(ctx: FleetContext, repo?: string): string {
-  if (repo) return repo;
-  const view = parseJson<{ nameWithOwner?: string }>(run(ctx, ['repo', 'view', '--json', 'nameWithOwner']), 'repo view');
-  if (!view.nameWithOwner) throw new FleetError('cannot resolve the current repository; pass --repo');
-  return view.nameWithOwner;
-}
-
-/** Every open PR that carries omc:takeover, with its state. */
-export function listFleetPrs(ctx: FleetContext, repo: string): FleetListRow[] {
-  const state = readFleetState(ctx.stateDir);
-  const prs = fetchTakeoverPrs(ctx, repo, true);
-  return prs.map((pr) => ({
-    repo,
-    pr: pr.number,
-    title: pr.title,
-    state: classifyFleetPr(pr, state.prs[prKey(repo, pr.number)]),
-  }));
-}
-
 export interface SweepOutcome {
   pr: number;
   action: 'released' | 'skipped';
   reason: string;
 }
 
-function hasFleetLabels(labels: Array<{ name: string }>): boolean {
-  const names = new Set(labels.map((label) => label.name));
-  return names.has(FLEET_TAKEOVER_LABEL) && names.has(FLEET_NEEDS_HUMAN_LABEL);
-}
 
 interface EscalationSnapshot {
   arm: string;
@@ -1126,40 +668,11 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
   return outcomes;
 }
 
-/**
- * Clears an escalation after a person has looked at the PR: removes
- * omc:needs-human (a 404 is fine, the label is already gone), restores
- * omc:takeover and starts the round counts again. The marker comments written
- * before the rearm no longer count, so the next escalation comments again.
- */
-function clearRearmPending(ctx: FleetContext, key: string, arm?: string): void {
-  withFleetStateLock(ctx, () => {
-    const state = readFleetState(ctx.stateDir);
-    const current = state.prs[key];
-    if (!current?.rearmPending) return;
-    if (arm !== undefined && armIdentity(current) !== arm) return;
-    delete current.rearmPending;
-    delete current.enrollmentPendingToken;
-    writeFleetState(ctx.stateDir, state);
-  });
-}
-
-function clearEnrollmentPending(ctx: FleetContext, key: string, arm: string): void {
-  withFleetStateLock(ctx, () => {
-    const state = readFleetState(ctx.stateDir);
-    const current = state.prs[key];
-    if (!current?.rearmPending || current.takeover !== true || current.armToken !== arm
-      || current.enrollmentPendingToken !== arm) return;
-    delete current.rearmPending;
-    delete current.enrollmentPendingToken;
-    writeFleetState(ctx.stateDir, state);
-  });
-}
-
 function reconcilePendingRearm(ctx: FleetContext, repo: string, pr: number, key: string): void {
   const before = readFleetState(ctx.stateDir).prs[key];
   const ownedRepairArms = new Set<string>();
-  if (before?.rearmPending) ownedRepairArms.add(armIdentity(before));
+  const beforeRepair = before ? repairIdentity(before) : undefined;
+  if (beforeRepair !== undefined) ownedRepairArms.add(beforeRepair);
   const claimRepair = () => {
     const current = readFleetState(ctx.stateDir).prs[key];
     if (!current || current.rearmPending) return;
@@ -1245,7 +758,9 @@ export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): Fleet
       needsHumanAt: null,
       releasedAt: null,
       rearmPending: true,
+      rearmPendingToken: randomUUID(),
     };
+    delete next.enrollmentPendingToken;
     delete next.escalationPending;
     delete next.escalationOwnerPid;
     delete next.escalationOwnerToken;
