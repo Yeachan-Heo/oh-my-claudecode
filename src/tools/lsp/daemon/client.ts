@@ -198,7 +198,7 @@ export class LspDaemonConnection {
       lines = this.reader.push(chunk);
     } catch (error) {
       this.socket.destroy();
-      this.failAll(toError(error));
+      this.failAll(new LspDaemonUnavailableError(`LSP daemon sent a malformed message: ${toError(error).message}`));
       return;
     }
     this.handleLines(lines);

@@ -2,9 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
-import { LSP_DAEMON_MAX_LINE_LENGTH, LineReader, type LspToolResult } from '../protocol.js';
+import { LSP_DAEMON_MAX_LINE_LENGTH, LineReader, parseResponse, type LspToolResult } from '../protocol.js';
 import { LspDaemonConnection, LspDaemonUnavailableError } from '../client.js';
-import { LSP_DAEMON_IDLE_MS, type LspDaemonTool } from '../server.js';
+import { LSP_DAEMON_IDLE_MS, pidClaimLockName, type LspDaemonTool } from '../server.js';
 import { readLspDaemonStatus } from '../ensure.js';
 import { connect, hoverTool, installDaemonTestHooks, pathsIn, rawConnect, serve, until } from './daemon-test-helpers.js';
 
@@ -185,6 +185,69 @@ describe('LSP daemon server and client', () => {
     }
   });
 
+  it('a malformed error response closes the connection as daemon unavailability', async () => {
+    const paths = pathsIn('malformed-error');
+    const sockets: net.Socket[] = [];
+    const server = net.createServer((socket) => {
+      sockets.push(socket);
+      socket.on('error', () => undefined);
+      const reader = new LineReader();
+      socket.on('data', (chunk: Buffer) => {
+        for (const line of reader.push(chunk)) {
+          const request = JSON.parse(line) as { id?: string; method?: string };
+          if (request.method === 'attach') {
+            socket.write(JSON.stringify({ id: request.id, result: { pid: process.pid, protocol: 1 } }) + '\n');
+          } else if (request.method === 'call') {
+            socket.write(JSON.stringify({ id: request.id, error: { toString: null, valueOf: null } }) + '\n');
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(paths.socketPath, resolve));
+    try {
+      const connection = await LspDaemonConnection.attach(paths.socketPath);
+      const pending = connection.call('lsp_hover', {}, { cwd: '/work', timeoutMs: 2_000 });
+
+      await expect(pending).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+      expect(connection.isClosed).toBe(true);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('an oversized reply rejects pending calls as daemon unavailability', async () => {
+    const paths = pathsIn('oversized-reply');
+    const sockets: net.Socket[] = [];
+    const server = net.createServer((socket) => {
+      sockets.push(socket);
+      socket.on('error', () => undefined);
+      const reader = new LineReader();
+      socket.on('data', (chunk: Buffer) => {
+        for (const line of reader.push(chunk)) {
+          const request = JSON.parse(line) as { id?: string; method?: string };
+          if (request.method === 'attach') {
+            socket.write(JSON.stringify({ id: request.id, result: { pid: process.pid, protocol: 1 } }) + '\n');
+          } else if (request.method === 'call') {
+            socket.write(Buffer.alloc(LSP_DAEMON_MAX_LINE_LENGTH + 1, 'a'));
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(paths.socketPath, resolve));
+    try {
+      const connection = await LspDaemonConnection.attach(paths.socketPath);
+      const first = connection.call('lsp_hover', {}, { cwd: '/work', timeoutMs: 2_000 });
+      const second = connection.call('lsp_hover', {}, { cwd: '/work', timeoutMs: 2_000 });
+
+      await expect(first).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+      await expect(second).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 30_000);
+
   it('a daemon that goes away during a call rejects the call as unavailable', async () => {
     const paths = pathsIn('dropped');
     const hanging: LspDaemonTool = {
@@ -282,5 +345,19 @@ describe('LSP daemon wire protocol', () => {
     expect(() => reader.push(Buffer.from('a'.repeat(LSP_DAEMON_MAX_LINE_LENGTH + 1) + '\n'))).toThrow(
       `LSP daemon message exceeds ${LSP_DAEMON_MAX_LINE_LENGTH} characters`,
     );
+  });
+
+  it('parseResponse rejects a non-string error payload and accepts a string error', () => {
+    expect(parseResponse(JSON.stringify({ id: '1', error: { toString: null, valueOf: null } }))).toBeNull();
+    expect(parseResponse(JSON.stringify({ id: '1' }))).toBeNull();
+    expect(parseResponse(JSON.stringify({ id: '1', result: null, error: 'both' }))).toBeNull();
+    expect(parseResponse(JSON.stringify({ id: '1', error: 'failed' }))).toEqual({ id: '1', error: 'failed' });
+    expect(parseResponse(JSON.stringify({ id: '1', result: null }))).toEqual({ id: '1', result: null });
+  });
+
+  it('pidClaimLockName treats relative and absolute spellings of the same path alike', () => {
+    const relative = path.join('relative', 'd.pid');
+
+    expect(pidClaimLockName(relative)).toBe(pidClaimLockName(path.resolve(relative)));
   });
 });

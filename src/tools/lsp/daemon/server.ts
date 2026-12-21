@@ -82,7 +82,7 @@ function readPidRecord(pidPath: string): PidRecord | null {
 
 /** The lock name shared by pid-file claiming and stale-pid reclamation for one pid path. */
 export function pidClaimLockName(pidPath: string): string {
-  return `lsp-daemon-pid-${createHash('sha256').update(pidPath).digest('hex').slice(0, 16)}`;
+  return `lsp-daemon-pid-${createHash('sha256').update(path.resolve(pidPath)).digest('hex').slice(0, 16)}`;
 }
 
 /**
