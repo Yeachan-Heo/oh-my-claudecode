@@ -206,7 +206,8 @@ describe('hook registry — selection and ordering', () => {
       'PermissionRequest',
       'Bash',
     );
-    expect(bashPermission.map((e) => e.entrypoint)).toEqual([
+    // Order across matcher groups is not part of the contract (order is per group); assert membership.
+    expect(bashPermission.map((e) => e.entrypoint).sort()).toEqual([
       'permission-handler.mjs',
       'session-events.mjs',
     ]);
