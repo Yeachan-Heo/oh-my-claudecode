@@ -132,11 +132,27 @@ describe('selectCandidates', () => {
     expect(judgement.verdict).not.toBe('clear');
   });
 
-  it('does not treat a change of preposition as a conflict', () => {
+  it('reports a conflict when a value word on, as a subset of the old text, is dropped', () => {
     const judgement = judgeWrite(
-      input({ title: 'Deploy', text: 'Deploy runs on friday at noon' }),
-      [candidate({ id: 'wiki:deploy', title: 'Deploy', text: 'Deploy runs at friday at noon' })],
+      input({ title: 'Deploy', text: 'Deploy runs friday at noon' }),
+      [candidate({ id: 'wiki:deploy', title: 'Deploy', text: 'Deploy runs on friday at noon' })],
     );
-    expect(judgement.verdict).not.toBe('conflict');
+    expect(judgement).toEqual({ verdict: 'conflict', with: ['wiki:deploy'] });
+  });
+
+  it('reports a conflict when the English negation no, as a subset of the old text, is dropped', () => {
+    const judgement = judgeWrite(
+      input({ title: 'Deploy', text: 'Deploy runs friday at noon' }),
+      [candidate({ id: 'wiki:deploy', title: 'Deploy', text: 'Deploy runs no friday at noon' })],
+    );
+    expect(judgement).toEqual({ verdict: 'conflict', with: ['wiki:deploy'] });
+  });
+
+  it('reports a conflict when the Polish affirmation tak, as a subset of the old text, is dropped', () => {
+    const judgement = judgeWrite(
+      input({ title: 'Deploy', text: 'Deploy odbywa się w czwartek' }),
+      [candidate({ id: 'wiki:deploy', title: 'Deploy', text: 'Deploy odbywa się w czwartek tak' })],
+    );
+    expect(judgement).toEqual({ verdict: 'conflict', with: ['wiki:deploy'] });
   });
 });
