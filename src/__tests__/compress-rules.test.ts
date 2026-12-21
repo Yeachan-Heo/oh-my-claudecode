@@ -171,6 +171,16 @@ describe('compress rules: methods', () => {
     expect(parseRulesText(text({ match: { tool: 'Bash' }, chain: [{ 'errors-only': 'ERROR|FAIL' }] }), { source: 'user', file: 'user.json' })).toHaveLength(1);
   });
 
+  it.each([
+    ['replace', [{ pattern: '(a+)+$', replacement: '' }]],
+    ['match_output', [{ pattern: '(a+)+$', message: 'ok' }]],
+    ['strip_lines_matching', ['ok', '(a+)+$']],
+    ['keep_lines_matching', ['(a+)+$']],
+  ])('refuses a regex with a nested quantifier in %s', (method, argument) => {
+    const text = JSON.stringify({ rules: [{ match: { tool: 'Bash' }, chain: [{ [method]: argument }] }] });
+    expect(() => parseRulesText(text, { source: 'user', file: 'user.json' })).toThrow('nested quantifier');
+  });
+
   it('grep-group writes a repeated path once and keeps every line number', () => {
     writeRules(userFile(), [{ match: { tool: 'Grep' }, chain: ['grep-group'] }]);
     const { rules } = load();

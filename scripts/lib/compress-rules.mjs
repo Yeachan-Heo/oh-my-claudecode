@@ -51,11 +51,17 @@ const countOf = (name, min) => (argument) => {
   return argument;
 };
 
+// A regex of a rule runs synchronously over a result with no time limit, so every one is checked for a nested quantifier.
+const regexOf = (source, flags) => {
+  assertNoNestedQuantifier(source);
+  return new RegExp(source, flags);
+};
+
 const regexesOf = (name, argument) => {
   if (!Array.isArray(argument) || argument.length === 0 || argument.some((item) => typeof item !== 'string')) {
     throw new Error(`${name} takes a non-empty list of regex strings`);
   }
-  return argument.map((item) => new RegExp(item));
+  return argument.map((item) => regexOf(item));
 };
 const pathOfHit = (line) => {
   const hit = HIT_LINE.exec(line);
@@ -142,8 +148,7 @@ export const METHODS = [
     takesArgument: true,
     prepare: (argument) => {
       if (typeof argument !== 'string' || argument === '') throw new Error('errors-only takes a regex string');
-      assertNoNestedQuantifier(argument);
-      return new RegExp(argument);
+      return regexOf(argument);
     },
     // Keeps the lines that match. When none matches, the lines stay, so a rule never empties a result.
     run: (lines, pattern) => {
@@ -162,7 +167,7 @@ export const METHODS = [
         if (!isPlainObject(item) || typeof item.pattern !== 'string' || typeof item.replacement !== 'string') {
           throw new Error('replace takes a list of {"pattern": regex, "replacement": text}');
         }
-        return { pattern: new RegExp(item.pattern, 'g'), replacement: item.replacement };
+        return { pattern: regexOf(item.pattern, 'g'), replacement: item.replacement };
       });
     },
     // Regex substitutions, per line, in the order of the list.
@@ -179,7 +184,7 @@ export const METHODS = [
         if (!isPlainObject(item) || typeof item.pattern !== 'string' || typeof item.message !== 'string') {
           throw new Error('match_output takes a list of {"pattern": regex, "message": text}');
         }
-        return { pattern: new RegExp(item.pattern), message: item.message };
+        return { pattern: regexOf(item.pattern), message: item.message };
       });
     },
     // The first pattern that matches the whole result replaces the result by its message.
