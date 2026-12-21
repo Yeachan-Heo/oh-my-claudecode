@@ -1,0 +1,218 @@
+/**
+ * The ssh host registry: the named hosts that the ssh_exec tool may connect to.
+ *
+ * Two files hold the entries: the user file in the OMC config root and the project file in the project's OMC state root.
+ * Every entry is validated on each read, not only when it is added, because a project file can come from another
+ * repository. A registry file must be a regular file of bounded size. When both files name the same host, the user entry
+ * wins and the project entry is skipped.
+ */
+
+import { closeSync, fstatSync, readSync, statSync } from 'fs';
+import { isAbsolute, join } from 'path';
+import { z } from 'zod';
+import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
+import { getGlobalOmcConfigRoot } from '../utils/paths.js';
+import {
+  findWorkspaceRoot,
+  getGitTopLevel,
+  isSensitiveStateLocation,
+  resolveOmcPath,
+  validateWorkingDirectory,
+} from './worktree-paths.js';
+
+// A registry file is small; reading stops after MAX_REGISTRY_BYTES + 1 bytes.
+const MAX_REGISTRY_BYTES = 64 * 1024;
+
+const NAME_MESSAGE = 'name must be 1 to 64 characters: letters, digits, "_" or "-"';
+const ADDRESS_MESSAGE =
+  'host must be 1 to 253 characters: letters, digits, ".", ":", "[", "]" or "-", and not start with "-"';
+const USER_MESSAGE = 'user has the same form as host';
+const PORT_MESSAGE = 'port must be an integer from 1 to 65535';
+const KEY_MESSAGE = 'key must be an absolute path to an existing file';
+
+export type SshHostScope = 'user' | 'project';
+
+const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const ADDRESS_PATTERN = /^[A-Za-z0-9._:\[\]-]{1,253}$/;
+
+function addressSchema(message: string) {
+  return z
+    .string({ required_error: message, invalid_type_error: message })
+    .regex(ADDRESS_PATTERN, message)
+    .refine((value) => !value.startsWith('-'), message);
+}
+
+const sshHostEntrySchema = z.object(
+  {
+    name: z
+      .string({ required_error: NAME_MESSAGE, invalid_type_error: NAME_MESSAGE })
+      .regex(NAME_PATTERN, NAME_MESSAGE),
+    host: addressSchema(ADDRESS_MESSAGE),
+    user: addressSchema(USER_MESSAGE).optional(),
+    port: z
+      .number({ required_error: PORT_MESSAGE, invalid_type_error: PORT_MESSAGE })
+      .int(PORT_MESSAGE)
+      .min(1, PORT_MESSAGE)
+      .max(65535, PORT_MESSAGE)
+      .optional(),
+    key: z
+      .string({ required_error: KEY_MESSAGE, invalid_type_error: KEY_MESSAGE })
+      .refine((value) => isAbsolute(value) && isKeyFile(value), KEY_MESSAGE)
+      .refine((value) => !/[$%]/.test(value), 'key path must not contain "$" or "%"')
+      .optional(),
+  },
+  { required_error: 'the entry is not an object', invalid_type_error: 'the entry is not an object' },
+);
+
+/** A registry entry as written in a registry file. */
+export type SshHostEntry = z.infer<typeof sshHostEntrySchema>;
+
+/** A valid entry together with the registry file it came from. */
+export interface SshHost extends SshHostEntry {
+  scope: SshHostScope;
+}
+
+export type SshEntryCheck = { ok: true; entry: SshHostEntry } | { ok: false; reason: string };
+
+function isKeyFile(value: string): boolean {
+  try {
+    return statSync(value).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** Checks one raw registry entry. A valid entry comes back with only the known fields. */
+export function validateSshHostEntry(value: unknown): SshEntryCheck {
+  const result = sshHostEntrySchema.safeParse(value);
+  if (!result.success) {
+    return { ok: false, reason: result.error.issues[0]?.message ?? 'the entry is not valid' };
+  }
+  return { ok: true, entry: result.data };
+}
+
+/** The ssh arguments that name a host: connection options, then "--" and the target. The caller appends the command. */
+export function sshTargetArgs(entry: SshHostEntry): string[] {
+  const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes'];
+  if (entry.port !== undefined) args.push('-p', String(entry.port));
+  if (entry.key !== undefined) args.push('-i', entry.key);
+  const host = entry.host.startsWith('[') && entry.host.endsWith(']') ? entry.host.slice(1, -1) : entry.host;
+  args.push('--', entry.user !== undefined ? `${entry.user}@${host}` : host);
+  return args;
+}
+
+export function userSshHostsPath(): string {
+  return join(getGlobalOmcConfigRoot(), 'ssh-hosts.json');
+}
+
+/**
+ * The project registry file, in the state root of the trusted project (the same gate as the other OMC state files).
+ * Throws when there is no trusted project root.
+ */
+export function projectSshHostsPath(): string {
+  const projectRoot = validateWorkingDirectory();
+  const workspaceRoot = findWorkspaceRoot(projectRoot);
+  const hasProjectAnchor =
+    getGitTopLevel(projectRoot) !== null || (workspaceRoot !== null && !isSensitiveStateLocation(workspaceRoot));
+  if (!hasProjectAnchor) {
+    throw new Error('no trusted project root: the working directory is not a repository or workspace');
+  }
+  return resolveOmcPath('ssh-hosts.json', projectRoot);
+}
+
+function projectSshHostsPathOrWarn(): string | undefined {
+  try {
+    return projectSshHostsPath();
+  } catch (error) {
+    console.error(`ssh host registry (project) skipped: ${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
+  }
+}
+
+/**
+ * The text of a registry file that is a regular file no larger than MAX_REGISTRY_BYTES. Fails as openRegularFile does.
+ * At most MAX_REGISTRY_BYTES + 1 bytes are read, so a pseudo-file whose reported size is zero is still bounded.
+ */
+function readRegistryText(path: string): string {
+  const fd = openRegularFile(path);
+  try {
+    if (fstatSync(fd).size > MAX_REGISTRY_BYTES) throw new Error(`the file is larger than ${MAX_REGISTRY_BYTES} bytes`);
+    const buffer = Buffer.alloc(MAX_REGISTRY_BYTES + 1);
+    let total = 0;
+    while (total <= MAX_REGISTRY_BYTES) {
+      let bytesRead: number;
+      try {
+        bytesRead = readSync(fd, buffer, total, buffer.length - total, null);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EINTR') continue;
+        throw error;
+      }
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total > MAX_REGISTRY_BYTES) throw new Error(`the file is larger than ${MAX_REGISTRY_BYTES} bytes`);
+    return buffer.subarray(0, total).toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * The raw entries of a registry file, or [] when the file does not exist. Throws with a fixed message when the file is
+ * not a regular file, is too large, is not JSON or is not a JSON array. The message never quotes the file content.
+ */
+export function readSshHostFileEntries(path: string): unknown[] {
+  let text: string;
+  try {
+    text = readRegistryText(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return [];
+    if (code === 'ENOTREG') throw new Error('the file is not a regular file');
+    throw error;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error('the file is not valid JSON');
+  }
+  if (!Array.isArray(parsed)) throw new Error('the file must contain a JSON array');
+  return parsed;
+}
+
+function addFileHosts(hosts: Map<string, SshHost>, scope: SshHostScope, path: string): void {
+  let entries: unknown[];
+  try {
+    entries = readSshHostFileEntries(path);
+  } catch (error) {
+    console.error(
+      `ssh host registry (${scope}) is ignored: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return;
+  }
+  entries.forEach((raw, index) => {
+    const check = validateSshHostEntry(raw);
+    if (!check.ok) {
+      console.error(`ssh host registry (${scope}) entry ${index + 1} skipped: ${check.reason}`);
+      return;
+    }
+    const existing = hosts.get(check.entry.name);
+    if (existing) {
+      console.error(
+        `ssh host registry (${scope}) entry ${index + 1} skipped: "${check.entry.name}" is already registered in the ${existing.scope} registry`,
+      );
+      return;
+    }
+    hosts.set(check.entry.name, { ...check.entry, scope });
+  });
+}
+
+/** Every valid host: the user registry first, then the project registry without the names the user registry holds. */
+export function loadSshHosts(): SshHost[] {
+  const hosts = new Map<string, SshHost>();
+  addFileHosts(hosts, 'user', userSshHostsPath());
+  const projectPath = projectSshHostsPathOrWarn();
+  if (projectPath !== undefined) addFileHosts(hosts, 'project', projectPath);
+  return [...hosts.values()];
+}

@@ -17,7 +17,7 @@ import { resolve } from 'node:path';
 import { loadConfig, findContextFiles, loadContextFromFiles } from './config/loader.js';
 import { getAgentDefinitions, omcSystemPrompt } from './agents/definitions.js';
 import { getDefaultMcpServers, toSdkMcpFormat } from './mcp/servers.js';
-import { omcToolsServer, getOmcToolNames } from './mcp/omc-tools-server.js';
+import { getOmcToolsServerForWorkingDirectory, getOmcToolNames } from './mcp/omc-tools-server.js';
 import { createMagicKeywordProcessor, detectMagicKeywords } from './features/magic-keywords.js';
 import { continuationSystemPromptAddition } from './features/continuation-enforcement.js';
 import { appendSkininthegamebrosGuidance } from './agents/skininthegamebros-guidance.js';
@@ -392,6 +392,10 @@ export function createOmcSession(options?: OmcOptions): OmcSession {
   // Create background task manager
   const backgroundTaskManager = createBackgroundTaskManager(state, config);
 
+  // Every session binds its captured working directory into its tool server, including the default directory, so a
+  // later process.chdir() cannot redirect tools such as github_view to another repository.
+  const sessionToolsServer = getOmcToolsServerForWorkingDirectory(workingDirectory);
+
   return {
     queryOptions: {
       options: {
@@ -400,7 +404,7 @@ export function createOmcSession(options?: OmcOptions): OmcSession {
         agents,
         mcpServers: {
           ...toSdkMcpFormat(externalMcpServers),
-          't': omcToolsServer as any
+          't': sessionToolsServer as any
         },
         allowedTools,
         permissionMode: 'acceptEdits'
