@@ -9,6 +9,13 @@
 
 // The regex rules, in the order they run, each with its replacement: the captured head stays visible and the
 // rest of the match becomes ****.
+const BEARER_RULE: readonly [pattern: RegExp, replacement: string] = [/(Bearer\s+)\S+/gi, '$1****'];
+const BOT_RULE: readonly [pattern: RegExp, replacement: string] = [/(Bot\s+)\S+/gi, '$1****'];
+// The same words with a value of token shape only: at least 20 characters of a token alphabet after the word, which must
+// start at a word boundary, so "Slack bot handler" and "robot arm" stay as they are.
+const TOKEN_BEARER_RULE: readonly [pattern: RegExp, replacement: string] = [/(\bBearer\s+)[A-Za-z0-9._~+/=-]{20,}/gi, '$1****'];
+const TOKEN_BOT_RULE: readonly [pattern: RegExp, replacement: string] = [/(\bBot\s+)[A-Za-z0-9._~+/=-]{20,}/gi, '$1****'];
+
 const TOKEN_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: string]> = [
   // Slack tokens: xoxb-..., xapp-..., xoxp-..., xoxa-...
   [/\b(xox[bpae]-)[A-Za-z0-9-]+/g, '$1****'],
@@ -18,8 +25,8 @@ const TOKEN_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: string]
   // Telegram bot tokens standalone: 123456789:AAHfoo-bar_Baz
   [/\b(\d{8,12}):[A-Za-z0-9_-]{20,}\b/g, '$1:****'],
   // Bearer/Bot authorization values in error strings
-  [/(Bearer\s+)\S+/gi, '$1****'],
-  [/(Bot\s+)\S+/gi, '$1****'],
+  BEARER_RULE,
+  BOT_RULE,
   // Anthropic API keys: sk-ant-api...
   [/\b(sk-ant-api)[A-Za-z0-9_-]+/g, '$1****'],
   // GitHub tokens: ghp_, gho_, ghs_, github_pat_
@@ -30,6 +37,10 @@ const TOKEN_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: string]
   // AWS access key IDs: AKIA... and the temporary ASIA...
   [/\b(AKIA|ASIA)[A-Z0-9]{16}\b/g, '$1****'],
 ];
+
+const TOKEN_SHAPED_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: string]> = TOKEN_RULES.map((rule) =>
+  rule === BEARER_RULE ? TOKEN_BEARER_RULE : rule === BOT_RULE ? TOKEN_BOT_RULE : rule,
+);
 
 const MASK = '****';
 
@@ -50,7 +61,7 @@ type MaskRange = [start: number, end: number, mask: string];
  * - Slack user/workspace tokens: xoxp-..., xoxa-...
  * - Telegram bot tokens in URL paths: /bot123456:ABC.../method
  * - Telegram bot tokens standalone: 123456789:AAF-abc123...
- * - Bearer and Bot authorization values
+ * - Bearer and Bot authorization values: any word after them, or with tokenShapedAuthorization only a token-shaped value
  * - With OMC_REDACT_KEY_SHAPES=1 (opt-in): key shapes and NAME=value assignments
  *   (see keyShapeRanges). `options.keyShapes` sets it for one call (true or false) instead of the switch.
  *
@@ -59,16 +70,19 @@ type MaskRange = [start: number, end: number, mask: string];
  * take the name, the quote or the separator of an assignment away from the scan (`ghp_PASSWORD=canary` is
  * an assignment whatever the `ghp_` rule does to its name). Every range they find is masked in one pass.
  */
-export function redactTokens(input: string, options: { keyShapes?: boolean } = {}): string {
+export function redactTokens(input: string, options: { keyShapes?: boolean; tokenShapedAuthorization?: boolean } = {}): string {
+  // The Bearer and Bot rules mask any word after the word "bot" or "bearer", ordinary prose included. A caller whose text
+  // is prose as well as error strings (mission text) passes tokenShapedAuthorization: only a token-shaped value is masked.
+  const rules = options.tokenShapedAuthorization ? TOKEN_SHAPED_RULES : TOKEN_RULES;
   if (!(options.keyShapes ?? keyShapesEnabled())) {
-    return TOKEN_RULES.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), input);
+    return rules.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), input);
   }
   const ranges: MaskRange[] = [];
   // The rules run one after the other, each on what the one before left, as without the switch. The text
   // keeps its length (a masked part becomes `*` characters, which no rule treats differently from ****), so
   // the position of every match is a position in the original input.
   let text = input;
-  for (const [pattern, replacement] of TOKEN_RULES) {
+  for (const [pattern, replacement] of rules) {
     text = text.replace(pattern, (match: string, head: string, offset: number) => {
       const kept = replacement.replace('$1', () => head).length - MASK.length; // what stays visible of the match
       ranges.push([offset + kept, offset + match.length, MASK]);

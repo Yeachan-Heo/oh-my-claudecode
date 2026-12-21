@@ -7,8 +7,9 @@
  * wins and the project entry is skipped.
  */
 
-import { closeSync, fstatSync, lstatSync, readSync, statSync } from 'fs';
-import { isAbsolute, join, resolve } from 'path';
+import { closeSync, fstatSync, lstatSync, readSync, realpathSync, statSync } from 'fs';
+import { isIPv6 } from 'net';
+import { basename, dirname, isAbsolute, join, resolve } from 'path';
 import { z } from 'zod';
 import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { getGlobalOmcConfigRoot } from '../utils/paths.js';
@@ -23,7 +24,7 @@ import {
 } from './worktree-paths.js';
 
 // A registry file is small; reading stops after MAX_REGISTRY_BYTES + 1 bytes.
-const MAX_REGISTRY_BYTES = 64 * 1024;
+export const MAX_REGISTRY_BYTES = 64 * 1024;
 
 const NAME_MESSAGE = 'name must be 1 to 64 characters: letters, digits, "_" or "-"';
 const ADDRESS_MESSAGE =
@@ -32,7 +33,8 @@ const USER_MESSAGE = 'user has the same form as host';
 const PORT_MESSAGE = 'port must be an integer from 1 to 65535';
 const KEY_MESSAGE = 'key must be an absolute path to an existing file';
 
-export type SshHostScope = 'user' | 'project';
+export const sshHostScopeSchema = z.enum(['user', 'project']);
+export type SshHostScope = z.infer<typeof sshHostScopeSchema>;
 
 const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const ADDRESS_PATTERN = /^[A-Za-z0-9._:\[\]-]{1,253}$/;
@@ -93,18 +95,52 @@ export function validateSshHostEntry(value: unknown): SshEntryCheck {
   return { ok: true, entry: result.data };
 }
 
+/** Bracketed IPv6 literals are accepted in the registry, but ssh and ssh-keyscan expect the bare address. */
+export function bareSshHost(host: string): string {
+  if (!host.startsWith('[') || !host.endsWith(']')) return host;
+  const inner = host.slice(1, -1);
+  return isIPv6(inner) ? inner : host;
+}
+
 /** The ssh arguments that name a host: connection options, then "--" and the target. The caller appends the command. */
 export function sshTargetArgs(entry: SshHostEntry): string[] {
   const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes'];
   if (entry.port !== undefined) args.push('-p', String(entry.port));
   if (entry.key !== undefined) args.push('-i', entry.key);
-  const host = entry.host.startsWith('[') && entry.host.endsWith(']') ? entry.host.slice(1, -1) : entry.host;
+  const host = bareSshHost(entry.host);
   args.push('--', entry.user !== undefined ? `${entry.user}@${host}` : host);
   return args;
 }
 
 export function userSshHostsPath(): string {
   return join(getGlobalOmcConfigRoot(), 'ssh-hosts.json');
+}
+
+/** Resolves symlinks in the existing prefix of a path without requiring the leaf to exist. */
+function canonicalPath(path: string): string {
+  const absolute = resolve(path);
+  let current = absolute;
+  const suffix: string[] = [];
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return suffix.length === 0 ? real : join(real, ...suffix.reverse());
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return absolute;
+      suffix.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+function sameCanonicalPath(left: string, right: string): boolean {
+  const leftCanonical = canonicalPath(left);
+  const rightCanonical = canonicalPath(right);
+  if (process.platform === 'win32') {
+    return leftCanonical.toLowerCase() === rightCanonical.toLowerCase();
+  }
+  return leftCanonical === rightCanonical;
 }
 
 /**
@@ -129,7 +165,11 @@ export function projectSshHostsPath(workingDirectory?: string): string {
   if (!hasProjectAnchor) {
     throw new Error('no trusted project root: the working directory is not a repository or workspace');
   }
-  return resolveOmcPath('ssh-hosts.json', projectRoot);
+  const path = resolveOmcPath('ssh-hosts.json', projectRoot);
+  if (sameCanonicalPath(path, userSshHostsPath())) {
+    throw new Error('the project ssh host registry resolves to the user registry');
+  }
+  return path;
 }
 
 function projectSshHostsPathOrWarn(workingDirectory?: string): string | undefined {
