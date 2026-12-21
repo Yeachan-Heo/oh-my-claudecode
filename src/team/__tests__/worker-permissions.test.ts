@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { readOnlyAgentRoles, resolveWorkerPermission } from '../worker-permissions.js';
-import { buildLaunchArgs, getContract } from '../model-contract.js';
+import { buildLaunchArgs, buildValidatedWorkerLaunchDescriptor, getContract } from '../model-contract.js';
 import type { CliAgentType } from '../model-contract.js';
 import { loadConfig } from '../../config/loader.js';
 
@@ -46,6 +46,16 @@ describe('resolveWorkerPermission without OMC_TEAM_WORKER_PERMISSIONS', () => {
         cwd: '/tmp',
       }),
     ).toThrow(/Invalid OMC_TEAM_WORKER_PERMISSIONS/);
+  });
+
+  it('reads the switch in any letter case', () => {
+    const permission = resolveWorkerPermission({
+      agentType: 'claude',
+      role: 'executor',
+      env: { OMC_TEAM_WORKER_PERMISSIONS: 'Guarded', CLAUDE_PLUGIN_ROOT: '' },
+      cwd: '/tmp',
+    });
+    expect(permission.mode).toBe('profile');
   });
 });
 
@@ -153,6 +163,45 @@ describe('guarded profile in buildLaunchArgs', () => {
         extraFlags: ['--dangerously-bypass-approvals-and-sandbox'],
       });
       expect(args).not.toContain('--dangerously-bypass-approvals-and-sandbox');
+    });
+  });
+
+  it('claude: drops the permission mode and the widening forms a caller passes, and keeps other flags', () => {
+    withEnv(GUARDED_ENV, () => {
+      const args = buildLaunchArgs('claude', {
+        teamName: 't',
+        workerName: 'w',
+        cwd: '/tmp',
+        role: 'executor',
+        stateRoot: '/s',
+        extraFlags: [
+          '--permission-mode',
+          'bypassPermissions',
+          '--permission-mode=bypassPermissions',
+          '--allow-dangerously-skip-permissions',
+          '--disallowedTools',
+          'Bash(rm:*)',
+        ],
+      });
+      expect(args.filter((arg) => arg === '--permission-mode')).toEqual(['--permission-mode']);
+      expect(args).not.toContain('bypassPermissions');
+      expect(args).not.toContain('--permission-mode=bypassPermissions');
+      expect(args).not.toContain('--allow-dangerously-skip-permissions');
+      expect(args.slice(-2)).toEqual(['--disallowedTools', 'Bash(rm:*)']);
+    });
+  });
+
+  it('codex: drops the sandbox, approval and full-auto forms a caller passes', () => {
+    withEnv(GUARDED_ENV, () => {
+      const args = buildLaunchArgs('codex', {
+        teamName: 't',
+        workerName: 'w',
+        cwd: '/tmp',
+        role: 'executor',
+        stateRoot: '/s',
+        extraFlags: ['-s', 'danger-full-access', '--sandbox=danger-full-access', '--full-auto', '-a', 'on-request'],
+      });
+      expect(args).toEqual(['-s', 'workspace-write', '-a', 'never', '--add-dir', '/s']);
     });
   });
 
@@ -368,20 +417,22 @@ describe('probe profile', () => {
     return resolveWorkerPermission({ agentType: 'claude', role: 'executor', env, cwd, stateRoot, evidence });
   }
 
-  it('claude: a project permission setting keeps the host mode with denied prompts only', () => {
+  /** The native Claude flags: denied prompts, the state root and the team API rule. The host mode stays. */
+  function nativeClaudeFlags(): string[] {
+    return ['--settings', DENY_SETTINGS, '--add-dir', stateRoot, '--allowedTools', 'Bash(omc team api:*)'];
+  }
+
+  it('claude: a project permission setting keeps the host mode with denied prompts and the team API rule', () => {
     writeFileSync(join(cwd, '.claude', 'settings.json'), '{"permissions":{"defaultMode":"acceptEdits"}}');
     const permission = probeClaude();
     expect(permission.mode).toBe('native');
-    expect(permission.flags).toEqual(['--settings', DENY_SETTINGS]);
-    expect(getContract('claude').buildLaunchArgs(undefined, undefined, [], permission)).toEqual([
-      '--settings',
-      DENY_SETTINGS,
-    ]);
+    expect(permission.flags).toEqual(nativeClaudeFlags());
+    expect(getContract('claude').buildLaunchArgs(undefined, undefined, [], permission)).toEqual(nativeClaudeFlags());
   });
 
   it('claude: a managed permission setting counts as a configured policy', () => {
     writeFileSync(join(root, 'managed', 'managed-settings.json'), '{"permissions":{"deny":["Bash(rm:*)"]}}');
-    expect(probeClaude().flags).toEqual(['--settings', DENY_SETTINGS]);
+    expect(probeClaude().flags).toEqual(nativeClaudeFlags());
   });
 
   it('claude: no permission setting anywhere keeps the provider bypass', () => {
@@ -396,7 +447,7 @@ describe('probe profile', () => {
     writeFileSync(join(cwd, '.claude', 'settings.json'), '{invalid');
     const permission = probeClaude();
     expect(permission.mode).toBe('native');
-    expect(permission.flags).toEqual([]);
+    expect(permission.flags).toEqual(nativeClaudeFlags());
     const lines = readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8').split('\n').filter(Boolean);
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain('claude');
@@ -405,6 +456,13 @@ describe('probe profile', () => {
 
   it('codex: a configured approval policy keeps the host mode without a bypass flag', () => {
     writeFileSync(join(root, 'codex', 'config.toml'), 'model = "gpt-5"\napproval_policy = "on-request"\n');
+    const permission = resolveWorkerPermission({ agentType: 'codex', role: 'executor', env, cwd, stateRoot, evidence });
+    expect(permission.mode).toBe('native');
+    expect(permission.flags).toEqual([]);
+  });
+
+  it('codex: a top-level profile selects a table with a policy, so it counts as configured', () => {
+    writeFileSync(join(root, 'codex', 'config.toml'), 'profile = "review"\n[profiles.review]\napproval_policy = "never"\n');
     const permission = resolveWorkerPermission({ agentType: 'codex', role: 'executor', env, cwd, stateRoot, evidence });
     expect(permission.mode).toBe('native');
     expect(permission.flags).toEqual([]);
@@ -422,5 +480,136 @@ describe('probe profile', () => {
     expect(permission.mode).toBe('native');
     expect(permission.flags).toEqual([]);
     expect(readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8')).toContain('codex');
+  });
+
+  it('codex: an array item that starts with [ is not read past, so the later approval key cannot be missed', () => {
+    writeFileSync(join(root, 'codex', 'config.toml'), 'notify = [\n  ["a"],\n]\napproval_policy = "never"\n');
+    const permission = resolveWorkerPermission({ agentType: 'codex', role: 'executor', env, cwd, stateRoot, evidence });
+    expect(permission.mode).toBe('native');
+    expect(permission.flags).toEqual([]);
+    expect(readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8')).toContain('codex');
+  });
+});
+
+describe('appended prompt after a claude profile', () => {
+  beforeEach(() => {
+    vi.mocked(loadConfig).mockReturnValue({ team: {} } as unknown as ReturnType<typeof loadConfig>);
+  });
+  afterEach(() => {
+    vi.mocked(loadConfig).mockReset();
+  });
+
+  it('guarded: the positional prompt follows -- so it is not read as an allowed tool', () => {
+    withEnv(GUARDED_ENV, () => {
+      const { args } = buildValidatedWorkerLaunchDescriptor(
+        'claude',
+        { teamName: 'team-a', workerName: 'w', cwd: '/tmp', role: 'executor', stateRoot: '/s', resolvedBinaryPath: '/usr/bin/claude' },
+        ['PROMPT'],
+      );
+      expect(args.slice(-4)).toEqual(['--allowedTools', 'Bash(omc team api:*)', '--', 'PROMPT']);
+    });
+  });
+
+  it('read profile: the positional prompt follows -- so it is not read as an --add-dir value', () => {
+    withEnv(GUARDED_ENV, () => {
+      const { args } = buildValidatedWorkerLaunchDescriptor(
+        'claude',
+        { teamName: 'team-a', workerName: 'w', cwd: '/tmp', role: 'architect', stateRoot: '/s', resolvedBinaryPath: '/usr/bin/claude' },
+        ['PROMPT'],
+      );
+      expect(args.slice(-4)).toEqual(['--add-dir', '/s', '--', 'PROMPT']);
+    });
+  });
+
+  it('bypass: without a profile the prompt stays the last argument and no -- is added', () => {
+    withEnv({ OMC_TEAM_WORKER_PERMISSIONS: undefined }, () => {
+      const { args } = buildValidatedWorkerLaunchDescriptor(
+        'claude',
+        { teamName: 'team-a', workerName: 'w', cwd: '/tmp', role: 'executor', stateRoot: '/s', resolvedBinaryPath: '/usr/bin/claude' },
+        ['PROMPT'],
+      );
+      expect(args.slice(-1)).toEqual(['PROMPT']);
+      expect(args).not.toContain('--');
+    });
+  });
+
+  it('guarded: several workerAllow rules come before the -- that follows the last of them', () => {
+    vi.mocked(loadConfig).mockReturnValue({
+      team: { workerAllow: ['Bash(npm test:*)', 'Bash(git status:*)'] },
+    } as unknown as ReturnType<typeof loadConfig>);
+    withEnv(GUARDED_ENV, () => {
+      const { args } = buildValidatedWorkerLaunchDescriptor(
+        'claude',
+        { teamName: 'team-a', workerName: 'w', cwd: '/tmp', role: 'executor', stateRoot: '/s', resolvedBinaryPath: '/usr/bin/claude' },
+        ['PROMPT'],
+      );
+      expect(args.slice(-6)).toEqual([
+        '--allowedTools',
+        'Bash(omc team api:*)',
+        'Bash(npm test:*)',
+        'Bash(git status:*)',
+        '--',
+        'PROMPT',
+      ]);
+    });
+  });
+
+  it('guarded: a claude launch without an appended prompt has no --', () => {
+    withEnv(GUARDED_ENV, () => {
+      const { args } = buildValidatedWorkerLaunchDescriptor(
+        'claude',
+        { teamName: 'team-a', workerName: 'w', cwd: '/tmp', role: 'executor', stateRoot: '/s', resolvedBinaryPath: '/usr/bin/claude' },
+      );
+      expect(args.slice(-1)).toEqual(['Bash(omc team api:*)']);
+      expect(args).not.toContain('--');
+    });
+  });
+
+  it('guarded: a codex launch with an appended prompt ends with the prompt and has no --', () => {
+    withEnv(GUARDED_ENV, () => {
+      const { args } = buildValidatedWorkerLaunchDescriptor(
+        'codex',
+        { teamName: 'team-a', workerName: 'w', cwd: '/tmp', role: 'executor', stateRoot: '/s', resolvedBinaryPath: '/usr/bin/codex' },
+        ['PROMPT'],
+      );
+      expect(args).toEqual(['-s', 'workspace-write', '-a', 'never', '--add-dir', '/s', 'PROMPT']);
+    });
+  });
+
+  it('bypass: a variadic option from extraFlags also ends its list before the prompt', () => {
+    withEnv({ OMC_TEAM_WORKER_PERMISSIONS: undefined }, () => {
+      const { args } = buildValidatedWorkerLaunchDescriptor(
+        'claude',
+        {
+          teamName: 'team-a',
+          workerName: 'w',
+          cwd: '/tmp',
+          role: 'executor',
+          stateRoot: '/s',
+          resolvedBinaryPath: '/usr/bin/claude',
+          extraFlags: ['--mcp-config', 'a.json'],
+        },
+        ['PROMPT'],
+      );
+      expect(args.slice(-4)).toEqual(['--mcp-config', 'a.json', '--', 'PROMPT']);
+    });
+  });
+
+  it('probe with a configured claude policy: the team API rule and then the prompt follow --', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'worker-permissions-native-'));
+    try {
+      mkdirSync(join(dir, '.claude'), { recursive: true });
+      writeFileSync(join(dir, '.claude', 'settings.json'), '{"permissions":{"allow":["Bash(npm test:*)"]}}');
+      withEnv({ OMC_TEAM_WORKER_PERMISSIONS: 'probe', CLAUDE_PLUGIN_ROOT: '' }, () => {
+        const { args } = buildValidatedWorkerLaunchDescriptor(
+          'claude',
+          { teamName: 'team-a', workerName: 'w', cwd: dir, role: 'executor', stateRoot: '/s', resolvedBinaryPath: '/usr/bin/claude' },
+          ['PROMPT'],
+        );
+        expect(args.slice(-6)).toEqual(['--add-dir', '/s', '--allowedTools', 'Bash(omc team api:*)', '--', 'PROMPT']);
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

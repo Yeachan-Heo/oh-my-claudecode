@@ -35,19 +35,25 @@ export interface AttestInput {
   findings: PolicyFinding[];
 }
 
-/** The attestation of one policy state. */
+/**
+ * The attestation of one policy state. Keys are ordered by code unit, not by locale, so a digest made under one locale
+ * is the same under another. The evidence hash covers every key of every settings file, not only the keys the policy
+ * reads: an unrelated change (a theme, a model) is a change of the state, and the notice says so.
+ */
 export function attestPolicy(input: AttestInput): PolicyAttestation {
   const policyHash = sha256(input.policyText);
   const evidenceHash = sha256(stableStringify({
     settings: input.evidence.settings.map((source) => ({ label: source.label, data: source.data })),
     mcpServers: input.evidence.mcpServers.map((server) => ({ name: server.name, ocPath: server.ocPath, config: server.config })),
-  }));
+  }, 'code-unit'));
+  const byCodeUnit = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
   const findingsHash = sha256(stableStringify(
     input.findings
       .map((finding) => ({ checkId: finding.checkId, ocPath: finding.ocPath }))
-      .sort((a, b) => a.checkId.localeCompare(b.checkId) || a.ocPath.localeCompare(b.ocPath)),
+      .sort((a, b) => byCodeUnit(a.checkId, b.checkId) || byCodeUnit(a.ocPath, b.ocPath)),
+    'code-unit',
   ));
-  const attestationHash = sha256(stableStringify({ policyHash, evidenceHash, findingsHash }));
+  const attestationHash = sha256(stableStringify({ policyHash, evidenceHash, findingsHash }, 'code-unit'));
   return { policyHash, evidenceHash, findingsHash, attestationHash };
 }
 

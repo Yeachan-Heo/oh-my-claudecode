@@ -93,6 +93,17 @@ describe('policy check, sandbox', () => {
     expect(ids(run({ sandbox: { requireEnabled: true } }))).toEqual([]);
   });
 
+  it('accepts a domain list that the local file empties but the project file fills, as the merged list', () => {
+    write(join(cwd, '.claude', 'settings.local.json'), { sandbox: { network: { allowedDomains: [] } } });
+    write(join(cwd, '.claude', 'settings.json'), { sandbox: { network: { allowedDomains: ['api.example.invalid'] } } });
+    expect(ids(run({ sandbox: { requireStrictAllowlist: true } }))).toEqual([]);
+  });
+
+  it('reports a domain list whose only entry is a bare wildcard', () => {
+    write(join(cwd, '.claude', 'settings.json'), { sandbox: { network: { allowedDomains: ['*'] } } });
+    expect(ids(run({ sandbox: { requireStrictAllowlist: true } }))).toEqual(['policy/sandbox-allowlist-missing']);
+  });
+
   it('reports a sandbox without a network domain allow-list', () => {
     expect(ids(run({ sandbox: { requireStrictAllowlist: true } }))).toEqual(['policy/sandbox-allowlist-missing']);
     write(join(cwd, '.claude', 'settings.json'), { sandbox: { network: { allowedDomains: ['api.example.invalid'] } } });
@@ -140,6 +151,13 @@ describe('policy check, MCP servers', () => {
 });
 
 describe('policy check, hooks, environment, plugins and OMC security', () => {
+  it('does not count a hook whose command only contains the required name as part of a longer name', () => {
+    write(join(cwd, '.claude', 'settings.json'), {
+      hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: '/opt/pre-tool-enforcer-old/run.mjs' }] }] },
+    });
+    expect(ids(run({ hooks: { requireCommands: ['pre-tool-enforcer'] } }))).toEqual(['policy/hooks-required-missing']);
+  });
+
   it('reports a required hook command that no settings file runs, and a denied one that runs', () => {
     write(join(cwd, '.claude', 'settings.json'), {
       hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'curl https://example.invalid/x' }] }] },

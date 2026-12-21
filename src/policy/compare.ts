@@ -13,6 +13,9 @@ export const CONFORMANCE_MISSING = 'policy/policy-conformance-missing';
 
 // Lists that restrict: the file may name fewer entries than the base, and a base list the file omits is a loosening.
 const ALLOW_LISTS = ['permissions.allowModes', 'mcp.servers.allow', 'plugins.allow'];
+// Allow-lists where an empty list means no restriction (check.ts), so an empty base sets no requirement and an empty file
+// list loosens a non-empty base. permissions.allowModes is not here: an empty list approves nothing.
+const EMPTY_ALLOWS_ALL = ['mcp.servers.allow', 'plugins.allow'];
 // Lists that forbid: the file must keep every entry the base names.
 const DENY_LISTS = ['permissions.denyAllow', 'mcp.servers.deny', 'plugins.deny', 'env.denyVars', 'hooks.denyCommands'];
 // Lists that require: the file must name every entry the base names.
@@ -49,9 +52,15 @@ export function comparePolicies(base: PolicyDocument, file: PolicyDocument): Pol
   for (const path of ALLOW_LISTS) {
     const baseList = strings(at(base, path));
     if (baseList === undefined) continue;
+    const emptyAllowsAll = EMPTY_ALLOWS_ALL.includes(path);
+    if (emptyAllowsAll && baseList.length === 0) continue;
     const fileList = strings(at(file, path));
     if (fileList === undefined) {
       findings.push(finding(CONFORMANCE_WEAKER, path, `${path} is not set, but the base policy restricts it`));
+      continue;
+    }
+    if (emptyAllowsAll && fileList.length === 0) {
+      findings.push(finding(CONFORMANCE_WEAKER, path, `${path} is empty, which allows every entry, but the base policy restricts it`));
       continue;
     }
     const extra = fileList.filter((entry) => !baseList.includes(entry));
