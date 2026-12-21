@@ -559,6 +559,22 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           if (ch === '"') quote = null;
           continue;
         }
+        if (ch === '$' && command[k + 1] === "'") {
+          k += 2;
+          while (k < end) {
+            if (command[k] === '\\') {
+              k += 2;
+              continue;
+            }
+            if (command[k] === "'") break;
+            k++;
+          }
+          continue;
+        }
+        if (ch === '`' || (ch === '$' && (command[k + 1] === '(' || command[k + 1] === '{'))) {
+          k = skipSubstitution(k, end) - 1;
+          continue;
+        }
         if (ch === '\\') {
           k++;
           continue;
@@ -768,7 +784,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     const paramFields = opener.ch === '{'
       ? parameterFrameFields(opener.index + 1)
       : { paramPattern: false, paramSubscriptStart: -1, paramSubscriptEnd: -1 };
-    if (opener.ch === '{' && current
+    if (opener.ch === '{' && current && current.quote !== 'double'
       && (current.paramPattern === true || inParameterSubscript(current, index))) {
       paramFields.paramPattern = true;
     }
@@ -1386,7 +1402,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           if (opener?.ch === '{') {
             out += '{';
             i = opener.index;
-            stack.push({ quote: 'param', paramQuote: null, paramEnclosingDouble: true, ...childParameterFrameFields(opener.index + 1, top, i) });
+            stack.push({ quote: 'param', paramQuote: null, paramEnclosingDouble: true, ...parameterFrameFields(opener.index + 1) });
           } else if (opener?.ch === '(') {
             out += '(';
             i = opener.index;
