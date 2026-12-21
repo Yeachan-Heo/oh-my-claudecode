@@ -13,7 +13,8 @@
  * The output is capped at 9500 characters. Every failure exits 0 without output.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, unlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
@@ -91,6 +92,7 @@ function ensureGoBinOnPath(envFile) {
 }
 
 // One install at a time: the lock is created exclusively, and a lock older than the stale limit is replaced.
+// npm and go run in an empty scratch directory: npm reads the .npmrc of its working directory, and the project's is not trusted.
 function acquireInstallLock(lock) {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
@@ -142,13 +144,15 @@ function installBeads(cwd, omcRoot) {
     }
   };
   if (!acquireInstallLock(lock)) return;
+  let scratch = null;
   try {
+    scratch = mkdtempSync(join(tmpdir(), 'omc-beads-install-'));
     if (bdAvailable(cwd)) return;
-    const npm = spawnSync('npm', ['install', '-g', '@beads/bd'], { cwd, stdio: 'ignore', timeout: INSTALL_TIMEOUT_MS, windowsHide: true });
+    const npm = spawnSync('npm', ['install', '-g', '@beads/bd'], { cwd: scratch, stdio: 'ignore', timeout: INSTALL_TIMEOUT_MS, windowsHide: true });
     note(`npm install -g @beads/bd: exit ${npm.status}`);
-    if (npm.status !== 0 && spawnSync('go', ['version'], { stdio: 'ignore', windowsHide: true }).status === 0) {
+    if (npm.status !== 0 && spawnSync('go', ['version'], { cwd: scratch, stdio: 'ignore', windowsHide: true }).status === 0) {
       const go = spawnSync('go', ['install', 'github.com/steveyegge/beads/cmd/bd@latest'], {
-        cwd,
+        cwd: scratch,
         stdio: 'ignore',
         timeout: INSTALL_TIMEOUT_MS,
         windowsHide: true,
@@ -160,7 +164,10 @@ function installBeads(cwd, omcRoot) {
       const init = spawnSync('bd', ['init', '--quiet'], { cwd, stdio: 'ignore', timeout: INSTALL_TIMEOUT_MS, windowsHide: true });
       note(`bd init --quiet: exit ${init.status}`);
     }
+  } catch {
+    note('install stopped by an error');
   } finally {
+    if (scratch) rmSync(scratch, { recursive: true, force: true });
     try {
       unlinkSync(lock);
     } catch {
@@ -177,9 +184,10 @@ async function maybeInstallBeads(cwd) {
   startBeadsInstall(cwd, await resolveOmcStateRoot(cwd));
 }
 
+// core.js holds the beads context without the installer graph that index.js loads for its default config.
 async function loadBeadsContext() {
   try {
-    return await import(pathToFileURL(join(PLUGIN_ROOT, 'dist', 'hooks', 'beads-context', 'index.js')).href);
+    return await import(pathToFileURL(join(PLUGIN_ROOT, 'dist', 'hooks', 'beads-context', 'core.js')).href);
   } catch {
     return null;
   }
