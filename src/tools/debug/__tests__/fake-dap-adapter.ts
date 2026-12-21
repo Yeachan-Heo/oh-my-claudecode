@@ -6,9 +6,9 @@
 // a file and start it with node.
 //
 // Requests it handles: initialize (answers, then emits initialized), disconnect (answers, then exits), x-exit (answers,
-// then exits at once), x-invalid-frame (writes a framed JSON null, then answers), x-invalid-json (writes a framed invalid
-// JSON body, then answers), x-reverse (answers, sends a reverse request, and emits reverse-answered with the success of its
-// answer). Any other request is answered with an error.
+// then exits at once), x-delayed (answers after 100 ms), x-invalid-frame (writes a framed JSON null, then answers),
+// x-invalid-json (writes a framed invalid JSON body, then answers), x-reverse (answers, sends a reverse request, and emits
+// reverse-answered with the success of its answer). Any other request is answered with an error.
 
 export const FAKE_ADAPTER = String.raw`
 import { spawn } from 'node:child_process';
@@ -50,6 +50,9 @@ function serve(input, output) {
       case 'x-exit':
         respond(request, {});
         process.exit(0);
+        return;
+      case 'x-delayed':
+        setTimeout(() => respond(request, {}), 100);
         return;
       case 'x-invalid-frame':
         output.write('Content-Length: 4\r\n\r\nnull');

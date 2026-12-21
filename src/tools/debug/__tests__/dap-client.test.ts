@@ -128,6 +128,13 @@ describe('DAP client over stdio', () => {
     await expect(silent.request('initialize', {}, 50)).rejects.toBeInstanceOf(DapTimeoutError);
   });
 
+  it('ignores a response that arrives after its request timed out', async () => {
+    const client = await startFake();
+
+    await expect(client.request('x-delayed', {}, 20)).rejects.toBeInstanceOf(DapTimeoutError);
+    await expect(client.request('initialize', {})).resolves.toMatchObject({ supportsConfigurationDoneRequest: true });
+  });
+
   it('rejects an error response with the message the adapter sent', async () => {
     const client = await startFake();
 

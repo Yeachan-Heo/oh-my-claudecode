@@ -206,7 +206,8 @@ export class DapClient {
   /** Stop the adapter: the connection and the process tree. Safe to call more than once. */
   dispose(): void {
     this.close(`DAP adapter ${this.name} was disposed`);
-    if (this.child.exitCode === null && this.child.signalCode === null) signalAdapter(this.child, 'SIGKILL');
+    // The launcher can be gone while its group still holds the adapter; signal the owned group anyway.
+    signalAdapter(this.child, 'SIGKILL');
     this.writer.destroy();
     this.reader.destroy();
     if (this.socketDir) rmSync(this.socketDir, { recursive: true, force: true });
@@ -400,8 +401,10 @@ function drainBeforeConnect(child: ChildProcess): void {
 
 /** Kill the adapter's process tree and wait for the launcher to exit, so a failed start leaves no live adapter. */
 async function stopChild(child: ChildProcess): Promise<void> {
-  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
-  const exited = once(child, 'exit');
+  if (child.pid === undefined) return;
+  const exited =
+    child.exitCode === null && child.signalCode === null ? once(child, 'exit') : Promise.resolve();
+  // The launcher can already be gone while a descendant remains in its group.
   signalAdapter(child, 'SIGKILL');
   await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 1_000))]);
 }
@@ -415,7 +418,7 @@ async function spawnTcp(spec: DapSpawnSpec, options: DapClientOptions): Promise<
     const socket = await connectWithRetry(() => connect({ host: '127.0.0.1', port }), child, spec.name);
     return new DapClient(spec.name, socket, socket, child, null, options);
   } catch (error) {
-    await stopChild(child);
+    await stopChild(child).catch(() => undefined);
     throw error;
   }
 }
@@ -431,8 +434,13 @@ async function spawnSocket(spec: DapSpawnSpec, options: DapClientOptions): Promi
     const socket = await connectWithRetry(() => connect({ path: socketPath }), child, spec.name);
     return new DapClient(spec.name, socket, socket, child, dir, options);
   } catch (error) {
-    if (child) await stopChild(child);
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      if (child) await stopChild(child);
+    } catch {
+      // Keep the startup error; cleanup below still runs.
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
     throw error;
   }
 }
