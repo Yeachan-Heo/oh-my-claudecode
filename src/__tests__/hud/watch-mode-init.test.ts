@@ -473,6 +473,8 @@ describe('HUD watch mode initialization', () => {
       JSON.stringify({ sessions: { 'session-1': { account: 'b', lastSeen: 1 } }, bench: { accounts: {}, models: {} } }),
     );
     process.env.OMC_ACCOUNTS_STATE_DIR = accountsDir;
+    // The gateway state is read only for a gateway session, which carries the OMC_ACCOUNT_POOL marker.
+    process.env.OMC_ACCOUNT_POOL = 'anthropic';
     try {
       const hud = await importHudModule({
         config: makeConfig(true),
@@ -492,6 +494,7 @@ describe('HUD watch mode initialization', () => {
         expect.anything(),
       );
     } finally {
+      delete process.env.OMC_ACCOUNT_POOL;
       delete process.env.OMC_ACCOUNTS_STATE_DIR;
       if (savedProxyDir === undefined) delete process.env.OMC_PROVIDER_PROXY_DIR;
       else process.env.OMC_PROVIDER_PROXY_DIR = savedProxyDir;

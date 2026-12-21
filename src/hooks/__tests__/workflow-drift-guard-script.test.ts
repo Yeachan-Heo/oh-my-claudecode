@@ -98,6 +98,7 @@ describe('workflow-drift-guard Stop hook', () => {
     copyFileSync(TEMPLATE, join(dir, 'workflow-drift-guard.mjs'));
     copyFileSync(join(ROOT, 'scripts', 'lib', 'windows-search.mjs'), join(dir, 'lib', 'windows-search.mjs'));
     copyFileSync(join(ROOT, 'scripts', 'lib', 'stdin.mjs'), join(dir, 'lib', 'stdin.mjs'));
+    copyFileSync(join(ROOT, 'scripts', 'lib', 'completion-claim.mjs'), join(dir, 'lib', 'completion-claim.mjs'));
     const input = JSON.stringify({ hook_event_name: 'Stop', permission_mode: 'plan', last_assistant_message: 'Here is the answer.', cwd: dir });
     for (const value of [undefined, '1']) {
       const env: NodeJS.ProcessEnv = { ...process.env };
