@@ -136,8 +136,13 @@ function hasLiveRelatedProcess(pidFiles: string[] | undefined, incompleteGraceMs
       let pid: number | null = null;
       let start: string | null = null;
       let token: string | null = null;
+      let wrapperPid: number | null = null;
+      let wrapperStart: string | null = null;
       try {
-        const parsed = JSON.parse(raw) as { pid?: unknown; start?: unknown; token?: unknown; cleanupPending?: unknown } | null;
+        const parsed = JSON.parse(raw) as {
+          pid?: unknown; start?: unknown; token?: unknown; cleanupPending?: unknown;
+          wrapperPid?: unknown; wrapperStart?: unknown;
+        } | null;
         // An explicit completed marker is not an ownership fence even if its removal failed.
         if (parsed && typeof parsed === 'object' && parsed.cleanupPending === false) continue;
         if (parsed && typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0) {
@@ -145,8 +150,19 @@ function hasLiveRelatedProcess(pidFiles: string[] | undefined, incompleteGraceMs
           if (typeof parsed.start === "string" && parsed.start.length > 0) start = parsed.start;
           if (typeof parsed.token === "string" && parsed.token.length > 0) token = parsed.token;
         }
+        if (parsed && typeof parsed.wrapperPid === "number" && Number.isInteger(parsed.wrapperPid) && parsed.wrapperPid > 0) {
+          wrapperPid = parsed.wrapperPid;
+          if (typeof parsed.wrapperStart === "string" && parsed.wrapperStart.length > 0) wrapperStart = parsed.wrapperStart;
+        }
       } catch {
         // Non-JSON payloads are treated as in-flight markers below.
+      }
+      if (wrapperPid !== null) {
+        if (isLiveProcess(wrapperPid)) {
+          if (wrapperStart === null) return true;
+          const currentWrapper = getProcessStartIdentitySync(wrapperPid);
+          if (currentWrapper === null || currentWrapper === wrapperStart) return true;
+        }
       }
       if (pid !== null) {
         let identityMismatch = false;

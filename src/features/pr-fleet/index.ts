@@ -461,11 +461,18 @@ export function recordFleetRound(ctx: FleetContext, rawInput: RoundInput): Fleet
   return escalateIfPending(ctx, key) ?? recorded.entry;
 }
 
+function isLabelAbsentFailure(stderr: string): boolean {
+  // Ignore GH_DEBUG=api diagnostic lines (prefixed with `* `) so unrelated 404 fragments cannot mask real errors.
+  const meaningful = stderr.split(/\r?\n/).filter((line) => !/^\s*\*/.test(line)).join('\n');
+  return /(?:^|\n)\s*HTTP 404:\s*Not Found\b/i.test(meaningful)
+    || /\blabel\b[^\n]*(?:\bnot found\b|does not exist)/i.test(meaningful);
+}
+
 /** Finish a rearm whose intent is already persisted. The caller must hold the per-PR effects lock. */
 function applyRearm(ctx: FleetContext, repo: string, pr: number, key: string): FleetEntry {
   return withEffectTracking(ctx.stateDir, key, () => {
     const removed = ctx.gh(['pr', 'edit', String(pr), '--repo', repo, '--remove-label', FLEET_NEEDS_HUMAN_LABEL]);
-    if (removed.status !== 0 && !/404|not found/i.test(removed.stderr)) {
+    if (removed.status !== 0 && !isLabelAbsentFailure(removed.stderr)) {
       throw new FleetError(`gh pr edit failed:\n${removed.stderr.trim().slice(0, 400)}`);
     }
     editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);

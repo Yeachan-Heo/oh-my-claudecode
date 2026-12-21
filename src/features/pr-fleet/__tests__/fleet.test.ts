@@ -603,6 +603,32 @@ describe('PR fleet rearm', () => {
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
   });
 
+  it('does not mistake GH_DEBUG diagnostics containing 404 for a missing label', () => {
+    const fake = fakeGh();
+    const now = Date.now();
+    escalate(fake.runner, now);
+    const failing: GhRunner = (args) =>
+      args.includes('--remove-label') && args.includes(FLEET_NEEDS_HUMAN_LABEL)
+        ? {
+            status: 1,
+            stdout: '',
+            stderr: [
+              '* Request at 2026-12-21T04:00:00Z',
+              '* Request to https://api.github.com/graphql',
+              '* Request body: {"variables":{"pr_number":404}}',
+              'HTTP 500: Internal Server Error',
+            ].join('\n'),
+          }
+        : fake.runner(args);
+
+    expect(() => rearmFleetPr(ctxWith(failing, now + 1000), 'o/r', 12)).toThrow(/gh pr edit failed/);
+    expect(readFleetState(stateDir).prs['github.com/o/r#12']).toMatchObject({
+      needsHumanAt: expect.any(String),
+      rearmPendingAt: expect.any(String),
+    });
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+  });
+
   it('persists rearm intent before label edits so a later record finishes a partial rearm', () => {
     const fake = fakeGh();
     escalate(fake.runner, Date.now());

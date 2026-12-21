@@ -272,6 +272,22 @@ describe('file-lock', () => {
       }
     });
 
+    it('should retain a live wrapper ownership fence after its child exits', () => {
+      const lockPath = join(testDir, 'test.lock');
+      const childPidFile = join(testDir, 'test.lock.child');
+      const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+      writeFileSync(childPidFile, JSON.stringify({
+        pid: 999999998,
+        start: 'ticks:1',
+        token: 'unused',
+        wrapperPid: process.pid,
+        wrapperStart: getProcessStartIdentitySync(process.pid),
+      }));
+
+      expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+    });
+
     it('should ignore a completed sidecar marker whose removal failed', () => {
       const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
       const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;
