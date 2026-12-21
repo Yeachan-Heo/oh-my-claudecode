@@ -23,7 +23,9 @@ const DEFAULT_NEXT = 20;
 const MAX_NEXT = 100;
 // The progress file lives under the OMC state root of the directory the script runs in, so a subdirectory or a workspace
 // resumes the same file, and OMC_STATE_DIR is honoured.
-const PROGRESS_DIR = join(await resolveOmcStateRoot(process.cwd()), 'learn-codebase');
+// The whole state root is left out of the walk: a workspace keeps its state in <workspace>/.omc, and its files are not sources.
+const STATE_ROOT = resolve(await resolveOmcStateRoot(process.cwd()));
+const PROGRESS_DIR = join(STATE_ROOT, 'learn-codebase');
 const PROGRESS_FILE = join(PROGRESS_DIR, 'progress.json');
 const USAGE = 'usage: list-sources.mjs --manifest | --next [N] | --done <path>';
 
@@ -57,7 +59,7 @@ function walkFiles(dir = '', out = []) {
   for (const entry of readdirSync(dir || '.', { withFileTypes: true })) {
     if (entry.name === '.git') continue;
     const rel = dir ? `${dir}/${entry.name}` : entry.name;
-    if (resolve(rel) === PROGRESS_DIR) continue;
+    if (resolve(rel) === STATE_ROOT) continue;
     if (entry.isDirectory()) walkFiles(rel, out);
     else out.push(rel);
   }

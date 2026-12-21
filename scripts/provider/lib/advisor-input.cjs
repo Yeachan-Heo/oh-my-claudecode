@@ -60,10 +60,15 @@ const plainName = (name) => name.replace(/[. ]+$/, '');
 const CREDENTIAL_REFUSAL = 'credential pattern (login of the host, copies of the session settings, provider key and profile files)';
 const COMPONENT_REFUSAL = 'component .git, .claude or .omc (shared repository state and session configuration)';
 const KEY_REFUSAL = 'key file (.env*, *.pem, id_rsa*)';
+const ALIAS_REFUSAL = 'Windows alias of a protected name (a short 8.3 name such as GIT~1, or an alternate data stream such as .env::$DATA)';
+// A component with `:` is an alternate data stream on NTFS, and one with `~` and a digit may be a short 8.3 name: both can name a
+// protected file without the protected name appearing in the path, so they are refused.
+const NTFS_ALIAS = /~\d|:/;
 const credentialRefusal = (raw, env) => (credentialPatterns(env).some((re) => re.test(raw)) ? CREDENTIAL_REFUSAL : null);
 // The refusal of a path relative to the worktree (slash-separated) by its components and file name; null when allowed.
 function locationRefusal(rel) {
   if (rel.split('/').some((x) => FORBIDDEN_COMPONENTS.has(plainName(x).toLowerCase()))) return COMPONENT_REFUSAL;
+  if (rel.split('/').some((x) => NTFS_ALIAS.test(x))) return ALIAS_REFUSAL;
   if (KEY_NAME_PATTERN.test(plainName(basename(rel)))) return KEY_REFUSAL;
   return null;
 }

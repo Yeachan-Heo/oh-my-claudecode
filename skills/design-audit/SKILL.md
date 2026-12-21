@@ -78,4 +78,4 @@ Write `04-handoff-prompt.md` containing exactly one fenced prompt for `/oh-my-cl
 
 ## Completion
 
-The audit is done when the five artifacts exist, the script printed the verdict, the verdict in `03-verdict.md` matches the script, and the handoff prompt quotes it.
+The audit is done when every artifact of the path it took exists: `00-scope.md` always; for NEW (Phases 1 and 2 skipped) `02-scorecard.json` and no evidence file; for REFINE and REDESIGN the evidence and the scorecard of Phases 1 and 2 as well. Also done when the script printed the verdict, the verdict in `03-verdict.md` matches the script, and the handoff prompt quotes it.

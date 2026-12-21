@@ -70,7 +70,11 @@ function resolveBase(explicit) {
   if (explicit !== undefined) {
     const sha = gitOrNull(['rev-parse', '--verify', '--quiet', `${explicit}^{commit}`]);
     if (sha === null) fail(`base ref does not resolve to a commit: ${explicit}`);
-    return sha.trim();
+    // The merge base, as the default base is: a base branch that moved on after the branch point would otherwise show its own changes
+    // as reversed changes of this branch.
+    const base = gitOrNull(['merge-base', 'HEAD', sha.trim()]);
+    if (base === null) fail(`no merge base between HEAD and ${explicit}`);
+    return base.trim();
   }
   const branch = gitOrNull(['rev-parse', '--abbrev-ref', 'HEAD']);
   if (branch === null) fail('not a git repository with a commit');

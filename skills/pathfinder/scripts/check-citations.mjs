@@ -16,8 +16,9 @@ import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs'
 
 hardenWindowsExeSearch();
 
-// `path:line` or `path:from-to`. A file extension is required so prose such as `e.g.:3` does not match.
-const CITATION = /(?<![\w./-])(\/?[A-Za-z0-9_][\w./-]*\.[A-Za-z0-9]+):(\d+)(?:-(\d+))?/g;
+// `path:line` or `path:from-to`. A file extension is required so prose such as `e.g.:3` does not match. A path segment may hold a
+// Next.js style `[id]` or `(group)`; a bare `[` or `(` is not part of the path, so `A[src/a.ts:3]` still cites `src/a.ts`.
+const CITATION = /(?<![\w./-])(\/?[A-Za-z0-9_](?:[\w./()-]|\[[\w.()-]+\])*\.[A-Za-z0-9]+):(\d+)(?:-(\d+))?/g;
 const MERMAID_OPEN = /^\s*```mermaid\s*$/;
 const FENCE = /^\s*```/;
 const HEADING = /^#{1,3}\s/;
@@ -64,8 +65,9 @@ function countLines(text) {
   return text.endsWith('\n') ? n - 1 : n;
 }
 
+// A host and port (`0.0.0.0:3000`) and an address and port match the pattern too: a path of digits and dots is no file.
 function citations(text) {
-  return [...text.matchAll(CITATION)];
+  return [...text.matchAll(CITATION)].filter((match) => !/^[\d.]+$/.test(match[1]));
 }
 
 function citationKind(ctx, path, fromText, toText) {
@@ -139,6 +141,8 @@ function checkFlowchartLabels(file, lines, problems) {
     }
     parseMermaidLine(text, index + 1, block);
   });
+  // A block still open at the end of the file is checked too: a flowchart cut short must not pass.
+  if (block !== null) closeMermaidBlock(file, block, problems);
 }
 
 function checkDuplicationSections(file, lines, problems) {

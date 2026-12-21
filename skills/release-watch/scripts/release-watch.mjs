@@ -425,8 +425,11 @@ async function sweep({ tag, acknowledgeGaps }) {
   const delaySeconds = done ? 0 : nextDelay((nowMs - startedMs) / 1000, { unsettled });
   const nextCheckAt = done ? null : iso(nowMs + delaySeconds * 1000);
   const statuses = Object.fromEntries(surfaces.map((item) => [item.name, item.status]));
+  // Triage may have recorded issues while the probes ran: the list is read again, not taken from the start of this sweep.
+  const triagedNow = (await readState(tag)).triaged_issues;
   await writeState(tag, {
     ...state,
+    triaged_issues: triagedNow,
     next_check_at: nextCheckAt,
     last_delay_seconds: done ? state.last_delay_seconds : delaySeconds,
     missed_checks: missedChecks,
