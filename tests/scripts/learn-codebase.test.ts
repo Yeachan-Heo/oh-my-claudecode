@@ -4,7 +4,7 @@
 // temporary directory without a git repository, so the script walks the tree itself; the git cases build a repository.
 // Nothing is mocked: the script runs in a child process.
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -55,8 +55,13 @@ function addNotes(dir: string, count: number): void {
 }
 
 // Runs the script with OMC_STATE_DIR set to stateDir, or unset when stateDir is null.
-function run(cwd: string, args: string[], stateDir: string | null = stateOf(cwd)) {
-  const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_PLUGIN_ROOT: '' };
+function run(
+  cwd: string,
+  args: string[],
+  stateDir: string | null = stateOf(cwd),
+  extraEnv: Record<string, string> = {},
+) {
+  const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_PLUGIN_ROOT: '', ...extraEnv };
   if (stateDir === null) delete env.OMC_STATE_DIR;
   else env.OMC_STATE_DIR = stateDir;
   const r = spawnSync(process.execPath, [SCRIPT, ...args], { cwd, encoding: 'utf8', env });
@@ -316,6 +321,34 @@ describe('learn-codebase list-sources.mjs in a git repository', () => {
       expect(r.stdout).toBe('');
       expect(readFileSync(progressFile, 'utf8')).toBe(content);
     }
+  });
+
+  it.skipIf(process.platform === 'win32')('forces the C locale when classifying a non-Git directory', () => {
+    const dir = makeRepo();
+    const fakeBin = mkdtempSync(join(tmpdir(), 'learn-codebase-bin-'));
+    dirs.push(fakeBin);
+    const fakeGit = join(fakeBin, 'git');
+    writeFileSync(
+      fakeGit,
+      [
+        '#!/bin/sh',
+        'if [ "$LC_ALL" = "C" ]; then',
+        "  printf '%s\\n' 'fatal: not a git repository (or any of the parent directories): .git' >&2",
+        'else',
+        "  printf '%s\\n' 'fatal: Kein Git-Repository (oder eines der übergeordneten Verzeichnisse): .git' >&2",
+        'fi',
+        'exit 128',
+        '',
+      ].join('\n'),
+    );
+    chmodSync(fakeGit, 0o755);
+
+    const r = run(dir, ['--manifest'], stateOf(dir), {
+      PATH: `${fakeBin}:${process.env.PATH ?? ''}`,
+      LC_ALL: 'de_DE.UTF-8',
+    });
+    expect(r.status, r.stderr).toBe(0);
+    expect((JSON.parse(r.stdout) as Manifest).header.files_text).toBe(3);
   });
 
   it('reports a git listing failure instead of walking untracked files when the index is corrupt', () => {

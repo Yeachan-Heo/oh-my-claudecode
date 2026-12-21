@@ -66,6 +66,7 @@ function isGitCheckout() {
     cwd: REPO_ROOT,
     encoding: 'utf8',
     windowsHide: true,
+    env: { ...process.env, LC_ALL: 'C' },
   });
   if (r.error) throw new Error(`git rev-parse failed: ${r.error.message}`);
   if (r.status === 0) {
@@ -83,6 +84,7 @@ function gitFiles() {
     cwd: REPO_ROOT,
     encoding: 'utf8',
     maxBuffer: 256 * 1024 * 1024,
+    env: { ...process.env, LC_ALL: 'C' },
   });
   if (r.error) throw new Error(`git ls-files failed: ${r.error.message}`);
   if (r.status !== 0) {

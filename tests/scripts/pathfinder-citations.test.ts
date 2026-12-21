@@ -225,6 +225,18 @@ describe('pathfinder check-citations.mjs', () => {
     expect(report).toEqual({ ok: true, problems: [] });
   });
 
+  it.each(['-- on-error -->', '== on-error ==>', '-. on-error .->'])(
+    'strips hyphenated inline Mermaid edge labels (%s) before collecting node references',
+    (label) => {
+      writeArtifacts({
+        flowchart: `\`\`\`mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] ${label} B["Next<br/>src/a.ts:10-10"]\n\`\`\`\n`,
+      });
+      const { status, report } = run();
+      expect(status).toBe(0);
+      expect(report).toEqual({ ok: true, problems: [] });
+    },
+  );
+
   it.each([
     ['subroutine', 'A[["Evaluate items[i]<br/>src/a.ts:1"]]'],
     ['double-circle', 'A(("call(items[i])<br/>src/a.ts:1"))'],

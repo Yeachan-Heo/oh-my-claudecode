@@ -206,9 +206,9 @@ function stripEdgeLabels(text) {
     out += char;
   }
   return out
-    .replace(/--\s+[^>-]+?\s+-->/g, ' --> ')
-    .replace(/==\s+[^>=]+?\s+==>/g, ' ==> ')
-    .replace(/-[.]\s+[^.>-]+?\s+[.]->/g, ' -.-> ');
+    .replace(/--\s+[\s\S]+?\s+-->/g, ' --> ')
+    .replace(/==\s+[\s\S]+?\s+==>/g, ' ==> ')
+    .replace(/-[.]\s+[\s\S]+?\s+[.]->/g, ' -.-> ');
 }
 
 function maskMermaidStructures(text) {

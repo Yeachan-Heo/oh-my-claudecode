@@ -817,6 +817,23 @@ describe.skipIf(!POSIX)('sweep', () => {
     expect(existsSync(join(work, 'gh.log'))).toBe(false);
   });
 
+  it.each([
+    { name: 'a non-array payload', runsPages: '{}' },
+    { name: 'a page without workflow_runs', runsPages: '[{}]' },
+  ])('reports source-ci unavailable for CI responses with $name', ({ runsPages }) => {
+    fakeGh({ runsPages, issues: '[]' });
+    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200 });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    expect(surfaceOf(out, 'source-ci')).toMatchObject({ status: 'unavailable' });
+    expect(surfaceOf(out, 'source-ci').evidence).toContain('gh api actions/runs returned no run pages');
+    expect(surfaceOf(out, 'new-issues')).toMatchObject({ status: 'ok' });
+    expect(out.coverage_gaps).toEqual(['source-ci']);
+    expect(out.done).toBe(false);
+  });
+
   it('keeps the watch open and checks other surfaces when fetching CI runs fails after tag resolution', () => {
     fakeGh({ runsError: 'gh: HTTP 500', issues: JSON.stringify([]) });
     writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200 });
