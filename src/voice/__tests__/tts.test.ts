@@ -1,11 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { spawn, spawnSync } from "child_process";
 import { EventEmitter } from "events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "fs";
+import { buildSync } from "esbuild";
 import { tmpdir } from "os";
 import { join } from "path";
+import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
 import { getProcessStartIdentitySync } from "../../platform/process-utils.js";
-import { describeEngine, engineEnv, speak, splitArgv, stopSpeaking } from "../tts.js";
+import { describeEngine, engineEnv, speak, splitArgv, stopSpeaking } from "../index.js";
 
 vi.mock("child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("child_process")>();
@@ -234,6 +237,74 @@ describe("speak", () => {
     expect(stopSpeaking()).toBe(false);
     expect(existsSync(join(stateDir, "voice-speaker.pid"))).toBe(false);
   });
+
+  it("waits for another OMC process's speaker operation before it starts an engine", async () => {
+    const out = join(dir, "serialized.txt");
+    fakeEngine(dir, "serialized-tts", `cat "$1" > "${out}"`);
+    const bundle = join(dir, "tts.mjs");
+    buildSync({
+      entryPoints: [fileURLToPath(new URL("../tts.ts", import.meta.url))],
+      bundle: true,
+      platform: "node",
+      format: "esm",
+      outfile: bundle,
+      logLevel: "silent",
+    });
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const lock = join(stateDir, "voice-speaker.lock");
+    // A live holder with a fresh lock stands in for a speak() that is stopping and starting in another process.
+    writeFileSync(lock, `${process.pid} ${randomUUID()}\n`);
+
+    const child = spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `const m = await import(${JSON.stringify(bundle)}); console.log("ready"); m.speak("locked", { env: process.env });`,
+      ],
+      {
+        cwd: dir,
+        env: { ...process.env, OMC_HOME: join(dir, "omc-home"), OMC_VOICE_TTS_CMD: "serialized-tts {text_path}" },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    const ready = new Promise<void>((resolve) => {
+      child.stdout?.on("data", (chunk: Buffer) => {
+        if (chunk.toString().includes("ready")) resolve();
+      });
+    });
+    const exited = new Promise<number | null>((resolve) => child.once("exit", resolve));
+    try {
+      await ready;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      // The child holds no lock yet, so it has not started its engine while this process holds the lock.
+      expect(existsSync(out)).toBe(false);
+    } finally {
+      rmSync(lock, { force: true });
+    }
+    expect(await exited).toBe(0);
+    await waitFor(() => written(out));
+    expect(readFileSync(out, "utf8")).toBe("locked");
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  it("takes over a speaker lock that outlived the stop and start operations", async () => {
+    const out = join(dir, "stale.txt");
+    fakeEngine(dir, "stale-tts", `cat "$1" > "${out}"`);
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const lock = join(stateDir, "voice-speaker.lock");
+    writeFileSync(lock, `${process.pid} ${randomUUID()}\n`);
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lock, old, old);
+
+    speak("after the stale lock", { env: { ...process.env, OMC_VOICE_TTS_CMD: "stale-tts {text_path}" } });
+
+    expect(existsSync(lock)).toBe(false);
+    await waitFor(() => written(out));
+    expect(readFileSync(out, "utf8")).toBe("after the stale lock");
+  });
 });
 
 describe("splitArgv, engineEnv and describeEngine", () => {
@@ -247,13 +318,25 @@ describe("splitArgv, engineEnv and describeEngine", () => {
       engineEnv({
         PATH: "/bin",
         HOME: "/home/u",
+        LANG: "en_US.UTF-8",
         FOO_API_KEY: "x",
         DB_SECRET: "y",
         DB_PASSWORD: "z",
         GITHUB_TOKEN: "t",
+        AWS_SECRET_ACCESS_KEY: "access",
+        AWS_ACCESS_KEY_ID: "id",
+        MY_PRIVATE_KEY: "pem",
         OMC_TELEGRAM_BOT_TOKEN: "o",
       }),
-    ).toEqual({ PATH: "/bin", HOME: "/home/u" });
+    ).toEqual({ PATH: "/bin", HOME: "/home/u", LANG: "en_US.UTF-8" });
+  });
+
+  it("keeps ordinary names that only contain a credential word", () => {
+    expect(engineEnv({ MONKEY: "m", KEYBOARD_LAYOUT: "us", TOKENIZER_MODEL: "t" })).toEqual({
+      MONKEY: "m",
+      KEYBOARD_LAYOUT: "us",
+      TOKENIZER_MODEL: "t",
+    });
   });
 
   it("names the default engine per platform, and says none without one", () => {

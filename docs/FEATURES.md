@@ -430,11 +430,11 @@ Internal library: the speech engine runner. Nothing calls `speak()` yet, so no r
 |----------|---------|----------|
 | `OMC_VOICE_TTS_CMD` | platform engine | Argv template with `{text_path}` and `{voice}` ; the caller passes the voice (no CLI sets one yet); run without a shell. The engine gets no `OMC_*` variables and no credential-looking names. Default: `say` on macOS, `espeak-ng` on Linux. |
 
-The speech engine runs without `OMC_*` variables and without credential variables (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`).
+The speech engine runs without `OMC_*` variables and without credential variables: any name with `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIALS` as an underscore-delimited segment (`*_API_KEY`, `*_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `AWS_ACCESS_KEY_ID`).
 
 ### Implementation
 
-- Modules: `src/voice/` (`tts.ts`).
+- Modules: `src/voice/` (`index.ts` barrel, `tts.ts`).
 
 ## Jev Task-Size Configuration
 

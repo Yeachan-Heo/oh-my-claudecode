@@ -7,13 +7,14 @@
  * engine is used: `say` on macOS, `espeak-ng` on Linux.
  *
  * The engine runs with an environment that has no OMC variables and no
- * credentials (names ending in _API_KEY, _TOKEN, _SECRET or _PASSWORD).
+ * credentials (a name with a credential word such as KEY, TOKEN, SECRET or
+ * PASSWORD as an underscore-delimited segment).
  * The argv template and the environment rules follow hermes-agent
  * apps/docs/content/en/user-guide/features/tts.md (MIT).
  */
 
 import { spawn, spawnSync } from "child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "fs";
 import { basename, dirname, join, resolve } from "path";
 import { randomUUID } from "crypto";
 import { getGlobalOmcStateRoot } from "../utils/paths.js";
@@ -27,9 +28,15 @@ export interface TtsOptions {
 }
 
 const SPEAKER_PID_FILE = "voice-speaker.pid";
+const SPEAKER_LOCK_FILE = "voice-speaker.lock";
 const SPOKEN_TEXT_NAME = /^voice-speech-[0-9a-f-]+\.txt$/;
 /** A stop of the taskkill call that is bounded, so a stuck call cannot hold a hook. */
 const TASKKILL_TIMEOUT_MS = 5000;
+/** How long a speaker operation waits for another process before it takes over a wedged lock. */
+const SPEAKER_LOCK_WAIT_MS = 10_000;
+const SPEAKER_LOCK_POLL_MS = 25;
+/** A lock older than this belongs to a process that never released it. */
+const SPEAKER_LOCK_STALE_MS = 30_000;
 
 /**
  * Runs in a detached node process: starts the engine. Once the engine has ended it
@@ -50,13 +57,18 @@ child.on("error", () => { cleanup(); process.exit(1); });
 child.on("exit", (code) => { cleanup(); process.exit(code ?? 1); });
 `;
 
-const SECRET_SUFFIX = /(_API_KEY|_TOKEN|_SECRET|_PASSWORD)$/;
+/**
+ * A name with a credential word as an underscore-delimited segment: FOO_API_KEY, GITHUB_TOKEN, DB_PASSWORD,
+ * AWS_SECRET_ACCESS_KEY and AWS_ACCESS_KEY_ID. Matching the whole name, not just its suffix, keeps compound
+ * credential names such as the AWS key pair out of the engine environment.
+ */
+const SECRET_NAME = /(^|_)(KEY|KEYS|TOKEN|TOKENS|SECRET|SECRETS|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|CREDENTIALS|CREDS)(_|$)/i;
 
 /** Environment for the engine: no OMC_* variables and no credential-looking names. */
 export function engineEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(env)) {
-    if (value === undefined || name.startsWith("OMC_") || SECRET_SUFFIX.test(name)) continue;
+    if (value === undefined || name.startsWith("OMC_") || SECRET_NAME.test(name)) continue;
     out[name] = value;
   }
   return out;
@@ -105,6 +117,70 @@ function engineTemplate(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, voice
 
 function speakerPidPath(): string {
   return join(getGlobalOmcStateRoot(), SPEAKER_PID_FILE);
+}
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM means the process exists but belongs to another user; only ESRCH proves it is gone.
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+/** A lock is stale when its holder is gone, or when it outlived any operation that could still be running. */
+function isStaleSpeakerLock(path: string): boolean {
+  let holder = Number.NaN;
+  try {
+    holder = Number.parseInt(readFileSync(path, "utf8").trim().split(/\s+/)[0] ?? "", 10);
+  } catch {
+    return false;
+  }
+  if (Number.isInteger(holder) && holder > 0 && !isProcessAlive(holder)) return true;
+  try {
+    return Date.now() - statSync(path).mtimeMs > SPEAKER_LOCK_STALE_MS;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Takes the lock that serializes speaker operations between OMC processes. Without it, a second speak() that starts
+ * while the first is between spawning its runner and writing the record stops nothing and can overlap the audio.
+ * The wait is bounded: a lock held past the bound belongs to a wedged process and is taken over.
+ */
+function acquireSpeakerLock(): () => void {
+  const path = join(getGlobalOmcStateRoot(), SPEAKER_LOCK_FILE);
+  const owner = `${process.pid} ${randomUUID()}`;
+  const deadline = Date.now() + SPEAKER_LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      writeFileSync(path, `${owner}\n`, { flag: "wx", mode: 0o600 });
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        try {
+          // Only the owner removes the lock: a lock taken over after the wait belongs to another process.
+          if (readFileSync(path, "utf8").trim() === owner) rmSync(path, { force: true });
+        } catch {
+          // The lock is already gone; another owner's lock must not be deleted.
+        }
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    if (isStaleSpeakerLock(path) || Date.now() >= deadline) {
+      rmSync(path, { force: true });
+      continue;
+    }
+    sleepSync(SPEAKER_LOCK_POLL_MS);
+  }
 }
 
 interface SpeakerRecord {
@@ -162,6 +238,17 @@ function signalSpeaker(speaker: SpeakerRecord): boolean {
  * The spoken text file is removed here too: a runner that is signalled or killed never reaches its own cleanup.
  */
 export function stopSpeaking(): boolean {
+  if (!existsSync(getGlobalOmcStateRoot())) return false;
+  const release = acquireSpeakerLock();
+  try {
+    return stopSpeakingLocked();
+  } finally {
+    release();
+  }
+}
+
+/** The body of stopSpeaking, called with the speaker lock held. */
+function stopSpeakingLocked(): boolean {
   const speaker = readSpeaker();
   rmSync(speakerPidPath(), { force: true });
   if (speaker === null) return false;
@@ -180,40 +267,49 @@ export function stopSpeaking(): boolean {
  * nothing to say.
  *
  * Cost: on Windows every start-identity lookup runs powershell, which takes a few hundred milliseconds to 3 seconds, and
- * speak() does up to two of them when it stops a running speech. A caller in a hook must not wait for this on the hook's
- * own budget; a failed engine start is not reported (the runner exits and the speech is silent).
+ * speak() does up to two of them when it stops a running speech. A concurrent speak() in another OMC process is waited
+ * for through the speaker lock, so a caller can also wait for that process's stop and start. A caller in a hook must not
+ * wait for this on the hook's own budget; a failed engine start is not reported (the runner exits and the speech is
+ * silent).
  */
 export function speak(text: string, options: TtsOptions = {}): number | null {
   if (text.trim() === "") return null;
   const env = options.env ?? process.env;
   const voice = options.voice ?? "";
   const template = engineTemplate(env, options.platform ?? process.platform, voice);
-  stopSpeaking();
 
   const stateRoot = getGlobalOmcStateRoot();
   mkdirSync(stateRoot, { recursive: true });
-  const textPath = join(stateRoot, `voice-speech-${randomUUID()}.txt`);
-  writeFileSync(textPath, text, { mode: 0o600 });
-  const [cmd, ...args] = template.map((token) => fill(token, { text_path: textPath, voice }));
-  const child = spawn(process.execPath, ["-e", RUNNER_SCRIPT, speakerPidPath(), textPath, cmd, ...args], {
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true,
-    env: engineEnv(env),
-  });
-  // A spawn that fails asynchronously emits 'error' with no pid. The listener keeps that event from becoming an uncaught
-  // exception in the host process; the failure is reported by the check below.
-  child.on("error", () => {});
-  child.unref();
-  if (child.pid === undefined) {
-    rmSync(textPath, { force: true });
-    throw new Error("could not start the speech process");
+  // The lock is held across the stop, the spawn and the record write: a concurrent speak() waits here and then stops
+  // this speech, instead of missing the record while the start-identity lookup runs.
+  const release = acquireSpeakerLock();
+  try {
+    stopSpeakingLocked();
+    const textPath = join(stateRoot, `voice-speech-${randomUUID()}.txt`);
+    writeFileSync(textPath, text, { mode: 0o600 });
+    const [cmd, ...args] = template.map((token) => fill(token, { text_path: textPath, voice }));
+    const child = spawn(process.execPath, ["-e", RUNNER_SCRIPT, speakerPidPath(), textPath, cmd, ...args], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+      env: engineEnv(env),
+    });
+    // A spawn that fails asynchronously emits 'error' with no pid. The listener keeps that event from becoming an
+    // uncaught exception in the host process; the failure is reported by the check below.
+    child.on("error", () => {});
+    child.unref();
+    if (child.pid === undefined) {
+      rmSync(textPath, { force: true });
+      throw new Error("could not start the speech process");
+    }
+    // Without a start identity the runner cannot be told apart from a reused pid later, so no record is written
+    // and the speech cannot be stopped by a later reply.
+    const startIdentity = getProcessStartIdentitySync(child.pid);
+    if (startIdentity !== null) writeFileSync(speakerPidPath(), `${child.pid}\n${startIdentity}\n${textPath}\n`, { mode: 0o600 });
+    return child.pid;
+  } finally {
+    release();
   }
-  // Without a start identity the runner cannot be told apart from a reused pid later, so no record is written
-  // and the speech cannot be stopped by a later reply.
-  const startIdentity = getProcessStartIdentitySync(child.pid);
-  if (startIdentity !== null) writeFileSync(speakerPidPath(), `${child.pid}\n${startIdentity}\n${textPath}\n`, { mode: 0o600 });
-  return child.pid;
 }
 
 /**
