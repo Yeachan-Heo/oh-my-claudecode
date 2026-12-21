@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -498,6 +498,46 @@ describe('local_worktree sandbox provider', () => {
       else process.env.OMC_STATE_DIR = previousStateDir;
       rmSync(stateParent, { recursive: true, force: true });
     }
+  });
+
+  it('refuses to destroy a branch while an external nested first-update lock exists', () => {
+    const stateParent = mkdtempSync(join(tmpdir(), 'omc-sandbox-external-lock-'));
+    const previousStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = stateParent;
+    try {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const outer = provider.fork(snapshot.snapshot_id);
+      const lockPath = `${registryPathFor(outer.location)}.lock`;
+      mkdirSync(dirname(lockPath), { recursive: true });
+      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
+      try {
+        expect(codeOf(() => provider.destroy(outer.branch_isolation_id))).toBe('nested_sandboxes');
+      } finally {
+        rmSync(lockPath, { force: true });
+      }
+      expect(provider.destroy(outer.branch_isolation_id)).toBe(true);
+      expect(provider.release(snapshot.snapshot_id)).toBe(true);
+    } finally {
+      if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previousStateDir;
+      rmSync(stateParent, { recursive: true, force: true });
+    }
+  });
+
+  it('reaps a stale nested sandbox update lock before destroying', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const outer = provider.fork(snapshot.snapshot_id);
+    const lockPath = `${registryPathFor(outer.location)}.lock`;
+    mkdirSync(dirname(lockPath), { recursive: true });
+    writeFileSync(lockPath, JSON.stringify({ pid: 2147483647, timestamp: 0 }));
+    const old = new Date(Date.now() - 120_000);
+    utimesSync(lockPath, old, old);
+
+    expect(provider.destroy(outer.branch_isolation_id)).toBe(true);
+    expect(existsSync(lockPath)).toBe(false);
+    expect(provider.release(snapshot.snapshot_id)).toBe(true);
   });
 
   it('refuses to destroy a branch while a nested sandbox update lock exists', () => {

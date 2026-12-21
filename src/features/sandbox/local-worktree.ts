@@ -8,7 +8,7 @@ import { createHash, randomBytes } from 'crypto';
 import { existsSync, readdirSync, realpathSync, rmSync, type Dirent } from 'fs';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
-import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync, withFileLockSync, type FileLockHandle } from '../../lib/file-lock.js';
 import { resolveOmcPath } from '../../lib/worktree-paths.js';
 import {
   PARENT_HOLDER,
@@ -175,35 +175,50 @@ function nestedSandboxState(location: string): { registries: string[]; locks: st
   return { registries, locks };
 }
 
-/** Refuses to remove a checkout that still holds snapshots, branches, or an in-flight nested update. */
-function assertNoNestedSandboxes(location: string): void {
-  const inspect = (registryPath: string): void => {
-    if (!existsSync(registryPath)) return;
-    const nested = readRegistry(registryPath);
-    if (Object.keys(nested.snapshots).length > 0 || Object.keys(nested.branches).length > 0) {
-      throw new SandboxError(
-        'nested_sandboxes',
-        `branch at ${location} contains sandbox state at ${registryPath}; release or destroy the nested sandboxes first`,
-      );
-    }
-  };
-  const checked = new Set<string>();
-  const inspectOnce = (registryPath: string): void => {
-    if (checked.has(registryPath)) return;
-    checked.add(registryPath);
-    inspect(registryPath);
-  };
+/**
+ * Acquires nested registry locks and refuses removal while a nested snapshot or branch exists. The returned
+ * handles must be held through checkout removal so a nested snapshot cannot start in the middle of deletion.
+ */
+function lockNestedSandboxes(location: string): FileLockHandle[] {
+  const roots = [location, canonicalPath(location)];
+  const candidateRegistries = new Set(roots.map((rootPath) => registryPathFor(rootPath)));
   const state = nestedSandboxState(location);
-  if (state.locks.length > 0) {
-    throw new SandboxError('nested_sandboxes', `branch at ${location} has an in-flight nested sandbox update at ${state.locks[0]}`);
+  const lockPaths = new Set<string>();
+  if (existsSync(location)) {
+    for (const registryPath of candidateRegistries) lockPaths.add(lockPathFor(registryPath));
   }
-  for (const registryPath of state.registries) inspectOnce(registryPath);
-  for (const rootPath of new Set([location, canonicalPath(location)])) {
-    const registryPath = registryPathFor(rootPath);
-    if (existsSync(lockPathFor(registryPath))) {
-      throw new SandboxError('nested_sandboxes', `branch at ${location} has an in-flight nested sandbox update at ${registryPath}`);
+  for (const registryPath of state.registries) lockPaths.add(lockPathFor(registryPath));
+  for (const lockPath of state.locks) lockPaths.add(lockPath);
+
+  const handles: FileLockHandle[] = [];
+  try {
+    for (const lockPath of lockPaths) {
+      const handle = acquireFileLockSync(lockPath, { timeoutMs: 0 });
+      if (!handle) {
+        throw new SandboxError('nested_sandboxes', `branch at ${location} has an in-flight nested sandbox update at ${lockPath}`);
+      }
+      handles.push(handle);
     }
-    inspectOnce(registryPath);
+    const checked = new Set<string>();
+    const inspectOnce = (registryPath: string): void => {
+      if (checked.has(registryPath)) return;
+      checked.add(registryPath);
+      if (!existsSync(registryPath)) return;
+      const nested = readRegistry(registryPath);
+      if (Object.keys(nested.snapshots).length > 0 || Object.keys(nested.branches).length > 0) {
+        throw new SandboxError(
+          'nested_sandboxes',
+          `branch at ${location} contains sandbox state at ${registryPath}; release or destroy the nested sandboxes first`,
+        );
+      }
+    };
+    for (const registryPath of [...candidateRegistries, ...state.registries, ...nestedSandboxState(location).registries]) {
+      inspectOnce(registryPath);
+    }
+    return handles;
+  } catch (error) {
+    for (const handle of handles) releaseFileLockSync(handle);
+    throw error;
   }
 }
 
@@ -353,24 +368,28 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
           throw new SandboxError('unsafe_branch_location', `branch ${branchIsolationId} is recorded at ${branch.location}, outside ${sandboxesRoot}; not removing it`);
         }
         assertNoNestedWorktrees(root, branch.location);
-        assertNoNestedSandboxes(branch.location);
-        removeBranchWorktree(root, branch.location);
-        delete registry.branches[branchIsolationId];
-        const gone = dropHolder(registry, branch.snapshot_ref, branchHolder(branchIsolationId));
-        if (gone) removeShadowRef(root, gone.native_ref);
+        const nestedLocks = lockNestedSandboxes(branch.location);
         try {
-          save(registry);
-        } catch (error) {
-          if (gone) {
-            try {
-              restoreShadowRef(root, gone.native_ref);
-            } catch {
-              // The save error is the one to report.
+          removeBranchWorktree(root, branch.location);
+          delete registry.branches[branchIsolationId];
+          const gone = dropHolder(registry, branch.snapshot_ref, branchHolder(branchIsolationId));
+          if (gone) removeShadowRef(root, gone.native_ref);
+          try {
+            save(registry);
+          } catch (error) {
+            if (gone) {
+              try {
+                restoreShadowRef(root, gone.native_ref);
+              } catch {
+                // The save error is the one to report.
+              }
             }
+            throw error;
           }
-          throw error;
+          return true;
+        } finally {
+          for (const handle of nestedLocks) releaseFileLockSync(handle);
         }
-        return true;
       });
     },
 
