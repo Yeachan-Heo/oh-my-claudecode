@@ -752,6 +752,21 @@ describe('LSP daemon ensure', () => {
     process.env.OMC_PYTHON_LSP = 'basedpyright';
     expect(resolveLspDaemonPaths().socketPath).not.toBe(tyBackend);
   });
+
+  it('the socket path changes with PATH, so sessions with different executable search paths use different daemons', () => {
+    const originalPath = process.env.PATH;
+    try {
+      process.env.PATH = `${originalPath ?? ''}:/opt/venv-a/bin`;
+      const first = resolveLspDaemonPaths().socketPath;
+      expect(resolveLspDaemonPaths().socketPath).toBe(first);
+
+      process.env.PATH = `${originalPath ?? ''}:/opt/venv-b/bin`;
+      expect(resolveLspDaemonPaths().socketPath).not.toBe(first);
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+    }
+  });
 });
 
 describe('LSP daemon shared connection', () => {
@@ -1065,6 +1080,30 @@ describe('LSP tools routed through the daemon', () => {
 
     expect(callLspDaemon).toHaveBeenCalledTimes(1);
     expect(callLspDaemon.mock.calls[0][3]).toBe(30 * 60 * 1000);
+  });
+
+  it('gives lsp_diagnostics a budget that includes opening the document and its full push-diagnostics wait', async () => {
+    process.env.OMC_LSP_DAEMON = '1';
+    delete process.env.OMC_LSP_TIMEOUT_MS;
+    vi.resetModules();
+    const callLspDaemon = vi.fn<CallLspDaemon>(async () => ({ content: [] }));
+    vi.doMock('../ensure.js', () => ({ callLspDaemon }));
+    const lsp = await import('../../../lsp-tools.js');
+    const diagnostics = (lsp.lspTools as unknown as Handled[]).find((tool) => tool.name === 'lsp_diagnostics');
+    expect(diagnostics).toBeDefined();
+
+    await diagnostics!.handler({ file: 'a.ts' });
+
+    const { DEFAULT_LSP_REQUEST_TIMEOUT_MS, LSP_DOCUMENT_OPEN_SETTLE_MS, LSP_SERVERS } = await import('../../../lsp/index.js');
+    const longestStart = Math.max(
+      DEFAULT_LSP_REQUEST_TIMEOUT_MS,
+      ...Object.values(LSP_SERVERS).map((server) => server.initializeTimeoutMs ?? 0),
+    );
+    const waitAfterStart = Math.max(DEFAULT_LSP_REQUEST_TIMEOUT_MS, lsp.LSP_DIAGNOSTICS_WAIT_MS);
+    expect(longestStart).toBeGreaterThanOrEqual(5 * 60 * 1000);
+    expect(callLspDaemon).toHaveBeenCalledTimes(1);
+    expect(callLspDaemon.mock.calls[0][3]).toBe(longestStart + LSP_DOCUMENT_OPEN_SETTLE_MS + waitAfterStart);
+    expect(callLspDaemon.mock.calls[0][3]).toBeGreaterThan(longestStart + DEFAULT_LSP_REQUEST_TIMEOUT_MS);
   });
 });
 

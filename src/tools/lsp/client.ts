@@ -71,6 +71,9 @@ export const DEFAULT_LSP_REQUEST_TIMEOUT_MS: number = (() => {
   return readPositiveIntEnv('OMC_LSP_TIMEOUT_MS', 15_000);
 })();
 
+/** How long opening a document waits for the server to process didOpen; part of the daemon call budget. */
+export const LSP_DOCUMENT_OPEN_SETTLE_MS = 100;
+
 export function getLspRequestTimeout(
   serverConfig: Pick<LspServerConfig, 'initializeTimeoutMs'>,
   method: string,
@@ -251,6 +254,8 @@ export class LspClient {
   private notificationWaiterRejectors = new Set<(error: Error) => void>();
   private openDocuments = new Set<string>();
   private persistentDocuments = new Set<string>();
+  /** Last disk content and LSP version sent for each document opened by this client. */
+  private documentSnapshots = new Map<string, { content: string; version: number }>();
   private documentOpenPromises = new Map<string, Promise<void>>();
   private documentOperationTails = new Map<string, Promise<void>>();
   private documentQueueCancellation = createCancellationSignal();
@@ -287,6 +292,7 @@ export class LspClient {
     this.buffer = Buffer.alloc(0);
     this.openDocuments.clear();
     this.persistentDocuments.clear();
+    this.documentSnapshots.clear();
     this.documentOpenPromises.clear();
     this.documentOperationTails.clear();
     this.diagnostics.clear();
@@ -410,6 +416,7 @@ export class LspClient {
     this.cancelDiagnosticWaiters(error);
     this.openDocuments.clear();
     this.persistentDocuments.clear();
+    this.documentSnapshots.clear();
     this.documentOpenPromises.clear();
     this.documentOperationTails.clear();
     this.diagnostics.clear();
@@ -460,6 +467,7 @@ export class LspClient {
         this.rejectPendingRequests(new Error('Client disconnected'));
         this.openDocuments.clear();
         this.persistentDocuments.clear();
+        this.documentSnapshots.clear();
         this.documentOpenPromises.clear();
         this.documentOperationTails.clear();
         this.diagnostics.clear();
@@ -501,6 +509,7 @@ export class LspClient {
     this.initialized = false;
     this.openDocuments.clear();
     this.persistentDocuments.clear();
+    this.documentSnapshots.clear();
     this.documentOpenPromises.clear();
     this.documentOperationTails.clear();
     this.diagnostics.clear();
@@ -842,7 +851,10 @@ export class LspClient {
   private async ensureDocumentOpen(filePath: string): Promise<void> {
     const hostUri = fileUri(filePath);
 
-    if (this.openDocuments.has(hostUri)) return;
+    if (this.openDocuments.has(hostUri)) {
+      await this.refreshOpenDocument(filePath, hostUri);
+      return;
+    }
 
     const pending = this.documentOpenPromises.get(hostUri);
     if (pending) return pending;
@@ -884,10 +896,45 @@ export class LspClient {
 
     this.assertCurrentConnection(child, connectionGeneration);
     this.openDocuments.add(hostUri);
+    this.documentSnapshots.set(hostUri, { content, version: 1 });
 
     // Wait a bit for the server to process the document
-    await new Promise(resolve => setTimeout(resolve, 100));
+    await new Promise(resolve => setTimeout(resolve, LSP_DOCUMENT_OPEN_SETTLE_MS));
     this.assertCurrentConnection(child, connectionGeneration);
+    this.throwIfTerminal();
+  }
+
+  /**
+   * Brings an already open document up to date with the file on disk. Sessions sharing a daemon reuse
+   * their server clients, so a document another session opened must not keep its stale snapshot when
+   * the file has changed. Unchanged documents keep their existing version and diagnostics.
+   */
+  private async refreshOpenDocument(filePath: string, hostUri: string): Promise<void> {
+    const snapshot = this.documentSnapshots.get(hostUri);
+    if (!snapshot) return;
+
+    this.throwIfTerminal();
+    if (!existsSync(filePath)) {
+      throw new Error(`File not found: ${filePath}`);
+    }
+    const content = readFileSync(filePath, 'utf-8');
+    if (content === snapshot.content) return;
+
+    const child = this.process;
+    const connectionGeneration = this.connectionGeneration;
+    const uri = this.toServerUri(hostUri);
+    const version = snapshot.version + 1;
+
+    // Diagnostics for the old content are stale until the server publishes for the new version.
+    this.diagnostics.delete(uriKey(hostUri));
+
+    await this.notifyWithBackpressure('textDocument/didChange', {
+      textDocument: { uri, version },
+      contentChanges: [{ text: content }]
+    });
+
+    this.assertCurrentConnection(child, connectionGeneration);
+    this.documentSnapshots.set(hostUri, { content, version });
     this.throwIfTerminal();
   }
 
@@ -917,6 +964,7 @@ export class LspClient {
     } finally {
       if (this.isCurrentConnection(child, connectionGeneration)) {
         this.openDocuments.delete(hostUri);
+        this.documentSnapshots.delete(hostUri);
       }
     }
   }

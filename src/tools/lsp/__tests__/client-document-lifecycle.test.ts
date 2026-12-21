@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { LspClient, LspClientManager } from '../client.js';
 
 const SERVER_CONFIG = {
@@ -646,6 +647,51 @@ describe('LspClientManager concurrent startup', () => {
 
     leaseGate.resolve();
     await lease;
+  });
+});
+
+describe('LspClient disk-backed document refresh', () => {
+  it('sends didChange with the next version and clears stale diagnostics when an open document changes on disk', async () => {
+    vi.useFakeTimers();
+    const workspace = mkdtempSync(join(tmpdir(), 'lsp-client-refresh-'));
+    const file = join(workspace, 'a.ts');
+    writeFileSync(file, 'const value = 1;');
+    const writes: Array<Record<string, unknown>> = [];
+    const stdin = Object.assign(new EventEmitter(), {
+      write: vi.fn((message: string) => {
+        writes.push(JSON.parse(message.slice(message.indexOf('\r\n\r\n') + 4)) as Record<string, unknown>);
+        return true;
+      }),
+    });
+    const client = new LspClient(workspace, SERVER_CONFIG);
+    (client as unknown as { process: { stdin: typeof stdin } }).process = { stdin };
+    const state = client as unknown as { diagnostics: Map<string, unknown[]> };
+
+    try {
+      const first = client.openDocument(file);
+      await vi.advanceTimersByTimeAsync(100);
+      await first;
+      const uri = pathToFileURL(file).href;
+      state.diagnostics.set(uri, [{ message: 'old diagnostic' }]);
+
+      writeFileSync(file, 'const value = 2;');
+      await client.openDocument(file);
+
+      expect(writes.map((message) => message.method)).toEqual(['textDocument/didOpen', 'textDocument/didChange']);
+      expect(writes[1]).toMatchObject({
+        params: {
+          textDocument: { uri, version: 2 },
+          contentChanges: [{ text: 'const value = 2;' }],
+        },
+      });
+      expect(state.diagnostics.has(uri)).toBe(false);
+
+      await client.openDocument(file);
+      expect(writes).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+      rmSync(workspace, { recursive: true });
+    }
   });
 });
 

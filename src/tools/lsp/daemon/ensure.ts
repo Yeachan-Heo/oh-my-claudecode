@@ -68,8 +68,9 @@ function ownerOf(): string {
 
 /**
  * Socket and pid paths for this user. The daemon directory and the file name carry the user, the protocol version and a hash of
- * the OMC_LSP_*, OMC_PYTHON_LSP and OMC_DEVCONTAINER* settings, so users on one host do not share a daemon directory, and
- * clients with different settings use different daemons.
+ * the OMC_LSP_*, OMC_PYTHON_LSP and OMC_DEVCONTAINER* settings, plus the executable search path (PATH and PATHEXT) that the
+ * daemon uses to resolve and launch language servers. Users on one host do not share a daemon directory, and clients with
+ * different settings or server search paths use different daemons.
  */
 export function resolveLspDaemonPaths(): LspDaemonPaths {
   const settings = Object.keys(process.env)
@@ -77,7 +78,8 @@ export function resolveLspDaemonPaths(): LspDaemonPaths {
     .sort()
     .map((key) => `${key}=${process.env[key] ?? ''}`);
   const owner = ownerOf();
-  const hash = createHash('sha256').update(JSON.stringify([owner, settings])).digest('hex').slice(0, 8);
+  const serverPath = [process.env.PATH ?? '', process.env.PATHEXT ?? ''];
+  const hash = createHash('sha256').update(JSON.stringify([owner, settings, serverPath])).digest('hex').slice(0, 8);
   const dir = path.join(getRuntimeDir(), `lsp-daemon-${owner.replace(/[^A-Za-z0-9_.-]/g, '_')}`, `v${LSP_DAEMON_PROTOCOL_VERSION}`);
   const pidPath = path.join(dir, `${hash}.pid`);
   return { dir, socketPath: path.join(dir, `${hash}.sock`), pidPath };

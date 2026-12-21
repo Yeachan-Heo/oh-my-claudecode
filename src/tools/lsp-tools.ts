@@ -25,6 +25,7 @@ import {
   formatWorkspaceEdit,
   countEdits,
   DEFAULT_LSP_REQUEST_TIMEOUT_MS,
+  LSP_DOCUMENT_OPEN_SETTLE_MS,
   LSP_SERVERS
 } from './lsp/index.js';
 import { runDirectoryDiagnostics } from './diagnostics/index.js';
@@ -231,7 +232,7 @@ export const lspDiagnosticsTool: ToolDefinition<{
       if (client!.supportsPullDiagnostics) {
         diagnostics = await client!.pullDiagnostics(file);
       } else {
-        await client!.waitForDiagnostics(file, 30_000);
+        await client!.waitForDiagnostics(file, LSP_DIAGNOSTICS_WAIT_MS);
         diagnostics = client!.getDiagnostics(file);
       }
 
@@ -518,9 +519,13 @@ const MAX_TIMER_MS = 2_147_483_647;
 /** Whole-scan bound for lsp_diagnostics_directory, which can start one server and check every file in a directory. */
 export const LSP_DIRECTORY_DIAGNOSTICS_TIMEOUT_MS = 30 * 60 * 1000;
 
+/** How long lsp_diagnostics waits for pushed diagnostics after opening a document. */
+export const LSP_DIAGNOSTICS_WAIT_MS = 30_000;
+
 /**
- * Client-side bound for one routed call. Other local calls start their server (up to the longest initialize timeout) and then make
- * one request, so the daemon call gets the same bound. Directory diagnostics scans many files and gets its own whole-scan bound.
+ * Client-side bound for one routed call. Other local calls start their server (up to the longest initialize timeout), open the
+ * document, and then make one request. lsp_diagnostics also waits up to LSP_DIAGNOSTICS_WAIT_MS on servers that push
+ * diagnostics, so its bound covers that full wait. Directory diagnostics scans many files and gets its own whole-scan bound.
  */
 function daemonCallTimeoutMs(toolName: string): number {
   if (toolName === 'lsp_diagnostics_directory') {
@@ -530,7 +535,10 @@ function daemonCallTimeoutMs(toolName: string): number {
     DEFAULT_LSP_REQUEST_TIMEOUT_MS,
     ...Object.values(LSP_SERVERS).map((server) => server.initializeTimeoutMs ?? 0),
   );
-  return Math.min(longestStart + DEFAULT_LSP_REQUEST_TIMEOUT_MS, MAX_TIMER_MS);
+  const waitAfterStart = toolName === 'lsp_diagnostics'
+    ? Math.max(DEFAULT_LSP_REQUEST_TIMEOUT_MS, LSP_DIAGNOSTICS_WAIT_MS)
+    : DEFAULT_LSP_REQUEST_TIMEOUT_MS;
+  return Math.min(longestStart + LSP_DOCUMENT_OPEN_SETTLE_MS + waitAfterStart, MAX_TIMER_MS);
 }
 
 /**
