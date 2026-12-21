@@ -22,7 +22,6 @@ const VALUE_CHARS = 200;
 const RAW_RESULT_BYTES = 1024 * 1024;
 const USER_TABLE_FILTER = "type = 'table' AND name NOT LIKE 'sqlite!_%' ESCAPE '!'";
 /** The names that SQLite resolves to the hidden row identifier when no column shadows them. */
-const ROWID_ALIASES = ['rowid', '_rowid_', 'oid'] as const;
 /** The range SQLite can bind as an integer. */
 const SQLITE_INT_MIN = -(2n ** 63n);
 const SQLITE_INT_MAX = 2n ** 63n - 1n;
@@ -183,13 +182,6 @@ function collectRows(
   return { rows, truncated };
 }
 
-/** True when the key is an integer that SQLite can bind: a signed 64-bit value. */
-function isSqliteInteger(key: string): boolean {
-  const trimmed = key.trim();
-  if (!/^-?\d+$/.test(trimmed)) return false;
-  const value = BigInt(trimmed);
-  return value >= SQLITE_INT_MIN && value <= SQLITE_INT_MAX;
-}
 
 function coerceIntegerKey(key: string, label: string): number | bigint {
   const trimmed = key.trim();
@@ -203,32 +195,29 @@ function coerceIntegerKey(key: string, label: string): number | bigint {
   return asBigInt;
 }
 
-/** The key as the primary key column type expects it, so an integer key compares as an integer. */
-function coerceLookupValue(key: string, type: string): Binding {
-  const normalized = type.trim().toUpperCase();
-  // A non-STRICT table stores text in an INT column as text: only INTEGER PRIMARY KEY is a rowid alias. An integer key
-  // compares as an integer, and any other key is the text to look up.
-  if (normalized.includes('INT')) {
-    return isSqliteInteger(key) ? coerceIntegerKey(key, `Primary key '${key}'`) : key;
-  }
-  if (normalized.includes('REAL') || normalized.includes('FLOA') || normalized.includes('DOUB')) {
-    const parsed = Number(key);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return key;
+/** SQLite integer values are signed 64-bit; a larger key can be bound only as text. */
+const INT64_MIN = -(2n ** 63n);
+const INT64_MAX = 2n ** 63n - 1n;
+
+function isInt64Key(key: string): boolean {
+  const trimmed = key.trim();
+  if (!/^-?\d+$/.test(trimmed)) return false;
+  const value = BigInt(trimmed);
+  return value >= INT64_MIN && value <= INT64_MAX;
 }
 
 /**
- * The values to try, in order, for a primary key lookup. A column with no declared type or a BLOB type has no type
- * affinity: an integer stored there does not match the text '2'. So an integer-looking key is tried as an integer first,
- * then as text.
+ * The values to try, in order, for a primary key lookup. A column with a declared type (INTEGER, REAL, NUMERIC…) applies
+ * its affinity to a bound key, so the original string is bound and SQLite converts it; a JavaScript conversion would
+ * disagree with SQLite (Number('0x10') is 16, but SQLite keeps '0x10' as text) and would reject a legal text key such as
+ * 'abc' in an INT column. Only a column with no affinity (no declared type, a BLOB type, or `ANY` in a STRICT table) needs
+ * the integer candidate, because it does not convert the text '2' to the stored integer 2.
  */
 function lookupCandidates(key: string, type: string): Binding[] {
   const normalized = type.trim().toUpperCase();
-  if ((normalized === '' || normalized.includes('BLOB')) && isSqliteInteger(key)) {
-    return [coerceIntegerKey(key, `Primary key '${key}'`), key];
-  }
-  return [coerceLookupValue(key, type)];
+  const noAffinity = normalized === '' || normalized === 'ANY' || normalized.includes('BLOB');
+  if (!noAffinity) return [key];
+  return isInt64Key(key) ? [coerceIntegerKey(key, `Primary key '${key}'`), key] : [key];
 }
 
 /**
@@ -274,6 +263,18 @@ function tableColumns(db: SqliteConnection, table: string): ColumnInfo[] {
     .all()
     .filter((row) => Number(row.hidden) !== 1)
     .map((row) => ({ name: String(row.name), type: String(row.type ?? ''), pk: Number(row.pk) }));
+}
+
+const HIDDEN_ROWID_NAMES = ['_rowid_', 'oid', 'rowid'] as const;
+
+/** The hidden rowid, under a name that no declared column shadows; a declared `rowid` column would hide it. */
+function hiddenRowidName(columns: readonly ColumnInfo[]): string {
+  const declared = new Set(columns.map((column) => column.name.toLowerCase()));
+  const name = HIDDEN_ROWID_NAMES.find((candidate) => !declared.has(candidate));
+  if (name === undefined) {
+    throw new Error("SQLite table declares columns named 'rowid', '_rowid_' and 'oid'; use 'where' to read one row");
+  }
+  return name;
 }
 
 function listTables(db: SqliteConnection): SqliteOperationResult {
@@ -329,11 +330,7 @@ function readRow(db: SqliteConnection, table: string, key: string): SqliteOperat
     clause = `${quoteSqliteIdentifier(primary[0].name)} = ?`;
     bindings = lookupCandidates(key, primary[0].type);
   } else {
-    const alias = ROWID_ALIASES.find((name) => !columns.some((column) => column.name.toLowerCase() === name));
-    if (alias === undefined) {
-      throw new Error(`SQLite table '${table}' defines a column for every ROWID alias; use 'where' instead`);
-    }
-    clause = `${alias} = ?`;
+    clause = `${hiddenRowidName(columns)} = ?`;
     bindings = [coerceIntegerKey(key, 'SQLite ROWID')];
   }
   const names = columns.map((column) => column.name);

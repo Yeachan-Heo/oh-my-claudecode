@@ -7,6 +7,7 @@
  */
 import { writeFileSync } from 'fs';
 import { isMainThread, parentPort, workerData, Worker } from 'worker_threads';
+import { gunzipSync, inflateRawSync } from 'zlib';
 import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
 import { runSqliteOperation, type SqliteEngine, type SqliteOperation } from './sqlite-task.js';
 
@@ -16,6 +17,17 @@ type Task = (payload: unknown) => unknown;
 
 const TASKS: Record<string, Task> = {
   echo: (payload) => payload,
+  // Inflates raw deflate data, or gzip data when payload.gzip is set. Output longer than payload.maxOutputLength is
+  // reported as overLimit instead of an error, so the caller can name its own limit.
+  inflate: (payload) => {
+    const { data, gzip, maxOutputLength } = payload as { data: Uint8Array; gzip: boolean; maxOutputLength: number };
+    try {
+      return { data: gzip ? gunzipSync(data, { maxOutputLength }) : inflateRawSync(data, { maxOutputLength }) };
+    } catch (error) {
+      if ((error as { code?: unknown }).code === 'ERR_BUFFER_TOO_LARGE') return { overLimit: true };
+      throw error;
+    }
+  },
   // Spins for payload.ms milliseconds: lets the time limit of runInWorker and runInChildProcess be checked. With
   // payload.pidFile it first writes its process id there, so a test can see whether the process still exists.
   busy: (payload) => {

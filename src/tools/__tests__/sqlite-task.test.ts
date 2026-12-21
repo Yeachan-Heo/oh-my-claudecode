@@ -138,15 +138,6 @@ describe.each(SQLITE_ENGINES)('sqlite task edge cases on %s', (engine) => {
     });
   });
 
-  run('refuses a ROWID lookup when every ROWID alias is a column', () => {
-    const path = fixture(`rowid-all-${engine}.db`, (db) => {
-      db.exec('CREATE TABLE t (rowid INTEGER, _rowid_ INTEGER, oid INTEGER); INSERT INTO t VALUES (1, 2, 3);');
-    });
-    expect(() => runSqliteOperation({ op: 'row', path, table: 't', key: '1' }, engines)).toThrow(
-      /every ROWID alias/,
-    );
-  });
-
   run('lists a table whose row count fails as a null count, and keeps the other tables', () => {
     // A virtual table whose module is missing stays in sqlite_master, and SELECT COUNT(*) on it fails.
     const path = fixture(`ghost-${engine}.db`, (db) => {
@@ -225,6 +216,97 @@ describe.each(SQLITE_ENGINES)('sqlite task edge cases on %s', (engine) => {
       kind: 'row',
       columns: ['v'],
       row: ['y'],
+    });
+  });
+
+  run('reads a row by the hidden rowid when declared columns shadow rowid names', () => {
+    const path = fixture(`shadowed-rowid-${engine}.db`, (db) => {
+      db.exec(
+        "CREATE TABLE shadowed (rowid TEXT, v TEXT); INSERT INTO shadowed VALUES ('one', 'x'), ('two', 'y'); " +
+          "CREATE TABLE shadowed2 (rowid TEXT, _rowid_ TEXT, v TEXT); INSERT INTO shadowed2 VALUES ('a', 'b', 'x'), ('c', 'd', 'y'); " +
+          "CREATE TABLE allshadowed (rowid TEXT, _rowid_ TEXT, oid TEXT, v TEXT); INSERT INTO allshadowed VALUES ('a', 'b', 'c', 'x');",
+      );
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 'shadowed', key: '2' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['rowid', 'v'],
+      row: ['two', 'y'],
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 'shadowed2', key: '2' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['rowid', '_rowid_', 'v'],
+      row: ['c', 'd', 'y'],
+    });
+    expect(() => runSqliteOperation({ op: 'row', path, table: 'allshadowed', key: '1' }, engines)).toThrow(
+      /columns named 'rowid', '_rowid_' and 'oid'/,
+    );
+  });
+
+  run('finds an integer key in a STRICT ANY primary key before the text fallback', () => {
+    const path = fixture(`strict-any-${engine}.db`, (db) => {
+      db.exec(
+        "CREATE TABLE anykey (id ANY PRIMARY KEY, v TEXT) STRICT; INSERT INTO anykey VALUES (2, 'int two'), ('2', 'text two'); " +
+          "CREATE TABLE anytext (id ANY PRIMARY KEY, v TEXT) STRICT; INSERT INTO anytext VALUES ('2', 'text two');",
+      );
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 'anykey', key: '2' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['id', 'v'],
+      row: ['2', 'int two'],
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 'anytext', key: '2' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['id', 'v'],
+      row: ['2', 'text two'],
+    });
+  });
+
+  run('falls back to the text key when the integer is outside SQLites 64-bit range', () => {
+    const path = fixture(`int64-key-${engine}.db`, (db) => {
+      db.exec(
+        "CREATE TABLE bigany (id ANY PRIMARY KEY, v TEXT) STRICT; INSERT INTO bigany VALUES ('9223372036854775808', 'beyond'); " +
+          "CREATE TABLE biguntyped (id PRIMARY KEY, v); INSERT INTO biguntyped VALUES ('9223372036854775808', 'beyond');",
+      );
+    });
+    for (const table of ['bigany', 'biguntyped']) {
+      expect(runSqliteOperation({ op: 'row', path, table, key: '9223372036854775808' }, engines)).toEqual({
+        kind: 'row',
+        columns: ['id', 'v'],
+        row: ['9223372036854775808', 'beyond'],
+      });
+    }
+  });
+
+  run('lets SQLite affinity convert a key instead of coercing it in JavaScript', () => {
+    const path = fixture(`affinity-${engine}.db`, (db) => {
+      db.exec(
+        'CREATE TABLE reals (k REAL PRIMARY KEY, v TEXT); ' +
+          "INSERT INTO reals VALUES (16, 'number sixteen'), ('0x10', 'text hex'); " +
+          'CREATE TABLE ints (k INT PRIMARY KEY, v TEXT); ' +
+          "INSERT INTO ints VALUES (2, 'number two'), ('abc', 'text abc');",
+      );
+    });
+    // Number('0x10') is 16, but SQLite keeps the text '0x10', so a numeric binding would return the wrong row.
+    expect(runSqliteOperation({ op: 'row', path, table: 'reals', key: '0x10' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['k', 'v'],
+      row: ['0x10', 'text hex'],
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 'reals', key: '16' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['k', 'v'],
+      row: ['16', 'number sixteen'],
+    });
+    // An INT column can hold a text key, and an integer-only conversion would refuse to look it up.
+    expect(runSqliteOperation({ op: 'row', path, table: 'ints', key: 'abc' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['k', 'v'],
+      row: ['abc', 'text abc'],
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 'ints', key: '2' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['k', 'v'],
+      row: ['2', 'number two'],
     });
   });
 
