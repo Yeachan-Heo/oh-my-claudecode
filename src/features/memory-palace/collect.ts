@@ -15,7 +15,7 @@ import { readAllPages } from '../../hooks/wiki/storage.js';
 import type { WikiPage } from '../../hooks/wiki/types.js';
 import { memoryCaptureEnabled } from '../../hooks/memory-capture/capture.js';
 import { readInbox } from '../../hooks/memory-capture/inbox.js';
-import { openConflicts, type OpenConflict } from '../../lib/memory-guard/conflicts.js';
+import { openConflicts, type OpenConflict } from '../../lib/memory-guard/open-conflicts.js';
 import { loadProjection } from '../../lib/memory-utility/projection.js';
 import type { UtilitySubject } from '../../lib/memory-utility/reducer.js';
 

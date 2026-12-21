@@ -14,11 +14,14 @@ describe('lifecycle lint checks', () => {
   let tempDir: string;
   let previousHome: string | undefined;
   let previousUserProfile: string | undefined;
+  let previousHistory: string | undefined;
 
   beforeEach(async () => {
     tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-lifecycle-lint-'));
     previousHome = process.env.HOME;
     previousUserProfile = process.env.USERPROFILE;
+    previousHistory = process.env.OMC_WIKI_HISTORY;
+    process.env.OMC_WIKI_HISTORY = '1';
     process.env.HOME = tempDir;
     process.env.USERPROFILE = tempDir;
   });
@@ -29,6 +32,8 @@ describe('lifecycle lint checks', () => {
     else process.env.HOME = previousHome;
     if (previousUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = previousUserProfile;
+    if (previousHistory === undefined) delete process.env.OMC_WIKI_HISTORY;
+    else process.env.OMC_WIKI_HISTORY = previousHistory;
   });
 
   function page(filename: string, title: string, content: string, extra: Record<string, unknown> = {}): void {
@@ -69,5 +74,17 @@ describe('lifecycle lint checks', () => {
     const issues = lintWiki(tempDir).issues.filter(issue => issue.type === 'validity-expired');
 
     expect(issues.map(issue => issue.page)).toEqual(['rate.md']);
+  });
+
+  it('reports neither lifecycle check while the switch is off', () => {
+    delete process.env.OMC_WIKI_HISTORY;
+    page('old-auth.md', 'Old Auth', 'old body', { lifecycle: 'superseded', superseded_by: 'new-auth.md' });
+    page('new-auth.md', 'New Auth', 'new body');
+    page('guide.md', 'Guide', 'See [[Old Auth]] for details.', { links: ['old-auth.md'] });
+    page('rate.md', 'Rate', 'body', { valid_until: '2020-01-01T00:00:00.000Z' });
+
+    const issues = lintWiki(tempDir).issues.filter(issue => issue.type === 'superseded-link' || issue.type === 'validity-expired');
+
+    expect(issues).toEqual([]);
   });
 });

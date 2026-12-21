@@ -11,11 +11,10 @@ import { createHash } from 'crypto';
 import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { atomicWriteFileSync } from '../atomic-write.js';
-import { getOmcRoot, getWorktreeProjectMemoryPath } from '../worktree-paths.js';
-import { resolveProjectMemoryRoot } from '../../hooks/project-memory/root.js';
+import { getOmcRoot } from '../worktree-paths.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
-import { readAllPages, readPage, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
+import { readPage, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
 import { runWikiLifecycle } from '../../hooks/wiki/lifecycle.js';
 import {
   candidateOf,
@@ -27,14 +26,8 @@ import {
   unmarkConflict,
   wikiBody,
   wikiFilenameOf,
-  wikiIdOf,
 } from './items.js';
-
-export interface OpenConflict {
-  /** The two ids, sorted */
-  a: string;
-  b: string;
-}
+import { openConflicts, readMemorySync, sortedPair, type OpenConflict } from './open-conflicts.js';
 
 export type ConflictResolution = 'revise' | 'contract' | 'allow' | 'confirm';
 
@@ -56,45 +49,9 @@ interface AllowEntry {
   at: string;
 }
 
-function sortedPair(a: string, b: string): [string, string] {
-  return a < b ? [a, b] : [b, a];
-}
-
 function sameConflict(conflict: OpenConflict, id: string, other: string): boolean {
   const [a, b] = sortedPair(id, other);
   return conflict.a === a && conflict.b === b;
-}
-
-/** The project memory file as it is on disk, or null when there is none or it does not parse. */
-function readMemorySync(root: string): ProjectMemory | null {
-  const path = getWorktreeProjectMemoryPath(resolveProjectMemoryRoot(root));
-  if (!existsSync(path)) return null;
-  try {
-    return JSON.parse(readFileSync(path, 'utf-8')) as ProjectMemory;
-  } catch {
-    return null;
-  }
-}
-
-/** The open conflicts of a project: each pair once, from either side's flags. */
-export function openConflicts(root: string): OpenConflict[] {
-  const pairs = new Map<string, OpenConflict>();
-  const add = (id: string, others: readonly string[] | undefined): void => {
-    for (const other of others ?? []) {
-      const [a, b] = sortedPair(id, other);
-      pairs.set(JSON.stringify([a, b]), { a, b });
-    }
-  };
-  for (const page of readAllPages(root)) {
-    if (page.frontmatter.conflicted) add(wikiIdOf(page.filename), page.frontmatter.conflict_with);
-  }
-  const memory = readMemorySync(root);
-  if (memory) {
-    for (const { id, item } of memoryItemsOf(memory)) {
-      if (item.conflicted) add(id, item.conflict_with);
-    }
-  }
-  return [...pairs.values()];
 }
 
 // ============================================================================
@@ -108,7 +65,14 @@ function allowlistPath(root: string): string {
 function readAllowlist(root: string): AllowEntry[] {
   const path = allowlistPath(root);
   if (!existsSync(path)) return [];
-  return JSON.parse(readFileSync(path, 'utf-8')) as AllowEntry[];
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(readFileSync(path, 'utf-8'));
+  } catch {
+    parsed = null;
+  }
+  if (!Array.isArray(parsed)) throw new Error(`${path} is not a JSON array of allowed pairs; repair or remove the file`);
+  return parsed as AllowEntry[];
 }
 
 function hashText(text: string): string {
@@ -246,6 +210,8 @@ export async function resolveConflict(root: string, input: ResolveConflictInput)
     }
     case 'contract': {
       await withdrawSide(root, id);
+      // A withdrawn wiki page keeps its flags otherwise, and the open list would still show the pair.
+      if (isWikiId(id)) await clearFlags(root, id, other);
       await clearFlags(root, other, id);
       return `Contracted ${id}; ${other} is kept.`;
     }

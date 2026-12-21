@@ -10,6 +10,7 @@ import { randomUUID } from 'crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
 import { readEvidence } from './evidence.js';
 import { canonical, RECEIPTS_DIR, REQUEST_ID_PATTERN } from './lifecycle.js';
 import { requireClaimKind, requireOntologyFingerprint, requireRelationType } from './ontology.js';
@@ -304,7 +305,7 @@ export interface ClaimWriteInput {
   recallProjects?: string[];
   /** correct, withdraw: the revision the claim must be at. annotate: optional. */
   expectedRevision?: number;
-  /** Required while ontology.json exists: its fingerprint from wiki_status */
+  /** Required for add while ontology.json exists: its fingerprint from wiki_status. correct and annotate do not check it: the kind was checked when the claim was added. */
   expectedOntologyFingerprint?: string;
   /** Why the change is made; kept in the receipt */
   reason?: string;
@@ -473,6 +474,7 @@ function addClaim(root: string, input: ClaimWriteInput): Applied {
     frontmatter.to = to;
     frontmatter.relation_type = input.relationType;
   }
+  assertNotBlacklisted(root, [text]);
   writeClaimUnsafe(root, { frontmatter, text });
   return { claimIds: [frontmatter.id] };
 }
@@ -492,14 +494,28 @@ function withdrawClaim(root: string, target: Claim): Applied {
 
 function correctClaim(root: string, target: Claim, input: ClaimWriteInput): Applied {
   const text = requireString(input.text, 'text');
+  assertNotBlacklisted(root, [text]);
   const evidence = input.evidence === undefined ? target.frontmatter.evidence : requireEvidence(root, input.evidence);
   const now = nowIso();
+  const orphan = activeSuccessorOf(root, target);
+  if (orphan) {
+    // A replacement written by an earlier run that stopped before the target was marked: finish the mark, do not write a second one.
+    markSuperseded(root, target, orphan, now);
+    return { claimIds: [orphan, target.frontmatter.id] };
+  }
   const id = randomUUID();
   const replacement = successor(target.frontmatter, id, now, evidence);
   replacement.supersedes = [target.frontmatter.id];
   writeClaimUnsafe(root, { frontmatter: replacement, text });
   markSuperseded(root, target, id, now);
   return { claimIds: [id, target.frontmatter.id] };
+}
+
+/** The id of an active claim that supersedes the target while the target is still active: a write that stopped half way. */
+function activeSuccessorOf(root: string, target: Claim): string | undefined {
+  return listClaims(root).find(claim =>
+    claim.frontmatter.lifecycle === 'active' && claim.frontmatter.supersedes?.includes(target.frontmatter.id) === true)
+    ?.frontmatter.id;
 }
 
 function annotateClaim(root: string, target: Claim, input: ClaimWriteInput): Applied {
@@ -509,8 +525,16 @@ function annotateClaim(root: string, target: Claim, input: ClaimWriteInput): App
     throw new Error('updates needs text: the statement that replaces the claim');
   }
   const text = input.text === undefined ? target.text : requireString(input.text, 'text');
+  if (input.text !== undefined) assertNotBlacklisted(root, [text]);
   const evidence = requireEvidence(root, input.evidence);
   const now = nowIso();
+  if (input.relation === 'updates') {
+    const orphan = activeSuccessorOf(root, target);
+    if (orphan) {
+      markSuperseded(root, target, orphan, now);
+      return { claimIds: [orphan, target.frontmatter.id] };
+    }
+  }
   const id = randomUUID();
   const frontmatter = successor(target.frontmatter, id, now, evidence);
   frontmatter.annotates = target.frontmatter.id;

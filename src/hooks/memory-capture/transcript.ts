@@ -6,6 +6,8 @@ import { closeSync, openSync, readSync, statSync } from 'node:fs';
 
 /** The longest candidate text, in characters. */
 export const MAX_CANDIDATE_CHARS = 500;
+/** One run reads at most this many bytes of the transcript: a long backlog keeps its last part only. */
+export const MAX_READ_BYTES = 8 * 1024 * 1024;
 
 /** Host blocks inside a user message: they are not the user's words, so they are cut before anything else is read. */
 const HOST_TAGS = [
@@ -20,6 +22,8 @@ const HOST_TAGS = [
   'teammate-message',
 ];
 const HOST_BLOCK = new RegExp(`<(${HOST_TAGS.join('|')})\\b[^>]*>[\\s\\S]*?</\\1>`, 'g');
+/** A host block the host never closed (cut by the host or by a size limit): everything from its opening tag is host text. */
+const HOST_OPEN_TO_END = new RegExp(`<(${HOST_TAGS.join('|')})\\b[^>]*>[\\s\\S]*$`);
 
 /** Messages that start with one of these are notices of the host or the desktop app, not the user's words (as in hooks/jev-compaction.mjs). */
 const NOT_USER_PREFIXES = [
@@ -32,11 +36,15 @@ const NOT_USER_PREFIXES = [
   '<scheduled-task',
   '<cross-session-message',
   'Another Claude session sent a message:',
+  'Stop hook feedback:',
+  '<channel',
 ];
 
 export interface TranscriptChunk {
   /** The complete lines read, without the empty ones. */
   lines: string[];
+  /** The byte offset at which each line of `lines` starts. */
+  starts: number[];
   /** The byte offset after the last complete line; the next run starts here. */
   offset: number;
 }
@@ -44,12 +52,15 @@ export interface TranscriptChunk {
 /**
  * The complete lines of the transcript after `offset`. A last line without its newline is read by a later run,
  * when it is complete. A transcript that became shorter than `offset` has nothing new: the offset moves to its end.
+ * A backlog longer than `maxBytes` is read from its last `maxBytes` only, from the first line break in that window.
  */
-export function readTranscriptLines(path: string, offset: number): TranscriptChunk {
+export function readTranscriptLines(path: string, offset: number, maxBytes: number = MAX_READ_BYTES): TranscriptChunk {
   const size = statSync(path).size;
-  const start = offset > size ? size : offset;
+  let start = offset > size ? size : offset;
+  const capped = size - start > maxBytes;
+  if (capped) start = size - maxBytes;
   const length = size - start;
-  if (length === 0) return { lines: [], offset: start };
+  if (length === 0) return { lines: [], starts: [], offset: start };
 
   const buffer = Buffer.alloc(length);
   const fd = openSync(path, 'r');
@@ -64,10 +75,29 @@ export function readTranscriptLines(path: string, offset: number): TranscriptChu
     closeSync(fd);
   }
 
-  const lastNewline = buffer.subarray(0, read).lastIndexOf(0x0a);
-  if (lastNewline === -1) return { lines: [], offset: start };
-  const lines = buffer.subarray(0, lastNewline + 1).toString('utf-8').split('\n').filter(line => line.trim() !== '');
-  return { lines, offset: start + lastNewline + 1 };
+  let text = buffer.subarray(0, read);
+  let base = start;
+  if (capped) {
+    const first = text.indexOf(0x0a);
+    if (first === -1) return { lines: [], starts: [], offset: start + read };
+    text = text.subarray(first + 1);
+    base = start + first + 1;
+  }
+  const lastNewline = text.lastIndexOf(0x0a);
+  if (lastNewline === -1) return { lines: [], starts: [], offset: base };
+  const complete = text.subarray(0, lastNewline + 1);
+  const lines: string[] = [];
+  const starts: number[] = [];
+  for (let cursor = 0; cursor < complete.length;) {
+    const end = complete.indexOf(0x0a, cursor);
+    const line = complete.subarray(cursor, end).toString('utf-8');
+    if (line.trim() !== '') {
+      lines.push(line);
+      starts.push(base + cursor);
+    }
+    cursor = end + 1;
+  }
+  return { lines, starts, offset: base + lastNewline + 1 };
 }
 
 /** The text parts of a message content: a string, or the text blocks of a content array. */
@@ -93,7 +123,7 @@ export function userWords(line: string): string | null {
   }
   if (!entry || entry.type !== 'user' || entry.isMeta === true) return null;
 
-  const words = textOf(entry.message?.content).replace(HOST_BLOCK, '').trim();
+  const words = textOf(entry.message?.content).replace(HOST_BLOCK, '').replace(HOST_OPEN_TO_END, '').trim();
   if (words === '') return null;
   if (NOT_USER_PREFIXES.some(prefix => words.startsWith(prefix))) return null;
   if (words.includes('[Pasted text') || /untrusted data/i.test(words)) return null;

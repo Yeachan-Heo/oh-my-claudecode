@@ -14,8 +14,26 @@ const EMBED_TIMEOUT_MS = 30_000;
 const EMBED_INPUT_CHARS = 6000;
 /** After a failed request the endpoint is not called again for this long; queries keep the keyword results meanwhile. */
 const RETRY_AFTER_MS = 5 * 60_000;
+/** Statuses that name the input as the problem, so the endpoint itself is still usable. */
+const REJECTED_INPUT_STATUSES = new Set([400, 413, 422]);
 /** Endpoint base URL to the epoch millisecond before which it is not called. */
 const retryAfter = new Map<string, number>();
+
+/** A non-2xx answer from the endpoint. */
+export class EmbedHttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number) {
+    super(`embedding endpoint answered HTTP ${status}`);
+    this.name = 'EmbedHttpError';
+    this.status = status;
+  }
+}
+
+/** True when the endpoint refused the input itself (400, 413 or 422), not the endpoint or the key. */
+export function isRejectedInput(error: unknown): boolean {
+  return error instanceof EmbedHttpError && REJECTED_INPUT_STATUSES.has(error.status);
+}
 
 export interface EmbedConfig {
   /** Endpoint base URL, without the trailing /embeddings. */
@@ -50,6 +68,9 @@ function parseEndpoint(raw: string): URL {
   } catch {
     throw new Error('OMC_EMBED_URL is not a URL');
   }
+  if (url.username || url.password) {
+    throw new Error('OMC_EMBED_URL must not contain a username or password; put the key in the variable named by OMC_EMBED_KEY_ENV');
+  }
   const loopback = LOOPBACK_HOSTS.has(url.hostname);
   if (url.protocol === 'https:' || (url.protocol === 'http:' && loopback)) return url;
   throw new Error('OMC_EMBED_URL must use https, or http with 127.0.0.1 or [::1]');
@@ -58,6 +79,7 @@ function parseEndpoint(raw: string): URL {
 /**
  * One vector per input text, in input order. Throws on a transport error, a non-2xx status or a malformed answer.
  * A failure pauses the endpoint for RETRY_AFTER_MS: calls in that window throw at once without a request.
+ * A refused input (see isRejectedInput) does not pause it, so the other texts can still be sent.
  */
 export async function embedTexts(config: EmbedConfig, inputs: string[]): Promise<number[][]> {
   if (inputs.length === 0) return [];
@@ -67,9 +89,14 @@ export async function embedTexts(config: EmbedConfig, inputs: string[]): Promise
   try {
     return await requestEmbeddings(config, inputs.map(text => text.slice(0, EMBED_INPUT_CHARS)));
   } catch (error) {
-    retryAfter.set(config.baseUrl, Date.now() + RETRY_AFTER_MS);
+    if (!isRejectedInput(error)) pauseEmbedEndpoint(config);
     throw error;
   }
+}
+
+/** Stop calling the endpoint for RETRY_AFTER_MS, as after any failed request. */
+export function pauseEmbedEndpoint(config: EmbedConfig): void {
+  retryAfter.set(config.baseUrl, Date.now() + RETRY_AFTER_MS);
 }
 
 async function requestEmbeddings(config: EmbedConfig, inputs: string[]): Promise<number[][]> {
@@ -82,7 +109,7 @@ async function requestEmbeddings(config: EmbedConfig, inputs: string[]): Promise
     redirect: 'error',
     signal: AbortSignal.timeout(EMBED_TIMEOUT_MS),
   });
-  if (!response.ok) throw new Error(`embedding endpoint answered HTTP ${response.status}`);
+  if (!response.ok) throw new EmbedHttpError(response.status);
   return parseEmbeddings(await response.json(), inputs.length);
 }
 

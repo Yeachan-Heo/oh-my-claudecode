@@ -382,21 +382,20 @@
           {
             "type": "command",
             "command": "node",
-            "timeout": 5,
+            "timeout": 10,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs",
-              "stop"
+              "${CLAUDE_PLUGIN_ROOT}/scripts/memory-capture.mjs"
             ]
           },
           {
             "type": "command",
             "command": "node",
-            "timeout": 10,
-            "async": true,
+            "timeout": 5,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/memory-capture.mjs"
+              "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs",
+              "stop"
             ]
           }
         ]

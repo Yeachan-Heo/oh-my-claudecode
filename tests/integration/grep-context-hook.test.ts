@@ -68,7 +68,10 @@ function runHook(payload: unknown, options: { cwd: string; env?: Record<string, 
     timeout: 10_000,
   });
   const stdout = result.stdout ?? '';
-  let parsed: { hookSpecificOutput?: { additionalContext?: string }; updatedToolOutput?: unknown } = {};
+  let parsed: {
+    hookSpecificOutput?: { additionalContext?: string; updatedToolOutput?: unknown };
+    updatedToolOutput?: unknown;
+  } = {};
   try {
     parsed = JSON.parse(stdout);
   } catch {
@@ -78,7 +81,8 @@ function runHook(payload: unknown, options: { cwd: string; env?: Record<string, 
     status: result.status,
     stdout,
     context: parsed.hookSpecificOutput?.additionalContext ?? '',
-    updated: parsed.updatedToolOutput !== undefined,
+    // The host replaces the tool result through hookSpecificOutput.updatedToolOutput; a top-level key counts as well.
+    updated: parsed.hookSpecificOutput?.updatedToolOutput !== undefined || parsed.updatedToolOutput !== undefined,
   };
 }
 
@@ -118,9 +122,107 @@ describe('grep context hook', () => {
 
   it('adds nothing when the last command of a pipeline is not grep', () => {
     const cwd = project();
-    const run = runHook(bash('cat a.ts | head', 'function alpha() {'), { cwd });
+    // The stdout carries a real hit line: only the command filter keeps it from being annotated.
+    const run = runHook(bash('cat a.ts | head', './a.ts:3:  return needle(x);'), { cwd });
     expect(run.status).toBe(0);
     expect(run.context).toBe('');
+  });
+
+  it('adds nothing when grep is followed by a pipe into a command that is not a search', () => {
+    const cwd = project();
+    const run = runHook(bash('grep -n needle a.ts | head', './a.ts:3:  return needle(x);'), { cwd });
+    expect(run.status).toBe(0);
+    expect(run.context).toBe('');
+  });
+
+  describe('a cd before the search', () => {
+    /** /proj/a.ts holds rootFn, /proj/src/a.ts holds nestedFn, and the parent of the project holds outsideFn. */
+    function nested(): string {
+      const outer = tempDir('omc-grep-cd-');
+      const cwd = join(outer, 'proj');
+      mkdirSync(join(cwd, 'src'), { recursive: true });
+      writeFileSync(join(outer, 'a.ts'), 'function outsideFn() {\n  return needle(0);\n}\n');
+      writeFileSync(join(cwd, 'a.ts'), 'function rootFn() {\n  return needle(0);\n}\n');
+      writeFileSync(join(cwd, 'src', 'a.ts'), 'function nestedFn() {\n  return needle(1);\n}\n');
+      return cwd;
+    }
+
+    it('reads the hit from the directory the search ran in, not from the session directory', () => {
+      const cwd = nested();
+      const run = runHook(bash('cd src && rg -n needle .', './a.ts:2:  return needle(1);'), { cwd });
+      expect(run.context).toContain('a.ts:2 w funkcji nestedFn');
+      expect(run.context).not.toContain('rootFn');
+    });
+
+    it('resolves a parent-relative hit against the directory the search ran in', () => {
+      const cwd = nested();
+      const run = runHook(
+        bash('cd src && rg -n needle ..', '../src/a.ts:2:  return needle(1);\n../a.ts:2:  return needle(0);'),
+        { cwd },
+      );
+      expect(run.context).toContain('../src/a.ts:2 w funkcji nestedFn');
+      expect(run.context).toContain('../a.ts:2 w funkcji rootFn');
+      expect(run.context).not.toContain('outsideFn');
+    });
+
+    it('adds nothing, and does not mark the search as seen, when the directory cannot be told', () => {
+      const cwd = nested();
+      const tmp = tempDir('omc-grep-cd-unknown-');
+      const payload = bash('cd "$TARGET" && rg -n needle .', './a.ts:2:  return needle(1);');
+      const first = runHook(payload, { cwd, tmp });
+      expect(first.status).toBe(0);
+      expect(first.context).toBe('');
+      expect(lastStatus(tmp)).toBe('skipped-cwd');
+      const second = runHook(payload, { cwd, tmp });
+      expect(second.context).toBe('');
+      expect(lastStatus(tmp)).toBe('skipped-cwd');
+    });
+
+    it('keeps the session directory for a search without a cd, and for a cd that is only a pipeline stage', () => {
+      const cwd = nested();
+      expect(runHook(bash('rg -n needle .', './a.ts:2:  return needle(0);'), { cwd }).context).toContain('a.ts:2 w funkcji rootFn');
+      const piped = runHook(bash('cd src | rg -n needle .', './a.ts:2:  return needle(0);'), { cwd });
+      expect(piped.context).toContain('a.ts:2 w funkcji rootFn');
+    });
+
+    // The expected name is the function in src/a.ts; null means the directory cannot be told, so no block and status skipped-cwd.
+    const cases: Array<[string, string | null]> = [
+      ['cd src; rg -n needle .', 'nestedFn'],
+      ['cd src\nrg -n needle .', 'nestedFn'],
+      ['cd src ; rg -n needle .', 'nestedFn'],
+      ['pushd src; rg -n needle .', 'nestedFn'],
+      ['cd src || rg -n needle .', null],
+      ['cd src & rg -n needle .', null],
+      ['(cd src); rg -n needle .', null],
+      ['[ -d src ] && cd src; rg -n needle .', null],
+      ['true || cd src; rg -n needle .', null],
+      ['if true; then cd src; fi; rg -n needle .', null],
+      ['{ cd src; }; rg -n needle .', null],
+      ['builtin cd src && rg -n needle .', null],
+      ['pushd src && popd; rg -n needle .', null],
+      ['pushd src; popd; rg -n needle .', null],
+      ['cd src && cd ..; rg -n needle .', null],
+      ['cd -; rg -n needle .', null],
+      ['cd; rg -n needle .', null],
+    ];
+    it.each(cases)('reads the search directory of %j', (command, expected) => {
+      const cwd = nested();
+      const tmp = tempDir('omc-grep-cd-table-');
+      const run = runHook(bash(command, './a.ts:2:  return needle(1);'), { cwd, tmp });
+      expect(run.status).toBe(0);
+      if (expected === null) {
+        expect(run.context).toBe('');
+        expect(lastStatus(tmp)).toBe('skipped-cwd');
+      } else {
+        expect(run.context).toContain(`a.ts:2 w funkcji ${expected}`);
+      }
+    });
+
+    it('reads a Grep tool result from the session directory', () => {
+      const cwd = nested();
+      const run = runHook(grepTool('./a.ts:2:  return needle(0);'), { cwd });
+      expect(run.context).toContain('a.ts:2 w funkcji rootFn');
+    });
   });
 
   it('gives a repeat of the same query in 10 minutes no block and records skipped-repeat', () => {
@@ -247,6 +349,55 @@ exit ${exitCode}
         env: { OMC_GREP_CONTEXT: '0', OMC_GREP_GRAPH: '1' },
       });
       expect(run.context).toBe('');
+    });
+
+    it.skipIf(!posix)('adds the callers for a search made after a cd into the project, and reads the file it names there', () => {
+      const cwd = project();
+      mkdirSync(join(cwd, 'src'));
+      const file = join(cwd, 'src', 'a.ts');
+      writeFileSync(file, 'function nestedFn() {\n  return needle(1);\n}\n');
+      const past = new Date(Date.now() - 60_000);
+      utimesSync(file, past, past);
+      indexed(cwd);
+      const bin = fakeCodegraph(cwd, 0);
+      const run = runHook(bash('cd src && rg -n needle .', './a.ts:2:  return needle(1);'), {
+        cwd,
+        env: { OMC_GREP_GRAPH: '1', OMC_CODEGRAPH_BIN: bin },
+      });
+      expect(run.context).toContain('a.ts:2 w funkcji nestedFn');
+      expect(run.context).toContain('[Powiązane z grafu CodeGraph]');
+      expect(run.context).toContain('bar');
+    });
+
+    it.skipIf(!posix)('drops the graph for a file under a cd that is newer than the index, and keeps the block', () => {
+      const cwd = project();
+      mkdirSync(join(cwd, 'src'));
+      const file = join(cwd, 'src', 'a.ts');
+      writeFileSync(file, 'function nestedFn() {\n  return needle(1);\n}\n');
+      indexed(cwd);
+      const future = new Date(Date.now() + 60_000);
+      utimesSync(file, future, future);
+      const bin = fakeCodegraph(cwd, 0);
+      const run = runHook(bash('cd src && rg -n needle .', './a.ts:2:  return needle(1);'), {
+        cwd,
+        env: { OMC_GREP_GRAPH: '1', OMC_CODEGRAPH_BIN: bin },
+      });
+      expect(run.context).toContain('a.ts:2 w funkcji nestedFn');
+      expect(run.context).not.toContain('[Powiązane z grafu CodeGraph]');
+    });
+
+    it.skipIf(!posix)('adds no graph for a search made after a cd out of the project, and keeps the block', () => {
+      const cwd = project();
+      indexed(cwd);
+      const outside = tempDir('omc-grep-graph-outside-');
+      writeFileSync(join(outside, 'a.ts'), 'function outsideFn() {\n  return needle(2);\n}\n');
+      const bin = fakeCodegraph(cwd, 0);
+      const run = runHook(bash(`cd ${outside} && rg -n needle .`, './a.ts:2:  return needle(2);'), {
+        cwd,
+        env: { OMC_GREP_GRAPH: '1', OMC_CODEGRAPH_BIN: bin },
+      });
+      expect(run.context).toContain('a.ts:2 w funkcji outsideFn');
+      expect(run.context).not.toContain('[Powiązane z grafu CodeGraph]');
     });
   });
 });

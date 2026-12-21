@@ -28,6 +28,7 @@ import { TOOL_CATEGORIES } from '../constants/index.js';
 import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
 import { resolveToWorktreeRoot } from '../lib/worktree-paths.js';
 import { registerSessionResources, serverCapabilities, sessionResourcesEnabled } from './session-resources.js';
+import { terminateActiveSshProcesses } from '../tools/ssh-tools.js';
 
 hardenWindowsExeSearch();
 
@@ -124,6 +125,11 @@ async function gracefulShutdown(signal: string): Promise<void> {
   // left behind then has lost its deadline with this process.
   try {
     killActiveCodegraphChildren();
+  } catch {
+    // Best-effort — do not block exit
+  }
+  try {
+    terminateActiveSshProcesses();
   } catch {
     // Best-effort — do not block exit
   }

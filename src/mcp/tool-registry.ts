@@ -41,8 +41,8 @@ import { filterDisabledTools, tagCategory } from './disable-tools.js';
 import { buildOptInTools, type OptInEnv } from '../tools/opt-in-tools.js';
 import { z } from 'zod';
 import { zodToJsonSchema } from '../tools/zod-json-schema.js';
-import { desktopTools, desktopToolsEnabled } from '../tools/desktop/index.js';
 import type { ToolMeta } from '../tools/types.js';
+import { desktopTools, desktopToolsEnabled } from '../tools/desktop/index.js';
 
 /** Minimal tool definition shape shared across all tool families. */
 export interface ToolDef {

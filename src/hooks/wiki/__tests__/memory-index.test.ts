@@ -302,6 +302,30 @@ describe('memory index: match modes, wiki_lookup and aliases', () => {
     expect(found.indexOf('Pair page')).toBeGreaterThan(0);
   });
 
+  it('weights the title above the body: a page titled with the query word beats one repeating it six times in its body', async () => {
+    await wikiAddIndexTool.handler({ title: 'Deploy', content: 'Steps.', workingDirectory: root });
+    await wikiAddIndexTool.handler({ title: 'Release log', content: 'deploy deploy deploy deploy deploy deploy', workingDirectory: root });
+    for (let i = 0; i < 3; i++) {
+      await wikiAddIndexTool.handler({ title: `Lunch ${i}`, content: 'Soup.', workingDirectory: root });
+    }
+
+    const found = titles((await wikiQueryIndexTool.handler({ query: 'deploy', workingDirectory: root })).content[0].text);
+
+    expect(found).toEqual(['Deploy', 'Release log']);
+  });
+
+  it('weights an alias above the body: a page with the query word as its alias beats one repeating it six times in its body', async () => {
+    await wikiAddIndexTool.handler({ title: 'Ship', content: 'Steps.', aliases: ['deploy'], workingDirectory: root });
+    await wikiAddIndexTool.handler({ title: 'Release log', content: 'deploy deploy deploy deploy deploy deploy', workingDirectory: root });
+    for (let i = 0; i < 3; i++) {
+      await wikiAddIndexTool.handler({ title: `Lunch ${i}`, content: 'Soup.', workingDirectory: root });
+    }
+
+    const found = titles((await wikiQueryIndexTool.handler({ query: 'deploy', workingDirectory: root })).content[0].text);
+
+    expect(found).toEqual(['Ship', 'Release log']);
+  });
+
   it('applies the tag filter before the candidate pool is cut, so a rare tag is found among many matches', async () => {
     const dated = new Date().toISOString();
     const frontmatter = (title: string, tags: string[]) => ({
@@ -621,7 +645,10 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
   let failing: boolean;
   let attempts: number;
   let longestInput: number;
+  let refusedRequests: number;
   const saved: Record<string, string | undefined> = {};
+  /** A text containing this marker is refused with HTTP 400, as an endpoint does for an input it cannot take. */
+  const REFUSED_TEXT = 'REFUSED-TEXT';
 
   /** Deterministic vectors: text about a rollout sits near the query word "canary"; anything else is far. */
   function vectorFor(text: string): number[] {
@@ -639,6 +666,7 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
     requests = 0;
     attempts = 0;
     longestInput = 0;
+    refusedRequests = 0;
     failing = false;
     server = createServer((req, res) => {
       let body = '';
@@ -652,6 +680,12 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
         }
         requests++;
         const { input } = JSON.parse(body) as { input: string[] };
+        if (input.some(text => text.includes(REFUSED_TEXT))) {
+          refusedRequests++;
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end('{"error":"input is too long"}');
+          return;
+        }
         longestInput = Math.max(longestInput, ...input.map(text => text.length));
         const data = input.map((text, index) => ({ index, embedding: vectorFor(text) }));
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -735,6 +769,21 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
     const result = await wikiQueryIndexTool.handler({ query: 'canary', workingDirectory: root });
 
     expect(titles(result.content[0].text)[0]).toBe('Release plan');
+  });
+
+  it('skips the one text the endpoint refuses with 400, fills the other vectors, and does not send that text again', async () => {
+    await addPages();
+    await wikiAddIndexTool.handler({ title: 'Refused page', content: `${REFUSED_TEXT} Gradual notes.`, workingDirectory: root });
+
+    const result = await wikiQueryIndexTool.handler({ query: 'canary', workingDirectory: root });
+
+    expect(titles(result.content[0].text)[0]).toBe('Release plan');
+    const refusedSoFar = refusedRequests;
+    expect(refusedSoFar).toBeGreaterThan(0);
+
+    await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+
+    expect(refusedRequests).toBe(refusedSoFar);
   });
 
   it('sends at most 6000 characters of each text to the endpoint', async () => {

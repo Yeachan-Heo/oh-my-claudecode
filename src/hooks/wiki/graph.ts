@@ -82,12 +82,17 @@ function buildGraph(root: string, pages: WikiPage[], includeStale: boolean): Wik
   const edges: GraphEdge[] = [];
   const links: GraphLink[] = [];
   if (claimsEnabled()) {
-    // Active relation claims are edges too; their evidence is checked by the claim-health lint, not here.
+    // Active relation claims are edges too; their evidence and their expires_at are checked by the claim-health lint, not here,
+    // so an expired claim still gives its edge. One edge per from, to and relation: a reaffirm adds a claim with the same triple.
+    const seen = new Set<string>();
     for (const claim of listClaims(root)) {
       const fm = claim.frontmatter;
       if (fm.lifecycle !== 'active' || fm.claim_kind !== 'relation') continue;
       if (fm.from === undefined || fm.to === undefined || fm.relation_type === undefined) continue;
       if (!byFilename.has(fm.from) || !byFilename.has(fm.to)) continue;
+      const key = `${fm.from}\n${fm.to}\n${fm.relation_type}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
       edges.push({
         from: fm.from,
         to: fm.to,
