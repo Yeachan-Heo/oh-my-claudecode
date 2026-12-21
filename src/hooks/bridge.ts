@@ -230,6 +230,18 @@ function compactBudgetedText(text: string, maxChars: number): string {
   return `${text.slice(0, maxChars - notice.length).trimEnd()}${notice}`;
 }
 
+/**
+ * Cuts a message to maxChars but keeps the closing untrusted-file delimiter and
+ * the tags after it, so a truncated AGENTS.md block still ends as closed content.
+ */
+function compactBudgetedMessage(message: string, maxChars: number): string {
+  const closeStart = message.lastIndexOf("\n--- END UNTRUSTED FILE CONTENT ---");
+  if (closeStart === -1) return compactBudgetedText(message, maxChars);
+  const tail = message.slice(closeStart);
+  if (tail.length >= maxChars) return compactBudgetedText(message, maxChars);
+  return `${compactBudgetedText(message.slice(0, closeStart), maxChars - tail.length)}${tail}`;
+}
+
 function buildSessionStartAdditionalContext(messages: string[]): string {
   if (messages.length === 0) return "";
 
@@ -259,7 +271,7 @@ function buildSessionStartAdditionalContext(messages: string[]): string {
       if (remainingBudget > 0) {
         selected.push(
           remainingBudget > 120
-            ? compactBudgetedText(message, remainingBudget)
+            ? compactBudgetedMessage(message, remainingBudget)
             : compactBudgetedText(sessionStartOmissionNotice(budget), remainingBudget),
         );
       }
@@ -390,7 +402,7 @@ function cleanupMissionStateForSession(directory: string, sessionId: string): vo
           const missionId = typeof (mission as Record<string, unknown>).id === "string"
             ? (mission as Record<string, unknown>).id as string
             : "";
-          return missionId === `session:${sessionId}` || missionId.startsWith(`session:${sessionId}:`) || missionId.endsWith(`-${sessionId}`);
+          return missionId === `session:${sessionId}` || missionId.startsWith(`session:${sessionId}:`) || (!missionId.includes(":") && missionId.endsWith(`-${sessionId}`));
         });
       },
       (current) => ({
@@ -403,7 +415,7 @@ function cleanupMissionStateForSession(directory: string, sessionId: string): vo
           const missionId = typeof (mission as Record<string, unknown>).id === "string"
             ? (mission as Record<string, unknown>).id as string
             : "";
-          return !(missionId === `session:${sessionId}` || missionId.startsWith(`session:${sessionId}:`) || missionId.endsWith(`-${sessionId}`));
+          return !(missionId === `session:${sessionId}` || missionId.startsWith(`session:${sessionId}:`) || (!missionId.includes(":") && missionId.endsWith(`-${sessionId}`)));
         }),
       }),
     );
@@ -522,6 +534,18 @@ function parseTaskOutputLifecycle(toolOutput: unknown): { taskId: string; status
 
   return { taskId, status };
 }
+
+// Only these TaskOutput statuses end a background task; running and pending ones leave it live.
+const TASK_OUTPUT_TERMINAL_STATUSES = new Set([
+  "completed",
+  "complete",
+  "failed",
+  "error",
+  "cancelled",
+  "canceled",
+  "stopped",
+  "killed",
+]);
 
 function taskOutputDidFail(status: string): boolean {
   return status === "failed" || status === "error";
@@ -1079,16 +1103,151 @@ function teamWorkerIdentityFromEnv(
   return omx;
 }
 
+/**
+ * Splits a Bash command into simple commands at unquoted separators and returns
+ * each one's words with quotes and backslash escapes removed, so `"tmux"`,
+ * `t''mux` and `\tmux` name the same command as `tmux`.
+ */
+function bashSimpleCommands(command: string): string[][] {
+  const commands: string[][] = [];
+  let words: string[] = [];
+  let word = "";
+  let inWord = false;
+  let quote: "'" | '"' | null = null;
+  const endWord = (): void => {
+    if (inWord) words.push(word);
+    word = "";
+    inWord = false;
+  };
+  const endCommand = (): void => {
+    endWord();
+    if (words.length > 0) commands.push(words);
+    words = [];
+  };
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else word += ch;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < command.length) {
+      word += command[++i];
+      inWord = true;
+      continue;
+    }
+    if (ch === "'" && quote === null) {
+      quote = "'";
+      inWord = true;
+      continue;
+    }
+    if (ch === '"') {
+      quote = quote === '"' ? null : '"';
+      inWord = true;
+      continue;
+    }
+    if (ch === "$" && command[i + 1] === "(") {
+      endCommand();
+      i++;
+      continue;
+    }
+    // Backticks and ")" start or end a command substitution even inside double quotes.
+    if (ch === "`" || ch === ")" || (quote === null && ";&|(\n".includes(ch))) {
+      endCommand();
+      continue;
+    }
+    if (quote === null && /\s/.test(ch)) {
+      endWord();
+      continue;
+    }
+    word += ch;
+    inWord = true;
+  }
+  endCommand();
+  return commands;
+}
+
+const WORKER_BASH_WRAPPERS = new Set(["env", "command", "exec", "nohup", "time", "sudo", "builtin"]);
+
+/** Drops leading assignments, option words and wrapper commands to reach the command name. */
+function bashCommandWords(words: string[]): string[] {
+  let index = 0;
+  while (index < words.length) {
+    const word = words[index];
+    const name = word.split("/").pop()?.toLowerCase() ?? "";
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word) || word.startsWith("-") || WORKER_BASH_WRAPPERS.has(name)) {
+      index++;
+    } else {
+      break;
+    }
+  }
+  return words.slice(index);
+}
+
+function isWorkerBlockedTeamSpawn(words: string[]): boolean {
+  const name = (words[0] ?? "").split("/").pop()?.toLowerCase();
+  return (name === "omc" || name === "omx")
+    && words[1]?.toLowerCase() === "team"
+    && words[2]?.toLowerCase() !== "api";
+}
+
+const WORKER_BASH_SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
+
+/**
+ * Command text that a simple command runs as code: the argument of `sh -c` and
+ * the words of `eval`. The splitter keeps such a quoted argument as one word.
+ */
+function bashNestedCommands(words: string[]): string[] {
+  const name = (words[0] ?? "").split("/").pop()?.toLowerCase() ?? "";
+  if (name === "eval") return [words.slice(1).join(" ")];
+  if (WORKER_BASH_SHELLS.has(name)) {
+    const flag = words.findIndex((word, index) => index > 0 && /^-[a-z]*c[a-z]*$/i.test(word));
+    if (flag !== -1 && flag + 1 < words.length) return [words[flag + 1]];
+  }
+  return [];
+}
+
+/** Bodies of `$(...)` substitutions, which the splitter does not separate inside double quotes. */
+function bashSubstitutionBodies(command: string): string[] {
+  const bodies: string[] = [];
+  const starts: number[] = [];
+  for (let i = 0; i < command.length; i++) {
+    if (command[i] === "$" && command[i + 1] === "(") {
+      starts.push(i + 2);
+      i++;
+    } else if (command[i] === ")" && starts.length > 0) {
+      const start = starts.pop();
+      if (start !== undefined) bodies.push(command.slice(start, i));
+    }
+  }
+  return bodies;
+}
+
 function workerBashBlockReason(command: string): string | null {
   if (!command.trim()) return null;
-  if (WORKER_BLOCKED_TMUX_PATTERN.test(command)) {
+  const simpleCommands = bashSimpleCommands(command)
+    .map(bashCommandWords)
+    .filter((words) => words.length > 0);
+  const hasBareTmux = simpleCommands.some(
+    (words) => (words[0].split("/").pop() ?? "").toLowerCase() === "tmux",
+  );
+  if (WORKER_BLOCKED_TMUX_PATTERN.test(command) || hasBareTmux) {
     return "Team worker cannot run tmux pane/session orchestration commands.";
   }
-  if (WORKER_BLOCKED_TEAM_CLI_PATTERN.test(command)) {
+  if (WORKER_BLOCKED_TEAM_CLI_PATTERN.test(command) || simpleCommands.some(isWorkerBlockedTeamSpawn)) {
     return `Team worker cannot run team orchestration commands. Use only \`${formatOmcCliInvocation("team api ... --json")}\`.`;
   }
   if (WORKER_BLOCKED_SKILL_PATTERN.test(command)) {
     return "Team worker cannot invoke orchestration skills (`$team`, `$autopilot`, `$ralph`).";
+  }
+  // Commands run through `sh -c`, `eval` and `$(...)` are checked as commands of their own.
+  const nested = [
+    ...simpleCommands.flatMap(bashNestedCommands),
+    ...bashSubstitutionBodies(command),
+  ];
+  for (const body of nested) {
+    const reason = workerBashBlockReason(body);
+    if (reason) return reason;
   }
   return null;
 }
@@ -1474,7 +1633,7 @@ async function seedModeStateForExplicitWorkflowSlash(
 async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
   // Team worker guard: prevent keyword detection inside team workers to avoid
   // infinite spawning loops (worker detects "team" -> invokes team skill -> spawns more workers)
-  if (process.env.OMC_TEAM_WORKER) {
+  if (teamWorkerIdentityFromEnv()) {
     return { continue: true };
   }
 
@@ -1534,20 +1693,19 @@ async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
     } catch {
       // never break slash flow on alias resolver failure
     }
-    seedWorkflowSlotForSkill(
-      directory,
-      explicitSlash.skill,
-      sessionId,
-      "prompt-submit:explicit-slash",
-    );
-    await seedModeStateForExplicitWorkflowSlash(
-      explicitSlash.skill,
-      directory,
-      promptText,
-      sessionId,
-    );
-
     if (explicitSlash.skill === "ralplan") {
+      seedWorkflowSlotForSkill(
+        directory,
+        explicitSlash.skill,
+        sessionId,
+        "prompt-submit:explicit-slash",
+      );
+      await seedModeStateForExplicitWorkflowSlash(
+        explicitSlash.skill,
+        directory,
+        promptText,
+        sessionId,
+      );
       return {
         continue: true,
         hookSpecificOutput: {
@@ -1559,10 +1717,8 @@ async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
         },
       } as HookOutput & { hookSpecificOutput: Record<string, unknown> };
     }
-    // For non-ralplan workflow slash invocations, fall through so the regular
-    // keyword pipeline still emits the mode message constants and routes
-    // through the normal activation path. The workflow slot is already armed
-    // so the stop-hook will treat the upcoming Skill invocation as authorized.
+    // Other workflow slash invocations are seeded after the task-size filter and
+    // the ralplan gate, so a prompt they drop does not leave a mode armed.
   }
 
   // Record prompt submission time in HUD state
@@ -1636,6 +1792,32 @@ async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
           `Running directly without heavy agent stacking. ` +
           `Prefix with \`quick:\`, \`simple:\`, or \`tiny:\` to always use lightweight mode. ` +
           `Use explicit mode keywords (e.g. \`ralph\`) only when you need full orchestration.`,
+      );
+    }
+  }
+
+  // Explicit workflow slash: arm the slot and seed startup state only when the
+  // task-size filter and the ralplan gate did not drop that mode for this prompt.
+  // A dropped slash still runs its Skill: the PreToolUse Skill handler re-arms the
+  // workflow slot when that Skill fires, but startup state (autopilot, ralph loop)
+  // is not seeded here. This is the chosen behaviour; bridge-review-guards tests pin it.
+  if (explicitSlash && explicitSlash.skill !== "ralplan") {
+    const droppedModes: string[] = [
+      ...sizeCheckResult.suppressedKeywords,
+      ...(gateResult.gateApplied ? gateResult.gatedKeywords : []),
+    ];
+    if (!droppedModes.includes(explicitSlash.skill)) {
+      seedWorkflowSlotForSkill(
+        directory,
+        explicitSlash.skill,
+        sessionId,
+        "prompt-submit:explicit-slash",
+      );
+      await seedModeStateForExplicitWorkflowSlash(
+        explicitSlash.skill,
+        directory,
+        promptText,
+        sessionId,
       );
     }
   }
@@ -2265,12 +2447,14 @@ export function extractAskUserQuestionPrompts(toolInput: unknown) {
 
   return questions
     .map((question) => {
+      if (!question || typeof question !== "object") return null;
       const questionText = stringOrUndefined(question.question);
       if (!questionText) return null;
 
       const rawOptions = Array.isArray(question.options) ? question.options : [];
       const options = rawOptions
         .map((option) => {
+          if (!option || typeof option !== "object") return null;
           const label = stringOrUndefined(option.label);
           if (!label) return null;
           const value = stringOrUndefined(option.value);
@@ -2365,7 +2549,7 @@ function processPreToolUse(input: HookInput): HookOutput {
   const promptPrerequisiteConfig = getPromptPrerequisiteConfig(loadConfig());
 
   if (teamWorkerIdentity) {
-    if (input.toolName === "Task") {
+    if (isDelegationToolName(input.toolName)) {
       return {
         continue: false,
         reason: "team-worker-task-blocked",
@@ -2515,7 +2699,7 @@ function processPreToolUse(input: HookInput): HookOutput {
     }
   }
 
-  if (input.toolName === "Task") {
+  if (isDelegationToolName(input.toolName)) {
     const originalTaskInput = input.toolInput as
       | Record<string, unknown>
       | undefined;
@@ -2583,7 +2767,7 @@ function processPreToolUse(input: HookInput): HookOutput {
           | undefined;
         return (
           ti?.questions
-            ?.map((q) => q.question || "")
+            ?.map((q) => (q && typeof q === "object" ? q.question || "" : ""))
             .filter(Boolean)
             .join("; ") || ""
         );
@@ -2600,13 +2784,17 @@ function processPreToolUse(input: HookInput): HookOutput {
     const skillName = getInvokedSkillName(input.toolInput);
     if (skillName) {
       const rawSkillName = getRawSkillName(input.toolInput);
+      // Other plugins' namespaces can share OMC skill names (my-plugin:ralph), so
+      // they may not move OMC mode state or workflow slots. Bare names and the
+      // oh-my-claudecode:/omc: namespaces still do, as on dev.
+      const isOmcSkill = isOmcSkillInvocation(rawSkillName);
       // Use the statically-imported synchronous write so it completes before
       // the Stop hook can fire. The previous fire-and-forget .then() raced with
       // the Stop hook in short-lived processes.
       try {
         writeSkillActiveState(directory, skillName, input.sessionId, rawSkillName);
-        confirmSkillModeStates(directory, skillName, input.sessionId);
-        if (isConsensusPlanningSkillInvocation(skillName, input.toolInput)) {
+        if (isOmcSkill) confirmSkillModeStates(directory, skillName, input.sessionId);
+        if (isOmcSkill && isConsensusPlanningSkillInvocation(skillName, input.toolInput)) {
           activateRalplanState(directory, input.sessionId);
         }
         // Workflow-slot ledger: when the Skill tool is invoked for one of the
@@ -2615,7 +2803,7 @@ function processPreToolUse(input: HookInput): HookOutput {
         // the slot was already armed during UserPromptSubmit), then refresh
         // `last_confirmed_at` so stop-hook reconciliation can distinguish a
         // truly idle workflow from an in-flight one.
-        if (isCanonicalWorkflowSkill(skillName)) {
+        if (isOmcSkill && isCanonicalWorkflowSkill(skillName)) {
           seedWorkflowSlotForSkill(
             directory,
             skillName,
@@ -2632,7 +2820,7 @@ function processPreToolUse(input: HookInput): HookOutput {
 
   // Notify when a new agent is spawned via Task tool (issue #761)
   // Fire-and-forget: verbosity filtering is handled inside notify()
-  if (input.toolName === "Task" && input.sessionId) {
+  if (isDelegationToolName(input.toolName) && input.sessionId) {
     const taskInput = input.toolInput as
       | {
           subagent_type?: string;
@@ -2679,7 +2867,7 @@ function processPreToolUse(input: HookInput): HookOutput {
 
   // Background process guard - prevent forkbomb (issue #302)
   // Block new background tasks if limit is exceeded
-  if (input.toolName === "Task" || input.toolName === "Bash") {
+  if (isDelegationToolName(input.toolName) || input.toolName === "Bash") {
     const toolInput = (modifiedToolInput ?? input.toolInput) as
       | {
           description?: string;
@@ -2707,7 +2895,7 @@ function processPreToolUse(input: HookInput): HookOutput {
   }
 
   // Track Task tool invocations for HUD display
-  if (input.toolName === "Task") {
+  if (isDelegationToolName(input.toolName)) {
     const toolInput = (modifiedToolInput ?? input.toolInput) as
       | {
           description?: string;
@@ -2775,7 +2963,7 @@ function processPreToolUse(input: HookInput): HookOutput {
   }
 
   // Inject agent dashboard for Task tool calls (debugging parallel agents)
-  if (input.toolName === "Task") {
+  if (isDelegationToolName(input.toolName)) {
     const dashboard = getAgentDashboard(directory);
     if (dashboard) {
       const combined = [...preToolMessages, dashboard]
@@ -2832,6 +3020,15 @@ function getInvokedSkillName(toolInput: unknown): string | null {
   return namespaced?.toLowerCase() || null;
 }
 
+/** Bare names and the OMC namespaces count as OMC skills; any other plugin namespace does not. */
+function isOmcSkillInvocation(rawSkillName: string | undefined): boolean {
+  if (!rawSkillName) return false;
+  const normalized = rawSkillName.toLowerCase();
+  return !normalized.includes(":")
+    || normalized.startsWith("oh-my-claudecode:")
+    || normalized.startsWith("omc:");
+}
+
 /**
  * Extract the raw (un-normalized) skill name from Skill tool input.
  * Used to distinguish OMC built-in skills (prefixed with 'oh-my-claudecode:')
@@ -2854,7 +3051,8 @@ async function processPostToolUse(input: HookInput): Promise<HookOutput> {
   const toolName = (input.toolName || "").toLowerCase();
   if (toolName === "skill") {
     const skillName = getInvokedSkillName(input.toolInput);
-    if (skillName === "ralph") {
+    const isOmcSkill = isOmcSkillInvocation(getRawSkillName(input.toolInput));
+    if (isOmcSkill && skillName === "ralph") {
       const {
         createRalphLoopHook,
         detectCriticModeFlag,
@@ -2888,17 +3086,17 @@ async function processPostToolUse(input: HookInput): Promise<HookOutput> {
     const completingSkill = (getInvokedSkillName(input.toolInput) ?? "")
       .toLowerCase()
       .replace(/^oh-my-claudecode:/, "");
-    if (!currentState || !currentState.active || currentState.skill_name === completingSkill) {
+    if (isOmcSkill && (!currentState || !currentState.active || currentState.skill_name === completingSkill)) {
       clearSkillActiveState(directory, input.sessionId);
     }
     // Workflow-slot ledger: tombstone the canonical workflow slot when its
     // Skill invocation completes. Soft-tombstoning (rather than hard delete)
     // preserves the slot until the TTL pruner removes it — late-arriving
     // stop hooks see consistent state instead of a missing slot.
-    if (skillName && isCanonicalWorkflowSkill(skillName)) {
+    if (isOmcSkill && skillName && isCanonicalWorkflowSkill(skillName)) {
       tombstoneWorkflowSlot(directory, skillName, input.sessionId);
     }
-    if (isConsensusPlanningSkillInvocation(skillName, input.toolInput)) {
+    if (isOmcSkill && isConsensusPlanningSkillInvocation(skillName, input.toolInput)) {
       deactivateRalplanState(directory, input.sessionId);
     }
   }
@@ -2921,7 +3119,7 @@ async function processPostToolUse(input: HookInput): Promise<HookOutput> {
     messages.push(orchestratorResult.modifiedOutput);
   }
 
-  if (input.toolName === "Task") {
+  if (isDelegationToolName(input.toolName)) {
     const toolInput = input.toolInput as
       | {
           description?: string;
@@ -3013,14 +3211,14 @@ async function processPostToolUse(input: HookInput): Promise<HookOutput> {
 
   if (input.toolName === "TaskOutput") {
     const taskOutput = parseTaskOutputLifecycle(input.toolOutput);
-    if (taskOutput) {
-    completeBackgroundTask(
-      taskOutput.taskId,
-      directory,
-      taskOutputDidFail(taskOutput.status),
-      input.sessionId,
-    );
-  }
+    if (taskOutput && TASK_OUTPUT_TERMINAL_STATUSES.has(taskOutput.status)) {
+      completeBackgroundTask(
+        taskOutput.taskId,
+        directory,
+        taskOutputDidFail(taskOutput.status),
+        input.sessionId,
+      );
+    }
   }
 
   // Wake OpenClaw gateway for post-tool-use (non-blocking, fires for all tools).
