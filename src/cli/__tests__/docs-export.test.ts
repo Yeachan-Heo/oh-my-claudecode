@@ -89,6 +89,22 @@ describe('omc docs export', () => {
     expect(readFileSync(input, 'utf8')).toBe('# Guide\n\nBody.\n');
   });
 
+  it('refuses and then replaces an existing default output only with --force', async () => {
+    const sourceDir = join(work, 'source');
+    mkdirSync(sourceDir);
+    const input = join(sourceDir, 'guide.md');
+    const output = join(sourceDir, 'guide.pptx');
+    writeFileSync(input, '# Guide\n');
+    writeFileSync(output, 'existing output');
+
+    expect(await docsExportCommand(input, { to: 'pptx' })).toBe(1);
+    expect(readFileSync(output, 'utf8')).toBe('existing output');
+
+    expect(await docsExportCommand(input, { to: 'pptx', force: true })).toBe(0);
+    expect(readFileSync(output, 'utf8')).toBe('fake');
+    expect(recordedArgs()).toEqual([input, '-o', output]);
+  });
+
   it('exits 2 and names typst and xelatex for pdf when neither engine is on PATH', async () => {
     const code = await docsExportCommand('a.md', { to: 'pdf', out: 'a.pdf' });
 
