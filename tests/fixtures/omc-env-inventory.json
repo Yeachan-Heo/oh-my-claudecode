@@ -922,6 +922,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TERM_CONTEXT_WINDOW",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TERM_SESSION",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEST_BOOT_ID",
       "class": "internal"
     },

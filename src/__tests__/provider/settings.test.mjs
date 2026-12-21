@@ -173,6 +173,16 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     expect('apiKeyHelper' in withKey).toBe(false);
   });
 
+  it('an account copy written again from another install of the package keeps one guard hook', () => {
+    const dir = join(tmp.dir, 'guard-once');
+    mkdirSync(dir, { recursive: true });
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
+    const opts = { profile, baseUrl: 'http://127.0.0.1:41007', port: 41007, token: 'fixture-token', accountsDir: join(dir, 'accounts'), proxyDir: join(dir, 'proxy') };
+    const once = settings.addAccountsSession({}, { ...opts, guardPath: join(dir, 'old', 'provider-bash-guard.cjs') });
+    const again = settings.addAccountsSession(once, { ...opts, guardPath: join(dir, 'new', 'provider-bash-guard.cjs') });
+    expect(again.hooks.PreToolUse.filter((entry) => JSON.stringify(entry).includes('provider-bash-guard.cjs'))).toHaveLength(1);
+  });
+
   it('(13) jevWithoutCompaction: compaction:active becomes off; bare compaction becomes off; a missing entry is appended; off and empty stay; the rest keeps its order', () => {
     const cases = [
       ['all:active,compaction:active,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active', 'all:active,compaction:off,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active'],
