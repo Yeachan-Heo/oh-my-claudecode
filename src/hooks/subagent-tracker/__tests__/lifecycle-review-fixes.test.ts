@@ -155,7 +155,7 @@ describe("subagent-tracker lifecycle review fixes", () => {
     expect(state.total_failed).toBe(1);
   });
 
-  it("marks a stop whose final message quotes an API error mid-text as failed, as the dev reading does", () => {
+  it("marks a stop whose final message quotes an API error mid-text as failed", () => {
     const sessionId = "sess-quoted-error";
     processSubagentStart({
       session_id: sessionId,
