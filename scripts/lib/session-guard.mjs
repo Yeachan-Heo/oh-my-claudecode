@@ -183,10 +183,11 @@ function decodedValue(token, source) {
 // the source (an expansion stays as written, so an argument such as the SQL text of psql keeps it), value is the word with its $'...'
 // escapes decoded (null when they do not decode, see decodedValue), opaque marks a word whose value is not known (see isOpaque) and
 // dynamic marks expansions whose value can supply options, a subcommand, or SQL text at run time (see isDynamic).
-function collectSegments(tokens, source, segments, stdinTexts) {
+function collectSegments(tokens, source, segments, stdinTexts, fdTexts) {
   let current = [];
   let redirectionTarget = false;
   let hereString = false;
+  let hereFd = '0';
   const flush = () => {
     if (current.length > 0) segments.push(current);
     current = [];
@@ -204,7 +205,13 @@ function collectSegments(tokens, source, segments, stdinTexts) {
         if (hereString) {
           hereString = false;
           const value = decodedValue(token, source);
-          stdinTexts.push(value === null || isDynamic(token) ? UNDECODED : value);
+          const text = value === null || isDynamic(token) ? UNDECODED : value;
+          stdinTexts.push(text);
+          if (fdTexts) {
+            const texts = fdTexts.get(hereFd);
+            if (texts) texts.push(text);
+            else fdTexts.set(hereFd, [text]);
+          }
         }
         continue;
       }
@@ -220,12 +227,18 @@ function collectSegments(tokens, source, segments, stdinTexts) {
         expanded: hasExpandedArgument(token),
       });
     } else if (token.type === 'redir') {
+      const fd = token.fd ?? '0';
       if (token.value === '<<<') {
         redirectionTarget = true;
         hereString = true;
+        hereFd = fd;
       } else if (!token.target) {
         redirectionTarget = true;
         hereString = false;
+        // Input redirections other than inline script text: what the descriptor reads is not known before the command runs.
+        if (fd !== '0' && (token.value === '<' || token.value === '<&' || token.value === '<>')) {
+          if (fdTexts) fdTexts.set(fd, [UNDECODED]);
+        }
       } else {
         hereString = false;
       }
@@ -464,6 +477,14 @@ function sqlCode(text, options, depth = 0) {
   while (index < text.length) {
     const char = text[index];
     const next = text[index + 1];
+    if (sqliteParameters && char === '.' && (index === 0 || text[index - 1] === '\n' || text[index - 1] === '\r')) {
+      // A sqlite3 dot-command starts at the left margin and ends at the line end; its argument is literal text, not SQL, so a quote
+      // in it does not open a string that hides the SQL statement on the following lines.
+      code += ' ';
+      index += 1;
+      while (index < text.length && text[index] !== '\n' && text[index] !== '\r') index += 1;
+      continue;
+    }
     if (sqliteParameters && (char === '$' || char === ':' || char === '@') && /[A-Za-z0-9_:]/.test(text[index + 1] ?? '')) {
       code += ' ';
       index += 2;
@@ -635,10 +656,10 @@ function sqlLabel(text, dialect) {
 }
 
 // The label of the first simple command of `words` that the careful mode asks before, or null. `heredocs`: the bodies of the here-documents.
-function classify(words, heredocs, depth) {
+function classify(words, heredocs, depth, fdInputs = new Map()) {
   const { words: rest, script, unreadable, xargs = false, replace } = unwrap(words);
   if (unreadable) return UNREADABLE_LABEL;
-  if (script !== undefined) return classifyText(script, heredocs, depth + 1);
+  if (script !== undefined) return classifyText(script, heredocs, depth + 1, fdInputs);
   if (rest.length === 0) return null;
   const [command, ...argWords] = rest;
   if (command.opaque || EXPANDED_COMMAND.test(command.text)) return UNREADABLE_LABEL;
@@ -680,13 +701,15 @@ function classify(words, heredocs, depth) {
     const command = { index: 0, executable: name, xargs, replace };
     let scripted = false;
     let readsStdin = false;
+    let descriptor = null;
     for (const nextValue of spec.readings) {
       const reading = readShellOptions(command, shellTokens, spec, nextValue);
       scripted ||= reading.scripted;
       readsStdin ||= reading.readsStdin;
+      if (reading.descriptor !== null && reading.descriptor !== undefined) descriptor = reading.descriptor;
       for (const text of reading.texts) {
         if (text.includes(UNDECODED) || text.includes(INPUT_TEXT)) return UNREADABLE_LABEL;
-        const label = classifyText(text, heredocs, depth + 1);
+        const label = classifyText(text, heredocs, depth + 1, fdInputs);
         if (label) return label;
       }
     }
@@ -694,7 +717,16 @@ function classify(words, heredocs, depth) {
     if (readsStdin) {
       for (const text of heredocs) {
         if (text.includes(UNDECODED)) return UNREADABLE_LABEL;
-        const label = classifyText(text, [], depth + 1);
+        const label = classifyText(text, [], depth + 1, fdInputs);
+        if (label) return label;
+      }
+    }
+    if (descriptor !== null && descriptor !== '0') {
+      const texts = fdInputs.get(descriptor);
+      if (texts === undefined) return UNREADABLE_LABEL;
+      for (const text of texts) {
+        if (text.includes(UNDECODED) || text.includes(INPUT_TEXT)) return UNREADABLE_LABEL;
+        const label = classifyText(text, heredocs, depth + 1, fdInputs);
         if (label) return label;
       }
     }
@@ -743,28 +775,40 @@ function normalizeHeredoc(doc) {
 // The label of a Bash command that the careful mode asks before running (a recursive rm, a forced git push, reset or clean,
 // an SQL statement that drops, truncates or deletes without WHERE, and the same inside a shell's -c text or a command
 // substitution), or null. A command the tokenizer cannot read, or with an expansion in a command name, is asked as well.
-function classifyText(command, inheritedHeredocs, depth = 0) {
+function classifyText(command, inheritedHeredocs, depth = 0, inheritedFds = new Map()) {
   if (depth > MAX_NESTING) return UNREADABLE_LABEL;
   const parsed = tokenizeBash(command);
   if (parsed.errors.length > 0) return UNREADABLE_LABEL;
   const heredocs = [...inheritedHeredocs];
-  const segments = collectSegments(parsed.tokens, command, [], heredocs);
-  const addHeredoc = (doc) => {
-    heredocs.push(normalizeHeredoc(doc));
+  const fdInputs = new Map();
+  for (const [fd, texts] of inheritedFds) fdInputs.set(fd, [...texts]);
+  const segments = collectSegments(parsed.tokens, command, [], heredocs, fdInputs);
+  const fdOfHeredoc = (tokens, redirStart) => {
+    for (const token of tokens) {
+      if (token.type === 'redir' && token.start === redirStart) return token.fd ?? '0';
+    }
+    return '0';
+  };
+  const addHeredoc = (doc, fd = '0') => {
+    const body = normalizeHeredoc(doc);
+    heredocs.push(body);
+    const texts = fdInputs.get(fd);
+    if (texts) texts.push(body);
+    else fdInputs.set(fd, [body]);
     // A quoted here-document is inert; an unquoted one runs its substitutions while it is expanded.
     if (!doc.quoted && doc.parts) walkParts(doc.parts, collectPart);
   };
   const collectPart = (part) => {
     // A backtick substitution keeps its own here-documents on the part, not on the outer token list.
-    if (part.heredocs) for (const doc of part.heredocs) addHeredoc(doc);
+    if (part.heredocs) for (const doc of part.heredocs) addHeredoc(doc, part.tokens ? fdOfHeredoc(part.tokens, doc.redirStart) : '0');
     if (!part.tokens) return;
     const text = part.kind === 'backtick' ? part.text.replace(/\\([`\\$])/g, '$1') : command;
-    collectSegments(part.tokens, text, segments, heredocs);
+    collectSegments(part.tokens, text, segments, heredocs, fdInputs);
   };
   walkBashParts(parsed.tokens, collectPart);
-  for (const doc of parsed.heredocs) addHeredoc(doc);
+  for (const doc of parsed.heredocs) addHeredoc(doc, fdOfHeredoc(parsed.tokens, doc.redirStart));
   for (const words of segments) {
-    const label = classify(words, heredocs, depth);
+    const label = classify(words, heredocs, depth, fdInputs);
     if (label) return label;
   }
   return null;

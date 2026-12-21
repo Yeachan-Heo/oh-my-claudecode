@@ -24,9 +24,15 @@ const __dirname = dirname(__filename);
 // Dynamic import for the shared stdin module
 const { readStdin } = await import(pathToFileURL(path.join(__dirname, 'lib', 'stdin.mjs')).href);
 const { resolveOmcStateRoot } = await import(pathToFileURL(path.join(__dirname, 'lib', 'state-root.mjs')).href);
-const sessionGuardLib = process.env.OMC_SESSION_GUARD === '1'
-  ? await import(pathToFileURL(path.join(__dirname, 'lib', 'session-guard.mjs')).href)
-  : null;
+let sessionGuardLib = null;
+let sessionGuardUnavailable = false;
+if (process.env.OMC_SESSION_GUARD === '1') {
+  try {
+    sessionGuardLib = await import(pathToFileURL(path.join(__dirname, 'lib', 'session-guard.mjs')).href);
+  } catch {
+    sessionGuardUnavailable = true;
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Skill Active State (issue #1033)
@@ -1718,6 +1724,17 @@ async function main() {
   const worker = teamWorkerIdentity();
   const directory = data.cwd || data.directory || data.tool_input?.cwd || data.toolInput?.cwd || data.tool_input?.directory || data.toolInput?.directory || process.cwd();
   const sessionId = data.session_id || data.sessionId || data.sessionid || '';
+  if (sessionGuardUnavailable) {
+    emitPreToolUseOutput({
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'ask',
+        permissionDecisionReason: '[GUARD] Session guard helpers are missing (hooks/lib/session-guard.mjs). Reinstall oh-my-claudecode or unset OMC_SESSION_GUARD; the guard cannot decide this call until then.',
+      },
+    }, data);
+    return;
+  }
   const sessionGuard = sessionGuardLib && sessionId
     ? await sessionGuardLib.readGuardState(sessionGuardLib.guardOmcRoot(), sessionId)
     : null;

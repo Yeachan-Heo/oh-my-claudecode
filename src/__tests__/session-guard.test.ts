@@ -500,6 +500,25 @@ describe('session guard in the standalone pre-tool-use template', () => {
       expect(reasonOf(result)).toMatch(/^\[GUARD\] /);
     }
   });
+
+  it('asks instead of failing open when the guard helper is missing from an older install', () => {
+    const legacyRoot = realpathSync(mkdtempSync(join(tmpdir(), 'session-guard-legacy-')));
+    try {
+      copyHookLibDir(join(legacyRoot, 'lib'));
+      rmSync(join(legacyRoot, 'lib', 'session-guard.mjs'));
+      copyFileSync(join(process.cwd(), 'templates', 'hooks', 'pre-tool-use.mjs'), join(legacyRoot, 'pre-tool-use.mjs'));
+      const legacyHook = join(legacyRoot, 'pre-tool-use.mjs');
+      setState(SESSION, { careful: true, freeze: join(projectDir, 'src') });
+      const bash = callTool('Bash', { command: 'rm -rf build' }, { hookPath: legacyHook });
+      expect(decisionOf(bash)).toBe('ask');
+      expect(reasonOf(bash)).toMatch(/session-guard\.mjs/);
+      const write = callTool('Write', { file_path: join(projectDir, 'README.md') }, { hookPath: legacyHook });
+      expect(decisionOf(write)).toBe('ask');
+      expect(reasonOf(write)).toMatch(/session-guard\.mjs/);
+    } finally {
+      rmSync(legacyRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('guard skill resolves the CLI', () => {
