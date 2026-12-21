@@ -130,6 +130,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_CRASH_REPO",
+      "class": "public"
+    },
+    {
       "name": "OMC_CRON",
       "class": "public"
     },
@@ -642,6 +646,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_PRECOMPACT_MODES",
+      "class": "public"
+    },
+    {
       "name": "OMC_PRECOMPACT_PUBLISHER_IMPORT",
       "class": "internal"
     },
@@ -684,6 +692,10 @@
     {
       "name": "OMC_RALPH_VERIFY_TIMEOUT_SECONDS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_RALPLAN_INTENT",
+      "class": "public"
     },
     {
       "name": "OMC_RECOVERY_GATE_SPEC",
@@ -752,6 +764,10 @@
     {
       "name": "OMC_REPLY_SLACK_USER_IDS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_REPORT_METRIC",
+      "class": "public"
     },
     {
       "name": "OMC_REPO_MAP",
@@ -994,6 +1010,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEMP_CLEANUP",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE",
       "class": "internal"
     },
@@ -1083,10 +1103,6 @@
     },
     {
       "name": "OMC_TEST_REGISTRY_DIR",
-      "class": "internal"
-    },
-    {
-      "name": "OMC_TEMP_CLEANUP",
       "class": "internal"
     },
     {
