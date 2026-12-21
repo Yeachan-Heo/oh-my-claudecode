@@ -41,10 +41,13 @@ type MultilineQuote = { quote: string; triple: boolean };
  * spans lines (a JavaScript template literal or a Python triple-quoted string) carries into the next line. A single-
  * or double-quoted string still open at the end of the line never closes there (the apostrophe of a lifetime, `'a`,
  * opens one), so the markers after it count too.
+ * A comment marker ends the line's string state: the text after it is comment, so a backtick or triple quote in that
+ * comment opens nothing for the lines below.
  */
 function markerStarts(line: string, state: MultilineQuote | null): { starts: number[]; state: MultilineQuote | null } {
   const starts: number[] = [];
   let i = 0;
+  const carry = (open: MultilineQuote): MultilineQuote | null => (starts.length === 0 ? open : null);
   // Scans a quoted string from the current index; true when it closes on this line.
   const consumeQuoted = (quote: string, triple: boolean): boolean => {
     const delimiter = triple ? quote.repeat(3) : quote;
@@ -74,13 +77,13 @@ function markerStarts(line: string, state: MultilineQuote | null): { starts: num
     const ch = line[i];
     if (ch === '`') {
       i += 1;
-      if (!consumeQuoted(ch, false)) return { starts, state: { quote: ch, triple: false } };
+      if (!consumeQuoted(ch, false)) return { starts, state: carry({ quote: ch, triple: false }) };
       continue;
     }
     if (ch === '"' || ch === "'") {
       if (line.startsWith(ch.repeat(3), i)) {
         i += 3;
-        if (!consumeQuoted(ch, true)) return { starts, state: { quote: ch, triple: true } };
+        if (!consumeQuoted(ch, true)) return { starts, state: carry({ quote: ch, triple: true }) };
         continue;
       }
       const openedAt = i;
