@@ -50,6 +50,7 @@ export function skillCuratorPaths(): {
   usageFile: string;
   ledgerFile: string;
   stateFile: string;
+  sessionsFile: string;
   archiveDir: string;
   backupsDir: string;
 } {
@@ -59,6 +60,7 @@ export function skillCuratorPaths(): {
     usageFile: join(root, 'usage.json'),
     ledgerFile: join(root, 'ledger.jsonl'),
     stateFile: join(root, 'state.json'),
+    sessionsFile: join(root, 'sessions.json'),
     archiveDir: join(root, 'archive'),
     backupsDir: join(root, 'backups'),
   };
@@ -405,13 +407,13 @@ export interface CuratorSchedule {
    * run ends at a gap (see isObservationGap), and the next session start with the switch on begins a new one.
    */
   trackingStartedAt: number | null;
-  /**
-   * Sessions that started with the switch on and have not received SessionEnd yet, keyed by session id and mapped to
-   * their start epoch ms. A background pass runs only while no session other than its own is active.
-   */
-  activeSessions: Record<string, number>;
-  /** Session ends that arrived before their SessionStart child registered the session; consumed on start. */
-  endedSessions: Record<string, number>;
+}
+
+export interface CuratorSessions {
+  /** Open sessions keyed by session id, mapped to their start epoch ms. A session leaves on SessionEnd. */
+  active: Record<string, number>;
+  /** Session ends that arrived before their SessionStart child registered them; consumed on start. */
+  ended: Record<string, number>;
 }
 
 function readSessionTimes(value: unknown): Record<string, number> {
@@ -441,11 +443,9 @@ export function readSchedule(): CuratorSchedule {
       lastRunAt: typeof parsed.lastRunAt === 'number' ? parsed.lastRunAt : null,
       sessionStartAt: typeof parsed.sessionStartAt === 'number' ? parsed.sessionStartAt : null,
       trackingStartedAt: typeof parsed.trackingStartedAt === 'number' ? parsed.trackingStartedAt : null,
-      activeSessions: readSessionTimes(parsed.activeSessions),
-      endedSessions: readSessionTimes(parsed.endedSessions),
     };
   } catch {
-    return { lastRunAt: null, sessionStartAt: null, trackingStartedAt: null, activeSessions: {}, endedSessions: {} };
+    return { lastRunAt: null, sessionStartAt: null, trackingStartedAt: null };
   }
 }
 
@@ -456,16 +456,22 @@ function pruneEndedSessions(sessions: Record<string, number>, now: number): Reco
   return Object.fromEntries(Object.entries(sessions).filter(([, endedAt]) => now - endedAt <= OBSERVATION_GAP_MS));
 }
 
-/** Registers a session start. A SessionEnd seen before it arrived keeps the session out of activeSessions. */
-export function withSessionStart(schedule: CuratorSchedule, sessionId: string | undefined, now: number): CuratorSchedule {
-  if (!sessionId) return schedule;
-  if (hasSession(schedule.endedSessions, sessionId)) {
+export function readCuratorSessions(): CuratorSessions {
+  try {
+    const parsed = JSON.parse(readFileSync(skillCuratorPaths().sessionsFile, 'utf8')) as Partial<CuratorSessions>;
     return {
-      ...schedule,
-      endedSessions: pruneEndedSessions(withoutSession(schedule.endedSessions, sessionId), now),
+      active: readSessionTimes(parsed.active),
+      ended: readSessionTimes(parsed.ended),
     };
+  } catch {
+    return { active: {}, ended: {} };
   }
-  return { ...schedule, activeSessions: withSession(schedule.activeSessions, sessionId, now) };
+}
+
+function writeCuratorSessions(sessions: CuratorSessions): void {
+  const { sessionsFile } = skillCuratorPaths();
+  mkdirSync(dirname(sessionsFile), { recursive: true });
+  atomicWriteJsonSync(sessionsFile, sessions);
 }
 
 /**
@@ -494,37 +500,50 @@ export function writeSchedule(schedule: CuratorSchedule): void {
 }
 
 /**
- * Records a SessionEnd for the skill curator schedule. Removes the session from the active set; an end that arrives
- * before the detached session-start child registered the session is remembered until that child runs. A clear ends
- * the conversation and continues the same live session, so it leaves the session active.
+ * Registers a live session with its own lock, so a busy curation pass can never drop a session registration. A
+ * SessionEnd seen before this registration keeps the session out of the active set.
  */
-export function recordSkillCuratorSessionEnd(
-  sessionId: string | null | undefined,
-  now: number,
-  reason?: string,
-): void {
-  if (typeof sessionId !== 'string' || sessionId.length === 0 || reason === 'clear') return;
+export function registerSkillCuratorSession(sessionId: string | null | undefined, now: number): void {
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return;
+  if (!isSkillCuratorEnabled()) return;
   try {
-    const { stateFile } = skillCuratorPaths();
-    if (!isSkillCuratorEnabled() && !existsSync(stateFile)) return;
+    const { sessionsFile } = skillCuratorPaths();
     withFileLockSync(
-      lockPathFor(stateFile),
+      lockPathFor(sessionsFile),
       () => {
-        const schedule = readSchedule();
-        const wasActive = hasSession(schedule.activeSessions, sessionId);
-        const activeSessions = wasActive
-          ? withoutSession(schedule.activeSessions, sessionId)
-          : schedule.activeSessions;
-        const endedSessions = wasActive
-          ? schedule.endedSessions
-          : withSession(schedule.endedSessions, sessionId, now);
-        writeSchedule({
-          ...schedule,
-          activeSessions,
-          endedSessions: pruneEndedSessions(endedSessions, now),
-        });
+        const sessions = readCuratorSessions();
+        if (hasSession(sessions.ended, sessionId)) {
+          writeCuratorSessions({
+            active: sessions.active,
+            ended: pruneEndedSessions(withoutSession(sessions.ended, sessionId), now),
+          });
+          return;
+        }
+        writeCuratorSessions({ active: withSession(sessions.active, sessionId, now), ended: sessions.ended });
       },
-      { timeoutMs: 2000 },
+      { timeoutMs: 5000 },
+    );
+  } catch {
+    // Session registration is best-effort; a session hook must never fail.
+  }
+}
+
+/** Retires a session on SessionEnd, or records the end if its registration has not arrived yet. */
+export function recordSkillCuratorSessionEnd(sessionId: string | null | undefined, now: number): void {
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return;
+  try {
+    const { sessionsFile } = skillCuratorPaths();
+    if (!isSkillCuratorEnabled() && !existsSync(sessionsFile)) return;
+    withFileLockSync(
+      lockPathFor(sessionsFile),
+      () => {
+        const sessions = readCuratorSessions();
+        const wasActive = hasSession(sessions.active, sessionId);
+        const active = wasActive ? withoutSession(sessions.active, sessionId) : sessions.active;
+        const ended = wasActive ? sessions.ended : withSession(sessions.ended, sessionId, now);
+        writeCuratorSessions({ active, ended: pruneEndedSessions(ended, now) });
+      },
+      { timeoutMs: 5000 },
     );
   } catch {
     // SessionEnd is best-effort and must never fail the session.

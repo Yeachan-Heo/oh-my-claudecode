@@ -1004,7 +1004,7 @@ function buildDurableSessionEndPayload(directory: string, input: SessionEndInput
 
 export async function processSessionEnd(input: SessionEndInput): Promise<HookOutput> {
   return withProjectIdentifierScope(async () => {
-    recordSkillCuratorSessionEnd(input.session_id, Date.now(), input.reason);
+    recordSkillCuratorSessionEnd(input.session_id, Date.now());
     const directory = resolveToWorktreeRoot(input.cwd);
 
     // Stale-unfinished-PRD warning (#3669): surface the divergence at session end

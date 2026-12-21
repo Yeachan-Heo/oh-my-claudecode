@@ -23,7 +23,7 @@ import { publishSessionEndBootstrap } from '../foreground-bootstrap.js';
 import { prepareCoreManifest, readSessionEndJob } from '../cleanup-manifest.js';
 import { factoryStateDir } from '../chain-enqueuer.js';
 import { spawnSessionEndWorker } from '../worker.js';
-import { readSchedule, writeSchedule } from '../../learner/curator.js';
+import { readCuratorSessions, registerSkillCuratorSession } from '../../learner/curator.js';
 
 const tempRoots: string[] = [];
 
@@ -148,17 +148,11 @@ describe('publishSessionEndBootstrap chain wiring (plugin session-end path)', ()
     process.env.OMC_HOME = home;
     process.env.OMC_SKILL_CURATOR = '1';
     try {
-      writeSchedule({
-        lastRunAt: null,
-        sessionStartAt: null,
-        trackingStartedAt: null,
-        activeSessions: { 'sess-end': Date.now() },
-        endedSessions: {},
-      });
+      registerSkillCuratorSession('sess-end', Date.now());
 
       await publishSessionEndBootstrap(bootstrapInput(dir, 'sess-end'));
 
-      expect(readSchedule().activeSessions).toEqual({});
+      expect(readCuratorSessions().active).toEqual({});
     } finally {
       if (saved.OMC_HOME === undefined) delete process.env.OMC_HOME;
       else process.env.OMC_HOME = saved.OMC_HOME;

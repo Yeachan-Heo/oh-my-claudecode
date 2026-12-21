@@ -21,7 +21,7 @@ import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
-import { shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
+import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -1480,13 +1480,20 @@ async function refreshUpdateCacheAndExit() {
 // Skill curator (OMC_SKILL_CURATOR=1): a detached child checks the run schedule and, when a pass is due, runs it. The
 // session start neither waits for the child nor adds any context. Only startup and resume spawn it.
 function runSkillCuratorInBackground(source, sessionId) {
-  if (!shouldSpawnSkillCuratorChild(process.env, source)) return;
+  const runPass = shouldSpawnSkillCuratorChild(process.env, source);
+  const registerOnly = !runPass && shouldRegisterSkillCuratorSession(process.env, source);
+  if (!runPass && !registerOnly) return;
   try {
     const child = spawn(process.execPath, [__filename, SKILL_CURATOR_FLAG], {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
-      env: { ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1', OMC_SKILL_CURATOR_SESSION_ID: sessionId || '' },
+      env: {
+        ...process.env,
+        OMC_HOOK_BACKGROUND_CHILD: '1',
+        OMC_SKILL_CURATOR_SESSION_ID: sessionId || '',
+        OMC_SKILL_CURATOR_REGISTER_ONLY: registerOnly ? '1' : '0',
+      },
     });
     child.on('error', () => {});
     child.unref();
@@ -1504,8 +1511,11 @@ async function runSkillCuratorAndExit() {
     const learner = await import(
       pathToFileURL(join(__dirname, '..', 'dist', 'hooks', 'learner', 'index.js')).href
     );
-    if (typeof learner.runSkillCuratorAtSessionStart === 'function') {
-      learner.runSkillCuratorAtSessionStart(Date.now(), process.env.OMC_SKILL_CURATOR_SESSION_ID || undefined);
+    const sessionId = process.env.OMC_SKILL_CURATOR_SESSION_ID || undefined;
+    if (process.env.OMC_SKILL_CURATOR_REGISTER_ONLY === '1') {
+      if (typeof learner.registerSkillCuratorSession === 'function') learner.registerSkillCuratorSession(sessionId, Date.now());
+    } else if (typeof learner.runSkillCuratorAtSessionStart === 'function') {
+      learner.runSkillCuratorAtSessionStart(Date.now(), sessionId);
     }
   } catch {
     // dist/ is missing or the pass failed: a detached child has nowhere to report it.

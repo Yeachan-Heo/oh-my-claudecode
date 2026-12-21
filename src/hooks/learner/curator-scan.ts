@@ -6,18 +6,20 @@
 import { readFileSync, statSync } from 'fs';
 
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../lib/file-lock.js';
-import { findSkillFiles, parseSkillFile } from './bridge.js';
+import { parseSkillFile } from './bridge.js';
+import { findSkillFiles } from './finder.js';
 import {
   applyCuration,
   isObservationGap,
   isSkillCuratorEnabled,
   markCurationRun,
   planCuration,
+  readCuratorSessions,
   readSchedule,
   readSkillUsage,
+  registerSkillCuratorSession,
   shouldRun,
   skillCuratorPaths,
-  withSessionStart,
   writeSchedule,
   type CuratorSkill,
   type CurationResult,
@@ -34,22 +36,23 @@ const SOURCES: ReadonlySet<string> = new Set<SkillSource>(['extracted', 'promote
  */
 export function runSkillCuratorAtSessionStart(now: number, sessionId?: string): CurationResult | null {
   if (!isSkillCuratorEnabled()) return null;
+  // Registration has its own lock: a busy pass lock skips duplicate work, never the live-session record.
+  registerSkillCuratorSession(sessionId, now);
   // Two detached children can start in the same second. The one that finds the lock busy leaves the schedule alone.
   const handle = acquireFileLockSync(lockPathFor(skillCuratorPaths().stateFile));
   if (!handle) return null;
   try {
     const schedule = readSchedule();
     const trackingStartedAt = schedule.trackingStartedAt;
-    const current = withSessionStart(schedule, sessionId, now);
     if (trackingStartedAt === null || isObservationGap(schedule, now)) {
-      writeSchedule({ ...current, sessionStartAt: now, trackingStartedAt: now });
+      writeSchedule({ ...schedule, sessionStartAt: now, trackingStartedAt: now });
       return null;
     }
-    writeSchedule({ ...current, sessionStartAt: now });
+    writeSchedule({ ...schedule, sessionStartAt: now });
     if (!shouldRun({
       lastRunAt: schedule.lastRunAt,
       previousSessionStartAt: schedule.sessionStartAt,
-      activeSessions: current.activeSessions,
+      activeSessions: readCuratorSessions().active,
     }, now, sessionId)) return null;
     const plan = planCuration(now, scanCuratorSkills(process.cwd(), 'user'), readSkillUsage(), trackingStartedAt);
     const result = applyCuration(plan, now);

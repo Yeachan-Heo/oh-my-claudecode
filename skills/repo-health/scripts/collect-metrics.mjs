@@ -12,8 +12,8 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
-import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
 

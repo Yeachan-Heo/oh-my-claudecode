@@ -16,7 +16,7 @@ export interface SessionEndBootstrapResult { continue: true; }
  */
 export async function publishSessionEndBootstrap(input: SessionEndBootstrapInput): Promise<SessionEndBootstrapResult> {
   validateSessionId(input.session_id);
-  recordSkillCuratorSessionEnd(input.session_id, Date.now(), input.reason);
+  recordSkillCuratorSessionEnd(input.session_id, Date.now());
   const directory = resolveToWorktreeRoot(input.cwd);
   // Plugin installs route SessionEnd here (hooks/hooks.json → scripts/session-end.mjs),
   // so the chain enqueue must happen on this path — the standalone settings.json

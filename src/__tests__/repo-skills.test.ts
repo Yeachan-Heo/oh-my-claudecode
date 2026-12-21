@@ -1,5 +1,5 @@
 import { spawnSync } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -222,5 +222,24 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     const result = runCollector(okDir, ['--out', out, '--date', '2026-02-30']);
     expect(result.status).toBe(2);
     expect(existsSync(out)).toBe(false);
+  });
+
+  it('runs from a standalone copy of the skill outside the repository tree', () => {
+    const configDir = join(root, 'standalone-config');
+    const installed = join(configDir, 'skills', 'repo-health');
+    cpSync(join(SKILLS_DIR, 'repo-health'), installed, { recursive: true });
+    const out = join(root, 'standalone.csv');
+    const result = spawnSync(process.execPath, [join(installed, 'scripts', 'collect-metrics.mjs'), '--out', out, '--date', '2026-12-16'], {
+      cwd: root,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        CLAUDE_CONFIG_DIR: configDir,
+        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 });
