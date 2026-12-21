@@ -82,7 +82,7 @@ function utcStamp(now: Date): string {
 }
 
 function git(args: readonly string[]): string {
-  return execFileSync('git', [...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  return execFileSync('git', [...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
 }
 
 interface PrFacts { number: number; state: string; headRefOid: string; baseRefOid: string }

@@ -37,4 +37,4 @@ jobs:
             exit 0
           fi
           ids="${BASH_REMATCH[1]}"
-          gh pr comment "$PR" --body "$(printf 'Closed without merging: these rules stay declined until the memory changes.\n<!-- omc-instructions:declined %s -->' "$ids")"
+          gh pr comment "$PR" --body "$(printf 'Closed without merging: these rules stay declined until a person adds their lines to the instruction branch again.\n<!-- omc-instructions:declined %s -->' "$ids")"

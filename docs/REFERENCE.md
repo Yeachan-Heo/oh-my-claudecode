@@ -793,20 +793,6 @@ omc lookout scan --strict   # exit 1 when review is recommended (for scripts)
 - `--json` emits the full report; exit codes: `0` for every successful non-strict scan and for strict scans without a review-recommended verdict, `1` for `--strict` with a review-recommended verdict, `2` for a usage/scan error
 - High-risk verdicts pair with approval gates and checkpoints: `omc graph run --approval-mode remote --checkpoint`, `omc checkpoint create`
 
-### `omc docs export`
-
-Converts a Markdown file with a local `pandoc`. The `doc-delivery` skill runs it after the user confirms the text.
-
-```bash
-omc docs export notes.md --to pptx
-omc docs export notes.md --to docx --out out/notes.docx --reference-doc brand.docx
-omc docs export notes.md --to pdf --out out/notes.pdf --force
-```
-
-- Formats: `pptx`, `docx`, `pdf`, `md`. The output extension must match `--to`; the default output sits next to the input
-- PDF needs `typst` (preferred) or `xelatex` on `PATH`; a missing tool exits `2` and names what to install
-- An existing output is not replaced without `--force` (exit `1`); a path that resolves outside the working directory and the `--out` directory is refused
-
 ### `omc mcp search`
 
 Search the Smithery MCP registry by server name. Read-only: it fetches results and never writes configuration.
@@ -862,6 +848,20 @@ OMC_MCP_CALL=1 omc mcp call scratch echo text=hi --stdio 'node ./server.mjs'
 - `call` takes `key=value` pairs; a value that parses as JSON keeps its type (`3`, `true`, `{...}`), any other value is text. `--args` takes a JSON object; a key given in both is an error
 - `servers` prints names, sources and transports only, never env or header values
 - Exit codes: `0` success, `1` the server failed, the tool is unknown, the tool reported an error, or the server answered `401` (the message names `claude mcp login <name>`; OMC keeps no OAuth tokens), `2` usage error or the switch is off
+
+### `omc docs export`
+
+Converts a Markdown file with a local `pandoc`. The `doc-delivery` skill runs it after the user confirms the text.
+
+```bash
+omc docs export notes.md --to pptx
+omc docs export notes.md --to docx --out out/notes.docx --reference-doc brand.docx
+omc docs export notes.md --to pdf --out out/notes.pdf --force
+```
+
+- Formats: `pptx`, `docx`, `pdf`, `md`. The output extension must match `--to`; the default output sits next to the input
+- PDF needs `typst` (preferred) or `xelatex` on `PATH`; a missing tool exits `2` and names what to install
+- An existing output is not replaced without `--force` (exit `1`); a path that resolves outside the working directory and the `--out` directory is refused
 
 ### Graph approval gates (remote approvals)
 
@@ -1218,6 +1218,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `intent`                  | Internal requirements intake for non-engineer contributors                      | `/oh-my-claudecode:intent`                  |
 | `interrogate`             | Adversarial three-reviewer panel over a diff or design; run-proven findings, severity-merged verdict | `/oh-my-claudecode:interrogate`             |
 | `in-your-own-words`       | Play back the goal, problem, and success check before work starts              | `/oh-my-claudecode:in-your-own-words`       |
+| `instructions-promote`    | Propose project-memory rules for AGENTS.md or CLAUDE.md as a reviewed PR (needs `OMC_INSTRUCTIONS=1`) | `/oh-my-claudecode:instructions-promote`    |
 | `ketchup`                 | Catch up on everything since your last message, with status lines              | `/oh-my-claudecode:ketchup`                 |
 | `ketchup-video`           | Catch up like `ketchup`, as a short subtitled video of slides                  | `/oh-my-claudecode:ketchup-video`           |
 | `km`                      | Knowledge Work context mode (dev, knowledge, auto) via `omc km`; the hook note also needs `OMC_KNOWLEDGE_MODE=1` ([FEATURES](FEATURES.md#knowledge-work-context)) | `/oh-my-claudecode:km`                      |
@@ -1442,6 +1443,7 @@ Set `OMC_TEAM_CUSTOM_PROVIDERS=1` to enable `team.customProviders` (default off;
 - `outputFormat`: `text` (default) or `jsonl-last-message` (the last assistant message of JSON lines).
 - Names match `^[a-z][a-z0-9-]{0,30}$` and may not collide with a built-in provider.
 - A worker launch records the hash of its entry. Changing the entry makes a resume fail with `provider_config_changed`.
+- Only the user config may define `team.customProviders`. With the switch on, a project `.claude/omc.jsonc` that sets it makes `loadConfig` throw, as it does for `team.accounts`, because the project file comes from the repository and an entry names an executable that workers run. With the switch off the project section is ignored like the user one, with the same warning.
 
 ## Hooks System
 

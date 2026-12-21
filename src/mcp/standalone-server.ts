@@ -25,6 +25,7 @@ import { optInInstructions } from '../tools/opt-in-tools.js';
 import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
 import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
+import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
 
 hardenWindowsExeSearch();
 

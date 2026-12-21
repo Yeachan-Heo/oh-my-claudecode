@@ -94,13 +94,6 @@ export function redactTokens(input: string, options: { keyShapes?: boolean; toke
 }
 
 /**
- * Redact a reply of the assistant (prose) for a notification: a Bearer or Bot value is masked only when it has the shape of a token.
- */
-export function redactReplyTokens(input: string, options: { keyShapes?: boolean } = {}): string {
-  return redactTokens(input, { ...options, tokenShapedAuthorization: true });
-}
-
-/**
  * The first `max` characters of `text` for a log line or an error message.
  *
  * With OMC_REDACT_KEY_SHAPES=1 the whole text is redacted before it is cut, so a key that starts shortly

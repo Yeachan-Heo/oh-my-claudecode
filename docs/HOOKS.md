@@ -810,13 +810,13 @@ Limits, by design. The guard protects against mistakes, not against the model: a
 
 #### PR Authority Gate (`pre-tool-enforcer.mjs`, `scripts/lib/pr-authority-gate.mjs`)
 
-Opt-in gate before `gh pr create`. With `OMC_PR_AUTHORITY_GATE=1` the hook reads the diff of `.claude/settings*.json` between the base and `HEAD`. A `gh pr create` is denied when an added line in those files has an `allow` or a `hooks` key, so a branch cannot widen the permissions it is reviewed under unnoticed. The base is the `--base` (or `-B`) value, else `origin/HEAD`; when the diff cannot be read, the call is denied and the reason asks for `--base`. `OMC_PR_AUTHORITY_ACK=1` in front of one command lets that command through.
+Opt-in gate before `gh pr create`. With `OMC_PR_AUTHORITY_GATE=1` the hook reads the `.claude/settings*.json` files that differ between the base and `HEAD`, as JSON. A `gh pr create` is denied when `HEAD` adds an entry to `permissions.allow`, a hook under `hooks` (a new event, group or command), or a value under `permissions.defaultMode`, `permissions.additionalDirectories`, `statusLine`, `apiKeyHelper`, `env`, `mcpServers`, `enableAllProjectMcpServers` or `enabledPlugins` that the base does not have, or when it removes a `permissions.deny` or `permissions.ask` rule, so a branch cannot widen the permissions it is reviewed under unnoticed. The base is the `--base` (or `-B`) value, else `origin/HEAD`; when the diff cannot be read, the call is denied and the reason asks for `--base`. `OMC_PR_AUTHORITY_ACK=1` in front of one command lets that command through.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_PR_AUTHORITY_GATE` | (unset) | Only `1` enables the gate. Any other value leaves it off. |
 
-Limits: the command is read with the simple-command splitter, so a `gh pr create` inside a subshell or a command substitution is not seen. The check is a line test on the keys, not a comparison of the parsed settings.
+Limits: the command is read with the simple-command splitter, so a `gh pr create` inside a subshell, a command substitution, `bash -c`, an alias or a function is not seen. Before `gh` the gate skips `env` (with its `NAME=value` arguments), `command`, `sudo`, a path such as `/usr/bin/gh`, and gh's `-R` or `--repo` option. An option that takes a value before `gh` (for example `sudo -u user`) is not skipped, so such a call is not seen either. A settings file that is not valid JSON at the base or at `HEAD` (a byte order mark is skipped) makes the call denied, and the reason names the file. Removing an allow entry or a hook is not a widening.
 
 #### Generated File Guard (`pre-tool-enforcer.mjs`)
 

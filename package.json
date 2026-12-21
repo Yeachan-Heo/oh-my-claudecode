@@ -1,6 +1,6 @@
 {
   "name": "oh-my-claude-sisyphus",
-  "version": "5.29.0",
+  "version": "5.29.1",
   "description": "Multi-agent orchestration system for Claude Code - Inspired by oh-my-opencode",
   "type": "module",
   "main": "dist/index.js",
@@ -50,6 +50,7 @@
     ".mcp.json",
     "README.md",
     "LICENSE",
+    "NOTICE",
     "native"
   ],
   "scripts": {

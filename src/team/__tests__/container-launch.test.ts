@@ -109,7 +109,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
   });
 
   describe('run argv', () => {
-    it('builds a read-only root, a read-write worktree and the provider name first', () => {
+    it('builds a read-write worktree, a tmpfs /tmp and the provider name first', () => {
       const argv = buildContainerRunArgv({
         name: containerNameFor('t1', 'worker-1'),
         image: 'img:1',
@@ -124,10 +124,22 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       expect(argv.slice(0, 2)).toEqual(['run', '--rm']);
       expect(argv).toEqual(expect.arrayContaining([
         '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--init',
-        '--name', 'omc-team-t1-worker-1', '--user', '1000:1000',
+        '--name', 'omc-team-t1-worker-1', '--user', '1000:1000', '--tmpfs', '/tmp',
         '-v', '/w/t1:/w/t1:rw', '-w', '/w/t1', '-e', 'ANTHROPIC_API_KEY',
       ]));
       expect(argv.slice(-4)).toEqual(['img:1', 'claude', '--model', 'x']);
+    });
+
+    it('refuses a workspace or git directory with a colon or comma, which would break the mount spec', () => {
+      const options = {
+        name: 'n', image: 'img:1', workspace: '/w/t1', envNames: [], mounts: [],
+        maskGit: false, uid: 1, gid: 1, providerArgv: ['claude'],
+      };
+      expect(() => buildContainerRunArgv({ ...options, workspace: '/w/a:b' })).toThrow('team_container_unavailable');
+      expect(() => buildContainerRunArgv({ ...options, workspace: '/w/a,b' })).toThrow('team_container_unavailable');
+      expect(() => buildContainerRunArgv({ ...options, gitCommonDir: '/w/t1/.git:x' })).toThrow('team_container_unavailable');
+      expect(() => buildContainerRunArgv({ ...options, gitCommonDir: '/w/t1/.git,x', maskGit: true }))
+        .toThrow('team_container_unavailable');
     });
 
     it('masks git with an empty read-only tmpfs and adds read-only mounts and a network', () => {
@@ -169,6 +181,34 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
       expect(JSON.stringify(descriptor)).not.toContain('sekret123');
       expect(descriptor.args).not.toContain('sekret123');
+    });
+
+    it('forwards the worker identity by name, never with a value in argv', () => {
+      const env = { ...process.env, ...CONTAINER_ENV, OMC_TEAM_WORKER: 't1/worker-1' };
+      const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
+      const flag = descriptor.args.indexOf('OMC_TEAM_WORKER');
+      expect(flag).toBeGreaterThan(0);
+      expect(descriptor.args[flag - 1]).toBe('-e');
+      expect(flag).toBeLessThan(descriptor.args.indexOf('img:1'));
+      expect(descriptor.args.join('\n')).not.toContain('t1/worker-1');
+    });
+
+    it('forwards each identity name once, deduplicated against OMC_TEAM_CONTAINER_ENV, and no team path', () => {
+      const env = {
+        ...process.env,
+        ...CONTAINER_ENV,
+        OMC_TEAM_CONTAINER_ENV: 'OMC_TEAM_WORKER,ANTHROPIC_API_KEY',
+        OMC_TEAM_WORKER: 't1/worker-1',
+        OMC_TEAM_NAME: 't1',
+        OMC_TEAM_ROLE: 'executor',
+        OMC_TEAM_STATE_ROOT: '/w/t1/.omc/state/team/t1',
+      };
+      const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
+      const runArgs = descriptor.args.slice(0, descriptor.args.indexOf('img:1'));
+      for (const name of ['OMC_TEAM_WORKER', 'OMC_TEAM_NAME', 'OMC_TEAM_ROLE', 'ANTHROPIC_API_KEY']) {
+        expect(runArgs.filter((arg, index) => arg === name && runArgs[index - 1] === '-e'), name).toHaveLength(1);
+      }
+      expect(runArgs).not.toContain('OMC_TEAM_STATE_ROOT');
     });
 
     it('writes the git directory read-write at the same path so workers can commit', () => {

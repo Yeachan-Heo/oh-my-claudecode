@@ -615,6 +615,7 @@ export async function sendTelegramDocument(
       telegramRequestOptions(
         head.length + size + tail.length,
         config.botToken,
+        SEND_TIMEOUT_MS,
         "sendDocument",
         `multipart/form-data; boundary=${boundary}`,
       ),

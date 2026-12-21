@@ -55,7 +55,7 @@ const buildSdkTools = (context?: OmcToolContext) =>
         : t;
     return tool(
       def.name,
-      def.description,
+      def.describe?.() ?? def.description,
       def.schema as Parameters<typeof tool>[2],
       async (args: unknown) => await def.handler(args, context)
     );

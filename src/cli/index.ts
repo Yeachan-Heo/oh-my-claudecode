@@ -108,9 +108,9 @@ import { cronCommand } from './commands/cron.js';
 import { fleetCommand } from './commands/fleet.js';
 import { factoryCommand } from './commands/factory.js';
 import { sshCommand } from './commands/ssh.js';
-import { registerTermCommand } from './commands/term.js';
 import { egressTunnelCommand } from './commands/egress-tunnel.js';
 import { mcpCommand } from './commands/mcp-registry.js';
+import { registerTermCommand } from './commands/term.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -1291,20 +1291,6 @@ sessionCmd
   });
 
 /**
- * Skill curator command - status, curation, locks, archive and restore of learned skills
- */
-program
-  .command('skill-curator')
-  .description('Inspect and curate learned skills (see omc skill-curator help)')
-  .helpOption(false)
-  .allowUnknownOption(true)
-  .allowExcessArguments(true)
-  .argument('[args...]', 'skill-curator subcommand arguments')
-  .action((args: string[]) => {
-    process.exitCode = skillCuratorCommand(args ?? []);
-  });
-
-/**
  * Memory command - inspect and remove project memory directives
  */
 const memoryCmd = program
@@ -1329,6 +1315,20 @@ memoryDirectivesCmd
   .action(async (id: string) => {
     const exitCode = await memoryDirectivesRemoveCommand(id, { workingDirectory: process.cwd() });
     if (exitCode !== 0) process.exit(exitCode);
+  });
+
+/**
+ * Skill curator command - status, curation, locks, archive and restore of learned skills
+ */
+program
+  .command('skill-curator')
+  .description('Inspect and curate learned skills (see omc skill-curator help)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'skill-curator subcommand arguments')
+  .action((args: string[]) => {
+    process.exitCode = skillCuratorCommand(args ?? []);
   });
 
 /**
@@ -1593,6 +1593,25 @@ planCmd
     planAttestCommand(file, options);
   });
 
+// Authority-surface precheck of a pull request, read through gh (exit 3: a maintainer decides before review).
+program
+  .command('pr-precheck <pr>')
+  .description('Assess a pull request for changes to the authority surface before it is reviewed (reads through gh)')
+  .option('--repo <owner/repo>', 'Repository of the pull request (default: the one in its URL)')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Exit codes: 0 allow_triage, 3 manual_required, 2 the precheck could not run.
+
+Examples:
+  $ omc pr-precheck 7 --repo owner/repo        Assess PR #7 of owner/repo
+  $ omc pr-precheck 7 --json                   Output the assessment as JSON`)
+  .action(async (pr: string, options: { repo?: string; json?: boolean }) => {
+    process.exit(await prPrecheckCommand({ pr, repo: options.repo, json: options.json }));
+  });
+
+// Deep PR verification in a container (switch: OMC_ENABLE_VERIFY_PR=1).
+verifyPrCommand(program);
+
 // Knowledge Work context mode: dev, knowledge or auto (the keyword hook's note needs OMC_KNOWLEDGE_MODE=1).
 const kmCmd = program
   .command('km')
@@ -1666,24 +1685,6 @@ whatsNewCmd
 
 // Named Claude Code sessions driven from the shell (omc term run, init, info).
 registerTermCommand(program);
-// Authority-surface precheck of a pull request, read through gh (exit 3: a maintainer decides before review).
-program
-  .command('pr-precheck <pr>')
-  .description('Assess a pull request for changes to the authority surface before it is reviewed (reads through gh)')
-  .option('--repo <owner/repo>', 'Repository of the pull request (default: the one in its URL)')
-  .option('--json', 'Output as JSON')
-  .addHelpText('after', `
-Exit codes: 0 allow_triage, 3 manual_required, 2 the precheck could not run.
-
-Examples:
-  $ omc pr-precheck 7 --repo owner/repo        Assess PR #7 of owner/repo
-  $ omc pr-precheck 7 --json                   Output the assessment as JSON`)
-  .action(async (pr: string, options: { repo?: string; json?: boolean }) => {
-    process.exit(await prPrecheckCommand({ pr, repo: options.repo, json: options.json }));
-  });
-
-// Deep PR verification in a container (switch: OMC_ENABLE_VERIFY_PR=1).
-verifyPrCommand(program);
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
 ralphCommand(program);
@@ -2055,11 +2056,11 @@ if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
 program.addCommand(fleetCommand());
 program.addCommand(factoryCommand());
 program.addCommand(sshCommand());
-program.addCommand(acpCommand());
-if (plansCommandEnabled()) program.addCommand(plansCommand());
 program.addCommand(egressTunnelCommand());
 program.addCommand(mcpCommand());
 program.addCommand(instructionsCommand());
+program.addCommand(acpCommand());
+if (plansCommandEnabled()) program.addCommand(plansCommand());
 
 /**
  * Returns the fully-configured commander program.

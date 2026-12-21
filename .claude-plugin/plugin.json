@@ -1,6 +1,6 @@
 {
   "name": "oh-my-claudecode",
-  "version": "5.29.0",
+  "version": "5.29.1",
   "description": "Multi-agent orchestration system for Claude Code",
   "author": {
     "name": "oh-my-claudecode contributors"
@@ -125,8 +125,8 @@
     "./skills/typescript-best-practices/",
     "./skills/ultragoal/",
     "./skills/verify/",
-    "./skills/video-pipeline/",
     "./skills/verify-pr/",
+    "./skills/video-pipeline/",
     "./skills/visual-verdict/",
     "./skills/what-did-i-get-done/",
     "./skills/whats-new/",

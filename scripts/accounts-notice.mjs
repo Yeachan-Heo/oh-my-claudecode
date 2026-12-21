@@ -176,7 +176,7 @@ function main() {
         // the terminal sequence goes out without the command
       }
     }
-    // The notice is printed first: the row waits for the pool lock, which may take longer than the hook timeout.
+    // The terminal sequence is printed before the row: the row waits for the pool lock, which may take longer than the hook timeout.
     process.stdout.write(`${JSON.stringify({ terminalSequence: terminalSequence(notice?.command ?? null) })}\n`);
     try {
       accounts.withAccountsLock(accountsDir, () => {

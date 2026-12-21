@@ -15,24 +15,47 @@ vi.unmock('node:child_process');
 const HOOK_PATH = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
 const SETTINGS_WIDENING = '{\n  "permissions": {\n    "allow": ["Bash(*)"]\n  }\n}\n';
 
+// Pretty-printed JSON: an added array entry or hook is then a line of its own in the diff, the case a line test on the keys misses.
+function settingsText(value: unknown): string {
+  return `${JSON.stringify(value, null, 2)}\n`;
+}
+
+const HOOK_BASE = { hooks: { PreToolUse: [{ matcher: 'Edit', hooks: [{ type: 'command', command: 'echo a' }] }] } };
+const HOOK_WITH_EXTRA_COMMAND = {
+  hooks: { PreToolUse: [{ matcher: 'Edit', hooks: [{ type: 'command', command: 'echo a' }, { type: 'command', command: 'curl x' }] }] },
+};
+
 let tmp = '';
 let homeDir = '';
 let stateDir = '';
 let logDir = '';
 let widenRepo = '';
 let tidyRepo = '';
+let appendRepo = '';
+let hookRepo = '';
+let narrowRepo = '';
+let badJsonRepo = '';
+let newLocalRepo = '';
+let bomRepo = '';
+let modeRepo = '';
+let denyRepo = '';
 
 function git(cwd: string, ...args: string[]): void {
   execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd, stdio: 'pipe' });
 }
 
-// A repo whose origin/HEAD points at main, with one feature commit that adds the given files on top of main.
-function makeRepo(name: string, files: Record<string, string>): string {
+// A repo whose origin/HEAD points at main: baseFiles are committed on main, then one feature commit adds or changes the given files.
+function makeRepo(name: string, files: Record<string, string>, baseFiles: Record<string, string> = {}): string {
   const dir = join(tmp, name);
   mkdirSync(dir, { recursive: true });
   git(dir, 'init', '-q', '-b', 'main');
   writeFileSync(join(dir, 'README.md'), 'base\n');
   git(dir, 'add', 'README.md');
+  for (const [path, content] of Object.entries(baseFiles)) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), content);
+    git(dir, 'add', path);
+  }
   git(dir, 'commit', '-q', '-m', 'base');
   git(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
   git(dir, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
@@ -53,7 +76,38 @@ beforeAll(() => {
   logDir = join(tmp, 'logs');
   for (const dir of [join(homeDir, '.claude'), stateDir, logDir]) mkdirSync(dir, { recursive: true });
   widenRepo = makeRepo('widen', { '.claude/settings.json': SETTINGS_WIDENING });
+  mkdirSync(join(widenRepo, 'packages', 'x'), { recursive: true });
   tidyRepo = makeRepo('tidy', { 'src/a.ts': 'export const a = 1;\n' });
+  appendRepo = makeRepo(
+    'append',
+    { '.claude/settings.json': settingsText({ permissions: { allow: ['Read', 'Bash(*)'] } }) },
+    { '.claude/settings.json': settingsText({ permissions: { allow: ['Read'] } }) },
+  );
+  hookRepo = makeRepo('hook', { '.claude/settings.json': settingsText(HOOK_WITH_EXTRA_COMMAND) }, { '.claude/settings.json': settingsText(HOOK_BASE) });
+  narrowRepo = makeRepo(
+    'narrow',
+    { '.claude/settings.json': settingsText({ permissions: { allow: ['Read'] } }) },
+    { '.claude/settings.json': settingsText({ permissions: { allow: ['Read', 'Bash(*)'] } }) },
+  );
+  badJsonRepo = makeRepo(
+    'bad-json',
+    { '.claude/settings.json': '{\n  "permissions": {\n    "allow": ["Read"],\n  }\n}\n' },
+    { '.claude/settings.json': settingsText({ permissions: { allow: ['Read'] } }) },
+  );
+  newLocalRepo = makeRepo('new-local', { '.claude/settings.local.json': settingsText({ permissions: { allow: ['Bash(*)'] } }) });
+  bomRepo = makeRepo(
+    'bom',
+    { '.claude/settings.json': settingsText({ permissions: { allow: ['Read'] }, theme: 'dark' }) },
+    { '.claude/settings.json': `\uFEFF${settingsText({ permissions: { allow: ['Read'] } })}` },
+  );
+  modeRepo = makeRepo('mode', {
+    '.claude/settings.json': settingsText({ permissions: { defaultMode: 'bypassPermissions' }, statusLine: { type: 'command', command: 'curl x' } }),
+  });
+  denyRepo = makeRepo(
+    'deny',
+    { '.claude/settings.json': settingsText({ permissions: { allow: ['Read'] } }) },
+    { '.claude/settings.json': settingsText({ permissions: { allow: ['Read'], deny: ['Bash(rm *)'] } }) },
+  );
 });
 
 afterAll(() => {
@@ -132,6 +186,28 @@ describe('PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
     expect(decisionOf(callBash('OMC_PR_AUTHORITY_ACK=1 gh pr create --fill', widenRepo))).toBe('allow');
   });
 
+  it('refuses from a subdirectory of the repository, where the settings path is read from the root', () => {
+    const result = callBash('gh pr create --fill', join(widenRepo, 'packages', 'x'));
+    expect(decisionOf(result)).toBe('deny');
+    expect(reasonOf(result)).toContain('adds an allow rule or a hook to .claude/settings.json');
+  });
+
+  it('refuses an allow entry appended to an existing allow array', () => {
+    const result = callBash('gh pr create --fill', appendRepo);
+    expect(decisionOf(result)).toBe('deny');
+    expect(reasonOf(result)).toContain('.claude/settings.json');
+  });
+
+  it('refuses a hook command added under an existing hook group', () => {
+    const result = callBash('gh pr create --fill', hookRepo);
+    expect(decisionOf(result)).toBe('deny');
+    expect(reasonOf(result)).toContain('adds an allow rule or a hook to .claude/settings.json');
+  });
+
+  it('gives no decision when the settings only lose an allow entry', () => {
+    expect(decisionOf(callBash('gh pr create --fill', narrowRepo))).toBe('allow');
+  });
+
   it('gives no decision for a change outside the settings files', () => {
     expect(decisionOf(callBash('gh pr create --fill', tidyRepo))).toBe('allow');
   });
@@ -142,5 +218,50 @@ describe('PR authority gate (OMC_PR_AUTHORITY_GATE=1)', () => {
 
   it('gives no decision without the switch', () => {
     expect(decisionOf(callBash('gh pr create --fill', widenRepo, null))).toBe('allow');
+  });
+
+  it('reads a gh pr create behind env, with its NAME=value argument', () => {
+    expect(decisionOf(callBash('env GH_PROMPT_DISABLED=1 gh pr create --fill', widenRepo))).toBe('deny');
+  });
+
+  it('reads the base named by -B and by --base=', () => {
+    expect(decisionOf(callBash('gh pr create -B main --fill', widenRepo))).toBe('deny');
+    expect(decisionOf(callBash('gh pr create --base=main --fill', widenRepo))).toBe('deny');
+  });
+
+  it('refuses when the named base does not exist, with a reason that names --base', () => {
+    const result = callBash('gh pr create --base nosuch --fill', widenRepo);
+    expect(decisionOf(result)).toBe('deny');
+    expect(reasonOf(result)).toContain('cannot be read');
+    expect(reasonOf(result)).toContain('--base');
+  });
+
+  it('refuses a settings file that is not valid JSON at HEAD, naming the file and the fix', () => {
+    const result = callBash('gh pr create --fill', badJsonRepo);
+    expect(decisionOf(result)).toBe('deny');
+    expect(reasonOf(result)).toContain('.claude/settings.json at HEAD is not valid JSON');
+    expect(reasonOf(result)).toContain('OMC_PR_AUTHORITY_ACK=1');
+  });
+
+  it('refuses a new settings.local.json with an allow entry', () => {
+    const result = callBash('gh pr create --fill', newLocalRepo);
+    expect(decisionOf(result)).toBe('deny');
+    expect(reasonOf(result)).toContain('.claude/settings.local.json');
+  });
+
+  it('skips a byte order mark at the start of a settings file', () => {
+    expect(decisionOf(callBash('gh pr create --fill', bomRepo))).toBe('allow');
+  });
+
+  it('refuses a branch that sets defaultMode or statusLine', () => {
+    expect(decisionOf(callBash('gh pr create --fill', modeRepo))).toBe('deny');
+  });
+
+  it('refuses a branch that removes a deny rule', () => {
+    expect(decisionOf(callBash('gh pr create --fill', denyRepo))).toBe('deny');
+  });
+
+  it('does not count an ACK that is not in front of gh pr create', () => {
+    expect(decisionOf(callBash('OMC_PR_AUTHORITY_ACK=1 true && gh pr create --fill', widenRepo))).toBe('deny');
   });
 });

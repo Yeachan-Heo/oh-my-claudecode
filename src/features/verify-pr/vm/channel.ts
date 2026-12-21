@@ -24,13 +24,13 @@ export interface StagedBundle {
 }
 
 function gitOk(clone: string, args: string[]): void {
-  const result = spawnSync('git', ['-C', clone, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const result = spawnSync('git', ['-C', clone, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   if (result.status !== 0) throw new Error(`git ${args[0]} failed: ${result.stderr.trim()}`);
 }
 
 /** Streams the bundle into `file`, refusing as soon as the stream passes `budget` bytes. */
 async function streamBundle(clone: string, file: string, budget: number): Promise<{ bytes: number; sha256: string }> {
-  const child = spawn('git', ['-C', clone, 'bundle', 'create', '-', BASE_REF, HEAD_REF], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn('git', ['-C', clone, 'bundle', 'create', '-', BASE_REF, HEAD_REF], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let stderr = '';
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', (chunk: string) => {
@@ -113,7 +113,7 @@ export async function stageBundle(options: {
     throw error;
   } finally {
     // A ref that was never written makes `update-ref -d` fail; that is expected and ignored.
-    for (const ref of [BASE_REF, HEAD_REF]) spawnSync('git', ['-C', options.clone, 'update-ref', '-d', ref], { stdio: 'ignore' });
+    for (const ref of [BASE_REF, HEAD_REF]) spawnSync('git', ['-C', options.clone, 'update-ref', '-d', ref], { stdio: 'ignore', windowsHide: true });
   }
 }
 

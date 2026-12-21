@@ -139,4 +139,23 @@ describe('omc pr-precheck', () => {
     expect(await prPrecheckCommand({ pr: '7', repo: 'owner/repo' })).toBe(2);
     expect(lines.join('\n')).toContain('gh pr view failed');
   });
+
+  it('refuses a pull request reference or a repository that gh would read as a flag, exit 2', async () => {
+    const lines = captureOutput();
+    expect(await prPrecheckCommand({ pr: '--web', repo: 'owner/repo' })).toBe(2);
+    expect(await prPrecheckCommand({ pr: '7', repo: '-R other/repo' })).toBe(2);
+    expect(lines.join('\n')).toContain('Not a pull request reference');
+    expect(lines.join('\n')).toContain('Not a repository');
+  });
+
+  it('stops a diff cut at the read limit with input:diff_truncated, exit 3', async () => {
+    process.env.STUB_PERMISSION = 'read';
+    const filler = `@@ -0,0 +1 @@\n+${'a'.repeat(1024 * 1024)}\n`;
+    writeFileSync(join(stubDir, 'diff.txt'), `${CLEAN_DIFF}${filler}${WORKFLOW_DIFF}`);
+    const lines = captureOutput();
+    expect(await prPrecheckCommand({ pr: '7', repo: 'owner/repo', json: true })).toBe(3);
+    const result = JSON.parse(lines.join('\n'));
+    expect(result.reason_codes).toContain('input:diff_truncated');
+    expect(result.reason_codes).not.toContain('protected_path:authority_surface');
+  });
 });
