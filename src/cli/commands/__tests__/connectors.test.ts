@@ -39,10 +39,10 @@ const DOCTOR_JSON = {
 
 const REPOS_JSON = {
   items: [
-    { full_name: 'a/one', html_url: 'https://github.com/a/one', stargazers_count: 1200, description: 'big' },
-    { full_name: 'a/two', html_url: 'https://github.com/a/two', stargazers_count: 120, description: 'mid' },
-    { full_name: 'a/three', html_url: 'https://github.com/a/three', stargazers_count: 12, description: 'small' },
-    { full_name: 'a/four', html_url: 'https://github.com/a/four', stargazers_count: 3, description: 'tiny' },
+    { full_name: 'a/one', html_url: 'https://github.com/a/one', stargazers_count: 1200, description: 'big', private: false, visibility: 'public' },
+    { full_name: 'a/two', html_url: 'https://github.com/a/two', stargazers_count: 120, description: 'mid', private: false, visibility: 'public' },
+    { full_name: 'a/three', html_url: 'https://github.com/a/three', stargazers_count: 12, description: 'small', private: false, visibility: 'public' },
+    { full_name: 'a/four', html_url: 'https://github.com/a/four', stargazers_count: 3, description: 'tiny', private: false, visibility: 'public' },
   ],
 };
 
@@ -138,11 +138,11 @@ function argvLog(): string {
   return existsSync(path) ? readFileSync(path, 'utf8') : '';
 }
 
-/** Every gh call in the log is a GET: each line starts with `api -X GET `. The fake gh also fails any call without it. */
+/** Every gh call in the log is a GET to github.com: each line starts with `api --hostname github.com -X GET `. The fake gh also fails any call without the GET. */
 function expectGetOnly(): void {
   const calls = argvLog().trim().split('\n').filter((line) => line.startsWith('api'));
   expect(calls.length).toBeGreaterThan(0);
-  for (const call of calls) expect(call).toMatch(/^api -X GET /);
+  for (const call of calls) expect(call).toMatch(/^api --hostname github\.com -X GET /);
 }
 
 /** The connectors directory: OMC_STATE_DIR holds one directory per project, so the path comes from getOmcRoot. */
@@ -269,6 +269,31 @@ describe('omc connectors source-map', () => {
     expect(log).toContain('search/repositories');
     expectGetOnly();
   });
+
+  it('leaves private and internal repositories out of the cards and the brief', async () => {
+    writeFixture('repos', {
+      items: [
+        { full_name: 'a/public', html_url: 'https://github.com/a/public', stargazers_count: 10, description: 'public repo', private: false, visibility: 'public' },
+        { full_name: 'a/secret', html_url: 'https://github.com/a/secret', stargazers_count: 9, description: 'CONFIDENTIAL REPO', private: true, visibility: 'private' },
+        { full_name: 'a/internal', html_url: 'https://github.com/a/internal', stargazers_count: 8, description: 'INTERNAL REPO', private: true, visibility: 'internal' },
+      ],
+    });
+    const result = await sourceMap({ query: 'agent loop', json: true, env });
+    expect(result.exitCode).toBe(0);
+    const cards = readFileSync(cardsPath(), 'utf8');
+    expect(cards).toContain('a/public');
+    expect(cards).not.toContain('a/secret');
+    expect(cards).not.toContain('a/internal');
+    expect(cards).not.toContain('CONFIDENTIAL');
+    expect(cards).not.toContain('INTERNAL');
+  });
+
+  it('pins github.com even when GH_HOST names an Enterprise host', async () => {
+    const result = await sourceMap({ query: 'agent loop', json: true, env: { ...env, GH_HOST: 'ghe.example.com' } });
+    expect(result.exitCode).toBe(0);
+    expect(argvLog()).toContain('api --hostname github.com -X GET');
+    expectGetOnly();
+  });
 });
 
 describe('omc connectors github-public-probe', () => {
@@ -347,6 +372,18 @@ describe('omc connectors github-reply-monitor', () => {
     expect(argvLog()).not.toContain('page=3');
   });
 
+  it('accepts a complete list of exactly 1,000 items after probing an empty page 11', async () => {
+    for (let page = 1; page <= 10; page += 1) {
+      writePage('comments', page, Array.from({ length: 100 }, (_, i) => issueComment(page * 1000 + i, secondAt(page * 100 + i))));
+    }
+    writePage('comments', 11, []);
+    const result = await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/issues/1', since: '2026-12-01T00:00:00Z', json: true, env });
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout).newComments).toHaveLength(1000);
+    expect(argvLog()).toContain('page=11');
+    expect(existsSync(join(connectorsDir(), 'cursors', 'o__r__1.json'))).toBe(true);
+  });
+
   it('stops with an error, and saves no cursor, when a list runs past 1000 items', async () => {
     for (let page = 1; page <= 10; page += 1) {
       writePage('comments', page, Array.from({ length: 100 }, (_, i) => issueComment(page * 1000 + i, secondAt(page * 100 + i))));
@@ -354,7 +391,8 @@ describe('omc connectors github-reply-monitor', () => {
     const result = await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/issues/1', since: '2026-12-01T00:00:00Z', json: true, env });
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain('more than 1000 items');
-    expect(argvLog()).not.toContain('page=11');
+    // All ten pages were full; page 11 holds the item that proves the list is longer than the limit.
+    expect(argvLog()).toContain('page=11');
     expect(existsSync(join(connectorsDir(), 'cursors', 'o__r__1.json'))).toBe(false);
   });
 

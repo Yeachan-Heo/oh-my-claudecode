@@ -16,12 +16,12 @@ export class GhError extends Error {
   }
 }
 
-/** Runs `gh api -X GET <args>` and returns the parsed JSON body. A missing `gh` binary is reported with `missing` set. */
+/** Runs `gh api --hostname github.com -X GET <args>` and returns the parsed JSON body. A missing `gh` binary is reported with `missing` set. */
 export function ghApiGet(args: string[], env: NodeJS.ProcessEnv): Promise<unknown> {
   return new Promise((resolve, reject) => {
     execFile(
       'gh',
-      ['api', '-X', 'GET', ...args],
+      ['api', '--hostname', 'github.com', '-X', 'GET', ...args],
       { env, timeout: GH_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, windowsHide: true },
       (error, stdout) => {
         if (error) {
@@ -136,6 +136,10 @@ async function listPages(
     }
     if (body.length < LIST_PAGE_SIZE) return rows;
   }
+  // Every page was full. Exactly 1000 items fill all ten pages, so probe one more page and reject only when it has items.
+  const next = await ghApiGet([pathFor(LIST_MAX_PAGES + 1)], env);
+  if (!Array.isArray(next)) throw new GhError('gh api list response is not a list', false);
+  if (next.length === 0) return rows;
   throw new GhError(
     `gh api list has more than ${LIST_MAX_PAGES * LIST_PAGE_SIZE} items; the reply monitor stops rather than skip some. A later --since skips older issue comments; review comments and reviews are read whole.`,
     false,
@@ -235,22 +239,27 @@ export interface RepoSearchItem {
   description: string | null;
 }
 
-/** The first page of public repository search results for a query. */
+/** The first page of public repository search results for a query. Private and internal repositories are left out. */
 export async function searchRepositories(query: string, env: NodeJS.ProcessEnv): Promise<RepoSearchItem[]> {
   const body = (await ghApiGet(['search/repositories', '-f', `q=${query}`, '-f', 'per_page=10'], env)) as {
     items?: unknown;
   };
   if (!Array.isArray(body.items)) throw new GhError('gh api search/repositories has no items list', false);
-  return body.items.map((item) => {
-    const row = item as Partial<RepoSearchItem>;
+  return body.items.flatMap((item): RepoSearchItem[] => {
+    const row = item as Partial<RepoSearchItem> & { private?: unknown; visibility?: unknown };
     if (typeof row.full_name !== 'string' || typeof row.html_url !== 'string' || typeof row.stargazers_count !== 'number') {
       throw new GhError('gh api search/repositories returned a repository without name, URL or stars', false);
     }
-    return {
+    // An authenticated search can return private and internal repositories. Their names and descriptions must not reach a card or brief.
+    const isPublic = row.visibility === 'public'
+      ? row.private !== true
+      : row.visibility === undefined && row.private === false;
+    if (!isPublic) return [];
+    return [{
       full_name: row.full_name,
       html_url: row.html_url,
       stargazers_count: row.stargazers_count,
       description: typeof row.description === 'string' ? row.description : null,
-    };
+    }];
   });
 }

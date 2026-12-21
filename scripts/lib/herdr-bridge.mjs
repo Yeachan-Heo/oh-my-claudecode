@@ -16,7 +16,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { maskSecrets } from './jev-mask.mjs';
 import { withStateFileLockSync } from './state-lock.mjs';
-import { resolveOmcStateRoot } from './state-root.mjs';
+import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './state-root.mjs';
 
 export const HERDR_BRIDGE_SOURCE = 'omc:runtime';
 export const HERDR_BRIDGE_AGENT = 'claude';
@@ -295,26 +295,40 @@ function stateFileActive(path) {
 }
 
 /**
+ * The paths of one mode's state file, from the canonical session-state resolver: it validates the session id and picks the
+ * session-scoped file or its legacy fallback. The bridge passes the state root it already resolved as the canonical root.
+ */
+async function modeStatePaths(stateRoot, cwd, sessionId, mode) {
+  return resolveSessionStatePathsForHook(cwd, mode, sessionId, { omcRoot: stateRoot });
+}
+
+/**
  * True when `<mode>-state.json` is active. The session-scoped file is used when present. The legacy file is not scoped to a
  * session, so it counts only while it is fresh: a run killed mid-workflow must not keep the pane busy for every later session.
  */
-function modeActive(stateRoot, sessionId, mode) {
-  const scoped = typeof sessionId === 'string' && sessionId
-    ? join(stateRoot, 'state', 'sessions', sessionId, `${mode}-state.json`)
-    : null;
-  if (scoped && existsSync(scoped)) return stateFileActive(scoped);
-  const legacy = join(stateRoot, 'state', `${mode}-state.json`);
-  if (!existsSync(legacy)) return false;
-  if (Date.now() - statSync(legacy).mtimeMs > LEGACY_STATE_MAX_AGE_MS) return false;
-  return stateFileActive(legacy);
+async function modeActive(stateRoot, cwd, sessionId, mode) {
+  let paths;
+  try {
+    paths = await modeStatePaths(stateRoot, cwd, sessionId, mode);
+  } catch {
+    // The canonical resolver rejects a malformed session id; such a session owns no readable state.
+    return false;
+  }
+  if (paths.readPath !== paths.legacyPath) return stateFileActive(paths.readPath);
+  if (!existsSync(paths.legacyPath)) return false;
+  if (Date.now() - statSync(paths.legacyPath).mtimeMs > LEGACY_STATE_MAX_AGE_MS) return false;
+  return stateFileActive(paths.legacyPath);
 }
 
 /**
  * True while an OMC workflow that outlives one Stop is active. The release of the
  * pane waits for those, as the state files budget-guard reads describe them.
  */
-function workflowActive(stateRoot, sessionId) {
-  return WORKFLOW_MODES.some((mode) => modeActive(stateRoot, sessionId, mode));
+async function workflowActive(stateRoot, cwd, sessionId) {
+  for (const mode of WORKFLOW_MODES) {
+    if (await modeActive(stateRoot, cwd, sessionId, mode)) return true;
+  }
+  return false;
 }
 
 function authorityDir(stateRoot) {
@@ -500,10 +514,10 @@ function readTeamWorkers(stateRoot, sessionId) {
  * events. A permission or other blocked event keeps its own state. A team worker
  * does not roll up: its own pane shows its own state.
  */
-function withTeamRollup(eventState, stateRoot, sessionId, env) {
+async function withTeamRollup(eventState, stateRoot, cwd, sessionId, env) {
   if (eventState !== 'working' && eventState !== 'idle') return eventState;
   if (env.OMC_TEAM_WORKER) return eventState;
-  if (!modeActive(stateRoot, sessionId, 'team') && !modeActive(stateRoot, sessionId, 'omc-teams')) return eventState;
+  if (!(await modeActive(stateRoot, cwd, sessionId, 'team')) && !(await modeActive(stateRoot, cwd, sessionId, 'omc-teams'))) return eventState;
   const workers = readTeamWorkers(stateRoot, sessionId);
   if (workers.length === 0) return eventState;
   const rollup = rollupTeamState({ workers }).state;
@@ -536,14 +550,15 @@ export async function reportHerdrLifecycle(event, input = {}, env = process.env,
   }
   try {
     const payload = payloadOf(input);
-    const stateRoot = options.stateRoot ?? await resolveOmcStateRoot(cwdOf(payload));
+    const cwd = cwdOf(payload);
+    const stateRoot = options.stateRoot ?? await resolveOmcStateRoot(cwd);
     const paneId = env.HERDR_PANE_ID;
     const sessionId = typeof payload.session_id === 'string' ? payload.session_id : undefined;
     if (event === 'SessionStart') reconcileStaleAuthority(stateRoot);
     const seqLock = options.seqLock ?? STANDALONE_SEQ_LOCK;
     // A /clear or /resume ends this session and a new one follows in the same pane, so a running workflow keeps the pane.
     // Any other end of the session hands the pane back to Herdr, whatever the workflow state.
-    const successorFollows = event === 'SessionEnd' && SUCCESSOR_REASONS.has(payload.reason) && workflowActive(stateRoot, sessionId);
+    const successorFollows = event === 'SessionEnd' && SUCCESSOR_REASONS.has(payload.reason) && await workflowActive(stateRoot, cwd, sessionId);
     if (event === 'SessionEnd' && !successorFollows) {
       const seq = nextSeq(stateRoot, HERDR_BRIDGE_SOURCE, seqLock);
       if (seq === null) return skipped(SEQ_LOCK_BUSY_REASON);
@@ -555,7 +570,7 @@ export async function reportHerdrLifecycle(event, input = {}, env = process.env,
       if (released.ok) clearAuthority(stateRoot, paneId, sessionId);
       return { attempted: true, ok: released.ok, skipped: false, reason: released.detail, seq, released: released.ok };
     }
-    const state = withTeamRollup(mapLifecycleState(event, payload).state, stateRoot, sessionId, env);
+    const state = await withTeamRollup(mapLifecycleState(event, payload).state, stateRoot, cwd, sessionId, env);
     const seq = nextSeq(stateRoot, HERDR_BRIDGE_SOURCE, seqLock);
     if (seq === null) return skipped(SEQ_LOCK_BUSY_REASON);
     // Only a notification carries free text; every other state is reported without a message.

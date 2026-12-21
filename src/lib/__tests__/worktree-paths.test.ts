@@ -1105,6 +1105,20 @@ describe('worktree-paths', () => {
       expect(paths.effectiveWrite).toBe(expectedSession);
     });
 
+    it('uses an already-resolved omcRoot without resolving the worktree root', () => {
+      const sessionId = 'pid-99999-4444444444';
+      const omcRoot = join(workDir, 'known-root');
+      const paths = resolveSessionStatePaths('ralph', sessionId, join(workDir, 'unrelated'), { omcRoot });
+      expect(paths.legacy).toBe(join(omcRoot, 'state', 'ralph-state.json'));
+      expect(paths.effectiveWrite).toBe(join(omcRoot, 'state', 'sessions', sessionId, 'ralph-state.json'));
+      expect(paths.sessionScoped).toBe(paths.effectiveWrite);
+    });
+
+    it('rejects a traversal sessionId and an unsafe derived filename with omcRoot', () => {
+      expect(() => resolveSessionStatePaths('ralph', '../x', workDir, { omcRoot: join(workDir, 'root') })).toThrow();
+      expect(() => resolveSessionStatePaths('../escape', 'safe-session', workDir, { omcRoot: join(workDir, 'root') })).toThrow();
+    });
+
     it.each(['../outside.json', 'nested/cache.json', 'nested\\cache.json', 'cache.json\n'])('rejects unsafe custom filenames (%s)', fileName => {
       expect(() => resolveSessionStatePaths('hud-stdin-cache', 'safe-session', workDir, { fileName })).toThrow();
     });

@@ -174,6 +174,18 @@ export async function resolveOmcStateRoot(directory) {
   return join(home, '.omc');
 }
 
+// Mirrors SESSION_ID_REGEX from src/lib/worktree-paths.ts::validateSessionId.
+const SESSION_ID_ALLOWLIST = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
+
+function assertValidSessionId(sessionId) {
+  if (sessionId.includes('..') || sessionId.includes('/') || sessionId.includes('\\')) {
+    throw new Error(`Invalid session ID: path traversal not allowed (${sessionId})`);
+  }
+  if (!SESSION_ID_ALLOWLIST.test(sessionId)) {
+    throw new Error(`Invalid session ID: must be alphanumeric with hyphens/underscores, max 256 chars (${sessionId})`);
+  }
+}
+
 /**
  * Resolve session-scoped state paths for a given directory, state name, and session ID.
  * Delegates to resolveSessionStatePaths() in dist/lib/worktree-paths.js.
@@ -181,16 +193,21 @@ export async function resolveOmcStateRoot(directory) {
  * @param {string} directory - Worktree root directory
  * @param {string} stateName - State name (e.g., "ralph", "ultrawork")
  * @param {string} [sessionId] - Optional session identifier
- * @param {{fileName?: string}} [options] - Optional exact JSON filename.
+ * @param {{fileName?: string, omcRoot?: string}} [options] - Optional exact JSON filename and an already-resolved OMC root.
  * @returns {Promise<{readPath: string, writePath: string, sessionScopedPath: string|null, legacyPath: string}>} Unbranded paths
  */
 export async function resolveSessionStatePathsForHook(directory, stateName, sessionId, options = {}) {
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   if (pluginRoot) {
+    let resolveSessionStatePaths;
     try {
-      const { resolveSessionStatePaths } = await import(
+      ({ resolveSessionStatePaths } = await import(
         pathToFileURL(join(pluginRoot, 'dist', 'lib', 'worktree-paths.js')).href
-      );
+      ));
+    } catch {
+      // dist not built or unavailable — fall through to inline fallback
+    }
+    if (resolveSessionStatePaths) {
       const result = resolveSessionStatePaths(stateName, sessionId, directory, options);
       return {
         readPath: result.effectiveRead,
@@ -198,23 +215,22 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
         sessionScopedPath: result.sessionScoped || null,
         legacyPath: result.legacy,
       };
-    } catch {
-      // dist not built or unavailable — fall through to inline fallback
     }
   }
 
   // Inline fallback: basic session-scoped path derivation (production always uses dist above)
-  const omcRoot = await resolveOmcStateRoot(directory);
-  if (options.fileName !== undefined
-    && (options.fileName.trim() !== options.fileName || !/^[A-Za-z0-9][A-Za-z0-9_-]*\.json$/.test(options.fileName))) {
-    throw new Error(`Invalid session state filename: ${options.fileName}`);
-  }
+  const omcRoot = options.omcRoot ?? await resolveOmcStateRoot(directory);
   const normalizedName = stateName.endsWith('-state') ? stateName : `${stateName}-state`;
   const fileName = options.fileName ?? `${normalizedName}.json`;
-  const legacy = join(omcRoot, 'state', options.fileName ?? `${normalizedName}.json`);
+  if ((options.fileName !== undefined || options.omcRoot !== undefined)
+    && (fileName.trim() !== fileName || !/^[A-Za-z0-9][A-Za-z0-9_-]*\.json$/.test(fileName))) {
+    throw new Error(`Invalid session state filename: ${fileName}`);
+  }
+  const legacy = join(omcRoot, 'state', fileName);
   if (!sessionId) {
     return { readPath: legacy, writePath: legacy, sessionScopedPath: null, legacyPath: legacy };
   }
+  assertValidSessionId(sessionId);
   const sessionScoped = join(omcRoot, 'state', 'sessions', sessionId, fileName);
   // effectiveRead probes the session-scoped file first and falls back to the
   // legacy path when it does not exist yet (mirrors resolveSessionStatePaths).

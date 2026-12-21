@@ -266,6 +266,24 @@ describe('herdr lifecycle bridge: CLI transport', () => {
     ]);
   });
 
+  it('reports idle without releasing while the session-scoped ralph run is active', async () => {
+    const scoped = join(stateRoot, 'state', 'sessions', 's1');
+    mkdirSync(scoped, { recursive: true });
+    writeFileSync(join(scoped, 'ralph-state.json'), JSON.stringify({ active: true }));
+    await reportHerdrLifecycle('SessionEnd', { cwd: dir, session_id: 's1', reason: 'clear' }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
+    expect(readArgv()).toEqual([
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq N',
+    ]);
+  });
+
+  it('releases the pane for a session id that escapes the session directory', async () => {
+    // State at <state root>/outside would be read by a hand-built <state root>/state/sessions/../../outside path.
+    mkdirSync(join(stateRoot, 'outside'), { recursive: true });
+    writeFileSync(join(stateRoot, 'outside', 'ralph-state.json'), JSON.stringify({ active: true }));
+    await reportHerdrLifecycle('SessionEnd', { cwd: dir, session_id: '../../outside', reason: 'clear' }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
+    expect(readArgv()).toEqual(['pane release-agent w1:p1 --source omc:runtime --seq N']);
+  });
+
   it('releases the pane when the session exits, even while a ralph run is active', async () => {
     mkdirSync(join(stateRoot, 'state'), { recursive: true });
     writeFileSync(join(stateRoot, 'state', 'ralph-state.json'), JSON.stringify({ active: true }));

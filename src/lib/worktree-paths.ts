@@ -1647,6 +1647,11 @@ export interface ResolveSessionStatePathsOptions {
   migrate?: boolean;
   /** Exact JSON filename for transient state files outside the `*-state.json` naming scheme. */
   fileName?: string;
+  /**
+   * An OMC root the caller already resolved. The path layout is unchanged; only the root lookup is skipped, so a caller that
+   * resolved the root for other state does not resolve it twice (and stays inside its own time budget).
+   */
+  omcRoot?: string;
 }
 
 /**
@@ -1672,14 +1677,16 @@ export function resolveSessionStatePaths(
   const normalizedName = stateName.endsWith('-state') ? stateName : `${stateName}-state`;
   const fileName = opts?.fileName ?? `${normalizedName}.json`;
   if (
-    opts?.fileName !== undefined
+    (opts?.fileName !== undefined || opts?.omcRoot !== undefined)
     && (fileName.trim() !== fileName || !/^[A-Za-z0-9][A-Za-z0-9_-]*\.json$/.test(fileName))
   ) {
     throw new Error(`Invalid session state filename: ${fileName}`);
   }
-  const legacy = opts?.fileName
-    ? resolveOmcPath(`state/${fileName}`, worktreeRoot)
-    : resolveStatePath(stateName, worktreeRoot);
+  const legacy = opts?.omcRoot
+    ? join(opts.omcRoot, 'state', fileName)
+    : opts?.fileName
+      ? resolveOmcPath(`state/${fileName}`, worktreeRoot)
+      : resolveStatePath(stateName, worktreeRoot);
   if (!sessionId) {
     return {
       sessionScoped: '',
@@ -1689,7 +1696,9 @@ export function resolveSessionStatePaths(
     };
   }
   validateSessionId(sessionId);
-  const sessionScoped = resolveOmcPath(`state/sessions/${sessionId}/${fileName}`, worktreeRoot);
+  const sessionScoped = opts?.omcRoot
+    ? join(opts.omcRoot, 'state', 'sessions', sessionId, fileName)
+    : resolveOmcPath(`state/sessions/${sessionId}/${fileName}`, worktreeRoot);
   // effectiveRead probes session-scoped first; fall back to legacy when the
   // session-scoped file does not yet exist (first-read back-compat).
   const effectiveRead = (existsSync(sessionScoped) ? sessionScoped : legacy) as ReadPath;
