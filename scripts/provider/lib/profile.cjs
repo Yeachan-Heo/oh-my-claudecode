@@ -8,6 +8,7 @@ const { existsSync, readFileSync } = require('node:fs');
 const { homedir } = require('node:os');
 const { isAbsolute, join, resolve } = require('node:path');
 const { catalogEnabled, hasOneMillionMarker, limitsFor, loadModelCatalog, promptWindowOf } = require('./model-catalog.cjs');
+const { normalizeMoa } = require('./moa.cjs');
 
 class ProfileError extends Error {
   constructor(code, message) {
@@ -20,7 +21,7 @@ class ProfileError extends Error {
 
 const LOOPBACK_HOSTS = Object.freeze(['127.0.0.1', 'localhost', '[::1]']);
 const WORKER_TOOLS = Object.freeze(['Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob']);
-const GUARD_BLOCKED = Object.freeze(['claude', 'claude-code', 'provider-launch', 'provider-worker', 'provider-team', 'provider-task', 'provider-slot-hold']);
+const GUARD_BLOCKED = Object.freeze(['claude', 'claude-code', 'provider-launch', 'provider-worker', 'provider-team', 'provider-task', 'provider-slot-hold', 'provider-accounts-launch']);
 
 // Neutral defaults (see docs/PROVIDER-WORKERS.md, "Profile schema"). Values that belong to one
 // installation come from the user's profile, never from these defaults.
@@ -115,6 +116,7 @@ const PROFILE_DEFAULTS = Object.freeze({
     virtualModels: Object.freeze([]),
     timeoutMs: 2000,
   }),
+  moa: Object.freeze({ presets: Object.freeze({}) }),
 });
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -361,6 +363,7 @@ const SCHEMA = {
     virtualModels: rule.strs,
     timeoutMs: rule.int(1, 2 ** 31),
   },
+  moa: (v, p) => normalizeMoa(v, p, fail),
 };
 
 function applyShape(shape, input, base, path, warnings) {
@@ -554,6 +557,13 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   const profile = applyShape(SCHEMA, input, base, `profiles.${chosen}`, warnings);
   // The defaults are copied before the file is applied, so only the file says whether contextWindow was set.
   profile.contextWindowExplicit = input.contextWindow !== undefined;
+  for (const preset of Object.values(profile.moa.presets)) {
+    for (const slot of preset.reference_models) {
+      if (slot.profile && !names.includes(slot.profile)) {
+        throw new ProfileError('bad_field', `provider profile "${chosen}" moa reference names profile "${slot.profile}", which is not defined`);
+      }
+    }
+  }
   // The old single key source becomes a pool of 1 account; from here on the code reads only `accounts`.
   if (profile.apiKey !== undefined) {
     profile.accounts = [singleAccount(profile.apiKey)];
@@ -615,6 +625,12 @@ function resolveWindows(profile, catalogDoc) {
   return windows;
 }
 
+// True when the account pool is on and the profile has a subscription account (type oauth-token): without the gateway that account's token would be
+// copied into a settings file, so the start is refused. With the pool off the profile starts as before (no refusal).
+function subscriptionNeedsGateway(profile) {
+  return profile.accountPool.enabled === true && accountsOf(profile).some((entry) => entry.type === 'oauth-token');
+}
+
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with
 // OMC_PROVIDER_API_KEY_FILE, so a forgotten test variable cannot send a real key to a foreign address.
 function testBaseUrl(env = process.env) {
@@ -664,6 +680,7 @@ module.exports = {
   GUARD_BLOCKED,
   loadProfile,
   accountsOf,
+  subscriptionNeedsGateway,
   profilesFilePath,
   stateDirOf,
   statePath,

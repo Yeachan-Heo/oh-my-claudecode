@@ -183,6 +183,16 @@ describe('the lexer of maskJevState: the cost is the window, not the input', () 
     'url with a long password and no @': (n) => `//u:${repeatTo('a', n)}`,
     'url with many @': (n) => `//u:${repeatTo('p@', n)}`,
     'many urls': (n) => repeatTo('http://u:p@h/x ', n),
+    'literal brackets': (n) => `curl -U u:x ${repeatTo('a[', n)}`,
+    'balanced literal brackets': (n) => {
+      const opens = repeatTo('a[', Math.floor(n / 4) * 2);
+      return `curl ${opens}${']'.repeat(opens.length / 2)}x]=q -U u:x`;
+    },
+    'deep skipped substitutions': (n) => {
+      const depth = Math.floor(n / 4);
+      return `curl \${x:-${'$('.repeat(depth)}true${')'.repeat(depth)}} -U u:x`;
+    },
+    'repeated parameter expansions': (n) => `curl ${repeatTo('${x:+curl}', n)} -U u:x`,
     // runs with no boundary character: every digit, hyphen or underscore is a named-env anchor to test
     'digit run': (n) => repeatTo('0', n),
     'separator run': (n) => repeatTo('a-1_', n),
