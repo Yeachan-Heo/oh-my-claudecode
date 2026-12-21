@@ -649,6 +649,8 @@ describe('PR fleet record', () => {
       return fake.runner(args);
     };
 
+    const oldArm = readFleetState(stateDir).prs['o/r#12'].armToken;
+    expect(oldArm).toBeDefined();
     record(gh, 8, 'progress', at);
     expect(rearmed).toBe(true);
 
@@ -659,9 +661,102 @@ describe('PR fleet record', () => {
 
     const comments = (fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER));
     expect(comments).toHaveLength(2);
-    expect(comments[0].body).toContain(`arm=${new Date(at).toISOString()}`);
-    expect(comments[1].body).toContain(`arm=${new Date(at + 500).toISOString()}`);
+    expect(comments[0].body).toContain(`arm=${oldArm}`);
+    const newArm = readFleetState(stateDir).prs['o/r#12'].armToken;
+    expect(newArm).not.toBe(oldArm);
+    expect(comments[1].body).toContain(`arm=${newArm}`);
     expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
+  });
+
+  it('reclaims an escalation claim after rollback times out in the same caller', () => {
+    const at = Date.now();
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: {
+      'o/r#12': {
+        repo: 'o/r', pr: 12, rounds: 0, lastRound: 0, lastVerdict: 'progress', consecutiveFailures: 0,
+        takeover: true, armedAt: new Date(at).toISOString(), armToken: 'arm-1',
+        needsHumanAt: null, releasedAt: null,
+      },
+    } }));
+    const fake = fakeGh();
+    const path = join(stateDir, 'pr-fleet.json');
+    let held: ReturnType<typeof acquireFileLockSync> = null;
+    const failing: GhRunner = (args) => {
+      if (args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label')
+        && args.includes(FLEET_NEEDS_HUMAN_LABEL)) {
+        held = acquireFileLockSync(lockPathFor(path));
+        return { status: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' };
+      }
+      return fake.runner(args);
+    };
+    const ctx = { stateDir, gh: failing, settings: { maxRounds: 1, autoReleaseDays: 3 }, now: at, enabled: true, stateLockTimeoutMs: 50 };
+
+    try {
+      expect(() => recordFleetRound(ctx, { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' }))
+        .toThrow(/Failed to acquire file lock/);
+    } finally {
+      releaseFileLockSync(held!);
+    }
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ escalationPending: true, escalationOwnerPid: process.pid });
+
+    recordFleetRound({ ...ctx, gh: fake.runner, now: at + 1000 }, { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
+    const entry = readFleetState(stateDir).prs['o/r#12'];
+    expect(entry.escalationPending).toBeUndefined();
+    expect(entry.needsHumanAt).not.toBeNull();
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
+  });
+
+  it('persists enrollment intent before adding the first takeover label', () => {
+    const at = Date.now();
+    mkdirSync(stateDir, { recursive: true });
+    const fake = fakeGh();
+    const path = join(stateDir, 'pr-fleet.json');
+    let held: ReturnType<typeof acquireFileLockSync> = null;
+    let locked = false;
+    const gh: GhRunner = (args) => {
+      const result = fake.runner(args);
+      if (!locked && args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label')
+        && args.includes(FLEET_TAKEOVER_LABEL)) {
+        locked = true;
+        held = acquireFileLockSync(lockPathFor(path));
+      }
+      return result;
+    };
+    const ctx = { stateDir, gh, settings: { maxRounds: 1, autoReleaseDays: 3 }, now: at, enabled: true, stateLockTimeoutMs: 50 };
+
+    try {
+      expect(() => recordFleetRound(ctx, { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' }))
+        .toThrow(/Failed to acquire file lock/);
+    } finally {
+      releaseFileLockSync(held!);
+    }
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ takeover: true, rearmPending: true, rounds: 0 });
+    expect(fake.labels.get(12)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+
+    recordFleetRound({ ...ctx, gh: fake.runner, now: at + 1000 }, { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
+    const entry = readFleetState(stateDir).prs['o/r#12'];
+    expect(entry.rearmPending).toBeUndefined();
+    expect(entry.needsHumanAt).not.toBeNull();
+  });
+
+  it('gives every rearm a distinct generation when ctx.now is reused', () => {
+    const at = Date.now();
+    const fake = fakeGh();
+    const settings = { maxRounds: 1, autoReleaseDays: 3 };
+    const ctx = { stateDir, gh: fake.runner, settings, now: at, enabled: true };
+
+    recordFleetRound(ctx, { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
+    const firstArm = readFleetState(stateDir).prs['o/r#12'].armToken;
+    rearmFleetPr(ctx, 'o/r', 12);
+    const secondArm = readFleetState(stateDir).prs['o/r#12'].armToken;
+    expect(secondArm).not.toBe(firstArm);
+    recordFleetRound(ctx, { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
+
+    const comments = (fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER));
+    expect(comments).toHaveLength(2);
+    expect(comments[0].body).toContain(`arm=${firstArm}`);
+    expect(comments[1].body).toContain(`arm=${secondArm}`);
   });
 
   it('converges after rearm during stale-cleanup restoration and a failed compensating removal', () => {

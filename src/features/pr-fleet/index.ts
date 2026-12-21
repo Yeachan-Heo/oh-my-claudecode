@@ -33,7 +33,7 @@ const CONSECUTIVE_FAILURE_LIMIT = 3;
 export const AUTO_RELEASE_LIMIT = 3;
 const DAY_MS = 24 * 3600_000;
 const STATE_LOCK_TIMEOUT_MS = 10_000;
-const PROCESS_OWNER_TOKEN = randomUUID();
+const ACTIVE_ESCALATION_TOKENS = new Set<string>();
 
 function readProcessStartId(pid: number): string | undefined {
   if (process.platform !== 'linux') return undefined;
@@ -103,6 +103,8 @@ export interface FleetEntry {
   takeover: boolean;
   /** When the takeover began or was last re-armed; comments older than this do not count. */
   armedAt: string;
+  /** Unique generation identity for each arm, independent of armedAt timestamps. */
+  armToken?: string;
   /** When the PR was escalated to a human; null while babysit still works on it. */
   needsHumanAt: string | null;
   releasedAt: string | null;
@@ -134,6 +136,7 @@ const FleetEntrySchema = z.object({
   consecutiveFailures: z.number().int(),
   takeover: z.boolean(),
   armedAt: z.string(),
+  armToken: z.string().optional(),
   needsHumanAt: z.string().nullable(),
   releasedAt: z.string().nullable(),
   rearmPending: z.boolean().optional(),
@@ -273,10 +276,16 @@ function hasActiveEscalation(entry: FleetEntry | undefined): boolean {
   return entry !== undefined && (entry.needsHumanAt !== null || entry.escalationPending === true);
 }
 
+function armIdentity(entry: Pick<FleetEntry, 'armToken' | 'armedAt'>): string {
+  return entry.armToken ?? entry.armedAt;
+}
+
 function escalationOwnerAlive(entry: FleetEntry): boolean {
   const owner = entry.escalationOwnerPid;
   if (owner === undefined) return false;
-  if (owner === process.pid) return entry.escalationOwnerToken === PROCESS_OWNER_TOKEN;
+  if (owner === process.pid) {
+    return entry.escalationOwnerToken !== undefined && ACTIVE_ESCALATION_TOKENS.has(entry.escalationOwnerToken);
+  }
   if (process.platform === 'linux') {
     const liveStart = readProcessStartId(owner);
     return entry.escalationOwnerStart !== undefined && liveStart !== undefined && liveStart === entry.escalationOwnerStart;
@@ -291,7 +300,7 @@ function markRearmPending(ctx: FleetContext, key: string): string | undefined {
     if (!current || current.rearmPending) return undefined;
     current.rearmPending = true;
     writeFleetState(ctx.stateDir, state);
-    return current.armedAt;
+    return armIdentity(current);
   });
 }
 
@@ -380,7 +389,7 @@ function reconcileTakeoverLabel(ctx: FleetContext, repo: string, pr: number, key
 
 /** True when the entry still belongs to the same takeover arm and has not been reset by a rearm. */
 function escalationArmStillCurrent(entry: FleetEntry | undefined, expected: FleetEntry): entry is FleetEntry {
-  return entry !== undefined && entry.armedAt === expected.armedAt && entry.rounds >= expected.rounds;
+  return entry !== undefined && armIdentity(entry) === armIdentity(expected) && entry.rounds >= expected.rounds;
 }
 /** True when a comment carrying the marker was written since `since` (the marker is the once-per-escalation key). */
 function markerCommentSince(ctx: FleetContext, repo: string, pr: number, marker: string, arm: string, since: string): boolean {
@@ -411,11 +420,12 @@ function escalate(ctx: FleetContext, entry: FleetEntry): boolean {
 
   editLabel(ctx, entry.repo, entry.pr, '--add-label', FLEET_NEEDS_HUMAN_LABEL);
   if (!stillCurrent()) return discardStaleSideEffects();
-  const commented = markerCommentSince(ctx, entry.repo, entry.pr, NEEDS_HUMAN_MARKER, entry.armedAt, entry.armedAt);
+  const arm = armIdentity(entry);
+  const commented = markerCommentSince(ctx, entry.repo, entry.pr, NEEDS_HUMAN_MARKER, arm, entry.armedAt);
   if (!stillCurrent()) return discardStaleSideEffects();
   if (!commented) {
     const body = [
-      `${NEEDS_HUMAN_MARKER} arm=${entry.armedAt}`,
+      `${NEEDS_HUMAN_MARKER} arm=${arm}`,
       '',
       `Automated babysit stopped on this PR after ${entry.rounds} rounds, with ${entry.consecutiveFailures} failed rounds in a row. It is labelled \`${FLEET_NEEDS_HUMAN_LABEL}\` for a person to look at.`,
     ].join('\n');
@@ -433,7 +443,9 @@ function recoverPendingEscalation(ctx: FleetContext, repo: string, pr: number, k
     const current = state.prs[key];
     if (!current?.escalationPending || escalationOwnerAlive(current)) return undefined;
     current.escalationOwnerPid = process.pid;
-    current.escalationOwnerToken = PROCESS_OWNER_TOKEN;
+    const token = randomUUID();
+    ACTIVE_ESCALATION_TOKENS.add(token);
+    current.escalationOwnerToken = token;
     if (PROCESS_START_ID !== undefined) current.escalationOwnerStart = PROCESS_START_ID;
     else delete current.escalationOwnerStart;
     writeFleetState(ctx.stateDir, state);
@@ -444,6 +456,7 @@ function recoverPendingEscalation(ctx: FleetContext, repo: string, pr: number, k
 }
 
 function runEscalation(ctx: FleetContext, repo: string, pr: number, key: string, entry: FleetEntry, preserveOnError = false): FleetEntry {
+  const ownerToken = entry.escalationOwnerToken;
   try {
     const stale = escalate(ctx, entry);
     if (stale) return readFleetState(ctx.stateDir).prs[key] ?? entry;
@@ -488,7 +501,7 @@ function runEscalation(ctx: FleetContext, repo: string, pr: number, key: string,
           cleanupLabel = true;
           if (!current.rearmPending) {
             current.rearmPending = true;
-            ownedCleanupArm = current.armedAt;
+            ownedCleanupArm = armIdentity(current);
           }
         }
         dirty = true;
@@ -496,7 +509,7 @@ function runEscalation(ctx: FleetContext, repo: string, pr: number, key: string,
         cleanupLabel = true;
         if (!current.rearmPending) {
           current.rearmPending = true;
-          ownedCleanupArm = current.armedAt;
+          ownedCleanupArm = armIdentity(current);
           dirty = true;
         }
       }
@@ -507,6 +520,8 @@ function runEscalation(ctx: FleetContext, repo: string, pr: number, key: string,
       if (ownedCleanupArm !== undefined) clearRearmPending(ctx, key, ownedCleanupArm);
     }
     throw error;
+  } finally {
+    if (ownerToken !== undefined) ACTIVE_ESCALATION_TOKENS.delete(ownerToken);
   }
 }
 
@@ -530,10 +545,39 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
   const existing = readFleetState(ctx.stateDir).prs[key];
   if (!existing) {
     ensureFleetLabels(ctx, input.repo);
+    // Persist enrollment intent before mutating GitHub so a later lock timeout or failure cannot leave an unrecorded label.
+    let enrolledArm: string | undefined;
+    updateFleetState(ctx, (state) => {
+      if (!state.prs[key]) {
+        const armToken = randomUUID();
+        enrolledArm = armToken;
+        state.prs[key] = {
+          repo: input.repo,
+          pr: input.pr,
+          rounds: 0,
+          lastRound: 0,
+          lastVerdict: input.verdict,
+          consecutiveFailures: 0,
+          takeover: true,
+          armedAt: iso(ctx.now),
+          armToken,
+          needsHumanAt: null,
+          releasedAt: null,
+          rearmPending: true,
+        };
+      }
+      return state.prs[key];
+    });
     editLabel(ctx, input.repo, input.pr, '--add-label', FLEET_TAKEOVER_LABEL);
-    if (readFleetState(ctx.stateDir).prs[key]) {
-      // A concurrent enrollment/release landed during the first label edit: reconcile the label to its latest state.
-      reconcileTakeoverLabel(ctx, input.repo, input.pr, key);
+    const current = readFleetState(ctx.stateDir).prs[key];
+    if (current) {
+      if (enrolledArm !== undefined && current.armToken === enrolledArm && current.takeover === true && current.rearmPending === true) {
+        clearRearmPending(ctx, key, enrolledArm);
+      } else if (current.takeover === false || current.rearmPending === true) {
+        reconcilePendingRearm(ctx, input.repo, input.pr, key);
+      } else {
+        reconcileTakeoverLabel(ctx, input.repo, input.pr, key);
+      }
     }
   } else {
     if (existing.rearmPending) reconcilePendingRearm(ctx, input.repo, input.pr, key);
@@ -549,6 +593,7 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
       consecutiveFailures: 0,
       takeover: true,
       armedAt: iso(ctx.now),
+      armToken: randomUUID(),
       needsHumanAt: null,
       releasedAt: null,
     };
@@ -573,7 +618,9 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
       }
       current.escalationPending = true;
       current.escalationOwnerPid = process.pid;
-      current.escalationOwnerToken = PROCESS_OWNER_TOKEN;
+      const token = randomUUID();
+      ACTIVE_ESCALATION_TOKENS.add(token);
+      current.escalationOwnerToken = token;
       if (PROCESS_START_ID !== undefined) current.escalationOwnerStart = PROCESS_START_ID;
       else delete current.escalationOwnerStart;
       current.escalationPendingAt = iso(ctx.now);
@@ -777,12 +824,12 @@ function hasFleetLabels(labels: Array<{ name: string }>): boolean {
 }
 
 interface EscalationSnapshot {
-  armedAt: string;
+  arm: string;
   needsHumanAt: string;
 }
 
 function sameEscalation(entry: FleetEntry | undefined, expected: EscalationSnapshot): entry is FleetEntry {
-  return entry !== undefined && entry.armedAt === expected.armedAt && entry.needsHumanAt === expected.needsHumanAt;
+  return entry !== undefined && armIdentity(entry) === expected.arm && entry.needsHumanAt === expected.needsHumanAt;
 }
 
 function releaseStillValid(entry: FleetEntry | undefined, expected: EscalationSnapshot): entry is FleetEntry {
@@ -843,7 +890,7 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
     if (!hasFleetLabels(pr.labels) || !entry || entry.needsHumanAt === null) continue;
     const stoppedAt = Date.parse(entry.needsHumanAt);
     if (stoppedAt < cutoff) {
-      candidates.push({ pr: pr.number, stoppedAt, expected: { armedAt: entry.armedAt, needsHumanAt: entry.needsHumanAt } });
+      candidates.push({ pr: pr.number, stoppedAt, expected: { arm: armIdentity(entry), needsHumanAt: entry.needsHumanAt } });
     }
   }
   candidates.sort((a, b) => a.stoppedAt - b.stoppedAt);
@@ -918,12 +965,12 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
  * omc:takeover and starts the round counts again. The marker comments written
  * before the rearm no longer count, so the next escalation comments again.
  */
-function clearRearmPending(ctx: FleetContext, key: string, armedAt?: string): void {
+function clearRearmPending(ctx: FleetContext, key: string, arm?: string): void {
   withFleetStateLock(ctx, () => {
     const state = readFleetState(ctx.stateDir);
     const current = state.prs[key];
     if (!current?.rearmPending) return;
-    if (armedAt !== undefined && current.armedAt !== armedAt) return;
+    if (arm !== undefined && armIdentity(current) !== arm) return;
     delete current.rearmPending;
     writeFleetState(ctx.stateDir, state);
   });
@@ -932,7 +979,7 @@ function clearRearmPending(ctx: FleetContext, key: string, armedAt?: string): vo
 function reconcilePendingRearm(ctx: FleetContext, repo: string, pr: number, key: string): void {
   const before = readFleetState(ctx.stateDir).prs[key];
   const ownedRepairArms = new Set<string>();
-  if (before?.armedAt !== undefined && before.rearmPending) ownedRepairArms.add(before.armedAt);
+  if (before?.rearmPending) ownedRepairArms.add(armIdentity(before));
   const claimRepair = () => {
     const current = readFleetState(ctx.stateDir).prs[key];
     if (!current || current.rearmPending) return;
@@ -1014,6 +1061,7 @@ export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): Fleet
       consecutiveFailures: 0,
       takeover: true,
       armedAt: iso(ctx.now),
+      armToken: randomUUID(),
       needsHumanAt: null,
       releasedAt: null,
       rearmPending: true,
