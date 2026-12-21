@@ -36,6 +36,7 @@ import { detectWorkContext, readWorkContextMode, scanProjectFiles, workContextNo
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
+import { recordPromptShape } from './lib/plan-turn-guard.mjs';
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
 const _omcRoot = process.env.CLAUDE_PLUGIN_ROOT ||
@@ -217,7 +218,7 @@ const RALPH_GATE_WELL_SPECIFIED_SIGNALS = [
   /\bin\s+[\w/.-]+\.(?:ts|js|py|go|rs|java|tsx|jsx)\b/,
   /\b(?:npm\s+test|npx\s+(?:vitest|jest)|pytest|cargo\s+test|go\s+test|make\s+test)\b/i,
 ];
-const EXECUTION_GATE_KEYWORDS = new Set(['ralph', 'autopilot', 'team']);
+const EXECUTION_GATE_KEYWORDS = new Set(['ralph', 'autopilot', 'team', 'ultragoal']);
 const ralphGateNote = gated =>
   `[RALPLAN GATE] Redirecting ${gated.join(', ')} \u2192 ralplan for scoping.\n` +
   `Tip: add a concrete anchor to run directly next time:\n` +
@@ -226,13 +227,13 @@ const ralphGateNote = gated =>
   `  \u2022 "ralph fix processKeyword"           (symbol name)\n` +
   `Or prefix with \`force:\` / \`!\` to bypass.`;
 
-// Same text as TypeScript removeCodeBlocks: the gate reads file paths and
-// symbols, so the sanitizer that strips them must not run first.
-function removeCodeBlocksForRalphGate(text) {
+// Same text as TypeScript sanitizeForRalplanGate. Fences are dropped, but the
+// inner text of single-backtick spans stays: the gate reads file paths and symbols.
+function sanitizeForRalplanGate(text) {
   return text
     .replace(/```[\s\S]*?```/g, '')
     .replace(/~~~[\s\S]*?~~~/g, '')
-    .replace(/`[^`]+`/g, '');
+    .replace(/`([^`]+)`/g, '$1');
 }
 
 function isUnderspecifiedForRalphGate(text) {
@@ -2277,6 +2278,8 @@ async function main() {
     setJevSessionId(sessionId, data.agent_id || data.agentId);
     const omcRoot = await resolveOmcStateRoot(directory);
     await attachJevDeliveryGuardMessage(data, omcRoot);
+    // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): records the prompt before the early exits below.
+    await recordPromptShape(data);
     finishPlanAttestationNotice = await attachPlanAttestationNotice(data, omcRoot);
 
     const prompt = extractPrompt(input);
@@ -2519,7 +2522,7 @@ async function main() {
     // RALPLAN gate (issue #997), applied before task-size suppression as in the TypeScript
     // bridge: an underspecified ralph prompt is redirected to ralplan, and the heavy-mode
     // suppression below is skipped because the task is planned, not executed.
-    const ralphGated = applyRalphRalplanGate(resolved, removeCodeBlocksForRalphGate(prompt), disabledKeywords);
+    const ralphGated = applyRalphRalplanGate(resolved, sanitizeForRalplanGate(prompt), disabledKeywords);
     if (ralphGated) {
       resolved = ralphGated.matches;
       taskSizeNotes.push(`${ralphGated.note}\n\n`);
