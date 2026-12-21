@@ -17,7 +17,7 @@ vi.mock("child_process", async (importOriginal) => {
 
 vi.mock("fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("fs")>();
-  return { ...actual, readFileSync: vi.fn(actual.readFileSync) };
+  return { ...actual, readFileSync: vi.fn(actual.readFileSync), writeFileSync: vi.fn(actual.writeFileSync) };
 });
 
 vi.mock("../../platform/process-utils.js", async (importOriginal) => {
@@ -353,7 +353,7 @@ describe("speak", () => {
     expect(existsSync(text)).toBe(false);
   });
 
-  it("ends an engine group that outlived its runner before discarding the record", () => {
+  it("keeps tracking when a dead runner's group cannot be verified", () => {
     const stateDir = join(dir, "omc-home", "state");
     mkdirSync(stateDir, { recursive: true });
     const text = join(stateDir, "voice-speech-0f3c2a1e-1111-4222-8333-444455556666.txt");
@@ -363,13 +363,11 @@ describe("speak", () => {
     writeFileSync(record, `${dead.pid}\nrecorded-identity\n${text}\n`);
 
     vi.mocked(getProcessStartIdentitySync).mockReturnValueOnce(null);
-    const groupProbes: number[] = [];
-    const kill = vi.spyOn(process, "kill").mockImplementation((target) => {
+    const signals: Array<[number, string | number | undefined]> = [];
+    const kill = vi.spyOn(process, "kill").mockImplementation((target, signal) => {
       if (target === dead.pid) throw Object.assign(new Error("gone"), { code: "ESRCH" });
-      if (target === -(dead.pid as number)) {
-        groupProbes.push(target);
-        throw Object.assign(new Error("gone"), { code: "ESRCH" });
-      }
+      // The group id is still in use, but it cannot be proven to be the recorded runner's group.
+      signals.push([target, signal]);
       return true;
     });
     try {
@@ -377,9 +375,31 @@ describe("speak", () => {
     } finally {
       kill.mockRestore();
     }
-    expect(groupProbes).toContain(-(dead.pid as number));
-    expect(existsSync(record)).toBe(false);
-    expect(existsSync(text)).toBe(false);
+    // Only the liveness probe ran; the ambiguous group was not signalled.
+    expect(signals.every(([, signal]) => signal === 0)).toBe(true);
+    expect(existsSync(record)).toBe(true);
+    expect(existsSync(text)).toBe(true);
+  });
+
+  it("force-stops the runner when the identity record cannot be published", async () => {
+    const actualFs = await vi.importActual<typeof import("fs")>("fs");
+    const stateDir = join(dir, "omc-home", "state");
+    fakeEngine(dir, "rollback-tts", "exec sleep 30");
+    const record = join(stateDir, "voice-speaker.pid");
+    vi.mocked(writeFileSync).mockImplementation((path, data, options) => {
+      // The final record has pid, identity and text lines; the pending one has only three parts.
+      if (typeof data === "string" && data.split("\n").length === 4) throw new Error("disk full");
+      return actualFs.writeFileSync(path, data, options);
+    });
+    try {
+      expect(() => speak("rollback", { env: { ...process.env, OMC_VOICE_TTS_CMD: "rollback-tts {text_path}" } })).toThrow(
+        "disk full",
+      );
+    } finally {
+      vi.mocked(writeFileSync).mockImplementation(actualFs.writeFileSync);
+    }
+
+    await waitFor(() => !existsSync(record) && !existsSync(join(stateDir, "voice-speaker.lock")));
   });
 
   it("removes the spoken text and speaker record when the engine cannot start", async () => {

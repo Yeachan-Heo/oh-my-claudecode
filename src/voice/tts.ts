@@ -358,38 +358,43 @@ function signalSpeaker(speaker: SpeakerRecord): SignalOutcome {
   }
 }
 
-/** Ends a group whose runner is confirmed dead, so an engine that outlived the runner cannot keep playing. */
-function endOrphanedSpeakerGroup(pid: number): boolean {
+/**
+ * A dead runner does not prove that its engine group is ours: a stale pid can be reused by an unrelated group leader after
+ * the original group exits. Ownership of the surviving group cannot be verified, so this only reports whether it is gone;
+ * the caller keeps the record and blocks replacement while the group is still alive.
+ */
+function isOrphanedSpeakerGroupGone(pid: number): boolean {
+  return !isSpeakerGroupAlive(pid);
+}
+
+/** Ends a runner that was spawned but has no published record yet, and reports whether its group is gone. */
+function endUntrackedSpeaker(pid: number): boolean {
   if (process.platform === "win32") {
     spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
       stdio: "ignore",
       windowsHide: true,
       timeout: TASKKILL_TIMEOUT_MS,
     });
-    return true;
+    return !isSpeakerGroupAlive(pid);
   }
   try {
     process.kill(-pid, "SIGKILL");
     return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH" || !isSpeakerGroupAlive(pid);
+    // A synchronous caller cannot wait for its own child to be reaped, so a delivered SIGKILL is treated as enough.
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
   }
 }
 
-/** Ends a runner that was spawned but has no published record yet. */
-function endUntrackedSpeaker(pid: number): void {
-  if (process.platform === "win32") {
-    spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
-      stdio: "ignore",
-      windowsHide: true,
-      timeout: TASKKILL_TIMEOUT_MS,
-    });
-    return;
-  }
+/** Publishes a record atomically, so a failed write never destroys the pending record that already exists. */
+function publishSpeakerRecord(path: string, content: string): void {
+  const tempPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    process.kill(-pid, "SIGTERM");
-  } catch {
-    // Best effort: the runner also exits on its own when the engine cannot start.
+    writeFileSync(tempPath, content, { mode: 0o600 });
+    renameSync(tempPath, path);
+  } catch (error) {
+    rmSync(tempPath, { force: true });
+    throw error;
   }
 }
 
@@ -441,8 +446,9 @@ function stopSpeakingLocked(): StopResult {
       // engine starts over the live runner, and let the runner remove the record when it ends.
       return { stopped: false, blocked: true };
     }
-    // The runner is gone; end an engine that outlived it before clearing the record and unblocking replacement.
-    if (!endOrphanedSpeakerGroup(speaker.pid)) return { stopped: false, blocked: true };
+    // The runner is gone; an engine that outlived it cannot be distinguished from an unrelated reused group, so keep
+    // the record and block replacement until the group is gone.
+    if (!isOrphanedSpeakerGroupGone(speaker.pid)) return { stopped: false, blocked: true };
     removeSpeaker(recordPath, speaker.textPath);
     return { stopped: false, blocked: false };
   }
@@ -452,8 +458,9 @@ function stopSpeakingLocked(): StopResult {
       // A live pid with a failed lookup may still be the speaker. Keep the record and text so a later stop can end it.
       return { stopped: false, blocked: true };
     }
-    // The pid is gone: the runner was killed before its cleanup. Its engine may still be in the runner-led group.
-    if (!endOrphanedSpeakerGroup(speaker.pid)) return { stopped: false, blocked: true };
+    // The pid is gone: the runner was killed before its cleanup. Its group may still play, and a reused group id cannot
+    // be told apart from ours, so keep tracking and block replacement until the group is gone.
+    if (!isOrphanedSpeakerGroupGone(speaker.pid)) return { stopped: false, blocked: true };
     removeSpeaker(recordPath, speaker.textPath);
     return { stopped: false, blocked: false };
   }
@@ -517,17 +524,33 @@ export function speak(text: string, options: TtsOptions = {}): number | null {
     // Publish the record before the slow start-identity lookup: until it completes, another stop must know that a
     // runner exists so it cannot start a second engine over it.
     try {
-      writeFileSync(recordPath, `${child.pid}\n${PENDING_IDENTITY}\n${textPath}\n`, { mode: 0o600 });
+      publishSpeakerRecord(recordPath, `${child.pid}\n${PENDING_IDENTITY}\n${textPath}\n`);
     } catch (error) {
       // An unpublished runner cannot be stopped by a later reply; end it now rather than leave it untracked.
-      endUntrackedSpeaker(child.pid);
+      if (!endUntrackedSpeaker(child.pid)) {
+        // The group survived the force stop; a replacement must not start over it.
+        try {
+          publishSpeakerRecord(recordPath, `${child.pid}\n${PENDING_IDENTITY}\n${textPath}\n`);
+        } catch {
+          // The state directory cannot hold the record either; the force stop is the only remaining guard.
+        }
+      }
       rmSync(textPath, { force: true });
       throw error;
     }
     const startIdentity = getProcessStartIdentitySync(child.pid);
     // Without a verified identity the runner cannot be told apart from a reused pid later. The pending record remains
     // so a later stop blocks on the live pid instead of losing the runner.
-    if (startIdentity !== null) writeFileSync(recordPath, `${child.pid}\n${startIdentity}\n${textPath}\n`, { mode: 0o600 });
+    if (startIdentity !== null) {
+      try {
+        publishSpeakerRecord(recordPath, `${child.pid}\n${startIdentity}\n${textPath}\n`);
+      } catch (error) {
+        // The atomic publication kept the pending record, but the live runner is not verifiable; end it and clear the
+        // record only when the force stop succeeded, otherwise keep the pending record to block a replacement.
+        if (endUntrackedSpeaker(child.pid)) removeSpeaker(recordPath, textPath);
+        throw error;
+      }
+    }
     return child.pid;
   } finally {
     release();
