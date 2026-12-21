@@ -951,6 +951,7 @@ text_edit(path="src/legacy.txt", old_string="abc", new_string="xyz")
 ```
 
 Replaces `old_string` once (or every match with `replace_all`) and keeps the encoding, byte order mark, line ends and file mode. The file must lie inside the project. The edit is refused when `new_string` has a character the encoding cannot hold, or when the file does not decode and encode back to the same bytes.
+
 ---
 
 ## Research Ledger
