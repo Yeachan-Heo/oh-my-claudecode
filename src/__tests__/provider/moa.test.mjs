@@ -371,8 +371,9 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
       expect(r.headers.authorization).toBeUndefined();
       expect(r.headers['x-team']).toBe('red');
     }
-    for (const r of fake.requests.filter((entry) => entry.method === 'POST')) expect(r.json.seed).toBe(7);
-    expect(fake.requests.filter(isAgg)[0].json.messages.at(-1).content.at(-1).text).toContain('answer from ref-a');
+    const posts = fake.requests.filter((entry) => entry.method === 'POST');
+    for (const r of posts) expect(r.json.seed).toBe(7);
+    expect(posts.filter(isAgg)[0].json.messages.at(-1).content.at(-1).text).toContain('answer from ref-a');
   });
 
   it('(6) GET /v1/models adds the enabled presets to the upstream list; an upstream failure leaves only the presets', async () => {
