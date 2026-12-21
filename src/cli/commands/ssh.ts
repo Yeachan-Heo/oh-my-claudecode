@@ -6,10 +6,11 @@
 
 import { Command } from 'commander';
 import { spawn } from 'child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'fs';
+import { mkdirSync } from 'fs';
 import { homedir } from 'os';
 import { join, resolve } from 'path';
 import { createInterface } from 'readline/promises';
+import { appendRegularFile, readRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { lockPathFor, withFileLock } from '../../lib/file-lock.js';
 import {
@@ -141,10 +142,15 @@ function addKnownHostLine(line: string): boolean {
   const dir = join(homedir(), '.ssh');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const path = join(dir, 'known_hosts');
-  const current = existsSync(path) ? readFileSync(path, 'utf8') : '';
+  let current = '';
+  try {
+    current = readRegularFile(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
   if (current.split('\n').includes(line)) return false;
   const separator = current.length > 0 && !current.endsWith('\n') ? '\n' : '';
-  appendFileSync(path, `${separator}${line}\n`, { mode: 0o600 });
+  appendRegularFile(path, `${separator}${line}\n`, 0o600);
   return true;
 }
 
@@ -160,7 +166,11 @@ async function askYesNo(question: string): Promise<boolean> {
   if (!process.stdin.isTTY) return false;
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
-    return /^y(es)?$/i.test((await rl.question(question)).trim());
+    const closed = new Promise<boolean>((resolveClosed) => {
+      rl.once('close', () => resolveClosed(false));
+    });
+    const answer = rl.question(question).then((value) => /^y(es)?$/i.test(value.trim()));
+    return await Promise.race([answer, closed]);
   } finally {
     rl.close();
   }

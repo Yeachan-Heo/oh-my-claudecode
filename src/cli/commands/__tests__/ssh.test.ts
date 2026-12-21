@@ -14,40 +14,56 @@ const readlineMock = vi.hoisted(() => ({
   answers: [] as Array<string | Error>,
   questions: [] as string[],
   closeCount: 0,
+  closeOnQuestion: false,
 }));
 
 vi.mock('readline/promises', () => ({
-  createInterface: () => ({
-    question: async (question: string) => {
-      readlineMock.questions.push(question);
-      const next = readlineMock.answers.shift();
-      if (next instanceof Error) throw next;
-      if (next === undefined) throw new Error('no fake readline answer');
-      return next;
-    },
-    close: () => {
-      readlineMock.closeCount += 1;
-    },
-  }),
+  createInterface: () => {
+    const closeListeners: Array<() => void> = [];
+    const emitClose = (): void => {
+      for (const listener of closeListeners.splice(0)) listener();
+    };
+    return {
+      question: (question: string) => {
+        readlineMock.questions.push(question);
+        if (readlineMock.closeOnQuestion) {
+          readlineMock.closeOnQuestion = false;
+          queueMicrotask(emitClose);
+          return new Promise<never>(() => {});
+        }
+        const next = readlineMock.answers.shift();
+        if (next instanceof Error) return Promise.reject(next);
+        if (next === undefined) return Promise.reject(new Error('no fake readline answer'));
+        return Promise.resolve(next);
+      },
+      once: (event: string, listener: () => void) => {
+        if (event === 'close') closeListeners.push(listener);
+      },
+      close: () => {
+        readlineMock.closeCount += 1;
+        emitClose();
+      },
+    };
+  },
 }));
 
 const fsMock = vi.hoisted(() => ({
-  onKnownHostsRead: null as (() => void) | null,
+  onKnownHostsOpen: null as (() => void) | null,
 }));
 
-vi.mock('fs', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('fs')>();
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
   return {
     ...actual,
-    readFileSync: ((...args: unknown[]) => {
+    openSync: ((...args: unknown[]) => {
       const target = args[0];
-      if (typeof target === 'string' && target.endsWith('known_hosts') && fsMock.onKnownHostsRead) {
-        const hook = fsMock.onKnownHostsRead;
-        fsMock.onKnownHostsRead = null;
+      if (typeof target === 'string' && target.endsWith('known_hosts') && fsMock.onKnownHostsOpen) {
+        const hook = fsMock.onKnownHostsOpen;
+        fsMock.onKnownHostsOpen = null;
         hook();
       }
-      return (actual.readFileSync as (...readArgs: unknown[]) => unknown)(...args);
-    }) as typeof actual.readFileSync,
+      return (actual.openSync as (...openArgs: unknown[]) => unknown)(...args);
+    }) as typeof actual.openSync,
   };
 });
 
@@ -116,7 +132,8 @@ beforeEach(() => {
   readlineMock.answers.length = 0;
   readlineMock.questions.length = 0;
   readlineMock.closeCount = 0;
-  fsMock.onKnownHostsRead = null;
+  readlineMock.closeOnQuestion = false;
+  fsMock.onKnownHostsOpen = null;
   vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
     logs.push(args.map(String).join(' '));
   });
@@ -231,6 +248,25 @@ describe('omc ssh add, list, remove', () => {
     await removing;
     expect(process.exitCode).toBeUndefined();
     expect(readRegistry(userRegistryPath())).toEqual([{ name: 'staging', host: 'staging.example.com' }]);
+  });
+
+  it('preserves non-object raw entries when adding and removing hosts', async () => {
+    mkdirSync(join(root, 'omc-home'), { recursive: true });
+    writeFileSync(
+      userRegistryPath(),
+      JSON.stringify(['junk', null, { name: 'prod', host: 'example.com' }]),
+    );
+    await run(['add', 'staging', 'staging.example.com']);
+    expect(process.exitCode).toBeUndefined();
+    expect(readRegistry(userRegistryPath())).toEqual([
+      'junk',
+      null,
+      { name: 'prod', host: 'example.com' },
+      { name: 'staging', host: 'staging.example.com' },
+    ]);
+    await run(['remove', 'prod']);
+    expect(process.exitCode).toBeUndefined();
+    expect(readRegistry(userRegistryPath())).toEqual(['junk', null, { name: 'staging', host: 'staging.example.com' }]);
   });
 
   it('removes every entry with the requested name when the registry has duplicates', async () => {
@@ -577,7 +613,7 @@ describe.skipIf(!posix)('omc ssh add --trust-host', () => {
     mkdirSync(join(root, 'home', '.ssh'), { recursive: true });
     writeFileSync(knownHostsPath(), 'other.example ssh-ed25519 OLDKEY\n');
     let lockHeld = false;
-    fsMock.onKnownHostsRead = () => {
+    fsMock.onKnownHostsOpen = () => {
       const lock = acquireFileLockSync(lockPathFor(userRegistryPath()), { timeoutMs: 0 });
       lockHeld = lock === null;
       if (lock) releaseFileLockSync(lock);
@@ -585,11 +621,32 @@ describe.skipIf(!posix)('omc ssh add --trust-host', () => {
     try {
       await run(['add', 'prod', 'example.com', '--trust-host'], async () => true);
     } finally {
-      fsMock.onKnownHostsRead = null;
+      fsMock.onKnownHostsOpen = null;
     }
     expect(lockHeld).toBe(true);
     expect(process.exitCode).toBeUndefined();
     expect(readRegistry(userRegistryPath())).toEqual([{ name: 'prod', host: 'example.com' }]);
+  });
+
+  it('treats TTY EOF on the trust prompt as a refusal', async () => {
+    readlineMock.closeOnQuestion = true;
+    await runWithTty(['add', 'prod', 'example.com', '--trust-host'], []);
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('host key not trusted');
+    expect(readlineMock.closeCount).toBe(1);
+    expect(existsSync(knownHostsPath())).toBe(false);
+    expect(existsSync(userRegistryPath())).toBe(false);
+  });
+
+  it('rejects a FIFO known_hosts without blocking and rolls back the registry', async () => {
+    mkdirSync(join(root, 'home', '.ssh'), { recursive: true });
+    execFileSync('mkfifo', [knownHostsPath()]);
+    const started = Date.now();
+    await run(['add', 'prod', 'example.com', '--trust-host'], async () => true);
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('is not a regular file');
+    expect(readRegistry(userRegistryPath())).toEqual([]);
+    expect(Date.now() - started).toBeLessThan(3000);
   });
 });
 
