@@ -73,9 +73,13 @@ const OMC_HUD_MODE_LINE_PATTERN = /^\s*⏵⏵\s+.*\(shift\+tab to cycle\)/i;
 const SAVED_TRANSCRIPT_COMMAND_PATTERN =
   /^\s*(?:[$#%]|❯)\s*(?:cat|bat|less|more|tail|head|sed|awk)\b.*(?:hud|transcript|terminal|output|copied|\.txt)\b/i;
 
-/** Plain-language labels commonly pasted above copied terminal/HUD output. */
+/**
+ * Header line pasted above copied terminal/HUD output, such as "copied from saved terminal output:".
+ * It must be the whole line (start of line, trailing colon, words only after the phrase), so a live pane
+ * that merely mentions "Copied from src/a.ts" is not read as a saved transcript.
+ */
 const SAVED_TRANSCRIPT_LABEL_PATTERN =
-  /\b(?:copied\s+from|saved\s+terminal\s+output|terminal\s+transcript|copied\s+hud)\b/i;
+  /^\s*(?:copied\s+from(?:\s+[a-z]+)*|saved\s+terminal\s+output|terminal\s+transcript|copied\s+hud)\s*:\s*$/i;
 
 /** Rate-limit text shown by the live Claude/OMC limit screen, not arbitrary API/log output. */
 const OMC_HUD_RATE_LIMIT_SCREEN_PATTERNS = [
