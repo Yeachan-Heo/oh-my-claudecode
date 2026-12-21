@@ -248,6 +248,7 @@ function main() {
   if (!dir) fail(2, 'no pool directory: set quota.pool.dir or OMC_PROVIDER_POOL_DIR (there is no default); nothing is written');
   const pattern = profile.quota.stopPattern;
   if (!pattern) fail(2, 'no stop pattern: set quota.stopPattern or OMC_PROVIDER_STOP_PATTERN (there is no default); nothing is written');
+  if (profile.quota.adapter === 'clawrouter-usage') fail(2, 'quota.adapter clawrouter-usage: the guard reads no 5 h or weekly window; the quota gate refuses new starts at the budget instead; nothing is written');
   try { mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch (e) { fail(2, `pool directory cannot be created (${e.message}); state unchanged`); }
 
   const once = process.argv.includes('--once');

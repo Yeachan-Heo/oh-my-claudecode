@@ -283,7 +283,7 @@
           {
             "type": "command",
             "command": "node",
-            "timeout": 3,
+            "timeout": 10,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/workflow-drift-guard.mjs"

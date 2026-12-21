@@ -86,6 +86,7 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
         const account = Object.keys(KEYS).find((id) => auth === `Bearer ${KEYS[id]}`) ?? 'unknown';
         const record = {
           account,
+          url: req.url,
           session: req.headers['x-claude-code-session-id'] ?? null,
           agent: req.headers['x-claude-code-agent-id'] ?? null,
           headers: req.headers,
@@ -390,6 +391,55 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect(sent).not.toHaveProperty('top_k');
   });
 
+  it('(FB-wire) a request that moves to a fallback profile whose models translate goes to its chat-completions route with that profile values only', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'fallback-wire');
+    const chatAnswer = JSON.stringify({ id: 'c1', choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 2, completion_tokens: 1 } });
+    fake.answer = (r) => {
+      if (r.account === 'alpha') return RATE_LIMIT('7200');
+      return r.url === '/chat/completions' ? { status: 200, body: chatAnswer } : OK;
+    };
+    const models = (id, small) => ({ opus: { id }, sonnet: { id }, haiku: { id: small }, default: 'sonnet' });
+    const translated = (id, small) => ({
+      opus: { id, wireApi: 'chat-completions' }, sonnet: { id, wireApi: 'chat-completions' }, haiku: { id: small, wireApi: 'chat-completions' }, default: 'sonnet',
+    });
+    const doc = {
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: fake.url, shimNames: [], stateDir: c.stateDir, models: models('acme-large', 'acme-small'),
+          accounts: [{ id: 'alpha', label: 'alpha label', type: 'api-key', key: { file: c.keyFile('alpha') } }],
+          accountPool: { enabled: true, fallbackProfile: 'backup' },
+          extraHeaders: { 'x-team': 'main' }, extraBody: { top_k: 20 }, sessionAffinityHeader: 'x-main-affinity',
+        },
+        backup: {
+          baseUrl: fake.url, shimNames: [], stateDir: join(c.dir, 'state-backup'), models: translated('beta-large', 'beta-small'),
+          accounts: [{ id: 'gamma', label: 'gamma label', type: 'api-key', key: { file: c.keyFile('gamma') } }],
+          accountPool: { enabled: true },
+          extraHeaders: { 'x-team': 'backup' }, extraBody: { min_p: 0.1 }, sessionAffinityHeader: 'x-backup-affinity',
+        },
+      },
+    };
+    writeFileSync(join(c.dir, 'providers.jsonc'), `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    expect((await start(c)).code).toBe(0);
+    const body = JSON.stringify({ model: 'acme-large', max_tokens: 50, messages: [{ role: 'user', content: 'hi' }] });
+    const reply = await call(c, { body });
+    expect(reply.status).toBe(200);
+    expect(JSON.parse(reply.text).type).toBe('message');
+
+    const fallback = fake.seen.find((r) => r.account === 'gamma');
+    expect(fallback, 'the fallback account got the request').toBeDefined();
+    expect(fallback.url).toBe('/chat/completions');
+    expect(fallback.headers['x-team']).toBe('backup');
+    expect(fallback.headers['x-backup-affinity']).toBeDefined();
+    expect(fallback.headers['x-main-affinity']).toBeUndefined();
+    const sent = JSON.parse(fallback.body);
+    expect(sent.model).toBe('beta-large');
+    expect(Array.isArray(sent.messages)).toBe(true);
+    expect(sent.min_p).toBe(0.1);
+    expect(sent).not.toHaveProperty('top_k');
+  });
+
   it('(10) 5xx: the same account is retried twice, then one attempt on the next account without a bench, then its answer reaches the client', async () => {
     const fake = await makeFake();
     const c = newCase(fake, 'infra');
@@ -407,6 +457,18 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect((await call(both)).status).toBe(502);
     expect(fake.count('alpha')).toBe(3);
     expect(fake.count('beta')).toBe(1);
+  });
+
+  it('(27) an account whose key Node cannot put on a header is answered once: no retry on it, and the next account serves the request', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'invalid-key');
+    writeFileSync(join(c.dir, 'key-alpha'), `${KEYS.alpha}ĉ\n`, { mode: 0o600 });
+    expect((await start(c)).code).toBe(0);
+    expect((await call(c)).status).toBe(200);
+    expect(fake.count('alpha')).toBe(0);
+    expect(fake.count('beta')).toBe(1);
+    const log = readFileSync(join(c.proxyDir, 'proxy.log'), 'utf8');
+    expect(log.split('\n').filter((line) => line.includes('held status=502 account=alpha'))).toHaveLength(1);
   });
 
   it('(11) 403: the first answers reach the client unchanged; the third one in a row benches the account for 10 minutes with reason forbidden', async () => {
@@ -702,11 +764,16 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
       body: JSON.stringify({ id: 'c1', object: 'chat.completion', model: 'acme-large', choices: [{ index: 0, message: { role: 'assistant', content: 'hi there' }, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 2 } }),
     });
     expect((await start(c)).code).toBe(0);
-    const response = await call(c);
+    const response = await call(c, { body: '{"model":"acme-large","messages":[{"role":"user","content":"hi"}]}' });
     expect(response.status).toBe(200);
     expect(JSON.parse(response.text).content).toEqual([{ type: 'text', text: 'hi there' }]);
     expect(fake.seen[0].account).toBe('alpha');
-    expect(JSON.parse(fake.seen[0].body).model).toBe('acme-large');
-    expect(Array.isArray(JSON.parse(fake.seen[0].body).messages)).toBe(true);
+    const sent = JSON.parse(fake.seen[0].body);
+    expect(sent.model).toBe('acme-large');
+    expect(fake.seen[0].url).toMatch(/\/chat\/completions$/);
+    expect(Array.isArray(sent.messages)).toBe(true);
+    expect(sent.messages.every((message) => typeof message.role === 'string' && typeof message.content === 'string')).toBe(true);
+    expect(sent).not.toHaveProperty('system');
+    expect(JSON.parse(response.text).usage).toMatchObject({ input_tokens: 3, output_tokens: 2 });
   });
 });

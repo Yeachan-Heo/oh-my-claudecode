@@ -18,7 +18,9 @@ const VISION = 'acme-vision';
 const PLACEHOLDER = '[image omitted: handled by the vision model in an earlier turn]';
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==';
 const IMAGE = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG } };
+const IMAGE_2 = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACAQMAAAC0aWvaAAAABlBMVEUAAAD///+l2Z/dAAAAAXRSTlMAQObYZgAAAAxJREFUCNdjYGBgAAAABAABJzQnCgAAAABJRU5ErkJggg==' } };
 const TOOLS = [{ name: 'Read', input_schema: { type: 'object' } }];
+const imageN = (n) => ({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: `FAKE-IMAGE-${n}` } });
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 
 describe.skipIf(process.platform === 'win32')('gateway image turns (router.visionModel)', () => {
@@ -128,11 +130,11 @@ describe.skipIf(process.platform === 'win32')('gateway image turns (router.visio
   }
 
   // Client request through the gateway. The body is a string (sent as it is) or an object.
-  function post(port, body, session = 'sess-1') {
+  function post(port, body, session = 'sess-1', path = '/v1/messages') {
     const payload = typeof body === 'string' ? body : JSON.stringify(body);
     const headers = { 'content-type': 'application/json', authorization: 'Bearer client-placeholder', 'x-claude-code-session-id': session };
     return new Promise((done, fail) => {
-      const req = http.request({ host: '127.0.0.1', port, method: 'POST', path: '/v1/messages', headers }, (res) => {
+      const req = http.request({ host: '127.0.0.1', port, method: 'POST', path, headers }, (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
         res.on('end', () => done({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
@@ -168,6 +170,51 @@ describe.skipIf(process.platform === 'win32')('gateway image turns (router.visio
     const body = JSON.stringify(imageTurn());
     expect((await post(port, body)).status).toBe(200);
     expect(fake.seen).toHaveLength(1);
+    expect(sha256(fake.seen[0].body)).toBe(sha256(body));
+  }, 60000);
+
+  it('(a) the switch off with a translated extra model: count_tokens is forwarded as before', async () => {
+    const fake = await fakeProvider();
+    const c = newCase('off-extra', { upstream: fake.url, router: { visionModel: false }, extraModels: { x: { id: 'acme-chat', wireApi: 'chat-completions' } } });
+    const port = await startGateway(c, fake.url);
+    const answer = await post(port, { model: MAIN, messages: [{ role: 'user', content: 'hi' }] }, 'sess-1', '/v1/messages/count_tokens');
+    expect(answer.status).toBe(200);
+    expect(fake.seen).toHaveLength(1);
+    expect(fake.seen[0].url).toBe('/v1/messages/count_tokens');
+  }, 60000);
+
+  it('(a) the switch on: a main tier with vision true gets the body byte for byte', async () => {
+    const fake = await fakeProvider();
+    const c = newCase('tier-vision', { upstream: fake.url });
+    const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+    for (const tier of ['opus', 'sonnet', 'haiku']) doc.profiles.acme.models[tier].vision = true;
+    writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const port = await startGateway(c, fake.url);
+    const body = JSON.stringify(imageTurn());
+    expect((await post(port, body)).status).toBe(200);
+    expect(fake.seen).toHaveLength(1);
+    expect(fake.seen[0].parsed.model).toBe(MAIN);
+    expect(sha256(fake.seen[0].body)).toBe(sha256(body));
+  }, 60000);
+
+  it('(a) the switch on: a text-only body reaches the main model byte for byte', async () => {
+    const fake = await fakeProvider();
+    const c = newCase('text-only', { upstream: fake.url });
+    const port = await startGateway(c, fake.url);
+    const body = JSON.stringify({ model: MAIN, max_tokens: 16, messages: [{ role: 'user', content: 'plain text' }] });
+    expect((await post(port, body)).status).toBe(200);
+    expect(fake.seen).toHaveLength(1);
+    expect(sha256(fake.seen[0].body)).toBe(sha256(body));
+  }, 60000);
+
+  it('(a) the switch on: a request that names the vision model id is not rerouted', async () => {
+    const fake = await fakeProvider();
+    const c = newCase('vision-id', { upstream: fake.url });
+    const port = await startGateway(c, fake.url);
+    const body = JSON.stringify({ ...imageTurn(), model: VISION });
+    expect((await post(port, body)).status).toBe(200);
+    expect(fake.seen).toHaveLength(1);
+    expect(fake.seen[0].parsed.model).toBe(VISION);
     expect(sha256(fake.seen[0].body)).toBe(sha256(body));
   }, 60000);
 
@@ -226,6 +273,72 @@ describe.skipIf(process.platform === 'win32')('gateway image turns (router.visio
     expect(imagesIn(main.parsed)).toBe(0);
   }, 60000);
 
+  it('(d) the bridge describes an image once: a tool continuation with the same image reuses the description', async () => {
+    const fake = await fakeProvider();
+    const c = newCase('bridge-cache', { upstream: fake.url, extraModels: { v: { id: VISION, vision: true, agent: false } } });
+    const port = await startGateway(c, fake.url);
+    expect((await post(port, imageTurn())).status).toBe(200);
+    expect((await post(port, toolContinuation())).status).toBe(200);
+    expect(fake.seen.filter((r) => r.parsed.model === VISION)).toHaveLength(1);
+    const mains = fake.seen.filter((r) => r.parsed.model === MAIN);
+    expect(mains).toHaveLength(2);
+    expect(mains[1].parsed.messages[0].content[0]).toEqual({ type: 'text', text: '[image 1: a red square]' });
+    const other = { ...toolContinuation(), messages: [{ role: 'user', content: [IMAGE_2, { type: 'text', text: 'and this one' }] }] };
+    expect((await post(port, other)).status).toBe(200);
+    expect(fake.seen.filter((r) => r.parsed.model === VISION)).toHaveLength(2);
+  }, 60000);
+
+  it('(d) the bridge call carries the profile extraHeaders and extraBody', async () => {
+    const fake = await fakeProvider();
+    const c = newCase('bridge-headers', { upstream: fake.url, extraModels: { v: { id: VISION, vision: true, agent: false } } });
+    const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+    doc.profiles.acme.extraHeaders = { 'x-team': 'team-a' };
+    doc.profiles.acme.extraBody = { metadata: { tag: 'bridge' } };
+    writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const port = await startGateway(c, fake.url);
+    expect((await post(port, imageTurn())).status).toBe(200);
+    const bridged = fake.seen.filter((r) => r.parsed.model === VISION);
+    expect(bridged).toHaveLength(1);
+    expect(bridged[0].headers['x-team']).toBe('team-a');
+    expect(bridged[0].parsed.metadata).toEqual({ tag: 'bridge' });
+  }, 60000);
+
+  it('(d) two requests with the same new image at the same time make one bridge call', async () => {
+    const fake = await fakeProvider({ visionDelayMs: 300 });
+    const c = newCase('bridge-parallel', { upstream: fake.url, extraModels: { v: { id: VISION, vision: true, agent: false } } });
+    const port = await startGateway(c, fake.url);
+    const turn = imageTurn('same picture');
+    const [first, second] = await Promise.all([post(port, turn, 'sess-a'), post(port, turn, 'sess-b')]);
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(fake.seen.filter((r) => r.parsed.model === VISION)).toHaveLength(1);
+  }, 60000);
+
+  it('(d) the description cache drops the least recently used image: a hit keeps an image, the next new one evicts another', async () => {
+    const fake = await fakeProvider();
+    const c = newCase('bridge-lru', { upstream: fake.url, extraModels: { v: { id: VISION, vision: true, agent: false } } });
+    const port = await startGateway(c, fake.url);
+    const visionCalls = () => fake.seen.filter((r) => r.parsed.model === VISION).length;
+    const turnWith = (n) => ({ model: MAIN, max_tokens: 16, messages: [{ role: 'user', content: [imageN(n), { type: 'text', text: 'what is it?' }] }] });
+    for (let n = 0; n < 256; n++) expect((await post(port, turnWith(n))).status).toBe(200);
+    expect(visionCalls()).toBe(256);
+    expect((await post(port, turnWith(0))).status).toBe(200);
+    expect((await post(port, turnWith(256))).status).toBe(200);
+    expect(visionCalls()).toBe(257);
+    expect((await post(port, turnWith(0))).status).toBe(200);
+    expect(visionCalls()).toBe(257);
+  }, 120000);
+
+  it('(d) an image-only first message (no text in the conversation) is the current turn: the bridge describes it', async () => {
+    const fake = await fakeProvider();
+    const c = newCase('image-only', { upstream: fake.url, extraModels: { v: { id: VISION, vision: true, agent: false } } });
+    const port = await startGateway(c, fake.url);
+    expect((await post(port, { model: MAIN, max_tokens: 16, messages: [{ role: 'user', content: [IMAGE] }] })).status).toBe(200);
+    expect(fake.seen.filter((r) => r.parsed.model === VISION)).toHaveLength(1);
+    const main = fake.seen.find((r) => r.parsed.model === MAIN);
+    expect(main.parsed.messages[0].content[0]).toEqual({ type: 'text', text: '[image 1: a red square]' });
+  }, 60000);
+
   it('(d) the bridge answers 502 after one retry when the vision model is too slow; the main model gets nothing', async () => {
     const fake = await fakeProvider({ visionDelayMs: 300 });
     const c = newCase('slow', { upstream: fake.url, extraModels: { v: { id: VISION, vision: true, agent: false } } });
@@ -253,6 +366,16 @@ describe.skipIf(process.platform === 'win32')('gateway image turns (router.visio
     const port = await startGateway(c, fake.url);
     expect((await post(port, imageTurn())).status).toBe(400);
     expect(fake.seen).toHaveLength(0);
+  }, 60000);
+
+  it('(e) vision --model keeps the valid entries of the settings file and drops the others', async () => {
+    const c = newCase('timeout-model', { upstream: 'http://127.0.0.1:9' });
+    const file = join(c.stateDir, 'route', 'vision-settings.json');
+    mkdirSync(join(c.stateDir, 'route'), { recursive: true });
+    writeFileSync(file, JSON.stringify({ timeoutMs: 'soon', models: { v: 'slow', w: 5000 } }));
+    const res = await run(['vision', '--timeout', '5s', '--model', 'v', '--profile', 'acme', '--state-dir', c.stateDir], c.env);
+    expect(res.code, res.err).toBe(0);
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ models: { w: 5000, v: 5000 } });
   }, 60000);
 
   it('(e) vision --timeout accepts seconds, s and ms and writes the value; bad values exit 2 and leave the file unchanged', async () => {

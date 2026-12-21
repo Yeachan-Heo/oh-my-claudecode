@@ -12,7 +12,8 @@
 // Each call is one line in <stateDir>/offload/ledger.jsonl (cost, no text). The worker has its own limit of 120 s per call.
 // Calls go through callModel (lib/model-call.cjs): the wire format of the tier, the key of the profile, no gateway.
 // The idea (a tool reads the files and the cost of the worker is explicit) follows rtk docs/guide/pipelines/tasks.md (Apache-2.0).
-const { appendFileSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } = require('node:fs');
+const { randomBytes } = require('node:crypto');
+const { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
 const { basename, dirname, isAbsolute, relative, resolve, sep } = require('node:path');
 const { loadProfile, statePath } = require('./lib/profile.cjs');
 const { callModel } = require('./lib/model-call.cjs');
@@ -39,12 +40,27 @@ function readStdin() {
   });
 }
 
-// The head of a file up to maxBytes; a cut never splits a UTF-8 sequence, and the cut is marked with its size.
-function capBytes(buffer, maxBytes) {
-  if (buffer.length <= maxBytes) return buffer.toString('utf8');
+// The head of a file up to maxBytes; a cut never splits a UTF-8 sequence, and the cut is marked with the size of the file (total).
+function capBytes(buffer, maxBytes, total = buffer.length) {
+  if (total <= maxBytes) return buffer.toString('utf8');
   let keep = maxBytes;
   while (keep > 0 && (buffer[keep] & 0xc0) === 0x80) keep--;
-  return `${buffer.subarray(0, keep).toString('utf8')}\n[${buffer.length - keep} bytes cut]`;
+  return `${buffer.subarray(0, keep).toString('utf8')}\n[${total - keep} bytes cut]`;
+}
+
+// The first maxBytes + 1 bytes of a regular file and the size of the file. Only regular files are read: a FIFO or a device
+// would block the read, and a large file is not loaded whole.
+function readHead(path, maxBytes) {
+  if (!statSync(path).isFile()) throw Object.assign(new Error('not a regular file'), { refusal: 'not a regular file' });
+  const fd = openSync(path, 'r');
+  try {
+    const { size } = fstatSync(fd);
+    const buffer = Buffer.alloc(Math.min(size, maxBytes + 1));
+    const read = readSync(fd, buffer, 0, buffer.length, 0);
+    return { buffer: buffer.subarray(0, read), size };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 // The target of generate: a path inside the project root, outside the forbidden components, with a directory that resolves
@@ -69,10 +85,16 @@ function checkTarget(target, base, env) {
   return { path: abs };
 }
 
+// The temporary name is random and the file is created exclusively, so a link planted at a guessable name is never followed.
 function writeAtomic(path, content) {
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, content, { mode: 0o644 });
-  renameSync(tmp, path);
+  const tmp = `${path}.${randomBytes(8).toString('hex')}.tmp`;
+  try {
+    writeFileSync(tmp, content, { mode: 0o644, flag: 'wx' });
+    renameSync(tmp, path);
+  } catch (error) {
+    try { unlinkSync(tmp); } catch { /* not created */ }
+    throw error;
+  }
 }
 
 function appendLedger(profile, env, row) {
@@ -119,9 +141,10 @@ async function run(request) {
     if (checked.refusal) return refuse(`file ${raw}: ${checked.refusal}`);
     let content;
     try {
-      content = capBytes(readFileSync(checked.real), task.maxFileBytes);
+      const head = readHead(checked.real, task.maxFileBytes);
+      content = capBytes(head.buffer, task.maxFileBytes, head.size);
     } catch (e) {
-      return refuse(`file ${raw}: ${e.code || 'unreadable'}`);
+      return refuse(`file ${raw}: ${e.refusal || e.code || 'unreadable'}`);
     }
     blocks.push(`--- FILE ${raw} ---\n${content}\n--- END FILE ${raw} ---`);
   }

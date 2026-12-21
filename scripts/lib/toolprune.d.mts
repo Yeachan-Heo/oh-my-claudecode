@@ -32,6 +32,8 @@ export const TOOLPRUNE_MCP_PREFIX: string;
 /** 'off' unless OMC_TOOLPRUNE is 'propose' or 'apply'. */
 export function toolPruneMode(env?: Record<string, string | undefined>): ToolPruneMode;
 
+export function toolPruneProjectKey(directory: string, env?: Record<string, string | undefined>): string;
+
 export function toolPruneThresholds(env?: Record<string, string | undefined>): ToolPruneThresholds;
 
 /** The statistics written by the PostToolUse verifier; a missing or broken file reads as no sessions. */
@@ -48,6 +50,9 @@ export function quietCheck(
 export function applyTools(projectDir: string, tools: readonly string[]): ToolPruneResult;
 
 export function restoreTools(projectDir: string): ToolPruneRestore;
+
+/** The file that records the deny rules applied for one project (under the state root, one file per project). */
+export function toolPruneRecordPath(projectDir: string): string;
 
 /** SessionStart: the one-line notice when mode apply wrote the proposal, otherwise null. */
 export function applyToolPruneAtSessionStart(
