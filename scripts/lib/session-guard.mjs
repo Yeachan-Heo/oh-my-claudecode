@@ -7,7 +7,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, isAbsolute, join, relative, sep } from 'path';
 import { WRITE_PATH_FIELDS, WRITE_TOOLS, walkKernelPath } from './kernel-path.mjs';
-import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './shell-parse.mjs';
+import { ansiValue, MAX_NESTING, tokenizeBash, walkBashParts, walkParts, wordValue } from './shell-parse.mjs';
 import {
   envSplitWords,
   executableName,
@@ -33,6 +33,8 @@ const SQL_CLIENTS = new Set(['psql', 'mysql', 'mariadb', 'sqlite3']);
 // Reserved words that may lead a simple command (after ';', '&&' or a pipe, or in a group): the command is the word after them.
 const LEADING_RESERVED = new Set(['then', 'do', 'else', 'elif', '{', '!', 'if', 'while', 'until']);
 const SQL_DROP = /\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE)\b/i;
+const isSqlIdentifierChar = (char) => char !== undefined && (/[A-Za-z0-9_$]/.test(char) || char.charCodeAt(0) > 0x7f);
+const isSqlIdentifierStart = (char) => char !== undefined && (/[A-Za-z_]/.test(char) || char.charCodeAt(0) > 0x7f);
 
 // The label of a command the guard cannot read: a tokenizer error, or a command name whose value is not known before it runs (an
 // expansion, or an ANSI-C text: $RM, $'\x72m', a back quote). Asked, not run.
@@ -429,7 +431,7 @@ function sqlCode(text, options) {
       }
       continue;
     }
-    if (char === '$' && dollarQuotes) {
+    if (char === '$' && dollarQuotes && (index === 0 || !isSqlIdentifierChar(text[index - 1]))) {
       const match = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(text.slice(index));
       if (match) {
         const delimiter = match[0];
@@ -528,9 +530,6 @@ function parenDepthAt(code, upTo) {
   return depth;
 }
 
-const isSqlIdentifierChar = (char) => char !== undefined && (/[A-Za-z0-9_$]/.test(char) || char.charCodeAt(0) > 0x7f);
-const isSqlIdentifierStart = (char) => char !== undefined && (/[A-Za-z_]/.test(char) || char.charCodeAt(0) > 0x7f);
-
 // Whether a DELETE has a WHERE in its own query block, not one inside a CTE, a subquery, or a RETURNING expression.
 function deleteOwnWhere(code, fromIndex, baseDepth) {
   let depth = baseDepth;
@@ -588,10 +587,10 @@ function sqlDestructive(text, dialect) {
 }
 
 // The label of the first simple command of `words` that the careful mode asks before, or null. `heredocs`: the bodies of the here-documents.
-function classify(words, heredocs) {
+function classify(words, heredocs, depth) {
   const { words: rest, script, unreadable, xargs = false, replace } = unwrap(words);
   if (unreadable) return UNREADABLE_LABEL;
-  if (script !== undefined) return classifyText(script, heredocs);
+  if (script !== undefined) return classifyText(script, heredocs, depth + 1);
   if (rest.length === 0) return null;
   const [command, ...argWords] = rest;
   if (command.opaque || EXPANDED_COMMAND.test(command.text)) return UNREADABLE_LABEL;
@@ -638,7 +637,7 @@ function classify(words, heredocs) {
       readsStdin ||= reading.readsStdin;
       for (const text of reading.texts) {
         if (text.includes(UNDECODED) || text.includes(INPUT_TEXT)) return UNREADABLE_LABEL;
-        const label = classifyText(text, heredocs);
+        const label = classifyText(text, heredocs, depth + 1);
         if (label) return label;
       }
     }
@@ -646,7 +645,7 @@ function classify(words, heredocs) {
     if (readsStdin) {
       for (const text of heredocs) {
         if (text.includes(UNDECODED)) return UNREADABLE_LABEL;
-        const label = classifyText(text, []);
+        const label = classifyText(text, [], depth + 1);
         if (label) return label;
       }
     }
@@ -695,7 +694,8 @@ function normalizeHeredoc(doc) {
 // The label of a Bash command that the careful mode asks before running (a recursive rm, a forced git push, reset or clean,
 // an SQL statement that drops, truncates or deletes without WHERE, and the same inside a shell's -c text or a command
 // substitution), or null. A command the tokenizer cannot read, or with an expansion in a command name, is asked as well.
-function classifyText(command, inheritedHeredocs) {
+function classifyText(command, inheritedHeredocs, depth = 0) {
+  if (depth > MAX_NESTING) return UNREADABLE_LABEL;
   const parsed = tokenizeBash(command);
   if (parsed.errors.length > 0) return UNREADABLE_LABEL;
   const heredocs = [...inheritedHeredocs];
@@ -715,7 +715,7 @@ function classifyText(command, inheritedHeredocs) {
   walkBashParts(parsed.tokens, collectPart);
   for (const doc of parsed.heredocs) addHeredoc(doc);
   for (const words of segments) {
-    const label = classify(words, heredocs);
+    const label = classify(words, heredocs, depth);
     if (label) return label;
   }
   return null;

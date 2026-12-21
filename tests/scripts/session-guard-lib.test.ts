@@ -270,6 +270,7 @@ describe('carefulLabel', () => {
     "sqlite3 test.db <<'EOF'\nSELECT $author(O'Reilly); DROP TABLE users;\nEOF\n",
     "bash -O extglob -c '/usr/bin/@(rm) -rf build'",
     "sqlite3 test.db <<'EOF'\nSELECT $p((); DROP TABLE users; -- )\nEOF\n",
+    "psql db <<'EOF'\nSELECT 1 AS foo$$bar; DROP TABLE users;\nEOF\n",
     "env -S 'sqlite3 db' <<EOF\nDROP TABLE users;\nEOF\n",
     "bash -c 'sqlite3 db' <<EOF\nDROP TABLE users;\nEOF\n",
     "psql db <<EOF\nSELECT 1 # 1; DROP TABLE users;\nEOF\n",
@@ -306,6 +307,7 @@ describe('carefulLabel', () => {
     expect(carefulLabel('$RM -rf dir')).toBe(UNREADABLE);
     expect(carefulLabel("$'\\x72m' -rf dir")).toBe(UNREADABLE);
     expect(carefulLabel('bash -c "$CMD"')).toBe(UNREADABLE);
+    expect(carefulLabel(`env -S '${'-S '.repeat(2000)}rm -rf build'`)).toBe(UNREADABLE);
   });
 
   it.each([
@@ -369,6 +371,7 @@ describe('carefulLabel', () => {
     "sqlite3 test.db 'DELETE FROM whereé WHERE id=1;'",
     'git --attr-source HEAD status',
     "sqlite3 test.db <<'EOF'\nSELECT $author(O'Reilly);\nEOF\n",
+    "psql db <<'EOF'\nSELECT 1 AS foo$$bar;\nEOF\n",
     "env -S 'sqlite3 db' <<EOF\nSELECT 1;\nEOF\n",
     String.raw`psql -c "SELECT 1 # 1"`,
     "sqlite3 test.db <<'EOF'\nDR\\\nOP TABLE users;\nEOF\n",
