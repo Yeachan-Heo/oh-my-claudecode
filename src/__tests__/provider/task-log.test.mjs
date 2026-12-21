@@ -2994,6 +2994,34 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
         assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main`);
         assert.equal(git('merge', '-q', '--ff-only', branch).status, 0, `${kind}: leader fast-forward to worker branch`);
         assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main 2`);
+      } else if (kind === 'git-am') {
+        assert.equal(git('checkout', '-q', '-b', 'src', baseSha).status, 0, `${kind}: source branch`);
+        writeFileSync(join(repo, 'w.txt'), 'worker\n');
+        assert.equal(git('add', 'w.txt').status, 0, `${kind}: add patch`);
+        assert.equal(git('commit', '-q', '-m', 'am impl').status, 0, `${kind}: patch commit`);
+        const patchFile = join(f.dir, 'p.patch');
+        writeFileSync(patchFile, git('format-patch', '-1', '--stdout').stdout);
+        assert.equal(git('checkout', '-q', '-b', branch, baseSha).status, 0, `${kind}: worker branch`);
+        assert.equal(git('am', '-q', patchFile).status, 0, `${kind}: git am`);
+        assert.match(git('reflog', 'show', '--format=%gs', '-n', '1', `refs/heads/${branch}`).stdout.trim(), /^am:/, `${kind}: am reflog subject`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main`);
+        assert.equal(git('merge', '-q', '--no-ff', '-m', 'merge impl', branch).status, 0, `${kind}: leader integration`);
+        assert.equal(git('checkout', '-q', branch).status, 0, `${kind}: back branch`);
+        assert.equal(git('merge', '-q', '--ff-only', main).status, 0, `${kind}: worker ff to integration`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main 2`);
+      } else if (kind === 'merge-sha-ff') {
+        writeFileSync(join(repo, 'l.txt'), 'lead\n');
+        assert.equal(git('add', 'l.txt').status, 0, `${kind}: add lead`);
+        assert.equal(git('commit', '-q', '-m', 'leader').status, 0, `${kind}: leader commit`);
+        expectedBase = git('rev-parse', 'HEAD').stdout.trim();
+        assert.equal(git('checkout', '-q', '-b', branch, baseSha).status, 0, `${kind}: worker branch`);
+        assert.equal(git('merge', '--ff-only', expectedBase).status, 0, `${kind}: merge leader sha`);
+        assert.match(git('reflog', 'show', '--format=%gs', '-n', '1', `refs/heads/${branch}`).stdout.trim(), new RegExp(`^merge ${expectedBase}: Fast-forward`), `${kind}: sha merge reflog subject`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${kind}: back main`);
+        expectedFiles = 0;
+        expectedAdded = 0;
+        expectedRemoved = 0;
+        expectDowngraded = true;
       } else if (kind === 'cherry-pick-continue') {
         writeFileSync(join(repo, 'a.txt'), 'upstream\n');
         assert.equal(git('commit', '-q', '-am', 'leader').status, 0, `${kind}: leader commit`);
@@ -3073,7 +3101,9 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
     runCase('pull-merge-probe-fail');
     runCase('rebase-skip');
     runCase('feature-ff-leader-ff');
+    runCase('merge-sha-ff');
     runCase('cherry-pick-continue');
+    runCase('git-am');
     runCase('interior-probe-onto-fail');
     runCase('interior-probe-range-fail');
   });

@@ -422,14 +422,24 @@ const isLeaderSyncPullSubject = (subject, leader) => {
   const ref = (colon > 0 ? subject.slice(0, colon) : subject).trim().split(/\s+/).pop() || '';
   return ref === leader || ref === `refs/heads/${leader}` || ref === `origin/${leader}` || ref === `remotes/origin/${leader}` || ref.endsWith(`/${leader}`);
 };
+const leaderStates = (leader, cwd, env, opts) => {
+  if (!leader) return null;
+  const r = git(['reflog', 'show', '--format=%H', `refs/heads/${leader}`], cwd, env, opts);
+  return r.code === 0 ? r.out.split(/\s+/).filter(Boolean) : null;
+};
+// Any recorded leader state (including the current tip) that contains sha, for explicit leader SHA imports.
+const isLeaderStateCommit = (sha, leader, cwd, env, opts) => {
+  if (!SHA_RE.test(sha)) return false;
+  const states = leaderStates(leader, cwd, env, opts);
+  return Boolean(states) && states.some((state) => state === sha || isAncestor(sha, state, cwd, env, opts));
+};
 // A leader state older than the newest leader reflog entry: proves the commit was leader history before the current
 // integration moved the leader branch, so a later fast-forward/merge of worker work does not retroactively make it
 // inherited.
 const isEarlierLeaderState = (sha, leader, cwd, env, opts) => {
-  if (!leader || !SHA_RE.test(sha)) return false;
-  const r = git(['reflog', 'show', '--format=%H', `refs/heads/${leader}`], cwd, env, opts);
-  if (r.code !== 0) return false;
-  return r.out.split(/\s+/).filter(Boolean).slice(1).some((state) => state === sha || isAncestor(sha, state, cwd, env, opts));
+  if (!SHA_RE.test(sha)) return false;
+  const states = leaderStates(leader, cwd, env, opts);
+  return Boolean(states) && states.slice(1).some((state) => state === sha || isAncestor(sha, state, cwd, env, opts));
 };
 // A leader import is a merge whose imported parent is the leader state at integration (the tip before the leader moved to
 // mergeSha, or any earlier leader commit) and whose tree adds nothing to that parent: a worker that edits before
@@ -468,7 +478,12 @@ const isInheritedMergeReflogEntry = (sha, subject, leader, mergeSha, cwd, env, o
   if (!/^(merge |commit \(merge\):)/.test(subject) && !pullAction) return false;
   if (mergeAction || pullAction) {
     if (/Already up to date/i.test(subject)) return true;
-    if (/Fast-forward/i.test(subject)) return isLeaderSyncMergeSubject(subject, leader) || isLeaderSyncPullSubject(subject, leader) || isEarlierLeaderState(sha, leader, cwd, env, opts);
+    if (/Fast-forward/i.test(subject)) {
+      if (isLeaderSyncMergeSubject(subject, leader) || isLeaderSyncPullSubject(subject, leader)) return true;
+      const m = /^merge ([0-9a-f]{7,40}):/.exec(subject);
+      if (m && isLeaderStateCommit(sha, leader, cwd, env, opts)) return true;
+      return isEarlierLeaderState(sha, leader, cwd, env, opts);
+    }
   }
   if (mergeAction && isLeaderSyncMergeSubject(subject, leader)) return true;
   if (pullAction) {
@@ -478,7 +493,7 @@ const isInheritedMergeReflogEntry = (sha, subject, leader, mergeSha, cwd, env, o
   return isLeaderImportMerge(sha, mergeSha, leader, cwd, env, opts);
 };
 const isWorkerMergeReflogEntry = (sha, subject, leader, mergeSha, cwd, env, opts) => (/^(merge |commit \(merge\):)/.test(subject) || isPullAction(subject)) && !isInheritedMergeReflogEntry(sha, subject, leader, mergeSha, cwd, env, opts);
-const isDirectWorkerReflogEntry = (sha, subject, leader, mergeSha, cwd, env, opts) => /^(commit( \(amend\)| \(cherry-pick\)| \(revert\))?|cherry-pick|revert):/.test(subject) || isWorkerMergeReflogEntry(sha, subject, leader, mergeSha, cwd, env, opts);
+const isDirectWorkerReflogEntry = (sha, subject, leader, mergeSha, cwd, env, opts) => /^(commit( \(amend\)| \(cherry-pick\)| \(revert\))?|cherry-pick|revert|am):/.test(subject) || isWorkerMergeReflogEntry(sha, subject, leader, mergeSha, cwd, env, opts);
 // `rebase (finish)` re-points the branch at a rewritten tip and refers back to the pre-rebase tip, which can be another
 // `rebase (finish)` or an inherited leader merge after consecutive rewrites: follow the chain to the entry that created
 // the rewritten commits. A `reset:` before the rewrite keeps the target commit's own provenance (only the commits above

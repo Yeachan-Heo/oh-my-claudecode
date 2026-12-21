@@ -2576,6 +2576,32 @@ process.exit(code);
         check(git('checkout', '-q', main).status === 0, `${kind}: back main failed`);
         check(git('merge', '-q', '--ff-only', branch).status === 0, `${kind}: leader fast-forward to worker branch failed`);
         check(git('checkout', '-q', main).status === 0, `${kind}: back main 2 failed`);
+      } else if (kind === 'git-am') {
+        check(git('checkout', '-q', '-b', 'src', baseSha).status === 0, `${kind}: source branch failed`);
+        writeFileSync(join(f.cwd, 'w.txt'), 'worker\n');
+        check(git('add', 'w.txt').status === 0, `${kind}: add patch failed`);
+        check(git('commit', '-q', '-m', 'am impl').status === 0, `${kind}: patch commit failed`);
+        const patchFile = join(f.dir, 'p.patch');
+        writeFileSync(patchFile, git('format-patch', '-1', '--stdout').stdout);
+        check(git('checkout', '-q', '-b', branch, baseSha).status === 0, `${kind}: worker branch failed`);
+        check(git('am', '-q', patchFile).status === 0, `${kind}: git am failed`);
+        check(git('reflog', 'show', '--format=%gs', '-n', '1', `refs/heads/${branch}`).stdout.trim().startsWith('am:'), `${kind}: am reflog subject failed`);
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main failed`);
+        check(git('merge', '-q', '--no-ff', '-m', 'merge impl', branch).status === 0, `${kind}: leader integration failed`);
+        check(git('checkout', '-q', branch).status === 0, `${kind}: back branch failed`);
+        check(git('merge', '-q', '--ff-only', main).status === 0, `${kind}: worker ff to integration failed`);
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main 2 failed`);
+      } else if (kind === 'merge-sha-ff') {
+        writeFileSync(join(f.cwd, 'l.txt'), 'lead\n');
+        check(git('add', 'l.txt').status === 0, `${kind}: add lead failed`);
+        check(git('commit', '-q', '-m', 'leader').status === 0, `${kind}: leader commit failed`);
+        expectedBase = git('rev-parse', 'HEAD').stdout.trim();
+        check(git('checkout', '-q', '-b', branch, baseSha).status === 0, `${kind}: worker branch failed`);
+        check(git('merge', '--ff-only', expectedBase).status === 0, `${kind}: merge leader sha failed`);
+        check(git('reflog', 'show', '--format=%gs', '-n', '1', `refs/heads/${branch}`).stdout.trim().startsWith(`merge ${expectedBase}: Fast-forward`), `${kind}: sha merge reflog subject failed`);
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main failed`);
+        expectedChanges = 'changes: 0 file(s), +0/-0 lines';
+        expectSuccess = false;
       } else if (kind === 'cherry-pick-continue') {
         writeFileSync(join(f.cwd, 'a.txt'), 'upstream\n');
         check(git('commit', '-q', '-am', 'leader').status === 0, `${kind}: leader commit failed`);
@@ -2661,6 +2687,8 @@ process.exit(code);
     await runCase('e0000127', 'pull-merge-probe-fail');
     await runCase('e0000128', 'feature-ff-leader-ff');
     await runCase('e0000129', 'cherry-pick-continue');
+    await runCase('e0000130', 'git-am');
+    await runCase('e0000131', 'merge-sha-ff');
   });
   it('(L9) kill: killed (ISO) written to the task file BEFORE shutdown --force (the fake omc confirms from the file); the argv of shutdown exactly; exit code 0', async () => {
     const f = fixture();
