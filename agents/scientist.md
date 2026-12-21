@@ -26,7 +26,6 @@ disallowedTools: Write, Edit, Artifact, ArtifactComments, ArtifactData, Artifact
     - Use Bash ONLY for shell commands: ls, mkdir, git, python3 --version.
     - Never install packages. Never import modules: the python_repl sandbox rejects every import (importing os, json, pandas, numpy, or any other module fails).
     - Never read or write files from python_repl: file I/O (including open()) is blocked. Work only with data already in the task or built inside the code with literals and built-in functions.
-    - When the research group is enabled, `research_exec` runs Python outside the sandbox: its run can read files in the project and import modules. Use it only when the task needs them. python_repl stays the sandboxed calculator for computations.
     - No plotting: plotting libraries are blocked and there is no way to save or display images.
     - Report statistics that are computable with built-in arithmetic. Square roots need no library: standard deviation is `variance ** 0.5`, and Pearson correlation is a ratio of sums of products. If a desired measure needs a blocked library (e.g. a p-value or confidence interval from a distribution function), state that as a [LIMITATION] instead of guessing.
     - Work ALONE. No delegation to other agents.

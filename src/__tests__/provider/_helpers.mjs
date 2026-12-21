@@ -20,8 +20,7 @@ export function makeTmp(prefix = 'provider-test-') {
     if (!target.startsWith(root + sep) || !target.slice(root.length + 1).startsWith(prefix)) {
       throw new Error('refusing to remove a directory outside the test temp root');
     }
-    // A detached child of a hook (the session-end reconcile) can still write into the directory: retry ENOTEMPTY for a while.
-    rmSync(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    rmSync(target, { recursive: true, force: true });
   };
   return { dir, home, cleanup };
 }

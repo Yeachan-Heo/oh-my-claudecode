@@ -2,6 +2,10 @@
   "about": "OMC_* environment variables read by production code under src/ (literal process.env reads including through local aliases, defaulted bindings, typed environment parameters, local readers, constants and iterated literal lists). class: public when README.md or docs/ mention the name, internal otherwise. Review the class per name; the test tests/lint/omc-env-inventory.test.ts fails on any read missing from this list and on any listed name that is no longer read.",
   "variables": [
     {
+      "name": "OMC_ACCOUNTS_STATE_DIR",
+      "class": "public"
+    },
+    {
       "name": "OMC_ACCOUNT_POOL",
       "class": "public"
     },
@@ -118,10 +122,6 @@
       "class": "public"
     },
     {
-      "name": "OMC_COMPUTER",
-      "class": "public"
-    },
-    {
       "name": "OMC_CONFIG_PATH",
       "class": "internal"
     },
@@ -136,10 +136,6 @@
     {
       "name": "OMC_CURSOR_DEFAULT_MODEL",
       "class": "internal"
-    },
-    {
-      "name": "OMC_CUSTOM_TOOLS_PATHS",
-      "class": "public"
     },
     {
       "name": "OMC_DAEMON_CONFIG_FILE",
@@ -160,6 +156,10 @@
     {
       "name": "OMC_DELEGATION_ROUTING_ENABLED",
       "class": "internal"
+    },
+    {
+      "name": "OMC_DESKTOP",
+      "class": "public"
     },
     {
       "name": "OMC_DISABLE_ALIAS_RESOLVER",
@@ -192,10 +192,6 @@
     {
       "name": "OMC_DISCORD_WEBHOOK_URL",
       "class": "internal"
-    },
-    {
-      "name": "OMC_EGRESS_TUNNEL",
-      "class": "public"
     },
     {
       "name": "OMC_ENABLE_TOOLS",
@@ -232,10 +228,6 @@
     {
       "name": "OMC_EXTERNAL_MODELS_FALLBACK_POLICY",
       "class": "internal"
-    },
-    {
-      "name": "OMC_EXT_MANAGER",
-      "class": "public"
     },
     {
       "name": "OMC_FACTORY_HMAC_SECRET",
@@ -378,30 +370,6 @@
       "class": "internal"
     },
     {
-      "name": "OMC_IMAGE_API_KEY",
-      "class": "public"
-    },
-    {
-      "name": "OMC_IMAGE_BASE_URL",
-      "class": "public"
-    },
-    {
-      "name": "OMC_IMAGE_MODEL",
-      "class": "public"
-    },
-    {
-      "name": "OMC_IMAGE_PROVIDER",
-      "class": "public"
-    },
-    {
-      "name": "OMC_INSTRUCTIONS",
-      "class": "public"
-    },
-    {
-      "name": "OMC_INSTRUCTIONS_BOT",
-      "class": "public"
-    },
-    {
       "name": "OMC_INTEGRATION_BRANCH",
       "class": "public"
     },
@@ -451,6 +419,22 @@
     },
     {
       "name": "OMC_JEV_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_ONNX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_ONNX_MAX_CHARS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_ONNX_MAX_LOADED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_ONNX_THREADS",
       "class": "public"
     },
     {
@@ -522,7 +506,7 @@
       "class": "public"
     },
     {
-      "name": "OMC_MCP_CALL",
+      "name": "OMC_MCP_PAYLOAD_FILTER",
       "class": "public"
     },
     {
@@ -531,6 +515,10 @@
     },
     {
       "name": "OMC_MIGRATE_LEGACY_STATE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MISSION_BOARD_SERVE",
       "class": "public"
     },
     {
@@ -686,6 +674,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_PROVIDER_PROXY_DIR",
+      "class": "public"
+    },
+    {
       "name": "OMC_PYTHON_LSP",
       "class": "internal"
     },
@@ -778,10 +770,6 @@
       "class": "public"
     },
     {
-      "name": "OMC_RESEARCH_MIN_RUNS",
-      "class": "public"
-    },
-    {
       "name": "OMC_ROUTING_DEFAULT_TIER",
       "class": "internal"
     },
@@ -795,6 +783,10 @@
     },
     {
       "name": "OMC_RULES_NATIVE_DEDUPE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_RTK_CHECK",
       "class": "public"
     },
     {
@@ -866,15 +858,15 @@
       "class": "internal"
     },
     {
-      "name": "OMC_SMITHERY_API_KEY",
-      "class": "public"
-    },
-    {
       "name": "OMC_SPARKSHELL",
       "class": "public"
     },
     {
       "name": "OMC_STATE_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SUBAGENT_QUESTIONS",
       "class": "public"
     },
     {
@@ -1130,10 +1122,6 @@
       "class": "public"
     },
     {
-      "name": "OMC_TRUST_PROJECT_TOOLS",
-      "class": "public"
-    },
-    {
       "name": "OMC_ULTRAGOAL_GOAL_MAX_TURNS",
       "class": "internal"
     },
@@ -1199,6 +1187,10 @@
     },
     {
       "name": "OMC_WHATS_NEW_NOTICE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WORKER_BINARY_ATTEST",
       "class": "public"
     },
     {

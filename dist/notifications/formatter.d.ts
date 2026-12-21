@@ -38,6 +38,11 @@ export declare function formatAgentCall(payload: NotificationPayload): string;
  */
 export declare function formatApprovalRequest(payload: NotificationPayload): string;
 /**
+ * Format compact-start notification message.
+ * Sent when the host starts a context compaction (PreCompact).
+ */
+export declare function formatCompactStart(payload: NotificationPayload): string;
+/**
  * Format ask-user-question notification message.
  * Notifies the user that Claude is waiting for input.
  */

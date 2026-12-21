@@ -26,12 +26,34 @@ const ZIP_LOCAL_FILE = 0x04034b50;
 const ZIP64_END_OF_CENTRAL_DIRECTORY = 0x06064b50;
 const ZIP64_END_OF_CENTRAL_DIRECTORY_LOCATOR = 0x07064b50;
 const ZIP64_EXTRA_FIELD = 0x0001;
+const ZIP_UNICODE_PATH_EXTRA_FIELD = 0x7075;
 const ZIP_MAX_COMMENT_BYTES = 0xffff;
 const ZIP_UINT16_MAX = 0xffff;
 const ZIP_UINT32_MAX = 0xffffffff;
 const ZIP_FLAG_ENCRYPTED = 0x0001;
 const ZIP_FLAG_DATA_DESCRIPTOR = 0x0008;
 const ZIP_FLAG_UTF8_NAME = 0x0800;
+
+// CP437 (IBM PC) bytes 0x80-0xFF. Legacy ZIP names without the UTF-8 flag use this code page.
+const CP437_HIGH =
+  'ÇüéâäàåçêëèïîìÄÅ' +
+  'ÉæÆôöòûùÿÖÜ¢£¥₧ƒ' +
+  'áíóúñÑªº¿⌐¬½¼¡«»' +
+  '░▒▓│┤╡╢╖╕╣║╗╝╜╛┐' +
+  '└┴┬├─┼╞╟╚╔╩╦╠═╬╧' +
+  '╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀' +
+  'αßΓπΣσµτΦΘΩδ∞φε∩' +
+  '≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u00a0';
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
 
 export type ArchiveFormat = 'zip' | 'tar' | 'tar.gz';
 
@@ -80,6 +102,45 @@ export function normalizeEntryPath(raw: string): string {
 /** An entry name from the archive, cut for an error message: archive-controlled text is never printed whole. */
 function shortName(name: string): string {
   return name.length > 120 ? `${name.slice(0, 120)}…` : name;
+}
+
+function decodeCp437(bytes: Buffer): string {
+  let out = '';
+  for (const byte of bytes) {
+    out += byte < 0x80 ? String.fromCharCode(byte) : CP437_HIGH[byte - 0x80];
+  }
+  return out;
+}
+
+function crc32(data: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (const byte of data) crc = CRC32_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function findExtraField(extra: Buffer, id: number): Buffer | undefined {
+  for (let at = 0; at + 4 <= extra.length; ) {
+    const fieldId = extra.readUInt16LE(at);
+    const length = extra.readUInt16LE(at + 2);
+    if (at + 4 + length > extra.length) throw invalidZip();
+    if (fieldId === id) return extra.subarray(at + 4, at + 4 + length);
+    at += 4 + length;
+  }
+  return undefined;
+}
+
+function decodeZipName(nameBytes: Buffer, flags: number, extra: Buffer): string {
+  if (flags & ZIP_FLAG_UTF8_NAME) return nameBytes.toString('utf8');
+  const unicodePath = findExtraField(extra, ZIP_UNICODE_PATH_EXTRA_FIELD);
+  if (
+    unicodePath !== undefined &&
+    unicodePath.length >= 5 &&
+    unicodePath[0] === 1 &&
+    unicodePath.readUInt32LE(1) === crc32(nameBytes)
+  ) {
+    return unicodePath.subarray(5).toString('utf8');
+  }
+  return decodeCp437(nameBytes);
 }
 
 function checkDepth(path: string): void {
@@ -136,7 +197,6 @@ function archiveFormat(path: string): ArchiveFormat {
  */
 export async function openArchive(path: string): Promise<OpenArchive> {
   const format = archiveFormat(path);
-  if (format === 'zip') return openZip(path);
   const info = await stat(path);
   if (!info.isFile()) throw new Error(`Not a regular file: ${path}`);
   const limit = format === 'tar.gz' ? MAX_TAR_GZ_FILE_BYTES : MAX_ARCHIVE_BYTES;
@@ -152,32 +212,14 @@ export async function openArchive(path: string): Promise<OpenArchive> {
   }
   const handle = await open(path, 'r');
   try {
-    const source: TarSource = { size: info.size, read: (at, length) => readTarBytes(handle, at, length) };
-    return { format, entries: await openTarEntries(source), close: () => handle.close() };
-  } catch (error) {
-    await handle.close();
-    throw error;
-  }
-}
-
-/**
- * Opens a zip by its file name, whatever the extension: a .docx, .xlsx or .pptx file is a zip package too. The entries
- * are read on demand, as in openArchive.
- */
-export async function openZip(path: string): Promise<OpenArchive> {
-  const info = await stat(path);
-  if (!info.isFile()) throw new Error(`Not a regular file: ${path}`);
-  if (info.size > MAX_ARCHIVE_BYTES) {
-    throw new Error(
-      `Archive too large to open: ${info.size} bytes (limit ${MAX_ARCHIVE_BYTES}). Extract a subset with a dedicated tool.`,
-    );
-  }
-  const handle = await open(path, 'r');
-  try {
+    if (format === 'tar') {
+      const source: TarSource = { size: info.size, read: (at, length) => readTarBytes(handle, at, length) };
+      return { format, entries: await openTarEntries(source), close: () => handle.close() };
+    }
     const entries = new Map<string, ArchiveEntry>();
     const records = await readZipDirectory(handle, info.size);
     for (const record of records) addZipEntry(entries, handle, record);
-    return { format: 'zip', entries, close: () => handle.close() };
+    return { format, entries, close: () => handle.close() };
   } catch (error) {
     await handle.close();
     throw error;
@@ -226,14 +268,7 @@ function resolveZip64Fields(
   const needsCompressed = values.compressed === ZIP_UINT32_MAX;
   const needsOffset = values.offset === ZIP_UINT32_MAX;
   if (!needsSize && !needsCompressed && !needsOffset) return values;
-  let field: Buffer | undefined;
-  for (let at = 0; at + 4 <= extra.length && field === undefined; ) {
-    const id = extra.readUInt16LE(at);
-    const length = extra.readUInt16LE(at + 2);
-    if (at + 4 + length > extra.length) throw invalidZip();
-    if (id === ZIP64_EXTRA_FIELD) field = extra.subarray(at + 4, at + 4 + length);
-    at += 4 + length;
-  }
+  const field = findExtraField(extra, ZIP64_EXTRA_FIELD);
   if (field === undefined) throw invalidZip();
   const resolved = { ...values };
   let at = 0;
@@ -341,14 +376,16 @@ async function readZipDirectory(handle: FileHandle, size: number): Promise<ZipRe
     const extraStart = nameStart + nameLength;
     const recordLength = 46 + nameLength + extraLength + commentLength;
     if (at + recordLength > central.length || disk16 !== 0) throw invalidZip();
-    const fields = resolveZip64Fields(central.subarray(extraStart, extraStart + extraLength), {
+    const nameBytes = central.subarray(nameStart, extraStart);
+    const extra = central.subarray(extraStart, extraStart + extraLength);
+    const fields = resolveZip64Fields(extra, {
       size: uncompressed32,
       compressed: compressed32,
       offset: localOffset32,
     });
     records.push({
-      name: central.subarray(nameStart, extraStart).toString(flags & ZIP_FLAG_UTF8_NAME ? 'utf8' : 'latin1'),
-      nameBytes: central.subarray(nameStart, extraStart),
+      name: decodeZipName(nameBytes, flags, extra),
+      nameBytes,
       flags,
       method,
       crc32,
@@ -417,6 +454,7 @@ async function readZipEntry(handle: FileHandle, record: ZipRecord): Promise<Uint
 
   if (record.method === 0) {
     if (record.compressedSize !== record.size) throw sizeMismatch(record.name);
+    if (crc32(packed) !== record.crc32) throw crcMismatch(record.name);
     return packed;
   }
   if (record.method !== 8) {
@@ -429,6 +467,7 @@ async function readZipEntry(handle: FileHandle, record: ZipRecord): Promise<Uint
   )) as InflateResult;
   if ('overLimit' in result) throw entryLimitError(record.name);
   if (result.data.length !== record.size) throw sizeMismatch(record.name);
+  if (crc32(result.data) !== record.crc32) throw crcMismatch(record.name);
   return result.data;
 }
 
@@ -654,4 +693,8 @@ async function parseTar(source: TarSource): Promise<TarRecord[]> {
     byPath.set(path, { path, isDirectory, size: isDirectory ? 0 : size, dataStart });
   }
   return [...byPath.values()];
+}
+
+function crcMismatch(name: string): Error {
+  return new Error(`Archive entry does not match its CRC in the archive directory: ${name.slice(0, 120)}`);
 }

@@ -183,10 +183,16 @@ describe('the lexer of maskJevState: the cost is the window, not the input', () 
     'url with a long password and no @': (n) => `//u:${repeatTo('a', n)}`,
     'url with many @': (n) => `//u:${repeatTo('p@', n)}`,
     'many urls': (n) => repeatTo('http://u:p@h/x ', n),
-    // runs with no boundary character: every digit, hyphen or underscore is a named-env anchor to test
-    'digit run': (n) => repeatTo('0', n),
-    'separator run': (n) => repeatTo('a-1_', n),
-    'hex run': (n) => repeatTo('0123456789abcdef', n),
+    'literal brackets': (n) => `curl -U u:x ${repeatTo('a[', n)}`,
+    'balanced literal brackets': (n) => {
+      const opens = repeatTo('a[', Math.floor(n / 4) * 2);
+      return `curl ${opens}${']'.repeat(opens.length / 2)}x]=q -U u:x`;
+    },
+    'deep skipped substitutions': (n) => {
+      const depth = Math.floor(n / 4);
+      return `curl \${x:-${'$('.repeat(depth)}true${')'.repeat(depth)}} -U u:x`;
+    },
+    'repeated parameter expansions': (n) => `curl ${repeatTo('${x:+curl}', n)} -U u:x`,
   };
   it.each(Object.keys(shapes))('reads %s of 8 MiB to its window and no further', (name) => {
     const text = shapes[name](8 * 1024 * 1024);
@@ -215,18 +221,5 @@ describe('the lexer of maskJevState: the cost is the window, not the input', () 
     const small = time(512 * 1024);
     const large = time(4 * 1024 * 1024);
     expect(large, `${small.toFixed(0)} ms, then ${large.toFixed(0)} ms`).toBeLessThan(Math.max(small, 50) * 24);
-  });
-
-  // The proportion check above cannot see a constant factor: a scan that reads back 80 characters at every digit is still
-  // linear. Each run shape is compared with letters of the same size on the same machine, so the bound does not depend on speed.
-  it.each(['digit run', 'separator run', 'hex run'])('reads %s of 4 MiB no more than five times as slowly as letters of the same size', (name) => {
-    const best = (text) => Math.min(...[0, 1, 2].map(() => {
-      const started = performance.now();
-      maskJevState({ t: text });
-      return performance.now() - started;
-    }));
-    const letters = best('a'.repeat(4 * 1024 * 1024));
-    const run = best(shapes[name](4 * 1024 * 1024));
-    expect(run, `${name}: ${run.toFixed(0)} ms, letters ${letters.toFixed(0)} ms`).toBeLessThan(Math.max(letters, 20) * 5);
   });
 });

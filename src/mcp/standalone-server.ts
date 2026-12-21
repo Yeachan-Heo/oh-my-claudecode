@@ -18,17 +18,14 @@ import {
 import type { CallToolRequest, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { registerStandaloneShutdownHandlers } from './standalone-shutdown.js';
 import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.js';
-import { stopAllResearchRunners } from '../lib/research-runner.js';
-import { allTools, buildAllTools, buildListToolsResponse, builtinToolNames, getEnabledTools, type ToolDef } from './tool-registry.js';
+import { terminateActiveGhProcesses } from '../lib/gh-process.js';
+import { buildListToolsResponse, getEnabledTools } from './tool-registry.js';
 import { closeLspOnShutdown } from '../tools/lsp/shutdown.js';
 import { shutdownDebugSessions } from '../tools/debug/session.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
-import { configureCustomTools, notifyCustomToolsChanged, reloadCustomTools } from '../tools/custom/state.js';
-import { configureExtManager, isExtManagerEnabled } from './ext-manager.js';
+import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
+import { parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
 import { closeAllSkillMcp } from './skill-mcp.js';
-import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
-import { TOOL_CATEGORIES } from '../constants/index.js';
-import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
 
 hardenWindowsExeSearch();
 
@@ -43,21 +40,6 @@ type StandaloneCallToolRequestRegistrar = (
 
 // Opt-in groups with a registered tool add one index line naming them; the default server sends no instructions.
 const instructions = optInInstructions(getEnabledTools(process.env.OMC_DISABLE_TOOLS));
-// The ssh group changes its tool description while the server runs (the host list), so it declares listChanged.
-const sshGroupEnabled = isToolGroupEnabled(
-  TOOL_CATEGORIES.SSH,
-  process.env.OMC_ENABLE_TOOLS,
-  process.env.OMC_DISABLE_TOOLS,
-);
-
-// The custom group and the extension manager change the tool list while the server runs, so they announce list changes.
-const customToolsEnabled = isToolGroupEnabled(
-  TOOL_CATEGORIES.CUSTOM,
-  process.env.OMC_ENABLE_TOOLS,
-  process.env.OMC_DISABLE_TOOLS,
-);
-const extManagerEnabled = isExtManagerEnabled(process.env);
-const announcesListChanges = customToolsEnabled || extManagerEnabled;
 
 // Create the MCP server
 const server = new Server(
@@ -67,26 +49,15 @@ const server = new Server(
   },
   {
     capabilities: {
-      tools: sshGroupEnabled || announcesListChanges ? { listChanged: true } : {},
+      tools: {},
     },
     ...(instructions ? { instructions } : {}),
   }
 );
 
-// The built-in tools, and the custom tools once main() has loaded them.
-let serverTools: ToolDef[] = allTools;
-
 // List available tools — delegates to tool-registry so tests exercise the same path.
-server.setRequestHandler(ListToolsRequestSchema, async () => buildListToolsResponse(undefined, serverTools));
-const getStandaloneTools = () => getEnabledTools(undefined, serverTools);
-
-// Sends the host the new tool list after a change to the custom tools or to the enabled extension servers.
-const notifyToolListChanged = (): void => {
-  serverTools = buildAllTools();
-  server.sendToolListChanged().catch((error: unknown) => {
-    console.error(`OMC tool list change not sent: ${error instanceof Error ? error.message : String(error)}`);
-  });
-};
+server.setRequestHandler(ListToolsRequestSchema, async () => buildListToolsResponse());
+const getStandaloneTools = () => getEnabledTools();
 
 // Handle tool calls
 const setStandaloneCallToolRequestHandler =
@@ -120,23 +91,31 @@ setStandaloneCallToolRequestHandler(CallToolRequestSchema, async (request) => {
 
 // Graceful shutdown: disconnect LSP servers on process termination (#768).
 // Without this, LSP child processes (e.g. jdtls) survive the MCP server exit
-// and become orphaned, consuming memory indefinitely.
+// and become orphaned, consuming memory indefinitely. A running CodeGraph query
+// is killed here too: its deadline dies with this process, so it would be orphaned.
 async function gracefulShutdown(signal: string): Promise<void> {
+  terminateActiveGhProcesses();
   // Hard deadline: exit even if cleanup hangs (e.g. unresponsive LSP server)
-  const forceExitTimer = setTimeout(() => process.exit(1), 5_000);
+  const forceExitTimer = setTimeout(() => {
+    killActiveCodegraphChildren();
+    terminateActiveGhProcesses();
+    process.exit(1);
+  }, 5_000);
   forceExitTimer.unref();
 
   console.error(`OMC MCP Server: received ${signal}, disconnecting LSP servers...`);
 
+  // Before the first await: the Python bridge cleanup can use the whole force-exit budget, and a CodeGraph query
+  // left behind then has lost its deadline with this process.
+  try {
+    killActiveCodegraphChildren();
+  } catch {
+    // Best-effort — do not block exit
+  }
   // A debug adapter started by the debug tool is a child process too; close it with the server.
   await shutdownDebugSessions();
   try {
     await cleanupOwnedBridgeSessions();
-  } catch {
-    // Best-effort — do not block exit
-  }
-  try {
-    await stopAllResearchRunners();
   } catch {
     // Best-effort — do not block exit
   }
@@ -155,6 +134,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
   } catch {
     // Best-effort — MCP transport cleanup
   }
+  terminateActiveGhProcesses();
   process.exit(0);
 }
 
@@ -162,54 +142,14 @@ registerStandaloneShutdownHandlers({
   onShutdown: gracefulShutdown,
 });
 
-async function loadCustomToolsAtStart(): Promise<void> {
-  try {
-    await reloadCustomTools();
-  } catch (error) {
-    console.error(
-      `OMC custom tools: start-up load failed, the built-in tools stay available: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    return;
-  }
-  notifyCustomToolsChanged();
-}
-
 // Start the server
 async function main() {
   const unknownGroups = parseEnabledGroups(process.env.OMC_ENABLE_TOOLS).unknown;
   if (unknownGroups.length > 0) {
     console.error(`OMC_ENABLE_TOOLS: unknown tool group(s) ignored: ${unknownGroups.join(', ')}`);
   }
-  if (customToolsEnabled) {
-    configureCustomTools({
-      env: process.env,
-      cwd: process.cwd(),
-      reserved: builtinToolNames(),
-      log: (line) => console.error(`OMC custom tools: ${line}`),
-      onChange: notifyToolListChanged,
-    });
-    // The custom tools load once the host has initialized the session, so a slow or broken custom file cannot hold up the
-    // handshake or the built-in tools. The load ends with the same notification as a reload.
-    server.oninitialized = () => {
-      void loadCustomToolsAtStart();
-    };
-  }
-  if (extManagerEnabled) {
-    configureExtManager({
-      onChange: notifyToolListChanged,
-      log: (line) => console.error(`OMC extension manager: ${line}`),
-    });
-  }
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  if (sshGroupEnabled) {
-    onSshHostsChanged(() => {
-      server.sendToolListChanged().catch((error: unknown) => {
-        console.error('OMC MCP Server: could not send tools/list_changed:', error);
-      });
-    });
-    watchSshHostFiles();
-  }
   console.error('OMC Tools MCP Server running on stdio');
 }
 

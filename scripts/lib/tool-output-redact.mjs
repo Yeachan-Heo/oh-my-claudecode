@@ -71,22 +71,14 @@ function redactValue(value, skip, ctx) {
 }
 
 /**
- * The value that replaces a tool result: for an MCP tool (`mcp__` name) whose result is an object with a `content` array, that array;
- * otherwise the result itself.
- */
-export function replacementValue(toolName, toolResponse) {
-  const isMcpContent = typeof toolName === 'string' && toolName.startsWith('mcp__') && isObject(toolResponse) && Array.isArray(toolResponse.content);
-  return isMcpContent ? toolResponse.content : toolResponse;
-}
-
-/**
  * Masks a tool result. Returns `{ changed, value, unscanned, chars }`: `value` has the shape of the result (for an MCP tool
  * whose result is an object with a `content` array, the masked `content` array), `changed` says whether any text differs,
  * `unscanned` counts the characters withheld because the time ran out, and `chars` counts the characters of the text leaves.
  */
 export function redactToolResponse(toolName, toolResponse, { budgetMs = REDACT_BUDGET_MS } = {}) {
   const ctx = { deadline: Date.now() + budgetMs, changed: false, unscanned: 0, chars: 0 };
-  const value = redactValue(replacementValue(toolName, toolResponse), false, ctx);
+  const isMcpContent = typeof toolName === 'string' && toolName.startsWith('mcp__') && isObject(toolResponse) && Array.isArray(toolResponse.content);
+  const value = redactValue(isMcpContent ? toolResponse.content : toolResponse, false, ctx);
   return { changed: ctx.changed, value, unscanned: ctx.unscanned, chars: ctx.chars };
 }
 

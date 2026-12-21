@@ -67,7 +67,6 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `doc-delivery/SKILL.md` | doc-delivery | Manual Markdown export to PPTX, DOCX, PDF or Markdown via omc docs export, after the user confirms the text |
 | `drydock/SKILL.md` | drydock | Shipyard harness scaffold: 4-pillar shared environment, two faces seeded on day one (CLAUDE.md + GLOSSARY.md), other surfaces on first use, with --check drift audit |
 | `harbor/SKILL.md` | harbor | Shipyard intake gate: sweeps external issues and PRs, verifies claims, hands the maintainer a signature docket |
-| `instructions-promote/SKILL.md` | instructions-promote | Propose project-memory rules for AGENTS.md or CLAUDE.md as a reviewed PR with `omc instructions` (needs OMC_INSTRUCTIONS=1) |
 | `loft/SKILL.md` | loft | Shipyard shape-before-steel discipline: throwaway artifacts answer design questions prose cannot settle |
 | `refit/SKILL.md` | refit | Cross-session environment retrospective: OMC instruments (trace, friction, logs, notepads) in, user-approved fixes out onto checks/steering/tooling/information surfaces |
 | `session-flow/SKILL.md` | session-flow | Reorient in the current session with an evidence-backed flow map |
@@ -79,7 +78,6 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `skillify/SKILL.md` | skillify | Extract reusable skill from session |
 | `ask/SKILL.md` | ask | Ask Claude, Codex, or Gemini via `omc ask` and capture an artifact |
 | `cancel/SKILL.md` | cancel | Cancel any active OMC mode |
-| `compress-file/SKILL.md` | compress-file | Compress one prompt file for a model reader; `scripts/compress-check.mjs` blocks lost rules, placeholders, code, and modals; apply only after user approval |
 | `hud/SKILL.md` | hud | Configure HUD display |
 | `omc-doctor/SKILL.md` | omc-doctor | Diagnose installation issues |
 | `omc-setup/SKILL.md` | omc-setup | One-time setup wizard |
@@ -93,6 +91,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `remember/SKILL.md` | remember | Review reusable project knowledge and decide what belongs in project memory, notepad, or durable docs |
 | `self-improve/SKILL.md` | self-improve | Autonomous evolutionary code improvement engine with tournament selection |
 | `wiki/SKILL.md` | wiki | LLM Wiki — persistent markdown knowledge base that compounds across sessions |
+| `standup/SKILL.md` | standup | Cross-branch standup: one explore agent per worktree or PR talks in a shared room file until the branches agree on one consolidation plan; read-only |
 
 ### Domain Skills
 
@@ -210,7 +209,7 @@ None - pure markdown files.
 | Planning | omc-plan, ralplan, deep-interview | "plan this", "interview me", "ouroboros" |
 | Exploration | deepinit, external-context, research | "deepinit", "research" |
 | Utility | skillify, cancel, hud, omc-doctor, omc-setup | "stop", "cancel" |
-| Domain | psm, release | psm context |
+| Domain | psm, release, doc-sync | psm context |
 
 ## Auto-Activation
 

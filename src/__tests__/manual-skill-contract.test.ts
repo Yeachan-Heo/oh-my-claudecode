@@ -13,15 +13,14 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'blue-green-deploy', maxBytes: 6000 },
   { name: 'bot-webhook-ui', maxBytes: 4000 },
   { name: 'co-change', maxBytes: 6000 },
-  { name: 'compress-file', maxBytes: 6000 },
   { name: 'curate-skills', maxBytes: 3000 },
   { name: 'data-analysis', maxBytes: 4500 },
   { name: 'eval-integrity', maxBytes: 5000 },
   { name: 'goal-draft', maxBytes: 9500 },
-  { name: 'instructions-promote', maxBytes: 3072 },
   { name: 'moonshot', maxBytes: 3000 },
   { name: 'pr-program', maxBytes: 8192 },
   { name: 'repo-health', maxBytes: 6000 },
+  { name: 'screenpipe', maxBytes: 4096 },
   { name: 'visual-qa', maxBytes: 8000 },
 ];
 
@@ -58,22 +57,16 @@ describe('manual skill contract', () => {
       expect(Buffer.byteLength(text, 'utf8')).toBeLessThan(maxBytes);
     });
   }
-
-  it('compress-file is a manual skill, so the contract checks apply to it', () => {
-    expect(MANUAL_SKILLS.map((skill) => skill.name)).toContain('compress-file');
-  });
-
-  it('compress-file is routed from the skill map', () => {
-    expect(readFileSync(join(ROOT, 'skills', 'map', 'SKILL.md'), 'utf8')).toContain('compress-file');
-  });
 });
 
 describe('actions-audit --report-only and decision log', () => {
   const text = readFileSync(join(ROOT, 'skills', 'actions-audit', 'SKILL.md'), 'utf8');
 
-  it('writes the decision log under the OMC state root, only when .omc/ is ignored', () => {
+  it('writes the decision log under the OMC state root, only when the decision file is ignored', () => {
     expect(text).toContain('.omc/state/actions-audit/decisions.md');
-    expect(text).toContain('git check-ignore -q .omc/');
+    expect(text).toContain('git check-ignore -q .omc/state/actions-audit/decisions.md');
+    expect(text).toContain('git add -p <file>');
+    expect(text).not.toContain('git add <file>`');
     expect(text).not.toContain('.omc/actions-audit/decisions.md');
   });
 
@@ -85,5 +78,10 @@ describe('actions-audit --report-only and decision log', () => {
   it('rejects under --report-only when an item fails, and names no claude -p consumer', () => {
     expect(text).toContain('when `--report-only` is set and any item fails');
     expect(text).not.toContain('claude -p');
+  });
+
+  it('leaves version-controlled project skills under .omc/skills/ staged', () => {
+    expect(text).toContain('except the version-controlled `.omc/skills/`');
+    expect(text).toContain('A version-controlled generated companion that the build verifies stays staged');
   });
 });

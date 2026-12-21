@@ -33,6 +33,7 @@ export const TOOL_CATEGORIES = {
   RESEARCH: 'research',
   SSH: 'ssh',
   IMAGE: 'image',
+  DESKTOP: 'desktop',
   AGENT: 'agent',
   ACP: 'acp',
   BINARY: 'binary',
@@ -42,10 +43,6 @@ export const TOOL_CATEGORIES = {
   ENCODING: 'encoding',
   MEMORY_DIRECTIVES: 'memory-directives',
   ARTIFACT: 'artifact',
-  CUSTOM: 'custom',
-  DOCUMENT: 'document',
-  INFO: 'info',
-  EXT: 'ext',
   SKILL_MCP: 'skill-mcp',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];

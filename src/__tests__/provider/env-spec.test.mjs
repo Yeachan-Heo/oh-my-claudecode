@@ -49,8 +49,7 @@ const EXPECTED_KEYS = [
 describe.skipIf(process.platform === 'win32')('provider environment specification', () => {
   it('has exactly the specified key set', () => {
     expect(Object.keys(env.providerEnv(PROFILE)).sort()).toEqual([...EXPECTED_KEYS].sort());
-    // The key set also holds the catalog variable: the host may read it, so it stays denied even with the switch off.
-    expect([...env.PROVIDER_ENV_KEYS].sort()).toEqual([...EXPECTED_KEYS, 'CLAUDE_CODE_MAX_CONTEXT_TOKENS'].sort());
+    expect([...env.PROVIDER_ENV_KEYS].sort()).toEqual([...EXPECTED_KEYS].sort());
   });
 
   it('has the same key set when the optional haiku tier is absent', () => {
@@ -82,7 +81,7 @@ describe.skipIf(process.platform === 'win32')('provider environment specificatio
   });
 
   it('deny-list equals the key set plus credentials, markers and the fable model variable', () => {
-    const expected = [...EXPECTED_KEYS, 'CLAUDE_CODE_MAX_CONTEXT_TOKENS', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'OMC_PROVIDER', 'OMC_PROVIDER_SETTINGS_FILE', 'ANTHROPIC_DEFAULT_FABLE_MODEL'];
+    const expected = [...EXPECTED_KEYS, 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'OMC_PROVIDER', 'OMC_PROVIDER_SETTINGS_FILE', 'ANTHROPIC_DEFAULT_FABLE_MODEL'];
     expect([...env.DENY_ENV].sort()).toEqual([...new Set(expected)].sort());
   });
 
@@ -139,5 +138,12 @@ describe('stripping helpers', () => {
     expect(env.isForeignProvider({ ...pool, OMC_ACCOUNT_POOL: 'other', ANTHROPIC_BASE_URL: 'http://127.0.0.1:41007' })).toBe(true);
     expect(env.isForeignProvider({ ...pool, OMC_ALLOW_LOOPBACK_PROXY_PORT: 'x41007', ANTHROPIC_BASE_URL: 'http://127.0.0.1:41007' })).toBe(true);
     expect(env.isForeignProvider({ OMC_ALLOW_LOOPBACK_PROXY_PORT: '41007', ANTHROPIC_BASE_URL: 'http://127.0.0.1:41007' })).toBe(true);
+  });
+
+  it('isForeignProvider: port 80 is the gateway port whether or not the base URL writes it (the HTTP default port has no port in URL.port)', () => {
+    const pool = { OMC_ACCOUNT_POOL: 'anthropic', OMC_ALLOW_LOOPBACK_PROXY_PORT: '80' };
+    expect(env.isForeignProvider({ ...pool, ANTHROPIC_BASE_URL: 'http://127.0.0.1:80' })).toBe(false);
+    expect(env.isForeignProvider({ ...pool, ANTHROPIC_BASE_URL: 'http://127.0.0.1' })).toBe(false);
+    expect(env.isForeignProvider({ ...pool, ANTHROPIC_BASE_URL: 'http://127.0.0.1:8080' })).toBe(true);
   });
 });

@@ -26,9 +26,6 @@ import { SessionLock, LockTimeoutError } from './session-lock.js';
 import { sendSocketRequest, SocketConnectionError, SocketTimeoutError, JsonRpcError } from './socket-client.js';
 import { ensureBridge, killBridgeWithEscalation, spawnBridgeServer } from './bridge-manager.js';
 import { PYTHON_REPL_SANDBOX_BOUNDARY } from './sandbox.js';
-import { TOOL_CATEGORIES } from '../../constants/index.js';
-import { appendCell, executionCell, readRun, researchRunDir, timeoutCell, type NotebookCell } from '../../lib/research-notebook.js';
-import { isToolGroupEnabled } from '../../../scripts/lib/tool-groups.mjs';
 
 // =============================================================================
 // CONSTANTS
@@ -356,24 +353,6 @@ function formatGeneralError(error: Error, sessionId: string, action: string): st
 // =============================================================================
 
 /**
- * Adds a cell for this execution to the notebook of the research run with the same id, when the research group is
- * enabled and the run is active. The caller holds the session lock. A write error goes to stderr and leaves the result
- * of the execution as it is.
- */
-async function recordResearchCell(sessionId: string, cell: NotebookCell): Promise<void> {
-  if (!isToolGroupEnabled(TOOL_CATEGORIES.RESEARCH, process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) {
-    return;
-  }
-  try {
-    const runDir = researchRunDir(sessionId);
-    if ((await readRun(runDir))?.status !== 'active') return;
-    await appendCell(runDir, cell);
-  } catch (error) {
-    console.error(`python_repl: the research notebook was not updated: ${(error as Error).message}`);
-  }
-}
-
-/**
  * Handle the 'execute' action - run Python code.
  */
 async function handleExecute(
@@ -394,20 +373,6 @@ async function handleExecute(
       executionTimeout + 10000 // Allow extra time for response
     );
 
-    await recordResearchCell(
-      sessionId,
-      executionCell({
-        source: 'python_repl',
-        code,
-        success: result.success,
-        stdout: result.stdout,
-        stderr: result.stderr,
-        error: result.error
-          ? { name: result.error.type, message: result.error.message, traceback: result.error.traceback }
-          : null,
-      })
-    );
-
     return formatExecuteResult(result, sessionId, executionLabel, executionCount);
   } catch (error) {
     // Handle specific socket errors that might be recoverable
@@ -417,7 +382,6 @@ async function handleExecute(
 
     if (error instanceof SocketTimeoutError) {
       // Execution timeout - the code took too long
-      await recordResearchCell(sessionId, timeoutCell('python_repl', code, executionTimeout / 1000));
       return [
         '=== Execution Timeout ===',
         `Session: ${sessionId}`,

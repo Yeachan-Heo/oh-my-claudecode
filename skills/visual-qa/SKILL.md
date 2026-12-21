@@ -31,8 +31,8 @@ Use this skill to review a visible change before calling it done. The result is 
 2. Before editing, capture the "before" set. Name each file by surface, state, size, and theme. An edit invalidates the captures of the surfaces it touches.
 3. After the change, capture the "after" set from the same build.
 4. Run the deterministic checks on each pair:
-   - `node {skill_dir}/scripts/visual-qa.mjs image-diff <a.png> <b.png> --json`. Parity holds only at `diffPixels: 0`. The ratio and hotspots point the review; they do not prove parity.
-   - `node {skill_dir}/scripts/visual-qa.mjs tui-check <terminal.txt> [--cols N] --json` for text panes.
+   - `node "${CLAUDE_SKILL_DIR}/scripts/visual-qa.mjs" image-diff <a.png> <b.png> --json`. Parity holds only at `diffPixels: 0`. The ratio and hotspots point the review; they do not prove parity.
+   - `node "${CLAUDE_SKILL_DIR}/scripts/visual-qa.mjs" tui-check <terminal.txt> [--cols N] --json` for text panes.
    Their findings guide the review. They are not verdicts.
 5. Run two oracles in parallel. Each is a read-only `critic` subagent given the same capture paths and the checklist:
    - Oracle A: `references/pass-a.md` (items G to J, the design system, and behaviour).

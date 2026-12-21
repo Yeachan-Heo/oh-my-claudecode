@@ -5,8 +5,11 @@
 import * as net from 'net';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
+import { z } from 'zod';
 import type { OutputContext } from '../../grouped-file-output.js';
 import {
+  LSP_DAEMON_MAX_LINE_LENGTH,
+  LSP_DAEMON_PROTOCOL_VERSION,
   LineReader,
   encodeMessage,
   parseResponse,
@@ -28,6 +31,16 @@ export function isLspDaemonEnabled(): boolean {
 
 /** Arguments that name a filesystem path. The client makes them absolute before sending, so the daemon's cwd is irrelevant. */
 const PATH_ARGUMENTS = ['file', 'directory'];
+
+const ATTACH_METADATA_SCHEMA = z.object({
+  pid: z.number(),
+  protocol: z.number(),
+});
+
+const TOOL_RESULT_SCHEMA = z.object({
+  content: z.array(z.object({ type: z.literal('text'), text: z.string() })),
+  isError: z.boolean().optional(),
+});
 
 /**
  * The daemon cannot be used: it is not running, its socket refuses connections, or the connection broke.
@@ -60,7 +73,11 @@ function resolvePathArguments(args: Record<string, unknown>, cwd: string): Recor
 }
 
 function toError(error: unknown): Error {
-  return error instanceof Error ? error : new Error(String(error));
+  try {
+    return error instanceof Error ? error : new Error(String(error));
+  } catch {
+    return new Error('Unknown error');
+  }
 }
 
 export class LspDaemonConnection {
@@ -78,6 +95,10 @@ export class LspDaemonConnection {
     socket.on('error', (error: Error) =>
       this.failAll(new LspDaemonUnavailableError(`LSP daemon connection error: ${error.message}`)),
     );
+    socket.on('end', () => {
+      this.failAll(new LspDaemonUnavailableError('LSP daemon connection ended'));
+      socket.destroy();
+    });
     socket.on('close', () => this.failAll(new LspDaemonUnavailableError('LSP daemon connection closed')));
   }
 
@@ -134,14 +155,22 @@ export class LspDaemonConnection {
           fail(new LspDaemonUnavailableError(`LSP daemon refused the attach: ${response.error}`));
           return;
         }
-        const pid = (response.result as { pid?: unknown } | null)?.pid;
-        if (typeof pid !== 'number') {
-          fail(new LspDaemonUnavailableError('LSP daemon attach response has no pid'));
+        const metadata = ATTACH_METADATA_SCHEMA.safeParse(response.result);
+        if (!metadata.success) {
+          fail(new LspDaemonUnavailableError('LSP daemon sent an invalid attach response'));
+          return;
+        }
+        if (metadata.data.protocol !== LSP_DAEMON_PROTOCOL_VERSION) {
+          fail(
+            new LspDaemonUnavailableError(
+              `LSP daemon speaks protocol version ${metadata.data.protocol}; expected ${LSP_DAEMON_PROTOCOL_VERSION}`,
+            ),
+          );
           return;
         }
         settled = true;
         if (deadline !== undefined) clearTimeout(deadline);
-        const connection = new LspDaemonConnection(socket, reader, pid);
+        const connection = new LspDaemonConnection(socket, reader, metadata.data.pid);
         resolve(connection);
         connection.handleLines(lines);
       };
@@ -160,6 +189,37 @@ export class LspDaemonConnection {
     const id = randomUUID();
     const timeoutMs = options.timeoutMs ?? LSP_DAEMON_CALL_TIMEOUT_MS;
     return new Promise<LspToolResult>((resolve, reject) => {
+      let payload: string;
+      try {
+        const envelope = JSON.stringify({ id, method: 'call', tool, args: resolvePathArguments(args, options.context.cwd), context: options.context });
+        if (envelope.length > LSP_DAEMON_MAX_LINE_LENGTH) {
+          reject(new Error(`LSP call ${tool} exceeds ${LSP_DAEMON_MAX_LINE_LENGTH} characters`));
+          return;
+        }
+        const serializedArgs = (JSON.parse(envelope) as { args?: unknown }).args;
+        if (typeof serializedArgs !== 'object' || serializedArgs === null || Array.isArray(serializedArgs)) {
+          reject(new Error(`LSP call ${tool} arguments must serialize to an object`));
+          return;
+        }
+        payload = JSON.stringify({
+          id,
+          method: 'call',
+          tool,
+          args: resolvePathArguments(serializedArgs as Record<string, unknown>, options.context.cwd),
+          context: options.context,
+        });
+        if (payload.length > LSP_DAEMON_MAX_LINE_LENGTH) {
+          reject(new Error(`LSP call ${tool} exceeds ${LSP_DAEMON_MAX_LINE_LENGTH} characters`));
+          return;
+        }
+      } catch (error) {
+        reject(new Error(`LSP call ${tool} cannot be encoded: ${toError(error).message}`));
+        return;
+      }
+      if (options.signal?.aborted) {
+        reject(new Error(`LSP call ${tool} cancelled`));
+        return;
+      }
       const settle: Settle = (outcome) => {
         clearTimeout(timer);
         options.signal?.removeEventListener('abort', onAbort);
@@ -172,7 +232,12 @@ export class LspDaemonConnection {
           reject(new Error(outcome.error));
           return;
         }
-        resolve(outcome.result as LspToolResult);
+        const result = TOOL_RESULT_SCHEMA.safeParse(outcome.result);
+        if (!result.success) {
+          reject(new Error(`LSP daemon returned an invalid result for ${tool}`));
+          return;
+        }
+        resolve(result.data);
       };
       // Abandons the call locally and tells the daemon to stop answering it.
       const abandon = (error: Error): void => {
@@ -188,14 +253,18 @@ export class LspDaemonConnection {
 
       this.pending.set(id, settle);
       options.signal?.addEventListener('abort', onAbort, { once: true });
-      this.send({ id, method: 'call', tool, args: resolvePathArguments(args, options.context.cwd), context: options.context });
+      try {
+        this.writeLine(payload);
+      } catch (error) {
+        settle(new LspDaemonUnavailableError(`cannot send LSP call: ${toError(error).message}`));
+      }
     });
   }
 
   close(): void {
     if (this.closed) return;
-    this.socket.end();
     this.failAll(new LspDaemonUnavailableError('LSP daemon connection closed'));
+    this.socket.destroy();
   }
 
   private onData(chunk: Buffer): void {
@@ -204,7 +273,7 @@ export class LspDaemonConnection {
       lines = this.reader.push(chunk);
     } catch (error) {
       this.socket.destroy();
-      this.failAll(toError(error));
+      this.failAll(new LspDaemonUnavailableError(`LSP daemon sent a malformed message: ${toError(error).message}`));
       return;
     }
     this.handleLines(lines);
@@ -224,7 +293,11 @@ export class LspDaemonConnection {
   }
 
   private send(message: LspDaemonRequest): void {
-    this.socket.write(encodeMessage(message));
+    this.writeLine(JSON.stringify(message));
+  }
+
+  private writeLine(payload: string): void {
+    this.socket.write(payload + '\n');
   }
 
   private failAll(error: Error): void {

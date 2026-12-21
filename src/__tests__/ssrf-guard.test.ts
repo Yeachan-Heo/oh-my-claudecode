@@ -1,13 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
-import { lookup } from 'node:dns/promises';
 import {
   validateUrlForSSRF,
   validateAnthropicBaseUrl,
   validateServiceUrl,
-  validatePublicHttpUrl,
 } from '../utils/ssrf-guard.js';
-
-vi.mock('node:dns/promises', () => ({ lookup: vi.fn() }));
 
 describe('SSRF Guard', () => {
   describe('validateUrlForSSRF', () => {
@@ -160,6 +156,12 @@ describe('SSRF Guard', () => {
         expect(validateAnthropicBaseUrl('http://127.0.0.1', { allowLoopbackPort: PORT }).allowed).toBe(false);
       });
 
+      it('accepts the HTTP default port 80 whether or not the URL writes it', () => {
+        expect(validateAnthropicBaseUrl('http://127.0.0.1:80', { allowLoopbackPort: 80 })).toEqual({ allowed: true });
+        expect(validateAnthropicBaseUrl('http://127.0.0.1', { allowLoopbackPort: 80 })).toEqual({ allowed: true });
+        expect(validateAnthropicBaseUrl('https://127.0.0.1', { allowLoopbackPort: 80 }).allowed).toBe(false);
+      });
+
       it('denies https on the loopback address', () => {
         expect(validateAnthropicBaseUrl(`https://127.0.0.1:${PORT}`, { allowLoopbackPort: PORT }).allowed).toBe(false);
       });
@@ -252,138 +254,5 @@ describe('validateServiceUrl', () => {
 
   it.each(['ftp://127.0.0.1', 'file:///etc/hosts', 'not a url', ''])('refuses %j', (url) => {
     expect(validateServiceUrl(url, loopbackHttp).allowed).toBe(false);
-  });
-});
-
-describe('validatePublicHttpUrl', () => {
-  it('rejects a name-level violation without resolving the name', async () => {
-    const resolver = vi.fn(async () => ['93.184.216.34']);
-
-    const result = await validatePublicHttpUrl('http://169.254.169.254/latest/meta-data/', { resolver });
-
-    expect(result.allowed).toBe(false);
-    expect(resolver).not.toHaveBeenCalled();
-  });
-
-  it('rejects a name that resolves to a private address', async () => {
-    const result = await validatePublicHttpUrl('https://mcp.example.com/mcp', {
-      resolver: async () => ['10.0.0.1'],
-    });
-
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain('blocked internal/private address');
-  });
-
-  it('rejects an IPv4-mapped IPv6 address that maps to a private range', async () => {
-    const result = await validatePublicHttpUrl('https://mcp.example.com/mcp', {
-      resolver: async () => ['::ffff:10.0.0.1'],
-    });
-
-    expect(result.allowed).toBe(false);
-  });
-
-  it('rejects when any one of several resolved addresses is private', async () => {
-    const result = await validatePublicHttpUrl('https://mcp.example.com/mcp', {
-      resolver: async () => ['93.184.216.34', '192.168.1.5'],
-    });
-
-    expect(result.allowed).toBe(false);
-  });
-
-  it('allows a name whose addresses are all public and returns the checked addresses', async () => {
-    const result = await validatePublicHttpUrl('https://mcp.example.com/mcp', {
-      resolver: async () => ['93.184.216.34', '2606:2800:220:1::1'],
-    });
-
-    expect(result).toEqual({ allowed: true, addresses: ['93.184.216.34', '2606:2800:220:1::1'] });
-  });
-
-  it('rejects a name that resolves to no address', async () => {
-    const result = await validatePublicHttpUrl('https://mcp.example.com/mcp', { resolver: async () => [] });
-
-    expect(result.allowed).toBe(false);
-  });
-
-  it('rejects a name whose resolution fails', async () => {
-    const result = await validatePublicHttpUrl('https://mcp.example.com/mcp', {
-      resolver: async () => {
-        throw new Error('ENOTFOUND');
-      },
-    });
-
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain('could not be resolved');
-  });
-
-  it.each([
-    '100.100.100.200',
-    '192.0.0.5',
-    '192.0.2.7',
-    '198.18.0.1',
-    '198.51.100.9',
-    '203.0.113.9',
-    '240.0.0.1',
-    '255.255.255.255',
-    '127.0.0.1',
-    '::1',
-    'fd00::1',
-    'fe80::1',
-    '64:ff9b::7f00:1',
-    '2002:c000:201::1',
-    '2001:db8::1',
-    '100::1',
-    '::7f00:1',
-    '::ffff:7f00:1',
-  ])('rejects a name that resolves to the non-public address %s', async (address) => {
-    const result = await validatePublicHttpUrl('https://mcp.example.com/mcp', { resolver: async () => [address] });
-
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain('blocked internal/private address');
-  });
-
-  it('checks an IP literal without a resolver', async () => {
-    const result = await validatePublicHttpUrl('https://93.184.216.34/mcp');
-
-    expect(result).toEqual({ allowed: true, addresses: ['93.184.216.34'] });
-  });
-
-  it('does not resolve an IP literal, even when a resolver is given', async () => {
-    const resolver = vi.fn(async () => ['93.184.216.34']);
-
-    const result = await validatePublicHttpUrl('https://93.184.216.34/mcp', { resolver });
-
-    expect(resolver).not.toHaveBeenCalled();
-    expect(result.allowed).toBe(true);
-  });
-
-  it('gives up on a name whose lookup does not answer within 5 seconds', async () => {
-    vi.useFakeTimers();
-    try {
-      vi.mocked(lookup).mockReturnValueOnce(new Promise(() => {}) as never);
-
-      const pending = validatePublicHttpUrl('https://slow.example.com/mcp');
-      await vi.advanceTimersByTimeAsync(5_000);
-      const result = await pending;
-
-      expect(result.allowed).toBe(false);
-      expect(result.reason).toContain('could not be resolved');
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('takes a bracketed public IPv6 literal without the brackets', async () => {
-    const result = await validatePublicHttpUrl('https://[2606:2800:220:1::1]/mcp');
-
-    expect(result).toEqual({ allowed: true, addresses: ['2606:2800:220:1::1'] });
-  });
-
-  it('resolves a name with the default resolver, all addresses and verbatim, and checks them', async () => {
-    vi.mocked(lookup).mockResolvedValueOnce([{ address: '93.184.216.34', family: 4 }] as never);
-
-    const result = await validatePublicHttpUrl('https://mcp.example.com/mcp');
-
-    expect(lookup).toHaveBeenCalledWith('mcp.example.com', { all: true, verbatim: true });
-    expect(result).toEqual({ allowed: true, addresses: ['93.184.216.34'] });
   });
 });

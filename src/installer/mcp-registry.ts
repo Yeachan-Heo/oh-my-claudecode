@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { isDeepStrictEqual } from 'util';
@@ -19,8 +19,6 @@ export interface UnifiedMcpRegistryEntry {
   url?: string;
   type?: string;
   timeout?: number;
-  /** A dormant server is kept in the registry but not written to the host configs (Claude, Codex). */
-  dormant?: boolean;
 }
 
 export type UnifiedMcpRegistry = Record<string, UnifiedMcpRegistryEntry>;
@@ -192,7 +190,6 @@ function normalizeRegistryEntry(value: unknown): UnifiedMcpRegistryEntry | null 
     ...(url ? { url } : {}),
     ...(type ? { type } : {}),
     ...(effectiveTimeout ? { timeout: effectiveTimeout } : {}),
-    ...(raw.dormant === true ? { dormant: true } : {}),
   };
 }
 
@@ -259,43 +256,11 @@ function loadRegistryFromDisk(path: string): UnifiedMcpRegistry {
   }
 }
 
-/** Reads the registry file as written, failing when it is not a JSON object, so a write never replaces it with less. */
-function readRawRegistryFileStrict(path: string): Record<string, unknown> {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(readFileSync(path, 'utf-8'));
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    throw new Error(`MCP registry ${path} is not valid JSON (${reason}); fix or remove it. Nothing was written.`);
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error(`MCP registry ${path} must hold a JSON object; fix or remove it. Nothing was written.`);
-  }
-  return parsed as Record<string, unknown>;
-}
-
 function ensureParentDir(path: string): void {
   const parent = dirname(path);
   if (!existsSync(parent)) {
-    mkdirSync(parent, { recursive: true, mode: 0o700 });
+    mkdirSync(parent, { recursive: true });
   }
-}
-
-/**
- * Writes a file that holds MCP entries, which can carry credentials in their args. A new file is created 0600.
- * With `tightenExisting` (the OMC registry, which OMC owns), an existing file is set to 0600 before the content goes in.
- * Other files, such as the user's Claude and Codex configs, keep the mode they have: their owner decided it. A chmod
- * that the file system refuses is not fatal; the write goes through with the mode the file already has.
- */
-function writeMcpFileSync(path: string, content: string, tightenExisting: boolean): void {
-  if (tightenExisting && existsSync(path)) {
-    try {
-      chmodSync(path, 0o600);
-    } catch {
-      // Keep going: the file is still written, with the mode it has.
-    }
-  }
-  writeFileSync(path, content, { mode: 0o600 });
 }
 
 interface ManagedServerState {
@@ -398,24 +363,8 @@ function bootstrapRegistryFromClaude(settings: Record<string, unknown>, registry
   }
 
   ensureParentDir(registryPath);
-  writeMcpFileSync(registryPath, JSON.stringify(registry, null, 2), true);
+  writeFileSync(registryPath, JSON.stringify(registry, null, 2));
   return registry;
-}
-
-/**
- * The servers the host configs (Claude, Codex) receive. Dormant servers are left out, so the `dormant` flag is never
- * written to them.
- */
-function hostRegistry(registry: UnifiedMcpRegistry): UnifiedMcpRegistry {
-  return Object.fromEntries(Object.entries(registry).filter(([, entry]) => entry.dormant !== true));
-}
-
-/** The unified registry as it is on disk, without bootstrapping from the Claude config. Empty when there is no file. */
-export function loadUnifiedMcpRegistry(): UnifiedMcpRegistry {
-  for (const registryPath of getUnifiedMcpRegistryPathCandidates()) {
-    if (existsSync(registryPath)) return loadRegistryFromDisk(registryPath);
-  }
-  return {};
 }
 
 function loadOrBootstrapRegistry(settings: Record<string, unknown>): {
@@ -1257,7 +1206,7 @@ export function syncUnifiedMcpRegistryTargets(
     ? currentClaudeConfig
     : settings;
   const registryState = loadOrBootstrapRegistry(claudeConfigForBootstrap);
-  const registry = hostRegistry(registryState.registry);
+  const registry = registryState.registry;
   const serverNames = Object.keys(registry);
 
   const cleanedSettings = applyRegistryToClaudeSettings(settings);
@@ -1265,7 +1214,7 @@ export function syncUnifiedMcpRegistryTargets(
 
   if (claude.changed) {
     ensureParentDir(claudeConfigPath);
-    writeMcpFileSync(claudeConfigPath, JSON.stringify(claude.claudeConfig, null, 2), false);
+    writeFileSync(claudeConfigPath, JSON.stringify(claude.claudeConfig, null, 2));
   }
 
   let codexChanged = false;
@@ -1273,7 +1222,7 @@ export function syncUnifiedMcpRegistryTargets(
   const nextCodexConfig = syncCodexConfigToml(currentCodexConfig, registry);
   if (nextCodexConfig.changed) {
     ensureParentDir(codexConfigPath);
-    writeMcpFileSync(codexConfigPath, nextCodexConfig.content, false);
+    writeFileSync(codexConfigPath, nextCodexConfig.content);
     codexChanged = true;
   }
 
@@ -1299,49 +1248,6 @@ export function syncUnifiedMcpRegistryTargets(
       codexChanged,
     },
   };
-}
-
-/** The registry entry with this name, as the registry file holds it, or undefined when there is none. */
-export function getUnifiedMcpRegistryEntry(name: string): UnifiedMcpRegistryEntry | undefined {
-  const existingPath = getUnifiedMcpRegistryPathCandidates().find((candidate) => existsSync(candidate));
-  if (!existingPath) return undefined;
-  const registry = readRawRegistryFileStrict(existingPath);
-  return Object.prototype.hasOwnProperty.call(registry, name)
-    ? (registry[name] as UnifiedMcpRegistryEntry)
-    : undefined;
-}
-
-/**
- * Adds or replaces one entry in the unified MCP registry and syncs the Claude
- * and Codex targets from it. Like `omc setup`, the registry is bootstrapped from
- * the Claude config when the registry file does not exist yet.
- */
-export function addUnifiedMcpRegistryEntry(
-  name: string,
-  entry: UnifiedMcpRegistryEntry,
-): UnifiedMcpRegistrySyncResult {
-  // Checked before any read or write, so a refused entry leaves every file as it was.
-  if (!CODEX_MCP_SERVER_NAME_PATTERN.test(name)) {
-    throw new Error(`MCP server name "${name}" must use only letters, digits, "-" and "_". Nothing was written.`);
-  }
-  const normalized = normalizeRegistryEntry(entry);
-  if (!normalized) {
-    throw new Error(`MCP entry ${name} needs a command or a url. Nothing was written.`);
-  }
-  const currentClaudeConfig = readJsonObject(getClaudeMcpConfigPath());
-  const hasClaudeServers = Object.keys(extractClaudeMcpRegistry(currentClaudeConfig)).length > 0;
-  const existingPath = getUnifiedMcpRegistryPathCandidates().find((candidate) => existsSync(candidate));
-  // An existing registry is written back as parsed, never normalized: normalizing would drop entries the sync
-  // cannot use and this write would then erase them. A file that is not a JSON object is an error, not an empty registry.
-  const registry = existingPath
-    ? readRawRegistryFileStrict(existingPath)
-    : loadOrBootstrapRegistry(hasClaudeServers ? currentClaudeConfig : {}).registry;
-
-  const registryPath = getUnifiedMcpRegistryPath();
-  ensureParentDir(registryPath);
-  writeMcpFileSync(registryPath, JSON.stringify({ ...registry, [name]: normalized }, null, 2), true);
-
-  return syncUnifiedMcpRegistryTargets({}).result;
 }
 
 function readJsonObject(path: string): Record<string, unknown> {
@@ -1378,7 +1284,7 @@ export function inspectUnifiedMcpRegistrySync(): UnifiedMcpRegistryStatus {
     };
   }
 
-  const registry = hostRegistry(loadRegistryFromDisk(registryPath));
+  const registry = loadRegistryFromDisk(registryPath);
   const serverNames = Object.keys(registry);
   const claudeSettings = readJsonObject(claudeConfigPath);
   const claudeEntries = extractClaudeMcpRegistry(claudeSettings);

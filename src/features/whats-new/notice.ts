@@ -5,8 +5,8 @@
  */
 
 import { getRuntimePackageVersion } from '../../lib/version.js';
+import { WHATS_NEW_MANIFEST } from './constants.js';
 import { ledgerPath, readLedger } from './ledger.js';
-import { WHATS_NEW_MANIFEST } from './manifest.js';
 import { buildWhatsNewReport, defaultRequirementMet } from './report.js';
 
 export function whatsNewNotice(): string {
