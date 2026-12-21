@@ -284,6 +284,10 @@ export function tddTaskOutputFailed(output, status) {
   return Boolean(nestedStatus && /^(?:fail(?:ed|ure)?|error)$/i.test(nestedStatus));
 }
 
+const GO_TEST_BOOLEAN_FLAGS = new Set([
+  '-v', '-short', '-race', '-failfast', '-benchmem', '-json', '-fullpath', '-cover', '-c', '-i', '-a', '-x', '-n',
+]);
+
 function goTestTargets(command) {
   if (typeof command !== 'string' || !/\bgo\s+test\b/.test(command)) return null;
   const source = command.trim();
@@ -292,7 +296,18 @@ function goTestTargets(command) {
   const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, source) ?? ''));
   const goIndex = words.indexOf('go');
   if (goIndex < 0 || words[goIndex + 1] !== 'test') return null;
-  return words.slice(goIndex + 2).filter((word) => !word.startsWith('-'));
+  const args = words.slice(goIndex + 2);
+  const targets = [];
+  let afterSeparator = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const word = args[i];
+    if (afterSeparator) { targets.push(word); continue; }
+    if (word === '--') { afterSeparator = true; continue; }
+    if (!word.startsWith('-')) { targets.push(word); continue; }
+    if (word.includes('=') || GO_TEST_BOOLEAN_FLAGS.has(word)) continue;
+    if (i + 1 < args.length && !args[i + 1].startsWith('-')) i += 1;
+  }
+  return targets;
 }
 
 function isGoMultiPackageTestCommand(command) {
@@ -384,14 +399,62 @@ function countCargoTargetsInDirectory(directory, acceptFile) {
   return count;
 }
 
+function cargoTargetSelection(command) {
+  const source = command.trim();
+  const { tokens, errors } = tokenizeBash(source);
+  if (errors.length > 0) return null;
+  const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, source) ?? ''));
+  const cargoIndex = words.indexOf('cargo');
+  if (cargoIndex < 0 || words[cargoIndex + 1] !== 'test') return null;
+  const args = words.slice(cargoIndex + 2);
+  const selection = { any: false, allTargets: false, lib: false, doc: false, bins: false, bin: [], tests: false, test: [], examples: false, example: [] };
+  for (let i = 0; i < args.length; i += 1) {
+    const word = args[i];
+    const equals = word.startsWith('--') && word.includes('=') ? word.slice(word.indexOf('=') + 1) : null;
+    const flag = equals !== null ? word.slice(0, word.indexOf('=')) : word;
+    const takeValue = () => {
+      if (equals !== null) return equals;
+      if (i + 1 < args.length) { i += 1; return args[i]; }
+      return '';
+    };
+    if (flag === '--lib') { selection.any = true; selection.lib = true; }
+    else if (flag === '--doc') { selection.any = true; selection.doc = true; }
+    else if (flag === '--bins') { selection.any = true; selection.bins = true; }
+    else if (flag === '--bin') { selection.any = true; selection.bin.push(takeValue()); }
+    else if (flag === '--tests') { selection.any = true; selection.tests = true; }
+    else if (flag === '--test') { selection.any = true; selection.test.push(takeValue()); }
+    else if (flag === '--examples') { selection.any = true; selection.examples = true; }
+    else if (flag === '--example') { selection.any = true; selection.example.push(takeValue()); }
+    else if (flag === '--all-targets') { selection.any = true; selection.allTargets = true; }
+  }
+  return selection;
+}
+
 function expectedCargoSummaryCount(command, cwd) {
   const root = cargoTestRoot(command, cwd);
   if (!root) return 0;
+  const selection = cargoTargetSelection(command);
+  if (!selection) return 0;
+  const hasLib = existsSync(join(root, 'src', 'lib.rs'));
+  const binDirCount = countCargoTargetsInDirectory(join(root, 'src', 'bin'), (name) => name.endsWith('.rs'));
+  const mainBin = existsSync(join(root, 'src', 'main.rs')) ? 1 : 0;
+  const totalBins = mainBin + binDirCount;
+  const testCount = countCargoTargetsInDirectory(join(root, 'tests'), (name) => name.endsWith('.rs'));
+  const exampleCount = countCargoTargetsInDirectory(join(root, 'examples'), (name) => name.endsWith('.rs'));
+  if (!selection.any || selection.allTargets) {
+    let all = hasLib ? 2 : 0; // library unit tests + doctest summary
+    all += totalBins + testCount;
+    return all;
+  }
   let count = 0;
-  if (existsSync(join(root, 'src', 'lib.rs'))) count += 2; // library unit tests + doctest summary
-  if (existsSync(join(root, 'src', 'main.rs'))) count += 1;
-  count += countCargoTargetsInDirectory(join(root, 'src', 'bin'), (name) => name.endsWith('.rs'));
-  count += countCargoTargetsInDirectory(join(root, 'tests'), (name) => name.endsWith('.rs'));
+  if (selection.lib && hasLib) count += 1;
+  if (selection.doc && hasLib) count += 1;
+  if (selection.bins) count += totalBins;
+  count += selection.bin.length;
+  if (selection.tests) count += testCount;
+  count += selection.test.length;
+  if (selection.examples) count += exampleCount;
+  count += selection.example.length;
   return count;
 }
 

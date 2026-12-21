@@ -139,6 +139,11 @@ function credentialPatternMatch(raw) {
   });
 }
 
+function repositoryRootOf(cwd) {
+  const top = gitOut(cwd, ['rev-parse', '--show-toplevel']);
+  return top && top.trim() ? resolve(top.trim()) : resolve(cwd);
+}
+
 function auditComponentRefusal(rel, { allowPlans = false } = {}) {
   if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return null;
   const folded = rel.split('/').map((part) => part.toLowerCase().replace(/[. ]+$/, ''));
@@ -155,9 +160,10 @@ function auditComponentRefusal(rel, { allowPlans = false } = {}) {
 
 // Audit-specific path policy: keep the shared credential/containment protections, but permit session-written
 // OMC planning documents under .omc/plans while still excluding generated audit directories and other .omc state.
-function auditPathRefusal(raw, base, { allowPlans = false, excludeDirs = [] } = {}) {
+function auditPathRefusal(raw, base, { allowPlans = false, excludeDirs = [], anchorRoot = null } = {}) {
+  const anchorBase = anchorRoot ? resolve(anchorRoot) : resolve(base);
   const absolute = isAbsolute(raw) ? raw : resolve(base, raw);
-  const lexicalRel = relative(resolve(base), absolute).split(sep).join('/');
+  const lexicalRel = relative(anchorBase, absolute).split(sep).join('/');
   const lexicalRefusal = auditComponentRefusal(lexicalRel, { allowPlans });
   if (lexicalRefusal) return lexicalRefusal;
   const verdict = verifyPath(raw, base);
@@ -168,9 +174,9 @@ function auditPathRefusal(raw, base, { allowPlans = false, excludeDirs = [] } = 
   if (!allowPlans || !/^component \.git/.test(verdict.refusal)) return verdict.refusal;
   let real;
   try { real = realpathSync(absolute); } catch { return verdict.refusal; }
-  const rel = relative(resolve(base), real).split(sep).join('/');
+  const rel = relative(anchorBase, real).split(sep).join('/');
   if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return verdict.refusal;
-  if (excludeDirs.some((dir) => isInsideDirectory(base, rel, dir))) return verdict.refusal;
+  if (excludeDirs.some((dir) => isInsideDirectory(anchorBase, rel, dir))) return verdict.refusal;
   const realRefusal = auditComponentRefusal(rel, { allowPlans });
   if (realRefusal) return realRefusal;
   const parts = rel.split('/');
@@ -201,7 +207,7 @@ function diffOf(cwd, excludeDirs = []) {
   for (const baseArgs of passes) {
     const listed = gitOut(root, ['--literal-pathspecs', 'diff', ...baseArgs, '--name-only', '--no-renames', '-z']);
     if (listed === null) continue;
-    const paths = listed.split('\0').filter((rel) => rel && !isCredentialAuditPath(rel, root, { allowPlans: true, excludeDirs }));
+    const paths = listed.split('\0').filter((rel) => rel && !isCredentialAuditPath(rel, root, { allowPlans: true, excludeDirs, anchorRoot: root }));
     if (paths.length === 0) continue;
     const patch = gitOut(root, ['--literal-pathspecs', 'diff', ...baseArgs, '--', ...paths]);
     if (patch) patches.push(patch);
@@ -211,7 +217,7 @@ function diffOf(cwd, excludeDirs = []) {
 
 // Contents of untracked files in a git workspace: `git diff HEAD` omits them. Generated audit files under the excluded
 // audit directory never consume this budget. Capped by file count and total characters, masked like every other text.
-function untrackedOf(cwd, excludeDirs = []) {
+function untrackedOf(cwd, excludeDirs = [], anchorRoot = null) {
   const listed = gitOut(cwd, ['ls-files', '--others', '--exclude-standard', '-z']);
   if (listed === null) return { files: [], droppedFiles: 0 };
   const files = [];
@@ -220,7 +226,7 @@ function untrackedOf(cwd, excludeDirs = []) {
   for (const rel of listed.split('\0')) {
     if (!rel) continue;
     if (excludeDirs.length > 0 && excludeDirs.some((dir) => isInsideDirectory(cwd, rel, dir))) continue;
-    if (auditPathRefusal(rel, cwd, { allowPlans: true, excludeDirs })) continue;
+    if (auditPathRefusal(rel, cwd, { allowPlans: true, excludeDirs, anchorRoot })) continue;
     if (files.length >= LIMITS.untrackedFiles || used >= LIMITS.untrackedChars) {
       droppedFiles += 1;
       continue;
@@ -305,6 +311,7 @@ function committedArtifactCandidates(cwd, entries) {
 }
 
 function artifactSnapshotsOf(cwd, entries, workspace, excludeDirs = []) {
+  const anchorRoot = repositoryRootOf(cwd);
   const seen = new Set();
   const candidates = [];
   for (const entry of entries) {
@@ -332,7 +339,7 @@ function artifactSnapshotsOf(cwd, entries, workspace, excludeDirs = []) {
   for (const candidate of candidates) {
     if (snapshots.length >= LIMITS.artifactSnapshots || used >= LIMITS.artifactSnapshotChars) break;
     if (captured.has(candidate.rel)) continue;
-    if (auditPathRefusal(candidate.rel, cwd, { allowPlans: true, excludeDirs })) continue;
+    if (auditPathRefusal(candidate.rel, cwd, { allowPlans: true, excludeDirs, anchorRoot })) continue;
     let info;
     try { info = lstatSync(candidate.full); } catch { continue; }
     if (!info.isFile()) continue;
@@ -356,9 +363,10 @@ function artifactSnapshotsOf(cwd, entries, workspace, excludeDirs = []) {
 // Outside git: { kind: 'not_git' }.
 export function workspaceOf(cwd, { excludeDirs = [] } = {}) {
   if (gitOut(cwd, ['rev-parse', '--is-inside-work-tree']) === null) return { kind: 'not_git' };
+  const anchorRoot = repositoryRootOf(cwd);
   const status = capped(gitOut(cwd, ['status', '--porcelain']) ?? '', LIMITS.statusChars);
   const diff = capped(diffOf(cwd, excludeDirs), LIMITS.diffChars);
-  const untracked = untrackedOf(cwd, excludeDirs);
+  const untracked = untrackedOf(cwd, excludeDirs, anchorRoot);
   return {
     kind: 'git',
     status: chunks(status.text),

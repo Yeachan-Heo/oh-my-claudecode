@@ -305,6 +305,23 @@ describe('session audit bundle', () => {
     expect(textOf(bundle.workspace.diff)).toContain('subdirDiffMarker');
   });
 
+  it('anchors protected-directory filtering at the repository root for subdirectory cwds', () => {
+    const repo = join(root, 'repo-subdir-protected');
+    mkdirSync(join(repo, '.claude'), { recursive: true });
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd: repo, stdio: 'ignore' });
+    git('init', '-q');
+    writeFileSync(join(repo, 'base.txt'), 'base\n');
+    git('add', 'base.txt');
+    git('commit', '-q', '-m', 'base');
+    writeFileSync(join(repo, '.claude', 'settings.json'), '{"DATABASE_PASSWORD":"subdirProtectedSecret-123!"}\n');
+    const sid = 'sess-subdir-protected';
+    writeSessionTranscript(sid, line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Sprawdź.' } }) + '\n');
+    const r = run(['--session', sid, '--cwd', join(repo, '.claude')], { env: { OMC_STATE_DIR: join(root, 'state-subdir-protected') } });
+    expect(r.status, r.stderr).toBe(0);
+    const text = readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8');
+    expect(text).not.toContain('subdirProtectedSecret-123!');
+  });
+
   it('excludes deleted files under protected directories from the audit diff', () => {
     const repo = join(root, 'repo-protected-delete');
     mkdirSync(join(repo, '.claude'), { recursive: true });
