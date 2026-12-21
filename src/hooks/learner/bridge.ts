@@ -335,7 +335,7 @@ export function markSkillsInjected(
   const freshPaths = [...new Set(paths)].filter((path) => !existing.includes(path));
   if (freshPaths.length > 0) {
     try {
-      if (isSkillCuratorEnabled()) recordSkillUsage(freshPaths, now);
+      if (isSkillCuratorEnabled()) recordSkillUsage(freshPaths, now, sessionId);
       // With the switch off nothing is counted, but the unobserved use must break the current observation run.
       else noteActivityWhileDisabled(now);
     } catch {

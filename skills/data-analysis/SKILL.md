@@ -36,12 +36,14 @@ python3 "$H/scripts/quick_query.py" data.csv --describe
 ```
 
 - The lookup finds the skill directory in a marketplace install, where the body is a file and `${CLAUDE_SKILL_DIR}` is not substituted. When no candidate has the script it exits 1 and nothing runs.
+The lookup finds the skill directory in a marketplace install, where this body is a file and `${CLAUDE_SKILL_DIR}` is not substituted. When no candidate has the script, the lookup exits 1 and nothing runs.
+
 - The file is exposed as the view `t`; the reader is chosen by extension (`.csv`, `.parquet`, `.json`, `.jsonl`, `.ndjson`).
 - No SQL runs `SELECT * FROM t LIMIT 20`.
 - `--limit N` caps printed rows (default 1000); the output says when it was capped.
 - Exit codes: 2 for bad input, 3 when `duckdb` is not installed, 1 when the query fails.
 
-For repeated queries on a large CSV, convert once to Parquet with DuckDB `COPY (SELECT * FROM read_csv_auto('data.csv')) TO 'data.parquet' (FORMAT parquet)`, then query the Parquet file. Placement rules are in [where to compute](references/placement.md).
+For repeated queries on a large CSV, create a scratch directory (`mkdir -p /tmp/omc-data-analysis`), convert once to Parquet there with DuckDB `COPY (SELECT * FROM read_csv_auto('data.csv')) TO '/tmp/omc-data-analysis/data.parquet' (FORMAT parquet)`, then query that Parquet file and report its scratch path. Placement rules are in [where to compute](references/placement.md).
 
 ## Excel files
 
