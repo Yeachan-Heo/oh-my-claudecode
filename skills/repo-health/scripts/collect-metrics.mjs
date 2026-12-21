@@ -3,10 +3,10 @@
 // installed and logged in. The file is written only after every gh call succeeds.
 //
 // Usage: node collect-metrics.mjs [--out FILE] [--date YYYY-MM-DD]
-// Default FILE: repo-health/<repository>/metrics-timeseries.csv under the OMC state root, where
-// <repository> is the `<owner>__<repo>` identity from `gh repo view` (GH_REPO when set, otherwise the local
-// repository) and the state root is resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or
-// the git root). Partitioning by repository keeps sibling repositories in one workspace from sharing a series.
+// Default FILE: repo-health/<host>__<owner>__<repo>/metrics-timeseries.csv under the OMC state root, where
+// <host>__<owner>__<repo> is derived from the repository URL reported by `gh repo view` (GH_REPO when set, otherwise
+// the local repository) and the state root is resolved from the working directory (OMC_STATE_DIR, the .omc-workspace
+// parent, or the git root). Including the host keeps identical owner/repo paths on different GitHub hosts separate.
 // Merge windows are UTC days: the 7 days that end on --date.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
 // Exit codes: 0 row appended; 2 bad arguments, bad date, gh failure, truncated list, or write failure.
@@ -77,15 +77,25 @@ function ghText(args) {
 
 // Repository identity used to keep each repository's series separate in a shared workspace state root.
 function repositoryKey() {
-  const slug = ghText(['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner']);
-  const parts = slug.split('/');
+  const repoUrl = ghText(['repo', 'view', '--json', 'url', '--jq', '.url']);
+  let url;
+  try {
+    url = new URL(repoUrl);
+  } catch {
+    throw new Error(`unexpected repository url from gh: ${repoUrl}`);
+  }
+  const host = url.hostname.toLowerCase();
+  const parts = url.pathname.replace(/^\/+|\/+$/g, '').split('/');
   if (
-    parts.length !== 2
+    (url.protocol !== 'https:' && url.protocol !== 'http:')
+    || host === ''
+    || !/^[A-Za-z0-9.-]+$/.test(host)
+    || parts.length !== 2
     || parts.some((part) => part === '.' || part === '..' || !/^[A-Za-z0-9_.-]+$/.test(part))
   ) {
-    throw new Error(`unexpected repository from gh: ${slug}`);
+    throw new Error(`unexpected repository url from gh: ${repoUrl}`);
   }
-  return parts.join('__');
+  return [host, ...parts].join('__');
 }
 
 // gh returns at most `--limit` rows without saying so, so a full page means rows were left out.
@@ -128,6 +138,7 @@ function buildRow(date) {
 function appendRow(out, row) {
   mkdirSync(dirname(out), { recursive: true });
   const lockPath = `${out}.lock`;
+  const reclaimPath = `${lockPath}.reclaim`;
   const deadline = Date.now() + LOCK_TIMEOUT_MS;
   const sleeper = new Int32Array(new SharedArrayBuffer(4));
   while (true) {
@@ -143,12 +154,38 @@ function appendRow(out, row) {
         // Missing metadata (including a dangling symlink) must still respect the deadline.
       }
       if (stale) {
+        let reclaimFd;
         try {
-          unlinkSync(lockPath);
-        } catch (unlinkError) {
-          if (unlinkError?.code !== 'ENOENT') throw unlinkError;
+          reclaimFd = openSync(reclaimPath, 'wx');
+        } catch (reclaimError) {
+          if (reclaimError?.code !== 'EEXIST') throw reclaimError;
+          reclaimFd = undefined;
         }
-        continue;
+        if (reclaimFd !== undefined) {
+          try {
+            let stillStale = false;
+            try {
+              stillStale = Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS;
+            } catch {
+              // Leave a missing or unreadable lock to the deadline path.
+            }
+            if (stillStale) {
+              try {
+                unlinkSync(lockPath);
+              } catch (unlinkError) {
+                if (unlinkError?.code !== 'ENOENT') throw unlinkError;
+              }
+            }
+          } finally {
+            closeSync(reclaimFd);
+            try {
+              unlinkSync(reclaimPath);
+            } catch {
+              // The reclamation lock may already be gone.
+            }
+          }
+          continue;
+        }
       }
       if (Date.now() >= deadline) throw new Error(`timed out waiting for ${lockPath}`);
       Atomics.wait(sleeper, 0, 0, 25);

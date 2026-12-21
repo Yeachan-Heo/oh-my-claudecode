@@ -417,32 +417,51 @@ export function setUsageState(path: string, state: SkillUsageRecord['state']): v
  * Never deletes: the archive file keeps the exact bytes, and `restore` moves it back.
  */
 export function archiveSkill(path: string, now: number): string {
-  const { archiveDir } = skillCuratorPaths();
-  // Serialize target allocation and the move, so two archives of the same file name never choose one target.
-  const { target, sha256 } = withFileLockSync(lockPathFor(join(archiveDir, 'archive-allocation')), () => {
+  const { archiveDir, usageFile } = skillCuratorPaths();
+  mkdirSync(dirname(usageFile), { recursive: true });
+  // Serialize target allocation, the final policy check, the move, and usage updates so an in-flight archive cannot
+  // bypass a completed lock or pin.
+  return withFileLockSync(lockPathFor(join(archiveDir, 'archive-allocation')), () => {
     let candidate = join(archiveDir, `${archiveStamp(now)}_${basename(path)}`);
     for (let suffix = 1; pathEntryExists(candidate); suffix += 1) {
       candidate = join(archiveDir, `${archiveStamp(now)}-${suffix}_${basename(path)}`);
     }
-    moveFile(path, candidate);
-    // Hash the bytes that actually landed in the archive, not an earlier read of the source.
-    return { target: candidate, sha256: sha256Hex(readFileSync(candidate)) };
+    return withFileLockSync(lockPathFor(usageFile), () => {
+      const usage = readSkillUsage();
+      const record = usageRecordForPath(usage, path);
+      if (record?.pinned || record?.locked) {
+        throw new Error(`${record.pinned ? 'pinned' : 'locked'} skills are not archived: ${path}`);
+      }
+      moveFile(path, candidate);
+      // Hash the bytes that actually landed in the archive, not an earlier read of the source.
+      const sha256 = sha256Hex(readFileSync(candidate));
+      try {
+        appendLedger({ action: 'archive', path, archive: candidate, sha256, at: now });
+      } catch (error) {
+        // An archive the ledger does not record cannot be restored, so the file goes back to where it was.
+        moveFile(candidate, path);
+        throw error;
+      }
+      if (record) {
+        record.state = 'archived';
+        if (usage[path] !== record) {
+          const real = canonicalUsagePath(path);
+          for (const key of Object.keys(usage)) {
+            if (key !== path && canonicalUsagePath(key) === real) delete usage[key];
+          }
+          usage[path] = record;
+        }
+        writeSkillUsage(usage);
+      }
+      // The compat entry is the Claude Code copy of the skill; left in place, the archived skill stays live there.
+      const compatName = omcLearnedCompatName(path);
+      if (compatName !== null) {
+        removeClaudeCodeUserSkillCompat(compatName, path, candidate);
+        removeEmptyOmcLearnedSourceDir(path);
+      }
+      return candidate;
+    }, { timeoutMs: 2000 });
   }, { timeoutMs: 2000 });
-  try {
-    appendLedger({ action: 'archive', path, archive: target, sha256, at: now });
-  } catch (error) {
-    // An archive the ledger does not record cannot be restored, so the file goes back to where it was.
-    moveFile(target, path);
-    throw error;
-  }
-  // The compat entry is the Claude Code copy of the skill; left in place, the archived skill stays live there.
-  const compatName = omcLearnedCompatName(path);
-  if (compatName !== null) {
-    removeClaudeCodeUserSkillCompat(compatName, path, target);
-    removeEmptyOmcLearnedSourceDir(path);
-  }
-  setUsageState(path, 'archived');
-  return target;
 }
 
 /** Applies a plan: archives the `archive` entries and updates the stale state of the others. */

@@ -137,4 +137,33 @@ describe('skill curator lock guard state-root parity', () => {
     expect(decision.decision).toBe('skipped');
     expect(decision.reason).toContain('locked');
   });
+
+  it.skipIf(process.platform === 'win32')('denies a managed compatibility copy when CLAUDE_CONFIG_DIR switches to a symlink alias', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'skill-curator-compat-alias-'));
+    tmpDirs.push(tmp);
+    const config = join(tmp, 'config');
+    const alias = join(tmp, 'config-alias');
+    const realSkill = join(config, 'skills', 'omc-learned', 'alpha.md');
+    const compat = join(config, 'skills', 'alpha', 'SKILL.md');
+    mkdirSync(dirname(realSkill), { recursive: true });
+    mkdirSync(dirname(compat), { recursive: true });
+    const body = '---\nid: alpha\nname: alpha\ndescription: d\ntriggers: [x]\nsource: extracted\n---\n\n# alpha\n';
+    writeFileSync(realSkill, body);
+    writeFileSync(compat, body);
+    symlinkSync(config, alias, 'dir');
+    const env = {
+      OMC_HOME: join(tmp, 'omc-home'),
+      OMC_SKILL_CURATOR: '1',
+      CLAUDE_CONFIG_DIR: alias,
+      HOME: join(tmp, 'home'),
+      USERPROFILE: join(tmp, 'home'),
+    };
+
+    const result = withPlatformAndEnv(process.platform, env, () => {
+      setSkillFlag(realSkill, 'locked', true, 1000);
+      return skillCuratorLockDeny('Edit', { file_path: join(alias, 'skills', 'alpha', 'SKILL.md') }, tmp, process.env);
+    });
+
+    expect(result).toContain('is a locked learned skill');
+  });
 });

@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -102,7 +102,7 @@ function writeFakeGh(
   const script = `#!/bin/sh
 case "$1 $2" in
   "repo view")
-    printf '%s\\n' "\${FAKE_GH_REPO:-acme/demo}"
+    printf 'https://%s/%s\\n' "\${FAKE_GH_HOST:-github.com}" "\${FAKE_GH_REPO:-acme/demo}"
     ;;
   "issue list")
     cat <<'EOF'
@@ -211,6 +211,49 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     for (const file of series) expect(readRows(file)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
+  it('keeps identical owner/repo paths on different GitHub hosts in separate series files', () => {
+    const workspace = join(root, 'host-workspace');
+    const sharedState = join(root, 'host-state');
+    const repoA = join(workspace, 'github-repo');
+    const repoB = join(workspace, 'ghe-repo');
+    mkdirSync(repoA, { recursive: true });
+    mkdirSync(repoB, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), '{}');
+    const runIn = (cwd: string, host: string) => spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        OMC_STATE_DIR: sharedState,
+        OMC_DISABLE_MULTIREPO: '',
+        FAKE_GH_HOST: host,
+        FAKE_GH_REPO: 'acme/service',
+        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+
+    expect(runIn(repoA, 'github.com').status).toBe(0);
+    expect(runIn(repoB, 'ghe.example').status).toBe(0);
+
+    const series: string[] = [];
+    const walk = (dir: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.name === 'metrics-timeseries.csv') series.push(full);
+      }
+    };
+    walk(sharedState);
+    const byKey = (key: string) => series.find((file) => file.endsWith(join(key, 'metrics-timeseries.csv')));
+    const githubFile = byKey('github.com__acme__service');
+    const gheFile = byKey('ghe.example__acme__service');
+    expect(githubFile).toBeDefined();
+    expect(gheFile).toBeDefined();
+    expect(series).toHaveLength(2);
+    expect(readRows(githubFile!)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    expect(readRows(gheFile!)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
   it('appends the next day without repeating the header', () => {
     const out = join(root, 'first.csv');
     const result = runCollector(okDir, ['--out', out, '--date', '2026-12-17']);
@@ -236,7 +279,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     writeFileSync(join(boundedDir, 'gh'), `#!/bin/sh
 case "$1 $2" in
   "repo view")
-    printf 'acme/demo\\n'
+    printf 'https://github.com/acme/demo\\n'
     ;;
   "issue list")
     printf '[{"number":1,"labels":[]}]\\n'
@@ -310,7 +353,7 @@ esac
       env: { ...process.env, OMC_STATE_DIR: '', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
     });
     expect(result.status, result.stderr).toBe(0);
-    expect(readRows(join(repo, '.omc', 'repo-health', 'acme__demo', 'metrics-timeseries.csv'))).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    expect(readRows(join(repo, '.omc', 'repo-health', 'github.com__acme__demo', 'metrics-timeseries.csv'))).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
     expect(existsSync(join(sub, '.omc'))).toBe(false);
   });
 
@@ -377,6 +420,77 @@ esac
     expect(second.code, second.stderr).toBe(0);
     const rows = readRows(out);
     expect(rows[0]).toBe(CSV_HEADER);
+    expect(rows.filter((row) => row === CSV_HEADER)).toHaveLength(1);
+    expect(rows.slice(1).sort()).toEqual(['2026-12-16,4,3,0,,2', '2026-12-17,4,3,0,,2']);
+  });
+
+  it('serializes stale-lock reclamation so a contender cannot delete a successor lock', async () => {
+    const out = join(root, 'stale-reclaim.csv');
+    const lockPath = `${out}.lock`;
+    writeFileSync(lockPath, '');
+    const aged = new Date(Date.now() - 60_000);
+    utimesSync(lockPath, aged, aged);
+    const readyDir = join(root, 'stale-ready');
+    mkdirSync(readyDir, { recursive: true });
+    const preload = join(root, 'sync-stale.cjs');
+    writeFileSync(preload, `
+      const fs = require('fs');
+      const path = require('path');
+      const realStat = fs.statSync;
+      const realUnlink = fs.unlinkSync;
+      const realAppend = fs.appendFileSync;
+      let statSynced = false;
+      fs.statSync = function(target, ...rest) {
+        if (!statSynced && process.env.SYNC_STALE_LOCK && path.resolve(String(target)) === path.resolve(process.env.SYNC_STALE_LOCK)) {
+          statSynced = true;
+          const readyDir = process.env.SYNC_STALE_READY_DIR;
+          fs.writeFileSync(path.join(readyDir, 'ready-' + process.pid), '');
+          const deadline = Date.now() + 500;
+          while (Date.now() < deadline) {
+            if (fs.readdirSync(readyDir).filter((name) => name.startsWith('ready-')).length >= 2) break;
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+          }
+        }
+        return realStat.call(this, target, ...rest);
+      };
+      fs.unlinkSync = function(target, ...rest) {
+        if (process.env.SYNC_STALE_LOCK && path.resolve(String(target)) === path.resolve(process.env.SYNC_STALE_LOCK)) {
+          const delay = Number(process.env.SYNC_UNLINK_DELAY_MS || '0');
+          if (delay > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+        }
+        return realUnlink.call(this, target, ...rest);
+      };
+      fs.appendFileSync = function(target, data, ...rest) {
+        if (process.env.SYNC_APPEND_OUT && path.resolve(String(target)) === path.resolve(process.env.SYNC_APPEND_OUT)) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+        }
+        return realAppend.call(this, target, data, ...rest);
+      };
+      require('module').syncBuiltinESMExports();
+    `);
+    const baseEnv = {
+      ...process.env,
+      PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      NODE_OPTIONS: `--require=${preload}`,
+      SYNC_STALE_LOCK: lockPath,
+      SYNC_STALE_READY_DIR: readyDir,
+      SYNC_APPEND_OUT: out,
+    };
+    const runOne = (date: string, unlinkDelayMs: number) => new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
+      const child = spawn(process.execPath, [COLLECTOR, '--out', out, '--date', date], {
+        env: { ...baseEnv, SYNC_UNLINK_DELAY_MS: String(unlinkDelayMs) },
+      });
+      let stderr = '';
+      child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
+      child.once('error', reject);
+      child.once('close', (code) => resolve({ code, stderr }));
+    });
+
+    const [first, second] = await Promise.all([runOne('2026-12-16', 0), runOne('2026-12-17', 80)]);
+
+    expect(first.code, first.stderr).toBe(0);
+    expect(second.code, second.stderr).toBe(0);
+    const rows = readRows(out);
     expect(rows.filter((row) => row === CSV_HEADER)).toHaveLength(1);
     expect(rows.slice(1).sort()).toEqual(['2026-12-16,4,3,0,,2', '2026-12-17,4,3,0,,2']);
   });

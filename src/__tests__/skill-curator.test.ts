@@ -516,6 +516,48 @@ describe('restore and archive (review fix)', () => {
     }
   });
 
+  it('revalidates policy and refuses an archive locked while waiting for allocation', async () => {
+    const path = writeUserSkill('policy-race', 'extracted', NOW - 60 * DAY);
+    setSkillFlag(path, 'locked', false, NOW - 1000);
+    const { usageFile, archiveDir } = skillCuratorPaths();
+    const lockPath = join(archiveDir, 'archive-allocation.lock');
+    const holder = spawn(process.execPath, ['-e', `
+      const fs = require('fs');
+      const path = require('path');
+      const { lockPath, usageFile, source } = JSON.parse(process.argv[1]);
+      fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+      const fd = fs.openSync(lockPath, 'wx');
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
+      setTimeout(() => {
+        const usage = JSON.parse(fs.readFileSync(usageFile, 'utf8'));
+        usage[source].locked = true;
+        fs.writeFileSync(usageFile, JSON.stringify(usage));
+        fs.closeSync(fd);
+        fs.unlinkSync(lockPath);
+      }, 150);
+    `, JSON.stringify({ lockPath, usageFile, source: path })], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const holderExit = new Promise<void>((resolve, reject) => {
+      holder.once('error', reject);
+      holder.once('exit', () => resolve());
+    });
+    try {
+      const deadline = Date.now() + 2000;
+      while (!existsSync(lockPath) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(existsSync(lockPath)).toBe(true);
+
+      expect(() => archiveSkill(path, NOW)).toThrow(/locked skills are not archived/);
+      await holderExit;
+      expect(existsSync(path)).toBe(true);
+      expect(readSkillUsage()[path]?.locked).toBe(true);
+      expect(readLedger().filter((row) => row.action === 'archive' && row.path === path)).toHaveLength(0);
+    } finally {
+      holder.kill('SIGKILL');
+      rmSync(lockPath, { force: true });
+    }
+  });
+
   it('finds the latest archive of a skill by its path when another nested skill has the same file name', () => {
     const a = join(userDir, 'a', 'SKILL.md');
     const b = join(userDir, 'b', 'SKILL.md');

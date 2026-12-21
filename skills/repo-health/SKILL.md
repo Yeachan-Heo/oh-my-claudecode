@@ -13,7 +13,7 @@ Analyze the repository's health metrics over time and report what matters most. 
 
 ## Data
 
-- The metrics series is `repo-health/<owner>__<repo>/metrics-timeseries.csv` under the OMC state root (`.omc/` in the repository), with the header `date,open_issues,open_prs,prs_merged_7d,median_pr_merge_hours_7d,untriaged_issues`. The `<owner>__<repo>` directory is the repository identity reported by `gh repo view` (`GH_REPO` when set, otherwise the local repository), so sibling repositories in one workspace keep separate series.
+- The metrics series is `repo-health/<host>__<owner>__<repo>/metrics-timeseries.csv` under the OMC state root (`.omc/` in the repository), with the header `date,open_issues,open_prs,prs_merged_7d,median_pr_merge_hours_7d,untriaged_issues`. The `<host>__<owner>__<repo>` directory is derived from the repository URL reported by `gh repo view` (`GH_REPO` when set, otherwise the local repository), so sibling repositories and identical owner/repo paths on different GitHub hosts keep separate series.
 - Append today's row by resolving the skill directory, then running the collector (`--out FILE` writes to another file):
 
 ```bash

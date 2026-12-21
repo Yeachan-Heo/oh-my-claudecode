@@ -48,10 +48,13 @@ function claudeConfigDir(env) {
 function compatEntryPath(lockedPath, env) {
   const configDir = claudeConfigDir(env);
   const learnedDir = join(configDir, 'skills', 'omc-learned');
+  const canonicalLearnedDir = canonicalPath(learnedDir);
   const parent = dirname(lockedPath);
   let name = null;
-  if (parent === learnedDir && lockedPath.endsWith('.md')) name = basename(lockedPath, '.md');
-  else if (basename(lockedPath) === 'SKILL.md' && dirname(parent) === learnedDir) name = basename(parent);
+  if (canonicalPath(parent) === canonicalLearnedDir && lockedPath.endsWith('.md')) name = basename(lockedPath, '.md');
+  else if (basename(lockedPath) === 'SKILL.md' && canonicalPath(dirname(parent)) === canonicalLearnedDir) {
+    name = basename(parent);
+  }
   if (name === null) return null;
   return join(configDir, 'skills', name, 'SKILL.md');
 }

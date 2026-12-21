@@ -259,8 +259,13 @@ function dispatchSkillCurator(args: string[], io: SkillCuratorIo): number {
           fail(`${usage.pinned ? 'pinned' : 'locked'} skills are not archived: ${skill.path}`);
           return 1;
         }
-        out(`archived ${archiveSkill(skill.path, now)}`);
-        return 0;
+        try {
+          out(`archived ${archiveSkill(skill.path, now)}`);
+          return 0;
+        } catch (error) {
+          fail(error instanceof Error ? error.message : String(error));
+          return 1;
+        }
       });
 
     case 'restore': {
