@@ -12,7 +12,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, statSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -205,6 +205,18 @@ function acquireFileLock(lockPath) {
   }
 }
 
+function fileEndsWithNewline(path, size) {
+  if (size === 0) return true;
+  const fd = openSync(path, 'r');
+  try {
+    const buffer = Buffer.alloc(1);
+    readSync(fd, buffer, 0, 1, size - 1);
+    return buffer[0] === 0x0a;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function appendRow(out, row) {
   mkdirSync(dirname(out), { recursive: true });
   const lockPath = `${out}.lock`;
@@ -215,8 +227,9 @@ function appendRow(out, row) {
       const existed = existsSync(out);
       const before = existed ? statSync(out).size : 0;
       const needsHeader = !existed || before === 0;
+      const separator = existed && !needsHeader && !fileEndsWithNewline(out, before) ? '\n' : '';
       try {
-        appendFileSync(out, `${needsHeader ? `${HEADER}\n` : ''}${row}\n`);
+        appendFileSync(out, `${needsHeader ? `${HEADER}\n` : separator}${row}\n`);
       } catch (error) {
         try {
           if (existed) truncateSync(out, before);

@@ -313,6 +313,15 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(files).toContainEqual([CSV_HEADER, '2026-12-16,1,1,0,,1']);
   });
 
+  it('inserts a record separator when an existing CSV lacks a trailing newline', () => {
+    const out = join(root, 'no-newline.csv');
+    const initial = `${CSV_HEADER}\n2026-12-15,4,3,0,,2`;
+    writeFileSync(out, initial);
+    const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(out, 'utf8')).toBe(`${initial}\n2026-12-16,4,3,0,,2\n`);
+  });
+
   it('rejects missing option values and unknown arguments without running gh or touching output', () => {
     const argDir = join(root, 'gh-args');
     writeFakeGh(argDir, { open: THREE_OPEN_PRS, merged: [] });

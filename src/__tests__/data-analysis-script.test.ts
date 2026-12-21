@@ -16,8 +16,10 @@ const FAKE_DUCKDB = `import os
 class _Cursor:
     description = (("n", None, None, None, None, None, None),)
 
-    def __init__(self, rows):
+    def __init__(self, rows, description=None):
         self._rows = rows
+        if description is not None:
+            self.description = description
 
     def fetchmany(self, size):
         return self._rows[:size]
@@ -29,6 +31,9 @@ class _Connection:
             fh.write(sql + "\\n")
         if "FAIL_QUERY" in sql:
             raise RuntimeError("boom")
+        if "NULL_QUERY" in sql:
+            description = (("a", None, None, None, None, None, None), ("b", None, None, None, None, None, None))
+            return _Cursor([(None, "x"), ("y", None)], description)
         return _Cursor([(1,), (2,)])
 
     def close(self):
@@ -156,6 +161,15 @@ describe('data-analysis quick_query.py', () => {
     const result = runQuery([dataFile('d.csv')], brokenDir);
     expect(result.status).toBe(3);
     expect(result.stderr).toContain('duckdb not installed');
+  });
+
+  itPython('renders NULL result cells as empty instead of the word None', () => {
+    const result = runQuery([dataFile('d.csv'), 'SELECT NULL_QUERY FROM t']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toContain('None');
+    expect(result.stdout).toMatch(/^\s+\| x\s*$/m);
+    expect(result.stdout).toMatch(/^y \|\s*$/m);
+    expect(lastLine(result.stdout)).toMatch(/^rows=2 elapsed_ms=\d+$/);
   });
 
   itPython('exits 1 with a diagnostic and closes the connection when the query fails', () => {
