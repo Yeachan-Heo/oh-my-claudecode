@@ -553,7 +553,7 @@ Provider-neutral sandbox snapshot/fork SPI (`src/features/sandbox/spi.ts`) and t
 - `SandboxBranchHandle`: `branch_isolation_id`, `snapshot_id`, `provider_id`, `location`, `egress_policy_id` (null when the provider enforces no egress policy), `achieved_fidelity`.
 - `SnapshotRequest`: `{ target_tier }`.
 - `SandboxListing`: `{ snapshots, branches }`.
-- `SandboxError`: an `Error` with a stable `code` in `snapshot_not_found`, `snapshot_ambiguous`, `fidelity_unavailable`, `git_failed`, `registry_invalid`, `unsafe_branch_location`, `nested_worktrees`, `nested_sandboxes`, `submodules_unsupported`. The message is for people; the code is for callers and tests.
+- `SandboxError`: an `Error` with a stable `code` in `snapshot_not_found`, `snapshot_ambiguous`, `fidelity_unavailable`, `git_failed`, `registry_invalid`, `unsafe_branch_location`, `nested_worktrees`, `nested_sandboxes`, `submodules_unsupported`, `symlinks_unsupported`. The message is for people; the code is for callers and tests.
 
 ### Provider contract
 
@@ -571,7 +571,7 @@ Provider-neutral sandbox snapshot/fork SPI (`src/features/sandbox/spi.ts`) and t
 - A branch is a detached git worktree under `.omc/sandboxes/<branch_isolation_id>`. Filesystem only (`peakTier: 'filesystem_only'`): no process state is captured and no egress policy is enforced.
 - Snapshots are held by holder tokens: `PARENT_HOLDER` (`'parent'`) while the parent holds the snapshot and `branchHolder(branchIsolationId)` while a branch lives. A snapshot record and its shadow ref are removed only when the last holder is dropped.
 - `destroy` refuses with `unsafe_branch_location` when the registry records a branch location outside `.omc/sandboxes/`, including a location that reaches outside through a symlink; both the lexical path and its canonical path are checked before removal. It refuses with `nested_worktrees` while a registered worktree exists inside the branch's location and with `nested_sandboxes` while a nested registry inside it still holds snapshots or branches, so nested sandboxes must be cleaned up first.
-- `fork` refuses with `submodules_unsupported` when the snapshot tree contains a gitlink (submodule), because the detached worktree would not materialize the submodule contents.
+- `fork` refuses with `submodules_unsupported` when the snapshot tree contains a gitlink (submodule), because the detached worktree would not materialize the submodule contents, and with `symlinks_unsupported` when the tree contains a symlink while `core.symlinks` is false.
 
 ### Registry
 

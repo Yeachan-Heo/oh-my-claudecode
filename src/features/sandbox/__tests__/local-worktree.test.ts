@@ -12,7 +12,28 @@ vi.mock('crypto', async (importOriginal) => {
     randomBytes: (size: number) => cryptoState.nextBranchBytes ?? actual.randomBytes(size),
   };
 });
-import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider, registryPathFor } from '../local-worktree.js';
+const lockHook = vi.hoisted(() => ({ onAcquire: null as (() => void) | null }));
+vi.mock('../../../lib/file-lock.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/file-lock.js')>();
+  return {
+    ...actual,
+    acquireFileLockSync: (path: string, opts?: Parameters<typeof actual.acquireFileLockSync>[1]) => {
+      const handle = actual.acquireFileLockSync(path, opts);
+      const hook = lockHook.onAcquire;
+      if (hook) {
+        lockHook.onAcquire = null;
+        hook();
+      }
+      return handle;
+    },
+  };
+});
+import {
+  LOCAL_WORKTREE_HANDLE,
+  createLocalWorktreeProvider,
+  registryPathFor,
+  sandboxLockPathFor,
+} from '../local-worktree.js';
 import { SandboxError } from '../spi.js';
 
 function git(cwd: string, args: string[]): string {
@@ -508,7 +529,8 @@ describe('local_worktree sandbox provider', () => {
       const provider = createLocalWorktreeProvider(repo);
       const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
       const outer = provider.fork(snapshot.snapshot_id);
-      const lockPath = `${registryPathFor(outer.location)}.lock`;
+      const lockPath = sandboxLockPathFor(registryPathFor(outer.location));
+      expect(lockPath.startsWith(outer.location)).toBe(false);
       mkdirSync(dirname(lockPath), { recursive: true });
       writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
       try {
@@ -529,7 +551,7 @@ describe('local_worktree sandbox provider', () => {
     const provider = createLocalWorktreeProvider(repo);
     const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
     const outer = provider.fork(snapshot.snapshot_id);
-    const lockPath = `${registryPathFor(outer.location)}.lock`;
+    const lockPath = sandboxLockPathFor(registryPathFor(outer.location));
     mkdirSync(dirname(lockPath), { recursive: true });
     writeFileSync(lockPath, JSON.stringify({ pid: 2147483647, timestamp: 0 }));
     const old = new Date(Date.now() - 120_000);
@@ -544,7 +566,7 @@ describe('local_worktree sandbox provider', () => {
     const provider = createLocalWorktreeProvider(repo);
     const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
     const outer = provider.fork(snapshot.snapshot_id);
-    const lockPath = `${registryPathFor(outer.location)}.lock`;
+    const lockPath = sandboxLockPathFor(registryPathFor(outer.location));
     mkdirSync(dirname(lockPath), { recursive: true });
     writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
     try {
@@ -567,6 +589,21 @@ describe('local_worktree sandbox provider', () => {
 
     expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
     expect(provider.release(snapshot.snapshot_id)).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses to fork a symlink snapshot when core.symlinks is disabled', () => {
+    writeFileSync(join(repo, 'target.txt'), 'target\n');
+    git(repo, ['add', 'target.txt']);
+    symlinkSync('target.txt', join(repo, 'link.txt'));
+    git(repo, ['add', 'link.txt']);
+    git(repo, ['-c', 'user.name=owner', '-c', 'user.email=owner@example.invalid', 'commit', '-q', '-m', 'add symlink']);
+    git(repo, ['config', 'core.symlinks', 'false']);
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+    expect(codeOf(() => provider.fork(snapshot.snapshot_id))).toBe('symlinks_unsupported');
+    expect(provider.list().branches).toEqual([]);
+    provider.release(snapshot.snapshot_id);
   });
 
   it('refuses to destroy a branch holding a centralized nested snapshot registry', () => {
@@ -709,6 +746,35 @@ describe('local_worktree sandbox provider', () => {
     expect(readFileSync(join(branch.location, 'outside', 'f.txt'), 'utf8')).toBe('present\n');
     provider.destroy(branch.branch_isolation_id);
     provider.release(snapshot.snapshot_id);
+  });
+
+  it('refuses to destroy when a child repository saves its first snapshot during nested lock acquisition', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const outer = provider.fork(snapshot.snapshot_id);
+    const child = join(outer.location, 'child');
+    mkdirSync(child, { recursive: true });
+    git(child, ['init', '-q']);
+    git(child, ['config', 'user.email', 'owner@example.invalid']);
+    git(child, ['config', 'user.name', 'owner']);
+    writeFileSync(join(child, 'child.txt'), 'child\n');
+    git(child, ['add', 'child.txt']);
+    git(child, ['commit', '-q', '-m', 'child init']);
+    const childProvider = createLocalWorktreeProvider(child);
+    let childSnapshotId = '';
+    lockHook.onAcquire = () => {
+      childSnapshotId = childProvider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }).snapshot_id;
+    };
+    try {
+      expect(codeOf(() => provider.destroy(outer.branch_isolation_id))).toBe('nested_sandboxes');
+    } finally {
+      lockHook.onAcquire = null;
+    }
+    expect(childSnapshotId).not.toBe('');
+    expect(childProvider.list().snapshots.map((item) => item.snapshot_id)).toEqual([childSnapshotId]);
+    expect(childProvider.release(childSnapshotId)).toBe(true);
+    expect(provider.destroy(outer.branch_isolation_id)).toBe(true);
+    expect(provider.release(snapshot.snapshot_id)).toBe(true);
   });
 
   it('refuses to destroy a branch holding a nested registry under node_modules', () => {

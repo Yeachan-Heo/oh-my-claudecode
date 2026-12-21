@@ -6,9 +6,10 @@
 import { execFileSync } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
 import { existsSync, readdirSync, realpathSync, rmSync, type Dirent } from 'fs';
+import { tmpdir } from 'os';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
-import { acquireFileLockSync, lockPathFor, releaseFileLockSync, withFileLockSync, type FileLockHandle } from '../../lib/file-lock.js';
+import { acquireFileLockSync, releaseFileLockSync, withFileLockSync, type FileLockHandle } from '../../lib/file-lock.js';
 import { resolveOmcPath } from '../../lib/worktree-paths.js';
 import {
   PARENT_HOLDER,
@@ -52,6 +53,12 @@ function registryKeyFor(root: string): string {
 
 export function registryPathFor(root: string): string {
   return resolveOmcPath(`state/sandbox/registry-${registryKeyFor(root)}.json`, root);
+}
+
+/** Registry locks live outside every checkout so deleting a worktree cannot unlink a held lock. */
+export function sandboxLockPathFor(registryPath: string): string {
+  const key = createHash('sha256').update(registryPath).digest('hex');
+  return join(tmpdir(), 'omc-sandbox-locks', `${key}.lock`);
 }
 
 /** Whether `path` is strictly below `parent`. */
@@ -145,18 +152,16 @@ function assertNoNestedWorktrees(root: string, location: string): void {
   }
 }
 
-/** Nested sandbox registries and in-flight locks below a checkout (default or OMC_STATE_DIR state layouts). */
-function nestedSandboxState(location: string): { registries: string[]; locks: string[] } {
+/** Nested sandbox registries below a checkout (default or OMC_STATE_DIR state layouts). */
+function nestedSandboxRegistries(location: string): string[] {
   const registries: string[] = [];
-  const locks: string[] = [];
-  if (!existsSync(location)) return { registries, locks };
+  if (!existsSync(location)) return registries;
   const pending = [location];
   while (pending.length > 0) {
     const dir = pending.pop() as string;
     if (basename(dir) === 'sandbox' && basename(dirname(dir)) === 'state') {
       for (const file of readdirSync(dir)) {
         if (/^registry-[0-9a-f]{16}\.json$/.test(file)) registries.push(join(dir, file));
-        else if (/^registry-[0-9a-f]{16}\.json\.lock$/.test(file)) locks.push(join(dir, file));
       }
       continue;
     }
@@ -172,23 +177,22 @@ function nestedSandboxState(location: string): { registries: string[]; locks: st
       pending.push(join(dir, entry.name));
     }
   }
-  return { registries, locks };
+  return registries;
 }
 
 /**
  * Acquires nested registry locks and refuses removal while a nested snapshot or branch exists. The returned
- * handles must be held through checkout removal so a nested snapshot cannot start in the middle of deletion.
+ * handles are held through checkout removal so a nested snapshot cannot start in the middle of deletion.
  */
 function lockNestedSandboxes(location: string): FileLockHandle[] {
   const roots = [location, canonicalPath(location)];
   const candidateRegistries = new Set(roots.map((rootPath) => registryPathFor(rootPath)));
-  const state = nestedSandboxState(location);
+  const initialRegistries = nestedSandboxRegistries(location);
   const lockPaths = new Set<string>();
   if (existsSync(location)) {
-    for (const registryPath of candidateRegistries) lockPaths.add(lockPathFor(registryPath));
+    for (const registryPath of candidateRegistries) lockPaths.add(sandboxLockPathFor(registryPath));
   }
-  for (const registryPath of state.registries) lockPaths.add(lockPathFor(registryPath));
-  for (const lockPath of state.locks) lockPaths.add(lockPath);
+  for (const registryPath of initialRegistries) lockPaths.add(sandboxLockPathFor(registryPath));
 
   const handles: FileLockHandle[] = [];
   try {
@@ -212,7 +216,7 @@ function lockNestedSandboxes(location: string): FileLockHandle[] {
         );
       }
     };
-    for (const registryPath of [...candidateRegistries, ...state.registries, ...nestedSandboxState(location).registries]) {
+    for (const registryPath of [...candidateRegistries, ...initialRegistries, ...nestedSandboxRegistries(location)]) {
       inspectOnce(registryPath);
     }
     return handles;
@@ -226,6 +230,20 @@ function snapshotHasSubmodules(root: string, commitish: string): boolean {
   return git(root, ['ls-tree', '-r', '-z', commitish])
     .split('\0')
     .some((entry) => entry.startsWith('160000 '));
+}
+
+function snapshotHasSymlinks(root: string, commitish: string): boolean {
+  return git(root, ['ls-tree', '-r', '-z', commitish])
+    .split('\0')
+    .some((entry) => entry.startsWith('120000 '));
+}
+
+function checkoutCreatesSymlinks(root: string): boolean {
+  try {
+    return git(root, ['config', '--bool', '--get', 'core.symlinks']) !== 'false';
+  } catch {
+    return true;
+  }
 }
 
 export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
@@ -247,7 +265,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
   const save = (registry: SandboxRegistry): void => writeRegistry(registryPath, registry);
   /** Runs one read-modify-write of the registry under its lock, so concurrent sandbox commands do not lose updates. */
   const update = <T>(mutate: (registry: SandboxRegistry) => T): T =>
-    withFileLockSync(lockPathFor(registryPath), () => mutate(load()), { timeoutMs: REGISTRY_LOCK_TIMEOUT_MS });
+    withFileLockSync(sandboxLockPathFor(registryPath), () => mutate(load()), { timeoutMs: REGISTRY_LOCK_TIMEOUT_MS });
 
   return {
     id: 'local_worktree',
@@ -304,6 +322,9 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         if (!found) throw new SandboxError('snapshot_not_found', `unknown snapshot "${snapshotId}"`);
         if (snapshotHasSubmodules(root, found.ref)) {
           throw new SandboxError('submodules_unsupported', 'local_worktree cannot materialize submodules in a fork');
+        }
+        if (snapshotHasSymlinks(root, found.ref) && !checkoutCreatesSymlinks(root)) {
+          throw new SandboxError('symlinks_unsupported', 'local_worktree cannot materialize symlinks when core.symlinks is false');
         }
 
         const branchIsolationId = randomBytes(6).toString('hex');

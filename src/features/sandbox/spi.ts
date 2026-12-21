@@ -56,7 +56,8 @@ export type SandboxErrorCode =
   | 'unsafe_branch_location'
   | 'nested_worktrees'
   | 'nested_sandboxes'
-  | 'submodules_unsupported';
+  | 'submodules_unsupported'
+  | 'symlinks_unsupported';
 
 export class SandboxError extends Error {
   constructor(readonly code: SandboxErrorCode, message: string) {
