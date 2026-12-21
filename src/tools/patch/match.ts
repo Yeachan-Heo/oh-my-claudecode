@@ -8,6 +8,13 @@
 
 import { PatchError, type PatchHunk } from './parser.js';
 
+// One file apply is bounded so a repetitive hunk cannot monopolize the MCP event loop.
+const MATCH_WORK_LIMIT = 1_000_000;
+
+interface MatchBudget {
+  remaining: number;
+}
+
 const PUNCTUATION: Array<[RegExp, string]> = [
   [/[\u2018\u2019\u201A\u201B]/g, "'"],
   [/[\u201C\u201D\u201E\u201F]/g, '"'],
@@ -34,19 +41,45 @@ function fold(line: string): string {
   return out.trimEnd();
 }
 
+function spend(budget: MatchBudget, number: number, label: string): void {
+  budget.remaining -= 1;
+  if (budget.remaining < 0) {
+    throw new PatchError(
+      `Hunk matching work limit exceeded for hunk ${number} in ${label}; split the hunk or add an @@ header line`,
+    );
+  }
+}
+
 /** Whether `block` occurs at `at`. */
-function occursAt(lines: string[], block: string[], at: number, equals: LineEquals): boolean {
+function occursAt(
+  lines: string[],
+  block: string[],
+  at: number,
+  equals: LineEquals,
+  budget: MatchBudget,
+  number: number,
+  label: string,
+): boolean {
   if (at + block.length > lines.length) return false;
   for (let k = 0; k < block.length; k++) {
+    spend(budget, number, label);
     if (!equals(lines[at + k], block[k])) return false;
   }
   return true;
 }
 
 /** Index of the first line from `from` that equals `text`, or -1. Exact match first, then folded. */
-function findLine(lines: string[], text: string, from: number): number {
-  for (const equals of [exactly, foldedHeader]) {
+function findLine(
+  lines: string[],
+  text: string,
+  from: number,
+  budget: MatchBudget,
+  number: number,
+  label: string,
+): number {
+  for (const equals of [exactlyIgnoringCr, foldedHeader]) {
     for (let i = from; i < lines.length; i++) {
+      spend(budget, number, label);
       if (equals(lines[i], text)) return i;
     }
   }
@@ -67,11 +100,12 @@ function locateContext(
   from: number,
   pickByHeader: boolean,
   crlf: boolean,
+  budget: MatchBudget,
 ): number {
   for (const equals of [crlf ? exactlyIgnoringCr : exactly, foldedContext]) {
     const found: number[] = [];
     for (let at = from; at + old.length <= lines.length; at++) {
-      if (occursAt(lines, old, at, equals) && (!eof || at + old.length === lines.length)) {
+      if (occursAt(lines, old, at, equals, budget, number, label) && (!eof || at + old.length === lines.length)) {
         found.push(at);
         if (pickByHeader) break;
       }
@@ -126,13 +160,14 @@ function replacement(hunk: PatchHunk, matched: string[], origins: Origin[]): { l
 export function applyHunks(lines: string[], hunks: PatchHunk[], label: string, crlf = false, keepEnd = true): string[] {
   const out = lines.slice();
   const origins: Origin[] = lines.map((_, i) => (i === lines.length - 1 ? 'last' : 'file'));
+  const budget: MatchBudget = { remaining: MATCH_WORK_LIMIT };
   let cursor = 0;
   hunks.forEach((hunk, index) => {
     const number = index + 1;
     let anchor: number | undefined;
     let from = cursor;
     if (hunk.header !== undefined) {
-      const at = findLine(out, hunk.header, cursor);
+      const at = findLine(out, hunk.header, cursor, budget, number, label);
       if (at < 0) {
         throw new PatchError(`Failed to find context for hunk ${number} in ${label}: no line matches @@ ${hunk.header}`);
       }
@@ -143,7 +178,7 @@ export function applyHunks(lines: string[], hunks: PatchHunk[], label: string, c
     const old = hunk.lines.filter((line) => line.kind !== 'add').map((line) => line.text);
     let at: number;
     if (old.length > 0) {
-      at = locateContext(out, old, hunk.eof, number, label, from, anchor !== undefined, crlf);
+      at = locateContext(out, old, hunk.eof, number, label, from, anchor !== undefined, crlf, budget);
     } else {
       at = anchor !== undefined ? anchor + 1 : out.length;
     }

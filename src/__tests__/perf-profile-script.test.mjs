@@ -157,6 +157,36 @@ describe('summarizeProfile: V8 CPU profile', () => {
     expect(observed.self_hotspots[0].self_ms).toBe(10);
   });
 
+  it('accepts negative gaps whose raw timestamps fit the declared duration', () => {
+    const profile = { ...cpuprofile, samples: [2, 2, 2], timeDeltas: [10000, -3000, 5000], endTime: 12000 };
+    const [observed] = summarizeProfile(profile, { top: 15 }).profiles;
+    // Raw times: 10 ms, 7 ms, 12 ms; projected times never move back: 10 ms, 10 ms, 12 ms.
+    expect(observed.observed_weight_ms).toBe(2);
+    expect(observed.self_hotspots[0].self_ms).toBe(2);
+  });
+
+  it('interns identical V8 call frames across call-tree nodes before ranking hotspots', () => {
+    const sharedFrame = { functionName: 'sharedWork', url: 'file:///app.js', lineNumber: 9 };
+    const profile = {
+      nodes: [
+        { id: 1, callFrame: { functionName: '(root)', url: '', lineNumber: -1 }, children: [2, 4, 6] },
+        { id: 2, callFrame: { functionName: 'callerA', url: 'file:///app.js', lineNumber: 1 }, children: [3] },
+        { id: 3, callFrame: sharedFrame, children: [] },
+        { id: 4, callFrame: { functionName: 'callerB', url: 'file:///app.js', lineNumber: 2 }, children: [5] },
+        { id: 5, callFrame: sharedFrame, children: [] },
+        { id: 6, callFrame: { functionName: 'unrelatedHot', url: 'file:///app.js', lineNumber: 3 }, children: [] },
+      ],
+      startTime: 0,
+      endTime: 72000,
+      samples: [6, 3, 5, 1, 1],
+      timeDeltas: [1000, 30000, 20000, 20000, 1000],
+    };
+    const [observed] = summarizeProfile(profile, { top: 1 }).profiles;
+    expect(observed.self_hotspots).toEqual([
+      { name: 'sharedWork', file: 'file:///app.js', line: 10, self_ms: 40, inclusive_ms: 40 },
+    ]);
+  });
+
   it('charges a long gap to the sample before it, as Chrome DevTools does', () => {
     const profile = {
       nodes: [

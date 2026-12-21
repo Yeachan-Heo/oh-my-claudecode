@@ -303,13 +303,23 @@ export function summarizeProfile(profile, { top = 15 } = {}) {
         parents.set(child, parent);
       }
     });
-    const frames = nodes.map((node) => {
+    const frameIds = new Map();
+    const frames = [];
+    const nodeFrames = nodes.map((node) => {
       const call = requireObject(node.callFrame, 'callFrame');
-      return frameOf({
+      const frame = frameOf({
         name: call.functionName || '(anonymous)',
         file: call.url || undefined,
         line: typeof call.lineNumber === 'number' && call.lineNumber >= 0 ? call.lineNumber + 1 : undefined,
       });
+      const key = JSON.stringify([frame.name, frame.file ?? null, frame.line ?? null]);
+      let id = frameIds.get(key);
+      if (id === undefined) {
+        id = frames.length;
+        frameIds.set(key, id);
+        frames.push(frame);
+      }
+      return id;
     });
     const samples = profile.samples;
     const deltas = requireArray(profile.timeDeltas, 'timeDeltas');
@@ -321,14 +331,20 @@ export function summarizeProfile(profile, { top = 15 } = {}) {
       // Repeated leaves are aggregated first, then each distinct call chain
       // is expanded once instead of once per sample.
       consume(samples.length);
-      // timeDeltas[i] is the gap from the previous timestamp to sample i. V8 and `node --cpu-prof` can emit a negative gap when
-      // samples are recorded out of order, so the timestamps are a running sum that never moves back (as speedscope reads them).
-      const times = new Array(samples.length);
-      let previous = start;
+      // timeDeltas[i] is the gap from the previous timestamp to sample i. Raw timestamps are accumulated first; V8 and
+      // `node --cpu-prof` can emit a negative gap when samples are recorded out of order, so only the projected clock
+      // never moves back (as speedscope reads them).
+      const rawTimes = new Array(samples.length);
+      let raw = start;
       deltas.forEach((delta, i) => {
         if (typeof delta !== 'number' || !Number.isFinite(delta)) fail('timeDelta must be finite');
-        previous = Math.max(previous, previous + delta);
-        times[i] = previous;
+        raw += delta;
+        rawTimes[i] = raw;
+      });
+      let previous = start;
+      const times = rawTimes.map((time) => {
+        previous = Math.max(previous, time);
+        return previous;
       });
       if (previous > end + Math.max(1, (end - start) * 1e-6)) fail('V8 samples exceed declared duration');
       // As Chrome DevTools does, a sample is charged the time until the next sample; the last one runs to endTime.
@@ -357,7 +373,7 @@ export function summarizeProfile(profile, { top = 15 } = {}) {
           stack.push(current);
           current = parents.get(current);
         }
-        add(stack.reverse(), weight, count);
+        add(stack.reverse().map((node) => nodeFrames[node]), weight, count);
       }
     })];
   } else {

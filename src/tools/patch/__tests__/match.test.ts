@@ -108,6 +108,24 @@ describe('applyHunks', () => {
     ]);
   });
 
+  it('matches an exact CRLF header before a punctuation-equivalent earlier header', () => {
+    const lines = ['say \u201Cx\u201D\r', 'body\r', 'say "x"\r', 'body\r'];
+    const out = applyHunks(
+      lines,
+      [hunk({ header: 'say "x"', lines: [removed('body'), added('BODY')] })],
+      'f.txt',
+      true,
+    );
+    expect(out).toEqual(['say \u201Cx\u201D\r', 'body\r', 'say "x"\r', 'BODY\r']);
+  });
+
+  it('refuses hunk matching that would take too much quadratic work', () => {
+    const lines = Array.from({ length: 5000 }, () => 'a');
+    const old = [...Array.from({ length: 2499 }, () => 'a'), 'b'];
+    const huge = hunk({ lines: [...old.map(removed), added('z')] });
+    expect(() => applyHunks(lines, [huge], 'big.txt')).toThrow(/work limit exceeded/);
+  });
+
   it('refuses context whose indentation differs from the file', () => {
     expect(() => applyHunks(['    return x'], [hunk({ lines: [removed('  return x'), added('  return y')] })], 'f.py')).toThrow(
       'Failed to find context for hunk 1 in f.py',

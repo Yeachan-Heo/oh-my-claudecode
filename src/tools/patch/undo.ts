@@ -6,7 +6,7 @@
 
 import { createHash } from 'crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
-import { join, relative } from 'path';
+import { join, relative, resolve as resolvePath } from 'path';
 import { PatchError } from './parser.js';
 import type { PatchTargetResolver, PlannedChange } from './plan.js';
 import {
@@ -31,6 +31,7 @@ export const MAX_UNDO_RECORDS = 50;
  */
 export interface UndoManifest {
   version: 1;
+  root: string;
   files: Array<{ path: string; copy: string | null; mode?: number; after: string | null }>;
 }
 
@@ -52,7 +53,7 @@ export function saveUndoRecord(undoDir: string, id: string, root: string, change
       const after = change.after === null ? null : sha256(Buffer.from(change.after, 'utf8'));
       return { path: relative(root, change.path), copy, mode: change.mode, after };
     });
-    const manifest: UndoManifest = { version: 1, files };
+    const manifest: UndoManifest = { version: 1, root, files };
     writeFileSync(join(dir, MANIFEST), `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
   } catch (error) {
     rmSync(dir, { recursive: true, force: true });
@@ -103,6 +104,13 @@ export function undoPatch(undoDir: string, id: string, resolve: PatchTargetResol
         'a patch does not undo through a link to another file',
     );
   }
+  const redirected = manifest.files.filter((entry, index) => targets[index].path !== resolvePath(manifest.root, entry.path));
+  if (redirected.length > 0) {
+    throw new PatchError(
+      `Refusing to undo patch ${id}: ${redirected.map((entry) => entry.path).join(', ')} no longer resolves to its recorded location; ` +
+        'a parent directory may have been replaced by a link',
+    );
+  }
   const snapshots: PlannedFile[] = targets.map((target) => snapshotProjectFile(target.path));
   const accepted = manifest.files.map((entry, index) => {
     const current = snapshots[index] === null ? null : sha256(readFileSync(targets[index].path));
@@ -122,6 +130,12 @@ export function undoPatch(undoDir: string, id: string, resolve: PatchTargetResol
     const target = resolve(entry.path, false);
     if (target.symlink) {
       throw new PatchError(`Refusing to undo patch ${id}: ${entry.path} is a symbolic link`);
+    }
+    if (target.path !== resolvePath(manifest.root, entry.path)) {
+      throw new PatchError(
+        `Refusing to undo patch ${id}: ${entry.path} no longer resolves to its recorded location; ` +
+          'a parent directory may have been replaced by a link',
+      );
     }
     const current = existsSync(target.path) ? sha256(readFileSync(target.path)) : null;
     if (current !== accepted[index]?.current) {
@@ -153,7 +167,7 @@ function readManifest(text: string, id: string): UndoManifest {
     throw damaged();
   }
   const manifest = parsed as Partial<UndoManifest> | null;
-  if (manifest?.version !== 1 || !Array.isArray(manifest.files)) throw damaged();
+  if (manifest?.version !== 1 || typeof manifest.root !== 'string' || manifest.root === '' || !Array.isArray(manifest.files)) throw damaged();
   for (const entry of manifest.files) {
     const copyOk = entry.copy === null || (typeof entry.copy === 'string' && COPY_NAME.test(entry.copy));
     const modeOk = entry.mode === undefined || (Number.isInteger(entry.mode) && entry.mode >= 0 && entry.mode <= 0o7777);

@@ -22,7 +22,6 @@ export const PLAN_SCHEMA_VERSION = 'omc_integration_branch_plan_v0';
 const PLAN_FILE_NAME = 'integration-branch.json';
 const STATUS_SCHEMA_VERSION = 'omc_integration_branch_status_v0';
 const SYNC_SCHEMA_VERSION = 'omc_integration_branch_sync_v0';
-const ZERO_SHA = '0'.repeat(40);
 const GIT_TIMEOUT_MS = 60_000;
 const GIT_FETCH_TIMEOUT_MS = 300_000;
 const GIT_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
@@ -260,6 +259,13 @@ function parseReceipt(value: unknown): SyncReceipt | null {
   };
 }
 
+/** The canonical full ref name for `ref`, resolving HEAD and symbolic or short ref aliases; unchanged when unknown. */
+function canonicalRefName(repo: string, ref: string): string {
+  const resolved = runGit(repo, ['rev-parse', '--symbolic-full-name', '--verify', ref]);
+  const name = resolved.stdout.trim();
+  return resolved.status === 0 && name !== '' ? name : ref;
+}
+
 function validatePlan(repo: string, raw: Record<string, unknown>): IntegrationPlan {
   if (raw.schema_version !== PLAN_SCHEMA_VERSION) {
     throw new IntegrationBranchError(`integration branch plan must use \`${PLAN_SCHEMA_VERSION}\``);
@@ -275,10 +281,12 @@ function validatePlan(repo: string, raw: Record<string, unknown>): IntegrationPl
   }
   const sourceRefs = normalizeSourceRefs(sourceValue);
   const integrationRef = `refs/heads/${integrationBranch}`;
-  if (baseRef === integrationBranch || baseRef === integrationRef) {
+  const baseIdentity = canonicalRefName(repo, baseRef);
+  if (baseIdentity === integrationRef || baseRef === integrationBranch || baseRef === integrationRef) {
     throw new IntegrationBranchError('integration branch must not also be the configured base ref');
   }
-  if (sourceRefs.includes(integrationBranch) || sourceRefs.includes(integrationRef)) {
+  const sourceIdentities = sourceRefs.map((ref) => canonicalRefName(repo, ref));
+  if (sourceIdentities.includes(integrationRef) || sourceRefs.includes(integrationBranch) || sourceRefs.includes(integrationRef)) {
     throw new IntegrationBranchError('integration branch must not also be a source branch');
   }
   return {
@@ -889,13 +897,16 @@ function updateIntegrationBranch(repo: string, branch: string, expectedOldSha: s
       throw new IntegrationBranchError(`integration branch worktree is dirty: ${checkout.path}`);
     }
   }
-  const updateRef = runGit(repo, ['update-ref', ref, candidateSha, expectedOldSha ?? ZERO_SHA]);
+  const zero = '0'.repeat(candidateSha.length);
+  const updateRef = runGit(repo, ['update-ref', ref, candidateSha, expectedOldSha ?? zero]);
   if (updateRef.status !== 0) {
     throw new IntegrationBranchError('integration branch changed while the candidate was being built; rerun sync');
   }
   if (checkout === undefined) return;
   try {
-    git(checkout.path, ['read-tree', '--reset', '-u', candidateSha]);
+    git(checkout.path, expectedOldSha === null
+      ? ['read-tree', '--reset', '-u', candidateSha]
+      : ['read-tree', '-m', '-u', expectedOldSha, candidateSha]);
   } catch (error) {
     if (expectedOldSha !== null && resolveOptionalCommit(repo, ref) === candidateSha) {
       runGit(repo, ['update-ref', ref, expectedOldSha, candidateSha]);

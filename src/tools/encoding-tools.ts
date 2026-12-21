@@ -4,9 +4,11 @@
  * refuses a file that is not UTF-8; text_edit is the fallback for it.
  */
 
-import { closeSync, fstatSync, openSync, readFileSync, statSync } from 'fs';
+import { closeSync, fstatSync, openSync, readFileSync, realpathSync, statSync } from 'fs';
+import { resolve } from 'path';
 import { z } from 'zod';
 import { atomicReplaceUserFileSync, type UserFileSnapshot } from '../lib/atomic-write.js';
+import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { decodeTextFile, dominantNewline, encodeTextFile } from './encoding/detect.js';
 import { resolvePatchTarget } from './patch/paths.js';
 import { capToolText, resolveToolFile } from './tool-output.js';
@@ -45,7 +47,7 @@ export const textReadTool = {
     if (!parsed.success) return fail(`invalid arguments: ${parsed.error.message}`);
     const { path, offset = 1, limit = TEXT_READ_MAX_LINES, encoding } = parsed.data;
     try {
-      const real = resolveToolFile(path, { insideProject: false });
+      const real = resolveToolFile(resolve(realpathSync(validateWorkingDirectory()), path), { insideProject: false });
       const info = statSync(real);
       if (!info.isFile()) return fail(`not a regular file: ${path}`);
       if (info.size > TEXT_FILE_MAX_BYTES) return fail(`file is larger than 16 MiB; text_read reads at most 16 MiB: ${path}`);

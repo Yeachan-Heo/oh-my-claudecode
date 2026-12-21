@@ -72,6 +72,10 @@ async function chooseProfile(options, env, cwd) {
   return selectProfile(await readBrowserProfiles(cwd, env), name);
 }
 
+function signalExitCode(signal) {
+  return signal === 'SIGINT' ? 130 : signal === 'SIGTERM' ? 143 : 1;
+}
+
 async function runSession({ profile, env }) {
   // Resolve npx before a browser is started, so a missing npx starts nothing that then has to be released.
   const npx = resolveNpx({ env });
@@ -80,32 +84,57 @@ async function runSession({ profile, env }) {
     return 1;
   }
   const ownerPid = process.ppid;
-  const { wsEndpoint } = await acquireBrowser({ profile, ownerPid, env });
+  let acquired = false;
+  let guard = null;
+  let child = null;
+  let requestedSignal = null;
+  const controller = new AbortController();
+  const onSignal = (signal) => {
+    if (requestedSignal !== null) return;
+    requestedSignal = signal;
+    if (child !== null) child.kill(signal);
+    else controller.abort();
+  };
+  const onSigint = () => onSignal('SIGINT');
+  const onSigterm = () => onSignal('SIGTERM');
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigterm);
+  try {
+    const { wsEndpoint } = await acquireBrowser({ profile, ownerPid, env });
+    acquired = true;
+    if (requestedSignal !== null) return signalExitCode(requestedSignal);
 
-  const guard = await startDialogGuard({
-    wsUrl: wsEndpoint,
-    policy: profile.dialogPolicy,
-    onFailure: (error) => console.error(`omc-browser: dialog guard stopped: ${redactUrl(error.message)}`),
-  }).catch((error) => {
-    console.error(`omc-browser: dialog guard unavailable: ${redactUrl(error.message)}`);
-    return null;
-  });
-
-  const child = spawn(npx.command, [...npx.prefix, ...buildPlaywrightArgs({ profile, wsEndpoint })], { stdio: 'inherit', env });
-  const forward = (signal) => () => child.kill(signal);
-  process.on('SIGINT', forward('SIGINT'));
-  process.on('SIGTERM', forward('SIGTERM'));
-  const code = await new Promise((resolveExit) => {
-    child.on('error', (error) => {
-      console.error(`omc-browser: cannot start npx: ${error.message}`);
-      resolveExit(1);
+    guard = await startDialogGuard({
+      wsUrl: wsEndpoint,
+      policy: profile.dialogPolicy,
+      signal: controller.signal,
+      onFailure: (error) => console.error(`omc-browser: dialog guard stopped: ${redactUrl(error.message)}`),
+    }).catch((error) => {
+      if (requestedSignal === null) {
+        console.error(`omc-browser: dialog guard unavailable: ${redactUrl(error.message)}`);
+      }
+      return null;
     });
-    child.on('exit', (exitCode, signal) => resolveExit(exitCode ?? (signal ? 1 : 0)));
-  });
+    if (requestedSignal !== null) return signalExitCode(requestedSignal);
 
-  if (guard) await guard.close();
-  await releaseBrowser({ profile, ownerPid });
-  return code;
+    child = spawn(npx.command, [...npx.prefix, ...buildPlaywrightArgs({ profile, wsEndpoint })], { stdio: 'inherit', env });
+    const code = await new Promise((resolveExit) => {
+      child.on('error', (error) => {
+        console.error(`omc-browser: cannot start npx: ${error.message}`);
+        resolveExit(1);
+      });
+      child.on('exit', (exitCode, signal) => resolveExit(exitCode ?? (signal ? 1 : 0)));
+    });
+    return code;
+  } finally {
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigterm);
+    try {
+      if (guard) await guard.close();
+    } finally {
+      if (acquired) await releaseBrowser({ profile, ownerPid });
+    }
+  }
 }
 
 // Every `claude mcp remove` names the user scope: without it the CLI removes the name from whichever scope holds it, which

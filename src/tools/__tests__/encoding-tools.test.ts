@@ -118,6 +118,27 @@ describe('text_read', () => {
     expect(result.content[0].text).toContain('1\tПривет');
   });
 
+  it('resolves a relative path against the project root, the same as text_edit', async () => {
+    const rootFile = join(sandbox.root, 'relative.txt');
+    const sub = join(sandbox.root, 'subdir');
+    mkdirSync(sub, { recursive: true });
+    writeFileSync(rootFile, 'root value\n');
+    writeFileSync(join(sub, 'relative.txt'), 'sub value\n');
+    const previous = process.cwd();
+    process.chdir(sub);
+    try {
+      const readResult = await read({ path: 'relative.txt' });
+      expect(readResult.isError).toBeFalsy();
+      expect(readResult.content[0].text).toContain('1\troot value');
+      const editResult = await edit({ path: 'relative.txt', old_string: 'root value', new_string: 'ROOT VALUE' });
+      expect(editResult.isError).toBeFalsy();
+    } finally {
+      process.chdir(previous);
+    }
+    expect(readFileSync(rootFile, 'utf8')).toBe('ROOT VALUE\n');
+    expect(readFileSync(join(sub, 'relative.txt'), 'utf8')).toBe('sub value\n');
+  });
+
   it('asks for the encoding when the detection confidence is below 0.6', async () => {
     const path = fileWith(Buffer.from([0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2]));
     const spy = vi.spyOn(chardet, 'analyse').mockReturnValueOnce([{ name: 'windows-1251', confidence: 30 }]);

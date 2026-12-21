@@ -218,6 +218,36 @@ describe('applyPatch', () => {
     expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('alpha\n');
   });
 
+  it('preserves an edit made to an already-written file when a later write fails and keeps the record', () => {
+    writeFileSync(join(root, 'a.txt'), 'alpha\n');
+    writeFileSync(join(root, 'b.txt'), 'beta\n');
+    let writes = 0;
+    const editThenFail: PatchWriter = (path, content, mode, planned) => {
+      writes++;
+      if (writes === 2) {
+        writeFileSync(join(root, 'a.txt'), 'edited during apply\n');
+        throw new Error('disk full');
+      }
+      writeChange(path, content, mode, planned);
+    };
+    let caught: unknown;
+    try {
+      applyPatch(
+        patch(['*** Update File: a.txt', '@@', '-alpha', '+ALPHA', '*** Update File: b.txt', '@@', '-beta', '+BETA']),
+        options(editThenFail),
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(PatchError);
+    const message = (caught as PatchError).message;
+    expect(message).toMatch(/Restoring a\.txt failed; undo with id /);
+    const id = /undo with id ([0-9a-f-]{36})/.exec(message)?.[1] ?? '';
+    expect(existsSync(join(undoDir, id, 'manifest.json'))).toBe(true);
+    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('edited during apply\n');
+    expect(readFileSync(join(root, 'b.txt'), 'utf8')).toBe('beta\n');
+  });
+
   it('removes the undo record of a patch that was rolled back', () => {
     const failOnNew: PatchWriter = (path, content, mode, planned) => {
       if (basename(path) === 'new.txt') throw new Error('disk full');

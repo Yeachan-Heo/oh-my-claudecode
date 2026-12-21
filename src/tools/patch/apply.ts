@@ -4,16 +4,16 @@
  * make one write fail.
  */
 
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
+import { existsSync, readFileSync } from 'fs';
 import { relative } from 'path';
 import { PatchError, parsePatch } from './parser.js';
 import { planPatch, type PatchTargetResolver, type PlannedChange } from './plan.js';
 import {
   PlannedFileChangedError,
   removePlannedFile,
-  removeProjectFile,
+  snapshotProjectFile,
   writePlannedFile,
-  writeProjectFile,
   type PlannedFile,
 } from './project-files.js';
 import { removeUndoRecord, saveUndoRecord } from './undo.js';
@@ -31,11 +31,11 @@ export const writeChange: PatchWriter = (path, content, mode, planned) => {
 };
 
 /** Puts a file back: its original bytes, or no file when `before` is null. Used when a write failed. */
-export type PatchRestorer = (path: string, before: Buffer | null, mode: number | undefined) => void;
+export type PatchRestorer = (path: string, before: Buffer | null, mode: number | undefined, planned: PlannedFile) => void;
 
-const restoreFile: PatchRestorer = (path, before, mode) => {
-  if (before === null) removeProjectFile(path);
-  else writeProjectFile(path, before, mode);
+const restoreFile: PatchRestorer = (path, before, mode, planned) => {
+  if (before === null) removePlannedFile(path, planned);
+  else writePlannedFile(path, before, mode, planned);
 };
 
 export interface ApplyPatchOptions {
@@ -98,9 +98,21 @@ export function applyPatch(input: string, options: ApplyPatchOptions): AppliedPa
 /** Puts the original bytes back, last change first. Returns the paths that could not be restored. */
 function restoreChanges(changes: PlannedChange[], root: string, restore: PatchRestorer): string[] {
   const stuck: string[] = [];
+  const sha256 = (bytes: Buffer | string): string => createHash('sha256').update(bytes).digest('hex');
   for (const change of [...changes].reverse()) {
     try {
-      restore(change.path, change.before, change.mode);
+      const after = change.after === null ? null : sha256(Buffer.from(change.after, 'utf8'));
+      const before = change.before === null ? null : sha256(change.before);
+      const current = existsSync(change.path) ? sha256(readFileSync(change.path)) : null;
+      // The failed write may not have changed this file, or an earlier restore may already have put it back.
+      if (current === before) continue;
+      // An intervening edit is not overwritten: the record is kept so the user can inspect or undo it.
+      if (current !== after) {
+        stuck.push(relative(root, change.path));
+        continue;
+      }
+      const planned = snapshotProjectFile(change.path);
+      restore(change.path, change.before, change.mode, planned);
     } catch {
       stuck.push(relative(root, change.path));
     }

@@ -38,6 +38,7 @@ export async function startDialogGuard({
   attachTimeoutMs = ATTACH_TIMEOUT_MS,
   schedule = defaultSchedule,
   WebSocketImpl,
+  signal,
   onFailure = () => {},
 }) {
   const Socket = WebSocketImpl ?? socketClass();
@@ -49,14 +50,26 @@ export async function startDialogGuard({
     let attached = false;
     let closing = false;
     let onClosed = null;
+    const detachSignal = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    const failStart = (error) => {
+      clearTimeout(attachTimer);
+      detachSignal();
+      rejectStart(error);
+    };
+    const onAbort = () => {
+      if (!attached) failStart(new Error('dialog guard start cancelled'));
+      if (socket.readyState !== Socket.CLOSED) socket.close();
+    };
     const attachTimer = setTimeout(() => {
       failStart(new Error(`dialog guard did not attach within ${attachTimeoutMs} ms`));
       socket.close();
     }, attachTimeoutMs);
-    const failStart = (error) => {
-      clearTimeout(attachTimer);
-      rejectStart(error);
-    };
+    if (signal) {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     const send = (method, params, sessionId) => {
       const message = { id: nextId++, method, params };
@@ -113,6 +126,7 @@ export async function startDialogGuard({
           }
           attached = true;
           clearTimeout(attachTimer);
+          detachSignal();
           resolveStart({ close });
         }
         return;

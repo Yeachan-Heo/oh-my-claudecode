@@ -185,9 +185,9 @@ describe('undoPatch', () => {
 
   // Each manifest below is valid except for the one field under test, so the 'is damaged' reason is that field's.
   const RECORD = '11111111-1111-4111-8111-111111111111';
-  function writeRecord(manifest: unknown): void {
+  function writeRecord(manifest: Record<string, unknown>): void {
     mkdirSync(join(undoDir, RECORD), { recursive: true });
-    writeFileSync(join(undoDir, RECORD, 'manifest.json'), JSON.stringify(manifest));
+    writeFileSync(join(undoDir, RECORD, 'manifest.json'), JSON.stringify({ version: 1, root, ...manifest }));
   }
 
   it('refuses a record whose manifest names a copy outside the record', () => {

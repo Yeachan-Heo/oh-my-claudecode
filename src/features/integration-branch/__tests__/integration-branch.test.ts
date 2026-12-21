@@ -119,6 +119,37 @@ describe('configure', () => {
     expect(existsSync(payload.plan_file)).toBe(true);
   });
 
+  it('refuses a base or source alias that resolves to the integration branch', () => {
+    const repo = scenarioRepo();
+    expect(() =>
+      configureIntegrationBranch({
+        repoPath: repo,
+        baseRef: 'HEAD',
+        integrationBranch: 'main',
+        sourceRefs: ['a'],
+        replace: false,
+      }),
+    ).toThrow(/must not also be the configured base ref/);
+    expect(() =>
+      configureIntegrationBranch({
+        repoPath: repo,
+        baseRef: 'refs/heads/main',
+        integrationBranch: 'main',
+        sourceRefs: ['a'],
+        replace: false,
+      }),
+    ).toThrow(/must not also be the configured base ref/);
+    expect(() =>
+      configureIntegrationBranch({
+        repoPath: repo,
+        baseRef: 'a',
+        integrationBranch: 'main',
+        sourceRefs: ['HEAD'],
+        replace: false,
+      }),
+    ).toThrow(/must not also be a source branch/);
+  });
+
   it('refuses a plan file that the repository does not ignore', () => {
     const repo = createRepo(false);
     commitFile(repo, 'base.txt', 'base\n', 'base');
@@ -422,6 +453,60 @@ describe('boundaries of --execute', () => {
     expect(git(repo, 'rev-parse', 'HEAD')).toBe(git(repo, 'rev-parse', 'refs/heads/integration'));
     expect(existsSync(join(repo, 'a2.txt'))).toBe(true);
     expect(git(repo, 'status', '--porcelain')).toBe('');
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses to overwrite a tracked edit saved after the clean check and keeps the branch head', () => {
+    const repo = scenarioRepo();
+    configure(repo);
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+
+    git(repo, 'checkout', '-q', 'a');
+    commitFile(repo, 'a.txt', 'a changed\n', 'change a');
+    git(repo, 'checkout', '-q', 'integration');
+    const before = git(repo, 'rev-parse', 'refs/heads/integration');
+
+    const wrapperDir = join(root, 'bin-edit');
+    mkdirSync(wrapperDir);
+    const marker = join(wrapperDir, 'raced');
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const wrapper = join(wrapperDir, 'git');
+    writeFileSync(wrapper, [
+      '#!/bin/sh',
+      `"${realGit}" "$@"`,
+      'code=$?',
+      `if [ "$1" = "status" ] && [ "$2" = "--porcelain" ] && [ ! -f "${marker}" ]; then`,
+      `  touch "${marker}"`,
+      '  printf "local edit\\n" > a.txt',
+      'fi',
+      'exit $code',
+    ].join('\n') + '\n');
+    chmodSync(wrapper, 0o755);
+    vi.stubEnv('PATH', `${wrapperDir}:${process.env.PATH ?? ''}`);
+
+    expect(() => syncIntegrationBranch({ repoPath: repo, execute: true })).toThrow(/not uptodate|Cannot merge/);
+    expect(git(repo, 'rev-parse', 'refs/heads/integration')).toBe(before);
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('local edit\n');
+    expect(existsSync(join(repo, 'a2.txt'))).toBe(false);
+  });
+
+  it('syncs a new integration branch in a SHA-256 repository', () => {
+    const repo = join(root, 'sha256-repo');
+    mkdirSync(repo);
+    git(repo, 'init', '-q', '--object-format=sha256', '-b', 'main');
+    writeFileSync(join(repo, '.gitignore'), '.omc/\n');
+    git(repo, 'add', '.gitignore');
+    git(repo, 'commit', '-q', '-m', 'init');
+    commitFile(repo, 'base.txt', 'base\n', 'base');
+    git(repo, 'checkout', '-q', '-b', 'a');
+    commitFile(repo, 'a.txt', 'a\n', 'a');
+    git(repo, 'checkout', '-q', '-b', 'b', 'main');
+    commitFile(repo, 'b.txt', 'b\n', 'b');
+    git(repo, 'checkout', '-q', 'main');
+    configure(repo);
+
+    const synced = syncIntegrationBranch({ repoPath: repo, execute: true });
+    expect(synced.status).toBe('synced');
+    expect(git(repo, 'rev-parse', 'refs/heads/integration')).toHaveLength(64);
   });
 
   it.skipIf(process.platform === 'win32')('refuses when the checked-out integration branch advances during the sync checks', () => {

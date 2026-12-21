@@ -188,10 +188,7 @@ async function withLock(lockPath, fn, timeoutMs = LOCK_TIMEOUT_MS) {
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
       const judged = staleOwnerOf(lockPath);
-      if (judged !== null) {
-        clearStaleLock(lockPath, judged);
-        continue;
-      }
+      if (judged !== null && clearStaleLock(lockPath, judged)) continue;
       if (Date.now() > deadline) throw new Error(`browser profile lock is held: ${lockPath}`);
       await sleep(50);
     }
@@ -247,7 +244,7 @@ export function clearStaleLock(lockPath, judged) {
   try {
     renameSync(lockPath, aside);
   } catch {
-    return;
+    return false;
   }
   const stillJudged = readOwner(aside) === judged && (judged !== '' || isOlderThan(aside, STALE_LOCK_MS));
   if (!stillJudged) {
@@ -256,9 +253,10 @@ export function clearStaleLock(lockPath, judged) {
     } catch {
       // The path was taken again; the renamed directory stays aside and is never read as a lock.
     }
-    return;
+    return false;
   }
   rmSync(aside, { recursive: true, force: true });
+  return true;
 }
 
 /** A child that exited by code or by signal. Node sets exactly one of exitCode and signalCode when it has exited. */

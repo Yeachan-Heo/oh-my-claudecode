@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { applyPatchTool, applyPatchUndoTool } from '../../patch-tools.js';
@@ -113,6 +113,25 @@ describe('apply_patch_undo tool', () => {
     expect(text(result)).toContain('symbolic link');
     expect(readFileSync(join(sandbox.root, 'target.txt'), 'utf8')).toBe('hello\n');
     expect(lstatSync(join(sandbox.root, 'a.txt')).isSymbolicLink()).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses to undo through a parent directory replaced by a symlink', async () => {
+    mkdirSync(join(sandbox.root, 'dir'));
+    const applied = await applyPatchTool.handler({
+      input: ['*** Begin Patch', '*** Add File: dir/added.txt', '+hello', '*** End Patch'].join('\n'),
+    });
+    const id = /Applied patch ([0-9a-f-]{36})/.exec(text(applied))?.[1] ?? '';
+    renameSync(join(sandbox.root, 'dir'), join(sandbox.root, 'moved'));
+    mkdirSync(join(sandbox.root, 'other-dir'));
+    writeFileSync(join(sandbox.root, 'other-dir', 'added.txt'), 'hello\n');
+    symlinkSync('other-dir', join(sandbox.root, 'dir'));
+
+    const result = await applyPatchUndoTool.handler({ id });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toMatch(/recorded location/);
+    expect(readFileSync(join(sandbox.root, 'other-dir', 'added.txt'), 'utf8')).toBe('hello\n');
+    expect(readFileSync(join(sandbox.root, 'moved', 'added.txt'), 'utf8')).toBe('hello\n');
+    expect(existsSync(join(sandbox.state, 'state', 'patch-undo'))).toBe(true);
   });
 
   it('keeps undo records of sibling repositories apart when they share one state root', async () => {

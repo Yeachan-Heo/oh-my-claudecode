@@ -107,6 +107,10 @@ wss.on('connection', (socket) => {
   socket.on('message', (data) => {
     const message = JSON.parse(String(data));
     if (message.method === 'Target.setAutoAttach') {
+      if (process.env.FAKE_CHROME_STALL_ATTACH === '1') {
+        fs.writeFileSync(path.join(root, 'attach-attempted'), '1');
+        return;
+      }
       socket.send(JSON.stringify({ id: message.id, result: {} }));
       socket.send(JSON.stringify({ method: 'Target.attachedToTarget', params: { sessionId: 'S1', targetInfo: { type: 'page' } } }));
       socket.send(JSON.stringify({ method: 'Page.javascriptDialogOpening', params: { type: 'confirm', message: 'x' }, sessionId: 'S1' }));
@@ -642,6 +646,26 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
     await waitFor(() => !isAlive(chromePid));
     const leases = join(browserStateDir(sb), 'omc', 'leases');
     expect(existsSync(leases) ? readdirSync(leases) : []).toEqual([]);
+  }, 60_000);
+
+  it.skipIf(process.platform === 'win32')('run releases the browser and lease when terminated while the dialog guard is attaching', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const child = spawn(process.execPath, [SCRIPT, 'run'], {
+      cwd: sb.root,
+      env: sandboxEnv(sb, { FAKE_CHROME_STALL_ATTACH: '1' }),
+      stdio: 'ignore',
+    });
+    try {
+      await waitFor(() => existsSync(join(sb.root, 'attach-attempted')));
+      child.kill('SIGTERM');
+      const chromePid = Number(readFileSync(join(sb.root, 'chrome-pid.txt'), 'utf8'));
+      await waitFor(() => !isAlive(chromePid), 5_000);
+      await waitFor(() => !existsSync(join(browserStateDir(sb), 'omc.json')), 5_000);
+      const leases = join(browserStateDir(sb), 'omc', 'leases');
+      expect(existsSync(leases) ? readdirSync(leases) : []).toEqual([]);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }
   }, 60_000);
 
   it('enable again replaces the entry of an earlier enable, so a plugin update that moved the script path takes effect', () => {
@@ -1526,6 +1550,29 @@ setInterval(() => {}, 1000);
     clearStaleLock(lockPath, '');
     expect(existsSync(lockPath)).toBe(true);
   });
+
+  it.skipIf(process.platform === 'win32')('lock acquisition fails at its deadline when a stale lock cannot be removed', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const stateRoot = browserStateDir(sb);
+    mkdirSync(stateRoot, { recursive: true });
+    const lockPath = join(stateRoot, 'p.lock');
+    mkdirSync(lockPath);
+    writeFileSync(join(lockPath, 'owner'), '999999 dead-owner');
+    chmodSync(stateRoot, 0o555);
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    const started = Date.now();
+    try {
+      await expect(
+        acquireBrowser({ profile: { ...attachProfile('p'), cdpUrl: 'http://127.0.0.1:1' }, ownerPid: process.pid, env: sandboxEnv(sb), lockTimeoutMs: 50 }),
+      ).rejects.toThrow(/browser profile lock is held/);
+      expect(Date.now() - started).toBeLessThan(2_000);
+    } finally {
+      process.env.HOME = savedHome;
+      chmodSync(stateRoot, 0o755);
+      rmSync(lockPath, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   it('clearStaleLock removes a stale lock whose owner is the one it judged', () => {
     const root = mkdtempSync(join(tmpdir(), 'omc-browser-lock-'));
