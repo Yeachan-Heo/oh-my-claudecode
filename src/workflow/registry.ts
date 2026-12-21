@@ -193,6 +193,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'migrate-config', kind: 'skill', decision: 'keep', riskClass: 'secrets-privacy', owner: REGISTRY_OWNER, notes: 'Imports MCP server config that may hold secrets; manual invocation only.' }),
   entry({ name: 'pr', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Advisory PR-body assembly from existing verify evidence; never recollects evidence or gates delivery.' }),
   entry({ name: 'refit', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked retrospective; only lands findings approved by the user.' }),
+  entry({ name: 'session-audit', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked premise audit by a critic in a fresh context; writes only its own verdict files under the OMC state root.' }),
   entry({ name: 'session-flow', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked session reorientation; updates only its own session-flow Tasks.' }),
   entry({ name: 'handoff', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked handoff file for a fresh session; writes one file, loaded once after /clear when OMC_HANDOFF=1.' }),
   entry({ name: 'map', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Router over shipped skills; routes and never executes.' }),
@@ -243,6 +244,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'fix-merge-conflicts', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in both-intent-preserving conflict resolution (idea credit: pstack); no force-push to shared branches.' }),
   entry({ name: 'get-pr-comments', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in review-thread dedupe and fix/dismiss/ask triage (idea credit: pstack); reports, never edits.' }),
   entry({ name: 'extragoal', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in external review gate for a finished branch: exit codes decide, never merges.' }),
+  entry({ name: 'annotate', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in feedback from numbered notes on a file or the last reply; renders text, never edits unless asked.' }),
   entry({ name: 'agent-doc-discipline', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in writing-time discipline for agent-facing documents; mandatory at drydock seed generation and launch C5 sediment; never a default gate.' }),
   entry({ name: 'agent-topology', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual-only audit of whether a multi-agent setup earns its coordination cost (idea credit: claude-octopus, MIT); advisory, never changes a topology.' }),
   entry({ name: 'minimal-prose-discipline', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in writing-time discipline for the prose an agent speaks to a human; suspends itself for security warnings, irreversible-action confirmations, and multi-step sequences; never a default gate.' }),
@@ -280,6 +282,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'standup', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in cross-branch standup: branches talk through one room file in the git common directory; the facilitator never merges.' }),
   entry({ name: 'co-change', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'User-invoked companion-file check for a diff; reports missing files, never edits.' }),
   entry({ name: 'pr-program', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in PR program inventory across repositories with a stored baseline; read-only on GitHub, reports material changes, never merges (ported from loopx, Apache-2.0).' }),
+  entry({ name: 'streamdeck-cmux', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual Stream Deck operator skill for interactive cmux sessions; answers through omc deck only.' }),
 ];
 
 // ---------------------------------------------------------------------------

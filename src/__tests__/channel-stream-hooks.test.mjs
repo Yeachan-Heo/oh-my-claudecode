@@ -1,0 +1,259 @@
+/**
+ * Channel stream, hook side (scripts/lib/progress-draft.mjs and
+ * scripts/channel-stream-hook.mjs). With OMC_CHANNEL_STREAM unset every hook
+ * writes nothing. With it set, a turn appends JSON rows to the session's
+ * progress.jsonl and leaves a pointer the reply daemon reads. Cases: flag
+ * parsing, start and tool rows with redaction and the 120-character cut,
+ * the 2 KB row cap, rotation at 256 KB, unsafe session ids, and the hook
+ * entry for Interrupt and StopFailure run as a subprocess.
+ */
+import { spawnSync } from 'node:child_process';
+import { Buffer } from 'node:buffer';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath, URL } from 'node:url';
+import process from 'node:process';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { channelStreamFlags, recordChannelStreamRow } from '../../scripts/lib/progress-draft.mjs';
+
+const ROOT = join(fileURLToPath(import.meta.url), '..', '..', '..');
+const HOOK = join(ROOT, 'scripts', 'channel-stream-hook.mjs');
+
+const SAVED = {};
+const KEYS = ['OMC_CHANNEL_STREAM', 'OMC_HOME', 'OMC_STATE_DIR', 'TMUX_PANE'];
+
+let base;
+let proj;
+let globalRoot;
+
+beforeEach(() => {
+  for (const key of KEYS) SAVED[key] = process.env[key];
+  base = mkdtempSync(join(tmpdir(), 'channel-stream-hook-'));
+  proj = join(base, 'project');
+  mkdirSync(proj);
+  globalRoot = join(base, 'home', 'state');
+  process.env.OMC_HOME = join(base, 'home');
+  process.env.OMC_STATE_DIR = join(base, 'omc-state');
+  process.env.TMUX_PANE = '%7';
+  delete process.env.OMC_CHANNEL_STREAM;
+});
+
+afterEach(() => {
+  for (const key of KEYS) {
+    if (SAVED[key] === undefined) delete process.env[key];
+    else process.env[key] = SAVED[key];
+  }
+  rmSync(base, { recursive: true, force: true });
+});
+
+const enable = () => {
+  process.env.OMC_CHANNEL_STREAM = 'progress,blocks,typing';
+};
+
+const pointerOf = (sid) => JSON.parse(readFileSync(join(globalRoot, 'channel-stream', `${sid}.json`), 'utf8'));
+
+const rowsOf = (sid) => {
+  const path = pointerOf(sid).progressPath;
+  return readFileSync(path, 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line));
+};
+
+describe('channel stream flags', () => {
+  it('reads the comma list and ignores names it does not know', () => {
+    expect([...channelStreamFlags({ OMC_CHANNEL_STREAM: ' progress, typing,nope ' })].sort()).toEqual(['progress', 'typing']);
+    expect(channelStreamFlags({}).size).toBe(0);
+  });
+});
+
+describe('channel stream hook rows', () => {
+  it('writes nothing while the switch is off', () => {
+    expect(recordChannelStreamRow('UserPromptSubmit', { session_id: 's-off', cwd: proj }, proj)).toBe(false);
+    expect(existsSync(join(base, 'omc-state'))).toBe(false);
+    expect(existsSync(join(globalRoot, 'channel-stream'))).toBe(false);
+  });
+
+  it('appends a start row and leaves a pointer with the project, the pane and the transcript', () => {
+    enable();
+    const written = recordChannelStreamRow(
+      'UserPromptSubmit',
+      { session_id: 's-start', transcript_path: '/t/s-start.jsonl', cwd: proj },
+      proj,
+    );
+    expect(written).toBe(true);
+    const pointer = pointerOf('s-start');
+    expect(pointer).toMatchObject({
+      sessionId: 's-start',
+      projectPath: proj,
+      tmuxPaneId: '%7',
+      transcriptPath: '/t/s-start.jsonl',
+    });
+    expect(pointer.progressPath.endsWith(join('sessions', 's-start', 'progress.jsonl'))).toBe(true);
+    const rows = rowsOf('s-start');
+    expect(rows).toHaveLength(1);
+    expect(rows[0].kind).toBe('start');
+    expect(typeof rows[0].ts).toBe('string');
+  });
+
+  it('keeps the redacted tool argument and cuts it to 120 characters', () => {
+    enable();
+    recordChannelStreamRow(
+      'PostToolUse',
+      { session_id: 's-tool', cwd: proj, tool_name: 'Bash', tool_input: { command: 'echo sk-ant-api03-AAAABBBB' } },
+      proj,
+    );
+    recordChannelStreamRow(
+      'PostToolUse',
+      { session_id: 's-tool', cwd: proj, tool_name: 'Bash', tool_input: { command: `ls ${'a'.repeat(300)}` } },
+      proj,
+    );
+    const [redacted, long] = rowsOf('s-tool').slice(-2);
+    expect(redacted).toMatchObject({ kind: 'tool', tool: 'Bash', arg: 'echo sk-ant-api****' });
+    expect(long.arg).toHaveLength(120);
+    expect(long.arg.startsWith('ls aaa')).toBe(true);
+  });
+
+  it('masks the secrets in a tool argument that the token rules do not match', () => {
+    enable();
+    const commands = [
+      'curl -u admin:hunter2 https://example.test/',
+      'export DB_URL=postgres://u:pw123@host/db',
+      'mysql -pSECRET123 db',
+      'API_TOKEN=abc123xyz node x.js',
+      'git clone https://user:tok9@github.com/x/y',
+    ];
+    const secrets = ['hunter2', 'pw123', 'SECRET123', 'abc123xyz', 'tok9'];
+    commands.forEach((command, i) => {
+      const sid = `s-secret-${i}`;
+      recordChannelStreamRow('PostToolUse', { session_id: sid, cwd: proj, tool_name: 'Bash', tool_input: { command } }, proj);
+      const [row] = rowsOf(sid);
+      expect(row.arg).not.toContain(secrets[i]);
+    });
+  });
+
+  it('caps every row at 2 KB even when the last assistant text is long', () => {
+    enable();
+    recordChannelStreamRow('Stop', { session_id: 's-end', cwd: proj, last_assistant_message: 'é'.repeat(5000) }, proj);
+    const line = readFileSync(pointerOf('s-end').progressPath, 'utf8').trimEnd();
+    expect(Buffer.byteLength(line, 'utf8')).toBeLessThanOrEqual(2048);
+    const row = JSON.parse(line);
+    expect(row.kind).toBe('end');
+    expect(row.text.startsWith('ééé')).toBe(true);
+  });
+
+  it('rotates the progress file to progress.jsonl.1 once it reaches 256 KB', () => {
+    enable();
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 's-rot', cwd: proj }, proj);
+    const progressPath = pointerOf('s-rot').progressPath;
+    writeFileSync(progressPath, `${'x'.repeat(256 * 1024)}\n`);
+    recordChannelStreamRow('PostToolUse', { session_id: 's-rot', cwd: proj, tool_name: 'Read', tool_input: { file_path: '/a' } }, proj);
+    expect(existsSync(`${progressPath}.1`)).toBe(true);
+    expect(statSync(progressPath).size).toBeLessThan(2048);
+    expect(rowsOf('s-rot').map((row) => row.kind)).toEqual(['tool']);
+  });
+
+  it('refuses a session id that is not a plain identifier', () => {
+    enable();
+    expect(recordChannelStreamRow('UserPromptSubmit', { session_id: '../escape', cwd: proj }, proj)).toBe(false);
+    expect(existsSync(join(globalRoot, 'channel-stream'))).toBe(false);
+  });
+});
+
+describe('channel stream hook entry', () => {
+  const runHook = (payload, extraEnv = {}) => spawnSync(process.execPath, [HOOK], {
+    input: JSON.stringify({ cwd: proj, ...payload }),
+    encoding: 'utf8',
+    env: { ...process.env, ...extraEnv },
+  });
+
+  it('records an interrupt row for the Interrupt event and an error row with the code for StopFailure', () => {
+    enable();
+    const interrupt = runHook({ hook_event_name: 'Interrupt', session_id: 's-hook' }, { OMC_CHANNEL_STREAM: 'progress' });
+    expect(interrupt.status).toBe(0);
+    expect(interrupt.stdout).toBe('');
+    const failure = runHook({ hook_event_name: 'StopFailure', session_id: 's-hook', error: 'rate_limit' }, { OMC_CHANNEL_STREAM: 'progress' });
+    expect(failure.status).toBe(0);
+    expect(rowsOf('s-hook').map((row) => [row.kind, row.error])).toEqual([
+      ['interrupt', undefined],
+      ['error', 'rate_limit'],
+    ]);
+  });
+
+  it('exits 0 with no output and writes nothing when the switch is off or stdin is empty', () => {
+    const off = runHook({ hook_event_name: 'Interrupt', session_id: 's-off-hook' });
+    expect(off.status).toBe(0);
+    expect(off.stdout).toBe('');
+    const empty = spawnSync(process.execPath, [HOOK], { input: '', encoding: 'utf8', env: { ...process.env, OMC_CHANNEL_STREAM: 'progress' } });
+    expect(empty.status).toBe(0);
+    expect(existsSync(join(globalRoot, 'channel-stream'))).toBe(false);
+  });
+
+  it('starts no child through run.cjs while the switch is off, and one when it is on', () => {
+    const timing = join(base, 'jev');
+    const viaRunner = (extraEnv) => spawnSync(process.execPath, [join(ROOT, 'scripts', 'run.cjs'), HOOK], {
+      input: JSON.stringify({ hook_event_name: 'Interrupt', session_id: 's-runner', cwd: proj }),
+      encoding: 'utf8',
+      env: { ...process.env, OMC_HOOK_TIMING: '1', OMC_JEV_LOG_DIR: timing, ...extraEnv },
+    });
+    const timingRows = () => (existsSync(join(timing, 'hook-timing.jsonl'))
+      ? readFileSync(join(timing, 'hook-timing.jsonl'), 'utf8').trimEnd().split('\n')
+      : []);
+
+    expect(viaRunner({}).status).toBe(0);
+    expect(timingRows()).toEqual([]);
+
+    expect(viaRunner({ OMC_CHANNEL_STREAM: 'progress' }).status).toBe(0);
+    expect(timingRows().filter((line) => line.includes('channel-stream-hook.mjs'))).toHaveLength(1);
+  });
+});
+
+describe('channel stream hook registration', () => {
+  const HOOKS_DOC = new URL('../../docs/HOOKS.md', import.meta.url);
+
+  it('registers the channel stream hook under Interrupt and StopFailure', () => {
+    const hooks = JSON.parse(readFileSync(new URL('../../hooks/hooks.json', import.meta.url), 'utf8')).hooks;
+    for (const event of ['Interrupt', 'StopFailure']) {
+      const commands = hooks[event].flatMap((entry) => entry.hooks.map((hook) => hook.args.join(' ')));
+      expect(commands.some((command) => command.endsWith('channel-stream-hook.mjs'))).toBe(true);
+    }
+  });
+
+  it('the hooks reference documents StopFailure in the row of the stop-failure record', () => {
+    const row = readFileSync(HOOKS_DOC, 'utf8').split('\n').find((line) => line.startsWith('| `OMC_JEV_STOP_FAILURE` |'));
+    expect(row).toContain('`StopFailure`');
+  });
+});
+
+describe('channel stream rows from the other hook scripts', () => {
+  const runScript = (script, payload) => spawnSync(process.execPath, [join(ROOT, 'scripts', script)], {
+    input: JSON.stringify({ cwd: proj, ...payload }),
+    encoding: 'utf8',
+    env: { ...process.env, OMC_CHANNEL_STREAM: 'progress' },
+  });
+
+  it('the keyword detector writes a start row on UserPromptSubmit', () => {
+    runScript('keyword-detector.mjs', { hook_event_name: 'UserPromptSubmit', session_id: 's-kw', prompt: 'hello there' });
+    expect(rowsOf('s-kw').some((row) => row.kind === 'start')).toBe(true);
+  });
+
+  it('the post-tool verifier writes a tool row on PostToolUse', () => {
+    runScript('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      session_id: 's-pt',
+      tool_name: 'Bash',
+      tool_input: { command: 'ls -la' },
+      tool_response: { stdout: '' },
+    });
+    expect(rowsOf('s-pt').some((row) => row.kind === 'tool' && row.tool === 'Bash' && row.arg === 'ls -la')).toBe(true);
+  });
+
+  it('persistent mode writes an end row on a plain stop', () => {
+    runScript('persistent-mode.mjs', { hook_event_name: 'Stop', session_id: 's-plain', last_assistant_message: 'done' });
+    expect(rowsOf('s-plain').some((row) => row.kind === 'end')).toBe(true);
+  });
+
+  it('persistent mode writes an end row when an early exit lets an aborted stop through', () => {
+    runScript('persistent-mode.mjs', { hook_event_name: 'Stop', session_id: 's-abort', stop_reason: 'aborted', last_assistant_message: 'stopped' });
+    expect(rowsOf('s-abort').some((row) => row.kind === 'end')).toBe(true);
+  });
+});

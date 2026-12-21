@@ -38,6 +38,7 @@ export const TOOL_CATEGORIES = {
   AGENT: 'agent',
   ACP: 'acp',
   BINARY: 'binary',
+  MEMORY_DIRECTIVES: 'memory-directives',
   ARTIFACT: 'artifact',
   REVIEW: 'review',
   SECRETS: 'secrets',
