@@ -123,6 +123,10 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
             j += 2;
             continue;
           }
+          if (command[j] === '`' || (command[j] === '$' && (command[j + 1] === '(' || command[j + 1] === '{'))) {
+            j = skipSubstitution(j, limit);
+            continue;
+          }
           if (command[j] === '"') {
             j++;
             break;
@@ -357,6 +361,9 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
   } else {
     try {
       const parsed = tokenizeBash(command);
+      if (parsed.errors.some((error) => error.kind === 'ambiguous' && error.what === '<<'
+        && command[skipAssignmentContinuations(error.start + 1)] === '<'
+        && skipAssignmentContinuations(error.start + 1) > error.start + 1)) return command;
       const logicalHeredocEnd = (heredoc, start = heredoc.start) => {
         let pos = start;
         let lineStart = pos;

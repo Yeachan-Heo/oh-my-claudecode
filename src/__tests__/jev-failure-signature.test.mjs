@@ -436,6 +436,9 @@ describe('errorSeriesKey', () => {
     const lookupAnsiContinuationSubscript = "echo banner; declare -A a; echo ${a[$\\\n'can\\'t]'  key]}; false";
     expect(exit(lookupAnsiContinuationSubscript)).not.toBe(exit(lookupAnsiContinuationSubscript.replace('  key]', ' key]')));
     expect(exit(lookupAnsiContinuationSubscript)).toBe(exit(lookupAnsiContinuationSubscript.replace('; false', ';   false')));
+    const directAssignmentNestedQuoteSubscript = "echo banner; declare -A a; a[$(echo \"$(printf '\")]')\")  key]=x; declare -p a; false";
+    expect(exit(directAssignmentNestedQuoteSubscript)).not.toBe(exit(directAssignmentNestedQuoteSubscript.replace('  key]=', ' key]=')));
+    expect(exit(directAssignmentNestedQuoteSubscript)).toBe(exit(directAssignmentNestedQuoteSubscript.replace('; declare -p', ';   declare -p')));
     const singleQuotedBackslashSubscript = "echo banner; declare -A a=(['foo\\'  bar]=x); declare -p a; false";
     expect(exit(singleQuotedBackslashSubscript)).not.toBe(exit(singleQuotedBackslashSubscript.replace("foo\\'  bar", "foo\\' bar")));
     expect(exit(singleQuotedBackslashSubscript)).toBe(exit(singleQuotedBackslashSubscript.replace('; declare -p', ';   declare -p')));
@@ -1325,6 +1328,8 @@ describe('errorSeriesKey', () => {
     expect(exit(multiHeredoc)).not.toBe(exit(multiHeredoc.replace('baz  bar', 'baz bar')));
     const backwardPendingHeredoc = 'echo banner; cat <<A <<B\nx\nA\\\n\nbaz  bar\nB\nfalse';
     expect(exit(backwardPendingHeredoc)).not.toBe(exit(backwardPendingHeredoc.replace('baz  bar', 'baz bar')));
+    const continuationJoinedHeredocOperator = 'echo banner; cat <\\\n<EOF\nfoo  bar\nEOF\nfalse';
+    expect(exit(continuationJoinedHeredocOperator)).not.toBe(exit(continuationJoinedHeredocOperator.replace('foo  bar', 'foo bar')));
     const quotedDelimiter = 'echo banner; cat <<\'E"\'\nbody\nE"\nprintf "%s\\n" "foo  bar"\nfalse';
     expect(exit(quotedDelimiter)).not.toBe(exit(quotedDelimiter.replace('foo  bar', 'foo bar')));
     const emptyQuotedHeredoc = 'echo banner; cat <<\'E"\'\nE"\nprintf \'%s\\n\' "foo  bar"\nfalse';
