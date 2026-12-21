@@ -79,6 +79,8 @@ const sshHostEntrySchema = z.object(
   { invalid_type_error: NOT_OBJECT_REASON },
 );
 
+const sshHostRegistrySchema = z.array(z.unknown());
+
 /** Checks one raw registry entry. A valid entry comes back with only the known fields. */
 export function validateSshHostEntry(value: unknown): SshEntryCheck {
   const parsed = sshHostEntrySchema.safeParse(value);
@@ -151,14 +153,15 @@ export function readSshHostFileEntries(path: string): unknown[] {
     if (code === 'ENOTREG') throw new Error('the file is not a regular file');
     throw error;
   }
-  let parsed: unknown;
+  let decoded: unknown;
   try {
-    parsed = JSON.parse(text);
+    decoded = JSON.parse(text);
   } catch {
     throw new Error('the file is not valid JSON');
   }
-  if (!Array.isArray(parsed)) throw new Error('the file must contain a JSON array');
-  return parsed;
+  const parsed = sshHostRegistrySchema.safeParse(decoded);
+  if (!parsed.success) throw new Error('the file must contain a JSON array');
+  return parsed.data;
 }
 
 function addFileHosts(hosts: Map<string, SshHost>, scope: SshHostScope, path: string): void {

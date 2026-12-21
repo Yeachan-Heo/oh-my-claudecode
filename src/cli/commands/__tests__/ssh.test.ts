@@ -158,6 +158,12 @@ describe('omc ssh add, list, remove', () => {
     expect(existsSync(userRegistryPath())).toBe(false);
   });
 
+  it('prints no hosts registered when both registries are empty', async () => {
+    await run(['list']);
+    expect(process.exitCode).toBeUndefined();
+    expect(logs).toEqual(['no hosts registered']);
+  });
+
   it('refuses a name that is already registered in the same scope', async () => {
     await run(['add', 'prod', 'example.com']);
     await run(['add', 'prod', 'other.example.com']);
@@ -327,6 +333,36 @@ describe.skipIf(!posix)('omc ssh add --trust-host', () => {
     expect(errors.join('\n')).toContain('no ed25519, ecdsa or rsa host key');
     expect(confirm).not.toHaveBeenCalled();
     expect(existsSync(userRegistryPath())).toBe(false);
+  });
+
+  it('enrolls an ECDSA-only host key', async () => {
+    installFake('ssh-keyscan', `printf 'example.com ecdsa-sha2-nistp256 AAAAEECDSA\\n'`);
+    await run(['add', 'ecdsa', 'example.com', '--trust-host'], async () => true);
+    expect(process.exitCode).toBeUndefined();
+    expect(readFileSync(join(root, 'keygen-input'), 'utf8')).toContain('ecdsa-sha2-nistp256 AAAAEECDSA');
+    expect(readFileSync(knownHostsPath(), 'utf8')).toBe('example.com ecdsa-sha2-nistp256 AAAAEECDSA\n');
+    expect(readRegistry(userRegistryPath())).toEqual([{ name: 'ecdsa', host: 'example.com' }]);
+  });
+
+  it('enrolls an RSA-only host key', async () => {
+    installFake('ssh-keyscan', `printf 'example.com ssh-rsa AAAARSAONLY\\n'`);
+    await run(['add', 'rsa', 'example.com', '--trust-host'], async () => true);
+    expect(process.exitCode).toBeUndefined();
+    expect(readFileSync(join(root, 'keygen-input'), 'utf8')).toContain('ssh-rsa AAAARSAONLY');
+    expect(readFileSync(knownHostsPath(), 'utf8')).toBe('example.com ssh-rsa AAAARSAONLY\n');
+    expect(readRegistry(userRegistryPath())).toEqual([{ name: 'rsa', host: 'example.com' }]);
+  });
+
+  it('prefers ECDSA over RSA when both keys are offered', async () => {
+    installFake(
+      'ssh-keyscan',
+      `printf 'example.com ssh-rsa AAAARSA\\nexample.com ecdsa-sha2-nistp384 AAAAEECDSA\\n'`,
+    );
+    await run(['add', 'ecdsa-pref', 'example.com', '--trust-host'], async () => true);
+    expect(process.exitCode).toBeUndefined();
+    expect(readFileSync(join(root, 'keygen-input'), 'utf8')).toContain('ecdsa-sha2-nistp384 AAAAEECDSA');
+    expect(readFileSync(knownHostsPath(), 'utf8')).toBe('example.com ecdsa-sha2-nistp384 AAAAEECDSA\n');
+    expect(readRegistry(userRegistryPath())).toEqual([{ name: 'ecdsa-pref', host: 'example.com' }]);
   });
 
   it('adds a project host with --trust-host and --scope project', async () => {
