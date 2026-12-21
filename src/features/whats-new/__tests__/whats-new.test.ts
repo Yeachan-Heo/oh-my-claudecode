@@ -551,6 +551,20 @@ describe('whats-new consent', () => {
       });
       const answered = run({});
       expect(additionalContextOf(answered.stdout)).not.toContain('wait for a decision');
+      mkdirSync(config, { recursive: true });
+      writeFileSync(
+        join(config, '.omc-config.json'),
+        JSON.stringify({
+          notificationProfiles: {
+            work: {
+              enabled: true,
+              events: { 'session-end': { telegram: { enabled: true, botToken: '123:abc', chatId: '42' } } },
+            },
+          },
+        }),
+      );
+      const profiled = run({ OMC_NOTIFY_PROFILE: 'work' });
+      expect(additionalContextOf(profiled.stdout)).toContain('1 new switch waits for a decision');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -577,7 +591,7 @@ describe('whats-new consent', () => {
         [
           '--input-type=module',
           '-e',
-          `import { whatsNewNotice } from ${JSON.stringify(moduleUrl)}; if ((await whatsNewNotice()) !== '') process.exit(3);`,
+          `import { whatsNewNotice } from ${JSON.stringify(moduleUrl)}; if ((await whatsNewNotice()) !== '') process.exit(3); process.env.OMC_WHATS_NEW_NOTICE = '1'; const notice = await whatsNewNotice(); if (notice !== '1 new switch waits for a decision: /oh-my-claudecode:whats-new') process.exit(4);` ,
         ],
         { cwd: root, env, encoding: 'utf8', timeout: 30_000 },
       );
@@ -588,21 +602,16 @@ describe('whats-new consent', () => {
     }
   });
 
-  it('importing the notifications module reads no ledger while the notice is off', async () => {
-    const actual = await vi.importActual<typeof import('../ledger.js')>('../ledger.js');
-    const readLedgerSpy = vi.fn(actual.readLedger);
+  it('notifications notice reads the ledger only when the switch is on', async () => {
+    mkdirSync(dirname(ledgerPath()), { recursive: true });
+    writeFileSync(ledgerPath(), '{not json');
     vi.resetModules();
-    vi.doMock('../ledger.js', () => ({ ...actual, readLedger: readLedgerSpy }));
     try {
       const { whatsNewNotice: barrelNotice } = await import('../../../notifications/index.js');
-      expect(readLedgerSpy).not.toHaveBeenCalled();
-
-      // Positive control: the same spy sees the read once the switch is on, so the zero count above is not a broken mock.
+      await expect(barrelNotice()).resolves.toBe('');
       process.env.OMC_WHATS_NEW_NOTICE = '1';
-      await barrelNotice();
-      expect(readLedgerSpy).toHaveBeenCalledTimes(1);
+      await expect(barrelNotice()).rejects.toThrow();
     } finally {
-      vi.doUnmock('../ledger.js');
       vi.resetModules();
     }
   });

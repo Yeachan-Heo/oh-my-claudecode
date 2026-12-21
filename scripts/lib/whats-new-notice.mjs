@@ -42,13 +42,23 @@ function envTelegramToken(env) {
   return token && chatId ? token : undefined;
 }
 
-function readNotifications(configDir) {
+function readNotifications(configDir, env) {
   try {
     const path = join(configDir, '.omc-config.json');
     if (!existsSync(path)) return null;
     const raw = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
-    const notifications = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw.notifications : null;
-    return notifications && typeof notifications === 'object' && !Array.isArray(notifications) ? notifications : null;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const effectiveProfile = env.OMC_NOTIFY_PROFILE;
+    if (effectiveProfile && raw.notificationProfiles && typeof raw.notificationProfiles === 'object') {
+      const profile = raw.notificationProfiles[effectiveProfile];
+      if (profile !== undefined) {
+        if (!profile || typeof profile !== 'object' || Array.isArray(profile) || typeof profile.enabled !== 'boolean') return null;
+        return profile;
+      }
+    }
+    const notifications = raw.notifications;
+    if (!notifications || typeof notifications !== 'object' || Array.isArray(notifications)) return null;
+    return typeof notifications.enabled === 'boolean' ? notifications : null;
   } catch {
     return null;
   }
@@ -56,7 +66,7 @@ function readNotifications(configDir) {
 
 /** Mirror getReplyListenerPlatformConfig: effective top-level or first enabled event-level telegram credentials. */
 function telegramRequirementMet(configDir, env) {
-  const notifications = readNotifications(configDir);
+  const notifications = readNotifications(configDir, env);
   const envToken = envTelegramToken(env);
   if (!notifications) return Boolean(envToken);
   const top = notifications.telegram && typeof notifications.telegram === 'object' ? notifications.telegram : undefined;
