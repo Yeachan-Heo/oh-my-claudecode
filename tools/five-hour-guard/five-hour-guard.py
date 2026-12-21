@@ -1977,10 +1977,13 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     clean = cd_text_words(command)   # the words and operators that stand in the text before the first character that CD_TEXT does not match: a cd whose operand is among them is read as it stands
     found = []
     assigned = {n: [own_value(n, x) for x in v] for n, v in (values or {}).items()}   # the NAME=value words of the whole command (and of the command it is quoted in)
+    exported_vars = set(assigned)   # the names that a child process receives in its environment (the settings, the command it is quoted in, export and declare -x, and a prefix assignment before a child shell; a plain assignment or declare does not export)
+    unexported_declared = set()   # the names that a declaration builtin has set without -x (a value a child shell does not get)
     if depth == 0 and os.environ.get('BASH_ENV'):   # BASH_ENV inherited through the process environment is a startup candidate of every child Bash too
         inherited_bash_env = own_value('BASH_ENV', os.environ['BASH_ENV'])
         if inherited_bash_env not in assigned.setdefault('BASH_ENV', []):
             assigned['BASH_ENV'].append(inherited_bash_env)
+        exported_vars.add('BASH_ENV')
     given_path = [os.path.expanduser(os.path.expandvars(d)) for v in assigned.get('PATH', []) for variant in parameter_variants(v, assigned) for d in path_entries(variant)]   # the PATH that settings.json gives the hook processes: the guard does not have it, the shell of the hook looks a bare word up there
     if any(mode in v for v in assigned.get('BASHOPTS', []) for mode in GLOB_MODES):   # the `env` of settings.json (and a BASHOPTS= word) gives the shell an option that changes what a pattern matches, whatever the text of the command says
         raise ScanIncomplete('BASHOPTS gives a shell option that changes what a glob pattern matches, which the scan does not model')
@@ -2177,10 +2180,15 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             at_command_start = True
             prefix_mode = None
     settled_at = []   # for each simple command, for each word and once more after the last: the names that have a value for the whole command at that place, in the order of the words (the settings, an assignment that stands alone or after export, declare, typeset, readonly or local, and ${NAME:=word} count from the word after theirs on, but only in a simple command that stands first or after `;` or a new line, that no pipe or `&` follows and that no `then`, `else`, `elif`, `do` or `case` has come before in the command, `unset NAME` takes the name away from the next command on): `"$A"; A=/x` runs the A of the session, `A=/x; "$A"` does not, and neither does `false && A=/x; "$A"` or `if false; then A=/x; fi; "$A"`. The operators around the simple command and those five words are read, no other word of control flow and no reachability: from the first of them on nothing settles a name (the branch or the body may not run, and the command does not tell where it ends), so an assignment after the `fi` or `done` that closes it counts as not made too
+    unexported_at = []   # the names declared without export at each simple command
     branch = False   # set at the first `then`, `else`, `elif`, `do` or `case` that starts a simple command, and for the rest of the command: it does not tell where the branch ends
     groups = []   # for each `{` group that is not closed yet: the names that have a value before it (a group that a pipe or `&` follows runs in a subshell, so what it sets is gone after it)
     group_conditional = []   # whether each open `{` group is conditional: it stands after a pipe, `&&` or `||`, in a branch, or inside another conditional group, so no command inside it may settle a name
     subshell_groups = []
+    subshell_exports = []
+    subshell_unexported = []
+    group_exports = []
+    group_unexported = []
     readonly_names = set()
     settle_bash = bash and depth > 0   # the top-level hook command runs through POSIX sh: Bash-only builtins do not settle there until a child explicitly runs Bash
     startup_effects = settle_bash and (startup_unmodeled or any(assigned.get('BASH_ENV', [])))
@@ -2192,6 +2200,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     for k, words in enumerate(simple):
         if (heredoc_at is not None and starts[k] + len(words) > heredoc_at) or alias_seen:   # a here-document or an alias definition or what follows either: no command of it settles a name
             settled_at.append([frozenset(settled) for _ in range(len(words) + 1)])
+            unexported_at.append(set(unexported_declared))
             continue
         run = command_word(words, functions)
         effective_run = effective_builtin_index(words, functions, settle_bash)
@@ -2212,6 +2221,49 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         first = next((w for w in words if not is_operator(w)), None)
         is_coproc = compound_prefix_has_coproc(words)
         own = join in ('', ';') and following not in ('|', '|&', '&') and not branch and not (group_conditional and group_conditional[-1]) and not (compound_scopes and compound_scopes[-1][1]) and not is_coproc and k not in group_redirection_simple and not in_function and not unmodeled_effects
+        if own and effective_run is not None and not display_only:
+            try:
+                declaration_names = program_names(words[effective_run], assigned)
+            except ScanIncomplete:
+                declaration_names = [words[effective_run]]
+            is_export = names_one_of(declaration_names, {'export'})
+            is_declare = names_one_of(declaration_names, {'declare', 'typeset'})
+            if is_export or is_declare:
+                pos = effective_run + 1
+                flag_words = []
+                while pos < len(words):
+                    word = words[pos]
+                    if is_operator(word):
+                        break
+                    if word in ('--', '-'):
+                        pos += 1
+                        break
+                    if word.startswith('-') or word.startswith('+'):
+                        flag_words.append(word)
+                        pos += 1
+                        continue
+                    break
+                add_export = remove_export = False
+                if is_export and not any(w.startswith('-') and 'f' in w[1:] for w in flag_words):
+                    remove_export = any(w.startswith('-') and 'n' in w[1:] for w in flag_words)
+                    add_export = not remove_export
+                if is_declare and not any(w.startswith('-') and 'f' in w[1:] for w in flag_words):
+                    add_export = add_export or any(w.startswith('-') and 'x' in w[1:] for w in flag_words)
+                    remove_export = remove_export or any(w.startswith('+') and 'x' in w[1:] for w in flag_words)
+                if add_export or remove_export:
+                    redirected_export = redirect_words(words)
+                    for pos in range(pos, len(words)):
+                        word = words[pos]
+                        if pos in redirected_export or is_operator(word):
+                            continue
+                        name = word.partition('=')[0]
+                        if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
+                            if remove_export:
+                                exported_vars.discard(name)
+                                unexported_declared.add(name)
+                            if add_export:
+                                exported_vars.add(name)
+                                unexported_declared.discard(name)
         row = []
         at_command_start = True
         prefix_mode = None
@@ -2221,19 +2273,29 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 for kind in events:
                     if kind == 'open':
                         subshell_groups.append(set(settled))
+                        subshell_exports.append(set(exported_vars))
+                        subshell_unexported.append(set(unexported_declared))
                     elif subshell_groups:
                         settled = subshell_groups.pop()
+                        exported_vars = subshell_exports.pop()
+                        unexported_declared = subshell_unexported.pop()
             if not is_operator(word):
                 quoted = isinstance(word, QuotedWord)
                 if not quoted and word == '{' and at_command_start:
                     groups.append(set(settled))
+                    group_exports.append(set(exported_vars))
+                    group_unexported.append(set(unexported_declared))
                     group_conditional.append((not own) or is_coproc or bool((group_conditional and group_conditional[-1]) or (compound_scopes and compound_scopes[-1][1])))
                     prefix_mode = None
                 elif not quoted and word == '}' and at_command_start and groups:
                     before = groups.pop()
+                    exports_before = group_exports.pop()
+                    unexported_before = group_unexported.pop()
                     group_conditional.pop()
                     if following in ('|', '|&', '&'):   # the group ran in a subshell: the commands after it see the names they saw before it
                         settled = before
+                        exported_vars = exports_before
+                        unexported_declared = unexported_before
                     at_command_start = False
                     prefix_mode = None
                 elif quoted:
@@ -2241,16 +2303,18 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     prefix_mode = None
                 elif at_command_start:
                     if word in ('fi', 'done', 'esac') and compound_scopes and compound_scopes[-1][0] == word:
-                        _, _, before = compound_scopes.pop()
+                        _, _, before, exports_before, unexported_before = compound_scopes.pop()
                         if following in ('|', '|&', '&'):   # the compound command ran in a subshell: the commands after it see the names they saw before it
                             settled = before
+                            exported_vars = exports_before
+                            unexported_declared = unexported_before
                         at_command_start = False
                         prefix_mode = None
                     else:
                         closer = {'if': 'fi', 'while': 'done', 'until': 'done', 'for': 'done', 'select': 'done', 'case': 'esac'}.get(word)
                         if closer is not None:
                             scope_conditional = True if word == 'case' else ((not own) or bool((group_conditional and group_conditional[-1]) or (compound_scopes and compound_scopes[-1][1])))
-                            compound_scopes.append((closer, scope_conditional, set(settled)))
+                            compound_scopes.append((closer, scope_conditional, set(settled), set(exported_vars), set(unexported_declared)))
                         if word in SHELL_KEYWORDS:
                             pass
                         elif word in ('time', 'coproc'):
@@ -2269,6 +2333,11 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             if own and equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) and name not in prefix_names and (run is None or declaration_operand) and (not isinstance(word, QuotedWord) or declaration_operand):
                 if name not in readonly_names and not (name == 'PATH' and 'PATH' not in settled and any((m.group(1) or m.group(2) or m.group(5)) == 'PATH' for m in PARAMETER.finditer(_value))):   # a $PATH in the value is the PATH that the session has before this assignment: where no PATH is given before it, no PATH is known after it
                     settled.add(name)
+                    if declaration_operand:
+                        if name not in exported_vars:
+                            unexported_declared.add(name)
+                    else:
+                        unexported_declared.discard(name)
             if own and not display_only:
                 settled.update(m.group(2) for m in PARAMETER.finditer(word) if m.group(3) in (':=', '=') and m.group(2) not in readonly_names)
         if effective_run is not None:
@@ -2301,12 +2370,70 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                         break
                 if unresolved_unset:
                     settled.clear()   # an operand name that cannot be resolved may unset any settled variable
+                    exported_vars.clear()
+                    unexported_declared.clear()
                 else:
                     settled.difference_update(operand_names)
+                    exported_vars.difference_update(operand_names)
+                    unexported_declared.difference_update(operand_names)
+            if names_one_of(unset_names, {'wait'}):
+                redirected_wait = redirect_words(words)
+                wait_p = False
+                wait_words = []
+                pos = effective_run + 1
+                while pos < len(words):
+                    word = words[pos]
+                    if pos in redirected_wait or is_operator(word):
+                        pos += 1
+                        continue
+                    if word in ('--', '-'):
+                        pos += 1
+                        break
+                    if word.startswith('-'):
+                        at = word.find('p', 1)
+                        if at >= 0:   # `wait -p VAR` unsets VAR before it assigns a job status to it: no value is known after
+                            wait_p = True
+                            tail = word[at + 1:]
+                            if tail:
+                                wait_words.append(tail)
+                            elif pos + 1 < len(words) and pos + 1 not in redirected_wait and not is_operator(words[pos + 1]):
+                                wait_words.append(words[pos + 1])
+                                pos += 1
+                        pos += 1
+                        continue
+                    pos += 1   # job operands
+                if wait_p:
+                    wait_names = []
+                    unresolved_wait = False
+                    for word in wait_words:
+                        if not isinstance(word, QuotedWord) and 'IFS' in assigned and '$' in word:
+                            unresolved_wait = True
+                            break
+                        try:
+                            for variant in parameter_variants(word, assigned):
+                                pieces = [variant] if isinstance(word, QuotedWord) else variant.split()
+                                for piece in pieces:
+                                    for expanded in brace_variants(piece):
+                                        if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', expanded):
+                                            wait_names.append(expanded)
+                                        elif '$' in expanded or '`' in expanded or any(c in expanded for c in '*?['):
+                                            unresolved_wait = True
+                        except ScanIncomplete:
+                            unresolved_wait = True
+                            break
+                    if unresolved_wait:
+                        settled.clear()
+                        exported_vars.clear()
+                        unexported_declared.clear()
+                    else:
+                        settled.difference_update(wait_names)
+                        exported_vars.difference_update(wait_names)
+                        unexported_declared.difference_update(wait_names)
         if (run is not None and words[run] in PATH_SETTERS) or unknown_run(words) or 'PATH' in words or any('=' in w and '$' in w.partition('=')[0] for w in words):   # (a name that a parameter gives, `declare "$R=bin"`, is set too)
             settled.discard('PATH')   # what they run may give PATH a value that no word here shows, and a bare PATH word is a name that a loop or a builtin may set: after them no PATH is known
         row.append(frozenset(settled))
         settled_at.append(row)
+        unexported_at.append(set(unexported_declared))
         readonly_declared = readonly_declared_names(words, assigned, functions, bash)
         if readonly_declared is None:
             unmodeled_effects = True
@@ -2328,8 +2455,8 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 for scope_index in range(len(compound_scopes) - 1, -1, -1):
                     if compound_scopes[scope_index][0] == 'done':
                         for nested_index in range(scope_index, len(compound_scopes)):
-                            closer, _, before = compound_scopes[nested_index]
-                            compound_scopes[nested_index] = (closer, True, before)
+                            closer, _, before, exports_before, unexported_before = compound_scopes[nested_index]
+                            compound_scopes[nested_index] = (closer, True, before, exports_before, unexported_before)
                         break
         if run is not None and not command_bypasses_functions(words, run):
             try:
@@ -2526,7 +2653,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             if w in CHDIR_WORDS:
                 if front and j + 1 < len(words):
                     rec_target = words[j + 1]
-                ok = front and j + 1 < len(words) and not has_unsettled(words[j + 1], settled_at[k][j + 1]) and is_directory(words[j + 1], assigned)
+                ok = front and not startup_effects and j + 1 < len(words) and not has_unsettled(words[j + 1], settled_at[k][j + 1]) and is_directory(words[j + 1], assigned)
             elif w.startswith(('--directory=', '--chdir=')):
                 if front:
                     rec_target = w.partition('=')[2]
@@ -2634,7 +2761,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                             if any('$' in flag_name or '`' in flag_name or flag_name.split('=', 1)[0] in ('--login', '--interactive', '--rcfile', '--init-file') or re.fullmatch(r'-[A-Za-z]*[il][A-Za-z]*', flag_name) for flag_name in flag_names):
                                 bash_startup = True
                                 break
-                    found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and not (n == 'PATH' and clear_at >= 0)}, here, defines, locale_raises, child_bash, exported_here if child_bash else (), (startup_unmodeled or bash_startup) if child_bash else False) if t not in found]
+                    found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and (n not in unexported_at[k] or n in here_names) and not (n == 'PATH' and clear_at >= 0)}, here, defines, locale_raises, child_bash, exported_here if child_bash else (), (startup_unmodeled or bash_startup) if child_bash else False) if t not in found]
                 except ScanIncomplete as e:
                     if type(e) in (ScanIncomplete, UnknownProgram):
                         e.cwd = list(dict.fromkeys([*e.cwd, *named]))

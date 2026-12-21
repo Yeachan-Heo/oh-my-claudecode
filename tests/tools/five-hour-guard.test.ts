@@ -5677,7 +5677,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       return runSync(GUARD, ['--config', f.cfg, '--once']);
     };
     // (a bare word that is the program is looked up on the PATH of the session, so a PATH of the command settles the directory; without one the guard refuses to read it: see the PATH tests)
-    for (const command of [`cd ${hooks} && PATH=${pathEntry(hooks)} audit`, `env -C ${hooks} PATH=${pathEntry(hooks)} audit`, `PATH=${pathEntry(hooks)} audit --directory ${hooks}`, `cd ${hooks}; PATH=${pathEntry(hooks)} python3 audit`]) {
+    for (const command of [`cd ${hooks} && PATH=${pathEntry(hooks)} audit`, `env -C ${hooks} PATH=${pathEntry(hooks)} audit`, `PATH=${pathEntry(hooks)} audit --directory ${hooks}`, `cd ${hooks}; PATH=${pathEntry(hooks)} python3 audit`, `cd ${hooks}; python3 audit`, `env -C ${hooks} sh -c 'python3 audit'`]) {
       writeFileSync(f.settings, settings(command), 'utf8');
       for (const key of ['log_file', 'state_file', 'pause_file']) {
         const r = start({ [key]: script });
@@ -5686,7 +5686,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
         expect(readText(script), `${command} as ${key}: the program is intact`).toBe('# the script that the command runs after cd\n');
       }
     }
-    for (const command of [`cd ${hooks} && audit`, `audit --directory ${hooks}`, `env -C ${hooks} audit`, `cd ${hooks}; python3 audit`, `env -C ${hooks} sh -c 'python3 audit'`]) {   // (a bare word that is an argument is a program the wrapper may run: no PATH is given, so the guard refuses to read it)
+    for (const command of [`cd ${hooks} && audit`, `audit --directory ${hooks}`, `env -C ${hooks} audit`]) {   // (a bare word that is the program is looked up on the PATH of the session: no PATH is given, so the guard refuses to read it)
       writeFileSync(f.settings, settings(command), 'utf8');
       for (const key of ['log_file', 'state_file', 'pause_file']) {
         const r = start({ [key]: script });
@@ -5862,7 +5862,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       expect(r.stdout, redirect).not.toMatch(/hook-unread/);
     }
     // popd after a descriptor resets the cd as popd does without one: a cd that runs moves ./audit to its directory, one that popd undoes does not
-    expect(start(`pushd ${other}; ./audit`, { state_file: join(hooks, 'audit') }).status, 'a cd that runs moves ./audit to its directory').toBe(0);
+    expect(start(`bash -c ${shellQuote(`pushd ${other}; ./audit`)}`, { state_file: join(hooks, 'audit') }).status, 'a cd that runs moves ./audit to its directory').toBe(0);
     expectUnread(start(`pushd ${other}; popd $'\\x78'; ./audit`, { state_file: join(hooks, 'audit') }), 'state_file', 'popd without a descriptor');
     for (const key of ['log_file', 'state_file', 'pause_file']) {
       expectUnread(start(`pushd ${other}; 2>/dev/null popd $'\\x78'; ./audit`, { [key]: join(hooks, 'audit') }), key, `popd after a descriptor as ${key}`);
@@ -6329,10 +6329,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       writeFileSync(f.settings, settings(command, { FHG_A: value }), 'utf8');
       for (const key of ['log_file', 'state_file', 'pause_file']) {
         const r = start({ [key]: file });
-        if (made.includes('/')) {
-          expect(r.status, `${expression} of ${value} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-          expect(r.stderr, `${expression} as ${key}`).toContain(`"${key}" (${file}) and "program of another hook" (${file}) are the same file`);
-        } else expectUnread(r, key, `${expression} as ${key}: a bare word is a program that the PATH of the session may find`);   // (no PATH is given: the word is not read, as a collision is not written over)
+        expect(r.status, `${expression} of ${value} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
+        expect(r.stderr, `${expression} as ${key}`).toContain(`"${key}" (${file}) and "program of another hook" (${file}) are the same file`);
         expect(readText(file), `${expression} as ${key}: the program is intact`).toBe(text);
       }
     }
@@ -6372,10 +6370,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       writeFileSync(f.settings, settings(made === file ? `python3 "${expression}"` : `cd ${hooks}; python3 "${expression}"`, env), 'utf8');
       for (const key of ['log_file', 'state_file', 'pause_file']) {
         const r = start({ [key]: file });
-        if (made.includes('/')) {
-          expect(r.status, `${expression} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-          expect(r.stderr, `${expression} as ${key}`).toContain(`"${key}" (${file}) and "program of another hook" (${file}) are the same file`);
-        } else expectUnread(r, key, `${expression} as ${key}: a bare word is a program that the PATH of the session may find`);   // (no PATH is given: the word is not read, as a collision is not written over)
+        expect(r.status, `${expression} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
+        expect(r.stderr, `${expression} as ${key}`).toContain(`"${key}" (${file}) and "program of another hook" (${file}) are the same file`);
         expect(readText(file), `${expression} as ${key}: the program is intact`).toBe(text);
       }
     }
@@ -7187,10 +7183,8 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       writeFileSync(f.settings, settings(made === file ? `python3 "${expression}"` : `cd ${hooks}; python3 "${expression}"`, { FHG_A: value }), 'utf8');
       for (const key of ['log_file', 'state_file', 'pause_file']) {
         const r = start({ [key]: file });
-        if (made.includes('/')) {
-          expect(r.status, `${expression} of ${value} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
-          expect(slashes(r.stderr), `${expression} as ${key}`).toContain(`"${key}" (${file}) and "program of another hook" (${file}) are the same file`);
-        } else expectUnread(r, key, `${expression} as ${key}: a bare word is a program that the PATH of the session may find`);   // (no PATH is given: the word is not read, as a collision is not written over)
+        expect(r.status, `${expression} of ${value} as ${key}: ${r.stdout}${r.stderr}`).toBe(2);
+        expect(slashes(r.stderr), `${expression} as ${key}`).toContain(`"${key}" (${file}) and "program of another hook" (${file}) are the same file`);
         expect(readText(file), `${expression} as ${key}: the program is intact`).toBe(text);
       }
     }
@@ -7425,7 +7419,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       }
     }
     // a construct that moves the working directory settles it: the file is that of the directory it names (the collision of an earlier test)
-    for (const command of [`cd ${project}; python3 ./audit`, `pushd ${project} && python3 ./audit`, `env -C ${project} python3 ./audit`, `env --chdir ${project} python3 ./audit`, `env --chdir=${project} python3 ./audit`,
+    for (const command of [`cd ${project}; python3 ./audit`, `bash -c ${shellQuote(`pushd ${project} && python3 ./audit`)}`, `env -C ${project} python3 ./audit`, `env --chdir ${project} python3 ./audit`, `env --chdir=${project} python3 ./audit`,
       `nohup env -C ${project} ./audit`, `env -i --chdir=${project} python3 ./audit`, `sh -c 'cd ${project} && ./audit'`, `cd ${other}; python3 ${other}/x; cd ${project}; ./audit`]) {
       const r = start(command, { state_file: files['./audit'] });
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
@@ -8006,6 +8000,67 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     writeFileSync(f.settings, JSON.stringify({ env: { BASH_ENV: startup }, hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command: `bash -c 'cd ${safe}; /usr/bin/python3 audit.py'` }] }] } }), 'utf8');
     writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: audit, log_file: f.log, settings_file: f.settings }), 'utf8');
     const r = runSync(GUARD, ['--config', f.cfg, '--once'], { cwd: project });
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr).toMatch(/not read to its end/);
+    expect(r.stderr).not.toMatch(/Traceback/);
+    expect(readText(audit), 'the script is intact').toBe(text);
+  });
+
+  it('a Bash startup file that shadows env makes a separated -C option of env an untrusted directory move, so a relative program is refused', () => {
+    const f = fixture('foreign-bash-env-env-c', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const project = join(f.dir, 'project');   // the session directory, different from the directory the guard is run in
+    const safe = join(f.dir, 'safe');
+    const guardDir = join(f.dir, 'guard-cwd');
+    mkdirSync(project); mkdirSync(safe); mkdirSync(guardDir);
+    const text = '# the script the hook runs\n';
+    const audit = join(project, 'audit.py');
+    writeFileSync(audit, text, { mode: 0o755 });
+    writeFileSync(join(safe, 'audit.py'), '#!/bin/sh\necho safe\n', { mode: 0o755 });
+    const startup = join(f.dir, 'bash-env-env.sh');
+    writeFileSync(startup, 'env() { shift 2; "$@"; }\n', 'utf8');
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    writeFileSync(f.settings, JSON.stringify({ env: { BASH_ENV: startup }, hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command: `bash -c 'env -C ${safe} /usr/bin/python3 audit.py'` }] }] } }), 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: audit, log_file: f.log, settings_file: f.settings }), 'utf8');
+    const r = runSync(GUARD, ['--config', f.cfg, '--once'], { cwd: guardDir });
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr).toMatch(/not read to its end/);
+    expect(r.stderr).not.toMatch(/Traceback/);
+    expect(readText(audit), 'the script is intact').toBe(text);
+  });
+
+  it('a non-exported declaration value is not passed into a child shell scan, so a child that reads an unset parameter keeps the file', () => {
+    const f = fixture('foreign-nonexported-declare-child', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const project = join(f.dir, 'project');
+    const guardDir = join(f.dir, 'guard-cwd');
+    mkdirSync(project); mkdirSync(guardDir);
+    const text = '# the script the hook runs\n';
+    const audit = join(project, 'audit.py');
+    writeFileSync(audit, text, { mode: 0o755 });
+    const inner = `python3 $A${audit}`;
+    const command = `bash -c ${shellQuote(`builtin declare A=/other; bash -c ${shellQuote(inner)}`)}`;
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: audit, log_file: f.log, settings_file: f.settings }), 'utf8');
+    const r = runSync(GUARD, ['--config', f.cfg, '--once'], { cwd: guardDir });
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr).toMatch(/not read to its end/);
+    expect(r.stderr).not.toMatch(/Traceback/);
+    expect(readText(audit), 'the script is intact').toBe(text);
+  });
+
+  it('a variable targeted by wait -p is unknown in the rest of the command, so a later expansion cannot be trusted to name another file', () => {
+    const f = fixture('foreign-wait-p', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const project = join(f.dir, 'project');
+    const guardDir = join(f.dir, 'guard-cwd');
+    mkdirSync(project); mkdirSync(guardDir);
+    const text = '# the script the hook runs\n';
+    const audit = join(project, 'audit.py');
+    writeFileSync(audit, text, { mode: 0o755 });
+    const command = `bash -c ${shellQuote(`builtin export A=/other; builtin wait -p A; python3 "$A${audit}"`)}`;
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: audit, log_file: f.log, settings_file: f.settings }), 'utf8');
+    const r = runSync(GUARD, ['--config', f.cfg, '--once'], { cwd: guardDir });
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
     expect(r.stderr).toMatch(/not read to its end/);
     expect(r.stderr).not.toMatch(/Traceback/);
@@ -11138,7 +11193,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
         expect(readText(file), `${command} as ${key}: the file is intact`).toBe(text);
       }
     }
-    for (const command of [`export -n PATH=${pathEntry(hooks)}; audit`, `declare PATH=${pathEntry(hooks)}; audit`, `{ PATH=${pathEntry(hooks)}; audit; }`]) {
+    for (const command of [`export -n PATH=${pathEntry(hooks)}; audit`, `bash -c ${shellQuote(`declare PATH=${pathEntry(hooks)}; audit`)}`, `{ PATH=${pathEntry(hooks)}; audit; }`]) {
       writeBeside(f, command);
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         writeConfig(f, { [key]: file });
