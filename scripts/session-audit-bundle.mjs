@@ -200,10 +200,21 @@ function auditPathRefusal(raw, base, { allowPlans = false, excludeDirs = [], anc
   return null;
 }
 
+// The same component and key-name checks on a canonical path, including ancestors outside the audited repository: a Read
+// of $HOME/.claude/settings.json must not export its contents through the trace either.
+function auditAncestorRefusal(path) {
+  const folded = String(path).split(/[\\/]+/).filter(Boolean).map((part) => part.toLowerCase().replace(/[. ]+$/, ''));
+  if (folded.includes('.git') || folded.includes('.claude') || folded.includes('.omc')) {
+    return 'component .git, .claude or .omc (shared repository state and session configuration)';
+  }
+  return AUDIT_KEY_NAME_PATTERN.test(folded[folded.length - 1] ?? '') ? 'key file (.env*, *.pem, id_rsa*)' : null;
+}
+
 function isCredentialAuditPath(raw, cwd, options = {}) {
   const refusal = auditPathRefusal(raw, cwd, options);
   if (!refusal) return false;
   if (/credential pattern|key file|component \.git/.test(refusal)) return true;
+  if (auditAncestorRefusal(canonicalPathOf(isAbsolute(raw) ? raw : resolve(cwd, raw))) || auditAncestorRefusal(raw)) return true;
   const name = basename(raw).toLowerCase().replace(/[. ]+$/, '');
   if (AUDIT_KEY_NAME_PATTERN.test(name)) return true;
   return credentialPatternMatch(raw);

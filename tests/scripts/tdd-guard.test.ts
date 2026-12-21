@@ -4,7 +4,7 @@
  * `node scripts/run.cjs scripts/<hook>` with the payload on stdin, in a sandbox HOME and a project directory `ws`.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -163,6 +163,32 @@ const TEST_FORMS = [
 ];
 
 describe('TDD guard, order mode (OMC_TDD_GUARD=always) through the production hook entries', () => {
+  it('classifies writes against the project root when the payload cwd is a subdirectory', () => {
+    execFileSync('git', ['init', '-q'], { cwd: ws });
+    mkdirSync(join(ws, 'pkg'), { recursive: true });
+    const sub = join(ws, 'pkg');
+    const siblingSource = runHook('pre-tool-enforcer.mjs', {
+      cwd: sub,
+      tool_name: 'Edit',
+      tool_input: { file_path: join(ws, 'src', 'a.ts'), old_string: 'a', new_string: 'b' },
+    }, TDD_ALWAYS);
+    expect(siblingSource.denied, 'a sibling source edit is guarded from a subdirectory cwd too').toBe(true);
+    const post = runHook('post-tool-verifier.mjs', {
+      cwd: sub,
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Edit',
+      tool_input: { file_path: join(ws, 'src', 'a.test.ts'), old_string: 'a', new_string: 'b' },
+      tool_response: { success: true },
+    }, TDD_ALWAYS);
+    expect(post.detail, `the PostToolUse hook ends: ${post.detail}`).toBe('');
+    const afterTest = runHook('pre-tool-enforcer.mjs', {
+      cwd: sub,
+      tool_name: 'Edit',
+      tool_input: { file_path: join(ws, 'src', 'a.ts'), old_string: 'a', new_string: 'b' },
+    }, TDD_ALWAYS);
+    expect(afterTest.denied, 'the sibling test edit is recorded and lets the source edit through').toBe(false);
+  });
+
   it('refuses an Edit of a source file before any test edit', () => {
     const run = PRE_EDIT('src/a.ts');
     expect(run.denied, `permissionDecision is deny; ${run.detail}`).toBe(true);
@@ -598,6 +624,21 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     READ_FILE('/tmp/bg-go-tags.output', 'ok  \texample.com/root\t0.002s\n', STRICT);
     expect(preEditSource().denied, 'the tagged package is still pending').toBe(false);
     READ_FILE('/tmp/bg-go-tags.output', 'ok  \texample.com/root\t0.002s\nok  \texample.com/tagged\t0.002s\n', STRICT);
+    expect(preEditSource().denied, 'both package summaries record green').toBe(true);
+  });
+
+  it('counts Go packages guarded by the toolchain release tag', () => {
+    editTest();
+    FAIL_BASH('go test ./...', STRICT);
+    expect(preEditSource().denied, 'the earlier red allows the source edit').toBe(false);
+    writeFileSync(join(ws, 'go.mod'), 'module example.com/root\n\ngo 1.18\n');
+    writeFileSync(join(ws, 'main.go'), 'package main\n');
+    mkdirSync(join(ws, 'versioned'), { recursive: true });
+    writeFileSync(join(ws, 'versioned', 'child.go'), '//go:build go1.18\n\npackage versioned\n');
+    START_BACKGROUND_BASH('go test ./...', 'bg-go-toolchain', STRICT);
+    READ_FILE('/tmp/bg-go-toolchain.output', 'ok  \texample.com/root\t0.002s\n', STRICT);
+    expect(preEditSource().denied, 'the release-tagged package is still pending').toBe(false);
+    READ_FILE('/tmp/bg-go-toolchain.output', 'ok  \texample.com/root\t0.002s\nok  \texample.com/versioned\t0.002s\n', STRICT);
     expect(preEditSource().denied, 'both package summaries record green').toBe(true);
   });
 

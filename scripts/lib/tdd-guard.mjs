@@ -11,6 +11,7 @@
 // State: one file per session, tdd-guard.json under the state root (resolveSessionStatePathsForHook). Every write takes the
 // state lock and is atomic. Each stamp is a millisecond time that is strictly greater than every stamp already in the file,
 // so two events in the same millisecond keep their order. The decision reads the file only. Every failure lets the call through.
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
@@ -77,14 +78,29 @@ export function isTddSkill(skillName) {
   return String(skillName ?? '').trim().toLowerCase().replace(/^oh-my-claudecode:/, '') === 'tdd';
 }
 
-/** Path of a write relative to the project directory `cwd`, '/' separated; null when there is no path or it lies outside `cwd`. */
+/** The root TDD paths are classified against: the nearest ancestor of the hook cwd that holds a .git entry (a directory or
+ * a worktree file), else the cwd itself. A payload cwd in a repository subdirectory still sees its siblings inside the root. */
+export function tddProjectRoot(cwd) {
+  const start = resolve(cwd);
+  let dir = start;
+  for (let i = 0; i < 64; i += 1) {
+    if (existsSync(join(dir, '.git'))) return dir;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return start;
+}
+
+/** Path of a write relative to the project root, '/' separated; null when there is no path or it lies outside the root. */
 export function relativeWritePath(data, cwd) {
+  const root = tddProjectRoot(cwd);
   for (const input of [data?.tool_input, data?.toolInput]) {
     if (input === null || typeof input !== 'object' || Array.isArray(input)) continue;
     for (const field of WRITE_PATH_FIELDS) {
       const value = input[field];
       if (typeof value !== 'string' || value.trim() === '') continue;
-      const rel = relative(cwd, resolve(cwd, value));
+      const rel = relative(root, resolve(cwd, value));
       if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
       return rel.split(sep).join('/');
     }
@@ -360,6 +376,46 @@ function currentNodeGoTarget() {
   };
 }
 
+// The toolchain release minor: `go help buildconstraint` satisfies `go1.1` through the current version, and the same
+// toolchain runs the test command being judged. Probed once per hook process; null when it cannot be read.
+let goToolchainMinor;
+function goToolchainMinorOf() {
+  if (goToolchainMinor !== undefined) return goToolchainMinor;
+  goToolchainMinor = null;
+  try {
+    const version = execFileSync('go', ['env', 'GOVERSION'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
+    const match = /^go1\.(\d+)/.exec(String(version).trim());
+    if (match) goToolchainMinor = Number(match[1]);
+  } catch { /* no toolchain: the module directive below is the fallback */ }
+  return goToolchainMinor;
+}
+
+// The `go` directive of the nearest go.mod is a sound lower bound for the toolchain (the go command refuses to build a module
+// whose language version is newer than its toolchain).
+function goDirectiveMinor(directory) {
+  let dir = resolve(directory);
+  for (let i = 0; i < 64; i += 1) {
+    let text;
+    try { text = readFileSync(join(dir, 'go.mod'), 'utf8'); } catch {
+      const parent = dirname(dir);
+      if (parent === dir) return null;
+      dir = parent;
+      continue;
+    }
+    const match = /^\s*go\s+1\.(\d+)/m.exec(text);
+    return match ? Number(match[1]) : null;
+  }
+  return null;
+}
+
+function goToolchainTags(directory) {
+  const minor = goToolchainMinorOf() ?? goDirectiveMinor(directory);
+  if (!Number.isSafeInteger(minor) || minor < 1) return [];
+  const tags = [];
+  for (let n = 1; n <= minor; n += 1) tags.push(`go1.${n}`);
+  return tags;
+}
+
 function evalGoBuildExpression(expression, tags) {
   const source = expression.trim();
   let index = 0;
@@ -445,6 +501,7 @@ function goFileBuildable(fullPath, name, goos, goarch, customTags = []) {
 function goPackageDirsUnder(directory, customTags = []) {
   const dirs = new Set();
   const { goos, goarch } = currentNodeGoTarget();
+  const tags = [...goToolchainTags(directory), ...customTags];
   const walk = (current) => {
     let entries;
     try { entries = readdirSync(current, { withFileTypes: true }); } catch { return; }
@@ -454,7 +511,7 @@ function goPackageDirsUnder(directory, customTags = []) {
         if (entry.name === 'vendor' || entry.name === 'testdata' || entry.name.startsWith('.') || entry.name.startsWith('_')) continue;
         if (existsSync(join(current, entry.name, 'go.mod'))) continue;
         walk(join(current, entry.name));
-      } else if (entry.isFile() && goFileBuildable(join(current, entry.name), entry.name, goos, goarch, customTags)) {
+      } else if (entry.isFile() && goFileBuildable(join(current, entry.name), entry.name, goos, goarch, tags)) {
         hasGo = true;
       }
     }

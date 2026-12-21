@@ -133,6 +133,25 @@ describe('session audit bundle', () => {
     expect(bundle.trace.map((e) => [e.tool, e.resultWithheld === true, e.resultChars])).toEqual([['Read', true, 0]]);
   });
 
+  it('withholds a Read of a protected path outside the repository', () => {
+    const sid = 'sess-cred-read-outside';
+    const credWork = join(root, 'work-cred-outside');
+    mkdirSync(credWork, { recursive: true });
+    const outside = join(root, 'outside-home', '.claude', 'settings.json');
+    mkdirSync(dirname(outside), { recursive: true });
+    writeFileSync(outside, '{"DATABASE_PASSWORD":"outsideSecret-37"}\n');
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Sprawdz konfiguracje globalna.' } }),
+      line({ type: 'assistant', sessionId: sid, timestamp: ts(2), message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'r1', name: 'Read', input: { file_path: outside } }] } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(3), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'r1', content: '{"DATABASE_PASSWORD":"outsideSecret-37"}' }] } }),
+    ].join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', credWork], { env: { OMC_STATE_DIR: join(root, 'state-cred-read-outside') } });
+    expect(r.status, r.stderr).toBe(0);
+    const bundleText = readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8');
+    expect(bundleText).not.toContain('outsideSecret-37');
+    expect(JSON.parse(bundleText).trace.map((e) => [e.tool, e.resultWithheld === true])).toEqual([['Read', true]]);
+  });
+
   it('keeps every line of the bundle file under 2000 characters, even for an 8000-character request', () => {
     const sid = 'sess-long';
     const long = `${wordsOf(7980)} <tag> ${wordsOf(12)}`;
