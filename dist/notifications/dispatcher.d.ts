@@ -44,4 +44,6 @@ export declare function sendWebhook(config: WebhookNotificationConfig, payload: 
  * Runs all sends in parallel with an overall timeout.
  * Individual failures don't block other platforms.
  */
-export declare function dispatchNotifications(config: NotificationConfig, event: NotificationEvent, payload: NotificationPayload, platformMessages?: Map<NotificationPlatform, string>): Promise<DispatchResult>;
+export declare function dispatchNotifications(config: NotificationConfig, event: NotificationEvent, payload: NotificationPayload, platformMessages?: Map<NotificationPlatform, string>, 
+/** When given, only these platforms are sent to; omitted means every configured platform. */
+platforms?: readonly NotificationPlatform[]): Promise<DispatchResult>;

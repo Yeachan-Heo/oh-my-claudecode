@@ -2986,7 +2986,7 @@ var require_compile = __commonJS({
       const schOrFunc = root.refs[ref];
       if (schOrFunc)
         return schOrFunc;
-      let _sch = resolve18.call(this, root, ref);
+      let _sch = resolve19.call(this, root, ref);
       if (_sch === void 0) {
         const schema = (_a = root.localRefs) === null || _a === void 0 ? void 0 : _a[ref];
         const { schemaId } = this.opts;
@@ -3013,7 +3013,7 @@ var require_compile = __commonJS({
     function sameSchemaEnv(s1, s2) {
       return s1.schema === s2.schema && s1.root === s2.root && s1.baseId === s2.baseId;
     }
-    function resolve18(root, ref) {
+    function resolve19(root, ref) {
       let sch;
       while (typeof (sch = this.refs[ref]) == "string")
         ref = sch;
@@ -3877,7 +3877,7 @@ var require_fast_uri = __commonJS({
       }
       return uri;
     }
-    function resolve18(baseURI, relativeURI, options) {
+    function resolve19(baseURI, relativeURI, options) {
       const schemelessOptions = options ? Object.assign({ scheme: "null" }, options) : { scheme: "null" };
       const {
         parsed: baseParsed,
@@ -4268,7 +4268,7 @@ var require_fast_uri = __commonJS({
     var fastUri = {
       SCHEMES,
       normalize: normalize4,
-      resolve: resolve18,
+      resolve: resolve19,
       resolveComponent,
       equal,
       serialize,
@@ -7274,6 +7274,1545 @@ var init_team_name = __esm({
   }
 });
 
+// src/team/runtime-record-schemas.generated.ts
+function parseWorkerLaunchBinaryAttestationFailure(value) {
+  return __omcRecoveryRecordSchemas.parseWorkerLaunchBinaryAttestationFailure(value);
+}
+var __omcRecoveryRecordSchemas;
+var init_runtime_record_schemas_generated = __esm({
+  "src/team/runtime-record-schemas.generated.ts"() {
+    "use strict";
+    __omcRecoveryRecordSchemas = (() => {
+      var xe = Object.defineProperty;
+      var ze = Object.getOwnPropertyDescriptor;
+      var De = Object.getOwnPropertyNames;
+      var Le = Object.prototype.hasOwnProperty;
+      var Se = (r, e) => {
+        for (var t in e) xe(r, t, { get: e[t], enumerable: true });
+      }, Fe = (r, e, t, s) => {
+        if (e && typeof e == "object" || typeof e == "function") for (let a of De(e)) !Le.call(r, a) && a !== t && xe(r, a, { get: () => e[a], enumerable: !(s = ze(e, a)) || s.enumerable });
+        return r;
+      };
+      var Be = (r) => Fe(xe({}, "__esModule", { value: true }), r);
+      var dr = {};
+      Se(dr, { parseRecoveryGateRefusalTerminal: () => or, parseRecoveryPaneRollbackEvidence: () => ir, parseRecoveryPaneSplit: () => nr, parseWorkerLaunchBinaryAttestationFailure: () => cr });
+      var x = {};
+      Se(x, { BRAND: () => mt, DIRTY: () => L, EMPTY_PATH: () => Je, INVALID: () => p, NEVER: () => Kt, OK: () => b, ParseStatus: () => k, Schema: () => g, ZodAny: () => z, ZodArray: () => M, ZodBigInt: () => B, ZodBoolean: () => U, ZodBranded: () => fe, ZodCatch: () => te, ZodDate: () => W, ZodDefault: () => ee, ZodDiscriminatedUnion: () => _e, ZodEffects: () => A, ZodEnum: () => X, ZodError: () => w, ZodFirstPartyTypeKind: () => m, ZodFunction: () => ye, ZodIntersection: () => G, ZodIssueCode: () => c, ZodLazy: () => H, ZodLiteral: () => Q, ZodMap: () => ce, ZodNaN: () => ue, ZodNativeEnum: () => K, ZodNever: () => R, ZodNull: () => J, ZodNullable: () => I, ZodNumber: () => F, ZodObject: () => T, ZodOptional: () => S, ZodParsedType: () => u, ZodPipeline: () => he, ZodPromise: () => D, ZodReadonly: () => re, ZodRecord: () => ge, ZodSchema: () => g, ZodSet: () => de, ZodString: () => V, ZodSymbol: () => ie, ZodTransformer: () => A, ZodTuple: () => N, ZodType: () => g, ZodUndefined: () => q, ZodUnion: () => Y, ZodUnknown: () => Z, ZodVoid: () => oe, addIssueToContext: () => d, any: () => Tt, array: () => At, bigint: () => vt, boolean: () => Pe, coerce: () => Xt, custom: () => $e, date: () => xt, datetimeRegex: () => Ie, defaultErrorMap: () => E, discriminatedUnion: () => It, effect: () => Ut, enum: () => Lt, function: () => Vt, getErrorMap: () => se, getParsedType: () => j, instanceof: () => gt, intersection: () => Et, isAborted: () => pe, isAsync: () => ae, isDirty: () => me, isValid: () => P, late: () => _t, lazy: () => zt, literal: () => Dt, makeIssue: () => le, map: () => Mt, nan: () => yt, nativeEnum: () => Ft, never: () => St, null: () => wt, nullable: () => qt, number: () => Me, object: () => Rt, objectUtil: () => ke, oboolean: () => Qt, onumber: () => Ht, optional: () => Wt, ostring: () => Gt, pipeline: () => Yt, preprocess: () => Jt, promise: () => Bt, quotelessJson: () => Ue, record: () => Zt, set: () => Pt, setErrorMap: () => qe, strictObject: () => jt, string: () => Ze, symbol: () => kt, transformer: () => Ut, tuple: () => $t, undefined: () => bt, union: () => Nt, unknown: () => Ct, util: () => y, void: () => Ot });
+      var y;
+      (function(r) {
+        r.assertEqual = (a) => {
+        };
+        function e(a) {
+        }
+        r.assertIs = e;
+        function t(a) {
+          throw new Error();
+        }
+        r.assertNever = t, r.arrayToEnum = (a) => {
+          let n = {};
+          for (let i of a) n[i] = i;
+          return n;
+        }, r.getValidEnumValues = (a) => {
+          let n = r.objectKeys(a).filter((o) => typeof a[a[o]] != "number"), i = {};
+          for (let o of n) i[o] = a[o];
+          return r.objectValues(i);
+        }, r.objectValues = (a) => r.objectKeys(a).map(function(n) {
+          return a[n];
+        }), r.objectKeys = typeof Object.keys == "function" ? (a) => Object.keys(a) : (a) => {
+          let n = [];
+          for (let i in a) Object.prototype.hasOwnProperty.call(a, i) && n.push(i);
+          return n;
+        }, r.find = (a, n) => {
+          for (let i of a) if (n(i)) return i;
+        }, r.isInteger = typeof Number.isInteger == "function" ? (a) => Number.isInteger(a) : (a) => typeof a == "number" && Number.isFinite(a) && Math.floor(a) === a;
+        function s(a, n = " | ") {
+          return a.map((i) => typeof i == "string" ? `'${i}'` : i).join(n);
+        }
+        r.joinValues = s, r.jsonStringifyReplacer = (a, n) => typeof n == "bigint" ? n.toString() : n;
+      })(y || (y = {}));
+      var ke;
+      (function(r) {
+        r.mergeShapes = (e, t) => ({ ...e, ...t });
+      })(ke || (ke = {}));
+      var u = y.arrayToEnum(["string", "nan", "number", "integer", "float", "boolean", "date", "bigint", "symbol", "function", "undefined", "null", "array", "object", "unknown", "promise", "void", "never", "map", "set"]), j = (r) => {
+        switch (typeof r) {
+          case "undefined":
+            return u.undefined;
+          case "string":
+            return u.string;
+          case "number":
+            return Number.isNaN(r) ? u.nan : u.number;
+          case "boolean":
+            return u.boolean;
+          case "function":
+            return u.function;
+          case "bigint":
+            return u.bigint;
+          case "symbol":
+            return u.symbol;
+          case "object":
+            return Array.isArray(r) ? u.array : r === null ? u.null : r.then && typeof r.then == "function" && r.catch && typeof r.catch == "function" ? u.promise : typeof Map < "u" && r instanceof Map ? u.map : typeof Set < "u" && r instanceof Set ? u.set : typeof Date < "u" && r instanceof Date ? u.date : u.object;
+          default:
+            return u.unknown;
+        }
+      };
+      var c = y.arrayToEnum(["invalid_type", "invalid_literal", "custom", "invalid_union", "invalid_union_discriminator", "invalid_enum_value", "unrecognized_keys", "invalid_arguments", "invalid_return_type", "invalid_date", "invalid_string", "too_small", "too_big", "invalid_intersection_types", "not_multiple_of", "not_finite"]), Ue = (r) => JSON.stringify(r, null, 2).replace(/"([^"]+)":/g, "$1:"), w = class r extends Error {
+        get errors() {
+          return this.issues;
+        }
+        constructor(e) {
+          super(), this.issues = [], this.addIssue = (s) => {
+            this.issues = [...this.issues, s];
+          }, this.addIssues = (s = []) => {
+            this.issues = [...this.issues, ...s];
+          };
+          let t = new.target.prototype;
+          Object.setPrototypeOf ? Object.setPrototypeOf(this, t) : this.__proto__ = t, this.name = "ZodError", this.issues = e;
+        }
+        format(e) {
+          let t = e || function(n) {
+            return n.message;
+          }, s = { _errors: [] }, a = (n) => {
+            for (let i of n.issues) if (i.code === "invalid_union") i.unionErrors.map(a);
+            else if (i.code === "invalid_return_type") a(i.returnTypeError);
+            else if (i.code === "invalid_arguments") a(i.argumentsError);
+            else if (i.path.length === 0) s._errors.push(t(i));
+            else {
+              let o = s, f = 0;
+              for (; f < i.path.length; ) {
+                let l = i.path[f];
+                f === i.path.length - 1 ? (o[l] = o[l] || { _errors: [] }, o[l]._errors.push(t(i))) : o[l] = o[l] || { _errors: [] }, o = o[l], f++;
+              }
+            }
+          };
+          return a(this), s;
+        }
+        static assert(e) {
+          if (!(e instanceof r)) throw new Error(`Not a ZodError: ${e}`);
+        }
+        toString() {
+          return this.message;
+        }
+        get message() {
+          return JSON.stringify(this.issues, y.jsonStringifyReplacer, 2);
+        }
+        get isEmpty() {
+          return this.issues.length === 0;
+        }
+        flatten(e = (t) => t.message) {
+          let t = {}, s = [];
+          for (let a of this.issues) if (a.path.length > 0) {
+            let n = a.path[0];
+            t[n] = t[n] || [], t[n].push(e(a));
+          } else s.push(e(a));
+          return { formErrors: s, fieldErrors: t };
+        }
+        get formErrors() {
+          return this.flatten();
+        }
+      };
+      w.create = (r) => new w(r);
+      var We = (r, e) => {
+        let t;
+        switch (r.code) {
+          case c.invalid_type:
+            r.received === u.undefined ? t = "Required" : t = `Expected ${r.expected}, received ${r.received}`;
+            break;
+          case c.invalid_literal:
+            t = `Invalid literal value, expected ${JSON.stringify(r.expected, y.jsonStringifyReplacer)}`;
+            break;
+          case c.unrecognized_keys:
+            t = `Unrecognized key(s) in object: ${y.joinValues(r.keys, ", ")}`;
+            break;
+          case c.invalid_union:
+            t = "Invalid input";
+            break;
+          case c.invalid_union_discriminator:
+            t = `Invalid discriminator value. Expected ${y.joinValues(r.options)}`;
+            break;
+          case c.invalid_enum_value:
+            t = `Invalid enum value. Expected ${y.joinValues(r.options)}, received '${r.received}'`;
+            break;
+          case c.invalid_arguments:
+            t = "Invalid function arguments";
+            break;
+          case c.invalid_return_type:
+            t = "Invalid function return type";
+            break;
+          case c.invalid_date:
+            t = "Invalid date";
+            break;
+          case c.invalid_string:
+            typeof r.validation == "object" ? "includes" in r.validation ? (t = `Invalid input: must include "${r.validation.includes}"`, typeof r.validation.position == "number" && (t = `${t} at one or more positions greater than or equal to ${r.validation.position}`)) : "startsWith" in r.validation ? t = `Invalid input: must start with "${r.validation.startsWith}"` : "endsWith" in r.validation ? t = `Invalid input: must end with "${r.validation.endsWith}"` : y.assertNever(r.validation) : r.validation !== "regex" ? t = `Invalid ${r.validation}` : t = "Invalid";
+            break;
+          case c.too_small:
+            r.type === "array" ? t = `Array must contain ${r.exact ? "exactly" : r.inclusive ? "at least" : "more than"} ${r.minimum} element(s)` : r.type === "string" ? t = `String must contain ${r.exact ? "exactly" : r.inclusive ? "at least" : "over"} ${r.minimum} character(s)` : r.type === "number" ? t = `Number must be ${r.exact ? "exactly equal to " : r.inclusive ? "greater than or equal to " : "greater than "}${r.minimum}` : r.type === "bigint" ? t = `Number must be ${r.exact ? "exactly equal to " : r.inclusive ? "greater than or equal to " : "greater than "}${r.minimum}` : r.type === "date" ? t = `Date must be ${r.exact ? "exactly equal to " : r.inclusive ? "greater than or equal to " : "greater than "}${new Date(Number(r.minimum))}` : t = "Invalid input";
+            break;
+          case c.too_big:
+            r.type === "array" ? t = `Array must contain ${r.exact ? "exactly" : r.inclusive ? "at most" : "less than"} ${r.maximum} element(s)` : r.type === "string" ? t = `String must contain ${r.exact ? "exactly" : r.inclusive ? "at most" : "under"} ${r.maximum} character(s)` : r.type === "number" ? t = `Number must be ${r.exact ? "exactly" : r.inclusive ? "less than or equal to" : "less than"} ${r.maximum}` : r.type === "bigint" ? t = `BigInt must be ${r.exact ? "exactly" : r.inclusive ? "less than or equal to" : "less than"} ${r.maximum}` : r.type === "date" ? t = `Date must be ${r.exact ? "exactly" : r.inclusive ? "smaller than or equal to" : "smaller than"} ${new Date(Number(r.maximum))}` : t = "Invalid input";
+            break;
+          case c.custom:
+            t = "Invalid input";
+            break;
+          case c.invalid_intersection_types:
+            t = "Intersection results could not be merged";
+            break;
+          case c.not_multiple_of:
+            t = `Number must be a multiple of ${r.multipleOf}`;
+            break;
+          case c.not_finite:
+            t = "Number must be finite";
+            break;
+          default:
+            t = e.defaultError, y.assertNever(r);
+        }
+        return { message: t };
+      }, E = We;
+      var Oe = E;
+      function qe(r) {
+        Oe = r;
+      }
+      function se() {
+        return Oe;
+      }
+      var le = (r) => {
+        let { data: e, path: t, errorMaps: s, issueData: a } = r, n = [...t, ...a.path || []], i = { ...a, path: n };
+        if (a.message !== void 0) return { ...a, path: n, message: a.message };
+        let o = "", f = s.filter((l) => !!l).slice().reverse();
+        for (let l of f) o = l(i, { data: e, defaultError: o }).message;
+        return { ...a, path: n, message: o };
+      }, Je = [];
+      function d(r, e) {
+        let t = se(), s = le({ issueData: e, data: r.data, path: r.path, errorMaps: [r.common.contextualErrorMap, r.schemaErrorMap, t, t === E ? void 0 : E].filter((a) => !!a) });
+        r.common.issues.push(s);
+      }
+      var k = class r {
+        constructor() {
+          this.value = "valid";
+        }
+        dirty() {
+          this.value === "valid" && (this.value = "dirty");
+        }
+        abort() {
+          this.value !== "aborted" && (this.value = "aborted");
+        }
+        static mergeArray(e, t) {
+          let s = [];
+          for (let a of t) {
+            if (a.status === "aborted") return p;
+            a.status === "dirty" && e.dirty(), s.push(a.value);
+          }
+          return { status: e.value, value: s };
+        }
+        static async mergeObjectAsync(e, t) {
+          let s = [];
+          for (let a of t) {
+            let n = await a.key, i = await a.value;
+            s.push({ key: n, value: i });
+          }
+          return r.mergeObjectSync(e, s);
+        }
+        static mergeObjectSync(e, t) {
+          let s = {};
+          for (let a of t) {
+            let { key: n, value: i } = a;
+            if (n.status === "aborted" || i.status === "aborted") return p;
+            n.status === "dirty" && e.dirty(), i.status === "dirty" && e.dirty(), n.value !== "__proto__" && (typeof i.value < "u" || a.alwaysSet) && (s[n.value] = i.value);
+          }
+          return { status: e.value, value: s };
+        }
+      }, p = Object.freeze({ status: "aborted" }), L = (r) => ({ status: "dirty", value: r }), b = (r) => ({ status: "valid", value: r }), pe = (r) => r.status === "aborted", me = (r) => r.status === "dirty", P = (r) => r.status === "valid", ae = (r) => typeof Promise < "u" && r instanceof Promise;
+      var h;
+      (function(r) {
+        r.errToObj = (e) => typeof e == "string" ? { message: e } : e || {}, r.toString = (e) => typeof e == "string" ? e : e?.message;
+      })(h || (h = {}));
+      var O = class {
+        constructor(e, t, s, a) {
+          this._cachedPath = [], this.parent = e, this.data = t, this._path = s, this._key = a;
+        }
+        get path() {
+          return this._cachedPath.length || (Array.isArray(this._key) ? this._cachedPath.push(...this._path, ...this._key) : this._cachedPath.push(...this._path, this._key)), this._cachedPath;
+        }
+      }, Ae = (r, e) => {
+        if (P(e)) return { success: true, data: e.value };
+        if (!r.common.issues.length) throw new Error("Validation failed but no issues detected.");
+        return { success: false, get error() {
+          if (this._error) return this._error;
+          let t = new w(r.common.issues);
+          return this._error = t, this._error;
+        } };
+      };
+      function _(r) {
+        if (!r) return {};
+        let { errorMap: e, invalid_type_error: t, required_error: s, description: a } = r;
+        if (e && (t || s)) throw new Error(`Can't use "invalid_type_error" or "required_error" in conjunction with custom error map.`);
+        return e ? { errorMap: e, description: a } : { errorMap: (i, o) => {
+          let { message: f } = r;
+          return i.code === "invalid_enum_value" ? { message: f ?? o.defaultError } : typeof o.data > "u" ? { message: f ?? s ?? o.defaultError } : i.code !== "invalid_type" ? { message: o.defaultError } : { message: f ?? t ?? o.defaultError };
+        }, description: a };
+      }
+      var g = class {
+        get description() {
+          return this._def.description;
+        }
+        _getType(e) {
+          return j(e.data);
+        }
+        _getOrReturnCtx(e, t) {
+          return t || { common: e.parent.common, data: e.data, parsedType: j(e.data), schemaErrorMap: this._def.errorMap, path: e.path, parent: e.parent };
+        }
+        _processInputParams(e) {
+          return { status: new k(), ctx: { common: e.parent.common, data: e.data, parsedType: j(e.data), schemaErrorMap: this._def.errorMap, path: e.path, parent: e.parent } };
+        }
+        _parseSync(e) {
+          let t = this._parse(e);
+          if (ae(t)) throw new Error("Synchronous parse encountered promise.");
+          return t;
+        }
+        _parseAsync(e) {
+          let t = this._parse(e);
+          return Promise.resolve(t);
+        }
+        parse(e, t) {
+          let s = this.safeParse(e, t);
+          if (s.success) return s.data;
+          throw s.error;
+        }
+        safeParse(e, t) {
+          let s = { common: { issues: [], async: t?.async ?? false, contextualErrorMap: t?.errorMap }, path: t?.path || [], schemaErrorMap: this._def.errorMap, parent: null, data: e, parsedType: j(e) }, a = this._parseSync({ data: e, path: s.path, parent: s });
+          return Ae(s, a);
+        }
+        "~validate"(e) {
+          let t = { common: { issues: [], async: !!this["~standard"].async }, path: [], schemaErrorMap: this._def.errorMap, parent: null, data: e, parsedType: j(e) };
+          if (!this["~standard"].async) try {
+            let s = this._parseSync({ data: e, path: [], parent: t });
+            return P(s) ? { value: s.value } : { issues: t.common.issues };
+          } catch (s) {
+            s?.message?.toLowerCase()?.includes("encountered") && (this["~standard"].async = true), t.common = { issues: [], async: true };
+          }
+          return this._parseAsync({ data: e, path: [], parent: t }).then((s) => P(s) ? { value: s.value } : { issues: t.common.issues });
+        }
+        async parseAsync(e, t) {
+          let s = await this.safeParseAsync(e, t);
+          if (s.success) return s.data;
+          throw s.error;
+        }
+        async safeParseAsync(e, t) {
+          let s = { common: { issues: [], contextualErrorMap: t?.errorMap, async: true }, path: t?.path || [], schemaErrorMap: this._def.errorMap, parent: null, data: e, parsedType: j(e) }, a = this._parse({ data: e, path: s.path, parent: s }), n = await (ae(a) ? a : Promise.resolve(a));
+          return Ae(s, n);
+        }
+        refine(e, t) {
+          let s = (a) => typeof t == "string" || typeof t > "u" ? { message: t } : typeof t == "function" ? t(a) : t;
+          return this._refinement((a, n) => {
+            let i = e(a), o = () => n.addIssue({ code: c.custom, ...s(a) });
+            return typeof Promise < "u" && i instanceof Promise ? i.then((f) => f ? true : (o(), false)) : i ? true : (o(), false);
+          });
+        }
+        refinement(e, t) {
+          return this._refinement((s, a) => e(s) ? true : (a.addIssue(typeof t == "function" ? t(s, a) : t), false));
+        }
+        _refinement(e) {
+          return new A({ schema: this, typeName: m.ZodEffects, effect: { type: "refinement", refinement: e } });
+        }
+        superRefine(e) {
+          return this._refinement(e);
+        }
+        constructor(e) {
+          this.spa = this.safeParseAsync, this._def = e, this.parse = this.parse.bind(this), this.safeParse = this.safeParse.bind(this), this.parseAsync = this.parseAsync.bind(this), this.safeParseAsync = this.safeParseAsync.bind(this), this.spa = this.spa.bind(this), this.refine = this.refine.bind(this), this.refinement = this.refinement.bind(this), this.superRefine = this.superRefine.bind(this), this.optional = this.optional.bind(this), this.nullable = this.nullable.bind(this), this.nullish = this.nullish.bind(this), this.array = this.array.bind(this), this.promise = this.promise.bind(this), this.or = this.or.bind(this), this.and = this.and.bind(this), this.transform = this.transform.bind(this), this.brand = this.brand.bind(this), this.default = this.default.bind(this), this.catch = this.catch.bind(this), this.describe = this.describe.bind(this), this.pipe = this.pipe.bind(this), this.readonly = this.readonly.bind(this), this.isNullable = this.isNullable.bind(this), this.isOptional = this.isOptional.bind(this), this["~standard"] = { version: 1, vendor: "zod", validate: (t) => this["~validate"](t) };
+        }
+        optional() {
+          return S.create(this, this._def);
+        }
+        nullable() {
+          return I.create(this, this._def);
+        }
+        nullish() {
+          return this.nullable().optional();
+        }
+        array() {
+          return M.create(this);
+        }
+        promise() {
+          return D.create(this, this._def);
+        }
+        or(e) {
+          return Y.create([this, e], this._def);
+        }
+        and(e) {
+          return G.create(this, e, this._def);
+        }
+        transform(e) {
+          return new A({ ..._(this._def), schema: this, typeName: m.ZodEffects, effect: { type: "transform", transform: e } });
+        }
+        default(e) {
+          let t = typeof e == "function" ? e : () => e;
+          return new ee({ ..._(this._def), innerType: this, defaultValue: t, typeName: m.ZodDefault });
+        }
+        brand() {
+          return new fe({ typeName: m.ZodBranded, type: this, ..._(this._def) });
+        }
+        catch(e) {
+          let t = typeof e == "function" ? e : () => e;
+          return new te({ ..._(this._def), innerType: this, catchValue: t, typeName: m.ZodCatch });
+        }
+        describe(e) {
+          let t = this.constructor;
+          return new t({ ...this._def, description: e });
+        }
+        pipe(e) {
+          return he.create(this, e);
+        }
+        readonly() {
+          return re.create(this);
+        }
+        isOptional() {
+          return this.safeParse(void 0).success;
+        }
+        isNullable() {
+          return this.safeParse(null).success;
+        }
+      }, Ye = /^c[^\s-]{8,}$/i, Ge = /^[0-9a-z]+$/, He = /^[0-9A-HJKMNP-TV-Z]{26}$/i, Qe = /^[0-9a-fA-F]{8}\b-[0-9a-fA-F]{4}\b-[0-9a-fA-F]{4}\b-[0-9a-fA-F]{4}\b-[0-9a-fA-F]{12}$/i, Xe = /^[a-z0-9_-]{21}$/i, Ke = /^[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+\.[A-Za-z0-9-_]*$/, et = /^[-+]?P(?!$)(?:(?:[-+]?\d+Y)|(?:[-+]?\d+[.,]\d+Y$))?(?:(?:[-+]?\d+M)|(?:[-+]?\d+[.,]\d+M$))?(?:(?:[-+]?\d+W)|(?:[-+]?\d+[.,]\d+W$))?(?:(?:[-+]?\d+D)|(?:[-+]?\d+[.,]\d+D$))?(?:T(?=[\d+-])(?:(?:[-+]?\d+H)|(?:[-+]?\d+[.,]\d+H$))?(?:(?:[-+]?\d+M)|(?:[-+]?\d+[.,]\d+M$))?(?:[-+]?\d+(?:[.,]\d+)?S)?)??$/, tt = /^(?!\.)(?!.*\.\.)([A-Z0-9_'+\-\.]*)[A-Z0-9_+-]@([A-Z0-9][A-Z0-9\-]*\.)+[A-Z]{2,}$/i, rt = "^(\\p{Extended_Pictographic}|\\p{Emoji_Component})+$", be, st = /^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])$/, at = /^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\/(3[0-2]|[12]?[0-9])$/, nt = /^(([0-9a-fA-F]{1,4}:){7,7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:)|fe80:(:[0-9a-fA-F]{0,4}){0,4}%[0-9a-zA-Z]{1,}|::(ffff(:0{1,4}){0,1}:){0,1}((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])|([0-9a-fA-F]{1,4}:){1,4}:((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9]))$/, it = /^(([0-9a-fA-F]{1,4}:){7,7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:)|fe80:(:[0-9a-fA-F]{0,4}){0,4}%[0-9a-zA-Z]{1,}|::(ffff(:0{1,4}){0,1}:){0,1}((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])|([0-9a-fA-F]{1,4}:){1,4}:((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9]))\/(12[0-8]|1[01][0-9]|[1-9]?[0-9])$/, ot = /^([0-9a-zA-Z+/]{4})*(([0-9a-zA-Z+/]{2}==)|([0-9a-zA-Z+/]{3}=))?$/, ct = /^([0-9a-zA-Z-_]{4})*(([0-9a-zA-Z-_]{2}(==)?)|([0-9a-zA-Z-_]{3}(=)?))?$/, je = "((\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-((0[13578]|1[02])-(0[1-9]|[12]\\d|3[01])|(0[469]|11)-(0[1-9]|[12]\\d|30)|(02)-(0[1-9]|1\\d|2[0-8])))", dt = new RegExp(`^${je}$`);
+      function Ne(r) {
+        let e = "[0-5]\\d";
+        r.precision ? e = `${e}\\.\\d{${r.precision}}` : r.precision == null && (e = `${e}(\\.\\d+)?`);
+        let t = r.precision ? "+" : "?";
+        return `([01]\\d|2[0-3]):[0-5]\\d(:${e})${t}`;
+      }
+      function ut(r) {
+        return new RegExp(`^${Ne(r)}$`);
+      }
+      function Ie(r) {
+        let e = `${je}T${Ne(r)}`, t = [];
+        return t.push(r.local ? "Z?" : "Z"), r.offset && t.push("([+-]\\d{2}:?\\d{2})"), e = `${e}(${t.join("|")})`, new RegExp(`^${e}$`);
+      }
+      function lt(r, e) {
+        return !!((e === "v4" || !e) && st.test(r) || (e === "v6" || !e) && nt.test(r));
+      }
+      function ft(r, e) {
+        if (!Ke.test(r)) return false;
+        try {
+          let [t] = r.split(".");
+          if (!t) return false;
+          let s = t.replace(/-/g, "+").replace(/_/g, "/").padEnd(t.length + (4 - t.length % 4) % 4, "="), a = JSON.parse(atob(s));
+          return !(typeof a != "object" || a === null || "typ" in a && a?.typ !== "JWT" || !a.alg || e && a.alg !== e);
+        } catch {
+          return false;
+        }
+      }
+      function ht(r, e) {
+        return !!((e === "v4" || !e) && at.test(r) || (e === "v6" || !e) && it.test(r));
+      }
+      var V = class r extends g {
+        _parse(e) {
+          if (this._def.coerce && (e.data = String(e.data)), this._getType(e) !== u.string) {
+            let n = this._getOrReturnCtx(e);
+            return d(n, { code: c.invalid_type, expected: u.string, received: n.parsedType }), p;
+          }
+          let s = new k(), a;
+          for (let n of this._def.checks) if (n.kind === "min") e.data.length < n.value && (a = this._getOrReturnCtx(e, a), d(a, { code: c.too_small, minimum: n.value, type: "string", inclusive: true, exact: false, message: n.message }), s.dirty());
+          else if (n.kind === "max") e.data.length > n.value && (a = this._getOrReturnCtx(e, a), d(a, { code: c.too_big, maximum: n.value, type: "string", inclusive: true, exact: false, message: n.message }), s.dirty());
+          else if (n.kind === "length") {
+            let i = e.data.length > n.value, o = e.data.length < n.value;
+            (i || o) && (a = this._getOrReturnCtx(e, a), i ? d(a, { code: c.too_big, maximum: n.value, type: "string", inclusive: true, exact: true, message: n.message }) : o && d(a, { code: c.too_small, minimum: n.value, type: "string", inclusive: true, exact: true, message: n.message }), s.dirty());
+          } else if (n.kind === "email") tt.test(e.data) || (a = this._getOrReturnCtx(e, a), d(a, { validation: "email", code: c.invalid_string, message: n.message }), s.dirty());
+          else if (n.kind === "emoji") be || (be = new RegExp(rt, "u")), be.test(e.data) || (a = this._getOrReturnCtx(e, a), d(a, { validation: "emoji", code: c.invalid_string, message: n.message }), s.dirty());
+          else if (n.kind === "uuid") Qe.test(e.data) || (a = this._getOrReturnCtx(e, a), d(a, { validation: "uuid", code: c.invalid_string, message: n.message }), s.dirty());
+          else if (n.kind === "nanoid") Xe.test(e.data) || (a = this._getOrReturnCtx(e, a), d(a, { validation: "nanoid", code: c.invalid_string, message: n.message }), s.dirty());
+          else if (n.kind === "cuid") Ye.test(e.data) || (a = this._getOrReturnCtx(e, a), d(a, { validation: "cuid", code: c.invalid_string, message: n.message }), s.dirty());
+          else if (n.kind === "cuid2") Ge.test(e.data) || (a = this._getOrReturnCtx(e, a), d(a, { validation: "cuid2", code: c.invalid_string, message: n.message }), s.dirty());
+          else if (n.kind === "ulid") He.test(e.data) || (a = this._getOrReturnCtx(e, a), d(a, { validation: "ulid", code: c.invalid_string, message: n.message }), s.dirty());
+          else if (n.kind === "url") try {
+            new URL(e.data);
+          } catch {
+            a = this._getOrReturnCtx(e, a), d(a, { validation: "url", code: c.invalid_string, message: n.message }), s.dirty();
+          }
+          else n.kind === "regex" ? (n.regex.lastIndex = 0, n.regex.test(e.data) || (a = this._getOrReturnCtx(e, a), d(a, { validation: "regex", code: c.invalid_string, message: n.message }), s.dirty())) : n.kind === "trim" ? e.data = e.data.trim() : n.kind === "includes" ? e.data.includes(n.value, n.position) || (a = this._getOrReturnCtx(e, a), d(a, { code: c.invalid_string, validation: { includes: n.value, position: n.position }, message: n.message }), s.dirty()) : n.kind === "toLowerCase" ? e.data = e.data.toLowerCase() : n.kind === "toUpperCase" ? e.data = e.data.toUpperCase() : n.kind === "startsWith" ? e.data.startsWith(n.value) || (a = this._getOrReturnCtx(e, a), d(a, { code: c.invalid_string, validation: { startsWith: n.value }, message: n.message }), s.dirty()) : n.kind === "endsWith" ? e.data.endsWith(n.value) || (a = this._getOrReturnCtx(e, a), d(a, { code: c.invalid_string, validation: { endsWith: n.value }, message: n.message }), s.dirty()) : n.kind === "datetime" ? Ie(n).test(e.data) || (a = this._getOrReturnCtx(e, a), d(a, { code: c.invalid_string, validation: "datetime", message: n.message }), s.dirty()) : n.kind === "date" ? dt.test(e.data) || (a = this._getOrReturnCtx(e, a), d(a, { code: c.invalid_string, validation: "date", message: n.message }), s.dirty()) : n.kind === "time" ? ut(n).test(e.data) || (a = this._getOrReturnCtx(e, a), d(a, { code: c.invalid_string, validation: "time", message: n.message }), s.dirty()) : n.kind === "duration" ? et.test(e.data) || (a = this._getOrReturnCtx(e, a), d(a, { validation: "duration", code: c.invalid_string, message: n.message }), s.dirty()) : n.kind === "ip" ? lt(e.data, n.version) || (a = this._getOrReturnCtx(e, a), d(a, { validation: "ip", code: c.invalid_string, message: n.message }), s.dirty()) : n.kind === "jwt" ? ft(e.data, n.alg) || (a = this._getOrReturnCtx(e, a), d(a, { validation: "jwt", code: c.invalid_string, message: n.message }), s.dirty()) : n.kind === "cidr" ? ht(e.data, n.version) || (a = this._getOrReturnCtx(e, a), d(a, { validation: "cidr", code: c.invalid_string, message: n.message }), s.dirty()) : n.kind === "base64" ? ot.test(e.data) || (a = this._getOrReturnCtx(e, a), d(a, { validation: "base64", code: c.invalid_string, message: n.message }), s.dirty()) : n.kind === "base64url" ? ct.test(e.data) || (a = this._getOrReturnCtx(e, a), d(a, { validation: "base64url", code: c.invalid_string, message: n.message }), s.dirty()) : y.assertNever(n);
+          return { status: s.value, value: e.data };
+        }
+        _regex(e, t, s) {
+          return this.refinement((a) => e.test(a), { validation: t, code: c.invalid_string, ...h.errToObj(s) });
+        }
+        _addCheck(e) {
+          return new r({ ...this._def, checks: [...this._def.checks, e] });
+        }
+        email(e) {
+          return this._addCheck({ kind: "email", ...h.errToObj(e) });
+        }
+        url(e) {
+          return this._addCheck({ kind: "url", ...h.errToObj(e) });
+        }
+        emoji(e) {
+          return this._addCheck({ kind: "emoji", ...h.errToObj(e) });
+        }
+        uuid(e) {
+          return this._addCheck({ kind: "uuid", ...h.errToObj(e) });
+        }
+        nanoid(e) {
+          return this._addCheck({ kind: "nanoid", ...h.errToObj(e) });
+        }
+        cuid(e) {
+          return this._addCheck({ kind: "cuid", ...h.errToObj(e) });
+        }
+        cuid2(e) {
+          return this._addCheck({ kind: "cuid2", ...h.errToObj(e) });
+        }
+        ulid(e) {
+          return this._addCheck({ kind: "ulid", ...h.errToObj(e) });
+        }
+        base64(e) {
+          return this._addCheck({ kind: "base64", ...h.errToObj(e) });
+        }
+        base64url(e) {
+          return this._addCheck({ kind: "base64url", ...h.errToObj(e) });
+        }
+        jwt(e) {
+          return this._addCheck({ kind: "jwt", ...h.errToObj(e) });
+        }
+        ip(e) {
+          return this._addCheck({ kind: "ip", ...h.errToObj(e) });
+        }
+        cidr(e) {
+          return this._addCheck({ kind: "cidr", ...h.errToObj(e) });
+        }
+        datetime(e) {
+          return typeof e == "string" ? this._addCheck({ kind: "datetime", precision: null, offset: false, local: false, message: e }) : this._addCheck({ kind: "datetime", precision: typeof e?.precision > "u" ? null : e?.precision, offset: e?.offset ?? false, local: e?.local ?? false, ...h.errToObj(e?.message) });
+        }
+        date(e) {
+          return this._addCheck({ kind: "date", message: e });
+        }
+        time(e) {
+          return typeof e == "string" ? this._addCheck({ kind: "time", precision: null, message: e }) : this._addCheck({ kind: "time", precision: typeof e?.precision > "u" ? null : e?.precision, ...h.errToObj(e?.message) });
+        }
+        duration(e) {
+          return this._addCheck({ kind: "duration", ...h.errToObj(e) });
+        }
+        regex(e, t) {
+          return this._addCheck({ kind: "regex", regex: e, ...h.errToObj(t) });
+        }
+        includes(e, t) {
+          return this._addCheck({ kind: "includes", value: e, position: t?.position, ...h.errToObj(t?.message) });
+        }
+        startsWith(e, t) {
+          return this._addCheck({ kind: "startsWith", value: e, ...h.errToObj(t) });
+        }
+        endsWith(e, t) {
+          return this._addCheck({ kind: "endsWith", value: e, ...h.errToObj(t) });
+        }
+        min(e, t) {
+          return this._addCheck({ kind: "min", value: e, ...h.errToObj(t) });
+        }
+        max(e, t) {
+          return this._addCheck({ kind: "max", value: e, ...h.errToObj(t) });
+        }
+        length(e, t) {
+          return this._addCheck({ kind: "length", value: e, ...h.errToObj(t) });
+        }
+        nonempty(e) {
+          return this.min(1, h.errToObj(e));
+        }
+        trim() {
+          return new r({ ...this._def, checks: [...this._def.checks, { kind: "trim" }] });
+        }
+        toLowerCase() {
+          return new r({ ...this._def, checks: [...this._def.checks, { kind: "toLowerCase" }] });
+        }
+        toUpperCase() {
+          return new r({ ...this._def, checks: [...this._def.checks, { kind: "toUpperCase" }] });
+        }
+        get isDatetime() {
+          return !!this._def.checks.find((e) => e.kind === "datetime");
+        }
+        get isDate() {
+          return !!this._def.checks.find((e) => e.kind === "date");
+        }
+        get isTime() {
+          return !!this._def.checks.find((e) => e.kind === "time");
+        }
+        get isDuration() {
+          return !!this._def.checks.find((e) => e.kind === "duration");
+        }
+        get isEmail() {
+          return !!this._def.checks.find((e) => e.kind === "email");
+        }
+        get isURL() {
+          return !!this._def.checks.find((e) => e.kind === "url");
+        }
+        get isEmoji() {
+          return !!this._def.checks.find((e) => e.kind === "emoji");
+        }
+        get isUUID() {
+          return !!this._def.checks.find((e) => e.kind === "uuid");
+        }
+        get isNANOID() {
+          return !!this._def.checks.find((e) => e.kind === "nanoid");
+        }
+        get isCUID() {
+          return !!this._def.checks.find((e) => e.kind === "cuid");
+        }
+        get isCUID2() {
+          return !!this._def.checks.find((e) => e.kind === "cuid2");
+        }
+        get isULID() {
+          return !!this._def.checks.find((e) => e.kind === "ulid");
+        }
+        get isIP() {
+          return !!this._def.checks.find((e) => e.kind === "ip");
+        }
+        get isCIDR() {
+          return !!this._def.checks.find((e) => e.kind === "cidr");
+        }
+        get isBase64() {
+          return !!this._def.checks.find((e) => e.kind === "base64");
+        }
+        get isBase64url() {
+          return !!this._def.checks.find((e) => e.kind === "base64url");
+        }
+        get minLength() {
+          let e = null;
+          for (let t of this._def.checks) t.kind === "min" && (e === null || t.value > e) && (e = t.value);
+          return e;
+        }
+        get maxLength() {
+          let e = null;
+          for (let t of this._def.checks) t.kind === "max" && (e === null || t.value < e) && (e = t.value);
+          return e;
+        }
+      };
+      V.create = (r) => new V({ checks: [], typeName: m.ZodString, coerce: r?.coerce ?? false, ..._(r) });
+      function pt(r, e) {
+        let t = (r.toString().split(".")[1] || "").length, s = (e.toString().split(".")[1] || "").length, a = t > s ? t : s, n = Number.parseInt(r.toFixed(a).replace(".", "")), i = Number.parseInt(e.toFixed(a).replace(".", ""));
+        return n % i / 10 ** a;
+      }
+      var F = class r extends g {
+        constructor() {
+          super(...arguments), this.min = this.gte, this.max = this.lte, this.step = this.multipleOf;
+        }
+        _parse(e) {
+          if (this._def.coerce && (e.data = Number(e.data)), this._getType(e) !== u.number) {
+            let n = this._getOrReturnCtx(e);
+            return d(n, { code: c.invalid_type, expected: u.number, received: n.parsedType }), p;
+          }
+          let s, a = new k();
+          for (let n of this._def.checks) n.kind === "int" ? y.isInteger(e.data) || (s = this._getOrReturnCtx(e, s), d(s, { code: c.invalid_type, expected: "integer", received: "float", message: n.message }), a.dirty()) : n.kind === "min" ? (n.inclusive ? e.data < n.value : e.data <= n.value) && (s = this._getOrReturnCtx(e, s), d(s, { code: c.too_small, minimum: n.value, type: "number", inclusive: n.inclusive, exact: false, message: n.message }), a.dirty()) : n.kind === "max" ? (n.inclusive ? e.data > n.value : e.data >= n.value) && (s = this._getOrReturnCtx(e, s), d(s, { code: c.too_big, maximum: n.value, type: "number", inclusive: n.inclusive, exact: false, message: n.message }), a.dirty()) : n.kind === "multipleOf" ? pt(e.data, n.value) !== 0 && (s = this._getOrReturnCtx(e, s), d(s, { code: c.not_multiple_of, multipleOf: n.value, message: n.message }), a.dirty()) : n.kind === "finite" ? Number.isFinite(e.data) || (s = this._getOrReturnCtx(e, s), d(s, { code: c.not_finite, message: n.message }), a.dirty()) : y.assertNever(n);
+          return { status: a.value, value: e.data };
+        }
+        gte(e, t) {
+          return this.setLimit("min", e, true, h.toString(t));
+        }
+        gt(e, t) {
+          return this.setLimit("min", e, false, h.toString(t));
+        }
+        lte(e, t) {
+          return this.setLimit("max", e, true, h.toString(t));
+        }
+        lt(e, t) {
+          return this.setLimit("max", e, false, h.toString(t));
+        }
+        setLimit(e, t, s, a) {
+          return new r({ ...this._def, checks: [...this._def.checks, { kind: e, value: t, inclusive: s, message: h.toString(a) }] });
+        }
+        _addCheck(e) {
+          return new r({ ...this._def, checks: [...this._def.checks, e] });
+        }
+        int(e) {
+          return this._addCheck({ kind: "int", message: h.toString(e) });
+        }
+        positive(e) {
+          return this._addCheck({ kind: "min", value: 0, inclusive: false, message: h.toString(e) });
+        }
+        negative(e) {
+          return this._addCheck({ kind: "max", value: 0, inclusive: false, message: h.toString(e) });
+        }
+        nonpositive(e) {
+          return this._addCheck({ kind: "max", value: 0, inclusive: true, message: h.toString(e) });
+        }
+        nonnegative(e) {
+          return this._addCheck({ kind: "min", value: 0, inclusive: true, message: h.toString(e) });
+        }
+        multipleOf(e, t) {
+          return this._addCheck({ kind: "multipleOf", value: e, message: h.toString(t) });
+        }
+        finite(e) {
+          return this._addCheck({ kind: "finite", message: h.toString(e) });
+        }
+        safe(e) {
+          return this._addCheck({ kind: "min", inclusive: true, value: Number.MIN_SAFE_INTEGER, message: h.toString(e) })._addCheck({ kind: "max", inclusive: true, value: Number.MAX_SAFE_INTEGER, message: h.toString(e) });
+        }
+        get minValue() {
+          let e = null;
+          for (let t of this._def.checks) t.kind === "min" && (e === null || t.value > e) && (e = t.value);
+          return e;
+        }
+        get maxValue() {
+          let e = null;
+          for (let t of this._def.checks) t.kind === "max" && (e === null || t.value < e) && (e = t.value);
+          return e;
+        }
+        get isInt() {
+          return !!this._def.checks.find((e) => e.kind === "int" || e.kind === "multipleOf" && y.isInteger(e.value));
+        }
+        get isFinite() {
+          let e = null, t = null;
+          for (let s of this._def.checks) {
+            if (s.kind === "finite" || s.kind === "int" || s.kind === "multipleOf") return true;
+            s.kind === "min" ? (t === null || s.value > t) && (t = s.value) : s.kind === "max" && (e === null || s.value < e) && (e = s.value);
+          }
+          return Number.isFinite(t) && Number.isFinite(e);
+        }
+      };
+      F.create = (r) => new F({ checks: [], typeName: m.ZodNumber, coerce: r?.coerce || false, ..._(r) });
+      var B = class r extends g {
+        constructor() {
+          super(...arguments), this.min = this.gte, this.max = this.lte;
+        }
+        _parse(e) {
+          if (this._def.coerce) try {
+            e.data = BigInt(e.data);
+          } catch {
+            return this._getInvalidInput(e);
+          }
+          if (this._getType(e) !== u.bigint) return this._getInvalidInput(e);
+          let s, a = new k();
+          for (let n of this._def.checks) n.kind === "min" ? (n.inclusive ? e.data < n.value : e.data <= n.value) && (s = this._getOrReturnCtx(e, s), d(s, { code: c.too_small, type: "bigint", minimum: n.value, inclusive: n.inclusive, message: n.message }), a.dirty()) : n.kind === "max" ? (n.inclusive ? e.data > n.value : e.data >= n.value) && (s = this._getOrReturnCtx(e, s), d(s, { code: c.too_big, type: "bigint", maximum: n.value, inclusive: n.inclusive, message: n.message }), a.dirty()) : n.kind === "multipleOf" ? e.data % n.value !== BigInt(0) && (s = this._getOrReturnCtx(e, s), d(s, { code: c.not_multiple_of, multipleOf: n.value, message: n.message }), a.dirty()) : y.assertNever(n);
+          return { status: a.value, value: e.data };
+        }
+        _getInvalidInput(e) {
+          let t = this._getOrReturnCtx(e);
+          return d(t, { code: c.invalid_type, expected: u.bigint, received: t.parsedType }), p;
+        }
+        gte(e, t) {
+          return this.setLimit("min", e, true, h.toString(t));
+        }
+        gt(e, t) {
+          return this.setLimit("min", e, false, h.toString(t));
+        }
+        lte(e, t) {
+          return this.setLimit("max", e, true, h.toString(t));
+        }
+        lt(e, t) {
+          return this.setLimit("max", e, false, h.toString(t));
+        }
+        setLimit(e, t, s, a) {
+          return new r({ ...this._def, checks: [...this._def.checks, { kind: e, value: t, inclusive: s, message: h.toString(a) }] });
+        }
+        _addCheck(e) {
+          return new r({ ...this._def, checks: [...this._def.checks, e] });
+        }
+        positive(e) {
+          return this._addCheck({ kind: "min", value: BigInt(0), inclusive: false, message: h.toString(e) });
+        }
+        negative(e) {
+          return this._addCheck({ kind: "max", value: BigInt(0), inclusive: false, message: h.toString(e) });
+        }
+        nonpositive(e) {
+          return this._addCheck({ kind: "max", value: BigInt(0), inclusive: true, message: h.toString(e) });
+        }
+        nonnegative(e) {
+          return this._addCheck({ kind: "min", value: BigInt(0), inclusive: true, message: h.toString(e) });
+        }
+        multipleOf(e, t) {
+          return this._addCheck({ kind: "multipleOf", value: e, message: h.toString(t) });
+        }
+        get minValue() {
+          let e = null;
+          for (let t of this._def.checks) t.kind === "min" && (e === null || t.value > e) && (e = t.value);
+          return e;
+        }
+        get maxValue() {
+          let e = null;
+          for (let t of this._def.checks) t.kind === "max" && (e === null || t.value < e) && (e = t.value);
+          return e;
+        }
+      };
+      B.create = (r) => new B({ checks: [], typeName: m.ZodBigInt, coerce: r?.coerce ?? false, ..._(r) });
+      var U = class extends g {
+        _parse(e) {
+          if (this._def.coerce && (e.data = !!e.data), this._getType(e) !== u.boolean) {
+            let s = this._getOrReturnCtx(e);
+            return d(s, { code: c.invalid_type, expected: u.boolean, received: s.parsedType }), p;
+          }
+          return b(e.data);
+        }
+      };
+      U.create = (r) => new U({ typeName: m.ZodBoolean, coerce: r?.coerce || false, ..._(r) });
+      var W = class r extends g {
+        _parse(e) {
+          if (this._def.coerce && (e.data = new Date(e.data)), this._getType(e) !== u.date) {
+            let n = this._getOrReturnCtx(e);
+            return d(n, { code: c.invalid_type, expected: u.date, received: n.parsedType }), p;
+          }
+          if (Number.isNaN(e.data.getTime())) {
+            let n = this._getOrReturnCtx(e);
+            return d(n, { code: c.invalid_date }), p;
+          }
+          let s = new k(), a;
+          for (let n of this._def.checks) n.kind === "min" ? e.data.getTime() < n.value && (a = this._getOrReturnCtx(e, a), d(a, { code: c.too_small, message: n.message, inclusive: true, exact: false, minimum: n.value, type: "date" }), s.dirty()) : n.kind === "max" ? e.data.getTime() > n.value && (a = this._getOrReturnCtx(e, a), d(a, { code: c.too_big, message: n.message, inclusive: true, exact: false, maximum: n.value, type: "date" }), s.dirty()) : y.assertNever(n);
+          return { status: s.value, value: new Date(e.data.getTime()) };
+        }
+        _addCheck(e) {
+          return new r({ ...this._def, checks: [...this._def.checks, e] });
+        }
+        min(e, t) {
+          return this._addCheck({ kind: "min", value: e.getTime(), message: h.toString(t) });
+        }
+        max(e, t) {
+          return this._addCheck({ kind: "max", value: e.getTime(), message: h.toString(t) });
+        }
+        get minDate() {
+          let e = null;
+          for (let t of this._def.checks) t.kind === "min" && (e === null || t.value > e) && (e = t.value);
+          return e != null ? new Date(e) : null;
+        }
+        get maxDate() {
+          let e = null;
+          for (let t of this._def.checks) t.kind === "max" && (e === null || t.value < e) && (e = t.value);
+          return e != null ? new Date(e) : null;
+        }
+      };
+      W.create = (r) => new W({ checks: [], coerce: r?.coerce || false, typeName: m.ZodDate, ..._(r) });
+      var ie = class extends g {
+        _parse(e) {
+          if (this._getType(e) !== u.symbol) {
+            let s = this._getOrReturnCtx(e);
+            return d(s, { code: c.invalid_type, expected: u.symbol, received: s.parsedType }), p;
+          }
+          return b(e.data);
+        }
+      };
+      ie.create = (r) => new ie({ typeName: m.ZodSymbol, ..._(r) });
+      var q = class extends g {
+        _parse(e) {
+          if (this._getType(e) !== u.undefined) {
+            let s = this._getOrReturnCtx(e);
+            return d(s, { code: c.invalid_type, expected: u.undefined, received: s.parsedType }), p;
+          }
+          return b(e.data);
+        }
+      };
+      q.create = (r) => new q({ typeName: m.ZodUndefined, ..._(r) });
+      var J = class extends g {
+        _parse(e) {
+          if (this._getType(e) !== u.null) {
+            let s = this._getOrReturnCtx(e);
+            return d(s, { code: c.invalid_type, expected: u.null, received: s.parsedType }), p;
+          }
+          return b(e.data);
+        }
+      };
+      J.create = (r) => new J({ typeName: m.ZodNull, ..._(r) });
+      var z = class extends g {
+        constructor() {
+          super(...arguments), this._any = true;
+        }
+        _parse(e) {
+          return b(e.data);
+        }
+      };
+      z.create = (r) => new z({ typeName: m.ZodAny, ..._(r) });
+      var Z = class extends g {
+        constructor() {
+          super(...arguments), this._unknown = true;
+        }
+        _parse(e) {
+          return b(e.data);
+        }
+      };
+      Z.create = (r) => new Z({ typeName: m.ZodUnknown, ..._(r) });
+      var R = class extends g {
+        _parse(e) {
+          let t = this._getOrReturnCtx(e);
+          return d(t, { code: c.invalid_type, expected: u.never, received: t.parsedType }), p;
+        }
+      };
+      R.create = (r) => new R({ typeName: m.ZodNever, ..._(r) });
+      var oe = class extends g {
+        _parse(e) {
+          if (this._getType(e) !== u.undefined) {
+            let s = this._getOrReturnCtx(e);
+            return d(s, { code: c.invalid_type, expected: u.void, received: s.parsedType }), p;
+          }
+          return b(e.data);
+        }
+      };
+      oe.create = (r) => new oe({ typeName: m.ZodVoid, ..._(r) });
+      var M = class r extends g {
+        _parse(e) {
+          let { ctx: t, status: s } = this._processInputParams(e), a = this._def;
+          if (t.parsedType !== u.array) return d(t, { code: c.invalid_type, expected: u.array, received: t.parsedType }), p;
+          if (a.exactLength !== null) {
+            let i = t.data.length > a.exactLength.value, o = t.data.length < a.exactLength.value;
+            (i || o) && (d(t, { code: i ? c.too_big : c.too_small, minimum: o ? a.exactLength.value : void 0, maximum: i ? a.exactLength.value : void 0, type: "array", inclusive: true, exact: true, message: a.exactLength.message }), s.dirty());
+          }
+          if (a.minLength !== null && t.data.length < a.minLength.value && (d(t, { code: c.too_small, minimum: a.minLength.value, type: "array", inclusive: true, exact: false, message: a.minLength.message }), s.dirty()), a.maxLength !== null && t.data.length > a.maxLength.value && (d(t, { code: c.too_big, maximum: a.maxLength.value, type: "array", inclusive: true, exact: false, message: a.maxLength.message }), s.dirty()), t.common.async) return Promise.all([...t.data].map((i, o) => a.type._parseAsync(new O(t, i, t.path, o)))).then((i) => k.mergeArray(s, i));
+          let n = [...t.data].map((i, o) => a.type._parseSync(new O(t, i, t.path, o)));
+          return k.mergeArray(s, n);
+        }
+        get element() {
+          return this._def.type;
+        }
+        min(e, t) {
+          return new r({ ...this._def, minLength: { value: e, message: h.toString(t) } });
+        }
+        max(e, t) {
+          return new r({ ...this._def, maxLength: { value: e, message: h.toString(t) } });
+        }
+        length(e, t) {
+          return new r({ ...this._def, exactLength: { value: e, message: h.toString(t) } });
+        }
+        nonempty(e) {
+          return this.min(1, e);
+        }
+      };
+      M.create = (r, e) => new M({ type: r, minLength: null, maxLength: null, exactLength: null, typeName: m.ZodArray, ..._(e) });
+      function ne(r) {
+        if (r instanceof T) {
+          let e = {};
+          for (let t in r.shape) {
+            let s = r.shape[t];
+            e[t] = S.create(ne(s));
+          }
+          return new T({ ...r._def, shape: () => e });
+        } else return r instanceof M ? new M({ ...r._def, type: ne(r.element) }) : r instanceof S ? S.create(ne(r.unwrap())) : r instanceof I ? I.create(ne(r.unwrap())) : r instanceof N ? N.create(r.items.map((e) => ne(e))) : r;
+      }
+      var T = class r extends g {
+        constructor() {
+          super(...arguments), this._cached = null, this.nonstrict = this.passthrough, this.augment = this.extend;
+        }
+        _getCached() {
+          if (this._cached !== null) return this._cached;
+          let e = this._def.shape(), t = y.objectKeys(e);
+          return this._cached = { shape: e, keys: t }, this._cached;
+        }
+        _parse(e) {
+          if (this._getType(e) !== u.object) {
+            let l = this._getOrReturnCtx(e);
+            return d(l, { code: c.invalid_type, expected: u.object, received: l.parsedType }), p;
+          }
+          let { status: s, ctx: a } = this._processInputParams(e), { shape: n, keys: i } = this._getCached(), o = [];
+          if (!(this._def.catchall instanceof R && this._def.unknownKeys === "strip")) for (let l in a.data) i.includes(l) || o.push(l);
+          let f = [];
+          for (let l of i) {
+            let v = n[l], C = a.data[l];
+            f.push({ key: { status: "valid", value: l }, value: v._parse(new O(a, C, a.path, l)), alwaysSet: l in a.data });
+          }
+          if (this._def.catchall instanceof R) {
+            let l = this._def.unknownKeys;
+            if (l === "passthrough") for (let v of o) f.push({ key: { status: "valid", value: v }, value: { status: "valid", value: a.data[v] } });
+            else if (l === "strict") o.length > 0 && (d(a, { code: c.unrecognized_keys, keys: o }), s.dirty());
+            else if (l !== "strip") throw new Error("Internal ZodObject error: invalid unknownKeys value.");
+          } else {
+            let l = this._def.catchall;
+            for (let v of o) {
+              let C = a.data[v];
+              f.push({ key: { status: "valid", value: v }, value: l._parse(new O(a, C, a.path, v)), alwaysSet: v in a.data });
+            }
+          }
+          return a.common.async ? Promise.resolve().then(async () => {
+            let l = [];
+            for (let v of f) {
+              let C = await v.key, Ce = await v.value;
+              l.push({ key: C, value: Ce, alwaysSet: v.alwaysSet });
+            }
+            return l;
+          }).then((l) => k.mergeObjectSync(s, l)) : k.mergeObjectSync(s, f);
+        }
+        get shape() {
+          return this._def.shape();
+        }
+        strict(e) {
+          return h.errToObj, new r({ ...this._def, unknownKeys: "strict", ...e !== void 0 ? { errorMap: (t, s) => {
+            let a = this._def.errorMap?.(t, s).message ?? s.defaultError;
+            return t.code === "unrecognized_keys" ? { message: h.errToObj(e).message ?? a } : { message: a };
+          } } : {} });
+        }
+        strip() {
+          return new r({ ...this._def, unknownKeys: "strip" });
+        }
+        passthrough() {
+          return new r({ ...this._def, unknownKeys: "passthrough" });
+        }
+        extend(e) {
+          return new r({ ...this._def, shape: () => ({ ...this._def.shape(), ...e }) });
+        }
+        merge(e) {
+          return new r({ unknownKeys: e._def.unknownKeys, catchall: e._def.catchall, shape: () => ({ ...this._def.shape(), ...e._def.shape() }), typeName: m.ZodObject });
+        }
+        setKey(e, t) {
+          return this.augment({ [e]: t });
+        }
+        catchall(e) {
+          return new r({ ...this._def, catchall: e });
+        }
+        pick(e) {
+          let t = {};
+          for (let s of y.objectKeys(e)) e[s] && this.shape[s] && (t[s] = this.shape[s]);
+          return new r({ ...this._def, shape: () => t });
+        }
+        omit(e) {
+          let t = {};
+          for (let s of y.objectKeys(this.shape)) e[s] || (t[s] = this.shape[s]);
+          return new r({ ...this._def, shape: () => t });
+        }
+        deepPartial() {
+          return ne(this);
+        }
+        partial(e) {
+          let t = {};
+          for (let s of y.objectKeys(this.shape)) {
+            let a = this.shape[s];
+            e && !e[s] ? t[s] = a : t[s] = a.optional();
+          }
+          return new r({ ...this._def, shape: () => t });
+        }
+        required(e) {
+          let t = {};
+          for (let s of y.objectKeys(this.shape)) if (e && !e[s]) t[s] = this.shape[s];
+          else {
+            let n = this.shape[s];
+            for (; n instanceof S; ) n = n._def.innerType;
+            t[s] = n;
+          }
+          return new r({ ...this._def, shape: () => t });
+        }
+        keyof() {
+          return Ee(y.objectKeys(this.shape));
+        }
+      };
+      T.create = (r, e) => new T({ shape: () => r, unknownKeys: "strip", catchall: R.create(), typeName: m.ZodObject, ..._(e) });
+      T.strictCreate = (r, e) => new T({ shape: () => r, unknownKeys: "strict", catchall: R.create(), typeName: m.ZodObject, ..._(e) });
+      T.lazycreate = (r, e) => new T({ shape: r, unknownKeys: "strip", catchall: R.create(), typeName: m.ZodObject, ..._(e) });
+      var Y = class extends g {
+        _parse(e) {
+          let { ctx: t } = this._processInputParams(e), s = this._def.options;
+          function a(n) {
+            for (let o of n) if (o.result.status === "valid") return o.result;
+            for (let o of n) if (o.result.status === "dirty") return t.common.issues.push(...o.ctx.common.issues), o.result;
+            let i = n.map((o) => new w(o.ctx.common.issues));
+            return d(t, { code: c.invalid_union, unionErrors: i }), p;
+          }
+          if (t.common.async) return Promise.all(s.map(async (n) => {
+            let i = { ...t, common: { ...t.common, issues: [] }, parent: null };
+            return { result: await n._parseAsync({ data: t.data, path: t.path, parent: i }), ctx: i };
+          })).then(a);
+          {
+            let n, i = [];
+            for (let f of s) {
+              let l = { ...t, common: { ...t.common, issues: [] }, parent: null }, v = f._parseSync({ data: t.data, path: t.path, parent: l });
+              if (v.status === "valid") return v;
+              v.status === "dirty" && !n && (n = { result: v, ctx: l }), l.common.issues.length && i.push(l.common.issues);
+            }
+            if (n) return t.common.issues.push(...n.ctx.common.issues), n.result;
+            let o = i.map((f) => new w(f));
+            return d(t, { code: c.invalid_union, unionErrors: o }), p;
+          }
+        }
+        get options() {
+          return this._def.options;
+        }
+      };
+      Y.create = (r, e) => new Y({ options: r, typeName: m.ZodUnion, ..._(e) });
+      var $ = (r) => r instanceof H ? $(r.schema) : r instanceof A ? $(r.innerType()) : r instanceof Q ? [r.value] : r instanceof X ? r.options : r instanceof K ? y.objectValues(r.enum) : r instanceof ee ? $(r._def.innerType) : r instanceof q ? [void 0] : r instanceof J ? [null] : r instanceof S ? [void 0, ...$(r.unwrap())] : r instanceof I ? [null, ...$(r.unwrap())] : r instanceof fe || r instanceof re ? $(r.unwrap()) : r instanceof te ? $(r._def.innerType) : [], _e = class r extends g {
+        _parse(e) {
+          let { ctx: t } = this._processInputParams(e);
+          if (t.parsedType !== u.object) return d(t, { code: c.invalid_type, expected: u.object, received: t.parsedType }), p;
+          let s = this.discriminator, a = t.data[s], n = this.optionsMap.get(a);
+          return n ? t.common.async ? n._parseAsync({ data: t.data, path: t.path, parent: t }) : n._parseSync({ data: t.data, path: t.path, parent: t }) : (d(t, { code: c.invalid_union_discriminator, options: Array.from(this.optionsMap.keys()), path: [s] }), p);
+        }
+        get discriminator() {
+          return this._def.discriminator;
+        }
+        get options() {
+          return this._def.options;
+        }
+        get optionsMap() {
+          return this._def.optionsMap;
+        }
+        static create(e, t, s) {
+          let a = /* @__PURE__ */ new Map();
+          for (let n of t) {
+            let i = $(n.shape[e]);
+            if (!i.length) throw new Error(`A discriminator value for key \`${e}\` could not be extracted from all schema options`);
+            for (let o of i) {
+              if (a.has(o)) throw new Error(`Discriminator property ${String(e)} has duplicate value ${String(o)}`);
+              a.set(o, n);
+            }
+          }
+          return new r({ typeName: m.ZodDiscriminatedUnion, discriminator: e, options: t, optionsMap: a, ..._(s) });
+        }
+      };
+      function we(r, e) {
+        let t = j(r), s = j(e);
+        if (r === e) return { valid: true, data: r };
+        if (t === u.object && s === u.object) {
+          let a = y.objectKeys(e), n = y.objectKeys(r).filter((o) => a.indexOf(o) !== -1), i = { ...r, ...e };
+          for (let o of n) {
+            let f = we(r[o], e[o]);
+            if (!f.valid) return { valid: false };
+            i[o] = f.data;
+          }
+          return { valid: true, data: i };
+        } else if (t === u.array && s === u.array) {
+          if (r.length !== e.length) return { valid: false };
+          let a = [];
+          for (let n = 0; n < r.length; n++) {
+            let i = r[n], o = e[n], f = we(i, o);
+            if (!f.valid) return { valid: false };
+            a.push(f.data);
+          }
+          return { valid: true, data: a };
+        } else return t === u.date && s === u.date && +r == +e ? { valid: true, data: r } : { valid: false };
+      }
+      var G = class extends g {
+        _parse(e) {
+          let { status: t, ctx: s } = this._processInputParams(e), a = (n, i) => {
+            if (pe(n) || pe(i)) return p;
+            let o = we(n.value, i.value);
+            return o.valid ? ((me(n) || me(i)) && t.dirty(), { status: t.value, value: o.data }) : (d(s, { code: c.invalid_intersection_types }), p);
+          };
+          return s.common.async ? Promise.all([this._def.left._parseAsync({ data: s.data, path: s.path, parent: s }), this._def.right._parseAsync({ data: s.data, path: s.path, parent: s })]).then(([n, i]) => a(n, i)) : a(this._def.left._parseSync({ data: s.data, path: s.path, parent: s }), this._def.right._parseSync({ data: s.data, path: s.path, parent: s }));
+        }
+      };
+      G.create = (r, e, t) => new G({ left: r, right: e, typeName: m.ZodIntersection, ..._(t) });
+      var N = class r extends g {
+        _parse(e) {
+          let { status: t, ctx: s } = this._processInputParams(e);
+          if (s.parsedType !== u.array) return d(s, { code: c.invalid_type, expected: u.array, received: s.parsedType }), p;
+          if (s.data.length < this._def.items.length) return d(s, { code: c.too_small, minimum: this._def.items.length, inclusive: true, exact: false, type: "array" }), p;
+          !this._def.rest && s.data.length > this._def.items.length && (d(s, { code: c.too_big, maximum: this._def.items.length, inclusive: true, exact: false, type: "array" }), t.dirty());
+          let n = [...s.data].map((i, o) => {
+            let f = this._def.items[o] || this._def.rest;
+            return f ? f._parse(new O(s, i, s.path, o)) : null;
+          }).filter((i) => !!i);
+          return s.common.async ? Promise.all(n).then((i) => k.mergeArray(t, i)) : k.mergeArray(t, n);
+        }
+        get items() {
+          return this._def.items;
+        }
+        rest(e) {
+          return new r({ ...this._def, rest: e });
+        }
+      };
+      N.create = (r, e) => {
+        if (!Array.isArray(r)) throw new Error("You must pass an array of schemas to z.tuple([ ... ])");
+        return new N({ items: r, typeName: m.ZodTuple, rest: null, ..._(e) });
+      };
+      var ge = class r extends g {
+        get keySchema() {
+          return this._def.keyType;
+        }
+        get valueSchema() {
+          return this._def.valueType;
+        }
+        _parse(e) {
+          let { status: t, ctx: s } = this._processInputParams(e);
+          if (s.parsedType !== u.object) return d(s, { code: c.invalid_type, expected: u.object, received: s.parsedType }), p;
+          let a = [], n = this._def.keyType, i = this._def.valueType;
+          for (let o in s.data) a.push({ key: n._parse(new O(s, o, s.path, o)), value: i._parse(new O(s, s.data[o], s.path, o)), alwaysSet: o in s.data });
+          return s.common.async ? k.mergeObjectAsync(t, a) : k.mergeObjectSync(t, a);
+        }
+        get element() {
+          return this._def.valueType;
+        }
+        static create(e, t, s) {
+          return t instanceof g ? new r({ keyType: e, valueType: t, typeName: m.ZodRecord, ..._(s) }) : new r({ keyType: V.create(), valueType: e, typeName: m.ZodRecord, ..._(t) });
+        }
+      }, ce = class extends g {
+        get keySchema() {
+          return this._def.keyType;
+        }
+        get valueSchema() {
+          return this._def.valueType;
+        }
+        _parse(e) {
+          let { status: t, ctx: s } = this._processInputParams(e);
+          if (s.parsedType !== u.map) return d(s, { code: c.invalid_type, expected: u.map, received: s.parsedType }), p;
+          let a = this._def.keyType, n = this._def.valueType, i = [...s.data.entries()].map(([o, f], l) => ({ key: a._parse(new O(s, o, s.path, [l, "key"])), value: n._parse(new O(s, f, s.path, [l, "value"])) }));
+          if (s.common.async) {
+            let o = /* @__PURE__ */ new Map();
+            return Promise.resolve().then(async () => {
+              for (let f of i) {
+                let l = await f.key, v = await f.value;
+                if (l.status === "aborted" || v.status === "aborted") return p;
+                (l.status === "dirty" || v.status === "dirty") && t.dirty(), o.set(l.value, v.value);
+              }
+              return { status: t.value, value: o };
+            });
+          } else {
+            let o = /* @__PURE__ */ new Map();
+            for (let f of i) {
+              let l = f.key, v = f.value;
+              if (l.status === "aborted" || v.status === "aborted") return p;
+              (l.status === "dirty" || v.status === "dirty") && t.dirty(), o.set(l.value, v.value);
+            }
+            return { status: t.value, value: o };
+          }
+        }
+      };
+      ce.create = (r, e, t) => new ce({ valueType: e, keyType: r, typeName: m.ZodMap, ..._(t) });
+      var de = class r extends g {
+        _parse(e) {
+          let { status: t, ctx: s } = this._processInputParams(e);
+          if (s.parsedType !== u.set) return d(s, { code: c.invalid_type, expected: u.set, received: s.parsedType }), p;
+          let a = this._def;
+          a.minSize !== null && s.data.size < a.minSize.value && (d(s, { code: c.too_small, minimum: a.minSize.value, type: "set", inclusive: true, exact: false, message: a.minSize.message }), t.dirty()), a.maxSize !== null && s.data.size > a.maxSize.value && (d(s, { code: c.too_big, maximum: a.maxSize.value, type: "set", inclusive: true, exact: false, message: a.maxSize.message }), t.dirty());
+          let n = this._def.valueType;
+          function i(f) {
+            let l = /* @__PURE__ */ new Set();
+            for (let v of f) {
+              if (v.status === "aborted") return p;
+              v.status === "dirty" && t.dirty(), l.add(v.value);
+            }
+            return { status: t.value, value: l };
+          }
+          let o = [...s.data.values()].map((f, l) => n._parse(new O(s, f, s.path, l)));
+          return s.common.async ? Promise.all(o).then((f) => i(f)) : i(o);
+        }
+        min(e, t) {
+          return new r({ ...this._def, minSize: { value: e, message: h.toString(t) } });
+        }
+        max(e, t) {
+          return new r({ ...this._def, maxSize: { value: e, message: h.toString(t) } });
+        }
+        size(e, t) {
+          return this.min(e, t).max(e, t);
+        }
+        nonempty(e) {
+          return this.min(1, e);
+        }
+      };
+      de.create = (r, e) => new de({ valueType: r, minSize: null, maxSize: null, typeName: m.ZodSet, ..._(e) });
+      var ye = class r extends g {
+        constructor() {
+          super(...arguments), this.validate = this.implement;
+        }
+        _parse(e) {
+          let { ctx: t } = this._processInputParams(e);
+          if (t.parsedType !== u.function) return d(t, { code: c.invalid_type, expected: u.function, received: t.parsedType }), p;
+          function s(o, f) {
+            return le({ data: o, path: t.path, errorMaps: [t.common.contextualErrorMap, t.schemaErrorMap, se(), E].filter((l) => !!l), issueData: { code: c.invalid_arguments, argumentsError: f } });
+          }
+          function a(o, f) {
+            return le({ data: o, path: t.path, errorMaps: [t.common.contextualErrorMap, t.schemaErrorMap, se(), E].filter((l) => !!l), issueData: { code: c.invalid_return_type, returnTypeError: f } });
+          }
+          let n = { errorMap: t.common.contextualErrorMap }, i = t.data;
+          if (this._def.returns instanceof D) {
+            let o = this;
+            return b(async function(...f) {
+              let l = new w([]), v = await o._def.args.parseAsync(f, n).catch((ve) => {
+                throw l.addIssue(s(f, ve)), l;
+              }), C = await Reflect.apply(i, this, v);
+              return await o._def.returns._def.type.parseAsync(C, n).catch((ve) => {
+                throw l.addIssue(a(C, ve)), l;
+              });
+            });
+          } else {
+            let o = this;
+            return b(function(...f) {
+              let l = o._def.args.safeParse(f, n);
+              if (!l.success) throw new w([s(f, l.error)]);
+              let v = Reflect.apply(i, this, l.data), C = o._def.returns.safeParse(v, n);
+              if (!C.success) throw new w([a(v, C.error)]);
+              return C.data;
+            });
+          }
+        }
+        parameters() {
+          return this._def.args;
+        }
+        returnType() {
+          return this._def.returns;
+        }
+        args(...e) {
+          return new r({ ...this._def, args: N.create(e).rest(Z.create()) });
+        }
+        returns(e) {
+          return new r({ ...this._def, returns: e });
+        }
+        implement(e) {
+          return this.parse(e);
+        }
+        strictImplement(e) {
+          return this.parse(e);
+        }
+        static create(e, t, s) {
+          return new r({ args: e || N.create([]).rest(Z.create()), returns: t || Z.create(), typeName: m.ZodFunction, ..._(s) });
+        }
+      }, H = class extends g {
+        get schema() {
+          return this._def.getter();
+        }
+        _parse(e) {
+          let { ctx: t } = this._processInputParams(e);
+          return this._def.getter()._parse({ data: t.data, path: t.path, parent: t });
+        }
+      };
+      H.create = (r, e) => new H({ getter: r, typeName: m.ZodLazy, ..._(e) });
+      var Q = class extends g {
+        _parse(e) {
+          if (e.data !== this._def.value) {
+            let t = this._getOrReturnCtx(e);
+            return d(t, { received: t.data, code: c.invalid_literal, expected: this._def.value }), p;
+          }
+          return { status: "valid", value: e.data };
+        }
+        get value() {
+          return this._def.value;
+        }
+      };
+      Q.create = (r, e) => new Q({ value: r, typeName: m.ZodLiteral, ..._(e) });
+      function Ee(r, e) {
+        return new X({ values: r, typeName: m.ZodEnum, ..._(e) });
+      }
+      var X = class r extends g {
+        _parse(e) {
+          if (typeof e.data != "string") {
+            let t = this._getOrReturnCtx(e), s = this._def.values;
+            return d(t, { expected: y.joinValues(s), received: t.parsedType, code: c.invalid_type }), p;
+          }
+          if (this._cache || (this._cache = new Set(this._def.values)), !this._cache.has(e.data)) {
+            let t = this._getOrReturnCtx(e), s = this._def.values;
+            return d(t, { received: t.data, code: c.invalid_enum_value, options: s }), p;
+          }
+          return b(e.data);
+        }
+        get options() {
+          return this._def.values;
+        }
+        get enum() {
+          let e = {};
+          for (let t of this._def.values) e[t] = t;
+          return e;
+        }
+        get Values() {
+          let e = {};
+          for (let t of this._def.values) e[t] = t;
+          return e;
+        }
+        get Enum() {
+          let e = {};
+          for (let t of this._def.values) e[t] = t;
+          return e;
+        }
+        extract(e, t = this._def) {
+          return r.create(e, { ...this._def, ...t });
+        }
+        exclude(e, t = this._def) {
+          return r.create(this.options.filter((s) => !e.includes(s)), { ...this._def, ...t });
+        }
+      };
+      X.create = Ee;
+      var K = class extends g {
+        _parse(e) {
+          let t = y.getValidEnumValues(this._def.values), s = this._getOrReturnCtx(e);
+          if (s.parsedType !== u.string && s.parsedType !== u.number) {
+            let a = y.objectValues(t);
+            return d(s, { expected: y.joinValues(a), received: s.parsedType, code: c.invalid_type }), p;
+          }
+          if (this._cache || (this._cache = new Set(y.getValidEnumValues(this._def.values))), !this._cache.has(e.data)) {
+            let a = y.objectValues(t);
+            return d(s, { received: s.data, code: c.invalid_enum_value, options: a }), p;
+          }
+          return b(e.data);
+        }
+        get enum() {
+          return this._def.values;
+        }
+      };
+      K.create = (r, e) => new K({ values: r, typeName: m.ZodNativeEnum, ..._(e) });
+      var D = class extends g {
+        unwrap() {
+          return this._def.type;
+        }
+        _parse(e) {
+          let { ctx: t } = this._processInputParams(e);
+          if (t.parsedType !== u.promise && t.common.async === false) return d(t, { code: c.invalid_type, expected: u.promise, received: t.parsedType }), p;
+          let s = t.parsedType === u.promise ? t.data : Promise.resolve(t.data);
+          return b(s.then((a) => this._def.type.parseAsync(a, { path: t.path, errorMap: t.common.contextualErrorMap })));
+        }
+      };
+      D.create = (r, e) => new D({ type: r, typeName: m.ZodPromise, ..._(e) });
+      var A = class extends g {
+        innerType() {
+          return this._def.schema;
+        }
+        sourceType() {
+          return this._def.schema._def.typeName === m.ZodEffects ? this._def.schema.sourceType() : this._def.schema;
+        }
+        _parse(e) {
+          let { status: t, ctx: s } = this._processInputParams(e), a = this._def.effect || null, n = { addIssue: (i) => {
+            d(s, i), i.fatal ? t.abort() : t.dirty();
+          }, get path() {
+            return s.path;
+          } };
+          if (n.addIssue = n.addIssue.bind(n), a.type === "preprocess") {
+            let i = a.transform(s.data, n);
+            if (s.common.async) return Promise.resolve(i).then(async (o) => {
+              if (t.value === "aborted") return p;
+              let f = await this._def.schema._parseAsync({ data: o, path: s.path, parent: s });
+              return f.status === "aborted" ? p : f.status === "dirty" ? L(f.value) : t.value === "dirty" ? L(f.value) : f;
+            });
+            {
+              if (t.value === "aborted") return p;
+              let o = this._def.schema._parseSync({ data: i, path: s.path, parent: s });
+              return o.status === "aborted" ? p : o.status === "dirty" ? L(o.value) : t.value === "dirty" ? L(o.value) : o;
+            }
+          }
+          if (a.type === "refinement") {
+            let i = (o) => {
+              let f = a.refinement(o, n);
+              if (s.common.async) return Promise.resolve(f);
+              if (f instanceof Promise) throw new Error("Async refinement encountered during synchronous parse operation. Use .parseAsync instead.");
+              return o;
+            };
+            if (s.common.async === false) {
+              let o = this._def.schema._parseSync({ data: s.data, path: s.path, parent: s });
+              return o.status === "aborted" ? p : (o.status === "dirty" && t.dirty(), i(o.value), { status: t.value, value: o.value });
+            } else return this._def.schema._parseAsync({ data: s.data, path: s.path, parent: s }).then((o) => o.status === "aborted" ? p : (o.status === "dirty" && t.dirty(), i(o.value).then(() => ({ status: t.value, value: o.value }))));
+          }
+          if (a.type === "transform") if (s.common.async === false) {
+            let i = this._def.schema._parseSync({ data: s.data, path: s.path, parent: s });
+            if (!P(i)) return p;
+            let o = a.transform(i.value, n);
+            if (o instanceof Promise) throw new Error("Asynchronous transform encountered during synchronous parse operation. Use .parseAsync instead.");
+            return { status: t.value, value: o };
+          } else return this._def.schema._parseAsync({ data: s.data, path: s.path, parent: s }).then((i) => P(i) ? Promise.resolve(a.transform(i.value, n)).then((o) => ({ status: t.value, value: o })) : p);
+          y.assertNever(a);
+        }
+      };
+      A.create = (r, e, t) => new A({ schema: r, typeName: m.ZodEffects, effect: e, ..._(t) });
+      A.createWithPreprocess = (r, e, t) => new A({ schema: e, effect: { type: "preprocess", transform: r }, typeName: m.ZodEffects, ..._(t) });
+      var S = class extends g {
+        _parse(e) {
+          return this._getType(e) === u.undefined ? b(void 0) : this._def.innerType._parse(e);
+        }
+        unwrap() {
+          return this._def.innerType;
+        }
+      };
+      S.create = (r, e) => new S({ innerType: r, typeName: m.ZodOptional, ..._(e) });
+      var I = class extends g {
+        _parse(e) {
+          return this._getType(e) === u.null ? b(null) : this._def.innerType._parse(e);
+        }
+        unwrap() {
+          return this._def.innerType;
+        }
+      };
+      I.create = (r, e) => new I({ innerType: r, typeName: m.ZodNullable, ..._(e) });
+      var ee = class extends g {
+        _parse(e) {
+          let { ctx: t } = this._processInputParams(e), s = t.data;
+          return t.parsedType === u.undefined && (s = this._def.defaultValue()), this._def.innerType._parse({ data: s, path: t.path, parent: t });
+        }
+        removeDefault() {
+          return this._def.innerType;
+        }
+      };
+      ee.create = (r, e) => new ee({ innerType: r, typeName: m.ZodDefault, defaultValue: typeof e.default == "function" ? e.default : () => e.default, ..._(e) });
+      var te = class extends g {
+        _parse(e) {
+          let { ctx: t } = this._processInputParams(e), s = { ...t, common: { ...t.common, issues: [] } }, a = this._def.innerType._parse({ data: s.data, path: s.path, parent: { ...s } });
+          return ae(a) ? a.then((n) => ({ status: "valid", value: n.status === "valid" ? n.value : this._def.catchValue({ get error() {
+            return new w(s.common.issues);
+          }, input: s.data }) })) : { status: "valid", value: a.status === "valid" ? a.value : this._def.catchValue({ get error() {
+            return new w(s.common.issues);
+          }, input: s.data }) };
+        }
+        removeCatch() {
+          return this._def.innerType;
+        }
+      };
+      te.create = (r, e) => new te({ innerType: r, typeName: m.ZodCatch, catchValue: typeof e.catch == "function" ? e.catch : () => e.catch, ..._(e) });
+      var ue = class extends g {
+        _parse(e) {
+          if (this._getType(e) !== u.nan) {
+            let s = this._getOrReturnCtx(e);
+            return d(s, { code: c.invalid_type, expected: u.nan, received: s.parsedType }), p;
+          }
+          return { status: "valid", value: e.data };
+        }
+      };
+      ue.create = (r) => new ue({ typeName: m.ZodNaN, ..._(r) });
+      var mt = /* @__PURE__ */ Symbol("zod_brand"), fe = class extends g {
+        _parse(e) {
+          let { ctx: t } = this._processInputParams(e), s = t.data;
+          return this._def.type._parse({ data: s, path: t.path, parent: t });
+        }
+        unwrap() {
+          return this._def.type;
+        }
+      }, he = class r extends g {
+        _parse(e) {
+          let { status: t, ctx: s } = this._processInputParams(e);
+          if (s.common.async) return (async () => {
+            let n = await this._def.in._parseAsync({ data: s.data, path: s.path, parent: s });
+            return n.status === "aborted" ? p : n.status === "dirty" ? (t.dirty(), L(n.value)) : this._def.out._parseAsync({ data: n.value, path: s.path, parent: s });
+          })();
+          {
+            let a = this._def.in._parseSync({ data: s.data, path: s.path, parent: s });
+            return a.status === "aborted" ? p : a.status === "dirty" ? (t.dirty(), { status: "dirty", value: a.value }) : this._def.out._parseSync({ data: a.value, path: s.path, parent: s });
+          }
+        }
+        static create(e, t) {
+          return new r({ in: e, out: t, typeName: m.ZodPipeline });
+        }
+      }, re = class extends g {
+        _parse(e) {
+          let t = this._def.innerType._parse(e), s = (a) => (P(a) && (a.value = Object.freeze(a.value)), a);
+          return ae(t) ? t.then((a) => s(a)) : s(t);
+        }
+        unwrap() {
+          return this._def.innerType;
+        }
+      };
+      re.create = (r, e) => new re({ innerType: r, typeName: m.ZodReadonly, ..._(e) });
+      function Re(r, e) {
+        let t = typeof r == "function" ? r(e) : typeof r == "string" ? { message: r } : r;
+        return typeof t == "string" ? { message: t } : t;
+      }
+      function $e(r, e = {}, t) {
+        return r ? z.create().superRefine((s, a) => {
+          let n = r(s);
+          if (n instanceof Promise) return n.then((i) => {
+            if (!i) {
+              let o = Re(e, s), f = o.fatal ?? t ?? true;
+              a.addIssue({ code: "custom", ...o, fatal: f });
+            }
+          });
+          if (!n) {
+            let i = Re(e, s), o = i.fatal ?? t ?? true;
+            a.addIssue({ code: "custom", ...i, fatal: o });
+          }
+        }) : z.create();
+      }
+      var _t = { object: T.lazycreate }, m;
+      (function(r) {
+        r.ZodString = "ZodString", r.ZodNumber = "ZodNumber", r.ZodNaN = "ZodNaN", r.ZodBigInt = "ZodBigInt", r.ZodBoolean = "ZodBoolean", r.ZodDate = "ZodDate", r.ZodSymbol = "ZodSymbol", r.ZodUndefined = "ZodUndefined", r.ZodNull = "ZodNull", r.ZodAny = "ZodAny", r.ZodUnknown = "ZodUnknown", r.ZodNever = "ZodNever", r.ZodVoid = "ZodVoid", r.ZodArray = "ZodArray", r.ZodObject = "ZodObject", r.ZodUnion = "ZodUnion", r.ZodDiscriminatedUnion = "ZodDiscriminatedUnion", r.ZodIntersection = "ZodIntersection", r.ZodTuple = "ZodTuple", r.ZodRecord = "ZodRecord", r.ZodMap = "ZodMap", r.ZodSet = "ZodSet", r.ZodFunction = "ZodFunction", r.ZodLazy = "ZodLazy", r.ZodLiteral = "ZodLiteral", r.ZodEnum = "ZodEnum", r.ZodEffects = "ZodEffects", r.ZodNativeEnum = "ZodNativeEnum", r.ZodOptional = "ZodOptional", r.ZodNullable = "ZodNullable", r.ZodDefault = "ZodDefault", r.ZodCatch = "ZodCatch", r.ZodPromise = "ZodPromise", r.ZodBranded = "ZodBranded", r.ZodPipeline = "ZodPipeline", r.ZodReadonly = "ZodReadonly";
+      })(m || (m = {}));
+      var gt = (r, e = { message: `Input not instance of ${r.name}` }) => $e((t) => t instanceof r, e), Ze = V.create, Me = F.create, yt = ue.create, vt = B.create, Pe = U.create, xt = W.create, kt = ie.create, bt = q.create, wt = J.create, Tt = z.create, Ct = Z.create, St = R.create, Ot = oe.create, At = M.create, Rt = T.create, jt = T.strictCreate, Nt = Y.create, It = _e.create, Et = G.create, $t = N.create, Zt = ge.create, Mt = ce.create, Pt = de.create, Vt = ye.create, zt = H.create, Dt = Q.create, Lt = X.create, Ft = K.create, Bt = D.create, Ut = A.create, Wt = S.create, qt = I.create, Jt = A.createWithPreprocess, Yt = he.create, Gt = () => Ze().optional(), Ht = () => Me().optional(), Qt = () => Pe().optional(), Xt = { string: ((r) => V.create({ ...r, coerce: true })), number: ((r) => F.create({ ...r, coerce: true })), boolean: ((r) => U.create({ ...r, coerce: true })), bigint: ((r) => B.create({ ...r, coerce: true })), date: ((r) => W.create({ ...r, coerce: true })) };
+      var Kt = p;
+      var er = x.object({ pane_id: x.string().min(1).nullable() }), tr = x.object({ recovery_id: x.string().min(1), pane_attempt_id: x.string().min(1), pane_id: x.string().min(1).nullable() }), rr = x.object({ recovery_id: x.string().min(1), worker_name: x.string().min(1), replacement_generation: x.number().int(), pane_attempt_id: x.string().min(1), launch_attempt_id: x.string().min(1), launch_nonce: x.string().min(1), outcome: x.literal("binary_attestation_failed"), cleanup_verified: x.literal(true), provider_pid: x.null(), error: x.string().regex(/^worker_binary_attestation_failed:[^:]+:[a-z_]+$/), written_at: x.string().refine((r) => Number.isFinite(Date.parse(r))) }), Te = x.string().min(1).refine((r) => r === r.trim()), Ve = x.string().refine((r) => Number.isFinite(Date.parse(r))), sr = { schema_version: x.literal(1), attempt_id: x.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i), nonce: x.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i), instance_id: x.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i), team_name: Te, worker_name: Te, pane_id: Te, provider: x.enum(["claude", "codex", "gemini", "cursor", "grok", "antigravity"]), created_at: Ve }, ar = x.object({ ...sr, kind: x.literal("worker_launch_binary_attestation_failed"), error: x.string().min(1), authority_digest: x.string().regex(/^[0-9a-f]{64}$/), provider_spawned: x.boolean().optional(), cleanup_verified: x.boolean().optional(), written_at: Ve });
+      function nr(r) {
+        let e = er.safeParse(r);
+        return e.success ? e.data : null;
+      }
+      function ir(r) {
+        let e = tr.safeParse(r);
+        return e.success ? e.data : null;
+      }
+      function or(r) {
+        let e = rr.safeParse(r);
+        return e.success ? e.data : null;
+      }
+      function cr(r) {
+        let e = ar.safeParse(r);
+        return e.success ? e.data : null;
+      }
+      return Be(dr);
+    })();
+  }
+});
+
 // scripts/lib/regular-file.mjs
 function readFlags() {
   return import_node_fs.constants.O_RDONLY | (import_node_fs.constants.O_NONBLOCK ?? 0) | (import_node_fs.constants.O_NOCTTY ?? 0);
@@ -8199,14 +9738,14 @@ function redactErrorStack(stack, providedRoot, trustedRoot) {
   const [header, ...frames] = lines;
   return [header, ...frames.map((frame) => redactCanonicalRoots(frame, providedRoot, trustedRoot))].join(newline);
 }
-var import_crypto, import_node_async_hooks, import_child_process, import_fs, import_os2, import_path2, import_url, WORKSPACE_MARKER, OmcPaths, MAX_WORKTREE_CACHE_SIZE, worktreeCacheMap, gitTopLevelCacheMap, superprojectCacheMap, canonicalWorkingDirectoryRoots, GIT_PROBE_ENVIRONMENT_KEYS, MAX_GIT_MARKER_BYTES, workspaceCacheMap, SENSITIVE_DIR_BASENAMES, worktreePathRenderScope, projectIdentifierOperationScope, gitShowToplevelProbeForTests, dualDirWarnings, ForeignWorkingDirectoryError;
+var import_node_async_hooks, import_child_process, import_fs, import_crypto, import_os2, import_path2, import_url, WORKSPACE_MARKER, OmcPaths, MAX_WORKTREE_CACHE_SIZE, worktreeCacheMap, gitTopLevelCacheMap, superprojectCacheMap, canonicalWorkingDirectoryRoots, GIT_PROBE_ENVIRONMENT_KEYS, MAX_GIT_MARKER_BYTES, workspaceCacheMap, SENSITIVE_DIR_BASENAMES, worktreePathRenderScope, projectIdentifierOperationScope, gitShowToplevelProbeForTests, dualDirWarnings, ForeignWorkingDirectoryError;
 var init_worktree_paths = __esm({
   "src/lib/worktree-paths.ts"() {
     "use strict";
-    import_crypto = require("crypto");
     import_node_async_hooks = require("node:async_hooks");
     import_child_process = require("child_process");
     import_fs = require("fs");
+    import_crypto = require("crypto");
     import_os2 = require("os");
     import_path2 = require("path");
     import_url = require("url");
@@ -8514,6 +10053,7 @@ var init_state_paths = __esm({
       recoveryIntent: (teamName, recoveryId) => `.omc/state/team/${teamName}/recovery/intents/${recoveryId}.json`,
       recoveryAttempts: (teamName) => `.omc/state/team/${teamName}/recovery/attempts`,
       recoveryAttempt: (teamName, recoveryId) => `.omc/state/team/${teamName}/recovery/attempts/${recoveryId}.json`,
+      recoveryRefusalSettlement: (teamName, recoveryId) => `.omc/state/team/${teamName}/recovery/refusal-settlement/${recoveryId}.json`,
       recoveryActivation: (teamName, recoveryId, paneAttemptId) => `.omc/state/team/${teamName}/recovery/activation/${recoveryId}/${paneAttemptId}`,
       recoveryReady: (teamName, recoveryId, paneAttemptId) => `.omc/state/team/${teamName}/recovery/activation/${recoveryId}/${paneAttemptId}/ready.json`,
       recoveryActivate: (teamName, recoveryId, paneAttemptId) => `.omc/state/team/${teamName}/recovery/activation/${recoveryId}/${paneAttemptId}/activate.json`,
@@ -8833,7 +10373,7 @@ async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 1e4) {
           continue;
         }
         if (Date.now() >= deadline) throw new Error("process_identity_lock_timeout");
-        await new Promise((resolve18) => setTimeout(resolve18, 25));
+        await new Promise((resolve19) => setTimeout(resolve19, 25));
         continue;
       }
       try {
@@ -8854,7 +10394,7 @@ async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 1e4) {
           }
         }
         if (Date.now() >= deadline) throw new Error("process_identity_lock_timeout");
-        await new Promise((resolve18) => setTimeout(resolve18, 25));
+        await new Promise((resolve19) => setTimeout(resolve19, 25));
       }
     }
     return await fn();
@@ -9757,7 +11297,7 @@ function isStringArray(value) {
 }
 function isWorkerInfo(value) {
   if (!isRecord2(value) || typeof value.name !== "string" || !WORKER_NAME_SAFE_PATTERN.test(value.name) || !isSafeCounter(value.index) || value.index < 1) return false;
-  return (value.role === void 0 || typeof value.role === "string") && (value.assigned_tasks === void 0 || isStringArray(value.assigned_tasks)) && (value.worker_cli === void 0 || ["claude", "codex", "gemini", "cursor", "grok", "antigravity"].includes(value.worker_cli)) && (value.pid === void 0 || isSafeCounter(value.pid) && value.pid > 0) && (value.pane_id === void 0 || typeof value.pane_id === "string") && (value.working_dir === void 0 || typeof value.working_dir === "string") && (value.worktree_repo_root === void 0 || typeof value.worktree_repo_root === "string") && (value.worktree_path === void 0 || typeof value.worktree_path === "string") && (value.worktree_branch === void 0 || typeof value.worktree_branch === "string") && (value.worktree_detached === void 0 || typeof value.worktree_detached === "boolean") && (value.worktree_created === void 0 || typeof value.worktree_created === "boolean") && (value.team_state_root === void 0 || typeof value.team_state_root === "string") && (value.output_file === void 0 || typeof value.output_file === "string") && (value.recovery_id === void 0 || isNonEmptyString2(value.recovery_id)) && (value.replacement_generation === void 0 || isSafeCounter(value.replacement_generation)) && (value.pane_attempt_id === void 0 || isNonEmptyString2(value.pane_attempt_id)) && (value.operational_state === void 0 || ["starting", "active", "dead", "stopped"].includes(value.operational_state)) && (value.launch_attempt_id === void 0 || isNonEmptyString2(value.launch_attempt_id)) && (value.launch_descriptor === void 0 || isLaunchDescriptor(value.launch_descriptor));
+  return (value.role === void 0 || typeof value.role === "string") && (value.assigned_tasks === void 0 || isStringArray(value.assigned_tasks)) && (value.worker_cli === void 0 || ["claude", "codex", "gemini", "cursor", "grok", "antigravity"].includes(value.worker_cli)) && (value.pid === void 0 || isSafeCounter(value.pid) && value.pid > 0) && (value.pane_id === void 0 || typeof value.pane_id === "string") && (value.working_dir === void 0 || typeof value.working_dir === "string") && (value.worktree_repo_root === void 0 || typeof value.worktree_repo_root === "string") && (value.worktree_path === void 0 || typeof value.worktree_path === "string") && (value.worktree_branch === void 0 || typeof value.worktree_branch === "string") && (value.worktree_detached === void 0 || typeof value.worktree_detached === "boolean") && (value.worktree_created === void 0 || typeof value.worktree_created === "boolean") && (value.team_state_root === void 0 || typeof value.team_state_root === "string") && (value.output_file === void 0 || typeof value.output_file === "string") && (value.recovery_id === void 0 || isNonEmptyString2(value.recovery_id)) && (value.replacement_generation === void 0 || isSafeCounter(value.replacement_generation)) && (value.pane_attempt_id === void 0 || isNonEmptyString2(value.pane_attempt_id)) && (value.operational_state === void 0 || ["starting", "active", "dead", "stopped"].includes(value.operational_state)) && (value.launch_attempt_id === void 0 || isNonEmptyString2(value.launch_attempt_id)) && (value.proven_unspawned_pane === void 0 || typeof value.proven_unspawned_pane === "boolean") && (value.launch_descriptor === void 0 || isLaunchDescriptor(value.launch_descriptor));
 }
 function isLaunchDescriptor(value) {
   return isRecord2(value) && value.schema_version === 1 && ["claude", "codex", "gemini", "cursor", "grok", "antigravity"].includes(value.provider) && (value.model === null || typeof value.model === "string") && isNonEmptyString2(value.binary) && isStringArray(value.args);
@@ -10833,7 +12373,7 @@ var init_semver_compare = __esm({
 });
 
 // src/utils/cache-occupancy.ts
-var import_fs8, import_os3, import_promises6, import_crypto4, import_path10;
+var import_fs8, import_os3, import_promises6, import_crypto4, import_path10, FOREIGN_RECORD_MAX_AGE_MS, RENEW_INTERVAL_MS;
 var init_cache_occupancy = __esm({
   "src/utils/cache-occupancy.ts"() {
     "use strict";
@@ -10843,6 +12383,8 @@ var init_cache_occupancy = __esm({
     import_crypto4 = require("crypto");
     import_path10 = require("path");
     init_config_dir();
+    FOREIGN_RECORD_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1e3;
+    RENEW_INTERVAL_MS = 24 * 60 * 60 * 1e3;
   }
 });
 
@@ -11084,7 +12626,7 @@ function isAllowedLoopbackProxyUrl(urlString, port) {
   if (parsed.protocol !== "http:") return false;
   const hostname2 = parsed.hostname.toLowerCase();
   if (hostname2 !== "127.0.0.1" && hostname2 !== "localhost") return false;
-  if (parsed.port !== String(port)) return false;
+  if ((parsed.port || "80") !== String(port)) return false;
   if (parsed.username || parsed.password) return false;
   const pathLower = parsed.pathname.toLowerCase();
   return !DANGEROUS_PATHS.some((dangerous) => pathLower.startsWith(dangerous));
@@ -11165,7 +12707,7 @@ function isAccountPoolGateway(baseUrl) {
   if (port === void 0) return false;
   try {
     const url = new URL(baseUrl);
-    return url.protocol === "http:" && url.hostname === "127.0.0.1" && url.port === String(port);
+    return url.protocol === "http:" && url.hostname === "127.0.0.1" && (url.port || "80") === String(port);
   } catch {
     return false;
   }
@@ -12784,29 +14326,49 @@ var init_security_config = __esm({
   }
 });
 
+// src/team/binary-attestation.ts
+function isWorkerBinaryAttestation(value) {
+  if (!value || typeof value !== "object") return false;
+  const record2 = value;
+  if (record2.status === "skipped_platform") return true;
+  return record2.status === "attested" && typeof record2.path === "string" && typeof record2.realpath === "string" && typeof record2.dev === "string" && typeof record2.ino === "string" && typeof record2.uid === "number" && typeof record2.mode === "number" && typeof record2.size === "string" && typeof record2.mtimeNs === "string" && Array.isArray(record2.chain) && record2.chain.every((entry) => {
+    const link3 = entry;
+    return !!link3 && typeof link3.path === "string" && typeof link3.dev === "string" && typeof link3.ino === "string";
+  });
+}
+var import_fs16, import_path18;
+var init_binary_attestation = __esm({
+  "src/team/binary-attestation.ts"() {
+    "use strict";
+    import_fs16 = require("fs");
+    import_path18 = require("path");
+  }
+});
+
 // src/team/model-contract.ts
-var import_child_process3, import_path18;
+var import_child_process3, import_path19;
 var init_model_contract = __esm({
   "src/team/model-contract.ts"() {
     "use strict";
     import_child_process3 = require("child_process");
-    import_path18 = require("path");
+    import_path19 = require("path");
     init_team_name();
     init_delegation_enforcer();
     init_models();
     init_security_config();
+    init_binary_attestation();
   }
 });
 
 // src/team/cli-detection.ts
-var import_fs16, import_path19, import_child_process4;
+var import_fs17, import_path20, import_child_process4;
 var init_cli_detection = __esm({
   "src/team/cli-detection.ts"() {
     "use strict";
     init_model_contract();
     init_model_contract();
-    import_fs16 = require("fs");
-    import_path19 = __toESM(require("path"), 1);
+    import_fs17 = require("fs");
+    import_path20 = __toESM(require("path"), 1);
     import_child_process4 = require("child_process");
   }
 });
@@ -13210,19 +14772,19 @@ function resolveTmuxBinaryPath() {
     if (result.status !== 0) return "tmux";
     const candidates = result.stdout?.split(/\r?\n/).map((line) => line.trim()).filter(Boolean) ?? [];
     const first = candidates[0];
-    if (first && ((0, import_path20.isAbsolute)(first) || import_path20.win32.isAbsolute(first))) {
+    if (first && ((0, import_path21.isAbsolute)(first) || import_path21.win32.isAbsolute(first))) {
       return first;
     }
   } catch {
   }
   return "tmux";
 }
-var import_child_process5, import_path20, import_util5;
+var import_child_process5, import_path21, import_util5;
 var init_tmux_utils = __esm({
   "src/cli/tmux-utils.ts"() {
     "use strict";
     import_child_process5 = require("child_process");
-    import_path20 = require("path");
+    import_path21 = require("path");
     import_util5 = require("util");
   }
 });
@@ -13604,7 +15166,7 @@ function processGroupIdSync(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   if (process.platform === "linux") {
     try {
-      const stat3 = (0, import_fs17.readFileSync)(`/proc/${pid}/stat`, "utf8");
+      const stat3 = (0, import_fs18.readFileSync)(`/proc/${pid}/stat`, "utf8");
       const closeParen = stat3.lastIndexOf(")");
       if (closeParen === -1) return null;
       const fields = stat3.substring(closeParen + 2).split(" ");
@@ -13790,7 +15352,7 @@ function getProcessStartIdentitySync(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   if (process.platform === "linux") {
     try {
-      const stat3 = (0, import_fs17.readFileSync)(`/proc/${pid}/stat`, "utf8");
+      const stat3 = (0, import_fs18.readFileSync)(`/proc/${pid}/stat`, "utf8");
       const closeParen = stat3.lastIndexOf(")");
       if (closeParen === -1) return null;
       const fields = stat3.substring(closeParen + 2).split(" ");
@@ -13902,12 +15464,12 @@ async function isProcessIdentityLive(pid, expectedStartIdentity, deadlineAt) {
   if (identity === null) return isProcessAlive(pid) ? "unknown" : "dead";
   return identity === expected ? "live" : "mismatch";
 }
-var import_child_process6, import_fs17, import_util6, fsPromises, execFileAsync2;
+var import_child_process6, import_fs18, import_util6, fsPromises, execFileAsync2;
 var init_process_utils = __esm({
   "src/platform/process-utils.ts"() {
     "use strict";
     import_child_process6 = require("child_process");
-    import_fs17 = require("fs");
+    import_fs18 = require("fs");
     import_util6 = require("util");
     fsPromises = __toESM(require("fs/promises"), 1);
     execFileAsync2 = (0, import_util6.promisify)(import_child_process6.execFile);
@@ -13947,7 +15509,7 @@ async function renameWithRetry(tempPath, filePath, maxAttempts = 10, delayMs = 3
       }
       lastError = error2;
       if (attempt < maxAttempts - 1) {
-        await new Promise((resolve18) => setTimeout(resolve18, delayMs));
+        await new Promise((resolve19) => setTimeout(resolve19, delayMs));
       }
     }
   }
@@ -14140,12 +15702,12 @@ var init_atomic_write = __esm({
 });
 
 // src/platform/index.ts
-var path3, import_fs18, PLATFORM;
+var path3, import_fs19, PLATFORM;
 var init_platform = __esm({
   "src/platform/index.ts"() {
     "use strict";
     path3 = __toESM(require("path"), 1);
-    import_fs18 = require("fs");
+    import_fs19 = require("fs");
     init_process_utils();
     PLATFORM = process.platform;
   }
@@ -14154,11 +15716,12 @@ var init_platform = __esm({
 // src/lib/file-lock.ts
 function isLockStale(lockPath, staleLockMs) {
   try {
-    const stat3 = (0, import_fs19.statSync)(lockPath);
+    const stat3 = (0, import_fs20.statSync)(lockPath);
+    if (!stat3.isFile()) return true;
     const ageMs = Date.now() - stat3.mtimeMs;
     if (ageMs < staleLockMs) return false;
     try {
-      const raw = (0, import_fs19.readFileSync)(lockPath, "utf-8");
+      const raw = readRegularFile(lockPath);
       const payload = JSON.parse(raw);
       if (payload.pid && isProcessAlive(payload.pid)) return false;
     } catch {
@@ -14174,21 +15737,21 @@ function lockPathFor(filePath) {
 function tryAcquireSync(lockPath, staleLockMs) {
   ensureDirSync(path4.dirname(lockPath));
   try {
-    const fd = (0, import_fs19.openSync)(
+    const fd = (0, import_fs20.openSync)(
       lockPath,
-      import_fs19.constants.O_CREAT | import_fs19.constants.O_EXCL | import_fs19.constants.O_WRONLY,
+      import_fs20.constants.O_CREAT | import_fs20.constants.O_EXCL | import_fs20.constants.O_WRONLY,
       384
     );
     try {
       const payload = JSON.stringify({ pid: process.pid, timestamp: Date.now() });
-      (0, import_fs19.writeSync)(fd, payload, null, "utf-8");
+      (0, import_fs20.writeSync)(fd, payload, null, "utf-8");
     } catch (writeErr) {
       try {
-        (0, import_fs19.closeSync)(fd);
+        (0, import_fs20.closeSync)(fd);
       } catch {
       }
       try {
-        (0, import_fs19.unlinkSync)(lockPath);
+        (0, import_fs20.unlinkSync)(lockPath);
       } catch {
       }
       throw writeErr;
@@ -14198,25 +15761,25 @@ function tryAcquireSync(lockPath, staleLockMs) {
     if (err && typeof err === "object" && "code" in err && err.code === "EEXIST") {
       if (isLockStale(lockPath, staleLockMs)) {
         try {
-          (0, import_fs19.unlinkSync)(lockPath);
+          (0, import_fs20.unlinkSync)(lockPath);
         } catch {
         }
         try {
-          const fd = (0, import_fs19.openSync)(
+          const fd = (0, import_fs20.openSync)(
             lockPath,
-            import_fs19.constants.O_CREAT | import_fs19.constants.O_EXCL | import_fs19.constants.O_WRONLY,
+            import_fs20.constants.O_CREAT | import_fs20.constants.O_EXCL | import_fs20.constants.O_WRONLY,
             384
           );
           try {
             const payload = JSON.stringify({ pid: process.pid, timestamp: Date.now() });
-            (0, import_fs19.writeSync)(fd, payload, null, "utf-8");
+            (0, import_fs20.writeSync)(fd, payload, null, "utf-8");
           } catch (writeErr) {
             try {
-              (0, import_fs19.closeSync)(fd);
+              (0, import_fs20.closeSync)(fd);
             } catch {
             }
             try {
-              (0, import_fs19.unlinkSync)(lockPath);
+              (0, import_fs20.unlinkSync)(lockPath);
             } catch {
             }
             throw writeErr;
@@ -14256,11 +15819,11 @@ function acquireFileLockSync(lockPath, opts) {
 }
 function releaseFileLockSync(handle) {
   try {
-    (0, import_fs19.closeSync)(handle.fd);
+    (0, import_fs20.closeSync)(handle.fd);
   } catch {
   }
   try {
-    (0, import_fs19.unlinkSync)(handle.path);
+    (0, import_fs20.unlinkSync)(handle.path);
   } catch {
   }
 }
@@ -14276,7 +15839,7 @@ function withFileLockSync(lockPath, fn, opts) {
   }
 }
 function sleep(ms) {
-  return new Promise((resolve18) => setTimeout(resolve18, ms));
+  return new Promise((resolve19) => setTimeout(resolve19, ms));
 }
 async function acquireFileLock(lockPath, opts) {
   const staleLockMs = opts?.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
@@ -14306,12 +15869,13 @@ async function withFileLock(lockPath, fn, opts) {
     releaseFileLock(handle);
   }
 }
-var import_fs19, path4, DEFAULT_STALE_LOCK_MS, DEFAULT_RETRY_DELAY_MS;
+var import_fs20, path4, DEFAULT_STALE_LOCK_MS, DEFAULT_RETRY_DELAY_MS;
 var init_file_lock = __esm({
   "src/lib/file-lock.ts"() {
     "use strict";
-    import_fs19 = require("fs");
+    import_fs20 = require("fs");
     path4 = __toESM(require("path"), 1);
+    init_regular_file();
     init_atomic_write();
     init_platform();
     DEFAULT_STALE_LOCK_MS = 3e4;
@@ -14320,13 +15884,13 @@ var init_file_lock = __esm({
 });
 
 // src/lib/host-load-gate.ts
-var import_os5, import_fs20, import_path21;
+var import_os5, import_fs21, import_path22;
 var init_host_load_gate = __esm({
   "src/lib/host-load-gate.ts"() {
     "use strict";
     import_os5 = require("os");
-    import_fs20 = require("fs");
-    import_path21 = require("path");
+    import_fs21 = require("fs");
+    import_path22 = require("path");
     init_paths();
   }
 });
@@ -14463,11 +16027,11 @@ function buildWindowsSupervisorSource() {
 }
 function canonicalAuthorityDigest(input) {
   const env = Object.fromEntries(Object.entries(input.providerEnv).sort(([a], [b]) => a.localeCompare(b)));
-  const payload = JSON.stringify({ protocol: WORKER_LAUNCH_AUTHORITY_PROTOCOL, nonce: input.containmentNonce ?? "", supervisor_source_sha256: input.supervisorSourceSha256 ?? "", identity: identityOf(input.identity), provider_argv: [...input.providerArgv], provider_env: env, cwd: (0, import_node_path5.resolve)(input.cwd) });
+  const payload = JSON.stringify({ protocol: WORKER_LAUNCH_AUTHORITY_PROTOCOL, nonce: input.containmentNonce ?? "", supervisor_source_sha256: input.supervisorSourceSha256 ?? "", identity: identityOf(input.identity), provider_argv: [...input.providerArgv], provider_env: env, cwd: (0, import_node_path5.resolve)(input.cwd), ...input.binaryAttestation ? { binary_attestation: input.binaryAttestation } : {} });
   return (0, import_node_crypto5.createHash)("sha256").update(payload, "utf8").digest("hex");
 }
 function sleep2(ms) {
-  return new Promise((resolve18) => setTimeout(resolve18, ms));
+  return new Promise((resolve19) => setTimeout(resolve19, ms));
 }
 function isExactText(value) {
   return typeof value === "string" && value.length > 0 && value === value.trim();
@@ -14767,6 +16331,9 @@ async function loadWorkerLaunchAttempt(input) {
 }
 function buildWorkerLaunchBootstrapSpec(attempt, providerArgv, cwd, options = {}) {
   if (!isValidIdentity(attempt)) throw new Error("worker_launch_attempt_identity_invalid");
+  if (options.binaryAttestation !== void 0 && !isWorkerBinaryAttestation(options.binaryAttestation)) {
+    throw new Error("worker_launch_binary_attestation_invalid");
+  }
   if ((options.platform ?? process.platform) === "win32" && providerArgv[0] && isWindowsBatchProvider(providerArgv[0])) {
     buildWindowsBatchProviderLine(providerArgv);
   }
@@ -14787,11 +16354,12 @@ function buildWorkerLaunchBootstrapSpec(attempt, providerArgv, cwd, options = {}
     transport_cleanup_complete_path: attempt.transportCleanupCompletePath,
     provider_argv: [...providerArgv],
     provider_env: providerEnv,
+    ...options.binaryAttestation ? { binary_attestation: options.binaryAttestation } : {},
     cwd: absoluteCwd,
     decision_timeout_ms: resolvePositiveInteger(process.env.OMC_TEAM_START_ACK_DECISION_TIMEOUT_MS, DEFAULT_DECISION_TIMEOUT_MS),
     release_after_spawn: options.releaseAfterSpawn === true,
     containment_nonce: containmentNonce,
-    authority_digest: canonicalAuthorityDigest({ identity: attempt, providerArgv, providerEnv, cwd: absoluteCwd, containmentNonce, supervisorSourceSha256 }),
+    authority_digest: canonicalAuthorityDigest({ identity: attempt, providerArgv, providerEnv, cwd: absoluteCwd, containmentNonce, supervisorSourceSha256, binaryAttestation: options.binaryAttestation }),
     supervisor_source_sha256: supervisorSourceSha256
   };
 }
@@ -14852,7 +16420,8 @@ async function materializeWorkerLaunchTransport(input) {
   const spec = buildWorkerLaunchBootstrapSpec(attempt, input.providerArgv, input.cwd, {
     providerEnv: input.providerEnv,
     releaseAfterSpawn: input.releaseAfterSpawn,
-    platform: input.platform
+    platform: input.platform,
+    binaryAttestation: input.binaryAttestation
   });
   const windowsDelivery = input.windowsDelivery !== false;
   const owner = {
@@ -15273,6 +16842,11 @@ async function observeWorkerLaunchProvider(attempt, deadlineAt) {
       if (current.kind !== "absent" || decision.kind !== "value" || !identityMatches(decision.value, attempt) || decision.value.kind !== "worker_launch_decision" || decision.value.decision !== "accepted" || !await isWorkerLaunchAttemptAccepted(attempt)) return "unknown";
       return "dead";
     }
+    const failure = await readWorkerLaunchBinaryAttestationFailureRecord(attempt);
+    if (failure && binaryAttestationFailureProvesCleanup(failure)) {
+      if (decision.kind !== "value" || decision.value.decision !== "accepted") return "unknown";
+      return (await readJson(attempt.startedPath)).kind === "absent" ? "dead" : "unknown";
+    }
     if (retirement === "valid") return "unknown";
     if (current.kind !== "value" || decision.kind !== "value" || decision.value.decision !== "accepted" || !await isWorkerLaunchAttemptAccepted(attempt)) return "unknown";
     const started = await readValidProviderStarted(attempt, {
@@ -15339,7 +16913,11 @@ async function terminateWorkerLaunchProvider(attempt, timeoutMs = 2e3) {
     attempt,
     started.kind === "value" ? started.value : void 0
   );
-  if (started.kind === "absent") return terminalCleanupVerified;
+  if (started.kind === "absent") {
+    if (terminalCleanupVerified) return true;
+    const failure = await readWorkerLaunchBinaryAttestationFailureRecord(attempt);
+    return failure !== null && binaryAttestationFailureProvesCleanup(failure);
+  }
   if (started.kind !== "value") return false;
   const record2 = started.value;
   if (!identityMatches(record2, attempt) || record2.kind !== "worker_launch_provider_started" || !Number.isSafeInteger(record2.pid) || Number(record2.pid) <= 0 || !isValidProcessStartIdentity2(record2.process_start_identity)) return false;
@@ -15475,6 +17053,7 @@ async function awaitWorkerLaunchProviderStarted(attempt, options = {}) {
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (await readWorkerLaunchBinaryAttestationFailure(attempt)) return false;
     const published = await readValidProviderStarted(attempt);
     if (published) try {
       const handedOff = await withFileLock(lockPathFor(attempt.currentPath), async () => {
@@ -15494,6 +17073,18 @@ async function awaitWorkerLaunchProviderStarted(attempt, options = {}) {
     await sleep2(pollIntervalMs);
   }
   return false;
+}
+async function readWorkerLaunchBinaryAttestationFailureRecord(attempt) {
+  const failure = await readJson(`${attempt.startedPath}.binary-attestation-failed`);
+  if (failure.kind !== "value") return null;
+  const parsed = parseWorkerLaunchBinaryAttestationFailure(failure.value);
+  return parsed && identityMatches(parsed, attempt) ? parsed : null;
+}
+function binaryAttestationFailureProvesCleanup(record2) {
+  return record2.provider_spawned !== true || record2.cleanup_verified === true;
+}
+async function readWorkerLaunchBinaryAttestationFailure(attempt) {
+  return (await readWorkerLaunchBinaryAttestationFailureRecord(attempt))?.error ?? null;
 }
 function isDeterministicTransportPath(expectedPath, candidate, fileName) {
   return isExactText(candidate) && (0, import_node_path5.resolve)(candidate) === (0, import_node_path5.resolve)((0, import_node_path5.join)((0, import_node_path5.dirname)(expectedPath), fileName));
@@ -15528,8 +17119,10 @@ var init_worker_launch_ack = __esm({
     init_state_paths();
     init_atomic_write();
     init_file_lock();
+    init_runtime_record_schemas_generated();
     init_host_load_gate();
     init_pane_id();
+    init_binary_attestation();
     WORKER_LAUNCH_SCHEMA_VERSION = 1;
     DEFAULT_ACK_TIMEOUT_MS = 8e3;
     DEFAULT_POLL_INTERVAL_MS = 25;
@@ -15574,7 +17167,7 @@ function sha256(value) {
 }
 function parseCanonical(path5) {
   try {
-    const text = (0, import_fs21.readFileSync)(path5, "utf8");
+    const text = (0, import_fs22.readFileSync)(path5, "utf8");
     const parsed = JSON.parse(text);
     return canonicalize(parsed) === text ? parsed : null;
   } catch {
@@ -15591,19 +17184,19 @@ function finalPath(cwd, requestId) {
 }
 function phaseDirectory(cwd, requestId) {
   assertSafeRecoveryRequestId(requestId);
-  return (0, import_path22.join)((0, import_path22.dirname)(reservationPath(cwd, requestId)), "phases", requestId);
+  return (0, import_path23.join)((0, import_path23.dirname)(reservationPath(cwd, requestId)), "phases", requestId);
 }
 function publishImmutable(target, value) {
   const bytes = canonicalize(value);
-  (0, import_fs21.mkdirSync)((0, import_path22.dirname)(target), { recursive: true, mode: 448 });
-  const temp = (0, import_path22.join)((0, import_path22.dirname)(target), `.${(0, import_crypto5.randomUUID)()}.tmp`);
-  (0, import_fs21.writeFileSync)(temp, bytes, { encoding: "utf8", mode: 384, flush: true });
+  (0, import_fs22.mkdirSync)((0, import_path23.dirname)(target), { recursive: true, mode: 448 });
+  const temp = (0, import_path23.join)((0, import_path23.dirname)(target), `.${(0, import_crypto5.randomUUID)()}.tmp`);
+  (0, import_fs22.writeFileSync)(temp, bytes, { encoding: "utf8", mode: 384, flush: true });
   try {
-    (0, import_fs21.linkSync)(temp, target);
+    (0, import_fs22.linkSync)(temp, target);
   } catch (error2) {
     const existing = parseCanonical(target);
     try {
-      (0, import_fs21.unlinkSync)(temp);
+      (0, import_fs22.unlinkSync)(temp);
     } catch {
     }
     if (existing && canonicalize(existing) === bytes) return existing;
@@ -15611,18 +17204,18 @@ function publishImmutable(target, value) {
   }
   const published = parseCanonical(target);
   if (!published || canonicalize(published) !== bytes) throw new Error("immutable_recovery_record_verification_failed");
-  (0, import_fs21.unlinkSync)(temp);
+  (0, import_fs22.unlinkSync)(temp);
   return published;
 }
 function replaceDerivedIndex(target, value) {
   const bytes = canonicalize(value);
-  (0, import_fs21.mkdirSync)((0, import_path22.dirname)(target), { recursive: true, mode: 448 });
-  const temp = (0, import_path22.join)((0, import_path22.dirname)(target), `.${(0, import_crypto5.randomUUID)()}.repair.tmp`);
-  (0, import_fs21.writeFileSync)(temp, bytes, { encoding: "utf8", mode: 384, flush: true });
+  (0, import_fs22.mkdirSync)((0, import_path23.dirname)(target), { recursive: true, mode: 448 });
+  const temp = (0, import_path23.join)((0, import_path23.dirname)(target), `.${(0, import_crypto5.randomUUID)()}.repair.tmp`);
+  (0, import_fs22.writeFileSync)(temp, bytes, { encoding: "utf8", mode: 384, flush: true });
   try {
-    (0, import_fs21.renameSync)(temp, target);
+    (0, import_fs22.renameSync)(temp, target);
   } finally {
-    if ((0, import_fs21.existsSync)(temp)) (0, import_fs21.unlinkSync)(temp);
+    if ((0, import_fs22.existsSync)(temp)) (0, import_fs22.unlinkSync)(temp);
   }
   const repaired = parseCanonical(target);
   if (!repaired || canonicalize(repaired) !== bytes) throw new Error("immutable_recovery_record_verification_failed");
@@ -15662,7 +17255,7 @@ function resolveCanonicalRecoveryRequestId(cwd, requestId) {
     visited.add(currentRequestId);
     const reservation = readRecoveryRequestReservation(cwd, currentRequestId);
     if (!reservation) {
-      if (alias || (0, import_fs21.existsSync)(reservationPath(cwd, currentRequestId))) return null;
+      if (alias || (0, import_fs22.existsSync)(reservationPath(cwd, currentRequestId))) return null;
       return currentRequestId;
     }
     if (alias && !hasMatchingReservationTuple(alias, reservation)) return null;
@@ -15701,9 +17294,9 @@ function latestPhase(cwd, requestId) {
   if (!reservation || reservation.kind !== "reservation") return null;
   const directory = phaseDirectory(cwd, requestId);
   try {
-    const candidates = (0, import_fs21.readdirSync)(directory).filter((file) => file.endsWith(".json")).sort().reverse();
+    const candidates = (0, import_fs22.readdirSync)(directory).filter((file) => file.endsWith(".json")).sort().reverse();
     if (candidates.length === 0) return null;
-    const phase = parseCanonical((0, import_path22.join)(directory, candidates[0]));
+    const phase = parseCanonical((0, import_path23.join)(directory, candidates[0]));
     return isValidRecoveryPhase(phase, reservation) ? phase : null;
   } catch {
   }
@@ -15733,7 +17326,7 @@ function isValidRecoveryResult(value) {
 }
 function readRecoveryFinalState(cwd, requestId) {
   const path5 = finalPath(cwd, requestId);
-  if (!(0, import_fs21.existsSync)(path5)) return { kind: "missing" };
+  if (!(0, import_fs22.existsSync)(path5)) return { kind: "missing" };
   const final = parseCanonical(path5);
   if (!final || final.schema_version !== 1 || final.kind !== "final" || !isMatchingRecoveryFinal(final, { requestId })) {
     return { kind: "invalid" };
@@ -15743,11 +17336,11 @@ function readRecoveryFinalState(cwd, requestId) {
   const byTeam = absPath(cwd, TeamPaths.recoveryResultByTeam(reservation.workspace_hash, final.team_name, final.recovery_id));
   try {
     const expectedBytes = canonicalize(final);
-    const indexed = (0, import_fs21.existsSync)(byTeam) ? parseCanonical(byTeam) : null;
+    const indexed = (0, import_fs22.existsSync)(byTeam) ? parseCanonical(byTeam) : null;
     if (!indexed || canonicalize(indexed) !== expectedBytes) {
       const lockPath = absPath(cwd, TeamPaths.recoveryFinalIndexLock(reservation.workspace_hash, final.team_name, final.recovery_id));
       withProcessIdentityFileLockSync(lockPath, () => {
-        const current = (0, import_fs21.existsSync)(byTeam) ? parseCanonical(byTeam) : null;
+        const current = (0, import_fs22.existsSync)(byTeam) ? parseCanonical(byTeam) : null;
         if (!current || canonicalize(current) !== expectedBytes) replaceDerivedIndex(byTeam, final);
       });
     }
@@ -15779,13 +17372,13 @@ function readRecoveryOutcome(cwd, requestId) {
   if (final.kind === "invalid") return null;
   return latestPhase(cwd, canonicalRequestId);
 }
-var import_crypto5, import_fs21, import_path22, RETENTION_MS, MAX_RECOVERY_ALIAS_DEPTH, RECOVERY_ERRORS, RECOVERY_WARNINGS;
+var import_crypto5, import_fs22, import_path23, RETENTION_MS, MAX_RECOVERY_ALIAS_DEPTH, RECOVERY_ERRORS, RECOVERY_WARNINGS;
 var init_recovery_request_store = __esm({
   "src/team/recovery-request-store.ts"() {
     "use strict";
     import_crypto5 = require("crypto");
-    import_fs21 = require("fs");
-    import_path22 = require("path");
+    import_fs22 = require("fs");
+    import_path23 = require("path");
     init_types2();
     init_state_paths();
     init_process_identity_lock();
@@ -15820,7 +17413,8 @@ var init_recovery_request_store = __esm({
       "stale_state_revision",
       "config_commit_failed",
       "worker_cleanup_incomplete",
-      "worker_startup_not_ready"
+      "worker_startup_not_ready",
+      "worker_binary_attestation_failed"
     ]);
     RECOVERY_WARNINGS = /* @__PURE__ */ new Set([
       "projection_repair_required",
@@ -15957,8 +17551,8 @@ function providerExitErrorFromPane(agentType, attemptId, captured) {
 async function readProviderExitError(agentType, attemptId, capture, timeoutMs = PANE_READ_TIMEOUT_MS) {
   if (!PROVIDER_EXIT_ERRORS[agentType]) return void 0;
   let timer;
-  const timedOut = new Promise((resolve18) => {
-    timer = setTimeout(() => resolve18(""), timeoutMs);
+  const timedOut = new Promise((resolve19) => {
+    timer = setTimeout(() => resolve19(""), timeoutMs);
     timer.unref?.();
   });
   try {
@@ -16069,7 +17663,7 @@ function tmuxArgsForIdentity(identity, args) {
   return ["-S", identity.socket_path, ...args];
 }
 function buildDetachedTmuxServerKeepaliveArgs(socketPath) {
-  if (!(0, import_path23.isAbsolute)(socketPath) && !import_path23.win32.isAbsolute(socketPath)) {
+  if (!(0, import_path24.isAbsolute)(socketPath) && !import_path24.win32.isAbsolute(socketPath)) {
     throw new Error("tmux_private_socket_path_not_absolute");
   }
   return [
@@ -16088,7 +17682,7 @@ function privateTmuxSocketDirectory() {
 }
 function buildPrivateTmuxSocketPath() {
   const socketDirectory = privateTmuxSocketDirectory();
-  const socketPath = (0, import_path23.join)(
+  const socketPath = (0, import_path24.join)(
     socketDirectory,
     `o-${process.pid.toString(36)}-${Date.now().toString(36)}-${(0, import_crypto6.randomUUID)().slice(0, 8)}.sock`
   );
@@ -16114,19 +17708,19 @@ function resolveTmuxServerGuardRuntime() {
   } catch {
     throw new Error("tmux_server_guard_runtime_path_unavailable");
   }
-  if (!(0, import_path23.isAbsolute)(runtimePath) && !import_path23.win32.isAbsolute(runtimePath) || !isRegularFile(runtimePath)) {
+  if (!(0, import_path24.isAbsolute)(runtimePath) && !import_path24.win32.isAbsolute(runtimePath) || !isRegularFile(runtimePath)) {
     throw new Error("tmux_server_guard_runtime_path_unavailable");
   }
   const nodePath = process.execPath;
-  if (!(0, import_path23.isAbsolute)(nodePath) && !import_path23.win32.isAbsolute(nodePath) || !isRegularFile(nodePath)) {
+  if (!(0, import_path24.isAbsolute)(nodePath) && !import_path24.win32.isAbsolute(nodePath) || !isRegularFile(nodePath)) {
     throw new Error("tmux_server_guard_node_path_unavailable");
   }
   return { nodePath, runtimePath };
 }
 function isRegularFile(path5) {
-  if (!(0, import_fs22.existsSync)(path5)) return false;
+  if (!(0, import_fs23.existsSync)(path5)) return false;
   try {
-    return (0, import_fs22.statSync)(path5).isFile();
+    return (0, import_fs23.statSync)(path5).isFile();
   } catch {
     return false;
   }
@@ -17062,7 +18656,7 @@ function getDefaultShell() {
     return process.env.COMSPEC || "cmd.exe";
   }
   const shell = process.env.SHELL || "/bin/bash";
-  const name = (0, import_path23.basename)(shell.replace(/\\/g, "/")).replace(
+  const name = (0, import_path24.basename)(shell.replace(/\\/g, "/")).replace(
     /\.(exe|cmd|bat)$/i,
     ""
   );
@@ -17075,7 +18669,7 @@ function pathEntries(envPath) {
   return (envPath ?? "").split(process.platform === "win32" ? ";" : ":").map((entry) => entry.trim()).filter(Boolean);
 }
 function pathCandidateNames(candidatePath) {
-  const base = (0, import_path23.basename)(candidatePath.replace(/\\/g, "/"));
+  const base = (0, import_path24.basename)(candidatePath.replace(/\\/g, "/"));
   const bare = base.replace(/\.(exe|cmd|bat)$/i, "");
   if (process.platform === "win32") {
     return Array.from(
@@ -17087,15 +18681,15 @@ function pathCandidateNames(candidatePath) {
 function resolveShellFromPath(candidatePath) {
   for (const dir of pathEntries(process.env.PATH)) {
     for (const name of pathCandidateNames(candidatePath)) {
-      const full = (0, import_path23.join)(dir, name);
-      if ((0, import_fs22.existsSync)(full)) return full;
+      const full = (0, import_path24.join)(dir, name);
+      if ((0, import_fs23.existsSync)(full)) return full;
     }
   }
   return null;
 }
 function resolveShellFromCandidates(paths, rcFile) {
   for (const p of paths) {
-    if ((0, import_fs22.existsSync)(p)) return { shell: p, rcFile };
+    if ((0, import_fs23.existsSync)(p)) return { shell: p, rcFile };
     const resolvedFromPath = resolveShellFromPath(p);
     if (resolvedFromPath) return { shell: resolvedFromPath, rcFile };
   }
@@ -17103,12 +18697,12 @@ function resolveShellFromCandidates(paths, rcFile) {
 }
 function resolveSupportedShellAffinity(shellPath) {
   if (!shellPath) return null;
-  const name = (0, import_path23.basename)(shellPath.replace(/\\/g, "/")).replace(
+  const name = (0, import_path24.basename)(shellPath.replace(/\\/g, "/")).replace(
     /\.(exe|cmd|bat)$/i,
     ""
   );
   if (name !== "zsh" && name !== "bash") return null;
-  if (!(0, import_fs22.existsSync)(shellPath)) return null;
+  if (!(0, import_fs23.existsSync)(shellPath)) return null;
   const home = process.env.HOME ?? "";
   const rcFile = home ? `${home}/.${name}rc` : null;
   return { shell: shellPath, rcFile };
@@ -17153,7 +18747,7 @@ function logWorkerSpawnDiagnostic(message) {
 `);
 }
 function paneCurrentCommandLooksReady(command) {
-  const normalized = (0, import_path23.basename)(command.replace(/\\/g, "/")).replace(/\.(exe|cmd|bat)$/i, "").toLowerCase();
+  const normalized = (0, import_path24.basename)(command.replace(/\\/g, "/")).replace(/\.(exe|cmd|bat)$/i, "").toLowerCase();
   return SUPPORTED_POSIX_SHELLS.has(normalized) || ["cmd", "powershell", "pwsh", "nu", "elvish"].includes(normalized);
 }
 async function getPaneCurrentCommandStatus(paneId, tmuxServerIdentity) {
@@ -17308,16 +18902,16 @@ async function verifyWorkerStartCommandSubmitted(paneId, startCmd, opts = {}) {
   return false;
 }
 function writePaneEnvFile(values) {
-  const directory = (0, import_fs22.mkdtempSync)((0, import_path23.join)((0, import_os6.tmpdir)(), "omc-pane-env-"));
-  const file = (0, import_path23.join)(directory, "env");
+  const directory = (0, import_fs23.mkdtempSync)((0, import_path24.join)((0, import_os6.tmpdir)(), "omc-pane-env-"));
+  const file = (0, import_path24.join)(directory, "env");
   const body = Object.entries(values).map(([key, value]) => `export ${key}=${shellQuote(value)}
 `).join("");
-  (0, import_fs22.writeFileSync)(file, body, { mode: 384, flag: "wx" });
+  (0, import_fs23.writeFileSync)(file, body, { mode: 384, flag: "wx" });
   return file;
 }
 function discardPaneEnvFile(envFile) {
   if (!envFile) return;
-  (0, import_fs22.rmSync)((0, import_path23.dirname)(envFile), { recursive: true, force: true });
+  (0, import_fs23.rmSync)((0, import_path24.dirname)(envFile), { recursive: true, force: true });
 }
 function workerPaneShellCommand() {
   if (process.platform === "win32" && !isUnixLikeOnWindows()) {
@@ -17396,7 +18990,7 @@ function assertSafeCmdValue2(value) {
     throw new Error("Invalid Windows command value: contains CR, LF, or NUL");
 }
 function shellNameFromPath(shellPath) {
-  const shellName = (0, import_path23.basename)(shellPath.replace(/\\/g, "/"));
+  const shellName = (0, import_path24.basename)(shellPath.replace(/\\/g, "/"));
   return shellName.replace(/\.(exe|cmd|bat)$/i, "");
 }
 function shellEscape(value) {
@@ -17408,7 +19002,7 @@ function assertSafeEnvKey(key) {
   }
 }
 function isAbsoluteLaunchBinaryPath(value) {
-  return (0, import_path23.isAbsolute)(value) || import_path23.win32.isAbsolute(value);
+  return (0, import_path24.isAbsolute)(value) || import_path24.win32.isAbsolute(value);
 }
 function assertSafeLaunchBinary(launchBinary) {
   if (launchBinary.trim().length === 0) {
@@ -18520,6 +20114,8 @@ async function spawnWorkerInPane(sessionName2, paneId, config2) {
       );
     }
     if (!await awaitWorkerLaunchProviderStarted(config2.launchAttempt)) {
+      const attestationFailure = await readWorkerLaunchBinaryAttestationFailure(config2.launchAttempt);
+      if (attestationFailure) throw new Error(attestationFailure);
       const providerError = await readProviderExitError(
         config2.launchAttempt.provider,
         config2.launchAttempt.attempt_id,
@@ -18541,6 +20137,7 @@ async function spawnWorkerInPane(sessionName2, paneId, config2) {
         cwd: config2.cwd,
         providerEnv: config2.envVars,
         releaseAfterSpawn: Boolean(config2.envVars.OMC_RECOVERY_GATE_SPEC),
+        ...config2.binaryAttestation ? { binaryAttestation: config2.binaryAttestation } : {},
         windowsDelivery: nativeAttemptTransport
       });
       startCmd = nativeAttemptTransport ? materializedTransport.wrapperRelativePath : buildWorkerStartCommand(config2);
@@ -18655,7 +20252,7 @@ async function spawnWorkerInPane(sessionName2, paneId, config2) {
         "launch_failed"
       ).catch(() => void 0);
     }
-    if (config2.launchAttempt && (!materializedTransport || (0, import_fs22.existsSync)(materializedTransport.bootstrapDescriptorPath))) {
+    if (config2.launchAttempt && (!materializedTransport || (0, import_fs23.existsSync)(materializedTransport.bootstrapDescriptorPath))) {
       const cleaned = await cleanupWorkerLaunchTransport(
         config2.launchAttempt,
         "launch_failed"
@@ -18948,7 +20545,7 @@ async function terminatePaneProcessTree(tree, dependencies = {}) {
   try {
     const readIdentity = dependencies.processIdentity ?? currentStrictProcessStartIdentity;
     const killProcess = dependencies.killProcess ?? ((pid, signal) => process.kill(pid, signal));
-    const sleep4 = dependencies.sleep ?? ((ms) => new Promise((resolve18) => setTimeout(resolve18, ms)));
+    const sleep4 = dependencies.sleep ?? ((ms) => new Promise((resolve19) => setTimeout(resolve19, ms)));
     const ownPid = process.pid;
     const sameIncarnation = (pid) => {
       const recorded = tree.startIdentities.get(pid);
@@ -20015,15 +21612,15 @@ async function killTeamSession(sessionName2, workerPaneIds, leaderPaneId, option
   if (result.outcome === "executed") return true;
   return await observeTmuxServerIdentity(identity) === "dead";
 }
-var import_fs22, import_crypto6, import_child_process7, import_util7, import_path23, import_os6, sleep3, execFileAsync3, TMUX_SESSION_PREFIX, TMUX_LIVENESS_SERVER_RECHECK_ATTEMPTS, TMUX_LIVENESS_SERVER_RECHECK_DELAY_MS, CMUX_MEMBERSHIP_RETRY_ATTEMPTS, CMUX_MEMBERSHIP_RETRY_INTERVAL_MS, defaultTmuxServerIdentityDependencies, guardMarkerCounter, isHerdrPaneId2, TMUX_MAILBOX_PANE_ID, TMUX_MAILBOX_TARGET, defaultMailboxTargetOwnershipDependencies, defaultDirectMailboxEffectDependencies, TeamSessionCreationError, SUPPORTED_POSIX_SHELLS, ZSH_CANDIDATES, BASH_CANDIDATES, DECIMAL_INTEGER_TEXT3, DANGEROUS_LAUNCH_BINARY_CHARS, CLAUDE_TRUST_DOWN_RESEND_MS;
+var import_fs23, import_crypto6, import_child_process7, import_util7, import_path24, import_os6, sleep3, execFileAsync3, TMUX_SESSION_PREFIX, TMUX_LIVENESS_SERVER_RECHECK_ATTEMPTS, TMUX_LIVENESS_SERVER_RECHECK_DELAY_MS, CMUX_MEMBERSHIP_RETRY_ATTEMPTS, CMUX_MEMBERSHIP_RETRY_INTERVAL_MS, defaultTmuxServerIdentityDependencies, guardMarkerCounter, isHerdrPaneId2, TMUX_MAILBOX_PANE_ID, TMUX_MAILBOX_TARGET, defaultMailboxTargetOwnershipDependencies, defaultDirectMailboxEffectDependencies, TeamSessionCreationError, SUPPORTED_POSIX_SHELLS, ZSH_CANDIDATES, BASH_CANDIDATES, DECIMAL_INTEGER_TEXT3, DANGEROUS_LAUNCH_BINARY_CHARS, CLAUDE_TRUST_DOWN_RESEND_MS;
 var init_tmux_session = __esm({
   "src/team/tmux-session.ts"() {
     "use strict";
-    import_fs22 = require("fs");
+    import_fs23 = require("fs");
     import_crypto6 = require("crypto");
     import_child_process7 = require("child_process");
     import_util7 = require("util");
-    import_path23 = require("path");
+    import_path24 = require("path");
     import_os6 = require("os");
     init_loader();
     init_team_name();
@@ -20104,23 +21701,23 @@ var init_tmux_session = __esm({
 // src/agents/prompt-helpers.ts
 function getPackageDir3() {
   if (typeof __dirname !== "undefined" && __dirname) {
-    const currentDirName = (0, import_path24.basename)(__dirname);
-    const parentDirName = (0, import_path24.basename)((0, import_path24.dirname)(__dirname));
+    const currentDirName = (0, import_path25.basename)(__dirname);
+    const parentDirName = (0, import_path25.basename)((0, import_path25.dirname)(__dirname));
     if (currentDirName === "bridge") {
-      return (0, import_path24.join)(__dirname, "..");
+      return (0, import_path25.join)(__dirname, "..");
     }
     if (currentDirName === "agents" && (parentDirName === "src" || parentDirName === "dist")) {
-      return (0, import_path24.join)(__dirname, "..", "..");
+      return (0, import_path25.join)(__dirname, "..", "..");
     }
   }
   try {
     const __filename = (0, import_url4.fileURLToPath)(importMetaUrl);
-    const __dirname2 = (0, import_path24.dirname)(__filename);
-    const currentDirName = (0, import_path24.basename)(__dirname2);
+    const __dirname2 = (0, import_path25.dirname)(__filename);
+    const currentDirName = (0, import_path25.basename)(__dirname2);
     if (currentDirName === "bridge") {
-      return (0, import_path24.join)(__dirname2, "..");
+      return (0, import_path25.join)(__dirname2, "..");
     }
-    return (0, import_path24.join)(__dirname2, "..", "..");
+    return (0, import_path25.join)(__dirname2, "..", "..");
   } catch {
   }
   return process.cwd();
@@ -20135,21 +21732,21 @@ function getValidAgentRoles() {
   } catch {
   }
   try {
-    const agentsDir = (0, import_path24.join)(getPackageDir3(), "agents");
-    const files = (0, import_fs23.readdirSync)(agentsDir);
-    _cachedRoles = files.filter((f) => f.endsWith(".md")).map((f) => (0, import_path24.basename)(f, ".md")).sort();
+    const agentsDir = (0, import_path25.join)(getPackageDir3(), "agents");
+    const files = (0, import_fs24.readdirSync)(agentsDir);
+    _cachedRoles = files.filter((f) => f.endsWith(".md")).map((f) => (0, import_path25.basename)(f, ".md")).sort();
   } catch (err) {
     console.error("[prompt-injection] CRITICAL: Could not scan agents/ directory for role discovery:", err);
     _cachedRoles = [];
   }
   return _cachedRoles;
 }
-var import_fs23, import_path24, import_url4, _cachedRoles, VALID_AGENT_ROLES;
+var import_fs24, import_path25, import_url4, _cachedRoles, VALID_AGENT_ROLES;
 var init_prompt_helpers = __esm({
   "src/agents/prompt-helpers.ts"() {
     "use strict";
-    import_fs23 = require("fs");
-    import_path24 = require("path");
+    import_fs24 = require("fs");
+    import_path25 = require("path");
     import_url4 = require("url");
     init_utils();
     init_skininthegamebros_guidance();
@@ -20162,22 +21759,22 @@ var init_prompt_helpers = __esm({
 function safeRealpath(p, options = {}) {
   const strict = options.strict === true;
   try {
-    return (0, import_fs24.realpathSync)(p);
+    return (0, import_fs25.realpathSync)(p);
   } catch (err) {
     if (strict && errorCode(err) !== "ENOENT") throw err;
     const segments = [];
-    let current = (0, import_path25.resolve)(p);
-    while (!(strict ? lexists(current) : (0, import_fs24.existsSync)(current))) {
-      segments.unshift((0, import_path25.basename)(current));
-      const parent = (0, import_path25.dirname)(current);
+    let current = (0, import_path26.resolve)(p);
+    while (!(strict ? lexists(current) : (0, import_fs25.existsSync)(current))) {
+      segments.unshift((0, import_path26.basename)(current));
+      const parent = (0, import_path26.dirname)(current);
       if (parent === current) break;
       current = parent;
     }
     try {
-      return (0, import_path25.join)((0, import_fs24.realpathSync)(current), ...segments);
+      return (0, import_path26.join)((0, import_fs25.realpathSync)(current), ...segments);
     } catch (fallbackErr) {
       if (strict) throw fallbackErr;
-      return (0, import_path25.resolve)(p);
+      return (0, import_path26.resolve)(p);
     }
   }
 }
@@ -20186,58 +21783,58 @@ function errorCode(err) {
 }
 function lexists(p) {
   try {
-    (0, import_fs24.lstatSync)(p);
+    (0, import_fs25.lstatSync)(p);
     return true;
   } catch (err) {
     if (errorCode(err) === "ENOENT") return false;
     throw err;
   }
 }
-var import_fs24, import_path25;
+var import_fs25, import_path26;
 var init_safe_realpath = __esm({
   "src/lib/safe-realpath.ts"() {
     "use strict";
-    import_fs24 = require("fs");
-    import_path25 = require("path");
+    import_fs25 = require("fs");
+    import_path26 = require("path");
   }
 });
 
 // src/team/fs-utils.ts
 function atomicWriteJson2(filePath, data, mode = 384) {
-  const dir = (0, import_path26.dirname)(filePath);
-  if (!(0, import_fs25.existsSync)(dir)) (0, import_fs25.mkdirSync)(dir, { recursive: true, mode: 448 });
+  const dir = (0, import_path27.dirname)(filePath);
+  if (!(0, import_fs26.existsSync)(dir)) (0, import_fs26.mkdirSync)(dir, { recursive: true, mode: 448 });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  (0, import_fs25.writeFileSync)(tmpPath, JSON.stringify(data, null, 2) + "\n", { encoding: "utf-8", mode });
-  (0, import_fs25.renameSync)(tmpPath, filePath);
+  (0, import_fs26.writeFileSync)(tmpPath, JSON.stringify(data, null, 2) + "\n", { encoding: "utf-8", mode });
+  (0, import_fs26.renameSync)(tmpPath, filePath);
 }
 function ensureDirWithMode(dirPath, mode = 448) {
-  if (!(0, import_fs25.existsSync)(dirPath)) (0, import_fs25.mkdirSync)(dirPath, { recursive: true, mode });
+  if (!(0, import_fs26.existsSync)(dirPath)) (0, import_fs26.mkdirSync)(dirPath, { recursive: true, mode });
 }
 function validateResolvedPath(resolvedPath, expectedBase) {
   const absResolved = safeRealpath(resolvedPath);
   const absBase = safeRealpath(expectedBase);
-  const rel = (0, import_path26.relative)(absBase, absResolved);
-  if (rel.startsWith("..") || (0, import_path26.resolve)(absBase, rel) !== absResolved) {
+  const rel = (0, import_path27.relative)(absBase, absResolved);
+  if (rel.startsWith("..") || (0, import_path27.resolve)(absBase, rel) !== absResolved) {
     throw new Error(`Path traversal detected: "${resolvedPath}" escapes base "${expectedBase}"`);
   }
 }
-var import_fs25, import_path26;
+var import_fs26, import_path27;
 var init_fs_utils = __esm({
   "src/team/fs-utils.ts"() {
     "use strict";
-    import_fs25 = require("fs");
-    import_path26 = require("path");
+    import_fs26 = require("fs");
+    import_path27 = require("path");
     init_safe_realpath();
   }
 });
 
 // src/team/worker-bootstrap.ts
-var import_promises8, import_path27;
+var import_promises8, import_path28;
 var init_worker_bootstrap = __esm({
   "src/team/worker-bootstrap.ts"() {
     "use strict";
     import_promises8 = require("fs/promises");
-    import_path27 = require("path");
+    import_path28 = require("path");
     init_prompt_helpers();
     init_omc_cli_rendering();
     init_tmux_session();
@@ -20248,14 +21845,14 @@ var init_worker_bootstrap = __esm({
 });
 
 // src/team/dispatch-queue.ts
-var import_crypto7, import_fs26, import_promises9, import_path28, LEGACY_LOCK_STALE_MS;
+var import_crypto7, import_fs27, import_promises9, import_path29, LEGACY_LOCK_STALE_MS;
 var init_dispatch_queue = __esm({
   "src/team/dispatch-queue.ts"() {
     "use strict";
     import_crypto7 = require("crypto");
-    import_fs26 = require("fs");
+    import_fs27 = require("fs");
     import_promises9 = require("fs/promises");
-    import_path28 = require("path");
+    import_path29 = require("path");
     init_state_paths();
     init_fs_utils();
     init_contracts();
@@ -20307,7 +21904,7 @@ function taskDependencyIds(task) {
   return validateTaskDependencies(task, "invalid_persisted_state");
 }
 async function listTasks(teamName, cwd, deps) {
-  const tasksRoot = (0, import_path29.join)(deps.teamDir(teamName, cwd), "tasks");
+  const tasksRoot = (0, import_path30.join)(deps.teamDir(teamName, cwd), "tasks");
   const invalidState = (path5, cause) => deps.stateError?.(path5, cause) ?? new Error("invalid_persisted_state");
   let entries;
   try {
@@ -20332,7 +21929,7 @@ async function listTasks(teamName, cwd, deps) {
   for (const [id, paths] of candidates) {
     let fileName = paths.canonical ?? paths.legacy;
     if (!fileName) continue;
-    let path5 = (0, import_path29.join)(tasksRoot, fileName);
+    let path5 = (0, import_path30.join)(tasksRoot, fileName);
     let fileStat;
     try {
       fileStat = await (0, import_promises10.lstat)(path5);
@@ -20340,7 +21937,7 @@ async function listTasks(teamName, cwd, deps) {
       if (error2.code === "ENOENT") {
         if (fileName === paths.canonical && paths.legacy) {
           fileName = paths.legacy;
-          path5 = (0, import_path29.join)(tasksRoot, fileName);
+          path5 = (0, import_path30.join)(tasksRoot, fileName);
           try {
             fileStat = await (0, import_promises10.lstat)(path5);
           } catch (legacyError) {
@@ -20364,7 +21961,7 @@ async function listTasks(teamName, cwd, deps) {
       if (error2.code === "ENOENT") {
         if (fileName === paths.canonical && paths.legacy) {
           fileName = paths.legacy;
-          path5 = (0, import_path29.join)(tasksRoot, fileName);
+          path5 = (0, import_path30.join)(tasksRoot, fileName);
           try {
             const legacyStat = await (0, import_promises10.lstat)(path5);
             if (legacyStat.isSymbolicLink() || !legacyStat.isFile()) {
@@ -20389,7 +21986,7 @@ async function listTasks(teamName, cwd, deps) {
     try {
       parsed = JSON.parse(raw);
     } catch {
-      throw invalidState((0, import_path29.join)(tasksRoot, fileName), "json");
+      throw invalidState((0, import_path30.join)(tasksRoot, fileName), "json");
     }
     if (!deps.isTeamTask(parsed)) throw invalidState(path5, "schema");
     const task = deps.normalizeTask(parsed);
@@ -20404,12 +22001,12 @@ async function listTasks(teamName, cwd, deps) {
   tasks.sort((a, b) => Number(a.id) - Number(b.id));
   return tasks;
 }
-var import_crypto8, import_path29, import_promises10, logEventAppendFailure, logCompletionMarkerFailure, TASK_CLAIM_LEASE_MS, TASK_LEASE_CAP_MS;
+var import_crypto8, import_path30, import_promises10, logEventAppendFailure, logCompletionMarkerFailure, TASK_CLAIM_LEASE_MS, TASK_LEASE_CAP_MS;
 var init_tasks = __esm({
   "src/team/state/tasks.ts"() {
     "use strict";
     import_crypto8 = require("crypto");
-    import_path29 = require("path");
+    import_path30 = require("path");
     import_promises10 = require("fs/promises");
     init_contracts();
     init_swallowed_error();
@@ -20499,6 +22096,7 @@ var init_team_ops = __esm({
     init_governance();
     init_monitor();
     init_process_identity_lock();
+    init_worker_launch_ack();
     init_contracts();
     init_tasks();
     init_task_recovery_checkpoint();
@@ -21448,13 +23046,13 @@ var init_merge_coordinator = __esm({
 });
 
 // src/team/leader-inbox.ts
-var import_promises11, import_fs27, import_path30;
+var import_promises11, import_fs28, import_path31;
 var init_leader_inbox = __esm({
   "src/team/leader-inbox.ts"() {
     "use strict";
     import_promises11 = require("fs/promises");
-    import_fs27 = require("fs");
-    import_path30 = require("path");
+    import_fs28 = require("fs");
+    import_path31 = require("path");
     init_tmux_session();
     init_fs_utils();
     init_state_paths();
@@ -21481,7 +23079,7 @@ async function uninstallCommitCadence(ctx, io = { readFile: import_promises12.re
     if (ownsRegisteredGeneration) cadenceOwners.delete(ctx.worktreePath);
     return;
   }
-  const settingsPath = (0, import_path31.join)(ctx.worktreePath, ".claude", "settings.json");
+  const settingsPath = (0, import_path32.join)(ctx.worktreePath, ".claude", "settings.json");
   let raw;
   try {
     raw = await io.readFile(settingsPath, "utf-8");
@@ -21506,13 +23104,13 @@ async function uninstallCommitCadence(ctx, io = { readFile: import_promises12.re
   await io.writeFile(settingsPath, JSON.stringify(updated, null, 2) + "\n", "utf-8");
   if (ownsRegisteredGeneration) cadenceOwners.delete(ctx.worktreePath);
 }
-var import_fs28, import_promises12, import_path31, import_child_process8, cadenceOwners, HOOK_MATCHER;
+var import_fs29, import_promises12, import_path32, import_child_process8, cadenceOwners, HOOK_MATCHER;
 var init_worker_commit_cadence = __esm({
   "src/team/worker-commit-cadence.ts"() {
     "use strict";
-    import_fs28 = require("fs");
+    import_fs29 = require("fs");
     import_promises12 = require("fs/promises");
-    import_path31 = require("path");
+    import_path32 = require("path");
     import_child_process8 = require("child_process");
     cadenceOwners = /* @__PURE__ */ new Map();
     HOOK_MATCHER = "Write|Edit|MultiEdit";
@@ -21537,13 +23135,14 @@ var init_merge_orchestrator = __esm({
 });
 
 // src/team/scaling.ts
-var import_path32, import_promises13;
+var import_path33, import_promises13;
 var init_scaling = __esm({
   "src/team/scaling.ts"() {
     "use strict";
-    import_path32 = require("path");
+    import_path33 = require("path");
     import_promises13 = require("fs/promises");
     init_model_contract();
+    init_binary_attestation();
     init_types();
     init_types3();
     init_role_router();
@@ -21579,6 +23178,7 @@ var init_worker_activation_gate = __esm({
     "use strict";
     init_worker_launch_ack();
     init_process_utils();
+    init_binary_attestation();
   }
 });
 
@@ -21669,6 +23269,21 @@ function workerPaneOwnershipInput(config2, workerName, paneId) {
     reservedPaneIds: config2.workers.filter((candidate) => candidate.name !== workerName).map((candidate) => candidate.pane_id).filter((id) => Boolean(id)),
     ...config2.tmux_server_identity ? { tmuxServerIdentity: config2.tmux_server_identity } : {}
   };
+}
+async function settleOwnedPaneTermination(ownership) {
+  try {
+    await killOwnedWorkerPane(ownership);
+    return await getOwnedWorkerLiveness(ownership) === "dead";
+  } catch {
+    return false;
+  }
+}
+async function cleanupProvenUnspawnedPane(ownership) {
+  try {
+    if (await getOwnedWorkerLiveness(ownership) === "dead") return true;
+  } catch {
+  }
+  return settleOwnedPaneTermination(ownership);
 }
 function recoveryError(input, recoveryId, error2, message) {
   return {
@@ -22058,7 +23673,7 @@ async function shutdownTeamV2(teamName, cwd, options = {}) {
   };
   if (!config2) {
     const cleanupSafety = inspectTeamWorktreeCleanupSafety(sanitized, cwd);
-    if (cleanupSafety.hasEvidence || (0, import_fs29.existsSync)(absPath(cwd, TeamPaths.root(sanitized)))) {
+    if (cleanupSafety.hasEvidence || (0, import_fs30.existsSync)(absPath(cwd, TeamPaths.root(sanitized)))) {
       process.stderr.write(
         "[team/runtime-v2] preserving team state because config is missing and worktree cleanup evidence remains\n"
       );
@@ -22254,8 +23869,8 @@ If you accept, exit your session. If you reject, remain active for task work and
   };
   const untilDeadline = (work) => {
     let timer;
-    const expired = new Promise((resolve18) => {
-      timer = setTimeout(() => resolve18(null), Math.max(0, deadline - Date.now()));
+    const expired = new Promise((resolve19) => {
+      timer = setTimeout(() => resolve19(null), Math.max(0, deadline - Date.now()));
     });
     return Promise.race([work, expired]).finally(() => clearTimeout(timer));
   };
@@ -22290,6 +23905,10 @@ If you accept, exit your session. If you reject, remain active for task work and
       continue;
     }
     if (!worker.launch_attempt_id) {
+      if (worker.proven_unspawned_pane === true) {
+        const ownership = configuredPaneOwnership(config2, worker);
+        if (ownership && await cleanupProvenUnspawnedPane(ownership)) continue;
+      }
       providerCleanupFailures.push(worker.name);
       continue;
     }
@@ -22602,13 +24221,14 @@ If you accept, exit your session. If you reject, remain active for task work and
     }
   );
 }
-var import_path33, import_fs29, import_promises14, import_node_crypto7, orchestratorByTeam, cadenceByTeam, paneTreeReadOps, RECOVERY_OWNER_RETRY_DEADLINE_MS, TEAM_INSTANCE_FINAL_DISPOSAL_AUTHORIZATION;
+var import_path34, import_fs30, import_promises14, import_node_crypto7, orchestratorByTeam, cadenceByTeam, paneTreeReadOps, RECOVERY_OWNER_RETRY_DEADLINE_MS, TEAM_INSTANCE_FINAL_DISPOSAL_AUTHORIZATION;
 var init_runtime_v2 = __esm({
   "src/team/runtime-v2.ts"() {
     "use strict";
-    import_path33 = require("path");
-    import_fs29 = require("fs");
+    import_path34 = require("path");
+    import_fs30 = require("fs");
     import_promises14 = require("fs/promises");
+    init_runtime_record_schemas_generated();
     init_state_paths();
     init_worktree_paths();
     init_allocation_policy();
@@ -22621,6 +24241,7 @@ var init_runtime_v2 = __esm({
     init_contracts();
     init_model_contract();
     init_cli_detection();
+    init_binary_attestation();
     init_tmux_session();
     init_pane_tree_read();
     init_ready_timeout();
@@ -32599,7 +34220,7 @@ var Protocol = class {
           return;
         }
         const pollInterval = task2.pollInterval ?? this._options?.defaultTaskPollInterval ?? 1e3;
-        await new Promise((resolve18) => setTimeout(resolve18, pollInterval));
+        await new Promise((resolve19) => setTimeout(resolve19, pollInterval));
         options?.signal?.throwIfAborted();
       }
     } catch (error2) {
@@ -32616,7 +34237,7 @@ var Protocol = class {
    */
   request(request, resultSchema, options) {
     const { relatedRequestId, resumptionToken, onresumptiontoken, task, relatedTask } = options ?? {};
-    return new Promise((resolve18, reject) => {
+    return new Promise((resolve19, reject) => {
       const earlyReject = (error2) => {
         reject(error2);
       };
@@ -32694,7 +34315,7 @@ var Protocol = class {
           if (!parseResult.success) {
             reject(parseResult.error);
           } else {
-            resolve18(parseResult.data);
+            resolve19(parseResult.data);
           }
         } catch (error2) {
           reject(error2);
@@ -32956,12 +34577,12 @@ var Protocol = class {
       }
     } catch {
     }
-    return new Promise((resolve18, reject) => {
+    return new Promise((resolve19, reject) => {
       if (signal.aborted) {
         reject(new McpError(ErrorCode.InvalidRequest, "Request cancelled"));
         return;
       }
-      const timeoutId = setTimeout(resolve18, interval);
+      const timeoutId = setTimeout(resolve19, interval);
       signal.addEventListener("abort", () => {
         clearTimeout(timeoutId);
         reject(new McpError(ErrorCode.InvalidRequest, "Request cancelled"));
@@ -33837,12 +35458,12 @@ var StdioServerTransport = class {
     this.onclose?.();
   }
   send(message) {
-    return new Promise((resolve18) => {
+    return new Promise((resolve19) => {
       const json = serializeMessage(message);
       if (this._stdout.write(json)) {
-        resolve18();
+        resolve19();
       } else {
-        this._stdout.once("drain", resolve18);
+        this._stdout.once("drain", resolve19);
       }
     });
   }
@@ -33851,9 +35472,9 @@ var StdioServerTransport = class {
 // src/mcp/team-server.ts
 var import_node_crypto8 = require("node:crypto");
 var import_child_process9 = require("child_process");
-var import_path35 = require("path");
+var import_path36 = require("path");
 var import_url5 = require("url");
-var import_fs31 = require("fs");
+var import_fs32 = require("fs");
 var import_promises15 = require("fs/promises");
 init_team_name();
 init_runtime_v2();
@@ -33970,16 +35591,16 @@ var NudgeTracker = class {
 };
 
 // src/mcp/team-job-convergence.ts
-var import_fs30 = require("fs");
-var import_path34 = require("path");
+var import_fs31 = require("fs");
+var import_path35 = require("path");
 init_types2();
 init_team_name();
 function readResultArtifact(omcJobsDir, jobId) {
-  const artifactPath = (0, import_path34.join)(omcJobsDir, `${jobId}-result.json`);
-  if (!(0, import_fs30.existsSync)(artifactPath)) return { kind: "none" };
+  const artifactPath = (0, import_path35.join)(omcJobsDir, `${jobId}-result.json`);
+  if (!(0, import_fs31.existsSync)(artifactPath)) return { kind: "none" };
   let raw;
   try {
-    raw = (0, import_fs30.readFileSync)(artifactPath, "utf-8");
+    raw = (0, import_fs31.readFileSync)(artifactPath, "utf-8");
   } catch (error2) {
     if (error2.code === "ENOENT") return { kind: "none" };
     const message = `Failed to read result artifact at ${artifactPath}: ${error2 instanceof Error ? error2.message : String(error2)}`;
@@ -34081,10 +35702,10 @@ function convergeJobWithResultArtifact(job, jobId, omcJobsDir) {
   };
 }
 function resultArtifactIdentityError(job, jobId, omcJobsDir) {
-  const artifactPath = (0, import_path34.join)(omcJobsDir, `${jobId}-result.json`);
+  const artifactPath = (0, import_path35.join)(omcJobsDir, `${jobId}-result.json`);
   let raw;
   try {
-    raw = (0, import_fs30.readFileSync)(artifactPath, "utf-8");
+    raw = (0, import_fs31.readFileSync)(artifactPath, "utf-8");
   } catch (error2) {
     if (error2.code === "ENOENT") return null;
     return `cleanup_result_evidence_unreadable:${error2 instanceof Error ? error2.message : String(error2)}`;
@@ -34099,7 +35720,7 @@ function resultArtifactIdentityError(job, jobId, omcJobsDir) {
 }
 function readMatchingTerminalArtifact(job, jobId, omcJobsDir) {
   try {
-    const raw = (0, import_fs30.readFileSync)((0, import_path34.join)(omcJobsDir, `${jobId}-result.json`), "utf-8");
+    const raw = (0, import_fs31.readFileSync)((0, import_path35.join)(omcJobsDir, `${jobId}-result.json`), "utf-8");
     const parsed = JSON.parse(raw);
     if (parsed.status !== "completed" && parsed.status !== "failed" || parsed.instanceId !== job.instanceId || !isValidTeamInstanceId(parsed.instanceId)) return null;
     return { status: parsed.status, raw };
@@ -34165,10 +35786,10 @@ function persistJob(jobId, job) {
   }
 }
 function loadJobFromDisk(jobId) {
-  const path5 = (0, import_path35.join)(OMC_JOBS_DIR, `${jobId}.json`);
+  const path5 = (0, import_path36.join)(OMC_JOBS_DIR, `${jobId}.json`);
   let content;
   try {
-    content = (0, import_fs31.readFileSync)(path5, "utf-8");
+    content = (0, import_fs32.readFileSync)(path5, "utf-8");
   } catch (error2) {
     if (error2.code === "ENOENT") return void 0;
     throw new Error(`Unreadable job file: ${jobId} (${error2 instanceof Error ? error2.message : String(error2)})`);
@@ -34188,7 +35809,7 @@ function getJob(jobId) {
   return loadJobFromDisk(jobId);
 }
 async function loadPaneIds(jobId, instanceId) {
-  const p = (0, import_path35.join)(OMC_JOBS_DIR, `${jobId}-panes.json`);
+  const p = (0, import_path36.join)(OMC_JOBS_DIR, `${jobId}-panes.json`);
   try {
     const parsed = JSON.parse(await (0, import_promises15.readFile)(p, "utf-8"));
     if (!isValidTeamPaneArtifact(parsed, instanceId)) return null;
@@ -34359,18 +35980,18 @@ function validateJobId(job_id) {
   }
 }
 function jobLockPath(jobId) {
-  return (0, import_path35.join)(OMC_JOBS_DIR, `.${jobId}.lock`);
+  return (0, import_path36.join)(OMC_JOBS_DIR, `.${jobId}.lock`);
 }
 function persistJobUnlocked(jobId, job) {
-  if (!(0, import_fs31.existsSync)(OMC_JOBS_DIR)) (0, import_fs31.mkdirSync)(OMC_JOBS_DIR, { recursive: true });
-  const targetPath = (0, import_path35.join)(OMC_JOBS_DIR, `${jobId}.json`);
+  if (!(0, import_fs32.existsSync)(OMC_JOBS_DIR)) (0, import_fs32.mkdirSync)(OMC_JOBS_DIR, { recursive: true });
+  const targetPath = (0, import_path36.join)(OMC_JOBS_DIR, `${jobId}.json`);
   const tempPath = `${targetPath}.tmp.${process.pid}.${(0, import_node_crypto8.randomUUID)()}`;
   try {
-    (0, import_fs31.writeFileSync)(tempPath, JSON.stringify(job), { encoding: "utf-8", mode: 384 });
-    (0, import_fs31.renameSync)(tempPath, targetPath);
+    (0, import_fs32.writeFileSync)(tempPath, JSON.stringify(job), { encoding: "utf-8", mode: 384 });
+    (0, import_fs32.renameSync)(tempPath, targetPath);
   } finally {
     try {
-      (0, import_fs31.unlinkSync)(tempPath);
+      (0, import_fs32.unlinkSync)(tempPath);
     } catch {
     }
   }
@@ -34500,10 +36121,10 @@ async function handleStart(args) {
       "team_start_unsafe_runtime_v1: instance-bound provider cleanup requires runtime v2; set OMC_RUNTIME_V2=1"
     );
   }
-  const cwd = (0, import_path35.resolve)(input.cwd);
+  const cwd = (0, import_path36.resolve)(input.cwd);
   const jobId = `omc-${Date.now().toString(36)}${(0, import_node_crypto8.randomUUID)().slice(0, 8)}`;
   const instanceId = (0, import_node_crypto8.randomUUID)();
-  const runtimeCliPath = (0, import_path35.join)(__ownDir, "runtime-cli.cjs");
+  const runtimeCliPath = (0, import_path36.join)(__ownDir, "runtime-cli.cjs");
   const job = {
     status: "running",
     startedAt: Date.now(),
@@ -34780,7 +36401,7 @@ async function handleCleanup(args) {
   if (resultEvidenceError) return blockCleanup(resultEvidenceError);
   const panes = await loadPaneIds(job_id, job.instanceId);
   if (!panes) {
-    const reason = (0, import_fs31.existsSync)((0, import_path35.join)(OMC_JOBS_DIR, `${job_id}-panes.json`)) ? "cleanup_panes_evidence_corrupt" : "cleanup_panes_evidence_missing";
+    const reason = (0, import_fs32.existsSync)((0, import_path36.join)(OMC_JOBS_DIR, `${job_id}-panes.json`)) ? "cleanup_panes_evidence_corrupt" : "cleanup_panes_evidence_missing";
     return blockCleanup(reason);
   }
   try {

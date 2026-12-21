@@ -323,6 +323,10 @@ export interface ResolveSessionStatePathsOptions {
     migrate?: boolean;
     /** Exact JSON filename for transient state files outside the `*-state.json` naming scheme. */
     fileName?: string;
+    /** Explicit OMC root for cwd-independent session state such as the session guard. */
+    omcRoot?: string;
+    /** Hash a session ID that fails validation instead of throwing (the session guard accepts arbitrary session IDs). */
+    hashInvalidSessionId?: boolean;
 }
 /**
  * Canonical session-scoped state path resolver. Returns a branded struct so

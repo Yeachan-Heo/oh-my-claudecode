@@ -12,6 +12,7 @@ import { hudTodos } from "../lib/task-list-read.js";
 import { readHudState, readHudConfig, readHudConfigWithSettings, getRunningTasks, writeHudState, initializeHUDState, } from "./state.js";
 import { readRalphStateForHud, readPrdStateForHud, readAutopilotStateForHud, readJevStateForHud, } from "./omc-state.js";
 import { getUsage, getSubscriptionInfo } from "./usage-api.js";
+import { accountPoolView, accountsStateDir } from "./accounts-pool.js";
 import { executeCustomProvider } from "./custom-rate-provider.js";
 import { render } from "./render.js";
 import { detectApiKeySource } from "./elements/api-key-source.js";
@@ -317,8 +318,11 @@ async function mainImpl(watchMode = false, skipInit = false) {
         // Merge Claude Code stdin generic buckets with API/cache-specific fields.
         // Stdin owns fresher five-hour/seven-day values, while getUsage() may provide
         // Sonnet/Opus weekly, monthly, extra, stale, and error metadata.
-        const stdinRateLimits = getRateLimitsFromStdin(stdin);
-        const usageResult = config.elements.rateLimits === false
+        // In an account session (OMC_ACCOUNTS_STATE_DIR) neither source is used: the usage API and the credential file describe the login of
+        // this config directory, and stdin rate_limits describe the account that answered last. The pool state gives the account view.
+        const accountsDir = accountsStateDir();
+        const stdinRateLimits = accountsDir ? null : getRateLimitsFromStdin(stdin);
+        const usageResult = config.elements.rateLimits === false || accountsDir
             ? null
             : await getUsage({ clientVersion: stdin.version });
         const rateLimitsResult = config.elements.rateLimits === false
@@ -398,14 +402,17 @@ async function mainImpl(watchMode = false, skipInit = false) {
         const payloadEstimate = estimatePayloadFromTranscriptPath(resolvedTranscriptPath);
         // Read subscription info for enterprise detection (best-effort).
         // Rate-limit rendering must not depend on this metadata being present.
-        const subscriptionInfo = (() => {
-            try {
-                return getSubscriptionInfo() ?? { subscriptionType: null, rateLimitTier: null };
-            }
-            catch {
-                return { subscriptionType: null, rateLimitTier: null };
-            }
-        })();
+        // getSubscriptionInfo reads the credential file, so an account session does not call it.
+        const subscriptionInfo = accountsDir
+            ? { subscriptionType: null, rateLimitTier: null }
+            : (() => {
+                try {
+                    return getSubscriptionInfo() ?? { subscriptionType: null, rateLimitTier: null };
+                }
+                catch {
+                    return { subscriptionType: null, rateLimitTier: null };
+                }
+            })();
         // Build render context
         const context = {
             contextPercent,
@@ -453,6 +460,9 @@ async function mainImpl(watchMode = false, skipInit = false) {
             sessionSummary,
             lastToolName: transcriptData.lastToolName,
             jevState,
+            // The journals are read only when the element is shown: a status line with the element off would parse them on every refresh for nothing.
+            accountSession: accountsDir !== null,
+            accountPool: accountsDir && config.elements.accountPool !== false ? accountPoolView(accountsDir, stdin.session_id ?? null, Date.now()) : null,
             payloadEstimate,
             sessionId: stdin.session_id,
         };

@@ -17,6 +17,19 @@ export { getHookConfig, resolveEventTemplate, resetHookConfigCache, mergeHookCon
 export { interpolateTemplate, validateTemplate, computeTemplateVariables, } from "./template-engine.js";
 export { verifySlackSignature, isTimestampValid, validateSlackEnvelope, validateSlackMessage, SlackConnectionStateTracker, } from "./slack-socket.js";
 export { redactTokens } from "./redact.js";
+export { reescalateStale } from "./escalation.js";
+import { getClaudeConfigDir } from "../utils/config-dir.js";
+/**
+ * Session-start notice for switches that wait for a decision. The dependency-free helper under scripts/lib is loaded
+ * only when OMC_WHATS_NEW_NOTICE=1, so importing notifications never touches zod or the whats-new feature graph and
+ * enabling the switch works in plugin installs without node_modules.
+ */
+export async function whatsNewNotice() {
+    if (process.env.OMC_WHATS_NEW_NOTICE !== "1")
+        return "";
+    const { whatsNewNotice: readNotice } = await import("../../scripts/lib/whats-new-notice.mjs");
+    return readNotice(getClaudeConfigDir(), process.env);
+}
 import { getNotificationConfig, isEventEnabled, getVerbosity, getTmuxTailLines, isEventAllowedByVerbosity, isCompactionEventSwitchedOn, shouldIncludeTmuxTail, } from "./config.js";
 import { formatNotification } from "./formatter.js";
 import { dispatchNotifications } from "./dispatcher.js";
@@ -155,7 +168,9 @@ export async function notify(event, data) {
             }
         }
         // Dispatch to all enabled platforms
-        const result = await dispatchNotifications(config, event, payload, platformMessages);
+        const result = data.platforms === undefined
+            ? await dispatchNotifications(config, event, payload, platformMessages)
+            : await dispatchNotifications(config, event, payload, platformMessages, data.platforms);
         // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers
         // a pane: a chat reply to it would otherwise be typed into that shell.
         if (result.anySuccess &&

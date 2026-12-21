@@ -1,5 +1,6 @@
 import type { CliAgentType } from './model-contract.js';
 import { type TeamInstanceId } from './types.js';
+import { type WorkerBinaryAttestation } from './binary-attestation.js';
 declare const WORKER_LAUNCH_SCHEMA_VERSION: 1;
 /** Internal handoff marker for a recovery gate nested inside this bootstrap. */
 export declare const WORKER_LAUNCH_RECOVERY_GATE_CONTAINED_ENV: "OMC_WORKER_LAUNCH_RECOVERY_GATE_CONTAINED";
@@ -48,6 +49,7 @@ export interface WorkerLaunchBootstrapSpec extends WorkerLaunchIdentity {
     transport_cleanup_complete_path: string;
     provider_argv: string[];
     provider_env: Record<string, string>;
+    binary_attestation?: WorkerBinaryAttestation;
     cwd: string;
     decision_timeout_ms: number;
     release_after_spawn: boolean;
@@ -65,6 +67,9 @@ export type WorkerLaunchBootstrapResult = {
     outcome: 'ran';
     exitCode: number | null;
     signal: NodeJS.Signals | null;
+} | {
+    outcome: 'binary_attestation_failed';
+    error: string;
 } | {
     outcome: 'invalid_spec' | 'expected_record_invalid' | 'ack_conflict' | 'decision_timeout' | 'revoked' | 'superseded' | 'provider_spawn_failed' | 'provider_cleanup_unverified';
 };
@@ -157,6 +162,7 @@ export declare function buildWorkerLaunchBootstrapSpec(attempt: WorkerLaunchAtte
     releaseAfterSpawn?: boolean;
     providerEnv?: NodeJS.ProcessEnv | Record<string, string>;
     platform?: NodeJS.Platform;
+    binaryAttestation?: WorkerBinaryAttestation;
 }): WorkerLaunchBootstrapSpec;
 export declare function buildWorkerLaunchWrapper(attempt: WorkerLaunchAttempt, platform?: NodeJS.Platform): string;
 export declare function quotePosixShellArgument(value: string): string;
@@ -167,6 +173,7 @@ export declare function materializeWorkerLaunchTransport(input: {
     providerEnv?: NodeJS.ProcessEnv | Record<string, string>;
     releaseAfterSpawn?: boolean;
     platform?: NodeJS.Platform;
+    binaryAttestation?: WorkerBinaryAttestation;
     /** Native-Windows delivery resolves a cwd-relative wrapper command. POSIX
      *  delivery launches the runtime CLI with OMC_WORKER_LAUNCH_SPEC_FILE, so
      *  the wrapper relative path is neither computed nor returned. */
@@ -203,6 +210,7 @@ export declare function retireWorkerLaunchAttempt(attempt: WorkerLaunchAttempt, 
  * `cleanup` has succeeded.
  */
 export declare function retireAndCleanupCurrentWorkerLaunchAttempt(attempt: WorkerLaunchAttempt, reason: string, cleanup: () => Promise<boolean>, beforeProviderTermination?: (persisted?: unknown) => Promise<unknown>): Promise<boolean>;
+export declare function isWorkerLaunchRetirementPending(attempt: WorkerLaunchAttempt): Promise<boolean>;
 /**
  * Read the exact launch evidence and provider process identity without
  * changing launch receipts or attempting cleanup. `dead` describes provider
@@ -218,6 +226,7 @@ export declare function awaitWorkerLaunchProviderStarted(attempt: WorkerLaunchAt
     pollIntervalMs?: number;
 }): Promise<boolean>;
 export declare function isWorkerLaunchProviderStarted(attempt: WorkerLaunchAttempt): Promise<boolean>;
+export declare function readWorkerLaunchBinaryAttestationFailure(attempt: WorkerLaunchAttempt): Promise<string | null>;
 export declare function buildWindowsSupervisorInvocation(spec: WorkerLaunchBootstrapSpec, sourceEnv?: NodeJS.ProcessEnv): MaterializedProviderSpawnInvocation;
 /** Whether Windows runs this provider through cmd.exe (a trailing `.` or space is ignored). */
 export declare function isWindowsBatchProvider(command: string): boolean;

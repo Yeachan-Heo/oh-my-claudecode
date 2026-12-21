@@ -226,12 +226,12 @@ export declare function settleStartupEvidence(policy: WorkerStartupEvidencePolic
 export declare function claimErrorLineFromPane(captured: string): string | undefined;
 export declare function promptModeRecoveryRequiresProgressEvidence(promptMode: boolean, continuationCount: number): boolean;
 /**
- * Written before a recovery splits a pane, removed once that pane is dead or
- * carried by the worker row. Until then the pane may be alive and tracked
- * nowhere else, so the owner deadline keeps the recovery active.
+ * Written before a recovery splits a pane, and again with the pane id once the split proved it. Removed once that pane is
+ * dead or carried by the worker row. Until then the pane may be alive and tracked nowhere else, so the owner deadline
+ * keeps the recovery active.
  */
-export declare function recordRecoveryPaneSplit(input: RecoverDeadWorkerOwnerInput, recoveryId: string, paneAttemptId: string): Promise<void>;
-export declare function clearRecoveryPaneSplit(input: RecoverDeadWorkerOwnerInput, recoveryId: string, paneAttemptId: string): Promise<void>;
+export declare function recordRecoveryPaneSplit(input: RecoverDeadWorkerOwnerInput, recoveryId: string, paneAttemptId: string, paneId?: string): Promise<void>;
+export declare function clearRecoveryPaneSplit(input: RecoverDeadWorkerOwnerInput, recoveryId: string, paneAttemptId: string): Promise<boolean>;
 interface RecoveryOwnerFinalizationDeps {
     readRevisionedConfig: (teamName: string, cwd: string) => Promise<{
         config: TeamConfig;

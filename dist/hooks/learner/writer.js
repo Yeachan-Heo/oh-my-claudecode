@@ -9,6 +9,7 @@ import { ensureSkillsDir, getSkillsDir } from './finder.js';
 import { generateSkillFrontmatter } from './parser.js';
 import { validateExtractionRequest } from './validator.js';
 import { DEBUG_ENABLED } from './constants.js';
+import { withSkillLifecycleLock } from './curator.js';
 import { ensureClaudeCodeUserSkillCompat } from '../../utils/user-skill-compat.js';
 /**
  * Generate a unique skill ID.
@@ -77,24 +78,26 @@ ${request.solution}
     const filename = `${safeSkillName}.md`;
     const skillsDir = getSkillsDir(request.targetScope, projectRoot || undefined);
     const filePath = join(skillsDir, filename);
-    // Check for duplicates
-    if (existsSync(filePath)) {
-        return {
-            success: false,
-            error: `Skill file already exists: ${filename}`,
-            validation,
-        };
-    }
+    // The duplicate check and the write share the lifecycle lock, so an archive cannot move the file in between.
     try {
-        writeFileSync(filePath, content);
-        if (request.targetScope === 'user') {
-            ensureClaudeCodeUserSkillCompat(safeSkillName, filePath);
-        }
-        return {
-            success: true,
-            path: filePath,
-            validation,
-        };
+        return withSkillLifecycleLock(() => {
+            if (existsSync(filePath)) {
+                return {
+                    success: false,
+                    error: `Skill file already exists: ${filename}`,
+                    validation,
+                };
+            }
+            writeFileSync(filePath, content);
+            if (request.targetScope === 'user') {
+                ensureClaudeCodeUserSkillCompat(safeSkillName, filePath);
+            }
+            return {
+                success: true,
+                path: filePath,
+                validation,
+            };
+        });
     }
     catch (e) {
         if (DEBUG_ENABLED) {

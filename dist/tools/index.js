@@ -14,6 +14,7 @@ import { repoMapTool } from './repo-map-tools.js';
 import { agentYieldTool } from './agent-yield-tools.js';
 import { zodToJsonSchema } from './zod-json-schema.js';
 import { buildOptInTools } from './opt-in-tools.js';
+import { desktopTools, desktopToolsEnabled } from './desktop/index.js';
 export { lspTools } from './lsp-tools.js';
 export { astTools } from './ast-tools.js';
 export { pythonReplTool } from './python-repl/index.js';
@@ -35,6 +36,8 @@ export const allCustomTools = [
     ...(process.env.OMC_AGENT_YIELD === '1' ? [agentYieldTool] : []),
     // Opt-in groups (OMC_ENABLE_TOOLS): empty unless a group is named.
     ...buildOptInTools(process.env),
+    // Opt-in, as the task-list tool above: the desktop tools are part of this aggregate only when OMC_DESKTOP=1 is set.
+    ...(desktopToolsEnabled() ? desktopTools : []),
 ];
 /**
  * Get tools by category

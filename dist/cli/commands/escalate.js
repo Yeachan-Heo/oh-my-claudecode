@@ -1,0 +1,151 @@
+/**
+ * `omc escalate`: raise, acknowledge, list, and close escalations.
+ *
+ *   omc escalate -s medium|high|critical "description" [-m details] [--source x] [--dry-run] [--json]
+ *   omc escalate ack <id> [--note text]
+ *   omc escalate list [--unacked] [--stale] [--json]
+ *   omc escalate close <id> [--reason text]
+ */
+import { Command } from "commander";
+import { ESCALATION_SEVERITIES, appendEscalation, ackEscalation, buildEscalation, closeEscalation, escalationPlatforms, escalationStorePath, getEscalationSettings, listEscalations, reescalateStale, routeEscalation, } from "../../notifications/escalation.js";
+function fail(message) {
+    console.error(`omc escalate: ${message}`);
+    process.exitCode = 1;
+}
+function printJson(value) {
+    console.log(JSON.stringify(value, null, 2));
+}
+function parseSeverity(raw) {
+    if (!raw)
+        return null;
+    const upper = raw.toUpperCase();
+    return ESCALATION_SEVERITIES.includes(upper) ? upper : null;
+}
+// What happened to a new entry, in words: a stored entry is not a sent message.
+function deliveryLine(routePlatforms, result) {
+    if (routePlatforms.length === 0)
+        return "Not sent: the route has no platform; the entry shows only in the inbox view.";
+    if (result === null)
+        return "Not sent: notifications are off, not configured, or the escalation event is disabled.";
+    if (result.anySuccess)
+        return `Sent to ${result.results.filter((r) => r.success).map((r) => r.platform).join(", ")}.`;
+    const failed = result.results.map((r) => (r.error ? `${r.platform} (${r.error})` : r.platform)).join(", ");
+    return `Not sent${failed ? `: ${failed}` : ""}.`;
+}
+function formatLine(record) {
+    return `${record.id}  ${record.severity.padEnd(8)}  ${record.created_at}  ${record.message}`;
+}
+async function create(message, options) {
+    const severity = parseSeverity(options.severity);
+    if (!severity)
+        return fail(`--severity must be one of medium, high, critical`);
+    if (!message || !message.trim())
+        return fail("a description is required");
+    const record = buildEscalation({
+        severity,
+        message: message.trim(),
+        details: options.details,
+        source: options.source,
+    });
+    let delivery = null;
+    if (!options.dryRun) {
+        appendEscalation(escalationStorePath(), record);
+        const routePlatforms = escalationPlatforms(getEscalationSettings().routes[record.severity]);
+        delivery = deliveryLine(routePlatforms, await routeEscalation(record));
+    }
+    // The JSON carries the same delivery line as the text output; null when nothing was stored or sent.
+    if (options.json)
+        return printJson({ ...record, delivery });
+    console.log(`${options.dryRun ? "Would record" : "Recorded"} ${record.id} (${record.severity}): ${record.message}`);
+    if (delivery !== null)
+        console.log(delivery);
+}
+export function escalateCommand() {
+    // Options after a subcommand name belong to that subcommand: `stale --dry-run` must not reach the parent's --dry-run.
+    const command = new Command("escalate")
+        .enablePositionalOptions()
+        .description("Raise an escalation by severity, or acknowledge, list, and close them")
+        .argument("[message]", "what needs attention")
+        .option("-s, --severity <level>", "medium, high, or critical")
+        .option("-m, --details <text>", "longer description stored with the entry")
+        .option("--source <name>", "who raised the escalation")
+        .option("--dry-run", "show the entry without storing or sending it")
+        .option("--json", "output as JSON")
+        .addHelpText("after", `
+Examples:
+  $ omc escalate -s high "Build is red on main"
+  $ omc escalate ack esc-abc123 --note "looking at it"
+  $ omc escalate list --unacked
+  $ omc escalate close esc-abc123 --reason "fixed"`)
+        .action(async (message, options) => {
+        await create(message, options);
+    });
+    command
+        .command("ack <id>")
+        .description("Acknowledge an escalation so it is not re-escalated")
+        .option("--note <text>", "note stored with the acknowledgement")
+        .option("--json", "output as JSON")
+        .action((id, options) => {
+        try {
+            const record = ackEscalation(escalationStorePath(), id, options.note);
+            if (options.json)
+                return printJson(record);
+            console.log(`Acknowledged ${record.id}`);
+        }
+        catch (error) {
+            fail(error instanceof Error ? error.message : String(error));
+        }
+    });
+    command
+        .command("list")
+        .description("List open escalations")
+        .option("--unacked", "only entries nobody acknowledged")
+        .option("--stale", "only unacknowledged entries not raised within the stale threshold")
+        .option("--json", "output as JSON")
+        .action((options) => {
+        const records = listEscalations(escalationStorePath(), { unacked: options.unacked, stale: options.stale });
+        if (options.json)
+            return printJson(records);
+        if (records.length === 0)
+            return console.log("No open escalations.");
+        for (const record of records)
+            console.log(formatLine(record));
+    });
+    command
+        .command("stale")
+        .description("Raise unacknowledged escalations not raised within the stale threshold by one level")
+        .option("--dry-run", "show the planned changes without writing or sending")
+        .option("--json", "output as JSON")
+        .action(async (options) => {
+        const changes = await reescalateStale(escalationStorePath(), { dryRun: options.dryRun });
+        if (options.json)
+            return printJson(changes);
+        if (changes.length === 0)
+            return console.log("No stale escalations.");
+        const prefix = options.dryRun ? "Would raise" : "Raised";
+        for (const change of changes) {
+            if (change.delivered === false) {
+                console.log(`${change.record.id}: ${change.from} -> ${change.to} raised, not delivered; kept at ${change.from}`);
+                continue;
+            }
+            console.log(`${prefix} ${change.record.id}: ${change.from} -> ${change.to} (re-escalation ${change.record.reescalation_count})`);
+        }
+    });
+    command
+        .command("close <id>")
+        .description("Close an escalation")
+        .option("--reason <text>", "reason stored with the close")
+        .option("--json", "output as JSON")
+        .action((id, options) => {
+        try {
+            const record = closeEscalation(escalationStorePath(), id, options.reason);
+            if (options.json)
+                return printJson(record);
+            console.log(`Closed ${record.id}`);
+        }
+        catch (error) {
+            fail(error instanceof Error ? error.message : String(error));
+        }
+    });
+    return command;
+}

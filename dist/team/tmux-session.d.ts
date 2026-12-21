@@ -6,6 +6,7 @@ import { type ProcessIdentityObservation } from "./team-owner-epoch.js";
 import { detectPaneTrustPromptKind, paneHasActiveTask, paneHasTrustPrompt, paneLooksReady, type PaneTrustPromptKind } from "./pane-readiness.js";
 export { detectPaneTrustPromptKind, paneHasActiveTask, paneHasTrustPrompt, paneLooksReady, type PaneTrustPromptKind, };
 import { type WorkerLaunchAttempt, type WorkerLaunchContext } from "./worker-launch-ack.js";
+import type { WorkerBinaryAttestation } from "./binary-attestation.js";
 import { isHerdrPaneId as _isHerdrPaneId } from "./pane-id.js";
 export type TmuxServerIdentityObservation = "matching" | "dead" | "unknown";
 export interface TmuxServerIdentityDependencies {
@@ -221,6 +222,8 @@ export interface WorkerPaneConfig {
     launchStateCwd?: string;
     launchContext?: WorkerLaunchContext;
     launchAttempt?: WorkerLaunchAttempt;
+    /** Current-launch binary attestation, present when OMC_WORKER_BINARY_ATTEST is on. */
+    binaryAttestation?: WorkerBinaryAttestation;
     /** Captured tmux server binding for owned pane delivery. */
     tmuxServerIdentity?: TmuxServerIdentity;
 }

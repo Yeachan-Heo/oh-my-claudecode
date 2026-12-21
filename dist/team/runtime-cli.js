@@ -1173,7 +1173,7 @@ async function runRecoveryGateFromEnvironment() {
     const gate = JSON.parse(raw);
     const result = await runWorkerActivationGate(gate);
     if (result.outcome !== 'ran')
-        throw new Error(`recovery_gate_${result.outcome}`);
+        throw new Error(result.outcome === 'binary_attestation_failed' ? result.error : `recovery_gate_${result.outcome}`);
     if (result.signal)
         process.kill(process.pid, result.signal);
     process.exit(result.exitCode ?? 0);
@@ -1199,6 +1199,8 @@ export async function runWorkerLaunchFromEnvironment() {
     }
     const spec = await readAndConsumeWorkerLaunchDescriptor(descriptorPath);
     const result = await runWorkerLaunchBootstrap(spec);
+    if (result.outcome === 'binary_attestation_failed')
+        throw new Error(result.error);
     if (result.outcome !== 'ran')
         throw new Error(`worker_launch_${result.outcome}`);
     if (result.signal)

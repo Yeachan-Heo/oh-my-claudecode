@@ -20,6 +20,11 @@ export interface RecoverySagaDependencies {
      * need to reconcile.
      */
     isCommittedReplacement?: (input: RecoverySagaInput) => Promise<boolean>;
+    /**
+     * Runs after the liveness decision and before any task is reserved. An error ends the recovery there with nothing
+     * reserved; null lets the saga continue.
+     */
+    refuseBeforeReservation?: (input: RecoverySagaInput) => Promise<RecoverDeadWorkerV2Error | 'refused_resources_held' | null>;
     listOwnedInProgressTasks: (teamName: string, workerName: string) => Promise<TeamTask[]>;
     /** Must validate every checkpoint before any transition is made. */
     validateCheckpoint: (teamName: string, task: TeamTask) => Promise<{
@@ -36,7 +41,11 @@ export interface RecoverySagaDependencies {
         ok: false;
         error: RecoverDeadWorkerV2Error;
     }>;
-    spawnGatedPane: (input: RecoverySagaInput) => Promise<{
+    /** Returns a task this recovery reserved to the queue. False leaves the reservation held, so the recovery stays transient. */
+    releaseReservation: (input: RecoverySagaInput, taskId: string) => Promise<boolean>;
+    spawnGatedPane: (input: RecoverySagaInput, options?: {
+        cleanupOnly?: boolean;
+    }) => Promise<{
         ok: true;
         paneId: string;
         paneAttemptId: string;

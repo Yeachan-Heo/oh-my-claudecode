@@ -33,3 +33,12 @@ export interface AnthropicBaseUrlOptions {
  * accepted (and not warned about); every other input is validated as without the option.
  */
 export declare function validateAnthropicBaseUrl(urlString: string, options?: AnthropicBaseUrlOptions): SSRFValidationResult;
+export interface ServiceUrlOptions {
+    /** Accept plain http:// only when the host is localhost, 127.0.0.1 or ::1. */
+    allowLoopbackHttp?: boolean;
+}
+/**
+ * Validate the base URL of a service the operator configures (for example a memory server). https:// is accepted for
+ * any host. http:// is accepted only for a loopback host, and only with `allowLoopbackHttp`. Other schemes are refused.
+ */
+export declare function validateServiceUrl(urlString: string, options?: ServiceUrlOptions): SSRFValidationResult;

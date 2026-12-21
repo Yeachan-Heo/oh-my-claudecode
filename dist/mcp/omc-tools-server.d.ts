@@ -6,6 +6,11 @@
  * Node.js Agent SDK integrations. This is not a VS Code extension host or CI runner by itself.
  */
 export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js";
+export interface OmcToolContext {
+    workingDirectory?: string;
+}
+/** Build an in-process MCP server whose tool handlers receive the given session context. */
+export declare function createOmcToolsServer(context?: OmcToolContext): import("@anthropic-ai/claude-agent-sdk").McpSdkServerConfigWithInstance;
 /**
  * In-process MCP server exposing all OMC custom tools
  *
@@ -13,7 +18,11 @@ export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js
  * Tools in disabled groups (via OMC_DISABLE_TOOLS) are excluded at startup.
  */
 export declare const omcToolsServer: import("@anthropic-ai/claude-agent-sdk").McpSdkServerConfigWithInstance;
-/** Async callers share the same eagerly constructed ESM singleton. */
+/** One in-process server per target project, so a session in another project does not query the host cwd. */
+export declare const MAX_CACHED_OMC_TOOL_SERVERS = 32;
+/** The in-process server bound to a session's captured working directory (shared per directory). */
+export declare function getOmcToolsServerForWorkingDirectory(workingDirectory: string): import("@anthropic-ai/claude-agent-sdk").McpSdkServerConfigWithInstance;
+/** Async callers share the same eagerly constructed ESM singleton for the host working directory. */
 export declare function getOmcToolsServer(): Promise<import("@anthropic-ai/claude-agent-sdk").McpSdkServerConfigWithInstance>;
 /**
  * Tool names in MCP format for allowedTools configuration.
@@ -35,6 +44,7 @@ interface ToolNameFilterOptions {
     includeWiki?: boolean;
     includeTaskList?: boolean;
     includeAgentResult?: boolean;
+    includeDesktop?: boolean;
 }
 /**
  * Get tool names filtered by category.

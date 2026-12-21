@@ -17,7 +17,7 @@ export declare function keyShapesEnabled(): boolean;
  * - Slack user/workspace tokens: xoxp-..., xoxa-...
  * - Telegram bot tokens in URL paths: /bot123456:ABC.../method
  * - Telegram bot tokens standalone: 123456789:AAF-abc123...
- * - Bearer and Bot authorization values
+ * - Bearer and Bot authorization values: any word after them, or with tokenShapedAuthorization only a token-shaped value
  * - With OMC_REDACT_KEY_SHAPES=1 (opt-in): key shapes and NAME=value assignments
  *   (see keyShapeRanges). `options.keyShapes` sets it for one call (true or false) instead of the switch.
  *
@@ -28,6 +28,7 @@ export declare function keyShapesEnabled(): boolean;
  */
 export declare function redactTokens(input: string, options?: {
     keyShapes?: boolean;
+    tokenShapedAuthorization?: boolean;
 }): string;
 /**
  * The first `max` characters of `text` for a log line or an error message.

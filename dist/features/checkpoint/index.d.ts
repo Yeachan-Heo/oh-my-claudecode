@@ -20,13 +20,23 @@ export declare class CheckpointError extends Error {
     readonly exitCode: number;
     constructor(message: string, exitCode?: number);
 }
+export interface CheckpointOptions {
+    /** Paths relative to the repository toplevel that the checkpoint leaves out, whatever the ignore rules say. */
+    readonly exclude?: readonly string[];
+    /**
+     * Namespace the shadow commit is published under: it is stored at `<refPrefix><commit>`. Defaults to
+     * `refs/omc/checkpoints/`, where `list` and rollback look. A caller that keeps its own holders names its own
+     * namespace, so dropping its last holder never deletes a ref another caller relies on.
+     */
+    readonly refPrefix?: string;
+}
 /**
  * Snapshot the whole working tree (including untracked non-ignored files)
  * as a shadow commit and store it under refs/omc/checkpoints/.
  *
  * Returns the 12-char checkpoint id (abbreviated commit sha).
  */
-export declare function createCheckpoint(cwd: string, label: string): string;
+export declare function createCheckpoint(cwd: string, label: string, options?: CheckpointOptions): string;
 export interface CheckpointEntry {
     readonly id: string;
     readonly label: string;

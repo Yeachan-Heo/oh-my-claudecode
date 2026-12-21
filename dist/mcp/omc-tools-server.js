@@ -5,9 +5,11 @@
  * OMC_INTEROP_TOOLS_ENABLED=1, via the Claude Agent SDK's createSdkMcpServer helper for local
  * Node.js Agent SDK integrations. This is not a VS Code extension host or CI runner by itself.
  */
+import { resolve } from "node:path";
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import { getInteropTools } from "../interop/mcp-bridge.js";
 import { TOOL_CATEGORIES } from "../constants/index.js";
+import { bindCodegraphTool, codegraphTool } from "../tools/codegraph-tools.js";
 import { allTools as registryTools } from "./tool-registry.js";
 import { filterDisabledTools, tagCategory } from "./disable-tools.js";
 export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js";
@@ -23,21 +25,54 @@ const allTools = [
 ];
 // Read OMC_DISABLE_TOOLS once at startup and filter tools accordingly
 const enabledTools = filterDisabledTools(allTools);
-// Convert to SDK tool format
-// The SDK's tool() expects a ZodRawShape directly (not wrapped in z.object())
-const sdkTools = enabledTools.map(t => tool(t.name, t.description, t.schema, async (args) => await t.handler(args)));
+// Convert to SDK tool format; the optional context carries session-scoped values such as the working directory.
+// CodeGraph resolves its project from the session directory, so bind that directory into the tool itself.
+const buildSdkTools = (context) => enabledTools.map(t => {
+    const def = context?.workingDirectory !== undefined && t.name === codegraphTool.name
+        ? bindCodegraphTool(context.workingDirectory)
+        : t;
+    return tool(def.name, def.description, def.schema, async (args) => await def.handler(args, context));
+});
+/** Build an in-process MCP server whose tool handlers receive the given session context. */
+export function createOmcToolsServer(context) {
+    return createSdkMcpServer({
+        name: "t",
+        version: "1.0.0",
+        tools: buildSdkTools(context)
+    });
+}
 /**
  * In-process MCP server exposing all OMC custom tools
  *
  * Tools will be available as mcp__t__<tool_name>.
  * Tools in disabled groups (via OMC_DISABLE_TOOLS) are excluded at startup.
  */
-export const omcToolsServer = createSdkMcpServer({
-    name: "t",
-    version: "1.0.0",
-    tools: sdkTools
-});
-/** Async callers share the same eagerly constructed ESM singleton. */
+export const omcToolsServer = createOmcToolsServer({ workingDirectory: process.cwd() });
+/** One in-process server per target project, so a session in another project does not query the host cwd. */
+export const MAX_CACHED_OMC_TOOL_SERVERS = 32;
+const sessionToolsServers = new Map([
+    [resolve(process.cwd()), omcToolsServer]
+]);
+/** The in-process server bound to a session's captured working directory (shared per directory). */
+export function getOmcToolsServerForWorkingDirectory(workingDirectory) {
+    const key = resolve(workingDirectory);
+    const cached = sessionToolsServers.get(key);
+    if (cached !== undefined) {
+        // Refresh LRU position so active working directories stay cached.
+        sessionToolsServers.delete(key);
+        sessionToolsServers.set(key, cached);
+        return cached;
+    }
+    const server = createOmcToolsServer({ workingDirectory: key });
+    sessionToolsServers.set(key, server);
+    if (sessionToolsServers.size > MAX_CACHED_OMC_TOOL_SERVERS) {
+        const oldest = sessionToolsServers.keys().next().value;
+        if (oldest !== undefined)
+            sessionToolsServers.delete(oldest);
+    }
+    return server;
+}
+/** Async callers share the same eagerly constructed ESM singleton for the host working directory. */
 export async function getOmcToolsServer() {
     return omcToolsServer;
 }
@@ -50,7 +85,7 @@ export const omcToolNames = enabledTools.map(t => `mcp__t__${t.name}`);
 // Built from allTools so getOmcToolNames() category filtering works correctly
 const toolCategoryMap = new Map(allTools.map(t => [`mcp__t__${t.name}`, t.category]));
 function getExcludedCategories(options) {
-    const { includeLsp = true, includeAst = true, includePython = true, includeSkills = true, includeState = true, includeNotepad = true, includeMemory = true, includeTrace = true, includeInterop = true, includeSharedMemory = true, includeDeepinit = true, includeWiki = true, includeTaskList = true, includeAgentResult = true, } = options || {};
+    const { includeLsp = true, includeAst = true, includePython = true, includeSkills = true, includeState = true, includeNotepad = true, includeMemory = true, includeTrace = true, includeInterop = true, includeSharedMemory = true, includeDeepinit = true, includeWiki = true, includeTaskList = true, includeAgentResult = true, includeDesktop = true, } = options || {};
     const excludedCategories = new Set();
     if (!includeLsp)
         excludedCategories.add(TOOL_CATEGORIES.LSP);
@@ -80,6 +115,8 @@ function getExcludedCategories(options) {
         excludedCategories.add(TOOL_CATEGORIES.TASK_LIST);
     if (!includeAgentResult)
         excludedCategories.add(TOOL_CATEGORIES.AGENT_RESULT);
+    if (!includeDesktop)
+        excludedCategories.add(TOOL_CATEGORIES.DESKTOP);
     return excludedCategories;
 }
 function filterToolNames(names, categoriesByName, options) {

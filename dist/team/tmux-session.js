@@ -21,7 +21,7 @@ import { getNativeContainedFs } from "../graph/runtime/native-contained-fs.js";
 import { describeStartupReadyTimeout, resolveStartupReadyTimeoutMs, } from "./ready-timeout.js";
 import { detectPaneTrustPromptKind, paneHasActiveTask, paneHasStartupBanner, paneHasTrustPrompt, paneLooksReady, claudeDialogFocus, detectClaudeStartupDialog, startupActivitySignal, } from "./pane-readiness.js";
 export { detectPaneTrustPromptKind, paneHasActiveTask, paneHasTrustPrompt, paneLooksReady, };
-import { awaitWorkerLaunchAcknowledgement, awaitWorkerLaunchProviderStarted, buildProviderEnvironment, cleanupWorkerLaunchTransport, isWorkerLaunchAttemptAccepted, isWorkerLaunchAttemptCurrent, materializeWorkerLaunchTransport, observeWorkerLaunchProvider, prepareWorkerLaunchAttempt, retireAndCleanupCurrentWorkerLaunchAttempt, revokeWorkerLaunchAttempt, } from "./worker-launch-ack.js";
+import { awaitWorkerLaunchAcknowledgement, awaitWorkerLaunchProviderStarted, buildProviderEnvironment, cleanupWorkerLaunchTransport, isWorkerLaunchAttemptAccepted, isWorkerLaunchAttemptCurrent, materializeWorkerLaunchTransport, observeWorkerLaunchProvider, prepareWorkerLaunchAttempt, readWorkerLaunchBinaryAttestationFailure, retireAndCleanupCurrentWorkerLaunchAttempt, revokeWorkerLaunchAttempt, } from "./worker-launch-ack.js";
 import { resolveRuntimeCliPath } from "./runtime-owner-client.js";
 import { isHerdrPaneId as _isHerdrPaneId } from "./pane-id.js";
 import { readFencedPaneTree } from "./pane-tree-read.js";
@@ -2844,6 +2844,9 @@ export async function spawnWorkerInPane(sessionName, paneId, config) {
             throw new Error(`worker_start_ack_${accepted.reason}:${config.workerName}:${paneId}:${config.launchAttempt.attempt_id.slice(0, 12)}`);
         }
         if (!(await awaitWorkerLaunchProviderStarted(config.launchAttempt))) {
+            const attestationFailure = await readWorkerLaunchBinaryAttestationFailure(config.launchAttempt);
+            if (attestationFailure)
+                throw new Error(attestationFailure);
             // A provider that exits at once (grok when not signed in) never reports started; its pane still
             // shows why, until the spawn cleanup removes it. Only a fixed code is added, never the pane text.
             const providerError = await readProviderExitError(config.launchAttempt.provider, config.launchAttempt.attempt_id, () => captureTeamPane(paneId, {
@@ -2866,6 +2869,9 @@ export async function spawnWorkerInPane(sessionName, paneId, config) {
                 cwd: config.cwd,
                 providerEnv: config.envVars,
                 releaseAfterSpawn: Boolean(config.envVars.OMC_RECOVERY_GATE_SPEC),
+                ...(config.binaryAttestation
+                    ? { binaryAttestation: config.binaryAttestation }
+                    : {}),
                 windowsDelivery: nativeAttemptTransport,
             });
             startCmd = nativeAttemptTransport

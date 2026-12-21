@@ -1,5 +1,5 @@
 import type { TeamTaskStatus } from '../contracts.js';
-import type { TeamTask, TeamTaskV2, TaskReadiness, ClaimTaskResult, TransitionTaskResult, ReleaseTaskClaimResult, RenewTaskClaimResult, TaskRecoveryAdoptionProof, TaskRecoveryAdoptionResult, TaskRecoveryCheckpoint, TaskRecoveryRequeueResult, TaskRecoveryRequeueSidecar } from '../types.js';
+import type { TeamTask, TeamTaskV2, TaskReadiness, ClaimTaskResult, TransitionTaskResult, ReleaseTaskClaimResult, RenewTaskClaimResult, TaskRecoveryAdoptionProof, TaskRecoveryAdoptionResult, TaskRecoveryCheckpoint, TaskRecoveryReleaseResult, TaskRecoveryRequeueResult, TaskRecoveryRequeueSidecar } from '../types.js';
 interface TaskReadDeps {
     readTask: (teamName: string, taskId: string, cwd: string) => Promise<TeamTask | null>;
 }
@@ -40,6 +40,7 @@ interface ClaimTaskDeps extends TaskReadDeps {
             name: string;
         }>;
         active_recovery?: {
+            recovery_id: string;
             worker_name: string;
         };
     } | null>;
@@ -54,6 +55,7 @@ interface ClaimTaskDeps extends TaskReadDeps {
     taskFilePath: (teamName: string, taskId: string, cwd: string) => string;
     writeAtomic: (path: string, data: string) => Promise<void>;
     launchAttemptId?: string;
+    isClaimFenced?: () => Promise<boolean>;
 }
 export declare function claimTask(taskId: string, workerName: string, expectedVersion: number | null, deps: ClaimTaskDeps): Promise<ClaimTaskResult>;
 interface TransitionDeps extends ClaimTaskDeps {
@@ -119,5 +121,11 @@ export interface RequeueRecoveredTaskInput {
     adoptionTokenHash: string;
 }
 export declare function requeueRecoveredTask(input: RequeueRecoveredTaskInput, deps: RecoveryTaskTransitionDeps): Promise<TaskRecoveryRequeueResult>;
+/**
+ * Returns a task this recovery reserved or adopted to the queue: pending, unowned, and no longer reserved or adopted, so
+ * claims can take it again. A task without a reservation or adoption is already released and replays as ok; a reservation
+ * or adoption of another recovery is not released.
+ */
+export declare function releaseRecoveryReservation(taskId: string, recoveryId: string, deps: RecoveryTaskTransitionDeps, workerName?: string): Promise<TaskRecoveryReleaseResult>;
 export declare function adoptRecoveryReservations(taskIds: string[], workerName: string, proof: TaskRecoveryAdoptionProof, deps: RecoveryTaskTransitionDeps): Promise<TaskRecoveryAdoptionResult[]>;
 export {};

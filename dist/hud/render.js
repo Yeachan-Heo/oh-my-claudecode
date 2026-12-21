@@ -25,6 +25,7 @@ import { renderAutopilot } from "./elements/autopilot.js";
 import { renderCwd } from "./elements/cwd.js";
 import { renderHostname } from "./elements/hostname.js";
 import { renderAccount } from "./elements/account.js";
+import { renderAccountPool } from "./accounts-pool.js";
 import { renderGitRepo, renderGitBranch, renderGitStatus } from "./elements/git.js";
 import { renderMultiRepo } from "./elements/multi-repo.js";
 import { renderModel } from "./elements/model.js";
@@ -257,7 +258,8 @@ export async function render(context, config) {
         if (keySource)
             rendered.set("apiKeySource", keySource);
     }
-    if (enabledElements.account) {
+    // The login account of this config directory is not the pool account of an account session: its label is left out there, whether or not the pool line is shown.
+    if (enabledElements.account && !context.accountSession) {
         const accountElement = renderAccount();
         if (accountElement)
             rendered.set("account", accountElement);
@@ -435,6 +437,9 @@ export async function render(context, config) {
         const jev = renderJev(context.jevState);
         if (jev)
             rendered.set("jev", jev);
+    }
+    if (enabledElements.accountPool && context.accountPool) {
+        rendered.set("accountPool", renderAccountPool(context.accountPool));
     }
     // -- detail-group elements --
     if (context.missionBoard &&

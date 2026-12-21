@@ -429,16 +429,23 @@ export function discoverTeamMissionBoardState(directory, rawConfig = DEFAULT_CON
     const config = resolveConfig(rawConfig);
     return mergeMissionBoardStates([{ updatedAt: new Date().toISOString(), missions: collectTeamMissions(directory, config) }], config);
 }
-export function refreshMissionBoardState(directory, rawConfig = DEFAULT_CONFIG, sessionId) {
+/**
+ * The board of one session (its persisted state merged with the team missions), read only: nothing is written.
+ * Readers such as the live board and `omc mission-board` use this, so they never race the hook writers.
+ */
+export function readMissionBoardView(directory, rawConfig = DEFAULT_CONFIG, sessionId) {
     const effectiveSessionId = sessionId ?? getProcessSessionId();
     const config = resolveConfig(rawConfig);
     const previous = readMissionBoardState(directory, effectiveSessionId);
-    const teamMissions = collectTeamMissions(directory, config);
-    const state = {
+    return {
         updatedAt: new Date().toISOString(),
-        missions: mergeMissions(previous, teamMissions, config),
+        missions: mergeMissions(previous, collectTeamMissions(directory, config), config),
     };
-    return writeState(directory, state, effectiveSessionId);
+}
+/** The board view of one session, written to its persisted state (used by the hud). */
+export function refreshMissionBoardState(directory, rawConfig = DEFAULT_CONFIG, sessionId) {
+    const effectiveSessionId = sessionId ?? getProcessSessionId();
+    return writeState(directory, readMissionBoardView(directory, rawConfig, effectiveSessionId), effectiveSessionId);
 }
 /**
  * List session ids that have a persisted mission board state, newest first.

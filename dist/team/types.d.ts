@@ -4,6 +4,7 @@
  * All types used across the team bridge module for MCP worker orchestration.
  */
 import type { TeamTaskStatus } from './contracts.js';
+import type { WorkerBinaryAttestation } from './binary-attestation.js';
 import type { TeamPhase } from './phase-controller.js';
 import type { TeamLeaderNextAction } from './leader-nudge-guidance.js';
 import type { CanonicalTeamRole, ExternalModelsDefaults, RoleAssignment } from '../shared/types.js';
@@ -175,6 +176,13 @@ export type TaskRecoveryRequeueResult = {
     ok: false;
     error: 'task_not_found' | 'task_requeue_failed' | 'checkpoint_missing' | 'checkpoint_malformed' | 'checkpoint_stale' | 'checkpoint_ambiguous' | 'claim_conflict';
 };
+export type TaskRecoveryReleaseResult = {
+    ok: true;
+    task: TeamTaskV2;
+} | {
+    ok: false;
+    error: 'task_not_found' | 'claim_conflict';
+};
 export type TaskRecoveryAdoptionResult = {
     ok: true;
     task: TeamTaskV2;
@@ -186,7 +194,7 @@ export type TaskRecoveryAdoptionResult = {
     error: 'task_not_found' | 'claim_conflict' | 'checkpoint_missing' | 'checkpoint_malformed' | 'checkpoint_stale' | 'checkpoint_ambiguous';
 };
 export type RecoverDeadWorkerV2Warning = 'projection_repair_required' | 'identity_repair_required' | 'services_pending' | 'event_repair_required' | 'result_repair_required';
-export type RecoverDeadWorkerV2Error = 'invalid_input' | 'team_not_found' | 'worker_not_found' | 'runtime_v2_required' | 'invalid_persisted_state' | 'runtime_owner_unavailable' | 'runtime_owner_fence_lost' | 'recovery_request_timeout' | 'recovery_attempt_conflict' | 'team_mutation_busy' | 'team_mutation_resume_required' | 'team_shutting_down' | 'team_session_dead' | 'worker_liveness_unknown' | 'recovery_checkpoint_missing' | 'recovery_checkpoint_malformed' | 'recovery_checkpoint_ambiguous' | 'recovery_checkpoint_stale' | 'task_requeue_failed' | 'launch_metadata_incomplete' | 'launch_descriptor_unresolvable' | 'spawn_failed' | 'startup_ack_timeout' | 'worker_activation_failed' | 'worker_startup_not_ready' | 'worker_cleanup_incomplete' | 'auto_merge_unavailable' | 'stale_state_revision' | 'config_commit_failed';
+export type RecoverDeadWorkerV2Error = 'invalid_input' | 'team_not_found' | 'worker_not_found' | 'runtime_v2_required' | 'invalid_persisted_state' | 'runtime_owner_unavailable' | 'runtime_owner_fence_lost' | 'recovery_request_timeout' | 'recovery_attempt_conflict' | 'team_mutation_busy' | 'team_mutation_resume_required' | 'team_shutting_down' | 'team_session_dead' | 'worker_liveness_unknown' | 'recovery_checkpoint_missing' | 'recovery_checkpoint_malformed' | 'recovery_checkpoint_ambiguous' | 'recovery_checkpoint_stale' | 'task_requeue_failed' | 'launch_metadata_incomplete' | 'launch_descriptor_unresolvable' | 'spawn_failed' | 'startup_ack_timeout' | 'worker_activation_failed' | 'worker_startup_not_ready' | 'worker_cleanup_incomplete' | 'auto_merge_unavailable' | 'stale_state_revision' | 'config_commit_failed' | 'worker_binary_attestation_failed';
 export interface RecoverDeadWorkerV2OutcomeBase {
     requestId: string;
     recoveryId: string;
@@ -257,6 +265,8 @@ export interface WorkerLaunchDescriptor {
     model: string | null;
     binary: string;
     args: string[];
+    /** Identity of `binary` captured at preflight; present when OMC_WORKER_BINARY_ATTEST=1. */
+    binary_attestation?: WorkerBinaryAttestation;
 }
 export type TeamCadencePolicy = 'disabled' | 'worker-auto-commit-v1';
 export interface TeamServiceDescriptor {
@@ -361,6 +371,7 @@ export interface WorkerInfo {
     replacement_generation?: number;
     pane_attempt_id?: string;
     launch_attempt_id?: string;
+    proven_unspawned_pane?: boolean;
     operational_state?: 'starting' | 'active' | 'dead' | 'stopped';
     launch_descriptor?: WorkerLaunchDescriptor;
 }

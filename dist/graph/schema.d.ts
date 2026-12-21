@@ -863,10 +863,6 @@ export declare const graphDescriptorSchema: z.ZodObject<{
     terminal_verification_node_id: z.ZodString;
     descriptor_hash: z.ZodOptional<z.ZodString>;
 }, "strict", z.ZodTypeAny, {
-    descriptor_version: 1;
-    run_id: string;
-    revision_id: string;
-    goal: string;
     nodes: ({
         kind: "agent";
         id: string;
@@ -922,6 +918,10 @@ export declare const graphDescriptorSchema: z.ZodObject<{
         fan_out_node_id: string;
         input_branch_ids: string[];
     })[];
+    descriptor_version: 1;
+    run_id: string;
+    revision_id: string;
+    goal: string;
     edges: ({
         kind: "fixed";
         id: string;
@@ -953,10 +953,6 @@ export declare const graphDescriptorSchema: z.ZodObject<{
     terminal_verification_node_id: string;
     descriptor_hash?: string | undefined;
 }, {
-    descriptor_version: 1;
-    run_id: string;
-    revision_id: string;
-    goal: string;
     nodes: ({
         kind: "agent";
         id: string;
@@ -1012,6 +1008,10 @@ export declare const graphDescriptorSchema: z.ZodObject<{
         fan_out_node_id: string;
         input_branch_ids: string[];
     })[];
+    descriptor_version: 1;
+    run_id: string;
+    revision_id: string;
+    goal: string;
     edges: ({
         kind: "fixed";
         id: string;

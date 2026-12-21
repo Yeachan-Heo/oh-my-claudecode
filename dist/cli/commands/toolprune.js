@@ -1,4 +1,4 @@
-import { applyTools, proposeTools, quietCheck, readStats, restoreTools, toolPruneMode, toolPruneThresholds, } from '../../../scripts/lib/toolprune.mjs';
+import { applyTools, proposeTools, quietCheck, readStats, restoreTools, toolPruneMode, toolPruneProjectKey, toolPruneThresholds, } from '../../../scripts/lib/toolprune.mjs';
 export const TOOLPRUNE_HELP = `omc toolprune - Propose and apply deny rules for tools no recent session of this project used (OMC_TOOLPRUNE)
 
 Usage: omc toolprune status|propose|apply|restore
@@ -12,7 +12,7 @@ Usage: omc toolprune status|propose|apply|restore
 /** Runs one `omc toolprune` subcommand and returns the exit code. */
 export function toolpruneCommand(args, options = {}) {
     const env = options.env ?? process.env;
-    const project = options.cwd ?? process.cwd();
+    const project = toolPruneProjectKey(options.cwd ?? process.cwd(), env);
     const mode = toolPruneMode(env);
     const thresholds = toolPruneThresholds(env);
     const stats = readStats(options.statsFile);

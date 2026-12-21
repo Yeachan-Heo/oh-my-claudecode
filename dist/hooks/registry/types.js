@@ -22,6 +22,7 @@ export const HOOK_EVENTS = [
     'SubagentStop',
     'PreCompact',
     'Stop',
+    'StopFailure',
     'SessionEnd',
     'InstructionsLoaded',
 ];

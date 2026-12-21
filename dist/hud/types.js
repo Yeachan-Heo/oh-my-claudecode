@@ -69,7 +69,7 @@ export function resolveHudLabels(locale, labels) {
 export const DEFAULT_ELEMENT_ORDER = {
     line1: ['hostname', 'cwd', 'gitRepo', 'gitBranch', 'gitStatus', 'apiKeySource', 'account', 'profile'],
     main: [
-        'omcLabel', 'model', 'effort', 'claudeLabel', 'enterpriseCost', 'rateLimits', 'customBuckets', 'permission', 'thinking',
+        'omcLabel', 'model', 'effort', 'claudeLabel', 'accountPool', 'enterpriseCost', 'rateLimits', 'customBuckets', 'permission', 'thinking',
         'promptTime', 'session', 'tokens', 'ralph', 'autopilot', 'prd',
         'skills', 'lastSkill', 'contextBar', 'agents', 'background',
         'callCounts', 'lastTool', 'sessionSummary', 'jev',
@@ -125,6 +125,7 @@ export const DEFAULT_HUD_CONFIG = {
         showLastTool: false,
         sessionSummary: false, // Disabled by default - opt-in AI-generated session summary
         jev: true, // Renders nothing while Jev is off
+        accountPool: true, // Renders nothing outside an account session
         maxOutputLines: 4,
         safeMode: true, // Enabled by default to prevent terminal rendering corruption (Issue #346)
     },
@@ -171,6 +172,7 @@ export const PRESET_CONFIGS = {
         todos: true,
         permissionStatus: false,
         jev: true,
+        accountPool: true,
         thinking: false,
         thinkingFormat: 'text',
         apiKeySource: false,
@@ -217,6 +219,7 @@ export const PRESET_CONFIGS = {
         todos: true,
         permissionStatus: false,
         jev: true,
+        accountPool: true,
         thinking: true,
         thinkingFormat: 'text',
         apiKeySource: false,
@@ -263,6 +266,7 @@ export const PRESET_CONFIGS = {
         todos: true,
         permissionStatus: false,
         jev: true,
+        accountPool: true,
         thinking: true,
         thinkingFormat: 'text',
         apiKeySource: true,
@@ -309,6 +313,7 @@ export const PRESET_CONFIGS = {
         todos: true,
         permissionStatus: false,
         jev: true,
+        accountPool: true,
         thinking: true,
         thinkingFormat: 'text',
         apiKeySource: false,
@@ -355,6 +360,7 @@ export const PRESET_CONFIGS = {
         todos: true,
         permissionStatus: false,
         jev: true,
+        accountPool: true,
         thinking: true,
         thinkingFormat: 'text',
         apiKeySource: true,

@@ -14,6 +14,7 @@ import { mkdir, readFile, rm } from "fs/promises";
 import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { buildWorkerArgv, clearResolvedPathCache, getWorkerEnv as getModelWorkerEnv, resolveDefaultWorkerModel, assertHeadlessSupported, resolveValidatedBinaryPath, validateWorkerLaunchDescriptor, } from "./model-contract.js";
+import { assertWorkerBinaryAttested, attestWorkerBinary, isWorkerBinaryAttestEnabled, } from "./binary-attestation.js";
 import { CANONICAL_TEAM_ROLES } from "../shared/types.js";
 import { normalizeDelegationRole } from "../features/delegation-routing/types.js";
 import { routeTaskToRole } from "./role-router.js";
@@ -867,10 +868,12 @@ export async function scaleUpOwned(teamName, count, agentType, tasks, cwd, env =
                     workerModel = resolveDefaultWorkerModel(workerAgentType, modelEnv, config.external_models_defaults);
                 }
                 let launchBinary;
+                let launchAttestation;
                 try {
                     assertHeadlessSupported(workerAgentType);
                     clearResolvedPathCache();
                     launchBinary = resolveValidatedBinaryPath(workerAgentType);
+                    launchAttestation = attestWorkerBinary(workerAgentType, launchBinary);
                 }
                 catch (error) {
                     return await rollbackScaleUp(`Failed strict provider preflight for ${workerName} (${workerAgentType}): ${error instanceof Error ? error.message : String(error)}`);
@@ -921,10 +924,19 @@ export async function scaleUpOwned(teamName, count, agentType, tasks, cwd, env =
                         model: workerModel ?? null,
                         binary: launchBinary,
                         args: [...launchArgs],
+                        ...(launchAttestation ? { binary_attestation: launchAttestation } : {}),
                     });
                 }
                 catch (error) {
                     return await rollbackScaleUp(`Invalid worker launch descriptor for ${workerName}: ${error instanceof Error ? error.message : String(error)}`);
+                }
+                // Re-attest before the split allocates a pane, as startup does: a refusal then leaves no pane whose
+                // termination a failed scale-up would have to track without a launch receipt.
+                try {
+                    assertWorkerBinaryAttested(workerAgentType, launchDescriptor.binary_attestation);
+                }
+                catch (error) {
+                    return await rollbackScaleUp(`Failed worker binary re-attestation for ${workerName}: ${error instanceof Error ? error.message : String(error)}`);
                 }
                 const workerTaskRoles = tasks
                     .filter((t) => t.owner === workerName)
@@ -1054,6 +1066,10 @@ export async function scaleUpOwned(teamName, count, agentType, tasks, cwd, env =
                         launchBootstrapPath: resolveRuntimeCliPath(),
                         launchStateCwd: leaderCwd,
                         launchContext: { kind: "initial" },
+                        ...(launchDescriptor.binary_attestation &&
+                            isWorkerBinaryAttestEnabled()
+                            ? { binaryAttestation: launchDescriptor.binary_attestation }
+                            : {}),
                         ...(ownershipResult.ownership.tmuxServerIdentity
                             ? {
                                 tmuxServerIdentity: ownershipResult.ownership.tmuxServerIdentity,

@@ -84,7 +84,7 @@ function getTelegramProxyUrl() {
         return undefined;
     }
 }
-function createTelegramProxyConnection(proxyUrl) {
+function createTelegramProxyConnection(proxyUrl, timeoutMs = SEND_TIMEOUT_MS) {
     return ((_options, callback) => {
         const proxyHost = proxyUrl.hostname;
         const proxyPort = Number(proxyUrl.port || (proxyUrl.protocol === "https:" ? 443 : 80));
@@ -95,7 +95,7 @@ function createTelegramProxyConnection(proxyUrl) {
         let settled = false;
         const handshakeTimer = setTimeout(() => {
             fail(new Error("Proxy CONNECT timeout"));
-        }, SEND_TIMEOUT_MS);
+        }, timeoutMs);
         const fail = (error) => {
             if (settled)
                 return;
@@ -141,7 +141,7 @@ function createTelegramProxyConnection(proxyUrl) {
         return undefined;
     });
 }
-function telegramRequestOptions(bodyLength, botToken) {
+function telegramRequestOptions(bodyLength, botToken, timeoutMs = SEND_TIMEOUT_MS) {
     const options = {
         hostname: TELEGRAM_API_HOST,
         path: `/bot${botToken}/sendMessage`,
@@ -151,11 +151,11 @@ function telegramRequestOptions(bodyLength, botToken) {
             "Content-Type": "application/json",
             "Content-Length": bodyLength,
         },
-        timeout: SEND_TIMEOUT_MS,
+        timeout: timeoutMs,
     };
     const proxyUrl = getTelegramProxyUrl();
     if (proxyUrl) {
-        options.createConnection = createTelegramProxyConnection(proxyUrl);
+        options.createConnection = createTelegramProxyConnection(proxyUrl, timeoutMs);
     }
     return options;
 }
@@ -336,6 +336,61 @@ export async function sendDiscordBot(config, payload) {
         };
     }
 }
+// One sendMessage call. The answer carries the HTTP status and Telegram's error description, for the caller to decide on a retry.
+function postTelegram(botToken, message, timeoutMs = SEND_TIMEOUT_MS) {
+    const body = JSON.stringify(message);
+    return new Promise((resolve) => {
+        const req = httpsRequest(telegramRequestOptions(Buffer.byteLength(body), botToken, timeoutMs), (res) => {
+            // Collect response chunks to parse message_id
+            const chunks = [];
+            res.on("data", (chunk) => chunks.push(chunk));
+            res.on("end", () => {
+                const text = Buffer.concat(chunks).toString("utf-8");
+                if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+                    // Parse response to extract message_id
+                    let messageId;
+                    try {
+                        const parsed = JSON.parse(text);
+                        if (parsed?.result?.message_id !== undefined) {
+                            messageId = String(parsed.result.message_id);
+                        }
+                    }
+                    catch {
+                        // Non-fatal: message was sent, we just can't track it
+                    }
+                    resolve({ result: { platform: "telegram", success: true, messageId } });
+                }
+                else {
+                    let description;
+                    try {
+                        const parsed = JSON.parse(text);
+                        if (typeof parsed?.description === "string")
+                            description = parsed.description;
+                    }
+                    catch {
+                        // Non-JSON error body: no description
+                    }
+                    resolve({
+                        result: { platform: "telegram", success: false, error: `HTTP ${res.statusCode}` },
+                        status: res.statusCode,
+                        description,
+                    });
+                }
+            });
+        });
+        req.on("error", (e) => {
+            resolve({ result: { platform: "telegram", success: false, error: e.message } });
+        });
+        req.on("timeout", () => {
+            req.destroy();
+            resolve({
+                result: { platform: "telegram", success: false, error: "Request timeout" },
+            });
+        });
+        req.write(body);
+        req.end();
+    });
+}
 /**
  * Send notification via Telegram bot API.
  * Uses native https module with IPv4 to avoid fetch/undici IPv6 connectivity issues.
@@ -352,55 +407,25 @@ export async function sendTelegram(config, payload) {
         };
     }
     try {
-        const body = JSON.stringify({
-            chat_id: config.chatId,
-            text: payload.message,
-            parse_mode: config.parseMode || "Markdown",
-        });
-        const result = await new Promise((resolve) => {
-            const req = httpsRequest(telegramRequestOptions(Buffer.byteLength(body), config.botToken), (res) => {
-                // Collect response chunks to parse message_id
-                const chunks = [];
-                res.on("data", (chunk) => chunks.push(chunk));
-                res.on("end", () => {
-                    if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-                        // Parse response to extract message_id
-                        let messageId;
-                        try {
-                            const body = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
-                            if (body?.result?.message_id !== undefined) {
-                                messageId = String(body.result.message_id);
-                            }
-                        }
-                        catch {
-                            // Non-fatal: message was sent, we just can't track it
-                        }
-                        resolve({ platform: "telegram", success: true, messageId });
-                    }
-                    else {
-                        resolve({
-                            platform: "telegram",
-                            success: false,
-                            error: `HTTP ${res.statusCode}`,
-                        });
-                    }
-                });
-            });
-            req.on("error", (e) => {
-                resolve({ platform: "telegram", success: false, error: e.message });
-            });
-            req.on("timeout", () => {
-                req.destroy();
-                resolve({
-                    platform: "telegram",
-                    success: false,
-                    error: "Request timeout",
-                });
-            });
-            req.write(body);
-            req.end();
-        });
-        return result;
+        const parseMode = config.parseMode || "Markdown";
+        const message = { chat_id: config.chatId, text: payload.message };
+        // Both attempts share one SEND_TIMEOUT_MS budget, so a Markdown refusal followed by a plain-text retry cannot outlive
+        // the overall dispatch deadline and discard deliveries that already succeeded on other platforms.
+        const deadline = Date.now() + SEND_TIMEOUT_MS;
+        const sendWithinDeadline = (body) => {
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) {
+                return Promise.resolve({ result: { platform: "telegram", success: false, error: "Request timeout" } });
+            }
+            return postTelegram(config.botToken, body, remaining);
+        };
+        let sent = await sendWithinDeadline({ ...message, parse_mode: parseMode });
+        // Telegram refuses Markdown it cannot parse (an unpaired _, * or backtick) with HTTP 400. The same text is then sent once
+        // as plain text, so the user still gets the message.
+        if (sent.status === 400 && /can't parse entities/i.test(sent.description ?? "")) {
+            sent = await sendWithinDeadline(message);
+        }
+        return sent.result;
     }
     catch (error) {
         return {
@@ -654,45 +679,48 @@ function getEffectivePlatformConfig(platform, config, event) {
  * Runs all sends in parallel with an overall timeout.
  * Individual failures don't block other platforms.
  */
-export async function dispatchNotifications(config, event, payload, platformMessages) {
+export async function dispatchNotifications(config, event, payload, platformMessages, 
+/** When given, only these platforms are sent to; omitted means every configured platform. */
+platforms) {
     const promises = [];
+    const allowed = (platform) => !platforms || platforms.includes(platform);
     /** Get payload for a platform, using per-platform message if available. */
     const payloadFor = (platform) => platformMessages?.has(platform)
         ? { ...payload, message: platformMessages.get(platform) }
         : payload;
     // Discord
     const discordConfig = getEffectivePlatformConfig("discord", config, event);
-    if (discordConfig?.enabled) {
+    if (discordConfig?.enabled && allowed("discord")) {
         promises.push(sendDiscord(discordConfig, payloadFor("discord")));
     }
     // Telegram
     const telegramConfig = getEffectivePlatformConfig("telegram", config, event);
-    if (telegramConfig?.enabled) {
+    if (telegramConfig?.enabled && allowed("telegram")) {
         promises.push(sendTelegram(telegramConfig, payloadFor("telegram")));
     }
     // Slack
     const slackConfig = getEffectivePlatformConfig("slack", config, event);
-    if (slackConfig?.enabled) {
+    if (slackConfig?.enabled && allowed("slack")) {
         promises.push(sendSlack(slackConfig, payloadFor("slack")));
     }
     // Webhook
     const webhookConfig = getEffectivePlatformConfig("webhook", config, event);
-    if (webhookConfig?.enabled) {
+    if (webhookConfig?.enabled && allowed("webhook")) {
         promises.push(sendWebhook(webhookConfig, payloadFor("webhook")));
     }
     // Discord Bot
     const discordBotConfig = getEffectivePlatformConfig("discord-bot", config, event);
-    if (discordBotConfig?.enabled) {
+    if (discordBotConfig?.enabled && allowed("discord-bot")) {
         promises.push(sendDiscordBot(discordBotConfig, payloadFor("discord-bot")));
     }
     // Slack Bot
     const slackBotConfig = getEffectivePlatformConfig("slack-bot", config, event);
-    if (slackBotConfig?.enabled) {
+    if (slackBotConfig?.enabled && allowed("slack-bot")) {
         promises.push(sendSlackBot(slackBotConfig, payloadFor("slack-bot")));
     }
     // Feishu / Lark
     const feishuConfig = getEffectivePlatformConfig("feishu", config, event);
-    if (feishuConfig?.enabled) {
+    if (feishuConfig?.enabled && allowed("feishu")) {
         promises.push(sendFeishu(feishuConfig, payloadFor("feishu")));
     }
     if (promises.length === 0) {

@@ -35,6 +35,7 @@ import { TOOL_CATEGORIES } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
 import { buildOptInTools } from '../tools/opt-in-tools.js';
 import { zodToJsonSchema } from '../tools/zod-json-schema.js';
+import { desktopTools, desktopToolsEnabled } from '../tools/desktop/index.js';
 /**
  * All tools exposed by the standalone server, in registration order. The environment is passed in so tests can build
  * the list for any setting without changing process.env.
@@ -63,6 +64,8 @@ export function buildAllTools(env = process.env) {
         ...(env.OMC_AGENT_RESULT === '1'
             ? [{ ...agentResultTool, category: TOOL_CATEGORIES.AGENT_RESULT }]
             : []),
+        // Opt-in: the desktop tools are registered only when OMC_DESKTOP=1 is set when the server starts.
+        ...(desktopToolsEnabled(env) ? desktopTools : []),
         // Opt-in: the repo_map tool is registered only when OMC_REPO_MAP=1 is set when the server starts.
         ...(env.OMC_REPO_MAP === '1'
             ? [{ ...repoMapTool, category: TOOL_CATEGORIES.REPO_MAP }]

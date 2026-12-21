@@ -26,6 +26,7 @@ import { evaluateStopGate, reviewVerdictOf, verdictRoleOf } from './stop-gate.js
 import { confirmedOwnedJobs } from './owned-jobs.js';
 import { currentTreeBinding, TREE_BINDING_BUDGET_MS } from '../../lib/tree-binding.js';
 import { appendReviewRecord } from '../../ultragoal/review-records.js';
+import { NEED_START_HINT, parseNeed, recordSubagentNeed } from '../../../scripts/lib/subagent-need.mjs';
 // scripts/subagent-tracker.mjs loads the report source through this module: the inventory graph reads only the tracked dist files,
 // and dist/hooks/subagent-tracker/index.js is one of them, while report-source.js is not.
 export { resolveSubagentReport };
@@ -585,11 +586,13 @@ export function processSubagentStart(input) {
                 }
                 catch { /* advisory: the start context stays as it is */ }
             }
+            // With OMC_SUBAGENT_QUESTIONS=1 the agent learns that it cannot ask the user and how to send a question to the parent.
+            const questionHint = process.env.OMC_SUBAGENT_QUESTIONS === "1" ? `\n\n${NEED_START_HINT}` : "";
             return {
                 continue: true,
                 hookSpecificOutput: {
                     hookEventName: "SubagentStart",
-                    additionalContext: `Agent ${input.agent_type} started (${input.agent_id})${overlayContext}`,
+                    additionalContext: `Agent ${input.agent_type} started (${input.agent_id})${overlayContext}${questionHint}`,
                     agent_count: state.agents.filter((a) => a.status === "running").length,
                     stale_agents: staleAgents.map((a) => a.agent_id),
                 },
@@ -815,6 +818,23 @@ export function processSubagentStop(input, options = {}) {
     const stopBinding = input.agent_id && (verdictRoleOf(input.agent_type) !== undefined || !input.agent_type)
         ? currentTreeBinding(input.cwd, Math.max(0, Math.min(TREE_BINDING_BUDGET_MS, preLockDeadline - now())))
         : undefined;
+    // Question of the agent (OMC_SUBAGENT_QUESTIONS=1), read and recorded before the state lock. A NEED report is a question
+    // for the parent, so the completion gate does not send it back; and its record is a file write that must not hold the
+    // lock, where a stop that misses the lock would drop the question with its tracking update.
+    const need = sessionId && input.agent_id && process.env.OMC_SUBAGENT_QUESTIONS === "1"
+        ? parseNeed(resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input).text)
+        : null;
+    // A question that could not be recorded (an invalid session id, an unsafe agent id, a failed write) is not a question: the stop then goes through the gate.
+    let needRecorded = false;
+    if (need && sessionId && input.agent_id) {
+        try {
+            const { effectiveWrite } = resolveSessionStatePaths('subagent-need', sessionId, input.cwd);
+            needRecorded = recordSubagentNeed(dirname(effectiveWrite), input.agent_id, need);
+        }
+        catch {
+            needRecorded = false;
+        }
+    }
     try {
         return withFileLockSync(lockPath, () => {
             const state = readTrackingState(input.cwd, sessionId);
@@ -841,7 +861,7 @@ export function processSubagentStop(input, options = {}) {
             }
             // Completion gate (OMC_SUBAGENT_STOP_GATE=1). The reminder count lives on the agent entry, so a
             // stop without a tracked entry is not gated: it could never reach the reminder limit.
-            if (agentIndex !== -1 && process.env.OMC_SUBAGENT_STOP_GATE === "1") {
+            if (agentIndex !== -1 && process.env.OMC_SUBAGENT_STOP_GATE === "1" && !needRecorded) {
                 const gated = state.agents[agentIndex];
                 const report = resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input);
                 const ownedJobs = process.env.OMC_BG_JOBS_GATE === "1" ? confirmedOwnedJobs(options.ownedTasks ?? [], input.background_tasks) : [];

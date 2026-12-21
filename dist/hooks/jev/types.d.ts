@@ -31,6 +31,8 @@ export interface JevAnswer {
     noul?: number | boolean;
     probabilities?: Record<string, number>;
     confidence?: number;
+    /** Set by the local decision server when it cut the state to its token limit; the readers then read the answer as none. */
+    truncated?: boolean;
 }
 export interface JevUsage {
     input_tokens: number;

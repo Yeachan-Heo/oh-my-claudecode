@@ -38,6 +38,7 @@ export interface HookNotificationConfig {
         "human-ask"?: HookEventConfig;
         "ask-user-question"?: HookEventConfig;
         "agent-call"?: HookEventConfig;
+        escalation?: HookEventConfig;
         "compact-start"?: HookEventConfig;
         "cron-output"?: HookEventConfig;
     };

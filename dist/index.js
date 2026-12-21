@@ -16,7 +16,7 @@ import { resolve } from 'node:path';
 import { loadConfig, findContextFiles, loadContextFromFiles } from './config/loader.js';
 import { getAgentDefinitions, omcSystemPrompt } from './agents/definitions.js';
 import { getDefaultMcpServers, toSdkMcpFormat } from './mcp/servers.js';
-import { omcToolsServer, getOmcToolNames } from './mcp/omc-tools-server.js';
+import { getOmcToolsServerForWorkingDirectory, getOmcToolNames } from './mcp/omc-tools-server.js';
 import { createMagicKeywordProcessor, detectMagicKeywords } from './features/magic-keywords.js';
 import { continuationSystemPromptAddition } from './features/continuation-enforcement.js';
 import { appendSkininthegamebrosGuidance } from './agents/skininthegamebros-guidance.js';
@@ -135,11 +135,13 @@ export function createOmcSession(options) {
     for (const serverName of Object.keys(externalMcpServers)) {
         allowedTools.push(`mcp__${serverName}__*`);
     }
-    // Add OMC custom tools in MCP format (LSP, AST, python_repl)
+    // Add OMC custom tools in MCP format (LSP, AST, python_repl). The desktop tools are left out: desktop_act clicks and types,
+    // so a session does not pre-approve it, even with OMC_DESKTOP=1.
     const omcTools = getOmcToolNames({
         includeLsp: config.features?.lspTools !== false,
         includeAst: config.features?.astTools !== false,
-        includePython: true
+        includePython: true,
+        includeDesktop: false,
     });
     allowedTools.push(...omcTools);
     // Create magic keyword processor
@@ -152,6 +154,9 @@ export function createOmcSession(options) {
     };
     // Create background task manager
     const backgroundTaskManager = createBackgroundTaskManager(state, config);
+    // Every session binds its captured working directory into its tool server, including the default directory, so a
+    // later process.chdir() cannot redirect tools such as github_view to another repository.
+    const sessionToolsServer = getOmcToolsServerForWorkingDirectory(workingDirectory);
     return {
         queryOptions: {
             options: {
@@ -160,7 +165,7 @@ export function createOmcSession(options) {
                 agents,
                 mcpServers: {
                     ...toSdkMcpFormat(externalMcpServers),
-                    't': omcToolsServer
+                    't': sessionToolsServer
                 },
                 allowedTools,
                 permissionMode: 'acceptEdits'

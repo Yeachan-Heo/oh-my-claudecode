@@ -89,6 +89,7 @@ export declare const TeamPaths: {
     readonly recoveryIntent: (teamName: string, recoveryId: string) => string;
     readonly recoveryAttempts: (teamName: string) => string;
     readonly recoveryAttempt: (teamName: string, recoveryId: string) => string;
+    readonly recoveryRefusalSettlement: (teamName: string, recoveryId: string) => string;
     readonly recoveryActivation: (teamName: string, recoveryId: string, paneAttemptId: string) => string;
     readonly recoveryReady: (teamName: string, recoveryId: string, paneAttemptId: string) => string;
     readonly recoveryActivate: (teamName: string, recoveryId: string, paneAttemptId: string) => string;

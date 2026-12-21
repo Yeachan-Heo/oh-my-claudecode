@@ -12,3 +12,8 @@ export declare function toolWorkerScriptPath(): string;
  * stopped (the worker is terminated) and the promise rejects; the next call starts a new worker.
  */
 export declare function runInWorker(task: string, payload: unknown, timeoutMs: number): Promise<unknown>;
+/**
+ * Runs inline module source in a worker with the same message protocol and time limit as runInWorker. The source
+ * answers `workerData` with `{ ok: true, value }` or `{ ok: false, error }` on its parent port.
+ */
+export declare function runInEvalWorker(source: string, workerData: unknown, label: string, timeoutMs: number): Promise<unknown>;

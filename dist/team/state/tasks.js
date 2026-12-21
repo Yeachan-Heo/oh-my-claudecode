@@ -132,18 +132,15 @@ export async function claimTask(taskId, workerName, expectedVersion, deps) {
         return { ok: false, error: 'blocked_dependency', dependencies: readiness.dependencies };
     }
     const lock = await deps.withTaskClaimLock(deps.teamName, taskId, deps.cwd, async () => {
+        if (deps.isClaimFenced && await deps.isClaimFenced()) {
+            return { ok: false, error: 'claim_conflict' };
+        }
         const current = await deps.readTask(deps.teamName, taskId, deps.cwd);
         if (!current)
             return { ok: false, error: 'task_not_found' };
         const v = deps.normalizeTask(current);
         if (expectedVersion !== null && v.version !== expectedVersion)
             return { ok: false, error: 'claim_conflict' };
-        const readinessAfterLock = await computeTaskReadiness(deps.teamName, taskId, deps.cwd, deps);
-        if (readinessAfterLock.ready === false) {
-            return { ok: false, error: 'blocked_dependency', dependencies: readinessAfterLock.dependencies };
-        }
-        if (deps.isTerminalTaskStatus(v.status))
-            return { ok: false, error: 'already_terminal' };
         if (v.status === 'in_progress')
             return { ok: false, error: 'claim_conflict' };
         if (v.recovery_reservation)
@@ -547,6 +544,49 @@ export async function requeueRecoveredTask(input, deps) {
         const updated = { ...task, status: 'pending', owner: undefined, claim: undefined, version: task.version + 1, recovery_reservation: reservation };
         await deps.writeAtomic(deps.taskFilePath(deps.teamName, input.taskId, deps.cwd), JSON.stringify(updated, null, 2));
         return { ok: true, task: updated, reservation, replayed: false };
+    });
+    return lock.ok ? lock.value : { ok: false, error: 'claim_conflict' };
+}
+/**
+ * Returns a task this recovery reserved or adopted to the queue: pending, unowned, and no longer reserved or adopted, so
+ * claims can take it again. A task without a reservation or adoption is already released and replays as ok; a reservation
+ * or adoption of another recovery is not released.
+ */
+export async function releaseRecoveryReservation(taskId, recoveryId, deps, workerName) {
+    const lock = await deps.withTaskClaimLock(deps.teamName, taskId, deps.cwd, async () => {
+        const current = await deps.readTask(deps.teamName, taskId, deps.cwd);
+        if (!current)
+            return { ok: false, error: 'task_not_found' };
+        const task = deps.normalizeTask(current);
+        if (task.status === 'completed' || task.status === 'failed')
+            return { ok: true, task };
+        const reservation = task.recovery_reservation;
+        const adoption = task.recovery_adoption;
+        if (!reservation && !adoption) {
+            if (workerName && task.status === 'in_progress' && task.owner === workerName) {
+                const updated = { ...task, status: 'pending', owner: undefined, claim: undefined, version: task.version + 1 };
+                await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
+                return { ok: true, task: updated };
+            }
+            return { ok: true, task };
+        }
+        if (reservation && reservation.recovery_id !== recoveryId)
+            return { ok: false, error: 'claim_conflict' };
+        if (!reservation && adoption && adoption.recovery_id !== recoveryId) {
+            const config = await deps.readTeamConfig(deps.teamName, deps.cwd);
+            const historicalWorkerAdoption = workerName !== undefined &&
+                task.status === 'in_progress' &&
+                task.owner === workerName &&
+                task.claim?.owner === workerName &&
+                adoption.replacement_worker === workerName &&
+                config?.active_recovery?.recovery_id === recoveryId &&
+                config.active_recovery.worker_name === workerName;
+            if (!historicalWorkerAdoption)
+                return { ok: false, error: 'claim_conflict' };
+        }
+        const updated = { ...task, status: 'pending', owner: undefined, claim: undefined, version: task.version + 1, recovery_reservation: undefined, recovery_adoption: undefined };
+        await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
+        return { ok: true, task: updated };
     });
     return lock.ok ? lock.value : { ok: false, error: 'claim_conflict' };
 }
