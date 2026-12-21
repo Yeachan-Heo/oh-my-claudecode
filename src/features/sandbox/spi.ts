@@ -57,6 +57,7 @@ export type SandboxErrorCode =
   | 'unpublished_submodule'
   | 'embedded_repository'
   | 'branch_has_descendants'
+  | 'branch_has_snapshots'
   | 'unsafe_branch_location';
 
 export class SandboxError extends Error {

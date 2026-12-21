@@ -287,6 +287,11 @@ describe('local_worktree sandbox provider', () => {
   });
 
   it('snapshots again while an unignored managed checkout exists', () => {
+    // Tracking a file in the sandboxes directory makes the checkout itself a separate untracked entry in status.
+    mkdirSync(join(repo, '.omc', 'sandboxes'), { recursive: true });
+    writeFileSync(join(repo, '.omc', 'sandboxes', '.gitkeep'), '');
+    git(repo, ['add', '.omc/sandboxes/.gitkeep']);
+    git(repo, ['commit', '-q', '-m', 'track sandbox dir']);
     const provider = createLocalWorktreeProvider(repo);
     const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
     const branch = provider.fork(snapshot.snapshot_id);
@@ -294,6 +299,32 @@ describe('local_worktree sandbox provider', () => {
     // The managed checkout is an untracked embedded repository, but the provider owns and excludes it.
     expect(provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }).snapshot_id).toMatch(/^[0-9a-f]{12}$/);
     expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+  });
+
+  it('refuses to destroy a branch that holds an inner snapshot', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+    const inner = createLocalWorktreeProvider(branch.location);
+    const innerSnapshot = inner.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+    expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('branch_has_snapshots');
+
+    expect(inner.release(innerSnapshot.snapshot_id)).toBe(true);
+    expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+  });
+
+  it('forwards the configured git timeout to checkpoint creation', () => {
+    writeFileSync(join(repo, '.gitattributes'), '*.txt filter=slow\n');
+    git(repo, ['config', 'filter.slow.clean', 'sleep 3; cat']);
+    git(repo, ['add', '.gitattributes']);
+    git(repo, ['commit', '-q', '-m', 'slow filter']);
+    const provider = createLocalWorktreeProvider(repo, { gitTimeoutMs: 500 });
+
+    const started = Date.now();
+    expect(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' })).toThrow();
+    // The checkpoint's git add must be bounded by the provider's timeout, not its 60 s default.
+    expect(Date.now() - started).toBeLessThan(2500);
   });
 
   it('rejects a fork of an unknown snapshot', () => {

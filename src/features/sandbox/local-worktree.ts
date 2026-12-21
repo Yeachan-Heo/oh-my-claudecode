@@ -5,7 +5,7 @@
 
 import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
-import { existsSync, realpathSync, rmSync } from 'fs';
+import { existsSync, readFileSync, readdirSync, realpathSync, rmSync } from 'fs';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
@@ -238,6 +238,24 @@ function descendantWorktrees(root: string, parent: string, timeoutMs?: number): 
     .filter((path) => isInside(parent, path));
 }
 
+/** Registries inside a branch's own state that still hold snapshots: deleting the branch would strand their refs. */
+function nestedSnapshotRegistries(location: string): string[] {
+  const stateDir = join(location, '.omc', 'state', 'sandbox');
+  if (!existsSync(stateDir)) return [];
+  const held: string[] = [];
+  for (const name of readdirSync(stateDir)) {
+    if (!name.startsWith('registry-') || !name.endsWith('.json')) continue;
+    try {
+      const registry = JSON.parse(readFileSync(join(stateDir, name), 'utf8')) as { snapshots?: Record<string, unknown> };
+      if (!registry.snapshots || Object.keys(registry.snapshots).length > 0) held.push(name);
+    } catch {
+      // An unreadable registry may hold a snapshot, so treat it as occupied.
+      held.push(name);
+    }
+  }
+  return held;
+}
+
 /**
  * Enables per-worktree config, moving `core.bare` and `core.worktree` out of the shared config first. Without the
  * move, enabling the extension applies those settings to every linked worktree and can make them appear bare.
@@ -355,6 +373,7 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
         const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}:${worktreeKey(root)}`, {
           exclude: ownPaths,
           refPrefix: CHECKPOINT_REF_PREFIX,
+          gitTimeoutMs,
         });
         const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`], gitTimeoutMs);
         const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`], gitTimeoutMs);
@@ -464,6 +483,13 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
           throw new SandboxError(
             'branch_has_descendants',
             `branch ${branchIsolationId} contains live worktrees: ${descendants.join(', ')}; destroy them first`,
+          );
+        }
+        const nested = nestedSnapshotRegistries(branch.location);
+        if (nested.length > 0) {
+          throw new SandboxError(
+            'branch_has_snapshots',
+            `branch ${branchIsolationId} contains snapshots still held in ${nested.join(', ')}; release them first`,
           );
         }
         removeBranchWorktree(root, branch.location, gitTimeoutMs);

@@ -44,6 +44,7 @@ interface GitOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   input?: Buffer;
+  timeoutMs?: number;
 }
 
 /** Run git and return its raw stdout (paths in -z output are bytes, not UTF-8 text). */
@@ -54,7 +55,7 @@ function gitBytes(args: readonly string[], options: GitOptions = {}): Buffer {
       env: options.env ?? process.env,
       input: options.input,
       maxBuffer: GIT_MAX_BUFFER_BYTES,
-      timeout: GIT_TIMEOUT_MS,
+      timeout: options.timeoutMs ?? GIT_TIMEOUT_MS,
       windowsHide: true,
     });
   } catch (error) {
@@ -69,8 +70,8 @@ function git(args: readonly string[], options: GitOptions = {}): string {
 }
 
 /** Resolve the enclosing repository toplevel, failing closed outside git. */
-function repoToplevel(cwd: string): string {
-  const toplevel = git(["rev-parse", "--show-toplevel"], { cwd });
+function repoToplevel(cwd: string, timeoutMs?: number): string {
+  const toplevel = git(["rev-parse", "--show-toplevel"], { cwd, timeoutMs });
   if (!toplevel) {
     throw new CheckpointError("not inside a git repository");
   }
@@ -82,12 +83,14 @@ export interface CheckpointOptions {
   readonly exclude?: readonly string[];
   /** Ref namespace for the shadow commit; defaults to `refs/omc/checkpoints/`, the checkpoint CLI's namespace. */
   readonly refPrefix?: string;
+  /** Bound on one git call; defaults to 60 s. */
+  readonly gitTimeoutMs?: number;
 }
 
 /** True when the worktree is a sparse checkout: `git add` then needs `--sparse` to update paths outside the cone. */
-function isSparseCheckout(toplevel: string): boolean {
+function isSparseCheckout(toplevel: string, timeoutMs?: number): boolean {
   try {
-    return git(["config", "--get", "--bool", "core.sparseCheckout"], { cwd: toplevel }) === "true";
+    return git(["config", "--get", "--bool", "core.sparseCheckout"], { cwd: toplevel, timeoutMs }) === "true";
   } catch {
     return false;
   }
@@ -112,10 +115,10 @@ function splitNul(buffer: Buffer): Buffer[] {
  * treats the files outside a sparse checkout's cone as deletions; a materialized file keeps the bit off so its
  * on-disk edits are captured.
  */
-function copySkipWorktree(toplevel: string, env: NodeJS.ProcessEnv): void {
-  if (!isSparseCheckout(toplevel)) return;
+function copySkipWorktree(toplevel: string, env: NodeJS.ProcessEnv, timeoutMs?: number): void {
+  if (!isSparseCheckout(toplevel, timeoutMs)) return;
   const paths: Buffer[] = [];
-  for (const record of splitNul(gitBytes(["ls-files", "-v", "-z"], { cwd: toplevel }))) {
+  for (const record of splitNul(gitBytes(["ls-files", "-v", "-z"], { cwd: toplevel, timeoutMs }))) {
     // "S <path>" marks a skip-worktree entry; other tags carry no flag this checkpoint needs.
     if (record[0] !== 0x53 || record[1] !== 0x20) continue;
     const path = record.subarray(2);
@@ -123,7 +126,7 @@ function copySkipWorktree(toplevel: string, env: NodeJS.ProcessEnv): void {
   }
   if (paths.length === 0) return;
   const input = Buffer.concat(paths.flatMap((path) => [path, Buffer.from([0])]));
-  gitBytes(["update-index", "--skip-worktree", "-z", "--stdin"], { cwd: toplevel, env, input });
+  gitBytes(["update-index", "--skip-worktree", "-z", "--stdin"], { cwd: toplevel, env, input, timeoutMs });
 }
 
 /**
@@ -140,7 +143,10 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
   if (!/^refs\/[A-Za-z0-9._/-]+\/$/.test(refPrefix) || refPrefix.includes("..")) {
     throw new CheckpointError(`invalid checkpoint ref prefix: ${refPrefix}`);
   }
-  const toplevel = repoToplevel(cwd);
+  const timeoutMs = options.gitTimeoutMs;
+  const toplevel = repoToplevel(cwd, timeoutMs);
+  const run = (args: readonly string[], gitOptions: GitOptions = {}): string => git(args, { ...gitOptions, timeoutMs });
+  const runBytes = (args: readonly string[], gitOptions: GitOptions = {}): Buffer => gitBytes(args, { ...gitOptions, timeoutMs });
   // Build a tree from the live worktree using a temporary index so the
   // user's real index and HEAD are never touched.
   const tmpIndexDir = mkdtempSync(join(tmpdir(), "omc-checkpoint-"));
@@ -153,37 +159,37 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
     // as plain files when core.fileMode or core.symlinks is false. Without stat
     // data or assume-unchanged bits, every tracked file is still read from the
     // worktree; skip-worktree bits are copied next so sparse entries stay put.
-    const trackedEntries = gitBytes(["ls-files", "--stage", "-z"], { cwd: toplevel });
-    gitBytes(["update-index", "-z", "--index-info"], {
+    const trackedEntries = runBytes(["ls-files", "--stage", "-z"], { cwd: toplevel });
+    runBytes(["update-index", "-z", "--index-info"], {
       cwd: toplevel,
       env: tmpIndexEnv,
       input: trackedEntries,
     });
-    copySkipWorktree(toplevel, tmpIndexEnv);
-    git(["add", "-A", ...(isSparseCheckout(toplevel) ? ["--sparse"] : []), "--"], { cwd: toplevel, env: tmpIndexEnv });
+    copySkipWorktree(toplevel, tmpIndexEnv, timeoutMs);
+    run(["add", "-A", ...(isSparseCheckout(toplevel, timeoutMs) ? ["--sparse"] : []), "--"], { cwd: toplevel, env: tmpIndexEnv });
     // Drop the excluded paths from the temporary index only. An exclude pathspec would refuse a path the ignore rules
     // match, so removal from the index is the form that works whatever the ignore rules say. A sparse checkout keeps
     // these paths outside its cone, so their removal needs --sparse as well.
     if (options.exclude && options.exclude.length > 0) {
-      const sparse = isSparseCheckout(toplevel) ? ["--sparse"] : [];
-      git(["rm", "-r", "--cached", ...sparse, "--quiet", "--ignore-unmatch", "--", ...options.exclude], { cwd: toplevel, env: tmpIndexEnv });
+      const sparse = isSparseCheckout(toplevel, timeoutMs) ? ["--sparse"] : [];
+      run(["rm", "-r", "--cached", ...sparse, "--quiet", "--ignore-unmatch", "--", ...options.exclude], { cwd: toplevel, env: tmpIndexEnv });
     }
-    const tree = git(["write-tree"], { cwd: toplevel, env: tmpIndexEnv });
+    const tree = run(["write-tree"], { cwd: toplevel, env: tmpIndexEnv });
 
     // Parent onto HEAD when the repository has commits; orphan trees are
     // valid snapshots for freshly-initialized repositories.
     let hasHead = true;
     try {
-      git(["rev-parse", "--verify", "--quiet", "HEAD"], { cwd: toplevel });
+      run(["rev-parse", "--verify", "--quiet", "HEAD"], { cwd: toplevel });
     } catch {
       hasHead = false;
     }
     const parentArgs = hasHead ? ["-p", "HEAD"] : [];
-    const commit = git(
+    const commit = run(
       [...SHADOW_IDENTITY, "commit-tree", tree, ...parentArgs, "-m", `omc checkpoint: ${label}`],
       { cwd: toplevel },
     );
-    git(["update-ref", `${refPrefix}${commit}`, commit], { cwd: toplevel });
+    run(["update-ref", `${refPrefix}${commit}`, commit], { cwd: toplevel });
     return commit.slice(0, 12);
   } finally {
     rmSync(tmpIndexDir, { recursive: true, force: true });
