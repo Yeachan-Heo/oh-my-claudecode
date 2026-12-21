@@ -64,6 +64,11 @@ async function readManifestFileState(filePath: string): Promise<JsonFileState<Te
   return state.kind === 'value' && !isRecord(state.value) ? { kind: 'invalid' } : state;
 }
 
+/** OMC_TEAM_STRICT_MANIFEST_READ=1: readTeamConfig rejects a corrupt manifest.json even beside a revisioned config. */
+function strictManifestRead(): boolean {
+  return process.env.OMC_TEAM_STRICT_MANIFEST_READ === '1';
+}
+
 async function writeAtomic(filePath: string, data: string): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
@@ -503,7 +508,7 @@ export async function readTeamConfig(teamName: string, cwd: string): Promise<Tea
     readManifestFileState(absPath(cwd, TeamPaths.manifest(teamName))),
   ]);
   if (configState.kind === 'invalid') throw new Error('invalid_persisted_state');
-  if (manifestState.kind === 'invalid') throw new Error('invalid_persisted_state');
+  if (manifestState.kind === 'invalid' && strictManifestRead()) throw new Error('invalid_persisted_state');
   const config = configState.kind === 'value' ? configState.value : null;
   const manifest = manifestState.kind === 'value' ? normalizeTeamManifest(manifestState.value) : null;
   if (manifest) assertValidTmuxServerIdentity(manifest.tmux_server_identity);
@@ -514,6 +519,7 @@ export async function readTeamConfig(teamName: string, cwd: string): Promise<Tea
     return canonicalizeTeamConfigWorkers(revisioned);
   }
   if (config && !validateLegacyTeamConfig(config, teamName)) throw new Error('invalid_persisted_state');
+  if (manifestState.kind === 'invalid') throw new Error('invalid_persisted_state');
   if (!config && !manifest) return null;
   if (!manifest) return config ? canonicalizeTeamConfigWorkers(config) : null;
   if (!config) {
