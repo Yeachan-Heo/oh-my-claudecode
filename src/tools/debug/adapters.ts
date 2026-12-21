@@ -134,8 +134,8 @@ const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
   },
   debugpy: {
     command: 'python3',
-    // -P keeps a debuggee project's debugpy package off sys.path; only the installed adapter may run.
-    args: ['-P', '-m', 'debugpy.adapter'],
+    // -I is isolated mode (Python 3.4+): no cwd on sys.path and no PYTHON* environment, so a project cannot shadow debugpy.
+    args: ['-I', '-m', 'debugpy.adapter'],
     connectMode: 'stdio',
     fileTypes: ['.py'],
     rootMarkers: ['pyproject.toml', 'setup.py', 'requirements.txt', 'Pipfile'],
@@ -224,7 +224,8 @@ export function findExecutable(command: string, cwd: string): string | null {
   if (isAbsolute(command) || command.includes('/') || command.includes('\\')) {
     return firstExecutable(executableNames(resolve(cwd, command)));
   }
-  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+  const path = process.env.PATH === undefined ? defaultExecutablePath() : process.env.PATH;
+  for (const dir of path.split(delimiter)) {
     // A relative PATH entry belongs to the adapter's cwd, not to the host process's working directory. On POSIX an
     // empty entry means the cwd too ('::/usr/bin'); on Windows an empty entry is not a search directory.
     const searchDir = dir === '' ? (process.platform === 'win32' ? null : cwd) : isAbsolute(dir) ? dir : resolve(cwd, dir);
@@ -233,6 +234,11 @@ export function findExecutable(command: string, cwd: string): string | null {
     if (found) return found;
   }
   return null;
+}
+
+/** What execvp searches when PATH is absent: glibc's _CS_PATH on Linux and macOS. */
+function defaultExecutablePath(): string {
+  return process.platform === 'win32' ? process.env.Path ?? '' : '/usr/local/bin:/usr/bin:/bin';
 }
 
 /** On Windows a command is a file with one of the PATHEXT extensions (gdb is gdb.exe). The PATHEXT launchers come

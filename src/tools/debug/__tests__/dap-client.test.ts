@@ -1,10 +1,13 @@
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import type { ChildProcess } from 'child_process';
+import { EventEmitter } from 'events';
 import type { Socket } from 'net';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { PassThrough } from 'stream';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
+  DapClient,
   DapTimeoutError,
   PORT_PLACEHOLDER,
   SOCKET_PLACEHOLDER,
@@ -12,7 +15,6 @@ import {
   connectWithRetry,
   spawnDapClient,
   type ConnectMode,
-  type DapClient,
   type DapEvent,
   type DapSpawnSpec,
 } from '../dap-client.js';
@@ -232,6 +234,23 @@ describe('DAP client over stdio', () => {
     client.dispose();
 
     await expect(pending).rejects.toThrow('was disposed');
+    expect(client.isClosed).toBe(true);
+  });
+});
+
+describe('DAP client transport errors', () => {
+  it('closes and rejects pending work when the reader errors', async () => {
+    const reader = new PassThrough();
+    const writer = new PassThrough();
+    const child = new EventEmitter() as unknown as ChildProcess;
+    const client = new DapClient('erroring', reader, writer, child, null, {});
+    const pending = client.request('initialize', {}, 5_000);
+    const waiting = client.waitForEvent(['never'], 5_000);
+
+    reader.emit('error', new Error('connection reset'));
+
+    await expect(pending).rejects.toThrow('DAP transport failed: connection reset');
+    await expect(waiting).rejects.toThrow('DAP transport failed: connection reset');
     expect(client.isClosed).toBe(true);
   });
 });

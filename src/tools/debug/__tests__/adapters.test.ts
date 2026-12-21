@@ -143,9 +143,9 @@ describe('dap.json of the project and of the user', () => {
     expect(loadAdapterConfig(join(work, 'no-project'), join(work, 'no-user-file')).adapters).not.toHaveProperty('rdbg');
   });
 
-  it('runs debugpy with -P so a project cannot shadow the installed adapter', () => {
+  it('runs debugpy in isolated mode so a project cannot shadow the installed adapter', () => {
     const { debugpy } = loadAdapterConfig(join(work, 'no-project'), join(work, 'no-user-file')).adapters;
-    expect(debugpy.args).toEqual(['-P', '-m', 'debugpy.adapter']);
+    expect(debugpy.args).toEqual(['-I', '-m', 'debugpy.adapter']);
   });
 });
 
@@ -428,6 +428,23 @@ describe('finding an adapter command', () => {
     setEnv('PATH', '');
     try {
       expect(findExecutable('fakegdb', cwd)).toBe(exe);
+    } finally {
+      setEnv('PATH', savedPath);
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('uses the system search path when PATH is unset, not the cwd', () => {
+    const cwd = join(work, 'unset-path-cwd');
+    mkdirSync(cwd, { recursive: true });
+    const localSh = join(cwd, 'sh');
+    writeFileSync(localSh, '');
+    chmodSync(localSh, 0o755);
+    const savedPath = process.env.PATH;
+    setEnv('PATH', undefined);
+    try {
+      const found = findExecutable('sh', cwd);
+      expect(found).not.toBeNull();
+      expect(found).not.toBe(localSh);
     } finally {
       setEnv('PATH', savedPath);
     }
