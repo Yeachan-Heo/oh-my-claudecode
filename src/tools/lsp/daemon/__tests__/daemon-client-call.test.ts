@@ -210,10 +210,10 @@ describe('LSP daemon client call handling', () => {
     try {
       raw.send({ id: 'attach-1', method: 'attach' });
       expect((await raw.next()).id).toBe('attach-1');
-      raw.send({ id: 'reuse-1', method: 'call', tool: 'lsp_hover', args: { which: 'old' } });
+      raw.send({ id: 'reuse-1', method: 'call', tool: 'lsp_hover', args: { which: 'old' }, context: { cwd: '/work', groupedOutput: false } });
       await until(() => invocations === 1);
       raw.send({ id: 'reuse-1', method: 'cancel' });
-      raw.send({ id: 'reuse-1', method: 'call', tool: 'lsp_hover', args: { which: 'new' } });
+      raw.send({ id: 'reuse-1', method: 'call', tool: 'lsp_hover', args: { which: 'new' }, context: { cwd: '/work', groupedOutput: false } });
       await until(() => invocations === 2);
 
       releaseOld({ content: [{ type: 'text', text: 'old result' }] });
