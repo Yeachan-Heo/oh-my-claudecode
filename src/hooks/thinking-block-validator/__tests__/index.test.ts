@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest';
 
 import {
   createThinkingBlockValidatorHook,
+  findPreviousThinkingContent,
+  startsWithThinkingBlock,
   validateMessage,
 } from '../index.js';
-import type { MessageWithParts } from '../types.js';
+import type { MessagePart, MessageWithParts } from '../types.js';
 
 const MODEL_ID = 'claude-sonnet-4-6';
 const SYNTHETIC_THINKING_CONTENT = '[Synthetic thinking block inserted to preserve message structure]';
@@ -63,5 +65,46 @@ describe('thinking-block-validator issue #1386 regression', () => {
       thinking: SYNTHETIC_THINKING_CONTENT,
     });
     expect((insertedPart as { thinking?: string }).thinking).not.toContain(staleThinking);
+  });
+});
+
+describe('thinking-block-validator redacted_thinking leading block', () => {
+  it('treats a leading redacted_thinking part as a thinking block', () => {
+    expect(
+      startsWithThinkingBlock([{ type: 'redacted_thinking' }, { type: 'text', text: 'answer' }]),
+    ).toBe(true);
+  });
+
+  it('does not prepend a synthetic block before a leading redacted_thinking part', () => {
+    const messages: MessageWithParts[] = [
+      {
+        info: { id: 'assistant-1', role: 'assistant' },
+        parts: [{ type: 'redacted_thinking' }, { type: 'tool_use', id: 'tool-1' }],
+      },
+    ];
+
+    const result = validateMessage(messages[0], messages, 0, 'claude-opus-4-8');
+
+    expect(result.fixed).toBe(false);
+    expect(messages[0].parts.map((part) => part.type)).toEqual(['redacted_thinking', 'tool_use']);
+  });
+
+  it('skips a redacted_thinking part when it looks for the previous thinking text', () => {
+    const messages: MessageWithParts[] = [
+      {
+        info: { id: 'assistant-1', role: 'assistant' },
+        parts: [{ type: 'thinking', thinking: 'plain reasoning' }],
+      },
+      {
+        info: { id: 'assistant-2', role: 'assistant' },
+        parts: [{ type: 'redacted_thinking', data: 'ENCRYPTED-PAYLOAD' } as MessagePart],
+      },
+      {
+        info: { id: 'user-1', role: 'user' },
+        parts: [{ type: 'text', text: 'next question' }],
+      },
+    ];
+
+    expect(findPreviousThinkingContent(messages, 2)).toBe('plain reasoning');
   });
 });
