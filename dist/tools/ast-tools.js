@@ -27,9 +27,9 @@ let sgModule = null;
 let sgLoadFailed = false;
 let sgLoadError = "";
 const AST_GREP_INSTALL_COMMAND = "npm install -g @ast-grep/napi@0.31";
-const AST_GREP_RECOVERY_GUIDANCE = `Install the supported runtime with: ${AST_GREP_INSTALL_COMMAND}\n` +
+export const AST_GREP_RECOVERY_GUIDANCE = `Install the supported runtime with: ${AST_GREP_INSTALL_COMMAND}\n` +
     "Then restart Claude Code (or the MCP server) so @ast-grep/napi is reloaded.";
-async function getSgModule() {
+export async function getSgModule() {
     if (sgLoadFailed) {
         return null;
     }
@@ -105,7 +105,7 @@ export function validateToolPath(inputPath) {
  * Convert lowercase language string to ast-grep Lang enum value
  * This provides type-safe language conversion without using 'as any'
  */
-function toLangEnum(sg, language) {
+export function toLangEnum(sg, language) {
     const langMap = {
         javascript: sg.Lang.JavaScript,
         typescript: sg.Lang.TypeScript,
@@ -157,7 +157,7 @@ export const SUPPORTED_LANGUAGES = [
 /**
  * Map file extensions to ast-grep language identifiers
  */
-const EXT_TO_LANG = {
+export const EXT_TO_LANG = {
     ".js": "javascript",
     ".mjs": "javascript",
     ".cjs": "javascript",
@@ -191,7 +191,7 @@ const EXT_TO_LANG = {
 /**
  * Get files matching the language in a directory
  */
-function getFilesForLanguage(dirPath, language, maxFiles = 1000) {
+export function getFilesForLanguage(dirPath, language, maxFiles = 1000) {
     const files = [];
     const extensions = Object.entries(EXT_TO_LANG)
         .filter(([_, lang]) => lang === language)

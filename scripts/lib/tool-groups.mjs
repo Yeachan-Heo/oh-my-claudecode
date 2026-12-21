@@ -22,6 +22,8 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'wiki': 'wiki',
   'task-list': 'task-list',
   'agent-result': 'agent-result',
+  'repo-map': 'repo-map',
+  'agent': 'agent',
   'sqlite': 'sqlite',
   'mermaid': 'mermaid',
   'archive': 'archive',
@@ -35,6 +37,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'image': 'image',
   'patch': 'patch',
   'encoding': 'encoding',
+  'acp': 'acp',
   'binary': 'binary',
   'artifact': 'artifact',
 };
@@ -54,6 +57,7 @@ const OPT_IN_GROUPS = [
   'image',
   'patch',
   'encoding',
+  'acp',
   'binary',
   'artifact',
 ];
