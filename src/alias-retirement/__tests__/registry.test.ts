@@ -64,7 +64,7 @@ describe('alias-retirement registry', () => {
     }
   });
 
-  it('built-in loader exposes 115 entries (113 canonical + 2 aliases) after the 5.0.0 retirement', () => {
+  it('built-in loader exposes 117 entries (115 canonical + 2 aliases) after the 5.0.0 retirement', () => {
     // This is the baseline that retirement must not silently change without an eligibility receipt.
     // Raised 37 -> 40 canonical when execute/review/research shipped as real
     // skill directories; this is an addition, not an alias retirement.
@@ -116,15 +116,15 @@ describe('alias-retirement registry', () => {
     // learn-codebase, beads, doc-sync, release-watch, plan-clusters,
     // design-audit, pathfinder and screenpipe shipped as real skill
     // directories; additions, not alias retirements.
-    // Raised 111 -> 112 canonical when extragoal (external review gate) shipped
+    // Raised 111 -> 114 canonical when design-lineage, issues and guard shipped as
+    // real skill directories; additions, not alias retirements.
+    // Raised 114 -> 115 canonical when extragoal (external review gate) shipped
     // as a real skill directory; addition, not alias retirement.
-    // Raised 112 -> 113 canonical when guard shipped as a real skill directory;
-    // an addition, not an alias retirement.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(115);
+    expect(all).toHaveLength(117);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(113);
+    expect(canonical).toHaveLength(115);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });

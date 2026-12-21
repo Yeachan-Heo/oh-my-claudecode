@@ -1158,6 +1158,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_WIKI_GRAPH",
+      "class": "public"
+    },
+    {
       "name": "OMC_WHATS_NEW_NOTICE",
       "class": "public"
     },
