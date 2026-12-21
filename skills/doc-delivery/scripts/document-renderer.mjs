@@ -10,6 +10,9 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import process from 'node:process';
+import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const FORMATS = ['pptx', 'docx', 'xlsx', 'pdf'];
 // Formats that omc docs export renders when no skill is advertised for them.
