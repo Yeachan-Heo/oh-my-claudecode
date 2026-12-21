@@ -155,6 +155,35 @@ describe('local_worktree sandbox provider', () => {
     expect(() => provider.release(snapshot.snapshot_id)).not.toThrow();
   });
 
+  it('counts the holders of one checkpoint across linked worktrees', () => {
+    // The same tree from both worktrees gives the same shadow commit; the shared registry must keep its ref until the
+    // last worktree releases it.
+    rmSync(join(repo, 'b.txt'));
+    writeFileSync(join(repo, '.git', 'info', 'exclude'), '.omc/\n');
+    const linkedParent = mkdtempSync(join(tmpdir(), 'omc-sandbox-linked-'));
+    const linked = join(linkedParent, 'worktree');
+    git(repo, ['worktree', 'add', '--detach', linked, 'HEAD']);
+    try {
+      withFixedCommitClock(() => {
+        const main = createLocalWorktreeProvider(repo);
+        const other = createLocalWorktreeProvider(linked);
+        const first = main.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+        const second = other.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+        expect(second.snapshot_id).toBe(first.snapshot_id);
+
+        expect(main.release(first.snapshot_id)).toBe(true);
+        expect(other.list().snapshots.map((item) => item.snapshot_id)).toEqual([first.snapshot_id]);
+        expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).not.toBe('');
+
+        expect(other.release(second.snapshot_id)).toBe(true);
+        expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
+      });
+    } finally {
+      git(repo, ['worktree', 'remove', '--force', linked]);
+      rmSync(linkedParent, { recursive: true, force: true });
+    }
+  });
+
   it('keeps a branch holder when the same unchanged tree is snapshotted again', () => {
     // .omc is ignored here so the fork leaves the tree as it was: the same tree and clock give the same snapshot.
     writeFileSync(join(repo, '.git', 'info', 'exclude'), '.omc/\n');

@@ -6,12 +6,12 @@
 import { execFileSync } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
 import { existsSync, rmSync } from 'fs';
-import { dirname, isAbsolute, join, relative, sep } from 'path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { resolveOmcPath } from '../../lib/worktree-paths.js';
 import {
-  PARENT_HOLDER,
+  parentHolder,
   branchHolder,
   dropHolder,
   findSnapshot,
@@ -43,12 +43,20 @@ export const LOCAL_WORKTREE_HANDLE: SandboxHandle = {
 };
 
 /**
- * The registry of one repository. Sub-repositories that share a workspace `.omc/` each keep their own, so one never
+ * The primary worktree of a repository: linked worktrees share its `.omc/` state and its checkpoint refs, so they must
+ * share this registry too. Sub-repositories that share a workspace `.omc/` still have their own common dir, so one never
  * lists, resolves or removes another's snapshots and branches.
  */
+function primaryWorktree(root: string): string {
+  const common = git(root, ['rev-parse', '--git-common-dir']);
+  return dirname(isAbsolute(common) ? common : resolve(root, common));
+}
+
+/** The registry of one repository, shared by every linked worktree of it. */
 export function registryPathFor(root: string): string {
-  const key = createHash('sha256').update(root).digest('hex').slice(0, 16);
-  return resolveOmcPath(`state/sandbox/registry-${key}.json`, root);
+  const primary = primaryWorktree(root);
+  const key = createHash('sha256').update(primary).digest('hex').slice(0, 16);
+  return resolveOmcPath(`state/sandbox/registry-${key}.json`, primary);
 }
 
 /** Whether `path` is strictly below `parent`. */
@@ -97,8 +105,12 @@ function removeBranchWorktree(root: string, location: string): void {
 
 export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
   const root = repoToplevel(cwd);
+  // State and checkpoint refs are shared across linked worktrees of one repository; the snapshot itself is taken from
+  // this worktree, which is the tree the caller asked to capture. Each worktree holds a snapshot independently.
+  const stateRoot = primaryWorktree(root);
   const registryPath = registryPathFor(root);
-  const sandboxesRoot = resolveOmcPath('sandboxes', root);
+  const sandboxesRoot = resolveOmcPath('sandboxes', stateRoot);
+  const ownHolder = parentHolder(createHash('sha256').update(root).digest('hex').slice(0, 16));
   // The sandbox's own files must not enter a snapshot, or a fork would restore them into the branch.
   const ownPaths = [sandboxesRoot, dirname(registryPath)]
     .filter((path) => isInside(root, path))
@@ -130,13 +142,13 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         // An unchanged tree gives the same shadow commit, so the record may already exist with its branch holders.
         const existing = registry.snapshots[nativeRef];
         if (existing) {
-          if (!existing.holders.includes(PARENT_HOLDER)) existing.holders.push(PARENT_HOLDER);
+          if (!existing.holders.includes(ownHolder)) existing.holders.push(ownHolder);
         } else {
           registry.snapshots[nativeRef] = {
             provider_id: 'local_worktree',
             native_ref: nativeRef,
             descriptor,
-            holders: [PARENT_HOLDER],
+            holders: [ownHolder],
           };
         }
         save(registry);
@@ -208,8 +220,8 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
     release(snapshotId: string): boolean {
       return update((registry) => {
         const found = findSnapshot(registry, snapshotId);
-        if (!found?.record.holders.includes(PARENT_HOLDER)) return false;
-        const gone = dropHolder(registry, found.ref, PARENT_HOLDER);
+        if (!found?.record.holders.includes(ownHolder)) return false;
+        const gone = dropHolder(registry, found.ref, ownHolder);
         save(registry);
         if (gone) removeShadowRef(root, gone.native_ref);
         return true;

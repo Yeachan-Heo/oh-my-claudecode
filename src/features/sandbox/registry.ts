@@ -1,8 +1,10 @@
 /**
- * Sandbox registry: `.omc/state/sandbox/registry-<key>.json`, one file per repository (see registryPathFor).
+ * Sandbox registry: `.omc/state/sandbox/registry-<key>.json`, one file per repository and shared by every linked
+ * worktree of it (see registryPathFor).
  *
- * Snapshots are held by holder tokens: the parent holds the snapshot once it is taken, and each branch holds it
- * while it lives. A snapshot goes when its last holder is dropped, so one branch leaving never removes a snapshot
+ * Snapshots are held by holder tokens: each worktree's parent holds the snapshot once it is taken there, and each
+ * branch holds it while it lives. The holders are counted in this shared registry, so a checkpoint ref is removed only
+ * when no worktree holds it. A snapshot goes when its last holder is dropped, so one branch leaving never removes a snapshot
  * another holder still uses. The file is rewritten whole, through a temporary file and a rename. The caller holds the
  * registry lock around each read-modify-write.
  */
@@ -17,7 +19,8 @@ import {
   type SandboxSnapshotDescriptor,
 } from './spi.js';
 
-export const PARENT_HOLDER = 'parent';
+/** The parent's hold, one per worktree: a linked worktree holds the same snapshot independently of the others. */
+export const parentHolder = (worktreeKey: string): string => `parent:${worktreeKey}`;
 export const branchHolder = (branchIsolationId: string): string => `branch:${branchIsolationId}`;
 
 export interface SnapshotRecord {

@@ -17,9 +17,8 @@ import {
   readEffectRecord,
   sha256Hex,
   transitionEffect,
-  type EffectDecision,
-  type EffectRecord,
 } from './journal.js';
+import type { EffectDecision, EffectRecord } from './types.js';
 
 const EFFECT_ID_MAX_CHARS = 200;
 const ARGS_MAX_BYTES = 64 * 1024;
@@ -68,9 +67,6 @@ interface Locator {
 export async function effectCommit(input: EffectCommitInput, options: EffectCommitOptions): Promise<EffectCommitOutcome> {
   const problem = inputProblem(input);
   if (problem) return { ok: false, error: 'invalid_input', message: problem };
-  if (!options.providerCommand) {
-    return { ok: false, error: 'provider_not_configured', message: 'OMC_EFFECT_PROVIDER_CMD is not set' };
-  }
 
   const binding = { effect_kind: input.effect_kind, args: input.args, session_id: options.sessionId ?? null };
   const locator: Locator = {
@@ -79,12 +75,13 @@ export async function effectCommit(input: EffectCommitInput, options: EffectComm
     key: input.effect_id,
     bindingSha256: sha256Hex(canonicalJson(binding)),
     binding,
-    providerCommand: options.providerCommand,
+    providerCommand: options.providerCommand ?? '',
     timeoutMs: options.timeoutMs ?? PROVIDER_TIMEOUT_MS,
   };
 
   let record = readEffectRecord(locator.stateDir, locator.scope, locator.key);
   if (!record) {
+    if (!locator.providerCommand) return providerNotConfigured();
     const guarantee = requiredGuarantee(options.rules, input.effect_kind);
     if (guarantee) {
       const refusal = await qualifyProvider(locator, guarantee);
@@ -97,9 +94,16 @@ export async function effectCommit(input: EffectCommitInput, options: EffectComm
   if (record.binding_sha256 !== locator.bindingSha256) {
     return { ok: false, error: 'binding_conflict', message: `effect ${locator.key} was already recorded with other arguments` };
   }
-  if (record.state === 'intent' && claimIntent(locator)) return sendAccept(locator);
+  // A settled record replays its stored receipt without a provider: the provider command is only required when the
+  // effect must still be sent or queried.
   if (isTerminalState(record.state)) return outcomeOf(record, true);
+  if (!locator.providerCommand) return providerNotConfigured();
+  if (record.state === 'intent' && claimIntent(locator)) return sendAccept(locator);
   return queryProvider(locator);
+}
+
+function providerNotConfigured(): EffectCommitOutcome {
+  return { ok: false, error: 'provider_not_configured', message: 'OMC_EFFECT_PROVIDER_CMD is not set' };
 }
 
 /** Settle an unconfirmed effect with the owner's decision. Only an interactive terminal can do this. */
@@ -118,6 +122,15 @@ export function resolveEffectByOwner(input: {
     return { ok: false, error: 'effect_ambiguous', message: `effect ${input.effectId} exists in more than one scope` };
   }
   const [current] = found;
+  // Only an outcome the provider could not confirm is the owner's to settle. A dispatched record is still in flight: the
+  // provider's answer must settle it, or a later owner call can, so the journal cannot contradict the real effect.
+  if (current.state !== 'outcome_unknown') {
+    return {
+      ok: false,
+      error: 'effect_already_settled',
+      message: `effect ${input.effectId} is ${current.state}; only an outcome_unknown effect can be settled by the owner`,
+    };
+  }
   const settled = transitionEffect({
     stateDir: input.stateDir,
     scope: current.scope,

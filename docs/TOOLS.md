@@ -895,15 +895,17 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 Set `OMC_ENABLE_TOOLS=effect`, `OMC_EFFECT_ACCEPT=1` and `OMC_EFFECT_PROVIDER_CMD` to the provider command. The command reads one JSON request on stdin: `{"op":"describe"}`, `{"op":"accept","effect_id","binding"}` or `{"op":"query","effect_id","binding"}`. It writes one JSON answer on stdout. Its standard error is not read.
 
+The PreToolUse hook reads `.omc/effect-accept.json` when it exists: a JSON array of rules `{ "tool", "match", "effect_kind", "require"?, "owner_authorization_ref"? }`. A Bash, PowerShell or `mcp__*` call whose tool matches and whose string arguments contain `match` is denied before it runs and must go through `effect_commit`. A call that writes the rules file is denied too, because only the owner edits it. A rules file that cannot be read or parsed denies every guarded call rather than letting it pass unchecked. `require` is `strict` or `explicit_no_blind_retry`; the latter also needs `owner_authorization_ref`.
+
 #### `effect_commit`
 
 Arguments: `effect_kind` (lowercase, for example `release`), `effect_id` (unique per effect) and `args` (the effect's arguments, bound to the id and the session). A repeated call with the same id and arguments returns the stored decision without calling the provider. The same id with other arguments is refused as `binding_conflict`. The binding includes the session id only when the MCP server was started with `OMC_SESSION_ID` in its environment; then a retry from another session is refused as `binding_conflict` without asking the provider. Without it the session is `null` in the binding, and a retry from any session is the same call. When the provider does not confirm a call, the record stays `outcome_unknown`: a retry asks the provider with `query` and never sends `accept` again.
 
-The owner settles an unconfirmed effect from a terminal with `omc effect resolve <effect_id> --accepted` or `--rejected`. The command refuses to run without a terminal.
+The owner settles an unconfirmed effect from a terminal with `omc effect resolve <effect_id> --accepted` or `--rejected`. The command refuses to run without a terminal, and only an `outcome_unknown` effect can be settled: a dispatched effect is still in flight, so the provider's answer settles it.
 
 ## Sandbox
 
-The sandbox tools snapshot the working tree and fork it into isolated detached worktrees under `.omc/sandboxes/`. The parent's tracked files are not changed. Set `OMC_ENABLE_TOOLS=sandbox` to register them.
+The sandbox tools snapshot the working tree and fork it into isolated detached worktrees under `.omc/sandboxes/`. The parent's tracked files are not changed. Set `OMC_ENABLE_TOOLS=sandbox` to register them. The checkpoint refs and the holder registry are shared by every linked worktree of the repository, so a released snapshot is removed only when no worktree still holds it.
 
 #### `sandbox_snapshot`
 

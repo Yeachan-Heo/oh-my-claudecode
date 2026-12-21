@@ -10,7 +10,7 @@ import { fileURLToPath } from 'url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { EFFECT_ACCEPT_RULES_FILE, type EffectRule } from '../../../../scripts/lib/effect-accept.mjs';
 import { canonicalJson, effectCommit, resolveEffectByOwner, type EffectCommitOptions } from '../commit.js';
-import { beginEffect, readEffectRecord, sha256Hex } from '../journal.js';
+import { beginEffect, readEffectRecord, sha256Hex, transitionEffect } from '../journal.js';
 import { effectResolveCommand } from '../../../cli/commands/effect.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { buildOptInTools } from '../../../tools/opt-in-tools.js';
@@ -89,6 +89,15 @@ describe('effect_commit', () => {
     expect(second).toMatchObject({ ok: true, decision: 'accepted', receipt_id: 'r-e1', replayed: true });
     expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
     expect(effectFileCount(c, 'release')).toBe(1);
+  });
+
+  it('replays a settled effect without a provider command', async () => {
+    const c = freshCase();
+    await effectCommit(RELEASE_INPUT, c.options());
+
+    const replay = await effectCommit(RELEASE_INPUT, c.options({ providerCommand: undefined }));
+    expect(replay).toMatchObject({ ok: true, decision: 'accepted', receipt_id: 'r-e1', replayed: true });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
   });
 
   it('refuses the same effect_id with other arguments and calls nothing', async () => {
@@ -221,6 +230,19 @@ describe('effect_commit', () => {
     });
     expect(await effectCommit(input, c.options())).toMatchObject({ ok: true, decision: 'rejected', replayed: true });
     expect(callCounts(c).accept).toBe(1);
+  });
+
+  it('refuses owner settlement while the provider call is still in flight', () => {
+    const c = freshCase();
+    const bindingSha256 = sha256Hex(canonicalJson({ effect_kind: 'release', args: { tag: 'v1' }, session_id: 'session-1' }));
+    expect(beginEffect({ stateDir: c.stateDir, scope: 'release', key: 'e24', bindingSha256 }).status).toBe('created');
+    expect(transitionEffect({ stateDir: c.stateDir, scope: 'release', key: 'e24', to: 'dispatched' }).status).toBe('updated');
+
+    expect(resolveEffectByOwner({ stateDir: c.stateDir, effectId: 'e24', decision: 'rejected', stdinIsTTY: true })).toMatchObject({
+      ok: false,
+      error: 'effect_already_settled',
+    });
+    expect(readEffectRecord(c.stateDir, 'release', 'e24')?.state).toBe('dispatched');
   });
 
   it('settles an unconfirmed effect as the flag says, and refuses the owner command without a terminal', async () => {
