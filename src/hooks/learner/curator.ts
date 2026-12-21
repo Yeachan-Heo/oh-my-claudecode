@@ -200,9 +200,9 @@ export interface CurationResult {
  * Plans one curation pass. Pure: reads no file and writes nothing.
  * Scope: user skills with source extracted or promoted, and manual skills the user adopted. Project skills and
  * other manual skills are reported only. A pinned or locked skill is skipped. Idle time counts from the last
- * injection, or from the file change when the skill was never injected, and never before trackingStartedAt (the start
- * of the observation run) or the last restore. Usage is not recorded outside an observation run, so older time is not
- * idle time.
+ * injection, or from the file change when the skill was never injected or written since that injection, and never
+ * before trackingStartedAt (the start of the observation run) or the last restore. Usage is not recorded outside an
+ * observation run, so older time is not idle time.
  */
 export function planCuration(
   now: number,
@@ -214,7 +214,9 @@ export function planCuration(
   return skills.map((skill): CurationEntry => {
     const record = usage[skill.path];
     const lastUsed = record?.lastInjected ?? null;
-    const idleFrom = Math.max(lastUsed ?? skill.mtimeMs, record?.restoredAt ?? 0, trackingStartedAt);
+    // A file written after the last injection is a new generation at this path; the old use must not archive it.
+    const newGeneration = lastUsed === null || skill.mtimeMs > lastUsed;
+    const idleFrom = Math.max(newGeneration ? skill.mtimeMs : lastUsed, record?.restoredAt ?? 0, trackingStartedAt);
     const idleDays = (now - idleFrom) / DAY_MS;
     const entry = (decision: CurationDecision, reason: string): CurationEntry => ({
       path: skill.path,
@@ -228,7 +230,7 @@ export function planCuration(
     if (!curated && !record?.adopted) return entry('report', 'manual skill is reported until adopted');
     if (record?.pinned) return entry('skipped', 'pinned');
     if (record?.locked) return entry('skipped', 'locked');
-    if (lastUsed === null && now - skill.mtimeMs < config.graceDays * DAY_MS) {
+    if (newGeneration && now - skill.mtimeMs < config.graceDays * DAY_MS) {
       return entry('active', 'within the grace period after the file change');
     }
     if (idleDays >= config.archiveDays) return entry('archive', `idle for ${Math.floor(idleDays)} days`);
@@ -414,8 +416,11 @@ export function archiveSkill(path: string, now: number): string {
   // Allocation, move and ledger row are one critical section: two curators archiving the same file name at the same
   // stamp would otherwise both see the destination as absent and the second move would overwrite the first archive.
   const target = withFileLockSync(lockPathFor(join(archiveDir, '.archive')), () => {
+    // Names stay unique across ledger history, not only current files: a concurrent restore can free a name whose
+    // ledger rows still map another source path to it.
+    const used = new Set(readLedger().flatMap((row) => (row.archive === undefined ? [] : [row.archive])));
     let candidate = join(archiveDir, `${archiveStamp(now)}_${basename(path)}`);
-    for (let suffix = 1; existsSync(candidate); suffix += 1) {
+    for (let suffix = 1; existsSync(candidate) || used.has(candidate); suffix += 1) {
       candidate = join(archiveDir, `${archiveStamp(now)}-${suffix}_${basename(path)}`);
     }
     moveFile(path, candidate);

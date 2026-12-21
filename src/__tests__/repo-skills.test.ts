@@ -357,6 +357,20 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(rows.slice(1).sort()).toEqual(['2026-12-16,4,3,0,,2', '2026-12-17,4,3,0,,2']);
   });
 
+  it.skipIf(process.platform === 'win32')('leaves the existing series intact when the write fails', () => {
+    const out = join(root, 'atomic.csv');
+    const original = `${CSV_HEADER}\n${'2026-12-15,4,3,0,,2\n'.repeat(200)}`;
+    writeFileSync(out, original);
+
+    const result = spawnSync('sh', ['-c', `ulimit -f 1; exec "${process.execPath}" "${COLLECTOR}" --out "${out}" --date 2026-12-16`], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+
+    expect(result.status).not.toBe(0);
+    expect(readFileSync(out, 'utf8')).toBe(original);
+  });
+
   it('exits 2 and writes nothing for an impossible date', () => {
     const out = join(root, 'bad-date.csv');
     const result = runCollector(okDir, ['--out', out, '--date', '2026-02-30']);

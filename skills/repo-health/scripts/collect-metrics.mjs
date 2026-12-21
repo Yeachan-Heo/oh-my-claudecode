@@ -16,7 +16,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
 // The package tree keeps helpers under scripts/lib; a standalone install copies them under hooks/lib.
@@ -127,6 +127,7 @@ function buildRow(date) {
 }
 
 // Writes the row for its date, replacing an existing row for the same date so a rerun is one sample, not a trend.
+// The replacement goes to a sibling file first, so a failed write never truncates the historical series.
 function writeRow(out, row) {
   mkdirSync(dirname(out), { recursive: true });
   const date = row.slice(0, row.indexOf(','));
@@ -135,7 +136,18 @@ function writeRow(out, row) {
   const index = rows.findIndex((line) => line.startsWith(`${date},`));
   if (index >= 0) rows[index] = row;
   else rows.push(row);
-  writeFileSync(out, `${[HEADER, ...rows].join('\n')}\n`);
+  const temporary = `${out}.${process.pid}.tmp`;
+  try {
+    writeFileSync(temporary, `${[HEADER, ...rows].join('\n')}\n`);
+    renameSync(temporary, out);
+  } catch (error) {
+    try {
+      unlinkSync(temporary);
+    } catch {
+      // The temporary file was not created or is already gone.
+    }
+    throw error;
+  }
 }
 
 // One directory per repository: sibling repositories under a shared .omc-workspace resolve to the same state root.

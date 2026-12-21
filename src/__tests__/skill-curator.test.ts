@@ -99,6 +99,22 @@ afterEach(() => {
 });
 
 describe('usage counter (sub-step a)', () => {
+  it('treats a skill written after its last injection as a new generation', () => {
+    const path = writeUserSkill('reborn', 'extracted', NOW - 90 * DAY);
+    utimesSync(path, NOW / 1000, NOW / 1000);
+    const usage = { [path]: usageRecord({ lastInjected: NOW - 40 * DAY, state: 'archived' }) };
+
+    const [entry] = planCuration(
+      NOW,
+      [{ path, scope: 'user', source: 'extracted', mtimeMs: NOW }],
+      usage,
+      NOW - 100 * DAY,
+    );
+
+    expect(entry.decision).toBe('active');
+    expect(entry.idleDays).toBe(0);
+  });
+
   it('counts a skill once per new session: two sessions give 2, a repeat in the same session gives 1 more only if new', () => {
     const path = writeUserSkill('alpha', 'extracted', NOW - 40 * DAY);
 
@@ -533,6 +549,24 @@ describe('restore and archive (review fix)', () => {
 
     restoreSkill(archive, second, NOW + 2 * DAY);
     expect(existsSync(second)).toBe(true);
+  });
+
+  it('does not reuse an archive name that a restore freed', () => {
+    const a = join(userDir, 'a', 'SKILL.md');
+    const b = join(userDir, 'b', 'SKILL.md');
+    mkdirSync(join(userDir, 'a'), { recursive: true });
+    mkdirSync(join(userDir, 'b'), { recursive: true });
+    writeFileSync(a, skillBody('a', 'extracted'));
+    writeFileSync(b, skillBody('b', 'extracted'));
+    const archiveA = archiveSkill(a, NOW);
+    restoreSkill(archiveA, a, NOW);
+
+    const archiveB = archiveSkill(b, NOW);
+
+    expect(archiveB).not.toBe(archiveA);
+    expect(latestArchiveOf(b)?.archive).toBe(archiveB);
+    restoreSkill(archiveB, b, NOW);
+    expect(existsSync(b)).toBe(true);
   });
 
   it('finds the older archive after the newest copy is purged', () => {
