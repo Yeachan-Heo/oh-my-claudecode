@@ -380,6 +380,33 @@ const decodeAnsiCBody = (body) => body.replace(ANSI_C_ESCAPE, (whole, oct, hex, 
   if (e === '\\' || e === "'" || e === '"' || e === '?') return e;
   return e in ANSI_C_NAMED ? ANSI_C_NAMED[e] : `\\${e}`;
 });
+// Bash writes the numeric escapes of an ANSI-C word as bytes: in a UTF-8 locale $'E\xc3\xa9F' names the bytes E C3 A9 F, the bytes of the delimiter line EéF.
+// Decode the word to bytes, end it at the first NUL and read the result as UTF-8. Bytes that are not UTF-8 are ambiguous and throw (the guard denies fail-closed).
+const decodeAnsiCUtf8 = (body) => {
+  const bytes = [];
+  const pushText = (text) => { for (const byte of Buffer.from(text, 'utf8')) bytes.push(byte); };
+  let last = 0;
+  for (const match of body.matchAll(ANSI_C_ESCAPE)) {
+    pushText(body.slice(last, match.index));
+    last = match.index + match[0].length;
+    const [whole, oct, hex, u4, u8, cc, e] = match;
+    if (oct !== undefined) bytes.push(parseInt(oct, 8) & 0xff);
+    else if (hex !== undefined) bytes.push(parseInt(hex, 16) & 0xff);
+    else if (u4 !== undefined || u8 !== undefined) {
+      const code = parseInt(u4 ?? u8, 16);
+      pushText(code <= 0x10ffff ? String.fromCodePoint(code) : whole);
+    } else if (cc !== undefined) bytes.push(cc.charCodeAt(0) & 0x1f);
+    else if (e === '\\' || e === "'" || e === '"' || e === '?') bytes.push(e.charCodeAt(0));
+    else if (e in ANSI_C_NAMED) pushText(ANSI_C_NAMED[e]);
+    else pushText(`\\${e}`);
+  }
+  pushText(body.slice(last));
+  const nul = bytes.indexOf(0);
+  const buffer = Buffer.from(nul >= 0 ? bytes.slice(0, nul) : bytes);
+  const text = buffer.toString('utf8');
+  if (!Buffer.from(text, 'utf8').equals(buffer)) throw new Error('ambiguous ANSI-C word (the decoded bytes are not UTF-8)');
+  return text;
+};
 // The worker channel of the team mode, as OMC renders it to a worker (src/team/worker-bootstrap.ts, src/team/runtime-v2.ts): the whole instruction is `omc` or `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs`,
 // `team api`, one verb of the closed list of the verbs a worker is told to call, `--input` with ONE word (in single quotes, or in double quotes without $ and backtick, a backslash only before " or \) and
 // optionally `--json`, and nothing else. Only that instruction is exempt from the kill text rule and the tmux rule; every other rule reads it.
@@ -583,7 +610,7 @@ function readHeredocWord(source, start) {
         }
         const inner = source.slice(n + 1, k < source.length ? k : source.length);
         // Bash ends the word at the first decoded NUL, so the delimiter is the text before it: <<$'EOF\0junk' opens a heredoc that ends on EOF.
-        delim += decodeAnsiCBody(inner).replace(/\u0000[\s\S]*$/, '');
+        delim += decodeAnsiCUtf8(inner);
         j = k < source.length ? k + 1 : source.length;
         continue;
       }
@@ -1289,14 +1316,67 @@ function shellHeredocBodies(command, depth = 0) {
     }
     return text.length;
   };
+  // The inner list of a group that ends the statement: its redirection feeds every command of the group (`{ bash; } <<'EOF'`).
+  const lastGroupInner = (text) => {
+    let depth = 0;
+    let start = -1;
+    let quote = null;
+    for (let k = 0; k < text.length; k++) {
+      const c = text[k];
+      if (quote) {
+        if (quote === '"' && c === '\\') { k++; continue; }
+        if (c === quote) quote = null;
+        continue;
+      }
+      if (c === '\\') { k++; continue; }
+      if (c === "'" || c === '"') { quote = c; continue; }
+      if (c === '$' && text[k + 1] === '(') { const close = commandSubEnd(text, k + 1); if (close >= text.length) return null; k = close; continue; }
+      if ((c === '<' || c === '>') && text[k + 1] === '(') { const close = commandSubEnd(text, k + 1); if (close >= text.length) return null; k = close; continue; }
+      if (c === '{' || c === '(') { if (depth === 0) start = k; depth++; continue; }
+      if (c === '}' || c === ')') {
+        if (depth === 0) continue;
+        depth--;
+        if (depth === 0 && !text.slice(k + 1).trim()) return text.slice(start + 1, k);
+      }
+    }
+    return null;
+  };
+  const commandsReadScript = (inner) => {
+    for (const segment of inner.split(/[\n;&|{}()]+/)) {
+      const words = withoutRedirects(segment.trim().split(/\s+/).filter(Boolean)).map((w) => w.replace(/["'\\]/g, ''));
+      if (SHELLS.has(programWord(words)) && !words.some((w) => /^-[A-Za-z]*c[A-Za-z]*$/.test(w))) return true;
+    }
+    return false;
+  };
+  const stripTrailingRedirects = (text) => {
+    let trimmed = text.trim();
+    for (;;) {
+      const match = /(?:^|\s)\d*(?:<<<|<<|<>|<|>>|>|>&|<&|&>>|&>)\s*(?:'[^']*'|"(?:[^"\\]|\\.)*"|[^\s;&|<>()]+)?$/.exec(trimmed);
+      if (!match) return trimmed;
+      trimmed = trimmed.slice(0, match.index).trimEnd();
+    }
+  };
   const readsScript = (list) => {
-    const words = withoutRedirects(String(list).split(/[\n;&|]/).pop().trim().split(/\s+/).filter(Boolean)).map((w) => w.replace(/["'\\]/g, ''));
+    const text = String(list);
+    const trimmed = text.trim();
+    const receiver = stripTrailingRedirects(trimmed);
+    if (/[})]$/.test(receiver)) {
+      const inner = lastGroupInner(receiver);
+      if (inner !== null) return { words: [inner.trim() || 'true'], shell: commandsReadScript(inner) };
+    }
+    if (/(?:^|\s)(?:fi|done|esac)$/.test(receiver)) return { words: [receiver], shell: commandsReadScript(receiver) };
+    const words = withoutRedirects(trimmed.split(/[\n;&|]/).pop().trim().split(/\s+/).filter(Boolean)).map((w) => w.replace(/["'\\]/g, ''));
     return { words, shell: SHELLS.has(programWord(words)) && !words.some((w) => /^-[A-Za-z]*c[A-Za-z]*$/.test(w)) };
   };
   // the receiver is the command of the statement, before the operator or, when the redirect leads the statement (<<'EOF' bash), behind its delimiter word
   const receives = (before, after) => {
     const head = readsScript(before);
     return programWord(head.words) ? head.shell : readsScript(after).shell;
+  };
+  const precededByEscape = (text, index) => {
+    let backslashes = 0;
+    for (let k = index - 1; k >= 0 && text[k] === '\\'; k--) backslashes++;
+    return backslashes % 2 === 1;
   };
   let lineStart = 0;
   let heredocs = []; // the heredocs opened on the current line: their bodies follow the newline, in that order
@@ -1311,7 +1391,7 @@ function shellHeredocBodies(command, depth = 0) {
       i = scanExpansion(source, i + 1, '"');
       continue;
     }
-    if (ch === '#' && (i === lineStart || /[ \t;&|()]/.test(source[i - 1]))) { // a comment runs to the end of the line
+    if (ch === '#' && (i === lineStart || (/[ \t;&|()]/.test(source[i - 1]) && !precededByEscape(source, i - 1)))) { // a comment runs to the end of the line; an escaped blank is part of the word, not a boundary (`echo \\ #`)
       const nl = source.indexOf('\n', i);
       if (nl < 0) break;
       i = nl - 1;
@@ -1351,9 +1431,22 @@ function shellHeredocBodies(command, depth = 0) {
       let word = '';
       for (let k = j; k < source.length; k++) {
         const c = source[k];
-        if (c === "'") { k++; while (k < source.length && source[k] !== "'") { word += source[k]; k++; } continue; }
-        if (c === '"') { k++; while (k < source.length && source[k] !== '"') { if (source[k] === '\\' && k + 1 < source.length) { word += source[k + 1]; k += 2; continue; } word += source[k]; k++; } continue; }
-        if (c === '\\' && k + 1 < source.length) { word += source[k + 1]; k++; continue; }
+        if (c === '$') {
+          let n = k + 1;
+          while (source[n] === '\\' && source[n + 1] === '\n') n += 2;
+          if (source[n] === "'") {
+            let m = n + 1;
+            while (m < source.length) { if (source[m] === '\\') { m += 2; continue; } if (source[m] === "'") break; m++; }
+            word += decodeAnsiCUtf8(source.slice(n + 1, m < source.length ? m : source.length));
+            k = m < source.length ? m : source.length;
+            j = m < source.length ? m + 1 : source.length;
+            continue;
+          }
+          if (source[n] === '"') { k = n - 1; continue; } // $"" is a double-quoted word: parse the quote on the next turn
+        }
+        if (c === "'") { k++; while (k < source.length && source[k] !== "'") { word += source[k]; k++; } j = Math.min(k + 1, source.length); continue; }
+        if (c === '"') { k++; while (k < source.length && source[k] !== '"') { if (source[k] === '\\' && k + 1 < source.length) { word += source[k + 1]; k += 2; continue; } word += source[k]; k++; } j = Math.min(k + 1, source.length); continue; }
+        if (c === '\\' && k + 1 < source.length) { word += source[k + 1]; k++; j = k + 1; continue; }
         if (/[ \t\n;&|<>()]/.test(c)) { j = k; break; }
         word += c;
         j = k + 1;

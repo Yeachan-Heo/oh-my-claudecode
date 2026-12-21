@@ -1054,6 +1054,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       'echo "$(case x in y) for esac in a; do :; done;; x) cp src .git/config;; esac)"',
       "flock lock bash -c 'echo changed > .git/config'", "flock -w 5 lock bash -c 'echo changed > .git/config'", "flock --timeout 5 lock bash -c 'echo changed > .git/config'",
       "bash -c +e 'echo changed > .git/config'", "bash -c +o errexit 'echo changed > .git/config'", "bash -c -- 'echo changed > .git/config'",
+      "{ bash; } <<'EOF'\ncp src .git/config\nEOF", "( bash ) <<'EOF'\ncp src .git/config\nEOF", "echo hi; { bash; } <<'EOF'\ncp src .git/config\nEOF", "<<'EOF' { bash; }\ncp src .git/config\nEOF",
+      `bash <<<$'bash -c "echo changed > .git/config"'`, `echo \\ #; bash <<'EOF'\ncp src .git/config\nEOF`, `cat <<$'E\\xc3\\xa9F'\nEéF\ncp src .git/config`,
     ])).toEqual([]);
     expect(passedOf([
       'ls 2>/dev/null', 'ls 2>&1', 'git status 2>&1', 'git status >&2', 'echo hi >&2', 'npm test >&/tmp/out.log', 'cat < /dev/null', '2>/dev/null ls', 'exec 2>/dev/null git status',
@@ -1069,6 +1071,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       "bash -c</dev/null 'ls'", "bash -c -eo pipefail 'ls'", 'echo "<<\'EOF\'"', "cat <<'DATA'; cat <<'S'\na\nDATA\nb\nS",
       'echo "$(bash <<<\'echo hi\')"', 'echo "$(case x in y) for esac in a; do :; done;; x) ls;; esac)"', "flock lock bash -c 'ls'", "flock -w 5 lock bash -c 'ls'",
       "bash -c +e 'ls'", "bash -c +o errexit 'ls'", "bash -c -- 'ls'", "cat <<'EOF'\n$(bash <<<'cp src .git/config')\nEOF",
+      "{ echo hi; } <<'EOF'\ncp src .git/config\nEOF", `bash <<<$'echo hi'`, `echo \\ #; bash <<'EOF'\nls\nEOF`, `cat <<$'E\\xc3\\xa9F'\nEéF\nls`,
     ])).toEqual([]);
   });
 });
