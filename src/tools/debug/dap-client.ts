@@ -244,7 +244,8 @@ export class DapClient {
   private handleData(chunk: Buffer): void {
     this.appendToBuffer(chunk);
     if (this.bufferEnd - this.bufferStart > MAX_BUFFER_BYTES) {
-      void this.dispose();
+      // Automatic cleanup must not surface a rejection (for example an rmSync EACCES) as an unhandled rejection.
+      void this.dispose().catch(() => undefined);
       return;
     }
     for (;;) {

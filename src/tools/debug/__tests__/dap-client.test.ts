@@ -136,6 +136,13 @@ process.stdin.once('data', () => {
 setInterval(() => {}, 1000);
 `;
 
+// Writes its pid, then stays silent: a request stays pending with no response.
+const SILENT_WITH_PID = String.raw`
+import { writeFileSync } from 'node:fs';
+writeFileSync(process.argv[2], String(process.pid));
+setInterval(() => {}, 1000);
+`;
+
 let work: string;
 let fakePath: string;
 const clients: DapClient[] = [];
@@ -155,6 +162,7 @@ beforeAll(() => {
   writeFileSync(join(work, 'object-error-message.mjs'), OBJECT_ERROR_MESSAGE);
   writeFileSync(join(work, 'deep-reverse-then-event.mjs'), DEEP_REVERSE_THEN_EVENT);
   writeFileSync(join(work, 'reverse-on-request.mjs'), REVERSE_ON_REQUEST);
+  writeFileSync(join(work, 'silent-with-pid.mjs'), SILENT_WITH_PID);
   writeFileSync(join(work, 'many-big-events.mjs'), MANY_BIG_EVENTS);
 });
 
@@ -359,6 +367,22 @@ describe('DAP client over stdio', () => {
     expect(client.isClosed).toBe(false);
   });
 
+  it('rejects pending work on a transport error and stops the adapter', async () => {
+    const pidFile = join(work, 'transport-error.pid');
+    const client = await start(spec('transport-error', [join(work, 'silent-with-pid.mjs'), pidFile]));
+    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true));
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    const pending = client.request('initialize', {}, 5_000);
+    const waiter = client.waitForEvent(['never'], 5_000);
+
+    (client as unknown as { reader: { emit: (event: string, error: Error) => void } }).reader.emit('error', new Error('boom'));
+
+    await expect(pending).rejects.toThrow('DAP transport failed: boom');
+    await expect(waiter).rejects.toThrow('DAP transport failed: boom');
+    expect(client.isClosed).toBe(true);
+    await vi.waitFor(() => expect(isRunning(pid)).toBe(false), { timeout: 5_000 });
+  });
+
   it('ignores a framed null message and keeps reading the stream', async () => {
     const client = await start(spec('null-message', [join(work, 'null-then-event.mjs')]));
 
@@ -398,6 +422,12 @@ describe('DAP client over stdio', () => {
 
   it('closes the client when the adapter sends more than the buffer cap', async () => {
     const client = await start(spec('huge', [join(work, 'huge-output.mjs')]));
+    const realDispose = client.dispose.bind(client);
+    // The automatic cleanup's rejection must be contained, not become an unhandled rejection.
+    vi.spyOn(client, 'dispose').mockImplementationOnce(() => {
+      void realDispose();
+      return Promise.reject(new Error('cleanup failed'));
+    });
 
     await vi.waitFor(() => expect(client.isClosed).toBe(true), { timeout: 20_000 });
   });
