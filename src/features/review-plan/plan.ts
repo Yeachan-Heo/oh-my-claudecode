@@ -8,7 +8,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync, readlinkSync } from 'node:fs';
 import { join, posix } from 'node:path';
 
 export const UNIT_LINE_TARGET = 300;
@@ -166,7 +166,7 @@ export function planReview(head: string, files: ChangedFile[], maxUnits: number 
 
 export interface ReadReviewPlanOptions {
   cwd: string;
-  /** Revision to diff against. `HEAD` reviews the uncommitted change. */
+  /** Revision to diff against. `HEAD` reviews the uncommitted change, untracked files included. */
   base: string;
   maxUnits: number;
 }
@@ -243,6 +243,33 @@ function hasGeneratedMarker(file: string): boolean {
   return text.split('\n', GENERATED_HEADER_LINES).some((line) => line.includes(GENERATED_MARKER));
 }
 
+/**
+ * `git diff` does not list untracked files, so each one not ignored is read as a new file: every line counts as added.
+ * Paths come from the repository root, as the paths of the tracked diff do, whatever the working directory.
+ */
+function readUntracked(root: string): ChangedFile[] {
+  return git(root, ['ls-files', '--others', '--exclude-standard', '-z'])
+    .split('\0')
+    .filter((path) => path !== '')
+    .map((path) => {
+      const full = join(root, path);
+      const isLink = lstatSync(full).isSymbolicLink();
+      // A symlink is hashed as its target path, so its target is read as the content and never followed.
+      const content = isLink ? Buffer.from(readlinkSync(full)) : readFileSync(full);
+      const binary = content.includes(0);
+      const text = binary ? '' : content.toString('utf8');
+      const lines = text === '' ? [] : text.replace(/\n$/, '').split('\n');
+      return {
+        path,
+        added: binary ? 0 : lines.length,
+        removed: 0,
+        binary,
+        generated: !binary && !isLink && hasGeneratedMarker(full),
+        addedLines: binary ? [] : lines,
+      };
+    });
+}
+
 /** Reads the change against `base` in the repository at `cwd` and plans its review. */
 export function readReviewPlan(options: ReadReviewPlanOptions): ReviewPlan {
   validateBase(options.base);
@@ -252,7 +279,7 @@ export function readReviewPlan(options: ReadReviewPlanOptions): ReviewPlan {
   const patch = git(options.cwd, ['diff', '-U0', '--no-renames', options.base, '--']);
   const addedByPath = parseAddedLines(patch);
 
-  const files: ChangedFile[] = parseNumstat(numstat).map((row) => ({
+  const tracked: ChangedFile[] = parseNumstat(numstat).map((row) => ({
     path: row.path,
     added: row.added,
     removed: row.removed,
@@ -260,5 +287,5 @@ export function readReviewPlan(options: ReadReviewPlanOptions): ReviewPlan {
     generated: !row.binary && hasGeneratedMarker(join(root, row.path)),
     addedLines: addedByPath.get(row.path) ?? [],
   }));
-  return planReview(head, files, options.maxUnits);
+  return planReview(head, [...tracked, ...readUntracked(root)], options.maxUnits);
 }
