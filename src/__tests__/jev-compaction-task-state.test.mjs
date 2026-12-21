@@ -159,7 +159,7 @@ describe('TASK_STATE: the source', () => {
   it('every userTask call reads the prefixes of the task state, none of them the plain list', () => {
     const source = readFileSync(new URL('../../hooks/jev-compaction.mjs', import.meta.url), 'utf8');
     const calls = source.split('\n').filter((line) => line.includes('userTask(messages') && !line.includes('function '));
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(3);
     for (const line of calls) {
       expect(line).toContain('taskPrefixesOf(cfg)');
       expect(line).not.toContain('cfg.notUserPrefixes');

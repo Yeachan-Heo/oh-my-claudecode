@@ -3072,8 +3072,10 @@ describe('jev-compaction module: mirrors and mods API', () => {
     const envReads = [...source.matchAll(/\$\.env\.get\(([^)]*)\)/g)].map((m) => m[1].trim());
     expect(envReads.length).toBeGreaterThan(5);
     for (const arg of envReads) expect(arg).toMatch(/^'[A-Z_]+'$/);
-    expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs', '../scripts/lib/jev-series-mask.mjs', '../scripts/lib/jev-points.mjs', '../scripts/lib/jev-key-check.mjs', '../scripts/lib/jev-answers.mjs', '../scripts/lib/jev-checkpoint-prompts.mjs', '../scripts/lib/jev-binding.mjs', '../scripts/lib/omc-compaction-extras.mjs', '../scripts/lib/message-groups.mjs', '../scripts/lib/jev-step-summary.mjs', '../scripts/lib/tool-output-cut.mjs']);
-    for (const lib of ['jev-mask.mjs', 'jev-series-mask.mjs', 'jev-points.mjs', 'jev-key-check.mjs', 'jev-answers.mjs', 'jev-checkpoint-prompts.mjs', 'jev-binding.mjs', 'omc-compaction-extras.mjs', 'message-groups.mjs', 'jev-step-summary.mjs']) expect(readFileSync(join(root, 'scripts', 'lib', lib), 'utf8')).not.toMatch(/^\s*import\s/m);
+    expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs', '../scripts/lib/jev-series-mask.mjs', '../scripts/lib/jev-points.mjs', '../scripts/lib/jev-key-check.mjs', '../scripts/lib/jev-answers.mjs', '../scripts/lib/jev-checkpoint-prompts.mjs', '../scripts/lib/jev-binding.mjs', '../scripts/lib/omc-compaction-extras.mjs', '../scripts/lib/message-groups.mjs', '../scripts/lib/jev-step-summary.mjs', '../scripts/lib/tool-output-cut.mjs', '../scripts/lib/compaction-notes.mjs']);
+    for (const lib of ['jev-mask.mjs', 'jev-series-mask.mjs', 'jev-points.mjs', 'jev-key-check.mjs', 'jev-answers.mjs', 'jev-checkpoint-prompts.mjs', 'jev-binding.mjs', 'omc-compaction-extras.mjs', 'message-groups.mjs', 'compaction-notes.mjs']) expect(readFileSync(join(root, 'scripts', 'lib', lib), 'utf8')).not.toMatch(/^\s*import\s/m);
+    // The step summary is the one lib with an import: the prompt of its note cells is compaction-notes.mjs's.
+    expect([...readFileSync(join(root, 'scripts', 'lib', 'jev-step-summary.mjs'), 'utf8').matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['./compaction-notes.mjs']);
     expect(source).not.toMatch(/\bimport\s*\(|\brequire\s*\(|\bprocess\.(?:env|argv|cwd|exit|platform)\b/);
     expect(source).not.toMatch(/\$\.ui\.log\s*\(|\$\.clock\.sleep\s*\(/);
   });
@@ -3088,6 +3090,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_COMPACT_TOKEN_ACCOUNTING', '1', (c) => c.tokenAccounting, true, false],
     ['OMC_JEV_COMPACT_MAX_WINDOW_TOKENS', '123456', (c) => c.maxWindowTokens, 123456, undefined],
     ['OMC_JEV_COMPACT_TARGET_PERCENT', '50', (c) => c.targetPercent, 50, undefined],
+    ['OMC_JEV_COMPACT_NOTES', 'active', (c) => c.notes, 'active', 'off'],
     ['OMC_JEV_COMPACT_RATES', '{"RATE_IN":7}', (c) => c.rates.RATE_IN, 7, 0.5513],
     ['OMC_JEV_COMPACT_QUESTION_NAME', '1', (c) => c.questionNamed, true, false],
     ['OMC_JEV_COMPACT_HOST_HANDOFF', '1', (c) => c.handoff, true, false],
@@ -6230,5 +6233,83 @@ describe('jev-compaction module: the one-line summary of a removed step (OMC_JEV
     const { fake, texts } = await runSteps(ON, STEPS, undefined);
     expect(texts).toMatch(/\[compacted\] Grep\(.*\) - result of \d+ chars removed$/m);
     expect(fake.records().find((r) => r.event === 'step_summary')).toMatchObject({ reason: 'no_model_api', answered: 0 });
+  });
+});
+
+describe('jev-compaction module: the dense note of a result that stays short (OMC_JEV_COMPACT_NOTES)', () => {
+  const NOTES = { ...ACTIVE_ENV, OMC_JEV_COMPACT_NOTES: 'active' };
+  // One result that Jev scores 3 (NEEDED): with the default target the cut keeps its short copy, which a note replaces.
+  const RESULT = 'NEEDED median 14.2 ms in src/cache.ts';
+  const ONE = [{ tool: 'Grep', input: { pattern: 'TODO', path: '/work/src' }, chars: 20000, result: RESULT }];
+  // The rows of the results, then six rows that the tail keeps.
+  const resultMessages = (steps) => {
+    const rows = [{ role: 'user', text: 'Task: check the cache timings.', toolUses: [] }];
+    steps.forEach((step, k) => {
+      rows.push({ role: 'assistant', text: `Step ${k}.`, toolUses: [{ tool_use_id: `s${k}`, tool: step.tool, input: step.input }] });
+      rows.push({ role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: `s${k}`, text: `${step.result} ${'x'.repeat(step.chars)}`, isError: false }] });
+    });
+    for (let k = 0; k < 6; k++) rows.push({ role: k % 2 ? 'user' : 'assistant', text: `Later ${k}.`, toolUses: [] });
+    return rows;
+  };
+  // The model's reply: a step line first when given, then the note on the line of the id that the prompt names.
+  const reply = (note, line) => (opts) => {
+    const id = /Note (\w{6}):/.exec(opts.prompt)[1];
+    return { isAnswered: true, text: [...(line ? [line] : []), `${id}="${note}"`].join('\n') };
+  };
+  // The turn that made the results asks for their lines and notes, then the compaction shortens or removes them.
+  async function turnThenCompact(env, steps, model, { waitForRecord = true } = {}) {
+    const handlers = load();
+    const messages = resultMessages(steps);
+    const fake = fakeDollar({ env, messages, model });
+    await handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
+    if (waitForRecord) expect(await until(() => fake.records().some((r) => r.event === 'step_summary')), 'the turn writes its record').toBe(true);
+    const out = await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'manual', messages }), summaryNext());
+    // A short copy is the text of a result row, which the rows keep in toolResults.
+    const texts = (out.messages ?? []).map((m) => [m.text ?? '', ...(m.toolResults ?? []).map((r) => r.text ?? '')].join('\n')).join('\n');
+    return { fake, texts, record: fake.records().find((r) => r.kept_short !== undefined) };
+  }
+
+  it('a validated note replaces the short copy of a result; the record counts the note', async () => {
+    // The note's wording is not in the result, so the text shows it is the note and not the result's head.
+    const { fake, texts, record } = await turnThenCompact(NOTES, ONE, reply('Cache median recorded in src/cache.ts'));
+    expect(fake.calls.model).toHaveLength(1);
+    expect(texts).toContain('Cache median recorded in src/cache.ts');
+    expect(texts).not.toContain('x'.repeat(100));
+    expect(record).toMatchObject({ kept_short: 1, notes_asked: 1, notes_used: 1, notes_rejected: 0 });
+  });
+
+  it('a note with a figure the result lacks is rejected: the short copy stays and the record counts the rejection', async () => {
+    const { texts, record } = await turnThenCompact(NOTES, ONE, reply('p99 28.9 ms'));
+    expect(texts).not.toContain('p99 28.9 ms');
+    expect(texts).toContain('NEEDED median 14.2 ms');
+    expect(record).toMatchObject({ kept_short: 1, notes_asked: 1, notes_used: 0, notes_rejected: 1 });
+  });
+
+  it('a result that holds a secret is not sent, and no note is asked for it', async () => {
+    const steps = [{ ...ONE[0], result: `${RESULT} export TOKEN=${['sk', 'live', '0123456789abcdefghijklmnop'].join('_')}` }];
+    const { fake } = await turnThenCompact(NOTES, steps, reply('Cache median recorded'), { waitForRecord: false });
+    expect(fake.calls.model).toHaveLength(0);
+  });
+
+  it('the step lines and the note lines of the same results share one request', async () => {
+    const { fake, texts } = await turnThenCompact({ ...NOTES, OMC_JEV_COMPACT_STEP_SUMMARY: 'active' }, ONE, reply('Cache median recorded in src/cache.ts', 'Grep finds 3 TODO lines'));
+    expect(fake.calls.model).toHaveLength(1);
+    expect(fake.calls.model[0].prompt).toContain('Step 1: Grep');
+    expect(fake.calls.model[0].prompt).toContain('Note n00000: Grep');
+    expect(texts).toContain('Cache median recorded in src/cache.ts');
+  });
+
+  it('shadow asks and counts the note; the row keeps its short copy', async () => {
+    const { texts, record } = await turnThenCompact({ ...ACTIVE_ENV, OMC_JEV_COMPACT_NOTES: 'shadow' }, ONE, reply('Cache median recorded in src/cache.ts'));
+    expect(texts).not.toContain('Cache median recorded');
+    expect(record).toMatchObject({ notes_asked: 1, notes_used: 1 });
+  });
+
+  it('off: no request, no note fields, and the short copy as it is', async () => {
+    const { fake, texts, record } = await turnThenCompact(ACTIVE_ENV, ONE, reply('median 14.2 ms in src/cache.ts'), { waitForRecord: false });
+    expect(fake.calls.model).toHaveLength(0);
+    expect(texts).toContain('NEEDED median 14.2 ms');
+    expect(record).toMatchObject({ kept_short: 1 });
+    expect(record).not.toHaveProperty('notes_asked');
   });
 });

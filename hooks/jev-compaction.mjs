@@ -293,6 +293,7 @@ import { CACHE_WARM_MAX, CACHE_WARM_MS, CACHE_WARM_PROMPT, CACHE_WARM_TTL_S, STE
 import { groupsDigest, messageGroups } from '../scripts/lib/message-groups.mjs';
 import { STEP_SUMMARY_FIELD_CHARS, STEP_SUMMARY_MODEL, summarizeCells } from '../scripts/lib/jev-step-summary.mjs';
 import { compressedMarker, cutToolOutput } from '../scripts/lib/tool-output-cut.mjs';
+import { cellText, noteIdOf, validateNote } from '../scripts/lib/compaction-notes.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -913,6 +914,8 @@ function freshState() {
     stepLabelRuns: new Set(), stepLabelAt: -Infinity, stepLabelCount: 0, stepLabelText: new Map(),
     // The keep-warm of the prompt cache (cacheWarm): the usage of the last request of the main loop, and the pause in progress ({ count, turnEnd, timer }).
     lastMainUsage: undefined, warm: undefined,
+    // The notes of the short copies by tool_use_id (OMC_JEV_COMPACT_NOTES): the valid ones, the results asked about, and the answers that failed validateNote.
+    notes: new Map(), notesAsked: new Set(), notesRejected: new Set(),
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
     batchRefusedUntil: new Map(), pendingAfter: undefined, moduleRev: undefined, agentChecked: undefined,
     regret: undefined, regretPins: [], // the regret watch of the last compaction, and the keys it pinned for the next one (regretWatch)
@@ -1013,6 +1016,7 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_CHECKPOINT_INPUT_CHARS: await $.env.get('OMC_JEV_COMPACT_CHECKPOINT_INPUT_CHARS'),
     OMC_JEV_COMPACT_STEP_SUMMARY: await $.env.get('OMC_JEV_COMPACT_STEP_SUMMARY'),
     OMC_JEV_COMPACT_STEP_SUMMARY_MODEL: await $.env.get('OMC_JEV_COMPACT_STEP_SUMMARY_MODEL'),
+    OMC_JEV_COMPACT_NOTES: await $.env.get('OMC_JEV_COMPACT_NOTES'),
     OMC_JEV_COMPACT_REGRET: await $.env.get('OMC_JEV_COMPACT_REGRET'),
     OMC_JEV_CHECKPOINT: await $.env.get('OMC_JEV_CHECKPOINT'),
     OMC_JEV_BREAKER: await $.env.get('OMC_JEV_BREAKER'),
@@ -1092,6 +1096,9 @@ export async function readConfig($) {
   // The step summaries (OMC_JEV_COMPACT_STEP_SUMMARY) follow the same rule: at most shadow while the point itself is not active.
   const stepSummaryRead = pasteMode(env.OMC_JEV_COMPACT_STEP_SUMMARY);
   const stepSummary = stepSummaryRead === 'active' && mode !== 'active' ? 'shadow' : stepSummaryRead;
+  // The notes of the short copies (OMC_JEV_COMPACT_NOTES) follow the same rule.
+  const notesRead = pasteMode(env.OMC_JEV_COMPACT_NOTES);
+  const notes = notesRead === 'active' && mode !== 'active' ? 'shadow' : notesRead;
   const binding = String(env.OMC_JEV_COMPACT_BINDING ?? '').trim() === 'active';
   return {
     mode,
@@ -1211,6 +1218,7 @@ export async function readConfig($) {
     checkpointInputChars: positiveInt(env.OMC_JEV_COMPACT_CHECKPOINT_INPUT_CHARS, CHECKPOINT_INPUT_CHARS),
     stepSummary,
     stepSummaryModel: String(env.OMC_JEV_COMPACT_STEP_SUMMARY_MODEL ?? '').trim() || STEP_SUMMARY_MODEL,
+    notes,
   };
 }
 
@@ -2979,6 +2987,8 @@ function stepDigest(c, stepSummaries) {
 export function shortText(c) {
   // A copy with headTail (set by findCandidates) keeps the first SHORT_HEAD_CHARS and the last SHORT_TAIL_CHARS: the summary of a test run or the error of a build come last.
   if (c.headTail) return `${c.res.text.slice(0, SHORT_HEAD_CHARS)}\n[...]\n${c.res.text.slice(-SHORT_TAIL_CHARS)}\n[result shortened at compaction: kept ${SHORT_CHARS} of ${c.resultChars} chars, first ${SHORT_HEAD_CHARS} and last ${SHORT_TAIL_CHARS}${archiveSuffix(c.archivePath)}]`;
+  // A note of the result (OMC_JEV_COMPACT_NOTES, applied by decide to a copy that stays short) replaces its first characters; the copy says so as the cut does.
+  if (c.noteText) return `${c.noteText}\n[result shortened at compaction: note of ${c.resultChars} chars${archiveSuffix(c.archivePath)}]`;
   if (c.note) {
     const body = /<result>([\s\S]*?)(?:<\/result>|$)/.exec(c.res.text);
     // The summary stays a <summary> field, after the source: the next compaction reads it from there (noteSummary), not the first line it finds, which is the source.
@@ -8594,6 +8604,8 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
     // another mod is not ours to veto.
     if (cfg.ownSkip && plan.predicted > (1 - HOST_MIN_CUT) * tokens.tokens && e.trigger === 'plugin' && session.ownCompactInFlight) return { fallback: 'cut_below_host_min_skipped', skip: true, tokensBefore: tokens.tokens };
   }
+  // The keep decisions are final here: the notes of the results that stay short go in before the rows are built (OMC_JEV_COMPACT_NOTES).
+  const noteCounts = cfg.notes === 'active' || cfg.notes === 'shadow' ? applyNotes(candidates, cfg.notes === 'active') : {};
   const stats = {};
   if (blockEdits.size) rows = rows.map((m, i) => blockEdits.get(i) ?? m);
   if (seriesEdits.size) rows = rows.map((m, i) => (seriesEdits.has(i) ? { ...m, text: seriesEdits.get(i) } : m));
@@ -8652,6 +8664,7 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
     ...(cfg.hostAttachments ? { rebuilt_user: stats.rebuiltUser } : {}),
     score_hist: hist,
     unanswered: asked.length - answered,
+    ...noteCounts,
   });
   // What the installed text stages took off, with or without the cascade: a stage that moved nothing (shadow, writes that failed, or a fallback) counts for nothing.
   const installedTokens = trimTokens + agentTokens + attachTokens - envelopeTokens + (repliesInstalled ? movedTokens(record.replies) : 0)
@@ -9124,7 +9137,20 @@ export const memoryFlushForTests = { settled: () => session.memoryFlushRun ?? Pr
 // --- step summaries (OMC_JEV_COMPACT_STEP_SUMMARY) ---------------------------------------------------------------------------------------------------
 // The removable results get one line each. Every turn, in the background (ownThreshold, never awaited), at most STEP_SUMMARY_BATCH results that are longer
 // than SHORT_CHARS and were not asked about yet, oldest first, go to the model in one request. The line of each is kept by tool_use_id in the session, and
-// the compaction that removes the result reads it into the trace (stepDigest): it asks no model. `shadow` asks and writes the record only.
+// the compaction that removes the result reads it into the trace (stepDigest): it asks no model. With OMC_JEV_COMPACT_NOTES each result also gets a note cell in the
+// same request; a note that passes validateNote is kept by tool_use_id and replaces the short copy of the result when the cut keeps it short (applyNotes).
+// `shadow` asks and writes the record only (and the notes are counted, not applied).
+// The followup the notes serve: the user's task as the compaction reads it.
+const NOTE_FOLLOWUP_CHARS = 500;
+const noteFollowup = (messages, cfg) => clip(userTask(messages, undefined, new Map(), cfg.privatePaths, taskPrefixesOf(cfg)).task.join('\n'), NOTE_FOLLOWUP_CHARS);
+// The notes of the results that stay short: the ones asked about, the valid notes among them, and the rejected ones. With `active` a valid note becomes the
+// copy's text (shortText); the counts are the record's either way. The copies keep their length bound: a note is at most as long as the first characters it replaces.
+function applyNotes(candidates, active) {
+  const asked = candidates.filter((c) => c.keep === 'short' && session.notesAsked.has(c.id));
+  const used = asked.filter((c) => session.notes.has(c.id));
+  if (active) for (const c of used) c.noteText = session.notes.get(c.id);
+  return { notes_asked: asked.length, notes_used: used.length, notes_rejected: asked.filter((c) => session.notesRejected.has(c.id)).length };
+}
 const STEP_SUMMARY_BATCH = 20;
 const STEP_SUMMARY_MS = 20000;
 
@@ -9150,22 +9176,38 @@ async function stepSummaryPass($, cfg) {
     const messages = await $.session.messages();
     const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, hookRows: cfg.hookRows, tailFrom: cfg.tailByLoop ? openLoopStart(messages, groupsOf(messages, undefined)) : undefined, shortTail: cfg.shortTail, errorDigest: cfg.errorDigest });
     const cells = [];
+    const notes = new Map(); // the id of each note cell -> the result it is for, and the text of its cell (validateNote checks the note against it)
+    let asked = 0;
     let withheld = 0;
     for (const c of candidates) {
-      if (cells.length === STEP_SUMMARY_BATCH) break;
+      if (asked === STEP_SUMMARY_BATCH) break;
       if (c.note || c.hook || c.res.isError || !c.textOnly || c.taskOutput || c.secret || c.proseSecret || c.why || c.resultChars <= SHORT_CHARS || session.stepSummaryTried.has(c.id)) continue;
       session.stepSummaryTried.add(c.id);
       const cell = stepCell(c, cfg.privatePaths);
-      if (cell) cells.push({ id: c.id, cell });
-      else withheld++;
+      if (!cell) { withheld++; continue; }
+      asked++;
+      if (cfg.stepSummary !== 'off') cells.push({ ...cell, kind: 'step', id: c.id });
+      // A copy that is cut again by its head and tail (headTail) keeps its own form, so it gets no note.
+      if (cfg.notes !== 'off' && !c.headTail) {
+        const note = { ...cell, kind: 'note', id: noteIdOf(notes.size) };
+        notes.set(note.id, { result: c.id, source: cellText(note) });
+        cells.push(note);
+        session.notesAsked.add(c.id);
+      }
     }
     if (cells.length === 0) return;
     const started = Date.now();
-    const { reason, texts } = await summarizeCells($, cells.map((x) => x.cell), { model: cfg.stepSummaryModel, deadline: started + STEP_SUMMARY_MS });
-    if (cfg.stepSummary === 'active') cells.forEach((x, k) => { if (texts[k] !== undefined) session.stepSummaries.set(x.id, texts[k]); });
+    const { reason, texts } = await summarizeCells($, cells, { model: cfg.stepSummaryModel, deadline: started + STEP_SUMMARY_MS, followup: cfg.notes !== 'off' ? noteFollowup(messages, cfg) : '' });
+    for (const x of cells) if (x.kind === 'step' && cfg.stepSummary === 'active' && texts.has(x.id)) session.stepSummaries.set(x.id, texts.get(x.id));
+    for (const [id, { result, source }] of notes) {
+      if (!texts.has(id)) continue;
+      if (validateNote(texts.get(id), source)) session.notes.set(result, texts.get(id));
+      else session.notesRejected.add(result);
+    }
     await writeRecord($, cfg, {
       ts: isoNow(), point: POINT, event: 'step_summary', mode: cfg.stepSummary, model: cfg.stepSummaryModel,
-      sent: cells.length, withheld, answered: texts.filter((t) => t !== undefined).length, reason: reason ?? null, ms: Date.now() - started,
+      sent: cells.length, withheld, answered: cells.filter((x) => x.kind === 'step' && texts.has(x.id)).length, reason: reason ?? null, ms: Date.now() - started,
+      ...(cfg.notes !== 'off' ? { notes_sent: notes.size, notes_answered: [...notes.keys()].filter((id) => texts.has(id)).length } : {}),
     });
   } catch { /* the summary never breaks a turn */ }
 }
@@ -9215,8 +9257,8 @@ async function ownThreshold($, e, next) {
     armCacheWarm($, session.cachedConfig);
     // The facts before a compaction are checked every turn until they are saved, not only every MIN_TURNS_BETWEEN turns.
     if (session.cachedConfig.memoryFlush !== 'off' && !session.memoryFlushed && !session.memoryFlushRun) session.memoryFlushRun = memoryFlush($, session.cachedConfig).finally(() => { session.memoryFlushRun = undefined; });
-    // The lines of the removable steps (OMC_JEV_COMPACT_STEP_SUMMARY) come every turn, in the background, so that a compaction reads them without a request.
-    if (session.cachedConfig.stepSummary !== 'off' && !session.stepSummaryRun) session.stepSummaryRun = stepSummaryPass($, session.cachedConfig).finally(() => { session.stepSummaryRun = undefined; });
+    // The lines of the removable steps (OMC_JEV_COMPACT_STEP_SUMMARY) and the notes of the short copies (OMC_JEV_COMPACT_NOTES) come every turn, in the background, so that a compaction reads them without a request.
+    if ((session.cachedConfig.stepSummary !== 'off' || session.cachedConfig.notes !== 'off') && !session.stepSummaryRun) session.stepSummaryRun = stepSummaryPass($, session.cachedConfig).finally(() => { session.stepSummaryRun = undefined; });
     // While the growth gate is armed every turn reads the usage, not only every MIN_TURNS_BETWEEN turns.
     if (!session.growthArmed && session.turnCount - session.lastAttempt < MIN_TURNS_BETWEEN) return result;
     // The base of the growth gate is the lowest usage since the compaction: the first reading may still
