@@ -179,8 +179,11 @@ describe('effect acceptance guard through the production hook entry', () => {
       expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path, dryRun: true } }).denied, path).toBe(false);
     }
     expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path: 'src', dryRun: false } }).denied).toBe(false);
+    expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { path: '.omc/state/effects', dryRun: false } }).denied).toBe(true);
     expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { dryRun: false } }).denied).toBe(true);
     expect(runHook({ tool_name: 'ast_grep_replace', tool_input: { dryRun: true } }).denied).toBe(false);
+    expect(runHook({ tool_name: 'TaskCreate', tool_input: { subject: 'ordinary task' } }).denied).toBe(false);
+    expect(runHook({ tool_name: 'TodoWrite', tool_input: { todos: [] } }).denied).toBe(false);
   });
 
   it('denies a model call that writes the rules file, by file tool or shell', () => {

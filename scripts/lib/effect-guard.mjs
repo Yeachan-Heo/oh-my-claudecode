@@ -80,7 +80,11 @@ function isMutating(toolName, input) {
 function mutationTargets(toolName, input, baseDir) {
   if (!isMutating(toolName, input)) return [];
   const fields = ['file_path', 'notebook_path', 'path', 'target'].filter((field) => typeof input[field] === 'string');
-  return fields.length > 0 ? fields.map((field) => input[field]) : [baseDir];
+  if (fields.length > 0) return fields.map((field) => input[field]);
+  // Only a recursive file tool (ast_grep_replace, or one that declares dryRun) defaults to the working directory.
+  // TaskCreate or TodoWrite also match a mutating verb but never touch project files.
+  if (toolName === 'ast_grep_replace' || typeof input.dryRun === 'boolean') return [baseDir];
+  return [];
 }
 
 /**
@@ -98,7 +102,7 @@ function journalWriteReason(toolName, toolInput, effectsDir, baseDir) {
     const effectsReal = canonicalPath(effectsDir) ?? effectsDir;
     for (const value of targets) {
       const target = canonicalPath(resolvedTarget(value, baseDir)) ?? resolvedTarget(value, baseDir);
-      if (isWithin(effectsReal, target) || isDirectoryAncestor(target, effectsReal)) {
+      if (target === effectsReal || isWithin(effectsReal, target) || isDirectoryAncestor(target, effectsReal)) {
         return `[EFFECT GUARD] ${toolName} writes an effect journal record under ${effectsDir}. The journal is written only by effect_commit; a model-written receipt would be replayed without the provider.`;
       }
     }
