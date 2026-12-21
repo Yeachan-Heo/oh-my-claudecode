@@ -36,6 +36,34 @@ async function run(args: string[], confirm?: (question: string) => Promise<boole
   await sshCommand({ confirm }).parseAsync(args, { from: 'user' });
 }
 
+function isProcessRunning(pid: number): boolean {
+  if (process.platform === 'linux') {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const end = stat.lastIndexOf(')');
+      const state = end >= 0 ? stat.slice(end + 2, end + 3) : '';
+      return state !== '' && state !== 'Z';
+    } catch {
+      return false;
+    }
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitUntilTerminated(pid: number, timeoutMs = 1000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  do {
+    if (!isProcessRunning(pid)) return true;
+    await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+  } while (Date.now() < deadline);
+  return !isProcessRunning(pid);
+}
+
 function installDefaultFakes(): void {
   installFake(
     'ssh-keyscan',
@@ -181,8 +209,7 @@ describe.skipIf(!posix)('omc ssh subprocess handling', () => {
       expect(JSON.parse(readFileSync(userRegistryPath(), 'utf8'))).toEqual([
         { name: 'existing', host: 'existing.example.com' },
       ]);
-      await new Promise((resolveWait) => setTimeout(resolveWait, 250));
-      expect(() => process.kill(bgPid, 0)).toThrow();
+      expect(await waitUntilTerminated(bgPid)).toBe(true);
     } finally {
       try {
         process.kill(bgPid, 'SIGKILL');

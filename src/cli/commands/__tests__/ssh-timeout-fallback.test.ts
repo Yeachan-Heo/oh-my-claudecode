@@ -24,6 +24,7 @@ class FakeChild extends EventEmitter {
 
 const spawnMock = vi.hoisted(() => ({
   child: null as FakeChild | null,
+  onSpawn: null as ((child: FakeChild) => void) | null,
 }));
 
 vi.mock('child_process', async (importOriginal) => {
@@ -33,6 +34,7 @@ vi.mock('child_process', async (importOriginal) => {
     spawn: () => {
       const child = new FakeChild();
       spawnMock.child = child;
+      spawnMock.onSpawn?.(child);
       return child;
     },
   };
@@ -53,6 +55,7 @@ beforeEach(() => {
   errors = [];
   process.exitCode = undefined;
   spawnMock.child = null;
+  spawnMock.onSpawn = null;
   vi.spyOn(console, 'log').mockImplementation(() => {});
   vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
     errors.push(args.map(String).join(' '));
@@ -92,5 +95,28 @@ describe('omc ssh add --trust-host timeout fallback', () => {
     expect(child?.stdout.destroyed).toBe(true);
     expect(child?.stderr.destroyed).toBe(true);
     expect(Date.now() - started).toBeLessThan(1500);
+  });
+
+  it.each([
+    [1, 'ssh-keyscan failed'],
+    [0, 'ssh-keyscan returned no ed25519, ecdsa or rsa host key'],
+  ])('ignores a stdin EPIPE and uses the exit status %i', async (code, expected) => {
+    spawnMock.onSpawn = (child) => {
+      queueMicrotask(() => {
+        const error = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+        child.stdin.emit('error', error);
+        child.emit('close', code, null);
+      });
+    };
+    const confirm = vi.fn(async () => true);
+    await sshCommand({ confirm, commandTimeoutMs: 1000 }).parseAsync(
+      ['add', 'prod', 'example.com', '--trust-host'],
+      { from: 'user' },
+    );
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain(expected);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(existsSync(join(root, 'home', '.ssh', 'known_hosts'))).toBe(false);
+    expect(existsSync(join(root, 'omc-home', 'ssh-hosts.json'))).toBe(false);
   });
 });
