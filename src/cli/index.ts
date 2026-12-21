@@ -47,6 +47,8 @@ import {
   waitDetectCommand
 } from './commands/wait.js';
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
+import { escalateCommand } from './commands/escalate.js';
+import { acpCommand, reportAcpError } from './commands/acp.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
@@ -71,6 +73,7 @@ import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
+import { moaCommand, MOA_HELP } from './commands/moa.js';
 import { toolpruneCommand, TOOLPRUNE_HELP } from './commands/toolprune.js';
 import {
   teleportCommand,
@@ -90,6 +93,8 @@ import { intakeCommand } from './commands/intake.js';
 import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
 import { factoryCommand } from './commands/factory.js';
+import { sshCommand } from './commands/ssh.js';
+import { registerTermCommand } from './commands/term.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -1102,6 +1107,8 @@ waitCmd
     });
   });
 
+program.addCommand(escalateCommand());
+
 
 /**
  * Teleport command - Quick worktree creation
@@ -1511,6 +1518,9 @@ planCmd
     planAttestCommand(file, options);
   });
 
+// Named Claude Code sessions driven from the shell (omc term run, init, info).
+registerTermCommand(program);
+
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
 ralphCommand(program);
 
@@ -1818,6 +1828,21 @@ program
   });
 
 /**
+ * Mixture-of-agents presets of the provider proxy (claude-moa-<preset>)
+ */
+program
+  .command('moa')
+  .description('Mixture-of-agents presets of the provider proxy')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'moa subcommand arguments')
+  .addHelpText('after', `\n${MOA_HELP}`)
+  .action((args: string[]) => {
+    moaCommand(args ?? []);
+  });
+
+/**
  * Graph command - Execute sealed graph descriptors (graph runtime v2)
  */
 program.addCommand(graphCommand());
@@ -1827,6 +1852,8 @@ program.addCommand(intakeCommand());
 program.addCommand(goalCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
 program.addCommand(factoryCommand());
+program.addCommand(sshCommand());
+program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 
 /**
@@ -1858,6 +1885,10 @@ if (hookArg) {
   // CLI is also spawned as a child process from tests (e.g. cli-boot.test.ts),
   // and child processes inherit VITEST from the parent vitest worker, which
   // would cause the CLI to silently exit with no output.
+  // `omc acp` actions are async and reject with AcpError: a one-line report instead of a stack. Any other rejection stays fatal.
+  process.on('unhandledRejection', (error) => {
+    if (!reportAcpError(error)) throw error;
+  });
   try {
     program.parse();
   } catch (error) {
