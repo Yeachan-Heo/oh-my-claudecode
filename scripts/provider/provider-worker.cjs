@@ -202,7 +202,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // Resume of the caller: judged on the option prefix before `--` like every caller option; the
   // suffix behind `--` is the positional task text and its words are never flags.
   const callerEnd = argv.indexOf('--');
-  const resume = (callerEnd < 0 ? argv : argv.slice(0, callerEnd)).some((a) => ['--resume', '-r', '--continue', '-c', '--session-id'].includes(a));
+  const resume = (callerEnd < 0 ? argv : argv.slice(0, callerEnd)).some((a) => ['--resume', '-r', '--continue', '-c', '--session-id'].includes(a) || a.startsWith('--resume=') || a.startsWith('--session-id='));
   const sessionId = resume ? null : randomUUID();
   // One basis for every event row of this start (the refusals before the spawn and the start row):
   // the identity fields are fixed here, before the first refusal can happen.
@@ -511,7 +511,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // After the child ends the signal handlers are removed (default action): classifying a failure (the quota read up to 15 s, the transcript, the .git digest) no longer swallows SIGTERM/SIGINT/SIGHUP.
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.removeAllListeners(signal);
   // Failure class of a provider worker after `claude` ends: a final row with the field `class` (next to the `result` of the start row). Observations: the error field of the session transcript
-  // (the last line with an API error: prefix "API Error:", provider codes, authentication_failed, billing_error) and a quota read after the failure (`provider-quota --json`; an element of the breaker).
+  // (the last record with isApiErrorMessage true, or with an error field authentication_failed or billing_error; its text carries the prefix "API Error:", provider codes, authentication_failed, billing_error) and a quota read after the failure (`provider-quota --json`; an element of the breaker).
   // The output of the commands of the worker is not read (stdio inherit), so it cannot change the class (the text "429" of a test run by the worker gives no throttle). No transcript or no quota read: classification without them.
   if (onProvider && !result.error && (result.status ?? (result.signal ? 1 : 0)) !== 0) {
     const exitCode = result.status ?? (result.signal ? 1 : 0);
@@ -521,7 +521,12 @@ if (!direct && !env.OMC_TEAM_WORKER) {
         const transcript = join(configDir, 'projects', project, `${sessionId}.jsonl`);
         if (!existsSync(transcript)) continue;
         const lines = readFileSync(transcript, 'utf8').trim().split('\n').slice(-500);
-        for (let i = lines.length - 1; i >= 0; i--) if (/API Error|isApiErrorMessage|authentication_failed|billing_error/i.test(lines[i])) { text = lines[i]; break; }
+        for (let i = lines.length - 1; i >= 0; i--) {
+          let row = null;
+          try { row = JSON.parse(lines[i]); } catch { /* a truncated or non-JSON line is no API error record */ }
+          // A record with an error code in its error field counts too, as the old line match did (the flag is set on the real records).
+          if (row?.isApiErrorMessage === true || ['authentication_failed', 'billing_error'].includes(row?.error)) { text = lines[i]; break; }
+        }
         break;
       }
     } catch { /* no transcript: classification without it */ }
