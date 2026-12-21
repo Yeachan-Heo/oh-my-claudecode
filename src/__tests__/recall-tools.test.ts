@@ -6,12 +6,13 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 import { addWorkingMemoryEntry } from '../hooks/notepad/index.js';
 import { encodeProjectPath } from '../features/session-history-search/index.js';
+import { memoryIndexPath } from '../hooks/wiki/memory-index.js';
 import { buildAllTools, getEnabledTools } from '../mcp/tool-registry.js';
 import { clearWorktreeCache } from '../lib/worktree-paths.js';
 import { wikiAddTool } from '../tools/wiki-tools.js';
@@ -145,6 +146,32 @@ describe('recall_search: scopes over the real stores', () => {
 
     expect(reply.isError).toBeUndefined();
     expect(replyText(reply)).toContain('scope=wiki ');
+    // The index file exists only when the memory index was opened for this answer.
+    expect(existsSync(memoryIndexPath(root))).toBe(true);
+  });
+
+  it('does not open the memory index while OMC_MEMORY_INDEX is off', async () => {
+    await wikiAddTool.handler({ title: 'deploy', content: 'Deploy with blue green rollout.', workingDirectory: root });
+
+    const reply = await (await recallHandler())({ query: QUERY, scopes: ['wiki'], workingDirectory: root }) as Reply;
+
+    expect(replyText(reply)).toContain('scope=wiki ');
+    expect(existsSync(memoryIndexPath(root))).toBe(false);
+  });
+});
+
+describe('recall_search: word filter', () => {
+  it('asks each store for more hits than it keeps, so partial matches cannot push out a full one', async () => {
+    const { recallSearch } = await recall();
+    const pool = [
+      ...Array.from({ length: 6 }, (_, i) => ({ scope: 'wiki' as const, ref: `wiki:partial-${i}`, text: `deploy note ${i}` })),
+      { scope: 'wiki' as const, ref: 'wiki:full', text: 'blue green deploy runbook' },
+    ];
+    const result = await recallSearch({ query: QUERY, scopes: ['wiki'], limit: 2, workingDirectory: root }, {
+      readers: { wiki: async (ctx) => pool.slice(0, ctx.limit) },
+    });
+
+    expect(result.hits.map((hit) => hit.ref)).toEqual(['wiki:full']);
   });
 });
 

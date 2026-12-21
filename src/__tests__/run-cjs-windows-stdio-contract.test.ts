@@ -51,6 +51,19 @@ async function waitForFile(path: string, timeoutMs = 4000): Promise<void> {
   throw new Error(`timed out waiting for ${path}`);
 }
 
+/** A pid file is created before its content is written: wait for a complete positive integer. */
+async function waitForPidFile(path: string, timeoutMs = 4000): Promise<number> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(path)) {
+      const pid = Number(readFileSync(path, 'utf8').trim());
+      if (Number.isInteger(pid) && pid > 0) return pid;
+    }
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  throw new Error(`timed out waiting for a pid in ${path}`);
+}
+
 function writePluginHook(root: string, scriptName: string, source: string, timeoutSec: number): string {
   mkdirSync(join(root, 'scripts'), { recursive: true });
   mkdirSync(join(root, 'hooks'), { recursive: true });
@@ -114,8 +127,7 @@ async function runDeclaredOrphan(declaredSec: number): Promise<{
         resolve(code);
       });
     });
-    await waitForFile(pidfile, declaredMs);
-    orphanPid = Number(readFileSync(pidfile, 'utf8'));
+    orphanPid = await waitForPidFile(pidfile, declaredMs);
     const exitCode = await exitPromise;
     await new Promise(resolve => setTimeout(resolve, 50));
     return {
@@ -311,8 +323,7 @@ describe('run.cjs Windows/protocol stdio contract (#3920)', () => {
       expect(result.stdout).toContain('hook-ok');
       expect(result.stderr).toContain('hook-err');
       expect(result.stderr).not.toMatch(/timed out after \d+ms/);
-      await waitForFile(pidfile, 2000);
-      const pid = Number(readFileSync(pidfile, 'utf8'));
+      const pid = await waitForPidFile(pidfile, 2000);
       orphanPid = pid;
       expect(pid).toBeGreaterThan(0);
       expect(() => process.kill(pid, 0)).not.toThrow();
@@ -659,8 +670,7 @@ pump();
       windowsHide: true,
     });
     try {
-      await waitForFile(pidfile, 4000);
-      grandchildPid = Number(readFileSync(pidfile, 'utf8'));
+      grandchildPid = await waitForPidFile(pidfile, 4000);
       expect(grandchildPid).toBeGreaterThan(0);
       runner.stdout.destroy();
       const code = await new Promise<number | null>((resolve, reject) => {
@@ -808,7 +818,7 @@ pump();
       ]).finally(() => clearTimeout(deadline));
       expect(status).toBe(0);
       expect(Date.now() - startedAt).toBeLessThan(outerMs);
-      grandchildPid = Number(readFileSync(pidfile, 'utf8'));
+      grandchildPid = await waitForPidFile(pidfile);
       expect(grandchildPid).toBeGreaterThan(0);
       await waitForDeath(grandchildPid);
     } finally {
@@ -846,7 +856,7 @@ pump();
       expect(status).toBe(0);
       expect(elapsed).toBeGreaterThanOrEqual(innerMs - 400);
       expect(elapsed).toBeLessThan(outerMs);
-      grandchildPid = Number(readFileSync(pidfile, 'utf8'));
+      grandchildPid = await waitForPidFile(pidfile);
       expect(grandchildPid).toBeGreaterThan(0);
       await waitForDeath(grandchildPid);
     } finally {

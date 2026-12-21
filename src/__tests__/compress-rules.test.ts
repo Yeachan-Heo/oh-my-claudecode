@@ -15,6 +15,7 @@ import {
   applyCompressRules,
   claimCompressNotice,
   loadCompressRules,
+  parseRulesText,
   readRulesFile,
   ruleFilePaths,
   trustRuleFile,
@@ -36,6 +37,7 @@ const saved: Record<string, string | undefined> = {
   HOME: process.env.HOME,
   XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
   OMC_COMPRESS_OUTPUT: process.env.OMC_COMPRESS_OUTPUT,
+  USERPROFILE: process.env.USERPROFILE,
 };
 
 const projectFile = () => join(project, '.omc', 'compress-rules.json');
@@ -68,6 +70,7 @@ beforeEach(() => {
   mkdirSync(home, { recursive: true });
   mkdirSync(project, { recursive: true });
   process.env.HOME = home;
+  process.env.USERPROFILE = home;
   delete process.env.XDG_CONFIG_HOME;
   delete process.env.OMC_COMPRESS_OUTPUT;
 });
@@ -159,6 +162,15 @@ describe('compress rules: methods', () => {
     expect(applyCompressRules(rules, { tool: 'Bash', command: 'make', text: 'ok\nok' })).toBeNull();
   });
 
+  it('refuses a regex with a nested quantifier in errors-only and in match.command', () => {
+    const text = (rule: unknown) => JSON.stringify({ rules: [rule] });
+    expect(() => parseRulesText(text({ match: { tool: 'Bash' }, chain: [{ 'errors-only': '(a+)+$' }] }), { source: 'user', file: 'user.json' }))
+      .toThrow('nested quantifier');
+    expect(() => parseRulesText(text({ match: { tool: 'Bash', command: '^(\\s+)+x' }, chain: ['ansi'] }), { source: 'user', file: 'user.json' }))
+      .toThrow('nested quantifier');
+    expect(parseRulesText(text({ match: { tool: 'Bash' }, chain: [{ 'errors-only': 'ERROR|FAIL' }] }), { source: 'user', file: 'user.json' })).toHaveLength(1);
+  });
+
   it('grep-group writes a repeated path once and keeps every line number', () => {
     writeRules(userFile(), [{ match: { tool: 'Grep' }, chain: ['grep-group'] }]);
     const { rules } = load();
@@ -238,6 +250,32 @@ describe('compress rules: PostToolUse path', () => {
     expect(composed.updatedToolOutput.stdout).toContain(ELIDED);
     expect(composed.updatedToolOutput.stdout).toContain('[omc-compressed: ');
     expect(composed.savings[0]).toMatchObject({ kind: 'rule', rule: 'project#1', shadow: false });
+  });
+
+  it('leaves a rule cut that saves under 1 KiB as it was, with no stored file', () => {
+    process.env.OMC_COMPRESS_OUTPUT = '1';
+    writeRules(userFile(), [{ match: { tool: 'Bash', command: '^make ' }, chain: ['ansi'] }]);
+    const coloured = Array.from({ length: 30 }, (_, i) => `\u001b[32mtest ${i} ok\u001b[0m`).join('\n');
+    const composed = composeToolOutput(bashData('s-small-rule', coloured), '', { stateRoot });
+    expect(composed.updatedToolOutput).toBeUndefined();
+    expect(composed.savings).toEqual([]);
+  });
+
+  it('finds the project rules file from a subdirectory of the project', () => {
+    process.env.OMC_COMPRESS_OUTPUT = '1';
+    writeRules(projectFile(), [MAKE_RULE]);
+    trustProject();
+    const sub = join(project, 'packages', 'app');
+    mkdirSync(sub, { recursive: true });
+    const composed = composeToolOutput({ ...bashData('s-subdir', makeTest()), cwd: sub }, '', { stateRoot });
+    expect(composed.savings[0]).toMatchObject({ kind: 'rule', rule: 'project#1' });
+  });
+
+  it('adds no rules notice in shadow mode', () => {
+    process.env.OMC_COMPRESS_OUTPUT = 'shadow';
+    writeRules(projectFile(), [MAKE_RULE]);
+    const composed = composeToolOutput(bashData('s-shadow', makeTest()), '', { stateRoot });
+    expect(composed.message ?? '').not.toContain('omc compress trust');
   });
 
   it('leaves an untrusted result unchanged and adds the notice once per session', () => {
