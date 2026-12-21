@@ -664,8 +664,9 @@ def wrapper_option_allowed(wrapper, word):
     return False
 
 
-def wrapper_option_blocks_execution(words, end):
-    """Whether an option of a wrapper in words[:end] prints help, displays something, or is invalid instead of running the command."""
+def wrapper_option_blocks_execution(words, end, external_wrapper_blocks=True):
+    """Whether an option of a wrapper in words[:end] prints help, displays something, or is invalid instead of running the command; with
+    external_wrapper_blocks, a wrapper env, exec or nohup runs its command as an external program, so no builtin of this shell runs either."""
     wrapper = None
     skip = False
     time_p = False
@@ -676,7 +677,7 @@ def wrapper_option_blocks_execution(words, end):
         if is_operator(word):
             continue
         if word in SHELL_WRAPPERS and not isinstance(word, QuotedWord):
-            if word in {'env', 'exec', 'nohup'}:
+            if external_wrapper_blocks and word in {'env', 'exec', 'nohup'}:
                 return True
             wrapper = word
             time_p = False
@@ -1044,6 +1045,18 @@ def hook_env(env):
         if isinstance(k, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', k) and isinstance(v, str):
             name = canon_name(k)
             found.setdefault(name, []).append(settings_path(v) if name == 'PATH' else v)
+    return found
+
+
+def environment_functions(env):
+    """Names of the Bash functions that an environment carries (`BASH_FUNC_name%%=() { ... }`): a Bash hook shell imports them as
+    functions, and a child Bash reads them from the inherited environment too."""
+    found = set()
+    for key, value in (env.items() if hasattr(env, 'items') else []):
+        if isinstance(key, str) and isinstance(value, str):
+            m = re.fullmatch(r'BASH_FUNC_(.+)%%', key)
+            if m and value.startswith('()'):
+                found.add(m.group(1))
     return found
 
 
@@ -2451,6 +2464,9 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             if names_one_of(run_names, {'eval', 'source', '.', 'trap', 'enable', 'builtin', 'command'}):   # a parameterized dispatcher may run code or switch a builtin/declaration off: no later declaration settles a name
                 builtins_disabled = True
                 unmodeled_effects = True
+                settled.clear()   # arbitrary shell code may assign, unset or export any name that was settled before it
+                exported_vars.clear()
+                unexported_declared.clear()
             if names_one_of(run_names, {'break', 'continue'}):   # a loop control transfer skips the rest of the loop condition/body
                 for scope_index in range(len(compound_scopes) - 1, -1, -1):
                     if compound_scopes[scope_index][0] == 'done':
@@ -2463,9 +2479,12 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 call_names = program_names(words[run], assigned)
             except ScanIncomplete:
                 call_names = [words[run]]
-            if any(name in exported_functions for name in call_names):   # an inherited function runs in this shell's context and may change readonly/builtin state
+            if any(name in exported_functions for name in call_names):   # an inherited function runs in this shell's context and may change readonly/builtin state and any settled variable
                 builtins_disabled = True
                 unmodeled_effects = True
+                settled.clear()
+                exported_vars.clear()
+                unexported_declared.clear()
     code_later = defined or heredoc or any(token in ('while', 'until', 'for', 'select') for token in tokens) or any('()' in token or token in ('function', 'trap', 'alias') for token in tokens) or any(a == '(' and b == ')' for a, b in zip(tokens, tokens[1:]))   # code that the shell runs at a later point than its place in the text (a function body, a trap, an alias, a here-document's text): a bare name in such a command is looked up on a PATH that the text does not show; a loop (`while`, `until`, `for`, `select`) runs its text again, where a PATH or a directory that one pass changes is not the one of the next
     defines = code_later or any(token in DEFINERS for token in tokens) or any(unknown_run(words) for words in simple)   # a function, a trap, an alias, eval or source of the command (a `()` in a word too, `( )` as two words), or a program that the scan cannot read: one of them may cd or define a function that cds at any later point, so no cd of the command counts
     # The cd rule is an allow-list. A cd moves the directory of the scan as a known one only when every word before it is a plain simple
@@ -2502,7 +2521,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             run = command_word(words)
             redirected = redirect_words(words)
             before = run if run is not None else 0
-            if run is not None and words[run] in ('cd', 'pushd') and (words[run] == 'cd' or settle_bash):
+            if run is not None and words[run] in ('cd', 'pushd') and (words[run] == 'cd' or settle_bash) and not wrapper_option_blocks_execution(words, run):
                 after = run + 1
                 if words[run] == 'pushd':
                     if after < len(words) and after not in redirected and words[after] == '--':
@@ -2522,7 +2541,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                         path = msys_drive(variant)
                         if os.path.isabs(path) and not re.search(r'[$`~{}*?[\]]', path) and os.path.isdir(path) and path not in moves:
                             moves.append(path)
-            for j, w in enumerate(words[:before]):
+            for j, w in enumerate([] if wrapper_option_blocks_execution(words, before, external_wrapper_blocks=False) else words[:before]):
                 if w in CHDIR_WORDS and j + 1 < len(words):
                     target = words[j + 1]
                 elif w.startswith(('--directory=', '--chdir=')):
@@ -2595,7 +2614,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         if run is not None and words[run] in SHELL_RESETS:
             chain = False
         if run is not None and words[run] in ('cd', 'pushd') and (words[run] == 'cd' or settle_bash):
-            counted = plain and not any(w in ('env', 'nohup', 'exec') for w in words[:run]) and not ('command' in words[:run] and any(re.fullmatch(r'-[A-Za-z]*[vV][A-Za-z]*', w) for w in words[:run]))   # the cd counts where the shell surely runs it: at the start of the command or after `;`, a new line or a `&&` that follows a known cd, and only while every word before it is a plain simple command (`plain`, which also refuses a keyword, a branch, a group or a redirection in any of them); not in front of env, nohup or exec (they run cd as a program), not after command -v
+            counted = plain and not any(w in ('env', 'nohup', 'exec') for w in words[:run]) and not ('command' in words[:run] and any(re.fullmatch(r'-[A-Za-z]*[vV][A-Za-z]*', w) for w in words[:run])) and not wrapper_option_blocks_execution(words, run)   # the cd counts where the shell surely runs it: at the start of the command or after `;`, a new line or a `&&` that follows a known cd, and only while every word before it is a plain simple command (`plain`, which also refuses a keyword, a branch, a group or a redirection in any of them); not in front of env, nohup or exec (they run cd as a program), not after command -v, and not after a wrapper option that fails before it runs
             # bash and POSIX sh take the options -L and -P before the operand, and `--`; any other option fails the cd, and a word after the operand is an extra argument (`too many arguments`): either way the shell does not move, so such a cd is no known move
             after = run + 1
             if words[run] == 'pushd':
@@ -2631,7 +2650,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             rec_bad = rec_after < len(words) and rec_after not in redir and words[rec_after].startswith('-') and len(words[rec_after]) > 1
             rec_operands = [i for i in range(rec_after, len(words)) if i not in redir and not is_operator(words[i])]
             pushd_n = words[run] == 'pushd' and any(words[i].startswith('-') and not words[i].startswith('--') and 'n' in words[i] for i in range(run + 1, len(words)) if i not in redir)
-            if not startup_effects and not rec_bad and len(rec_operands) == 1 and not pushd_n:
+            if not startup_effects and not rec_bad and len(rec_operands) == 1 and not pushd_n and not wrapper_option_blocks_execution(words, run):
                 for variant in parameter_variants(words[rec_operands[0]], assigned):
                     target = msys_drive(variant)
                     if os.path.isabs(target) and not re.search(r'[$`~{}*?[\]]', target) and os.path.isdir(target) and target not in cmd_moves:
@@ -2647,7 +2666,10 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             while stop < len(words) and (words[stop].startswith('-') or words[stop - 1].startswith('-')):
                 stop += 1
         known_dir = unknown_dir = False   # the working-directory options of a wrapper in front of the program (`env -C DIR prog`): a target that is an existing absolute directory moves the program there; any other target, and an option that is not read (`-C/abs`, `--ch`, `--d`), moves it to a place that is not known
-        for j, w in enumerate(words[:stop]):
+        wrapper_invalid = wrapper_option_blocks_execution(words, before, external_wrapper_blocks=False)
+        if wrapper_invalid:
+            unknown_dir = True   # an invalid or help option of the wrapper stops it before it moves or runs the program
+        for j, w in enumerate([] if wrapper_invalid else words[:stop]):
             front = j < before
             rec_target = None
             if w in CHDIR_WORDS:
@@ -3654,6 +3676,7 @@ def registered_runtime_files():
             data = load_json(f)
         entries = command_hooks(data.get('hooks', {}).get('PreToolUse', []))
         settings_env = hook_env(data.get('env'))   # the top-level env of settings.json reaches the hook processes, not this one: its values are values of the parameters of the commands
+        inherited_functions = sorted(environment_functions(data.get('env')) | environment_functions(os.environ))   # environment-exported Bash functions shadow builtins and wrappers in a Bash hook shell and in a child Bash
         SCANNED[0] = True   # the document was read and has the shape of a settings file: what the scan below finds is what it holds
         generated = [t for t in command_tokens(ENTRY.entry_command(PAUSE_FILE, BUNDLED_HOOK, sys.executable, hook_log_setting())) if not is_operator(t)]
         generated_set = set(generated)
@@ -3666,7 +3689,7 @@ def registered_runtime_files():
             exclude = generated_set | set(hooks) | set(interpreters) | set(logs) | {'--log'}
             extra = []
             try:
-                words = command_programs(decoded, list(generated) + [t for t in logs if os.path.isabs(t)], values=env, locale_raises=False)
+                words = command_programs(decoded, list(generated) + [t for t in logs if os.path.isabs(t)], values=env, locale_raises=False, exported_functions=inherited_functions)
             except ShadowedGuardFile as err:
                 words = []
                 extra += [(UNSCANNED, f'{err}: {handler["command"][:60]}')] + [(SHADOWED, path) for path in dict.fromkeys([err.path, *absent_in(err.search)])]
@@ -3690,7 +3713,7 @@ def registered_runtime_files():
                 hooks, interpreters, logs = entry_roles(handler['command']) if marked else ([], [], [])
                 handler_exclude = generated_set | set(hooks) | set(interpreters) | set(logs) | {'--log'}
                 try:
-                    words = command_programs(handler['command'], list(generated) + [t for t in logs if os.path.isabs(t)], values=env)   # the log is a file of its own below, so no other word of the entry may be it
+                    words = command_programs(handler['command'], list(generated) + [t for t in logs if os.path.isabs(t)], values=env, exported_functions=inherited_functions)   # the log is a file of its own below, so no other word of the entry may be it
                 except ShadowedGuardFile as e:
                     words = []
                     found += [(UNSCANNED, f'{e}: {handler["command"][:60]}')] + [(SHADOWED, path) for path in dict.fromkeys([e.path, *absent_in(e.search)])]
@@ -3742,7 +3765,7 @@ def registered_runtime_files():
             recovered = set()
             try:
                 try:
-                    found += [(OTHER_PROGRAM, t) for t in command_programs(command, values=env)]
+                    found += [(OTHER_PROGRAM, t) for t in command_programs(command, values=env, exported_functions=inherited_functions)]
                 except LocaleQuote as e:
                     # Keep the unread record for other locales, but also scan
                     # the untranslated gettext or UTF-8 Unicode interpretation.
@@ -3753,7 +3776,7 @@ def registered_runtime_files():
                     # before a relative operand (e.decoded is the inner command only, when the quote is nested). The cwd-aware recovery runs
                     # before the speculative literal recovery, so that its paths keep the recovery budget.
                     scan_text = GETTEXT_QUOTE.sub('"', decoded)
-                    found += [(OTHER_PROGRAM, t) for t in command_programs(scan_text, values=env, locale_raises=False)]
+                    found += [(OTHER_PROGRAM, t) for t in command_programs(scan_text, values=env, locale_raises=False, exported_functions=inherited_functions)]
                     found.extend(windows_literal_entries(decoded, env, recovered))
             except ShadowedGuardFile as e:
                 found += [(UNSCANNED, f'{e}: {command[:60]}')] + [(SHADOWED, path) for path in dict.fromkeys([e.path, *absent_in(e.search)])]
