@@ -264,11 +264,11 @@ export class DapClient {
       }
       // A framed `null` or a primitive parses fine, but dispatching it would dereference `type` on a non-object.
       if (typeof parsed !== 'object' || parsed === null) continue;
-      this.handleMessage(parsed as DapMessage);
+      this.handleMessage(parsed as DapMessage, Buffer.byteLength(json, 'utf8'));
     }
   }
 
-  private handleMessage(message: DapMessage): void {
+  private handleMessage(message: DapMessage, frameBytes: number): void {
     if (message.type === 'response') {
       if (message.request_seq === undefined) return;
       const pending = this.pending.get(message.request_seq);
@@ -280,7 +280,7 @@ export class DapClient {
       return;
     }
     if (message.type === 'event') {
-      this.deliver({ event: message.event ?? '', body: message.body });
+      this.deliver({ event: message.event ?? '', body: message.body }, frameBytes);
       return;
     }
     if (message.type === 'request') {
@@ -296,9 +296,7 @@ export class DapClient {
     }
   }
 
-  private deliver(event: DapEvent): void {
-    // Measure before the handler runs, so a handler that mutates the event cannot make this throw.
-    const bytes = Buffer.byteLength(JSON.stringify(event.body ?? null), 'utf8');
+  private deliver(event: DapEvent, frameBytes: number): void {
     try {
       this.onEvent?.(event);
     } catch {
@@ -311,8 +309,9 @@ export class DapClient {
       return;
     }
     // Keep the newest events within both budgets: a verbose output event must not keep the heap growing past the cap.
-    this.queue.push({ event, bytes });
-    this.queuedBytes += bytes;
+    // The frame size bounds what this event can retain, without serializing a body that may be deeply nested.
+    this.queue.push({ event, bytes: frameBytes });
+    this.queuedBytes += frameBytes;
     while (this.queue.length > MAX_QUEUED_EVENTS) this.dropOldestEvent();
     while (this.queuedBytes > MAX_QUEUED_EVENT_BYTES && this.queue.length > 1) this.dropOldestEvent();
   }
@@ -333,8 +332,11 @@ export class DapClient {
     }
     this.pending.clear();
     for (const waiter of this.waiters.splice(0)) waiter.reject(new Error(reason));
-    // The client owns the adapter, so a closed transport must not leave a live child behind (a tcp or socket adapter
-    // can keep its server running after the connection ends).
+    // The client owns the adapter, so a closed transport must not leave a live child or its pipes behind (a tcp or socket
+    // adapter can keep its server running after the connection ends, and a descendant can hold stderr open).
+    this.child.stdin?.destroy();
+    this.child.stdout?.destroy();
+    this.child.stderr?.destroy();
     void this.stopChild();
   }
 

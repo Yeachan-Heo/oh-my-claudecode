@@ -8,6 +8,7 @@
 
 export const FAKE_ADAPTER = String.raw`
 import { writeFileSync, writeSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
 const args = process.argv.slice(2);
 // Stay alive on SIGTERM, as an adapter that has stopped answering DAP requests would: only SIGKILL ends it.
@@ -15,6 +16,15 @@ if (args.includes('--ignore-sigterm')) process.on('SIGTERM', () => undefined);
 const pidFile = option('--pid-file');
 if (pidFile !== undefined) writeFileSync(pidFile, String(process.pid));
 if (args.includes('--stay-after-disconnect')) setInterval(() => {}, 1000);
+// A descendant that inherits stderr keeps the pipe open after this adapter exits.
+const grandchildPidFile = option('--grandchild-pid-file');
+if (grandchildPidFile !== undefined) {
+  spawn(
+    process.execPath,
+    ['-e', 'require("fs").writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000)', grandchildPidFile],
+    { stdio: ['ignore', 'ignore', 'inherit'] },
+  );
+}
 function option(name) {
   const at = args.indexOf(name);
   return at >= 0 ? args[at + 1] : undefined;

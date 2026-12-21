@@ -100,6 +100,17 @@ describe('debug session', () => {
     expect(Buffer.byteLength(session.outputText())).toBe(128 * 1024);
   });
 
+  it('keeps the newest bytes across many small output events', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    const chunks = Array.from({ length: 140 }, (_, i) => String(i % 10).repeat(1024));
+    for (const output of chunks) session.handleEvent({ event: 'output', body: { category: 'stdout', output } });
+
+    // 140 KiB in 1 KiB events: the cap keeps the newest 128 chunks, and the head index evicts without shifting.
+    expect(session.outputText()).toBe(chunks.slice(12).join(''));
+  });
+
   it('trims one output event larger than the cap to its newest bytes', async () => {
     const session = await DebugSession.open(spec);
     setActiveSession(session);

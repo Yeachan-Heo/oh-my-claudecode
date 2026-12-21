@@ -64,6 +64,25 @@ process.stdout.write('Content-Length: ' + Buffer.byteLength(text) + '\r\n\r\n' +
 setInterval(() => {}, 1000);
 `;
 
+// A framed body that is not JSON, followed by a valid event.
+const MALFORMED_JSON_THEN_EVENT = String.raw`
+const bad = 'not json';
+process.stdout.write('Content-Length: ' + bad.length + '\r\n\r\n' + bad);
+const text = JSON.stringify({ seq: 0, type: 'event', event: 'after-bad-json', body: { ok: true } });
+process.stdout.write('Content-Length: ' + Buffer.byteLength(text) + '\r\n\r\n' + text);
+setInterval(() => {}, 1000);
+`;
+
+// A parsed body that is 10,000 arrays deep: JSON.parse accepts it, then needs no serializer.
+const DEEP_EVENT_THEN_EVENT = String.raw`
+const deep = '['.repeat(10000) + 'null' + ']'.repeat(10000);
+const deepText = '{"seq":0,"type":"event","event":"deep","body":' + deep + '}';
+process.stdout.write('Content-Length: ' + Buffer.byteLength(deepText) + '\r\n\r\n' + deepText);
+const text = JSON.stringify({ seq: 0, type: 'event', event: 'after-deep', body: { ok: true } });
+process.stdout.write('Content-Length: ' + Buffer.byteLength(text) + '\r\n\r\n' + text);
+setInterval(() => {}, 1000);
+`;
+
 // Writes many large output-like events and then a done event, with no requests: the queue must bound them by bytes.
 const MANY_BIG_EVENTS = String.raw`
 const count = Number(process.argv[2]);
@@ -90,6 +109,8 @@ beforeAll(() => {
   writeFileSync(join(work, 'many-events.mjs'), MANY_EVENTS);
   writeFileSync(join(work, 'huge-output.mjs'), HUGE_OUTPUT);
   writeFileSync(join(work, 'null-then-event.mjs'), NULL_THEN_EVENT);
+  writeFileSync(join(work, 'malformed-then-event.mjs'), MALFORMED_JSON_THEN_EVENT);
+  writeFileSync(join(work, 'deep-then-event.mjs'), DEEP_EVENT_THEN_EVENT);
   writeFileSync(join(work, 'many-big-events.mjs'), MANY_BIG_EVENTS);
 });
 
@@ -246,6 +267,24 @@ describe('DAP client over stdio', () => {
     expect(client.isClosed).toBe(false);
   });
 
+  it('skips a malformed JSON frame and keeps reading the stream', async () => {
+    const client = await start(spec('malformed-message', [join(work, 'malformed-then-event.mjs')]));
+
+    const event = await client.waitForEvent(['after-bad-json'], 2_000);
+
+    expect(event.body).toEqual({ ok: true });
+    expect(client.isClosed).toBe(false);
+  });
+
+  it('handles a deeply nested event body without serializing it', async () => {
+    const client = await start(spec('deep-message', [join(work, 'deep-then-event.mjs')]));
+
+    const event = await client.waitForEvent(['after-deep'], 2_000);
+
+    expect(event.body).toEqual({ ok: true });
+    expect(client.isClosed).toBe(false);
+  });
+
   it('bounds the queued events by bytes, not only by count', async () => {
     const client = await start(spec('big-events', [join(work, 'many-big-events.mjs'), '120']));
 
@@ -260,6 +299,26 @@ describe('DAP client over stdio', () => {
     const client = await start(spec('huge', [join(work, 'huge-output.mjs')]));
 
     await vi.waitFor(() => expect(client.isClosed).toBe(true), { timeout: 20_000 });
+  });
+
+  it('destroys the adapter stderr pipe on dispose even when a descendant holds it', async () => {
+    const pidFile = join(work, 'grandchild.pid');
+    const client = await start(spec('grandchild', [fakePath, '--grandchild-pid-file', pidFile]));
+    await client.request('initialize', {});
+    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: 5_000 });
+    const grandchild = Number(readFileSync(pidFile, 'utf8'));
+
+    try {
+      await client.dispose();
+      const internals = client as unknown as { child: { stderr: { destroyed: boolean } | null } };
+      expect(internals.child.stderr?.destroyed).toBe(true);
+    } finally {
+      try {
+        process.kill(grandchild, 'SIGKILL');
+      } catch {
+        // The grandchild already exited.
+      }
+    }
   });
 
   it('dispose can be called twice, and rejects a waiter that is still pending', async () => {

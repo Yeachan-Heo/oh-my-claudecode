@@ -61,6 +61,7 @@ export class DebugSession {
   instructionBreakpoints: InstructionBreakpoint[] = [];
   dataBreakpoints: DataBreakpoint[] = [];
   private outputChunks: string[] = [];
+  private outputStart = 0;
   private outputBytes = 0;
   private disposing: Promise<void> | null = null;
 
@@ -122,7 +123,7 @@ export class DebugSession {
 
   /** The program output kept so far (the newest MAX_OUTPUT_BYTES). */
   outputText(): string {
-    return this.outputChunks.join('');
+    return this.outputChunks.slice(this.outputStart).join('');
   }
 
   /**
@@ -152,10 +153,12 @@ export class DebugSession {
     this.outputBytes += Buffer.byteLength(text);
     while (this.outputBytes > MAX_OUTPUT_BYTES) {
       const excess = this.outputBytes - MAX_OUTPUT_BYTES;
-      const oldest = this.outputChunks[0];
+      const oldest = this.outputChunks[this.outputStart];
       const oldestBytes = Buffer.byteLength(oldest);
       if (oldestBytes <= excess) {
-        this.outputChunks.shift();
+        // Advance the head instead of shifting the array, so evicting one chunk is O(1) for tiny output events.
+        this.outputChunks[this.outputStart] = '';
+        this.outputStart++;
         this.outputBytes -= oldestBytes;
         continue;
       }
@@ -163,8 +166,12 @@ export class DebugSession {
       const bytes = Buffer.from(oldest, 'utf8');
       let cut = excess;
       while (cut < bytes.length && (bytes[cut] & 0xc0) === 0x80) cut++;
-      this.outputChunks[0] = bytes.subarray(cut).toString('utf8');
+      this.outputChunks[this.outputStart] = bytes.subarray(cut).toString('utf8');
       this.outputBytes -= cut;
+    }
+    if (this.outputStart > 1_024 && this.outputStart * 2 > this.outputChunks.length) {
+      this.outputChunks = this.outputChunks.slice(this.outputStart);
+      this.outputStart = 0;
     }
   }
 }
