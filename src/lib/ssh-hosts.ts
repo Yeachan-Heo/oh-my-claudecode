@@ -257,6 +257,7 @@ export function loadSshHosts(): SshHost[] {
   return [...hosts.values()];
 }
 
+const WATCH_INTERVAL_MS = 2000;
 const changeListeners = new Set<() => void>();
 
 /** Calls `listener` after a registry file or a host-info file changed. Returns the function that removes it. */
