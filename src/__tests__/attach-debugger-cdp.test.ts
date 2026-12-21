@@ -46,7 +46,7 @@ const SECRET_FIXTURE = [
 
 const USER_FIXTURE = ['const user = { isAdmin: false };', 'console.log(user.isAdmin);', ''].join('\n');
 
-// A heap snapshot needs a running target: a process still paused by --inspect-brk never answers it.
+// Keeps the target alive after the probe resumes it, so the snapshot is taken from a live process.
 const LIVE_FIXTURE = 'setInterval(() => {}, 1000);\n';
 
 const children: ChildProcess[] = [];
@@ -102,6 +102,31 @@ function waitForExit(child: ChildProcess, ms: number): Promise<number | null> {
   });
 }
 
+/** Start a target with `flag`, write its heap snapshot with cdp-break.mjs and read the snapshot with perf-profile. */
+async function expectHeapSnapshotReadable(flag: string): Promise<void> {
+  const dir = fixtureDir('live.mjs', LIVE_FIXTURE);
+  const { port } = await startInspectedTarget(dir, 'live.mjs', flag);
+
+  const run = spawnSync(process.execPath, [CDP_BREAK, '--port', String(port), '--heap-snapshot', 'h.heapsnapshot'], {
+    cwd: dir,
+    encoding: 'utf8',
+    timeout: 60_000,
+  });
+  expect(run.status, run.stderr).toBe(0);
+
+  const snapshot = JSON.parse(readFileSync(join(dir, 'h.heapsnapshot'), 'utf8')) as {
+    snapshot: { meta: { node_fields: unknown } };
+  };
+  expect(snapshot.snapshot.meta.node_fields).toBeDefined();
+
+  const heap = spawnSync(process.execPath, [PERF_PROFILE, 'heap', 'h.heapsnapshot', '--top', '1'], {
+    cwd: dir,
+    encoding: 'utf8',
+    timeout: 60_000,
+  });
+  expect(heap.status, heap.stderr).toBe(0);
+}
+
 /** Run cdp-break.mjs without blocking the event loop, so an in-process fake inspector can answer it. */
 function runProbe(dir: string, args: string[], killAfterMs = 20_000): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
@@ -142,27 +167,11 @@ describe('attach-debugger cdp-break.mjs (real Node inspector, no fake)', () => {
   });
 
   it.skipIf(NODE_BELOW_22)('writes a heap snapshot that perf-profile heap can read', async () => {
-    const dir = fixtureDir('live.mjs', LIVE_FIXTURE);
-    const { port } = await startInspectedTarget(dir, 'live.mjs', '--inspect=0');
+    await expectHeapSnapshotReadable('--inspect-brk=0');
+  });
 
-    const run = spawnSync(process.execPath, [CDP_BREAK, '--port', String(port), '--heap-snapshot', 'h.heapsnapshot'], {
-      cwd: dir,
-      encoding: 'utf8',
-      timeout: 60_000,
-    });
-    expect(run.status, run.stderr).toBe(0);
-
-    const snapshot = JSON.parse(readFileSync(join(dir, 'h.heapsnapshot'), 'utf8')) as {
-      snapshot: { meta: { node_fields: unknown } };
-    };
-    expect(snapshot.snapshot.meta.node_fields).toBeDefined();
-
-    const heap = spawnSync(process.execPath, [PERF_PROFILE, 'heap', 'h.heapsnapshot', '--top', '1'], {
-      cwd: dir,
-      encoding: 'utf8',
-      timeout: 60_000,
-    });
-    expect(heap.status, heap.stderr).toBe(0);
+  it.skipIf(NODE_BELOW_22)('writes a heap snapshot from a running target that perf-profile heap can read', async () => {
+    await expectHeapSnapshotReadable('--inspect=0');
   });
 
   it.skipIf(NODE_BELOW_22)('writes a V8 CPU profile that perf-profile inspect reads', async () => {
