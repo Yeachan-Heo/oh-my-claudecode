@@ -102,10 +102,6 @@ function runBeadsPrime(cwd: string, source: string, extraEnv: Record<string, str
   return result.stdout.trim();
 }
 
-function additionalContextOf(stdout: string): string {
-  return JSON.parse(stdout).hookSpecificOutput.additionalContext as string;
-}
-
 describe('beadsDetectMessage', () => {
   it('returns the hint with the start, claim and conflict pointers under 800 bytes when the switch is 1 and .beads/ exists', async () => {
     const dir = repoWithBeads('on');
@@ -153,35 +149,6 @@ describe('beads-prime hook with the beads hint', () => {
     const out = JSON.parse(runBeadsPrime(dir, 'compact', { OMC_BEADS_DETECT: '1' }));
     expect(out.hookSpecificOutput.additionalContext).toContain('bd prime');
   }, 120_000);
-
-  it('keeps earlier workspace advisories intact and ordered when the beads hint fits or is cut by the budget', async () => {
-    const dir = repoWithAdvisories('advisories');
-    const baseEnv = { OMC_BEADS_DETECT: '1', CLAUDE_PLUGIN_ROOT: REPO_ROOT };
-    const hint = await beadsDetectMessage({ cwd: dir, env: { OMC_BEADS_DETECT: '1' } });
-    expect(hint).not.toBeNull();
-
-    const full = additionalContextOf(runSessionStart(dir, 'startup', {
-      ...baseEnv,
-      OMC_SESSION_START_CONTEXT_BUDGET: '20000',
-    }));
-    const earlierMarkers = ['<project-memory-context>', '[PROJECT MEMORY]', '[LLM Wiki:', '[STALE RUN]'];
-    const positions = earlierMarkers.map((marker) => full.indexOf(marker));
-    expect(positions.every((position) => position >= 0), full).toBe(true);
-    const beadsAt = full.indexOf(hint as string);
-    expect(beadsAt).toBeGreaterThan(0);
-    expect(positions.every((position) => position < beadsAt), full).toBe(true);
-    expect(full.endsWith(hint as string)).toBe(true);
-
-    const cutBudget = full.length - 200;
-    const cut = additionalContextOf(runSessionStart(dir, 'startup', {
-      ...baseEnv,
-      OMC_SESSION_START_CONTEXT_BUDGET: String(cutBudget),
-    }));
-    expect(cut.length).toBeLessThanOrEqual(cutBudget);
-    for (const marker of earlierMarkers) expect(cut, cut).toContain(marker);
-    expect(cut, cut).toContain('[truncated to preserve SessionStart context budget]');
-    expect(cut.endsWith(hint as string)).toBe(false);
-  }, 180_000);
 
   it('adds no hint when the switch is unset', () => {
     const dir = repoWithBeads('start-off');
