@@ -36,6 +36,7 @@ beforeAll(() => {
   logDir = join(tmp, 'logs');
   writeFileSync(join(homeDir, 'input.txt'), 'needle\n', 'utf8');
   writeFileSync(join(homeDir, 'empty.txt'), '', 'utf8');
+  writeFileSync(join(homeDir, 'existing.txt'), 'old\n', 'utf8');
   symlinkSync(join(homeDir, 'projekty'), join(projectDir, 'alias'), 'dir');
   symlinkSync(join(projectDir, 'src'), join(homeDir, 'alias'), 'dir');
   symlinkSync(join(tmp, 'outside', 'a', 'b', 'c'), join(projectDir, 'deepalias'), 'dir');
@@ -843,6 +844,28 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('ls --recursive /'))).toBe('deny');
     expect(verdictOf(bash('ls --recursive ~'))).toBe('deny');
     expect(verdictOf(bash('ls --recursive ~/projekty'))).toBe('allow');
+  });
+
+  it('counts only command-position braces in function bodies', () => {
+    expect(verdictOf(bash('f() { echo {; cd "$HOME/projekty"; }; find . -name needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('f() { echo {; cd "$HOME"; }; find . -name needle', { cwd: projectDir }))).toBe('allow');
+  });
+
+  it('applies trailing block stdin redirections before scanning the body', () => {
+    expect(verdictOf(bash('exec < input.txt; if true; then rg UNIQUE_DEEP_MARKER; fi < /dev/null', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('exec < input.txt; for f in a; do rg UNIQUE_DEEP_MARKER; done < /dev/null', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('exec < input.txt; if true; then rg needle; fi', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('if true; then rg needle; fi < input.txt', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('if true; then rg needle; fi < /dev/null', { cwd: homeDir }))).toBe('deny');
+  });
+
+  it('accounts for noclobber when accepting output redirections before cd', () => {
+    expect(verdictOf(bash('set -C; cd "$HOME/projekty" > existing.txt; find . -name needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('set -o noclobber; cd "$HOME/projekty" > existing.txt; find . -name needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('cd "$HOME/projekty" > existing.txt; find . -name needle', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('set -C; cd "$HOME/projekty" >| existing.txt; find . -name needle', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('set -C; cd "$HOME/projekty" >> existing.txt; find . -name needle', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('set -C; set +C; cd "$HOME/projekty" > existing.txt; find . -name needle', { cwd: homeDir }))).toBe('allow');
   });
 
   it('has no effect without the variable and with DISABLE_OMC=1', () => {
