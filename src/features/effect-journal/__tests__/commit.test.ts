@@ -7,10 +7,24 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EffectRule } from '../../../../scripts/lib/effect-accept.mjs';
 import { canonicalJson, effectCommit, resolveEffectByOwner, type EffectCommitOptions } from '../commit.js';
-import { beginEffect, readEffectRecord, sha256Hex } from '../journal.js';
+import { beginEffect, readEffectRecord, sha256Hex, transitionEffect } from '../journal.js';
+
+// Simulates another process winning the race after this caller wrote the intent record.
+const beginHook = vi.hoisted(() => ({ afterCreate: undefined as (() => void) | undefined }));
+vi.mock('../journal.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../journal.js')>();
+  return {
+    ...actual,
+    beginEffect: (input: Parameters<typeof actual.beginEffect>[0]) => {
+      const result = actual.beginEffect(input);
+      if (result.status === 'created') beginHook.afterCreate?.();
+      return result;
+    },
+  };
+});
 
 const FAKE_PROVIDER = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'fake-provider.mjs');
 const RELEASE_INPUT = { effect_kind: 'release', effect_id: 'e1', args: { tag: 'v1' } };
@@ -69,6 +83,7 @@ function effectFileCount(c: Case, scope: string): number {
 
 beforeEach(() => {
   cases = [];
+  beginHook.afterCreate = undefined;
 });
 
 afterEach(() => {
@@ -287,6 +302,61 @@ describe('effect_commit', () => {
     expect(callCounts(c).accept).toBe(1);
     for (const out of [first, second]) expect(out.ok || out.error === 'outcome_unknown').toBe(true);
     expect(readEffectRecord(c.stateDir, 'release', 'e14')?.state).toBe('accepted');
+  });
+
+  it('does not send accept when another caller settled the record after it was created', async () => {
+    const c = freshCase();
+    const input = { effect_kind: 'release', effect_id: 'e17', args: { tag: 'v1' } };
+    const bindingSha256 = sha256Hex(canonicalJson({ effect_kind: 'release', args: { tag: 'v1' }, session_id: 'session-1' }));
+    beginHook.afterCreate = () => {
+      beginHook.afterCreate = undefined;
+      transitionEffect({ stateDir: c.stateDir, scope: 'release', key: 'e17', bindingSha256, to: 'dispatched' });
+      transitionEffect({
+        stateDir: c.stateDir,
+        scope: 'release',
+        key: 'e17',
+        bindingSha256,
+        to: 'accepted',
+        receipt: { decision: 'accepted', receipt_id: 'r-other', projection: { tag: 'v1' }, source: 'provider' },
+      });
+    };
+
+    const out = await effectCommit(input, c.options());
+    expect(out).toEqual({
+      ok: true,
+      decision: 'accepted',
+      receipt_id: 'r-other',
+      projection: { tag: 'v1' },
+      replayed: true,
+    });
+    expect(callCounts(c)).toEqual({ describe: 0, accept: 0, query: 0 });
+  });
+
+  it.each(['strict', 'explicit_no_blind_retry'] as const)(
+    'requalifies the provider before claiming a surviving intent (%s)',
+    async (require) => {
+      const c = freshCase();
+      const input = { effect_kind: 'release', effect_id: 'e15', args: { tag: 'v1' } };
+      const bindingSha256 = sha256Hex(canonicalJson({ effect_kind: 'release', args: { tag: 'v1' }, session_id: 'session-1' }));
+      expect(beginEffect({ stateDir: c.stateDir, scope: 'release', key: 'e15', bindingSha256 }).status).toBe('created');
+      setMode(c, 'unqualified');
+      const rules: EffectRule[] = [{ tool: 'Bash', match: 'gh release create', effect_kind: 'release', require }];
+
+      expect(await effectCommit(input, c.options({ rules }))).toMatchObject({ ok: false, error: 'provider_not_qualified' });
+      expect(callCounts(c)).toEqual({ describe: 1, accept: 0, query: 0 });
+      expect(readEffectRecord(c.stateDir, 'release', 'e15')?.state).toBe('intent');
+    },
+  );
+
+  it('requalifies a surviving intent before dispatching it when the provider qualifies', async () => {
+    const c = freshCase();
+    const input = { effect_kind: 'release', effect_id: 'e16', args: { tag: 'v1' } };
+    const bindingSha256 = sha256Hex(canonicalJson({ effect_kind: 'release', args: { tag: 'v1' }, session_id: 'session-1' }));
+    expect(beginEffect({ stateDir: c.stateDir, scope: 'release', key: 'e16', bindingSha256 }).status).toBe('created');
+    const rules: EffectRule[] = [{ tool: 'Bash', match: 'gh release create', effect_kind: 'release', require: 'strict' }];
+
+    expect(await effectCommit(input, c.options({ rules }))).toMatchObject({ ok: true, decision: 'accepted', replayed: false });
+    expect(callCounts(c)).toEqual({ describe: 1, accept: 1, query: 0 });
   });
 
   it('refuses owner settlement when the same key exists in two scopes', async () => {

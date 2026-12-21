@@ -4,8 +4,9 @@
  * The journal record is written before the provider is called. A key that was already dispatched, or whose outcome is
  * unknown, is only ever queried: the provider is never asked to accept the same key twice. A record left in intent was
  * never sent (the creator marks it dispatched before it calls the provider), so the first retry claims it and sends the
- * accept; the claim is one locked transition, so two racing retries send one accept. A lost answer leaves the record as
- * outcome_unknown until the owner settles it.
+ * accept; the claim is one locked transition, so two racing retries send one accept. A claim that did not move the record
+ * is never allowed to send accept, and a recovered intent is requalified against the current rules and provider. A lost
+ * answer leaves the record as outcome_unknown until the owner settles it.
  */
 
 import { EFFECT_KIND_PATTERN, type EffectRule } from '../../../scripts/lib/effect-accept.mjs';
@@ -19,6 +20,7 @@ import {
   transitionEffect,
   type EffectDecision,
   type EffectRecord,
+  type TransitionResult,
 } from './journal.js';
 
 const EFFECT_ID_MAX_CHARS = 200;
@@ -83,21 +85,28 @@ export async function effectCommit(input: EffectCommitInput, options: EffectComm
     timeoutMs: options.timeoutMs ?? PROVIDER_TIMEOUT_MS,
   };
 
+  const guarantee = requiredGuarantee(options.rules, input.effect_kind);
   let record = readEffectRecord(locator.stateDir, locator.scope, locator.key);
   if (!record) {
-    const guarantee = requiredGuarantee(options.rules, input.effect_kind);
     if (guarantee) {
       const refusal = await qualifyProvider(locator, guarantee);
       if (refusal) return refusal;
     }
     const began = beginEffect({ stateDir: locator.stateDir, scope: locator.scope, key: locator.key, bindingSha256: locator.bindingSha256 });
-    if (began.status === 'created') return dispatchAccept(locator);
+    if (began.status === 'created') return dispatchFromClaim(locator, claimIntent(locator));
     record = began.record;
   }
   if (record.binding_sha256 !== locator.bindingSha256) {
     return { ok: false, error: 'binding_conflict', message: `effect ${locator.key} was already recorded with other arguments` };
   }
-  if (record.state === 'intent' && claimIntent(locator)) return sendAccept(locator);
+  if (record.state === 'intent') {
+    // A surviving intent may have been qualified under rules or a provider that changed before retry.
+    if (guarantee) {
+      const refusal = await qualifyProvider(locator, guarantee);
+      if (refusal) return refusal;
+    }
+    return dispatchFromClaim(locator, claimIntent(locator));
+  }
   if (isTerminalState(record.state)) return outcomeOf(record, true);
   return queryProvider(locator);
 }
@@ -133,9 +142,9 @@ export function resolveEffectByOwner(input: {
 
 /**
  * Move an intent record to dispatched, which makes this caller the one that sends accept. Another caller that moved the
- * record first makes the transition throw; that caller is not the sender, so it returns false and queries instead.
+ * record first makes the transition throw; that caller is not the sender, so it returns undefined and never sends.
  */
-function claimIntent(locator: Locator): boolean {
+function claimIntent(locator: Locator): TransitionResult | undefined {
   try {
     return transitionEffect({
       stateDir: locator.stateDir,
@@ -143,9 +152,9 @@ function claimIntent(locator: Locator): boolean {
       key: locator.key,
       bindingSha256: locator.bindingSha256,
       to: 'dispatched',
-    }).status === 'updated';
+    });
   } catch {
-    return false;
+    return undefined;
   }
 }
 
@@ -201,9 +210,19 @@ function inputProblem(input: EffectCommitInput): string | undefined {
   return undefined;
 }
 
-async function dispatchAccept(locator: Locator): Promise<EffectCommitOutcome> {
-  transitionEffect({ stateDir: locator.stateDir, scope: locator.scope, key: locator.key, bindingSha256: locator.bindingSha256, to: 'dispatched' });
-  return sendAccept(locator);
+/**
+ * Send accept only when this caller's claim moved the record to dispatched. A record another caller already settled
+ * returns its stored outcome; a record another caller is dispatching is queried, never accepted a second time.
+ */
+async function dispatchFromClaim(locator: Locator, transition: TransitionResult | undefined): Promise<EffectCommitOutcome> {
+  if (transition?.status === 'updated') return sendAccept(locator);
+  if (transition?.status === 'binding_conflict') {
+    return { ok: false, error: 'binding_conflict', message: `effect ${locator.key} was already recorded with other arguments` };
+  }
+  if (transition?.status === 'unchanged' && isTerminalState(transition.record.state)) {
+    return outcomeOf(transition.record, true);
+  }
+  return queryProvider(locator);
 }
 
 /** Send accept for a record this caller has already moved to dispatched. */
