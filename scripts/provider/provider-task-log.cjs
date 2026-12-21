@@ -457,11 +457,22 @@ const isWorkerReflogEntry = (entries, index, leader, mergeSha, cwd, env, opts) =
   }
   return false;
 };
+// The range a rewrite replayed onto its target (target..rewritten tip): commits inside it are worker content even when
+// the reflog records only the rewritten tip (the leader may integrate one interior commit of the range).
+const rewriteTarget = (subject) => {
+  const m = REWRITE_REFLOG_RE.test(subject) && / onto ([0-9a-f]{40})$/.exec(subject);
+  return m ? m[1] : null;
+};
+const withinWorkerRewrite = (sha, entries, leader, tip, cwd, env, opts) => entries.some((entry, i) => {
+  const onto = rewriteTarget(entry.subject);
+  return Boolean(onto) && sha !== onto && isWorkerReflogEntry(entries, i, leader, tip, cwd, env, opts) && isAncestor(onto, sha, cwd, env, opts) && isAncestor(sha, entry.sha, cwd, env, opts);
+});
 const boundaryIncludesWorkerCommits = (boundary, branch, wtBase, cwd, env, opts) => {
   const entries = branchReflogEntries(branch, cwd, env, opts);
   if (entries) {
     const leader = currentBranchName(cwd, env, opts);
-    return entries.some(({ sha }, index) => SHA_RE.test(sha) && isWorkerReflogEntry(entries, index, leader, boundary, cwd, env, opts) && isAncestor(sha, boundary, cwd, env, opts) && !isAncestor(sha, wtBase, cwd, env, opts));
+    const provenance = entries.some(({ sha }, index) => SHA_RE.test(sha) && isWorkerReflogEntry(entries, index, leader, boundary, cwd, env, opts) && isAncestor(sha, boundary, cwd, env, opts) && !isAncestor(sha, wtBase, cwd, env, opts));
+    return provenance || (SHA_RE.test(boundary) && withinWorkerRewrite(boundary, entries, leader, boundary, cwd, env, opts));
   }
   const r = git(['rev-list', '--parents', '-n', '1', boundary], cwd, env, opts);
   if (r.code !== 0) return false;
@@ -493,13 +504,31 @@ const rebaseTargetBase = (branch, wtBase, branchTip, cwd, env, opts) => {
   if (entries.some(({ sha }, i) => sha === m[1] && isWorkerReflogEntry(entries, i, leader, branchTip, cwd, env, opts))) return null;
   return isAncestor(wtBase, m[1], cwd, env, opts) && isAncestor(m[1], branchTip, cwd, env, opts) ? m[1] : null;
 };
-// The leader state the branch contains without the leader's integration merge (the first parent of HEAD): a worker that
-// fast-forwarded to a newer leader tip and then committed its work is measured from there, not from the older worktree
-// base. null when HEAD has no parent, the merge base is not resolvable, or it is older than wtBase.
-const inheritedBaseline = (branch, wtBase, cwd, env, opts) => {
-  const r = git(['merge-base', 'HEAD^1', branch], cwd, env, opts);
-  if (r.code !== 0 || !SHA_RE.test(r.out)) return null;
-  return isAncestor(wtBase, r.out, cwd, env, opts) ? r.out : null;
+// The leader state the branch contains: the newest non-merge commit on HEAD's first-parent history that the branch
+// contains, skipping the worker tip and worker-owned commits. A worker that fast-forwarded to a newer leader tip and
+// then committed its work is measured from there; the leader's integration merge is not on this chain, so a later leader
+// commit does not move the baseline. null when nothing newer than wtBase is found.
+const inheritedBaseline = (branch, wtBase, branchTip, cwd, env, opts) => {
+  const r = git(['rev-list', '--first-parent', '--no-merges', 'HEAD'], cwd, env, opts);
+  if (r.code !== 0) return null;
+  const entries = branchReflogEntries(branch, cwd, env, opts);
+  const leader = currentBranchName(cwd, env, opts);
+  const workerOwned = (sha) => Boolean(entries) && (entries.some((entry, i) => entry.sha === sha && isWorkerReflogEntry(entries, i, leader, branchTip, cwd, env, opts)) || withinWorkerRewrite(sha, entries, leader, branchTip, cwd, env, opts));
+  for (const sha of r.out.split(/\s+/).filter(Boolean)) {
+    if (!SHA_RE.test(sha) || sha === branchTip || workerOwned(sha)) continue;
+    if (!isAncestor(sha, branch, cwd, env, opts)) continue;
+    return isAncestor(sha, wtBase, cwd, env, opts) ? null : sha;
+  }
+  return null;
+};
+// The newer of the validated rebase target and the inherited leader baseline: after a rebase onto an older leader tip and
+// a later fast-forward to a newer one, the newer state is where the worker's work starts.
+const inheritedBase = (branch, wtBase, branchTip, cwd, env, opts) => {
+  const target = rebaseTargetBase(branch, wtBase, branchTip, cwd, env, opts);
+  const baseline = inheritedBaseline(branch, wtBase, branchTip, cwd, env, opts);
+  if (!target) return baseline;
+  if (!baseline) return target;
+  return isAncestor(target, baseline, cwd, env, opts) ? baseline : target;
 };
 const gitPart = (team, worker, cwd, status, env, opts, startSha) => {
   const out = { branch: null, base_sha: null, files_changed: null, added: null, removed: null, success_without_changes: false };
@@ -518,10 +547,10 @@ const gitPart = (team, worker, cwd, status, env, opts, startSha) => {
         const workerCommits = boundaryIncludesWorkerCommits(boundary, branch, wtBase, cwd, env, opts);
         baseSha = !workerCommits && branchTipInheritedFromLeader(branch, branchTip, cwd, env, opts)
           ? boundary
-          : (workerCommits && (rebaseTargetBase(branch, wtBase, branchTip, cwd, env, opts) || inheritedBaseline(branch, wtBase, cwd, env, opts))) || wtBase;
+          : (workerCommits && inheritedBase(branch, wtBase, branchTip, cwd, env, opts)) || wtBase;
       } else if (isAncestor(wtBase, boundary, cwd, env, opts)) {
         baseSha = boundaryIncludesWorkerCommits(boundary, branch, wtBase, cwd, env, opts)
-          ? rebaseTargetBase(branch, wtBase, branchTip, cwd, env, opts) || inheritedBaseline(branch, wtBase, cwd, env, opts) || wtBase
+          ? inheritedBase(branch, wtBase, branchTip, cwd, env, opts) || wtBase
           : boundary;
       } else if (isAncestor(boundary, wtBase, cwd, env, opts)) baseSha = wtBase;
       else baseSha = boundary;

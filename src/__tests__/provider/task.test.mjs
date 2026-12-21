@@ -2093,8 +2093,8 @@ process.exit(code);
           check(git('checkout', '-q', branch).status === 0, `${kind}: back branch failed`);
           check(git('merge', '-q', '--ff-only', main).status === 0, `${kind}: worker ff failed`);
           check(git('checkout', '-q', main).status === 0, `${kind}: back main 2 failed`);
-          expectedBase = kind === 'rebase-target-base-fail' ? baseSha : leaderSha;
-          expectedChanges = kind === 'rebase-target-base-fail' ? 'changes: 2 file(s), +2/-1 lines' : 'changes: 1 file(s), +1/-0 lines';
+          expectedBase = leaderSha;
+          expectedChanges = 'changes: 1 file(s), +1/-0 lines';
           wrapBody = kind === 'rebase-target-base-fail'
             ? `if (args[0] === 'merge-base' && args.includes('--is-ancestor') && args[2] === '${baseSha}' && args[3] === '${leaderSha}') process.exit(1);`
             : `if (args[0] === 'merge-base' && args.includes('--is-ancestor') && args[2] === '${leaderSha}' && args[3] === '${merged}') process.exit(1);`;
@@ -2328,7 +2328,7 @@ process.exit(code);
       let extraEnv = {};
       if (kind === 'baseline-probe-fail') {
         const wrapper = join(f.dir, 'git-wrap.cjs');
-        writeFileSync(wrapper, `#!${process.execPath}\nconst { spawnSync } = require('node:child_process');\nconst args = process.argv.slice(2);\nif (args[0] === 'merge-base' && args[1] === 'HEAD^1') process.exit(1);\nconst r = spawnSync('git', args, { stdio: 'inherit' });\nprocess.exit(r.status === null ? 1 : r.status);\n`, { mode: 0o755 });
+        writeFileSync(wrapper, `#!${process.execPath}\nconst { spawnSync } = require('node:child_process');\nconst args = process.argv.slice(2);\nif (args[0] === 'rev-list' && args.includes('--first-parent') && args.includes('--no-merges')) process.exit(1);\nconst r = spawnSync('git', args, { stdio: 'inherit' });\nprocess.exit(r.status === null ? 1 : r.status);\n`, { mode: 0o755 });
         extraEnv = { OMC_PROVIDER_TASK_GIT_BIN: wrapper };
       }
       const expectSuccess = kind === 'integrated-rollback';
@@ -2349,6 +2349,95 @@ process.exit(code);
     };
     await runCase('e0000114', 'integrated-rollback');
     await runCase('e0000115', 'baseline-probe-fail');
+  });
+  it('(L8av) result with a stale rebase target, an interior rewritten commit and a later leader commit: baselines, counts and persisted verdicts', async () => {
+    const runCase = async (id, kind) => {
+      const f = fixture();
+      const team = `ptask-${id}-x`;
+      const branch = `omc-team/${team}/executor`;
+      const git = (...args) => spawnSync('git', ['-C', f.cwd, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+      const rebase = (args, date) => {
+        const r = spawnSync('git', ['-C', f.cwd, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', 'rebase', '--force-rebase', ...args], { encoding: 'utf8', env: { ...process.env, GIT_COMMITTER_DATE: date } });
+        check(r.status === 0, `${kind}: rebase failed`);
+        return git('rev-parse', 'HEAD').stdout.trim();
+      };
+      check(git('init', '-q').status === 0, `${kind}: git init failed`);
+      writeFileSync(join(f.cwd, 'a.txt'), 'old\n');
+      check(git('add', 'a.txt').status === 0, `${kind}: git add failed`);
+      check(git('commit', '-q', '-m', 'base').status === 0, `${kind}: git commit base failed`);
+      const baseSha = git('rev-parse', 'HEAD').stdout.trim();
+      const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+      let expectedBase = baseSha;
+      let expectedChanges = 'changes: 1 file(s), +1/-0 lines';
+      if (kind === 'stale-rebase-target') {
+        writeFileSync(join(f.cwd, 'l1.txt'), 'lead1\n');
+        check(git('add', 'l1.txt').status === 0, `${kind}: add l1 failed`);
+        check(git('commit', '-q', '-m', 'leader1').status === 0, `${kind}: leader1 failed`);
+        const l1 = git('rev-parse', 'HEAD').stdout.trim();
+        check(git('checkout', '-q', '-b', branch, baseSha).status === 0, `${kind}: branch failed`);
+        rebase([l1], '2030-01-01T00:00:00Z');
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main failed`);
+        writeFileSync(join(f.cwd, 'a.txt'), 'upstream\n');
+        check(git('commit', '-q', '-am', 'leader2').status === 0, `${kind}: leader2 failed`);
+        expectedBase = git('rev-parse', 'HEAD').stdout.trim();
+        check(git('checkout', '-q', branch).status === 0, `${kind}: back branch failed`);
+        check(git('merge', '-q', '--ff-only', main).status === 0, `${kind}: worker ff failed`);
+        writeFileSync(join(f.cwd, 'a.txt'), 'old\n');
+        check(git('commit', '-q', '-am', 'rollback').status === 0, `${kind}: rollback failed`);
+        expectedChanges = 'changes: 1 file(s), +1/-1 lines';
+      } else if (kind === 'interior-rewrite') {
+        writeFileSync(join(f.cwd, 'l.txt'), 'lead\n');
+        check(git('add', 'l.txt').status === 0, `${kind}: add lead failed`);
+        check(git('commit', '-q', '-m', 'leader').status === 0, `${kind}: leader failed`);
+        const leaderSha = git('rev-parse', 'HEAD').stdout.trim();
+        check(git('checkout', '-q', '-b', branch, baseSha).status === 0, `${kind}: branch failed`);
+        writeFileSync(join(f.cwd, 'w.txt'), 'worker\n');
+        check(git('add', 'w.txt').status === 0, `${kind}: add impl failed`);
+        check(git('commit', '-q', '-m', 'impl').status === 0, `${kind}: impl failed`);
+        writeFileSync(join(f.cwd, 'temp.txt'), 'temp\n');
+        check(git('add', 'temp.txt').status === 0, `${kind}: add temp failed`);
+        check(git('commit', '-q', '-m', 'add temp').status === 0, `${kind}: commit temp failed`);
+        check(git('rm', '-q', 'temp.txt').status === 0, `${kind}: rm temp failed`);
+        check(git('commit', '-q', '-m', 'rm temp').status === 0, `${kind}: commit rm temp failed`);
+        rebase([leaderSha], '2030-01-01T00:00:00Z');
+        const rewritten = git('log', '--format=%H', '--grep', '^impl$', '-n', '1').stdout.trim();
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main failed`);
+        check(git('merge', '-q', '--ff-only', rewritten).status === 0, `${kind}: leader interior integration failed`);
+        expectedBase = leaderSha;
+      } else {
+        writeFileSync(join(f.cwd, 'a.txt'), 'upstream\n');
+        check(git('commit', '-q', '-am', 'leader').status === 0, `${kind}: leader failed`);
+        const leaderSha = git('rev-parse', 'HEAD').stdout.trim();
+        check(git('checkout', '-q', '-b', branch, baseSha).status === 0, `${kind}: branch failed`);
+        check(git('merge', '-q', '--ff-only', main).status === 0, `${kind}: worker ff failed`);
+        writeFileSync(join(f.cwd, 'a.txt'), 'old\n');
+        check(git('commit', '-q', '-am', 'rollback').status === 0, `${kind}: rollback failed`);
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main failed`);
+        check(git('merge', '-q', '--no-ff', '-m', 'merge rollback', branch).status === 0, `${kind}: leader merge failed`);
+        check(git('checkout', '-q', branch).status === 0, `${kind}: back branch failed`);
+        check(git('merge', '-q', '--ff-only', main).status === 0, `${kind}: worker ff 2 failed`);
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main 2 failed`);
+        writeFileSync(join(f.cwd, 'later.txt'), 'later\n');
+        check(git('add', 'later.txt').status === 0, `${kind}: add later failed`);
+        check(git('commit', '-q', '-m', 'later leader commit').status === 0, `${kind}: later leader commit failed`);
+        expectedBase = leaderSha;
+        expectedChanges = 'changes: 1 file(s), +1/-1 lines';
+      }
+      f.put(id, { id, team, start: '2026-11-14T10:00:00.000Z', cwd: f.cwd, start_exit_code: 0 });
+      const metaDir = join(await teamDirOf(f), team);
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(join(metaDir, 'worktrees.json'), js([{ workerName: 'executor', baseCommit: baseSha }]));
+      const rr = runSuccessResult(f, id, team);
+      check(rr.status === 0, `${kind}: result exit ${rr.status}`);
+      const w = JSON.parse(rr.stdout);
+      check(typeof w.header === 'string' && w.header.includes(`base ${expectedBase.slice(0, 12)}`), `${kind}: base ${js(w.header)}`);
+      check(w.header.includes(expectedChanges), `${kind}: changes ${js(w.header)}`);
+      check(w.status === 'success' && !w.errors.some((b) => b.startsWith('success_without_changes')), `${kind}: ${js(w)}`);
+      check(f.task(id).verdict && f.task(id).verdict.status === 'success', `${kind}: verdict ${js(f.task(id).verdict)}`);
+    };
+    await runCase('e0000116', 'stale-rebase-target');
+    await runCase('e0000117', 'interior-rewrite');
+    await runCase('e0000118', 'later-leader-commit');
   });
   it('(L9) kill: killed (ISO) written to the task file BEFORE shutdown --force (the fake omc confirms from the file); the argv of shutdown exactly; exit code 0', async () => {
     const f = fixture();
