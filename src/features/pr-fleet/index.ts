@@ -15,7 +15,7 @@
 import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
-import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
+import { lockPathFor, acquireFileLockSync, releaseFileLockSync, withFileLockSync } from '../../lib/file-lock.js';
 import { type GhRunner } from '../../factory/map-ingest.js';
 
 export const FLEET_TAKEOVER_LABEL = 'omc:takeover';
@@ -30,6 +30,8 @@ const CONSECUTIVE_FAILURE_LIMIT = 3;
 export const AUTO_RELEASE_LIMIT = 3;
 const DAY_MS = 24 * 3600_000;
 const STATE_LOCK_TIMEOUT_MS = 10_000;
+/** A PR lock spans several gh calls (each capped at 60 s by the runner), so it waits longer than a registry write. */
+const PR_LOCK_TIMEOUT_MS = 180_000;
 
 export const FLEET_VERDICTS = ['progress', 'waiting', 'ready', 'blocked', 'failed'] as const;
 export type FleetVerdict = (typeof FLEET_VERDICTS)[number];
@@ -74,6 +76,8 @@ export interface FleetContext {
   now: number;
   /** How long a registry write waits for the lock. Defaults to 10 s; tests shorten it. */
   stateLockTimeoutMs?: number;
+  /** How long a record, rearm or sweep waits for another process changing the same PR. Defaults to 3 min. */
+  prLockTimeoutMs?: number;
 }
 
 export interface FleetEntry {
@@ -97,7 +101,8 @@ export interface FleetState {
 }
 
 export function prKey(repo: string, pr: number): string {
-  return `${repo}#${pr}`;
+  // GitHub repository names are case-insensitive: `O/R` and `o/r` must name the same registry entry.
+  return `${repo.toLowerCase()}#${pr}`;
 }
 
 function statePath(stateDir: string): string {
@@ -138,6 +143,23 @@ function updateFleetState<T>(ctx: FleetContext, update: (state: FleetState) => T
 
 function iso(ms: number): string {
   return new Date(ms).toISOString();
+}
+
+/**
+ * Serializes every transition of one PR, across processes: a record with its escalation, a rearm, and a sweep's
+ * release each make several GitHub calls, and an older generation must not undo a newer one between them. The PR lock
+ * is held across those calls; the registry lock (shorter, also taken here) still only covers the file.
+ */
+function withPrLock<T>(ctx: FleetContext, repo: string, pr: number, action: () => T): T {
+  mkdirSync(ctx.stateDir, { recursive: true });
+  const lockPath = lockPathFor(join(ctx.stateDir, `pr-fleet-${encodeURIComponent(prKey(repo, pr))}.json`));
+  const handle = acquireFileLockSync(lockPath, { timeoutMs: ctx.prLockTimeoutMs ?? PR_LOCK_TIMEOUT_MS });
+  if (!handle) throw new FleetError(`another omc fleet process is changing ${prKey(repo, pr)}; retry`);
+  try {
+    return action();
+  } finally {
+    releaseFileLockSync(handle);
+  }
 }
 
 /** Run one gh call; a non-zero status is an error carrying gh's own diagnostics. */
@@ -188,7 +210,7 @@ function markerCommentSince(ctx: FleetContext, repo: string, pr: number, marker:
   return (view.comments ?? []).some((c) => (c.body ?? '').includes(marker) && Date.parse(c.createdAt ?? '') >= sinceMs);
 }
 
-function escalate(ctx: FleetContext, entry: FleetEntry): FleetEntry {
+function escalate(ctx: FleetContext, entry: FleetEntry): void {
   editLabel(ctx, entry.repo, entry.pr, '--add-label', FLEET_NEEDS_HUMAN_LABEL);
   if (!markerCommentSince(ctx, entry.repo, entry.pr, NEEDS_HUMAN_MARKER, entry.armedAt)) {
     const body = [
@@ -198,7 +220,6 @@ function escalate(ctx: FleetContext, entry: FleetEntry): FleetEntry {
     ].join('\n');
     run(ctx, ['pr', 'comment', String(entry.pr), '--repo', entry.repo, '--body', body]);
   }
-  return { ...entry, needsHumanAt: iso(ctx.now) };
 }
 
 export interface RoundInput {
@@ -212,11 +233,15 @@ export interface RoundInput {
  * Records one babysit round. The first record takes the PR over (`omc:takeover`).
  * Escalation happens once per PR: after `maxRounds` records, or after three
  * failed rounds in a row, babysit's stop gets `omc:needs-human` and one comment.
- * The round is persisted before escalation, so a failed label edit is retried by
- * the next record instead of losing the count.
+ * The round is persisted before escalation, and the escalation before its GitHub
+ * calls, so a failed call leaves a stop that the next record still reports.
  */
 export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEntry {
   assertFleetEnabled(ctx);
+  return withPrLock(ctx, input.repo, input.pr, () => recordLockedRound(ctx, input));
+}
+
+function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
   const key = prKey(input.repo, input.pr);
   if (!readFleetState(ctx.stateDir).prs[key]) {
     ensureFleetLabels(ctx, input.repo);
@@ -248,17 +273,17 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
 
   const stopped = entry.rounds >= ctx.settings.maxRounds || entry.consecutiveFailures >= CONSECUTIVE_FAILURE_LIMIT;
   if (entry.needsHumanAt === null && stopped) {
-    // The armedAt value names this takeover generation: a rearm during escalate's gh calls clears the escalation, and
-    // the write below must then leave the rearmed entry alone instead of restoring the old needsHumanAt.
-    const generation = entry.armedAt;
-    const escalated = escalate(ctx, entry);
+    // The escalation is persisted before its gh calls: if the label edit or the comment fails, the registry still
+    // says a person is needed, so a later progress round cannot reset the streak and leave the PR escalated on GitHub
+    // but unrecorded here.
+    const recorded = entry;
     entry = updateFleetState(ctx, (state) => {
       const current = state.prs[key];
-      // Merge into the stored entry: a round recorded while escalate's gh calls ran must survive this write.
-      if (!current || current.armedAt !== generation) return current ?? escalated;
-      state.prs[key] = { ...current, needsHumanAt: escalated.needsHumanAt };
+      if (!current || current.needsHumanAt !== null) return current ?? recorded;
+      state.prs[key] = { ...current, needsHumanAt: iso(ctx.now) };
       return state.prs[key];
     });
+    escalate(ctx, entry);
   }
   return entry;
 }
@@ -338,7 +363,8 @@ const FAILED_CHECK_STATES: ReadonlySet<string> = new Set(['FAILURE', 'ERROR']);
  * round was a wait), working (otherwise).
  */
 function classifyFleetPr(pr: GhFleetPr, entry: FleetEntry | undefined): FleetPrState {
-  if (pr.labels.some((label) => label.name === FLEET_NEEDS_HUMAN_LABEL)) return 'needs-human';
+  // The registry is the record of the stop: an escalation whose label write failed still counts.
+  if (pr.labels.some((label) => label.name === FLEET_NEEDS_HUMAN_LABEL) || entry?.needsHumanAt) return 'needs-human';
   if (pr.mergeable === 'CONFLICTING' || pr.mergeStateStatus === 'DIRTY') return 'conflicting';
   const red = (pr.statusCheckRollup ?? []).some(
     (check) => FAILED_CHECK_CONCLUSIONS.has(check.conclusion ?? '') || FAILED_CHECK_STATES.has(check.state ?? ''),
@@ -403,7 +429,8 @@ function hasFleetLabels(labels: Array<{ name: string }>): boolean {
  * autoReleaseDays: removes omc:takeover, leaves omc:needs-human, and comments
  * once. Candidates are the open PRs carrying both labels whose escalation is
  * older than the limit; the oldest go first, at most AUTO_RELEASE_LIMIT per
- * run. Each candidate's labels are read again right before the change.
+ * run. Each candidate's entry and labels are read again under its PR lock
+ * right before the change, so a rearm that landed since the list wins.
  */
 export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
   assertFleetEnabled(ctx);
@@ -424,30 +451,11 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
   for (const candidate of candidates) {
     if (released >= AUTO_RELEASE_LIMIT) break;
     try {
-      const live = parseJson<{ labels?: Array<{ name: string }> }>(
-        run(ctx, ['pr', 'view', String(candidate.pr), '--repo', repo, '--json', 'labels']),
-        `pr view ${repo}#${candidate.pr}`,
-      );
-      if (!hasFleetLabels(live.labels ?? [])) {
-        outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'labels changed since the list; left alone' });
-        continue;
-      }
-      // The comment goes first and the label second: if either gh call fails, the PR still carries omc:takeover, so a
-      // later sweep lists it and retries. A duplicate comment on retry is harmless; a missing one is not.
-      const body = [
-        AUTO_RELEASE_MARKER,
-        '',
-        `The takeover of this PR was released automatically: babysit has stayed stopped for more than ${ctx.settings.autoReleaseDays} days. \`${FLEET_NEEDS_HUMAN_LABEL}\` stays on it. Run \`omc fleet rearm\` to take the PR over again.`,
-      ].join('\n');
-      run(ctx, ['pr', 'comment', String(candidate.pr), '--repo', repo, '--body', body]);
-      editLabel(ctx, repo, candidate.pr, '--remove-label', FLEET_TAKEOVER_LABEL);
-
-      const key = prKey(repo, candidate.pr);
-      updateFleetState(ctx, (current) => {
-        current.prs[key] = { ...current.prs[key], takeover: false, releasedAt: iso(ctx.now) };
-      });
-      released++;
-      outcomes.push({ pr: candidate.pr, action: 'released', reason: 'stopped longer than the limit' });
+      // The PR lock spans the comment and the label edit: a rearm that starts meanwhile waits instead of having its
+      // restored takeover removed by this sweep.
+      const outcome = withPrLock(ctx, repo, candidate.pr, () => releaseStoppedPr(ctx, repo, candidate.pr, cutoff));
+      if (outcome.action === 'released') released++;
+      outcomes.push(outcome);
     } catch (error) {
       // One PR's failing gh call does not stop the sweep: the candidates after it are still tried.
       if (!(error instanceof FleetError)) throw error;
@@ -455,6 +463,39 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
     }
   }
   return outcomes;
+}
+
+/** Under the PR lock: the entry and the labels are read again, then the comment, the label edit and the record. */
+function releaseStoppedPr(ctx: FleetContext, repo: string, pr: number, cutoff: number): SweepOutcome {
+  const key = prKey(repo, pr);
+  const entry = readFleetState(ctx.stateDir).prs[key];
+  if (!entry || entry.needsHumanAt === null) {
+    return { pr, action: 'skipped', reason: 'the escalation was cleared since the list; left alone' };
+  }
+  if (Date.parse(entry.needsHumanAt) >= cutoff) {
+    return { pr, action: 'skipped', reason: 'no longer stopped longer than the limit; left alone' };
+  }
+  const live = parseJson<{ labels?: Array<{ name: string }> }>(
+    run(ctx, ['pr', 'view', String(pr), '--repo', repo, '--json', 'labels']),
+    `pr view ${repo}#${pr}`,
+  );
+  if (!hasFleetLabels(live.labels ?? [])) {
+    return { pr, action: 'skipped', reason: 'labels changed since the list; left alone' };
+  }
+  // The comment goes first and the label second: if either gh call fails, the PR still carries omc:takeover, so a
+  // later sweep lists it and retries. A duplicate comment on retry is harmless; a missing one is not.
+  const body = [
+    AUTO_RELEASE_MARKER,
+    '',
+    `The takeover of this PR was released automatically: babysit has stayed stopped for more than ${ctx.settings.autoReleaseDays} days. \`${FLEET_NEEDS_HUMAN_LABEL}\` stays on it. Run \`omc fleet rearm\` to take the PR over again.`,
+  ].join('\n');
+  run(ctx, ['pr', 'comment', String(pr), '--repo', repo, '--body', body]);
+  editLabel(ctx, repo, pr, '--remove-label', FLEET_TAKEOVER_LABEL);
+
+  updateFleetState(ctx, (current) => {
+    current.prs[key] = { ...current.prs[key], takeover: false, releasedAt: iso(ctx.now) };
+  });
+  return { pr, action: 'released', reason: 'stopped longer than the limit' };
 }
 
 /**
@@ -465,27 +506,29 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
  */
 export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): FleetEntry {
   assertFleetEnabled(ctx);
-  const key = prKey(repo, pr);
-  const entry = readFleetState(ctx.stateDir).prs[key];
-  if (!entry) throw new FleetError(`no fleet record for ${key}`);
+  return withPrLock(ctx, repo, pr, () => {
+    const key = prKey(repo, pr);
+    const entry = readFleetState(ctx.stateDir).prs[key];
+    if (!entry) throw new FleetError(`no fleet record for ${key}`);
 
-  const removed = ctx.gh(['pr', 'edit', String(pr), '--repo', repo, '--remove-label', FLEET_NEEDS_HUMAN_LABEL]);
-  if (removed.status !== 0 && !/404|not found/i.test(removed.stderr)) {
-    throw new FleetError(`gh pr edit failed:\n${removed.stderr.trim().slice(0, 400)}`);
-  }
-  editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
+    const removed = ctx.gh(['pr', 'edit', String(pr), '--repo', repo, '--remove-label', FLEET_NEEDS_HUMAN_LABEL]);
+    if (removed.status !== 0 && !/404|not found/i.test(removed.stderr)) {
+      throw new FleetError(`gh pr edit failed:\n${removed.stderr.trim().slice(0, 400)}`);
+    }
+    editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
 
-  return updateFleetState(ctx, (state) => {
-    const rearmed: FleetEntry = {
-      ...(state.prs[key] ?? entry),
-      rounds: 0,
-      consecutiveFailures: 0,
-      takeover: true,
-      armedAt: iso(ctx.now),
-      needsHumanAt: null,
-      releasedAt: null,
-    };
-    state.prs[key] = rearmed;
-    return rearmed;
+    return updateFleetState(ctx, (state) => {
+      const rearmed: FleetEntry = {
+        ...(state.prs[key] ?? entry),
+        rounds: 0,
+        consecutiveFailures: 0,
+        takeover: true,
+        armedAt: iso(ctx.now),
+        needsHumanAt: null,
+        releasedAt: null,
+      };
+      state.prs[key] = rearmed;
+      return rearmed;
+    });
   });
 }

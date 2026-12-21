@@ -19,7 +19,6 @@ import {
   sweepFleetPrs,
   AUTO_RELEASE_MARKER,
   type FleetContext,
-  type FleetEntry,
   type FleetState,
 } from '../index.js';
 
@@ -120,23 +119,6 @@ describe('PR fleet record', () => {
     expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 1, takeover: true });
   });
 
-  it('keeps a round recorded for the same PR while its escalation makes gh calls', () => {
-    const fake = fakeGh();
-    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
-    let nested = false;
-    const gh: GhRunner = (args) => {
-      const result = fake.runner(args);
-      // Another process records round 9 of this PR while the escalation's gh calls run outside the lock.
-      if (!nested && args[0] === 'pr' && args[1] === 'edit' && args.includes(FLEET_NEEDS_HUMAN_LABEL)) {
-        nested = true;
-        record(fake.runner, 9, 'progress');
-      }
-      return result;
-    };
-    record(gh, 8, 'progress');
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 9, needsHumanAt: expect.any(String) });
-  });
-
   it('refuses to record or rearm while the switch is off, before any gh call', () => {
     const fake = fakeGh();
     const off: FleetContext = { stateDir, gh: fake.runner, settings: SETTINGS, now: Date.now(), enabled: false };
@@ -201,7 +183,7 @@ describe('PR fleet record', () => {
     expect(() => record(fake.runner, 2, 'progress')).toThrow(FleetError);
   });
 
-  it('surfaces a failed gh call and keeps the round recorded before an escalation error', () => {
+  it('surfaces a failed gh call but keeps the escalation recorded, so the next round still stops', () => {
     const fake = fakeGh();
     for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
     const failing: GhRunner = (args) =>
@@ -209,10 +191,33 @@ describe('PR fleet record', () => {
         ? { status: 1, stdout: '', stderr: 'forbidden' }
         : fake.runner(args);
     expect(() => record(failing, 8, 'progress')).toThrow(/forbidden/);
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 8, needsHumanAt: null });
-
-    record(fake.runner, 9, 'progress');
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 8 });
     expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
+
+    // The escalation stands: a later progress round neither resets the streak nor hides the stop.
+    expect(record(fake.runner, 9, 'progress').needsHumanAt).not.toBeNull();
+  });
+
+  it('keeps the escalation when its comment cannot be posted', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
+    const failing: GhRunner = (args) =>
+      args[0] === 'pr' && args[1] === 'comment' ? { status: 1, stdout: '', stderr: 'comment forbidden' } : fake.runner(args);
+
+    expect(() => record(failing, 8, 'progress')).toThrow(/comment forbidden/);
+    expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+  });
+
+  it('ignores repository-letter case when it forms the registry key', () => {
+    const fake = fakeGh();
+    record(fake.runner, 1, 'progress');
+    recordFleetRound(ctxWith(fake.runner), { repo: 'O/R', pr: 12, round: 2, verdict: 'progress' });
+
+    const state = readFleetState(stateDir);
+    expect(Object.keys(state.prs)).toEqual(['o/r#12']);
+    expect(state.prs['o/r#12'].rounds).toBe(2);
+    expect(() => rearmFleetPr(ctxWith(fake.runner), 'o/r', 12)).not.toThrow();
   });
 });
 
@@ -276,28 +281,18 @@ describe('PR fleet rearm', () => {
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
   });
 
-  it('keeps a rearm that lands while an escalation is calling gh, and does not restore its needs-human', () => {
-    const now = Date.now();
-    const fake = fakeGh(() => now);
-    const rearmGh = fakeGh(() => now + 1);
-    let rearmed = false;
-    const runner: GhRunner = (args) => {
-      // The escalation reads the PR's comments right before its registry write: rearm during that call.
-      if (!rearmed && args[0] === 'pr' && args[1] === 'view') {
-        rearmed = true;
-        rearmFleetPr({ stateDir, gh: rearmGh.runner, settings: SETTINGS, now: now + 1, enabled: true }, 'o/r', 12);
-      }
-      return fake.runner(args);
-    };
-
-    let entry: FleetEntry | undefined;
-    for (let round = 1; round <= 8; round++) {
-      entry = recordFleetRound(ctxWith(runner, now), { repo: 'o/r', pr: 12, round, verdict: 'progress' });
+  it('refuses a rearm while another process changes the same PR', () => {
+    const fake = fakeGh();
+    recordFleetRound(ctxWith(fake.runner), { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
+    const held = acquireFileLockSync(lockPathFor(join(stateDir, `pr-fleet-${encodeURIComponent('o/r#12')}.json`)));
+    expect(held).not.toBeNull();
+    try {
+      const ctx = { ...ctxWith(fake.runner), prLockTimeoutMs: 50 };
+      expect(() => rearmFleetPr(ctx, 'o/r', 12)).toThrow(/another omc fleet process is changing o\/r#12/);
+      expect(() => recordFleetRound(ctx, { repo: 'o/r', pr: 12, round: 2, verdict: 'progress' })).toThrow(/another omc fleet process is changing o\/r#12/);
+    } finally {
+      releaseFileLockSync(held!);
     }
-
-    expect(rearmed).toBe(true);
-    expect(entry?.needsHumanAt).toBeNull();
-    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 0, needsHumanAt: null, takeover: true });
   });
 
   it('refuses a PR with no fleet record', () => {
@@ -322,7 +317,7 @@ describe('PR fleet list', () => {
     return { stateDir, gh, settings: SETTINGS, now: Date.now(), enabled: true };
   }
 
-  function writeRegistry(prs: Record<string, { lastVerdict: string }>): void {
+  function writeRegistry(prs: Record<string, { lastVerdict?: string; needsHumanAt?: string | null }>): void {
     mkdirSync(stateDir, { recursive: true });
     const entries = Object.fromEntries(
       Object.entries(prs).map(([key, value]) => [
@@ -398,6 +393,11 @@ describe('PR fleet list', () => {
       [5, 'idle'],
       [6, 'idle'],
     ]);
+  });
+
+  it('reports needs-human from the registry when the label write failed', () => {
+    writeRegistry({ 'o/r#5': { lastVerdict: 'progress', needsHumanAt: new Date(0).toISOString() } });
+    expect(listFleetPrs(ctxWith(listRunner([pr(5)])), 'o/r').map((r) => r.state)).toEqual(['needs-human']);
   });
 
   it('reads every page of the takeover query, so a PR past the first page is still listed', () => {
@@ -569,6 +569,29 @@ describe('PR fleet sweep', () => {
       expect.objectContaining({ pr: 32, action: 'released' }),
     ]);
     expect(log.some((c) => c[0] === 'pr' && c[1] === 'edit' && c[2] === '31')).toBe(false);
+  });
+
+  it('skips a PR that was rearmed after the sweep had listed it', () => {
+    writeStopped({ 91: 4 });
+    const live = new Map([[91, new Set(BOTH)]]);
+    const base = sweepRunner(new Map([[91, BOTH]]), live, []);
+    let rearmed = false;
+    const runner: GhRunner = (args) => {
+      // The rearm lands while this sweep is listing: the candidate is stale by the time its lock is taken.
+      if (!rearmed && args[0] === 'api' && args[1] === 'graphql') {
+        rearmed = true;
+        const path = join(stateDir, 'pr-fleet.json');
+        const state = JSON.parse(readFileSync(path, 'utf8')) as FleetState;
+        state.prs['o/r#91'] = { ...state.prs['o/r#91'], rounds: 0, needsHumanAt: null, armedAt: new Date(NOW).toISOString() };
+        writeFileSync(path, JSON.stringify(state));
+      }
+      return base(args);
+    };
+
+    const outcomes = sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW, enabled: true }, 'o/r');
+
+    expect(outcomes).toEqual([expect.objectContaining({ pr: 91, action: 'skipped' })]);
+    expect(live.get(91)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
   });
 
   it('keeps omc:takeover when the comment cannot be posted, so the next sweep retries', () => {
