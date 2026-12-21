@@ -1101,14 +1101,14 @@ export class LspClient {
    */
   async refreshOpenDocuments(skipFilePath?: string): Promise<void> {
     const skipKey = skipFilePath === undefined ? undefined : documentKey(skipFilePath);
-    const focusHostUri = skipKey === undefined ? undefined : this.openDocuments.get(skipKey);
-    const focusDiagnosticKey = focusHostUri === undefined ? undefined : uriKey(focusHostUri);
-    // A changed retained document can alter diagnostics for the focused file. Invalidate its current cached entry before
-    // every subsequent change notification, leaving unrelated open files untouched.
+    // A changed retained document can alter diagnostics for any open importer. Invalidate every retained document's
+    // current cached entry before each change notification; a later diagnostics query requests a fresh publication.
     const invalidateStaleDiagnostics = () => {
-      if (focusDiagnosticKey === undefined) return;
-      this.diagnostics.delete(focusDiagnosticKey);
-      this.invalidatedDiagnostics.add(focusDiagnosticKey);
+      for (const hostUri of this.openDocuments.values()) {
+        const diagnosticKey = uriKey(hostUri);
+        this.diagnostics.delete(diagnosticKey);
+        this.invalidatedDiagnostics.add(diagnosticKey);
+      }
     };
     for (const key of [...this.openDocuments.keys()]) {
       if (key === skipKey) continue;
