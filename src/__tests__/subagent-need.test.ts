@@ -80,6 +80,29 @@ describe("needReminder", () => {
     expect(text).not.toMatch(/[\u0000-\u001f\u202a-\u202e\u200f]/);
     expect(text).toContain("okevil");
   });
+
+  it("masks credentials in the full question and options before cutting the reminder when redaction is on", () => {
+    const previous = process.env.OMC_REDACT_TOOL_OUTPUT;
+    process.env.OMC_REDACT_TOOL_OUTPUT = "1";
+    try {
+      const question = `${'x'.repeat(235)} https://deploy:hunter2zz@example.com/ trailing`;
+      const cut = needReminder({ agentId: "a1", question });
+      expect(cut).not.toContain("hunter2zz");
+      expect(cut).toContain("***");
+      expect(Buffer.byteLength(cut, "utf8")).toBeLessThanOrEqual(NEED_REMINDER_MAX_BYTES);
+
+      const rendered = needReminder({
+        agentId: "a1",
+        question: "https://user:pw-one@example.com/",
+        options: ["https://user:pw-two@example.com/"],
+      });
+      expect(rendered).not.toContain("pw-one");
+      expect(rendered).not.toContain("pw-two");
+    } finally {
+      if (previous === undefined) delete process.env.OMC_REDACT_TOOL_OUTPUT;
+      else process.env.OMC_REDACT_TOOL_OUTPUT = previous;
+    }
+  });
 });
 
 describe("recordSubagentNeed and takeSubagentNeeds", () => {
@@ -410,6 +433,24 @@ describe("subagent questions in the hooks (OMC_SUBAGENT_QUESTIONS=1)", () => {
     startAgent("a4");
     stop("a4", { last_assistant_message: "NEED: Deploy now? | yes | no" });
     expect(existsSync(pendingFile("a4"))).toBe(false);
+  });
+
+  it("masks a foreground NEED credential before cutting the reminder in the hook when redaction is on", () => {
+    const context = postToolUse(
+      {
+        tool_name: "Agent",
+        tool_input: { subagent_type: "executor", prompt: "x" },
+        tool_response: {
+          status: "completed",
+          agentId: "a1",
+          content: [{ type: "text", text: `NEED: ${"x".repeat(235)} https://deploy:hunter2zz@example.com/ trailing` }],
+        },
+      },
+      "1",
+      { OMC_REDACT_TOOL_OUTPUT: "1" },
+    );
+    expect(context).not.toContain("hunter2zz");
+    expect(context).toContain("***");
   });
 
   it("delivers pending questions in batches that fit the cleaned output and leaves the overflow pending", () => {
