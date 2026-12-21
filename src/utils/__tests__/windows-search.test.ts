@@ -96,8 +96,26 @@ describe.skipIf(!isWin)('hardenWindowsExeSearch / childEnv with real processes (
 describe('every Node entry point hardens the Windows executable search', () => {
   const read = (rel: string) => readFileSync(join(ROOT, rel), 'utf8');
   const hardens = (rel: string) => /windows-search\.(js|mjs|cjs)['"]/.test(read(rel)) && /^\s*hardenWindowsExeSearch\(\);/m.test(read(rel));
-  // A bundled library, not a process: skill-bridge.cjs is require()d by skill-injector.mjs.
-  const LIBRARY_BUNDLES = new Set(['src/hooks/learner/bridge.ts']);
+  // Bundled libraries, not processes: skill-bridge.cjs is require()d by skill-injector.mjs, and
+  // runtime-record-schemas-entry.ts is bundled into src/team/runtime-record-schemas.generated.ts.
+  const LIBRARY_BUNDLES = new Set(['src/hooks/learner/bridge.ts', 'scripts/runtime-record-schemas-entry.ts']);
+  // Provider scripts that do not call the hardening yet. Any other unhardened entry point fails the scan.
+  const UNHARDENED: Record<string, string> = {
+    'scripts/provider/probe-agent-id.cjs': 'no child_process import',
+    'scripts/provider/provider-advisor.cjs': 'spawns child processes; hardening is a separate change',
+    'scripts/provider/provider-bash-guard.cjs': 'hook; no child_process import',
+    'scripts/provider/provider-hook-need.cjs': 'hook; no child_process import',
+    'scripts/provider/provider-hook-rescue.cjs': 'hook; no child_process import',
+    'scripts/provider/provider-key-helper.cjs': 'spawns child processes; hardening is a separate change',
+    'scripts/provider/provider-launch.cjs': 'spawns child processes; hardening is a separate change',
+    'scripts/provider/provider-proxy.mjs': 'spawns child processes; hardening is a separate change',
+    'scripts/provider/provider-quota-guard.cjs': 'spawns child processes; hardening is a separate change',
+    'scripts/provider/provider-quota.cjs': 'no child_process import',
+    'scripts/provider/provider-slot-hold.cjs': 'no child_process import',
+    'scripts/provider/provider-task-log.cjs': 'spawns child processes; hardening is a separate change',
+    'scripts/provider/provider-team.cjs': 'spawns child processes; hardening is a separate change',
+    'scripts/provider/provider-worker.cjs': 'spawns child processes; hardening is a separate change',
+  };
 
   function entryPoints(): string[] {
     const found = new Set<string>();
@@ -141,19 +159,41 @@ describe('every Node entry point hardens the Windows executable search', () => {
     for (const name of readdirSync(join(ROOT, 'templates', 'hooks')).filter((n) => n.endsWith('.mjs'))) found.add(`templates/hooks/${name}`);
     found.add('scripts/run-provider-advisor.js'); // `omc ask` spawns it
     found.add('src/hud/index.ts'); // the HUD statusline wrapper imports dist/hud/index.js
+    // scripts/*.cjs is not the only directory with processes: every script under scripts/provider/ is scanned.
+    for (const name of readdirSync(join(ROOT, 'scripts', 'provider')).filter((n) => /\.(cjs|mjs)$/.test(n))) {
+      found.add(`scripts/provider/${name}`);
+    }
+    found.add('src/features/watch-pr/capture-cli.ts'); // documented direct capture entry (skills/babysit)
     return [...found].sort();
   }
 
   it('finds the known entry points', () => {
     const found = entryPoints();
     for (const known of ['scripts/run.cjs', 'src/cli/index.ts', 'src/mcp/standalone-server.ts', 'src/mcp/team-server.ts',
-      'src/team/runtime-cli.ts', 'scripts/cleanup-orphans.mjs', 'templates/hooks/pre-tool-use.mjs']) {
+      'src/team/runtime-cli.ts', 'scripts/cleanup-orphans.mjs', 'templates/hooks/pre-tool-use.mjs', 'src/features/watch-pr/capture-cli.ts']) {
       expect(found).toContain(known);
     }
   });
 
   it('each entry point imports and calls hardenWindowsExeSearch()', () => {
-    expect(entryPoints().filter((rel) => !hardens(rel))).toEqual([]);
+    expect(entryPoints().filter((rel) => !hardens(rel) && !(rel in UNHARDENED))).toEqual([]);
   });
 
+  it('UNHARDENED lists only provider scripts that still lack the call', () => {
+    const found = entryPoints();
+    expect(Object.keys(UNHARDENED).filter((rel) => !found.includes(rel) || hardens(rel))).toEqual([]);
+  });
+
+});
+
+describe('scripts/omc-doctor.mjs sets the variable before its first spawn', () => {
+  // The doctor imports no plugin files, so it sets the variable inline. Every spawn it makes after that line, npm-latest included, inherits it.
+  it('sets NoDefaultCurrentDirectoryInExePath above the first spawn call', () => {
+    const lines = readFileSync(join(ROOT, 'scripts', 'omc-doctor.mjs'), 'utf8').split('\n');
+    const isCode = (line: string) => !/^\s*\/\//.test(line);
+    const setAt = lines.findIndex((line) => isCode(line) && /process\.env\.NoDefaultCurrentDirectoryInExePath\s*=\s*'1'/.test(line));
+    const spawnAt = lines.findIndex((line) => isCode(line) && /\b(spawnSync|spawn|execSync|execFileSync|execFile|exec)\(/.test(line));
+    expect(setAt).toBeGreaterThanOrEqual(0);
+    expect(spawnAt).toBeGreaterThan(setAt);
+  });
 });

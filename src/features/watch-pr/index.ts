@@ -18,3 +18,44 @@ export {
   type WatchVerdict,
   type WatchVerdictKind,
 } from './policy.js';
+export {
+  parseWatchObservation,
+  resolveWatchChecks,
+  type WatchChecks,
+  type WatchIdentity,
+  type WatchNonEmpty,
+  type WatchObservation,
+  type WatchQueryFailure,
+  type WatchSnapshot,
+} from './snapshots.js';
+export {
+  createWatchRun,
+  runWatchStep,
+  WatchQueryError,
+  type WatchReadDependencies,
+  type WatchRunOptions,
+  type WatchRunState,
+  type WatchRunStep,
+} from './runner.js';
+export {
+  captureGithubObservation,
+  createGhProcessExecutor,
+  createGhWatchReader,
+  type CaptureOptions,
+  type GhCommandResult,
+  type GhExecutor,
+  type GhProcessLimits,
+  type GhTarget,
+  type GhWatchReader,
+  type GhWatchReaderOptions,
+} from './github-reader.js';
+export {
+  observeWatchStatus,
+  queryBackoffSeconds,
+  selectWatchStackVerdict,
+  type WatchBlockerTier,
+  type WatchContribution,
+  type WatchExitCode,
+  type WatchStackVerdict,
+  type WatchStatus,
+} from './stack-policy.js';

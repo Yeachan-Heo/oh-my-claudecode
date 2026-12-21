@@ -6,13 +6,13 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { WRITE_PATH_FIELDS, WRITE_TOOLS } from '../../scripts/lib/kernel-path.mjs';
 import {
   carefulLabel,
   freezeVerdict,
-  guardStatePath,
+  guardStatePaths,
   readGuardState,
   removeGuardState,
   writeGuardState,
@@ -36,34 +36,59 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-describe('guardStatePath', () => {
-  it('names the file after a session id made of letters, digits, underscores and dashes', () => {
-    expect(guardStatePath(stateDir, 'ses_A-1')).toBe(join(stateDir, 'guard', 'ses_A-1.json'));
+describe('guardStatePaths', () => {
+  it('resolves the file through the canonical session-state resolver under a cwd-independent root', async () => {
+    const paths = await guardStatePaths(stateDir, 'ses_A-1');
+    expect(paths).toMatchObject({
+      writePath: join(stateDir, 'state', 'sessions', 'ses_A-1', 'guard-state.json'),
+      sessionScopedPath: join(stateDir, 'state', 'sessions', 'ses_A-1', 'guard-state.json'),
+      legacyPath: join(stateDir, 'state', 'guard-state.json'),
+    });
   });
 
-  it('hashes a session id that is not a plain name', () => {
+  it('hashes a session id that fails the shared resolver validation', async () => {
     const hash = createHash('sha256').update('../x').digest('hex');
-    expect(guardStatePath(stateDir, '../x')).toBe(join(stateDir, 'guard', `${hash}.json`));
+    const paths = await guardStatePaths(stateDir, '../x');
+    expect(paths.writePath).toBe(join(stateDir, 'state', 'sessions', hash, 'guard-state.json'));
+  });
+
+  it('uses the same extended options with or without CLAUDE_PLUGIN_ROOT', async () => {
+    const previousPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+    const previousStateDir = process.env.OMC_STATE_DIR;
+    try {
+      process.env.OMC_STATE_DIR = stateDir;
+      delete process.env.CLAUDE_PLUGIN_ROOT;
+      const fallback = [await guardStatePaths(stateDir, 'ses_A-1'), await guardStatePaths(stateDir, '../x')];
+      process.env.CLAUDE_PLUGIN_ROOT = process.cwd();
+      const plugin = [await guardStatePaths(stateDir, 'ses_A-1'), await guardStatePaths(stateDir, '../x')];
+      expect(plugin).toEqual(fallback);
+    } finally {
+      if (previousPluginRoot === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
+      else process.env.CLAUDE_PLUGIN_ROOT = previousPluginRoot;
+      if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previousStateDir;
+    }
   });
 });
 
 describe('guard state file', () => {
-  it('reads back what was written and returns null after removal', () => {
-    writeGuardState(stateDir, 'ses-1', { careful: true, freeze: join(base, 'src'), since: '2026-12-18T00:00:00.000Z' });
-    expect(readGuardState(stateDir, 'ses-1')).toEqual({
+  it('reads back what was written and returns null after removal', async () => {
+    await writeGuardState(stateDir, 'ses-1', { careful: true, freeze: join(base, 'src'), since: '2026-12-18T00:00:00.000Z' });
+    expect(await readGuardState(stateDir, 'ses-1')).toEqual({
       careful: true,
       freeze: join(base, 'src'),
       since: '2026-12-18T00:00:00.000Z',
     });
-    removeGuardState(stateDir, 'ses-1');
-    expect(readGuardState(stateDir, 'ses-1')).toBeNull();
+    await removeGuardState(stateDir, 'ses-1');
+    expect(await readGuardState(stateDir, 'ses-1')).toBeNull();
   });
 
-  it('returns null for a missing or corrupt file', () => {
-    expect(readGuardState(stateDir, 'ses-missing')).toBeNull();
-    mkdirSync(join(stateDir, 'guard'), { recursive: true });
-    writeFileSync(guardStatePath(stateDir, 'ses-bad'), '{not json');
-    expect(readGuardState(stateDir, 'ses-bad')).toBeNull();
+  it('returns null for a missing or corrupt file', async () => {
+    expect(await readGuardState(stateDir, 'ses-missing')).toBeNull();
+    const { writePath } = await guardStatePaths(stateDir, 'ses-bad');
+    mkdirSync(dirname(writePath), { recursive: true });
+    writeFileSync(writePath, '{not json');
+    expect(await readGuardState(stateDir, 'ses-bad')).toBeNull();
   });
 });
 
@@ -166,6 +191,124 @@ describe('carefulLabel', () => {
     'psql -c "DELETE FROM users; SELECT 1 WHERE true"',
     'sqlite3 db "DELETE FROM users" "SELECT 1 WHERE 1"',
     'psql -c "SELECT 1; DELETE FROM users"',
+    'sqlite3 db "DELETE FROM users -- WHERE omitted"',
+    'sqlite3 db "DELETE FROM users /* WHERE id = 1 */"',
+    'mysql -e "DELETE FROM users # WHERE omitted"',
+    'mysql -e "DELETE LOW_PRIORITY FROM users"',
+    'mysql -e "DELETE LOW_PRIORITY QUICK IGNORE FROM users"',
+    'mysql -e "DELETE IGNORE FROM users"',
+    'mysql -e "DELETE /**/ FROM users"',
+    'sqlite3 db "DELETE FROM [where]"',
+    '>/dev/null rm -rf build',
+    'rm >/dev/null -rf build',
+    'git >/dev/null push --force origin main',
+    'git push --force >/dev/null origin main',
+    'echo `sqlite3 db <<EOF\nDROP TABLE x;\nEOF\n`',
+    'sudo -iu root rm -rf build',
+    'sudo -s -u root rm -rf build',
+    "bash -c -e 'rm -rf build'",
+    "bash -c -- 'rm -rf build'",
+    "env -S 'rm\\_-rf\\_build'",
+    "env -S $'\\u0072m -rf build'",
+    "env -S 'bash -c' 'rm -rf build'",
+    "printf 'rm -rf build\\n' | xargs -I{} bash -c '{}'",
+    'xargs rm',
+    'xargs -I{} rm {}',
+    'xargs -I{} git {}',
+    "printf 'DROP TABLE users\\n' | xargs sqlite3 db",
+    'flags=-rf; rm "$flags" build',
+    'flags=-c; bash "$flags" "rm -rf build"',
+    'spec="push --force"; git $spec origin main',
+    'sql="DROP TABLE users"; sqlite3 db "$sql"',
+    "printf 'rm\\n' | xargs -I{} env {} -rf build",
+    "sudo -s bash -c 'rm -rf build'",
+    '"r\\\nm" -rf build',
+    'git reset --ha',
+    'git clean --for -d build',
+    'git push --forc origin main',
+    '{fd}>/dev/null rm -rf build',
+    'function clean { rm -rf build; }; clean',
+    "sqlite3 test.db <<< 'DROP TABLE users;'",
+    'sqlite3 test.db <<< "$sql"',
+    String.raw`psql -c "SELECT ARRAY[']']; DROP TABLE users;"`,
+    'flags=-rf; env -S rm "$flags" build',
+    '/usr/bin/r[m] -rf build',
+    'r{m,} -rf build',
+    "bash <<< 'rm -rf build'",
+    "bash <<'EOF'\nrm -rf build\nEOF\n",
+    "bash -s <<< 'rm -rf build'",
+    "psql db <<'EOF'\nSELECT $$O'Reilly$$; DROP TABLE users;\nEOF\n",
+    "flags=-rf; env -S \"rm '$flags' build\"",
+    "flags=-rf; env -S\"rm '$flags' build\"",
+    'rm {--recursive,--force} build',
+    'rm *.tmp',
+    String.raw`mysql -e "/*! DROP TABLE users */"`,
+    String.raw`mariadb -e "/*!80000 DELETE FROM users */"`,
+    'coproc worker { rm -rf build; }; wait',
+    'opt=unset; env --"$opt" FOO rm -rf build',
+    'env -S rm {--recursive,--force} build',
+    String.raw`mysql -e "SELECT 1--1; DROP TABLE users;"`,
+    'rm.exe -rf build',
+    "bash.exe -c 'rm -rf build'",
+    "V='x rm -rf build'; env FOO=$V",
+    String.raw`env -S 'bash -c "rm\t-rf\tbuild"'`,
+    "psql db <<'EOF'\nDO $$BEGIN DROP TABLE users; END;$$;\nEOF\n",
+    "psql db <<'EOF'\nDO $$BEGIN EXECUTE 'SELECT 1'; END;$$;\nEOF\n",
+    "V='NAME rm -rf build'; env -u $V",
+    "env -S 'bash -c # ignored\ntrue' 'rm -rf build'",
+    String.raw`env -S "bash -c 'r\\m -rf build'"`,
+    "V='core.pager=cat reset --hard'; git -c $V",
+    "V='posix -c'; bash -o $V 'rm -rf build'",
+    "V='ignored -c'; bash --rcfile $V 'rm -rf build'",
+    "V='1 rm -rf build'; timeout $V",
+    'rm {--rec"ursive",--force} build',
+    "env -S 'bash\f-c' 'rm -rf build'",
+    "env -S 'bash\v-c' 'rm -rf build'",
+    "sqlite3 test.db 'DELETE FROM whereé;'",
+    'env -u || rm -rf build',
+    'git --attr-source HEAD reset --hard',
+    "sqlite3 test.db <<'EOF'\nSELECT $author(O'Reilly); DROP TABLE users;\nEOF\n",
+    "bash -O extglob -c '/usr/bin/@(rm) -rf build'",
+    "sqlite3 test.db <<'EOF'\nSELECT $p((); DROP TABLE users; -- )\nEOF\n",
+    "psql db <<'EOF'\nSELECT 1 AS foo$$bar; DROP TABLE users;\nEOF\n",
+    "printf 'unset\\n' | xargs -I@ env --@ FOO rm -rf build",
+    "bash /dev/stdin <<< 'rm -rf build'",
+    "bash /dev/fd/0 <<< 'rm -rf build'",
+    "bash /dev/fd/3 3<<< 'rm -rf build'",
+    "bash /proc/self/fd/3 3<<< 'rm -rf build'",
+    "bash /dev/fd/3 3<<'EOF'\nrm -rf build\nEOF\n",
+    'bash /dev/fd/3',
+    'bash /dev/fd/3 3< script.sh',
+    "sqlite3 db <<'EOF'\n.print O'Reilly\nDROP TABLE users;\nEOF\n",
+    'V=(NAME rm -rf build); env -u "${V[@]}"',
+    'set -- unset; env -u "$@" rm -rf build',
+    'flock guard.lock rm -rf build',
+    "flock /tmp/lock -c 'rm -rf build'",
+    'chrt -f 10 rm -rf build',
+    'taskset 0x1 rm -rf build',
+    "script out -c 'rm -rf build'",
+    "script -q -o 1M /dev/null -c 'rm -rf build'",
+    "script -q -m advanced /dev/null -c 'rm -rf build'",
+    "script -q /dev/null <<< 'rm -rf build'",
+    "V='rm -rf build wrapper'; $V/env true",
+    "sqlite3 db <<'EOF'\nSELECT $é(O'Reilly); DROP TABLE users;\nEOF\n",
+    "env -S 'sqlite3 db' <<EOF\nDROP TABLE users;\nEOF\n",
+    "bash -c 'sqlite3 db' <<EOF\nDROP TABLE users;\nEOF\n",
+    "psql db <<EOF\nSELECT 1 # 1; DROP TABLE users;\nEOF\n",
+    "sqlite3 test.db <<EOF\nDR\\\nOP TABLE users;\nEOF\n",
+    "sql='DROP TABLE users'; sqlite3 test.db <<EOF\n$sql\nEOF\n",
+    'rm --rec build',
+    String.raw`psql -c "WITH one AS (SELECT 1 WHERE 1) DELETE FROM users"`,
+    String.raw`sqlite3 db "WITH one AS (SELECT 1 WHERE 1) DELETE FROM users"`,
+    String.raw`sqlite3 db "DELETE FROM users RETURNING (SELECT 1 WHERE 1)"`,
+    String.raw`psql -c "SELECT E'can\'t'; DROP TABLE users"`,
+    String.raw`mysql -e "SELECT 'can\'t'; DROP TABLE users"`,
+    String.raw`psql -c "SELECT 'a\' AS x; DROP TABLE users"`,
+    String.raw`mysql -e "SELECT 'a\'; DROP TABLE users"`,
+    'cat <<EOF\n$(rm -rf build)\nEOF\n',
+    'cat <<EOF\n`rm -rf build`\nEOF\n',
+    "sqlite3 db 'DELETE /* /* */ FROM users'",
+    "psql -c 'DELETE /* /* */ */ FROM users'",
     '$RM -rf dir',
     "$'\\x72m' -rf dir",
     'bash -c "$CMD"',
@@ -185,6 +328,10 @@ describe('carefulLabel', () => {
     expect(carefulLabel('$RM -rf dir')).toBe(UNREADABLE);
     expect(carefulLabel("$'\\x72m' -rf dir")).toBe(UNREADABLE);
     expect(carefulLabel('bash -c "$CMD"')).toBe(UNREADABLE);
+    expect(carefulLabel(`env -S '${'-S '.repeat(2000)}rm -rf build'`)).toBe(UNREADABLE);
+    const tags = Array.from({ length: 70 }, (_, index) => `t${index}`);
+    const sql = tags.map((tag) => `DO $${tag}$`).join('') + [...tags].reverse().map((tag) => `$${tag}$`).join('');
+    expect(carefulLabel(`psql db <<'EOF'\n${sql}\nEOF\n`)).toBe(UNREADABLE);
   });
 
   it.each([
@@ -198,6 +345,75 @@ describe('carefulLabel', () => {
     'psql -c "SELECT 1"',
     'sqlite3 db.sqlite "DELETE FROM t WHERE id = 1"',
     'sqlite3 db.sqlite "SELECT 1; DELETE FROM t WHERE id = 1"',
+    'sqlite3 db.sqlite "DELETE FROM t WHERE id = 1 -- DROP TABLE t"',
+    'sqlite3 db.sqlite "SELECT 1 -- DROP TABLE t"',
+    'sqlite3 db.sqlite "DELETE FROM t WHERE name = \'DROP TABLE t\'"',
+    'sqlite3 db.sqlite "DELETE FROM t WHERE name = \'-- WHERE omitted\' AND id = 1"',
+    'sqlite3 db.sqlite "DELETE FROM t WHERE name = \'; DROP TABLE t\'"',
+    'sqlite3 db.sqlite "DELETE FROM [t] WHERE [where] = 1"',
+    '>/dev/null ls -la',
+    'rm >/dev/null file.txt',
+    'git >/dev/null status',
+    'echo `cat <<EOF\nhello\nEOF\n`',
+    "cat <<'EOF'\n$(rm -rf build)\nEOF\n",
+    'sudo -iu root echo hi',
+    "bash -c -e 'echo hi'",
+    "bash -c -- 'echo hi'",
+    "env -S 'echo hi'",
+    "env -S 'bash -c' 'echo hi'",
+    "printf 'rm -rf build\\n' | xargs -I{} bash -c 'echo hi'",
+    'xargs echo hi',
+    'rm -- "$file"',
+    'sudo -s echo hi',
+    'git -C "$dir" status',
+    'git status "$path"',
+    'git reset --soft HEAD~1',
+    'git push --follow-tags origin main',
+    '{fd}>/dev/null echo hi',
+    'function clean { echo hi; }; clean',
+    "sqlite3 test.db <<< 'SELECT 1;'",
+    String.raw`psql -c "SELECT ARRAY[']']"`,
+    'flags=-rf; env -S echo "$flags"',
+    "bash script.sh <<< 'rm -rf build'",
+    "bash <<< 'echo hi'",
+    "psql db <<'EOF'\nSELECT $$O'Reilly$$\nEOF\n",
+    'rm -- {--recursive,--force}',
+    "rm '*.tmp'",
+    String.raw`mysql -e "SELECT 1 /*! */"`,
+    'coproc worker { echo hi; }; wait',
+    'env -S echo {a,b}',
+    String.raw`mysql -e "SELECT 1--1"`,
+    String.raw`mysql -e "SELECT 1 -- DROP TABLE users"`,
+    'rm.exe -f file',
+    'V=x; env FOO="$V" echo hi',
+    "psql db <<'EOF'\nDO $$BEGIN RAISE NOTICE 'hi'; END;$$;\nEOF\n",
+    'V=NAME; env -u "$V" echo hi',
+    'git -c core.pager=cat reset --soft HEAD~1',
+    "bash -o pipefail -c 'echo hi'",
+    'timeout 1 echo hi',
+    'rm "{--recursive,--force}"',
+    "sqlite3 test.db 'DELETE FROM whereé WHERE id=1;'",
+    'git --attr-source HEAD status',
+    "sqlite3 test.db <<'EOF'\nSELECT $author(O'Reilly);\nEOF\n",
+    "psql db <<'EOF'\nSELECT 1 AS foo$$bar;\nEOF\n",
+    "bash /dev/stdin <<< 'echo hi'",
+    "bash /dev/fd/0 <<< 'echo hi'",
+    "bash /dev/fd/3 3<<< 'echo hi'",
+    "bash /dev/fd/3 3<<'EOF'\necho hi\nEOF\n",
+    "script -q /dev/null <<< 'echo hi'",
+    "script -q -o 1M /dev/null -c 'echo hi'",
+    "sqlite3 db <<'EOF'\nSELECT $é(O'Reilly);\nEOF\n",
+    "sqlite3 db <<'EOF'\n.print O'Reilly\nSELECT 1;\nEOF\n",
+    "sqlite3 db <<'EOF'\n.print DROP TABLE users;\nSELECT 1;\nEOF\n",
+    "env -S 'sqlite3 db' <<EOF\nSELECT 1;\nEOF\n",
+    String.raw`psql -c "SELECT 1 # 1"`,
+    "sqlite3 test.db <<'EOF'\nDR\\\nOP TABLE users;\nEOF\n",
+    "sqlite3 test.db <<'EOF'\n$sql\nEOF\n",
+    String.raw`psql -c "WITH one AS (SELECT 1) DELETE FROM users WHERE id = 1"`,
+    String.raw`psql -c "DELETE FROM users WHERE id IN (SELECT id FROM other WHERE active)"`,
+    String.raw`psql -c "SELECT E'can\'t'"`,
+    String.raw`mysql -e "SELECT 'C:\\path'"`,
+    "psql -c 'SELECT 1 /* /* */ */'",
     'for f in a b; do echo "$f"; done',
   ])('does not ask before running %j', (command) => {
     expect(carefulLabel(command)).toBeNull();

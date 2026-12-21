@@ -440,6 +440,9 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
         /^\.hud-call-counts\.json\.tmp\./,
         /^hud-call-counts\.json\.rollback\./,
       ];
+      // Directories of the ending session only: the pending subagent questions (scripts/lib/subagent-need.mjs), one file per
+      // agent. These are removed with their contents; the file patterns above remove files only.
+      const endingSessionDirPatterns = [/^subagent-need$/];
       const isEndingSession = (sid: string): boolean =>
         typeof endingSessionId === 'string'
         && endingSessionId.length > 0
@@ -460,10 +463,16 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
             const activePatterns = isEndingSession(sid)
               ? [...crossSessionSafePatterns, ...endingSessionOnlyPatterns]
               : crossSessionSafePatterns;
+            const activeDirPatterns = isEndingSession(sid) ? endingSessionDirPatterns : [];
 
             const sessionFiles = fs.readdirSync(sessionDir);
             for (const file of sessionFiles) {
-              if (activePatterns.some(p => p.test(file))) {
+              if (activeDirPatterns.some(p => p.test(file))) {
+                try {
+                  fs.rmSync(path.join(sessionDir, file), { recursive: true, force: true });
+                  filesRemoved++;
+                } catch (_error) { /* ignore */ }
+              } else if (activePatterns.some(p => p.test(file))) {
                 try {
                   fs.unlinkSync(path.join(sessionDir, file));
                   filesRemoved++;
