@@ -2,9 +2,10 @@
  * `omc secrets check`: plain-text notification secrets in the user's config file.
  *
  * Reads .omc-config.json in the Claude config directory and reports the JSON path of every non-empty botToken,
- * webhookUrl or appToken under `notifications` and `notificationProfiles`. Values are never printed. With --helper
- * the secrets helper is run once: each name read from 1Password (`secrets.op`) is listed with its status, and any helper
- * status other than ok is an error. Exit codes: 0 clean, 1 plain text found, 2 error or helper failure.
+ * webhookUrl, appToken or appSecret under `notifications`, `notificationProfiles` and the legacy `stopHookCallbacks`
+ * block. Values are never printed. With --helper the secrets helper is run once: each name read from 1Password
+ * (`secrets.op`) is listed with its status, and any helper status other than ok is an error. Exit codes: 0 clean,
+ * 1 plain text found, 2 error or helper failure.
  *
  * `omc secrets audit --op` lists the decisions taken for 1Password items (never a value).
  */
@@ -16,7 +17,7 @@ import { loadSecretsHelper } from '../../notifications/secrets-helper.js';
 import { readAudit } from '../../../scripts/lib/secret-audit.mjs';
 import { secretsDir } from '../../../scripts/lib/secret-store.mjs';
 
-const SECRET_KEYS: ReadonlySet<string> = new Set(['botToken', 'webhookUrl', 'appToken']);
+const SECRET_KEYS: ReadonlySet<string> = new Set(['botToken', 'webhookUrl', 'appToken', 'appSecret']);
 
 export interface SecretsCheckOptions {
   json?: boolean;
@@ -50,6 +51,7 @@ function plainSecretPaths(raw: Record<string, unknown>): string[] {
       findPlainSecrets(profile, `notificationProfiles.${name}`, out);
     }
   }
+  findPlainSecrets(raw.stopHookCallbacks, 'stopHookCallbacks', out);
   return out;
 }
 

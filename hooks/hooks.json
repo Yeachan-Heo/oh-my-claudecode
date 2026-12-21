@@ -23,6 +23,16 @@
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/skill-injector.mjs"
             ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 30,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs",
+              "prompt"
+            ]
           }
         ]
       }
@@ -154,6 +164,7 @@
             "type": "command",
             "command": "node",
             "timeout": 5,
+            "async": true,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/session-events.mjs",
@@ -171,6 +182,7 @@
             "type": "command",
             "command": "node",
             "timeout": 5,
+            "async": true,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/session-events.mjs",
@@ -362,14 +374,34 @@
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/code-simplifier.mjs"
             ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 5,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs",
+              "stop"
+            ]
           }
         ]
       }
     ],
-    "Interrupt": [
+    "StopFailure": [
       {
         "matcher": "*",
         "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 5,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs",
+              "failure"
+            ]
+          },
           {
             "type": "command",
             "command": "node",
@@ -382,7 +414,7 @@
         ]
       }
     ],
-    "StopFailure": [
+    "Interrupt": [
       {
         "matcher": "*",
         "hooks": [

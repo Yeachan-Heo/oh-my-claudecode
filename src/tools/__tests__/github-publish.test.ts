@@ -288,7 +288,7 @@ describe.skipIf(IS_WINDOWS)('github_publish and github_identity_status', () => {
     const result = await tool('github_view').handler({ kind: 'issue', number: 1 });
     expect(result.isError).toBeFalsy();
     expect(calls().some((call) => call.args[0] === 'repo')).toBe(false);
-    expect(calls().at(-1)).toMatchObject({ args: ['issue', 'view', '1', '--repo', 'acme/widgets'], token: 'bot-token' });
+    expect(calls().at(-1)).toMatchObject({ args: ['issue', 'view', '1', '--repo', 'github.com/acme/widgets'], token: 'bot-token' });
   });
 
   it('is absent from the tool list without the github group', async () => {

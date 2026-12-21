@@ -96,8 +96,9 @@ function sandboxRules(ctx: CheckContext, section: NonNullable<PolicyDocument['sa
     ));
   }
   if (section.requireStrictAllowlist === true) {
-    const domains = effectiveSetting(ctx.evidence, ['sandbox', 'network', 'allowedDomains'])?.value;
-    if (!Array.isArray(domains) || domains.length === 0) {
+    // The domain list merges across sources; a bare wildcard allows every domain and is not an allow-list.
+    const domains = listAcrossSources(ctx.evidence, ['sandbox', 'network', 'allowedDomains']);
+    if (domains.length === 0 || domains.includes('*')) {
       findings.push(finding(
         'policy/sandbox-allowlist-missing',
         locate(ctx.evidence, ['sandbox', 'network', 'allowedDomains']),
@@ -183,7 +184,10 @@ function hookRules(ctx: CheckContext, section: NonNullable<PolicyDocument['hooks
   const findings: PolicyFinding[] = [];
   const commands = hookCommands(ctx.evidence);
   for (const required of section.requireCommands ?? []) {
-    if (!commands.some((hook) => hook.command.includes(required))) {
+    // The name must stand as a whole word in the command: "pre-tool-enforcer" does not match "pre-tool-enforcer-old".
+    const escaped = required.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const whole = new RegExp(`(^|[^A-Za-z0-9_-])${escaped}($|[^A-Za-z0-9_-])`);
+    if (!commands.some((hook) => whole.test(hook.command))) {
       findings.push(finding(
         'policy/hooks-required-missing',
         'policy.jsonc:hooks.requireCommands',

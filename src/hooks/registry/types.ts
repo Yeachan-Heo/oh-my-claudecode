@@ -17,14 +17,17 @@ import type { FailMode, RiskClass } from '../../workflow/registry.js';
 export const HOOK_EVENTS = [
   'UserPromptSubmit',
   'SessionStart',
+  'ConfigChange',
   'PreToolUse',
   'PermissionRequest',
+  'Notification',
   'PostToolUse',
   'PostToolUseFailure',
   'SubagentStart',
   'SubagentStop',
   'PreCompact',
   'Stop',
+  'StopFailure',
   'SessionEnd',
   'InstructionsLoaded',
 ] as const;

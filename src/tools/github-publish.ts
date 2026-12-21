@@ -103,7 +103,7 @@ const publishShape = {
 /** One gh call. Its stderr is the error detail; the token is never in argv, so it cannot appear here. */
 async function gh(args: string[], env: NodeJS.ProcessEnv): Promise<string> {
   try {
-    const { stdout } = await execFileAsync('gh', args, { env, timeout: GH_TIMEOUT_MS, maxBuffer: GH_MAX_BUFFER_BYTES });
+    const { stdout } = await execFileAsync('gh', args, { env, timeout: GH_TIMEOUT_MS, maxBuffer: GH_MAX_BUFFER_BYTES, windowsHide: true });
     return stdout;
   } catch (error) {
     const stderr = (error as { stderr?: unknown }).stderr;

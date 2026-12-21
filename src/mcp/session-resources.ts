@@ -16,15 +16,16 @@ import {
   ReadResourceRequestSchema,
   type ServerCapabilities,
 } from '@modelcontextprotocol/sdk/types.js';
-import { buildCurrentProjectTargets, isConfinedPath } from '../features/session-history-search/index.js';
-import { readTranscriptEntries, slimSession, textOf } from '../features/session-history-search/slim.js';
-import { redactTokens } from '../notifications/redact.js';
+import { buildCurrentProjectTranscriptTargets, isConfinedPath } from '../features/session-history-search/index.js';
+import { readTranscriptEntries, redactSessionText, slimSession, textOf } from '../features/session-history-search/slim.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 
 const URI_PREFIX = 'omc-session://';
 const SESSION_ID = /^[0-9a-f-]{36}$/;
 const LIST_LIMIT = 30;
 const NAME_PROMPT_CHARS = 60;
+// A name is read from the first 64 KB of a transcript at most, so listing 30 sessions reads a bounded amount.
+const NAME_SCAN_CHARS = 64 * 1024;
 const MAX_CHARS = 32_000;
 
 interface ProjectSession {
@@ -45,7 +46,7 @@ export function serverCapabilities(enabled: boolean): ServerCapabilities {
 /** The newest project transcripts, one per session id, newest first. */
 function projectSessions(projectRoot: string): ProjectSession[] {
   const byId = new Map<string, ProjectSession>();
-  for (const target of buildCurrentProjectTargets(projectRoot)) {
+  for (const target of buildCurrentProjectTranscriptTargets(projectRoot)) {
     if (target.sourceType !== 'project-transcript' || !target.filePath.endsWith('.jsonl')) continue;
     const id = basename(target.filePath, '.jsonl');
     if (!SESSION_ID.test(id)) continue;
@@ -61,24 +62,27 @@ function projectSessions(projectRoot: string): ProjectSession[] {
   return [...byId.values()].sort((a, b) => b.mtimeMs - a.mtimeMs);
 }
 
-/** The session's ai-title, or else the start of its first prompt; redacted before it is cut. */
+/**
+ * The session's ai-title, or else the start of its first prompt; redacted before it is cut. Only the first
+ * NAME_SCAN_CHARS characters of the transcript are read, so an ai-title further in is not used.
+ */
 async function sessionName(filePath: string): Promise<string | undefined> {
   let prompt: string | undefined;
-  for await (const entry of readTranscriptEntries(filePath)) {
+  for await (const entry of readTranscriptEntries(filePath, NAME_SCAN_CHARS)) {
     if (entry.type === 'ai-title' && typeof entry.aiTitle === 'string') {
       const title = entry.aiTitle.replace(/\s+/g, ' ').trim();
-      if (title) return redactTokens(title);
+      if (title) return redactSessionText(title);
     }
     if (prompt === undefined && entry.type === 'user' && entry.isMeta !== true && entry.isSidechain !== true) {
       const text = textOf(entry).replace(/\s+/g, ' ').trim();
-      if (text) prompt = redactTokens(text).slice(0, NAME_PROMPT_CHARS);
+      if (text) prompt = redactSessionText(text).slice(0, NAME_PROMPT_CHARS);
     }
   }
   return prompt;
 }
 
 /** A transcript is read only when its real path stays inside its own project directory. */
-function isConfinedTranscript(filePath: string): boolean {
+export function isConfinedTranscript(filePath: string): boolean {
   const projectsDir = join(getClaudeConfigDir(), 'projects');
   const projectDir = join(projectsDir, relative(projectsDir, filePath).split(sep)[0]);
   try {

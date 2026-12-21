@@ -31,8 +31,8 @@ const OP_CACHE_MS = 300_000;
 const OP_FAILURE_CACHE_MS = 5_000;
 
 /**
- * The only variables the helper may provide: notification tokens and URLs, the factory HMAC secret, and the credentials of
- * the GitHub identity profile.
+ * The only variables the helper may provide: notification tokens and URLs, the Feishu app secret, the factory HMAC
+ * secret, and the credentials of the GitHub identity profile.
  */
 const HELPER_NAMES = [
   "OMC_GITHUB_BOT_TOKEN",
@@ -44,8 +44,12 @@ const HELPER_NAMES = [
   "OMC_SLACK_WEBHOOK_URL",
   "OMC_SLACK_BOT_TOKEN",
   "OMC_SLACK_APP_TOKEN",
+  "OMC_FEISHU_APP_SECRET",
   "OMC_FACTORY_HMAC_SECRET",
 ] as const;
+
+/** Names that config.ts reads as alternatives for one value. A value set under any name of a group fills the group. */
+const ALIAS_GROUPS: readonly (readonly string[])[] = [["OMC_TELEGRAM_BOT_TOKEN", "OMC_TELEGRAM_NOTIFIER_BOT_TOKEN"]];
 
 export type SecretsHelperStatus =
   | "disabled"
@@ -220,7 +224,10 @@ export function secretsEnvironment(): NodeJS.ProcessEnv {
   let changed = false;
   for (const name of HELPER_NAMES) {
     const value = helper.values[name];
-    if (value !== undefined && (helper.overrideExisting || !process.env[name])) {
+    if (value === undefined) continue;
+    const aliases = ALIAS_GROUPS.find((names) => names.includes(name)) ?? [];
+    const setInEnv = Boolean(process.env[name]) || aliases.some((alias) => Boolean(process.env[alias]));
+    if (helper.overrideExisting || !setInEnv) {
       merged[name] = value;
       changed = true;
     }

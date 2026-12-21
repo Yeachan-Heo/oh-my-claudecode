@@ -2,7 +2,9 @@
  * omc consent: grant, list and revoke standing consents (src/lib/standing-consents.ts).
  *
  * A grant is the user's approval given in a terminal: stdin must be a TTY, and the user types "yes" to confirm.
- * The model cannot grant one from a pipe, and the PreToolUse hook refuses Bash calls of `omc consent grant`.
+ * With OMC_STANDING_CONSENTS=1 it is refused inside a Claude Code session (CLAUDECODE is set), and the PreToolUse hook
+ * refuses Bash, PowerShell and Monitor calls that name `consent grant`. Both are guards against the model's own calls,
+ * not a seal: a pseudo-terminal and an unset CLAUDECODE pass them. With the switch off, the grant runs as before.
  */
 
 import { createInterface } from 'readline/promises';
@@ -103,6 +105,10 @@ export async function consentGrantCommand(options: ConsentGrantOptions, io: Cons
       return 2;
     }
     ttlMs = parsed;
+  }
+  if (process.env.OMC_STANDING_CONSENTS === '1' && process.env.CLAUDECODE) {
+    io.printError('omc consent grant refuses to run inside a Claude Code session (CLAUDECODE is set); open a terminal yourself, outside Claude Code, and run it there; no consent was recorded');
+    return 2;
   }
   if (!io.stdinIsTTY) {
     io.printError('omc consent grant needs an interactive terminal (stdin is not a TTY); no consent was recorded');

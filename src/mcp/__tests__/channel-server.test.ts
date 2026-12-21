@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, wr
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { frameUntrusted } from '../../tools/tool-output.js';
 import {
   CHANNEL_CONTENT_MAX_BYTES,
   createChannelServer,
@@ -163,7 +164,11 @@ describe('omc-channel server', () => {
     // The content is framed, and the frame's overhead comes out of the limit. The payload is a run of whole characters.
     expect(Buffer.byteLength(params.content)).toBeLessThanOrEqual(CHANNEL_CONTENT_MAX_BYTES);
     expect(params.content).not.toContain('\ufffd');
-    expect(params.content).toMatch(/a\u00e9+/);
+    // The payload is the longest run of whole characters that fits: 'a' and as many two-byte characters as the budget allows.
+    const frame = { tool: 'channel', source: 'inbox' };
+    const payloadBytes = CHANNEL_CONTENT_MAX_BYTES - Buffer.byteLength(frameUntrusted('', frame));
+    const payload = `a${'\u00e9'.repeat(Math.floor((payloadBytes - 1) / 2))}`;
+    expect(params.content).toBe(frameUntrusted(payload, frame));
   });
 
   it('sends an entry whose claim was left by a server that is no longer running', async () => {
@@ -310,6 +315,26 @@ describe('omc-channel server', () => {
     sent[0]();
     await expect(stopped).resolves.toBe('stdin end');
     expect(readdirSync(join(inbox, 'done'))).toEqual(['a.json']);
+  });
+
+  it('ends the server when the shutdown callback throws', async () => {
+    const server = createChannelServer();
+    const [, serverTransport] = InMemoryTransport.createLinkedPair();
+    const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const stopped = runChannelServer({
+      server,
+      transport: serverTransport,
+      processRef,
+      onShutdown: () => {
+        throw new Error('close failed');
+      },
+    });
+
+    processRef.stdin.emit('end');
+    await expect(stopped).resolves.toBe('stdin end');
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('close failed'));
+    error.mockRestore();
   });
 
   it('ends the server after the 2 second cap when a send in flight never ends', async () => {

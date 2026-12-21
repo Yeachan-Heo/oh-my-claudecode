@@ -4,14 +4,14 @@
  * view is fetched, so a stored view costs no token.
  */
 
-import { credentialAuthKey } from '../lib/github-view-cache.js';
+import { resolveAuth, type ResolvedAuth, type ViewCredential } from '../lib/github-view-auth.js';
 import { secretsEnvironment } from '../notifications/secrets-helper.js';
 import { mintInstallationToken } from './app-token.js';
 import { identityEnv, identityProcessEnv, loadGithubProfile } from './profile.js';
 
 export interface ReadIdentity {
-  /** Names whose credentials fetched the view; undefined turns the view cache off for this read. */
-  authKey: string | undefined;
+  /** Whose credentials fetch the view (the cache key and the bound gh credential); undefined turns the view cache off. */
+  auth: () => Promise<{ key: string; credential?: ViewCredential } | undefined>;
   /** The environment for a gh fetch. An app profile mints its installation token here, once per fetch. */
   env: () => Promise<NodeJS.ProcessEnv>;
 }
@@ -29,18 +29,18 @@ function pemFrom(value: string): string {
 }
 
 /** The read identity for `repo`. Throws when a configured profile is invalid or its token is not set. */
-export function readIdentity(repo: string): ReadIdentity {
+export function readIdentity(repo: string, cwd: string = process.cwd()): ReadIdentity {
   const profile = loadGithubProfile();
   if (!profile) {
-    return { authKey: credentialAuthKey(process.env), env: async () => process.env };
+    return { auth: (): Promise<ResolvedAuth | undefined> => resolveAuth(repo, cwd), env: async () => process.env };
   }
   if (profile.kind !== 'app-installation') {
     const env = identityProcessEnv(identityEnv(profile));
-    return { authKey: credentialAuthKey(env), env: async () => env };
+    return { auth: () => resolveAuth(repo, cwd, env), env: async () => env };
   }
   return {
     // The base URL is part of the key: the same installation id on two hosts is two different views.
-    authKey: `app:${profile.appId}:${profile.installationId}${profile.apiBaseUrl ? `:${profile.apiBaseUrl}` : ''}`,
+    auth: async () => ({ key: `app:${profile.appId}:${profile.installationId}${profile.apiBaseUrl ? `:${profile.apiBaseUrl}` : ''}` }),
     env: async () => {
       const privateKey = secretsEnvironment().OMC_GITHUB_APP_PRIVATE_KEY;
       if (!privateKey) {
@@ -49,7 +49,8 @@ export function readIdentity(repo: string): ReadIdentity {
       const token = await mintInstallationToken({
         appId: profile.appId,
         installationId: profile.installationId,
-        repo,
+        // gh takes [HOST/]OWNER/REPO; the installation token names only OWNER/REPO.
+        repo: repo.split('/').slice(-2).join('/'),
         permissions: profile.permissions,
         privateKeyPem: pemFrom(privateKey),
         apiBaseUrl: profile.apiBaseUrl,

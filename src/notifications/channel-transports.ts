@@ -29,7 +29,8 @@ export interface ChannelDestination {
   platform: ChannelPlatform;
   /** Longest message the platform takes, in characters; a text block is cut to it. */
   textLimit: number;
-  sendText(text: string): Promise<string>;
+  /** `silent` asks for no notification on the chat's side; only Telegram takes the flag. */
+  sendText(text: string, silent: boolean): Promise<string>;
   editText(messageId: string, text: string): Promise<void>;
   deleteText(messageId: string): Promise<void>;
   /** Typing indicator; absent where the platform has none. */
@@ -90,7 +91,7 @@ export function slackEscape(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-/** A Telegram destination for one chat. Drafts are sent silently; the chat is not pinged for each edit. */
+/** A Telegram destination for one chat. Drafts are sent silently and the chat is not pinged for each edit; text blocks ping. */
 export function telegramDestination(config: { botToken: string; chatId: string }, http: HttpClient): ChannelDestination {
   const call = async (method: string, payload: Record<string, unknown>): Promise<unknown> => {
     const response = await http({
@@ -114,8 +115,8 @@ export function telegramDestination(config: { botToken: string; chatId: string }
   return {
     platform: 'telegram',
     textLimit: TELEGRAM_TEXT_LIMIT,
-    async sendText(text) {
-      const result = (await call('sendMessage', { chat_id: config.chatId, text, disable_notification: true })) as { message_id: number };
+    async sendText(text, silent) {
+      const result = (await call('sendMessage', { chat_id: config.chatId, text, disable_notification: silent })) as { message_id: number };
       return String(result.message_id);
     },
     async editText(messageId, text) {

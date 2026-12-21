@@ -41,6 +41,20 @@ describe("omc secrets check", () => {
     expect(output).not.toContain("123:ABC");
   });
 
+  it("exits 1 for a plain-text Feishu app secret under notifications", () => {
+    writeConfig(JSON.stringify({ notifications: { feishu: { enabled: true, appId: "a", appSecret: "fs-secret", chatId: "c" } } }));
+    expect(secretsCheckCommand({})).toBe(1);
+    const output = logs.join("\n");
+    expect(output).toContain("notifications.feishu.appSecret");
+    expect(output).not.toContain("fs-secret");
+  });
+
+  it("exits 1 for a plain-text token in the legacy stopHookCallbacks block", () => {
+    writeConfig(JSON.stringify({ stopHookCallbacks: { telegram: { enabled: true, botToken: "123:ABC", chatId: "1" } } }));
+    expect(secretsCheckCommand({})).toBe(1);
+    expect(logs.join("\n")).toContain("stopHookCallbacks.telegram.botToken");
+  });
+
   it("also checks notificationProfiles", () => {
     writeConfig(
       JSON.stringify({

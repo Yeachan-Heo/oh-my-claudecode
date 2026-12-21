@@ -1,5 +1,12 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type BetterSqlite3 from "better-sqlite3";
 import { drainIngress, openIngressQueue, retryDelayMs } from "../ingress-queue.js";
+
+const Database = createRequire(import.meta.url)("better-sqlite3") as typeof BetterSqlite3;
 
 describe("ingress queue", () => {
   it("stores an enqueued reply as pending with its payload", () => {
@@ -70,6 +77,48 @@ describe("ingress queue", () => {
 
     expect(result).toEqual({ delivered: 1, failed: 1 });
     expect(queue.countByState()).toEqual({ pending: 1, done: 1, dead: 0 });
+    queue.close();
+  });
+});
+
+describe("ingress queue on disk", () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "omc-ingress-queue-"));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("blanks the payload of a delivered row, so the reply text is not kept", async () => {
+    const file = join(dir, "ingress.sqlite");
+    const queue = openIngressQueue(file);
+    const id = queue.enqueue("telegram", { paneId: "%3", text: "secret reply" }, 0);
+    await drainIngress(queue, async () => true, () => 0);
+    queue.close();
+
+    const raw = new Database(file);
+    const row = raw
+      .prepare<[number], { state: string; payload: string }>("SELECT state, payload FROM ingress WHERE id = ?")
+      .get(id);
+    raw.close();
+    expect(row).toEqual({ state: "done", payload: "null" });
+  });
+
+  it("marks an unreadable row dead and keeps the drain going past it", async () => {
+    const file = join(dir, "ingress.sqlite");
+    const queue = openIngressQueue(file);
+    queue.enqueue("telegram", { paneId: "%3", text: "ok" }, 0);
+    const raw = new Database(file);
+    raw
+      .prepare("INSERT INTO ingress (platform, ts, payload, state, attempts, next_at) VALUES ('telegram', ?, '{not json', 'pending', 0, 0)")
+      .run(new Date(0).toISOString());
+    raw.close();
+
+    await expect(drainIngress(queue, async () => true, () => 0)).resolves.toEqual({ delivered: 1, failed: 0 });
+    expect(queue.listDead()).toMatchObject([{ platform: "telegram", state: "dead", lastError: "unreadable payload" }]);
     queue.close();
   });
 });

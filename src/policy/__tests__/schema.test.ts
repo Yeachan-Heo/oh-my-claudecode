@@ -69,6 +69,14 @@ describe('policy.jsonc schema', () => {
     expect(result.findings[0].checkId).toBe(POLICY_INVALID_CHECK);
   });
 
+  it('reports an inherited object name such as constructor as an unknown key, without a crash', () => {
+    for (const text of ['{ "constructor": {} }', '{ "toString": "x" }', '{ "permissions": { "constructor": {} } }']) {
+      const result = parsePolicy(text);
+      expect(result.policy).toBeNull();
+      expect(result.findings.map((finding) => finding.message)).toEqual([expect.stringContaining('unknown key')]);
+    }
+  });
+
   it('reports a document that is not an object', () => {
     expect(parsePolicy('["permissions"]').findings).toHaveLength(1);
   });

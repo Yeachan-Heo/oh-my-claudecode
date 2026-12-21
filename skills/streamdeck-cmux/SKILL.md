@@ -121,8 +121,9 @@ The panel shows the rows of `omc deck status --json`. For each row with `reachab
 
 A row whose `coordinator` is set is answered through the coordinator, not through `omc deck reply`.
 
-After a reply, the next `omc deck status --json` read shows the new state. The hooks remove an entry when the session moves
-on (a tool runs, a prompt is submitted, or the turn ends without a block).
+After a successful reply, the entry is removed, so the next `omc deck status --json` read no longer lists it. The hooks remove
+an entry when the session moves on (the tool it names finishes or fails, a prompt is submitted, the turn ends, or the session
+ends). Nothing is listed while `deck.enabled` is off.
 
 ## Verification
 

@@ -2,6 +2,10 @@
   "about": "OMC_* environment variables read by production code under src/ (literal process.env reads including through local aliases, defaulted bindings, typed environment parameters, local readers, constants and iterated literal lists). class: public when README.md or docs/ mention the name, internal otherwise. Review the class per name; the test tests/lint/omc-env-inventory.test.ts fails on any read missing from this list and on any listed name that is no longer read.",
   "variables": [
     {
+      "name": "OMC_ACCOUNTS_STATE_DIR",
+      "class": "public"
+    },
+    {
       "name": "OMC_ACCOUNT_POOL",
       "class": "public"
     },
@@ -216,6 +220,10 @@
     {
       "name": "OMC_DELEGATION_ROUTING_ENABLED",
       "class": "internal"
+    },
+    {
+      "name": "OMC_DESKTOP",
+      "class": "public"
     },
     {
       "name": "OMC_DISABLE_ALIAS_RESOLVER",
@@ -498,6 +506,22 @@
       "class": "public"
     },
     {
+      "name": "OMC_JEV_ONNX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_ONNX_MAX_CHARS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_ONNX_MAX_LOADED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_ONNX_THREADS",
+      "class": "public"
+    },
+    {
       "name": "OMC_JEV_POOL_SESSION_COUNTER",
       "class": "public"
     },
@@ -528,6 +552,10 @@
     {
       "name": "OMC_JOB_ID",
       "class": "internal"
+    },
+    {
+      "name": "OMC_KNOWLEDGE_MODE",
+      "class": "public"
     },
     {
       "name": "OMC_LOCK_DEBUG",
@@ -566,11 +594,19 @@
       "class": "public"
     },
     {
+      "name": "OMC_MCP_PAYLOAD_FILTER",
+      "class": "public"
+    },
+    {
       "name": "OMC_MCP_REGISTRY_PATH",
       "class": "internal"
     },
     {
       "name": "OMC_MIGRATE_LEGACY_STATE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MISSION_BOARD_SERVE",
       "class": "public"
     },
     {
@@ -738,6 +774,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_PROVIDER_PROXY_DIR",
+      "class": "public"
+    },
+    {
       "name": "OMC_PYTHON_LSP",
       "class": "internal"
     },
@@ -862,6 +902,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_RTK_CHECK",
+      "class": "public"
+    },
+    {
       "name": "OMC_RULES_NATIVE_DEDUPE",
       "class": "public"
     },
@@ -918,6 +962,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_SKILL_CURATOR",
+      "class": "public"
+    },
+    {
       "name": "OMC_SKIP_HOOKS",
       "class": "public"
     },
@@ -955,6 +1003,10 @@
     },
     {
       "name": "OMC_STATE_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SUBAGENT_QUESTIONS",
       "class": "public"
     },
     {
@@ -1110,6 +1162,18 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEMP_CLEANUP",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TERM_CONTEXT_WINDOW",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TERM_SESSION",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE",
       "class": "internal"
     },
@@ -1194,10 +1258,6 @@
       "class": "internal"
     },
     {
-      "name": "OMC_TEMP_CLEANUP",
-      "class": "internal"
-    },
-    {
       "name": "OMC_TEST_TERMINAL_CLEANUP_REPLACEMENTS_BASE64",
       "class": "internal"
     },
@@ -1254,6 +1314,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_VOICE_TTS_CMD",
+      "class": "internal"
+    },
+    {
       "name": "OMC_WATCH",
       "class": "public"
     },
@@ -1276,6 +1340,14 @@
     {
       "name": "OMC_WEBHOOK",
       "class": "internal"
+    },
+    {
+      "name": "OMC_WHATS_NEW_NOTICE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WORKER_BINARY_ATTEST",
+      "class": "public"
     },
     {
       "name": "OMC_WORKER_LAUNCH_ATTEMPT_ID",

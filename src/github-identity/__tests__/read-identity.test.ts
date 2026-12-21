@@ -37,25 +37,27 @@ afterEach(() => {
 });
 
 describe('readIdentity', () => {
-  it('gives an oauth profile without a token or hosts file no view-cache key', () => {
+  const cacheKey = async (): Promise<string | undefined> => (await readIdentity('acme/widgets').auth())?.key;
+
+  it('gives an oauth profile without a token or hosts file no view-cache key', async () => {
     writeConfig({ profileId: 'bot', kind: 'oauth' });
-    expect(readIdentity('acme/widgets').authKey).toBeUndefined();
+    expect(await cacheKey()).toBeUndefined();
   });
 
-  it('gives two app installations two different view-cache keys', () => {
+  it('gives two app installations two different view-cache keys', async () => {
     writeConfig(APP);
-    const first = readIdentity('acme/widgets').authKey;
+    const first = await cacheKey();
     writeConfig({ ...APP, installationId: 3 });
-    const second = readIdentity('acme/widgets').authKey;
+    const second = await cacheKey();
     expect(first).toBeDefined();
     expect(second).not.toBe(first);
   });
 
-  it('gives the same app installation on two API hosts two different view-cache keys', () => {
+  it('gives the same app installation on two API hosts two different view-cache keys', async () => {
     writeConfig(APP);
-    const github = readIdentity('acme/widgets').authKey;
+    const github = await cacheKey();
     writeConfig({ ...APP, apiBaseUrl: 'https://ghe.corp/api/v3' });
-    expect(readIdentity('acme/widgets').authKey).not.toBe(github);
+    expect(await cacheKey()).not.toBe(github);
   });
 
   it('mints one installation token for each fetch, for the repository it reads', async () => {

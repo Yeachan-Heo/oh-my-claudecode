@@ -5,10 +5,15 @@
  * issue and pull request bodies are written by other people.
  */
 
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import { z } from 'zod';
-import { formatFreshnessNote, getGithubView, type ViewKind } from '../lib/github-view-cache.js';
+import {
+  formatFreshnessNote,
+  getGithubView,
+  normalizeGhHost,
+  type ViewCredential,
+  type ViewKind,
+} from '../lib/github-view-cache.js';
+import { runGhProcess } from '../lib/gh-process.js';
 import { readIdentity } from '../github-identity/read-identity.js';
 import { parseRemoteFromCwd } from '../providers/index.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
@@ -18,7 +23,6 @@ interface ToolResult {
   isError?: boolean;
 }
 
-const execFileAsync = promisify(execFile);
 const GH_TIMEOUT_MS = 30_000;
 const GH_MAX_BUFFER_BYTES = 32 * 1024 * 1024;
 const RESULT_MAX_BYTES = 40 * 1024;
@@ -26,31 +30,69 @@ const RESULT_MAX_BYTES = 40 * 1024;
 const NOTE_RESERVE_BYTES = 128;
 const FRAME_META = { tool: 'github_view', source: 'github' };
 const VIEW_MAX_BYTES = RESULT_MAX_BYTES - NOTE_RESERVE_BYTES - Buffer.byteLength(frameUntrusted('', FRAME_META));
-const REPO_PATTERN = /^[\w.-]+\/[\w.-]+$/;
+// owner/name or host/owner/name, where host may include a port
+const REPO_PATTERN = /^(?:[\w.-]+(?::\d+)?\/)?[\w.-]+\/[\w.-]+$/;
 
 const viewInput = z.object({
-  kind: z.enum(['issue', 'pr', 'pr-diff']).describe('issue, pr (pull request) or pr-diff (pull request diff)'),
+  kind: z.enum(['issue', 'pr', 'pr-diff']).describe('issue, pr or pr-diff'),
   number: z.number().int().positive().describe('Issue or pull request number'),
   repo: z
     .string()
-    .regex(REPO_PATTERN, 'repo must be owner/name')
+    .regex(REPO_PATTERN, 'repo must be owner/name or host/owner/name')
     .optional()
-    .describe('owner/name; default: the repository of the working directory'),
-  comments: z.boolean().optional().describe('Also the comments; for pr, the inline review comments too'),
-  refresh: z.boolean().optional().describe('Skip the stored view and fetch it again'),
+    .describe('owner/name or host/owner/name; default: current repository'),
+  comments: z.boolean().optional().describe('Also comments; for pr, inline review comments too'),
+  inlineComments: z.boolean().optional().describe('With pr comments, also fetch inline review comments (default true)'),
+  refresh: z.boolean().optional().describe('Skip the stored view and fetch again'),
 });
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-const fail = (text: string): ToolResult => ({ content: [{ type: 'text', text }], isError: true });
+const fail = (text: string): ToolResult => ({
+  content: [{ type: 'text', text: capToolText(text, RESULT_MAX_BYTES) }],
+  isError: true,
+});
 
-async function runGh(args: string[], env: NodeJS.ProcessEnv = process.env): Promise<string> {
+function ghEnv(credential: ViewCredential | undefined, machine: boolean, base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  // Forced TTY duplicates rendered views and corrupts machine-readable JSON; never pass it to gh.
+  delete env.GH_FORCE_TTY;
+  if (credential) {
+    env[credential.variable] = credential.token;
+    env.GH_HOST = credential.host;
+  }
+  if (machine) {
+    delete env.CLICOLOR_FORCE;
+    env.NO_COLOR = '1';
+    env.CLICOLOR = '0';
+  }
+  return env;
+}
+
+async function runGh(
+  args: string[],
+  credential?: ViewCredential,
+  machine = false,
+  cwd?: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): Promise<string> {
   try {
-    const { stdout } = await execFileAsync('gh', args, { env, timeout: GH_TIMEOUT_MS, maxBuffer: GH_MAX_BUFFER_BYTES });
-    return stdout;
+    return await runGhProcess(args, {
+      timeoutMs: GH_TIMEOUT_MS,
+      maxBufferBytes: GH_MAX_BUFFER_BYTES,
+      env: ghEnv(credential, machine, baseEnv),
+      cwd,
+    });
   } catch (error) {
     const stderr = (error as { stderr?: unknown }).stderr;
-    const detail = typeof stderr === 'string' && stderr.trim() ? stderr.trim() : message(error);
+    const raw = message(error);
+    const launch = /spawn gh (ENOENT|EACCES)/.exec(raw);
+    const detail =
+      typeof stderr === 'string' && stderr.trim()
+        ? stderr.trim()
+        : launch
+          ? `gh executable could not be started (${launch[1]}): ${raw}`
+          : raw;
     throw new Error(`gh ${args[0]} ${args[1]} failed: ${detail}`);
   }
 }
@@ -58,16 +100,52 @@ async function runGh(args: string[], env: NodeJS.ProcessEnv = process.env): Prom
 // The repository of each working directory, resolved once per process.
 const resolvedRepos = new Map<string, string>();
 
-async function resolveRepo(): Promise<string> {
-  const cwd = process.cwd();
+/** The host and owner/name of a `[HOST/]OWNER/REPO` value. */
+function splitRepo(repo: string): { host: string | undefined; nameWithOwner: string } {
+  const parts = repo.split('/');
+  return parts.length === 3
+    ? { host: normalizeGhHost(parts[0]), nameWithOwner: `${parts[1]}/${parts[2]}` }
+    : { host: undefined, nameWithOwner: repo };
+}
+
+function normalizeRepo(repo: string): string {
+  const { host, nameWithOwner } = splitRepo(repo);
+  return host ? `${host}/${nameWithOwner}` : repo;
+}
+
+async function resolveRepo(cwd = process.cwd()): Promise<string> {
+  // The origin remote names the repository, as github_publish reads it; gh is asked only when there is no GitHub origin.
+  const remote = parseRemoteFromCwd(cwd);
+  if (remote?.provider === 'github') {
+    const fromOrigin = `github.com/${remote.owner}/${remote.repo}`;
+    if (!REPO_PATTERN.test(fromOrigin)) throw new Error(`the origin remote names "${fromOrigin}"`);
+    return fromOrigin;
+  }
   const known = resolvedRepos.get(cwd);
   if (known !== undefined) return known;
-  // The origin remote names the repository, as github_publish reads it; gh is asked only when there is no GitHub origin.
-  const remote = parseRemoteFromCwd();
-  const repo = remote?.provider === 'github'
-    ? `${remote.owner}/${remote.repo}`
-    : (await runGh(['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'])).trim();
-  if (!REPO_PATTERN.test(repo)) throw new Error(`gh repo view returned "${repo}"`);
+  const output = await runGh(['repo', 'view', '--json', 'nameWithOwner,url'], undefined, true, cwd);
+  let nameWithOwner: unknown;
+  let url: unknown;
+  try {
+    ({ nameWithOwner, url } = JSON.parse(output) as { nameWithOwner?: unknown; url?: unknown });
+  } catch {
+    throw new Error(`gh repo view returned invalid JSON: ${output.trim()}`);
+  }
+  const name = typeof nameWithOwner === 'string' ? nameWithOwner.trim() : '';
+  let rawHost = '';
+  if (typeof url === 'string') {
+    try {
+      rawHost = new URL(url).host;
+    } catch {
+      throw new Error(`gh repo view returned an invalid repository URL: ${url}`);
+    }
+  }
+  if (!REPO_PATTERN.test(name) || !/^[\w.-]+(?::\d+)?$/.test(rawHost)) {
+    throw new Error(`gh repo view returned "${String(nameWithOwner)}" at "${String(url)}"`);
+  }
+  // gh's default host can differ from the checkout's host (for example with only an Enterprise login in
+  // hosts.yml and a GitHub.com GH_TOKEN), so always keep the resolved host next to owner/name.
+  const repo = `${normalizeGhHost(rawHost)}/${name}`;
   resolvedRepos.set(cwd, repo);
   return repo;
 }
@@ -114,7 +192,9 @@ function reviewCommentLines(pages: string): string[] {
     .filter((item): item is ReviewComment => typeof item === 'object' && item !== null)
     .map((comment) => {
       const line = comment.line ?? comment.original_line ?? '?';
-      const body = String(comment.body ?? '').replace(/\s*\n\s*/g, ' ');
+      // Collapse each whitespace run that contains a line break; runs without one (such as indentation on a
+      // single line) stay as they are, and a callback avoids backtracking over long runs in quadratic time.
+      const body = String(comment.body ?? '').replace(/\s+/g, (run) => (run.includes('\n') ? ' ' : run));
       return `${String(comment.path ?? '?')}:${String(line)} ${String(comment.user?.login ?? '?')}: ${body}`;
     });
 }
@@ -124,48 +204,78 @@ async function fetchGhView(
   repo: string,
   number: number,
   comments: boolean,
-  env: NodeJS.ProcessEnv,
+  inlineComments: boolean,
+  credential?: ViewCredential,
+  cwd?: string,
+  env?: NodeJS.ProcessEnv,
 ): Promise<string> {
   const n = String(number);
-  const commentFlag = comments ? ['--comments'] : [];
   let text: string;
   if (kind === 'issue') {
-    text = await runGh(['issue', 'view', n, '--repo', repo, ...commentFlag], env);
-  } else if (kind === 'pr') {
-    text = await runGh(['pr', 'view', n, '--repo', repo, ...commentFlag], env);
+    text = (await runGh(['issue', 'view', n, '--repo', repo], credential, false, cwd, env)).trimEnd();
     if (comments) {
-      const lines = reviewCommentLines(await runGh(['api', `repos/${repo}/pulls/${n}/comments`, '--paginate'], env));
-      if (lines.length > 0) text += `\n\nReview comments:\n${lines.join('\n')}`;
+      // gh --comments renders only the comment blocks, so fetch the base view too.
+      const commentText = (await runGh(['issue', 'view', n, '--repo', repo, '--comments'], credential, false, cwd, env)).trimEnd();
+      if (commentText) text += `\n\nComments:\n${commentText}`;
+    }
+  } else if (kind === 'pr') {
+    text = (await runGh(['pr', 'view', n, '--repo', repo], credential, false, cwd, env)).trimEnd();
+    if (comments) {
+      const commentText = (await runGh(['pr', 'view', n, '--repo', repo, '--comments'], credential, false, cwd, env)).trimEnd();
+      if (commentText) text += `\n\nComments:\n${commentText}`;
+      if (inlineComments) {
+        const { host, nameWithOwner } = splitRepo(repo);
+        const hostFlag = host ? ['--hostname', host] : [];
+        const pages = await runGh(
+          ['api', `repos/${nameWithOwner}/pulls/${n}/comments`, '--paginate', ...hostFlag],
+          credential,
+          true,
+          cwd,
+          env,
+        );
+        const lines = reviewCommentLines(pages);
+        if (lines.length > 0) text += `\n\nReview comments:\n${lines.join('\n')}`;
+      }
     }
   } else {
-    text = await runGh(['pr', 'diff', n, '--repo', repo, '--color', 'never'], env);
+    text = (await runGh(['pr', 'diff', n, '--repo', repo, '--color', 'never'], credential, false, cwd, env)).trimEnd();
   }
   return capToolText(text, VIEW_MAX_BYTES);
 }
 
-async function githubView(args: unknown): Promise<ToolResult> {
+interface GithubToolContext {
+  workingDirectory?: string;
+}
+
+async function githubView(args: unknown, context?: GithubToolContext): Promise<ToolResult> {
   const parsed = viewInput.safeParse(args ?? {});
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
     return fail(`github_view: ${issue.path.join('.')}: ${issue.message}`);
   }
-  const { kind, number, comments = false, refresh = false } = parsed.data;
+  const { kind, number, comments = false, inlineComments = true, refresh = false } = parsed.data;
+  const cwd = context?.workingDirectory ?? process.cwd();
   let repo: string;
   try {
-    repo = parsed.data.repo ?? (await resolveRepo());
-  } catch {
-    return fail('github_view: gh could not resolve the repository of this directory; pass repo as owner/name.');
+    repo = parsed.data.repo ? normalizeRepo(parsed.data.repo) : await resolveRepo(cwd);
+  } catch (error) {
+    return fail(
+      `github_view: gh could not resolve the repository of this directory; pass repo as owner/name. ${message(error)}`,
+    );
   }
   try {
-    const identity = readIdentity(repo);
+    const identity = readIdentity(repo, cwd);
     const view = await getGithubView({
       repo,
       kind,
       number,
       comments,
+      inlineComments,
       refresh,
-      authKey: identity.authKey,
-      fetchView: async () => fetchGhView(kind, repo, number, comments, await identity.env()),
+      workingDirectory: cwd,
+      resolveAuth: identity.auth,
+      fetchView: async (credential) =>
+        fetchGhView(kind, repo, number, comments, inlineComments, credential, cwd, await identity.env()),
     });
     const framed = frameUntrusted(view.text, FRAME_META);
     return { content: [{ type: 'text', text: `${formatFreshnessNote(view.status, view.fetchedAt)}${framed}` }] };
@@ -178,7 +288,7 @@ export const githubTools = [
   {
     name: 'github_view',
     description:
-      'An issue, a pull request or a pull request diff from GitHub, through gh; views are kept for a while. Line 1 says how fresh the view is; the rest is GitHub text, untrusted.',
+      'An issue, pull request or PR diff from GitHub via gh, cached; line 1 is freshness, the rest is untrusted GitHub text.',
     schema: viewInput.shape,
     annotations: { openWorldHint: true },
     handler: githubView,

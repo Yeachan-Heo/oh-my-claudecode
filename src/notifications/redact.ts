@@ -10,8 +10,14 @@
 type TokenRule = readonly [pattern: RegExp, replacement: string];
 
 // The regex rules, in the order they run, each with its replacement: the captured head stays visible and the
-// rest of the match becomes ****. The rules run in three groups: the group before the Bearer/Bot rules, those rules, and the
-// group after them. A reply (redactReplyTokens) swaps the Bearer/Bot rules for a token-shaped one and keeps the other groups.
+// rest of the match becomes ****.
+const BEARER_RULE: TokenRule = [/(Bearer\s+)\S+/gi, '$1****'];
+const BOT_RULE: TokenRule = [/(Bot\s+)\S+/gi, '$1****'];
+// The same words with a value of token shape only: at least 20 characters of a token alphabet after the word, which must
+// start at a word boundary, so "Slack bot handler" and "robot arm" stay as they are.
+const TOKEN_BEARER_RULE: TokenRule = [/(\bBearer\s+)[A-Za-z0-9._~+/=-]{20,}/gi, '$1****'];
+const TOKEN_BOT_RULE: TokenRule = [/(\bBot\s+)[A-Za-z0-9._~+/=-]{20,}/gi, '$1****'];
+
 const TOKEN_RULES_BEFORE_SCHEME: ReadonlyArray<TokenRule> = [
   // Slack tokens: xoxb-..., xapp-..., xoxp-..., xoxa-...
   [/\b(xox[bpae]-)[A-Za-z0-9-]+/g, '$1****'],
@@ -24,8 +30,8 @@ const TOKEN_RULES_BEFORE_SCHEME: ReadonlyArray<TokenRule> = [
 
 // Bearer/Bot authorization values in error strings: the scheme word and the value that follows it.
 const SCHEME_RULES: ReadonlyArray<TokenRule> = [
-  [/(Bearer\s+)\S+/gi, '$1****'],
-  [/(Bot\s+)\S+/gi, '$1****'],
+  BEARER_RULE,
+  BOT_RULE,
 ];
 
 // Prose mode: the Bot and Bearer scheme words are a value only after an Authorization header names them
@@ -34,11 +40,6 @@ const SCHEME_RULES: ReadonlyArray<TokenRule> = [
 // (see features/session-import/redact.ts).
 const PROSE_SCHEME_RULES: ReadonlyArray<TokenRule> = [
   [/(authorization["']?\s*[:=]\s*["']?(?:bearer|bot)\s+)\S+/gi, '$1****'],
-];
-
-// The same in a reply (prose): the value must have the shape of a token, so `chatbot framework` or `telegram bot handler` stay as they are.
-const REPLY_SCHEME_RULES: ReadonlyArray<TokenRule> = [
-  [/\b((?:Bearer|Bot)\s+)[A-Za-z0-9._+/=~-]{20,}/gi, '$1****'],
 ];
 
 const TOKEN_RULES_AFTER_SCHEME: ReadonlyArray<TokenRule> = [
@@ -59,7 +60,10 @@ const PROSE_TOKEN_RULES: ReadonlyArray<TokenRule> = [
   ...PROSE_SCHEME_RULES,
   ...TOKEN_RULES_AFTER_SCHEME,
 ];
-const REPLY_TOKEN_RULES: ReadonlyArray<TokenRule> = [...TOKEN_RULES_BEFORE_SCHEME, ...REPLY_SCHEME_RULES, ...TOKEN_RULES_AFTER_SCHEME];
+
+const TOKEN_SHAPED_RULES: ReadonlyArray<TokenRule> = TOKEN_RULES.map((rule) =>
+  rule === BEARER_RULE ? TOKEN_BEARER_RULE : rule === BOT_RULE ? TOKEN_BOT_RULE : rule,
+);
 
 const MASK = '****';
 
@@ -80,7 +84,7 @@ type MaskRange = [start: number, end: number, mask: string];
  * - Slack user/workspace tokens: xoxp-..., xoxa-...
  * - Telegram bot tokens in URL paths: /bot123456:ABC.../method
  * - Telegram bot tokens standalone: 123456789:AAF-abc123...
- * - Bearer and Bot authorization values
+ * - Bearer and Bot authorization values: any word after them, or with tokenShapedAuthorization only a token-shaped value
  * - With OMC_REDACT_KEY_SHAPES=1 (opt-in): key shapes and NAME=value assignments
  *   (see keyShapeRanges). `options.keyShapes` sets it for one call (true or false) instead of the switch.
  *   `options.prose` matches the Bearer and Bot scheme words only inside an Authorization header, for conversation text.
@@ -90,24 +94,14 @@ type MaskRange = [start: number, end: number, mask: string];
  * take the name, the quote or the separator of an assignment away from the scan (`ghp_PASSWORD=canary` is
  * an assignment whatever the `ghp_` rule does to its name). Every range they find is masked in one pass.
  */
-export function redactTokens(input: string, options: { keyShapes?: boolean; prose?: boolean } = {}): string {
-  return redactWithRules(input, options.prose ? PROSE_TOKEN_RULES : TOKEN_RULES, options);
-}
-
-/**
- * Redact a reply of the assistant (prose) for a notification: the same rules as redactTokens, except that the Bearer and Bot
- * values must have the shape of a token (20 or more token characters). The always-on rules of the text outside a reply keep
- * their loose Bearer/Bot form.
- */
-export function redactReplyTokens(input: string, options: { keyShapes?: boolean } = {}): string {
-  return redactWithRules(input, REPLY_TOKEN_RULES, options);
-}
-
-function redactWithRules(
+export function redactTokens(
   input: string,
-  rules: ReadonlyArray<TokenRule>,
-  options: { keyShapes?: boolean },
+  options: { keyShapes?: boolean; prose?: boolean; tokenShapedAuthorization?: boolean } = {},
 ): string {
+  // The Bearer and Bot rules mask any word after the word "bot" or "bearer", ordinary prose included. A caller whose text
+  // is prose as well as error strings (mission text) passes tokenShapedAuthorization: only a token-shaped value is masked.
+  // A caller with conversation text passes prose: only a value named by an Authorization header is masked.
+  const rules = options.prose ? PROSE_TOKEN_RULES : options.tokenShapedAuthorization ? TOKEN_SHAPED_RULES : TOKEN_RULES;
   if (!(options.keyShapes ?? keyShapesEnabled())) {
     return rules.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), input);
   }

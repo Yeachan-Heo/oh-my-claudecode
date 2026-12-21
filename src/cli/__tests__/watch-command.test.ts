@@ -134,14 +134,18 @@ describe('omc watch comments', () => {
 describe('channelMcpConfig', () => {
   let dir: string;
   let savedArgv: string[];
+  let savedChannel: string | undefined;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'omc-channel-config-'));
     savedArgv = process.argv;
+    savedChannel = process.env.OMC_CHANNEL;
   });
 
   afterEach(() => {
     process.argv = savedArgv;
+    if (savedChannel === undefined) delete process.env.OMC_CHANNEL;
+    else process.env.OMC_CHANNEL = savedChannel;
     rmSync(dir, { recursive: true, force: true });
   });
 

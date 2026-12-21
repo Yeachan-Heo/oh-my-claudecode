@@ -764,6 +764,119 @@ describe("sendTelegram", () => {
   });
 });
 
+describe("sendTelegram parse failures", () => {
+  it("retries once without parse_mode when Telegram cannot parse the Markdown text, so an unpaired underscore still reaches the user", async () => {
+    const { request } = await import("https");
+    const EventEmitter = require("events");
+    const sent: Array<Record<string, unknown>> = [];
+    const answer = (status: number, body: unknown) => {
+      vi.mocked(request).mockImplementationOnce((...args: any[]) => {
+        const callback = args[args.length - 1] as (res: unknown) => void;
+        const req = new EventEmitter();
+        (req as any).write = vi.fn((chunk: string | Buffer) => {
+          sent.push(JSON.parse(String(chunk)));
+        });
+        (req as any).end = vi.fn(() => {
+          const res = new EventEmitter();
+          (res as any).statusCode = status;
+          callback(res);
+          setImmediate(() => {
+            res.emit("data", Buffer.from(JSON.stringify(body)));
+            res.emit("end");
+          });
+        });
+        (req as any).destroy = vi.fn();
+        return req as any;
+      });
+    };
+    answer(400, { ok: false, description: "Bad Request: can't parse entities: Can't find end of the entity" });
+    answer(200, { ok: true, result: { message_id: 7 } });
+
+    const result = await sendTelegram(
+      { enabled: true, botToken: "123456:ABCdef", chatId: "999" },
+      { ...basePayload, message: "CI red on feature_x_" },
+    );
+
+    expect(result).toMatchObject({ platform: "telegram", success: true, messageId: "7" });
+    expect(sent).toHaveLength(2);
+    expect(sent[0].parse_mode).toBe("Markdown");
+    expect(sent[1]).not.toHaveProperty("parse_mode");
+    expect(sent[1].text).toBe("CI red on feature_x_");
+  });
+
+  it("does not retry a Telegram 400 that is not a parse failure", async () => {
+    const { request } = await import("https");
+    const EventEmitter = require("events");
+    let calls = 0;
+    vi.mocked(request).mockImplementationOnce((...args: any[]) => {
+      const callback = args[args.length - 1] as (res: unknown) => void;
+      const req = new EventEmitter();
+      (req as any).write = vi.fn(() => { calls++; });
+      (req as any).end = vi.fn(() => {
+        const res = new EventEmitter();
+        (res as any).statusCode = 400;
+        callback(res);
+        setImmediate(() => {
+          res.emit("data", Buffer.from(JSON.stringify({ ok: false, description: "Bad Request: chat not found" })));
+          res.emit("end");
+        });
+      });
+      (req as any).destroy = vi.fn();
+      return req as any;
+    });
+
+    const result = await sendTelegram({ enabled: true, botToken: "123456:ABCdef", chatId: "999" }, basePayload);
+
+    expect(result).toEqual({ platform: "telegram", success: false, error: "HTTP 400" });
+    expect(calls).toBe(1);
+  });
+
+  it("shares one SEND_TIMEOUT_MS deadline across the Markdown refusal and its plain-text retry", async () => {
+    const { request } = await import("https");
+    const EventEmitter = require("events");
+    const timeouts: Array<number | undefined> = [];
+    const nowSpy = vi.spyOn(Date, "now");
+    let clock = 1_000_000;
+    nowSpy.mockImplementation(() => clock);
+    const answer = (status: number, body: unknown) => {
+      vi.mocked(request).mockImplementationOnce((...args: any[]) => {
+        timeouts.push((args[0] as { timeout?: number }).timeout);
+        const callback = args[args.length - 1] as (res: unknown) => void;
+        const req = new EventEmitter();
+        (req as any).write = vi.fn();
+        (req as any).end = vi.fn(() => {
+          const res = new EventEmitter();
+          (res as any).statusCode = status;
+          callback(res);
+          setImmediate(() => {
+            res.emit("data", Buffer.from(JSON.stringify(body)));
+            res.emit("end");
+          });
+        });
+        (req as any).destroy = vi.fn();
+        return req as any;
+      });
+    };
+    answer(400, { ok: false, description: "Bad Request: can't parse entities: Can't find end of the entity" });
+    answer(200, { ok: true, result: { message_id: 7 } });
+    try {
+      const pending = sendTelegram(
+        { enabled: true, botToken: "123456:ABCdef", chatId: "999" },
+        { ...basePayload, message: "CI red on feature_x_" },
+      );
+      clock += 9_000;
+      const result = await pending;
+      expect(result).toMatchObject({ platform: "telegram", success: true, messageId: "7" });
+      expect(timeouts).toHaveLength(2);
+      expect(timeouts[0]).toBe(10_000);
+      expect(timeouts[1]).toBeLessThanOrEqual(1_000);
+      expect(timeouts[1]).toBeGreaterThan(0);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+});
+
 describe("sendSlack", () => {
   beforeEach(() => {
     vi.stubGlobal(
@@ -1311,6 +1424,86 @@ describe("dispatchNotifications", () => {
     );
     expect(result.anySuccess).toBe(true);
     expect(result.results[0].platform).toBe("discord-bot");
+  });
+
+  it("platforms sends only to the listed platform when slack and discord are both configured", async () => {
+    const config: NotificationConfig = {
+      enabled: true,
+      slack: { enabled: true, webhookUrl: "https://hooks.slack.com/services/T00/B00/xxx" },
+      discord: { enabled: true, webhookUrl: "https://discord.com/api/webhooks/123/abc" },
+    };
+    const result = await dispatchNotifications(config, "session-end", basePayload, undefined, ["discord"]);
+    expect(result.results.map((r) => r.platform)).toEqual(["discord"]);
+    expect(vi.mocked(fetch).mock.calls.map((call) => call[0])).toEqual(["https://discord.com/api/webhooks/123/abc"]);
+  });
+
+  it("platforms keeps discord and discord-bot apart, and slack and slack-bot apart", async () => {
+    const config: NotificationConfig = {
+      enabled: true,
+      discord: { enabled: true, webhookUrl: "https://discord.com/api/webhooks/123/abc" },
+      "discord-bot": { enabled: true, botToken: "test-token", channelId: "123456" },
+      slack: { enabled: true, webhookUrl: "https://hooks.slack.com/services/T00/B00/xxx" },
+      "slack-bot": { enabled: true, botToken: "xoxb-test-token", channelId: "C123456" },
+    };
+
+    const discordBot = await dispatchNotifications(config, "session-end", basePayload, undefined, ["discord-bot"]);
+    expect(discordBot.results.map((r) => r.platform)).toEqual(["discord-bot"]);
+    expect(vi.mocked(fetch).mock.calls.map((call) => call[0])).not.toContain("https://discord.com/api/webhooks/123/abc");
+
+    vi.mocked(fetch).mockClear();
+    const discord = await dispatchNotifications(config, "session-end", basePayload, undefined, ["discord"]);
+    expect(discord.results.map((r) => r.platform)).toEqual(["discord"]);
+    expect(vi.mocked(fetch).mock.calls.map((call) => call[0])).toEqual(["https://discord.com/api/webhooks/123/abc"]);
+
+    vi.mocked(fetch).mockClear();
+    const slackBot = await dispatchNotifications(config, "session-end", basePayload, undefined, ["slack-bot"]);
+    expect(slackBot.results.map((r) => r.platform)).toEqual(["slack-bot"]);
+    expect(vi.mocked(fetch).mock.calls.map((call) => call[0])).toEqual(["https://slack.com/api/chat.postMessage"]);
+
+    vi.mocked(fetch).mockClear();
+    const slack = await dispatchNotifications(config, "session-end", basePayload, undefined, ["slack"]);
+    expect(slack.results.map((r) => r.platform)).toEqual(["slack"]);
+    expect(vi.mocked(fetch).mock.calls.map((call) => call[0])).toEqual(["https://hooks.slack.com/services/T00/B00/xxx"]);
+  });
+
+  it("platforms sends to the webhook and leaves a telegram platform alone when only webhook is listed", async () => {
+    const config: NotificationConfig = {
+      enabled: true,
+      webhook: { enabled: true, url: "https://hooks.example.test/x" },
+      // An invalid token: the telegram send refuses before any network call.
+      telegram: { enabled: true, botToken: "not-a-token", chatId: "1" },
+    };
+    const webhookOnly = await dispatchNotifications(config, "session-end", basePayload, undefined, ["webhook"]);
+    expect(webhookOnly.results.map((r) => r.platform)).toEqual(["webhook"]);
+    expect(vi.mocked(fetch).mock.calls.map((call) => call[0])).toEqual(["https://hooks.example.test/x"]);
+
+    vi.mocked(fetch).mockClear();
+    const telegramOnly = await dispatchNotifications(config, "session-end", basePayload, undefined, ["telegram"]);
+    expect(telegramOnly.results.map((r) => r.platform)).toEqual(["telegram"]);
+    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+  });
+
+  it("an empty platforms list sends nothing", async () => {
+    const config: NotificationConfig = {
+      enabled: true,
+      slack: { enabled: true, webhookUrl: "https://hooks.slack.com/services/T00/B00/xxx" },
+    };
+    const result = await dispatchNotifications(config, "session-end", basePayload, undefined, []);
+    expect(result).toEqual({ event: "session-end", results: [], anySuccess: false });
+    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+  });
+
+  it("platforms keeps Feishu out unless it is listed", async () => {
+    const config: NotificationConfig = {
+      enabled: true,
+      feishu: { enabled: true },
+      webhook: { enabled: true, url: "https://hooks.example.test/x" },
+    };
+    const webhookOnly = await dispatchNotifications(config, "session-end", basePayload, undefined, ["webhook"]);
+    expect(webhookOnly.results.map((r) => r.platform)).toEqual(["webhook"]);
+
+    const none = await dispatchNotifications(config, "session-end", basePayload, undefined, []);
+    expect(none.results).toEqual([]);
   });
 
   it("completes within timeout when sends resolve quickly", async () => {

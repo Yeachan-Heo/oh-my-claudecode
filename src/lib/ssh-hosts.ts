@@ -7,25 +7,67 @@
  * wins and the project entry is skipped.
  */
 
-import { closeSync, fstatSync, readFileSync, statSync, watchFile } from 'fs';
-import { isAbsolute, join } from 'path';
+import { closeSync, fstatSync, readSync, realpathSync, statSync, watchFile } from 'fs';
+import { isIPv6 } from 'net';
+import { basename, dirname, isAbsolute, join, resolve } from 'path';
+import { z } from 'zod';
 import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { getGlobalOmcConfigRoot } from '../utils/paths.js';
-import { resolveOmcPath, validateWorkingDirectory } from './worktree-paths.js';
+import {
+  findWorkspaceRoot,
+  getGitTopLevel,
+  isSensitiveStateLocation,
+  resolveOmcPath,
+  validateWorkingDirectory,
+} from './worktree-paths.js';
 
-// A registry file is small; a larger one is refused before it is read.
-const MAX_REGISTRY_BYTES = 64 * 1024;
+// A registry file is small; reading stops after MAX_REGISTRY_BYTES + 1 bytes.
+export const MAX_REGISTRY_BYTES = 64 * 1024;
+const WATCH_INTERVAL_MS = 2000;
 
-export type SshHostScope = 'user' | 'project';
+const NAME_MESSAGE = 'name must be 1 to 64 characters: letters, digits, "_" or "-"';
+const ADDRESS_MESSAGE =
+  'host must be 1 to 253 characters: letters, digits, ".", ":", "[", "]" or "-", and not start with "-"';
+const USER_MESSAGE = 'user has the same form as host';
+const PORT_MESSAGE = 'port must be an integer from 1 to 65535';
+const KEY_MESSAGE = 'key must be an absolute path to an existing file';
+
+export const sshHostScopeSchema = z.enum(['user', 'project']);
+export type SshHostScope = z.infer<typeof sshHostScopeSchema>;
+
+const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const ADDRESS_PATTERN = /^[A-Za-z0-9._:\[\]-]{1,253}$/;
+function addressSchema(message: string) {
+  return z
+    .string({ required_error: message, invalid_type_error: message })
+    .regex(ADDRESS_PATTERN, message)
+    .refine((value) => !value.startsWith('-'), message);
+}
+
+const sshHostEntrySchema = z.object(
+  {
+    name: z
+      .string({ required_error: NAME_MESSAGE, invalid_type_error: NAME_MESSAGE })
+      .regex(NAME_PATTERN, NAME_MESSAGE),
+    host: addressSchema(ADDRESS_MESSAGE),
+    user: addressSchema(USER_MESSAGE).optional(),
+    port: z
+      .number({ required_error: PORT_MESSAGE, invalid_type_error: PORT_MESSAGE })
+      .int(PORT_MESSAGE)
+      .min(1, PORT_MESSAGE)
+      .max(65535, PORT_MESSAGE)
+      .optional(),
+    key: z
+      .string({ required_error: KEY_MESSAGE, invalid_type_error: KEY_MESSAGE })
+      .refine((value) => isAbsolute(value) && isKeyFile(value), KEY_MESSAGE)
+      .refine((value) => !/[$%]/.test(value), 'key path must not contain "$" or "%"')
+      .optional(),
+  },
+  { required_error: 'the entry is not an object', invalid_type_error: 'the entry is not an object' },
+);
 
 /** A registry entry as written in a registry file. */
-export interface SshHostEntry {
-  name: string;
-  host: string;
-  user?: string;
-  port?: number;
-  key?: string;
-}
+export type SshHostEntry = z.infer<typeof sshHostEntrySchema>;
 
 /** A valid entry together with the registry file it came from. */
 export interface SshHost extends SshHostEntry {
@@ -34,16 +76,7 @@ export interface SshHost extends SshHostEntry {
 
 export type SshEntryCheck = { ok: true; entry: SshHostEntry } | { ok: false; reason: string };
 
-const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
-const ADDRESS_PATTERN = /^[A-Za-z0-9._:\[\]-]{1,253}$/;
-const WATCH_INTERVAL_MS = 2000;
-
-function isAddress(value: unknown): value is string {
-  return typeof value === 'string' && ADDRESS_PATTERN.test(value) && !value.startsWith('-');
-}
-
-function isKeyFile(value: unknown): value is string {
-  if (typeof value !== 'string' || !isAbsolute(value)) return false;
+function isKeyFile(value: string): boolean {
   try {
     return statSync(value).isFile();
   } catch {
@@ -53,35 +86,18 @@ function isKeyFile(value: unknown): value is string {
 
 /** Checks one raw registry entry. A valid entry comes back with only the known fields. */
 export function validateSshHostEntry(value: unknown): SshEntryCheck {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return { ok: false, reason: 'the entry is not an object' };
+  const result = sshHostEntrySchema.safeParse(value);
+  if (!result.success) {
+    return { ok: false, reason: result.error.issues[0]?.message ?? 'the entry is not valid' };
   }
-  const { name, host, user, port, key } = value as Record<string, unknown>;
-  if (typeof name !== 'string' || !NAME_PATTERN.test(name)) {
-    return { ok: false, reason: 'name must be 1 to 64 characters: letters, digits, "_" or "-"' };
-  }
-  if (!isAddress(host)) {
-    return {
-      ok: false,
-      reason: 'host must be 1 to 253 characters: letters, digits, ".", ":", "[", "]" or "-", and not start with "-"',
-    };
-  }
-  const entry: SshHostEntry = { name, host };
-  if (user !== undefined) {
-    if (!isAddress(user)) return { ok: false, reason: 'user has the same form as host' };
-    entry.user = user;
-  }
-  if (port !== undefined) {
-    if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
-      return { ok: false, reason: 'port must be an integer from 1 to 65535' };
-    }
-    entry.port = port;
-  }
-  if (key !== undefined) {
-    if (!isKeyFile(key)) return { ok: false, reason: 'key must be an absolute path to an existing file' };
-    entry.key = key;
-  }
-  return { ok: true, entry };
+  return { ok: true, entry: result.data };
+}
+
+/** Bracketed IPv6 literals are accepted in the registry, but ssh and ssh-keyscan expect the bare address. */
+export function bareSshHost(host: string): string {
+  if (!host.startsWith('[') || !host.endsWith(']')) return host;
+  const inner = host.slice(1, -1);
+  return isIPv6(inner) ? inner : host;
 }
 
 /** The ssh arguments that name a host: connection options, then "--" and the target. The caller appends the command. */
@@ -89,7 +105,8 @@ export function sshTargetArgs(entry: SshHostEntry): string[] {
   const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes'];
   if (entry.port !== undefined) args.push('-p', String(entry.port));
   if (entry.key !== undefined) args.push('-i', entry.key);
-  args.push('--', entry.user !== undefined ? `${entry.user}@${entry.host}` : entry.host);
+  const host = bareSshHost(entry.host);
+  args.push('--', entry.user !== undefined ? `${entry.user}@${host}` : host);
   return args;
 }
 
@@ -97,12 +114,50 @@ export function userSshHostsPath(): string {
   return join(getGlobalOmcConfigRoot(), 'ssh-hosts.json');
 }
 
+/** Resolves symlinks in the existing prefix of a path without requiring the leaf to exist. */
+function canonicalPath(path: string): string {
+  const absolute = resolve(path);
+  let current = absolute;
+  const suffix: string[] = [];
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return suffix.length === 0 ? real : join(real, ...suffix.reverse());
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return absolute;
+      suffix.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+function sameCanonicalPath(left: string, right: string): boolean {
+  const leftCanonical = canonicalPath(left);
+  const rightCanonical = canonicalPath(right);
+  if (process.platform === 'win32') {
+    return leftCanonical.toLowerCase() === rightCanonical.toLowerCase();
+  }
+  return leftCanonical === rightCanonical;
+}
+
 /**
  * The project registry file, in the state root of the trusted project (the same gate as the other OMC state files).
  * Throws when there is no trusted project root.
  */
 export function projectSshHostsPath(): string {
-  return resolveOmcPath('ssh-hosts.json', validateWorkingDirectory());
+  const projectRoot = validateWorkingDirectory();
+  const workspaceRoot = findWorkspaceRoot(projectRoot);
+  const hasProjectAnchor =
+    getGitTopLevel(projectRoot) !== null || (workspaceRoot !== null && !isSensitiveStateLocation(workspaceRoot));
+  if (!hasProjectAnchor) {
+    throw new Error('no trusted project root: the working directory is not a repository or workspace');
+  }
+  const path = resolveOmcPath('ssh-hosts.json', projectRoot);
+  if (sameCanonicalPath(path, userSshHostsPath())) {
+    throw new Error('the project ssh host registry resolves to the user registry');
+  }
+  return path;
 }
 
 function projectSshHostsPathOrWarn(): string | undefined {
@@ -114,12 +169,29 @@ function projectSshHostsPathOrWarn(): string | undefined {
   }
 }
 
-/** The text of a registry file that is a regular file no larger than MAX_REGISTRY_BYTES. Fails as openRegularFile does. */
+/**
+ * The text of a registry file that is a regular file no larger than MAX_REGISTRY_BYTES. Fails as openRegularFile does.
+ * At most MAX_REGISTRY_BYTES + 1 bytes are read, so a pseudo-file whose reported size is zero is still bounded.
+ */
 function readRegistryText(path: string): string {
   const fd = openRegularFile(path);
   try {
     if (fstatSync(fd).size > MAX_REGISTRY_BYTES) throw new Error(`the file is larger than ${MAX_REGISTRY_BYTES} bytes`);
-    return readFileSync(fd, 'utf8');
+    const buffer = Buffer.alloc(MAX_REGISTRY_BYTES + 1);
+    let total = 0;
+    while (total <= MAX_REGISTRY_BYTES) {
+      let bytesRead: number;
+      try {
+        bytesRead = readSync(fd, buffer, total, buffer.length - total, null);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EINTR') continue;
+        throw error;
+      }
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total > MAX_REGISTRY_BYTES) throw new Error(`the file is larger than ${MAX_REGISTRY_BYTES} bytes`);
+    return buffer.subarray(0, total).toString('utf8');
   } finally {
     closeSync(fd);
   }

@@ -267,17 +267,17 @@ export function buildConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Notifi
   }
 
   // Feishu / Lark (app credentials + group chat). The switch is OMC_FEISHU=1, checked by isPlatformActivated.
-  const feishuAppId = process.env.OMC_FEISHU_APP_ID;
-  const feishuAppSecret = process.env.OMC_FEISHU_APP_SECRET;
-  const feishuChatId = process.env.OMC_FEISHU_CHAT_ID;
-  if (process.env.OMC_FEISHU === "1" && feishuAppId && feishuAppSecret && feishuChatId) {
+  const feishuAppId = env.OMC_FEISHU_APP_ID;
+  const feishuAppSecret = env.OMC_FEISHU_APP_SECRET;
+  const feishuChatId = env.OMC_FEISHU_CHAT_ID;
+  if (env.OMC_FEISHU === "1" && feishuAppId && feishuAppSecret && feishuChatId) {
     config.feishu = {
       enabled: true,
       appId: feishuAppId,
       appSecret: feishuAppSecret,
       chatId: feishuChatId,
-      domain: parseFeishuDomain(process.env.OMC_FEISHU_DOMAIN),
-      authorizedOpenIds: parseFeishuOpenIds(process.env.OMC_FEISHU_AUTHORIZED_OPEN_IDS),
+      domain: parseFeishuDomain(env.OMC_FEISHU_DOMAIN),
+      authorizedOpenIds: parseFeishuOpenIds(env.OMC_FEISHU_AUTHORIZED_OPEN_IDS),
     };
     hasAnyPlatform = true;
   }
@@ -461,6 +461,8 @@ const SESSION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
   // Approval requests gate a blocked pipeline; like ask-user-question they
   // must never be silently dropped by a coarse verbosity setting.
   "approval-request",
+  // An escalation is raised on purpose (omc escalate) and must reach the user at any verbosity.
+  "escalation",
   // An open question waits for a person's answer; like approval requests it is never dropped by verbosity.
   "human-ask",
   // A scheduled script's output is the reason the job exists; never dropped by verbosity.
@@ -575,8 +577,8 @@ export function shouldIncludeTmuxTail(verbosity: VerbosityLevel): boolean {
 export function getNotificationConfig(profileName?: string): NotificationConfig | null {
   const raw = readRawConfig();
   const effectiveProfile = profileName || process.env.OMC_NOTIFY_PROFILE;
-  // Platform secrets come from the process environment, plus the secrets helper when OMC_SECRETS_HELPER=1.
-  const env = secretsEnvironment();
+  // Platform secrets come from the process environment, plus the secrets helper when OMC_SECRETS_HELPER=1. The helper
+  // runs only once a path below needs the environment, so an invalid config returns before it.
 
   // Priority 0: Named profile from notificationProfiles
   if (effectiveProfile && raw) {
@@ -586,7 +588,7 @@ export function getNotificationConfig(profileName?: string): NotificationConfig 
       if (typeof profileConfig.enabled !== "boolean") {
         return null;
       }
-      return applyHookAndEnvMerge(profileConfig, env);
+      return applyHookAndEnvMerge(profileConfig, secretsEnvironment());
     }
     // Profile requested but not found — warn and fall through to default
     console.warn(
@@ -601,12 +603,12 @@ export function getNotificationConfig(profileName?: string): NotificationConfig 
       if (typeof notifications.enabled !== "boolean") {
         return null;
       }
-      return applyHookAndEnvMerge(notifications, env);
+      return applyHookAndEnvMerge(notifications, secretsEnvironment());
     }
   }
 
   // Priority 2: Environment variables (zero-config)
-  const envConfig = buildConfigFromEnv(env);
+  const envConfig = buildConfigFromEnv(secretsEnvironment());
   if (envConfig) return envConfig;
 
   // Priority 3: Legacy stopHookCallbacks migration
@@ -615,6 +617,14 @@ export function getNotificationConfig(profileName?: string): NotificationConfig 
   }
 
   return null;
+}
+
+/**
+ * The raw `escalation` section of .omc-config.json (same file as `notifications`), or undefined when absent.
+ * Validation and defaults live in escalation.ts (getEscalationSettings).
+ */
+export function getEscalationSection(): unknown {
+  return readRawConfig()?.escalation;
 }
 
 /**

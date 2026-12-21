@@ -12,7 +12,7 @@ import { Buffer } from 'node:buffer';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, URL } from 'node:url';
 import process from 'node:process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
@@ -113,6 +113,24 @@ describe('channel stream hook rows', () => {
     expect(long.arg.startsWith('ls aaa')).toBe(true);
   });
 
+  it('masks the secrets in a tool argument that the token rules do not match', () => {
+    enable();
+    const commands = [
+      'curl -u admin:hunter2 https://example.test/',
+      'export DB_URL=postgres://u:pw123@host/db',
+      'mysql -pSECRET123 db',
+      'API_TOKEN=abc123xyz node x.js',
+      'git clone https://user:tok9@github.com/x/y',
+    ];
+    const secrets = ['hunter2', 'pw123', 'SECRET123', 'abc123xyz', 'tok9'];
+    commands.forEach((command, i) => {
+      const sid = `s-secret-${i}`;
+      recordChannelStreamRow('PostToolUse', { session_id: sid, cwd: proj, tool_name: 'Bash', tool_input: { command } }, proj);
+      const [row] = rowsOf(sid);
+      expect(row.arg).not.toContain(secrets[i]);
+    });
+  });
+
   it('caps every row at 2 KB even when the last assistant text is long', () => {
     enable();
     recordChannelStreamRow('Stop', { session_id: 's-end', cwd: proj, last_assistant_message: 'é'.repeat(5000) }, proj);
@@ -168,5 +186,74 @@ describe('channel stream hook entry', () => {
     const empty = spawnSync(process.execPath, [HOOK], { input: '', encoding: 'utf8', env: { ...process.env, OMC_CHANNEL_STREAM: 'progress' } });
     expect(empty.status).toBe(0);
     expect(existsSync(join(globalRoot, 'channel-stream'))).toBe(false);
+  });
+
+  it('starts no child through run.cjs while the switch is off, and one when it is on', () => {
+    const timing = join(base, 'jev');
+    const viaRunner = (extraEnv) => spawnSync(process.execPath, [join(ROOT, 'scripts', 'run.cjs'), HOOK], {
+      input: JSON.stringify({ hook_event_name: 'Interrupt', session_id: 's-runner', cwd: proj }),
+      encoding: 'utf8',
+      env: { ...process.env, OMC_HOOK_TIMING: '1', OMC_JEV_LOG_DIR: timing, ...extraEnv },
+    });
+    const timingRows = () => (existsSync(join(timing, 'hook-timing.jsonl'))
+      ? readFileSync(join(timing, 'hook-timing.jsonl'), 'utf8').trimEnd().split('\n')
+      : []);
+
+    expect(viaRunner({}).status).toBe(0);
+    expect(timingRows()).toEqual([]);
+
+    expect(viaRunner({ OMC_CHANNEL_STREAM: 'progress' }).status).toBe(0);
+    expect(timingRows().filter((line) => line.includes('channel-stream-hook.mjs'))).toHaveLength(1);
+  });
+});
+
+describe('channel stream hook registration', () => {
+  const HOOKS_DOC = new URL('../../docs/HOOKS.md', import.meta.url);
+
+  it('registers the channel stream hook under Interrupt and StopFailure', () => {
+    const hooks = JSON.parse(readFileSync(new URL('../../hooks/hooks.json', import.meta.url), 'utf8')).hooks;
+    for (const event of ['Interrupt', 'StopFailure']) {
+      const commands = hooks[event].flatMap((entry) => entry.hooks.map((hook) => hook.args.join(' ')));
+      expect(commands.some((command) => command.endsWith('channel-stream-hook.mjs'))).toBe(true);
+    }
+  });
+
+  it('the hooks reference documents StopFailure in the row of the stop-failure record', () => {
+    const row = readFileSync(HOOKS_DOC, 'utf8').split('\n').find((line) => line.startsWith('| `OMC_JEV_STOP_FAILURE` |'));
+    expect(row).toContain('`StopFailure`');
+  });
+});
+
+describe('channel stream rows from the other hook scripts', () => {
+  const runScript = (script, payload) => spawnSync(process.execPath, [join(ROOT, 'scripts', script)], {
+    input: JSON.stringify({ cwd: proj, ...payload }),
+    encoding: 'utf8',
+    env: { ...process.env, OMC_CHANNEL_STREAM: 'progress' },
+  });
+
+  it('the keyword detector writes a start row on UserPromptSubmit', () => {
+    runScript('keyword-detector.mjs', { hook_event_name: 'UserPromptSubmit', session_id: 's-kw', prompt: 'hello there' });
+    expect(rowsOf('s-kw').some((row) => row.kind === 'start')).toBe(true);
+  });
+
+  it('the post-tool verifier writes a tool row on PostToolUse', () => {
+    runScript('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      session_id: 's-pt',
+      tool_name: 'Bash',
+      tool_input: { command: 'ls -la' },
+      tool_response: { stdout: '' },
+    });
+    expect(rowsOf('s-pt').some((row) => row.kind === 'tool' && row.tool === 'Bash' && row.arg === 'ls -la')).toBe(true);
+  });
+
+  it('persistent mode writes an end row on a plain stop', () => {
+    runScript('persistent-mode.mjs', { hook_event_name: 'Stop', session_id: 's-plain', last_assistant_message: 'done' });
+    expect(rowsOf('s-plain').some((row) => row.kind === 'end')).toBe(true);
+  });
+
+  it('persistent mode writes an end row when an early exit lets an aborted stop through', () => {
+    runScript('persistent-mode.mjs', { hook_event_name: 'Stop', session_id: 's-abort', stop_reason: 'aborted', last_assistant_message: 'stopped' });
+    expect(rowsOf('s-abort').some((row) => row.kind === 'end')).toBe(true);
   });
 });

@@ -35,6 +35,13 @@ function parseValue(rest) {
   if ((quote === '"' || quote === "'") && rest.length >= 2 && rest.endsWith(quote)) {
     return rest.slice(1, -1);
   }
+  // A quoted value followed by an inline comment: the value is what sits between the two quotes.
+  if (quote === '"' || quote === "'") {
+    const close = rest.indexOf(quote, 1);
+    if (close > 0 && /^\s+#/.test(rest.slice(close + 1))) {
+      return rest.slice(1, close);
+    }
+  }
   return rest.replace(/\s+#.*$/, '').trim();
 }
 

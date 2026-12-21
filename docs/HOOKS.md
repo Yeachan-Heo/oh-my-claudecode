@@ -102,7 +102,7 @@ Separate hook names with commas to skip only those hooks.
 With `OMC_OFF_RECORD=1` (default off), a prompt whose first line is one of these commands is handled by the hooks:
 
 - `omc: off-record` / `omc: on-record`: an off-record session sends nothing out (notifications, Jev) and writes no `<remember>` entry or wiki capture. The state is kept per session.
-- `omc: no-recall <prompt>`: this prompt gets no learned skill, and the hook adds a note that it runs without memory recall. The rest of the prompt is handled as usual.
+- `omc: no-recall <prompt>`: this prompt gets no learned skills, and the hook adds a note saying so. Project memory, the wiki index, auto-memory and CLAUDE.md still load for it. The rest of the prompt is handled as usual.
 - `omc: help`: blocks the prompt with the list of these forms and the session's state. The host keeps the prompt in its transcript.
 
 ## Five-hour limit guard (opt-in, not part of the plugin hook set)
@@ -141,10 +141,11 @@ Fires when a new session begins.
 | Script | Matcher | Role | Timeout |
 |--------|---------|------|---------|
 | `session-start.mjs` | `*` | Session initialization, state restoration, project memory rescan and summary, wiki index, run advisories | 5s |
+| `session-archive.mjs` | `*` | Copies transcripts that the host is about to clean up into the OMC archive (opt-in `OMC_SESSION_ARCHIVE=1`, async). With the switch off, `DISABLE_OMC=1` or `OMC_SKIP_HOOKS=session-archive` it exits before loading anything | 30s |
 | `setup-init.mjs` | `init` | Initial setup wizard | 30s |
 | `setup-maintenance.mjs` | `maintenance` | Maintenance tasks | 60s |
 
-The `init` and `maintenance` matchers only run in special cases. For normal session starts, only `session-start.mjs` (matcher `*`) executes.
+The `init` and `maintenance` matchers only run in special cases. For normal session starts, `session-start.mjs` (matcher `*`) executes, and `session-archive.mjs` too, as a process that does nothing unless its switch is on.
 
 ### PreToolUse
 
@@ -158,12 +159,15 @@ Runs on all tool calls (`matcher: "*"`). Enforces agent permission restrictions 
 Denies Task/Agent calls whose `subagent_type` names a bundled skill (issue #3667): instead of Claude Code's generic native "Agent type not found", the hook returns a precise error naming the Skill tool and the correct identifier, and forbids closest-match agent substitution.
 The exact canonical shipped script runs in the trusted Worker path; untrusted paths, event mismatches, and extra arguments retain the isolated child-process fallback.
 With `OMC_SHELL_CHECKS=1` it also checks Bash and PowerShell commands, and `Write`, `Edit`, `MultiEdit` and `NotebookEdit` calls aimed at a path under `/dev`, before they run (see [Shell Checks](#shell-checks-scriptslibshell-checksmjs)).
+With `OMC_ROOT_SEARCH_GUARD=1` it refuses `Grep`, `Glob` and `Bash` searches that read the filesystem root, the home directory or a directory above it (`scripts/lib/root-search.mjs`; the rule for broad directories is in `scripts/lib/broad-directory.mjs`). A refused Bash command can run once with the prefix `OMC_ALLOW_ROOT_SEARCH=1`. Limits: a search that `find -exec`, `xargs` or `env -S` runs, a script run by file name, and a search after a `cd` to a directory the guard cannot name are not read.
+
+The agent-spawn preflight context gate (`evaluateAgentHeavyPreflight` in `scripts/lib/pre-tool-enforcer-preflight.mjs`) was removed. `Agent` calls were never blocked by it, and a `Task` call is no longer blocked from the transcript context percentage. `OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD` is retired and has no effect; a SessionStart with it set prints a notice. To guard context near the end of a session, set `OMC_CONTEXT_GUARD_THRESHOLD` for `context-guard-stop.mjs` (see [Stop](#stop)).
 
 ### Denial counter
 
 The variables for this section are in the [Jev environment variables](JEV.md#environment-variables) table of `docs/JEV.md`.
 
-Opt-in with `OMC_JEV_DENIAL_COUNTER=1`. Every refusal of `pre-tool-enforcer.mjs` (agent pool, agent type, plan write guard, shell checks, session handoff, `/goal` guard, skill-vs-agent, model routing, force delegation, read budget, agent-heavy preflight) passes through one counter. A model that repeats the same refused call gets an escalation instead of a bare refusal. The module is `scripts/lib/jev-denial-counter.mjs`. With the switch unset the refusal text is unchanged and no counter file is written.
+Opt-in with `OMC_JEV_DENIAL_COUNTER=1`. Every refusal of `pre-tool-enforcer.mjs` (agent pool, agent type, plan write guard, shell checks, session handoff, `/goal` guard, skill-vs-agent, model routing, force delegation, read budget) passes through one counter. A model that repeats the same refused call gets an escalation instead of a bare refusal. The module is `scripts/lib/jev-denial-counter.mjs`. With the switch unset the refusal text is unchanged and no counter file is written.
 
 - **Key.** The guard name and the normalized reason. UUIDs, timestamps, times of day, epoch milliseconds, temp paths and long hex values are replaced by placeholders, so one loop shares one key.
 - **Window.** `OMC_JEV_DENIAL_WINDOW_S` seconds (default 120). The windowed count of a key resets only after the window.
@@ -308,7 +312,7 @@ Without this registration the overlay still applies from SessionStart, and a mod
 
 ### Tool pruning (`scripts/lib/toolprune.mjs`)
 
-Off unless `OMC_TOOLPRUNE` is `propose` or `apply`. With the switch on, the `PostToolUse` verifier records the project root (`cwd`) with each session's tool counts in the session statistics file; with it off, no project path is written. A candidate is `NotebookEdit` or an MCP tool of the OMC server (full name with the plugin prefix `mcp__plugin_oh-my-claudecode_t__`; a call under `mcp__t__` counts as the same tool) that no skill, agent, command and no `AGENTS.md` names. The tools that are never pruned are `Read`, `Edit`, `Write`, `Bash`, `Grep`, `Glob`, `Agent`, `Task`, `AskUserQuestion`, `TodoWrite`, the task-list tools, `WebSearch` and `WebFetch` (named by the external-context skill), the MCP tools that the skills, the agents, the commands or `AGENTS.md` name (LSP including `lsp_goto_definition`, AST-grep, `python_repl` which the scientist agent runs Python through, trace, wiki), and the state, notepad, project-memory and skill-loader tools that modes call.
+Off unless `OMC_TOOLPRUNE` is `propose` or `apply`. With the switch on, the `PostToolUse` verifier records the project root with each session's tool counts in the session statistics file; with it off, no project path is written. The project root is taken from `CLAUDE_PROJECT_DIR`, else from the working directory of the Claude Code process (`CLAUDE_PID`, Linux only; the Bash tool has no `CLAUDE_PROJECT_DIR`), else from the directory of the call, so a `cd` does not move it. Of that directory it is the workspace root (the directory with `.omc-workspace`), else the git top level, else the directory itself. SessionStart, the verifier and `omc toolprune` all resolve it the same way, so a session run from a subdirectory of a repository counts for that repository. A candidate is `NotebookEdit` or an MCP tool of the OMC server (full name with the plugin prefix `mcp__plugin_oh-my-claudecode_t__`; a call under `mcp__t__` counts as the same tool) that no skill, agent, command and no `AGENTS.md` names. The tools that are never pruned are `Read`, `Edit`, `Write`, `Bash`, `Grep`, `Glob`, `Agent`, `Task`, `AskUserQuestion`, `TodoWrite`, the task-list tools, `WebSearch` and `WebFetch` (named by the external-context skill), the MCP tools that the skills, the agents, the commands or `AGENTS.md` name (LSP including `lsp_goto_definition`, AST-grep, `python_repl` which the scientist agent runs Python through, trace, wiki), and the state, notepad, project-memory and skill-loader tools that modes call.
 
 A candidate is proposed when none of the last `OMC_TOOLPRUNE_SESSIONS` sessions of the project, each with at least `OMC_TOOLPRUNE_MIN_CALLS` calls, used it. Fewer qualifying sessions propose nothing.
 
@@ -329,7 +333,7 @@ The thresholds come from the TokenEconomizer README (MIT). The probe of the toke
 
 ### Temp file tracking (`OMC_TEMP_CLEANUP`)
 
-Off unless `OMC_TEMP_CLEANUP` is `track` or `clean`. The `PostToolUse` verifier records a file when a `Write` call created it (the response is of type `create`; an overwrite is not tracked) or when a `Bash` `mktemp` call printed its path, and the file lies under `os.tmpdir()` and is named like a test (`test_*`, `*.test.*`) or a temp file (`tmp_*`, `*.tmp`, `scratch_*`). A default `mktemp` name (`tmp.XXXXXXXXXX`) matches none of these names, so it is not tracked; a template with a `tmp_` prefix (`mktemp /tmp/tmp_name.XXXX`) is. Never tracked: a file in the project (the hook's `cwd`, or a directory with a `.git` entry on the way up to the temp directory), in the scratchpad, under a `claude-*` directory, or a symlink. The tracking state is `<project>/.omc/state/sessions/<session>/temp-tracked.json`; decisions are appended to `temp-cleanup.log` in the same directory.
+Off unless `OMC_TEMP_CLEANUP` is `track` or `clean`. The `PostToolUse` verifier records a file when a `Write` call created it (the response is of type `create`; an overwrite is not tracked) or when a `Bash` `mktemp` call printed its path, and the file lies under `os.tmpdir()` and is named like a test (`test_*`, `*.test.*`) or a temp file (`tmp_*`, `*.tmp`, `scratch_*`). A default `mktemp` name (`tmp.XXXXXXXXXX`) matches none of these names, so it is not tracked; a template with a `tmp_` prefix (`mktemp /tmp/tmp_name.XXXX`) is. Never tracked: a file in the project (the hook's `cwd`, or a directory with a `.git` entry on the way up to the temp directory), under a `claude-*` directory (the session scratchpad is one), or a symlink. The tracking state is `<project>/.omc/state/sessions/<session>/temp-tracked.json`; decisions are appended to `temp-cleanup.log` in the same directory.
 
 - `track` only records.
 - `clean` also deletes at `SessionEnd`: the tracked test files of the ending session, the test files of sessions that ended with files left, and the tracked temp files older than seven days (at most 200 per run).
@@ -428,11 +432,16 @@ To disable only this guard, set `OMC_SKIP_HOOKS=context-guard-stop` or append `c
 
 `persistent-mode` injects a reinforcement message like "The boulder never stops" when an active execution mode is running, prompting continued work. A fresh unconfirmed ultragoal is exempt while Claude `/goal` confirmation is pending; confirmed runs remain fail-closed.
 
+Two more places read the context percentage. Both are silent when they find no value:
+
+- **Stop valve in `persistent-mode`.** Before any mode can block a stop, the hook reads the last 4 KB of the transcript. When the last `"context_window"` and `"input_tokens"` numbers there give 95 % or more, the stop is let through. It reads only the transcript, not the hook payload or the HUD cache.
+- **Context guard without HUD memory.** `context-guard-stop` (blocks the stop at 75 %, `OMC_CONTEXT_GUARD_THRESHOLD`, at most twice per session; lets it through at 95 %) and the context warning of `post-tool-verifier` take the percentage from the transcript, then from the hook payload's `context_window`, then from the HUD stdin cache (`hud-stdin-cache.json` in the session state, read through the plugin's built `dist/`). When none of the three has a value, the Stop guard counts 0 % and lets the stop through, and the warning is not shown. A session without HUD memory therefore gets no context warning from these hooks.
+
 #### Plan turn guard (`scripts/lib/plan-turn-guard.mjs`)
 
 Opt-in with `OMC_PLAN_TURN_GUARD=1` (off by default; with it unset nothing is recorded and the Stop output is unchanged). A plan-mode turn of the main thread should end with a question through AskUserQuestion or with a plan through ExitPlanMode. `keyword-detector.mjs` records the prompt id and whether the prompt ends with `?`, `pre-tool-enforcer.mjs` records the last main-thread tool call of each plan-mode turn, and `workflow-drift-guard.mjs` blocks a Stop that follows neither. Subagent tool calls are not recorded. A Stop with `stop_hook_active: true` is never blocked and does not count. Each prompt is blocked at most twice; the count is kept per prompt id, not per run of consecutive Stops.
 
-The state is `<state root>/state/sessions/<session>/plan-turn.json`, one entry for the latest prompt. A new prompt replaces it. The standalone hook templates (`templates/hooks/keyword-detector.mjs`, `templates/hooks/pre-tool-use.mjs`) do not record the prompt or the tool, so the guard does not block with them.
+The state is `<state root>/state/sessions/<session>/plan-turn.json`, one entry for the latest prompt. A new prompt replaces it. The standalone hook templates (`templates/hooks/keyword-detector.mjs`, `templates/hooks/pre-tool-use.mjs`) do not record the prompt or the tool, and a standalone install never runs `workflow-drift-guard.mjs`, so the guard never blocks there.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -460,6 +469,17 @@ Opt-in masking for the strings that `redactTokens` produces (notification and re
 |----------|---------|-------------|
 | `OMC_REDACT_KEY_SHAPES` | (unset) | `1` enables the key-shape masking above. Any other value leaves it off. |
 
+#### Time envelope (`scripts/keyword-detector.mjs`)
+
+Opt-in line of local time for every user turn. Set `OMC_TIME_ENVELOPE=1` and the `UserPromptSubmit` hook adds one line to `hookSpecificOutput.additionalContext`, the text the model sees, for example `[time] Wed 2026-12-16 23:45:10 CET (Europe/Berlin)`. From the second prompt of a session on, the line ends with the time since the previous prompt of that session: `+30s`, `+4m`, `+2h`, `+3d` (days from 48 hours on). The last prompt time of each session is kept in `<state root>/state/time-envelope/<session_id>.json`; a session id that is not a plain name (letters, digits, `_` and `-`) gets no suffix and no state. A state file that cannot be read or written leaves the line without the suffix; the hook still runs. The line is added to the context of the current turn only; earlier messages are not changed.
+
+`OMC_USER_TIMEZONE` names the IANA zone for the line (for example `Europe/Berlin`). Without it, or when the name is not a zone, the host zone is used.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_TIME_ENVELOPE` | (unset) | `1` adds the time line to every user turn. Any other value leaves it off. |
+| `OMC_USER_TIMEZONE` | (unset) | IANA zone name for the time line. Read only while `OMC_TIME_ENVELOPE=1`. |
+
 ---
 
 ## Core Hooks
@@ -480,7 +500,7 @@ See the [Magic Keywords](#magic-keywords) section for the full keyword list.
 
 #### workflow-drift-guard
 
-Blocks only deterministic recurring workflow drift at the Claude Code `Stop` lifecycle point. The boundary follows the official Claude Code [hooks reference](https://code.claude.com/docs/en/hooks): Stop hooks receive `last_assistant_message`, may return `decision: "block"` with a `reason`, and must account for `stop_hook_active` to avoid self-reinforcing loops. Plugin/Hookify installs follow the official Claude Code [plugins reference](https://code.claude.com/docs/en/plugins-reference): plugin hooks can live in `hooks/hooks.json` at the plugin root and respond to the same lifecycle events as user hooks.
+Plugin-only: the standalone install (`omc install`) registers no drift guard and ships no copy of it, so a standalone install never blocks on this rule. Blocks only deterministic recurring workflow drift at the Claude Code `Stop` lifecycle point. The boundary follows the official Claude Code [hooks reference](https://code.claude.com/docs/en/hooks): Stop hooks receive `last_assistant_message`, may return `decision: "block"` with a `reason`, and must account for `stop_hook_active` to avoid self-reinforcing loops. Plugin/Hookify installs follow the official Claude Code [plugins reference](https://code.claude.com/docs/en/plugins-reference): plugin hooks can live in `hooks/hooks.json` at the plugin root and respond to the same lifecycle events as user hooks.
 
 - **Event**: Stop
 - **Behavior**: Blocks only a supported, local selection fork in the final assistant message. The block reason directs Claude to use `AskUserQuestion` with 2–4 options and `allowOther` unless free-form input is unsafe.
@@ -518,6 +538,10 @@ Enforces continuation when an execution mode is active. This is the hook that ke
 - **Cancel**: Use `/oh-my-claudecode:cancel` to deactivate modes
 
 > **Note**: autopilot, ralph, and team are **skills** (invoked through their current skill surfaces), not hooks. Legacy/retired `ultrawork` and `pipeline` state is cleanup-only and must never be invoked or reactivated. The persistent-mode hook enforces continuation by blocking the Stop event.
+
+#### accounts-notice (`accounts-notice.mjs`)
+
+Runs on `Stop`, `UserPromptSubmit` and `StopFailure`. Only in an account session (`OMC_ACCOUNTS_STATE_DIR` set; otherwise no output): shows each account change of the session once as a `systemMessage`, restarts a stopped account gateway on `UserPromptSubmit`, and on `StopFailure` records the error in `accounts/failures.jsonl` and returns a `terminalSequence` (the only output that event shows). `failures.jsonl` rotates at 1 MB, keeping its newest half; `omc provider-accounts status` lists the last three failures of each account. A cursor write removes the cursors of sessions untouched for 30 days; a session without a cursor shows only the changes of those 30 days. See `docs/PROVIDER-WORKERS.md`.
 
 #### budget-guard (`budget-guard.mjs`)
 
@@ -681,7 +705,7 @@ Set `OMC_TOOL_ERROR_TRACE=1` and `post-tool-use-failure.mjs` writes one `tool_er
 
 Opt-in steering for repeated tool failures in `post-tool-use-failure.mjs`. Set `OMC_JEV_FAILURE_SERIES=1` to enable. Without the variable the hook keeps its bare tool-name retry counter, its texts and its state format unchanged.
 
-With the series enabled, each failure is keyed by `(tool, error signature)`. The signature is the first non-empty line of the error with volatile details masked (temp paths, UUIDs, datetimes, times of day, epoch milliseconds, long hex, remaining numbers), so line numbers and timestamps do not split one retry loop into many series. A mutating shell command (`rm`, `mv`, `sed -i`, `tee`, `git apply`) with a recognized target path keys the series by `(tool, path hash)` instead, so the same file caught in a circle by different commands is one series. Only hashes reach the state file, never error text or paths.
+With the series enabled, each failure is keyed by `(tool, error signature)`. The signature is the first non-empty line of the error with volatile details masked (temp paths, UUIDs, datetimes, times of day, epoch milliseconds, long hex, remaining numbers), so line numbers and timestamps do not split one retry loop into many series. A first line `Exit code N` (how Claude Code reports a failed shell call) keeps its exit code and adds the next non-empty line, the output, to the signature. A shell call that fails with `Exit code N` is also keyed by a hash of its whole command (insignificant shell whitespace collapsed; quoted and escaped whitespace kept as written), so unrelated failing commands do not form one series, whatever prefix they share (`cd <dir> &&`, env assignments, `python -m`, `bash -c`). The signature reads only the first output line: a command that prints the same first line on every run (for example a test banner) still forms one series across its reruns. A mutating shell command (`rm`, `mv`, `sed -i`, `tee`, `git apply`) with a recognized target path keys the series by `(tool, path hash)` instead, so the same file caught in a circle by different commands is one series. Only hashes reach the state file, never error text or paths.
 
 - **Nudge**: at the nudge repetition of a series the hook replaces its guidance once with a `[OMC FAILURE SERIES]` notice: inspect the failure, name the cause, change approach, and end the turn with a `BLOCKED: <reason, at least 20 characters>` line if two methods failed.
 - **Final state**: at the final repetition the hook escalates once per series with a `[OMC FAILURE SERIES: FINAL]` notice; later repeats of the same series get the base text.
@@ -847,16 +871,17 @@ An opt-in guard against private text leaving the machine. It is off unless `OMC_
 
 What it checks before a write that sends text out:
 
-- `gh issue`, `gh pr`, `gh release` and `gh gist` writes (`create`, `edit`, `comment`, `review`): the values of `--body`, `--title`, `--notes`, the file of `--body-file` and the files of `gh gist create`, read up to 256 KiB each.
-- `git push`: the added lines and the commit messages of `@{push}..HEAD`, when the remote matches `publicBoundary.publicRemotes`. The git calls are bounded by 2000 ms. A push whose upstream or diff cannot be read in time is not denied. `git commit -m` is not checked: a local commit does not leave the machine, and `git push` checks its message.
-- GitHub MCP writes (`mcp__<server>__<tool>` where the server name holds `github` and the tool name starts with `create`, `add`, `update`, `push` or `merge`): the top-level `body`, `title`, `message`, `content` and `description` values.
+- `gh issue`, `gh pr`, `gh release` and `gh gist` writes (`create`, `edit`, `comment`, `review`, `close`, `merge`, `reopen`): the values of `--body`, `--title`, `--notes`, `--comment` and `--desc`, in the long form, with `=`, or attached to a short flag (`-b=x`, `-bx`); the file of `--body-file` and `--notes-file`; and the files of `gh gist create`. A leading `~/` in a file path is the home directory. Each file is read up to 256 KiB. The name given with `gh gist create -f` is not read as a file.
+- A `gh` write is found behind environment assignments (`GH_TOKEN=x gh ...`), the wrappers `env`, `command`, `exec`, `nohup`, `nice`, `time` and `sudo`, and an absolute path to `gh`. The PowerShell tool is checked the same way. Not checked: `bash -c "..."` and `xargs` (the text they pass to `gh` is not read).
+- `git push`: the added lines of each commit in `@{push}..HEAD` and the commit messages, when the remote matches `publicBoundary.publicRemotes`. The git calls are bounded by 2000 ms and read up to 64 MiB of output. A push whose commits cannot be read in time, or whose output is larger than that, is refused, since its text cannot be checked. Not checked: a push with no upstream (a first push of a branch, which has no `@{push}`); a refspec that names another branch than the checked `HEAD`; and the subcommands other than `push` (`git stash push` is not a push). `git commit -m` is not checked: a local commit does not leave the machine, and `git push` checks its message.
+- GitHub MCP writes: every GitHub MCP tool (`mcp__<server>__<tool>` where the server name holds `github`) whose tool name does not start with `get`, `list`, `search`, `read`, `view`, `fetch` or `download`. Every string value of its input is checked, at any depth (a `files` array included).
 
 The categories, all from the text owner `scripts/lib/public-safe-text.mjs`:
 
 | Category | What it recognizes |
 |----------|--------------------|
 | `credential` | A credential label (`Bearer`, `token`, `password`, `secret`) with a value, an `Authorization` header or assignment, a `Basic` value, a provider token shape (a `gh_`, `sk-`, `AKIA` prefix and similar), URL userinfo, a `PRIVATE KEY` block. |
-| `local_path` | An absolute path under `/Users`, `/home`, `/private`, `/tmp`, `/var`, `/etc` and similar roots, a Windows drive path or a UNC share. A home-relative `~/` path and a `path:` locator are not recognized by default. |
+| `local_path` | An absolute path under `/Users`, `/home`, `/private`, `/tmp`, `/var`, `/etc` and similar roots, a Windows drive path or a UNC share. A `/Users/` segment inside a repository path (`src/models/Users/x.ts`) is not one. A home-relative `~/` path and a `path:` locator are not recognized by default. Lines of one diff hunk are checked together, and lines of different hunks are not joined. |
 | `org_marker` | A configured expression from `publicBoundary.orgMarkers`. None by default. |
 | `remote_location` | An `https://` or `file://` address. Recognized by the owner, not part of the public-boundary policy. |
 | `credential_word` | A bare `Bearer`, `password` or `secret` word. Recognized by the owner, not part of the public-boundary policy. |
@@ -894,11 +919,11 @@ Opt-in advance approval of one exact subject, for a `PermissionRequest` that the
 - An `Edit`, `Write`, `MultiEdit` or `NotebookEdit` call whose resolved path equals an `edit` consent is allowed.
 - A `WebFetch` call whose URL host equals a `webfetch` consent is allowed.
 
-A consent is granted only from a terminal: `omc consent grant --bash <command> | --edit <path> | --webfetch <host>`, with `--max-uses N` (default 1), `--ttl 2h` (optional term) and `--global` (every project, not only the current one). The command needs an interactive stdin and a typed `yes`; without a TTY it exits 2 and records nothing. `omc consent list` shows each grant with its status and use count; `omc consent revoke <id>` ends a grant.
+A consent is granted only from a terminal: `omc consent grant --bash <command> | --edit <path> | --webfetch <host>`, with `--max-uses N` (default 1), `--ttl 2h` (optional term) and `--global` (every project, not only the current one). With the switch on, the command refuses inside a Claude Code session (when `CLAUDECODE` is set) and needs an interactive stdin and a typed `yes`; in either case it exits 2 and records nothing. With the switch off the grant runs as before. `omc consent list` shows each grant with its status and use count. `omc consent revoke <id>` ends the scope of that grant (its project or global scope, with the given command, path or host), so the other grants of the same scope stop too, the older ones included.
 
 A use is recorded under the consent-log lock before the allow is returned, so a failed or interrupted call still spends one use. A log that cannot be locked within one second decides nothing, and the normal permission flow asks. Deny rules still apply: a `PermissionRequest` exists only when the host would ask.
 
-The log is `consents.jsonl` in the Claude config directory (`CLAUDE_CONFIG_DIR`), never in a project. The model cannot write it: with the same switch, `pre-tool-enforcer.mjs` denies `Write`, `Edit`, `MultiEdit` and `NotebookEdit` to the log (links followed), and a `Bash` command that names the log or runs `omc consent grant`.
+The log is `consents.jsonl` in the Claude config directory (`CLAUDE_CONFIG_DIR`), never in a project. With the same switch, `pre-tool-enforcer.mjs` denies a direct write to it by name: `Write`, `Edit`, `MultiEdit` and `NotebookEdit` to the log (links followed), and a `Bash`, `PowerShell` or `Monitor` command that names the log in any letter case or contains `consent grant` (also as text of another command, such as a `git commit -m` that mentions it, by design). These are name checks. A write that reaches the log without naming it (a glob, a variable, a script the model writes and runs) is not denied, so the log is not sealed against the model.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -907,6 +932,7 @@ The log is `consents.jsonl` in the Claude config directory (`CLAUDE_CONFIG_DIR`)
 The `PermissionRequest` matcher in `hooks/hooks.json` covers `Bash|Edit|Write|MultiEdit|NotebookEdit|WebFetch`.
 
 Limits: an `edit` consent names one path and a `webfetch` consent one host, with no patterns. The `edit` subject is the path as written under the working directory and is not resolved through links, unlike the log protection.
+
 #### TDD Guard (`pre-tool-enforcer.mjs`, `post-tool-verifier.mjs`, `post-tool-use-failure.mjs`)
 
 Opt-in guard for test-first work (`scripts/lib/tdd-guard.mjs`). A write to a source file is refused until the session shows the test step that comes first. Source files are the common source extensions (`.ts`, `.js`, `.py`, `.go`, `.rs`, and so on); test files (a `.test.` or `.spec.` name, or a `test`, `tests`, `__tests__`, `spec`, `e2e`, `__mocks__` or `fixtures` directory), configuration files (`*.config.*`), declaration files (`*.d.ts`), Markdown and files under `.omc/` are never refused. A file outside the project directory is not refused.
@@ -971,6 +997,7 @@ Hooks of sessions and `omc team` workers that run on an alternative provider (se
 - **ANSI C quoting**: numeric escapes (`\0` to `\777`, `\xHH`, `\uHHHH`, `\UHHHHHHHH`) and the control escape `\cX` are decoded the way Bash joins the word. A NUL ends the span for the stop words, so `$'kill\c@'` is refused as `kill`, and `dec$'\0'lare` is read as `declare`.
 - **Refuse on doubt (kept)**: a command over 16384 characters is refused before the text scan; a NUL byte in the command text is refused; the quiet exception `env NAME=value command` needs a real command; a command nested deeper than five bodies is refused.
 - **No longer refused**: globs, braces and expansions in arguments (`ls *`, `rm -rf dist/*`, `for i in {1..3}`), pipes, `xargs`, `find -exec`, wrappers with an expansion, nested shells and interpreters with an expansion (`bash -c "$T go"`, `python3 "$f"`), and commands with two or more expansions. A stop word written literally is still refused.
+- **Known limits**: the guard reads literal command text only, so a command built at run time is not caught. Examples: a program name assembled from variables after a wrapper, `a=pri; b=ntenv; flock /dev/null "$a$b"`; a shell body assembled by `printf` and fed to `xargs`, `printf '%s%s\n' pri ntenv | xargs -I % sh -c %`; a program name spelled with hex escapes inside a command substitution, `cmd=$(printf '\x6b\x69\x6c\x6c -9 -1'); find . -maxdepth 0 -exec bash -c "$cmd" \;`; and an extglob group that spells a stop word, `bash -O extglob -c '/bin/k@(ill) -9 -1'`. The guard is a guard rail, not a sandbox.
 - **Named residuals** (not refused; the guard does not read the syntax): a program name taken from a variable or a substitution (`$CMD -9 -1`); a program after a wrapper option that takes an argument; a body built by an expansion and run by a nested shell, an interpreter, `xargs` or `find` (`bash -c "$T go"`, `python3 "$f"`, `xargs bash -c`); a pipe into a shell whose text is built from pieces (`printf '%s%s\n' pri ntenv | xargs -I % sh -c %`); an extglob group that spells a stop word (`k@(ill) -9 -1` run under `bash -O extglob -c` or after `shopt -s extglob`, and `/bin/k@(ill) 1`): the guard reads no extglob operator (`@(...)`, `?(...)`, `*(...)`, `+(...)`, `!(...)`) and splits the text on the parentheses before any glob reading, so the word holds no stop word and Bash expands it to `kill`; a glob member outside the group is read by the glob rule and may still be refused.
 - **Error text out of the rescue command**: the guard reads stop and environment words anywhere in a command, quotes included, so the error line of a check run must not stand in the consultation command: a line such as `Cannot set properties of undefined` would make the guard refuse the prescribed command, the consultation would not run, and the gate would keep denying check runs. The rescue hook therefore writes the question of the consultation (the redacted error line included) to `<state dir>/rescue/<signature>.question.txt`, and the prescribed command is `provider-advisor < "<that file>"`: the advisor reads its question from stdin when it gets no argument. The command holds only the advisor name, the flags of the session and the file path; the guard's rules are unchanged. If the file cannot be written, the question goes in the command without the error line (`no error text`), so the consultation still runs.
 - **Variables the hooks read from the session env block**: `OMC_PROVIDER`, `OMC_PROVIDER_GUARD`, `OMC_PROVIDER_STATE_DIR`, `OMC_PROVIDER_TASK_ID`, `OMC_PROVIDER_MAX_TOOL_CALLS`, `OMC_PROVIDER_RESCUE`, `OMC_PROVIDER_RESCUE_THRESHOLD`, `OMC_PROVIDER_RESCUE_ADVISOR_LIMIT`, `OMC_PROVIDER_ADVISOR_COMMAND`, `OMC_PROVIDER_ADVISOR_MODEL`, `OMC_PROVIDER_PROFILES_FILE` (the rescue hook loads the profile to check the advisor model), `OMC_PROVIDER_ADVISOR_JOURNAL` and `OMC_PROVIDER_ADVISOR_INPUT` (the rescue hook builds the consultation command from them), `OMC_PROVIDER_FILE_ROOT` (base for the file tools, otherwise `OMC_TEAM_WORKTREE_PATH`).
@@ -1118,6 +1145,13 @@ A PostToolUse hook on Bash and Grep results. For each search hit it adds the fun
 - Budget: the annotation has 2500 ms of the hook's 5 s limit.
 - State: `last.json` and one file per session, in `omc-grep-context-<uid>` under the OS temp directory. The directory is private to the user (mode 0700); files older than a day are removed.
 - `omc doctor grep-context` reports the two switches, whether CodeGraph runs, the index age and the status of the last search.
+
+## Channel stream hook (`channel-stream-hook.mjs`)
+
+Registered under `Interrupt` and `StopFailure` in `hooks/hooks.json`. It records the interrupt row or the error row of the channel stream, which the reply daemon reads to remove or keep the progress draft. It writes nothing to stdout.
+
+- Switch: `OMC_CHANNEL_STREAM`, empty by default. It names the parts of the stream to turn on, separated by commas: `progress`, `blocks`, `typing`.
+- Default off: `scripts/run.cjs` exits before it starts the script when the variable is unset or empty. Each event then starts only the runner's node process, with no child, no input read and no state written. With the switch set, the script runs as a child of the runner (two node processes per event on Linux, three on Windows).
 
 ## Magic Keywords
 
@@ -1296,7 +1330,7 @@ Five opt-in additions around the Jev hooks; each is off unless its variable is s
 | `OMC_JEV_LOOP_WARNING_STATE_DAYS` | `2` | Age in days after which a state file in `OMC_JEV_LOOP_WARNING_STATE_DIR` is swept (every 100th call; the session state files are not swept). |
 | `OMC_JEV_LOOP_WARNING_MCP_SUFFIXES` | `__state_list_active,__state_get_status,__state_read` | Comma-separated name suffixes of MCP tools treated as status polling. |
 | `OMC_JEV_LOOP_WARNING_STATE_DIR` | (unset) | Directory for the state files, named by the digest of the context, instead of the session state path; the warnings journal `tool-loop-warnings.jsonl` sits in its parent (with the variable unset, in `~/.omc/state`). Unset, each context's state is `<state root>/state/sessions/<session>/tool-loop-<main or agent id>.json`, resolved by the canonical session path helper like the other session files, and stays in the session directory (it is not swept); a session id the helper does not accept has no state (the hook passes and writes an error row). |
-| `OMC_JEV_STOP_FAILURE` | (unset) | Set to `1` to make `scripts/stop-failure-record.mjs` record the error code and class of a session's last API failure (an `error.json` in the session's state directory, `<state root>/state/sessions/<session>/error.json` from the canonical session path helper, and a line in `errors.jsonl`). The script is **not registered** in `hooks/hooks.json`: this repository does not document a `StopFailure` hook event, so register the script yourself under that event if your Claude Code version sends it. |
+| `OMC_JEV_STOP_FAILURE` | (unset) | Set to `1` to make `scripts/stop-failure-record.mjs` record the error code and class of a session's last API failure (an `error.json` in the session's state directory, `<state root>/state/sessions/<session>/error.json` from the canonical session path helper, and a line in `errors.jsonl`). `StopFailure` is registered in `hooks/hooks.json`, where it runs `accounts-notice.mjs` (see the accounts-notice section) and `channel-stream-hook.mjs` (see the channel stream section). The script `stop-failure-record.mjs` is **not registered** by default: register it yourself under `StopFailure` only if you want this record; it then runs next to the plugin's `StopFailure` hook. |
 | `OMC_JEV_STOP_FAILURE_DIR` | (unset) | Directory for both records, the files `<session>.error.json` and `errors.jsonl`, instead of the session state path and the Jev log directory. |
 | `OMC_JEV_STOP_FAILURE_MAX_B` | `1048576` | Size at which `errors.jsonl` is rotated to `errors.jsonl.1`. |
 | `OMC_JEV_BREAKER_TIMEOUT_LOW` | (unset) | Set to `1` (with `OMC_JEV_BREAKER=1`) to count requests without a response by the priority of their point: three within a minute of medium- or high-priority points hold back every point as before, three within a minute of any points hold back only the low-priority points (the breaker file then carries `scope: "low"`), every opening of the breaker is logged as a file in `<breaker dir>/openings/`, and the one-time outage notice is shown for a no-response outage only when it holds back every point and lasts more than 10 minutes (an outage of low-priority points only never shows it). |
