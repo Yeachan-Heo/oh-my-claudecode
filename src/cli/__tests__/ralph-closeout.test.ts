@@ -98,6 +98,21 @@ describe('omc ralph verify closeout gate', () => {
     expect(output).toContain('closeout recorded');
   });
 
+  it('marks the sibling ralph state inactive when the closeout is recorded', () => {
+    const directory = workspace();
+    writePrd(directory, [{ passes: true, architectVerified: true }]);
+    const statePath = join(directory, '.omc', 'state', 'sessions', SESSION, 'ralph-state.json');
+    writeFileSync(statePath, JSON.stringify({ active: true, session_id: SESSION, iteration: 3 }, null, 2));
+
+    const recorded = capture(() => ralphCloseout({ session: SESSION, deslop: 'completed' }, directory, new Date('2026-01-02T03:04:05.000Z')));
+    expect(recorded.code).toBe(0);
+
+    const state = JSON.parse(readFileSync(statePath, 'utf8'));
+    expect(state.active).toBe(false);
+    expect(state.completed_at).toBe('2026-01-02T03:04:05.000Z');
+    expect(state.iteration).toBe(3);
+  });
+
   it('accepts an explicitly skipped deslop pass', () => {
     const directory = workspace();
     writePrd(directory, [{ passes: true, architectVerified: true }]);

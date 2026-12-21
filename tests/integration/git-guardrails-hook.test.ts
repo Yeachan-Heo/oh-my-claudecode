@@ -7,6 +7,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1453,6 +1454,124 @@ describe('git-guardrails hook', () => {
         'guardrail-test',
       );
       expect(result.code).toBe(0);
+    });
+
+    it('does not let a ralph state superseded by a closeout record block git push', async () => {
+      const dir = await dirWithActiveMode('ralph', true);
+      const { readPath } = await resolveSessionStatePathsForHook(
+        dir,
+        'ralph',
+        'guardrail-test',
+      );
+      writeFileSync(
+        join(dirname(readPath), 'ralph-closeout.json'),
+        JSON.stringify({
+          version: 1,
+          sessionId: 'guardrail-test',
+          deslop: 'completed',
+          criteriaRevision: 'revision-1',
+          recordedAt: new Date().toISOString(),
+        }),
+      );
+      const result = await runHook(
+        'git push origin main',
+        {},
+        dir,
+        'guardrail-test',
+      );
+      expect(result.code).toBe(0);
+      expect(result.stderr).toBe('');
+    });
+
+    it('still blocks when the closeout record is older than the active ralph state', async () => {
+      const dir = await dirWithActiveMode('ralph', true);
+      const { readPath } = await resolveSessionStatePathsForHook(
+        dir,
+        'ralph',
+        'guardrail-test',
+      );
+      const closeoutPath = join(dirname(readPath), 'ralph-closeout.json');
+      writeFileSync(
+        closeoutPath,
+        JSON.stringify({
+          version: 1,
+          sessionId: 'guardrail-test',
+          deslop: 'completed',
+          criteriaRevision: 'revision-1',
+          recordedAt: new Date().toISOString(),
+        }),
+      );
+      const older = new Date(Date.now() - 60_000);
+      utimesSync(closeoutPath, older, older);
+      const result = await runHook(
+        'git push origin main',
+        {},
+        dir,
+        'guardrail-test',
+      );
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain('unattended ralph run is active');
+    });
+
+    it('does not let a ralph state targeted by a fresh cancel signal block git push', async () => {
+      const dir = await dirWithActiveMode('ralph', true, 'guardrail-test', true);
+      const { readPath } = await resolveSessionStatePathsForHook(
+        dir,
+        'ralph',
+        'guardrail-test',
+      );
+      const state = JSON.parse(readFileSync(readPath, 'utf8'));
+      const now = Date.now();
+      writeFileSync(
+        join(dirname(readPath), 'cancel-signal-state.json'),
+        JSON.stringify({
+          active: true,
+          requested_at: new Date(now).toISOString(),
+          expires_at: new Date(now + 30_000).toISOString(),
+          mode: 'ralph',
+          source: 'state_clear',
+          target_state_sha256: createHash('sha256')
+            .update(JSON.stringify(state))
+            .digest('hex'),
+        }),
+      );
+      const result = await runHook(
+        'git push origin main',
+        {},
+        dir,
+        'guardrail-test',
+      );
+      expect(result.code).toBe(0);
+      expect(result.stderr).toBe('');
+    });
+
+    it('ignores a cancel signal that targets a different state snapshot', async () => {
+      const dir = await dirWithActiveMode('ralph', true, 'guardrail-test', true);
+      const { readPath } = await resolveSessionStatePathsForHook(
+        dir,
+        'ralph',
+        'guardrail-test',
+      );
+      const now = Date.now();
+      writeFileSync(
+        join(dirname(readPath), 'cancel-signal-state.json'),
+        JSON.stringify({
+          active: true,
+          requested_at: new Date(now).toISOString(),
+          expires_at: new Date(now + 30_000).toISOString(),
+          mode: 'ralph',
+          source: 'state_clear',
+          target_state_sha256: '0'.repeat(64),
+        }),
+      );
+      const result = await runHook(
+        'git push origin main',
+        {},
+        dir,
+        'guardrail-test',
+      );
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain('unattended ralph run is active');
     });
 
     it('an active mode state still allows safe commands', async () => {

@@ -42,7 +42,7 @@ import {
 import { cachedResultFor, isRememberable, readVerifyCache, verifyCachePath, writeVerifyCache, type VerifyCache } from '../../hooks/ralph/verify-cache.js';
 import { currentTreeBinding, TREE_BINDING_BUDGET_MS } from '../../lib/tree-binding.js';
 import { findPrdPath, getPrdGoverningCriteriaRevision, getPrdStatus, readPrd, readPrdFromPath } from '../../hooks/ralph/prd.js';
-import { closeoutPath, isCloseoutSatisfied, isDeslopStatus, readCloseout, writeCloseout } from '../../hooks/ralph/closeout.js';
+import { closeoutPath, deactivateRalphStateForCloseout, isCloseoutSatisfied, isDeslopStatus, readCloseout, writeCloseout } from '../../hooks/ralph/closeout.js';
 import { executePlanActions, loadMapRecords, parseMapRef, planFromMap, renderActionOutcomes, renderMapPlan } from '../../factory/map-ingest.js';
 import { composeMapPrd, criteriaItems, finalizeMapRun, launchGate, mapRunTaskPrompt, readMapRunSidecar } from '../../factory/map-run.js';
 import { defaultSpawnFn, factoryLinkArgv } from '../../hooks/session-end/spawn-next.js';
@@ -613,6 +613,7 @@ export function ralphCloseout(
     return 1;
   }
   const written = writeCloseout(path, { sessionId, deslop: options.deslop, criteriaRevision }, now);
+  if (written) deactivateRalphStateForCloseout(path, now);
   if (options.json) {
     console.log(JSON.stringify({ sessionId, written, path, criteriaRevision, deslop: options.deslop }));
   } else if (written) {

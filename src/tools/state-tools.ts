@@ -561,6 +561,7 @@ function formatStateClearCleanupNote(
   convergedCleared: number,
   runtimeCleared: number,
   ownerSessionId?: string,
+  projectRootCleared = 0,
 ): string {
   const parts = [
     legacyCleared > 0 ? 'ghost legacy file also removed' : '',
@@ -569,6 +570,7 @@ function formatStateClearCleanupNote(
     localCleared > 0 ? `removed ${localCleared} workingDirectory-local state file${localCleared === 1 ? '' : 's'}` : '',
     convergedCleared > 0 ? `removed ${convergedCleared} converged state file${convergedCleared === 1 ? '' : 's'}` : '',
     runtimeCleared > 0 ? `removed ${runtimeCleared} runtime artifact${runtimeCleared === 1 ? '' : 's'}` : '',
+    projectRootCleared > 0 ? `removed ${projectRootCleared} project-root session state file${projectRootCleared === 1 ? '' : 's'}` : '',
     ownerSessionId ? `cleared owning session: ${ownerSessionId}` : '',
   ].filter(Boolean);
   return parts.length > 0 ? ` (${parts.join(', ')})` : '';
@@ -761,6 +763,49 @@ function clearSessionOwnedStateCandidates(
     (candidate) => emergencyRecoveryOptionsForProject(mode, candidate.path, root),
     teamCleanup,
   );
+}
+
+function collectRalphProjectRoots(candidates: StateFileDiscovery[], root: string): string[] {
+  const current = resolve(root);
+  const roots = new Set<string>();
+  for (const candidate of candidates) {
+    const projectPath = candidate.state.project_path;
+    if (typeof projectPath !== 'string' || projectPath.trim().length === 0) continue;
+    const projectRoot = resolve(projectPath);
+    if (projectRoot === current) continue;
+    if (probeGitTopLevel(projectRoot).status !== 'ok') continue;
+    roots.add(projectRoot);
+  }
+  return [...roots];
+}
+
+function clearRalphSessionStateInProjectRoots(
+  projectRoots: string[],
+  sessionId: string,
+): { cleared: number; hadFailure: boolean } {
+  let cleared = 0;
+  let hadFailure = false;
+  for (const projectRoot of projectRoots) {
+    const statePath = resolveSessionStatePaths('ralph', sessionId, projectRoot).sessionScoped;
+    if (!existsSync(statePath)) continue;
+    const [candidate] = discoverStatePaths([statePath], 'ralph');
+    if (!candidate) {
+      hadFailure = true;
+      continue;
+    }
+    if (getStateSessionOwner(candidate.state) !== sessionId) continue;
+    if (typeof candidate.state.project_path !== 'string' || resolve(candidate.state.project_path) !== projectRoot) {
+      continue;
+    }
+    try { writeSessionCancelSignal(projectRoot, sessionId, 'ralph', candidate); } catch { /* clearing still proceeds */ }
+    const outcome = clearStateFileLockedIf(
+      candidate.path,
+      (current) => JSON.stringify(current) === candidate.snapshot && getStateSessionOwner(current) === sessionId,
+    );
+    if (outcome === 'cleared') cleared += 1;
+    else hadFailure = true;
+  }
+  return { cleared, hadFailure };
 }
 
 function clearCompletedSessionStateCandidates(
@@ -1605,6 +1650,9 @@ export const stateClearTool: ToolDefinition<{
           ...localCandidates.filter((candidate) => canClearStateForSession(candidate.state, sessionId)),
           ...convergedCandidates.filter((candidate) => canClearStateForSession(candidate.state, sessionId)),
         ].map((candidate) => [candidate.path, candidate])).values()];
+        const foreignRalphProjectRoots = mode === 'ralph'
+          ? collectRalphProjectRoots(operationCandidates, root)
+          : [];
         const directStatePath = getSessionStatePath(mode, root, sessionId);
         const directCandidate = requestedSessionCandidates.find((candidate) => candidate.path === directStatePath) ?? requestedSessionCandidates[0];
         const namedPrimaries = mode === 'autopilot' ? operationCandidates.filter((candidate) => hasNamedWorkflowMarker(candidate.state)) : [];
@@ -1645,6 +1693,9 @@ export const stateClearTool: ToolDefinition<{
           try { writeStateFileLocked(signalPath, payload); } catch { /* best-effort */ }
         }
         if (sessionSignalCandidates.length === 0 && namedPrimaries.length === 0) writeSessionCancelSignal(root, sessionId, mode, directCandidate);
+        const crossProjectCleanup = foreignRalphProjectRoots.length > 0
+          ? clearRalphSessionStateInProjectRoots(foreignRalphProjectRoots, sessionId)
+          : { cleared: 0, hadFailure: false };
 
         const sessionCleanup = clearSessionOwnedStateCandidates(
           mode,
@@ -1744,6 +1795,7 @@ export const stateClearTool: ToolDefinition<{
           convergedCleanup.cleared,
           runtimeCleanup.cleared,
           ownerSessionId,
+          crossProjectCleanup.cleared,
         );
         const clearedStateOrArtifacts = directCleared + completedSessionCleanup.cleared +
           sessionCleanup.cleared +
@@ -1752,6 +1804,7 @@ export const stateClearTool: ToolDefinition<{
           workingDirectoryLocalCleanup.cleared +
           ownerSessionCleanup.cleared +
           ownerLegacyCleanup.cleared +
+          crossProjectCleanup.cleared +
           runtimeCleanup.cleared;
         // Every mode needs this backstop: a captured candidate can be skipped
         // without any cleanup reporting a failure (its owning cleanup never
@@ -1771,7 +1824,7 @@ export const stateClearTool: ToolDefinition<{
           legacyCleanup.hadFailure || sessionCleanup.hadFailure ||
           workingDirectoryLocalCleanup.hadFailure || convergedCleanup.hadFailure ||
           completedSessionCleanup.hadFailure || ownerSessionCleanup.hadFailure ||
-          ownerLegacyCleanup.hadFailure || runtimeCleanup.hadFailure;
+          ownerLegacyCleanup.hadFailure || crossProjectCleanup.hadFailure || runtimeCleanup.hadFailure;
         if (!ownerSessionId && clearedStateOrArtifacts === 0 && !hadFailure) {
           return {
             content: [{

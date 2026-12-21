@@ -13,7 +13,7 @@
  */
 
 import * as fs from 'fs';
-import { join } from 'path';
+import { dirname, join } from 'path';
 
 export const RALPH_CLOSEOUT_FILENAME = 'ralph-closeout.json';
 
@@ -65,6 +65,30 @@ export function writeCloseout(
     fs.mkdirSync(join(path, '..'), { recursive: true });
     const payload: RalphCloseout = { version: 1, ...record, recordedAt: now.toISOString() };
     fs.writeFileSync(path, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A recorded closeout ends the run. Mark the sibling session-scoped
+ * ralph-state.json inactive so a guard that resolves state from the repo root
+ * does not keep treating a finished run as live.
+ */
+export function deactivateRalphStateForCloseout(closeoutFile: string, now: Date = new Date()): boolean {
+  const statePath = join(dirname(closeoutFile), 'ralph-state.json');
+  try {
+    if (!fs.existsSync(statePath)) return false;
+    const parsed: unknown = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const state = parsed as Record<string, unknown>;
+    if (state.active !== true) return false;
+    fs.writeFileSync(
+      statePath,
+      `${JSON.stringify({ ...state, active: false, completed_at: now.toISOString() }, null, 2)}\n`,
+      'utf8',
+    );
     return true;
   } catch {
     return false;

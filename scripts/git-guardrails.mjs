@@ -26,8 +26,9 @@
  */
 
 import process from 'node:process';
-import { existsSync, readFileSync } from 'fs';
-import { resolve } from 'path';
+import { createHash } from 'crypto';
+import { existsSync, readFileSync, statSync } from 'fs';
+import { dirname, join, resolve } from 'path';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import {
@@ -175,6 +176,50 @@ function commandFromPayload(payload) {
   return typeof toolInput.command === 'string' ? toolInput.command : '';
 }
 
+function readJsonRecord(path) {
+  try {
+    const value = JSON.parse(readFileSync(path, 'utf8'));
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+// A closeout record ends the ralph run. A state file left active beside a
+// newer closeout record is stale and must not keep guardrails engaged.
+function ralphCloseoutEndsState(statePath, sessionId) {
+  const closeoutFile = join(dirname(statePath), 'ralph-closeout.json');
+  if (!existsSync(closeoutFile)) return false;
+  try {
+    const record = readJsonRecord(closeoutFile);
+    if (!record || record.version !== 1) return false;
+    if (typeof record.sessionId === 'string' && record.sessionId && record.sessionId !== sessionId) return false;
+    return statSync(closeoutFile).mtimeMs >= statSync(statePath).mtimeMs;
+  } catch {
+    return false;
+  }
+}
+
+// state_clear writes a short-lived cancel marker in the mode's session
+// directory before deleting state. Honour a fresh marker that targets this
+// exact state snapshot so a leftover state file cannot block after a cancel.
+function cancelSignalEndsState(statePath, mode, state) {
+  const signalFile = join(dirname(statePath), 'cancel-signal-state.json');
+  const signal = existsSync(signalFile) ? readJsonRecord(signalFile) : null;
+  if (!signal || signal.active !== true) return false;
+  if (typeof signal.mode === 'string' && signal.mode !== mode) return false;
+  const now = Date.now();
+  const requestedAt = typeof signal.requested_at === 'string' ? Date.parse(signal.requested_at) : NaN;
+  const expiresAt = typeof signal.expires_at === 'string' ? Date.parse(signal.expires_at) : NaN;
+  if (Number.isFinite(requestedAt) && requestedAt > now + 5_000) return false;
+  if (!Number.isFinite(expiresAt) || expiresAt <= now) return false;
+  if (typeof signal.target_state_sha256 === 'string') {
+    const digest = createHash('sha256').update(JSON.stringify(state)).digest('hex');
+    if (digest !== signal.target_state_sha256) return false;
+  }
+  return true;
+}
+
 async function activeUnattendedMode(directory, sessionId) {
   if (!sessionId) return null;
 
@@ -186,7 +231,7 @@ async function activeUnattendedMode(directory, sessionId) {
         sessionId,
       );
       if (!readPath || !existsSync(readPath)) continue;
-      const state = JSON.parse(readFileSync(readPath, 'utf8'));
+      const state = readJsonRecord(readPath);
       if (!state || state.active !== true) continue;
 
       const stateSessionId = state.session_id ?? state.sessionId;
@@ -194,6 +239,8 @@ async function activeUnattendedMode(directory, sessionId) {
       if (readPath !== writePath && stateSessionId !== sessionId) {
         continue;
       }
+      if (mode === 'ralph' && ralphCloseoutEndsState(readPath, sessionId)) continue;
+      if (cancelSignalEndsState(readPath, mode, state)) continue;
       return mode;
     } catch {
       // Unreadable or malformed state must not block a tool call.

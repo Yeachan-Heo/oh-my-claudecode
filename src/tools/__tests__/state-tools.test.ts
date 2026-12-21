@@ -2841,6 +2841,35 @@ describe('state-tools', () => {
       expect(existsSync(join(strandedDir, 'ralph-state.json'))).toBe(false);
     });
 
+    it('clears the ralph session state recorded under another project root', async () => {
+      const sessionId = 'ralph-cross-root-cancel';
+      const projectRoot = join(TEST_DIR, 'ralph-project');
+      mkdirSync(projectRoot, { recursive: true });
+      execFileSync('git', ['init', '--quiet'], { cwd: projectRoot, stdio: 'pipe' });
+      const stateForProject = JSON.stringify({ active: true, session_id: sessionId, project_path: projectRoot }, null, 2);
+      const homeStatePath = join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json');
+      const projectStatePath = join(projectRoot, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json');
+      const foreignSessionStatePath = join(projectRoot, '.omc', 'state', 'sessions', 'other-session', 'ralph-state.json');
+      for (const path of [homeStatePath, projectStatePath, foreignSessionStatePath]) {
+        mkdirSync(dirname(path), { recursive: true });
+      }
+      writeFileSync(homeStatePath, stateForProject);
+      writeFileSync(projectStatePath, stateForProject);
+      writeFileSync(foreignSessionStatePath, JSON.stringify({ active: true, session_id: 'other-session', project_path: projectRoot }));
+
+      const result = await stateClearTool.handler({
+        mode: 'ralph',
+        session_id: sessionId,
+        workingDirectory: TEST_DIR,
+      });
+
+      expect(result.isError, JSON.stringify(result)).toBeUndefined();
+      expect(existsSync(homeStatePath)).toBe(false);
+      expect(existsSync(projectStatePath)).toBe(false);
+      expect(existsSync(join(dirname(projectStatePath), 'cancel-signal-state.json'))).toBe(true);
+      expect(existsSync(foreignSessionStatePath)).toBe(true);
+    });
+
     it('should clear ralph stop-hook runtime artifacts with session-scoped cancel cleanup', async () => {
       const sessionId = 'ralph-stop-artifact-session';
       const stateDir = join(TEST_DIR, '.omc', 'state');
