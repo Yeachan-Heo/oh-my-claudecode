@@ -3,6 +3,15 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+
+vi.mock('../devcontainer.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../devcontainer.js')>();
+  return {
+    ...actual,
+    resolveDevContainerContext: vi.fn(async () => null),
+  };
+});
+
 import { LspClient, LspClientManager } from '../client.js';
 
 const SERVER_CONFIG = {
