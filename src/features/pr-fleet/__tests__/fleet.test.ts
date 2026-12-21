@@ -506,6 +506,17 @@ describe('PR fleet rearm', () => {
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
   });
 
+  it('finds and rearms a repo recorded with different casing', () => {
+    const fake = fakeGh();
+    const at = Date.now();
+    recordFleetRound(ctxWith(fake.runner, at), { repo: 'Owner/Repo', pr: 12, round: 1, verdict: 'progress' });
+
+    const entry = rearmFleetPr(ctxWith(fake.runner, at + 1000), 'owner/repo', 12);
+
+    expect(entry).toMatchObject({ repo: 'Owner/Repo', pr: 12, rounds: 0, takeover: true });
+    expect(readFleetState(stateDir).prs['owner/repo#12']).toBeDefined();
+  });
+
   it('refuses a PR with no fleet record', () => {
     expect(() => rearmFleetPr(ctxWith(fakeGh().runner), 'o/r', 99)).toThrow(/no fleet record for o\/r#99/);
   });
@@ -1059,6 +1070,42 @@ describe('PR fleet sweep', () => {
     expect(live.get(83)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
     expect(live.get(83)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
     expect(readFleetState(stateDir).prs['o/r#83'].rearmPending).toBeUndefined();
+  });
+
+  it('preserves an already-pending rearm during stale sweep compensation', () => {
+    writeStopped({ 85: 4 });
+    const live = new Map([[85, new Set(BOTH)]]);
+    const base = sweepRunner(new Map([[85, BOTH]]), live, []);
+    const failingRemoval: GhRunner = (args) => {
+      if (args[0] === 'pr' && args[1] === 'edit' && args.includes('--remove-label')
+        && args.includes(FLEET_NEEDS_HUMAN_LABEL)) {
+        return { status: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' };
+      }
+      return base(args);
+    };
+    let raced = false;
+    const runner: GhRunner = (args) => {
+      const sweepRemoval = args[0] === 'pr' && args[1] === 'edit' && args[2] === '85'
+        && args.includes('--remove-label') && args.includes(FLEET_TAKEOVER_LABEL);
+      if (!raced && sweepRemoval) {
+        raced = true;
+        expect(() => rearmFleetPr(
+          { stateDir, gh: failingRemoval, settings: SETTINGS, now: NOW + 1000, enabled: true },
+          'o/r', 85,
+        )).toThrow(/502/);
+      }
+      return base(args);
+    };
+
+    const outcomes = sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW, enabled: true }, 'o/r');
+
+    expect(outcomes).toEqual([expect.objectContaining({ pr: 85, action: 'skipped' })]);
+    expect(readFleetState(stateDir).prs['o/r#85'].rearmPending).toBe(true);
+    expect(live.get(85)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+
+    recordFleetRound({ stateDir, gh: base, settings: SETTINGS, now: NOW + 2000, enabled: true }, { repo: 'o/r', pr: 85, round: 1, verdict: 'progress' });
+    expect(readFleetState(stateDir).prs['o/r#85'].rearmPending).toBeUndefined();
+    expect(live.get(85)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
   });
 
   it('does not clear a newer rearm pending flag from stale sweep compensation', () => {

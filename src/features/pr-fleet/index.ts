@@ -125,7 +125,7 @@ export interface FleetState {
 }
 
 export function prKey(repo: string, pr: number): string {
-  return `${repo}#${pr}`;
+  return `${repo.trim().toLowerCase()}#${pr}`;
 }
 
 function statePath(stateDir: string): string {
@@ -148,7 +148,15 @@ export function readFleetState(stateDir: string): FleetState {
     ) {
       throw new Error('unexpected shape');
     }
-    return parsed as FleetState;
+    const state = parsed as FleetState;
+    const prs: Record<string, FleetEntry> = {};
+    for (const [key, entry] of Object.entries(state.prs)) {
+      const normalized = entry && typeof entry === 'object' && typeof entry.repo === 'string' && Number.isInteger(entry.pr)
+        ? prKey(entry.repo, entry.pr)
+        : key.trim().toLowerCase();
+      prs[normalized] = entry;
+    }
+    return { version: 1, prs };
   } catch (error) {
     throw new FleetError(`cannot read ${path} (fix or remove it; a reset would lose the round counts): ${(error as Error).message}`);
   }
