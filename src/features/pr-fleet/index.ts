@@ -300,6 +300,18 @@ function removeStaleNeedsHumanLabel(ctx: FleetContext, repo: string, pr: number,
   const current = readFleetState(ctx.stateDir).prs[key];
   if (hasActiveEscalation(current)) return;
   removeLabelToleratingMissing(ctx, repo, pr, FLEET_NEEDS_HUMAN_LABEL);
+  const after = readFleetState(ctx.stateDir).prs[key];
+  if (!hasActiveEscalation(after)) return;
+  // A fresh escalation became active while the stale-label removal was in flight; restore its stop label.
+  let restoreArm: string | undefined;
+  if (!after.rearmPending) restoreArm = markRearmPending(ctx, key);
+  editLabel(ctx, repo, pr, '--add-label', FLEET_NEEDS_HUMAN_LABEL);
+  const latest = readFleetState(ctx.stateDir).prs[key];
+  if (!hasActiveEscalation(latest)) {
+    // A rearm superseded that fresh escalation while the restoration was in flight.
+    removeLabelToleratingMissing(ctx, repo, pr, FLEET_NEEDS_HUMAN_LABEL);
+  }
+  if (restoreArm !== undefined) clearRearmPending(ctx, key, restoreArm);
 }
 
 /** True when the entry still belongs to the same takeover arm and has not been reset by a rearm. */
@@ -874,20 +886,36 @@ function reconcilePendingRearm(ctx: FleetContext, repo: string, pr: number, key:
   if (latest?.takeover === false) {
     // A sweep released the PR while this repair was in flight: reconcile the takeover label to the latest state.
     claimRepair();
+    let converged = false;
     for (let attempt = 0; attempt < 3; attempt++) {
       const state = readFleetState(ctx.stateDir).prs[key];
-      if (!state) break;
+      if (!state) {
+        converged = true;
+        break;
+      }
       if (state.takeover === false) {
         removeLabelToleratingMissing(ctx, repo, pr, FLEET_TAKEOVER_LABEL);
         const afterRemoval = readFleetState(ctx.stateDir).prs[key];
-        if (!afterRemoval || afterRemoval.takeover === false) break;
+        if (!afterRemoval || afterRemoval.takeover === false) {
+          converged = true;
+          break;
+        }
       } else {
         // A newer rearm superseded the release while removal was in flight; restore its takeover label.
         claimRepair();
         editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
         const afterAdd = readFleetState(ctx.stateDir).prs[key];
-        if (!afterAdd || afterAdd.takeover === true) break;
+        if (!afterAdd || afterAdd.takeover === true) {
+          converged = true;
+          break;
+        }
       }
+    }
+    if (!converged) {
+      // State changed after every compensating edit; retain a durable repair for the latest arm.
+      const current = readFleetState(ctx.stateDir).prs[key];
+      if (current && !current.rearmPending) markRearmPending(ctx, key);
+      return;
     }
   }
 
