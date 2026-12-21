@@ -6,7 +6,7 @@
  * for behavioral cross-checks, never as import authority or copied structure.
  */
 /** Stable node kinds. */
-export type GraphNodeKind = "agent" | "command" | "human-approval" | "join";
+export type GraphNodeKind = "agent" | "command" | "human-approval" | "human-ask" | "join";
 /** Effect policy for executable nodes (discriminated object union). */
 export interface GraphSideEffectFreePolicy {
     readonly policy: "side_effect_free";
@@ -43,12 +43,32 @@ export interface GraphHumanApprovalNode extends GraphNodeBase {
     readonly kind: "human-approval";
     readonly prompt: string;
 }
+export type GraphHumanAskFieldType = "string" | "number" | "boolean" | "enum" | "filepath";
+/** One answer field of a human-ask question. `values` is set only for enum fields. */
+export interface GraphHumanAskField {
+    readonly name: string;
+    readonly type: GraphHumanAskFieldType;
+    readonly required: boolean;
+    readonly values?: readonly string[];
+}
+/**
+ * Question to a person. Exactly one fixed outgoing edge takes an answer; an
+ * optional conditional edge with route `timeout` takes an expiry.
+ */
+export interface GraphHumanAskNode extends GraphNodeBase {
+    readonly kind: "human-ask";
+    readonly prompt: string;
+    readonly fields: readonly GraphHumanAskField[];
+    readonly timeout_ms: number;
+    /** Names of filepath fields whose files are copied into the run directory. */
+    readonly publish?: readonly string[];
+}
 export interface GraphJoinNode extends GraphNodeBase {
     readonly kind: "join";
     readonly fan_out_node_id: string;
     readonly input_branch_ids: readonly string[];
 }
-export type GraphNode = GraphAgentNode | GraphCommandNode | GraphHumanApprovalNode | GraphJoinNode;
+export type GraphNode = GraphAgentNode | GraphCommandNode | GraphHumanApprovalNode | GraphHumanAskNode | GraphJoinNode;
 /** Fields shared by every graph edge. */
 export interface GraphEdgeBase {
     readonly id: string;
@@ -204,8 +224,37 @@ export interface GraphJoinResolvedTransition extends GraphCommittedTransitionBas
     readonly created_activation_ids: readonly [string];
     readonly evidence_refs: readonly [];
 }
+/** Filepath answer: the resolved path and its sha256 (a copy under `artifacts/` when published). */
+export interface GraphHumanAnswerFile {
+    readonly path: string;
+    readonly sha256: string;
+}
+export type GraphHumanAnswerValue = string | number | boolean | GraphHumanAnswerFile;
+/** Validated answer: field name to value; optional fields may be absent. */
+export type GraphHumanAnswer = Readonly<Record<string, GraphHumanAnswerValue>>;
+/** Answered: exactly one fixed edge selected and one activation created; evidence is non-empty. */
+export interface GraphAnsweredTransition extends GraphCommittedTransitionBase {
+    readonly outcome: "answered";
+    readonly selected_edge_ids: readonly [string];
+    readonly created_activation_ids: readonly [string];
+    readonly evidence_refs: readonly [
+        GraphEvidenceReference,
+        ...GraphEvidenceReference[]
+    ];
+    readonly answer: GraphHumanAnswer;
+}
+/**
+ * Expired: follows the `timeout` edge when the node has one (one activation
+ * created), otherwise terminal-fails the activation. No evidence.
+ */
+export interface GraphExpiredTransition extends GraphCommittedTransitionBase {
+    readonly outcome: "expired";
+    readonly selected_edge_ids: readonly [] | readonly [string];
+    readonly created_activation_ids: readonly [] | readonly [string];
+    readonly evidence_refs: readonly [];
+}
 /** Discriminated union on `outcome`; exact per-outcome fields. */
-export type GraphCommittedTransition = GraphSucceededTransition | GraphFailedTransition | GraphApprovedTransition | GraphDeniedTransition | GraphJoinResolvedTransition;
+export type GraphCommittedTransition = GraphSucceededTransition | GraphFailedTransition | GraphApprovedTransition | GraphDeniedTransition | GraphAnsweredTransition | GraphExpiredTransition | GraphJoinResolvedTransition;
 /** Descriptor-bound scheduler projection. */
 export interface GraphSchedulerProjection {
     readonly descriptor_hash: string;
@@ -242,6 +291,13 @@ export interface ApplyHumanApprovalInput {
     readonly activation_id: string;
     readonly transition_id: string;
     readonly decision: GraphApprovalDecision;
+    readonly identities?: SchedulerTransitionIdentities;
+}
+export interface ApplyHumanAnswerInput {
+    readonly activation_id: string;
+    readonly transition_id: string;
+    /** Validated answer, or null when the question expired. */
+    readonly answer: GraphHumanAnswer | null;
     readonly identities?: SchedulerTransitionIdentities;
 }
 export interface ResolveJoinInput {

@@ -65,8 +65,8 @@ export function endpointPoolOf(env = process.env, onWarning) {
 
 /** Why the background calls cannot run with this environment (the endpoint backend only), or undefined when they can. */
 export function backgroundRefusal(env = process.env) {
-  if (backgroundBackendOf(env) !== 'endpoint') return undefined;
   try {
+    if (backgroundBackendOf(env) !== 'endpoint') return undefined;
     endpointPoolOf(env, () => {});
     return undefined;
   } catch (error) {
@@ -84,12 +84,12 @@ async function defaultHoldFile() {
   return join(await resolveOmcStateRoot(process.cwd()), 'state', 'endpoint-hold.json');
 }
 
-// The first call of a remote profile in this process prints what leaves the machine: the masked messages.
+// The first use of a remote profile in this process prints what may leave the machine: the masked messages.
 function announceFirstUse(profile, messages, purpose) {
   if (isLocalEndpoint(profile.baseUrl) || announced.has(profile.name)) return;
   announced.add(profile.name);
   const text = messages.map((message) => `[${message.role}]\n${message.content}`).join('\n');
-  process.stderr.write(`[omc] ${purpose}: sending to endpoint profile "${profile.name}" (masked text follows)\n${text}\n`);
+  process.stderr.write(`[omc] ${purpose}: may send to endpoint profile "${profile.name}" (masked text follows)\n${text}\n`);
 }
 
 /**
@@ -107,7 +107,8 @@ export async function completeInBackground({ purpose, messages, model, maxTurns 
     return { text: answer.text, costUsd: answer.costUsd, backend: 'claude' };
   }
   const pool = endpointPoolOf(env, onWarning);
-  announceFirstUse(pool[0], outgoing, purpose);
+  // Every profile of the pool is named before the first call: a fallback may take the text after a hold or a 401.
+  for (const profile of pool) announceFirstUse(profile, outgoing, purpose);
   const reply = await complete({ pool, messages: outgoing, env, holdFile: holdFile ?? (await defaultHoldFile()), timeoutMs });
   return { text: reply.text, costUsd: 0, backend: 'endpoint', profile: reply.profile };
 }
