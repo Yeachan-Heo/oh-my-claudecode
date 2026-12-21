@@ -8,6 +8,10 @@
 import { readFileSync, existsSync } from "fs";
 import { join } from "path";
 import { getClaudeConfigDir } from "../utils/config-dir.js";
+import { parseReplyRoutes } from "./inbound-router.js";
+import { markRoomRoutes, parseRooms } from "./room-events.js";
+import { parseXReplyConfig } from "./x-poll.js";
+import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
 import type {
   FeishuNotificationConfig,
   NotificationConfig,
@@ -464,6 +468,8 @@ const SESSION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
   "human-ask",
   // A scheduled script's output is the reason the job exists; never dropped by verbosity.
   "cron-output",
+  // Script messages are sent on purpose by omc notify send; a coarse verbosity must not drop them.
+  "script-message",
 ]);
 
 /** Compaction events: switched on by isCompactionEventSwitchedOn, never by a verbosity level */
@@ -744,6 +750,13 @@ export function getEnabledPlatforms(
   checkPlatform("feishu");
   checkPlatform("webhook");
 
+  // Chat adapters are enabled by their switch alone; an event that disables notifications turns them off too.
+  if (eventConfig?.enabled !== false) {
+    for (const adapter of platformAdapters()) {
+      if (isAdapterActivated(adapter.id)) platforms.push(adapter.id);
+    }
+  }
+
   return platforms;
 }
 
@@ -1005,6 +1018,11 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     replyRaw?.authorizedSlackUserIds,
   );
 
+  // Routes are validated here, so a route without allowFrom fails when the config is read, not on first message.
+  const routes = parseReplyRoutes(replyRaw?.routes);
+  // Rooms are read only while OMC_ROOM_EVENTS=1; without the switch every route keeps its own visible replies.
+  const rooms = process.env.OMC_ROOM_EVENTS === "1" ? parseRooms(replyRaw?.rooms, routes) : [];
+
   return {
     enabled: true,
     pollIntervalMs:
@@ -1019,5 +1037,9 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     includePrefix: process.env.OMC_REPLY_INCLUDE_PREFIX !== "false" && (replyRaw?.includePrefix !== false),
     authorizedDiscordUserIds,
     authorizedSlackUserIds,
+    mediaMaxMb: parsePositiveInt(replyRaw?.mediaMaxMb),
+    routes: markRoomRoutes(routes, rooms),
+    rooms,
+    x: parseXReplyConfig(replyRaw?.x),
   };
 }

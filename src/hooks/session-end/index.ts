@@ -9,7 +9,7 @@ import { cleanupBridgeSessions } from '../../tools/python-repl/bridge-manager.js
 import { resolveToWorktreeRoot, getOmcRoot, validateSessionId, isValidTranscriptPath, resolveSessionStatePaths, withProjectIdentifierScope } from '../../lib/worktree-paths.js';
 import { SESSION_END_MODE_STATE_FILES, SESSION_METRICS_MODE_FILES } from '../../lib/mode-names.js';
 import { canClearStateForSession, clearModeStateFile, clearStateFileLockedIf, readModeStateWithMeta } from '../../lib/mode-state-io.js';
-import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareCoreManifest, readSessionEndJob } from './cleanup-manifest.js';
+import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareCoreManifest, readSessionEndJob, setSessionEndOffRecord } from './cleanup-manifest.js';
 import { planChainEnqueue } from './chain-enqueuer.js';
 import { spawnSessionEndWorker } from './worker.js';
 import {
@@ -19,6 +19,8 @@ import {
   sweepAgentResults,
 } from './agent-result-retention.js';
 import { getSessionEndStalePrdWarning } from '../ralph/stale-prd.js';
+import { pruneReportMetricFiles, removeSessionReportMetrics } from '../../../scripts/lib/report-metric.mjs';
+import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { isValidTeamInstanceId, isValidLeaderSessionId } from '../../team/types.js';
 import { sweepTempCleanup } from '../../../scripts/lib/temp-tracker.mjs';
 
@@ -437,6 +439,9 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
         /^hud-call-counts\.json$/,
         /^\.hud-call-counts\.json\.tmp\./,
         /^hud-call-counts\.json\.rollback\./,
+        // Finalize gate markers: the armed session marker and its per-HEAD block counter.
+        /^finalize-required\.json$/,
+        /^finalize-gate\.json$/,
       ];
       // Directories of the ending session only: the pending subagent questions (scripts/lib/subagent-need.mjs), one file per
       // agent. These are removed with their contents; the file patterns above remove files only.
@@ -452,6 +457,11 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
           try {
             const stat = fs.statSync(sessionDir);
             if (!stat.isDirectory()) continue;
+
+            // report_metric charts (see scripts/lib/report-metric.mjs): the ending session's go with it, and files not written
+            // for 14 days go in every session.
+            if (isEndingSession(sid)) removeSessionReportMetrics(sessionDir);
+            pruneReportMetricFiles(sessionDir, Date.now());
 
             const activePatterns = isEndingSession(sid)
               ? [...crossSessionSafePatterns, ...endingSessionOnlyPatterns]
@@ -958,7 +968,17 @@ function deferredSessionEndSnapshot(directory: string, sessionId: string): { met
   };
 }
 
+/**
+ * An off-record session sends nothing at its end (OMC_OFF_RECORD=1 and the session is switched off). The worker and the
+ * action runner start with an allowlisted environment that has neither OMC_OFF_RECORD nor OMC_JEV_LOG_DIR, so the state
+ * the foreground hook saw in the durable payload counts as well as the environment of this process.
+ */
+function endsOffRecord(directory: string, sessionId: string): boolean {
+  return isOffRecordEgress({ sessionId }) || readSessionEndJob(directory, sessionId)?.actions.callback.payload?.offRecord === true;
+}
+
 export async function runSessionEndCallbacks(directory: string, sessionId: string, idempotencyKey?: string, strict = false): Promise<void> {
+  if (endsOffRecord(directory, sessionId)) return;
   const { metrics, input } = deferredSessionEndSnapshot(directory, sessionId);
   const profileName = process.env.OMC_NOTIFY_PROFILE;
   const config = getNotificationConfig(profileName);
@@ -968,6 +988,7 @@ export async function runSessionEndCallbacks(directory: string, sessionId: strin
 }
 
 export async function runSessionEndNotifications(directory: string, sessionId: string, strict = false): Promise<void> {
+  if (endsOffRecord(directory, sessionId)) return;
   const profileName = process.env.OMC_NOTIFY_PROFILE;
   const config = getNotificationConfig(profileName);
   if (!config || !hasExplicitNotificationConfig(profileName)) return;
@@ -977,6 +998,7 @@ export async function runSessionEndNotifications(directory: string, sessionId: s
 }
 
 export async function runSessionEndOpenClaw(directory: string, sessionId: string, strict = false): Promise<void> {
+  if (endsOffRecord(directory, sessionId)) return;
   const { metrics, input } = deferredSessionEndSnapshot(directory, sessionId);
   const outcome = await runSessionEndDeferredAction({ name: 'openclaw-wake', class: 'best-effort', payload: { enabled: process.env.OMC_OPENCLAW === '1', reason: metrics.reason, sessionId }, budgetMs: 2_000 }, { directory, sessionId, transcriptPath: input.transcript_path ?? '', metrics, input, deadlineAt: new Date(Date.now() + 2_000).toISOString(), action: { name: 'openclaw-wake', class: 'best-effort', payload: {}, budgetMs: 2_000 } });
   if (strict && outcome.status !== 'completed' && outcome.status !== 'skipped') throw new Error(`openclaw-wake-${outcome.status}`);
@@ -1033,6 +1055,8 @@ function buildDurableSessionEndPayload(directory: string, input: SessionEndInput
     initialTeamNames: teamName ? [teamName] : [],
     notificationProfile: typeof process.env.OMC_NOTIFY_PROFILE === 'string' ? process.env.OMC_NOTIFY_PROFILE : undefined,
     openClawEnabled: process.env.OMC_OPENCLAW === '1',
+    // Read here, where the hook still has the real environment: the deferred actions run in children without it.
+    ...(isOffRecordEgress({ sessionId: input.session_id }) ? { offRecord: true } : {}),
   };
 }
 
@@ -1053,6 +1077,8 @@ export async function processSessionEnd(input: SessionEndInput): Promise<HookOut
     const chain = planChainEnqueue(directory, input.session_id, input.reason);
     const manifest = prepareCoreManifest(directory, input.session_id, chain ? { ...payload, chain } : payload);
     if (!manifest) return { continue: true };
+    // A repeated end gets the job of the first end back, with that end's off-record state: this end's state is written to it.
+    if ((manifest.actions.callback.payload?.offRecord === true) !== (payload.offRecord === true)) setSessionEndOffRecord(directory, input.session_id, payload.offRecord === true);
     exportSessionSummary(directory, metrics);
     // The manifest already carries the enqueued chain, so the worker must be
     // launched even when inline cleanup or core sealing fails — the worker's

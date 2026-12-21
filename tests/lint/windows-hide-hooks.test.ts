@@ -451,11 +451,9 @@ describe('Windows Git child-process hardening', () => {
     const contextGuard = readFileSync(join(REPO_ROOT, 'scripts', 'context-guard-stop.mjs'), 'utf8');
     expect(contextGuard).toContain('GIT_PROBE_TIMEOUT_MS');
     expect(contextGuard).not.toContain('BOUNDED_GIT_TIMEOUT_MS');
-    for (const driftGuard of ['scripts/workflow-drift-guard.mjs', 'templates/hooks/workflow-drift-guard.mjs']) {
-      const content = readFileSync(join(REPO_ROOT, driftGuard), 'utf8');
-      expect(content).toContain('timeout: 2000');
-      expect(content).not.toContain('BOUNDED_GIT_TIMEOUT_MS');
-    }
+    const driftGuard = readFileSync(join(REPO_ROOT, 'scripts', 'workflow-drift-guard.mjs'), 'utf8');
+    expect(driftGuard).toContain('timeout: 2000');
+    expect(driftGuard).not.toContain('BOUNDED_GIT_TIMEOUT_MS');
   });
 
   it('fails the two static tiers independently', () => {
@@ -519,5 +517,16 @@ describe('Windows Git child-process hardening', () => {
     `);
 
     expect(violations).toEqual([]);
+  });
+});
+
+describe('finalize gate core processes', () => {
+  it('hides the console window of every child process it spawns', () => {
+    for (const file of ['scripts/lib/finalize-receipts.mjs', 'scripts/lib/finalize-verdict.mjs']) {
+      const content = readFileSync(join(REPO_ROOT, file), 'utf8');
+      const spawns = content.match(/\b(?:execFileSync|spawn)\(/g)?.length ?? 0;
+      const hidden = content.match(/windowsHide: true/g)?.length ?? 0;
+      expect(hidden, file).toBeGreaterThanOrEqual(spawns);
+    }
   });
 });

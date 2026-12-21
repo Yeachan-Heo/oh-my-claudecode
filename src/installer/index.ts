@@ -312,10 +312,10 @@ const STANDALONE_HOOK_LIB_FILES = [
   'beads-detect.mjs',
   'bounded-git-timeout.mjs',
   'cache-occupancy.mjs',
+  'completion-claim.mjs',
   'config-dir.mjs',
   'kernel-path.mjs',
   'model-routing-override-message.mjs',
-  'plan-turn-guard.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
   'regular-file.mjs',
@@ -335,8 +335,14 @@ const STANDALONE_HOOK_LIB_FILES = [
   'workflow-stage-prompts.mjs',
 ] as const;
 
+/**
+ * Helpers that an earlier standalone install copied and this one no longer ships. The legacy prune removes a copy that
+ * still matches the shipped file. plan-turn-guard.mjs is plugin-only: no standalone hook records its state.
+ */
+const RETIRED_STANDALONE_HOOK_LIB_FILES = ['plan-turn-guard.mjs'] as const;
+
 function listStandaloneHookLibPayloadFilenames(): Set<string> {
-  return new Set<string>([...STANDALONE_HOOK_LIB_FILES, 'config-dir.sh', 'escalation-start.mjs', 'state-lock.mjs']);
+  return new Set<string>([...STANDALONE_HOOK_LIB_FILES, ...RETIRED_STANDALONE_HOOK_LIB_FILES, 'config-dir.sh', 'escalation-start.mjs', 'state-lock.mjs']);
 }
 
 const OMC_HOOK_EXTRA_FILENAMES = new Set([

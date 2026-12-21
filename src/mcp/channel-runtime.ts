@@ -1,0 +1,178 @@
+import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { ChannelGate } from './channel-gate.js';
+import {
+  acquireLease,
+  LEASE_REFRESH_MS,
+  type LeaseOwner,
+  processLeaseOwner,
+  refreshLease,
+  releaseLease,
+} from './channel-lease.js';
+import { PendingChannelStore, channelAckTool } from './channel-pending.js';
+import { registerChannelTool, sendChannelEvent } from './channel-server.js';
+import {
+  type ChannelSourceContext,
+  channelSourceNames,
+  getChannelSource,
+  type RegisteredChannelSource,
+} from './channel-sources.js';
+
+/** Which registered sources this process starts. Built before the server exists, so the instructions can name them. */
+export interface ChannelSourcePlan {
+  readonly omcRoot: string;
+  readonly owner: LeaseOwner;
+  readonly started: readonly RegisteredChannelSource[];
+  /** Singleton sources whose lease a live session already holds. */
+  readonly heldElsewhere: readonly string[];
+  /** Singleton sources this process holds the lease of. */
+  readonly leases: readonly { name: string; path: string }[];
+  readonly unknown: readonly string[];
+}
+
+export interface ChannelRuntime {
+  /** Events the sender gate dropped since start. */
+  dropped(): number;
+  /** Stops the sources, waits for their factories to end, then releases the leases. */
+  close(): Promise<void>;
+}
+
+export function planChannelSources(
+  names: readonly string[],
+  options: { omcRoot: string; owner?: LeaseOwner },
+): ChannelSourcePlan {
+  const owner = options.owner ?? processLeaseOwner;
+  const started: RegisteredChannelSource[] = [];
+  const heldElsewhere: string[] = [];
+  const leases: { name: string; path: string }[] = [];
+  const unknown: string[] = [];
+  for (const name of new Set(names)) {
+    const source = getChannelSource(name);
+    if (!source) {
+      unknown.push(name);
+      continue;
+    }
+    if (source.singleton) {
+      const path = join(options.omcRoot, 'state', 'channel', `${name}.lease`);
+      if (!acquireLease(path, owner)) {
+        heldElsewhere.push(name);
+        continue;
+      }
+      leases.push({ name, path });
+    }
+    started.push(source);
+  }
+  return { omcRoot: options.omcRoot, owner, started, heldElsewhere, leases, unknown };
+}
+
+/** The plan for the names that OMC_CHANNEL_SOURCES lists in `env`: the inbox when it is unset. */
+export function planChannelSourcesFromEnv(
+  env: { readonly OMC_CHANNEL_SOURCES?: string },
+  options: { omcRoot: string; owner?: LeaseOwner },
+): ChannelSourcePlan {
+  return planChannelSources(channelSourceNames(env.OMC_CHANNEL_SOURCES), options);
+}
+
+/** Instruction lines for the server: sources another session holds, and how to acknowledge durable events. */
+export function sourceInstructions(plan: ChannelSourcePlan): string[] {
+  const lines = plan.heldElsewhere.map(
+    (name) => `Source "${name}" runs in another session and is not started here.`,
+  );
+  if (plan.started.some((source) => source.durable)) {
+    lines.push(
+      'After you handle a channel event that has an event_id in its meta, call channel_ack with that event_id.',
+    );
+  }
+  return lines;
+}
+
+/**
+ * Runs the factory of each planned source and keeps the leases of singleton sources.
+ * Call after the server is connected: events are sent as they come.
+ * `allowedSenders` holds the OMC_CHANNEL_ALLOWED_SENDERS entries.
+ */
+export function startChannelSources(
+  server: Server,
+  plan: ChannelSourcePlan,
+  options: { allowedSenders: ReadonlySet<string> },
+): ChannelRuntime {
+  const gate = new ChannelGate(options.allowedSenders);
+  const controllers = new Map<string, AbortController>();
+  const stores: PendingChannelStore[] = [];
+  const running: Promise<void>[] = [];
+  for (const source of plan.started) {
+    const controller = new AbortController();
+    controllers.set(source.name, controller);
+    const store = source.durable
+      ? new PendingChannelStore(join(plan.omcRoot, 'state', 'channel', source.name))
+      : undefined;
+    if (store) stores.push(store);
+    const ctx: ChannelSourceContext = {
+      omcRoot: plan.omcRoot,
+      server,
+      signal: controller.signal,
+      emit: async (event) => {
+        if (!gate.admit(source.name, source.trusted, event.sender)) {
+          console.error(`[omc-channel] dropped an event from source ${source.name}: sender not allowed`);
+          return false;
+        }
+        const meta = event.meta ?? {};
+        if (!store) {
+          await sendChannelEvent(server, { source: source.name, content: event.content, meta });
+          return true;
+        }
+        // The event is stored before it is sent, so a crash after the send does not lose it. The id starts with the source
+        // name, so two sources that use the same id do not share an entry.
+        const eventId = `${source.name}:${event.eventId ?? randomUUID()}`;
+        store.append({ eventId, content: event.content, meta });
+        await sendChannelEvent(server, { source: source.name, content: event.content, meta: { ...meta, event_id: eventId } });
+        return true;
+      },
+      registerTool: (tool) => registerChannelTool(server, tool),
+    };
+    running.push(
+      Promise.resolve()
+        .then(async () => {
+          // Unacknowledged events from earlier runs go out before this run's events.
+          for (const row of store?.takeForRedelivery() ?? []) {
+            try {
+              await sendChannelEvent(server, {
+                source: source.name,
+                content: row.content,
+                meta: { ...row.meta, event_id: row.eventId, redelivery: String(row.redeliveries) },
+              });
+            } catch (error) {
+              // The row stays pending, so the next start sends it again; the other rows and the source still run.
+              console.error(`[omc-channel] redelivery of ${row.eventId} failed: ${error instanceof Error ? error.message : String(error)}`);
+            }
+          }
+          await source.factory(ctx);
+        })
+        .catch((error: unknown) => {
+          console.error(`[omc-channel] source ${source.name} failed: ${error instanceof Error ? error.message : String(error)}`);
+        }),
+    );
+  }
+  if (stores.length > 0) registerChannelTool(server, channelAckTool(stores));
+
+  const refreshTimers = plan.leases.map((lease) => {
+    const timer = setInterval(() => {
+      if (refreshLease(lease.path, plan.owner)) return;
+      console.error(`[omc-channel] lost the lease of source ${lease.name}; stopping it`);
+      controllers.get(lease.name)?.abort();
+    }, LEASE_REFRESH_MS);
+    timer.unref();
+    return timer;
+  });
+
+  return {
+    dropped: () => gate.dropped,
+    close: async () => {
+      for (const timer of refreshTimers) clearInterval(timer);
+      for (const controller of controllers.values()) controller.abort();
+      await Promise.allSettled(running);
+      for (const lease of plan.leases) releaseLease(lease.path, plan.owner);
+    },
+  };
+}

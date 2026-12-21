@@ -29,6 +29,8 @@ const WHITELIST_FILES = new Set([
   'src/lib/worktree-paths.ts',
   'scripts/lib/state-root.mjs',
   'scripts/lib/state-root.cjs',
+  // Global (home-scoped) state root for hook scripts; mirrors getGlobalOmcStateRoot() in src/utils/paths.ts
+  'scripts/lib/global-state-root.mjs',
   // The gate itself (contains '.omc' literals in its own patterns)
   'scripts/ci/check-multirepo-paths.mjs',
   // Hook scripts that resolve workspace markers inline (own resolver, pre-dist)
@@ -41,6 +43,9 @@ const WHITELIST_FILES = new Set([
   'templates/hooks/code-simplifier.mjs',
   // Multi-repo smoke test (constructs fake .omc trees)
   'scripts/smoke-multirepo.mjs',
+  // Off-record marker: home-level by design, the marker depends only on the session id, so every reader
+  // finds it whatever the hook's working directory (resolveOmcStateRoot(cwd) would move it per directory)
+  'scripts/lib/off-record-gate.mjs',
 ].map(p => resolve(REPO_ROOT, p)));
 
 // Entire directories whitelisted (raw paths are legitimate in these contexts).

@@ -21,6 +21,17 @@ export class AcpError extends Error {
   }
 }
 
+/** A handler failure that answers the request with this JSON-RPC error code (for example -32601). */
+export class JsonRpcError extends Error {
+  constructor(
+    readonly code: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'JsonRpcError';
+  }
+}
+
 /**
  * Limit for one incoming message, from OMC_ACP_MAX_MESSAGE_BYTES (default 64 MiB). 0 disables the limit.
  */
@@ -38,6 +49,8 @@ export interface JsonRpcHandlers {
   /** Answers a request from the agent; the returned value is the result, a thrown error becomes a JSON-RPC error. */
   onRequest(method: string, params: unknown, id: number | string): Promise<unknown>;
   onNotification(method: string, params: unknown): void;
+  /** Optional: runs after fail() rejected the pending requests, when the stream becomes unusable. */
+  onFatal?(error: AcpError): void;
 }
 
 interface Pending {
@@ -97,6 +110,7 @@ export class JsonRpcPeer {
     this.chunkBytes = 0;
     for (const entry of this.pending.values()) entry.reject(error);
     this.pending.clear();
+    this.handlers.onFatal?.(error);
   }
 
   private write(message: unknown): void {
@@ -148,7 +162,12 @@ export class JsonRpcPeer {
     if (typeof method === 'string' && (typeof id === 'number' || typeof id === 'string')) {
       Promise.resolve().then(() => this.handlers.onRequest(method, params, id)).then(
         (result) => this.respond(id, result),
-        (error: unknown) => this.respondError(id, -32603, error instanceof Error ? error.message : String(error)),
+        (error: unknown) =>
+          this.respondError(
+            id,
+            error instanceof JsonRpcError ? error.code : -32603,
+            error instanceof Error ? error.message : String(error),
+          ),
       );
       return;
     }

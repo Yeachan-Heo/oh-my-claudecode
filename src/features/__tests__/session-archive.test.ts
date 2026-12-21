@@ -1,0 +1,307 @@
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { gunzipSync } from 'node:zlib';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  sessionArchiveCommand,
+  sessionArchivedCommand,
+  sessionOpenCommand,
+  sessionPruneCommand,
+  sessionRestoreCommand,
+} from '../../cli/commands/session-archive.js';
+import { runSessionArchiveHook } from '../session-archive/hook.js';
+import { listArchives, prunePlan } from '../session-archive/store.js';
+import { searchSessionHistory } from '../session-history-search/index.js';
+
+const DAY_MS = 86_400_000;
+const SESSION = '3f9a0c51-0000-4000-8000-000000000001';
+const OTHER = '3f9a0c51-0000-4000-8000-000000000002';
+const PROJECT = '-tmp-p';
+
+let root: string;
+let claudeDir: string;
+let projectDir: string;
+let omcHome: string;
+let archiveDir: string;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'omc-session-archive-'));
+  claudeDir = join(root, 'claude');
+  omcHome = join(root, 'omc-home');
+  archiveDir = join(omcHome, 'state', 'session-archive');
+  projectDir = join(claudeDir, 'projects', PROJECT);
+  vi.stubEnv('CLAUDE_CONFIG_DIR', claudeDir);
+  vi.stubEnv('OMC_HOME', omcHome);
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  // Windows can throw ENOTEMPTY on rmdir while handles linger; retry as the other session suites do.
+  rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+});
+
+function transcriptRows(sessionId: string, text: string): Array<Record<string, unknown>> {
+  return [
+    { type: 'user', sessionId, cwd: '/tmp/p', timestamp: '2026-11-01T10:00:00.000Z', message: { role: 'user', content: `first prompt ${text}` } },
+    { type: 'assistant', sessionId, cwd: '/tmp/p', timestamp: '2026-11-01T10:00:01.000Z', message: { id: 'm1', role: 'assistant', content: [{ type: 'text', text: `answer ${text}` }] } },
+    { type: 'user', sessionId, cwd: '/tmp/p', timestamp: '2026-11-01T10:00:02.000Z', message: { role: 'user', content: 'thanks' } },
+  ];
+}
+
+// Writes a three-row transcript whose mtime is `ageDays` days in the past.
+function writeTranscript(sessionId: string, ageDays: number, text = 'plain'): string {
+  mkdirSync(projectDir, { recursive: true });
+  const file = join(projectDir, `${sessionId}.jsonl`);
+  writeFileSync(file, transcriptRows(sessionId, text).map((row) => JSON.stringify(row)).join('\n') + '\n');
+  const when = new Date(Date.now() - ageDays * DAY_MS);
+  utimesSync(file, when, when);
+  return file;
+}
+
+function writeSettings(cleanupPeriodDays: number): void {
+  mkdirSync(claudeDir, { recursive: true });
+  writeFileSync(join(claudeDir, 'settings.json'), JSON.stringify({ cleanupPeriodDays }));
+}
+
+function sha256(bytes: Buffer): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+function logger() {
+  return { log: vi.fn(), error: vi.fn() };
+}
+
+describe('omc session archive, archived, restore', () => {
+  it('copies an old transcript to a gzip archive with metadata and keeps the original', () => {
+    const original = writeTranscript(SESSION, 25);
+    expect(sessionArchiveCommand([], { olderThan: '23d' }, logger())).toBe(0);
+
+    const meta = JSON.parse(readFileSync(join(archiveDir, PROJECT, `${SESSION}.meta.json`), 'utf-8')) as Record<string, unknown>;
+    expect(meta).toMatchObject({
+      sessionId: SESSION,
+      project: PROJECT,
+      title: 'first prompt plain',
+      bytes: statSync(original).size,
+      sha256: sha256(readFileSync(original)),
+    });
+    expect(Number.isNaN(Date.parse(String(meta.archivedAt)))).toBe(false);
+    const archived = gunzipSync(readFileSync(join(archiveDir, PROJECT, `${SESSION}.jsonl.gz`)));
+    expect(archived.equals(readFileSync(original))).toBe(true);
+    expect(existsSync(original)).toBe(true);
+    expect(readFileSync(join(archiveDir, 'archive-meta.jsonl'), 'utf-8')).toContain(SESSION);
+  });
+
+  it('leaves a young transcript alone with --older-than and archives only the closed ones with --all-closed', () => {
+    writeTranscript(SESSION, 25);
+    writeTranscript(OTHER, 3);
+    expect(sessionArchiveCommand([], { olderThan: '23d' }, logger())).toBe(0);
+    expect(existsSync(join(archiveDir, PROJECT, `${OTHER}.meta.json`))).toBe(false);
+
+    const idle = writeTranscript(OTHER, 0);
+    expect(existsSync(idle)).toBe(true);
+    // A closed transcript that was never archived: --all-closed must archive it, and must not archive the idle one.
+    writeTranscript('closed-session', 30);
+    expect(sessionArchiveCommand([], { allClosed: true }, logger())).toBe(0);
+    expect(existsSync(join(archiveDir, PROJECT, 'closed-session.meta.json'))).toBe(true);
+    expect(existsSync(join(archiveDir, PROJECT, `${OTHER}.meta.json`))).toBe(false);
+  });
+
+  it('moves the original away with --move', () => {
+    const original = writeTranscript(SESSION, 25);
+    expect(sessionArchiveCommand([SESSION], { move: true }, logger())).toBe(0);
+    expect(existsSync(original)).toBe(false);
+    expect(existsSync(join(archiveDir, PROJECT, `${SESSION}.jsonl.gz`))).toBe(true);
+  });
+
+  it('removes with --move only the files that were archived and keeps the rest of the session directory', () => {
+    const original = writeTranscript(SESSION, 25);
+    const toolResult = join(projectDir, SESSION, 'tool-results', 'out.txt');
+    mkdirSync(join(projectDir, SESSION, 'tool-results'), { recursive: true });
+    writeFileSync(toolResult, 'not an archived file');
+    expect(sessionArchiveCommand([SESSION], { move: true }, logger())).toBe(0);
+    expect(existsSync(original)).toBe(false);
+    expect(readFileSync(toolResult, 'utf-8')).toBe('not an archived file');
+  });
+
+  it('refuses --move for a transcript changed within the last 10 minutes and keeps it', () => {
+    const original = writeTranscript(SESSION, 0);
+    expect(sessionArchiveCommand([SESSION], { move: true }, logger())).toBe(2);
+    expect(existsSync(original)).toBe(true);
+    expect(existsSync(join(archiveDir, PROJECT, `${SESSION}.meta.json`))).toBe(false);
+  });
+
+  it('archives subagent transcripts next to the session', () => {
+    writeTranscript(SESSION, 25);
+    mkdirSync(join(projectDir, SESSION, 'subagents'), { recursive: true });
+    writeFileSync(join(projectDir, SESSION, 'subagents', 'agent-a1.jsonl'), 'sub\n');
+
+    expect(sessionArchiveCommand([SESSION], {}, logger())).toBe(0);
+    const sub = readFileSync(join(archiveDir, PROJECT, SESSION, 'subagents', 'agent-a1.jsonl.gz'));
+    expect(gunzipSync(sub).toString('utf-8')).toBe('sub\n');
+  });
+
+  it('exits 1 for an unknown id and 2 for a missing or malformed selection', () => {
+    const errors = logger();
+    expect(sessionArchiveCommand(['missing-id'], {}, errors)).toBe(1);
+    expect(errors.error).toHaveBeenCalledWith('session not found: missing-id');
+    expect(sessionArchiveCommand([], {}, logger())).toBe(2);
+    expect(sessionArchiveCommand([], { olderThan: 'soon' }, logger())).toBe(2);
+  });
+
+  it('lists archived sessions with archivedAt as JSON and filters them by query', () => {
+    writeTranscript(SESSION, 25, 'plain');
+    writeTranscript(OTHER, 25, 'other');
+    expect(sessionArchiveCommand([], { olderThan: '23d' }, logger())).toBe(0);
+
+    const all = logger();
+    expect(sessionArchivedCommand({ json: true }, all)).toBe(0);
+    const rows = JSON.parse(String(all.log.mock.calls[0][0])) as Array<{ sessionId: string; archivedAt: string }>;
+    expect(rows.map((row) => row.sessionId).sort()).toEqual([OTHER, SESSION].sort());
+    expect(rows.every((row) => !Number.isNaN(Date.parse(row.archivedAt)))).toBe(true);
+
+    const filtered = logger();
+    expect(sessionArchivedCommand({ json: true, query: 'other' }, filtered)).toBe(0);
+    const matched = JSON.parse(String(filtered.log.mock.calls[0][0])) as Array<{ sessionId: string }>;
+    expect(matched.map((row) => row.sessionId)).toEqual([OTHER]);
+  });
+
+  it('restores the original bytes with a fresh mtime and refuses to overwrite without --force', () => {
+    const original = writeTranscript(SESSION, 25);
+    const before = readFileSync(original);
+    expect(sessionArchiveCommand([SESSION], { move: true }, logger())).toBe(0);
+    expect(existsSync(original)).toBe(false);
+
+    expect(sessionRestoreCommand(SESSION, {}, logger())).toBe(0);
+    expect(sha256(readFileSync(original))).toBe(sha256(before));
+    expect(Math.abs(statSync(original).mtimeMs - Date.now())).toBeLessThan(5000);
+
+    const again = logger();
+    expect(sessionRestoreCommand(SESSION, {}, again)).toBe(1);
+    expect(String(again.error.mock.calls[0][0])).toContain('exists');
+    expect(sessionRestoreCommand(SESSION, { force: true }, logger())).toBe(0);
+  });
+
+  it('exits 2 with sha256 mismatch on a changed archive byte and writes nothing', () => {
+    writeTranscript(SESSION, 25);
+    expect(sessionArchiveCommand([SESSION], { move: true }, logger())).toBe(0);
+    const gz = join(archiveDir, PROJECT, `${SESSION}.jsonl.gz`);
+    const bytes = readFileSync(gz);
+    bytes[bytes.length - 1] ^= 0xff;
+    writeFileSync(gz, bytes);
+
+    const errors = logger();
+    expect(sessionRestoreCommand(SESSION, {}, errors)).toBe(2);
+    expect(String(errors.error.mock.calls[0][0])).toContain('sha256 mismatch');
+    expect(existsSync(join(projectDir, `${SESSION}.jsonl`))).toBe(false);
+  });
+
+  it('prints a resume command for an unpacked copy that holds the archived bytes', () => {
+    const original = writeTranscript(SESSION, 25);
+    const before = readFileSync(original);
+    expect(sessionArchiveCommand([SESSION], { move: true }, logger())).toBe(0);
+
+    const out = logger();
+    expect(sessionOpenCommand(SESSION, out)).toBe(0);
+    const printed = String(out.log.mock.calls[0][0]);
+    expect(printed).toMatch(/^claude --resume /);
+    const unpacked = printed.slice('claude --resume '.length);
+    expect(sha256(readFileSync(unpacked))).toBe(sha256(before));
+    expect(unpacked.startsWith(archiveDir)).toBe(true);
+    expect(existsSync(original)).toBe(false);
+  });
+});
+
+describe('omc session search --include-archived', () => {
+  it('finds a needle only inside the archive when the flag is given', async () => {
+    writeTranscript(SESSION, 25, 'needle');
+    expect(sessionArchiveCommand([SESSION], { move: true }, logger())).toBe(0);
+
+    const plain = await searchSessionHistory({ query: 'needle', project: 'all', workingDirectory: process.cwd() });
+    expect(plain.totalMatches).toBe(0);
+
+    const withArchive = await searchSessionHistory({ query: 'needle', project: 'all', workingDirectory: process.cwd(), includeArchived: true });
+    expect(withArchive.totalMatches).toBeGreaterThan(0);
+    expect(withArchive.results[0]).toMatchObject({ sessionId: SESSION, sourceType: 'session-archive' });
+  });
+});
+
+describe('omc session prune', () => {
+  it('plans deletions by archivedAt and deletes only with --yes', () => {
+    writeTranscript(SESSION, 25);
+    writeTranscript(OTHER, 25);
+    expect(sessionArchiveCommand([], { olderThan: '23d' }, logger())).toBe(0);
+
+    expect(prunePlan({ keepDays: 1, maxEntries: 10, now: Date.now() + 2 * DAY_MS })).toHaveLength(2);
+    expect(prunePlan({ keepDays: 1, maxEntries: 1 })).toHaveLength(1);
+    expect(prunePlan({ keepDays: 1, maxEntries: 10 })).toHaveLength(0);
+
+    const dry = logger();
+    expect(sessionPruneCommand({ keepDays: 1, maxEntries: 1, dryRun: true }, dry)).toBe(0);
+    expect(dry.log.mock.calls.map((call) => String(call[0])).join('\n')).toContain('Would delete');
+    expect(listArchives()).toHaveLength(2);
+
+    expect(sessionPruneCommand({ keepDays: 1, maxEntries: 1 }, logger())).toBe(2);
+    expect(listArchives()).toHaveLength(2);
+
+    expect(sessionPruneCommand({ keepDays: 1, maxEntries: 1, yes: true }, logger())).toBe(0);
+    expect(listArchives()).toHaveLength(1);
+  });
+});
+
+describe('session archive hook', () => {
+  it('reads cleanupPeriodDays from settings.json: a 14 day retention archives a 10 day old transcript', () => {
+    writeSettings(14);
+    writeTranscript(SESSION, 10);
+    vi.stubEnv('OMC_SESSION_ARCHIVE', '1');
+
+    // The cutoff is 14 - 7 = 7 days: the 10 day old transcript is archived; the default of 30 would have skipped it.
+    expect(runSessionArchiveHook()).toMatchObject({ enabled: true, archived: 1, errors: [] });
+    expect(existsSync(join(archiveDir, PROJECT, `${SESSION}.meta.json`))).toBe(true);
+  });
+
+  it('archives transcripts older than the retention minus 7 days when the switch is on', () => {
+    writeSettings(30);
+    writeTranscript(SESSION, 25);
+    writeTranscript(OTHER, 3);
+    vi.stubEnv('OMC_SESSION_ARCHIVE', '1');
+
+    expect(runSessionArchiveHook()).toMatchObject({ enabled: true, archived: 1, errors: [] });
+    expect(existsSync(join(archiveDir, PROJECT, `${SESSION}.meta.json`))).toBe(true);
+    expect(existsSync(join(archiveDir, PROJECT, `${OTHER}.meta.json`))).toBe(false);
+    expect(existsSync(join(projectDir, `${SESSION}.jsonl`))).toBe(true);
+  });
+
+  it('keeps an unchanged archive on the next run', () => {
+    writeSettings(30);
+    writeTranscript(SESSION, 25);
+    vi.stubEnv('OMC_SESSION_ARCHIVE', '1');
+
+    expect(runSessionArchiveHook()).toMatchObject({ archived: 1 });
+    expect(runSessionArchiveHook()).toMatchObject({ enabled: true, archived: 0 });
+  });
+
+  it('does nothing without the switch', () => {
+    writeTranscript(SESSION, 25);
+    vi.stubEnv('OMC_SESSION_ARCHIVE', '0');
+
+    expect(runSessionArchiveHook()).toMatchObject({ enabled: false, archived: 0 });
+    expect(existsSync(archiveDir)).toBe(false);
+  });
+
+  it('runs as a SessionStart script through node and exits 0', () => {
+    writeSettings(30);
+    writeTranscript(SESSION, 25);
+    const run = spawnSync(process.execPath, [resolve(process.cwd(), 'scripts', 'session-archive.mjs')], {
+      input: '{}',
+      encoding: 'utf-8',
+      env: { PATH: process.env.PATH ?? '', CLAUDE_CONFIG_DIR: claudeDir, OMC_HOME: omcHome, OMC_SESSION_ARCHIVE: '1' },
+      timeout: 30_000,
+    });
+
+    expect(run.status).toBe(0);
+    expect(existsSync(join(archiveDir, PROJECT, `${SESSION}.jsonl.gz`))).toBe(true);
+  });
+});

@@ -1,10 +1,12 @@
 /**
  * Text-to-speech engine for the local voice conversation.
  *
- * OMC_VOICE_TTS_CMD is an argv template (no shell): `{text_path}` and `{voice}`
- * are replaced inside each token after the template is split, so a voice name
- * or a path with spaces stays one argument. Without the template the platform
- * engine is used: `say` on macOS, `espeak-ng` on Linux.
+ * OMC_VOICE_TTS_CMD is the argv template that speaks a reply (no shell): `{text_path}` and
+ * `{voice}` are replaced inside each token after the template is split, so a voice name or a path
+ * with spaces stays one argument. A speak template with `{audio_path}` is refused.
+ * OMC_VOICE_TTS_WAV_CMD is the same kind of template for a file render (a Telegram voice note): it
+ * must contain `{audio_path}`, the WAV file it writes. Without a template the platform engine is
+ * used: `say` on macOS, `espeak-ng` on Linux, in speak form or in file form.
  *
  * The engine runs with an environment that has no OMC variables and no
  * credentials (a name with a credential word such as KEY, TOKEN, SECRET or
@@ -14,7 +16,8 @@
  */
 
 import { spawn, spawnSync } from "child_process";
-import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
 import { basename, dirname, join, resolve } from "path";
 import { randomUUID } from "crypto";
 import { getGlobalOmcStateRoot } from "../utils/paths.js";
@@ -68,6 +71,9 @@ child.on("error", () => { cleanup(); process.exit(1); });
 child.on("exit", (code) => { cleanup(); process.exit(code ?? 1); });
 `;
 
+/** A WAV render that runs longer than this is ended and rejected, so a hung engine cannot hold its caller. */
+const ENGINE_TIMEOUT_MS = 60_000;
+
 /**
  * A name with a credential word as an underscore-delimited segment: FOO_API_KEY, GITHUB_TOKEN, DB_PASSWORD,
  * AWS_SECRET_ACCESS_KEY and AWS_ACCESS_KEY_ID. Matching the whole name, not just its suffix, keeps compound
@@ -113,17 +119,28 @@ export function splitArgv(template: string): string[] {
 }
 
 function fill(token: string, values: Record<string, string>): string {
-  return token.replace(/\{(text_path|voice)\}/g, (_, key: string) => values[key] ?? "");
+  return token.replace(/\{(text_path|audio_path|voice)\}/g, (_, key: string) => values[key] ?? "");
 }
 
-/** The argv template of the speech engine: the configured one, else the platform engine. */
-function engineTemplate(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, voice: string): string[] {
-  const configured = env.OMC_VOICE_TTS_CMD?.trim();
+/**
+ * The argv template of the speech engine: the configured one, else the platform engine. `synth` selects the engine's
+ * form that writes a WAV file to {audio_path} instead of speaking.
+ */
+function engineTemplate(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, voice: string, synth = false): string[] {
+  const configured = (synth ? env.OMC_VOICE_TTS_WAV_CMD : env.OMC_VOICE_TTS_CMD)?.trim();
   if (configured) return splitArgv(configured);
   const voiceArgs = voice ? ["-v", "{voice}"] : [];
-  if (platform === "darwin") return ["say", ...voiceArgs, "-f", "{text_path}"];
-  if (platform === "linux") return ["espeak-ng", ...voiceArgs, "-f", "{text_path}"];
-  throw new Error(`no default voice engine on ${platform}; set OMC_VOICE_TTS_CMD`);
+  if (platform === "darwin") {
+    return synth
+      ? ["say", ...voiceArgs, "-f", "{text_path}", "-o", "{audio_path}", "--data-format=LEI16@22050"]
+      : ["say", ...voiceArgs, "-f", "{text_path}"];
+  }
+  if (platform === "linux") {
+    return synth
+      ? ["espeak-ng", ...voiceArgs, "-f", "{text_path}", "-w", "{audio_path}"]
+      : ["espeak-ng", ...voiceArgs, "-f", "{text_path}"];
+  }
+  throw new Error(`no default voice engine on ${platform}; set ${synth ? "OMC_VOICE_TTS_WAV_CMD" : "OMC_VOICE_TTS_CMD"}`);
 }
 
 function speakerPidPath(): string {
@@ -494,6 +511,10 @@ export function speak(text: string, options: TtsOptions = {}): number | null {
   const env = options.env ?? process.env;
   const voice = options.voice ?? "";
   const template = engineTemplate(env, options.platform ?? process.platform, voice);
+  // A file render fills {audio_path}; a speak template with it would speak with an empty path.
+  if (template.some((token) => token.includes("{audio_path}"))) {
+    throw new Error("OMC_VOICE_TTS_CMD has {audio_path}, which only a voice note fills in: move that template to OMC_VOICE_TTS_WAV_CMD");
+  }
 
   const stateRoot = getGlobalOmcStateRoot();
   mkdirSync(stateRoot, { recursive: true });
@@ -555,6 +576,54 @@ export function speak(text: string, options: TtsOptions = {}): number | null {
   } finally {
     release();
   }
+}
+
+/**
+ * Renders the text to a WAV file at wavPath with the engine and resolves once the engine has exited 0 and written the
+ * file. The engine reads the text from a temporary directory, which is removed when the engine ends. The engine is ended
+ * and the promise rejected after ENGINE_TIMEOUT_MS; a template without {audio_path} is rejected before the engine runs.
+ */
+export function synthesizeToFile(text: string, wavPath: string, options: TtsOptions = {}): Promise<void> {
+  if (text.trim() === "") return Promise.reject(new Error("nothing to synthesize: the text is empty"));
+  const env = options.env ?? process.env;
+  let template: string[];
+  try {
+    template = engineTemplate(env, options.platform ?? process.platform, options.voice ?? "", true);
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  // Checked before the engine runs: a template without {audio_path} would play the speech on this machine and then fail.
+  if (!template.some((token) => token.includes("{audio_path}"))) {
+    return Promise.reject(new Error("OMC_VOICE_TTS_WAV_CMD has no {audio_path}, so it cannot write the WAV file a voice note needs"));
+  }
+  const workDir = mkdtempSync(join(tmpdir(), "omc-tts-"));
+  const textPath = join(workDir, "text.txt");
+  writeFileSync(textPath, text, { mode: 0o600 });
+  const [cmd, ...args] = template.map((token) =>
+    fill(token, { text_path: textPath, audio_path: wavPath, voice: options.voice ?? "" }),
+  );
+
+  return new Promise((resolve, reject) => {
+    const cleanup = () => rmSync(workDir, { recursive: true, force: true });
+    const child = spawn(cmd, args, { stdio: "ignore", windowsHide: true, env: engineEnv(env) });
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      cleanup();
+      reject(new Error(`voice engine ${cmd} passed the time limit of ${ENGINE_TIMEOUT_MS} ms`));
+    }, ENGINE_TIMEOUT_MS);
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      cleanup();
+      reject(new Error(`voice engine ${cmd} failed to start: ${error.message}`));
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      cleanup();
+      if (code !== 0) return reject(new Error(`voice engine ${cmd} ended with exit code ${code}`));
+      if (!existsSync(wavPath)) return reject(new Error(`voice engine ${cmd} did not write ${wavPath}`));
+      resolve();
+    });
+  });
 }
 
 /**

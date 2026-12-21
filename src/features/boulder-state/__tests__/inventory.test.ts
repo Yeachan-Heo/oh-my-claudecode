@@ -213,6 +213,79 @@ describe('listPlanInventory', () => {
     expect(archived.candidates.map((candidate) => candidate.id)).toEqual(['b']);
     expect(archived.candidates[0]).toMatchObject({ kind: 'planner', path: '.omc/plans/.archive/b.md', pinned: false });
   });
+
+  it('lists an ultragoal plan with unreadable goals.json as unreadable and still lists the rest of the page', async () => {
+    await seedScenario();
+    await writeAt(join(dir, '.omc/ultragoal/plans/u3/goals.json'), '{not json', NOW - 200);
+
+    const inventory = await listPlanInventory(dir, {});
+
+    expect(inventory.candidates.find((candidate) => candidate.id === 'u3')).toMatchObject({
+      kind: 'ultragoal',
+      status: 'unreadable',
+      checked: 0,
+      total: 0,
+    });
+    expect(inventory.candidates.map((candidate) => candidate.id)).toEqual(expect.arrayContaining(['a', 'b', 'u1']));
+  });
+
+  it('lists an archived ultragoal plan only with archived:true, and keeps it off the active list', async () => {
+    await seedScenario();
+    await writeAt(join(dir, '.omc/ultragoal/plans/u2/goals.json'), goalsJson(['complete']), NOW - 500);
+    await archivePlan(dir, 'u2', { yes: true });
+
+    const archived = await listPlanInventory(dir, { archived: true });
+    const active = await listPlanInventory(dir, {});
+
+    expect(archived.candidates).toEqual([
+      expect.objectContaining({
+        id: 'u2',
+        kind: 'ultragoal',
+        path: '.omc/ultragoal/plans-archive/u2',
+        status: 'complete',
+        checked: 1,
+        total: 1,
+        pinned: false,
+      }),
+    ]);
+    expect(active.candidates.map((candidate) => candidate.id)).not.toContain('u2');
+  });
+
+  it('names both kinds when a planner plan and an ultragoal plan share an id, and refuses to act on that id', async () => {
+    await writeAt(join(dir, '.omc/plans/shared.md'), '- [ ] x\n', NOW - 100);
+    await writeAt(join(dir, '.omc/ultragoal/plans/shared/goals.json'), goalsJson(['pending']), NOW - 50);
+
+    const inventory = await listPlanInventory(dir, {});
+
+    expect(inventory.candidates.filter((candidate) => candidate.id === 'shared').map((candidate) => candidate.kind).sort()).toEqual(['planner', 'ultragoal']);
+    await expect(planHandoff(dir, 'shared')).rejects.toThrow(/names both a planner plan and an ultragoal plan/);
+    await expect(archivePlan(dir, 'shared', { yes: false })).rejects.toThrow(/names both a planner plan and an ultragoal plan/);
+  });
+
+  it('pins the boulder active_plan when it is a relative path, whatever the boulder active flag says', async () => {
+    await seedScenario();
+    await writeAt(
+      join(dir, '.omc/boulder.json'),
+      JSON.stringify({ active_plan: '.omc/plans/b.md', started_at: '', session_ids: [], plan_name: 'b', active: false, updatedAt: '' }),
+      NOW - 1500,
+    );
+
+    const inventory = await listPlanInventory(dir, {});
+
+    expect(inventory.active_plan).toBe('.omc/plans/b.md');
+    expect(inventory.candidates.find((candidate) => candidate.id === 'b')).toMatchObject({ pinned: true });
+    await expect(archivePlan(dir, 'b', { yes: true })).rejects.toThrow(/pinned/);
+  });
+
+  it('lists a planner plan whose name fails the id pattern, and refuses to archive it by that id', async () => {
+    await writeAt(join(dir, '.omc/plans/_draft.md'), '- [ ] x\n', NOW - 100);
+
+    const inventory = await listPlanInventory(dir, {});
+
+    expect(inventory.candidates.map((candidate) => candidate.id)).toContain('_draft');
+    await expect(archivePlan(dir, '_draft', { yes: true })).rejects.toThrow(/Invalid plan id/);
+    await expect(access(join(dir, '.omc/plans/_draft.md'))).resolves.toBeUndefined();
+  });
 });
 
 describe('archivePlan and restorePlan', () => {

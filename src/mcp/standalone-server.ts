@@ -22,12 +22,16 @@ import { terminateActiveGhProcesses } from '../lib/gh-process.js';
 import { buildListToolsResponse, getEnabledTools } from './tool-registry.js';
 import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
-import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
 import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
+import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { onSshHostsChanged, watchSshHostFiles } from '../lib/ssh-hosts.js';
+import { resolveToWorktreeRoot } from '../lib/worktree-paths.js';
+import { registerSessionResources, serverCapabilities, sessionResourcesEnabled } from './session-resources.js';
+import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
 
 hardenWindowsExeSearch();
+installCrashHandlers('mcp');
 
 type StandaloneCallToolHandler = (
   request: CallToolRequest,
@@ -48,6 +52,7 @@ const sshGroupEnabled = isToolGroupEnabled(
 );
 
 // Create the MCP server
+const sessionResources = sessionResourcesEnabled();
 const server = new Server(
   {
     name: 't',
@@ -55,11 +60,17 @@ const server = new Server(
   },
   {
     capabilities: {
+      ...serverCapabilities(sessionResources),
       tools: sshGroupEnabled ? { listChanged: true } : {},
     },
     ...(instructions ? { instructions } : {}),
   }
 );
+
+// Session transcripts of the current project as resources (OMC_SESSION_RESOURCES=1).
+if (sessionResources) {
+  registerSessionResources(server, resolveToWorktreeRoot(process.env.CLAUDE_PROJECT_DIR));
+}
 
 // List available tools — delegates to tool-registry so tests exercise the same path.
 server.setRequestHandler(ListToolsRequestSchema, async () => buildListToolsResponse());
