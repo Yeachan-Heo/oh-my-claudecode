@@ -411,6 +411,44 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     expect(result.content[0].text).toContain('truncated');
   });
 
+  it('renders successful empty impact responses and keeps stale-index warnings', async () => {
+    const cases: Array<{ affected?: unknown[]; stale?: boolean }> = [
+      { affected: [], stale: true },
+      {},
+    ];
+    for (const { affected, stale } of cases) {
+      fakeCli({
+        stdout: JSON.stringify({
+          symbol: 'foo',
+          depth: 2,
+          nodeCount: 0,
+          edgeCount: 0,
+          ...(affected === undefined ? {} : { affected }),
+          ...(stale ? { changedOnDisk: [{ filePath: 'a.ts' }] } : {}),
+        }),
+      });
+      const result = await run({ op: 'impact', target: 'foo' });
+      const text = result.content[0].text;
+      expect(result.isError).toBeUndefined();
+      expect(text).toContain('Impact of changing "foo" (depth 2): 0 node(s), 0 edge(s) affected.');
+      expect(text).toContain('--- UNTRUSTED CLI RESPONSE (codegraph:impact) ---');
+      expect(text).not.toContain('Affected:');
+      if (stale) {
+        expect(text).toContain('These files changed after the last index');
+        expect(text).toContain('a.ts');
+      }
+    }
+  });
+
+  it('renders blank explore output as the no-results answer inside the untrusted frame', async () => {
+    fakeCli({ stdout: '  \n  ' });
+    const result = await run({ op: 'explore', target: 'how does auth work' });
+    const text = result.content[0].text;
+    expect(result.isError).toBeUndefined();
+    expect(text).toContain('No exploration results for "how does auth work".');
+    expect(text).toContain('--- UNTRUSTED CLI RESPONSE (codegraph:explore) ---');
+  });
+
   it('renders the not-initialized status', async () => {
     fakeCli({ stdout: JSON.stringify({ initialized: false, projectPath: '/p' }) });
     const result = await run({ op: 'status' });
