@@ -125,6 +125,18 @@ function isDynamic(token) {
   return dynamic;
 }
 
+// True when an expansion can supply several argv entries: an unquoted dynamic part, or a quoted positional/array [@] expansion.
+function splitsIntoWords(token) {
+  if (token.parts.some((part) => DYNAMIC_KINDS.has(part.kind))) return true;
+  let split = false;
+  walkParts(token.parts, (part, ancestors) => {
+    if (split || part.kind !== 'param' || !ancestors.some((ancestor) => ancestor.kind === 'double')) return;
+    const text = part.text ?? '';
+    if (text === '$@' || /^\$\{@(?:[:}]|$)/.test(text) || text.includes('[@]')) split = true;
+  });
+  return split;
+}
+
 const EXPANDED_ARGUMENT = /[*?[]|\{[^{}\u0000]*(,|\.\.)[^{}\u0000]*\}/;
 
 // True when an unquoted literal part holds a glob or brace list that Bash expands before the command runs.
@@ -204,7 +216,7 @@ function collectSegments(tokens, source, segments, stdinTexts) {
         value: decodedValue(token, source),
         opaque: isOpaque(token),
         dynamic: isDynamic(token),
-        unquotedDynamic: token.parts.some((part) => DYNAMIC_KINDS.has(part.kind)),
+        canSplit: splitsIntoWords(token),
         expanded: hasExpandedArgument(token),
       });
     } else if (token.type === 'redir') {
@@ -235,7 +247,7 @@ function readOption(wrapper, textOptions, words, index) {
   const option = readValue(words[index]);
   if (option === null) return { next: index + 1, unreadable: true };
   const wordDynamic = Boolean(words[index].dynamic);
-  const unsafeValue = (word) => Boolean(word?.unquotedDynamic || word?.expanded);
+  const unsafeValue = (word) => Boolean(word?.canSplit || word?.expanded);
   const following = words[index + 1] === undefined ? undefined : readValue(words[index + 1]);
   const missingValue = following === null || following === undefined;
   if (option.startsWith('--')) {
@@ -280,6 +292,32 @@ function isShellOption(wrapper, shellOptions, word) {
   return false;
 }
 
+const WRAPPERS = {
+  ...DEV_WRAPPERS,
+  gxargs: GIT_WRAPPERS.gxargs,
+  gtimeout: GIT_WRAPPERS.gtimeout,
+  gnice: GIT_WRAPPERS.gnice,
+  chrt: GIT_WRAPPERS.chrt,
+  taskset: GIT_WRAPPERS.taskset,
+  flock: GIT_WRAPPERS.flock,
+  script: GIT_WRAPPERS.script,
+};
+
+function wrapperScript(name, option, words, xargs) {
+  if (xargs || option.dynamic) return { unreadable: true };
+  const tail = words.slice(option.next);
+  if (tail.some((word) => readValue(word) === null)) return { unreadable: true };
+  const rest = tail.map((word) => (word.dynamic || word.expanded ? '${__OMC_GUARD_DYNAMIC}' : shellWord(readValue(word))));
+  if (name === 'env') {
+    const splitWords = envSplitWords(option.text);
+    if (splitWords === null) return { unreadable: true };
+    const first = splitWords[0] ?? '';
+    const prefix = first.startsWith('-') || first === 'time' ? 'env' : null;
+    return { script: [prefix, ...splitWords.map(shellWord), ...rest].filter((part) => part !== null).join(' ') };
+  }
+  return { script: [option.text, ...rest].join(' ') };
+}
+
 // The wrappers in front of a command (sudo -u root, env A=1, timeout 5), the assignments and the reserved words before it are skipped.
 // Returns { words } (the command and its arguments), { script } when a wrapper runs a shell text (env -S, sudo -s): the text and the words after it,
 // or { unreadable } when a wrapper word's value is not known before it runs.
@@ -305,9 +343,9 @@ function unwrap(words) {
       continue;
     }
     const name = executableName(word);
-    if (!Object.hasOwn(DEV_WRAPPERS, name)) break;
-    const wrapper = DEV_WRAPPERS[name];
-    const spec = GIT_WRAPPERS[name];
+    if (!Object.hasOwn(WRAPPERS, name)) break;
+    const wrapper = WRAPPERS[name];
+    const spec = GIT_WRAPPERS[name] ?? wrapper;
     const textOptions = spec.text ?? [];
     const shellOptions = spec.shell ?? [];
     const underXargs = xargs;
@@ -320,7 +358,7 @@ function unwrap(words) {
       if (optionWord === null) return { unreadable: true };
       if (underXargs && isReplaced(optionWord, replace)) return { unreadable: true };
       if (spec.assign && ASSIGNMENT.test(optionWord)) {
-        if (words[index].unquotedDynamic || words[index].expanded) return { unreadable: true };
+        if (words[index].canSplit || words[index].expanded) return { unreadable: true };
         index += 1;
         continue;
       }
@@ -333,20 +371,7 @@ function unwrap(words) {
       if (isShellOption(wrapper, shellOptions, optionWord)) shell = true;
       const option = readOption(wrapper, textOptions, words, index);
       if (option.unreadable) return { unreadable: true };
-      if (option.text !== undefined) {
-        if (xargs || option.dynamic) return { unreadable: true };
-        const tail = words.slice(option.next);
-        if (tail.some((word) => readValue(word) === null)) return { unreadable: true };
-        const rest = tail.map((word) => (word.dynamic || word.expanded ? '${__OMC_GUARD_DYNAMIC}' : shellWord(readValue(word))));
-        if (name === 'env') {
-          const splitWords = envSplitWords(option.text);
-          if (splitWords === null) return { unreadable: true };
-          const first = splitWords[0] ?? '';
-          const prefix = first.startsWith('-') || first === 'time' ? 'env' : null;
-          return { script: [prefix, ...splitWords.map(shellWord), ...rest].filter((part) => part !== null).join(' ') };
-        }
-        return { script: [option.text, ...rest].join(' ') };
-      }
+      if (option.text !== undefined) return wrapperScript(name, option, words, xargs);
       index = option.next;
     }
     if (shell) {
@@ -360,9 +385,24 @@ function unwrap(words) {
     const skip = wrapper.skip ?? 0;
     for (let offset = 0; offset < skip; offset += 1) {
       const skipped = words[index + offset];
-      if (skipped === undefined || skipped.value === null || skipped.unquotedDynamic || skipped.expanded) return { unreadable: true };
+      if (skipped === undefined || skipped.value === null || skipped.canSplit || skipped.expanded) return { unreadable: true };
     }
     index += skip;
+    if (spec.text && name !== 'env') {
+      let at = index;
+      while (at < words.length) {
+        const optionWord = readValue(words[at]);
+        if (optionWord === null) return { unreadable: true };
+        if (underXargs && isReplaced(optionWord, replace)) return { unreadable: true };
+        if (!optionWord.startsWith('-')) break;
+        if (words[at].dynamic || words[at].expanded) return { unreadable: true };
+        const option = readOption(wrapper, textOptions, words, at);
+        if (option.unreadable) return { unreadable: true };
+        if (option.text !== undefined) return wrapperScript(name, option, words, xargs);
+        at = option.next;
+      }
+      index = at;
+    }
   }
   if (xargs && wrapped && index >= words.length) return { unreadable: true };
   return { words: words.slice(index), xargs, replace };
@@ -393,7 +433,7 @@ function gitLabel(words) {
     if (!value.startsWith('-')) break;
     if (GIT_GLOBAL_VALUE_OPTIONS.has(value)) {
       const operand = words[index + 1];
-      if (operand === undefined || readValue(operand) === null || operand.unquotedDynamic || operand.expanded) return UNREADABLE_LABEL;
+      if (operand === undefined || readValue(operand) === null || operand.canSplit || operand.expanded) return UNREADABLE_LABEL;
       index += 2;
     } else {
       index += 1;
