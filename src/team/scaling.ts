@@ -15,11 +15,13 @@ import { mkdir, readFile, rm } from "fs/promises";
 import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import {
+  buildValidatedWorkerLaunchDescriptor,
   buildWorkerArgv,
   clearResolvedPathCache,
   getWorkerEnv as getModelWorkerEnv,
   resolveDefaultWorkerModel,
   assertHeadlessSupported,
+  removeWorkerContainer,
   resolveValidatedBinaryPath,
   validateWorkerLaunchDescriptor,
   type CliAgentType,
@@ -30,8 +32,14 @@ import {
   isWorkerBinaryAttestEnabled,
   type WorkerBinaryAttestation,
 } from "./binary-attestation.js";
+import {
+  containerForwardedEnv,
+  isContainerLaunch,
+  resolveExecutionBackend,
+} from "./container-launch.js";
 import { CANONICAL_TEAM_ROLES } from "../shared/types.js";
-import type { CanonicalTeamRole } from "../shared/types.js";
+import type { CanonicalTeamRole, CliHome } from "../shared/types.js";
+import { cliHomeEnv } from "./stage-router.js";
 import { normalizeDelegationRole } from "../features/delegation-routing/types.js";
 import { routeTaskToRole } from "./role-router.js";
 import {
@@ -117,18 +125,11 @@ import {
   TeamInstanceError,
   withTeamInstanceLifecycleLock,
 } from "./team-instance.js";
+import { isKnownProvider, listKnownProviders } from "./providers.js";
 
 // ── Environment gate ──────────────────────────────────────────────────────────
 
 const OMC_TEAM_SCALING_ENABLED_ENV = "OMC_TEAM_SCALING_ENABLED";
-const CLI_AGENT_TYPES = new Set<CliAgentType>([
-  "claude",
-  "codex",
-  "gemini",
-  "grok",
-  "cursor",
-  "antigravity",
-]);
 
 /** The read of the pane process tree for a cleanup that signals it (see capturePaneProcessTreeOfWorkerPane for what it requires of the pane). */
 const paneTreeReadOps = {
@@ -172,12 +173,12 @@ function assertScalingEnabled(env: NodeJS.ProcessEnv = process.env): void {
 }
 
 function asCliAgentType(agentType: string): CliAgentType {
-  if (CLI_AGENT_TYPES.has(agentType as CliAgentType)) {
-    return agentType as CliAgentType;
+  if (isKnownProvider(agentType)) {
+    return agentType;
   }
 
   throw new Error(
-    `Unknown agent type: ${agentType}. Supported: ${Array.from(CLI_AGENT_TYPES).join(", ")}`,
+    `Unknown agent type: ${agentType}. Supported: ${listKnownProviders().join(", ")}`,
   );
 }
 
@@ -1245,13 +1246,15 @@ export async function scaleUpOwned(
               ? resolvedRoute
               : undefined;
           let workerReasoningEffort: string | undefined;
+          let workerCliHome: CliHome | undefined;
           if (routedPair) {
             const { primary } = routedPair;
-            const primaryProvider = primary.provider as CliAgentType;
-            if (CLI_AGENT_TYPES.has(primaryProvider)) {
+            const primaryProvider = primary.provider;
+            if (isKnownProvider(primaryProvider)) {
               workerAgentType = primaryProvider;
               workerModel = primary.model;
               workerReasoningEffort = primary.reasoningEffort;
+              workerCliHome = primary.cliHome;
             }
             if (!workerModel) {
               const modelEnv =
@@ -1322,38 +1325,66 @@ export async function scaleUpOwned(
             }
           }
           const workerCwd = worktree?.path ?? leaderCwd;
-          let launchArgs: string[];
-          try {
-            const [, ...args] = buildWorkerArgv(workerAgentType, {
-              teamName: sanitized,
-              workerName,
-              cwd: workerCwd,
-              resolvedBinaryPath: launchBinary,
-              ...(workerModel ? { model: workerModel } : {}),
-              ...(workerReasoningEffort
-                ? { reasoningEffort: workerReasoningEffort }
-                : {}),
-            });
-            launchArgs = args;
-          } catch (error) {
-            return await rollbackScaleUp(
-              `Failed strict provider argv construction for ${workerName} (${workerAgentType}): ${error instanceof Error ? error.message : String(error)}`,
-            );
-          }
           let launchDescriptor;
-          try {
-            launchDescriptor = validateWorkerLaunchDescriptor({
-              schema_version: 1,
-              provider: workerAgentType,
-              model: workerModel ?? null,
-              binary: launchBinary,
-              args: [...launchArgs],
-              ...(launchAttestation ? { binary_attestation: launchAttestation } : {}),
-            });
-          } catch (error) {
-            return await rollbackScaleUp(
-              `Invalid worker launch descriptor for ${workerName}: ${error instanceof Error ? error.message : String(error)}`,
-            );
+          if (resolveExecutionBackend(env) === "host") {
+            let launchArgs: string[];
+            try {
+              const [, ...args] = buildWorkerArgv(workerAgentType, {
+                teamName: sanitized,
+                workerName,
+                cwd: workerCwd,
+                resolvedBinaryPath: launchBinary,
+                ...(workerModel ? { model: workerModel } : {}),
+                ...(workerReasoningEffort
+                  ? { reasoningEffort: workerReasoningEffort }
+                  : {}),
+              });
+              launchArgs = args;
+            } catch (error) {
+              return await rollbackScaleUp(
+                `Failed strict provider argv construction for ${workerName} (${workerAgentType}): ${error instanceof Error ? error.message : String(error)}`,
+              );
+            }
+            try {
+              launchDescriptor = validateWorkerLaunchDescriptor({
+                schema_version: 1,
+                provider: workerAgentType,
+                model: workerModel ?? null,
+                binary: launchBinary,
+                args: [...launchArgs],
+                ...(launchAttestation ? { binary_attestation: launchAttestation } : {}),
+              });
+            } catch (error) {
+              return await rollbackScaleUp(
+                `Invalid worker launch descriptor for ${workerName}: ${error instanceof Error ? error.message : String(error)}`,
+              );
+            }
+          } else {
+            // A container backend builds the descriptor with the shared builder (run argv, runtime binary).
+            try {
+              const builtDescriptor = buildValidatedWorkerLaunchDescriptor(
+                workerAgentType,
+                {
+                  teamName: sanitized,
+                  workerName,
+                  cwd: workerCwd,
+                  resolvedBinaryPath: launchBinary,
+                  ...(workerModel ? { model: workerModel } : {}),
+                  ...(workerReasoningEffort
+                    ? { reasoningEffort: workerReasoningEffort }
+                    : {}),
+                },
+                [],
+                env,
+              );
+              launchDescriptor = launchAttestation
+                ? { ...builtDescriptor, binary_attestation: launchAttestation }
+                : builtDescriptor;
+            } catch (error) {
+              return await rollbackScaleUp(
+                `Invalid worker launch descriptor for ${workerName}: ${error instanceof Error ? error.message : String(error)}`,
+              );
+            }
           }
           // Re-attest before the split allocates a pane, as startup does: a refusal then leaves no pane whose
           // termination a failed scale-up would have to track without a launch receipt.
@@ -1380,6 +1411,7 @@ export async function scaleUpOwned(
             assigned_tasks: [],
             worker_cli: launchDescriptor.provider,
             launch_descriptor: launchDescriptor,
+            ...(workerCliHome ? { cli_home: workerCliHome } : {}),
             operational_state: "starting",
             working_dir: workerCwd,
             team_state_root: teamStateRoot,
@@ -1421,6 +1453,7 @@ export async function scaleUpOwned(
               env,
               canonical && hasExplicitOwnedRole ? canonical : undefined,
             ),
+            ...cliHomeEnv(workerCliHome),
             OMC_TEAM_STATE_ROOT: teamStateRoot,
             OMC_TEAM_LEADER_CWD: leaderCwd,
             ...(worktree
@@ -1429,6 +1462,7 @@ export async function scaleUpOwned(
                   OMC_TEAM_WORKER_CWD: workerCwd,
                 }
               : {}),
+            ...containerForwardedEnv(env),
           };
 
           if (worktree) {
@@ -1570,6 +1604,7 @@ export async function scaleUpOwned(
             assigned_tasks: [],
             worker_cli: launchDescriptor.provider,
             launch_descriptor: launchDescriptor,
+            ...(workerCliHome ? { cli_home: workerCliHome } : {}),
             operational_state: "active",
             pane_id: paneId,
             launch_attempt_id: startupContext.attempt.attempt_id,
@@ -2663,6 +2698,15 @@ export async function scaleDownOwned(
       }
 
       for (const w of targetWorkers) {
+        if (w.launch_descriptor && isContainerLaunch(w.launch_descriptor, sanitized, w.name)) {
+          try {
+            removeWorkerContainer(w.launch_descriptor, sanitized, w.name);
+          } catch (err) {
+            const reason = `Failed to remove container for ${w.name}: ${err instanceof Error ? err.message : String(err)}`;
+            await markScaleDownFailed(reason);
+            return { ok: false, error: reason };
+          }
+        }
         if (w.worktree_path) {
           try {
             if (w.worktree_created) {

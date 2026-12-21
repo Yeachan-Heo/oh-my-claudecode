@@ -1,0 +1,173 @@
+/**
+ * Container backend for team workers (opt-in via OMC_TEAM_EXECUTION_BACKEND).
+ *
+ * Pure helpers only: backend and environment parsing, the `<runtime> run` argv,
+ * and the deterministic container name. Host-side probes (runtime binary,
+ * image) live in model-contract.ts, which builds the launch descriptor.
+ *
+ * Values of forwarded variables never enter argv: the container receives them
+ * as `-e NAME`, so the runtime client reads each value from its own environment.
+ */
+import { delimiter, isAbsolute } from 'path';
+
+export type ExecutionBackend = 'host' | 'docker' | 'podman';
+export type ContainerRuntime = Exclude<ExecutionBackend, 'host'>;
+
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const IMAGE_NAME = /^[A-Za-z0-9][A-Za-z0-9._/:@-]*$/;
+const NETWORK_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+const NAME_PART = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+
+/** The backend an operator selects in the environment of the launch. Unset means host. */
+export function resolveExecutionBackend(env: NodeJS.ProcessEnv = process.env): ExecutionBackend {
+  const raw = env.OMC_TEAM_EXECUTION_BACKEND?.trim();
+  if (!raw) return 'host';
+  if (raw === 'host' || raw === 'docker' || raw === 'podman') return raw;
+  throw new Error('Invalid OMC_TEAM_EXECUTION_BACKEND: expected host, docker or podman');
+}
+
+export interface ContainerTeamConfig {
+  image: string;
+  /** Names of variables forwarded into the container with `-e NAME`. */
+  envNames: string[];
+  /** Host paths mounted read-only at the same path inside the container. */
+  mounts: string[];
+  maskGit: boolean;
+  network?: string;
+}
+
+function splitList(raw: string | undefined, separator: string | RegExp): string[] {
+  return (raw ?? '')
+    .split(separator)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+/** Reads the container settings from the environment; fails closed on a missing or malformed image. */
+export function readContainerTeamConfig(env: NodeJS.ProcessEnv = process.env): ContainerTeamConfig {
+  const image = env.OMC_TEAM_CONTAINER_IMAGE?.trim() ?? '';
+  if (!image) {
+    throw new Error('team_container_unavailable: OMC_TEAM_CONTAINER_IMAGE is not set');
+  }
+  if (!IMAGE_NAME.test(image)) {
+    throw new Error('team_container_unavailable: OMC_TEAM_CONTAINER_IMAGE is not a valid image reference');
+  }
+  const envNames = [...new Set(splitList(env.OMC_TEAM_CONTAINER_ENV, ','))];
+  for (const name of envNames) {
+    if (!ENV_NAME.test(name)) {
+      throw new Error(`team_container_unavailable: invalid variable name in OMC_TEAM_CONTAINER_ENV: ${name}`);
+    }
+  }
+  const mounts = splitList(env.OMC_TEAM_CONTAINER_MOUNTS, delimiter);
+  for (const mount of mounts) {
+    if (!isAbsolute(mount) || mount.includes(',') || mount.includes(':')) {
+      throw new Error(`team_container_unavailable: OMC_TEAM_CONTAINER_MOUNTS entry must be an absolute path: ${mount}`);
+    }
+  }
+  const network = env.OMC_TEAM_CONTAINER_NETWORK?.trim() || undefined;
+  if (network !== undefined && !NETWORK_NAME.test(network)) {
+    throw new Error('team_container_unavailable: OMC_TEAM_CONTAINER_NETWORK is not a valid network name');
+  }
+  return {
+    image,
+    envNames,
+    mounts,
+    maskGit: env.OMC_TEAM_CONTAINER_MASK_GIT === '1',
+    ...(network !== undefined ? { network } : {}),
+  };
+}
+
+/** Values of the forwarded variables that are set in this process. Empty unless a container backend is selected. */
+export function containerForwardedEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  if (resolveExecutionBackend(env) === 'host') return {};
+  const forwarded: Record<string, string> = {};
+  for (const name of splitList(env.OMC_TEAM_CONTAINER_ENV, ',')) {
+    const value = env[name];
+    if (typeof value === 'string' && value.length > 0) forwarded[name] = value;
+  }
+  return forwarded;
+}
+
+/** Deterministic container name: one per worker, so a stopped launch can be removed by name. */
+export function containerNameFor(teamName: string, workerName: string): string {
+  if (!NAME_PART.test(teamName) || !NAME_PART.test(workerName)) {
+    throw new Error(`Invalid container name part: ${teamName}/${workerName}`);
+  }
+  return `omc-team-${teamName}-${workerName}`;
+}
+
+export interface ContainerRunOptions {
+  name: string;
+  image: string;
+  /** Worker worktree (or leader cwd): mounted read-write at the same path. */
+  workspace: string;
+  /** Shared git directory: read-write at the same path, so workers can commit. */
+  gitCommonDir?: string;
+  envNames: readonly string[];
+  mounts: readonly string[];
+  /** Replaces the read-write git directory with an empty read-only tmpfs. */
+  maskGit: boolean;
+  network?: string;
+  uid: number;
+  gid: number;
+  /** Literal `NAME=value` variables set inside the container (not forwarded from the host). */
+  env?: Readonly<Record<string, string>>;
+  /** Provider argv inside the container; the first word is the provider name from its contract, not a host path. */
+  providerArgv: readonly string[];
+}
+
+/** Argv after the runtime binary: `run ... <image> <provider argv>`. */
+export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
+  const [provider] = options.providerArgv;
+  if (!provider) throw new Error('Container provider argv is empty');
+  const argv = [
+    'run', '--rm', '--init',
+    '--name', options.name,
+    '--user', `${options.uid}:${options.gid}`,
+    '--cap-drop', 'ALL',
+    '--security-opt', 'no-new-privileges',
+    '--tmpfs', '/tmp',
+    '-e', 'HOME=/tmp/home',
+    '-v', `${options.workspace}:${options.workspace}:rw`,
+    '-w', options.workspace,
+  ];
+  if (options.gitCommonDir) {
+    if (options.maskGit) argv.push('--tmpfs', `${options.gitCommonDir}:ro,noexec,nosuid,size=1m`);
+    else argv.push('-v', `${options.gitCommonDir}:${options.gitCommonDir}:rw`);
+  }
+  for (const mount of options.mounts) argv.push('-v', `${mount}:${mount}:ro`);
+  for (const name of options.envNames) argv.push('-e', name);
+  for (const [name, value] of Object.entries(options.env ?? {})) argv.push('-e', `${name}=${value}`);
+  if (options.network) argv.push('--network', options.network);
+  argv.push(options.image, ...options.providerArgv);
+  return argv;
+}
+
+/** Argv after the runtime binary that removes a worker's container by its deterministic name. */
+export function buildContainerRemoveArgv(name: string): string[] {
+  return ['rm', '-f', name];
+}
+
+/** Whether a persisted worker launch runs in that worker's container. */
+export function isContainerLaunch(
+  descriptor: { binary: string; args: readonly string[] },
+  teamName: string,
+  workerName: string,
+): boolean {
+  return containerRuntimeOfDescriptor(descriptor, containerNameFor(teamName, workerName)) !== undefined;
+}
+
+/**
+ * The runtime of a persisted launch that runs inside the container `name`, or undefined for a host launch.
+ * The descriptor's binary is the runtime itself and its argv starts with `run --name <name>`.
+ */
+export function containerRuntimeOfDescriptor(
+  descriptor: { binary: string; args: readonly string[] },
+  name: string,
+): ContainerRuntime | undefined {
+  const base = descriptor.binary.split(/[\\/]/).pop();
+  if (base !== 'docker' && base !== 'podman') return undefined;
+  const nameIndex = descriptor.args.indexOf('--name');
+  if (descriptor.args[0] !== 'run' || nameIndex < 0 || descriptor.args[nameIndex + 1] !== name) return undefined;
+  return base;
+}

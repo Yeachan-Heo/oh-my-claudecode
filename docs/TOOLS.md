@@ -25,10 +25,13 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
-- [Hindsight](#hindsight) — Memory server tools (opt-in, `OMC_ENABLE_TOOLS=hindsight`)
-- [Archive](#archive) — Lists and reads zip archives (opt-in with `OMC_ENABLE_TOOLS=archive`)
+- [SQLite](#sqlite) — Read-only SQLite database access (opt-in with `OMC_ENABLE_TOOLS=sqlite`)
 - [Mermaid](#mermaid) — Renders Mermaid diagrams to text (opt-in with `OMC_ENABLE_TOOLS=mermaid`)
+- [Archive](#archive) — Lists and reads zip archives (opt-in with `OMC_ENABLE_TOOLS=archive`)
 - [GitHub](#github) — Reads GitHub issues and pull requests through the gh CLI (opt-in with `OMC_ENABLE_TOOLS=github`)
+- [Telegram](#telegram) — Sends a project file to the Telegram chat (opt-in with `OMC_ENABLE_TOOLS=telegram`)
+- [Hindsight](#hindsight) — Memory server tools (opt-in, `OMC_ENABLE_TOOLS=hindsight`)
+- [SSH](#ssh) — Runs commands on hosts from the ssh host registry (opt-in with `OMC_ENABLE_TOOLS=ssh`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
 ---
@@ -312,6 +315,22 @@ project_memory_add_directive(directive="Use structured logging instead of consol
 ```
 
 Use for coding rules, prohibitions, and requirements.
+
+A directive can expire. Pass `ttl` (a whole number and `s`, `m`, `h` or `d`, for example `"2h"`) or an absolute `expiresAt` in epoch milliseconds, not both. An invalid `ttl` returns `invalid ttl`.
+
+```
+project_memory_add_directive(directive="Freeze src/legacy/", ttl="2h")
+```
+
+#### `project_memory_remove_directive`
+
+Removes one directive by the id shown in `project_memory_read` with `section: "directives"`. That section lists every directive with its `id` and an `active` flag, including expired ones.
+
+Opt-in: the tool is registered only when `OMC_ENABLE_TOOLS` names the `memory-directives` group (see [Enabling Tool Groups](#enabling-tool-groups)). Without it, remove a directive with `omc memory directives remove <id>`.
+
+```
+project_memory_remove_directive(id="dir-1a2b3c4d")
+```
 
 ### Notes vs Directives
 
@@ -937,6 +956,98 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ---
 
+## Repository Map
+
+Set `OMC_REPO_MAP=1` to register the `repo_map` tool on the standalone MCP server and the in-process server when the server starts. It is off by default. The tool prints the definitions of a folder (file, line, signature) ranked by how often other files use them, cut to a token budget (`budget_tokens`, default 1024, maximum 4096). Focus files and recently changed git files rank first. At most 1,000 source files are read. When a folder has more, the header says `Capped at 1000 source files: N of M read (per language counts)`: the cap is spread round-robin across the languages, each language in path order, with focus and recently changed files taken first. Parsing needs the native `@ast-grep/napi` runtime; without it the tool returns the install hint instead of an error. `OMC_DISABLE_TOOLS=repo-map` hides the tool.
+
+---
+
+## SQLite
+
+Read-only access to SQLite database files. Registered only when the `sqlite` group is enabled; see [Enabling Tool Groups](#enabling-tool-groups).
+
+### Tools
+
+#### `sqlite_read`
+
+Reads a database file without writing to it. With only `path` it lists the tables with their row counts. With `table` it returns the schema and the rows, filtered by `where`, sorted by `order` (`column` or `column:desc`), and paged by `limit` (1-500, default 20) and `offset`. With `key` it returns one row by primary key, or by ROWID when the table has no primary key. With `query` it runs one `SELECT`; a final semicolon is allowed, and comments, other statements and bound parameters are refused.
+
+```
+sqlite_read(path="data/app.db", table="users", where="id > 1", order="id:desc", limit=5)
+sqlite_read(path="data/app.db", query="SELECT name FROM users")
+```
+
+The file must start with the SQLite header. The engine is `node:sqlite` when the Node version has it (22.13 and later), otherwise `better-sqlite3`; if neither loads, the result says to run `npm rebuild better-sqlite3`. The query runs in a child process with a 10-second limit: a query past the limit returns a timed-out error and the process is killed, so a query that never ends stops. The result is capped at 16 KB and framed as untrusted data. With `security.restrictToolPaths` on, the path must lie inside the project.
+
+---
+
+## Mermaid
+
+Renders a Mermaid diagram to plain text for the terminal. Opt-in: registered only when `mermaid` is named in `OMC_ENABLE_TOOLS`.
+
+### Tool
+
+#### `render_mermaid`
+
+Renders Mermaid source with beautiful-mermaid. Takes `mermaid` (up to 20000 characters) and an optional `config` (`useAscii`, `paddingX`, `paddingY`, `boxBorderPadding`; the spacing values are 0 to 20). The renderer runs in the tool worker with a 15 second limit. The arguments are checked before the render: a diagram over the limit or a spacing value out of range returns an error. The result is capped at 16 KB; the full text is saved to `.omc/artifacts/mermaid/<hash>.txt`, and the last line of the result gives that path. The header line of the diagram must stand alone: `graph LR; A --> B` is rejected, `graph LR` followed by a newline is accepted.
+
+---
+
+## Archive
+
+Reads zip, tar and tar.gz archives without unpacking them to disk. Opt-in: registered only when `archive` is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)).
+
+### Tool
+
+#### `archive_read`
+
+Lists and reads a zip, tar, or tar.gz archive. A zip is read from its central directory only, and an entry is inflated when it is read. A tar is read from its headers, and an entry's bytes are read from the file only when that entry is read. A tar.gz is inflated again on each call, up to 64 MB, so paging through a large tar.gz re-inflates it each time. Each call opens the archive again; nothing is cached between calls. An entry over 16 MB is refused when it is read; the listing and the other entries still work. Entry paths that are absolute or climb out with `..` are refused, encrypted entries are refused on read, and binary entries return only their size. Archives over 256 MB are refused (a tar.gz over 65 MB is refused before it is read), and so are archives with more than 8192 entries. A tar pax or GNU long-name header over 1 MB is refused before it is read.
+
+A text file or a listing is paged. A page holds at most 32 KB and ends with a line that names the `offset` to continue from. `offset` and `limit` choose the first line or listing index and the most lines returned.
+
+```
+archive_read(path="dist/build.zip")
+archive_read(path="dist/build.zip", entry="docs/readme.txt")
+archive_read(path="dist/build.zip", entry="docs/readme.txt", offset=200, limit=50)
+```
+
+---
+
+## GitHub
+
+Opt-in group `github`, see [Enabling Tool Groups](#enabling-tool-groups). It reads GitHub issues, pull requests and pull request diffs through the `gh` CLI, and keeps the views for a while.
+
+### Tool
+
+#### `github_view`
+
+Reads an issue (`kind: "issue"`), a pull request (`kind: "pr"`) or the diff of a pull request (`kind: "pr-diff"`). `repo` is `owner/name` or `host/owner/name`; without it, the repository of the working directory is used, including its host. With `comments: true`, an issue or a pull request also brings its comments, and a pull request its inline review comments (set `inlineComments: false` to skip the inline review comment fetch when they are read separately). `refresh: true` skips the stored view.
+
+The first line of the result says whether the view was fetched now (`Fetched live`), read from memory (`Cached: <age>`), or read from memory and refreshed in the background (`refreshing in background`). The rest is GitHub text, framed as untrusted data, and is cut to 40 KB.
+
+Views are stored as files with mode `0600` in `github-cache/` under `CLAUDE_PLUGIN_DATA`, or under the OMC state directory outside a plugin. The key includes a hash of the target host's gh credentials (the applicable `GH_TOKEN`/`GITHUB_TOKEN` or enterprise variants, the active gh token for that host when no token variable is set, and the gh `hosts.yml`), so a view read with one account is not returned for another. Without a credential source, or when the active token cannot be read, nothing is stored.
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_GITHUB_CACHE_SOFT_TTL_SEC` | `300` | Seconds a stored view is returned without a refresh. An older view is returned and refreshed in the background. |
+| `OMC_GITHUB_CACHE_HARD_TTL_SEC` | `604800` | Seconds after which a stored view is not used any more; the next read fetches it again, and the sweep removes it (at most once an hour). |
+
+---
+
+## Telegram
+
+Opt-in group `telegram`. It uses the Telegram notification settings (`OMC_TELEGRAM_BOT_TOKEN`, `OMC_TELEGRAM_CHAT_ID`, or the telegram block of the notification config). The tool is registered when the group is enabled; a call then fails with an error if Telegram is not configured.
+
+### Tool
+
+#### `telegram_send_file`
+
+Sends a project file to the Telegram chat as a document, without compression. Images are sent as documents too. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Other secret files, such as `.npmrc`, `.netrc`, `*.key`, `*.p12` or `terraform.tfstate`, are not refused: the list above is the whole refusal. Files over 50 MiB are refused. The bot token never appears in the result.
+
+---
+
 ## Hindsight
 
 Memory tools over a Hindsight memory server. They are registered only when the `hindsight` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). They need `OMC_HINDSIGHT_URL`: without it, each call returns an error that names the variable.
@@ -965,48 +1076,6 @@ Stores a memory in the bank, with an optional context.
 Asks the server to answer a question from the memories in the bank. The answer is returned as untrusted text, cut to 8 KB.
 
 A reply larger than 8 MiB is an error. Memories are only read and written when a tool is called: nothing is recalled or saved automatically.
-
----
-
-## Archive
-
-Reads zip archives without unpacking them to disk. Opt-in: registered only when `archive` is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)).
-
-### Tool
-
-#### `archive_read`
-
-Lists and reads a zip archive. A zip is read from its central directory only, and an entry is inflated when it is read. Entry paths that are absolute or climb out with `..` are refused, encrypted entries are refused on read, and binary entries return only their size. Archives over 256 MB are refused, and so are archives with more than 8192 entries.
-
-A text file or a listing is paged. A page holds at most 32 KB and ends with a line that names the `offset` to continue from. `offset` and `limit` choose the first line or listing index and the most lines returned.
-
-```
-archive_read(path="dist/build.zip")
-archive_read(path="dist/build.zip", entry="docs/readme.txt")
-archive_read(path="dist/build.zip", entry="docs/readme.txt", offset=200, limit=50)
-```
-
----
-
-## SSH
-
-The ssh host registry names the hosts that the ssh tools may connect to. This section covers only the `omc ssh` commands that manage it. The tool that runs commands on these hosts is added by a later change.
-
-Hosts come from two files: `ssh-hosts.json` in the OMC config root (user) and `ssh-hosts.json` in the project's OMC state root (`.omc/` in a git repository). Each entry is checked on every read. When both files name a host, the user entry wins and the project entry is skipped with a warning.
-
-### Registry commands
-
-`omc ssh` writes both registry files. `omc ssh list` reads them.
-
-```bash
-omc ssh add prod example.com --user deploy --port 2222 --key ~/.ssh/id_deploy
-omc ssh add prod example.com --trust-host       # fetch the host key, show its fingerprint, ask first
-omc ssh add staging staging.example.com --scope project
-omc ssh list
-omc ssh remove prod
-```
-
-`add` refuses a name that is already in the same registry. `--trust-host` adds the key to `~/.ssh/known_hosts` only after a yes; a no leaves the registry and known_hosts unchanged. `--scope` is `user` by default; `list` shows both registries.
 
 ---
 
@@ -1039,43 +1108,81 @@ Limits: 200 claims, 2000 evidence entries, 2000 characters per text field, 20 it
 
 ---
 
-## Mermaid
+## SSH
 
-Renders a Mermaid diagram to plain text for the terminal. Opt-in: registered only when `mermaid` is named in `OMC_ENABLE_TOOLS`.
+Runs commands on hosts from the ssh host registry. Registered only when `OMC_ENABLE_TOOLS` names `ssh` (see [Enabling Tool Groups](#enabling-tool-groups)).
+
+Hosts come from two files: `ssh-hosts.json` in the OMC config root (user) and `ssh-hosts.json` in the project's OMC state root (`.omc/` in a git repository). Each file is a JSON array of entries; each entry is checked on every read. An entry has `name` (required; 1 to 64 letters, digits, `_` or `-`), `host` (required; a host name or address, not starting with `-`), `user` (optional, same form as host), `port` (optional, 1 to 65535) and `key` (optional, an absolute path to an existing file). When both files name a host, the user entry wins and the project entry is skipped with a warning. A registry file larger than 64 KiB, or one that is not a regular file, is ignored.
+
+While the group is enabled, the server tells the client when a registry file changes, so the next tool list shows the new hosts without a restart.
+
+### Registry commands
+
+`omc ssh` writes both registry files. `omc ssh list` reads them.
+
+```bash
+omc ssh add prod example.com --user deploy --port 2222 --key ~/.ssh/id_deploy
+omc ssh add prod example.com --trust-host       # fetch the host key, show its fingerprint, ask first
+omc ssh add staging staging.example.com --scope project
+omc ssh list
+omc ssh remove prod
+```
+
+`add` refuses a name that is already in the same registry. `--trust-host` adds the key to `~/.ssh/known_hosts` only after a yes; a no leaves the registry and known_hosts unchanged. `--scope` is `user` by default; `list` shows both registries.
 
 ### Tool
 
-#### `render_mermaid`
+#### `ssh_exec`
 
-Renders Mermaid source with beautiful-mermaid. Takes `mermaid` (up to 20000 characters) and an optional `config` (`useAscii`, `paddingX`, `paddingY`, `boxBorderPadding`; the spacing values are 0 to 20). The renderer runs in the tool worker with a 15 second limit. The arguments are checked before the render: a diagram over the limit or a spacing value out of range returns an error. The result is capped at 16 KB; the full text is saved to `.omc/artifacts/mermaid/<hash>.txt`, and the last line of the result gives that path. The header line of the diagram must stand alone: `graph LR; A --> B` is rejected, `graph LR` followed by a newline is accepted.
+Runs one command on a registered host. The host is the registry name, never an address. ssh starts without a local shell, and host keys are checked strictly: an unknown or changed key is an error with advice.
+
+```
+ssh_exec(host="prod", command="uptime", cwd="/srv/app", timeout=60)
+```
+
+The first call to a host runs a short probe that records its system and shell. The description lists the recorded result, and a `cwd` is quoted for that shell. The remote command gets end of file on stdin. The output is capped at 32 KB and returned as untrusted data; output above 8 MB stops the command, and the part read so far is returned with a note. A non-zero exit code is a normal result that ends with `exit code: N`. `isError` is set for an unknown host, a timeout, or a failed connection; a timeout returns the output printed before it. The ssh process is stopped at the timeout.
+
+This tool does not stop the model from running `ssh` through the Bash tool. The registry gives the list of hosts and the usage notes, not isolation.
 
 ---
 
-## Repository Map
+## Provider Effects
 
-Set `OMC_REPO_MAP=1` to register the `repo_map` tool on the standalone MCP server and the in-process server when the server starts. It is off by default. The tool prints the definitions of a folder (file, line, signature) ranked by how often other files use them, cut to a token budget (`budget_tokens`, default 1024, maximum 4096). Focus files and recently changed git files rank first. At most 1,000 source files are read. When a folder has more, the header says `Capped at 1000 source files: N of M read (per language counts)`: the cap is spread round-robin across the languages, each language in path order, with focus and recently changed files taken first. Parsing needs the native `@ast-grep/napi` runtime; without it the tool returns the install hint instead of an error. `OMC_DISABLE_TOOLS=repo-map` hides the tool.
----
+`effect_commit` sends one protected external effect (for example a release or a merge) to a provider command. The provider checks its current policy, then performs the effect or refuses it, and returns a receipt. The journal in `.omc/state/effects/` keeps one record per effect id. It holds the provider's receipt and hashes only, never the arguments.
 
-## GitHub
+Set `OMC_ENABLE_TOOLS=effect`, `OMC_EFFECT_ACCEPT=1` and `OMC_EFFECT_PROVIDER_CMD` to the provider command. The command reads one JSON request on stdin: `{"op":"describe"}`, `{"op":"accept","effect_id","binding"}` or `{"op":"query","effect_id","binding"}`. It writes one JSON answer on stdout. Its standard error is not read.
 
-Opt-in group `github`, see [Enabling Tool Groups](#enabling-tool-groups). It reads GitHub issues, pull requests and pull request diffs through the `gh` CLI, and keeps the views for a while.
+#### `effect_commit`
 
-### Tool
+Arguments: `effect_kind` (lowercase, for example `release`), `effect_id` (unique per effect) and `args` (the effect's arguments, bound to the id and the session). A repeated call with the same id and arguments returns the stored decision without calling the provider. The same id with other arguments is refused as `binding_conflict`. The binding includes the session id only when the MCP server was started with `OMC_SESSION_ID` in its environment; then a retry from another session is refused as `binding_conflict` without asking the provider. Without it the session is `null` in the binding, and a retry from any session is the same call. When the provider does not confirm a call, the record stays `outcome_unknown`: a retry asks the provider with `query` and never sends `accept` again.
 
-#### `github_view`
+The owner settles an unconfirmed effect from a terminal with `omc effect resolve <effect_id> --accepted` or `--rejected`. The command refuses to run without a terminal.
 
-Reads an issue (`kind: "issue"`), a pull request (`kind: "pr"`) or the diff of a pull request (`kind: "pr-diff"`). `repo` is `owner/name` or `host/owner/name`; without it, the repository of the working directory is used, including its host. With `comments: true`, an issue or a pull request also brings its comments, and a pull request its inline review comments (set `inlineComments: false` to skip the inline review comment fetch when they are read separately). `refresh: true` skips the stored view.
+With `OMC_EFFECT_ACCEPT=1`, the PreToolUse hook refuses a direct call that performs a protected effect. The rules are in `.omc/effect-accept.json`, a JSON array of `{"tool", "match", "effect_kind", "require"}` objects. A call is covered when its tool name equals `tool` and `match` occurs in one of its string values; `*` covers every input of the tool. `require` is `strict` (the provider must declare `strict_provider_acceptance_v0`) or `explicit_no_blind_retry` (the rule also needs `owner_authorization_ref`, and the provider must declare `explicit_no_blind_retry_v0`). Without the declared guarantee the effect is refused before it is sent. Write, Edit and Bash calls that name the rules file by its base name are refused. This is a best-effort tripwire for ordinary tool calls, not a security boundary. It does not stop a shell command that builds the file name at run time (a glob, a variable, or a script run by an interpreter), a write through another MCP tool, a rule `match` that the command spells differently (`gh  release create` with two spaces, or `gh -R owner/repo release create` for a rule matching `gh release create`), or a pseudo-terminal wrapper such as `script` around `omc effect resolve`. An invalid rules file refuses shell and MCP calls until it is fixed.
 
-The first line of the result says whether the view was fetched now (`Fetched live`), read from memory (`Cached: <age>`), or read from memory and refreshed in the background (`refreshing in background`). The rest is GitHub text, framed as untrusted data, and is cut to 40 KB.
+## Sandbox
 
-Views are stored as files with mode `0600` in `github-cache/` under `CLAUDE_PLUGIN_DATA`, or under the OMC state directory outside a plugin. The key includes a hash of the target host's gh credentials (the applicable `GH_TOKEN`/`GITHUB_TOKEN` or enterprise variants, the active gh token for that host when no token variable is set, and the gh `hosts.yml`), so a view read with one account is not returned for another. Without a credential source, or when the active token cannot be read, nothing is stored.
+The sandbox tools snapshot the working tree and fork it into isolated detached worktrees under `.omc/sandboxes/`. The parent's tracked files are not changed. Set `OMC_ENABLE_TOOLS=sandbox` to register them.
 
-### Environment Variables
+#### `sandbox_snapshot`
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `OMC_GITHUB_CACHE_SOFT_TTL_SEC` | `300` | Seconds a stored view is returned without a refresh. An older view is returned and refreshed in the background. |
-| `OMC_GITHUB_CACHE_HARD_TTL_SEC` | `604800` | Seconds after which a stored view is not used any more; the next read fetches it again, and the sweep removes it (at most once an hour). |
+Takes an OMC checkpoint of the working tree (tracked, modified and untracked files) and returns its snapshot id. A snapshot stays in the repository's checkpoint refs until `sandbox_release` drops the parent's hold.
+
+#### `sandbox_fork`
+
+Arguments: `snapshot_id` (from `sandbox_snapshot`). Adds a detached worktree with the snapshot files and returns the branch id and its location.
+
+#### `sandbox_destroy`
+
+Arguments: `branch_id` (from `sandbox_fork`). Removes the branch worktree and releases the branch's hold on the snapshot; a repeated call is a no-op. A branch whose recorded location lies outside `.omc/sandboxes/` is refused as `unsafe_branch_location` and nothing is removed.
+
+#### `sandbox_release`
+
+Arguments: `snapshot_id` (from `sandbox_snapshot`). Drops the parent's hold on the snapshot. The snapshot and its `refs/omc/checkpoints/` ref are removed once no branch holds it; a repeated call is a no-op.
+
+#### `sandbox_list`
+
+Lists the snapshots and branches of this repository.
 
 ---
 
@@ -1160,6 +1267,9 @@ While a group is enabled, the server sends one instructions line for it.
 | `image` | `generate_image` |
 | `acp` | `acp_run` (also needs `OMC_ACP=1`) |
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
+| `memory-directives` | `project_memory_remove_directive` |
+| `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
+| `effect` | `effect_commit` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 
 ### Binary analysis (`binary`)
@@ -1223,7 +1333,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `python` or `python-repl` | `python_repl` |
 | `state` | all `state_*` tools |
 | `notepad` | all `notepad_*` tools |
-| `memory` or `project-memory` | all `project_memory_*` tools |
+| `memory` or `project-memory` | all `project_memory_*` tools except `project_memory_remove_directive` (group `memory-directives`) |
 | `trace` | `trace_timeline`, `trace_summary`, `session_search` |
 | `skills` | `load_omc_skills_local`, `load_omc_skills_global`, `list_omc_skills` |
 | `shared-memory` | all `shared_memory_*` tools |
@@ -1234,10 +1344,13 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `desktop` | `desktop_observe`, `desktop_act` (registered only with `OMC_DESKTOP=1`) |
 | `repo-map` | `repo_map` |
 | `agent` | `agent_yield` |
+| `memory-directives` | `project_memory_remove_directive`, the opt-in group of [Enabling Tool Groups](#enabling-tool-groups) |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `acp` | `acp_run` |
 | `binary` | all `binary_*` tools |
+| `effect` | `effect_commit` |
+| `sandbox` | `sandbox_snapshot`, `sandbox_fork`, `sandbox_destroy`, `sandbox_release`, `sandbox_list` |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 

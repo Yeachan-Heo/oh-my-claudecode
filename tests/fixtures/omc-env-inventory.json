@@ -2,22 +2,6 @@
   "about": "OMC_* environment variables read by production code under src/ (literal process.env reads including through local aliases, defaulted bindings, typed environment parameters, local readers, constants and iterated literal lists). class: public when README.md or docs/ mention the name, internal otherwise. Review the class per name; the test tests/lint/omc-env-inventory.test.ts fails on any read missing from this list and on any listed name that is no longer read.",
   "variables": [
     {
-      "name": "OMC_ACCOUNTS_STATE_DIR",
-      "class": "public"
-    },
-    {
-      "name": "OMC_ACCOUNT_POOL",
-      "class": "public"
-    },
-    {
-      "name": "OMC_ACP",
-      "class": "public"
-    },
-    {
-      "name": "OMC_ACP_MAX_MESSAGE_BYTES",
-      "class": "public"
-    },
-    {
       "name": "OMC_AFK_INCLUDE_USER_SETTINGS",
       "class": "public"
     },
@@ -110,6 +94,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_CLAUDE_CONFIG_DIR",
+      "class": "public"
+    },
+    {
       "name": "OMC_CLI_SKIP_PARSE",
       "class": "internal"
     },
@@ -194,8 +182,24 @@
       "class": "internal"
     },
     {
+      "name": "OMC_EGRESS_TUNNEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EFFECT_ACCEPT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EFFECT_PROVIDER_CMD",
+      "class": "public"
+    },
+    {
       "name": "OMC_ENABLE_TOOLS",
       "class": "public"
+    },
+    {
+      "name": "OMC_ENABLE_VERIFY_PR",
+      "class": "internal"
     },
     {
       "name": "OMC_ESCALATION_ENABLED",
@@ -256,6 +260,18 @@
     {
       "name": "OMC_FEISHU_DOMAIN",
       "class": "internal"
+    },
+    {
+      "name": "OMC_FLEET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_FLEET_AUTO_RELEASE_DAYS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_FLEET_MAX_ROUNDS",
+      "class": "public"
     },
     {
       "name": "OMC_FREE_MEMORY_THRESHOLD",
@@ -368,6 +384,14 @@
     {
       "name": "OMC_HUD_UNBUILT_VERSION",
       "class": "internal"
+    },
+    {
+      "name": "OMC_INSTRUCTIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_INSTRUCTIONS_BOT",
+      "class": "public"
     },
     {
       "name": "OMC_INTEROP_TOOLS_ENABLED",
@@ -498,6 +522,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_MCP_CALL",
+      "class": "public"
+    },
+    {
       "name": "OMC_MCP_PAYLOAD_FILTER",
       "class": "public"
     },
@@ -551,6 +579,10 @@
     },
     {
       "name": "OMC_NOTIFY_COMPACTION",
+      "class": "public"
+    },
+    {
+      "name": "OMC_NOTIFY_LAST_REPLY",
       "class": "public"
     },
     {
@@ -786,6 +818,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_SANDBOX",
+      "class": "public"
+    },
+    {
       "name": "OMC_SANDBOX_MODE",
       "class": "internal"
     },
@@ -842,6 +878,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SMITHERY_API_KEY",
+      "class": "public"
+    },
+    {
       "name": "OMC_STATE_DIR",
       "class": "public"
     },
@@ -878,11 +918,39 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAM_CUSTOM_PROVIDERS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_CONTAINER_ENV",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_CONTAINER_IMAGE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_CONTAINER_MASK_GIT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_CONTAINER_MOUNTS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_CONTAINER_NETWORK",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_DISPATCH_LOCK_TIMEOUT_MS",
       "class": "internal"
     },
     {
       "name": "OMC_TEAM_ENGAGED_PANE_RECHECK_MS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_EXECUTION_BACKEND",
       "class": "public"
     },
     {
@@ -1098,6 +1166,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TRUST_PROJECT_SKILLS",
+      "class": "public"
+    },
+    {
       "name": "OMC_ULTRAGOAL_GOAL_MAX_TURNS",
       "class": "internal"
     },
@@ -1115,6 +1187,14 @@
     },
     {
       "name": "OMC_UPDATE_RECONCILE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_VERIFY_ASSETS_BRANCH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_VERIFY_ASSETS_REPO",
       "class": "internal"
     },
     {
@@ -1160,6 +1240,30 @@
     {
       "name": "OMC_WORKSPACE",
       "class": "internal"
+    },
+    {
+      "name": "OMC_ACCOUNTS_GUARD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACCOUNTS_PROFILE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACCOUNTS_STATE_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACCOUNT_POOL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACP_MAX_MESSAGE_BYTES",
+      "class": "public"
     }
   ]
 }

@@ -129,6 +129,21 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(HOOKS.hooks).not.toHaveProperty('PostCompact');
   });
 
+  it('the account notice exits in run.cjs outside an account session, and only there', () => {
+    const notice = join(REPO_ROOT, 'scripts', 'accounts-notice.mjs');
+    expect(runner.accountsNoticePreCheck(notice, {})).toBe(0);
+    expect(runner.accountsNoticePreCheck(notice, { OMC_ACCOUNTS_STATE_DIR: '   ' })).toBe(0);
+    expect(runner.accountsNoticePreCheck(notice, { OMC_ACCOUNTS_STATE_DIR: '/state/accounts' })).toBeNull();
+    expect(runner.accountsNoticePreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
+  });
+
+  it('each registration of the account notice resolves its own timeout budget (Stop and StopFailure 5 s, UserPromptSubmit 30 s)', () => {
+    const notice = join(REPO_ROOT, 'scripts', 'accounts-notice.mjs');
+    expect(runner.resolveHookTimeoutMs(notice, ['prompt'])).toEqual({ event: 'UserPromptSubmit', timeoutMs: 30000 });
+    expect(runner.resolveHookTimeoutMs(notice, ['stop'])).toEqual({ event: 'Stop', timeoutMs: 5000 });
+    expect(runner.resolveHookTimeoutMs(notice, ['failure'])).toEqual({ event: 'StopFailure', timeoutMs: 5000 });
+  });
+
   it('registers only the state-checkpoint script on PreCompact', () => {
     // Claude Code discards PreCompact systemMessage/continue and feeds stdout to the summarizer,
     // so the memory and wiki scripts (which print that JSON) must stay out of this event.

@@ -1,0 +1,359 @@
+#!/usr/bin/env bash
+# psm review execution boundary (OMC_PSM_REVIEW_SANDBOX): PR trust class, the policy decision,
+# the sandboxed Claude launch, refusals with exit 4 and the executionBoundary in .psm-session.json.
+# gh, tmux, omc and docker are stubs on PATH; HOME is a temp dir, so ~/.psm and ~/Workspace stay untouched.
+#
+# Usage: bash skills/project-session-manager/tests/test-psm-review-sandbox.sh
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PSM="${SCRIPT_DIR}/../psm.sh"
+LIB="${SCRIPT_DIR}/../lib/review-trust.sh"
+
+PASS=0
+FAIL=0
+
+pass() { echo "PASS: $1"; (( PASS++ )) || true; }
+fail() { echo "FAIL: $1"; echo "      $2"; (( FAIL++ )) || true; }
+
+expect_eq() {
+    local name="$1" expected="$2" actual="$3"
+    if [[ "$actual" == "$expected" ]]; then
+        pass "$name"
+    else
+        fail "$name" "expected [$expected] got [$actual]"
+    fi
+}
+
+check() {
+    local name="$1"
+    shift
+    if "$@"; then
+        pass "$name"
+    else
+        fail "$name" "command failed: $*"
+    fi
+}
+
+check_not() {
+    local name="$1"
+    shift
+    if "$@"; then
+        fail "$name" "command succeeded: $*"
+    else
+        pass "$name"
+    fi
+}
+
+TMPDIR_TEST=$(mktemp -d)
+cleanup() { rm -rf "$TMPDIR_TEST"; }
+trap cleanup EXIT
+
+CASE_DIR="$TMPDIR_TEST"
+BIN="${TMPDIR_TEST}/bin"
+mkdir -p "$BIN"
+
+export GIT_TERMINAL_PROMPT=0
+export GIT_AUTHOR_NAME=psm-test GIT_AUTHOR_EMAIL=psm-test@example.invalid
+export GIT_COMMITTER_NAME=psm-test GIT_COMMITTER_EMAIL=psm-test@example.invalid
+export PATH="${BIN}:${PATH}"
+export GH_LOG=/dev/null OMC_LOG=/dev/null TMUX_LOG=/dev/null
+
+cat > "${BIN}/gh" << 'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "$GH_LOG"
+case "$1" in
+  pr) cat "$GH_STUB_DIR/pr.json" ;;
+  api) printf '%s' "${GH_ASSOC:-}" ;;
+  *) exit 2 ;;
+esac
+STUB
+
+cat > "${BIN}/tmux" << 'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "$TMUX_LOG"
+cmd="$1"
+shift
+case "$cmd" in
+  has-session) [[ -f "$TMUX_STATE" ]] ;;
+  new-session)
+    dir=""
+    while [[ $# -gt 0 ]]; do
+      if [[ "$1" == "-c" ]]; then dir="$2"; shift; fi
+      shift
+    done
+    printf '%s' "$dir" > "$TMUX_STATE"
+    ;;
+  display-message) cat "$TMUX_STATE" ;;
+  capture-pane) echo ">" ;;
+  *) ;;
+esac
+STUB
+
+# omc stands for the verify-pr modes exec and vm: OMC_HAS_EXEC=1 / OMC_HAS_VM=1 make `verify-pr <mode> --help` succeed.
+cat > "${BIN}/omc" << 'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "$OMC_LOG"
+if [[ "$1" == "verify-pr" && "$3" == "--help" ]]; then
+  case "$2" in
+    exec) [[ "${OMC_HAS_EXEC:-0}" == "1" ]] ;;
+    vm) [[ "${OMC_HAS_VM:-0}" == "1" ]] ;;
+    *) false ;;
+  esac
+  exit $?
+fi
+if [[ "$1" == "verify-pr" && "$2" == "vm" ]]; then exit 0; fi
+exit 2
+STUB
+
+printf '#!/usr/bin/env bash\nexit 0\n' > "${BIN}/docker"
+chmod +x "${BIN}"/*
+
+make_repo() {
+    local case_dir="$1"
+    local origin="${case_dir}/origin.git"
+    local src="${case_dir}/src"
+    git init -q --bare "$origin"
+    git -C "$origin" symbolic-ref HEAD refs/heads/main
+    git init -q -b main "$src"
+    echo '{}' > "${src}/package.json"
+    echo 'export const value = 1;' > "${src}/index.js"
+    git -C "$src" add package.json index.js
+    git -C "$src" commit -q -m "init"
+    git -C "$src" push -q "$origin" HEAD:refs/heads/main
+    git -C "$src" push -q "$origin" HEAD:refs/pull/7/head
+    mkdir -p "${HOME}/Workspace"
+    git clone -q "$origin" "${HOME}/Workspace/r"
+    mkdir -p "${HOME}/Workspace/r/node_modules"
+}
+
+# write_pr <isCrossRepository true|false> <files JSON array>
+write_pr() {
+    printf '{"number":7,"title":"Change","body":"","headRefName":"feat/change","baseRefName":"main","url":"https://github.com/o/r/pull/7","author":{"login":"alice"},"files":%s,"isCrossRepository":%s}\n' "$2" "$1" > "${CASE_DIR}/pr.json"
+}
+
+# new_case <name>: a fresh HOME, a fresh origin with PR 7, and a collaborator PR by default.
+new_case() {
+    CASE_DIR="${TMPDIR_TEST}/case-$1"
+    mkdir -p "$CASE_DIR"
+    HOME="${CASE_DIR}/home"
+    export HOME
+    mkdir -p "$HOME"
+    export PSM_DATA_DIR="${HOME}/.psm"
+    export GH_STUB_DIR="$CASE_DIR"
+    export GH_LOG="${CASE_DIR}/gh.log"
+    export TMUX_LOG="${CASE_DIR}/tmux.log"
+    export TMUX_STATE="${CASE_DIR}/tmux-state"
+    export OMC_LOG="${CASE_DIR}/omc.log"
+    : > "$GH_LOG"
+    : > "$TMUX_LOG"
+    : > "$OMC_LOG"
+    make_repo "$CASE_DIR"
+    write_pr false '[{"path":"src/app.ts"}]'
+}
+
+# run_review [VAR=value ...]: psm review o/r#7 with extra environment; sets RC and OUT.
+run_review() {
+    OUT="${CASE_DIR}/out.txt"
+    env "$@" bash "$PSM" review o/r#7 > "$OUT" 2>&1
+    RC=$?
+    if [[ "$RC" -ne 0 ]]; then
+        echo "      psm review exited ${RC}:"
+        cat "$OUT"
+    fi
+}
+
+find_worktree() {
+    find "${HOME}/.psm/worktrees" -mindepth 2 -maxdepth 2 -type d -name 'pr-7' 2>/dev/null | head -1
+}
+
+find_settings() {
+    find "${HOME}/.psm/review-sandbox" -name '*pr-7.json' 2>/dev/null | head -1
+}
+
+# Unit checks: pure functions of lib/review-trust.sh, run in subshells.
+
+trust_class() {
+    ( source "$LIB" && psm_review_trust_class "$1" "$2" ) || true
+}
+
+trust_from_gh() {  # trust_from_gh <pr_info JSON> <author_association or empty>
+    ( export GH_STUB_DIR="$CASE_DIR" GH_ASSOC="$2"; source "$LIB" && psm_review_trust o/r 7 "$1" ) || true
+}
+
+path_rule() {
+    ( source "$LIB" && psm_review_path_rule "$1" ) || true
+}
+
+escalations() {  # escalations <pr_info JSON> <precheck rc>
+    ( source "$LIB" && psm_review_escalations "$1" "$2" | sort -u ) || true
+}
+
+# decide <mode> <trust> <escalations or empty> [VAR=value ...]
+decide() {
+    local mode="$1" trust="$2" esc="$3"
+    shift 3
+    env "$@" bash -c 'source "$0" && psm_review_decide "$1" "$2" "$3"' "$LIB" "$mode" "$trust" "$esc" || true
+}
+
+echo ""
+echo "=== trust class ==="
+expect_eq "fork PR is external" external "$(trust_class true MEMBER)"
+expect_eq "same-repo MEMBER is collaborator" collaborator "$(trust_class false MEMBER)"
+expect_eq "same-repo OWNER is collaborator" collaborator "$(trust_class false OWNER)"
+expect_eq "same-repo COLLABORATOR is collaborator" collaborator "$(trust_class false COLLABORATOR)"
+expect_eq "same-repo CONTRIBUTOR is external" external "$(trust_class false CONTRIBUTOR)"
+expect_eq "same-repo without author_association is unknown" unknown "$(trust_class false '')"
+expect_eq "missing isCrossRepository is unknown" unknown "$(trust_class null MEMBER)"
+
+echo ""
+echo "=== trust from gh ==="
+expect_eq "gh: isCrossRepository true gives external" external "$(trust_from_gh '{"isCrossRepository":true}' MEMBER)"
+expect_eq "gh: isCrossRepository false with MEMBER gives collaborator" collaborator "$(trust_from_gh '{"isCrossRepository":false}' MEMBER)"
+expect_eq "gh: no author_association gives unknown" unknown "$(trust_from_gh '{"isCrossRepository":false}' '')"
+expect_eq "gh: no isCrossRepository field gives unknown" unknown "$(trust_from_gh '{}' MEMBER)"
+
+echo ""
+echo "=== escalation rules ==="
+expect_eq "dependency manifest escalates" dependency_manifest "$(path_rule package.json)"
+expect_eq "CI workflow escalates" ci_or_agent_config "$(path_rule .github/workflows/ci.yml)"
+expect_eq "agent settings escalate" ci_or_agent_config "$(path_rule .claude/settings.json)"
+expect_eq "scripts escalate" build_or_tooling_script "$(path_rule scripts/release.mjs)"
+expect_eq "plain source does not escalate" "" "$(path_rule src/app.ts)"
+expect_eq "manual_required and path rules are listed once" "$(printf 'manual_required\npath:dependency_manifest')" \
+    "$(escalations '{"files":[{"path":"package.json"},{"path":"package-lock.json"},{"path":"src/a.ts"}]}' 3)"
+expect_eq "clean PR has no escalation" "" "$(escalations '{"files":[{"path":"src/a.ts"}]}' 0)"
+
+echo ""
+echo "=== policy decision ==="
+PROBE=OMC_PSM_REVIEW_SANDBOX_PROBE=1
+expect_eq "off stays on the host" "ok|host|" "$(decide off external '')"
+expect_eq "required collaborator runs in the Claude Code sandbox" "ok|cc-sandbox|" "$(decide required collaborator '' "$PROBE")"
+expect_eq "required external with verify-pr exec runs in a container" "ok|container|" "$(decide required external '' "$PROBE" OMC_HAS_EXEC=1)"
+expect_eq "required external without verify-pr exec is refused" \
+    "refuse||external PR needs omc verify-pr exec (Docker or Podman)" "$(decide required external '' "$PROBE" OMC_HAS_EXEC=0)"
+expect_eq "required escalated collaborator without verify-pr exec is refused" \
+    "refuse||escalated PR needs omc verify-pr exec (Docker or Podman)" "$(decide required collaborator path:dependency_manifest "$PROBE" OMC_HAS_EXEC=0)"
+expect_eq "required without the probe is refused" \
+    "refuse||sandbox probe not confirmed: run tests/probe-review-sandbox.sh, then set OMC_PSM_REVIEW_SANDBOX_PROBE=1" \
+    "$(decide required collaborator '' OMC_HAS_EXEC=1)"
+expect_eq "tiered external without verify-pr vm is refused" \
+    "refuse||hardware-isolated review needs omc verify-pr vm" "$(decide tiered external '' "$PROBE" OMC_HAS_VM=0)"
+expect_eq "tiered external with verify-pr vm runs in the VM" "ok|vm|" "$(decide tiered external '' "$PROBE" OMC_HAS_VM=1)"
+expect_eq "tiered collaborator runs in the Claude Code sandbox" "ok|cc-sandbox|" "$(decide tiered collaborator '' "$PROBE")"
+expect_eq "tiered escalated collaborator runs in the VM" "ok|vm|" \
+    "$(decide tiered collaborator path:dependency_manifest "$PROBE" OMC_HAS_VM=1)"
+expect_eq "tiered with FORCE_HARDWARE needs the VM even for a collaborator" \
+    "refuse||hardware-isolated review needs omc verify-pr vm" \
+    "$(decide tiered collaborator '' "$PROBE" OMC_PSM_REVIEW_FORCE_HARDWARE=1 OMC_HAS_VM=0)"
+expect_eq "auto without the probe stays on the host with a note" \
+    "ok|host|sandbox probe not confirmed; review runs on the host without the sandbox" "$(decide auto external '')"
+expect_eq "auto external without verify-pr exec runs under the Claude Code sandbox" \
+    "ok|cc-sandbox|omc verify-pr exec unavailable; PR code runs under the Claude Code sandbox" \
+    "$(decide auto external '' "$PROBE")"
+expect_eq "auto collaborator runs in the Claude Code sandbox" "ok|cc-sandbox|" "$(decide auto collaborator '' "$PROBE")"
+expect_eq "unknown mode is refused" "refuse||unknown OMC_PSM_REVIEW_SANDBOX value: bogus" "$(decide bogus collaborator '')"
+expect_eq "PSM_SKIP_PERMISSIONS is refused for an external PR" \
+    "refuse||PSM_SKIP_PERMISSIONS=1 is refused for a review that is not from a collaborator" \
+    "$(decide required external '' "$PROBE" OMC_HAS_EXEC=1 PSM_SKIP_PERMISSIONS=1)"
+
+echo ""
+echo "=== psm review ==="
+
+# Default (no switch): today's behaviour, plain claude, recorded as host.
+new_case default
+run_review GH_ASSOC=MEMBER
+expect_eq "default off: psm review succeeds" 0 "$RC"
+WT=$(find_worktree)
+check "default off: worktree created" test -d "$WT"
+check_not "default off: claude starts without sandbox settings" grep -q -F -- '--settings' "$TMUX_LOG"
+check "default off: session records host" jq -e '.executionBoundary.backend == "host"' "$WT/.psm-session.json"
+
+# required, collaborator: sandboxed Claude on the host, node_modules link kept.
+new_case required-collaborator
+run_review OMC_PSM_REVIEW_SANDBOX=required OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=MEMBER
+expect_eq "required collaborator: psm review succeeds" 0 "$RC"
+WT=$(find_worktree)
+check "required collaborator: worktree created" test -d "$WT"
+check "required collaborator: claude starts with --settings" grep -q -F -- '--settings' "$TMUX_LOG"
+check "required collaborator: claude reads user settings only" grep -q -F -- '--setting-sources user' "$TMUX_LOG"
+check "required collaborator: settings file lives under the PSM review-sandbox dir" \
+    grep -q -F -- "${HOME}/.psm/review-sandbox" "$TMUX_LOG"
+check_not "required collaborator: no dontAsk for a collaborator" grep -q -F -- 'dontAsk' "$TMUX_LOG"
+check "required collaborator: sandbox settings enable the sandbox and forbid unsandboxed commands" \
+    jq -e '.sandbox.enabled == true and .sandbox.failIfUnavailable == true and .sandbox.allowUnsandboxedCommands == false' "$(find_settings)"
+check "required collaborator: session records cc-sandbox" jq -e '.executionBoundary.backend == "cc-sandbox"' "$WT/.psm-session.json"
+check "required collaborator: node_modules is linked" test -L "$WT/node_modules"
+
+# required, external with verify-pr exec: dontAsk, exec is the only PR execution, no node_modules link.
+new_case required-external
+write_pr true '[{"path":"src/app.ts"}]'
+run_review OMC_PSM_REVIEW_SANDBOX=required OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=CONTRIBUTOR OMC_HAS_EXEC=1
+expect_eq "required external: psm review succeeds" 0 "$RC"
+WT=$(find_worktree)
+check "required external: worktree created" test -d "$WT"
+check "required external: claude runs with dontAsk" grep -q -F -- 'dontAsk' "$TMUX_LOG"
+check "required external: only omc verify-pr exec may run PR code" grep -q -F -- 'Bash(omc verify-pr exec:*)' "$TMUX_LOG"
+check_not "required external: npm is not allowed" grep -q -F -- 'Bash(npm' "$TMUX_LOG"
+check "required external: session records container" jq -e '.executionBoundary.backend == "container"' "$WT/.psm-session.json"
+check_not "required external: node_modules is not linked" test -e "$WT/node_modules"
+
+# required, external without verify-pr exec: refused before any clone-side worktree exists.
+new_case required-no-exec
+write_pr true '[{"path":"src/app.ts"}]'
+run_review OMC_PSM_REVIEW_SANDBOX=required OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=CONTRIBUTOR OMC_HAS_EXEC=0
+expect_eq "required external without verify-pr: exit 4" 4 "$RC"
+check "required external without verify-pr: message names the missing verify-pr" \
+    grep -q -F -- 'external PR needs omc verify-pr' "$OUT"
+check "required external without verify-pr: no worktree" test -z "$(find_worktree)"
+
+# tiered, external without verify-pr vm: refused, no worktree.
+new_case tiered-no-vm
+write_pr true '[{"path":"src/app.ts"}]'
+run_review OMC_PSM_REVIEW_SANDBOX=tiered OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=CONTRIBUTOR OMC_HAS_VM=0
+expect_eq "tiered external without verify-pr vm: exit 4" 4 "$RC"
+check "tiered external without verify-pr vm: message names the hardware tier" \
+    grep -q -F -- 'hardware-isolated review needs omc verify-pr vm' "$OUT"
+check "tiered external without verify-pr vm: no worktree" test -z "$(find_worktree)"
+
+# tiered, external with verify-pr vm: the worktree goes to omc verify-pr vm, no node_modules link, no host claude.
+new_case tiered-vm
+write_pr true '[{"path":"src/app.ts"}]'
+run_review OMC_PSM_REVIEW_SANDBOX=tiered OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=CONTRIBUTOR OMC_HAS_VM=1
+expect_eq "tiered external with verify-pr vm: psm review succeeds" 0 "$RC"
+WT=$(find_worktree)
+check "tiered external with verify-pr vm: worktree created" test -d "$WT"
+check "tiered external with verify-pr vm: worktree path is handed to verify-pr vm" \
+    grep -q -F -- "verify-pr vm ${WT}" "$OMC_LOG"
+check_not "tiered external with verify-pr vm: no node_modules link" test -e "$WT/node_modules"
+check_not "tiered external with verify-pr vm: claude is not started on the host" grep -q -F -- '--settings' "$TMUX_LOG"
+check "tiered external with verify-pr vm: session records vm" jq -e '.executionBoundary.backend == "vm"' "$WT/.psm-session.json"
+
+# auto without the probe: host with a disclosed note, no sandbox settings.
+new_case auto-no-probe
+write_pr true '[{"path":"src/app.ts"}]'
+run_review OMC_PSM_REVIEW_SANDBOX=auto GH_ASSOC=CONTRIBUTOR
+expect_eq "auto without the probe: psm review succeeds" 0 "$RC"
+WT=$(find_worktree)
+check "auto without the probe: worktree created" test -d "$WT"
+check "auto without the probe: session records host with the note" \
+    jq -e '.executionBoundary.backend == "host" and (.executionBoundary.note | contains("sandbox probe not confirmed"))' "$WT/.psm-session.json"
+check_not "auto without the probe: claude starts without sandbox settings" grep -q -F -- '--settings' "$TMUX_LOG"
+
+# PSM_SKIP_PERMISSIONS with an external PR under required: refused, no worktree.
+new_case skip-permissions
+write_pr true '[{"path":"src/app.ts"}]'
+run_review OMC_PSM_REVIEW_SANDBOX=required OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=CONTRIBUTOR OMC_HAS_EXEC=1 PSM_SKIP_PERMISSIONS=1
+expect_eq "skip permissions with an external PR: exit 4" 4 "$RC"
+check "skip permissions with an external PR: message names the switch" \
+    grep -q -F -- 'PSM_SKIP_PERMISSIONS=1 is refused' "$OUT"
+check "skip permissions with an external PR: no worktree" test -z "$(find_worktree)"
+
+echo ""
+echo "=== probe script ==="
+check "probe script is valid bash" bash -n "${SCRIPT_DIR}/probe-review-sandbox.sh"
+
+echo ""
+echo "Passed: $PASS  Failed: $FAIL"
+[[ $FAIL -eq 0 ]]

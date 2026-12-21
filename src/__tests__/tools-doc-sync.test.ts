@@ -48,6 +48,11 @@ describe('docs/TOOLS.md', () => {
     expect(withTaskList.filter((name) => !byDefault.includes(name))).toEqual(['task_list']);
   });
 
+  it('describes the effect rules guard as a best-effort tripwire, not a guarantee that the model cannot edit its rules', () => {
+    expect(doc).toMatch(/best-effort tripwire/);
+    expect(doc).not.toContain('so the model cannot change its own rules');
+  });
+
   it('lists every OMC_DISABLE_TOOLS group in the disabling table', () => {
     const rows = doc.split('\n').filter((line) => line.startsWith('| `'));
     for (const group of Object.keys(DISABLE_TOOLS_GROUP_MAP)) {

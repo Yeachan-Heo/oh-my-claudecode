@@ -1,0 +1,180 @@
+/**
+ * The loopback CONNECT proxy. Resolver, address filter and dialer are injected, so nothing resolves a real name and no
+ * public address is dialed. The echo server is a local TCP server that stands in for the target.
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { request } from 'http';
+import { connect as connectTcp, createServer, type Server, type Socket } from 'net';
+import { startEgressProxy, type EgressProxy, type ResolvedAddress } from '../proxy.js';
+
+interface LocalServer {
+  server: Server;
+  sockets: Set<Socket>;
+}
+
+const localServers: LocalServer[] = [];
+let proxy: EgressProxy | undefined;
+
+afterEach(async () => {
+  await proxy?.close();
+  proxy = undefined;
+  for (const { server, sockets } of localServers.splice(0)) {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((done) => server.close(() => done()));
+  }
+});
+
+function echoServer(): Promise<number> {
+  return new Promise((resolve) => {
+    const sockets = new Set<Socket>();
+    const server = createServer((socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+      socket.pipe(socket);
+    });
+    localServers.push({ server, sockets });
+    server.listen(0, '127.0.0.1', () => resolve((server.address() as { port: number }).port));
+  });
+}
+
+function dialLoopback(port: number): Promise<Socket> {
+  return new Promise((resolve, reject) => {
+    const socket = connectTcp({ host: '127.0.0.1', port });
+    socket.once('connect', () => resolve(socket));
+    socket.once('error', reject);
+  });
+}
+
+function connectVia(port: number, authority: string): Promise<{ status: number; socket: Socket }> {
+  return new Promise((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port, method: 'CONNECT', path: authority });
+    req.once('connect', (response, socket) => resolve({ status: response.statusCode ?? 0, socket }));
+    req.once('error', reject);
+    req.end();
+  });
+}
+
+function plainGet(port: number, url: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port, method: 'GET', path: url });
+    req.once('response', (response) => {
+      response.resume();
+      resolve(response.statusCode ?? 0);
+    });
+    req.once('error', reject);
+    req.end();
+  });
+}
+
+function firstData(socket: Socket): Promise<string> {
+  return new Promise((resolve) => socket.once('data', (chunk: Buffer) => resolve(chunk.toString('utf8'))));
+}
+
+function neverDial(): Promise<Socket> {
+  return Promise.reject(new Error('the proxy must not dial'));
+}
+
+describe('egress proxy', () => {
+  it('refuses a CONNECT to a private address without resolving it', async () => {
+    const resolve = vi.fn(async (): Promise<ResolvedAddress[]> => []);
+    const dial = vi.fn(neverDial);
+    proxy = await startEgressProxy({ port: 0, resolve, dial });
+    const refused = await connectVia(proxy.port, '10.0.0.5:443');
+    refused.socket.destroy();
+    expect(refused.status).toBe(502);
+    expect(resolve).not.toHaveBeenCalled();
+    expect(dial).not.toHaveBeenCalled();
+  });
+
+  it('refuses a CONNECT to any port other than 443', async () => {
+    const resolve = vi.fn(async (): Promise<ResolvedAddress[]> => [{ address: '1.1.1.1', family: 4 }]);
+    const dial = vi.fn(neverDial);
+    proxy = await startEgressProxy({ port: 0, resolve, dial });
+    const refused = await connectVia(proxy.port, 'example.test:8080');
+    refused.socket.destroy();
+    expect(refused.status).toBe(502);
+    expect(resolve).not.toHaveBeenCalled();
+    expect(dial).not.toHaveBeenCalled();
+  });
+
+  it('tunnels a CONNECT host:443 through the injected resolver, filter and dialer', async () => {
+    const echoPort = await echoServer();
+    const resolve = vi.fn(async (): Promise<ResolvedAddress[]> => [{ address: '127.0.0.1', family: 4 }]);
+    const isAllowed = vi.fn((address: string) => address === '127.0.0.1');
+    const dial = vi.fn((_address: string, _port: number) => dialLoopback(echoPort));
+    proxy = await startEgressProxy({ port: 0, resolve, isAllowedAddress: isAllowed, dial });
+
+    const { status, socket } = await connectVia(proxy.port, 'example.test:443');
+    expect(status).toBe(200);
+    socket.write('ping');
+    const echoed = await firstData(socket);
+    socket.destroy();
+
+    expect(echoed).toBe('ping');
+    expect(resolve).toHaveBeenCalledWith('example.test');
+    expect(isAllowed).toHaveBeenCalledWith('127.0.0.1');
+    expect(dial).toHaveBeenCalledWith('127.0.0.1', 443);
+  });
+
+  it('tries IPv4 addresses before IPv6 and falls back to IPv6 when the IPv4 dial fails', async () => {
+    const echoPort = await echoServer();
+    const attempts: string[] = [];
+    const dial = vi.fn(async (address: string): Promise<Socket> => {
+      attempts.push(address);
+      if (address === '1.1.1.1') throw new Error('refused');
+      return dialLoopback(echoPort);
+    });
+    proxy = await startEgressProxy({
+      port: 0,
+      resolve: async () => [
+        { address: '2606:4700:4700::1111', family: 6 },
+        { address: '1.1.1.1', family: 4 },
+      ],
+      dial,
+    });
+
+    const { status, socket } = await connectVia(proxy.port, 'example.test:443');
+    socket.destroy();
+    expect(status).toBe(200);
+    expect(attempts).toEqual(['1.1.1.1', '2606:4700:4700::1111']);
+  });
+
+  it('answers 502 when every address refuses the connection', async () => {
+    proxy = await startEgressProxy({
+      port: 0,
+      resolve: async () => [{ address: '1.1.1.1', family: 4 }],
+      dial: vi.fn(neverDial),
+    });
+    const refused = await connectVia(proxy.port, 'example.test:443');
+    refused.socket.destroy();
+    expect(refused.status).toBe(502);
+  });
+
+  it('answers the health host locally and never resolves it', async () => {
+    const resolve = vi.fn(async (): Promise<ResolvedAddress[]> => []);
+    proxy = await startEgressProxy({ port: 0, resolve, dial: vi.fn(neverDial) });
+
+    expect(await plainGet(proxy.port, 'http://reverse-proxy-health.invalid/')).toBe(204);
+    const health = await connectVia(proxy.port, 'reverse-proxy-health.invalid:443');
+    health.socket.destroy();
+    expect(health.status).toBe(502);
+    expect(await plainGet(proxy.port, 'http://example.test/')).toBe(502);
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it('stops listening on close', async () => {
+    proxy = await startEgressProxy({ port: 0 });
+    const { port } = proxy;
+    await proxy.close();
+    proxy = undefined;
+    const error = await new Promise<{ code?: string }>((resolve, reject) => {
+      const socket = connectTcp({ host: '127.0.0.1', port });
+      socket.once('connect', () => {
+        socket.destroy();
+        reject(new Error('still listening'));
+      });
+      socket.once('error', resolve);
+    });
+    expect(error.code).toBe('ECONNREFUSED');
+  });
+});

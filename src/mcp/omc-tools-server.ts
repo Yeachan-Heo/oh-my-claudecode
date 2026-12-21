@@ -23,6 +23,7 @@ export interface OmcToolContext {
 interface ToolDef {
   name: string;
   description: string;
+  describe?: () => string;
   category?: ToolCategory;
   schema: Record<string, unknown>;
   handler: (args: unknown, context?: OmcToolContext) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;

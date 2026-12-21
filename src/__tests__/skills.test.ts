@@ -168,12 +168,14 @@ describe('Builtin Skills', () => {
         'get-pr-comments',
         'goal-draft',
         'graph',
+        'guard',
         'handoff',
         'harbor',
         'hillclimb',
         'how',
         'hud',
         'in-your-own-words',
+        'instructions-promote',
         'intent',
         'interrogate',
         'ketchup',
@@ -184,6 +186,7 @@ describe('Builtin Skills', () => {
         'loft',
         'maintain-formal-verification-skill',
         'maintain-verification-skill',
+        'mcp-call',
         'map',
         'minimal-code-discipline',
         'minimal-prose-discipline',
@@ -214,6 +217,7 @@ describe('Builtin Skills', () => {
         'sdd',
         'screenpipe',
         'self-improve',
+        'session-audit',
         'session-flow',
         'sharpen',
         'stacked-delivery',
@@ -232,6 +236,7 @@ describe('Builtin Skills', () => {
         'ultragoal',
         'verify',
         'video-pipeline',
+        'verify-pr',
         'visual-verdict',
         'what-did-i-get-done',
         'whats-new',
@@ -1032,6 +1037,7 @@ describe('Builtin Skills', () => {
       expect(names).toContain('configure-notifications');
       expect(names).toContain('execute');
       expect(names).toContain('self-improve');
+      expect(names).toContain('session-audit');
       expect(names).toContain('session-flow');
       expect(names).toContain('ultragoal');
       expect(names).toContain('omc-plan');
