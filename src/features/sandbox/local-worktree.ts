@@ -150,7 +150,7 @@ function treeByteSize(root: string, tree: string, timeoutMs?: number): number {
 function dirtySubmodules(root: string, excludes: readonly string[], timeoutMs?: number): string[] {
   // porcelain v2 marks a submodule with S<c><m><u>: c is a different checked-out commit (the gitlink records it, so
   // it is reproducible), m is modified tracked content and u is untracked content (neither is).
-  const status = git(root, ['status', '--porcelain=v2', '-z', '--ignore-submodules=none'], timeoutMs);
+  const status = git(root, ['status', '--porcelain=v2', '-z', '--ignore-submodules=none', '--no-renames'], timeoutMs);
   const dirty: string[] = [];
   for (const record of status.split('\0')) {
     if (!record.startsWith('1 ')) continue;
@@ -179,10 +179,12 @@ function unpublishedSubmodules(root: string, excludes: readonly string[], timeou
   const listing = git(root, args, timeoutMs);
   const unpublished: string[] = [];
   for (const line of listing.split('\n')) {
-    // " <sha> <path> (<describe>)" for an initialized submodule; a leading '-' means uninitialized.
-    const match = /^([ +U])([0-9a-f]+) (.+?)(?: \([^)]*\))?$/.exec(line);
+    // "[ +U-]<sha> <path> (<describe>)" for a submodule; a leading '-' means uninitialized. The marker may be
+    // missing from the first record because git() trims the listing, so it is optional.
+    const match = /^([ +U-]?)([0-9a-f]+) (.+?)(?: \([^)]*\))?$/.exec(line);
     if (!match) continue;
-    const [, , sha, path] = match;
+    const [, marker, sha, path] = match;
+    if (marker === '-') continue;
     const refs = git(
       root,
       ['-C', join(root, path), 'for-each-ref', '--contains', sha, '--format=%(refname)', 'refs/remotes/origin/'],
@@ -193,20 +195,35 @@ function unpublishedSubmodules(root: string, excludes: readonly string[], timeou
   return unpublished;
 }
 
-/**
- * Untracked directories that are Git repositories of their own. A shadow commit records only a gitlink for one, and
- * without a .gitmodules mapping a fork has no way to fetch its contents.
- */
-function embeddedRepositories(root: string, excludes: readonly string[], timeoutMs?: number): string[] {
-  const status = git(root, ['status', '--porcelain=v2', '-z', '--untracked-files=normal', '--ignore-submodules=none'], timeoutMs);
-  const embedded: string[] = [];
-  for (const record of status.split('\0')) {
-    if (!record.startsWith('? ')) continue;
-    const path = record.slice(2);
-    if (excludes.some((exclude) => path === exclude || path.startsWith(`${exclude}/`))) continue;
-    if (existsSync(join(root, path, '.git'))) embedded.push(path);
+/** Mapped submodule paths from .gitmodules; empty when the file or key is absent. */
+function mappedSubmodulePaths(root: string, timeoutMs?: number): string[] {
+  try {
+    return git(root, ['config', '--file', '.gitmodules', '--get-regexp', '^submodule\\..*\\.path$'], timeoutMs)
+      .split('\n')
+      .map((line) => line.replace(/^\S+\s+/, ''))
+      .filter(Boolean);
+  } catch {
+    return [];
   }
-  return embedded;
+}
+
+/**
+ * Gitlinks in a snapshot tree with no .gitmodules mapping. A fork restores a submodule from its remote, so a gitlink
+ * without a mapping (an untracked embedded clone, at any depth) cannot be restored.
+ */
+function unmappedGitlinks(root: string, ref: string, excludes: readonly string[], timeoutMs?: number): string[] {
+  const mapped = new Set(mappedSubmodulePaths(root, timeoutMs));
+  const listing = git(root, ['ls-tree', '-r', '-z', ref], timeoutMs);
+  const unmapped: string[] = [];
+  for (const record of listing.split('\0')) {
+    const match = /^160000 commit [0-9a-f]+\t(.+)$/.exec(record);
+    if (!match) continue;
+    const path = match[1]!;
+    if (mapped.has(path)) continue;
+    if (excludes.some((exclude) => path === exclude || path.startsWith(`${exclude}/`))) continue;
+    unmapped.push(path);
+  }
+  return unmapped;
 }
 
 /** Keeps the shadow commit reachable only through holders: deleting its ref is what lets it go. */
@@ -235,13 +252,15 @@ function descendantWorktrees(root: string, parent: string, timeoutMs?: number): 
     .split('\n')
     .filter((line) => line.startsWith('worktree '))
     .map((line) => line.slice('worktree '.length))
-    .filter((path) => isInside(parent, path));
+    .filter((path) => isInsideResolved(parent, path));
 }
 
 /** Registries inside a branch's own state that still hold snapshots: deleting the branch would strand their refs. */
 function nestedSnapshotRegistries(location: string): string[] {
   const stateDir = join(location, '.omc', 'state', 'sandbox');
   if (!existsSync(stateDir)) return [];
+  // An outward symlink points at the parent's state, which deleting the branch does not touch.
+  if (!isInsideResolved(location, stateDir)) return [];
   const held: string[] = [];
   for (const name of readdirSync(stateDir)) {
     if (!name.startsWith('registry-') || !name.endsWith('.json')) continue;
@@ -272,10 +291,17 @@ function enableWorktreeConfig(root: string, timeoutMs?: number): void {
     ['core.bare', shared('core.bare')],
     ['core.worktree', shared('core.worktree')],
   ] as const;
+  // A shared core.bare or core.worktree describes the main worktree, which may not be this linked one, so the
+  // migrated value goes to the main worktree's config.
+  const main =
+    git(root, ['worktree', 'list', '--porcelain'], timeoutMs)
+      .split('\n')
+      .find((line) => line.startsWith('worktree '))
+      ?.slice('worktree '.length) ?? root;
   git(root, ['config', 'extensions.worktreeConfig', 'true'], timeoutMs);
   for (const [key, value] of settings) {
     if (value === undefined) continue;
-    git(root, ['config', '--worktree', key, value], timeoutMs);
+    git(main, ['config', '--worktree', key, value], timeoutMs);
     git(root, ['config', '--local', '--unset', key], timeoutMs);
   }
 }
@@ -360,13 +386,6 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
             `submodule worktree is at a commit its origin remote refs do not contain: ${unpublished.join(', ')}; push or fetch it, then snapshot again`,
           );
         }
-        const embedded = embeddedRepositories(root, ownPaths, gitTimeoutMs);
-        if (embedded.length > 0) {
-          throw new SandboxError(
-            'embedded_repository',
-            `untracked Git repositories have no submodule mapping a fork could use: ${embedded.join(', ')}; add them as submodules or move them out of the worktree, then snapshot again`,
-          );
-        }
         // The label carries the worktree key: linked worktrees share refs/omc/checkpoints, and two of them can build
         // the same tree in the same second. The key keeps their shadow commits apart, while a repeated snapshot of an
         // unchanged tree in one worktree keeps its commit.
@@ -386,6 +405,20 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
         };
         // An unchanged tree gives the same shadow commit, so the record may already exist with its branch holders.
         const existing = registry.snapshots[nativeRef];
+        const embedded = unmappedGitlinks(root, nativeRef, ownPaths, gitTimeoutMs);
+        if (embedded.length > 0) {
+          if (!existing) {
+            try {
+              removeShadowRef(root, nativeRef, gitTimeoutMs);
+            } catch {
+              // The preflight error is the one to report.
+            }
+          }
+          throw new SandboxError(
+            'embedded_repository',
+            `Git repositories have no submodule mapping a fork could use: ${embedded.join(', ')}; add them as submodules or move them out of the worktree, then snapshot again`,
+          );
+        }
         if (existing) {
           if (!existing.holders.includes(PARENT_HOLDER)) existing.holders.push(PARENT_HOLDER);
         } else {

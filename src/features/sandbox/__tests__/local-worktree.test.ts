@@ -142,8 +142,14 @@ describe('local_worktree sandbox provider', () => {
       git(join(repo, 'mod'), ['checkout', '-q', '--detach', `origin/${sourceBranch}`]);
       expect(provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }).snapshot_id).toMatch(/^[0-9a-f]{12}$/);
 
-      // A commit only this clone has cannot be fetched by a fork from the submodule's remote.
+      // A commit only this clone has cannot be fetched by a fork from the submodule's origin.
       git(join(repo, 'mod'), ['-c', 'user.name=owner', '-c', 'user.email=owner@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'local']);
+      expect(codeOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toBe('unpublished_submodule');
+
+      // Once the local commit is recorded in the superproject the status marker is a leading space, which the
+      // trimmed listing may drop; the preflight must still check the submodule.
+      git(repo, ['add', 'mod']);
+      git(repo, ['commit', '-q', '-m', 'record local submodule']);
       expect(codeOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toBe('unpublished_submodule');
     } finally {
       rmSync(subSource, { recursive: true, force: true });
@@ -252,6 +258,99 @@ describe('local_worktree sandbox provider', () => {
     }
 
     expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses to destroy a branch with a descendant under a symlinked state directory', () => {
+    const physical = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-state-')));
+    rmSync(join(repo, '.omc'), { recursive: true, force: true });
+    symlinkSync(physical, join(repo, '.omc'), 'dir');
+    try {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+      const child = join(physical, 'sandboxes', branch.branch_isolation_id, 'child');
+      git(repo, ['worktree', 'add', '--detach', child, 'HEAD']);
+
+      try {
+        // Git lists the physical child path while the branch location keeps the symlink path.
+        expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('branch_has_descendants');
+        expect(existsSync(join(child, 'a.txt'))).toBe(true);
+      } finally {
+        git(repo, ['worktree', 'remove', '--force', child]);
+      }
+
+      expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+    } finally {
+      rmSync(physical, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a bare main repository bare when migration runs from a linked worktree', () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-bare-')));
+    try {
+      const bare = join(base, 'bare.git');
+      git(base, ['init', '-q', '--bare', bare]);
+      const seed = join(base, 'seed');
+      mkdirSync(seed, { recursive: true });
+      initRepo(seed);
+      git(seed, ['remote', 'add', 'origin', bare]);
+      git(seed, ['push', '-q', 'origin', 'HEAD:main']);
+      const worktree = join(base, 'wt');
+      git(bare, ['worktree', 'add', '-q', '--detach', worktree, 'main']);
+      // Legacy sparse configuration: the sparse file is in place but extensions.worktreeConfig is still unset.
+      const gitDir = git(worktree, ['rev-parse', '--git-dir']);
+      mkdirSync(join(gitDir, 'info'), { recursive: true });
+      writeFileSync(join(gitDir, 'info', 'sparse-checkout'), '/a.txt\n');
+      git(worktree, ['config', 'core.sparseCheckout', 'true']);
+      git(worktree, ['config', 'core.sparseCheckoutCone', 'false']);
+
+      const provider = createLocalWorktreeProvider(worktree);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+
+      // The shared core.bare belongs to the bare main repository, not to this linked worktree.
+      expect(git(bare, ['rev-parse', '--is-bare-repository'])).toBe('true');
+      expect(git(worktree, ['rev-parse', '--show-toplevel'])).toBe(worktree);
+      provider.destroy(branch.branch_isolation_id);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a dirty submodule after it was renamed', () => {
+    const subSource = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-sub-')));
+    try {
+      git(subSource, ['init', '-q']);
+      git(subSource, ['config', 'user.email', 'owner@example.invalid']);
+      git(subSource, ['config', 'user.name', 'owner']);
+      writeFileSync(join(subSource, 's.txt'), 'sub\n');
+      git(subSource, ['add', 's.txt']);
+      git(subSource, ['commit', '-q', '-m', 'init']);
+      git(repo, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', subSource, 'mod']);
+      git(repo, ['commit', '-q', '-m', 'add submodule']);
+      git(repo, ['mv', 'mod', 'renamed']);
+      writeFileSync(join(repo, 'renamed', 's.txt'), 'edited\n');
+      const provider = createLocalWorktreeProvider(repo);
+
+      // The rename record must not hide the dirty submodule content.
+      expect(codeOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toBe('dirty_submodule');
+    } finally {
+      rmSync(subSource, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a clone nested beneath an untracked directory', () => {
+    const nested = join(repo, 'container', 'clone');
+    git(repo, ['init', '-q', nested]);
+    git(nested, ['config', 'user.email', 'owner@example.invalid']);
+    git(nested, ['config', 'user.name', 'owner']);
+    writeFileSync(join(nested, 'n.txt'), 'nested\n');
+    git(nested, ['add', 'n.txt']);
+    git(nested, ['commit', '-q', '-m', 'init']);
+    const provider = createLocalWorktreeProvider(repo);
+
+    expect(codeOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toBe('embedded_repository');
+    expect(git(repo, ['for-each-ref', 'refs/omc/sandbox-checkpoints/'])).toBe('');
   });
 
   it('rejects an untracked embedded Git repository', () => {
