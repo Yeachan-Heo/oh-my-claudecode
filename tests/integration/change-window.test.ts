@@ -2,9 +2,10 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   changeWindowAdvisory,
+  changeWindowNow,
   formatInstant,
   introducesCommit,
   isBlocked,
@@ -25,35 +26,33 @@ import {
 
 const LEDGER = join('.omc', 'change-window', 'ledger.jsonl');
 const LOCATOR = join('.omc', 'change-window', 'locator.json');
-const NOW = 'OMC_CHANGE_WINDOW_NOW';
 
 // Wednesday 2026-12-16 13:00 in Asia/Shanghai is inside the window `mon-fri 10:00-21:00`; the window ends at 21:00 there.
 const INSIDE = '2026-12-16T05:00:00Z';
 const AFTER = '2026-12-16T14:00:00Z';
 
 const dirs: string[] = [];
-let savedNow: string | undefined;
+// The repositories and worktrees that carry the test clock: setNow writes the same instant into each of them.
+let clockRoots: string[] = [];
 
 beforeEach(() => {
-  savedNow = process.env[NOW];
-});
-
-afterEach(() => {
-  if (savedNow === undefined) delete process.env[NOW];
-  else process.env[NOW] = savedNow;
+  clockRoots = [];
 });
 
 afterAll(() => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
 });
 
+// The window reads this file only under NODE_ENV=test, so no environment variable reaches the git hooks.
 function setNow(iso: string): void {
-  process.env[NOW] = iso;
+  for (const root of clockRoots) {
+    mkdirSync(join(root, '.omc', 'change-window'), { recursive: true });
+    writeFileSync(join(root, '.omc', 'change-window', 'clock'), iso);
+  }
 }
 
 // The global and system git config of the machine is not part of the test: a core.hooksPath or a hook template there would
 // change what the window sees as the previous hook.
-// Read at each call: a test sets OMC_CHANGE_WINDOW_NOW after this module loads, and the hooks it runs must see that clock.
 function isolatedGitEnv(): NodeJS.ProcessEnv {
   return { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
 }
@@ -70,6 +69,7 @@ function gitResult(cwd: string, args: string[], input?: string) {
 function makeRepo(): string {
   const dir = mkdtempSync(join(tmpdir(), 'omc-change-window-'));
   dirs.push(dir);
+  clockRoots.push(dir);
   git(dir, ['init', '-q']);
   git(dir, ['config', 'user.email', 'owner@example.test']);
   git(dir, ['config', 'user.name', 'Owner']);
@@ -314,6 +314,7 @@ describe.skipIf(process.platform === 'win32')('change window git hooks', () => {
     const worktree = join(mkdtempSync(join(tmpdir(), 'omc-change-window-linked-')), 'side');
     dirs.push(join(worktree, '..'));
     git(repo, ['worktree', 'add', '-q', '-b', 'side', worktree]);
+    clockRoots.push(worktree);
     writeFileSync(join(worktree, 'b.txt'), 'b');
     git(worktree, ['add', 'b.txt']);
     expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
@@ -333,6 +334,7 @@ describe.skipIf(process.platform === 'win32')('change window git hooks', () => {
     const worktree = join(mkdtempSync(join(tmpdir(), 'omc-change-window-linked-')), 'side');
     dirs.push(join(worktree, '..'));
     git(repo, ['worktree', 'add', '-q', '-b', 'side', worktree]);
+    clockRoots.push(worktree);
     writeFileSync(join(worktree, 'b.txt'), 'b');
     git(worktree, ['add', 'b.txt']);
     expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
@@ -392,13 +394,13 @@ describe.skipIf(process.platform === 'win32')('change window git hooks', () => {
     git(repo, ['config', 'core.sshCommand', 'echo routed']);
     expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, mode: 'strict', out: captured().out })).toBe(0);
     const wrapper = join(repo, '.omc', 'change-window', 'ssh');
-    const env = { ...process.env, [NOW]: INSIDE };
+    setNow(INSIDE);
 
-    const fetch = spawnSync(wrapper, ['host', "git-upload-pack 'repo'"], { cwd: repo, env, encoding: 'utf8' });
+    const fetch = spawnSync(wrapper, ['host', "git-upload-pack 'repo'"], { cwd: repo, encoding: 'utf8' });
     expect(fetch.status).toBe(0);
     expect(fetch.stdout).toContain('routed host');
 
-    const push = spawnSync(wrapper, ['host', "git-receive-pack 'repo'"], { cwd: repo, env, encoding: 'utf8' });
+    const push = spawnSync(wrapper, ['host', "git-receive-pack 'repo'"], { cwd: repo, encoding: 'utf8' });
     expect(push.status).toBe(1);
     expect(push.stdout).not.toContain('routed');
 
@@ -430,6 +432,26 @@ describe('change window ledger lifecycle', () => {
     expect(changeWindowResolve({ cwd: repo, id, as: 'dropped', out: captured().out })).toBe(0);
     expect(ledgerEntries(repo)[0].state).toBe('dropped');
     expect(changeWindowResolve({ cwd: repo, id: 'missing', as: 'landed', out: captured().out })).toBe(1);
+  });
+});
+
+describe('change window clock', () => {
+  it('reads the clock file of the repository under NODE_ENV=test', () => {
+    const repo = makeRepo();
+    setNow(INSIDE);
+    expect(changeWindowNow(repo)).toBe(Date.parse(INSIDE));
+  });
+
+  it('ignores OMC_CHANGE_WINDOW_NOW, which git hooks would inherit', () => {
+    const repo = makeRepo();
+    const saved = process.env.OMC_CHANGE_WINDOW_NOW;
+    process.env.OMC_CHANGE_WINDOW_NOW = INSIDE;
+    try {
+      expect(Math.abs(changeWindowNow(repo) - Date.now())).toBeLessThan(60_000);
+    } finally {
+      if (saved === undefined) delete process.env.OMC_CHANGE_WINDOW_NOW;
+      else process.env.OMC_CHANGE_WINDOW_NOW = saved;
+    }
   });
 });
 
