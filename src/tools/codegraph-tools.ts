@@ -137,7 +137,8 @@ function registerLifecycleHooks(): void {
   if (lifecycleHooksRegistered) return;
   lifecycleHooksRegistered = true;
   process.on('exit', onProcessExit);
-  for (const signal of HANDLED_SIGNALS) process.on(signal, signalHandlers[signal]);
+  // Prepend so a once-only host handler has not removed itself before listenerCount is checked.
+  for (const signal of HANDLED_SIGNALS) process.prependListener(signal, signalHandlers[signal]);
 }
 
 function onProcessExit(): void {
