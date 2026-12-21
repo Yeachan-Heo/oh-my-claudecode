@@ -9,7 +9,19 @@
  * removed. The switch and the retention rule live in dist/features/session-archive/hook.js.
  */
 
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
+
+/** Off unless OMC_SESSION_ARCHIVE=1; DISABLE_OMC=1 and OMC_SKIP_HOOKS=session-archive switch it off as for the other hooks. */
+function switchedOff() {
+  const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map((s) => s.trim());
+  return process.env.DISABLE_OMC === '1' || skipHooks.includes('session-archive') || process.env.OMC_SESSION_ARCHIVE !== '1';
+}
+
 async function main() {
+  // Checked before the dist module is loaded: with the switch off, the hook does no work and prints nothing.
+  if (switchedOff()) return;
   const { runSessionArchiveHook } = await import('../dist/features/session-archive/hook.js');
   const result = runSessionArchiveHook();
   for (const message of result.errors) console.error(`[session-archive] ${message}`);

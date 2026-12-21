@@ -24,12 +24,15 @@ const SDK_SESSION = 'claude-sess-1';
 
 let respond: Responder;
 let configDir: string;
+const responded: string[] = [];
 
 beforeEach(() => {
   queryControls.length = 0;
+  responded.length = 0;
   configDir = mkdtempSync(join(tmpdir(), 'omc-acp-config-'));
   vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
-  respond = async function* (_text: string, _control: QueryControl) {
+  respond = async function* (text: string, _control: QueryControl) {
+    responded.push(text);
     yield resultMessage(SDK_SESSION);
   };
   vi.mocked(query).mockImplementation(((params: Parameters<typeof query>[0]) =>
@@ -92,6 +95,9 @@ describe('session/load (06.4)', () => {
     expect(replayed).toContainEqual({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'question' } });
     expect(replayed).toContainEqual({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'answer' } });
     expect(vi.mocked(query).mock.calls.length).toBe(callsBefore + 1);
+    // The saved question was not sent to the SDK again: only the prompt of the first session reached respond.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(responded).toEqual(['hi']);
     await restarted.close();
   });
 

@@ -12,6 +12,7 @@ import {
   queryControls,
   type Responder,
   resultMessage,
+  waitFor,
 } from './helpers/agent-harness.js';
 
 vi.mock('@anthropic-ai/claude-agent-sdk', async (importOriginal) => ({
@@ -25,6 +26,7 @@ const AUTH = { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/js
 
 /** "slow" runs until interrupted, "ask" asks for a permission, anything else answers "Hello". */
 const respond: Responder = async function* (text: string, control: QueryControl) {
+  if (text === 'crash') throw new Error('sdk crash');
   if (text === 'slow') {
     yield assistantText('s', 'working');
     await control.interrupted;
@@ -95,6 +97,26 @@ describe('omc serve (06.6)', () => {
     expect(await allowed.json()).toMatchObject({ kind: 'serve' });
   });
 
+  it('answers 401 to every /v1 route without a valid token, and listens on 127.0.0.1 only', async () => {
+    const routes: Array<[string, string]> = [
+      ['GET', '/v1/capabilities'],
+      ['POST', '/v1/runs'],
+      ['GET', '/v1/runs/r1/events'],
+      ['POST', '/v1/runs/r1/approval'],
+      ['POST', '/v1/runs/r1/steer'],
+      ['POST', '/v1/runs/r1/stop'],
+      ['POST', '/v1/chat/completions'],
+    ];
+    for (const [method, path] of routes) {
+      const body = method === 'GET' ? undefined : '{}';
+      const anonymous = await fetch(`${base}${path}`, { method, body });
+      expect(anonymous.status, `${method} ${path} without a token`).toBe(401);
+      const wrong = await fetch(`${base}${path}`, { method, headers: { Authorization: 'Bearer nope' }, body });
+      expect(wrong.status, `${method} ${path} with a wrong token`).toBe(401);
+    }
+    expect(server.host).toBe('127.0.0.1');
+  });
+
   it('a run answers 202 and its SSE stream carries the delta and run.completed', async () => {
     const runId = await startRun('Hello');
     const events = await readEvents(runId, (text) => text.includes('event: run.completed'));
@@ -143,6 +165,51 @@ describe('omc serve (06.6)', () => {
     expect(response.status).toBe(200);
     const body = (await response.json()) as Message;
     expect(body.choices[0].message.content).toBe('Hello');
+  });
+
+  it('POST /v1/chat/completions denies a Bash tool_use that needs approval', async () => {
+    const response = await post('/v1/chat/completions', { messages: [{ role: 'user', content: 'ask' }] });
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as Message;
+    expect(body.choices[0].message.content).toBe('deny');
+    const control = queryControls[queryControls.length - 1];
+    expect(control.options.allowedTools).not.toContain('Bash');
+    expect(control.options.permissionMode).toBe('default');
+  });
+
+  it('a stream whose turn fails ends with an error frame before [DONE]', async () => {
+    const response = await post('/v1/chat/completions', { stream: true, messages: [{ role: 'user', content: 'crash' }] });
+    expect(response.status).toBe(200);
+    const text = await response.text();
+    expect(text).toContain('"error"');
+    expect(text).toContain('sdk crash');
+    expect(text.trimEnd().endsWith('data: [DONE]')).toBe(true);
+  });
+
+  it('a client that disconnects from a streamed chat stops its turn', async () => {
+    const controller = new AbortController();
+    const response = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: AUTH,
+      body: JSON.stringify({ stream: true, messages: [{ role: 'user', content: 'slow' }] }),
+      signal: controller.signal,
+    });
+    const reader = response.body!.getReader();
+    const first = await reader.read();
+    expect(new TextDecoder().decode(first.value)).toContain('working');
+    controller.abort();
+    await waitFor(() => (queryControls[queryControls.length - 1].interruptCalls === 1 ? true : undefined), 'interrupt after disconnect');
+  });
+
+  it('a named session that ended is replaced by a new one on the next run', async () => {
+    const failed = (await (await post('/v1/runs', { prompt: 'crash', session: 'ci' })).json()) as Message;
+    await readEvents(failed.run_id as string, (text) => text.includes('event: run.failed'));
+
+    const next = await post('/v1/runs', { prompt: 'Hello', session: 'ci' });
+    expect(next.status).toBe(202);
+    const runId = ((await next.json()) as Message).run_id as string;
+    const events = await readEvents(runId, (text) => text.includes('event: run.completed') || text.includes('event: run.failed'));
+    expect(events).toContain('event: run.completed');
   });
 });
 

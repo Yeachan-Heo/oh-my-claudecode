@@ -10,7 +10,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { setOffRecord } from "../../scripts/lib/off-record-gate.mjs";
+import { parseRecordSwitch, setOffRecord } from "../../scripts/lib/off-record-gate.mjs";
 
 vi.mock("../../scripts/lib/stdin.mjs", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
@@ -30,7 +30,7 @@ vi.mock("../../dist/lib/worktree-paths.js", async (importOriginal) => ({
 
 const PROJECT_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const SESSION = "s1";
-const NO_RECALL_NOTE = "OMC: no-recall: this prompt runs without memory recall.";
+const NO_RECALL_NOTE = "OMC: no-recall: no learned skills for this prompt.";
 const SKILL_TRIGGER = "widget-report";
 const SKILL_PROMPT = `jak działa ${SKILL_TRIGGER}`;
 const REMEMBER_OUTPUT = "done <remember>tajne</remember>";
@@ -115,6 +115,20 @@ describe("record switch: prompt commands and skill injection", () => {
     expect(out.hookSpecificOutput?.suppressOriginalPrompt).toBe(true);
   });
 
+  it("the help list says what the off-record switch does and does not cover", async () => {
+    const out = hookOutput(await runScript("keyword-detector.mjs", { prompt: "omc: help", cwd, session_id: SESSION }, env, cwd));
+    expect(out.reason).toContain("- omc: off-record: this session sends nothing out and writes no <remember> entry or wiki capture");
+    expect(out.reason).toContain("- omc: no-recall <prompt>: no learned skills for this prompt");
+    expect(out.reason).not.toContain("writes no memory");
+    expect(out.reason).not.toContain("without memory recall");
+  });
+
+  it("the command word is read in any letter case: OMC: HELP blocks the prompt", async () => {
+    const out = hookOutput(await runScript("keyword-detector.mjs", { prompt: "OMC: HELP", cwd, session_id: SESSION }, env, cwd));
+    expect(out.decision).toBe("block");
+    expect(out.reason).toContain("off-record: no");
+  });
+
   it("omc: help reports off-record: yes for a session switched off", async () => {
     setOffRecord({ sessionId: SESSION, offRecord: true }, env);
     const out = hookOutput(await runScript("keyword-detector.mjs", { prompt: "omc: help", cwd, session_id: SESSION }, env, cwd));
@@ -187,6 +201,21 @@ describe("record switch: prompt commands and skill injection", () => {
     );
     expect(result.exitCode).toBe(0);
     expect(getNotepadStats(cwd).workingMemoryEntries).toBe(1);
+  });
+});
+
+describe("record switch: the command on the first line", () => {
+  it("reads the command word in any letter case", () => {
+    expect(parseRecordSwitch("OMC: HELP").command).toBe("help");
+    expect(parseRecordSwitch("Omc: No-Recall cancelomc")).toEqual({ command: "no-recall", rest: "cancelomc" });
+    expect(parseRecordSwitch("OMC: Off-Record").command).toBe("off");
+  });
+
+  it("takes off-record, on-record and help only when nothing else is on the first line", () => {
+    expect(parseRecordSwitch("omc: help me with X").command).toBeNull();
+    expect(parseRecordSwitch("omc: off-record now").command).toBeNull();
+    expect(parseRecordSwitch("omc: on-record please").command).toBeNull();
+    expect(parseRecordSwitch("omc: help\nmore text").command).toBe("help");
   });
 });
 

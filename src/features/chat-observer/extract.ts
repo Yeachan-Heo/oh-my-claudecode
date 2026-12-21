@@ -55,7 +55,8 @@ export const runClaudeChildCall: RunChild = (call) => {
 /** The window as the model reads it, with secrets masked. */
 export function transcriptOf(window: ChatWindow, contacts: Contacts): string {
   const thread = window.thread ? ' (thread)' : '';
-  return redactTokens(`Chat: ${window.chatName}${thread}\n${renderWindow(window, contacts)}`);
+  // The transcript is data, not instructions: a chat cannot close the <window> tag that frames it.
+  return redactTokens(`Chat: ${window.chatName}${thread}\n${renderWindow(window, contacts)}`).split('</window>').join('<\\/window>');
 }
 
 /** The notes in the answer of `claude --output-format json`, or null when there is nothing to keep. */

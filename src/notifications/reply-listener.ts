@@ -677,12 +677,14 @@ export async function deliverRoutedMessages(
   if (!routing) return;
   for (const batch of routing.batcher.flush()) {
     const { route, paneId } = batch.match;
+    // The limit is checked before consider(): consider() takes the batch out of the activation state, so a message dropped
+    // here could not be seen again.
+    if (!rateLimiter.canProceed()) {
+      log(`WARN: Rate limit exceeded, dropping routed message ${batch.messages[0].messageId}`);
+      state.errors++;
+      continue;
+    }
     for (const text of routing.activation.consider(batch.match, batch.messages)) {
-      if (!rateLimiter.canProceed()) {
-        log(`WARN: Rate limit exceeded, dropping routed message ${batch.messages[0].messageId}`);
-        state.errors++;
-        continue;
-      }
       const success = await injectReply(paneId, text, ROUTE_PLATFORM_LABEL[route.platform] ?? route.platform, {
         ...config,
         maxMessageLength: route.maxInjectChars,

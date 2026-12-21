@@ -95,11 +95,13 @@ import {
   materializeWorkerLaunchTransport,
   observeWorkerLaunchProvider,
   prepareWorkerLaunchAttempt,
+  readWorkerLaunchBinaryAttestationFailure,
   retireAndCleanupCurrentWorkerLaunchAttempt,
   revokeWorkerLaunchAttempt,
   type WorkerLaunchAttempt,
   type WorkerLaunchContext,
 } from "./worker-launch-ack.js";
+import type { WorkerBinaryAttestation } from "./binary-attestation.js";
 import { resolveRuntimeCliPath } from "./runtime-owner-client.js";
 import { isHerdrPaneId as _isHerdrPaneId } from "./pane-id.js";
 import { readFencedPaneTree } from "./pane-tree-read.js";
@@ -1652,6 +1654,8 @@ export interface WorkerPaneConfig {
   launchStateCwd?: string;
   launchContext?: WorkerLaunchContext;
   launchAttempt?: WorkerLaunchAttempt;
+  /** Current-launch binary attestation, present when OMC_WORKER_BINARY_ATTEST is on. */
+  binaryAttestation?: WorkerBinaryAttestation;
   /** Captured tmux server binding for owned pane delivery. */
   tmuxServerIdentity?: TmuxServerIdentity;
 }
@@ -3756,6 +3760,8 @@ export async function spawnWorkerInPane(
       );
     }
     if (!(await awaitWorkerLaunchProviderStarted(config.launchAttempt))) {
+      const attestationFailure = await readWorkerLaunchBinaryAttestationFailure(config.launchAttempt);
+      if (attestationFailure) throw new Error(attestationFailure);
       // A provider that exits at once (grok when not signed in) never reports started; its pane still
       // shows why, until the spawn cleanup removes it. Only a fixed code is added, never the pane text.
       const providerError = await readProviderExitError(
@@ -3786,6 +3792,9 @@ export async function spawnWorkerInPane(
         cwd: config.cwd,
         providerEnv: config.envVars,
         releaseAfterSpawn: Boolean(config.envVars.OMC_RECOVERY_GATE_SPEC),
+        ...(config.binaryAttestation
+          ? { binaryAttestation: config.binaryAttestation }
+          : {}),
         windowsDelivery: nativeAttemptTransport,
       });
       startCmd = nativeAttemptTransport

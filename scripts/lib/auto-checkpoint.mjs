@@ -9,7 +9,7 @@
 //   saved       the user's dirty tracked files were saved apart in this turn
 //   notified    the commit failure notice was already shown in this session
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { maskSecrets } from './jev-mask.mjs';
@@ -20,6 +20,11 @@ const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const PROMPT_CHARS = 80;
 const SNAPSHOT_TIMEOUT_MS = 8000;
 const CHECKPOINT_MODULE = new URL('../../dist/features/checkpoint/index.js', import.meta.url);
+// Parallel PreToolUse hooks of one session wait for each other for at most LOCK_WAIT_MS (the hook timeout is 60 s).
+// A lock older than LOCK_STALE_MS was left by a killed process.
+const LOCK_WAIT_MS = 20_000;
+const LOCK_STALE_MS = 60_000;
+const LOCK_POLL = new Int32Array(new SharedArrayBuffer(4));
 
 function statePath(stateDir, sessionId) {
   return join(stateDir, 'sessions', sessionId, 'auto-checkpoint.json');
@@ -38,6 +43,46 @@ function writeState(path, state) {
   const tmp = `${path}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(state));
   renameSync(tmp, path);
+}
+
+/**
+ * Run fn holding the state lock of the session (a lock directory next to the state file). Waits at most LOCK_WAIT_MS;
+ * when the lock cannot be had, fn runs anyway, so a broken lock never blocks a tool.
+ */
+async function withStateLock(path, fn) {
+  const lock = `${path}.lock`;
+  mkdirSync(dirname(path), { recursive: true });
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  let held = false;
+  while (!held) {
+    try {
+      mkdirSync(lock);
+      held = true;
+    } catch (error) {
+      if (error.code !== 'EEXIST') break;
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) {
+          rmdirSync(lock);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) break;
+      Atomics.wait(LOCK_POLL, 0, 0, 50);
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    if (held) {
+      try {
+        rmdirSync(lock);
+      } catch {
+        // Already removed as stale by another hook.
+      }
+    }
+  }
 }
 
 /** Checkpoint label part for the agent: the agent id when the call comes from a subagent, otherwise "main". */
@@ -70,37 +115,41 @@ export async function onTurn({ sessionId, prompt, cwd, stateDir }) {
 /**
  * PreToolUse: before a write tool runs, (1) save the user's dirty tracked files apart (OMC_AUTO_COMMIT=1, once per turn),
  * and (2) take one checkpoint per turn and agent (OMC_AUTO_CHECKPOINT=1). Fail-open: errors never block the tool.
+ * Parallel tool calls run this hook at once; the state is read, changed and written under the session lock, so a call
+ * that starts while the save or the checkpoint runs waits for it and writes after it.
  */
 export async function onPreTool({ sessionId, toolName, agentId, cwd, stateDir }) {
   if (!SESSION_ID.test(sessionId) || !WRITE_TOOLS.has(toolName)) return;
   const path = statePath(stateDir, sessionId);
-  const state = readState(path);
-  if (!state || !Number.isInteger(state.turn)) return;
+  await withStateLock(path, async () => {
+    const state = readState(path);
+    if (!state || !Number.isInteger(state.turn)) return;
 
-  if (process.env.OMC_AUTO_COMMIT === '1' && process.env.OMC_AUTO_COMMIT_DIRTY !== 'off' && state.saved !== true) {
-    state.saved = true;
+    if (process.env.OMC_AUTO_COMMIT === '1' && process.env.OMC_AUTO_COMMIT_DIRTY !== 'off' && state.saved !== true) {
+      state.saved = true;
+      writeState(path, state);
+      const outcome = saveDirtyTracked(cwd);
+      if (outcome.failed) state.commitFailed = true;
+      writeState(path, state);
+    }
+
+    if (process.env.OMC_AUTO_CHECKPOINT !== '1') return;
+    const agent = agentLabel(agentId);
+    const key = `${state.turn}:${agent}`;
+    const snapshots = Array.isArray(state.snapshots) ? state.snapshots : [];
+    if (snapshots.includes(key)) return;
+    // The first snapshot of a turn writes no ref when the tree is unchanged since the previous point. Later agents of the
+    // same turn always get their own point, so the agents of one turn stay apart in the list.
+    const firstOfTurn = snapshots.length === 0;
+    // The key is recorded before the snapshot: a failed or slow snapshot is not retried by every later tool call.
+    state.snapshots = [...snapshots, key];
     writeState(path, state);
-    const outcome = saveDirtyTracked(cwd);
-    if (outcome.failed) state.commitFailed = true;
-    writeState(path, state);
-  }
 
-  if (process.env.OMC_AUTO_CHECKPOINT !== '1') return;
-  const agent = agentLabel(agentId);
-  const key = `${state.turn}:${agent}`;
-  const snapshots = Array.isArray(state.snapshots) ? state.snapshots : [];
-  if (snapshots.includes(key)) return;
-  // The first snapshot of a turn writes no ref when the tree is unchanged since the previous point. Later agents of the
-  // same turn always get their own point, so the agents of one turn stay apart in the list.
-  const firstOfTurn = snapshots.length === 0;
-  // The key is recorded before the snapshot: a failed or slow snapshot is not retried by every later tool call.
-  state.snapshots = [...snapshots, key];
-  writeState(path, state);
-
-  const checkpoint = await import(CHECKPOINT_MODULE.href);
-  const label = `auto t${state.turn} ${agent}: ${state.prompt}`;
-  checkpoint.createCheckpoint(cwd, label, { shadowFallback: true, skipIfUnchanged: firstOfTurn, timeoutMs: SNAPSHOT_TIMEOUT_MS });
-  checkpoint.pruneCheckpoints(cwd, { prefix: 'auto ', ...checkpoint.autoCheckpointLimits(), shadowFallback: true });
+    const checkpoint = await import(CHECKPOINT_MODULE.href);
+    const label = `auto t${state.turn} ${agent}: ${state.prompt}`;
+    checkpoint.createCheckpoint(cwd, label, { shadowFallback: true, skipIfUnchanged: firstOfTurn, timeoutMs: SNAPSHOT_TIMEOUT_MS });
+    checkpoint.pruneCheckpoints(cwd, { prefix: 'auto ', ...checkpoint.autoCheckpointLimits(), shadowFallback: true });
+  });
 }
 
 /**

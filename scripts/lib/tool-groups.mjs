@@ -36,6 +36,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'research': 'research',
   'ssh': 'ssh',
   'image': 'image',
+  'desktop': 'desktop',
   'acp': 'acp',
   'binary': 'binary',
   'memory-directives': 'memory-directives',

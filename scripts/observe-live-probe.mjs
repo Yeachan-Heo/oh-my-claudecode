@@ -1,13 +1,20 @@
 /* global console, process, fetch, URL, Buffer */
-// Owner probe for the chat observer (omc observe). It reads the live services once and prints a summary; it writes
-// nothing and sends no message. Run it by hand when the credentials are set:
+// Owner probe for the chat observer (omc observe). It reads the live services once and prints a summary. It sends no
+// message and writes no file, but the Photon check is a POST to the token endpoint, the same one the observer calls
+// for its line tokens, and that call may issue a token. Run it by hand when the credentials are set:
 //   PHOTON_PROJECT_ID=... PHOTON_PROJECT_SECRET=... OMC_OBSERVER_SLACK_TOKEN=xoxb-... \
 //   OMC_OBSERVER_SLACK_CHANNELS=C0123ABCD,C0456EFGH node scripts/observe-live-probe.mjs
-// Secrets are never printed: the output names the checks, the scopes, the channel flags and the line phone numbers.
+// Secrets are never printed: the output names the checks, the scopes, the channel flags and the last four digits of the
+// line phone numbers.
 // Each part runs only when its credentials are set.
 
 const PHOTON_BASE = 'https://spectrum.photon.codes';
 const SLACK_BASE = 'https://slack.com/api';
+
+/** Keeps the last four digits of a phone number, as FEATURES.md does for the output of the observer. */
+function maskPhone(number) {
+  return String(number).replace(/\d(?=\d{4})/g, '*');
+}
 
 async function photonLines(projectId, projectSecret) {
   const basic = Buffer.from(`${projectId}:${projectSecret}`).toString('base64');
@@ -22,7 +29,7 @@ async function photonLines(projectId, projectSecret) {
   if (data.type === 'shared') return 'shared line: group chats cannot be observed';
   const ids = Object.keys(data.auth ?? {}).sort();
   if (ids.length === 0) return 'no dedicated line yet';
-  return ids.map(id => `${data.numbers?.[id] ?? id} (expires in ${data.expiresIn}s)`).join(', ');
+  return ids.map(id => `${maskPhone(data.numbers?.[id] ?? id)} (expires in ${data.expiresIn}s)`).join(', ');
 }
 
 async function slackCheck(token, channelIds) {

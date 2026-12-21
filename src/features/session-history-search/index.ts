@@ -91,7 +91,8 @@ function getClaudeWorktreeParent(projectRoot: string): string | null {
   return normalizedRoot.slice(0, idx) || null;
 }
 
-function buildCurrentProjectTargets(projectRoot: string, transcriptProjectRoots: string[] = [projectRoot]): SessionTarget[] {
+/** Project and legacy transcript targets of the current project; no session artifacts. */
+function buildCurrentProjectTranscriptTargets(projectRoot: string, transcriptProjectRoots: string[] = [projectRoot]): SessionTarget[] {
   const claudeDir = getClaudeConfigDir();
   const projectRoots = new Set<string>(transcriptProjectRoots);
   for (const root of transcriptProjectRoots) {
@@ -115,7 +116,11 @@ function buildCurrentProjectTargets(projectRoot: string, transcriptProjectRoots:
     targets.push({ filePath, sourceType: 'legacy-transcript' });
   }
 
-  return targets.concat(listSessionArtifacts(projectRoot));
+  return targets;
+}
+
+function buildCurrentProjectTargets(projectRoot: string, transcriptProjectRoots: string[] = [projectRoot]): SessionTarget[] {
+  return buildCurrentProjectTranscriptTargets(projectRoot, transcriptProjectRoots).concat(listSessionArtifacts(projectRoot));
 }
 
 function pathKey(value: string): string {
@@ -670,16 +675,19 @@ export async function searchSessionHistory(
   const archiveTargets = rawOptions.includeArchived && !workspace
     ? buildArchiveTargets(scopeMode === 'current' ? transcriptProjectRoots : undefined)
     : [];
+  const liveTargets = workspace
+    ? buildWorkspaceTargets(workspace.root, workspace.transcriptRoots)
+    : scopeMode === 'all'
+      ? buildAllProjectTargets()
+      : [
+        ...buildCurrentProjectTargets(currentProjectRoot, transcriptProjectRoots),
+        ...(scopeMode === 'project' ? buildAllProjectTargets() : []),
+      ];
+  // An archive copy of a transcript that is still on disk is the same session: only the live file is searched.
+  const liveSessionIds = new Set(liveTargets.map((target) => basename(target.filePath).replace(/\.jsonl$/, '')));
   const candidates = [
-    ...(workspace
-      ? buildWorkspaceTargets(workspace.root, workspace.transcriptRoots)
-      : scopeMode === 'all'
-        ? buildAllProjectTargets()
-        : [
-          ...buildCurrentProjectTargets(currentProjectRoot, transcriptProjectRoots),
-          ...(scopeMode === 'project' ? buildAllProjectTargets() : []),
-        ]),
-    ...archiveTargets,
+    ...liveTargets,
+    ...archiveTargets.filter((target) => !liveSessionIds.has(basename(target.filePath).replace(/\.jsonl\.gz$/, ''))),
   ];
   const targets = uniqueSortedTargets(candidates);
 
@@ -720,6 +728,7 @@ export async function searchSessionHistory(
 
 export {
   buildCurrentProjectTargets,
+  buildCurrentProjectTranscriptTargets,
   encodeProjectPath,
   isWithinProject as __testingIsWithinProject,
   parseSinceSpec,
