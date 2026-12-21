@@ -1,0 +1,370 @@
+/**
+ * Attention queue: the sessions that wait for a person, as the host lists them (`claude agents --json --all`), plus the
+ * OMC items that wait for one (ultragoal goals to review and blocked mission workers). The callers check OMC_ATTENTION=1.
+ */
+import { execFile, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import {
+  listMissionBoardSessionIds,
+  mergeMissionBoardStates,
+  readMissionBoardState,
+  type MissionBoardState,
+} from '../../hud/mission-board.js';
+import { getGlobalOmcStateRoot } from '../../utils/paths.js';
+import {
+  listUltragoalPlanIds,
+  readUltragoalPlan,
+  ultragoalGoalsPath,
+  type UltragoalPlan,
+} from '../../ultragoal/artifacts.js';
+
+export type AttentionSeverity = 'high' | 'medium' | 'low';
+export type AttentionKind = 'permission' | 'question' | 'worker' | 'dialog' | 'blocked' | 'decision' | 'worker-blocked';
+export type AttentionSource = 'host' | 'ultragoal' | 'mission';
+export type AttentionHostStatus = 'ok' | 'unavailable' | 'timeout';
+
+export interface AttentionItem {
+  source: AttentionSource;
+  kind: AttentionKind;
+  severity: AttentionSeverity;
+  /** Every item waits for a person. */
+  waiting_on: 'user';
+  session_id: string | null;
+  /** Realpath of the git common directory of the item's directory, or of the directory itself outside git. */
+  location: string | null;
+  started_at: string | null;
+  summary: string;
+  recommended_action: string;
+  /** Question text from an OMC source. The host does not give one, so host items carry null. */
+  operator_question: string | null;
+}
+
+export interface AttentionResult {
+  host: AttentionHostStatus;
+  items: AttentionItem[];
+}
+
+/** The HUD's copy of the last result, with the time it was written and the directory it was read for. */
+export interface AttentionCache extends AttentionResult {
+  generatedAt: string;
+  cwd: string;
+}
+
+export interface CollectAttentionOptions {
+  cwd: string;
+  /** Keep the items of every location, not only the location of `cwd`. */
+  all?: boolean;
+  env?: NodeJS.ProcessEnv;
+  /** Whether a notification panel is known for a session; a reply then goes into that panel. */
+  hasPanel?: (sessionId: string) => boolean;
+}
+
+/** The host read gets this long; a host that takes longer is reported as `timeout`. */
+export const HOST_READ_TIMEOUT_MS = 2000;
+const HOST_MAX_BUFFER = 8 * 1024 * 1024;
+/** The HUD starts at most one refresh of a directory's cache in this window. */
+const ATTENTION_REFRESH_MS = 10_000;
+
+const SEVERITY_RANK: Record<AttentionSeverity, number> = { high: 0, medium: 1, low: 2 };
+
+/** The host's `waitingFor` values and the item each one makes. */
+const WAITING_FOR = new Map<string, { kind: AttentionKind; severity: AttentionSeverity }>([
+  ['permission prompt', { kind: 'permission', severity: 'high' }],
+  ['sandbox request', { kind: 'permission', severity: 'high' }],
+  ['input needed', { kind: 'question', severity: 'high' }],
+  ['worker request', { kind: 'worker', severity: 'medium' }],
+  ['dialog open', { kind: 'dialog', severity: 'low' }],
+]);
+/** A waiting or blocked session that gives no known `waitingFor`. */
+const BLOCKED: { kind: AttentionKind; severity: AttentionSeverity } = { kind: 'blocked', severity: 'medium' };
+
+/** The fields of one row of `claude agents --json`. Each is read with a type check, since the host's output is not typed. */
+interface HostRow {
+  sessionId?: unknown;
+  id?: unknown;
+  name?: unknown;
+  kind?: unknown;
+  status?: unknown;
+  state?: unknown;
+  waitingFor?: unknown;
+  cwd?: unknown;
+  startedAt?: unknown;
+}
+
+interface HostRead {
+  host: AttentionHostStatus;
+  rows: HostRow[];
+}
+
+function text(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() !== '' ? value : null;
+}
+
+/** An ISO time from a number of milliseconds or from a date string; null when the value is neither. */
+function isoOf(value: unknown): string | null {
+  const time = typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value) : Number.NaN;
+  const date = new Date(time);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+/** The rows of the host's output: a top-level array, or an object with an `agents` or a `sessions` array. */
+function rowsOf(data: unknown): HostRow[] | null {
+  let list: unknown = data;
+  if (!Array.isArray(data)) {
+    if (data === null || typeof data !== 'object') return null;
+    const { agents, sessions } = data as { agents?: unknown; sessions?: unknown };
+    list = Array.isArray(agents) ? agents : sessions;
+  }
+  if (!Array.isArray(list)) return null;
+  return list.filter((row): row is HostRow => row !== null && typeof row === 'object');
+}
+
+/**
+ * Runs `claude agents --json --all` once, without a shell. A command that runs past the limit is killed and reported as
+ * `timeout`; a missing command, a non-zero exit or an unknown output is `unavailable`.
+ */
+function readHost(env: NodeJS.ProcessEnv): Promise<HostRead> {
+  return new Promise((resolveRead) => {
+    execFile(
+      'claude',
+      ['agents', '--json', '--all'],
+      { env, timeout: HOST_READ_TIMEOUT_MS, maxBuffer: HOST_MAX_BUFFER, windowsHide: true },
+      (error, stdout) => {
+        if (error) {
+          const overflow = error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+          resolveRead({ host: error.killed && !overflow ? 'timeout' : 'unavailable', rows: [] });
+          return;
+        }
+        let rows: HostRow[] | null;
+        try {
+          rows = rowsOf(JSON.parse(stdout));
+        } catch {
+          rows = null;
+        }
+        resolveRead(rows ? { host: 'ok', rows } : { host: 'unavailable', rows: [] });
+      },
+    );
+  });
+}
+
+/** The realpath of the git common directory of `directory` (shared by all its worktrees), else the directory itself. */
+export function locationOf(directory: string): string {
+  const absolute = resolve(directory);
+  try {
+    const common = execFileSync('git', ['rev-parse', '--git-common-dir'], {
+      cwd: absolute,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: HOST_READ_TIMEOUT_MS,
+      windowsHide: true,
+    }).trim();
+    return realpathSync(resolve(absolute, common));
+  } catch {
+    try {
+      return realpathSync(absolute);
+    } catch {
+      return absolute;
+    }
+  }
+}
+
+function hostAction(sessionId: string | null, kind: unknown, hasPanel: (sessionId: string) => boolean): string {
+  if (sessionId === null) return 'answer in the session terminal';
+  if (hasPanel(sessionId)) return `omc attention reply ${sessionId} <text>`;
+  return kind === 'background' ? `claude attach ${sessionId}` : 'answer in the session terminal';
+}
+
+function hostItem(row: HostRow, location: string | null, hasPanel: (sessionId: string) => boolean): AttentionItem | null {
+  if (row.status !== 'waiting' && row.state !== 'blocked') return null;
+  const waitingFor = text(row.waitingFor);
+  const { kind, severity } = (waitingFor === null ? undefined : WAITING_FOR.get(waitingFor)) ?? BLOCKED;
+  const sessionId = text(row.sessionId) ?? text(row.id);
+  return {
+    source: 'host',
+    kind,
+    severity,
+    waiting_on: 'user',
+    session_id: sessionId,
+    location,
+    started_at: isoOf(row.startedAt),
+    summary: text(row.name) ?? '',
+    recommended_action: hostAction(sessionId, row.kind, hasPanel),
+    operator_question: null,
+  };
+}
+
+/** Ultragoal goals that wait for a review decision: `review_blocked`, or `failed`. */
+async function ultragoalItems(cwd: string, location: string): Promise<AttentionItem[]> {
+  const planIds: Array<string | undefined> = await listUltragoalPlanIds(cwd);
+  if (existsSync(ultragoalGoalsPath(cwd))) planIds.push(undefined);
+
+  const items: AttentionItem[] = [];
+  for (const planId of planIds) {
+    let plan: UltragoalPlan;
+    try {
+      plan = await readUltragoalPlan(cwd, planId);
+    } catch {
+      continue;
+    }
+    for (const goal of plan.goals) {
+      if (goal.status !== 'review_blocked' && goal.status !== 'failed') continue;
+      items.push({
+        source: 'ultragoal',
+        kind: 'decision',
+        severity: 'medium',
+        waiting_on: 'user',
+        session_id: null,
+        location,
+        started_at: isoOf(goal.reviewBlockedAt ?? goal.failedAt ?? goal.updatedAt),
+        summary: goal.title,
+        recommended_action: 'omc ultragoal status',
+        operator_question: text(goal.failureReason),
+      });
+    }
+  }
+  return items;
+}
+
+/** Missions whose state is blocked, each mapped to the session it belongs to. */
+function missionItems(cwd: string, location: string, hasPanel: (sessionId: string) => boolean): AttentionItem[] {
+  const owners = new Map<string, string>();
+  const states: MissionBoardState[] = [];
+  for (const sessionId of listMissionBoardSessionIds(cwd)) {
+    const state = readMissionBoardState(cwd, sessionId);
+    if (!state) continue;
+    states.push(state);
+    for (const mission of state.missions) owners.set(mission.id, sessionId);
+  }
+
+  return mergeMissionBoardStates(states)
+    .missions.filter((mission) => mission.status === 'blocked')
+    .map((mission): AttentionItem => {
+      const sessionId = owners.get(mission.id) ?? null;
+      let recommended = 'answer in the session terminal';
+      if (sessionId !== null) recommended = hasPanel(sessionId) ? `omc attention reply ${sessionId} <text>` : `claude attach ${sessionId}`;
+      return {
+        source: 'mission',
+        kind: 'worker-blocked',
+        severity: 'medium',
+        waiting_on: 'user',
+        session_id: sessionId,
+        location,
+        started_at: isoOf(mission.updatedAt),
+        summary: mission.name,
+        recommended_action: recommended,
+        operator_question: null,
+      };
+    });
+}
+
+function compareTimes(a: string | null, b: string | null): number {
+  if (a === b) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  return Date.parse(a) - Date.parse(b);
+}
+
+function compareItems(a: AttentionItem, b: AttentionItem): number {
+  const bySeverity = SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity];
+  return bySeverity !== 0 ? bySeverity : compareTimes(a.started_at, b.started_at);
+}
+
+/**
+ * Collects the attention queue: one host read, one read of each OMC source, sorted by severity and then by start time.
+ * Without `all`, only the items of the location of `cwd` are kept. A host that fails is reported in `host`; the OMC
+ * items are listed either way.
+ */
+export async function collectAttention(options: CollectAttentionOptions): Promise<AttentionResult> {
+  const cwd = resolve(options.cwd);
+  const env = options.env ?? process.env;
+  const hasPanel = options.hasPanel ?? (() => false);
+  const here = locationOf(cwd);
+
+  const [host, ultragoal] = await Promise.all([readHost(env), ultragoalItems(cwd, here)]);
+
+  const locations = new Map<string, string>();
+  const hostItems: AttentionItem[] = [];
+  for (const row of host.rows) {
+    const rowCwd = text(row.cwd);
+    let location: string | null = null;
+    if (rowCwd !== null) {
+      location = locations.get(rowCwd) ?? locationOf(rowCwd);
+      locations.set(rowCwd, location);
+    }
+    const entry = hostItem(row, location, hasPanel);
+    if (entry) hostItems.push(entry);
+  }
+
+  const items = [...hostItems, ...ultragoal, ...missionItems(cwd, here, hasPanel)]
+    .filter((entry) => options.all === true || entry.location === here)
+    .sort(compareItems);
+  return { host: host.host, items };
+}
+
+/** One cache per directory (keyed by its realpath), so the HUD of a directory never shows the items of another one. */
+export function attentionCachePath(cwd: string): string {
+  let real = resolve(cwd);
+  try {
+    real = realpathSync(real);
+  } catch {
+    // The directory is gone: its path is the key.
+  }
+  const key = createHash('sha256').update(real).digest('hex').slice(0, 16);
+  return join(getGlobalOmcStateRoot(), `attention-cache-${key}.json`);
+}
+
+/**
+ * Claims the refresh of the cache of `cwd` for one HUD refresh window. True when no claim was made in the last
+ * ATTENTION_REFRESH_MS: each statusline render is a new process, so the claim is a stamp file next to the cache.
+ */
+export function claimAttentionRefresh(cwd: string): boolean {
+  const stamp = `${attentionCachePath(cwd)}.refresh`;
+  try {
+    const age = Date.now() - statSync(stamp).mtimeMs;
+    if (age >= 0 && age < ATTENTION_REFRESH_MS) return false;
+  } catch {
+    // No claim yet.
+  }
+  try {
+    mkdirSync(dirname(stamp), { recursive: true, mode: 0o700 });
+    writeFileSync(stamp, '', { mode: 0o600 });
+  } catch {
+    // An unwritable state root means no refresh, and the HUD keeps the cache it has.
+    return false;
+  }
+  return true;
+}
+
+/** Writes the result for the HUD. The file is replaced in one rename, so a reader never sees a partial file. */
+export function writeAttentionCache(result: AttentionResult, cwd: string, now: Date = new Date()): AttentionCache {
+  const cache: AttentionCache = { generatedAt: now.toISOString(), cwd, host: result.host, items: result.items };
+  const path = attentionCachePath(cwd);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const temp = `${path}.${process.pid}.tmp`;
+  writeFileSync(temp, JSON.stringify(cache, null, 2), { mode: 0o600 });
+  renameSync(temp, path);
+  return cache;
+}
+
+export function readAttentionCache(cwd: string): AttentionCache | null {
+  try {
+    const parsed = JSON.parse(readFileSync(attentionCachePath(cwd), 'utf8')) as Partial<AttentionCache>;
+    return typeof parsed.generatedAt === 'string' && Array.isArray(parsed.items) ? (parsed as AttentionCache) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A cache older than this is not shown: the HUD refreshes it at least once per ATTENTION_REFRESH_MS while it is on. */
+const ATTENTION_CACHE_MAX_AGE_MS = 60_000;
+
+/** The cache of `cwd` the HUD may show: none while OMC_ATTENTION is not 1, and none once the cache is stale. */
+export function readAttentionForHud(env: NodeJS.ProcessEnv, cwd: string): AttentionCache | null {
+  if (env.OMC_ATTENTION !== '1') return null;
+  const cache = readAttentionCache(cwd);
+  if (cache === null) return null;
+  const generatedAt = Date.parse(cache.generatedAt);
+  return Number.isFinite(generatedAt) && Date.now() - generatedAt <= ATTENTION_CACHE_MAX_AGE_MS ? cache : null;
+}

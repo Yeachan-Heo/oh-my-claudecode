@@ -1,0 +1,367 @@
+import { execFileSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { attentionCommand, attentionReply } from '../cli/commands/attention.js';
+import {
+  attentionCachePath,
+  claimAttentionRefresh,
+  collectAttention,
+  readAttentionForHud,
+  writeAttentionCache,
+  type AttentionItem,
+} from '../features/attention/index.js';
+import { sendToPane } from '../features/rate-limit-wait/tmux-detector.js';
+import { renderAttention } from '../hud/elements/attention.js';
+import { resolveSessionStatePaths } from '../lib/worktree-paths.js';
+import { loadAllMappings, type SessionMapping } from '../notifications/session-registry.js';
+import { ultragoalGoalsPath } from '../ultragoal/artifacts.js';
+
+vi.mock('../features/rate-limit-wait/tmux-detector.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../features/rate-limit-wait/tmux-detector.js')>();
+  return { ...actual, capturePaneContent: vi.fn(() => 'prompt'), sendToPane: vi.fn(() => true) };
+});
+
+vi.mock('../notifications/session-registry.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../notifications/session-registry.js')>();
+  return { ...actual, loadAllMappings: vi.fn((): SessionMapping[] => []) };
+});
+
+vi.mock('../notifications/reply-listener.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../notifications/reply-listener.js')>();
+  return {
+    ...actual,
+    buildDaemonConfig: vi.fn(async () => ({ includePrefix: false, maxMessageLength: 500 })),
+  };
+});
+
+const NOW = '2026-12-18T10:00:00.000Z';
+const originalPath = process.env.PATH ?? '';
+
+let root: string;
+let repo: string;
+let bin: string;
+let env: NodeJS.ProcessEnv;
+const originalOmcHome = process.env.OMC_HOME;
+
+function writeFakeClaude(body: string): void {
+  const path = join(bin, 'claude');
+  writeFileSync(path, `#!/bin/sh\n${body}\n`);
+  chmodSync(path, 0o755);
+}
+
+/** A fake `claude` that prints the given rows as `claude agents --json --all` does. */
+function hostRows(rows: unknown[]): void {
+  const file = join(root, 'rows.json');
+  writeFileSync(file, JSON.stringify(rows));
+  writeFakeClaude(`cat "${file}"`);
+}
+
+function writeUltragoalPlan(goals: Record<string, unknown>[]): void {
+  const path = ultragoalGoalsPath(repo);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(
+    path,
+    JSON.stringify({ version: 1, createdAt: NOW, updatedAt: NOW, briefPath: 'brief.md', goalsPath: path, ledgerPath: 'ledger.jsonl', goals }),
+  );
+}
+
+function writeBlockedMission(sessionId: string): void {
+  const path = resolveSessionStatePaths('mission-state', sessionId, repo).sessionScoped;
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(
+    path,
+    JSON.stringify({
+      updatedAt: NOW,
+      missions: [
+        {
+          id: `session:${sessionId}:ultrawork`,
+          source: 'session',
+          name: 'Build',
+          objective: 'Build the thing',
+          createdAt: NOW,
+          updatedAt: NOW,
+          status: 'blocked',
+          workerCount: 1,
+          taskCounts: { total: 1, pending: 0, blocked: 1, inProgress: 0, completed: 0, failed: 0 },
+          agents: [],
+          timeline: [],
+        },
+      ],
+    }),
+  );
+}
+
+function mapping(sessionId: string, tmuxPaneId: string): SessionMapping {
+  return {
+    platform: 'telegram',
+    messageId: 'm1',
+    sessionId,
+    tmuxPaneId,
+    tmuxSessionName: 'main',
+    event: 'session-idle',
+    createdAt: NOW,
+  };
+}
+
+function item(overrides: Partial<AttentionItem>): AttentionItem {
+  return {
+    source: 'host',
+    kind: 'permission',
+    severity: 'high',
+    waiting_on: 'user',
+    session_id: 's1',
+    location: '/r/.git',
+    started_at: null,
+    summary: '',
+    recommended_action: 'claude attach s1',
+    operator_question: null,
+    ...overrides,
+  };
+}
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'attention-'));
+  repo = join(root, 'r');
+  bin = join(root, 'bin');
+  mkdirSync(join(repo, 'sub'), { recursive: true });
+  mkdirSync(bin);
+  execFileSync('git', ['init', '-q', repo]);
+  process.env.OMC_HOME = join(root, 'home');
+  env = { ...process.env, PATH: `${bin}:${originalPath}`, OMC_ATTENTION: '1' };
+  vi.mocked(loadAllMappings).mockReturnValue([]);
+  vi.mocked(sendToPane).mockClear();
+});
+
+afterEach(() => {
+  if (originalOmcHome === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = originalOmcHome;
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe('omc attention: host sessions', () => {
+  it('lists the sessions that wait for a person, most severe first, in one location', async () => {
+    hostRows([
+      { sessionId: 'A', kind: 'interactive', status: 'waiting', waitingFor: 'permission prompt', cwd: repo },
+      { sessionId: 'B', kind: 'background', state: 'blocked', cwd: join(repo, 'sub') },
+      { sessionId: 'C', kind: 'interactive', status: 'busy', cwd: repo },
+    ]);
+
+    const result = await collectAttention({ cwd: repo, env });
+
+    expect(result.host).toBe('ok');
+    expect(result.items.map((entry) => [entry.session_id, entry.kind, entry.severity])).toEqual([
+      ['A', 'permission', 'high'],
+      ['B', 'blocked', 'medium'],
+    ]);
+    expect(new Set(result.items.map((entry) => entry.location))).toEqual(new Set([realpathSync(join(repo, '.git'))]));
+    expect(result.items[0]).toMatchObject({ waiting_on: 'user', operator_question: null, recommended_action: 'answer in the session terminal' });
+    expect(result.items[1].recommended_action).toBe('claude attach B');
+  });
+
+  it('keeps the OMC items and reports host unavailable when the host command exits 1', async () => {
+    writeFakeClaude('echo boom >&2\nexit 1');
+    writeUltragoalPlan([
+      { id: 'g1', title: 'Ship it', objective: 'ship', status: 'review_blocked', attempt: 1, createdAt: NOW, updatedAt: NOW, reviewBlockedAt: NOW, failureReason: 'tests red' },
+    ]);
+
+    const result = await attentionCommand({ json: true }, { cwd: repo, env });
+
+    expect(result.code).toBe(0);
+    const parsed = JSON.parse(result.stdout) as { host: string; items: AttentionItem[] };
+    expect(parsed.host).toBe('unavailable');
+    expect(parsed.items).toHaveLength(1);
+    expect(parsed.items[0].source).toBe('ultragoal');
+  });
+
+  it('reports host timeout within the 2 s limit', async () => {
+    writeFakeClaude('exec sleep 5');
+
+    const started = Date.now();
+    const result = await collectAttention({ cwd: repo, env });
+
+    expect(result.host).toBe('timeout');
+    expect(Date.now() - started).toBeLessThan(3000);
+  }, 10_000);
+});
+
+describe('omc attention: OMC sources', () => {
+  it('lists a review_blocked ultragoal goal as a decision', async () => {
+    hostRows([]);
+    writeUltragoalPlan([
+      { id: 'g1', title: 'Ship it', objective: 'ship', status: 'review_blocked', attempt: 1, createdAt: NOW, updatedAt: NOW, reviewBlockedAt: NOW, failureReason: 'tests red' },
+      { id: 'g2', title: 'Later', objective: 'later', status: 'pending', attempt: 0, createdAt: NOW, updatedAt: NOW },
+    ]);
+
+    const result = await collectAttention({ cwd: repo, env });
+
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toMatchObject({
+      source: 'ultragoal',
+      kind: 'decision',
+      severity: 'medium',
+      session_id: null,
+      summary: 'Ship it',
+      recommended_action: 'omc ultragoal status',
+      operator_question: 'tests red',
+    });
+  });
+
+  it('lists a blocked mission as a worker-blocked item of its session', async () => {
+    hostRows([]);
+    writeBlockedMission('A');
+
+    const result = await collectAttention({ cwd: repo, env });
+
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toMatchObject({
+      source: 'mission',
+      kind: 'worker-blocked',
+      severity: 'medium',
+      session_id: 'A',
+      recommended_action: 'claude attach A',
+    });
+  });
+});
+
+describe('omc attention reply', () => {
+  it('sends the reply into the panel of a session that has one', async () => {
+    vi.mocked(loadAllMappings).mockReturnValue([mapping('A', '%7')]);
+
+    const result = await attentionReply('A', 'yes', { env });
+
+    expect(result.code).toBe(0);
+    expect(sendToPane).toHaveBeenCalledTimes(1);
+    expect(sendToPane).toHaveBeenCalledWith('%7', 'yes', true);
+  });
+
+  it('exits 1 and names claude attach when the session has no panel', async () => {
+    const result = await attentionReply('B', 'yes', { env });
+
+    expect(result.code).toBe(1);
+    expect(result.stdout).toContain('claude attach B');
+    expect(sendToPane).not.toHaveBeenCalled();
+  });
+
+  it('exits 1 and sends nothing while OMC_ATTENTION is off', async () => {
+    vi.mocked(loadAllMappings).mockReturnValue([mapping('A', '%7')]);
+
+    const result = await attentionReply('A', 'yes', { env: { ...env, OMC_ATTENTION: '0' } });
+
+    expect(result.code).toBe(1);
+    expect(sendToPane).not.toHaveBeenCalled();
+  });
+
+  it('exits 1 when the pane does not take the reply', async () => {
+    vi.mocked(loadAllMappings).mockReturnValue([mapping('A', '%7')]);
+    vi.mocked(sendToPane).mockReturnValueOnce(false);
+
+    const result = await attentionReply('A', 'yes', { env });
+
+    expect(result.code).toBe(1);
+    expect(sendToPane).toHaveBeenCalledTimes(1);
+  });
+
+  it('exits 1 for an empty reply without sending anything', async () => {
+    vi.mocked(loadAllMappings).mockReturnValue([mapping('A', '%7')]);
+
+    const result = await attentionReply('A', '   ', { env });
+
+    expect(result.code).toBe(1);
+    expect(sendToPane).not.toHaveBeenCalled();
+  });
+});
+
+describe('omc attention switch and HUD cache', () => {
+  it('prints the switch requirement and gives the HUD no state while OMC_ATTENTION is unset', async () => {
+    const off: NodeJS.ProcessEnv = { ...env };
+    delete off.OMC_ATTENTION;
+    hostRows([{ sessionId: 'A', kind: 'interactive', status: 'waiting', waitingFor: 'input needed', cwd: repo }]);
+    await attentionCommand({ refreshCache: true }, { cwd: repo, env });
+
+    const result = await attentionCommand({}, { cwd: repo, env: off });
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('OMC_ATTENTION=1');
+    expect(readAttentionForHud(off, repo)).toBeNull();
+    expect(readAttentionForHud(env, repo)?.items).toHaveLength(1);
+  });
+
+  it('writes the cache the HUD reads when refreshed', async () => {
+    hostRows([{ sessionId: 'A', kind: 'interactive', status: 'waiting', waitingFor: 'permission prompt', cwd: repo }]);
+
+    const result = await attentionCommand({ refreshCache: true }, { cwd: repo, env });
+    const cache = readAttentionForHud(env, repo);
+
+    expect(result.code).toBe(0);
+    expect(cache?.items.map((entry) => entry.session_id)).toEqual(['A']);
+    expect(typeof cache?.generatedAt).toBe('string');
+    expect(JSON.parse(readFileSync(attentionCachePath(repo), 'utf8')).host).toBe('ok');
+  });
+
+  it('keeps the cache of each directory apart, so a HUD shows only the items of its own directory', () => {
+    const other = join(root, 'other');
+    mkdirSync(other);
+    execFileSync('git', ['init', '-q', other]);
+    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'A' })] }, repo);
+    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'B' })] }, other);
+
+    expect(readAttentionForHud(env, repo)?.items.map((entry) => entry.session_id)).toEqual(['A']);
+    expect(readAttentionForHud(env, other)?.items.map((entry) => entry.session_id)).toEqual(['B']);
+  });
+
+  it('lets one refresh start per directory within the refresh window', () => {
+    expect(claimAttentionRefresh(repo)).toBe(true);
+    expect(claimAttentionRefresh(repo)).toBe(false);
+    expect(claimAttentionRefresh(join(repo, 'sub'))).toBe(true);
+  });
+
+  it('starts a refresh again once the window has run out, and when the stamp lies in the future', () => {
+    expect(claimAttentionRefresh(repo)).toBe(true);
+    const stamp = `${attentionCachePath(repo)}.refresh`;
+    const at = (ms: number) => new Date(Date.now() + ms);
+    utimesSync(stamp, at(-9_000), at(-9_000));
+    expect(claimAttentionRefresh(repo)).toBe(false);
+    utimesSync(stamp, at(-11_000), at(-11_000));
+    expect(claimAttentionRefresh(repo)).toBe(true);
+    utimesSync(stamp, at(60_000), at(60_000));
+    expect(claimAttentionRefresh(repo)).toBe(true);
+  });
+
+  it('answers false instead of throwing when the state root cannot be written', () => {
+    const blocker = join(root, 'not-a-dir');
+    writeFileSync(blocker, '');
+    process.env.OMC_HOME = join(blocker, 'home');
+
+    expect(() => claimAttentionRefresh(repo)).not.toThrow();
+    expect(claimAttentionRefresh(repo)).toBe(false);
+  });
+
+  it('gives the HUD no cache once the cache is older than a minute', () => {
+    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'OLD' })] }, repo, new Date(Date.now() - 120_000));
+    expect(readAttentionForHud(env, repo)).toBeNull();
+
+    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'NEW' })] }, repo);
+    expect(readAttentionForHud(env, repo)?.items.map((entry) => entry.session_id)).toEqual(['NEW']);
+  });
+});
+
+describe('HUD attention element', () => {
+  it('renders the count and the first items', () => {
+    const line = renderAttention({
+      generatedAt: NOW,
+      cwd: repo,
+      host: 'ok',
+      items: [item({ session_id: 's1', kind: 'permission' }), item({ session_id: 's2', kind: 'blocked', severity: 'medium' })],
+    });
+
+    expect(line).toContain('ATTN 2');
+    expect(line).toContain('s1 permission');
+  });
+
+  it('renders nothing without items', () => {
+    expect(renderAttention(null)).toBeNull();
+    expect(renderAttention({ generatedAt: NOW, cwd: repo, host: 'ok', items: [] })).toBeNull();
+  });
+});

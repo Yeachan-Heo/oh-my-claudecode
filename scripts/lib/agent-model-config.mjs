@@ -1,3 +1,4 @@
+/* global process */
 /**
  * Per-agent model resolution for the registered PreToolUse hook.
  *
@@ -124,11 +125,23 @@ const DEPRECATED_ROLE_ALIASES = {
   reviewer: 'code-reviewer',
 };
 
+// Mirrors src/config/model-profiles.ts:selectModelProfileName. OMC_MODEL_PROFILE wins;
+// otherwise activeModelProfile from the project file, then from the user file.
+function selectModelProfileName(user, project, envName) {
+  const fromEnv = typeof envName === 'string' ? envName.trim() : '';
+  if (fromEnv) return fromEnv;
+  const fromFile = typeof project?.activeModelProfile === 'string'
+    ? project.activeModelProfile
+    : typeof user?.activeModelProfile === 'string' ? user.activeModelProfile : '';
+  return fromFile.trim() || undefined;
+}
+
 /**
  * Resolve the configured per-agent model for a subagent_type from config.jsonc.
  * Returns the raw configured model string (e.g. "sonnet", "claude-opus-4-6"),
- * or null when no per-agent override is configured. Project config takes
- * precedence over user config, matching loadConfig()'s merge order.
+ * or null when no per-agent override is configured. Same order as loadConfig():
+ * the active profile (project over user) sits above the base agents (project
+ * over user). An unknown profile name leaves the base agents in charge.
  */
 export function resolveConfiguredAgentModel(subagentType, cwd) {
   const raw = (typeof subagentType === 'string' ? subagentType : '').replace(/^oh-my-claudecode:/, '');
@@ -138,10 +151,12 @@ export function resolveConfiguredAgentModel(subagentType, cwd) {
   if (!key) return null;
 
   const paths = getConfigPaths(cwd);
-  // Project config takes precedence over user config (loadConfig merge order).
-  for (const path of [paths.project, paths.user]) {
-    const config = loadJsoncFile(path);
-    const model = config?.agents?.[key]?.model;
+  const user = loadJsoncFile(paths.user);
+  const project = loadJsoncFile(paths.project);
+  const profileName = selectModelProfileName(user, project, process.env.OMC_MODEL_PROFILE);
+  const profileAgents = (config) => (profileName ? config?.modelProfiles?.[profileName]?.agents : undefined);
+  for (const agents of [profileAgents(project), profileAgents(user), project?.agents, user?.agents]) {
+    const model = agents?.[key]?.model;
     if (typeof model === 'string' && model.trim()) return model.trim();
   }
   return null;

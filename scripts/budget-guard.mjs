@@ -27,6 +27,7 @@ import { join } from 'path';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { logEnforcement } from './lib/enforcement-log.mjs';
+import { yieldToDispatcher } from './lib/stop-primary.mjs';
 
 const GUARDED_MODES = ['ralph', 'autopilot', 'team', 'ultragoal'];
 const TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024;
@@ -140,6 +141,7 @@ function blockReason({ mode, spend, budget }) {
 }
 
 async function main() {
+  if (yieldToDispatcher()) return;
   const started = Date.now();
   const enforce = process.env.OMC_BUDGET_ENFORCE || 'shadow';
   if (enforce === 'off') process.exit(0);

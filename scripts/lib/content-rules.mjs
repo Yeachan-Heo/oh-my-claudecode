@@ -1,6 +1,8 @@
 /**
  * Content rules (OMC_CONTENT_RULES=1, default off): rule files with a `condition` that is matched against the text of a tool
- * call (PreToolUse), a tool response (PostToolUse) or the final assistant text (Stop). The discovery, the parsing and the
+ * call (PreToolUse), a tool response (PostToolUse) or the final assistant text (Stop). With OMC_CONTENT_RULES_WHEN=1 a rule may
+ * hold a `when` block (checked on the call, see content-rule-when.mjs) and classifier judges (content-rule-judge.mjs), and a
+ * rule may have a `when` block without a condition. The discovery, the parsing and the
  * matching live in the rules injector (dist/hooks/rules-injector, from src/hooks/rules-injector). This module runs them
  * for the hooks and keeps the state of one agent of one session: the parsed rule files (an index keyed by file, valid while
  * mtime and size agree), the rules that fired, and the rules disabled after a timeout. Its log rows never hold rule text
@@ -18,6 +20,9 @@ import { appendRegularFile } from './regular-file.mjs';
 import { withStateFileLockSync } from './state-lock.mjs';
 import { isAuthenticationError, isContextLimitStop, isUserAbort } from './stop-reasons.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './state-root.mjs';
+import { contextKeysOf, exitCodeOf, intentOf, judgeKeysHold, judgeKeysOf, recentCallsOf, whenHolds, whenIsValid } from './content-rule-when.mjs';
+import { readTranscriptTail } from './transcript-reader.mjs';
+import { classifierIsValid, judgeRule } from './content-rule-judge.mjs';
 
 /** Bytes of one rule text in a deny reason, a Stop reason or a remind text. */
 export const CONTENT_RULE_TEXT_BYTES = 2000;
@@ -36,6 +41,12 @@ export function contentRulesEnabled(env = process.env) {
 
 /** The exports of the rules injector that the content rules call. A dist built before them is treated as missing. */
 const INJECTOR_EXPORTS = ['collectContentRuleFiles', 'loadContentRule', 'matchContentRules'];
+
+
+/** Call conditions (`when`) and judges (`classifier`) are read only with OMC_CONTENT_RULES_WHEN=1. */
+export function contentRuleWhenEnabled(env = process.env) {
+  return env.OMC_CONTENT_RULES_WHEN === '1';
+}
 
 let injectorPromise = null;
 /** The rules injector module from dist/, or null when dist is not built or predates the content-rule exports. Loaded once per process. */
@@ -159,7 +170,7 @@ function fileStamp(path) {
  * `stateDir` is the state directory of the hook (the rule log is written under it). A missing dist/ gives an empty rule
  * list, with one `dist-missing` row per session.
  */
-export async function openContentRules({ directory, sessionId, agentId = '', stateDir }) {
+export async function openContentRules({ directory, sessionId, agentId = '', stateDir, transcriptPath = '' }) {
   if (!contentRulesEnabled() || !sessionId) return null;
   const agent = agentId || '';
   const memoryFile = `content-rules-${agent ? agent.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 120) : 'main'}.json`;
@@ -178,11 +189,14 @@ export async function openContentRules({ directory, sessionId, agentId = '', sta
     return base;
   }
 
+  const whenOn = contentRuleWhenEnabled();
   const index = readJson(indexPath, { entries: {} });
-  const entries = index.entries && typeof index.entries === 'object' ? index.entries : {};
+  // The parsed rules depend on the `when` switch, so an index written with the other setting is not reused.
+  const reusable = index.whenOn === whenOn;
+  const entries = reusable && index.entries && typeof index.entries === 'object' ? index.entries : {};
   const nextEntries = {};
   const rows = [];
-  let changed = false;
+  let changed = !reusable;
   const loaded = [];
   let isSafe; // loaded with the first rule file that has to be parsed: a valid index needs no safe-regex
   for (const file of injector.collectContentRuleFiles(directory)) {
@@ -206,11 +220,71 @@ export async function openContentRules({ directory, sessionId, agentId = '', sta
     if (entry.result?.rule) loaded.push(entry.result.rule);
   }
   if (Object.keys(entries).some((path) => !(path in nextEntries))) changed = true;
-  if (changed) writeJsonLocked(indexPath, { version: 1, entries: nextEntries });
+  if (changed) writeJsonLocked(indexPath, { version: 1, whenOn, entries: nextEntries });
   for (const row of rows) appendRow(stateDir, row);
 
+  // A rule whose `when` block or classifier is unusable is skipped; its row is written once per session, not per call.
+  for (const rule of loaded) {
+    const fault = ruleFault(rule);
+    if (!fault) continue;
+    const key = `${fault}:${rule.contentHash}`;
+    let first = false;
+    updateMemory(memoryPath, (memory) => {
+      first = !memory.logged[key];
+      memory.logged[key] = true;
+    });
+    if (first) appendRow(stateDir, { rule: rule.relativePath, reason: fault, session_id: sessionId, agent_id: agent });
+  }
+
   const disabled = readMemory(memoryPath).disabled;
-  return { ...base, injector, rules: loaded.filter((rule) => !(rule.contentHash in disabled)) };
+  const usable = loaded.filter((rule) => !ruleFault(rule) && !(rule.contentHash in disabled));
+  return { ...base, injector, rules: usable, context: await readCallContext(usable, { directory, transcriptPath }) };
+}
+
+/** Why a loaded rule is not usable: 'invalid-classifier' or 'invalid-when', or null when it is usable. */
+function ruleFault(rule) {
+  if (!Object.values(rule.metadata.classifier ?? {}).every(classifierIsValid)) return 'invalid-classifier';
+  return whenIsValid(rule.metadata.when, rule.metadata.classifier) ? null : 'invalid-when';
+}
+
+/**
+ * What the `when` keys read beyond the call: the start of the last user message (`intent`), the objective of the active
+ * ultragoal (`goal`) and the last tool calls of the transcript (`recent_calls`). Only the keys the loaded rules use are read.
+ */
+async function readCallContext(rules, { directory, transcriptPath }) {
+  const keys = new Set(rules.flatMap((rule) => contextKeysOf(rule.metadata.when)));
+  const context = {};
+  if (keys.has('intent') || keys.has('recent_calls')) {
+    // Null when the transcript cannot be read: the keys then do not hold, instead of holding for an empty transcript.
+    const entries = await transcriptEntries(transcriptPath);
+    if (entries !== null && keys.has('intent')) context.intent = intentOf(entries);
+    if (entries !== null && keys.has('recent_calls')) context.recentCalls = recentCallsOf(entries);
+  }
+  if (keys.has('goal')) context.goal = await activeGoalObjective(directory);
+  return context;
+}
+
+async function transcriptEntries(transcriptPath) {
+  if (!transcriptPath) return null;
+  try {
+    // The last user message and the last tool calls are at the end; a whole large transcript is not parsed on every call.
+    return (await readTranscriptTail(transcriptPath)).entries;
+  } catch {
+    return null;
+  }
+}
+
+/** The objective of the active ultragoal goal, with the runtime's own plan resolution; '' when there is none. */
+async function activeGoalObjective(directory) {
+  try {
+    const artifacts = await import(pathToFileURL(join(runtimeBase(), 'dist', 'ultragoal', 'artifacts.js')).href);
+    const planId = await artifacts.resolveActivePlanId(directory);
+    const plan = await artifacts.readUltragoalPlan(directory, planId);
+    const goal = plan.goals?.find((candidate) => candidate.id === plan.activeGoalId);
+    return typeof goal?.objective === 'string' ? goal.objective : '';
+  } catch {
+    return '';
+  }
 }
 
 /**
@@ -229,7 +303,42 @@ function matchRules(session, input) {
   for (const rule of skipped) {
     appendRow(session.stateDir, { rule: rule.relativePath, reason: truncated ? 'text-truncated' : 'call-budget', session_id: session.sessionId, agent_id: session.agentId });
   }
-  return { matches, skipped };
+  return {
+    matches: matches.filter((rule) => ruleMatches(session, rule, input)),
+    skipped,
+  };
+}
+
+/**
+ * The `when` block of a rule, checked on the call after its text condition matched. The keys of the call go first; the judge
+ * is asked only when they hold, and then its facts decide the judge keys.
+ */
+function ruleMatches(session, rule, input) {
+  const { when } = rule.metadata;
+  if (when === undefined) return true;
+  if (!whenHolds(when, { ...input, ...session.context, injector: session.injector, projectRoot: rule.projectRoot })) return false;
+  if (judgeKeysOf(when).length === 0) return true;
+  return judgeKeysHold(when, judgeFactsOf(session, rule, input));
+}
+
+/** The judge's facts for one rule and call, or null when no answer counts. A judge error is logged with its short reason only. */
+function judgeFactsOf(session, rule, input) {
+  const outcome = judgeRule({
+    classifier: rule.metadata.classifier,
+    state: {
+      tool: input.toolName,
+      input: input.on === 'tool-input' ? input.text : input.inputText,
+      output: input.on === 'tool-input' ? undefined : input.text,
+      intent: session.context?.intent,
+    },
+    sessionId: session.sessionId,
+  });
+  if (!outcome) return null;
+  if (outcome.error) {
+    appendRow(session.stateDir, { rule: rule.relativePath, reason: 'judge-error', detail: outcome.error, session_id: session.sessionId, agent_id: session.agentId });
+    return null;
+  }
+  return outcome.facts;
 }
 
 function ruleText(rule) {
@@ -278,6 +387,7 @@ export function preToolContentDecision(session, { toolName, toolInput }) {
     on: 'tool-input',
     toolName,
     filePath: typeof input.file_path === 'string' ? input.file_path : undefined,
+    command: typeof input.command === 'string' ? input.command : undefined,
     text: toolInputText(toolInput),
   });
   const deny = matches.find((rule) => rule.metadata.action === 'deny');
@@ -306,7 +416,10 @@ export function postToolContentDecision(session, { toolName, toolInput, toolResp
       on: 'tool-output',
       toolName,
       filePath: typeof input.file_path === 'string' ? input.file_path : undefined,
+      command: typeof input.command === 'string' ? input.command : undefined,
+      inputText: toolInputText(toolInput),
       text,
+      exitCode: exitCodeOf(text),
     });
     for (const rule of matches) matched.add(rule);
   }
@@ -342,6 +455,7 @@ export async function stopContentBlock(data) {
       sessionId: data.session_id || data.sessionId || '',
       agentId: data.agent_id || data.agentId || '',
       stateDir: join(await resolveOmcStateRoot(directory), 'state'),
+      transcriptPath: data.transcript_path || data.transcriptPath || '',
     });
     const decision = session && stopContentDecision(session, {
       lastAssistantMessage: typeof data.last_assistant_message === 'string' ? data.last_assistant_message : '',

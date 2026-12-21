@@ -7,6 +7,7 @@
 import type { HudRenderContext, HudConfig, LayoutConfig } from "./types.js";
 import { DEFAULT_HUD_CONFIG, DEFAULT_ELEMENT_ORDER, DEFAULT_HUD_LABELS } from "./types.js";
 import { bold, dim } from "./colors.js";
+import { renderMetrics } from "./elements/metrics.js";
 import { isRuntimePackageLocal } from "../lib/version.js";
 import { stringWidth, getCharWidth } from "../utils/string-width.js";
 import { renderRalph } from "./elements/ralph.js";
@@ -52,6 +53,7 @@ import { renderMissionBoard } from "./mission-board.js";
 import { renderSessionSummary } from "./elements/session-summary.js";
 import { renderLastTool } from "./elements/last-tool.js";
 import { renderJev } from "./elements/jev.js";
+import { renderAttention } from "./elements/attention.js";
 
 /**
  * ANSI escape sequence regex (matches SGR and other CSI sequences).
@@ -556,6 +558,11 @@ export async function render(
     rendered.set("accountPool", renderAccountPool(context.accountPool));
   }
 
+  if (enabledElements.attention && context.attention) {
+    const attention = renderAttention(context.attention);
+    if (attention) rendered.set("attention", attention);
+  }
+
   // -- detail-group elements --
 
   if (
@@ -564,6 +571,17 @@ export async function render(
   ) {
     const mbLines = renderMissionBoard(context.missionBoard, config.missionBoard);
     if (mbLines.length > 0) renderedDetail.set("missionBoard", mbLines);
+  }
+
+  if (enabledElements.metrics && context.metricCharts?.length) {
+    // The full form (a title and a line per row) is for the watch loop and the full preset; the other presets keep one line per chart.
+    const metricLines = renderMetrics(
+      context.metricCharts.flatMap((agent) => agent.charts),
+      config.maxWidth,
+      enabledElements.maxOutputLines,
+      context.metricsDetailed === true || config.preset === "full",
+    );
+    if (metricLines.length > 0) renderedDetail.set("metrics", metricLines);
   }
 
   const ctxWarning = renderContextLimitWarning(

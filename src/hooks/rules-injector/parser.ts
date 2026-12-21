@@ -11,6 +11,8 @@ import type {
   ContentRuleAction,
   ContentRuleEvent,
   ContentRuleRepeat,
+  FlowMap,
+  FlowValue,
   RuleMetadata,
   RuleFrontmatterResult,
 } from './types.js';
@@ -105,12 +107,162 @@ function parseYamlContent(yamlContent: string): RuleMetadata {
       const repeat = parseStringValue(rawValue);
       if (isOneOf(repeat, CONTENT_RULE_REPEATS)) metadata.repeat = repeat;
       else markInvalid(metadata, key);
+    } else if ((key === 'when' || key.startsWith('classifier.')) && contentRuleWhenOn()) {
+      // Read from the raw line: a quoted value may hold a ` #` that the trailing-comment strip would cut.
+      parseWhenKey(metadata, key, line.slice(colonIndex + 1));
     }
 
     i++;
   }
 
   return metadata;
+}
+
+/** Call conditions and judges are read only with OMC_CONTENT_RULES_WHEN=1; without it their keys are ignored, as before. */
+function contentRuleWhenOn(): boolean {
+  return process.env.OMC_CONTENT_RULES_WHEN === '1';
+}
+
+const CLASSIFIER_NAME = /^[A-Za-z0-9_-]+$/;
+
+/** Stores a `when` map or a `classifier.<name>` map. Any other value marks the key invalid, which skips the rule. */
+function parseWhenKey(metadata: RuleMetadata, key: string, rawValue: string): void {
+  const value = parseFlowValue(rawValue);
+  if (key === 'when') {
+    if (isFlowMap(value)) metadata.when = value;
+    else markInvalid(metadata, key);
+    return;
+  }
+  const name = key.slice('classifier.'.length);
+  if (CLASSIFIER_NAME.test(name) && isFlowMap(value)) {
+    metadata.classifier = { ...metadata.classifier, [name]: value };
+  } else {
+    markInvalid(metadata, key);
+  }
+}
+
+function isFlowMap(value: FlowValue | undefined): value is FlowMap {
+  return value !== undefined && typeof value === 'object' && !Array.isArray(value);
+}
+
+interface FlowCursor {
+  text: string;
+  pos: number;
+  depth: number;
+}
+
+/** Nesting of flow maps and lists a rule file may hold; a deeper value is not read (the key is absent), so a file cannot exhaust the stack. */
+const FLOW_MAX_DEPTH = 8;
+
+/**
+ * One inline flow value at the start of `text`: a `{ key: value }` map, a `[ ... ]` list, a quoted string or a bare word.
+ * Undefined unless nothing but spaces or a ` # comment` follows it.
+ */
+function parseFlowValue(text: string): FlowValue | undefined {
+  const cursor: FlowCursor = { text, pos: 0, depth: 0 };
+  const value = readFlow(cursor);
+  if (value === undefined) return undefined;
+  const rest = text.slice(cursor.pos).trim();
+  return rest === '' || rest.startsWith('#') ? value : undefined;
+}
+
+function skipSpaces(cursor: FlowCursor): void {
+  while (cursor.pos < cursor.text.length && /\s/.test(cursor.text[cursor.pos])) cursor.pos++;
+}
+
+function readFlow(cursor: FlowCursor): FlowValue | undefined {
+  skipSpaces(cursor);
+  const char = cursor.text[cursor.pos];
+  if (char === '{' || char === '[') {
+    if (cursor.depth >= FLOW_MAX_DEPTH) return undefined;
+    cursor.depth++;
+    try {
+      return char === '{' ? readFlowMap(cursor) : readFlowList(cursor);
+    } finally {
+      cursor.depth--;
+    }
+  }
+  if (char === '"' || char === "'") return readQuoted(cursor);
+  return readBare(cursor, false);
+}
+
+function readFlowMap(cursor: FlowCursor): FlowMap | undefined {
+  cursor.pos++;
+  const map: FlowMap = {};
+  skipSpaces(cursor);
+  if (cursor.text[cursor.pos] === '}') {
+    cursor.pos++;
+    return map;
+  }
+  for (;;) {
+    skipSpaces(cursor);
+    const char = cursor.text[cursor.pos];
+    const key = char === '"' || char === "'" ? readQuoted(cursor) : readBare(cursor, true);
+    if (key === undefined) return undefined;
+    skipSpaces(cursor);
+    if (cursor.text[cursor.pos] !== ':') return undefined;
+    cursor.pos++;
+    const value = readFlow(cursor);
+    if (value === undefined) return undefined;
+    map[key] = value;
+    skipSpaces(cursor);
+    const separator = cursor.text[cursor.pos];
+    cursor.pos++;
+    if (separator === '}') return map;
+    if (separator !== ',') return undefined;
+  }
+}
+
+function readFlowList(cursor: FlowCursor): FlowValue[] | undefined {
+  cursor.pos++;
+  const items: FlowValue[] = [];
+  skipSpaces(cursor);
+  if (cursor.text[cursor.pos] === ']') {
+    cursor.pos++;
+    return items;
+  }
+  for (;;) {
+    const item = readFlow(cursor);
+    if (item === undefined) return undefined;
+    items.push(item);
+    skipSpaces(cursor);
+    const separator = cursor.text[cursor.pos];
+    cursor.pos++;
+    if (separator === ']') return items;
+    if (separator !== ',') return undefined;
+  }
+}
+
+/** A double-quoted string unescapes only \\ and \"; any other backslash stays, so a regular expression keeps \s. */
+function readQuoted(cursor: FlowCursor): string | undefined {
+  const quote = cursor.text[cursor.pos];
+  let value = '';
+  for (let i = cursor.pos + 1; i < cursor.text.length; i++) {
+    const char = cursor.text[i];
+    if (quote === '"' && char === '\\' && i + 1 < cursor.text.length && /["\\]/.test(cursor.text[i + 1])) {
+      value += cursor.text[++i];
+    } else if (char === quote) {
+      cursor.pos = i + 1;
+      return value;
+    } else {
+      value += char;
+    }
+  }
+  return undefined;
+}
+
+function readBare(cursor: FlowCursor, isKey: boolean): string | undefined {
+  const { text } = cursor;
+  let end = cursor.pos;
+  while (end < text.length) {
+    const char = text[end];
+    if (char === ',' || char === '}' || char === ']' || char === '{' || char === '[' || (isKey && char === ':')) break;
+    if (char === '#' && (end === cursor.pos || /\s/.test(text[end - 1]))) break;
+    end++;
+  }
+  const value = text.slice(cursor.pos, end).trim();
+  cursor.pos = end;
+  return value === '' ? undefined : value;
 }
 
 const CONTENT_RULE_EVENTS: readonly ContentRuleEvent[] = ['tool-input', 'tool-output', 'final-text'];

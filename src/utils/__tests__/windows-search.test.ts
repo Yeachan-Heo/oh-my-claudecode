@@ -164,6 +164,8 @@ describe('every Node entry point hardens the Windows executable search', () => {
       found.add(`scripts/provider/${name}`);
     }
     found.add('src/features/watch-pr/capture-cli.ts'); // documented direct capture entry (skills/babysit)
+    found.add('scripts/change-window-hook.mjs'); // the git hook wrappers of the change window start it in the repository
+    found.add('scripts/attention-host-probe.mjs'); // starts `claude agents`
     return [...found].sort();
   }
 

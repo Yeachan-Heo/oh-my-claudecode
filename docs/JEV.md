@@ -567,6 +567,7 @@ Every registered judgment point with its status, lifecycle hook, decision, and b
 | `simplifier-trigger` | `experimental` | Stop | code-simplifier | Is this change simplification-worthy? | Noul | No | 200 | low | not recorded |
 | `compaction`* | `experimental` | session.compact | jev-compaction module | How much will each tool result still be needed (plus: is a pasted tag the user's own writing, and is each block still needed word for word)? | ts: Score; hook: Score + Noul paste + block score (paste and block score depend on OMC_JEV_COMPACT_PASTES and OMC_JEV_COMPACT_BLOCKS) | **Yes** | 4000 | medium | not recorded |
 | `delegation`* | `experimental` | PreToolUse | pre-tool-enforcer (coordinator sessions) | Should this task go to an agent in this session or to a separate background session? | Choice | No | 200 | medium | not recorded |
+| `content-rule-judge` | `experimental` | PreToolUse, PostToolUse, Stop | content-rules (scripts/lib/content-rule-judge.mjs) | Does this call or its response answer a classifier question of a content rule? The questions come from the rule file. | — | No | 2000 | medium | not recorded |
 | `session-routing`* | `experimental` | session start | jev-session launcher | Which model and effort should a launched background session run with? | Choice + Score | No | 200 | medium | not recorded |
 
 Excerpt default: the maximum string length sent in state when neither `OMC_JEV_EXCERPT_CHARS_<POINT>` nor, for a point without its own default, `OMC_JEV_EXCERPT_CHARS` is set (global default 200). Priority: the share of a machine-wide `OMC_JEV_MAX_RPM` limit the point may use before it is held back (high 100%, medium 85%, low 60%), together with the shared breaker pauses (60/600/60 s, capped at 1800 s; see [Shared breaker and request limit](#shared-breaker-and-request-limit)).
@@ -754,6 +755,10 @@ export OMC_JEV_EXCERPT_CHARS=500
 ```
 
 Once the request budget is exhausted, all remaining points run heuristic twins.
+
+### Off-record sessions
+
+`OMC_OFF_RECORD=1` (default: unset, off) makes a session that the user switched with a prompt whose first line is `omc: off-record` send nothing out: no Jev request from the hooks, the script channel or the compaction module, no notification (`notify`, the session end callbacks), no OpenClaw wake, and no session summary in the HUD. `omc: on-record` switches the session back. Without the variable nothing changes for sending; `omc: off-record` writes nothing and says that the session did not start (a systemMessage). The switch is one empty marker at `<Jev log directory>/off-record/<session id>`, where the Jev log directory is `OMC_JEV_LOG_DIR`, else `~/.omc/state/jev`; every reader checks that marker whatever the working directory. A new session id (after `/clear`, a fork, or a resume that gets a new id) starts on record. Memory writes are not covered by this switch.
 
 ### Example Configurations
 

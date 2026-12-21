@@ -1039,8 +1039,8 @@ describe('Jev element', () => {
     detail: DEFAULT_ELEMENT_ORDER.detail,
   };
 
-  it('adds only jev, as the last element of the default main line', () => {
-    expect(DEFAULT_ELEMENT_ORDER.main).toEqual([...beforeJevMain, 'jev']);
+  it('adds jev and attention, in that order, as the last elements of the default main line', () => {
+    expect(DEFAULT_ELEMENT_ORDER.main).toEqual([...beforeJevMain, 'jev', 'attention']);
   });
 
   // Noon on a fixed local date: the breaker times below are literal, and only Date is faked.
