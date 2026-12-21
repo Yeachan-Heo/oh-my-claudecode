@@ -11,7 +11,7 @@ import {
   type UnifiedMcpRegistry,
 } from '../../installer/mcp-registry.js';
 import { canonicalJson } from './hash.js';
-import { readJsonObjectStrict } from './files.js';
+import { isRecord, readJsonObjectStrict } from './files.js';
 import type { MigrationItem, MigrationPlanOptions, MigrationScope, MigrationSource } from './types.js';
 
 interface SourceServers {
@@ -20,6 +20,36 @@ interface SourceServers {
   entries: UnifiedMcpRegistry;
   unreadableEnv: Set<string>;
   droppedFields: Map<string, string[]>;
+}
+
+/** Keys of a Cursor server entry that the unified registry carries. */
+const CARRIED_CURSOR_SERVER_KEYS = new Set(['command', 'args', 'env', 'headers', 'url', 'type', 'timeout']);
+
+/**
+ * Per Cursor server, the keys the registry does not carry, and the value kinds it would silently lose: a non-string env or
+ * header value (its whole table is dropped by the normalizer), and a `${env:...}` reference, which Claude does not expand.
+ */
+function cursorDroppedFields(doc: Record<string, unknown>): Map<string, string[]> {
+  const dropped = new Map<string, string[]>();
+  const servers = isRecord(doc.mcpServers) ? doc.mcpServers : {};
+  for (const [name, raw] of Object.entries(servers)) {
+    if (!isRecord(raw)) continue;
+    const fields = Object.keys(raw).filter(key => !CARRIED_CURSOR_SERVER_KEYS.has(key));
+    for (const key of ['env', 'headers'] as const) {
+      const table = raw[key];
+      if (table === undefined) continue;
+      if (!isRecord(table)) {
+        fields.push(`${key} (not a table)`);
+        continue;
+      }
+      for (const [field, value] of Object.entries(table)) {
+        if (typeof value !== 'string') fields.push(`${key}.${field} (not a string)`);
+      }
+    }
+    if (/\$\{env:/.test(JSON.stringify(raw))) fields.push('environment-variable reference');
+    if (fields.length > 0) dropped.set(name, fields);
+  }
+  return dropped;
 }
 
 function readSourceServers(from: MigrationSource, projectRoot: string): SourceServers {
@@ -37,12 +67,13 @@ function readSourceServers(from: MigrationSource, projectRoot: string): SourceSe
   if (!existsSync(path)) {
     return { path, exists: false, entries: {}, unreadableEnv: new Set(), droppedFields: new Map() };
   }
+  const doc = readJsonObjectStrict(path);
   return {
     path,
     exists: true,
-    entries: extractClaudeMcpRegistry(readJsonObjectStrict(path)),
+    entries: extractClaudeMcpRegistry(doc),
     unreadableEnv: new Set(),
-    droppedFields: new Map(),
+    droppedFields: cursorDroppedFields(doc),
   };
 }
 
@@ -95,11 +126,11 @@ export function planMcpItems(options: MigrationPlanOptions): MigrationItem[] {
       return {
         ...base,
         action: 'conflict',
-        reason: `Codex keys the import does not carry: ${dropped.join(', ')}; the server is not imported`,
+        reason: `keys the import does not carry: ${dropped.join(', ')}; the server is not imported`,
       };
     }
 
-    const existing = target.entries[name];
+    const existing = Object.hasOwn(target.entries, name) ? target.entries[name] : undefined;
     if (!existing) {
       return { ...base, action: 'add', entry };
     }

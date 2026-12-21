@@ -3,7 +3,8 @@
  * OMC items that wait for one (ultragoal goals to review and blocked mission workers). The callers check OMC_ATTENTION=1.
  */
 import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import {
   listMissionBoardSessionIds,
@@ -69,7 +70,8 @@ export interface CollectAttentionOptions {
 /** The host read gets this long; a host that takes longer is reported as `timeout`. */
 export const HOST_READ_TIMEOUT_MS = 2000;
 const HOST_MAX_BUFFER = 8 * 1024 * 1024;
-const CACHE_FILE = 'attention-cache.json';
+/** The HUD starts at most one refresh of a directory's cache in this window. */
+const ATTENTION_REFRESH_MS = 10_000;
 
 const SEVERITY_RANK: Record<AttentionSeverity, number> = { high: 0, medium: 1, low: 2 };
 
@@ -316,8 +318,38 @@ export async function collectAttention(options: CollectAttentionOptions): Promis
   return { host: host.host, items, wishes };
 }
 
-export function attentionCachePath(): string {
-  return join(getGlobalOmcStateRoot(), CACHE_FILE);
+/** One cache per directory (keyed by its realpath), so the HUD of a directory never shows the items of another one. */
+export function attentionCachePath(cwd: string): string {
+  let real = resolve(cwd);
+  try {
+    real = realpathSync(real);
+  } catch {
+    // The directory is gone: its path is the key.
+  }
+  const key = createHash('sha256').update(real).digest('hex').slice(0, 16);
+  return join(getGlobalOmcStateRoot(), `attention-cache-${key}.json`);
+}
+
+/**
+ * Claims the refresh of the cache of `cwd` for one HUD refresh window. True when no claim was made in the last
+ * ATTENTION_REFRESH_MS: each statusline render is a new process, so the claim is a stamp file next to the cache.
+ */
+export function claimAttentionRefresh(cwd: string): boolean {
+  const stamp = `${attentionCachePath(cwd)}.refresh`;
+  try {
+    const age = Date.now() - statSync(stamp).mtimeMs;
+    if (age >= 0 && age < ATTENTION_REFRESH_MS) return false;
+  } catch {
+    // No claim yet.
+  }
+  try {
+    mkdirSync(dirname(stamp), { recursive: true, mode: 0o700 });
+    writeFileSync(stamp, '', { mode: 0o600 });
+  } catch {
+    // An unwritable state root means no refresh, and the HUD keeps the cache it has.
+    return false;
+  }
+  return true;
 }
 
 /** Writes the result for the HUD. The file is replaced in one rename, so a reader never sees a partial file. */
@@ -329,7 +361,7 @@ export function writeAttentionCache(result: AttentionResult, cwd: string, now: D
     items: result.items,
     wishes: result.wishes,
   };
-  const path = attentionCachePath();
+  const path = attentionCachePath(cwd);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const temp = `${path}.${process.pid}.tmp`;
   writeFileSync(temp, JSON.stringify(cache, null, 2), { mode: 0o600 });
@@ -337,9 +369,9 @@ export function writeAttentionCache(result: AttentionResult, cwd: string, now: D
   return cache;
 }
 
-export function readAttentionCache(): AttentionCache | null {
+export function readAttentionCache(cwd: string): AttentionCache | null {
   try {
-    const parsed = JSON.parse(readFileSync(attentionCachePath(), 'utf8')) as Partial<AttentionCache>;
+    const parsed = JSON.parse(readFileSync(attentionCachePath(cwd), 'utf8')) as Partial<AttentionCache>;
     const valid = typeof parsed.generatedAt === 'string' && Array.isArray(parsed.items);
     // a cache written before the wish section has no `wishes`: it reads as none
     return valid ? { ...(parsed as AttentionCache), wishes: Array.isArray(parsed.wishes) ? parsed.wishes : [] } : null;
@@ -348,7 +380,14 @@ export function readAttentionCache(): AttentionCache | null {
   }
 }
 
-/** The cache the HUD may show: none while OMC_ATTENTION is not 1. */
-export function readAttentionForHud(env: NodeJS.ProcessEnv): AttentionCache | null {
-  return env.OMC_ATTENTION === '1' ? readAttentionCache() : null;
+/** A cache older than this is not shown: the HUD refreshes it at least once per ATTENTION_REFRESH_MS while it is on. */
+const ATTENTION_CACHE_MAX_AGE_MS = 60_000;
+
+/** The cache of `cwd` the HUD may show: none while OMC_ATTENTION is not 1, and none once the cache is stale. */
+export function readAttentionForHud(env: NodeJS.ProcessEnv, cwd: string): AttentionCache | null {
+  if (env.OMC_ATTENTION !== '1') return null;
+  const cache = readAttentionCache(cwd);
+  if (cache === null) return null;
+  const generatedAt = Date.parse(cache.generatedAt);
+  return Number.isFinite(generatedAt) && Date.now() - generatedAt <= ATTENTION_CACHE_MAX_AGE_MS ? cache : null;
 }

@@ -148,14 +148,18 @@ function isFlowMap(value: FlowValue | undefined): value is FlowMap {
 interface FlowCursor {
   text: string;
   pos: number;
+  depth: number;
 }
+
+/** Nesting of flow maps and lists a rule file may hold; a deeper value is not read (the key is absent), so a file cannot exhaust the stack. */
+const FLOW_MAX_DEPTH = 8;
 
 /**
  * One inline flow value at the start of `text`: a `{ key: value }` map, a `[ ... ]` list, a quoted string or a bare word.
  * Undefined unless nothing but spaces or a ` # comment` follows it.
  */
 function parseFlowValue(text: string): FlowValue | undefined {
-  const cursor: FlowCursor = { text, pos: 0 };
+  const cursor: FlowCursor = { text, pos: 0, depth: 0 };
   const value = readFlow(cursor);
   if (value === undefined) return undefined;
   const rest = text.slice(cursor.pos).trim();
@@ -169,8 +173,15 @@ function skipSpaces(cursor: FlowCursor): void {
 function readFlow(cursor: FlowCursor): FlowValue | undefined {
   skipSpaces(cursor);
   const char = cursor.text[cursor.pos];
-  if (char === '{') return readFlowMap(cursor);
-  if (char === '[') return readFlowList(cursor);
+  if (char === '{' || char === '[') {
+    if (cursor.depth >= FLOW_MAX_DEPTH) return undefined;
+    cursor.depth++;
+    try {
+      return char === '{' ? readFlowMap(cursor) : readFlowList(cursor);
+    } finally {
+      cursor.depth--;
+    }
+  }
   if (char === '"' || char === "'") return readQuoted(cursor);
   return readBare(cursor, false);
 }

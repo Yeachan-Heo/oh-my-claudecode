@@ -39,6 +39,7 @@ function main(input) {
     response_shape: shapeOf(response),
     response_keys: response && typeof response === 'object' && !Array.isArray(response) ? Object.keys(response).sort() : [],
     exit_code_text: /Exit code \d+/.test(text),
+    error_exit_code_text: typeof data.error === 'string' && /Exit code \d+/.test(data.error),
     error_shape: shapeOf(data.error),
     is_interrupt: data.is_interrupt === true,
   };

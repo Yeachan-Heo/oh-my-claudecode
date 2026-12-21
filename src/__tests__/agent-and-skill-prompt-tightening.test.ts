@@ -371,8 +371,9 @@ describe('omc-doctor skill', () => {
     expect(fix).toContain('.omc/cache-occupancy/');
     expect(fix).toContain('Paths are compared after resolving symlinks one link at a time, and every link on the way is protected');
     expect(fix).toContain('more than 40 links or a loop counts as unresolvable');
-    expect(fix).toContain('a record is ignored only when its owner is proven gone');
-    expect(fix).toContain('an old date alone never ignores a record, and this command never deletes one');
+    expect(fix).toContain('a local record is ignored only when its owner is proven gone');
+    expect(fix).toContain('is ignored only once its `updatedAt` is more than 30 days old');
+    expect(fix).toContain('an old date alone never ignores a local record, and this command never deletes one');
     expect(fix).toContain('the `installPath` of any other plugin or `OMC_PLUGIN_ROOT` or `CLAUDE_PLUGIN_ROOT` points into it');
     expect(fix).toContain('`OMC_PLUGIN_ROOT` and `CLAUDE_PLUGIN_ROOT` naming different directories');
     expect(fix).toContain('the two variables are compared after resolving links and by filesystem identity');
