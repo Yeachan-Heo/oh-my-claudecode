@@ -28,6 +28,7 @@ import { conflictTools } from './conflict-tools.js';
 import { sshFileTools } from './ssh-file-tools.js';
 import { reportFindingsTool } from './review-findings-tools.js';
 import { secretTools } from './secret-tools.js';
+import { a2aTools } from './a2a-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -90,6 +91,7 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.SECRETS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(secretTools as unknown as ToolDef[], TOOL_CATEGORIES.SECRETS) : []),
+    ...(groupOn(TOOL_CATEGORIES.A2A, env) ? tagCategory(a2aTools, TOOL_CATEGORIES.A2A) : []),
   ];
 }
 

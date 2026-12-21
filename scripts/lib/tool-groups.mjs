@@ -47,6 +47,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'mem': 'mem',
   'sandbox': 'sandbox',
   'secrets': 'secrets',
+  'a2a': 'a2a',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -71,6 +72,7 @@ const OPT_IN_GROUPS = [
   'sandbox',
   'review',
   'secrets',
+  'a2a',
 ];
 
 function parseGroupList(value) {

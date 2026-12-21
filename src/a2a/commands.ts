@@ -11,6 +11,8 @@ import { mkdirSync, existsSync, readFileSync, writeFileSync } from 'fs';
 import { dirname } from 'path';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
 import { fetchAgentCard } from './card.js';
+import { channelFingerprint, ensureChannelKeys, readChannel } from './channel.js';
+import { guardEnabled } from './guard.js';
 import { runAuthorizationCodeFlow, writeStoredTokens } from './oauth.js';
 import { rpcMethods } from './rpc.js';
 import { verifyAgentCardSignature } from './signature.js';
@@ -278,7 +280,8 @@ export async function identityCommand(
       return 1;
     }
     const identity = existing ?? createIdentity(stateDir, { name: options.name ?? 'omc', address: options.address });
-    ctx.out(encodeCard(cardOf(identity)));
+    const channelKey = guardEnabled(ctx.env) ? ensureChannelKeys(stateDir).publicKey : undefined;
+    ctx.out(encodeCard(cardOf(identity, channelKey)));
     return 0;
   } catch (error) {
     ctx.err(`identity failed: ${messageOf(error)}`);
@@ -313,6 +316,17 @@ export async function setPeerStatusCommand(ctx: A2aCommandContext, name: string,
   try {
     writeTrust(stateDir, setPeerStatus(readTrust(stateDir), name, status));
     ctx.out(`${name} ${status}`);
+    // Accepting a peer prints the fingerprint of both instances' keys: the two sides compare it outside the channel.
+    const identity = readIdentity(stateDir);
+    const own = readChannel(stateDir);
+    const peer = readTrust(stateDir).peers.find((entry) => entry.name === name);
+    if (status === 'accepted' && identity && own && peer?.channelKey) {
+      const fingerprint = channelFingerprint(
+        { publicKey: identity.publicKey, channelKey: own.publicKey },
+        { publicKey: peer.publicKey, channelKey: peer.channelKey },
+      );
+      ctx.out(`fingerprint ${fingerprint}`);
+    }
     return 0;
   } catch (error) {
     ctx.err(`peers failed: ${messageOf(error)}`);

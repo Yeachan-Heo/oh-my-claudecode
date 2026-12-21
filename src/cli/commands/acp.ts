@@ -10,6 +10,7 @@ import { permissionContext } from '../../acp/permissions.js';
 import { sendControl } from '../../acp/control.js';
 import { runAcpTurn } from '../../acp/turn.js';
 import { probeAdapter, reapOrphans } from '../../acp/doctor.js';
+import { loginReport } from '../../acp/credentials.js';
 import { listSessions, resolveSessionTarget, saveSession, socketPathFor, touch } from '../../acp/registry.js';
 import { AcpError } from '../../acp/jsonrpc.js';
 
@@ -178,6 +179,7 @@ export function acpCommand(): Command {
         const spec = resolveAgentSpec(config, name);
         console.log(`${name}: ${[spec.command, ...spec.args].join(' ')}`);
         console.log(`  --version: ${await probeAdapter(spec)}`);
+        for (const line of loginReport({ alias: name })) console.log(line);
       }
       try {
         const record = resolveSessionTarget(options.cwd);
