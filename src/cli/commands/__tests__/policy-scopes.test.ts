@@ -58,7 +58,7 @@ afterEach(() => {
 });
 
 describe('omc policy check --role', () => {
-  it('reports a worker profile that the role scope does not allow, with the role and without it', () => {
+  it('reports a worker profile that the role scope does not allow, with the role', () => {
     writePolicy(READERS_POLICY);
     // The global rule is met, so only the scope rule can report.
     writeFileAt(join('.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Read(.env)'] } }));
@@ -71,12 +71,29 @@ describe('omc policy check --role', () => {
       'policy/team-worker-profile-disallowed',
     ]);
 
-    logged = [];
-    expect(policyCheckCommand({ cwd: root, json: true, evidence: evidence(), omc })).toBe(1);
-    const plain = JSON.parse(logged.join('\n'));
-    expect(plain.findings.map((finding: { checkId: string }) => finding.checkId)).toEqual([
-      'policy/team-worker-profile-disallowed',
-    ]);
+  });
+
+  it('reports the scope worker profile rule in a plain check only under OMC_POLICY_ALL_ROLES=1', () => {
+    writePolicy(READERS_POLICY);
+    writeFileAt(join('.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Read(.env)'] } }));
+    const omc = omcWithProfile('guarded');
+    const saved = process.env.OMC_POLICY_ALL_ROLES;
+    try {
+      delete process.env.OMC_POLICY_ALL_ROLES;
+      expect(policyCheckCommand({ cwd: root, json: true, evidence: evidence(), omc })).toBe(0);
+      expect(JSON.parse(logged.join('\n')).findings).toEqual([]);
+
+      logged = [];
+      process.env.OMC_POLICY_ALL_ROLES = '1';
+      expect(policyCheckCommand({ cwd: root, json: true, evidence: evidence(), omc })).toBe(1);
+      const plain = JSON.parse(logged.join('\n'));
+      expect(plain.findings.map((finding: { checkId: string }) => finding.checkId)).toEqual([
+        'policy/team-worker-profile-disallowed',
+      ]);
+    } finally {
+      if (saved === undefined) delete process.env.OMC_POLICY_ALL_ROLES;
+      else process.env.OMC_POLICY_ALL_ROLES = saved;
+    }
   });
 
   it('exits 2 for a role that CANONICAL_TEAM_ROLES does not name', () => {

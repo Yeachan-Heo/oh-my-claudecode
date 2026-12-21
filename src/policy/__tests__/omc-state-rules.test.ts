@@ -59,6 +59,19 @@ function ids(findings: PolicyFinding[]): string[] {
   return findings.map((finding) => finding.checkId);
 }
 
+/** Runs `check` with OMC_POLICY_ALL_ROLES set to `value` (unset when undefined), then restores the variable. */
+function withAllRoles<T>(value: string | undefined, check: () => T): T {
+  const saved = process.env.OMC_POLICY_ALL_ROLES;
+  if (value === undefined) delete process.env.OMC_POLICY_ALL_ROLES;
+  else process.env.OMC_POLICY_ALL_ROLES = value;
+  try {
+    return check();
+  } finally {
+    if (saved === undefined) delete process.env.OMC_POLICY_ALL_ROLES;
+    else process.env.OMC_POLICY_ALL_ROLES = saved;
+  }
+}
+
 describe('policy check, team role routing', () => {
   it('reports a configured role whose provider the policy does not allow, at the role path', () => {
     const findings = run({ team: { roleRouting: { allowProviders: ['claude'] } } }, fakeOmc({ routing: { executor: 'codex' } }));
@@ -83,9 +96,17 @@ describe('policy check, team role routing', () => {
     ]);
   });
 
-  it('checks the default provider of every canonical role without a role, as a plain check does for worker profiles', () => {
+  it('checks only the configured roles without a role, by default', () => {
     const policy: PolicyDocument = { team: { roleRouting: { allowProviders: ['codex'] } } };
-    expect(ids(run(policy, fakeOmc({ routing: { executor: 'codex' } })))).toEqual(
+    expect(withAllRoles(undefined, () => run(policy, fakeOmc({ routing: { executor: 'codex' } })))).toEqual([]);
+    expect(withAllRoles(undefined, () => run(policy, fakeOmc({ routing: { planner: 'claude' } })))).toEqual([
+      expect.objectContaining({ checkId: 'policy/team-role-provider-disallowed', ocPath: 'team.roleRouting.planner.provider' }),
+    ]);
+  });
+
+  it('checks the default provider of every canonical role without a role under OMC_POLICY_ALL_ROLES=1', () => {
+    const policy: PolicyDocument = { team: { roleRouting: { allowProviders: ['codex'] } } };
+    expect(ids(withAllRoles('1', () => run(policy, fakeOmc({ routing: { executor: 'codex' } }))))).toEqual(
       CANONICAL_TEAM_ROLES.filter((role) => role !== 'executor').map(() => 'policy/team-role-provider-disallowed'),
     );
   });
@@ -105,9 +126,14 @@ describe('policy check, team workers', () => {
     expect(ids(run(POLICY, omc, 'critic'))).toEqual(['policy/team-worker-profile-disallowed']);
   });
 
-  it('checks every canonical role without a role, so a global profile rule is enforced by a plain check', () => {
+  it('gives a plain check no worker profile finding by default', () => {
     const policy: PolicyDocument = { team: { workers: { allowPermissionProfiles: ['guarded'] } } };
-    const findings = run(policy, fakeOmc({ profile: 'bypass' }));
+    expect(withAllRoles(undefined, () => run(policy, fakeOmc({ profile: 'bypass' })))).toEqual([]);
+  });
+
+  it('checks every canonical role without a role under OMC_POLICY_ALL_ROLES=1, so a global profile rule is enforced', () => {
+    const policy: PolicyDocument = { team: { workers: { allowPermissionProfiles: ['guarded'] } } };
+    const findings = withAllRoles('1', () => run(policy, fakeOmc({ profile: 'bypass' })));
     expect(ids(findings)).toEqual(CANONICAL_TEAM_ROLES.map(() => 'policy/team-worker-profile-disallowed'));
     expect(findings.map((finding) => finding.message)).toEqual(
       CANONICAL_TEAM_ROLES.map((role) => expect.stringContaining(`the ${role} worker runs`)),
@@ -118,7 +144,7 @@ describe('policy check, team workers', () => {
     const policy: PolicyDocument = {
       scopes: { readers: { roles: ['critic'], team: { workers: { allowPermissionProfiles: ['read'] } } } },
     };
-    const findings = run(policy, fakeOmc({ profile: 'guarded' }));
+    const findings = withAllRoles('1', () => run(policy, fakeOmc({ profile: 'guarded' })));
     expect(ids(findings)).toEqual(['policy/team-worker-profile-disallowed']);
     expect(findings[0].message).toContain('the critic worker runs');
   });
@@ -130,7 +156,7 @@ describe('policy check, team workers', () => {
 
   it('judges the profile of each canonical role on its own, so a role-specific profile gives its own finding only', () => {
     const policy: PolicyDocument = { team: { workers: { allowPermissionProfiles: ['guarded'] } } };
-    const findings = run(policy, fakeOmc({ profile: 'bypass', profiles: { critic: 'guarded' } }));
+    const findings = withAllRoles('1', () => run(policy, fakeOmc({ profile: 'bypass', profiles: { critic: 'guarded' } })));
     expect(findings.map((finding) => finding.message)).toEqual(
       CANONICAL_TEAM_ROLES.filter((role) => role !== 'critic').map((role) => expect.stringContaining(`the ${role} worker runs`)),
     );
@@ -138,7 +164,7 @@ describe('policy check, team workers', () => {
 
   it('reports one unobservable finding without a role when the worker profile cannot be read, not one per role', () => {
     const policy: PolicyDocument = { team: { workers: { allowPermissionProfiles: ['guarded'] } } };
-    expect(ids(run(policy, fakeOmc({ throwWorkers: true })))).toEqual(['policy/omc-state-unobservable']);
+    expect(ids(withAllRoles('1', () => run(policy, fakeOmc({ throwWorkers: true }))))).toEqual(['policy/omc-state-unobservable']);
   });
 
   it('allows the read profile under a guarded allow-list, since read is the stricter profile', () => {
