@@ -4,7 +4,7 @@
  */
 
 import { createHash } from 'crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -201,6 +201,22 @@ describe('omc skill-curator (sub-step c)', () => {
       else process.env.CLAUDE_CONFIG_DIR = saved;
       vi.resetModules();
     }
+  });
+
+  it.skipIf(process.platform === 'win32')('backup copies the contents of a symlinked skill root, not the link', () => {
+    const realDir = join(tmp, 'real-skills');
+    mkdirSync(realDir, { recursive: true });
+    writeFileSync(join(realDir, 'linked.md'), skillText('linked', 'extracted'));
+    mkdirSync(omcHome, { recursive: true });
+    symlinkSync(realDir, join(omcHome, 'skills'), 'dir');
+
+    expect(run(['backup'])).toBe(0);
+
+    const copyName = readdirSync(out[0]).find((name) => name.endsWith('-skills'));
+    expect(copyName).toBeDefined();
+    const copy = join(out[0], copyName as string);
+    expect(lstatSync(copy).isSymbolicLink()).toBe(false);
+    expect(readdirSync(copy)).toContain('linked.md');
   });
 
   it('lock and unlock toggle the flag shown by status --json', () => {

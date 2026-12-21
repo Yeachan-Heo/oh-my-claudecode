@@ -146,6 +146,9 @@ export function recordSkillUsage(paths: string[], now: number, sessionId?: strin
       const record = usage[path] ?? newUsageRecord(now);
       const sessionIds = record.sessionIds ?? [];
       if (sessionId !== undefined && sessionIds.includes(sessionId)) {
+        // The count is once per session, but the skill was used just now: keep idle time and state current.
+        record.lastInjected = now;
+        record.state = 'active';
         usage[path] = record;
         continue;
       }
@@ -323,12 +326,21 @@ export function listArchived(): string[] {
 /**
  * The latest ledger row that archived the skill at this absolute path, whether or not it was restored since. Keyed by
  * the path, not by the archive file name: nested skills (`<name>/SKILL.md`) all share the basename SKILL.md.
+ * A copy that a purge removed is skipped, so an older surviving copy stays reachable; a copy a restore consumed is
+ * still returned, so the command can report that the skill already exists instead of claiming there is no archive.
  */
 export function latestArchiveOf(path: string): { path: string; archive: string } | null {
   const rows = readLedger();
+  const consumedByRestore = new Set(rows.flatMap((row) =>
+    row.action === 'restore' && row.archive !== undefined ? [row.archive] : []));
   for (let index = rows.length - 1; index >= 0; index -= 1) {
     const row = rows[index];
-    if (row.action === 'archive' && row.path === path && row.archive !== undefined) {
+    if (
+      row.action === 'archive'
+      && row.path === path
+      && row.archive !== undefined
+      && (existsSync(row.archive) || consumedByRestore.has(row.archive))
+    ) {
       return { path: row.path, archive: row.archive };
     }
   }

@@ -124,6 +124,29 @@ describe('usage counter (sub-step a)', () => {
     expect(readSkillUsage()[path].injections).toBe(1);
   });
 
+  it('refreshes lastInjected when a counted session injects the skill again', () => {
+    const path = writeUserSkill('daily', 'extracted', NOW - 60 * DAY);
+    const now = vi.spyOn(Date, 'now').mockReturnValue(NOW);
+    try {
+      markSkillsInjected('daily-session', [path], projectRoot);
+      now.mockReturnValue(NOW + 30 * DAY);
+      markSkillsInjected('daily-session', [path], projectRoot);
+    } finally {
+      now.mockRestore();
+    }
+
+    const usage = readSkillUsage();
+    expect(usage[path].injections).toBe(1);
+    expect(usage[path].lastInjected).toBe(NOW + 30 * DAY);
+    const [entry] = planCuration(
+      NOW + 30 * DAY,
+      [{ path, scope: 'user', source: 'extracted', mtimeMs: NOW - 60 * DAY }],
+      usage,
+      NOW - 60 * DAY,
+    );
+    expect(entry.decision).toBe('active');
+  });
+
   it('writes no usage file without OMC_SKILL_CURATOR=1', () => {
     delete process.env.OMC_SKILL_CURATOR;
     const path = writeUserSkill('beta', 'extracted', NOW);
@@ -456,6 +479,19 @@ describe('restore and archive (review fix)', () => {
 
     expect(existsSync(path)).toBe(true);
     expect(listArchived()).toEqual([]);
+  });
+
+  it('finds the older archive after the newest copy is purged', () => {
+    const path = writeUserSkill('generations', 'extracted', NOW - 60 * DAY);
+    const first = archiveSkill(path, NOW);
+    writeFileSync(path, skillBody('generations', 'extracted'));
+    const second = archiveSkill(path, NOW + DAY);
+    purgeArchived(second, path, NOW + 2 * DAY);
+
+    expect(latestArchiveOf(path)?.archive).toBe(first);
+
+    restoreSkill(first, path, NOW + 3 * DAY);
+    expect(existsSync(path)).toBe(true);
   });
 
   it('purges an archived file and records its sha256 in the ledger', () => {
