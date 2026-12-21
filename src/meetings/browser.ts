@@ -1,6 +1,6 @@
 /**
  * The browser that meetings are joined in: a Playwright persistent context on a profile directory, so the profile keeps
- * the login of the account it belongs to. `playwright` is an optional dependency and loads only when a browser opens.
+ * the login of the account it belongs to. `playwright` is not part of the default install and loads only when a browser opens.
  */
 
 /** What a join flow needs from a page. The Playwright driver and the test fakes both implement it. */
@@ -70,7 +70,7 @@ export async function openProfilePage(profileDir: string): Promise<PageDriver> {
     playwright = await import('playwright');
   } catch (error) {
     throw new Error(
-      `playwright is not installed (optional dependency): ${error instanceof Error ? error.message : String(error)}`,
+      `playwright is not installed (not part of the default install): ${error instanceof Error ? error.message : String(error)}`,
     );
   }
   const context = await playwright.chromium.launchPersistentContext(profileDir, { headless: false });

@@ -117,6 +117,9 @@
   },
   "devDependencies": {
     "@anthropic-ai/sdk": "^0.78.0",
+    "@discordjs/rest": "2.6.3",
+    "@discordjs/voice": "0.18.0",
+    "@discordjs/ws": "2.0.4",
     "@eslint/js": "^9.39.2",
     "@types/node": "^22.19.7",
     "@typescript-eslint/eslint-plugin": "^8.18.2",
@@ -126,17 +129,12 @@
     "esbuild": "^0.27.2",
     "eslint": "^9.17.0",
     "fast-check": "^4.5.3",
+    "opusscript": "0.1.1",
+    "playwright": "^1.66.1",
     "prettier": "^3.4.2",
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.53.0",
     "vitest": "^4.1.11"
-  },
-  "optionalDependencies": {
-    "@discordjs/rest": "2.6.3",
-    "@discordjs/voice": "0.18.0",
-    "@discordjs/ws": "2.0.4",
-    "opusscript": "0.1.1",
-    "playwright": "^1.66.1"
   },
   "engines": {
     "node": "20.x || 22.x || 23.x || 24.x || 25.x || 26.x"
