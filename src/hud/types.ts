@@ -515,6 +515,7 @@ export interface HudRenderContext {
   accountPool?: AccountPoolView | null;
   /** True in an account session (OMC_ACCOUNTS_STATE_DIR set), whether or not the pool line is shown. */
   accountSession?: boolean;
+
   /** Cached attention queue; null while OMC_ATTENTION is not 1 or no cache exists. */
   attention?: AttentionCache | null;
 }

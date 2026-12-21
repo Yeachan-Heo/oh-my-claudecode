@@ -1230,11 +1230,25 @@ describe('/dev guard: a text the tokenizer cannot read to its end is refused', (
     expect(check('x=$(cat <<EOF\nab\\\nEOF)\nrm -f /dev/null').reason).toContain('ambiguous here-document delimiter to inspect');
   });
 
+  it('refuses an unread nested here-document body whose apostrophe hides a /dev/null removal', () => {
+    // Only OMC_SHELL_CHECKS=1 is needed: the /dev guard refuses the unread body before bash -n can allow it.
+    const result = check("x=$(cat <<EOF)\ndon't\n$(rm -f /dev/null)\nEOF\n");
+    expect(result).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+    expect(result.reason).toContain('unread nested here-document body to inspect');
+  });
+
   it('refuses the review HIGH text, whose apostrophe hides the push from the splitter, as an ambiguous here-document', () => {
     // 'ab\' and 'EOF)' close the body on the raw line only. The push after the apostrophe is refused with the delimiter label, not read.
     const high = check("x=$(cat <<EOF\nab\\\nEOF)\ndon't\n$(git push origin main)\nEOF\n)");
     expect(high).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
     expect(high.reason).toContain('ambiguous here-document delimiter to inspect');
+  });
+
+  it('reads the /dev write in a substitution that follows a newline after a here-document opened on the line before', () => {
+    // The apostrophe of the outer body hides the write from the splitter. The newline inside $( ) reads no body, so rm is a command of the substitution.
+    const result = check("cat <<A\nit's\nA\ncat <<EOF $(echo a\nrm -f /dev/sda)\nx\nEOF\n");
+    expect(result).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+    expect(result.reason).toMatch(/\/dev\/sda/);
   });
 
   it('refuses a redirection operator that a backslash-newline splits, and a join before a here-document delimiter', () => {

@@ -12,11 +12,15 @@ import {
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { combineStopOutputs } from '../../scripts/lib/stop-primary.mjs';
 
 const REPO = process.cwd();
 const DISPATCH = join(REPO, 'scripts', 'stop-dispatch.mjs');
 const PERSISTENT_MODE = join(REPO, 'scripts', 'persistent-mode.mjs');
 const CONTEXT_GUARD = join(REPO, 'scripts', 'context-guard-stop.mjs');
+const BUDGET_GUARD = join(REPO, 'scripts', 'budget-guard.mjs');
+const WORKFLOW_DRIFT_GUARD = join(REPO, 'scripts', 'workflow-drift-guard.mjs');
+const CODE_SIMPLIFIER = join(REPO, 'scripts', 'code-simplifier.mjs');
 const SOURCES = [
   'context-guard-stop',
   'budget-guard',
@@ -123,11 +127,42 @@ describe('stop dispatcher (OMC_STOP_PRIMARY)', () => {
     expect(output).toEqual({ decision: 'block', reason: 'P' });
   }, 30_000);
 
+  it('passes a single block with the system messages of the other sources', () => {
+    emitStub('budget-guard', { continue: true, systemMessage: 'B' });
+    emitStub('persistent-mode', { decision: 'block', reason: 'P' });
+
+    const { output } = runDispatch(dispatcherEnv(true));
+
+    expect(output).toEqual({ decision: 'block', reason: 'P', systemMessage: 'B' });
+    expect(decisionRows().at(-1)).toMatchObject({ outcome: 'block', winner: 'persistent-mode' });
+  }, 30_000);
+
   it('answers continue when no source blocks', () => {
     const { output } = runDispatch(dispatcherEnv(true));
 
     expect(output).toEqual({ continue: true });
     expect(decisionRows().at(-1)).toMatchObject({ outcome: 'continue' });
+  }, 30_000);
+
+  it('passes a source that stops the agent through with its stop reason, ahead of a block', () => {
+    emitStub('persistent-mode', { continue: false, stopReason: '[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed.' });
+    emitStub('workflow-drift-guard', { decision: 'block', reason: 'W' });
+
+    const { output } = runDispatch(dispatcherEnv(true));
+
+    expect(output).toEqual({ continue: false, stopReason: '[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed.' });
+    expect(decisionRows().at(-1)).toMatchObject({ outcome: 'stop', sources: { 'persistent-mode': 'stop' } });
+  }, 30_000);
+
+  it('logs a stop that also carries a block as a stop, with no winner', () => {
+    emitStub('persistent-mode', { continue: false, decision: 'block', reason: 'R' });
+
+    const { output } = runDispatch(dispatcherEnv(true));
+
+    expect(output).toEqual({ continue: false, decision: 'block', reason: 'R' });
+    const row = decisionRows().at(-1);
+    expect(row).toMatchObject({ outcome: 'stop', sources: { 'persistent-mode': 'stop' } });
+    expect(row).not.toHaveProperty('winner');
   }, 30_000);
 
   it('gives up on a source that outlives its hooks.json limit and logs the timeout', () => {
@@ -156,7 +191,7 @@ describe('stop dispatcher (OMC_STOP_PRIMARY)', () => {
     expect(existsSync(marker)).toBe(false);
   }, 30_000);
 
-  it.each([CONTEXT_GUARD, PERSISTENT_MODE])(
+  it.each([CONTEXT_GUARD, PERSISTENT_MODE, BUDGET_GUARD, WORKFLOW_DRIFT_GUARD, CODE_SIMPLIFIER])(
     'a hook run by the host with the switch on answers continue: %s',
     (script) => {
       const result = spawnSync(process.execPath, [script], {
@@ -171,4 +206,37 @@ describe('stop dispatcher (OMC_STOP_PRIMARY)', () => {
     },
     60_000,
   );
+});
+
+describe('combineStopOutputs', () => {
+  const result = (source: string, status: string, output: Output | null) => ({ source, status, output });
+
+  it('passes a stop through as it is when it has no stopReason, ahead of a block', () => {
+    const output = combineStopOutputs([
+      result('persistent-mode', 'stop', { continue: false }),
+      result('workflow-drift-guard', 'block', { decision: 'block', reason: 'W' }),
+    ]);
+
+    expect(output).toEqual({ continue: false });
+  });
+
+  it('gives the first stop in priority order, and drops the system messages of the other sources', () => {
+    const output = combineStopOutputs([
+      result('budget-guard', 'continue', { continue: true, systemMessage: 'B' }),
+      result('persistent-mode', 'stop', { continue: false, stopReason: 'P' }),
+      result('code-simplifier', 'stop', { continue: false, stopReason: 'C' }),
+    ]);
+
+    expect(output).toEqual({ continue: false, stopReason: 'P' });
+  });
+
+  it('gives a single block with the joined system messages of all sources', () => {
+    const output = combineStopOutputs([
+      result('budget-guard', 'continue', { continue: true, systemMessage: 'B' }),
+      result('persistent-mode', 'block', { decision: 'block', reason: 'P' }),
+      result('code-simplifier', 'continue', { continue: true, systemMessage: 'C' }),
+    ]);
+
+    expect(output).toEqual({ decision: 'block', reason: 'P', systemMessage: 'B\nC' });
+  });
 });

@@ -226,6 +226,49 @@ describe('content rules, call conditions (when) on tool output', () => {
     expect(await postAdditionalContext('npm test', ERROR_OUTPUT, {}, { transcript_path: two })).not.toContain('Stop re-running the same test command.');
   });
 
+  it('reads the exit code only from an Exit code line of the result', async () => {
+    writeRule('.omc/rules/exit-line.md', ['on: tool-output', 'tools: Bash', 'when: { exit_code: ">0" }'].join('\n'), 'Failing command rule.');
+    expect(await postAdditionalContext('cat guide.md', 'The guide says Exit code 2 when the disk is full.\nline 2\nline 3\nline 4\nline 5')).not.toContain('Failing command rule.');
+    expect(await postAdditionalContext('make', ERROR_OUTPUT)).toContain('Failing command rule.');
+  });
+
+  it('does not fire a recent_calls key when the transcript could not be read', async () => {
+    writeRule('.omc/rules/no-transcript.md', ['on: tool-output', 'when: { recent_calls: { count: "0", match: "npm test" } }'].join('\n'), 'Only with a readable transcript.');
+    expect(await postAdditionalContext('ls', CLEAN_OUTPUT)).not.toContain('Only with a readable transcript.');
+  });
+
+  it('checks the tool, command and bytes keys of a Bash call', async () => {
+    writeRule('.omc/rules/by-command.md', ['on: tool-output', 'when: { tool: "Bash", command: "^npm (test|run)", bytes: ">20" }'].join('\n'), 'Command matched.');
+    expect(await postAdditionalContext('npm run build', CLEAN_OUTPUT)).toContain('Command matched.');
+    expect(await postAdditionalContext('ls -la', CLEAN_OUTPUT)).not.toContain('Command matched.');
+    expect(await postAdditionalContext('npm run build', 'ok')).not.toContain('Command matched.');
+  });
+
+  it('checks the path key of a Read call', async () => {
+    writeRule('.omc/rules/by-path.md', ['on: tool-output', 'tools: Read', 'when: { path: "src/*.ts" }'].join('\n'), 'Path matched.');
+    const read = async (filePath: string) => (await outputOf(await runHook(POST_SCRIPT, {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Read',
+      tool_input: { file_path: filePath },
+      tool_response: CLEAN_OUTPUT,
+      tool_use_id: `read-${filePath}`,
+    }))).hookSpecificOutput?.additionalContext ?? '';
+    expect(await read(join(projectDir, 'src', 'app.ts'))).toContain('Path matched.');
+    expect(await read(join(projectDir, 'docs', 'app.md'))).not.toContain('Path matched.');
+  });
+
+  it('denies a PreToolUse call that matches a when key, and not the others', async () => {
+    writeRule('.omc/rules/deny-rm.md', ['action: deny', 'on: tool-input', 'tools: Bash', 'when: { command: "rm -rf" }'].join('\n'), 'Denied by when.');
+    const pre = async (command: string) => outputOf(await runHook(PRE_SCRIPT, {
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Bash',
+      tool_input: { command },
+      tool_use_id: `pre-${command.replace(/\W/g, '')}`,
+    }));
+    expect((await pre('rm -rf build')).hookSpecificOutput?.permissionDecision).toBe('deny');
+    expect((await pre('ls build')).hookSpecificOutput?.permissionDecision).toBeUndefined();
+  });
+
   it('reads intent from the start of the last user message and goal from the active ultragoal', async () => {
     writeRule('.omc/rules/login.md', ['on: tool-output', 'when: { intent: "login" }'].join('\n'), 'The user asked about login: check the auth path.');
     const transcript = writeTranscript('intent.jsonl', [userText('Please fix the login bug'), assistantBash('a', 'ls')]);
@@ -281,7 +324,52 @@ describe('content rules, judges (classifier) on tool output', () => {
     const context = await postAdditionalContext(`echo ${SECRET}`, CLEAN_OUTPUT, { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint });
     expect(context).toContain('Confirm the target before touching production.');
     expect(judgeRequests.some((body) => body.includes(QUESTION))).toBe(true);
+    // The masked input is sent: the command word reaches the judge, the secret body does not.
+    expect(judgeRequests.join('\n')).toContain('echo');
     expect(judgeRequests.join('\n')).not.toContain(SECRET_BODY);
+  }, 60000);
+
+  it('sends nothing to the judge and does not fire while OMC_JEV is unset', async () => {
+    writeRule('.omc/rules/risky.md', RISKY_RULE, 'Confirm the target before touching production.');
+    judgeAnswers = { risky: { type: 'noul', noul: 0.9, confidence: 0.9 } };
+    const context = await postAdditionalContext(`echo ${SECRET}`, CLEAN_OUTPUT);
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    expect(context).not.toContain('Confirm the target before touching production.');
+    expect(judgeRequests).toHaveLength(0);
+  }, 60000);
+
+  it('does not fire when the noul answer is below the threshold', async () => {
+    writeRule('.omc/rules/risky.md', RISKY_RULE, 'Confirm the target before touching production.');
+    judgeAnswers = { risky: { type: 'noul', noul: 0.1, confidence: 0.9 } };
+    const context = await postAdditionalContext('echo hello', CLEAN_OUTPUT, { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint });
+    expect(context).not.toContain('Confirm the target before touching production.');
+    expect(contentRows().some((row) => row.reason === 'judge-error')).toBe(false);
+  }, 60000);
+
+  it('logs judge-error and does not fire when the answers object is empty', async () => {
+    writeRule('.omc/rules/risky.md', RISKY_RULE, 'Confirm the target before touching production.');
+    judgeAnswers = {};
+    const context = await postAdditionalContext('echo hello', CLEAN_OUTPUT, { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint });
+    expect(context).not.toContain('Confirm the target before touching production.');
+    expect(contentRows().some((row) => row.reason === 'judge-error')).toBe(true);
+  }, 60000);
+
+  it('fires on a score answer that meets its condition, and not on one that does not', async () => {
+    const rule = ['on: tool-output', 'classifier.s: { type: score, question: "How risky is this?" }', 'when: { "score.s": ">=3" }'].join('\n');
+    writeRule('.omc/rules/score.md', rule, 'Score rule.');
+    judgeAnswers = { s: { type: 'score', score: 4, confidence: 0.9 } };
+    expect(await postAdditionalContext('echo hello', CLEAN_OUTPUT, { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint })).toContain('Score rule.');
+    judgeAnswers = { s: { type: 'score', score: 1, confidence: 0.9 } };
+    expect(await postAdditionalContext('echo hello', CLEAN_OUTPUT, { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint })).not.toContain('Score rule.');
+  }, 60000);
+
+  it('fires on a choice answer that names the listed choice, and not on another', async () => {
+    const rule = ['on: tool-output', 'classifier.c: { type: choice, question: "Which area?", choices: [prod, test] }', 'when: { "class.c": "prod" }'].join('\n');
+    writeRule('.omc/rules/choice.md', rule, 'Choice rule.');
+    judgeAnswers = { c: { type: 'choice', choice: 'Prod', confidence: 0.9 } };
+    expect(await postAdditionalContext('echo hello', CLEAN_OUTPUT, { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint })).toContain('Choice rule.');
+    judgeAnswers = { c: { type: 'choice', choice: 'test', confidence: 0.9 } };
+    expect(await postAdditionalContext('echo hello', CLEAN_OUTPUT, { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint })).not.toContain('Choice rule.');
   }, 60000);
 
   it('sends the request in shadow mode without firing the rule', async () => {

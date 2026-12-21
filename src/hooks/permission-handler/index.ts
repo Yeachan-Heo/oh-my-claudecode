@@ -599,17 +599,24 @@ const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 
 // An edit consent covers the resolved path of the call; a WebFetch consent covers the host of its URL.
 function processStandingConsentForTool(toolName: string, input: PermissionRequestInput): HookOutput {
+  // With the switch off the input is not read at all, so the default path is the same as before the feature.
+  if (process.env.OMC_STANDING_CONSENTS !== '1') return { continue: true };
   let kind: ConsentKind | null = null;
   let subject: string | null = null;
-  if (EDIT_TOOLS.has(toolName)) {
-    const filePath = input.tool_input.file_path ?? input.tool_input.notebook_path;
-    if (typeof filePath === 'string' && filePath !== '') {
-      kind = 'edit';
-      subject = path.resolve(input.cwd, filePath);
+  try {
+    if (EDIT_TOOLS.has(toolName)) {
+      const filePath = input.tool_input.file_path ?? input.tool_input.notebook_path;
+      if (typeof filePath === 'string' && filePath !== '') {
+        kind = 'edit';
+        subject = path.resolve(input.cwd, filePath);
+      }
+    } else if (toolName === 'WebFetch') {
+      kind = 'webfetch';
+      subject = webFetchHost(input.tool_input.url);
     }
-  } else if (toolName === 'WebFetch') {
-    kind = 'webfetch';
-    subject = webFetchHost(input.tool_input.url);
+  } catch {
+    // A request whose input or cwd cannot be read gets the normal permission flow, as any request without a consent.
+    return { continue: true };
   }
   if (kind === null || subject === null || !standingConsentAllows(kind, subject, input.cwd)) {
     return { continue: true };

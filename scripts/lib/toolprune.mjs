@@ -9,8 +9,10 @@
  * Every function here reads and writes files only; the hook and the CLI decide when to call them.
  */
 
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, existsSync, unlinkSync } from 'fs';
-import { dirname, join } from 'path';
+import { mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, existsSync, unlinkSync } from 'fs';
+import { execFileSync } from 'child_process';
+import { homedir } from 'os';
+import { dirname, join, resolve } from 'path';
 import { getClaudeConfigDir } from './config-dir.mjs';
 
 export const TOOLPRUNE_MCP_PREFIX = 'mcp__plugin_oh-my-claudecode_t__';
@@ -22,7 +24,7 @@ const BUILTIN_CANDIDATES = ['NotebookEdit'];
 // MCP tools of the OMC server (src/mcp/tool-registry.ts) that no skill, agent, command or AGENTS.md names. A parity test checks
 // that every registry tool is either a candidate or in MCP_NEVER_PRUNED.
 const MCP_CANDIDATES = [
-  'lsp_prepare_rename', 'lsp_rename', 'lsp_code_actions', 'lsp_code_action_resolve', 'session_search',
+  'lsp_prepare_rename', 'lsp_rename', 'lsp_code_actions', 'lsp_code_action_resolve',
   'shared_memory_write', 'shared_memory_read', 'shared_memory_list', 'shared_memory_delete', 'shared_memory_cleanup',
   'deepinit_manifest',
 ];
@@ -36,7 +38,7 @@ const MCP_NEVER_PRUNED = [
   'state_read', 'state_write', 'state_clear', 'state_list_active', 'state_get_status', 'state_migrate_non_git',
   'notepad_read', 'notepad_write_priority', 'notepad_write_working', 'notepad_write_manual', 'notepad_prune', 'notepad_stats',
   'project_memory_read', 'project_memory_write', 'project_memory_add_note', 'project_memory_add_directive',
-  'trace_timeline', 'trace_summary',
+  'trace_timeline', 'trace_summary', 'session_search',
   'wiki_ingest', 'wiki_query', 'wiki_lint', 'wiki_add', 'wiki_list', 'wiki_read', 'wiki_delete',
   'load_omc_skills_local', 'load_omc_skills_global', 'list_omc_skills',
 ];
@@ -61,6 +63,52 @@ function canonicalToolName(name) {
 const SETTINGS_RELATIVE = join('.claude', 'settings.local.json');
 const STATE_RELATIVE = join('.omc', 'state', 'toolprune.json');
 
+function realpathOr(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+// The nearest ancestor with a .omc-workspace file, stopping before the home directory.
+function workspaceRootOf(start) {
+  const home = resolve(homedir());
+  let cursor = start;
+  while (cursor !== home) {
+    if (existsSync(join(cursor, '.omc-workspace'))) return cursor;
+    const parent = dirname(cursor);
+    if (parent === cursor) return null;
+    cursor = parent;
+  }
+  return null;
+}
+
+/**
+ * The project a directory belongs to: its workspace root, else its git top level, else the directory itself. The state
+ * file, the settings file and the session statistics all use this one root, so a session run from a subdirectory of a
+ * repository reads and writes the repository's entries.
+ */
+function projectRootOf(directory) {
+  // A missing or non-text directory falls back to the process directory, as the hooks do for their own input.
+  const start = realpathOr(resolve(typeof directory === 'string' && directory !== '' ? directory : process.cwd()));
+  const workspace = workspaceRootOf(start);
+  if (workspace) return realpathOr(workspace);
+  const env = { ...process.env };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  try {
+    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: start, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env,
+    }).trim();
+    if (top) return realpathOr(top);
+  } catch {
+    // Not a git repository: the directory is the project.
+  }
+  return start;
+}
+
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -73,6 +121,27 @@ function positiveInteger(raw, fallback) {
 export function toolPruneMode(env = process.env) {
   const value = env.OMC_TOOLPRUNE;
   return value === 'propose' || value === 'apply' ? value : 'off';
+}
+
+/**
+ * The project key that a session's statistics and deny rules belong to: the project root (see projectRootOf) of
+ * CLAUDE_PROJECT_DIR when Claude Code sets it (hooks), else of the working directory of the Claude Code process (CLAUDE_PID,
+ * see claudeProcessDir), else of `directory`. The Bash tool gets CLAUDE_PID but not CLAUDE_PROJECT_DIR, and a `cd` moves the
+ * directory of a call but not the one of that process.
+ */
+export function toolPruneProjectKey(directory, env = process.env) {
+  return projectRootOf(env.CLAUDE_PROJECT_DIR || claudeProcessDir(env) || directory);
+}
+
+// The working directory of the Claude Code process named by CLAUDE_PID (Linux procfs only); null when it is not known.
+function claudeProcessDir(env) {
+  if (process.platform !== 'linux' || !/^[1-9]\d*$/.test(String(env.CLAUDE_PID || ''))) return null;
+  try {
+    const target = readlinkSync(`/proc/${env.CLAUDE_PID}/cwd`);
+    return target.endsWith(' (deleted)') ? null : target;
+  } catch {
+    return null; // no such process, no access: the next link of the chain
+  }
 }
 
 /** Sessions to look back over, calls a session needs to count, and the quiet window before SessionStart writes. */
@@ -107,16 +176,20 @@ function activityOf(session) {
 }
 
 /**
- * Candidates no one of the newest `sessions` qualifying sessions of the project used. A session qualifies with at least
- * `minCalls` calls. Fewer qualifying sessions than `sessions` proposes nothing.
+ * Candidates that no session of the project used since the oldest of the newest `sessions` qualifying sessions. A session
+ * qualifies with at least `minCalls` calls; the calls only decide whether there are enough qualifying sessions, so a short
+ * session newer than that window still counts as use. Fewer qualifying sessions than `sessions` proposes nothing.
  */
 export function proposeTools(stats, project, { sessions, minCalls }) {
-  const qualifying = projectSessions(stats, project)
+  const newestFirst = projectSessions(stats, project);
+  const qualifying = newestFirst
     .filter((session) => Number(session.total_calls || 0) >= minCalls)
     .slice(0, sessions);
   if (qualifying.length < sessions) return [];
+  const windowStart = activityOf(qualifying[qualifying.length - 1]);
   const used = new Set();
-  for (const session of qualifying) {
+  for (const session of newestFirst) {
+    if (activityOf(session) < windowStart) break;
     for (const [name, count] of Object.entries(session.tool_counts ?? {})) {
       if (Number(count) > 0) used.add(canonicalToolName(name));
     }
@@ -198,10 +271,13 @@ export function applyTools(projectDir, tools) {
     const existing = new Set(current.deny);
     const added = [...new Set(tools)].filter((tool) => !existing.has(tool));
     if (added.length === 0) return { ok: true, added };
-    const settings = { ...current.settings, permissions: { ...(current.settings.permissions ?? {}), deny: [...current.deny, ...added] } };
-    writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
+    // The record of ownership is written first: if the settings write then fails, the record names rules that are not in the
+    // settings, and restore removes only the rules that are there. The other order would leave rules in the user's settings that
+    // no record names, so restore could not remove them.
     const ownTools = [...new Set([...owned.tools, ...added])];
     writeFileAtomic(join(projectDir, STATE_RELATIVE), `${JSON.stringify({ schemaVersion: 1, tools: ownTools }, null, 2)}\n`);
+    const settings = { ...current.settings, permissions: { ...(current.settings.permissions ?? {}), deny: [...current.deny, ...added] } };
+    writeFileAtomic(join(projectDir, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
     return { ok: true, added };
   } catch (error) {
     return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}` };
@@ -236,14 +312,15 @@ export function restoreTools(projectDir) {
  * SessionStart: in mode apply, write the proposal when the project has been quiet for the window. Returns the one-line
  * notice for the session start, or null when nothing was written or the mode is not apply.
  */
-export function applyToolPruneAtSessionStart(projectDir, { env = process.env, statsFile, nowSec } = {}) {
+export function applyToolPruneAtSessionStart(directory, { env = process.env, statsFile, nowSec } = {}) {
   if (toolPruneMode(env) !== 'apply') return null;
+  const project = toolPruneProjectKey(directory, env);
   const thresholds = toolPruneThresholds(env);
   const stats = readStats(statsFile);
-  if (!quietCheck(stats, projectDir, { quietMinutes: thresholds.quietMinutes, nowSec }).ok) return null;
-  const proposal = proposeTools(stats, projectDir, thresholds);
+  if (!quietCheck(stats, project, { quietMinutes: thresholds.quietMinutes, nowSec }).ok) return null;
+  const proposal = proposeTools(stats, project, thresholds);
   if (proposal.length === 0) return null;
-  const result = applyTools(projectDir, proposal);
+  const result = applyTools(project, proposal);
   if (!result.ok || result.added.length === 0) return null;
   return `[OMC] Tool pruning removed ${result.added.length} unused tool(s) from permissions.deny in .claude/settings.local.json. Undo with: omc toolprune restore (keep it undone by unsetting OMC_TOOLPRUNE)`;
 }

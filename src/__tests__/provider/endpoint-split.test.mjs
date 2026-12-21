@@ -3,7 +3,7 @@
 // (state directory proxy-worker, provider-proxy --role worker) and the MiniMax and Synthetic presets.
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -22,6 +22,23 @@ function writeState(dir, { pid, port }) {
   writeFileSync(join(dir, 'proxy.pid'), `${pid}\n`);
   writeFileSync(join(dir, 'proxy.port'), `${port}\n`);
   writeFileSync(join(dir, 'proxy.target'), 'https://llm.acme.example/anthropic\n');
+}
+
+// A fake claude that records argv and the value of ANTHROPIC_AUTH_TOKEN (fakeClaude records the variable names only).
+function tokenClaude(dir) {
+  const file = join(dir, 'fake-claude-token');
+  const body = [
+    `#!${process.execPath}`,
+    "const fs = require('node:fs');",
+    'const home = process.env.HOME;',
+    'fs.writeFileSync(home + "/fake.argv", JSON.stringify(process.argv.slice(2)));',
+    'fs.writeFileSync(home + "/fake.token", process.env.ANTHROPIC_AUTH_TOKEN ?? "");',
+    'process.exit(0);',
+    '',
+  ].join('\n');
+  writeFileSync(file, body, { mode: 0o755 });
+  chmodSync(file, 0o755);
+  return file;
 }
 
 function loadWith(dir, overrides = {}) {
@@ -210,6 +227,31 @@ describe.skipIf(process.platform === 'win32')('worker gateway and the doctor smo
       cli(['stop', '--role', 'worker']);
       cli(['stop']);
       await upstream.close();
+    }
+  });
+
+  it('provider-task doctor with a live worker gateway: the settings point at its loopback port, the child gets its client token, and no key is written', async () => {
+    const dir = join(tmp.dir, 'doctor-live');
+    const { env, profile } = loadWith(dir, { worker: { baseUrl: WORKER_URL } });
+    const key = readFileSync(join(dir, 'fake.key'), 'utf8').trim();
+    mkdirSync(join(dir, 'home'), { recursive: true });
+    mkdirSync(join(tmp.dir, 'doctor-live-bin'), { recursive: true });
+    const claude = tokenClaude(join(tmp.dir, 'doctor-live-bin'));
+    const stub = stubProxyProcess(join(tmp.dir, 'stub-doctor-live'));
+    try {
+      const workerDir = state.proxyDir(profile, env, 'worker');
+      writeState(workerDir, { pid: stub.pid, port: 41036 });
+      writeFileSync(join(workerDir, 'client-token'), 'wtok-doctor-0123\n');
+      spawnSync(process.execPath, [TASK, 'doctor'], { encoding: 'utf8', env: { ...env, OMC_PROVIDER_CLAUDE_BIN: claude }, timeout: 120000 });
+      const argv = JSON.parse(readFileSync(join(dir, 'home', 'fake.argv'), 'utf8'));
+      const settingsText = readFileSync(argv[argv.indexOf('--settings') + 1], 'utf8');
+      const settings = JSON.parse(settingsText);
+      expect(settings.env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:41036');
+      expect(settings.env.OMC_ALLOW_LOOPBACK_PROXY_PORT, 'the loopback port is allowed by the guard').toBe('41036');
+      expect(settingsText, 'the provider key is not written to the settings').not.toContain(key);
+      expect(readFileSync(join(dir, 'home', 'fake.token'), 'utf8'), 'the child gets the gateway client token, not the key').toBe('wtok-doctor-0123');
+    } finally {
+      await stub.stop();
     }
   });
 

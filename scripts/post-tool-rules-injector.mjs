@@ -120,8 +120,12 @@ function forgetRulesNotInHistory(hook, filePath, sessionId, transcriptPath) {
   for (const rule of rules) {
     const hash = ruleStore.hash(rule.content);
     if (!stored.contentHashes.has(hash) && !stored.realPaths.has(rule.realPath)) continue;
-    const block = `[Rule: ${rule.relativePath}]\n[Match: ${rule.matchReason}]\n${rule.content}`;
+    // The header is written as it is, while the content may be cleaned or cut before it is written: the block is checked
+    // first, then the header alone, so a rule whose text differs from the file still counts as delivered.
+    const header = `[Rule: ${rule.relativePath}]\n[Match: ${rule.matchReason}]`;
+    const block = `${header}\n${rule.content}`;
     if (historyHasContext(transcriptPath, block, { hookEvent: 'PostToolUse' })) continue;
+    if (historyHasContext(transcriptPath, header, { hookEvent: 'PostToolUse' })) continue;
     stored.contentHashes.delete(hash);
     stored.realPaths.delete(rule.realPath);
     changed = true;

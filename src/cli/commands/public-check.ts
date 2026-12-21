@@ -102,9 +102,15 @@ function scanFile(file: string, path: string, settings: Settings, findings: Publ
 }
 
 function scanTracked(root: string, settings: Settings, findings: PublicCheckFinding[]): void {
-  const files = git(root, ['ls-files', '-z']).split('\0').filter((file) => file !== '');
-  for (const file of files) {
+  // Each entry is `<mode> <object> <stage>\t<path>`. A submodule (160000) is a directory and a symlink (120000) has no
+  // content of its own: neither is read, though their names are still checked.
+  const entries = git(root, ['ls-files', '-z', '-s']).split('\0').filter((entry) => entry !== '');
+  for (const entry of entries) {
+    const tab = entry.indexOf('\t');
+    const mode = entry.slice(0, entry.indexOf(' '));
+    const file = entry.slice(tab + 1);
     checkPath(file, findings);
+    if (mode === '160000' || mode === '120000') continue;
     scanFile(file, join(root, file), settings, findings);
   }
 }

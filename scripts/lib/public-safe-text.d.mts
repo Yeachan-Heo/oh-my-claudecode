@@ -30,6 +30,9 @@ export interface PrivateTextOptions {
   privatePaths?: string[];
 }
 
+/** Compiles the expressions with the given flags. Throws a TypeError for an empty or invalid expression. */
+export function compileExpressions(name: string, expressions: readonly unknown[], flags: string): RegExp[];
+
 /**
  * Hits of the named categories in the text, in rule order. An empty array means no hit. Throws a TypeError for an
  * expression in `orgMarkers`, `allowedUrls` or `privatePaths` that is empty or not a valid regular expression.
