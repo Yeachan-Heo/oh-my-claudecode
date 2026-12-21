@@ -42,6 +42,10 @@ describe('maskHighConfidenceSecrets: shapes it masks', () => {
     expect(maskHighConfidenceSecrets(`https://ada:${'p'.repeat(10_000_000)}@example.com`)).toBe('https://ada:***@example.com');
   }, 120_000);
 
+  it('does not overflow the stack on a BEGIN line with 5 million words', () => {
+    expect(() => maskHighConfidenceSecrets('-----BEGIN ' + 'A '.repeat(5_000_000))).not.toThrow();
+  }, 300_000);
+
   it('masks a password of 40 million characters with slashes', () => {
     expect(maskHighConfidenceSecrets(`https://ada:${'p/'.repeat(20_000_000)}@example.com`)).toBe('https://ada:***@example.com');
   }, 300_000);
