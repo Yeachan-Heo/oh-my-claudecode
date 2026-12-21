@@ -21,6 +21,7 @@ import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
 import { evaluateReadBudget } from './lib/read-budget-preflight.mjs';
+import { writeReadSkeleton } from './lib/code-skeleton.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
@@ -44,6 +45,7 @@ import { openContentRules, preToolContentDecision } from './lib/content-rules.mj
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
+import { isGuardedSource, isTddSkill, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -3375,6 +3377,40 @@ function planWriteTargets(data) {
     .filter((value) => typeof value === 'string' && value.trim() !== '');
 }
 
+// Opt-in TDD guard (OMC_TDD_GUARD, lib/tdd-guard.mjs). The tdd skill arms it for the session; then a write to a guarded source
+// file is refused until the test step the mode needs is recorded by the PostToolUse hooks. Only the state is read here.
+// Fail-open: an error gives no refusal.
+async function evaluateTddGuard(toolName, data, directory) {
+  if (!tddStateOn(process.env)) return null;
+  const mode = tddGuardMode(process.env);
+  const model = tddModelOn(process.env);
+  try {
+    const sessionId = typeof data.session_id === 'string' && data.session_id !== '' ? data.session_id : undefined;
+    const { readPath, writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, sessionId, { fileName: TDD_STATE_FILE });
+    if (toolName === 'Skill') {
+      const toolInput = data.toolInput || data.tool_input || {};
+      if (isTddSkill(toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command)) recordTddFields(writePath, ['skillAt']);
+      return null;
+    }
+    if (!TDD_WRITE_TOOLS.has(toolName)) return null;
+    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const rel = relativeWritePath(data, cwd);
+    if (rel === null || !isGuardedSource(rel)) return null;
+    const state = readTddState(readPath);
+    let refusal = mode === null ? null : tddWriteRefusal(mode, state);
+    if (refusal === null && model) {
+      // The model check (OMC_TDD_GUARD_MODEL=1) is loaded only while it is on.
+      const { modelTddRefusal } = await import('./lib/tdd-model-guard.mjs');
+      refusal = await modelTddRefusal({ rel, data, state });
+    }
+    if (refusal === null) return null;
+    return {
+      continue: true,
+      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: refusal },
+    };
+  } catch { return null; }
+}
+
 function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
   if (process.env.OMC_PLANNER_WRITE_GUARD !== '1' || !PLAN_WRITE_TOOLS.has(toolName)) return null;
   try {
@@ -3740,6 +3776,14 @@ async function main() {
       } catch { /* fail-open */ }
     }
 
+
+    // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
+    const tddDeny = await evaluateTddGuard(toolName, data, directory);
+    if (tddDeny) {
+      tddDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(tddDeny, data);
+      return;
+    }
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
     // shows /dev. Fail-open: any error here leaves the hook behaving as without the checks.
     if (process.env.OMC_SHELL_CHECKS === '1' && (toolName === 'Bash' || toolName === 'PowerShell' || isDevFileCall(toolName))) {
@@ -4123,13 +4167,44 @@ async function main() {
     // existed as prose in agents/explore.md. A full-file Read of an oversized file
     // is warned once and denied afterwards; targeted reads, small files,
     // allowlisted paths, and OMC_READ_BUDGET=off pass through.
-    const readBudget = evaluateReadBudget({
+    let readBudget = evaluateReadBudget({
       toolName,
       toolInput: data.toolInput || data.tool_input || {},
       stateDir,
       loadOmcConfig,
       cwd: directory,
     });
+    // OMC_READ_SKELETON=1 (see read-budget-preflight.mjs): the read is redirected to the skeleton file. When no skeleton can be
+    // written, the read falls back to the warn-then-deny gate below.
+    if (readBudget?.decision === 'skeleton') {
+      const toolInput = data.toolInput || data.tool_input || {};
+      const displayName = relative(directory, readBudget.path) || readBudget.path;
+      let skeletonPath = null;
+      try {
+        skeletonPath = writeReadSkeleton(readBudget.path, omcRoot, displayName);
+      } catch {
+        // An unreadable file or an unwritable state root leaves the read to the gate below.
+      }
+      if (skeletonPath) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            updatedInput: { ...toolInput, file_path: skeletonPath },
+            additionalContext: `[OMC READ SKELETON] ${displayName} is large, so this read shows its skeleton. Bodies longer than 5 lines are elided; each marker gives the original range and the Read offset/limit that shows it. Edit the original file.`,
+          },
+        }, data);
+        return;
+      }
+      readBudget = evaluateReadBudget({
+        toolName,
+        toolInput,
+        stateDir,
+        allowSkeleton: false,
+        loadOmcConfig,
+        cwd: directory,
+      });
+    }
     if (readBudget?.decision === 'block') {
       emitPreToolUseOutput({
         continue: true,

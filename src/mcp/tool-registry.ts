@@ -25,12 +25,15 @@ import { memoryTools } from '../tools/memory-tools.js';
 import { traceTools } from '../tools/trace-tools.js';
 import { sharedMemoryTools } from '../tools/shared-memory-tools.js';
 import { deepinitManifestTool } from '../tools/deepinit-manifest.js';
-import { wikiTools } from '../tools/wiki-tools.js';
+import { wikiToolsFor } from '../tools/wiki-tools.js';
+import { wikiGraphTools } from '../tools/wiki-graph-tools.js';
 import { skillsTools } from '../tools/skills-tools.js';
 import { taskListTool } from '../tools/task-list-tools.js';
 import { agentResultTool } from '../tools/agent-result-tools.js';
 import { repoMapTool } from '../tools/repo-map-tools.js';
 import { agentYieldTool } from '../tools/agent-yield-tools.js';
+import { outputTools } from '../tools/output-tools.js';
+import { recallTools } from '../tools/recall-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
@@ -74,7 +77,14 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
       ? tagCategory(sharedMemoryTools as unknown as ToolDef[], TOOL_CATEGORIES.SHARED_MEMORY)
       : []),
     { ...(deepinitManifestTool as unknown as ToolDef), category: TOOL_CATEGORIES.DEEPINIT },
-    ...tagCategory(wikiTools as unknown as ToolDef[], TOOL_CATEGORIES.WIKI),
+    // Opt-in: the graph-mode wiki tools and the relations argument of wiki_ingest need OMC_WIKI_GRAPH=1 at server start.
+    ...tagCategory(
+      [
+        ...wikiToolsFor(env.OMC_WIKI_GRAPH === '1', env.OMC_MEMORY_INDEX === '1', Boolean(env.OMC_EMBED_URL)),
+        ...(env.OMC_WIKI_GRAPH === '1' ? wikiGraphTools : []),
+      ] as unknown as ToolDef[],
+      TOOL_CATEGORIES.WIKI,
+    ),
     ...tagCategory(skillsTools as unknown as ToolDef[], TOOL_CATEGORIES.SKILLS),
     // Opt-in: the task-list tool is registered only when OMC_TASK_LIST=1 is set when the server starts.
     ...(env.OMC_TASK_LIST === '1'
@@ -93,6 +103,14 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     // Opt-in: the agent_yield tool is registered only when OMC_AGENT_YIELD=1 is set when the server starts.
     ...(env.OMC_AGENT_YIELD === '1'
       ? [{ ...(agentYieldTool as unknown as ToolDef), category: TOOL_CATEGORIES.AGENT }]
+      : []),
+    // Opt-in: the output tools are registered only when OMC_OUTPUT_INDEX=1 is set when the server starts.
+    ...(env.OMC_OUTPUT_INDEX === '1'
+      ? tagCategory(outputTools as unknown as ToolDef[], TOOL_CATEGORIES.OUTPUT)
+      : []),
+    // Opt-in: the recall tool is registered only when OMC_RECALL_SEARCH=1 is set when the server starts.
+    ...(env.OMC_RECALL_SEARCH === '1'
+      ? tagCategory(recallTools as unknown as ToolDef[], TOOL_CATEGORIES.RECALL)
       : []),
     // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
     ...buildOptInTools(env),
