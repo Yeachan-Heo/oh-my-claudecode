@@ -18,6 +18,7 @@ import {
 import type { CallToolRequest, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { registerStandaloneShutdownHandlers } from './standalone-shutdown.js';
 import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.js';
+import { terminateActiveGhProcesses } from '../lib/gh-process.js';
 import { buildListToolsResponse, getEnabledTools } from './tool-registry.js';
 import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
@@ -91,9 +92,11 @@ setStandaloneCallToolRequestHandler(CallToolRequestSchema, async (request) => {
 // and become orphaned, consuming memory indefinitely. A running CodeGraph query
 // is killed here too: its deadline dies with this process, so it would be orphaned.
 async function gracefulShutdown(signal: string): Promise<void> {
+  terminateActiveGhProcesses();
   // Hard deadline: exit even if cleanup hangs (e.g. unresponsive LSP server)
   const forceExitTimer = setTimeout(() => {
     killActiveCodegraphChildren();
+    terminateActiveGhProcesses();
     process.exit(1);
   }, 5_000);
   forceExitTimer.unref();
@@ -122,6 +125,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
   } catch {
     // Best-effort — MCP transport cleanup
   }
+  terminateActiveGhProcesses();
   process.exit(0);
 }
 

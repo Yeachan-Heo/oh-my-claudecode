@@ -15,13 +15,17 @@ import { allTools as registryTools } from "./tool-registry.js";
 import { filterDisabledTools, tagCategory } from "./disable-tools.js";
 export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js";
 
+export interface OmcToolContext {
+  workingDirectory?: string;
+}
+
 // Type for our tool definitions
 interface ToolDef {
   name: string;
   description: string;
   category?: ToolCategory;
   schema: Record<string, unknown>;
-  handler: (args: unknown) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
+  handler: (args: unknown, context?: OmcToolContext) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
 }
 
 
@@ -40,44 +44,29 @@ const allTools: ToolDef[] = [
 // Read OMC_DISABLE_TOOLS once at startup and filter tools accordingly
 const enabledTools: ToolDef[] = filterDisabledTools(allTools);
 
-// Convert to SDK tool format, binding tools without a directory argument to the session's project root.
-// The SDK's tool() expects a ZodRawShape directly (not wrapped in z.object())
-function buildSdkTools(workingDirectory: string) {
-  return enabledTools.map(t => {
-    const def: ToolDef = t.name === codegraphTool.name ? (bindCodegraphTool(workingDirectory) as ToolDef) : t;
+// Convert to SDK tool format; the optional context carries session-scoped values such as the working directory.
+// CodeGraph resolves its project from the session directory, so bind that directory into the tool itself.
+const buildSdkTools = (context?: OmcToolContext) =>
+  enabledTools.map(t => {
+    const def: ToolDef =
+      context?.workingDirectory !== undefined && t.name === codegraphTool.name
+        ? (bindCodegraphTool(context.workingDirectory) as ToolDef)
+        : t;
     return tool(
       def.name,
       def.description,
       def.schema as Parameters<typeof tool>[2],
-      async (args: unknown) => await def.handler(args)
+      async (args: unknown) => await def.handler(args, context)
     );
   });
-}
 
-/** One in-process server per target project, so a session in another project does not query the host cwd. */
-export const MAX_CACHED_OMC_TOOL_SERVERS = 32;
-const serversByWorkingDirectory = new Map<string, ReturnType<typeof createSdkMcpServer>>();
-
-export function getOmcToolsServerForWorkingDirectory(workingDirectory: string) {
-  const key = resolve(workingDirectory);
-  const cached = serversByWorkingDirectory.get(key);
-  if (cached) {
-    // Refresh LRU position so active working directories stay cached.
-    serversByWorkingDirectory.delete(key);
-    serversByWorkingDirectory.set(key, cached);
-    return cached;
-  }
-  const server = createSdkMcpServer({
+/** Build an in-process MCP server whose tool handlers receive the given session context. */
+export function createOmcToolsServer(context?: OmcToolContext) {
+  return createSdkMcpServer({
     name: "t",
     version: "1.0.0",
-    tools: buildSdkTools(key)
+    tools: buildSdkTools(context)
   });
-  serversByWorkingDirectory.set(key, server);
-  if (serversByWorkingDirectory.size > MAX_CACHED_OMC_TOOL_SERVERS) {
-    const oldest = serversByWorkingDirectory.keys().next().value;
-    if (oldest !== undefined) serversByWorkingDirectory.delete(oldest);
-  }
-  return server;
 }
 
 /**
@@ -86,7 +75,32 @@ export function getOmcToolsServerForWorkingDirectory(workingDirectory: string) {
  * Tools will be available as mcp__t__<tool_name>.
  * Tools in disabled groups (via OMC_DISABLE_TOOLS) are excluded at startup.
  */
-export const omcToolsServer = getOmcToolsServerForWorkingDirectory(process.cwd());
+export const omcToolsServer = createOmcToolsServer({ workingDirectory: process.cwd() });
+
+/** One in-process server per target project, so a session in another project does not query the host cwd. */
+export const MAX_CACHED_OMC_TOOL_SERVERS = 32;
+const sessionToolsServers = new Map<string, ReturnType<typeof createOmcToolsServer>>([
+  [resolve(process.cwd()), omcToolsServer]
+]);
+
+/** The in-process server bound to a session's captured working directory (shared per directory). */
+export function getOmcToolsServerForWorkingDirectory(workingDirectory: string) {
+  const key = resolve(workingDirectory);
+  const cached = sessionToolsServers.get(key);
+  if (cached !== undefined) {
+    // Refresh LRU position so active working directories stay cached.
+    sessionToolsServers.delete(key);
+    sessionToolsServers.set(key, cached);
+    return cached;
+  }
+  const server = createOmcToolsServer({ workingDirectory: key });
+  sessionToolsServers.set(key, server);
+  if (sessionToolsServers.size > MAX_CACHED_OMC_TOOL_SERVERS) {
+    const oldest = sessionToolsServers.keys().next().value;
+    if (oldest !== undefined) sessionToolsServers.delete(oldest);
+  }
+  return server;
+}
 
 /** Async callers share the same eagerly constructed ESM singleton for the host working directory. */
 export async function getOmcToolsServer() {

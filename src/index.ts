@@ -390,6 +390,10 @@ export function createOmcSession(options?: OmcOptions): OmcSession {
   // Create background task manager
   const backgroundTaskManager = createBackgroundTaskManager(state, config);
 
+  // Every session binds its captured working directory into its tool server, including the default directory, so a
+  // later process.chdir() cannot redirect tools such as github_view to another repository.
+  const sessionToolsServer = getOmcToolsServerForWorkingDirectory(workingDirectory);
+
   return {
     queryOptions: {
       options: {
@@ -398,7 +402,7 @@ export function createOmcSession(options?: OmcOptions): OmcSession {
         agents,
         mcpServers: {
           ...toSdkMcpFormat(externalMcpServers),
-          't': getOmcToolsServerForWorkingDirectory(workingDirectory) as any
+          't': sessionToolsServer as any
         },
         allowedTools,
         permissionMode: 'acceptEdits'
