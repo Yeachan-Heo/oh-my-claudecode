@@ -433,6 +433,20 @@ export function formatApprovalRequest(payload: NotificationPayload): string {
 }
 
 /**
+ * Format compact-start notification message.
+ * Sent when the host starts a context compaction (PreCompact).
+ */
+export function formatCompactStart(payload: NotificationPayload): string {
+  const trigger = payload.compactTrigger ? ` (trigger: ${payload.compactTrigger})` : "";
+  const lines = [`# Context compaction started${trigger}`, ""];
+  lines.push("Context compaction is running; the session will continue afterwards.");
+  lines.push("");
+  lines.push(buildFooter(payload, true));
+
+  return lines.join("\n");
+}
+
+/**
  * Format ask-user-question notification message.
  * Notifies the user that Claude is waiting for input.
  */
@@ -507,6 +521,8 @@ export function formatNotification(payload: NotificationPayload): string {
       return formatAskUserQuestion(payload);
     case "approval-request":
       return formatApprovalRequest(payload);
+    case "compact-start":
+      return formatCompactStart(payload);
     case "agent-call":
       return formatAgentCall(payload);
     case "cron-output":
