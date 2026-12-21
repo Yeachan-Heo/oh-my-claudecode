@@ -4,6 +4,7 @@ import * as net from 'net';
 import * as path from 'path';
 import { createHash } from 'crypto';
 import { withProcessIdentityFileLock } from '../../../../team/process-identity-lock.js';
+import { LspDaemonConnection, LspDaemonUnavailableError } from '../client.js';
 import { startLspDaemonServer } from '../server.js';
 import { createDaemonTestHarness } from './daemon-test-helpers.js';
 
@@ -539,6 +540,38 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
     await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
+  });
+
+  it('destroys a client accepted while teardown waits for the directory lock', async () => {
+    const paths = pathsIn('shutdown-late-attach');
+    fs.mkdirSync(paths.dir, { recursive: true });
+    const socketPath = path.join(paths.dir, 'd.sock');
+    const server = await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()]);
+    const lockPath = lockPathFor(socketPath);
+    let markAcquired!: () => void;
+    const acquired = new Promise<void>((resolve) => {
+      markAcquired = resolve;
+    });
+    let releaseHold!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      releaseHold = resolve;
+    });
+    const holding = withProcessIdentityFileLock(lockPath, async () => {
+      markAcquired();
+      await hold;
+    });
+    await acquired;
+    try {
+      const closing = server.close();
+      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      await expect(LspDaemonConnection.attach(socketPath)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+      releaseHold();
+      await holding;
+      await closing;
+    } finally {
+      releaseHold();
+      await holding.catch(() => undefined);
+    }
   });
 
   it('serializes shutdown cleanup with a concurrent replacement start', async () => {

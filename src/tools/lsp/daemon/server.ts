@@ -71,6 +71,25 @@ function socketAnswers(socketPath: string): Promise<boolean> {
   });
 }
 
+/**
+ * Classifies a recorded staging socket whose inode is unknown. Only a refused connection proves the entry is stale; a probe that
+ * cannot resolve the recorded path (for example an absolute path beyond the Unix limit) leaves the entry alone.
+ */
+function probeRecordedSocket(socketPath: string): Promise<'live' | 'stale' | 'unknown'> {
+  return new Promise((resolve) => {
+    const probe = net.createConnection({ path: socketPath });
+    probe.once('connect', () => {
+      probe.destroy();
+      resolve('live');
+    });
+    probe.once('error', (error: Error) => {
+      const code = (error as NodeJS.ErrnoException).code;
+      probe.destroy();
+      resolve(code === 'ECONNREFUSED' ? 'stale' : 'unknown');
+    });
+  });
+}
+
 /** Whether an entry exists, including a dangling symlink. */
 function entryExists(entryPath: string): boolean {
   try {
@@ -174,6 +193,7 @@ interface PidRecord {
   startTime?: number;
   protocol?: number;
   staging?: StagingRecord;
+  retained?: StagingRecord[];
   /** Set when a failed start kept this record so a later start can reclaim the staging entry it could not remove. */
   failed?: boolean;
 }
@@ -195,6 +215,7 @@ function readPidRecord(pidPath: string): PidRecord | null {
       startTime?: unknown;
       protocol?: unknown;
       staging?: unknown;
+      retained?: unknown;
       failed?: unknown;
     };
     if (typeof value.pid !== 'number') return null;
@@ -203,6 +224,11 @@ function readPidRecord(pidPath: string): PidRecord | null {
       startTime: typeof value.startTime === 'number' ? value.startTime : undefined,
       protocol: typeof value.protocol === 'number' ? value.protocol : undefined,
       staging: readStagingRecord(value.staging),
+      retained: Array.isArray(value.retained)
+        ? value.retained
+            .map(readStagingRecord)
+            .filter((entry): entry is StagingRecord => entry !== undefined)
+        : undefined,
       failed: value.failed === true ? true : undefined,
     };
   } catch {
@@ -221,28 +247,28 @@ function writePidRecord(pidPath: string, record: PidRecord): void {
   }
 }
 
-/** Removes a dead daemon's retained staging socket only when it is still the recorded socket entry. */async function reclaimStaleStaging(stale: PidRecord | null): Promise<void> {
-  const staging = stale?.staging;
-  if (!staging) return;
-  try {
-    const stat = fs.lstatSync(staging.path);
-    if (!stat.isSocket()) return;
-    if (typeof staging.dev === 'number' && typeof staging.ino === 'number') {
-      if (stat.dev !== staging.dev || stat.ino !== staging.ino) return;
-    } else {
-      let answers: boolean;
-      try {
-        answers = await socketAnswers(staging.path);
-      } catch {
-        // The retained absolute path can exceed the Unix limit for a daemon that bound a relative address; keep the entry.
-        return;
+/** Removes a dead daemon's retained staging sockets that are provably stale, and returns the records it could not resolve. */
+async function reclaimStaleStaging(stale: PidRecord | null): Promise<StagingRecord[]> {
+  const candidates = [stale?.staging, ...(stale?.retained ?? [])].filter(
+    (entry): entry is StagingRecord => entry !== undefined,
+  );
+  const unresolved: StagingRecord[] = [];
+  for (const candidate of candidates) {
+    try {
+      const stat = fs.lstatSync(candidate.path);
+      if (!stat.isSocket()) continue;
+      if (typeof candidate.dev === 'number' && typeof candidate.ino === 'number') {
+        if (stat.dev === candidate.dev && stat.ino === candidate.ino) fs.rmSync(candidate.path, { force: true });
+        continue;
       }
-      if (answers) return;
+      const outcome = await probeRecordedSocket(candidate.path);
+      if (outcome === 'stale') fs.rmSync(candidate.path, { force: true });
+      else if (outcome === 'unknown') unresolved.push(candidate);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
-    fs.rmSync(staging.path, { force: true });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
+  return unresolved;
 }
 
 /**
@@ -263,9 +289,12 @@ async function claimPidFile(pidPath: string, record: PidRecord): Promise<PidReco
     if (stale && !stale.failed && (await isProcessAlive(stale.pid, stale.startTime))) {
       throw new Error(`an LSP daemon is already running as pid ${stale.pid}`);
     }
-    // Carry the dead daemon's staging socket into this claim. If this process dies before the stale socket is reclaimed, the
-    // record still names it, so the next recovery can remove it instead of leaking a staging entry forever.
-    writePidRecord(pidPath, stale?.staging ? { ...record, staging: stale.staging } : record);
+    // Carry the dead daemon's staging sockets into this claim. If this process dies before they are reclaimed, the record still
+    // names them, so the next recovery can remove them instead of leaking a staging entry forever.
+    const inherited = stale && (stale.staging || stale.retained)
+      ? { ...record, staging: stale.staging, retained: stale.retained }
+      : record;
+    writePidRecord(pidPath, inherited);
     return stale;
   });
 }
@@ -328,6 +357,11 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
   };
 
   const serveConnection = (socket: net.Socket): void => {
+    // A stop may still be waiting for the directory lock; a client accepted in that window must not keep the listener open.
+    if (stopped) {
+      socket.destroy();
+      return;
+    }
     sockets.add(socket);
     const reader = new LineReader();
     // A cancelled invocation can leave its handler running, and a peer may reuse that id for a new call before it ends.
@@ -421,7 +455,7 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
   let listenerIdentity: SocketIdentity | undefined;
   let reclaimedStale = false;
   const startUnix = async (): Promise<void> => {
-    await reclaimStaleStaging(stalePid);
+    const unresolvedStaging = await reclaimStaleStaging(stalePid);
     reclaimedStale = true;
     if (await socketAnswers(options.socketPath)) {
       throw new Error(`an LSP daemon already answers at ${options.socketPath}`);
@@ -439,6 +473,7 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
     const stagingPath = stagingSocketPath(options.socketPath);
     const stagingRecordPath = path.resolve(stagingPath);
     stagedRecordPath = stagingRecordPath;
+    pidRecord.retained = unresolvedStaging.length > 0 ? unresolvedStaging : undefined;
     pidRecord.staging = { path: stagingRecordPath };
     writePidRecord(options.pidPath, pidRecord);
     await listen(stagingBindPath(stagingPath));

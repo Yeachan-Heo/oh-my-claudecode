@@ -540,6 +540,46 @@ describe.skipIf(process.platform === 'win32')('LSP daemon stale staging recovery
     expect(entries.filter((name) => name.startsWith('.'))).toHaveLength(1);
   });
 
+  it('retains a staging record whose probe cannot run', async () => {
+    const paths = pathsIn('probe-unreachable');
+    const previousCwd = process.cwd();
+    let longDir = paths.dir;
+    while (longDir.length < 130) {
+      longDir = path.join(longDir, 'd'.repeat(40));
+      fs.mkdirSync(longDir);
+    }
+    const stalePath = path.join(longDir, '.0');
+    process.chdir(longDir);
+    try {
+      const staleServer = net.createServer();
+      await new Promise<void>((resolve, reject) => {
+        staleServer.once('error', reject);
+        staleServer.listen('./.s', resolve);
+      });
+      fs.renameSync('.s', '.0');
+      await new Promise<void>((resolve) => staleServer.close(() => resolve()));
+      fs.writeFileSync(
+        paths.pidPath,
+        JSON.stringify({ pid: 2_000_000_000, startTime: 1, protocol: 1, staging: { path: stalePath } }),
+        { mode: 0o600 },
+      );
+      cryptoControl.bytes = [0];
+
+      const server = await serve({ dir: paths.dir, socketPath: 'ss', pidPath: paths.pidPath }, [hoverTool()]);
+
+      const record = JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')) as {
+        retained?: Array<{ path?: string }>;
+      };
+      expect(record.retained).toEqual([{ path: stalePath }]);
+      expect(fs.existsSync(stalePath)).toBe(true);
+
+      await server.close();
+      expect(fs.existsSync(stalePath)).toBe(true);
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
+
   it.each([
     ['.0', 0x00],
     ['.1', 0x10],
