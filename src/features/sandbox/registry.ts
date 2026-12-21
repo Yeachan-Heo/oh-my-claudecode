@@ -27,6 +27,8 @@ export interface SnapshotRecord {
   /** The provider's own handle for the snapshot: the commit id of the shadow checkpoint. */
   readonly native_ref: string;
   readonly descriptor: SandboxSnapshotDescriptor;
+  /** Git directory that holds the shadow ref, so cleanup still works after the checkout is gone. */
+  git_common_dir?: string;
   holders: string[];
 }
 
@@ -65,6 +67,7 @@ const snapshotRecordSchema = z
     provider_id: providerIdSchema,
     native_ref: z.string(),
     descriptor: snapshotDescriptorSchema,
+    git_common_dir: z.string().optional(),
     holders: z.array(z.string()),
   })
   .passthrough();

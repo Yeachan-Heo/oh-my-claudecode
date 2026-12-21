@@ -100,6 +100,20 @@ function git(cwd: string, args: readonly string[]): string {
   }
 }
 
+/** Runs git against a git directory directly, for cleanup after the checkout itself was removed. */
+function gitInDir(gitDir: string, args: readonly string[]): string {
+  try {
+    return execFileSync('git', ['--git-dir', gitDir, ...args], {
+      encoding: 'utf8',
+      maxBuffer: GIT_MAX_BUFFER_BYTES,
+      windowsHide: true,
+    }).trim();
+  } catch (error) {
+    const detail = String((error as { stderr?: unknown }).stderr ?? '').trim() || (error as Error).message;
+    throw new SandboxError('git_failed', `git ${args[0]} failed: ${detail}`);
+  }
+}
+
 function repoToplevel(cwd: string): string {
   const toplevel = git(cwd, ['rev-parse', '--show-toplevel']);
   if (!toplevel) throw new SandboxError('git_failed', 'not inside a git repository');
@@ -118,12 +132,23 @@ function treeByteSize(root: string, tree: string): number {
 }
 
 /** Keeps the shadow commit reachable only through holders: deleting its ref is what lets it go. */
-function removeShadowRef(root: string, nativeRef: string): void {
-  git(root, ['update-ref', '-d', `${CHECKPOINT_REF_PREFIX}${nativeRef}`]);
+function removeShadowRef(root: string, nativeRef: string, gitDir?: string): void {
+  const ref = `${CHECKPOINT_REF_PREFIX}${nativeRef}`;
+  if (existsSync(root)) {
+    git(root, ['update-ref', '-d', ref]);
+  } else if (gitDir && existsSync(gitDir)) {
+    gitInDir(gitDir, ['update-ref', '-d', ref]);
+  }
+  // Both the checkout and its git directory are gone, so the ref went with them.
 }
 
-function restoreShadowRef(root: string, nativeRef: string): void {
-  git(root, ['update-ref', `${CHECKPOINT_REF_PREFIX}${nativeRef}`, nativeRef]);
+function restoreShadowRef(root: string, nativeRef: string, gitDir?: string): void {
+  const ref = `${CHECKPOINT_REF_PREFIX}${nativeRef}`;
+  if (existsSync(root)) {
+    git(root, ['update-ref', ref, nativeRef]);
+  } else if (gitDir && existsSync(gitDir)) {
+    gitInDir(gitDir, ['update-ref', ref, nativeRef]);
+  }
 }
 
 function registeredWorktrees(root: string): string[] {
@@ -175,7 +200,7 @@ function nestedSandboxState(location: string): { registries: string[]; roots: st
       for (const file of readdirSync(dir)) {
         if (/^registry-[0-9a-f]{16}\.json$/.test(file)) registries.push(join(dir, file));
       }
-      continue;
+      // Keep descending: an independent child repository can live under state/sandbox too.
     }
     let entries: Dirent[];
     try {
@@ -203,14 +228,15 @@ function nestedSandboxState(location: string): { registries: string[]; roots: st
  */
 function lockNestedSandboxes(location: string): FileLockHandle[] {
   const handles: FileLockHandle[] = [];
-  const lockedRegistries = new Set<string>();
+  const lockedLockPaths = new Set<string>();
   const candidateRegistries = new Set<string>();
   const knownRoots = new Set<string>();
   const ensureRegistryLocked = (registryPath: string): boolean => {
     candidateRegistries.add(registryPath);
-    if (!existsSync(location) || lockedRegistries.has(registryPath)) return false;
-    lockedRegistries.add(registryPath);
+    if (!existsSync(location)) return false;
     const lockPath = sandboxLockPathFor(registryPath);
+    if (lockedLockPaths.has(lockPath)) return false;
+    lockedLockPaths.add(lockPath);
     const handle = acquireFileLockSync(lockPath, { timeoutMs: 0 });
     if (!handle) {
       throw new SandboxError('nested_sandboxes', `branch at ${location} has an in-flight nested sandbox update at ${lockPath}`);
@@ -294,6 +320,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
   // Git root and still need distinct checkpoint refs for the same tree and commit second.
   const refNamespace = createHash('sha256').update(registryPath).digest('hex').slice(0, 16);
   const sandboxesRoot = resolveOmcPath('sandboxes', root);
+  const gitCommonDir = canonicalPath(git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']));
   // The sandbox's own files must not enter a snapshot, or a fork would restore them into the branch. Resolve both
   // the root and the state paths first, so a symlinked OMC_STATE_DIR inside the checkout is still excluded.
   const canonicalRoot = canonicalPath(root);
@@ -333,11 +360,13 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
           // An unchanged tree gives the same shadow commit, so the record may already exist with its branch holders.
           if (existing) {
             if (!existing.holders.includes(PARENT_HOLDER)) existing.holders.push(PARENT_HOLDER);
+            if (!existing.git_common_dir) existing.git_common_dir = gitCommonDir;
           } else {
             registry.snapshots[nativeRef] = {
               provider_id: 'local_worktree',
               native_ref: nativeRef,
               descriptor,
+              git_common_dir: gitCommonDir,
               holders: [PARENT_HOLDER],
             };
           }
@@ -347,7 +376,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
           // The record never reached the registry, so no holder could ever release the ref it created.
           if (!existing) {
             try {
-              removeShadowRef(root, nativeRef);
+              removeShadowRef(root, nativeRef, gitCommonDir);
             } catch {
               // The save error is the one to report.
             }
@@ -435,13 +464,13 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
           removeBranchWorktree(root, branch.location);
           delete registry.branches[branchIsolationId];
           const gone = dropHolder(registry, branch.snapshot_ref, branchHolder(branchIsolationId));
-          if (gone) removeShadowRef(root, gone.native_ref);
+          if (gone) removeShadowRef(root, gone.native_ref, gone.git_common_dir);
           try {
             save(registry);
           } catch (error) {
             if (gone) {
               try {
-                restoreShadowRef(root, gone.native_ref);
+                restoreShadowRef(root, gone.native_ref, gone.git_common_dir);
               } catch {
                 // The save error is the one to report.
               }
@@ -460,13 +489,13 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         const found = findSnapshot(registry, snapshotId);
         if (!found?.record.holders.includes(PARENT_HOLDER)) return false;
         const gone = dropHolder(registry, found.ref, PARENT_HOLDER);
-        if (gone) removeShadowRef(root, gone.native_ref);
+        if (gone) removeShadowRef(root, gone.native_ref, gone.git_common_dir);
         try {
           save(registry);
         } catch (error) {
           if (gone) {
             try {
-              restoreShadowRef(root, gone.native_ref);
+              restoreShadowRef(root, gone.native_ref, gone.git_common_dir);
             } catch {
               // The save error is the one to report.
             }

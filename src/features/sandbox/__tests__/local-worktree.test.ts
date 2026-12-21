@@ -12,7 +12,11 @@ vi.mock('crypto', async (importOriginal) => {
     randomBytes: (size: number) => cryptoState.nextBranchBytes ?? actual.randomBytes(size),
   };
 });
-const lockHook = vi.hoisted(() => ({ onAcquire: null as (() => void) | null, observed: [] as string[] }));
+const lockHook = vi.hoisted(() => ({
+  onAcquire: null as (() => void) | null,
+  everyAcquire: null as ((path: string) => void) | null,
+  observed: [] as string[],
+}));
 vi.mock('../../../lib/file-lock.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../lib/file-lock.js')>();
   return {
@@ -20,6 +24,7 @@ vi.mock('../../../lib/file-lock.js', async (importOriginal) => {
     acquireFileLockSync: (path: string, opts?: Parameters<typeof actual.acquireFileLockSync>[1]) => {
       const handle = actual.acquireFileLockSync(path, opts);
       lockHook.observed.push(path);
+      lockHook.everyAcquire?.(path);
       const hook = lockHook.onAcquire;
       if (hook) {
         lockHook.onAcquire = null;
@@ -477,6 +482,23 @@ describe('local_worktree sandbox provider', () => {
     expect(provider.release(snapshot.snapshot_id)).toBe(true);
   });
 
+  it('refuses to destroy a branch containing a child repo under state/sandbox', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const outer = provider.fork(snapshot.snapshot_id);
+    const child = join(outer.location, 'state', 'sandbox', 'child');
+    initRepo(child);
+    const childProvider = createLocalWorktreeProvider(child);
+    const childSnapshot = childProvider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+    expect(codeOf(() => provider.destroy(outer.branch_isolation_id))).toBe('nested_sandboxes');
+    expect(existsSync(join(child, 'a.txt'))).toBe(true);
+    expect(childProvider.list().snapshots.map((item) => item.snapshot_id)).toEqual([childSnapshot.snapshot_id]);
+    expect(childProvider.release(childSnapshot.snapshot_id)).toBe(true);
+    expect(provider.destroy(outer.branch_isolation_id)).toBe(true);
+    expect(provider.release(snapshot.snapshot_id)).toBe(true);
+  });
+
   it('refuses to destroy a branch holding a nested registry under OMC_STATE_DIR', () => {
     const provider = createLocalWorktreeProvider(repo);
     const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
@@ -652,6 +674,21 @@ describe('local_worktree sandbox provider', () => {
     }
   });
 
+  it.skipIf(process.platform === 'win32')('deduplicates nested locks reached through a symlinked state path', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const outer = provider.fork(snapshot.snapshot_id);
+    const realState = join(outer.location, 'real-omc');
+    mkdirSync(realState, { recursive: true });
+    symlinkSync('real-omc', join(outer.location, '.omc'));
+    const nestedProvider = createLocalWorktreeProvider(outer.location);
+    const nestedSnapshot = nestedProvider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+    expect(nestedProvider.release(nestedSnapshot.snapshot_id)).toBe(true);
+    expect(provider.destroy(outer.branch_isolation_id)).toBe(true);
+    expect(provider.release(snapshot.snapshot_id)).toBe(true);
+  });
+
   it.skipIf(process.platform === 'win32')('blocks destruction when an aliased child repo holds its canonical lock', () => {
     const stateParent = mkdtempSync(join(tmpdir(), 'omc-sandbox-child-alias-'));
     const realState = join(stateParent, 'real');
@@ -709,6 +746,38 @@ describe('local_worktree sandbox provider', () => {
     expect(provider.release(snapshot.snapshot_id)).toBe(true);
   });
 
+  it('refuses destruction when the nested repository set never stops changing', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const outer = provider.fork(snapshot.snapshot_id);
+    writeFileSync(join(outer.location, 'keep.txt'), 'keep\n');
+    let childIndex = 0;
+    lockHook.observed.length = 0;
+    lockHook.everyAcquire = () => {
+      const child = join(outer.location, 'growing', `child-${childIndex += 1}`);
+      mkdirSync(child, { recursive: true });
+      git(child, ['init', '-q']);
+    };
+    try {
+      expect(codeOf(() => provider.destroy(outer.branch_isolation_id))).toBe('nested_sandboxes');
+    } finally {
+      lockHook.everyAcquire = null;
+    }
+
+    const acquired = [...new Set(lockHook.observed)];
+    expect(acquired.length).toBeGreaterThanOrEqual(8);
+    for (const lockPath of acquired) expect(existsSync(lockPath)).toBe(false);
+    expect(readFileSync(join(outer.location, 'keep.txt'), 'utf8')).toBe('keep\n');
+    expect(provider.list().branches.map((item) => item.branch_isolation_id)).toEqual([outer.branch_isolation_id]);
+    expect(provider.list().snapshots.map((item) => item.snapshot_id)).toEqual([snapshot.snapshot_id]);
+    const registry = JSON.parse(readFileSync(registryPathFor(repo), 'utf8')) as {
+      snapshots: Record<string, { holders: string[] }>;
+    };
+    const records = Object.values(registry.snapshots);
+    expect(records).toHaveLength(1);
+    expect(records[0].holders).toEqual(expect.arrayContaining(['parent', `branch:${outer.branch_isolation_id}`]));
+  });
+
   it('locks nested child repository registries before their first snapshot', () => {
     const provider = createLocalWorktreeProvider(repo);
     const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
@@ -737,6 +806,32 @@ describe('local_worktree sandbox provider', () => {
     expect(codeOf(() => provider.fork(snapshot.snapshot_id))).toBe('symlinks_unsupported');
     expect(provider.list().branches).toEqual([]);
     provider.release(snapshot.snapshot_id);
+  });
+
+  it('releases a nested snapshot after an outer destroy across state-root settings', () => {
+    const stateParent = mkdtempSync(join(tmpdir(), 'omc-sandbox-cross-root-'));
+    const previousStateDir = process.env.OMC_STATE_DIR;
+    try {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const outer = provider.fork(snapshot.snapshot_id);
+      process.env.OMC_STATE_DIR = stateParent;
+      const nestedProvider = createLocalWorktreeProvider(outer.location);
+      const nestedSnapshot = nestedProvider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previousStateDir;
+
+      expect(provider.destroy(outer.branch_isolation_id)).toBe(true);
+      expect(existsSync(outer.location)).toBe(false);
+      expect(nestedProvider.release(nestedSnapshot.snapshot_id)).toBe(true);
+      expect(nestedProvider.list().snapshots).toEqual([]);
+      expect(provider.release(snapshot.snapshot_id)).toBe(true);
+      expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
+    } finally {
+      if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previousStateDir;
+      rmSync(stateParent, { recursive: true, force: true });
+    }
   });
 
   it('refuses to destroy a branch holding a centralized nested snapshot registry', () => {
