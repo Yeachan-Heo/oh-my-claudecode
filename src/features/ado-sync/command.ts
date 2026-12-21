@@ -128,13 +128,17 @@ async function sync(input: AdoCommandInput): Promise<AdoResult> {
   if ('code' in options) return options;
   const pre = syncPreconditions(input);
   if ('code' in pre) return pre;
-  return syncMain(pre.connection, pre.projects, pre.session, input.env, {
-    dryRun: flags.dryRun === true,
-    pullOnly: flags.pullOnly === true,
-    pushOnly: flags.pushOnly === true,
-    reconcile: flags.reconcile === true,
-    ...options,
-  });
+  try {
+    return await syncMain(pre.connection, pre.projects, pre.session, input.env, {
+      dryRun: flags.dryRun === true,
+      pullOnly: flags.pullOnly === true,
+      pushOnly: flags.pushOnly === true,
+      reconcile: flags.reconcile === true,
+      ...options,
+    });
+  } catch (error) {
+    return { code: 1, stdout: `Not synced: ${error instanceof Error ? error.message : String(error)}` };
+  }
 }
 
 async function pull(input: AdoCommandInput): Promise<AdoResult> {
@@ -146,5 +150,9 @@ async function pull(input: AdoCommandInput): Promise<AdoResult> {
   if ('code' in options) return options;
   const pre = syncPreconditions(input);
   if ('code' in pre) return pre;
-  return pullList(pre.connection, pre.projects, pre.session, input.env, { dryRun: flags.dryRun === true, ...options });
+  try {
+    return await pullList(pre.connection, pre.projects, pre.session, input.env, { dryRun: flags.dryRun === true, ...options });
+  } catch (error) {
+    return { code: 1, stdout: `Not pulled: ${error instanceof Error ? error.message : String(error)}` };
+  }
 }

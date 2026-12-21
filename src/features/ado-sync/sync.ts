@@ -136,7 +136,8 @@ export async function pushList(
   return { code: failed > 0 ? 1 : 0, stdout: [...lines, summary].join('\n') };
 }
 
-const escapeWiql = (value: string): string => value.replace(/\\/g, '\\\\').replace(/'/g, "''");
+// WIQL escapes only the apostrophe (doubled); a backslash is an ordinary path separator in area and iteration paths.
+const escapeWiql = (value: string): string => value.replace(/'/g, "''");
 const quoteList = (values: string[]): string => values.map((value) => `'${escapeWiql(value)}'`).join(', ');
 
 /** The WIQL query of a pull: the projects, the filters, and from `since` (a UTC day) on when it is given. */

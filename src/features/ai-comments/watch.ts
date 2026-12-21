@@ -84,32 +84,35 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
   const skipped = (abs: string) => IGNORED_DIRS.has(basename(abs));
 
   const watchDir = (dir: string, rel: string): void => {
-    if (watchers.has(dir)) return;
-    const watcher = watch(dir, (_event, name) => {
-      if (!name || stopped) return;
-      const childRel = rel === '' ? name.toString() : join(rel, name.toString());
-      changed.add(childRel);
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(flush, debounceMs);
-      const child = join(dir, name.toString());
-      if (!existsSync(child)) {
-        // A removed directory: its watch is released.
-        for (const [path, old] of watchers) {
-          if (path === child || path.startsWith(child + sep)) {
-            old.close();
-            watchers.delete(path);
+    if (stopped || watchers.has(dir)) return;
+    let watcher: FSWatcher;
+    try {
+      watcher = watch(dir, (_event, name) => {
+        if (!name || stopped) return;
+        const childRel = rel === '' ? name.toString() : join(rel, name.toString());
+        changed.add(childRel);
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(flush, debounceMs);
+        const child = join(dir, name.toString());
+        if (!existsSync(child)) {
+          // A removed directory: its watch is released.
+          for (const [path, old] of watchers) {
+            if (path === child || path.startsWith(child + sep)) {
+              old.close();
+              watchers.delete(path);
+            }
           }
+          return;
         }
-        return;
-      }
-      if (skipped(child) || !isDirectory(child)) return;
-      try {
+        if (skipped(child) || !isDirectory(child)) return;
         watchDir(child, childRel);
-      } catch (error) {
-        if (!isLimit(error as NodeJS.ErrnoException)) throw error;
-        stopForLimit();
-      }
-    });
+      });
+    } catch (error) {
+      // A directory that cannot be watched (no read permission, or removed after it was listed) is skipped; a limit stops the watch.
+      if (isLimit(error as NodeJS.ErrnoException)) stopForLimit();
+      else console.error(`omc watch comments: ${dir}: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
     watcher.on('error', (error: NodeJS.ErrnoException) => {
       console.error(`omc watch comments: ${error.message}`);
       if (isLimit(error)) stopForLimit();
@@ -126,13 +129,7 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
       if (entry.isDirectory() && !skipped(child)) watchDir(child, rel === '' ? entry.name : join(rel, entry.name));
     }
   };
-  try {
-    watchDir(root, '');
-  } catch (error) {
-    // A limit hit while the directories are walked: the watch cannot start, so it stops with the same exit code as a later limit.
-    if (!isLimit(error as NodeJS.ErrnoException)) throw error;
-    stopForLimit();
-  }
+  watchDir(root, '');
 
   return {
     close() {

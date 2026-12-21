@@ -187,7 +187,9 @@ describe('hook registry — selection and ordering', () => {
       'SessionStart',
       undefined,
     );
+    // Two SessionStart groups have no matcher (session-start.mjs and beads-prime.mjs); equal order falls back to the id.
     expect(sessionStartAll.map((e) => e.entrypoint)).toEqual([
+      'beads-prime.mjs',
       'session-start.mjs',
     ]);
     const sessionStartInit = selectApplicableEntries(
