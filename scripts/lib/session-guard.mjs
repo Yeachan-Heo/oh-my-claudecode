@@ -122,6 +122,29 @@ function isDynamic(token) {
   return dynamic;
 }
 
+const EXPANDED_ARGUMENT = /[*?[]|\{[^{}\u0000]*(,|\.\.)[^{}\u0000]*\}/;
+
+// True when an unquoted literal part holds a glob or brace list that Bash expands before the command runs.
+function hasExpandedArgument(token) {
+  let pattern = '';
+  for (const part of token.parts) {
+    if (part.kind !== 'lit') {
+      pattern += '\u0000';
+      continue;
+    }
+    for (let index = 0; index < part.text.length; index += 1) {
+      if (part.text[index] === '\\' && index + 1 < part.text.length) {
+        pattern += 'x';
+        index += 1;
+      } else {
+        pattern += part.text[index];
+      }
+    }
+    pattern += '\u0000';
+  }
+  return EXPANDED_ARGUMENT.test(pattern);
+}
+
 // The value of a word as the shell reads it, when that is known before the command runs: quote removal, and the escapes of a $'...' text
 // decoded (ansiValue). null when a $'...' part does not decode or does not close.
 function decodedValue(token, source) {
@@ -170,7 +193,13 @@ function collectSegments(tokens, source, segments, stdinTexts) {
       const next = tokens[index + 1];
       const descriptor = next?.type === 'redir' && next.start === token.end && isDescriptorName(token);
       if (descriptor) continue;
-      current.push({ text: wordValue(token, source), value: decodedValue(token, source), opaque: isOpaque(token), dynamic: isDynamic(token) });
+      current.push({
+        text: wordValue(token, source),
+        value: decodedValue(token, source),
+        opaque: isOpaque(token),
+        dynamic: isDynamic(token),
+        expanded: hasExpandedArgument(token),
+      });
     } else if (token.type === 'redir') {
       if (token.value === '<<<') {
         redirectionTarget = true;
@@ -191,20 +220,22 @@ function collectSegments(tokens, source, segments, stdinTexts) {
 
 const readValue = (word) => (word.value === null ? null : (word.value ?? word.text));
 
-// One option word of a wrapper, at words[index]: { next, text, unreadable }. next is the index after the option and its value; text is the shell
-// text of a text option (env -S TEXT, -STEXT, --split-string TEXT, --split-string=TEXT). A short cluster holds the first letter that takes
-// a value: the rest of the word is that value, or the next word when nothing follows the letter (getopt: -nu root, -iu PATH).
+// One option word of a wrapper, at words[index]: { next, text, dynamic, unreadable }. next is the index after the option and its value; text is the
+// shell text of a text option (env -S TEXT, -STEXT, --split-string TEXT, --split-string=TEXT) and dynamic marks a text word whose expansion is
+// not known before it runs. A short cluster holds the first letter that takes a value: the rest of the word is that value, or the next word when
+// nothing follows the letter (getopt: -nu root, -iu PATH).
 function readOption(wrapper, textOptions, words, index) {
   const option = readValue(words[index]);
   if (option === null) return { next: index + 1, unreadable: true };
+  const wordDynamic = Boolean(words[index].dynamic);
   const following = words[index + 1] === undefined ? undefined : readValue(words[index + 1]);
   if (option.startsWith('--')) {
     const equals = option.indexOf('=');
     const name = equals === -1 ? option : option.slice(0, equals);
     if (longOption(textOptions, name)) {
-      if (equals !== -1) return { next: index + 1, text: option.slice(equals + 1) };
+      if (equals !== -1) return { next: index + 1, text: option.slice(equals + 1), dynamic: wordDynamic };
       if (following === null) return { next: index + 2, unreadable: true };
-      return { next: index + 2, text: following };
+      return { next: index + 2, text: following, dynamic: Boolean(words[index + 1].dynamic) };
     }
     if (wrapperTakesValue(wrapper.val, option)) {
       if (following === null) return { next: index + 2, unreadable: true };
@@ -216,9 +247,9 @@ function readOption(wrapper, textOptions, words, index) {
     const letter = `-${option[at]}`;
     const attached = option.length > at + 1;
     if (textOptions.includes(letter)) {
-      if (attached) return { next: index + 1, text: option.slice(at + 1) };
+      if (attached) return { next: index + 1, text: option.slice(at + 1), dynamic: wordDynamic };
       if (following === null) return { next: index + 2, unreadable: true };
-      return { next: index + 2, text: following };
+      return { next: index + 2, text: following, dynamic: Boolean(words[index + 1].dynamic) };
     }
     if (wrapper.opt?.includes(option[at])) return { next: index + 1 };
     if (wrapper.val.includes(letter)) {
@@ -281,7 +312,7 @@ function unwrap(words) {
       const option = readOption(wrapper, textOptions, words, index);
       if (option.unreadable) return { unreadable: true };
       if (option.text !== undefined) {
-        if (xargs) return { unreadable: true };
+        if (xargs || option.dynamic) return { unreadable: true };
         const tail = words.slice(option.next);
         if (tail.some((word) => readValue(word) === null)) return { unreadable: true };
         const rest = tail.map((word) => (word.dynamic ? '${__OMC_GUARD_DYNAMIC}' : shellWord(readValue(word))));
@@ -324,23 +355,24 @@ const isForceOption = (arg) => {
 };
 const isHardResetOption = (arg) => arg !== null && arg.startsWith('--') && longOption(['--hard'], longOptionName(arg)) !== undefined;
 
-// args: argument words, where value is null for an undecodable $'...' text and dynamic marks an expansion whose value is not known before
-// it runs. Such a word could be a flag or the subcommand, so it is unreadable where it can decide the label: before the subcommand, as the
+// args: argument words, where value is null for an undecodable $'...' text and dynamic/expanded mark an expansion whose words are not known
+// before it runs. Such a word could be a flag or the subcommand, so it is unreadable where it can decide the label: before the subcommand, as the
 // subcommand, and among the arguments of push, reset and clean.
 function gitLabel(words) {
+  const unknown = (word) => readValue(word) === null || word.dynamic || word.expanded;
   let index = 0;
   while (index < words.length) {
     const value = readValue(words[index]);
-    if (value === null || words[index].dynamic) return UNREADABLE_LABEL;
+    if (unknown(words[index])) return UNREADABLE_LABEL;
     if (!value.startsWith('-')) break;
     index += GIT_VALUE_OPTIONS.has(value) ? 2 : 1;
   }
   const subcommandWord = words[index];
-  if (subcommandWord && (subcommandWord.value === null || subcommandWord.dynamic)) return UNREADABLE_LABEL;
+  if (subcommandWord && unknown(subcommandWord)) return UNREADABLE_LABEL;
   const subcommand = subcommandWord ? readValue(subcommandWord) : undefined;
   const rest = words.slice(index + 1);
-  const hidden = rest.some((word) => readValue(word) === null || word.dynamic) ? UNREADABLE_LABEL : null;
-  const values = rest.map((word) => (word.dynamic ? null : readValue(word)));
+  const hidden = rest.some(unknown) ? UNREADABLE_LABEL : null;
+  const values = rest.map((word) => (unknown(word) ? null : readValue(word)));
   const forced = values.some((arg) => arg !== null && isForceOption(arg));
   if (subcommand === 'push') return forced ? 'git push --force' : hidden;
   if (subcommand === 'reset') return values.some(isHardResetOption) ? 'git reset --hard' : hidden;
@@ -352,7 +384,7 @@ function gitLabel(words) {
 // comment or a literal is not read as statement syntax. Handles -- line comments, # line comments for MySQL/MariaDB, /* */ block
 // comments, '...' strings (a doubled '' is a quote, and client escape-string/backslash rules when given), and "..." / `...` / [...]
 // quoted identifiers.
-function sqlCode(text, { nestedComments, hashComments, bracketIdentifiers, dollarQuotes, singleBackslash, doubleBackslash, eStringBackslash }) {
+function sqlCode(text, { nestedComments, hashComments, executableComments, bracketIdentifiers, dollarQuotes, singleBackslash, doubleBackslash, eStringBackslash }) {
   let code = '';
   let index = 0;
   while (index < text.length) {
@@ -406,6 +438,10 @@ function sqlCode(text, { nestedComments, hashComments, bracketIdentifiers, dolla
     }
     if (char === '/' && next === '*') {
       code += ' ';
+      if (executableComments && text[index + 2] === '!') {
+        index += 3;
+        continue;
+      }
       index += 2;
       let depth = 1;
       while (index < text.length && depth > 0) {
@@ -480,16 +516,16 @@ function deleteWithoutWhere(statement) {
 
 function sqlVariants(text, dialect) {
   if (dialect === 'psql') {
-    const standard = sqlCode(text, { nestedComments: true, hashComments: false, bracketIdentifiers: false, dollarQuotes: true, singleBackslash: false, doubleBackslash: false, eStringBackslash: true });
-    const escape = sqlCode(text, { nestedComments: true, hashComments: false, bracketIdentifiers: false, dollarQuotes: true, singleBackslash: true, doubleBackslash: false, eStringBackslash: true });
+    const standard = sqlCode(text, { nestedComments: true, hashComments: false, executableComments: false, bracketIdentifiers: false, dollarQuotes: true, singleBackslash: false, doubleBackslash: false, eStringBackslash: true });
+    const escape = sqlCode(text, { nestedComments: true, hashComments: false, executableComments: false, bracketIdentifiers: false, dollarQuotes: true, singleBackslash: true, doubleBackslash: false, eStringBackslash: true });
     return standard === escape ? [standard] : [standard, escape];
   }
   if (dialect === 'mysql' || dialect === 'mariadb') {
-    const escape = sqlCode(text, { nestedComments: false, hashComments: true, bracketIdentifiers: false, dollarQuotes: false, singleBackslash: true, doubleBackslash: true, eStringBackslash: false });
-    const noEscape = sqlCode(text, { nestedComments: false, hashComments: true, bracketIdentifiers: false, dollarQuotes: false, singleBackslash: false, doubleBackslash: false, eStringBackslash: false });
+    const escape = sqlCode(text, { nestedComments: false, hashComments: true, executableComments: true, bracketIdentifiers: false, dollarQuotes: false, singleBackslash: true, doubleBackslash: true, eStringBackslash: false });
+    const noEscape = sqlCode(text, { nestedComments: false, hashComments: true, executableComments: true, bracketIdentifiers: false, dollarQuotes: false, singleBackslash: false, doubleBackslash: false, eStringBackslash: false });
     return escape === noEscape ? [escape] : [escape, noEscape];
   }
-  return [sqlCode(text, { nestedComments: false, hashComments: false, bracketIdentifiers: dialect === 'sqlite3', dollarQuotes: false, singleBackslash: false, doubleBackslash: false, eStringBackslash: false })];
+  return [sqlCode(text, { nestedComments: false, hashComments: false, executableComments: false, bracketIdentifiers: dialect === 'sqlite3', dollarQuotes: false, singleBackslash: false, doubleBackslash: false, eStringBackslash: false })];
 }
 
 // True when one SQL text (an argument, or a here-document body) holds a DROP, a TRUNCATE, or a DELETE FROM whose own query block has no
@@ -520,7 +556,7 @@ function classify(words, heredocs) {
         continue;
       }
       if (word.value === null) return UNREADABLE_LABEL;
-      if (!optionsEnded && word.dynamic) return UNREADABLE_LABEL;
+      if (!optionsEnded && (word.dynamic || word.expanded)) return UNREADABLE_LABEL;
     }
     if (xargs) return UNREADABLE_LABEL;
     return null;
@@ -532,7 +568,7 @@ function classify(words, heredocs) {
   }
   if (SQL_CLIENTS.has(name)) {
     // An ANSI-C SQL text that does not decode (a \n or a \t), or an expansion, is unreadable: its text is not the one the client gets.
-    if (argWords.some((word) => word.value === null || word.dynamic)) return UNREADABLE_LABEL;
+    if (argWords.some((word) => word.value === null || word.dynamic || word.expanded)) return UNREADABLE_LABEL;
     if (heredocs.some((text) => text.includes(UNDECODED))) return UNREADABLE_LABEL;
     if ([...argWords.map(readValue), ...heredocs].some((text) => sqlDestructive(text, name))) {
       return 'SQL DROP, TRUNCATE or DELETE without WHERE';
@@ -540,7 +576,7 @@ function classify(words, heredocs) {
     return xargs ? UNREADABLE_LABEL : null;
   }
   if (SHELL_NAMES.has(name)) {
-    const shellTokens = [name, ...argWords.map((word) => (word.value === null || word.dynamic ? UNDECODED : word.value))];
+    const shellTokens = [name, ...argWords.map((word) => (word.value === null || word.dynamic || word.expanded ? UNDECODED : word.value))];
     const spec = SHELL_OPTIONS.get(name) ?? POSIX_SHELL_OPTIONS;
     const command = { index: 0, executable: name, xargs, replace };
     let scripted = false;
