@@ -407,6 +407,13 @@ export function lookupByMessageId(platform: string, messageId: string): SessionM
 }
 
 /**
+ * The most recent registry entry of a session: the pane a chat route with a session target injects into.
+ */
+export function lookupBySessionId(sessionId: string): SessionMapping | null {
+  return loadAllMappings().findLast(m => m.sessionId === sessionId) ?? null;
+}
+
+/**
  * Remove all entries for a given session ID.
  * This is a rewrite operation (infrequent - only on session-end).
  */

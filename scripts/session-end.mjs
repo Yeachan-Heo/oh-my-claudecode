@@ -15,6 +15,7 @@ export async function runSessionEndHook() {
     console.log(JSON.stringify(fallback));
     return;
   }
+
   // Session ownership (OMC_SESSION_OWNERSHIP): the owning host removes the owner file. No probe runs here: the SessionEnd
   // budget is short, so only the PID recorded in the file is compared.
   try {

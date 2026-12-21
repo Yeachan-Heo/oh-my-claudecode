@@ -75,9 +75,24 @@ import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/ca
 import { publicCheckCommand } from './commands/public-check.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
+import { sessionTimelineCommand } from './commands/session-timeline.js';
+import { sessionTurnsCommand } from './commands/session-turns.js';
+import { sessionUsageCommand } from './commands/session-usage.js';
+import { sessionCompareCommand } from './commands/session-compare.js';
+import { sessionExportCommand } from './commands/session-export.js';
+import { runAutoMemoryCommand } from './commands/memory-auto.js';
 import { captureTerminalCommand } from './commands/capture-terminal.js';
 import { sessionImportCommand } from './commands/session-import.js';
 import { reviewNotifyDrainCommand, reviewNotifySendCommand, reviewNotifyStatusCommand } from './commands/review-notify.js';
+import { sessionGradeCommand, sessionGradesCommand } from './commands/session-grade.js';
+import {
+  sessionArchiveCommand,
+  sessionArchivedCommand,
+  sessionOpenCommand,
+  sessionPruneCommand,
+  sessionRestoreCommand,
+} from './commands/session-archive.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
 import { operateObserve, operateResume, operateStart, operateStatus, operateStop } from './commands/operate.js';
@@ -106,6 +121,7 @@ import { askCommand, ASK_USAGE } from './ask.js';
 import { asideCommand } from './aside.js';
 import { graphCommand } from './graph.js';
 import { checkpointCommand } from './checkpoint.js';
+import { undoCommand } from './undo.js';
 import { lookoutCommand } from './lookout.js';
 import { mcpFilterCommand } from './mcp-filter.js';
 import { intakeCommand } from './commands/intake.js';
@@ -114,7 +130,11 @@ import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
 import { factoryCommand } from './commands/factory.js';
 import { sshCommand } from './commands/ssh.js';
+import { mcpCommand } from './commands/mcp-registry.js';
 import { registerTermCommand } from './commands/term.js';
+import { webchatCommand } from './commands/webchat.js';
+import { watchCommand } from './commands/watch.js';
+import { channelCommand } from './commands/channel.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -1370,6 +1390,7 @@ sessionCmd
   .option('--since <duration|date>', 'Only include matches since a duration (e.g. 7d, 24h) or absolute date')
   .option('--project <scope>', 'Project scope. Defaults to current project. Use "all" to search all local projects')
   .option('--workspace-only', 'Search only the active workspace history without parent or legacy fallback')
+  .option('--include-archived', 'Also search transcripts in the session archive (omc session archive)')
   .option('--json', 'Output results as JSON')
   .option('--case-sensitive', 'Match query case-sensitively')
   .option('--context <chars>', 'Approximate snippet context on each side of a match', integerOption(0), 120)
@@ -1384,6 +1405,7 @@ sessionCmd
       context: options.context,
       workingDirectory: process.cwd(),
       workspaceOnly: options.workspaceOnly,
+      includeArchived: options.includeArchived,
     });
   });
 
@@ -1428,6 +1450,217 @@ sessionCmd
     });
   });
 
+sessionCmd
+  .command('timeline <id>')
+  .description('List a session\'s prompts, tool calls, compactions and subagent calls in time order')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .option('--no-subagents', 'Leave out subagent transcripts')
+  .option('--json', 'Output events as JSON')
+  .action(async (id: string, options) => {
+    const code = await sessionTimelineCommand(id, {
+      project: options.project,
+      subagents: options.subagents,
+      json: options.json,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('turns <id>')
+  .description('Summarize one line per user turn: tool calls and response characters')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .option('--no-subagents', 'Leave out subagent transcripts')
+  .option('--json', 'Output turns as JSON')
+  .action(async (id: string, options) => {
+    const code = await sessionTurnsCommand(id, {
+      project: options.project,
+      subagents: options.subagents,
+      json: options.json,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('usage')
+  .description('Sum token usage per session and model from local transcripts')
+  .option('-s, --session <id>', 'Restrict to one session id')
+  .option('--since <duration|date>', 'Only include rows since a duration (e.g. 7d, 24h) or absolute date')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .option('--no-subagents', 'Leave out subagent transcripts')
+  .option('--json', 'Output usage as JSON')
+  .action(async (options) => {
+    const code = await sessionUsageCommand({
+      session: options.session,
+      since: options.since,
+      project: options.project,
+      subagents: options.subagents,
+      json: options.json,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('compare <idA> <idB>')
+  .description('Compare two sessions: turns, tool calls per tool, tokens and duration')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .option('--no-subagents', 'Leave out subagent transcripts')
+  .option('--json', 'Output the comparison as JSON')
+  .action(async (idA: string, idB: string, options) => {
+    const code = await sessionCompareCommand(idA, idB, {
+      project: options.project,
+      subagents: options.subagents,
+      json: options.json,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('export <id>')
+  .description('Export one session as markdown or JSON, without thinking blocks')
+  .option('--format <format>', 'Output format: md (default) or json', 'md')
+  .option('--out <file>', 'Write the export to a file instead of stdout')
+  .option('--force', 'Overwrite the --out file when it exists')
+  .option('--full', 'Keep tool results whole instead of cutting them at 2000 characters')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .action(async (id: string, options) => {
+    const code = await sessionExportCommand(id, {
+      format: options.format,
+      out: options.out,
+      force: options.force,
+      full: options.full,
+      project: options.project,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('grade [target]')
+  .description('Grade a saved session with graders, or store a verdict from CI')
+  .option('--graders <path>', 'Grader file (JSON array) or a directory of grader files')
+  .option('--grade <verdict>', 'Store an external verdict: pass or fail (needs --source and --ref)')
+  .option('--source <name>', 'Who gave the verdict, e.g. ci')
+  .option('--ref <url>', 'Link to the check the verdict came from')
+  .option('--reason <text>', 'Why the verdict was given')
+  .option('--all', 'Grade every project transcript changed within --since')
+  .option('--since <duration|date>', 'With --all: transcripts changed since a duration (e.g. 24h) or a date')
+  .option('--active-window <seconds>', 'Skip a transcript changed within this many seconds', integerOption(0), 120)
+  .option('--json', 'Output the result as JSON')
+  .option('--out <file>', 'Also write the JSON result to a file')
+  .addHelpText('after', `\nExamples:\n  $ omc session grade <id> --graders graders.json\n  $ omc session grade --all --since 24h --graders graders/\n  $ omc session grade <id> --grade pass --source ci --ref <url>`)
+  .action(async (target: string | undefined, options) => {
+    const code = await sessionGradeCommand(target, {
+      graders: options.graders,
+      grade: options.grade,
+      source: options.source,
+      ref: options.ref,
+      reason: options.reason,
+      all: options.all,
+      since: options.since,
+      activeWindow: options.activeWindow,
+      json: options.json,
+      out: options.out,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('archive [ids...]')
+  .description('Copy session transcripts into the OMC archive (gzip and metadata); the original stays unless --move')
+  .option('--older-than <duration>', 'Archive transcripts idle for longer than a duration (e.g. 23d, 12h)')
+  .option('--all-closed', 'Archive transcripts idle for at least one hour')
+  .option('--move', 'Remove each original transcript once its archive is complete')
+  .action((ids: string[], options) => {
+    const code = sessionArchiveCommand(ids, options);
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('grades <id>')
+  .description('Show the grades stored for one session')
+  .option('--json', 'Output the stored grades as JSON')
+  .action(async (id: string, options) => {
+    const code = await sessionGradesCommand(id, { json: options.json, workingDirectory: process.cwd() });
+    if (code !== 0) process.exit(code);
+  });
+
+/**
+ * Memory command - inspect and remove project memory directives
+ */
+const memoryCmd = program
+  .command('memory')
+  .description('Inspect and edit project memory');
+
+const memoryDirectivesCmd = memoryCmd
+  .command('directives')
+  .description('List and remove project memory directives');
+
+memoryDirectivesCmd
+  .command('list')
+  .description('List directives with their ids and whether they are active')
+  .option('--json', 'Output as JSON')
+  .action(async (options) => {
+    await memoryDirectivesListCommand({ json: options.json, workingDirectory: process.cwd() });
+  });
+
+memoryDirectivesCmd
+  .command('remove <id>')
+  .description('Remove a directive by the id shown in `omc memory directives list`')
+  .action(async (id: string) => {
+    const exitCode = await memoryDirectivesRemoveCommand(id, { workingDirectory: process.cwd() });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('rebuild')
+  .description('Read the earlier sessions of this project into the autonomous memory now (needs OMC_AUTO_MEMORY=1)')
+  .option('--limit <n>', 'Sessions to read in this run, 1 to 8')
+  .action((options: { limit?: string }) => {
+    const args = ['--rebuild'];
+    if (options.limit) args.push('--limit', options.limit);
+    process.exit(runAutoMemoryCommand(args));
+  });
+
+memoryCmd
+  .command('view')
+  .description('Print the autonomous memory summary of this project')
+  .action(() => {
+    process.exit(runAutoMemoryCommand(['view']));
+  });
+
+memoryCmd
+  .command('clear')
+  .description('Delete the autonomous memory of this project only')
+  .action(() => {
+    process.exit(runAutoMemoryCommand(['clear']));
+  });
+
+const memorySkillsCmd = memoryCmd
+  .command('skills')
+  .description('List and promote the skill drafts of the autonomous memory');
+
+memorySkillsCmd
+  .command('list')
+  .description('List the skill drafts of this project')
+  .action(() => {
+    process.exit(runAutoMemoryCommand(['skills', 'list']));
+  });
+
+memorySkillsCmd
+  .command('promote <name>')
+  .description('Move a skill draft into .omc/skills of this project')
+  .option('--force', 'Replace an existing skill of the same name')
+  .action((name: string, options: { force?: boolean }) => {
+    const args = ['skills', 'promote', name];
+    if (options.force) args.push('--force');
+    process.exit(runAutoMemoryCommand(args));
+  });
+
 /**
  * Capture-terminal command - save a pane or saved ANSI text as UI and TUI review evidence
  */
@@ -1469,6 +1702,46 @@ Examples:
   $ omc migrate --rollback <id>`)
   .action((options) => {
     process.exitCode = migrateCommand(options);
+  });
+
+sessionCmd
+  .command('archived')
+  .description('List archived session transcripts, newest first')
+  .option('--json', 'Output as JSON')
+  .option('--query <text>', 'Only sessions whose id, project or title contains the text')
+  .option('--sort <key>', 'Sort key: archivedAt (newest first)', 'archivedAt')
+  .action((options) => {
+    const code = sessionArchivedCommand(options);
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('restore <id>')
+  .description('Restore an archived transcript to its original place after checking its SHA-256')
+  .option('--force', 'Overwrite the transcript when it already exists')
+  .action((id: string, options) => {
+    const code = sessionRestoreCommand(id, options);
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('open <id>')
+  .description('Unpack an archived transcript and print the claude --resume command for it')
+  .action((id: string) => {
+    const code = sessionOpenCommand(id);
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('prune')
+  .description('Delete archives older than --keep-days or beyond --max-entries (the newest are kept)')
+  .requiredOption('--keep-days <days>', 'Keep archives made within this many days', integerOption(0))
+  .requiredOption('--max-entries <count>', 'Keep at most this many of the newest archives', integerOption(0))
+  .option('--dry-run', 'Print the plan without deleting')
+  .option('--yes', 'Confirm the deletion')
+  .action((options) => {
+    const code = sessionPruneCommand({ keepDays: options.keepDays, maxEntries: options.maxEntries, dryRun: options.dryRun, yes: options.yes });
+    if (code !== 0) process.exit(code);
   });
 
 /**
@@ -2198,18 +2471,29 @@ program
 
 program
   .command('tasks [words...]')
-  .description('Show the task lists of the agents of a session, or edit the main list: done|drop|start|rm <n|text>, append <text>, export [file], import [file] (opt-in: OMC_TASK_LIST=1)')
+  .description('Show the task lists of the agents of a session, or edit the main list: done|drop|start|rm <n|text>, append <text>, export [file], import [file], events tail|export|prune|serve (opt-in: OMC_TASK_LIST=1; the event journal: OMC_TASK_JOURNAL=1)')
   .option('-s, --session <id>', 'The session (default: CLAUDE_CODE_SESSION_ID, which the host sets in Bash)')
   .option('--agent <key>', 'Show the list of one agent only (main or an agent id); an edit refuses it')
   .option('--json', 'Print the lists as JSON')
+  .option('--since <n>', 'events tail: the checkpoint to read after (default 0)')
+  .option('--limit <n>', 'events tail: at most this many records per read (1 to 10000, default 1000)')
+  .option('--follow', 'events tail: keep printing new records every second')
+  .option('--exit-on-stdin-eof', 'events tail with --follow: stop when stdin closes')
+  .option('--port <n>', 'events serve: the loopback port (0 picks a free one, default 0)')
   .action(async (words: string[], options) => {
     const { tasksCommand } = await import('./commands/tasks.js');
     const result = await tasksCommand(words, {
       session: options.session,
       agent: options.agent,
       json: options.json ?? false,
+      since: options.since,
+      limit: options.limit,
+      follow: options.follow ?? false,
+      exitOnStdinEof: options.exitOnStdinEof ?? false,
+      port: options.port,
     });
-    console.log(result.stdout);
+    if (result.stdout !== '') console.log(result.stdout);
+    if (result.stderr) console.error(result.stderr);
     process.exitCode = result.code;
   });
 
@@ -2432,6 +2716,7 @@ program
  */
 program.addCommand(graphCommand());
 program.addCommand(checkpointCommand());
+program.addCommand(undoCommand());
 program.addCommand(lookoutCommand());
 program.addCommand(mcpFilterCommand());
 program.addCommand(intakeCommand());
@@ -2443,6 +2728,10 @@ program.addCommand(sshCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 program.addCommand(advisorCommand());
+program.addCommand(mcpCommand());
+program.addCommand(webchatCommand());
+program.addCommand(watchCommand());
+program.addCommand(channelCommand());
 
 /**
  * Returns the fully-configured commander program.

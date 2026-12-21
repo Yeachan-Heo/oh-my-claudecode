@@ -14,12 +14,17 @@ import { isAcpEnabled } from '../acp/config.js';
 import { acpTools } from './acp-tools.js';
 import { archiveTools } from './archive-tools.js';
 import { binaryTools } from './binary/tools.js';
+import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
 import { githubTools } from './github-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 import { memTools } from './mem-tools.js';
 import { sandboxTools } from './sandbox/sandbox-tools.js';
+import { sqliteTools } from './sqlite-tools.js';
+import { telegramTools } from './telegram-tools.js';
+import { sshTools } from './ssh-tools.js';
+import { conflictTools } from './conflict-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -38,8 +43,9 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
   [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends a prompt to an external coding agent.',
-  [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra; other binary tools use it.',
-  [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list, _delete publish files to a public URL.',
+  [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary in Ghidra; others use it.',
+  [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive removes a directive by id.',
+  [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list, _delete publish files to public URLs.',
   [TOOL_CATEGORIES.MEM]: 'mem: mem_search, _timeline, _get search past transcripts.',
   [TOOL_CATEGORIES.SANDBOX]: 'sandbox: sandbox_run, sandbox_batch run code; pass intent for large output; store_add indexes files or URLs.',
 };
@@ -58,6 +64,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.RESEARCH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory([researchLedgerTool as unknown as ToolDef], TOOL_CATEGORIES.RESEARCH)
       : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SQLITE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(sqliteTools as unknown as ToolDef[], TOOL_CATEGORIES.SQLITE)
+      : []),
     ...(groupOn(TOOL_CATEGORIES.MERMAID, env)
       ? tagCategory([createRenderMermaidTool()] as unknown as ToolDef[], TOOL_CATEGORIES.MERMAID)
       : []),
@@ -72,8 +81,20 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.GITHUB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(githubTools as unknown as ToolDef[], TOOL_CATEGORIES.GITHUB)
       : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.TELEGRAM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(telegramTools, TOOL_CATEGORIES.TELEGRAM)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SSH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(sshTools as unknown as ToolDef[], TOOL_CATEGORIES.SSH)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.MEMORY_DIRECTIVES, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? [{ ...(projectMemoryRemoveDirectiveTool as unknown as ToolDef), category: TOOL_CATEGORIES.MEMORY_DIRECTIVES }]
+      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.CONFLICT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(conflictTools as unknown as ToolDef[], TOOL_CATEGORIES.CONFLICT)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.MEM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(memTools as unknown as ToolDef[], TOOL_CATEGORIES.MEM) : []),

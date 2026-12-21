@@ -48,6 +48,7 @@ import { openContentRules, preToolContentDecision } from './lib/content-rules.mj
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 import { SANDBOX_TOOL_PATTERN, sandboxImportDenial, sandboxRuns } from './lib/sandbox-guard.mjs';
+import { isGuardedSource, isTddSkill, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
@@ -3339,6 +3340,40 @@ function planWriteTargets(data) {
     .filter((value) => typeof value === 'string' && value.trim() !== '');
 }
 
+// Opt-in TDD guard (OMC_TDD_GUARD, lib/tdd-guard.mjs). The tdd skill arms it for the session; then a write to a guarded source
+// file is refused until the test step the mode needs is recorded by the PostToolUse hooks. Only the state is read here.
+// Fail-open: an error gives no refusal.
+async function evaluateTddGuard(toolName, data, directory) {
+  if (!tddStateOn(process.env)) return null;
+  const mode = tddGuardMode(process.env);
+  const model = tddModelOn(process.env);
+  try {
+    const sessionId = typeof data.session_id === 'string' && data.session_id !== '' ? data.session_id : undefined;
+    const { readPath, writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, sessionId, { fileName: TDD_STATE_FILE });
+    if (toolName === 'Skill') {
+      const toolInput = data.toolInput || data.tool_input || {};
+      if (isTddSkill(toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command)) recordTddFields(writePath, ['skillAt']);
+      return null;
+    }
+    if (!TDD_WRITE_TOOLS.has(toolName)) return null;
+    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const rel = relativeWritePath(data, cwd);
+    if (rel === null || !isGuardedSource(rel)) return null;
+    const state = readTddState(readPath);
+    let refusal = mode === null ? null : tddWriteRefusal(mode, state);
+    if (refusal === null && model) {
+      // The model check (OMC_TDD_GUARD_MODEL=1) is loaded only while it is on.
+      const { modelTddRefusal } = await import('./lib/tdd-model-guard.mjs');
+      refusal = await modelTddRefusal({ rel, data, state });
+    }
+    if (refusal === null) return null;
+    return {
+      continue: true,
+      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: refusal },
+    };
+  } catch { return null; }
+}
+
 function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
   if (process.env.OMC_PLANNER_WRITE_GUARD !== '1' || !PLAN_WRITE_TOOLS.has(toolName)) return null;
   try {
@@ -3818,6 +3853,13 @@ async function main() {
       }
     }
 
+    // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
+    const tddDeny = await evaluateTddGuard(toolName, data, directory);
+    if (tddDeny) {
+      tddDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(tddDeny, data);
+      return;
+    }
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
     // shows /dev. Fail-open: any error here leaves the hook behaving as without the checks.
     if (process.env.OMC_SHELL_CHECKS === '1' && (toolName === 'Bash' || toolName === 'PowerShell' || isDevFileCall(toolName))) {
@@ -3836,6 +3878,16 @@ async function main() {
           return;
         }
         if (verdict?.context) shellCheckContext = verdict.context;
+      } catch { /* fail-open */ }
+    }
+
+    // Opt-in automatic checkpoints and first-write turn saves (OMC_AUTO_CHECKPOINT=1, OMC_AUTO_COMMIT=1). Only calls that
+    // pass the checks above reach this point. Fail-open: the tool runs whatever happens here.
+    if (process.env.OMC_AUTO_CHECKPOINT === '1' || process.env.OMC_AUTO_COMMIT === '1') {
+      try {
+        const { onPreTool } = await import('./lib/auto-checkpoint.mjs');
+        const sessionId = typeof data.session_id === 'string' ? data.session_id : typeof data.sessionId === 'string' ? data.sessionId : '';
+        await onPreTool({ sessionId, toolName, agentId: data.agent_id ?? data.agentId, cwd: directory, stateDir });
       } catch { /* fail-open */ }
     }
 

@@ -2391,6 +2391,14 @@ async function main() {
       return;
     }
 
+    // Opt-in automatic checkpoints and turn commits (OMC_AUTO_CHECKPOINT=1, OMC_AUTO_COMMIT=1): start the turn. Fail-open.
+    if (process.env.OMC_AUTO_CHECKPOINT === '1' || process.env.OMC_AUTO_COMMIT === '1') {
+      try {
+        const { onTurn } = await import('./lib/auto-checkpoint.mjs');
+        await onTurn({ sessionId, prompt, cwd: directory, stateDir: join(omcRoot, 'state') });
+      } catch { /* fail-open */ }
+    }
+
     // Named profiles are an explicit command surface. Handle them before generic
     // autopilot keyword activation so only a complete, validated state is written.
     const workflowInvocation = parseWorkflowInvocation(prompt);
