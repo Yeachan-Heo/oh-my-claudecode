@@ -7,37 +7,25 @@
  * docs/agent-reach-ops-source-map.md (publish record and content-ops drafting rules).
  */
 
-import { Ajv } from 'ajv';
+import { z } from 'zod';
 
-const ISO_TIME = '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$';
+const isoTime = z.string().datetime({ offset: true });
 
-const ajv = new Ajv({ allErrors: true });
+const PublishDraftSchema = z.object({
+  body: z.string().min(1),
+  channel: z.string().min(1),
+  account: z.string().min(1),
+  sources: z.array(z.string().min(1)).min(1),
+  stop_conditions: z.array(z.string().min(1)).min(1),
+}).strict();
 
-const validateDraftSchema = ajv.compile({
-  type: 'object',
-  additionalProperties: false,
-  required: ['body', 'channel', 'account', 'sources', 'stop_conditions'],
-  properties: {
-    body: { type: 'string', minLength: 1 },
-    channel: { type: 'string', minLength: 1 },
-    account: { type: 'string', minLength: 1 },
-    sources: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
-    stop_conditions: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
-  },
-});
-
-const validateConsentSchema = ajv.compile({
-  type: 'object',
-  additionalProperties: false,
-  required: ['approved_by', 'channel', 'account', 'scope', 'approved_at'],
-  properties: {
-    approved_by: { const: 'owner' },
-    channel: { type: 'string', minLength: 1 },
-    account: { type: 'string', minLength: 1 },
-    scope: { type: 'string', minLength: 1 },
-    approved_at: { type: 'string', pattern: ISO_TIME },
-  },
-});
+const PublishConsentSchema = z.object({
+  approved_by: z.literal('owner'),
+  channel: z.string().min(1),
+  account: z.string().min(1),
+  scope: z.string().min(1),
+  approved_at: isoTime,
+}).strict();
 
 export interface PublishDraft {
   body: string;
@@ -55,18 +43,22 @@ export interface PublishConsent {
   approved_at: string;
 }
 
+function describeIssues(error: z.ZodError, dataVar: string): string {
+  return error.issues
+    .map((issue) => `${dataVar}${issue.path.length > 0 ? `.${issue.path.join('.')}` : ''}: ${issue.message}`)
+    .join(', ');
+}
+
 export function parsePublishDraft(value: unknown): PublishDraft {
-  if (!validateDraftSchema(value)) {
-    throw new Error(`draft is invalid: ${ajv.errorsText(validateDraftSchema.errors, { dataVar: 'draft' })}`);
-  }
-  return value as PublishDraft;
+  const result = PublishDraftSchema.safeParse(value);
+  if (!result.success) throw new Error(`draft is invalid: ${describeIssues(result.error, 'draft')}`);
+  return result.data;
 }
 
 export function parseConsent(value: unknown): PublishConsent {
-  if (!validateConsentSchema(value)) {
-    throw new Error(`consent is invalid: ${ajv.errorsText(validateConsentSchema.errors, { dataVar: 'consent' })}`);
-  }
-  return value as PublishConsent;
+  const result = PublishConsentSchema.safeParse(value);
+  if (!result.success) throw new Error(`consent is invalid: ${describeIssues(result.error, 'consent')}`);
+  return result.data;
 }
 
 /** The text of the first mismatch between a draft and the consent scope, or null when the consent covers the draft. */

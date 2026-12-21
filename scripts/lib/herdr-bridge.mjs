@@ -408,6 +408,13 @@ function clearAuthority(stateRoot, paneId, sessionId) {
   if (record && record.session_id === sessionId) rmSync(path, { force: true });
 }
 
+/** True when the pane's authority record names a different session. No record or no session id is not a mismatch. */
+function paneOwnedByAnotherSession(stateRoot, paneId, sessionId) {
+  if (!sessionId) return false;
+  const record = readJson(herdrAuthorityPath(stateRoot, paneId));
+  return typeof record?.session_id === 'string' && record.session_id !== sessionId;
+}
+
 function ownerAlive(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
@@ -562,6 +569,8 @@ export async function reportHerdrLifecycle(event, input = {}, env = process.env,
     // Any other end of the session hands the pane back to Herdr, whatever the workflow state.
     const successorFollows = event === 'SessionEnd' && SUCCESSOR_REASONS.has(payload.reason) && await workflowActive(stateRoot, cwd, sessionId);
     if (event === 'SessionEnd' && !successorFollows) {
+      // The next session can claim the pane before this asynchronous SessionEnd runs; a stale release must not supersede it.
+      if (paneOwnedByAnotherSession(stateRoot, paneId, sessionId)) return skipped('pane owned by another session');
       const seq = nextSeq(stateRoot, HERDR_BRIDGE_SOURCE, seqLock);
       if (seq === null) return skipped(SEQ_LOCK_BUSY_REASON);
       const released = await deliver(env, {

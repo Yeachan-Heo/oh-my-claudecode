@@ -6,9 +6,9 @@
  * Cards are stored as JSON lines. Every card is validated before it is written and again when it is read.
  */
 
-import { Ajv } from 'ajv';
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { z } from 'zod';
 import { BOUNDARIES, type Boundary } from './routes.js';
 
 export const CARD_CHANNELS = ['github', 'web', 'rss', 'v2ex', 'bilibili', 'x', 'reddit', 'xiaohongshu', 'other'] as const;
@@ -31,53 +31,30 @@ export interface EvidenceCard {
   maturity_reason: string;
 }
 
-const CARD_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  required: [
-    'channel',
-    'backend',
-    'query',
-    'title',
-    'url',
-    'summary',
-    'boundary',
-    'operation',
-    'observed_at',
-    'confidence',
-    'maturity_score',
-    'maturity_reason',
-  ],
-  properties: {
-    channel: { enum: [...CARD_CHANNELS] },
-    backend: { type: 'string', minLength: 1 },
-    query: { type: 'string' },
-    title: { type: 'string' },
-    url: { type: ['string', 'null'] },
-    summary: { type: 'string' },
-    boundary: { enum: [...BOUNDARIES] },
-    operation: { const: 'read' },
-    observed_at: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$' },
-    confidence: { enum: [...CARD_CONFIDENCE] },
-    maturity_score: { type: 'integer', minimum: 0, maximum: 3 },
-    maturity_reason: { type: 'string' },
-  },
-} as const;
+const EvidenceCardSchema = z.object({
+  channel: z.enum(CARD_CHANNELS),
+  backend: z.string().min(1),
+  query: z.string(),
+  title: z.string(),
+  url: z.string().nullable(),
+  summary: z.string(),
+  boundary: z.enum(BOUNDARIES),
+  operation: z.literal('read'),
+  observed_at: z.string().datetime({ offset: true }),
+  confidence: z.enum(CARD_CONFIDENCE),
+  maturity_score: z.number().int().min(0).max(3),
+  maturity_reason: z.string(),
+}).strict();
 
-const validateCard = new Ajv({ allErrors: true }).compile(CARD_SCHEMA);
-
-function describeError(error: { instancePath: string; message?: string; params: Record<string, unknown> }): string {
-  const path = error.instancePath || '';
-  if (typeof error.params.additionalProperty === 'string') {
-    return `${path}/${error.params.additionalProperty} is not allowed`;
-  }
-  return `${path || '/'} ${error.message ?? 'is invalid'}`;
+function describeIssue(issue: z.ZodIssue): string {
+  const path = issue.path.length > 0 ? `/${issue.path.join('/')}` : '/';
+  return `${path} ${issue.message}`;
 }
 
 /** The schema violations of a value as text, one per entry; an empty list when the value is a valid card. */
 export function evidenceCardErrors(value: unknown): string[] {
-  if (validateCard(value)) return [];
-  return (validateCard.errors ?? []).map(describeError);
+  const result = EvidenceCardSchema.safeParse(value);
+  return result.success ? [] : result.error.issues.map(describeIssue);
 }
 
 /** The value as a card, or an Error that names the location and every violation. */

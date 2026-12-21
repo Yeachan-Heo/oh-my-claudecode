@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { routeBoundary } from '../../../connectors/routes.js';
+import { repliesSince } from '../../../connectors/github.js';
 import {
   brief,
   connectorsCommand,
@@ -394,6 +395,20 @@ describe('omc connectors github-reply-monitor', () => {
     // All ten pages were full; page 11 holds the item that proves the list is longer than the limit.
     expect(argvLog()).toContain('page=11');
     expect(existsSync(join(connectorsDir(), 'cursors', 'o__r__1.json'))).toBe(false);
+  });
+
+  it('leaves replies newer than the poll boundary for the next poll', async () => {
+    const ref = { owner: 'o', repo: 'r', number: 1, kind: 'pull' as const };
+    // The poll boundary keeps a reply that arrived after an earlier list was fetched out of this poll.
+    const first = await repliesSince(ref, '2026-12-02T05:00:00Z', env, new Set(), '2026-12-02T10:00:00Z');
+    expect(first.map((row) => `${row.kind}:${row.id}`)).toEqual(['review:31']);
+    // The next poll starts at the reported cursor and still sees everything the boundary held back.
+    const second = await repliesSince(ref, '2026-12-02T06:00:00Z', env, new Set(['review:31']), '2026-12-05T00:00:00Z');
+    expect(second.map((row) => `${row.kind}:${row.id}`)).toEqual([
+      'review_comment:21',
+      'issue_comment:12',
+      'review_comment:22',
+    ]);
   });
 
   it('refuses a first run without --since, and reads nothing', async () => {

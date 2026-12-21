@@ -517,6 +517,15 @@ describe('herdr lifecycle bridge: authority and team rollup', () => {
     expect(authorityRecords().map((record) => record.pane_id)).toEqual(['w2:p2']);
   });
 
+  it('does not release a pane that the next session has already claimed', async () => {
+    const stamp = new Date(Date.now() - 60 * 1000).toISOString();
+    writeAuthorityRecord({ pane_id: 'w1:p1', source: 'omc:runtime', owner_pid: process.pid, session_id: 's2', acquired_at: stamp, updated_at: stamp });
+    await reportHerdrLifecycle('SessionEnd', { cwd: dir, session_id: 's1', reason: 'prompt_input_exit' }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
+    // The stale SessionEnd neither sends a release nor clears the new session's record.
+    expect(readArgv()).toEqual([]);
+    expect(authorityRecords()).toEqual([expect.objectContaining({ pane_id: 'w1:p1', session_id: 's2' })]);
+  });
+
   // A team of the session, in the layout the team runtime writes: manifest.json names the leader session, phase-state.json the phase.
   function writeTeam(team, { leaderSession = 's1', createdAt = '2026-12-19T10:00:00Z', phase = 'executing' } = {}) {
     const teamDir = join(stateRoot, 'state', 'team', team);

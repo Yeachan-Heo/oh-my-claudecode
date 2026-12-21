@@ -187,7 +187,10 @@ export async function githubReplyMonitor(options: {
   // The keys of the saved cursor second apply only while the cursor is the saved one.
   const seenAtStart = saved !== null && start === saved.since ? saved.seenAtSince : [];
   try {
-    const newComments = await repliesSince(ref, start, env, new Set(seenAtStart));
+    // The snapshot boundary is taken before the first fetch. A reply created after it is left for the next poll, so a list
+    // fetched later cannot advance the cursor past a reply that a list fetched earlier did not see.
+    const boundary = new Date().toISOString();
+    const newComments = await repliesSince(ref, start, env, new Set(seenAtStart), boundary);
     const cursor = newComments.reduce((latest, item) => (Date.parse(item.at) > Date.parse(latest) ? item.at : latest), start);
     // The keys of the items at the new cursor second. When the cursor did not move, the keys reported before stay.
     const cursorMs = Date.parse(cursor);

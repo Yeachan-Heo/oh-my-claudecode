@@ -195,13 +195,16 @@ async function isPullRequest(ref: IssueRef, env: NodeJS.ProcessEnv): Promise<boo
 /**
  * The reply stream after `since`: the issue comments and, for a pull request, its reviews and review comments. An item whose visible
  * time (see ReplyItem) is after `since` is returned, and so is one at the same second as `since` unless its key is in `seenAtSince` (the
- * items the last run already reported at that second). Each item is returned once, ordered by its visible time. Only GET calls are made.
+ * items the last run already reported at that second). An item visible after `boundary` is left for the next poll: a later list in this
+ * poll may see a newer item and must not let the cursor skip an item an earlier list did not see. Each item is returned once, ordered by
+ * its visible time. Only GET calls are made.
  */
 export async function repliesSince(
   ref: IssueRef,
   since: string,
   env: NodeJS.ProcessEnv,
   seenAtSince: ReadonlySet<string> = new Set(),
+  boundary?: string,
 ): Promise<ReplyItem[]> {
   const repo = `repos/${ref.owner}/${ref.repo}`;
   // The since filter of the issue comment list is on the update time, a superset of the creation time, so no new comment is missed.
@@ -217,8 +220,10 @@ export async function repliesSince(
     rows.push(...(await listPages((page) => `${repo}/pulls/${ref.number}/comments?per_page=${LIST_PAGE_SIZE}&page=${page}`, env, readReviewComment(submittedAt))));
   }
   const start = Date.parse(since);
+  const cutoff = boundary === undefined ? Number.POSITIVE_INFINITY : Date.parse(boundary);
   const seen = new Set<string>();
   return rows
+    .filter((row) => Date.parse(row.at) <= cutoff)
     .filter((row) => {
       const at = Date.parse(row.at);
       return at > start || (at === start && !seenAtSince.has(replyKey(row)));
