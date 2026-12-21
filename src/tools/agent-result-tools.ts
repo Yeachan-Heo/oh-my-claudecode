@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
-import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getProjectOmcDir, getWorktreeRoot, isSensitiveStateLocation } from '../lib/worktree-paths.js';
+import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getWorktreeRoot, isSensitiveStateLocation } from '../lib/worktree-paths.js';
 
 const AGENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const SESSION_ID_PATTERN = /^(?!\.)[A-Za-z0-9._-]{1,200}$/;
@@ -63,8 +63,10 @@ function resolveResultDirectory(cwd: string): string {
 
 function sessionsRoots(): string[] {
   const cwd = process.cwd();
+  const rawCwd = resolve(cwd);
   const normalized = join(getOmcRoot(resolveResultDirectory(cwd)), 'state', 'sessions');
-  const legacy = join(getProjectOmcDir(resolve(cwd)), 'state', 'sessions');
+  if (process.env.OMC_STATE_DIR || !getGitTopLevel(rawCwd)) return [normalized];
+  const legacy = join(getOmcRoot(rawCwd), 'state', 'sessions');
   return resolve(legacy) === resolve(normalized) ? [normalized] : [normalized, legacy];
 }
 

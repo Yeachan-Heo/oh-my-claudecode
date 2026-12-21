@@ -202,6 +202,32 @@ describe('readAgentList', () => {
     syncList(sid, 'main', env);
     expect((await readAgentList(subdir, sid, 'main', env))?.items.map((item) => item.content)).toEqual(['New task']);
   });
+
+  it('migrates a legacy journal-only task list before editing', async () => {
+    execFileSync('git', ['init', '-q', CWD]);
+    const subdir = join(CWD, 'packages', 'app');
+    const sid = session();
+    const legacyEventsDir = join(subdir, '.omc', 'state', 'task-list', 'lists', sid, 'main.events');
+    mkdirSync(legacyEventsDir, { recursive: true });
+    const now = Date.now();
+    writeFileSync(
+      join(legacyEventsDir, `${String(now).padStart(13, '0')}-00000000000000000001-1-deadbeef.json`),
+      JSON.stringify({
+        ts: new Date(now).toISOString(),
+        pid: 1,
+        id: 'deadbeef',
+        session_id: sid,
+        tool_name: LIST_TOOL,
+        tool_input: { items: [{ content: 'Journal-only task', status: 'pending' }] },
+      }),
+    );
+
+    const env = taskListEnv(subdir, { OMC_TASK_LIST: '1' });
+    const record = await readAgentList(subdir, sid, 'main', env);
+    expect(record?.items.map((item) => item.content)).toEqual(['Journal-only task']);
+    L.recordListCall({ session_id: sid, tool_name: LIST_TOOL, tool_input: { done: [1] } }, env);
+    expect((await readAgentList(subdir, sid, 'main', env))?.items[0]?.status).toBe('completed');
+  });
 });
 
 describe('hudTodos', () => {

@@ -169,6 +169,30 @@ describe('agent_result reads', () => {
     expect(listed.content[0].text).toContain('ag-legacy-subdir');
   });
 
+  it('does not adopt a cwd-local display tree for a Git-less directory', async () => {
+    const work = join(base, 'work');
+    mkdirSync(work, { recursive: true });
+    storeAgentResult(
+      join(work, '.omc'),
+      {
+        session_id: 'sess-nongit',
+        cwd: work,
+        agent_id: 'ag-nongit',
+        agent_type: 'oh-my-claudecode:verifier',
+        last_assistant_message: 'cwd-local report',
+      },
+      {},
+      { resolveReport: resolveSubagentReport },
+    );
+    vi.mocked(process.cwd).mockReturnValue(work);
+
+    const reply = await call({ id: 'ag-nongit' });
+    expect(reply.isError).toBe(true);
+    expect(reply.content[0].text).toContain('No saved result');
+    const listed = await call({});
+    expect(listed.content[0].text).toContain('No saved results');
+  });
+
   it('says so when no result is saved', async () => {
     expect((await call({})).content[0].text).toContain('No saved results');
   });

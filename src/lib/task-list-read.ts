@@ -128,9 +128,12 @@ async function migrateLegacyTaskLists(cwd: string, env: NodeJS.ProcessEnv): Prom
     } catch {
       continue;
     }
+    const keys = new Set<string>();
     for (const file of files) {
-      if (!file.isFile() || !file.name.endsWith('.json')) continue;
-      const key = file.name.slice(0, -'.json'.length);
+      if (file.isFile() && file.name.endsWith('.json')) keys.add(file.name.slice(0, -'.json'.length));
+      else if (file.isDirectory() && file.name.endsWith('.events')) keys.add(file.name.slice(0, -'.events'.length));
+    }
+    for (const key of keys) {
       let targetPath: string | null;
       try {
         targetPath = library.listPath(session.name, key, env);
