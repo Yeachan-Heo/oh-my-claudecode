@@ -875,6 +875,9 @@
     },
     {
       "name": "OMC_SKILL_MCP",
+      "class": "public"
+    },
+    {
       "name": "OMC_SKIP_HOOKS",
       "class": "public"
     },
