@@ -110,14 +110,15 @@ export function namedLauncherMode(env = process.env) {
     const colon = token.lastIndexOf(':');
     const name = colon === -1 ? token : token.slice(0, colon);
     if (name !== POINT) continue;
-    const suffix = colon === -1 ? '' : token.slice(colon + 1);
+    const suffix = colon === -1 ? '' : token.slice(colon + 1).trim().toLowerCase();
+    if (colon !== -1 && !['active', 'shadow', 'off'].includes(suffix)) continue; // as parseJevCore: other suffixes are ignored
     mode = suffix === 'active' ? 'active' : suffix === 'off' ? 'off' : 'shadow';
   }
   return mode;
 }
 
 export function resolveLauncherMode({ mode: modeArg }, env = process.env) {
-  if (String(env.OMC_JEV || '').trim() === 'off') return 'off'; // the global switch (as parseJevEnv); --mode does not break it
+  if (String(env.OMC_JEV || '').trim().toLowerCase() === 'off') return 'off'; // the global switch (as parseJevEnv); --mode does not break it
   const wanted = modeArg || env.OMC_JEV_SESSION_MODE || namedLauncherMode(env) || 'shadow';
   return MODES.includes(wanted) ? wanted : 'shadow'; // a bad value never turns active on
 }

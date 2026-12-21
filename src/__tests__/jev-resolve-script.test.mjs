@@ -20,6 +20,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 
 import { boundExcerpts, parseJevEnv, pointExcerptChars, readRequestFile, resolveExcerptChars, resolveJevTimeoutMs, resolveRequest, serializeQuestions, validateJevResponse } from '../../scripts/jev-resolve.mjs';
+import { namedLauncherMode, resolveLauncherMode } from '../../scripts/jev-session.mjs';
 import { isJevShadowOptedIn, jevModeFor } from '../../scripts/lib/jev-shadow.mjs';
 import { excerptCharsFor, parseJevConfig, pointState } from '../hooks/jev/config.ts';
 import { JEV_POINT_NAMES } from '../../scripts/lib/jev-points.mjs';
@@ -73,6 +74,16 @@ describe('parseJevEnv tri-state parity', () => {
     expect(parseJevEnv('model-routing', { TYPESAFE_API_KEY: 'k', OMC_JEV: 'off' })).toBe('off');
   });
 
+  it.each(['OFF', 'Off', ' off '])('off when OMC_JEV=%j withdraws the profile points, as in the TS config', (value) => {
+    const env = { TYPESAFE_API_KEY: 'k', OMC_JEV: value, OMC_JEV_PROFILE: 'all-shadow' };
+    expect(parseJevEnv('task-size', env)).toBe('off');
+    expect(isJevShadowOptedIn('task-size', env)).toBe(false);
+  });
+
+  it('the session launcher reads OMC_JEV=OFF as off, like the script resolver', () => {
+    expect(resolveLauncherMode({ mode: 'active' }, { OMC_JEV: 'OFF', OMC_JEV_SESSION_MODE: 'active' })).toBe('off');
+  });
+
   it('shadow for a listed point, off for an unlisted one', () => {
     expect(parseJevEnv('model-routing', baseEnv())).toBe('shadow');
     expect(parseJevEnv('task-size', baseEnv())).toBe('off');
@@ -93,7 +104,7 @@ describe('parseJevEnv tri-state parity', () => {
       ['model-routing:active,model-routing:off', 'off'],
       ['model-routing:off,model-routing:active', 'active'],
       ['model-routing:off,model-routing', 'shadow'],
-      ['model-routing:active,model-routing', 'active'],
+      ['model-routing:active,model-routing', 'shadow'],
       ['all:active,model-routing: off', 'off'],
       ['all:active,model-routing:OFF', 'off'],
       ['all:active,model-routing:off,model-routing:active', 'active'],
@@ -134,6 +145,59 @@ describe('parseJevEnv tri-state parity', () => {
       // Every other point keeps the `all` semantics.
       expect(parseJevEnv('task-size', env), value).toBe(pointState('task-size', parseJevConfig(env)));
     }
+  });
+});
+
+describe('entry modifiers: the script channel reads them as the TS config does', () => {
+  it.each([
+    'model-routing:Active',
+    'model-routing:SHADOW',
+    'model-routing:disabled',
+    'model-routing:',
+    'all:false',
+    'all:',
+    'all:active,model-routing:disabled',
+    'all:active,all:disabled',
+    'model-routing:active,model-routing',
+    'OFF,all:active',
+    'all:active,all',
+    'all:active,all:shadow',
+    'all:shadow,all:active',
+  ])('OMC_JEV=%j matches the TS config for every point', (value) => {
+    const env = { TYPESAFE_API_KEY: 'test-key', OMC_JEV: value };
+    for (const point of ['model-routing', 'task-size', 'compaction']) {
+      expect(parseJevEnv(point, env), `${value} ${point}`).toBe(pointState(point, parseJevConfig(env)));
+    }
+  });
+});
+
+describe('session launcher: namedLauncherMode reads the modifiers as parseJevCore does', () => {
+  it.each([
+    ['session-routing', 'shadow'],
+    ['session-routing:active', 'active'],
+    ['session-routing:Active', 'active'],
+    ['session-routing:SHADOW', 'shadow'],
+    ['session-routing:off', 'off'],
+    ['session-routing:OFF', 'off'],
+    ['session-routing:abc', undefined],
+    ['session-routing:', undefined],
+    ['session-routing:active,session-routing:abc', 'active'],
+    ['session-routing:active,session-routing:off', 'off'],
+    ['session-routing:off,session-routing:active', 'active'],
+    ['session-routing:active,session-routing', 'shadow'],
+    ['task-size:active', undefined],
+  ])('OMC_JEV=%j gives mode %s', (omcJev, want) => {
+    expect(namedLauncherMode({ OMC_JEV: omcJev })).toBe(want);
+  });
+
+  it.each([
+    [{ OMC_JEV: 'session-routing:abc', OMC_JEV_SESSION_MODE: 'active' }, 'active'],
+    [{ OMC_JEV: 'session-routing:abc' }, 'shadow'],
+    [{ OMC_JEV: 'session-routing:off' }, 'off'],
+    [{ OMC_JEV: 'session-routing:active,session-routing:abc' }, 'active'],
+    [{ OMC_JEV: 'session-routing:abc', OMC_JEV_SESSION_MODE: 'shadow' }, 'shadow'],
+  ])('resolveLauncherMode(%j) gives %s', (env, want) => {
+    expect(resolveLauncherMode({}, env)).toBe(want);
   });
 });
 
