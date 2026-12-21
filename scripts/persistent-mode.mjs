@@ -27,6 +27,7 @@ import { spawn, spawnSync } from "child_process";
 import { join, dirname, resolve, normalize, sep } from "path";
 import { homedir } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
+import { offRecordMarkedSync } from "./lib/off-record-gate.mjs";
 import { isJevShadowOptedIn, jevLastModel, jevLastRequestId, jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from "./lib/jev-shadow.mjs";
 import { ProgressState, classifyTranscript, isAcknowledgedBlockedExit, MAX_BLOCKS_WITHOUT_PROGRESS } from "./lib/jev-progress.mjs";
 import { CADENCE_WINDOW, cadenceHint, trailingThinStreak } from "./lib/cadence-hint.mjs";
@@ -44,6 +45,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 const SAFE_CONTINUE = { continue: true, suppressOutput: true };
+// One turn ends once: the coordinator's turn_completed row is written by the first exit that ends the turn.
+let turnRecorded = false;
 // Below the 20 s hooks.json timeout minus the run.cjs cushion (1.5 s on Windows), so that the
 // Jev requests and the bridge delegation of one Stop event are not cut by this watchdog.
 const DEFAULT_SAFETY_TIMEOUT_MS = 18000;
@@ -142,6 +145,8 @@ function getSafetyTimeoutMs() {
 }
 
 function writeSafeContinue(onFlushed) {
+  // The safety exits (the watchdog, an exception in main) end the turn too, so they record it like an emitted release.
+  recordTurnEnd();
   let settled = false;
   const finish = () => {
     if (settled) return;
@@ -587,6 +592,8 @@ function recordIdleNotificationSent(stateDir) {
 
 function dispatchIdleNotificationInBackground(sessionId, directory, lastMessage) {
   if (process.env.OMC_NOTIFY === "0") return false;
+  // An off-record session sends nothing out; the built notification module this child loads does not check it.
+  if (offRecordMarkedSync(sessionId)) return false;
 
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   if (!pluginRoot) return false;
@@ -1433,8 +1440,9 @@ function cadenceStep(prev, { transcriptPath, directory }) {
 }
 
 // The line appended to a block reason: a wait note while a subagent holds the step, the delivery nudge after two thin
-// continuations, nothing otherwise.
-function cadenceReasonLine(window, { trackingPath, openTodos }) {
+// continuations, nothing otherwise. The open task items are read here, only when a block is built.
+async function cadenceReasonLine(window, { trackingPath, data, sessionId }) {
+  const openTodos = await openTaskCount(data, sessionId);
   const hint = cadenceHint({ series: window, openTodos, agentsRunning: hasRunningSubagent(trackingPath) });
   if (hint.class === "blocked") return `\n${CADENCE_WAIT_MESSAGE}`;
   if (hint.class === "thin_progress") {
@@ -1963,11 +1971,16 @@ const wholeTexts = [];
 // recorded in the session coordinator's log from here, so every release path records it, not only the last one. A block never
 // ends the turn. turnEnds: false is for the one release that leaves the turn open (owned async work still running).
 let stopInput = null;
+function recordTurnEnd() {
+  if (turnRecorded || !stopInput) return;
+  turnRecorded = true;
+  recordTurnCompleted(stopInput); // a no-op unless the session is coordinated or registered; never throws
+}
+
 function emit(output, { turnEnds = true } = {}) {
   console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(output, { whole: wholeTexts }) : output));
-  if (turnEnds && stopInput && output?.continue === true && output.decision !== "block") {
-    recordTurnCompleted(stopInput); // a no-op unless the session is coordinated or registered; never throws
-  }
+  // A release (continue true) and a stop of the host (continue false) both end the turn; a block keeps it running.
+  if (turnEnds && (output?.continue === true || output?.continue === false) && output.decision !== "block") recordTurnEnd();
 }
 
 // The reviewer prompt that the bridge composes quotes the original task, the completion claim and the earlier reviewer feedback
@@ -2119,8 +2132,6 @@ async function main() {
       return;
     }
 
-    // Open task-list items for the cadence hint (switch on only; null when the list is not in use).
-    const cadenceOpenTodos = cadenceHintEnabled() ? await openTaskCount(data, sessionId) : null;
     if (hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, data)) {
       // With the cadence switch, a running subagent gets the wait note. A release carries no reason for the model, so the note
       // is a system message here.
@@ -2410,7 +2421,7 @@ async function main() {
             break ralphPriority;
           }
 
-          if (cadence) reason += cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, openTodos: cadenceOpenTodos });
+          if (cadence) reason += await cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, data, sessionId });
           emit({
             decision: "block",
             reason: reason,
@@ -2589,7 +2600,7 @@ async function main() {
           }
 
           // The finalize gate adds its reason to this block; it does not block on its own here.
-          if (cadenceWindowNext) reason += cadenceReasonLine(cadenceWindowNext, { trackingPath: subagentTrackingPath, openTodos: cadenceOpenTodos });
+          if (cadenceWindowNext) reason += await cadenceReasonLine(cadenceWindowNext, { trackingPath: subagentTrackingPath, data, sessionId });
           const ultragoalGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false, ultragoalActive: true });
           emit(stopBlockOutput(ultragoalGate?.decision === "block" ? `${reason}\n${ultragoalGate.reason}` : reason));
           return;
@@ -2788,7 +2799,7 @@ async function main() {
             }
 
             if (!reinforcementLimitReached || refreshed) {
-              if (cadence) reason += cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, openTodos: cadenceOpenTodos });
+              if (cadence) reason += await cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, data, sessionId });
               emit({
                 decision: "block",
                 reason: reason,
@@ -2835,7 +2846,7 @@ async function main() {
               reason = errorGuidance + reason;
             }
             reason += teamWaitersNote(omcRoot, sessionIdRaw);
-            if (cadence) reason += cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, openTodos: cadenceOpenTodos });
+            if (cadence) reason += await cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, data, sessionId });
 
             emit({
               decision: "block",

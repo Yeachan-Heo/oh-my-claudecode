@@ -19,5 +19,4 @@ export declare function cadenceHint(input?: {
   series?: readonly CadenceWindow[];
   openTodos?: number | null;
   agentsRunning?: boolean;
-  gatesOpen?: boolean;
 }): CadenceHint;

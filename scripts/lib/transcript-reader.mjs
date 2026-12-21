@@ -96,6 +96,36 @@ export async function readTranscript(file, { agent = null } = {}) {
   return { entries, skipped, records };
 }
 
+/** The bytes a tail read takes from the end of a transcript: the last user message and the last tool calls of a session. */
+export const TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Reads the entries of the last `maxBytes` of a transcript, for the keys that need only its end. The line the cut falls in is
+ * dropped. A transcript smaller than the cap is read whole. Throws the file system error when the file cannot be read.
+ */
+export async function readTranscriptTail(file, { maxBytes = TRANSCRIPT_TAIL_BYTES } = {}) {
+  const { size } = await stat(file);
+  const start = Math.max(0, size - maxBytes);
+  const entries = [];
+  let skipped = 0;
+  let records = 0;
+  const lines = createInterface({ input: createReadStream(file, { encoding: 'utf8', start }), crlfDelay: Infinity });
+  let cut = start > 0;
+  for await (const raw of lines) {
+    if (cut) {
+      cut = false;
+      continue;
+    }
+    if (!raw.trim()) continue;
+    let record;
+    try { record = JSON.parse(raw); } catch { skipped += 1; continue; }
+    if (!isObject(record)) { skipped += 1; continue; }
+    records += 1;
+    for (const entry of entriesOf(record, null)) entries.push({ ...entry, line: records });
+  }
+  return { entries, skipped, records };
+}
+
 // Counts for the format probe. Each count is per record, not per entry.
 export async function transcriptStats(file) {
   const { entries, skipped, records } = await readTranscript(file);

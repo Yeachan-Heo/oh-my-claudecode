@@ -206,9 +206,8 @@ describe("cadence hint classes", () => {
     expect(cadenceHint({ series: [thin, thin, saved, thin] }).class).toBe("active_work");
   });
 
-  it("waits while a subagent or a gate holds the step, whatever the windows show", () => {
+  it("waits while a subagent holds the step, whatever the windows show", () => {
     expect(cadenceHint({ series: [thin, thin], agentsRunning: true })).toEqual({ class: "blocked", action: "wait", level: "authority", codes: ["agent_running"] });
-    expect(cadenceHint({ series: [thin, thin], gatesOpen: true })).toEqual({ class: "blocked", action: "wait", level: "authority", codes: ["gate_open"] });
   });
 
   it("does not nudge when the task list has no open item, and ignores an unknown count", () => {

@@ -3,7 +3,7 @@
  * observation, so a run that stops can be resumed with the same id and a stop request reaches a running loop.
  */
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { PaneClass } from './classify.js';
 import type { PaneSendOutcome } from '../features/rate-limit-wait/tmux-detector.js';
@@ -36,6 +36,8 @@ export interface OperateState {
   reason: string | null;
   paneId: string;
   panePid: string;
+  /** The tmux server socket the pane lives on (`-S`), or null for the default server. */
+  tmuxSocket: string | null;
   sessionId: string;
   transcriptPath: string | null;
   promptSent: boolean;
@@ -49,7 +51,10 @@ export interface OperateState {
   resumedBy: 'daemon' | 'operate' | null;
   noFinalize: boolean;
   restart: boolean;
-  stopRequested: boolean;
+  /** Pid of the process that drives the run now, or null when no loop runs it. Read with the boot id to tell it is live. */
+  loopPid: number | null;
+  /** Boot id of the machine where `loopPid` was recorded (null where the machine has none). */
+  loopBootId: string | null;
   /** When the pane content and the transcript last changed, as the loop saw them (ms since epoch). */
   watch: { contentHash: string | null; contentSince: number; transcriptKey: string | null; transcriptSince: number };
   createdAt: string;
@@ -60,6 +65,7 @@ export interface NewOperateState {
   goal: string;
   paneId: string;
   panePid: string;
+  tmuxSocket: string | null;
   sessionId: string;
   transcriptPath: string | null;
   maxIterations: number;
@@ -85,6 +91,7 @@ export function createOperateState(init: NewOperateState, id: string = newOperat
     reason: null,
     paneId: init.paneId,
     panePid: init.panePid,
+    tmuxSocket: init.tmuxSocket,
     sessionId: init.sessionId,
     transcriptPath: init.transcriptPath,
     promptSent: false,
@@ -98,7 +105,8 @@ export function createOperateState(init: NewOperateState, id: string = newOperat
     resumedBy: null,
     noFinalize: init.noFinalize,
     restart: init.restart,
-    stopRequested: false,
+    loopPid: null,
+    loopBootId: null,
     watch: { contentHash: null, contentSince: 0, transcriptKey: null, transcriptSince: 0 },
     createdAt: now,
     updatedAt: now,
@@ -130,19 +138,62 @@ function writeOperateState(omcRoot: string, state: OperateState): void {
   renameSync(temporary, file);
 }
 
-/**
- * Saves the state a loop holds. A stop request already on disk is kept: the loop that writes its own copy must not
- * undo `omc operate stop`. Only a resume clears the request, through writeOperateState.
- */
 export function saveOperateState(omcRoot: string, state: OperateState): void {
-  if (readOperateState(omcRoot, state.id)?.stopRequested) state.stopRequested = true;
   writeOperateState(omcRoot, state);
 }
 
-/** Stores a state as it is, with its stop request cleared. For `omc operate resume`. */
+function stopRequestFile(omcRoot: string, id: string): string {
+  if (!OPERATE_ID_PATTERN.test(id)) throw new Error(`invalid operate id: ${id}`);
+  return join(operateStateDir(omcRoot), `${id}.stop`);
+}
+
+/**
+ * Asks the loop of a run to end at its next observation. The request is a file of its own that only stop writes and
+ * only the loop and resume read or remove, so a stop never rewrites the state a running loop is saving.
+ */
+export function requestOperateStop(omcRoot: string, id: string): void {
+  mkdirSync(operateStateDir(omcRoot), { recursive: true });
+  writeFileSync(stopRequestFile(omcRoot, id), `${new Date().toISOString()}\n`, { mode: 0o600 });
+}
+
+export function isOperateStopRequested(omcRoot: string, id: string): boolean {
+  return existsSync(stopRequestFile(omcRoot, id));
+}
+
+/**
+ * Stores a state for a new observation window: the stop request is cleared and the window counts from zero again, so a
+ * run that closed its window gets a full window. Repairs and their budgets carry over. For `omc operate resume`.
+ */
 export function resumeOperateState(omcRoot: string, state: OperateState): void {
-  state.stopRequested = false;
+  rmSync(stopRequestFile(omcRoot, state.id), { force: true });
+  state.iteration = 0;
   writeOperateState(omcRoot, state);
+}
+
+/** The boot id of this machine (Linux), or null where there is none. A pid is only meaningful within one boot. */
+export function currentBootId(): string | null {
+  try {
+    const bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf-8').trim();
+    return bootId === '' ? null : bootId;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether the loop that a run records is still running: its pid exists and, where the machine has a boot id, it was
+ * recorded in this boot. A pid recorded by another boot says nothing about the present.
+ */
+export function operateLoopLive(state: OperateState): boolean {
+  if (state.loopPid === null || state.loopPid === process.pid) return false;
+  if (state.loopBootId !== null && state.loopBootId !== currentBootId()) return false;
+  try {
+    process.kill(state.loopPid, 0);
+    return true;
+  } catch (error) {
+    // EPERM: the process exists but belongs to someone else, so it is still a live pid.
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
 }
 
 /** Every saved run, the most recently updated first. */
