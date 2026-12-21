@@ -80,6 +80,15 @@ describe("evaluateStopGate", () => {
     expect(evaluateStopGate({ ...base, attempts: STOP_GATE_MAX_REMINDERS, report: "", agentType: "oh-my-claudecode:verifier" })).toEqual({ decision: "pass" });
   });
 
+  it("holds a host agent while it owns a running background job", () => {
+    const ownedJobs = [{ id: "t1", description: "npm test" }];
+    expect(evaluateStopGate({ ...base, report: "", agentType: "Explore", ownedJobs }).decision).toBe("remind");
+  });
+
+  it("holds a host agent whose declared structured result is not submitted", () => {
+    expect(evaluateStopGate({ ...base, report: "", agentType: "general-purpose", yieldPending: true }).decision).toBe("remind");
+  });
+
   it("reminds about open tasks even when the report is complete", () => {
     const report = `${VERIFICATION_HEADER}\n${"x".repeat(60)}`;
     const verdict = evaluateStopGate({ ...base, openTasks: ["write the migration"], report, agentType: "oh-my-claudecode:verifier" });
@@ -188,6 +197,26 @@ describe("subagent stop gate (OMC_SUBAGENT_STOP_GATE=1)", () => {
   it("takes the agent type from the tracker entry when the stop input has none", () => {
     startAgent("ag-verifier-2", "oh-my-claudecode:verifier");
     expect(stop("ag-verifier-2", { last_assistant_message: "" }).decision).toBe("block");
+  });
+
+  it("holds a host agent's stop while its declared structured result is not submitted", () => {
+    startAgent("ag-host-yield-1", "general-purpose");
+    const output = processSubagentStop(
+      {
+        session_id: SESSION,
+        transcript_path: transcriptPath(),
+        cwd: testDir,
+        permission_mode: "default",
+        hook_event_name: "SubagentStop",
+        agent_id: "ag-host-yield-1",
+        agent_type: "general-purpose",
+        last_assistant_message: "",
+      },
+      { yieldPending: true },
+    );
+    flushPendingWrites();
+    expect(output.decision).toBe("block");
+    expect(agentEntry("ag-host-yield-1")?.status).toBe("running");
   });
 
   it("does not gate a host agent type", () => {

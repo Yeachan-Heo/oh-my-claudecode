@@ -38,20 +38,11 @@ export function toolWorkerScriptPath(): string {
  */
 const TOOL_WORKER_MAX_OLD_GENERATION_MB = 1024;
 
-/**
- * Runs `task` with `payload` in a worker and resolves with its result. A run that is still going after `timeoutMs` is
- * stopped (the worker is terminated) and the promise rejects; the next call starts a new worker.
- */
-export async function runInWorker(task: string, payload: unknown, timeoutMs: number): Promise<unknown> {
-  const script = toolWorkerScriptPath();
+function waitForWorker(worker: Worker, label: string, timeoutMs: number): Promise<unknown> {
   return new Promise((resolve, reject) => {
-    const worker = new Worker(script, {
-      workerData: { task, payload },
-      resourceLimits: { maxOldGenerationSizeMb: TOOL_WORKER_MAX_OLD_GENERATION_MB },
-    });
     const timer = setTimeout(() => {
       void worker.terminate();
-      reject(new ToolTaskTimeoutError(task, timeoutMs));
+      reject(new ToolTaskTimeoutError(label, timeoutMs));
     }, timeoutMs);
     worker.once('message', (message: WorkerMessage) => {
       clearTimeout(timer);
@@ -68,4 +59,25 @@ export async function runInWorker(task: string, payload: unknown, timeoutMs: num
       reject(new Error(`Tool worker exited with code ${code} before it returned a result`));
     });
   });
+}
+
+/**
+ * Runs `task` with `payload` in a worker and resolves with its result. A run that is still going after `timeoutMs` is
+ * stopped (the worker is terminated) and the promise rejects; the next call starts a new worker.
+ */
+export async function runInWorker(task: string, payload: unknown, timeoutMs: number): Promise<unknown> {
+  const script = toolWorkerScriptPath();
+  const worker = new Worker(script, {
+    workerData: { task, payload },
+    resourceLimits: { maxOldGenerationSizeMb: TOOL_WORKER_MAX_OLD_GENERATION_MB },
+  });
+  return waitForWorker(worker, task, timeoutMs);
+}
+
+/**
+ * Runs inline module source in a worker with the same message protocol and time limit as runInWorker. The source
+ * answers `workerData` with `{ ok: true, value }` or `{ ok: false, error }` on its parent port.
+ */
+export async function runInEvalWorker(source: string, workerData: unknown, label: string, timeoutMs: number): Promise<unknown> {
+  return waitForWorker(new Worker(source, { eval: true, workerData }), label, timeoutMs);
 }

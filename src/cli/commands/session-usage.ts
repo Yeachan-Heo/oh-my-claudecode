@@ -42,6 +42,8 @@ export async function sessionUsageCommand(options: SessionUsageOptions, logger: 
 }
 
 function inSince(record: TranscriptRecord, sinceEpoch: number | undefined): boolean {
-  if (sinceEpoch === undefined || record.ts === null) return true;
+  if (sinceEpoch === undefined) return true;
+  // A row without a readable time cannot be placed inside the window, so it is left out.
+  if (record.ts === null || !Number.isFinite(Date.parse(record.ts))) return false;
   return timeOf(record.ts) >= sinceEpoch;
 }
