@@ -60,6 +60,17 @@ describe('detectAiComments', () => {
     expect(detectAiComments('a.py', "text = '''\n# AI! remove the cache\n'''\n")).toEqual([]);
   });
 
+  it('finds a later AI comment after a comment leaves a backtick or a triple quote open', () => {
+    expect(detectAiComments('a.js', 'const a = 1; // AI! use `Map\nconst b = 2;\n// AI? why is this slow?\n')).toEqual([
+      { file: 'a.js', line: 1, text: 'AI! use `Map', kind: 'action' },
+      { file: 'a.js', line: 3, text: 'AI? why is this slow?', kind: 'question' },
+    ]);
+    expect(detectAiComments('a.py', 'x = 1  # AI! use """\ny = 2\n# AI? why?\n')).toEqual([
+      { file: 'a.py', line: 1, text: 'AI! use """', kind: 'action' },
+      { file: 'a.py', line: 3, text: 'AI? why?', kind: 'question' },
+    ]);
+  });
+
   it('still finds a real comment after a multiline string closes', () => {
     const content = 'text = """\n# AI! not a comment\n"""\n# AI! real request\n';
     expect(detectAiComments('a.py', content)).toEqual([
