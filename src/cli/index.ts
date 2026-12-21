@@ -12,6 +12,7 @@
  */
 
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
+import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { Command, CommanderError, Option } from 'commander';
 import chalk from 'chalk';
 import { join } from 'path';
@@ -52,6 +53,7 @@ import { acpCommand, reportAcpError } from './commands/acp.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
+import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { kmCommand } from './commands/km.js';
@@ -80,6 +82,7 @@ import { runAutoMemoryCommand } from './commands/memory-auto.js';
 import { captureTerminalCommand } from './commands/capture-terminal.js';
 import { sessionImportCommand } from './commands/session-import.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
+import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
@@ -177,6 +180,7 @@ function warnDeprecatedCommand(name: string, replacement?: string): void {
 }
 
 const program = new Command();
+installCrashHandlers('cli');
 
 // Win32 platform warning - OMC requires tmux which is not available on native Windows
 warnIfWin32();
@@ -1571,6 +1575,55 @@ qualityGatesCmd
   });
 
 /**
+ * `omc finalize` — completion gate with receipts.
+ */
+const finalizeCmd = program
+  .command('finalize')
+  .description('Completion gate: run the configured finalize commands and keep their receipts');
+
+finalizeCmd
+  .command('init')
+  .description('Propose finalize commands from package.json; --yes saves them to .claude/omc.jsonc')
+  .option('--yes', 'save the proposal to .claude/omc.jsonc')
+  .action((options) => {
+    process.exitCode = finalizeInit({ cwd: process.cwd(), yes: options.yes === true });
+  });
+
+finalizeCmd
+  .command('check')
+  .description('Print the completion verdict for HEAD; exit 0 only when COMPLETE')
+  .option('--lanes <lanes>', 'comma-separated validation lanes; only commands in these lanes count')
+  .option('--json', 'print the verdict as JSON')
+  .action((options) => {
+    const lanes = typeof options.lanes === 'string' ? options.lanes.split(',').map((lane: string) => lane.trim()).filter(Boolean) : undefined;
+    process.exitCode = finalizeCheck({ cwd: process.cwd(), lanes, json: options.json === true });
+  });
+
+finalizeCmd
+  .command('require')
+  .description('Arm the completion gate for a session (default: CLAUDE_CODE_SESSION_ID)')
+  .option('--session <id>', 'session id to arm')
+  .action((options) => {
+    process.exitCode = finalizeRequire({ cwd: process.cwd(), session: options.session });
+  });
+
+finalizeCmd
+  .command('record-review')
+  .description('Record a review verdict for HEAD (set by hand)')
+  .requiredOption('--verdict <verdict>', 'APPROVE, REQUEST_CHANGES, COMMENT or OWNER_CONFIRMATION_REQUIRED')
+  .requiredOption('--evidence <text>', 'what was reviewed')
+  .action((options) => {
+    process.exitCode = finalizeRecordReview({ cwd: process.cwd(), verdict: options.verdict, evidence: options.evidence });
+  });
+
+finalizeCmd
+  .command('run')
+  .description('Run every configured finalize command and write its receipt')
+  .action(async () => {
+    process.exitCode = await finalizeRun({ cwd: process.cwd() });
+  });
+
+/**
  * Capabilities command - deterministic tool/skill/capability lockfile preflight
  */
 const capabilitiesCmd = program
@@ -2163,6 +2216,34 @@ program
  * Deep-interview generates PRD, ralph loop executes tasks,
  * auto-hardening phase, terminates after clean waves.
  */
+const crashCmd = program
+  .command('crash')
+  .description('Crash journal of hooks, the MCP server and the CLI (written with OMC_CRASH_LOG=1)');
+
+crashCmd
+  .command('list')
+  .description('Group recorded crashes by signature')
+  .option('--json', 'Output as JSON')
+  .action((options) => {
+    crashListCommand({ json: Boolean(options.json) });
+  });
+
+crashCmd
+  .command('report <signature>')
+  .description('Show the sanitized text of one crash; with --confirm, file a GitHub issue')
+  .option('--confirm <hash>', 'First 12 characters of the sha256 that the preview prints')
+  .action((signature: string, options) => {
+    process.exitCode = printCrashReport(crashReportCommand(signature, { confirm: options.confirm as string | undefined }));
+  });
+
+crashCmd
+  .command('show <signature>')
+  .description('Show every recorded row of one signature')
+  .option('--json', 'Output as JSON')
+  .action((signature: string, options) => {
+    process.exitCode = crashShowCommand(signature, { json: Boolean(options.json) });
+  });
+
 program
   .command('ralphthon')
   .description('Autonomous hackathon lifecycle: interview -> execute -> harden -> done')

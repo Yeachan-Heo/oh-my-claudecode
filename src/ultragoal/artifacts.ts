@@ -12,6 +12,13 @@ import { currentTreeBinding, TREE_BINDING_BUDGET_MS, type TreeBinding } from '..
 import { readTrackingState } from '../hooks/subagent-tracker/index.js';
 import { roleOfAgentType } from '../hooks/subagent-tracker/stop-gate.js';
 import { readReviewRecords, type ReviewRecord } from './review-records.js';
+import { buildValidationPlan, type ValidationLane } from './validation-policy.js';
+// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
+import { recordReview, repoState } from '../../scripts/lib/finalize-receipts.mjs';
+// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
+import { missingCommandReceipts } from '../../scripts/lib/finalize-verdict.mjs';
+// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
+import { readProjectFinalizeSection } from '../../scripts/lib/finalize-config.mjs';
 
 export const ULTRAGOAL_DIR = '.omc/ultragoal';
 export const ULTRAGOAL_BRIEF = 'brief.md';
@@ -734,6 +741,30 @@ function assertReviewRecordsBound(cwd: string, tree: TreeBinding): void {
   );
 }
 
+// The lanes the working tree touches against its base. Undefined (every laned command counts) when the plan cannot tell
+// which lanes apply: no base can be resolved, the base counts no commit, or no path changed.
+function checkpointLanes(cwd: string): ValidationLane[] | undefined {
+  try {
+    const plan = buildValidationPlan(cwd, {});
+    return plan.note === undefined && plan.paths.length > 0 ? plan.lanes : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function assertFinalizeReceipts(cwd: string): void {
+  let commands;
+  try {
+    commands = readProjectFinalizeSection(cwd)?.commands;
+  } catch (error) {
+    throw new UltragoalError(`Final completion needs a readable finalize config: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!Array.isArray(commands) || commands.length === 0) return;
+  const missing = missingCommandReceipts(repoState(cwd, getOmcRoot(cwd)), commands, checkpointLanes(cwd)) as Array<{ reason: string }>;
+  if (missing.length === 0) return;
+  throw new UltragoalError(`Final completion needs finalize receipts for HEAD: ${missing.map((entry) => entry.reason).join('; ')}. Run omc finalize run.`);
+}
+
 export async function checkpointUltragoal(cwd: string, options: CheckpointOptions): Promise<UltragoalPlan> {
   const plan = await readUltragoalPlan(cwd, options.planId);
   const goal = plan.goals.find((candidate) => candidate.id === options.goalId);
@@ -823,12 +854,19 @@ export async function checkpointUltragoal(cwd: string, options: CheckpointOption
     }
     if (finalGateCheckpoint) goal.evidence = options.evidence;
   }
+  // With the finalize switch on, the final story completes only when its finalize commands have valid receipts for HEAD.
+  if (options.status === 'complete' && finalRunCheckpoint && process.env.OMC_FINALIZE === '1') assertFinalizeReceipts(cwd);
   const qualityGate = options.status === 'complete' && (aggregateCompletion !== undefined || finalGateCheckpoint)
     ? validateQualityGate(options.qualityGate)
     : undefined;
   // The final gate is bound to the tree it judges; the strict gate refuses without reviews bound to that tree.
   const boundTo = qualityGate === undefined ? undefined : currentTreeBinding(cwd, TREE_BINDING_BUDGET_MS);
   if (boundTo && (options.strict === true || strictGateFromEnv())) assertReviewRecordsBound(cwd, boundTo);
+  // A clean final review (validateQualityGate requires APPROVE and CLEAR) is a review receipt for HEAD.
+  if (qualityGate !== undefined && process.env.OMC_FINALIZE === '1') {
+    const state = repoState(cwd, getOmcRoot(cwd));
+    if (state.head) recordReview(state.dir, { head: state.head, verdict: 'APPROVE', evidence: options.evidence, source: 'ultragoal-checkpoint' });
+  }
   if (aggregateCompletion) {
     plan.aggregateCompletion = aggregateCompletion;
     if (plan.activeGoalId === goal.id) delete plan.activeGoalId;
