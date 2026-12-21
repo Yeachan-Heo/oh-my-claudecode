@@ -6,7 +6,7 @@
  */
 import { z } from 'zod';
 import { createHash } from 'crypto';
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, unlinkSync, writeFileSync, constants as fsConstants } from 'fs';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync, constants as fsConstants } from 'fs';
 import { homedir } from 'os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import {
@@ -111,12 +111,15 @@ const STATE_TOOL_MODES: [string, ...string[]] = [
   'skill-active',
   // Runtime guard mode for $ultragoal; not MODE_CONFIGS-backed (#3630).
   'ultragoal',
+  // Spec approval recorded by deep-interview's Crystallize step; kept apart from deep-interview state, whose release write replaces it.
+  'spec-approval',
 ];
 const STATE_WRITE_MODES: [string, ...string[]] = [
   ...EXECUTION_MODES,
   'ralplan',
   'omc-teams',
-  'skill-active'
+  'skill-active',
+  'spec-approval',
 ];
 const EXTRA_STATE_ONLY_MODES = ['ralplan', 'omc-teams', 'skill-active', 'ultragoal'] as const;
 type StateToolMode = typeof STATE_TOOL_MODES[number];
@@ -1211,6 +1214,36 @@ export const stateReadTool: ToolDefinition<{
 // state_write - Write state for a mode
 // ============================================================================
 
+// A spec is a few kilobytes, and the deep-interview skill writes specs only under <project>/.omc/specs/.
+const SPEC_APPROVAL_MAX_BYTES = 1024 * 1024;
+
+/**
+ * The fields of a spec approval. The hash is computed here from the file as it is now: a hash the model copies from a shell
+ * is never trusted. The file must be a regular file of at most 1 MB under <project>/.omc/specs/, so a device, a FIFO, a
+ * huge file or a file elsewhere is refused before anything is read. A path that does not qualify is refused at approval time,
+ * not at every later execution skill.
+ */
+function specApprovalFields(path: unknown, root: string): { approved_spec_path: string; approved_spec_sha256: string } {
+  if (typeof path !== 'string' || !isAbsolute(path)) {
+    throw new Error('spec-approval needs approved_spec_path: the absolute path of the spec file.');
+  }
+  const specsDir = join(OmcPaths.ROOT, 'specs');
+  let content: Buffer;
+  try {
+    const realPath = realpathSync(path);
+    const relativeToSpecs = relative(realpathSync(join(root, specsDir)), realPath);
+    if (relativeToSpecs === '' || relativeToSpecs === '..' || relativeToSpecs.startsWith(`..${sep}`) || isAbsolute(relativeToSpecs)) {
+      throw new Error('outside the specs directory');
+    }
+    const stats = statSync(realPath);
+    if (!stats.isFile() || stats.size > SPEC_APPROVAL_MAX_BYTES) throw new Error('not a regular file of at most 1 MB');
+    content = readFileSync(realPath);
+  } catch {
+    throw new Error(`spec-approval: ${path} is not a spec file: it must be a regular file of at most 1 MB under ${specsDir}.`);
+  }
+  return { approved_spec_path: path, approved_spec_sha256: createHash('sha256').update(content).digest('hex') };
+}
+
 export const stateWriteTool: ToolDefinition<{
   mode: z.ZodEnum<typeof STATE_WRITE_MODES>;
   active: z.ZodOptional<z.ZodBoolean>;
@@ -1324,6 +1357,11 @@ export const stateWriteTool: ToolDefinition<{
       if (isRetiredWorkflowMode(mode) && builtState.active === true) {
         throw new Error('ultrawork is retired and cannot be activated via state_write; use state_clear to remove legacy state');
       }
+      // The ralplan intent stage is opt-in: without OMC_RALPLAN_INTENT=1 the phase is refused, so the default flow never enters it.
+      if (mode === 'ralplan' && builtState.current_phase === 'intent' && process.env.OMC_RALPLAN_INTENT !== '1') {
+        throw new Error('the ralplan intent phase is opt-in: set OMC_RALPLAN_INTENT=1 to use the intent stage');
+      }
+      if (mode === 'spec-approval') Object.assign(builtState, specApprovalFields(builtState.approved_spec_path, root));
 
       const requestedRunId = typeof builtState.workflowRunId === 'string' ? builtState.workflowRunId : undefined;
       const requestedStateDigest = typeof builtState.target_state_sha256 === 'string' ? builtState.target_state_sha256 : undefined;
@@ -1559,6 +1597,9 @@ export const stateClearTool: ToolDefinition<{
     try {
       const root = resolveStateWorkingDirectory(workingDirectory);
       const sessionId = session_id as string | undefined;
+      // The spec approval is a plain record, not a running mode. Clearing it writes no cancel signal: a signal is valid for 30
+      // seconds and makes the stop hook stop enforcing, which would leave a mode started right after the clear unprotected.
+      const signalsCancel = mode !== 'spec-approval';
       if (mode === 'ultrawork') {
         try {
           if (lstatSync(join(resolve(root), OmcPaths.ROOT)).isSymbolicLink()) {
@@ -1625,7 +1666,7 @@ export const stateClearTool: ToolDefinition<{
         const runtimeCleanup = mode === 'team'
           ? { cleared: 0, hadFailure: false }
           : clearModeRuntimeArtifacts(mode, root, sessionId);
-        const sessionSignalCandidates = operationCandidates.filter((candidate) => !hasNamedWorkflowMarker(candidate.state));
+        const sessionSignalCandidates = signalsCancel ? operationCandidates.filter((candidate) => !hasNamedWorkflowMarker(candidate.state)) : [];
         const signaledCandidateDirs = new Set<string>();
         for (const candidate of sessionSignalCandidates) {
           const signalDir = dirname(candidate.path);
@@ -1644,7 +1685,7 @@ export const stateClearTool: ToolDefinition<{
           };
           try { writeStateFileLocked(signalPath, payload); } catch { /* best-effort */ }
         }
-        if (sessionSignalCandidates.length === 0 && namedPrimaries.length === 0) writeSessionCancelSignal(root, sessionId, mode, directCandidate);
+        if (signalsCancel && sessionSignalCandidates.length === 0 && namedPrimaries.length === 0) writeSessionCancelSignal(root, sessionId, mode, directCandidate);
 
         const sessionCleanup = clearSessionOwnedStateCandidates(
           mode,
@@ -1708,7 +1749,7 @@ export const stateClearTool: ToolDefinition<{
                 const success = clearAutopilotMarkerCandidate(ownerNamedPrimary, root);
                 if (!success || existsSync(ownerNamedPrimary.path)) throw new Error('primary state mutation failed; dependent state preserved');
               } else {
-                writeSessionCancelSignal(root, ownerSessionId, mode, ownerDirectCandidate);
+                if (signalsCancel) writeSessionCancelSignal(root, ownerSessionId, mode, ownerDirectCandidate);
                 clearModeState(mode as ExecutionMode, root, ownerSessionId, ownerDirectCandidate?.state);
               }
               const ownerRuntimeCleanup = clearModeRuntimeArtifacts(mode, root, ownerSessionId);
@@ -1821,8 +1862,8 @@ export const stateClearTool: ToolDefinition<{
         const success = clearAutopilotMarkerCandidate(candidate, root);
         if (!success || existsSync(candidate.path)) throw new Error(`primary state mutation failed; dependent state preserved: ${candidate.path}`);
       }
-      const broadLegacySignalCandidates = broadLegacyCandidates.filter((candidate) => !hasNamedWorkflowMarker(candidate.state));
-      const broadSessionSignalCandidates = broadSessionCandidates.filter((candidate) => !hasNamedWorkflowMarker(candidate.state));
+      const broadLegacySignalCandidates = signalsCancel ? broadLegacyCandidates.filter((candidate) => !hasNamedWorkflowMarker(candidate.state)) : [];
+      const broadSessionSignalCandidates = signalsCancel ? broadSessionCandidates.filter((candidate) => !hasNamedWorkflowMarker(candidate.state)) : [];
       if (broadLegacySignalCandidates.length > 0 || broadSessionSignalCandidates.length > 0) {
         const now = Date.now();
         const cancelSignalPayload = {
