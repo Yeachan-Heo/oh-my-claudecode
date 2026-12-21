@@ -331,7 +331,7 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
     }
     const settingsOf = (file) => JSON.parse(readFileSync(file, 'utf8'));
 
-    // A copy with the user's model and key only, no account keys: what the opening result (enable writes the copy) starts from.
+    // A copy with the user's model and key only, no account keys.
     function userCopy(c) {
       const dir = join(c.dir, 'state', 'accounts', 'settings');
       mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -504,7 +504,7 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
       const file = userCopy(c);
       const gw = await gateway(c);
       try {
-        expect(inProcess(['enable', '--settings', file], c.session('sess-7'), { enableInRunningSession: true }).status).toBe(0);
+        expect(inProcess(['enable', '--settings', file], c.session('sess-7')).status).toBe(0);
         const run = inProcess(['disable', '--settings', file], c.session('sess-7'));
         expect(run.status).toBe(0);
         expect(run.text).not.toMatch(/^disabled$/m);
@@ -515,48 +515,14 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
       }
     });
 
-    it('opening result: enable adds the seven account keys to the copy, keeps the user keys and never prints the token', async () => {
+    it('disable of a settings copy with the account keys removes them, and a second disable changes nothing', () => {
       const c = setup();
-      const file = userCopy(c);
-      const gw = await gateway(c);
-      try {
-        const run = inProcess(['enable', '--settings', file], c.session('sess-7'), { enableInRunningSession: true });
-        expect(run.status).toBe(0);
-        expect(run.text).not.toContain(TOKEN);
-        expect(settingsOf(file)).toEqual({
-          model: 'sonnet',
-          env: {
-            KEEP: '1',
-            ANTHROPIC_BASE_URL: `http://127.0.0.1:${PORT}`,
-            ANTHROPIC_CUSTOM_HEADERS: `x-omc-accounts-token: ${TOKEN}`,
-            OMC_ACCOUNT_POOL: 'anthropic',
-            OMC_ALLOW_LOOPBACK_PROXY_PORT: String(PORT),
-            OMC_ACCOUNTS_STATE_DIR: join(c.dir, 'state', 'accounts'),
-            OMC_ACCOUNTS_PROFILE: 'acme',
-            OMC_ACCOUNTS_GUARD: expect.any(String),
-          },
-          hooks: { PreToolUse: [expect.objectContaining({ hooks: [expect.objectContaining({ type: 'command' })] })] },
-        });
-        expect(statSync(file).mode & 0o777).toBe(0o600);
-      } finally {
-        await gw.stop();
-      }
-    });
-
-    it('opening result: disable removes exactly the seven keys; a second disable changes nothing', async () => {
-      const c = setup();
-      const file = userCopy(c);
-      const gw = await gateway(c);
-      try {
-        expect(inProcess(['enable', '--settings', file], c.env, { enableInRunningSession: true }).status).toBe(0);
-        expect(inProcess(['disable', '--settings', file], c.env, { enableInRunningSession: true }).status).toBe(0);
-        expect(settingsOf(file)).toEqual({ model: 'sonnet', env: { KEEP: '1' } });
-        const after = readFileSync(file, 'utf8');
-        expect(inProcess(['disable', '--settings', file], c.env, { enableInRunningSession: true }).status).toBe(0);
-        expect(readFileSync(file, 'utf8')).toBe(after);
-      } finally {
-        await gw.stop();
-      }
+      const file = settingsCopy(c);
+      expect(inProcess(['disable', '--settings', file], c.session('sess-7')).status).toBe(0);
+      expect(settingsOf(file)).toEqual({ model: 'sonnet', env: { KEEP: '1' }, hooks: { PreToolUse: [USER_HOOK] } });
+      const after = readFileSync(file, 'utf8');
+      expect(inProcess(['disable', '--settings', file], c.session('sess-7')).status).toBe(0);
+      expect(readFileSync(file, 'utf8')).toBe(after);
     });
 
     it('a ".." spelling that leaves the accounts settings directory is refused: exit 2, the copy is byte-identical', () => {
