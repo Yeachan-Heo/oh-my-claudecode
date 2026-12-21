@@ -34,6 +34,7 @@ import { isYesProbability } from "./lib/jev-answers.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isAuthenticationError, isContextLimitStop, isUserAbort } from './lib/stop-reasons.mjs';
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
+import { stalledWaiters, stalledWaitersNotice } from "./lib/stalled-waiters.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -581,17 +582,21 @@ function recordIdleNotificationSent(stateDir) {
   writeJsonFile(cooldownPath, { lastSentAt: new Date().toISOString() });
 }
 
-function dispatchIdleNotificationInBackground(sessionId, directory) {
+function dispatchIdleNotificationInBackground(sessionId, directory, lastMessage) {
   if (process.env.OMC_NOTIFY === "0") return false;
 
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   if (!pluginRoot) return false;
 
   const notificationsModuleUrl = pathToFileURL(join(pluginRoot, "dist", "notifications", "index.js")).href;
+  // The reply is sent only when OMC_NOTIFY_LAST_REPLY=1; otherwise the field is left out of the payload.
   const payload = {
     sessionId,
     projectPath: directory,
     profileName: process.env.OMC_NOTIFY_PROFILE,
+    lastAssistantMessage: process.env.OMC_NOTIFY_LAST_REPLY === "1"
+      ? boundLastAssistantMessage(lastMessage) ?? undefined
+      : undefined,
   };
   const childSource = `import(${JSON.stringify(notificationsModuleUrl)})\n` +
     `  .then(({ notify }) => notify("session-idle", ${JSON.stringify(payload)}))\n` +
@@ -827,12 +832,34 @@ function hasRunningSubagent(trackingPath) {
   });
 }
 
-function hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath) {
+function hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, data) {
+  // OMC_BG_JOBS_GATE=1: when the host lists its background jobs or session crons, the host decides. The HUD and the
+  // tracker are read only when the host lists neither.
+  if (process.env.OMC_BG_JOBS_GATE === "1" && (listsHostWork(data.background_tasks) || listsHostWork(data.session_crons))) {
+    return hostListsPendingWork(data);
+  }
   return (
     hasPendingBackgroundTask(stateDir, sessionId) ||
     hasRunningSubagent(subagentTrackingPath) ||
     hasPendingScheduledWakeup(stateDir, sessionId)
   );
+}
+
+// A Stop field the host fills in: a list, an object or a count (the shapes nonEmptyWait reads).
+function listsHostWork(value) {
+  return (value !== null && typeof value === "object") || typeof value === "number";
+}
+
+// The host decides for the gate: the same reading of background_tasks and session_crons as the Stop wait (waitsOnBackgroundWork).
+function hostListsPendingWork(data) {
+  return waitsOnBackgroundWork(data);
+}
+
+// Team loop (OMC_BG_JOBS_GATE=1): the block reason names the teammates still waiting on the leader.
+function teamWaitersNote(omcRoot, sessionId) {
+  if (process.env.OMC_BG_JOBS_GATE !== "1") return "";
+  const notice = stalledWaitersNotice(stalledWaiters(omcRoot, sessionId));
+  return notice ? `\n\n${notice}` : "";
 }
 
 function normalizeTeamPhase(state) {
@@ -1976,7 +2003,7 @@ async function main() {
       return;
     }
 
-    if (hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath)) {
+    if (hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, data)) {
       emit({ continue: true, suppressOutput: true });
       return;
     }
@@ -2646,6 +2673,7 @@ async function main() {
             if (errorGuidance) {
               reason = errorGuidance + reason;
             }
+            reason += teamWaitersNote(omcRoot, sessionIdRaw);
 
             emit({
               decision: "block",
@@ -2682,6 +2710,7 @@ async function main() {
             if (errorGuidance) {
               reason = errorGuidance + reason;
             }
+            reason += teamWaitersNote(omcRoot, sessionIdRaw);
 
             emit({ decision: "block", reason });
             return;
@@ -2702,7 +2731,7 @@ async function main() {
 
     // No blocking needed
     if (sessionId && shouldSendIdleNotification(stateDir)) {
-      if (dispatchIdleNotificationInBackground(sessionId, directory)) {
+      if (dispatchIdleNotificationInBackground(sessionId, directory, data.last_assistant_message)) {
         recordIdleNotificationSent(stateDir);
       }
     }

@@ -26,22 +26,45 @@ export interface GitlabTarget {
   namedHost?: string;
 }
 
+/** The environment and the time limit of one process run. */
+export interface ProcessOptions {
+  env?: NodeJS.ProcessEnv;
+  timeoutMs?: number;
+}
+
+/**
+ * The environment of git calls: git and ssh never wait for a password or a host key on the terminal of the MCP host. A
+ * missing credential fails the call instead.
+ */
+export const GIT_ENV: NodeJS.ProcessEnv = {
+  GIT_TERMINAL_PROMPT: '0',
+  GIT_ASKPASS: 'true',
+  GIT_SSH_COMMAND: 'ssh -o BatchMode=yes',
+};
+
 /** Runs a process without a shell. The text of `input` goes to its stdin; the error text is redacted. */
-export function runProcess(file: string, args: string[], input = ''): Promise<string> {
+export function runProcess(file: string, args: string[], input = '', options: ProcessOptions = {}): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = execFile(
       file,
       args,
-      { timeout: GLAB_TIMEOUT_MS, maxBuffer: PROCESS_MAX_BUFFER_BYTES, encoding: 'utf8' },
+      {
+        timeout: options.timeoutMs ?? GLAB_TIMEOUT_MS,
+        env: options.env ?? process.env,
+        maxBuffer: PROCESS_MAX_BUFFER_BYTES,
+        encoding: 'utf8',
+      },
       (error, stdout, stderr) => {
         if (error) {
-          const detail = stderr.trim() || error.message;
+          const detail = error.killed ? 'timed out' : stderr.trim() || error.message;
           reject(new Error(redactTokens(`${file} ${args.slice(0, 2).join(' ')} failed: ${detail}`)));
           return;
         }
         resolve(stdout);
       },
     );
+    // A child that exits before it reads its input raises EPIPE here. Its exit code already reports the failure.
+    child.stdin?.on('error', () => {});
     child.stdin?.end(input);
   });
 }
@@ -125,17 +148,22 @@ export function defaultHost(): string {
 export function configHosts(text: string): string[] {
   const hosts: string[] = [];
   let inHosts = false;
+  // glab indents by two, four or more spaces; the host keys are the shallowest keys under `hosts:`.
+  let hostIndent = -1;
   for (const line of text.split('\n')) {
     if (/^hosts:\s*$/.test(line)) {
       inHosts = true;
+      hostIndent = -1;
       continue;
     }
     if (/^\S/.test(line)) {
       inHosts = false;
       continue;
     }
-    const key = /^ {2}([\w.-]+):\s*$/.exec(line);
-    if (inHosts && key) hosts.push(key[1].toLowerCase());
+    const key = /^(\s+)["']?([\w.:-]+)["']?:\s*$/.exec(line);
+    if (!inHosts || !key) continue;
+    if (hostIndent === -1) hostIndent = key[1].length;
+    if (key[1].length === hostIndent) hosts.push(key[2].toLowerCase());
   }
   return hosts;
 }

@@ -17,6 +17,7 @@ export type NotificationEvent =
   | "ask-user-question"
   | "agent-call"
   | "approval-request"
+  | "escalation"
   | "compact-start"
   | "human-ask"
   | "cron-output";
@@ -189,6 +190,7 @@ export interface NotificationConfig {
     "ask-user-question"?: EventNotificationConfig;
     "agent-call"?: EventNotificationConfig;
     "approval-request"?: EventNotificationConfig;
+    escalation?: EventNotificationConfig;
     "compact-start"?: EventNotificationConfig;
     "human-ask"?: EventNotificationConfig;
     "cron-output"?: EventNotificationConfig;
@@ -215,6 +217,8 @@ export interface NotificationPayload {
   modesUsed?: string[];
   /** Context summary of what was done */
   contextSummary?: string;
+  /** Text of the last assistant reply (session-idle, shown only at a verbosity that includes the pane tail) */
+  lastAssistantMessage?: string;
   /** Session duration in milliseconds */
   durationMs?: number;
   /** Number of agents spawned */

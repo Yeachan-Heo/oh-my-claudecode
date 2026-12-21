@@ -38,6 +38,16 @@ export * from './parser.js';
 export * from './matcher.js';
 export * from './storage.js';
 export { clearInstructionsLoaded, recordInstructionsLoaded } from './instructions-loaded.js';
+// Media understanding (scripts/lib/media-understanding.mjs) gets its functions from this loader, see its loadBuilt(). The
+// imports run only when that step asks: the hooks that load this module on every session do not pay for voice or frames.
+export async function loadMediaUnderstanding() {
+  const [stt, frames] = await Promise.all([import('../../voice/stt.js'), import('../../tools/media-frames.js')]);
+  return {
+    transcribeQueued: stt.transcribeQueued,
+    mediaSettings: frames.mediaSettings,
+    writeContactSheet: frames.writeContactSheet,
+  };
+}
 
 /**
  * Resolve symlinks safely with fallback to original path.

@@ -54,11 +54,17 @@ async function discussionId(target: GitlabTarget, iid: number, prefix: string): 
   if (prefix.length < DISCUSSION_PREFIX_MIN) {
     throw new Error(`discussion_id must have at least ${DISCUSSION_PREFIX_MIN} characters`);
   }
-  const discussions = await glabJson<Array<{ id: string }>>(
-    target,
-    `${projectEndpoint(target.project)}/merge_requests/${iid}/discussions?per_page=100`,
-  );
-  const matches = discussions.map((discussion) => discussion.id).filter((id) => id.startsWith(prefix));
+  // The discussions come 100 to a page; a page shorter than that is the last one.
+  const ids: string[] = [];
+  for (let page = 1; ; page++) {
+    const discussions = await glabJson<Array<{ id: string }>>(
+      target,
+      `${projectEndpoint(target.project)}/merge_requests/${iid}/discussions?per_page=100&page=${page}`,
+    );
+    ids.push(...discussions.map((discussion) => discussion.id));
+    if (discussions.length < 100) break;
+  }
+  const matches = ids.filter((id) => id.startsWith(prefix));
   if (matches.length === 0) throw new Error(`no discussion of merge request ${iid} starts with ${prefix}`);
   if (matches.length > 1) throw new Error(`more than one discussion starts with ${prefix}; give more characters`);
   return matches[0];

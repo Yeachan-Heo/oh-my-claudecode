@@ -9,11 +9,13 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, basename } from 'node:path';
 import type { Command } from 'commander';
+import { z } from 'zod';
 import { atomicWriteFileSync, atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { withStateFileMutationLock } from '../../lib/mode-state-io.js';
 import { getGlobalOmcStateRoot } from '../../utils/paths.js';
+import { quoteForCmd } from '../tmux-utils.js';
 
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -27,15 +29,36 @@ class TermUsageError extends Error {}
 /** The fields of `claude -p --output-format json` that omc term reads. */
 export interface TermAnswer {
   result: string;
+  is_error?: boolean;
   usage?: { input_tokens?: number; cache_creation_input_tokens?: number; cache_read_input_tokens?: number };
   modelUsage?: Record<string, unknown>;
   total_cost_usd?: number;
 }
 
+const termAnswerSchema = z.object({
+  result: z.string(),
+  is_error: z.boolean().optional(),
+  usage: z
+    .object({
+      input_tokens: z.number().optional(),
+      cache_creation_input_tokens: z.number().optional(),
+      cache_read_input_tokens: z.number().optional(),
+    })
+    .optional(),
+  modelUsage: z.record(z.string(), z.unknown()).optional(),
+  total_cost_usd: z.number().optional(),
+});
+
 /** A named session: the conversation's UUID and the directory it was started in (claude keeps conversations per directory). */
 interface SessionEntry {
   id: string;
   cwd: string;
+}
+
+function isValidEntry(value: unknown): value is SessionEntry {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const entry = value as Partial<SessionEntry>;
+  return typeof entry.id === 'string' && UUID_PATTERN.test(entry.id) && typeof entry.cwd === 'string';
 }
 
 function termDir(): string {
@@ -63,12 +86,32 @@ function readSessions(file: string): Record<string, SessionEntry> {
 
 /** The last lines of the shell history, without the zsh extended-history prefix. */
 function shellHistory(): string {
-  const candidates = [process.env.HISTFILE, join(homedir(), '.zsh_history'), join(homedir(), '.bash_history')];
-  const file = candidates.find((candidate): candidate is string => !!candidate && existsSync(candidate));
+  const home = homedir();
+  const shell = basename(process.env.SHELL ?? '');
+  const fishHistory = join(
+    process.env.XDG_DATA_HOME || join(home, '.local', 'share'),
+    'fish',
+    'fish_history',
+  );
+  const candidates: string[] = [];
+  if (process.env.HISTFILE !== undefined) {
+    if (process.env.HISTFILE) candidates.push(process.env.HISTFILE);
+  } else if (shell === 'zsh') candidates.push(join(home, '.zsh_history'));
+  else if (shell === 'bash') candidates.push(join(home, '.bash_history'));
+  else if (shell === 'fish') candidates.push(fishHistory);
+  else candidates.push(join(home, '.bash_history'), join(home, '.zsh_history'), fishHistory);
+  const file = candidates.find((candidate) => existsSync(candidate));
   if (!file) return '';
-  return readFileSync(file, 'utf8')
-    .split('\n')
-    .map((line) => line.replace(/^: \d+:\d+;/, '').trim())
+  const raw = readFileSync(file, 'utf8');
+  const isFish = basename(file) === 'fish_history';
+  const lines = isFish
+    ? raw
+        .split('\n')
+        .filter((line) => line.startsWith('- cmd: '))
+        .map((line) => line.slice('- cmd: '.length).replace(/\\n/g, '\n'))
+    : raw.split('\n').map((line) => line.replace(/^: \d+:\d+;/, ''));
+  return lines
+    .map((line) => line.trim())
     .filter((line) => line.length > 0)
     .slice(-HISTORY_LINES)
     .join('\n');
@@ -80,16 +123,60 @@ function promptText(text: string, includeHistory: boolean): string {
   return history ? `${text}\n\nRecent shell commands:\n${history}` : text;
 }
 
-function askClaude(args: string[], cwd: string): Promise<string> {
+export interface ClaudeInvocation {
+  command: string;
+  args: string[];
+  windowsVerbatimArguments: boolean;
+}
+
+/** Resolve how to launch claude: directly on POSIX, or through cmd.exe so a .cmd shim works on Windows. */
+export function claudeInvocation(
+  args: string[],
+  platform: NodeJS.Platform = process.platform,
+  comspec: string | undefined = process.env.COMSPEC,
+): ClaudeInvocation {
+  if (platform !== 'win32') {
+    return { command: 'claude', args, windowsVerbatimArguments: false };
+  }
+  return {
+    command: comspec || 'cmd.exe',
+    args: ['/d', '/s', '/c', ['claude', ...args].map(quoteForCmd).join(' ')],
+    windowsVerbatimArguments: true,
+  };
+}
+
+/** Build the claude arguments; the prompt always goes through stdin so newlines and large history prompts stay off argv. */
+export function claudeSessionArgs(session: {
+  known: boolean;
+  uuid: string;
+  name: string;
+  prompt: string;
+}): { args: string[]; stdin: string } {
+  const args = session.known
+    ? ['-p', '--resume', session.uuid, '--output-format', 'json']
+    : ['-p', '--session-id', session.uuid, '--name', session.name, '--output-format', 'json'];
+  return { args, stdin: session.prompt };
+}
+
+export function askClaude(args: string[], cwd: string, stdinText: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn('claude', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    const invocation = claudeInvocation(args);
+    const child = spawn(invocation.command, invocation.args, {
+      cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+    });
+    child.stdin?.on('error', () => {});
+    child.stdin?.end(stdinText);
     let stdout = '';
     let stderr = '';
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      stdout += chunk;
     });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
+    child.stderr?.on('data', (chunk: string) => {
+      stderr += chunk;
     });
     child.on('error', reject);
     child.on('close', (code) => {
@@ -104,16 +191,20 @@ function askClaude(args: string[], cwd: string): Promise<string> {
 }
 
 function parseAnswer(stdout: string): TermAnswer {
-  let parsed: unknown = null;
+  let parsed: unknown;
   try {
     parsed = JSON.parse(stdout);
   } catch {
-    parsed = null;
-  }
-  if (!parsed || typeof parsed !== 'object' || typeof (parsed as { result?: unknown }).result !== 'string') {
     throw new Error('claude did not answer with a JSON object that has a result');
   }
-  return parsed as TermAnswer;
+  const validated = termAnswerSchema.safeParse(parsed);
+  if (!validated.success) {
+    throw new Error('claude did not answer with a JSON object that has a result');
+  }
+  if (validated.data.is_error) {
+    throw new Error(`claude returned an error: ${validated.data.result}`);
+  }
+  return validated.data;
 }
 
 /**
@@ -130,8 +221,9 @@ export async function termRun(options: { name?: string; includeHistory?: boolean
   }
   const file = join(termDir(), 'sessions.json');
   const sessions = readSessions(file);
-  const known = Object.prototype.hasOwnProperty.call(sessions, name) ? sessions[name] : undefined;
-  if (known && (typeof known.id !== 'string' || !UUID_PATTERN.test(known.id) || typeof known.cwd !== 'string')) {
+  const hasEntry = Object.prototype.hasOwnProperty.call(sessions, name);
+  const known: SessionEntry | undefined = hasEntry ? sessions[name] : undefined;
+  if (hasEntry && !isValidEntry(known)) {
     throw new Error(`${file} has an invalid entry for "${name}"; remove that entry to start a new conversation`);
   }
   if (known && !existsSync(known.cwd)) {
@@ -142,14 +234,18 @@ export async function termRun(options: { name?: string; includeHistory?: boolean
   const prompt = promptText(text, options.includeHistory === true);
   const uuid = known?.id ?? randomUUID();
   const cwd = known?.cwd ?? process.cwd();
-  // The prompt follows `--` so that text which starts with `-` is never read as an option.
-  const args = known
-    ? ['-p', '--resume', uuid, '--output-format', 'json', '--', prompt]
-    : ['-p', '--session-id', uuid, '--name', name, '--output-format', 'json', '--', prompt];
-  const answer = parseAnswer(await askClaude(args, cwd));
-  mkdirSync(termDir(), { recursive: true });
-  atomicWriteFileSync(join(termDir(), `${name}.seg`), renderTermSegment(name, answer));
+  // The prompt goes through stdin on every platform so text that starts with `-`, newlines, and large
+  // shell-history prompts are not command-line options or argv-size failures.
+  const request = claudeSessionArgs({ known: Boolean(known), uuid, name, prompt });
+  const answer = parseAnswer(await askClaude(request.args, cwd, request.stdin));
   process.stdout.write(`${answer.result}\n`);
+  try {
+    mkdirSync(termDir(), { recursive: true });
+    atomicWriteFileSync(join(termDir(), `${name}.seg`), renderTermSegment(name, answer));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`omc term: could not write the prompt segment for "${name}" (${message})\n`);
+  }
   if (!known) recordSession(file, name, { id: uuid, cwd });
 }
 
@@ -223,11 +319,17 @@ const fishQuote = (value: string): string => `'${value.replace(/[\\']/g, '\\$&')
 
 // The unknown-command handlers return 127 when omc itself is not on PATH (for example after a directory change that
 // removes it). Without that guard, running `omc` would fall back into the same handler and recurse.
-function posixInit(name: string, seg: string, handler: string | null): string {
+function posixInit(shell: 'bash' | 'zsh', name: string, seg: string, handler: string | null): string {
+  const historyFile = shell === 'bash' ? '$HOME/.bash_history' : '$HOME/.zsh_history';
+  const flushHistory = shell === 'bash'
+    ? '[ -n "$HISTFILE" ] && history -a 2>/dev/null || true'
+    : '[ -n "$HISTFILE" ] && fc -W 2>/dev/null || true';
   const lines = [
     `export OMC_TERM_SESSION=${posixQuote(name)}`,
+    `export HISTFILE="\${HISTFILE-${historyFile}}"`,
     `omc_term_seg() { cat ${posixQuote(seg)} 2>/dev/null; }`,
-    '@omc() { omc term run -- "$*"; }',
+    `omc_term_flush_history() { ${flushHistory}; }`,
+    '@omc() { omc_term_flush_history; omc term run -- "$*"; }',
     '@o() { @omc "$@"; }',
   ];
   if (handler) {
@@ -269,9 +371,9 @@ export function termInitScript(shell: TermShell, options: { name: string; defaul
   const seg = join(termDir(), `${options.name}.seg`);
   switch (shell) {
     case 'bash':
-      return posixInit(options.name, seg, options.default ? 'command_not_found_handle' : null);
+      return posixInit('bash', options.name, seg, options.default ? 'command_not_found_handle' : null);
     case 'zsh':
-      return posixInit(options.name, seg, options.default ? 'command_not_found_handler' : null);
+      return posixInit('zsh', options.name, seg, options.default ? 'command_not_found_handler' : null);
     case 'fish':
       return fishInit(options.name, seg, options.default);
   }

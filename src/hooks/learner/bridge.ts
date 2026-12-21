@@ -17,20 +17,17 @@ import {
   realpathSync,
 } from "fs";
 import { join, dirname, basename } from "path";
-import { homedir } from "os";
 import { OmcPaths, getOmcRoot } from "../../lib/worktree-paths.js";
+import { USER_SKILLS_DIR } from "./constants.js";
 import { parseYamlMetadata } from "./parser.js";
+import { trustProjectSkills } from "./constants.js";
 import { expandTriggers } from "./transliteration-map.js";
 import { stripLeadingUtf8Bom } from "../../utils/frontmatter.js";
 import { getGlobalOmcConfigPath, getGlobalOmcConfigCandidates } from "../../utils/paths.js";
+import { isSkillCuratorEnabled, recordSkillUsage } from "./curator.js";
 
 // Re-export constants
-export const USER_SKILLS_DIR = join(
-  homedir(),
-  ".claude",
-  "skills",
-  "omc-learned",
-);
+export { USER_SKILLS_DIR };
 // GLOBAL_SKILLS_DIR now respects OMC_HOME via getGlobalOmcConfigPath
 export const GLOBAL_SKILLS_DIR = getGlobalOmcConfigPath("skills");
 export const PROJECT_SKILLS_SUBDIR = OmcPaths.SKILLS;
@@ -121,7 +118,9 @@ function getSkillMetadataCache(projectRoot: string): CachedSkillData[] {
   }
 
   // Refresh cache
-  const candidates = findSkillFiles(projectRoot);
+  const candidates = findSkillFiles(projectRoot, {
+    scope: trustProjectSkills() ? "all" : "user",
+  });
   const skills: CachedSkillData[] = [];
 
   for (const candidate of candidates) {
@@ -334,6 +333,16 @@ export function markSkillsInjected(
   };
 
   writeSessionState(projectRoot, state);
+
+  // The usage counter counts a path once per session: only paths not yet injected in this session.
+  const freshPaths = [...new Set(paths)].filter((path) => !existing.includes(path));
+  if (freshPaths.length > 0 && isSkillCuratorEnabled()) {
+    try {
+      recordSkillUsage(freshPaths, now, sessionId);
+    } catch {
+      // Usage counting is best-effort and must never break the injection hook.
+    }
+  }
 }
 
 // =============================================================================

@@ -4,15 +4,22 @@
  * the switch into the user's settings.json. Nothing here changes routing or gates on its own.
  */
 
+import { z } from 'zod';
 import {
+  SwitchConflictError,
+  WHATS_NEW_MANIFEST,
   buildWhatsNewReport,
   defaultRequirementMet,
+  ledgerPath,
+  readLedger,
+  writeLedger,
+  writeSwitchToUserSettings,
+  type WhatsNewEntry,
   type WhatsNewReport,
-} from '../../features/whats-new/report.js';
-import { ledgerPath, readLedger, writeLedger, type WhatsNewAnswer } from '../../features/whats-new/ledger.js';
-import { WHATS_NEW_MANIFEST, type WhatsNewEntry, type WhatsNewRequirement } from '../../features/whats-new/manifest.js';
-import { SwitchConflictError, writeSwitchToUserSettings } from '../../features/whats-new/record.js';
+  type WhatsNewRequirement,
+} from '../../features/whats-new/index.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
+import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 
 export interface WhatsNewCommandOptions {
   manifest?: readonly WhatsNewEntry[];
@@ -25,7 +32,7 @@ export interface WhatsNewCommandResult {
   output: string;
 }
 
-const DECISIONS: readonly string[] = ['on', 'off', 'later'];
+const DecisionSchema = z.enum(['on', 'off', 'later']);
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -72,10 +79,12 @@ export function whatsNewList(options: WhatsNewCommandOptions & { json?: boolean 
 export function whatsNewRecord(
   options: WhatsNewCommandOptions & { id: string; decision: string; force?: boolean },
 ): WhatsNewCommandResult {
-  const { id, decision } = options;
-  if (!DECISIONS.includes(decision)) {
-    return { exitCode: 2, output: `decision must be on, off or later: ${decision}` };
+  const { id } = options;
+  const parsedDecision = DecisionSchema.safeParse(options.decision);
+  if (!parsedDecision.success) {
+    return { exitCode: 2, output: `decision must be on, off or later: ${options.decision}` };
   }
+  const decision = parsedDecision.data;
   const entry = (options.manifest ?? WHATS_NEW_MANIFEST).find((candidate) => candidate.id === id);
   if (!entry) return { exitCode: 2, output: `unknown switch: ${id}` };
   if (entry.decision !== 'required') return { exitCode: 2, output: `${id} does not ask for a decision` };
@@ -87,14 +96,21 @@ export function whatsNewRecord(
 
   try {
     // The ledger is read first, so a corrupt ledger fails before settings.json changes. Then the settings write, and the
-    // ledger write last: a failed settings write leaves the ledger unanswered, so the switch is offered again.
+    // ledger write last: a failed settings write leaves the ledger unanswered, so the switch is offered again. The whole
+    // read-modify-write runs under the ledger lock so two sessions cannot replace each other's answers with stale copies.
     const path = ledgerPath();
-    const ledger = readLedger(path);
-    if (decision === 'on') writeSwitchToUserSettings(entry, { force: options.force === true });
-    ledger.answered[id] = decision as WhatsNewAnswer;
-    ledger.seenVersion = options.currentVersion ?? getRuntimePackageVersion();
-    writeLedger(path, ledger);
-    return { exitCode: 0, output: `${id}: ${decision}` };
+    return withFileLockSync(
+      lockPathFor(path),
+      () => {
+        const ledger = readLedger(path);
+        if (decision === 'on') writeSwitchToUserSettings(entry, { force: options.force === true });
+        ledger.answered[id] = decision;
+        ledger.seenVersion = options.currentVersion ?? getRuntimePackageVersion();
+        writeLedger(path, ledger);
+        return { exitCode: 0, output: `${id}: ${decision}` };
+      },
+      { timeoutMs: 5000 },
+    );
   } catch (error) {
     if (error instanceof SwitchConflictError) return { exitCode: 2, output: error.message };
     return { exitCode: 1, output: errorMessage(error) };

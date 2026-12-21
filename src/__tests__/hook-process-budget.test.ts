@@ -23,6 +23,8 @@ interface RunnerExports {
   resolveWorkerTarget(resolution: Resolution, extraArgs: string[]): unknown;
   resolveTrustedSessionEndTarget(resolution: Resolution, extraArgs: string[]): unknown;
   resolveGenericChildCommand(targetPath: string, extraArgs: string[], platform: NodeJS.Platform): string[];
+  accountsNoticePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  resolveHookTimeoutMs(targetPath: string, extraArgs: string[]): { event: string; timeoutMs: number } | null;
 }
 
 const runner: RunnerExports = require('../../scripts/run.cjs');
@@ -41,7 +43,7 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // The code-pointers block is added inside skill-injector (UserPromptSubmit) and pre-tool-enforcer (PreToolUse, Agent|Task),
 // so hooks/hooks.json starts no extra node process for it, with the switches off or on.
 const EXPECTED_LINUX: Record<string, number> = {
-  UserPromptSubmit: 4, // keyword-detector and skill-injector (1 each), media-understanding (2)
+  UserPromptSubmit: 3,
   SessionStart: 6,
   PreToolUse: 3, // pre-tool-enforcer, git-guardrails and computer-guard (1 each)
   PermissionRequest: 1,
@@ -51,12 +53,13 @@ const EXPECTED_LINUX: Record<string, number> = {
   SubagentStop: 2,
   PreCompact: 1,
   InstructionsLoaded: 2,
-  Stop: 9, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
+  Stop: 10, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
+  StopFailure: 1,
   SessionEnd: 1,
 };
 
 const EXPECTED_WINDOWS: Record<string, number> = {
-  UserPromptSubmit: 5, // keyword-detector and skill-injector (1 each), media-understanding (3)
+  UserPromptSubmit: 3,
   SessionStart: 9,
   PreToolUse: 3, // pre-tool-enforcer, git-guardrails and computer-guard (1 each)
   PermissionRequest: 1,
@@ -66,7 +69,8 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   SubagentStop: 3,
   PreCompact: 1,
   InstructionsLoaded: 3,
-  Stop: 13, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
+  Stop: 14, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
+  StopFailure: 1,
   SessionEnd: 1,
 };
 
@@ -78,6 +82,8 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   }
   const targetPath = scriptArg.replace(PLUGIN_ROOT_VAR, REPO_ROOT);
   if (!existsSync(targetPath)) throw new Error(`hook target is missing: ${targetPath}`);
+  // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) the account notice exits in run.cjs, before its own process starts.
+  if (runner.accountsNoticePreCheck(targetPath, {}) === 0) return 1;
 
   const resolution: Resolution = { targetPath, trustedPluginRoot: REPO_ROOT };
   if (runner.resolveWorkerTarget(resolution, extraArgs)) return 1;
@@ -108,6 +114,21 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
 
   it('registers no code-pointers hook: with the switches off it would cost a node process per prompt and per Agent call', () => {
     expect(JSON.stringify(HOOKS.hooks)).not.toContain('code-pointers');
+  });
+
+  it('the account notice exits in run.cjs outside an account session, and only there', () => {
+    const notice = join(REPO_ROOT, 'scripts', 'accounts-notice.mjs');
+    expect(runner.accountsNoticePreCheck(notice, {})).toBe(0);
+    expect(runner.accountsNoticePreCheck(notice, { OMC_ACCOUNTS_STATE_DIR: '   ' })).toBe(0);
+    expect(runner.accountsNoticePreCheck(notice, { OMC_ACCOUNTS_STATE_DIR: '/state/accounts' })).toBeNull();
+    expect(runner.accountsNoticePreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
+  });
+
+  it('each registration of the account notice resolves its own timeout budget (Stop and StopFailure 5 s, UserPromptSubmit 30 s)', () => {
+    const notice = join(REPO_ROOT, 'scripts', 'accounts-notice.mjs');
+    expect(runner.resolveHookTimeoutMs(notice, ['prompt'])).toEqual({ event: 'UserPromptSubmit', timeoutMs: 30000 });
+    expect(runner.resolveHookTimeoutMs(notice, ['stop'])).toEqual({ event: 'Stop', timeoutMs: 5000 });
+    expect(runner.resolveHookTimeoutMs(notice, ['failure'])).toEqual({ event: 'StopFailure', timeoutMs: 5000 });
   });
 
   it('registers no PostCompact hook: it would start node on every compaction with the switch off', () => {

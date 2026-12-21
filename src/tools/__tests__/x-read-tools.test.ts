@@ -162,6 +162,16 @@ describe('parseXUrl', () => {
     expect(parseXUrl('https://x.com/hashtag/rust?f=live')).toEqual({ kind: 'search', query: '#rust', latest: true });
   });
 
+  it('decodes a non-ASCII hashtag from its percent-encoding', () => {
+    expect(parseXUrl('https://x.com/hashtag/%E6%97%A5%E6%9C%AC')).toEqual({ kind: 'search', query: '#日本', latest: false });
+    expect(parseXUrl('https://x.com/hashtag/za%C5%BC%C3%B3%C5%82%C4%87')).toEqual({ kind: 'search', query: '#zażółć', latest: false });
+  });
+
+  it('refuses a hashtag whose decoded text would add search operators', () => {
+    expect(parseXUrl('https://x.com/hashtag/a%20from:someone')).toBeUndefined();
+    expect(parseXUrl('https://x.com/hashtag/%E0%A4%A')).toBeUndefined();
+  });
+
   it.each([
     'https://x.com/Settings',
     'https://x.com/jack/followers',
@@ -327,6 +337,14 @@ describe('x_read', () => {
     };
     const result = await tool('x_read').handler({ url: 'https://x.com/jack/status/20' });
     expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('larger than 4 MiB');
+  });
+
+  it('refuses a valid JSON reply above 4 MiB, so only the size cap can fail it', async () => {
+    respond = (_req, res) => json(res, 200, finalAnswer('x'.repeat(4 * MIB + 1)));
+    const result = await tool('x_read').handler({ url: 'https://x.com/jack/status/20' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('larger than 4 MiB');
   });
 });
 

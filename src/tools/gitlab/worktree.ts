@@ -4,12 +4,16 @@
  */
 
 import { existsSync, mkdirSync } from 'fs';
-import { dirname, join, resolve, sep } from 'path';
-import { validateWorkingDirectory } from '../../lib/worktree-paths.js';
-import { glabJson, parseRemote, projectEndpoint, runProcess, type GitlabTarget } from './glab.js';
+import { dirname, resolve, sep } from 'path';
+import { projectOmcRoot, validateWorkingDirectory } from '../../lib/worktree-paths.js';
+import { GIT_ENV, glabJson, parseRemote, projectEndpoint, runProcess, type GitlabTarget, type ProcessOptions } from './glab.js';
 
-const WORKTREE_ROOT = join('.omc', 'state', 'gitlab-worktrees');
+// Fetches and pushes of a large repository or a slow link may take minutes; they are not held to the glab limit.
+const GIT_TIMEOUT_MS = 300_000;
 const BRANCH_PATTERN = /^\w[\w./-]*$/;
+
+/** The options of a git call: no terminal prompt, and the longer time limit. */
+const gitOptions = (): ProcessOptions => ({ env: { ...process.env, ...GIT_ENV }, timeoutMs: GIT_TIMEOUT_MS });
 
 interface MergeRequestBranch {
   source_branch?: string;
@@ -20,7 +24,7 @@ const repoRoot = (): string => validateWorkingDirectory();
 
 /** The worktree of a merge request: host, project and number under WORKTREE_ROOT. A path outside that directory is refused. */
 export function worktreePath(target: GitlabTarget, iid: number): string {
-  const base = resolve(repoRoot(), WORKTREE_ROOT);
+  const base = resolve(projectOmcRoot(repoRoot()), 'state', 'gitlab-worktrees');
   const path = resolve(base, target.host, ...target.project.split('/'), String(iid));
   if (!path.startsWith(`${base}${sep}`)) throw new Error('the worktree would lie outside the GitLab worktree directory');
   return path;
@@ -36,14 +40,43 @@ async function mergeRequest(target: GitlabTarget, iid: number): Promise<MergeReq
   return glabJson<MergeRequestBranch>(target, `${projectEndpoint(target.project)}/merge_requests/${iid}`);
 }
 
-/** A worktree of the source branch, made once: a second call for the same merge request finds it and runs no git. */
+/** The origin remote must be the project of the merge request: nothing is fetched from another project. */
+async function requireOrigin(target: GitlabTarget): Promise<void> {
+  const origin = parseRemote(await runProcess('git', ['-C', repoRoot(), 'remote', 'get-url', 'origin'], '', gitOptions()));
+  if (
+    origin === undefined ||
+    origin.host !== target.host.toLowerCase() ||
+    origin.project.toLowerCase() !== target.project.toLowerCase()
+  ) {
+    throw new Error('the origin remote is not the project of this merge request; nothing was fetched');
+  }
+}
+
+async function localBranchExists(branch: string): Promise<boolean> {
+  try {
+    await runProcess('git', ['-C', repoRoot(), 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], '', gitOptions());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A worktree of the source branch, made once: a second call for the same merge request finds it and runs no git. A local
+ * branch of the same name is kept as it is; the worktree is then detached at the fetched commit, and pushing HEAD still
+ * goes to the source branch.
+ */
 export async function checkoutMergeRequest(target: GitlabTarget, iid: number): Promise<string> {
   const branch = sourceBranch(await mergeRequest(target, iid));
   const path = worktreePath(target, iid);
   if (!existsSync(path)) {
+    await requireOrigin(target);
     mkdirSync(dirname(path), { recursive: true });
-    await runProcess('git', ['-C', repoRoot(), 'fetch', 'origin', `merge-requests/${iid}/head`]);
-    await runProcess('git', ['-C', repoRoot(), 'worktree', 'add', '-b', branch, path, 'FETCH_HEAD']);
+    await runProcess('git', ['-C', repoRoot(), 'fetch', 'origin', `merge-requests/${iid}/head`], '', gitOptions());
+    const add = (await localBranchExists(branch))
+      ? ['worktree', 'add', '--detach', path, 'FETCH_HEAD']
+      : ['worktree', 'add', '-b', branch, path, 'FETCH_HEAD'];
+    await runProcess('git', ['-C', repoRoot(), ...add], '', gitOptions());
   }
   return `worktree ${path} on branch ${branch}`;
 }
@@ -60,7 +93,7 @@ export async function pushMergeRequest(target: GitlabTarget, iid: number): Promi
   if (mr.source_project_id === undefined) throw new Error('the merge request has no source project');
   const source = await glabJson<{ path_with_namespace?: string }>(target, `projects/${mr.source_project_id}`);
   const sourcePath = (source.path_with_namespace ?? '').toLowerCase();
-  const pushRemote = parseRemote(await runProcess('git', ['-C', path, 'remote', 'get-url', '--push', 'origin']));
+  const pushRemote = parseRemote(await runProcess('git', ['-C', path, 'remote', 'get-url', '--push', 'origin'], '', gitOptions()));
   if (
     pushRemote === undefined ||
     pushRemote.host !== target.host.toLowerCase() ||
@@ -71,6 +104,6 @@ export async function pushMergeRequest(target: GitlabTarget, iid: number): Promi
       'the push remote of the worktree is not the source project of the merge request; nothing was pushed',
     );
   }
-  await runProcess('git', ['-C', path, 'push', 'origin', `HEAD:${branch}`]);
+  await runProcess('git', ['-C', path, 'push', 'origin', `HEAD:${branch}`], '', gitOptions());
   return `pushed HEAD to ${branch} of ${source.path_with_namespace ?? ''}`;
 }

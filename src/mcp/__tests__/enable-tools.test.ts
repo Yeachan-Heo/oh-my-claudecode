@@ -85,7 +85,9 @@ const BUDGET_BYTES: Record<string, number> = {
   research: 3100,
   ssh: 1900,
   image: 2600,
+  acp: 900,
   binary: 2500,
+  'memory-directives': 700,
   artifact: 1800,
   x: 3000,
   gitlab: 3400,
@@ -142,6 +144,18 @@ describe('default registry', () => {
   it('keeps the default ListTools payload free of instructions', () => {
     expect(optInInstructions({})).toBeUndefined();
   });
+
+  it('registers project_memory_remove_directive only when the memory-directives group is named', () => {
+    expect(buildAllTools({}).map((tool) => tool.name)).not.toContain('project_memory_remove_directive');
+    const enabled = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives' });
+    const removal = enabled.find((tool) => tool.name === 'project_memory_remove_directive');
+    expect(removal?.category).toBe('memory-directives');
+  });
+
+  it('hides project_memory_remove_directive when OMC_DISABLE_TOOLS names the memory-directives group too', () => {
+    const names = buildAllTools({ OMC_ENABLE_TOOLS: 'memory-directives', OMC_DISABLE_TOOLS: 'memory-directives' }).map((tool) => tool.name);
+    expect(names).not.toContain('project_memory_remove_directive');
+  });
 });
 
 describe('OMC_ENABLE_TOOLS budget', () => {
@@ -158,7 +172,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   for (const group of OPT_IN_GROUPS) {
     it(`keeps the ListTools entries of group ${group} within ${BUDGET_BYTES[group]} bytes`, () => {
       // With a key set, the x group also registers x_search, so the budget counts it.
-      const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_X_API_KEY: 'budget-probe' }).filter(
+      const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1', OMC_X_API_KEY: 'budget-probe' }).filter(
         (tool) => tool.category === group,
       );
       const entries = buildListToolsResponse('', tools).tools;
@@ -168,7 +182,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   }
 
   it('gives every opt-in tool annotations and a description within 4096 characters', () => {
-    const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS }).filter(
+    const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter(
       (tool) => tool.category !== undefined && (OPT_IN_GROUPS as string[]).includes(tool.category),
     );
     for (const tool of tools) {
@@ -178,7 +192,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   });
 
   it('keeps the server instructions within 1000 bytes with every group enabled', () => {
-    const instructions = optInInstructions({ OMC_ENABLE_TOOLS: ALL_GROUPS });
+    const instructions = optInInstructions({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' });
     expect(instructions).toBeDefined();
     expect(Buffer.byteLength(instructions ?? '')).toBeLessThanOrEqual(1000);
   });
@@ -192,6 +206,12 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   it('leaves a group that is disabled out of the instructions', () => {
     expect(optInInstructions({ OMC_ENABLE_TOOLS: 'sqlite', OMC_DISABLE_TOOLS: 'sqlite' })).toBeUndefined();
+  });
+
+  it('gives the acp instruction only together with the ACP switch, as it registers acp_run only then', () => {
+    expect(optInInstructions({ OMC_ENABLE_TOOLS: 'acp' })).toBeUndefined();
+    expect(optInInstructions({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1' })).toContain('acp_run');
+    expect(optInInstructions({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1', OMC_DISABLE_TOOLS: 'acp' })).toBeUndefined();
   });
 });
 
