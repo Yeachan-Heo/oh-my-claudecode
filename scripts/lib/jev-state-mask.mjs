@@ -390,6 +390,11 @@ function lexShell(text) {
   };
   // The `(` `{` or `'` of a `$(`, `${` or $'` opener, with escaped newlines between it and the `$` joined away
   const dollarOpenerAt = (at, limit = n) => skipContinuations(at + 1, limit);
+  const arithmeticOpenAt = (opener, limit = n) => {
+    if (opener < 0 || text[opener] !== '(') return -1;
+    const second = skipContinuations(opener + 1, limit);
+    return second < limit && text[second] === '(' ? second : -1;
+  };
   // A run of blanks whose escaped newlines are joined away, as Bash reads `f(\` newline `)` and `f()` alike
   const blanksWithContinuations = (from, to, blanks = /[ \t\n\r]/) => {
     for (let p = from; p < to;) {
@@ -443,7 +448,7 @@ function lexShell(text) {
   };
   // Parser state for each command region (the top and every $( ), ` ` and ( ) region).
   const makeShellState = (pendingHeredocs, arrayData = false) => ({
-    commandStart: true, atWordStart: true, cases: [], timePrefix: false, pendingHeredocs, groupOpen: -1, functionPending: false, forPending: false, redirectionPending: false, redirectionWord: false, redirectionSaved: false, arrayData,
+    commandStart: true, atWordStart: true, cases: [], timePrefix: false, pendingHeredocs, groupOpen: -1, functionPending: false, redirectionPending: false, redirectionWord: false, redirectionSaved: false, arrayData,
     wordStartCommand: false, assignmentName: false, assignmentWord: false, wordStartIndex: -1,
   });
   const shellStates = [makeShellState([])];
@@ -628,8 +633,8 @@ function lexShell(text) {
             break;
           } else k++;
         }
-      } else if (opener >= 0 && text[opener] === '(' && text[opener + 1] === '(') {
-        k = skipRawArithmetic(opener + 2, limit, record);
+      } else if (arithmeticOpenAt(opener, limit) >= 0) {
+        k = Math.min(skipRawArithmetic(arithmeticOpenAt(opener, limit) + 1, limit, record), limit);
       } else if (opener >= 0 && text[opener] === '(') {
         k = skipRawSub(opener, limit, record);
       } else if (opener >= 0 && text[opener] === '{') {
@@ -781,7 +786,7 @@ function lexShell(text) {
     while (k < limit) {
       const ch = text[k];
       const opener = ch === '$' ? dollarOpenerAt(k, limit) : -1;
-      if (ch === '#' && !regexOperand && isLogicalWordBoundary(at, k)) {
+      if (ch === '#' && !regexOperand && conditionalBoundary(at, k, expansionEnds)) {
         while (k < limit && text[k] !== '\n' && text[k] !== '\r') k++;
         continue;
       }
@@ -808,7 +813,7 @@ function lexShell(text) {
         }
         continue;
       }
-      if (opener >= 0 && text[opener] === '(' && text[opener + 1] === '(') { k = skipRawArithmetic(opener + 2, limit, record); expansionEnds.add(k); continue; }
+      if (arithmeticOpenAt(opener, limit) >= 0) { k = Math.min(skipRawArithmetic(arithmeticOpenAt(opener, limit) + 1, limit, record), limit); expansionEnds.add(k); continue; }
       if (opener >= 0 && text[opener] === '(') { k = skipRawSub(opener, limit, record); expansionEnds.add(k); continue; }
       if (opener >= 0 && text[opener] === '{') { k = skipRawParameter(opener + 1, limit, record); continue; }
       if (ch === '<' || ch === '>') {
@@ -1230,6 +1235,7 @@ function lexShell(text) {
       if (ch === "'") { quote = 1; quotedName = true; q++; continue; }
       if (ch === '"') { quote = 2; quotedName = true; q++; continue; }
       if (ch === '$' && text[q + 1] === "'") { quote = 3; quotedName = true; truncated = false; q += 2; continue; }
+      if (ch === '$' && text[q + 1] === '"') { quote = 2; quotedName = true; q += 2; continue; }
       if (/[\s;&|()<>]/.test(ch)) break;
       name += ch;
       q++;
@@ -1580,14 +1586,16 @@ function lexShell(text) {
       if (condStart > 0) {
         consumeWord(state);
         state.atWordStart = false;
+        // Bash allows `then`/`do` immediately after `[[ ... ]]`.
+        state.commandStart = true;
         i = skipRawConditional(condStart);
         continue;
       }
     }
     const subscriptPrev = c === '[' ? previousLogicalIndex(0, i) : -1;
-    const subscriptToken = c === '[' && state.wordStartCommand && state.wordStartIndex >= 0
-      && assignmentNameAt(state.wordStartIndex, i);
-    if (c === '[' && subscriptToken && subscriptPrev >= 0 && /[A-Za-z0-9_\]}]/.test(text[subscriptPrev])) {
+    const subscriptToken = c === '[' && (state.arrayData || (state.wordStartCommand && state.wordStartIndex >= 0
+      && assignmentNameAt(state.wordStartIndex, i)));
+    if (c === '[' && subscriptToken && (state.arrayData || (subscriptPrev >= 0 && /[A-Za-z0-9_\]}]/.test(text[subscriptPrev])))) {
       const after = skipRawSubscript(i + 1, n, false);
       const assignAt = skipContinuations(after, n);
       const plusAt = assignAt < n && text[assignAt] === '+' ? skipContinuations(assignAt + 1, n) : assignAt;
@@ -1715,8 +1723,7 @@ function lexShell(text) {
         consumeWord(state);
         state.atWordStart = false;
         // `for ((...)) do` needs no separator, so the header leaves command position for `do`
-        state.commandStart = state.forPending;
-        state.forPending = false;
+        state.commandStart = true;
         i = skipRawArithmetic(second + 1);
         continue;
       }
@@ -1850,7 +1857,6 @@ function lexShell(text) {
       }
       if (token === 'case' && wasCommandStart) state.cases.push({ state: 'start', start: false });
       state.commandStart = wasCommandStart && /^(?:then|do|else|elif|if|while|until|time|coproc)$/.test(token);
-      state.forPending = token === 'for' && wasCommandStart;
       if (token === 'time' && wasCommandStart) state.timePrefix = true;
       if (state.cases.length > 0 && state.cases[state.cases.length - 1].state === 'pattern') state.commandStart = false;
       state.atWordStart = false;
@@ -1958,7 +1964,6 @@ function lexShell(text) {
     let atWordStart = true;
     let timePrefix = false;
     let functionPending = false;
-    let forPending = false;
     let wordStartCommand = false;
     let assignmentName = false;
     let assignmentWord = false;
@@ -2237,16 +2242,17 @@ function lexShell(text) {
       if (c === '[' && !inArrayData && commandStart) {
         const condStart = conditionalOpenEnd(j, end);
         if (condStart > 0) {
-          commandStart = false;
+          // Bash allows `then`/`do` immediately after `[[ ... ]]`.
+          commandStart = true;
           atWordStart = false;
           j = Math.min(skipRawConditional(condStart, end, false), end);
           continue;
         }
       }
       const flatSubscriptPrev = c === '[' ? previousLogicalIndex(open + 1, j) : -1;
-      const flatSubscriptToken = c === '[' && wordStartCommand && wordStartIndex >= 0
-        && assignmentNameAt(wordStartIndex, j);
-      if (c === '[' && flatSubscriptToken && flatSubscriptPrev >= 0 && /[A-Za-z0-9_\]}]/.test(text[flatSubscriptPrev])) {
+      const flatSubscriptToken = c === '[' && (inArrayData || (wordStartCommand && wordStartIndex >= 0
+        && assignmentNameAt(wordStartIndex, j)));
+      if (c === '[' && flatSubscriptToken && (inArrayData || (flatSubscriptPrev >= 0 && /[A-Za-z0-9_\]}]/.test(text[flatSubscriptPrev])))) {
         const after = skipRawSubscript(j + 1, end, false);
         const assignAt = skipContinuations(after, end);
         const plusAt = assignAt < end && text[assignAt] === '+' ? skipContinuations(assignAt + 1, end) : assignAt;
@@ -2326,8 +2332,7 @@ function lexShell(text) {
         if (p < end && text[p] === '(') {
           atWordStart = false;
           // `for ((...)) do` needs no separator, so the header leaves command position for `do`
-          commandStart = forPending;
-          forPending = false;
+          commandStart = true;
           j = skipArithmetic(p + 1, 2);
           continue;
         }
@@ -2614,7 +2619,6 @@ function lexShell(text) {
         }
         if (token === 'case' && wasCommandStart) cases.push({ state: 'start', depth, patternStart: false });
         commandStart = wasCommandStart && /^(?:then|do|else|elif|if|while|until|time|coproc)$/.test(token);
-        forPending = token === 'for' && wasCommandStart;
         if (token === 'time' && wasCommandStart) timePrefix = true;
         if (cases.length > 0 && cases[cases.length - 1].state === 'pattern' && cases[cases.length - 1].depth === depth) commandStart = false;
         atWordStart = false;
@@ -3357,8 +3361,8 @@ function lexShell(text) {
             } else if (inner >= 0 && text[inner] === '{') {
               depth++;
               k = inner + 1;
-            } else if (inner >= 0 && text[inner] === '(' && text[inner + 1] === '(') {
-              k = Math.min(skipRawArithmetic(inner + 2, limit, false), limit);
+            } else if (arithmeticOpenAt(inner, limit) >= 0) {
+              k = Math.min(skipRawArithmetic(arithmeticOpenAt(inner, limit) + 1, limit, false), limit);
             } else if (inner >= 0 && text[inner] === '(') {
               if (close[inner] > 0) k = close[inner];
               else k = Math.min(skipRawSub(inner, limit, false), limit);

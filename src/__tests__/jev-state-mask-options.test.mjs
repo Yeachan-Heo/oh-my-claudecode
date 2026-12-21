@@ -1369,6 +1369,44 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('handles indexed entries in compound array assignments', () => {
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $(a=([1<<2]=4)${newline}printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $(a=([1<<2]=4)${newline}printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('uses expansion-aware boundaries for comments in conditionals', () => {
+    for (const input of [
+      `curl $([[ a == <(printf a)# ]]; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $([[ a == <(printf a)# ]]; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('keeps clause keywords after compound conditions', () => {
+    for (const input of [
+      `command $(if [[ a == a ]] then case x in x) :;; esac; fi; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $(if [[ a == a ]] then case x in x) :;; esac; fi; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('recognizes locale-quoted coprocess names', () => {
+    for (const input of [
+      `command $(coproc $"NAME" case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $(coproc $"NAME" case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('normalizes continued arithmetic openers in conditionals', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $([[ a == $(${slash}${newline}(1 << 2${newline})) ]]; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $([[ a == $(${slash}${newline}(1 << 2${newline})) ]]; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
   it('restores command position after an arithmetic for header', () => {
     for (const input of [
       `command $(for ((i=0;i<1;i++)) do case x in x) :;; esac; done; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
