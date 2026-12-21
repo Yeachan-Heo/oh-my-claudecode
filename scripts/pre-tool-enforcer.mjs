@@ -3384,7 +3384,7 @@ async function evaluateHookIntegrityGuard(toolName, data, directory) {
     const scanned = typeof command === 'string' ? bashWriteTargets(tokenizeBash(command), { cwd, judge: integrityJudge }) : [];
     const paths = toolName === 'Bash'
       ? scanned.filter((target) => !target.unread).map((target) => target.path)
-      : absoluteWriteTargets(toolName, data, cwd);
+      : absoluteWriteTargets(toolName, data, cwd).map((target) => target.path);
     const inside = paths.some((path) => overlapsBaseline(path, baselineDir));
     const unreadNamed = scanned.some((target) => target.unread || !isAbsolute(target.path) || target.path.includes('\u0000'))
       && /hook-integrity|\.omc/.test(command);
