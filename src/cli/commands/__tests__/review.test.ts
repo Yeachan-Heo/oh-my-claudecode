@@ -73,6 +73,38 @@ describe('omc review', () => {
     (await reportFindingsTool.handler({ findings })) as ToolReply;
   const reviewFile = (name = 'sess-1') => join(cwd, '.omc', 'reviews', `${name}.json`);
 
+  describe('the help lists the rounds commands only while OMC_REVIEW_ROUNDS=1', () => {
+    const savedSwitch = process.env.OMC_REVIEW_ROUNDS;
+
+    afterEach(() => {
+      if (savedSwitch === undefined) delete process.env.OMC_REVIEW_ROUNDS;
+      else process.env.OMC_REVIEW_ROUNDS = savedSwitch;
+    });
+
+    it('without OMC_REVIEW_ROUNDS the help has no rounds command and no mention of the switch', async () => {
+      delete process.env.OMC_REVIEW_ROUNDS;
+
+      await reviewCommand(['not-a-subcommand']);
+
+      const help = errored.join('\n');
+      expect(help).toContain('omc review show');
+      expect(help).not.toContain('omc review rounds');
+      expect(help).not.toContain('OMC_REVIEW_ROUNDS');
+      expect(process.exitCode).toBe(1);
+    });
+
+    it('with OMC_REVIEW_ROUNDS=1 the help lists record, status and classify', async () => {
+      process.env.OMC_REVIEW_ROUNDS = '1';
+
+      await reviewCommand(['not-a-subcommand']);
+
+      const help = errored.join('\n');
+      expect(help).toContain('omc review rounds record');
+      expect(help).toContain('omc review rounds status');
+      expect(help).toContain('omc review rounds classify');
+    });
+  });
+
   it('shows the verdict, the counts, the findings with their location, and the outcomes', async () => {
     const saved = await saveReview([
       { ...lib, outcome: 'fixed' },

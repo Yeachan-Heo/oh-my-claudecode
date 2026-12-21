@@ -68,6 +68,84 @@ describe('report_findings', () => {
     findings: Array<{ id?: string; severity: string; shortSummary: string; summary: string }>;
   };
 
+  describe('the direction and baseline axes follow OMC_REVIEW_ROUNDS', () => {
+    const savedSwitch = process.env.OMC_REVIEW_ROUNDS;
+    const axisFinding = {
+      id: 'R4',
+      severity: 'HIGH',
+      confidence: 'HIGH',
+      file: 'c.ts',
+      line: 3,
+      summary: 'The build reports success after a failed step.',
+      failureScenario: 'CI goes green on a broken build.',
+      direction: 'certifies-falsely',
+      baseline: 'regression',
+    };
+    const fieldsOfFinding = () => Object.keys(reportFindingsTool.schema.findings.element.shape);
+
+    afterEach(() => {
+      if (savedSwitch === undefined) delete process.env.OMC_REVIEW_ROUNDS;
+      else process.env.OMC_REVIEW_ROUNDS = savedSwitch;
+    });
+
+    it('without OMC_REVIEW_ROUNDS the finding schema has the base fields only', () => {
+      delete process.env.OMC_REVIEW_ROUNDS;
+
+      expect(fieldsOfFinding()).toEqual([
+        'id',
+        'severity',
+        'confidence',
+        'source',
+        'file',
+        'line',
+        'summary',
+        'failureScenario',
+        'category',
+        'outcome',
+        'outcomeNote',
+      ]);
+    });
+
+    it('with OMC_REVIEW_ROUNDS=1 the finding schema adds direction and baseline after confidence', () => {
+      process.env.OMC_REVIEW_ROUNDS = '1';
+
+      expect(fieldsOfFinding()).toEqual([
+        'id',
+        'severity',
+        'confidence',
+        'direction',
+        'baseline',
+        'source',
+        'file',
+        'line',
+        'summary',
+        'failureScenario',
+        'category',
+        'outcome',
+        'outcomeNote',
+      ]);
+    });
+
+    it('without OMC_REVIEW_ROUNDS a sent direction and baseline are not saved', async () => {
+      delete process.env.OMC_REVIEW_ROUNDS;
+
+      const reply = await call({ findings: [axisFinding] });
+
+      expect(reply.isError).toBeUndefined();
+      expect(saved().findings[0]).not.toHaveProperty('direction');
+      expect(saved().findings[0]).not.toHaveProperty('baseline');
+    });
+
+    it('with OMC_REVIEW_ROUNDS=1 a direction and a baseline are saved', async () => {
+      process.env.OMC_REVIEW_ROUNDS = '1';
+
+      const reply = await call({ findings: [axisFinding] });
+
+      expect(reply.isError).toBeUndefined();
+      expect(saved().findings[0]).toMatchObject({ direction: 'certifies-falsely', baseline: 'regression' });
+    });
+  });
+
   it('saves the findings sorted by severity, then confidence, under the session id', async () => {
     const reply = await call({ findings: [lib, high, critical] });
 
