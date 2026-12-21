@@ -1,13 +1,16 @@
+/* global process */
 /**
  * Tests for scripts/lib/toolprune.mjs: the proposal of tools a project never uses, the deny rules written to
  * .claude/settings.local.json, the quiet window before SessionStart writes them, and the refusals.
  */
 
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from 'fs';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath } from 'url';
+import { spawn } from 'child_process';
+import { once } from 'events';
 
 import {
   TOOLPRUNE_CANDIDATES,
@@ -19,11 +22,12 @@ import {
   applyToolPruneAtSessionStart,
   restoreTools,
   toolPruneMode,
+  toolPruneProjectKey,
   toolPruneThresholds,
 } from '../../scripts/lib/toolprune.mjs';
 import { buildAllTools } from '../mcp/tool-registry.js';
 
-const SESSION_SEARCH = `${TOOLPRUNE_MCP_PREFIX}session_search`;
+const LSP_RENAME = `${TOOLPRUNE_MCP_PREFIX}lsp_rename`;
 const NOW = 1_800_000_000;
 
 function withTempDir(fn) {
@@ -108,11 +112,11 @@ describe('candidates', () => {
 describe('proposeTools', () => {
   it('proposes the candidates unused in the last five sessions of the project that have at least twenty calls each', () => {
     const project = '/work/p';
-    const counts = usageExcept(['NotebookEdit', SESSION_SEARCH]);
+    const counts = usageExcept(['NotebookEdit', LSP_RENAME]);
     const stats = statsOf(
       [1, 2, 3, 4, 5, 6].map((n) => session(project, { ...counts, Read: 30 }, n * 100)),
     );
-    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit', SESSION_SEARCH]);
+    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit', LSP_RENAME]);
   });
 
   it('proposes nothing with four qualifying sessions', () => {
@@ -158,10 +162,10 @@ describe('proposeTools', () => {
 
   it('counts a call made under the mcp__t__ name as a use of the plugin name', () => {
     const project = '/work/p';
-    const counts = { Read: 30, mcp__t__session_search: 1 };
+    const counts = { Read: 30, mcp__t__lsp_rename: 1 };
     const stats = statsOf([1, 2, 3, 4, 5].map((n) => session(project, counts, n * 100)));
     const proposal = proposeTools(stats, project, { sessions: 5, minCalls: 20 });
-    expect(proposal).not.toContain(SESSION_SEARCH);
+    expect(proposal).not.toContain(LSP_RENAME);
     expect(proposal).toContain('NotebookEdit');
   });
 });
@@ -200,7 +204,7 @@ describe('applyToolPruneAtSessionStart', () => {
   const APPLY = { OMC_TOOLPRUNE: 'apply' };
   // Six sessions of the repository, all more than an hour old, that use every candidate except the two named ones.
   const quietStats = (repo) =>
-    statsOf([1, 2, 3, 4, 5, 6].map((n) => session(repo, usageExcept(['NotebookEdit', SESSION_SEARCH]), n * 100 + 3600)));
+    statsOf([1, 2, 3, 4, 5, 6].map((n) => session(repo, usageExcept(['NotebookEdit', LSP_RENAME]), n * 100 + 3600)));
 
   it('writes nothing and returns nothing unless the mode is apply', () => {
     withTempDir((repo) => {
@@ -222,7 +226,7 @@ describe('applyToolPruneAtSessionStart', () => {
       expect(notice).toContain('unsetting OMC_TOOLPRUNE');
       expect(notice.length).toBeLessThan(200);
       const settings = JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8'));
-      expect(settings.permissions.deny).toEqual(['NotebookEdit', SESSION_SEARCH]);
+      expect(settings.permissions.deny).toEqual(['NotebookEdit', LSP_RENAME]);
       // The same proposal again changes nothing and returns nothing.
       expect(applyToolPruneAtSessionStart(repo, { env: APPLY, statsFile, nowSec: NOW })).toBeNull();
     });
@@ -238,6 +242,42 @@ describe('applyToolPruneAtSessionStart', () => {
       expect(existsSync(join(repo, '.claude'))).toBe(false);
     });
   });
+
+  it('keys the quiet check by CLAUDE_PROJECT_DIR when the call comes from a subdirectory: a live session of the project blocks the write', () => {
+    withTempDir((repo) => {
+      const sub = join(repo, 'src');
+      const statsFile = join(repo, 'stats.json');
+      // The quiet sessions were recorded under the subdirectory; the live one under the project root.
+      const stats = statsOf([1, 2, 3, 4, 5, 6].map((n) => session(sub, usageExcept(['NotebookEdit', LSP_RENAME]), n * 100 + 3600)));
+      stats.sessions.live = session(repo, { Read: 1 }, 600);
+      writeFileSync(statsFile, JSON.stringify(stats));
+      expect(applyToolPruneAtSessionStart(sub, { env: { ...APPLY, CLAUDE_PROJECT_DIR: repo }, statsFile, nowSec: NOW })).toBeNull();
+      expect(existsSync(join(sub, '.claude'))).toBe(false);
+      expect(existsSync(join(repo, '.claude'))).toBe(false);
+    });
+  });
+});
+
+describe('toolPruneProjectKey', () => {
+  it('names the project by CLAUDE_PROJECT_DIR, not by the directory of a call', () => {
+    expect(toolPruneProjectKey('/p/src', { CLAUDE_PROJECT_DIR: '/p' })).toBe('/p');
+    expect(toolPruneProjectKey('/p/src', {})).toBe('/p/src');
+  });
+
+  it.skipIf(process.platform !== 'linux')('names the project by the working directory of CLAUDE_PID when CLAUDE_PROJECT_DIR is unset', async () => {
+    // Claude Code exports CLAUDE_PID to the Bash tool but not CLAUDE_PROJECT_DIR; a `cd` moves the shell, not the session process.
+    const repo = realpathSync(mkdtempSync(join(tmpdir(), 'toolprune-pid-')));
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { cwd: repo, stdio: 'ignore' });
+    try {
+      await once(child, 'spawn');
+      expect(toolPruneProjectKey(join(repo, 'src'), { CLAUDE_PID: String(child.pid) })).toBe(repo);
+      expect(toolPruneProjectKey(join(repo, 'src'), { CLAUDE_PID: String(child.pid), CLAUDE_PROJECT_DIR: '/p' })).toBe('/p');
+      expect(toolPruneProjectKey(join(repo, 'src'), { CLAUDE_PID: 'abc' })).toBe(join(repo, 'src'));
+    } finally {
+      child.kill();
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('applyTools and restoreTools', () => {
@@ -250,15 +290,15 @@ describe('applyTools and restoreTools', () => {
         JSON.stringify({ model: 'opus', permissions: { deny: ['Bash(rm -rf *)', 'WebFetch'] } }, null, 2),
       );
 
-      const applied = applyTools(repo, ['WebFetch', 'NotebookEdit', SESSION_SEARCH]);
-      expect(applied).toMatchObject({ ok: true, added: ['NotebookEdit', SESSION_SEARCH] });
+      const applied = applyTools(repo, ['WebFetch', 'NotebookEdit', LSP_RENAME]);
+      expect(applied).toMatchObject({ ok: true, added: ['NotebookEdit', LSP_RENAME] });
       const afterApply = JSON.parse(readFileSync(settingsPath, 'utf8'));
       expect(afterApply.model).toBe('opus');
-      expect(afterApply.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch', 'NotebookEdit', SESSION_SEARCH]);
+      expect(afterApply.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch', 'NotebookEdit', LSP_RENAME]);
       const state = JSON.parse(readFileSync(join(repo, '.omc', 'state', 'toolprune.json'), 'utf8'));
-      expect(state.tools).toEqual(['NotebookEdit', SESSION_SEARCH]);
+      expect(state.tools).toEqual(['NotebookEdit', LSP_RENAME]);
 
-      expect(restoreTools(repo)).toMatchObject({ ok: true, removed: ['NotebookEdit', SESSION_SEARCH] });
+      expect(restoreTools(repo)).toMatchObject({ ok: true, removed: ['NotebookEdit', LSP_RENAME] });
       const afterRestore = JSON.parse(readFileSync(settingsPath, 'utf8'));
       expect(afterRestore.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch']);
       expect(afterRestore.model).toBe('opus');
@@ -285,6 +325,16 @@ describe('applyTools and restoreTools', () => {
       expect(result.message).toContain('settings.local.json');
       expect(readFileSync(settingsPath, 'utf8')).toBe(broken);
       expect(existsSync(join(repo, '.omc', 'state', 'toolprune.json'))).toBe(false);
+    });
+  });
+
+  it('writes no deny rule when the ownership file cannot be written', () => {
+    withTempDir((repo) => {
+      // .omc/state is a file, so the ownership file has no directory to be written into.
+      mkdirSync(join(repo, '.omc'), { recursive: true });
+      writeFileSync(join(repo, '.omc', 'state'), 'not a directory');
+      expect(applyTools(repo, ['NotebookEdit']).ok).toBe(false);
+      expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
     });
   });
 
