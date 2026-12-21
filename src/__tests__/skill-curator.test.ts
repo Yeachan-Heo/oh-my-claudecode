@@ -288,6 +288,19 @@ describe('curation plan and apply (sub-step b)', () => {
     expect(result.failed[0].reason).toMatch(/locked skills are not archived/);
   });
 
+  it('does not apply a planned archive after the skill was injected', () => {
+    const path = writeUserSkill('used-late', 'extracted', NOW - 90 * DAY);
+    writeUsage({ [path]: usageRecord({ lastInjected: NOW - 31 * DAY }) });
+    const plan = planCuration(NOW, [{ path, scope: 'user', source: 'extracted', mtimeMs: NOW - 90 * DAY }], readSkillUsage(), TRACKING_STARTED_AT);
+    recordSkillUsage([path], NOW);
+
+    const result = applyCuration(plan, NOW, TRACKING_STARTED_AT);
+
+    expect(existsSync(path)).toBe(true);
+    expect(result.failed.map((failure) => failure.path)).toEqual([path]);
+    expect(result.failed[0].reason).toMatch(/no longer idle for archive/);
+  });
+
   it('applies the stale state to the usage map', () => {
     const path = writeUserSkill('stale', 'extracted', NOW - 90 * DAY);
     writeUsage({ [path]: usageRecord({ lastInjected: NOW - 15 * DAY }) });

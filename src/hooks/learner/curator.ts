@@ -16,6 +16,7 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
 } from 'fs';
 import { createHash } from 'crypto';
@@ -373,6 +374,11 @@ function withCuratorLock<T>(fn: () => T): T {
   return withFileLockSync(lockPathFor(join(root, 'lifecycle')), fn, { timeoutMs: 2000 });
 }
 
+/** Runs skill creation under the same lock as archive/restore, so a new generation is never archived mid-write. */
+export function withSkillLifecycleLock<T>(fn: () => T): T {
+  return withCuratorLock(fn);
+}
+
 /** Moves an archived skill back to the path it was archived from. Never overwrites, and the move is retryable. */
 export function restoreSkill(archive: string, path: string, now: number): void {
   withCuratorLock(() => {
@@ -420,12 +426,26 @@ export function setUsageState(path: string, state: SkillUsageRecord['state']): v
  * Moves a learned skill into the archive directory (outside every skill directory) and records it in the ledger.
  * Never deletes: the archive file keeps the exact bytes, and `restore` moves it back.
  */
-export function archiveSkill(path: string, now: number): string {
+export function archiveSkill(path: string, now: number, options: { requireIdle?: boolean; trackingStartedAt?: number } = {}): string {
   return withCuratorLock(() => {
     // Recheck the protection flags under the lifecycle lock: a pin or lock that lands after planning must win.
     const record = readSkillUsage()[path];
     if (record?.pinned) throw new Error(`pinned skills are not archived: ${path}`);
     if (record?.locked) throw new Error(`locked skills are not archived: ${path}`);
+    if (options.requireIdle) {
+      // Recheck idle time under the same lock: an injection after planning keeps the skill active.
+      const mtimeMs = statSync(path).mtimeMs;
+      const lastUsed = record?.lastInjected ?? null;
+      const newGeneration = lastUsed === null || mtimeMs > lastUsed;
+      const idleFrom = Math.max(
+        newGeneration ? mtimeMs : lastUsed,
+        record?.restoredAt ?? 0,
+        options.trackingStartedAt ?? 0,
+      );
+      if ((now - idleFrom) / DAY_MS < DEFAULT_CURATION_CONFIG.archiveDays) {
+        throw new Error(`no longer idle for archive: ${path}`);
+      }
+    }
     const { archiveDir } = skillCuratorPaths();
     const sha256 = sha256Hex(readFileSync(path));
     mkdirSync(archiveDir, { recursive: true });
@@ -461,7 +481,7 @@ export function archiveSkill(path: string, now: number): string {
 }
 
 /** Applies a plan: archives the `archive` entries and updates the stale state of the others. */
-export function applyCuration(entries: CurationEntry[], now: number): CurationResult {
+export function applyCuration(entries: CurationEntry[], now: number, trackingStartedAt = 0): CurationResult {
   const result: CurationResult = { archived: [], stale: [], failed: [] };
   for (const entry of entries) {
     if (entry.decision === 'stale') result.stale.push(entry.path);
@@ -479,7 +499,7 @@ export function applyCuration(entries: CurationEntry[], now: number): CurationRe
   for (const entry of entries) {
     if (entry.decision !== 'archive') continue;
     try {
-      archiveSkill(entry.path, now);
+      archiveSkill(entry.path, now, { requireIdle: true, trackingStartedAt });
       result.archived.push(entry.path);
     } catch (error) {
       result.failed.push({ path: entry.path, reason: error instanceof Error ? error.message : String(error) });
