@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { operateObserve, operateStart, operateStatus, operateStop } from '../../cli/commands/operate.js';
+import { operateObserve, operateResume, operateStart, operateStatus, operateStop } from '../../cli/commands/operate.js';
 import { capturePaneContent, isPaneAlive, sendResumeSequence, sendToPaneOutcome } from '../../features/rate-limit-wait/tmux-detector.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { createOperateState, readOperateState, saveOperateState } from '../state.js';
@@ -62,6 +62,41 @@ describe('omc operate observe', () => {
     const observed = JSON.parse(lines.join('\n')) as Record<string, unknown>;
     expect(observed).toMatchObject({ pane: '%8', status: 'blocked' });
     expect(String(observed.reason)).toContain('no session start marker');
+  });
+});
+
+describe('omc operate resume', () => {
+  it('opens a new observation window for a run that closed its window, and observes the pane', async () => {
+    writeMarker(omcRoot, 'sess-resume', { tmux_pane: '%7' });
+    const state = createOperateState(
+      {
+        goal: 'Ship the parser fix',
+        paneId: '%7',
+        panePid: '4242',
+        sessionId: 'sess-resume',
+        transcriptPath: null,
+        maxIterations: 10,
+        maxRepairsPerClass: 3,
+        maxRepairs: 8,
+        noFinalize: false,
+        restart: false,
+      },
+      'd4e5f6a7',
+    );
+    state.promptSent = true;
+    state.iteration = 10;
+    state.status = 'window_closed';
+    state.reason = 'the observation window ended without a completion signal; resume to continue';
+    saveOperateState(omcRoot, state);
+    vi.mocked(isPaneAlive).mockReturnValue(false);
+
+    const lines: string[] = [];
+    const code = await operateResume({ cwd: repo, id: 'd4e5f6a7', out: (line) => lines.push(line) });
+
+    expect(lines.join('\n')).toContain('pane_dead');
+    expect(vi.mocked(isPaneAlive)).toHaveBeenCalledWith('%7');
+    expect(readOperateState(omcRoot, 'd4e5f6a7')?.status).toBe('pane_dead');
+    expect(code).toBe(1);
   });
 });
 

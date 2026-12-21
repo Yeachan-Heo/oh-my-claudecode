@@ -198,4 +198,37 @@ describe('session link', () => {
     expect(started.ok).toBe(false);
     expect(started.ok ? '' : started.reason).toContain('no session start marker within 30 s');
   });
+
+  it('keeps the pane of a session it starts after claude exits, so a restart can respawn it', async () => {
+    const calls: string[][] = [];
+    tmuxExecMock.mockImplementation((args: string[]) => {
+      calls.push(args);
+      if (args[0] === 'display-message') return '4242\n';
+      if (args[0] === 'new-window') {
+        writeMarker(omcRoot, 'sess-kept', { tmux_pane: '%9' });
+        return '%9\n';
+      }
+      if (args[0] === 'set-option') return '';
+      throw new Error(`unexpected tmux call: ${args.join(' ')}`);
+    });
+    const started = await startClaudeSession({
+      cwd: repo,
+      omcRoot,
+      claudeHelp: () => 'Usage: claude [options]\n',
+      ...fakeClock(),
+      timeoutMs: 30_000,
+      pollMs: 1000,
+    });
+    expect(started).toMatchObject({ ok: true, link: { paneId: '%9', sessionId: 'sess-kept' } });
+    expect(calls).toContainEqual(['set-option', '-w', '-t', '%9', 'remain-on-exit', 'on']);
+  });
+
+  it('checks only the marker when the pid is not checked, so a dead pane tmux no longer reports still passes', () => {
+    writeMarker(omcRoot, 'sess-dead', { tmux_pane: '%7' });
+    tmuxExecMock.mockImplementation(() => {
+      throw new Error("can't find pane %7");
+    });
+    const link = { paneId: '%7', panePid: '4242', sessionId: 'sess-dead', transcriptPath: null };
+    expect(verifySessionLink(omcRoot, link, { checkPid: false })).toEqual({ ok: true });
+  });
 });

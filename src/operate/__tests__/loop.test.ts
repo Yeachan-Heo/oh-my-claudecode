@@ -15,7 +15,7 @@ import {
 import { tmuxExec } from '../../cli/tmux-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { REPAIR_PROMPTS, finalizeRepairPrompt, runOperate, startPrompt } from '../loop.js';
-import { createOperateState, readOperateState, saveOperateState, type OperateState } from '../state.js';
+import { createOperateState, readOperateState, resumeOperateState, saveOperateState, type OperateState } from '../state.js';
 import {
   ASSISTANT_TEXT_LINE,
   TOOL_RESULT_LINE,
@@ -212,8 +212,11 @@ describe('operate loop with a fake pane', () => {
     const resumed = readOperateState(ctx.omcRoot, 'a1b2c3d4');
     expect(resumed?.promptSent).toBe(true);
     if (!resumed) throw new Error('the first run did not save its state');
-    const second = await run({ ...resumed, maxIterations: 2 }, clock);
+    // The path `omc operate resume` takes: the state comes from disk and is resumed as it is.
+    resumeOperateState(ctx.omcRoot, resumed);
+    const second = await run(resumed, clock);
     expect(second.status).toBe('completed_unverified');
+    expect(second.iteration).toBe(1);
     expect(sentTexts()).toEqual([startPrompt('Ship the parser fix')]);
   });
 
@@ -315,6 +318,41 @@ describe('pane_dead restart with a receipt first', () => {
     expect(done.reason).toContain('receipt');
     expect(vi.mocked(tmuxExec).mock.calls.some((call) => call[0][0] === 'respawn-pane')).toBe(false);
     expect(sentTexts()).toEqual([]);
+  });
+});
+
+describe('pane_dead restart keeps the link to the session', () => {
+  it('checks the new pid after a respawn, so a repair after the restart is sent', async () => {
+    writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
+    let respawned = false;
+    vi.mocked(tmuxExec).mockImplementation((args: string[]) => {
+      if (args[0] === 'respawn-pane') respawned = true;
+      if (args[0] === 'display-message') return respawned ? '5151\n' : '4242\n';
+      return '';
+    });
+    vi.mocked(isPaneAlive).mockReturnValueOnce(false).mockReturnValue(true);
+    scriptPanes([{ content: IDLE_SCREEN }]);
+    const done = await run(newState({ maxIterations: 3, restart: true }));
+
+    expect(done.status).toBe('window_closed');
+    expect(done.panePid).toBe('5151');
+    expect(sentTexts()).toEqual([REPAIR_PROMPTS.pane_dead, REPAIR_PROMPTS.stalled]);
+  });
+
+  it('restarts a dead pane that tmux no longer reports by pid, since the start marker still names the session', async () => {
+    writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
+    vi.mocked(tmuxExec).mockImplementation((args: string[]) => {
+      if (args[0] === 'display-message') throw new Error("can't find pane %7");
+      return '';
+    });
+    vi.mocked(isPaneAlive).mockReturnValueOnce(false).mockReturnValue(true);
+    scriptPanes([{ content: IDLE_SCREEN }]);
+    const done = await run(newState({ maxIterations: 2, restart: true }));
+
+    expect(done.status).toBe('window_closed');
+    expect(done.repairs.byClass.pane_dead).toBe(1);
+    expect(vi.mocked(tmuxExec).mock.calls.some((call) => call[0][0] === 'respawn-pane')).toBe(true);
+    expect(sentTexts()).toEqual([REPAIR_PROMPTS.pane_dead]);
   });
 });
 

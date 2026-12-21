@@ -98,4 +98,34 @@ describe('pane classifier rules', () => {
     });
     expect(classify(observation)).toBe('pane_dead');
   });
+
+  const changing = { paneAlive: true, paneUnchangedMs: 0, transcriptUnchangedMs: 0, lastEntry: 'other' as const };
+  const quiet = { paneAlive: true, paneUnchangedMs: QUIET_AFTER_MS, transcriptUnchangedMs: QUIET_AFTER_MS, lastEntry: 'other' as const };
+  const filler = Array.from({ length: 20 }, (_, index) => `output line ${index}`);
+
+  it('does not read a provider error from earlier output: a quiet pane with it above the last lines is stalled', () => {
+    const content = ['API Error: 529 {"type":"error"}', ...filler, '❯ '].join('\n') + '\n';
+    expect(classify(observationFor(content, quiet))).toBe('stalled');
+  });
+
+  it('keeps a changing pane working when a provider error is in its last lines', () => {
+    const content = 'Claude Code\nAPI Error: 529 {"type":"error"}\n❯ \n';
+    expect(classify(observationFor(content, changing))).toBe('working');
+  });
+
+  it('classifies a provider error at the bottom of a quiet pane as api_error', () => {
+    const content = 'Claude Code\nAPI Error: 529 {"type":"error"}\n❯ \n';
+    expect(classify(observationFor(content, quiet))).toBe('api_error');
+  });
+
+  it('does not read a question from earlier output as a waiting prompt', () => {
+    const content = ['(y/n)', ...filler, '❯ '].join('\n') + '\n';
+    expect(classify(observationFor(content, quiet))).toBe('stalled');
+  });
+
+  it('keeps a changing pane working when a question is in its last lines, and waits on a quiet one', () => {
+    const content = 'Claude Code\nDo you want to make this edit to parser.ts?\n❯ 1. Yes\n  2. No\n';
+    expect(classify(observationFor(content, changing))).toBe('working');
+    expect(classify(observationFor(content, quiet))).toBe('awaiting_input');
+  });
 });
