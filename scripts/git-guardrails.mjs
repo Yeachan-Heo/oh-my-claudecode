@@ -17,6 +17,9 @@
  *   git clean -f / --force        - destroys untracked files
  *   git branch -D                 - force-deletes a branch
  *   git checkout/restore .        - discards working-tree changes
+ *   omc checkpoint rollback --force - restores the tree and removes files made after the checkpoint
+ *   omc graph approvals decide --rollback ID --force - the same rollback, after a denial
+ *   omc undo                      - resets HEAD (a rollback of the last commit)
  *
  * A guardrail must bite to count: feed it a planted violation and watch it
  * block before trusting it in a session (see refit's landing rule).
@@ -43,8 +46,29 @@ const LABELS = {
   forceDelete: 'git branch -D',
   checkout: 'git checkout . (working-tree discard)',
   restore: 'git restore . (working-tree discard)',
+  omcRollback: 'omc checkpoint rollback --force',
+  omcUndo: 'omc undo',
 };
 
+// The cap on candidate shell text and option suffixes a command may expand to while its shell options are read.
+// Text beyond it is refused, not parsed.
+const MAX_SHELL_TEXT = 2_000_000;
+const MAX_SHELL_TEXTS = 150_000;
+// The cap on the words a pass copies while it scans a command's tail (a word after find or strace that names git or a shell copies the words after it).
+const MAX_SCAN_WORK = 10_000_000;
+let activeBudget = null;
+function freshBudget() {
+  return { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS, scan: MAX_SCAN_WORK };
+}
+// Charges the words a tail scan copies to the budget of the pass; false once it is spent, and the scan is refused rather than finished.
+function chargeScan(words) {
+  if (activeBudget === null) return true;
+  activeBudget.scan -= words;
+  return activeBudget.scan >= 0;
+}
+// A shell text that exceeds MAX_SHELL_TEXT: refused rather than allocated unboundedly.
+const OVERSIZED = '\u0003';
+const OVERSIZED_LABEL = 'shell text too large to inspect';
 // The mark of a $'...' part whose escapes do not decode (ansiValue gives null): bash may read any text there, so the value of the word
 // is unknown. The checks that need such a word refuse it with UNDECODED_LABEL; a NUL in the source text is refused the same way.
 const UNDECODED = '\u0000';
@@ -54,6 +78,19 @@ const INPUT_TEXT = '\u0001';
 const SCANNED = '\u0002scan';
 const PARALLEL = '\u0002parallel';
 const SHELL_NAMES = new Set(['sh', 'bash', 'dash', 'ash', 'ksh', 'zsh', 'mksh', 'rbash', 'yash', 'fish', 'csh', 'tcsh']);
+// The names of the omc command: the bin names of this package (package.json bin).
+const OMC_NAMES = new Set(['omc', 'oh-my-claudecode', 'omc-cli']);
+// The options of npx that take a value as the next word: the package to install (-p, --package) and the npm options of the run (registry, workspace,
+// prefix, cache). npx -c TEXT is read as a shell text (commandStart).
+const NPX_VALUE_OPTIONS = new Set(['-p', '--package', '-w', '--workspace', '--registry', '--prefix', '--cache']);
+// The package runners run a package's command after their options: npx and bunx directly; npm exec, pnpm dlx and yarn dlx after their subcommand word.
+const PACKAGE_RUNNERS = new Map([['npx', null], ['bunx', null], ['npm', 'exec'], ['pnpm', 'dlx'], ['yarn', 'dlx']]);
+// node and bun run a script as their first word after their options. The plugin-only installs run the bridge and the bin of this package that way
+// (skills document `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs`). The options of node that take a value as the next word are listed; bun run takes the script after its word.
+const SCRIPT_RUNTIMES = new Set(['node', 'bun']);
+const RUNTIME_VALUE_OPTIONS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '-C', '--conditions', '--input-type']);
+// The script of the omc command in a plugin-only install: the bridge (bridge/cli.cjs) and the bin (bin/oh-my-claudecode.js) of this package.
+const OMC_SCRIPT = /(^|[\\/])(bridge[\\/]cli\.cjs|bin[\\/]oh-my-claudecode\.js)$/i;
 // A positional parameter ($0, $1, $@, $*, ${1}, ${@}...): its value is a word after the shell text, or the input of xargs.
 const POSITIONAL = /\$(?:[0-9@*]|\{[0-9@*])/;
 // The options of the shells the guard reads (readShellOptions). script: the letter whose value is the shell text (-c). init: the letter whose value fish
@@ -340,7 +377,7 @@ function shellCommands(source) {
 
   flushCommand();
   for (const nestedSource of nestedSources) {
-    commands.push(...shellCommands(nestedSource));
+    appendAll(commands, shellCommands(nestedSource));
   }
   return commands;
 }
@@ -454,6 +491,13 @@ function skipWrapper(tokens, at, name, spec) {
   return { index: i + (spec.skip ?? 0), replace };
 }
 
+// The index of the first word after the options that start at `from`: an option of NPX_VALUE_OPTIONS takes the next word as its value.
+function skipRunnerOptions(tokens, from) {
+  let next = from;
+  while (next < tokens.length && tokens[next].startsWith('-')) next += NPX_VALUE_OPTIONS.has(tokens[next]) ? 2 : 1;
+  return next;
+}
+
 // The default {} is always a replace string: under xargs, a word with it is the input.
 function commandStart(tokens) {
   let index = 0;
@@ -477,6 +521,43 @@ function commandStart(tokens) {
     const executable = tokens[index].split(/[\\/]/).pop().toLowerCase();
     if (executable === 'git' || executable === 'git.exe')
       return { executable: 'git', index, xargs, text, replace };
+
+    // A package runner runs its package's command after its options: `npx omc undo`, `npx -p oh-my-claude-sisyphus omc undo`, `npm exec -- omc undo`.
+    // `npx -c TEXT` runs TEXT as a shell text.
+    if (PACKAGE_RUNNERS.has(executable)) {
+      const subcommand = PACKAGE_RUNNERS.get(executable);
+      let next = index + 1;
+      if (subcommand !== null) {
+        next = skipRunnerOptions(tokens, next);
+        if (tokens[next] !== subcommand) return { executable, index, xargs, text, replace };
+        next += 1;
+      }
+      while (next < tokens.length && tokens[next].startsWith('-')) {
+        if (tokens[next] === '-c' || tokens[next] === '--call' || tokens[next].startsWith('--call=')) {
+          const call = tokens[next].startsWith('--call=') ? tokens[next].slice('--call='.length) : tokens.slice(next + 1).join(' ');
+          // Under xargs the input is appended to the text, so what runs is not known.
+          if (xargs) return { executable: 'xargs', index, label: XARGS_LABEL };
+          return { executable: 'text', index: tokens.length, text: joinTexts(text, call) };
+        }
+        next += NPX_VALUE_OPTIONS.has(tokens[next]) ? 2 : 1;
+      }
+      if (!OMC_NAMES.has(commandName(tokens[next] ?? ''))) return { executable, index, xargs, text, replace };
+      index = next;
+      continue;
+    }
+
+    // node and bun run a script: the bridge or the bin of this package is the omc command, and its words are read by omcInvocation.
+    if (SCRIPT_RUNTIMES.has(executable)) {
+      let next = index + 1;
+      while (next < tokens.length && tokens[next].startsWith('-')) next += RUNTIME_VALUE_OPTIONS.has(tokens[next]) ? 2 : 1;
+      if (executable === 'bun' && tokens[next] === 'run') next += 1;
+      if (next < tokens.length && tokens[next].includes(UNDECODED)) return { executable: UNDECODED, index: next };
+      if (next < tokens.length && OMC_SCRIPT.test(tokens[next])) return { executable: 'omc', index: next, xargs, replace };
+      return { executable, index, xargs, text, replace };
+    }
+
+    // The omc command: its words are read by omcInvocation (gitInvocation).
+    if (OMC_NAMES.has(executable)) return { executable: 'omc', index, xargs, replace };
 
     // A brace group runs its commands, so its first word is the command: `{ git push; }`, `time { git push; }`.
     if (executable === '{') {
@@ -553,6 +634,7 @@ function gitInvocation(tokens) {
     const label = command.executable === SCANNED ? scanLabel(tokens, command.index) : parallelLabel(tokens, command.index);
     return label ? { label } : null;
   }
+  if (command.executable === 'omc') return omcInvocation(tokens, command);
   if (command.executable !== 'git') return null;
   let index = command.index + 1;
   // The directory options in the order git reads them: -C and --work-tree, each with its value.
@@ -575,7 +657,34 @@ function gitInvocation(tokens) {
   if (index >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
   if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
   if (command.xargs && isReplaced(tokens[index], command.replace)) return { label: XARGS_LABEL };
+  if (!chargeScan(tokens.length - index)) return { label: OVERSIZED_LABEL };
   return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs };
+}
+
+// The omc command discards work in three forms: `checkpoint rollback --force` (it restores the tree and the index and removes the files made after the
+// checkpoint; without --force the command itself refuses a dirty tree), `graph approvals decide ... --rollback ID --force` (the same rollback, run when a
+// denial is recorded), and `undo`, which resets HEAD. The words after the command name decide it.
+// Under xargs the input can add words to the command, so a form the input can complete is refused whatever its static words are.
+function omcInvocation(tokens, command) {
+  const args = tokens.slice(command.index + 1);
+  if (command.xargs && args.some((arg) => isReplaced(arg, command.replace))) return { label: XARGS_LABEL };
+  const [subcommand, action] = args;
+  if (subcommand === undefined) return command.xargs ? { label: XARGS_LABEL } : null;
+  if (subcommand.includes(UNDECODED)) return { label: UNDECODED_LABEL };
+  if (subcommand === 'undo') return { label: LABELS.omcUndo };
+  if (subcommand === 'graph') {
+    if (action !== 'approvals' || args[2] !== 'decide') return null;
+    if (args.some((arg) => arg.includes(UNDECODED))) return { label: UNDECODED_LABEL };
+    const rollback = args.some((arg) => arg === '--rollback' || arg.startsWith('--rollback='));
+    // Under xargs the input can add the rollback or its flag.
+    return command.xargs || (rollback && args.includes('--force')) ? { label: LABELS.omcRollback } : null;
+  }
+  if (subcommand !== 'checkpoint') return null;
+  if (action === undefined) return command.xargs ? { label: XARGS_LABEL } : null;
+  if (action !== 'rollback') return action.includes(UNDECODED) ? { label: UNDECODED_LABEL } : null;
+  if (args.some((arg) => arg.includes(UNDECODED))) return { label: UNDECODED_LABEL };
+  // Without --force the rollback refuses a dirty tree itself; under xargs the input can add the flag.
+  return command.xargs || args.includes('--force') ? { label: LABELS.omcRollback } : null;
 }
 
 // The words of a scanned wrapper (find, strace, su, ...): its options are not read, so every word is read where it stands, and every hit is read,
@@ -587,8 +696,10 @@ function scanLabel(tokens, from) {
     const name = word.split(/[\\/]/).pop().toLowerCase();
     // su, runuser and sg take the command text as --command=TEXT or -cTEXT (one word once the quotes are removed): that text is a shell text.
     const attached = /^--command=/.test(word) ? word.slice('--command='.length) : /^-c./.test(word) ? word.slice(2) : null;
+    const copies = name === 'git' || name === 'git.exe' || SHELL_NAMES.has(name);
+    if (copies && !chargeScan(tokens.length - j)) return OVERSIZED_LABEL;
     const label =
-      (name === 'git' || name === 'git.exe' ? destructiveLabel(tokens.slice(j)) : null) ??
+      (name === 'git' || name === 'git.exe' || name === 'npx' || OMC_NAMES.has(name) ? destructiveLabel(tokens.slice(j)) : null) ??
       (SHELL_NAMES.has(name) ? shellLabel(tokens.slice(j)) : null) ??
       parsedDestructiveLabel(word) ??
       (attached === null ? null : textLabel(attached));
@@ -700,6 +811,7 @@ function parallelLabel(tokens, from) {
 
 // The label of a shell text read by a wrapper or a shell: the input decides it, an undecoded word cannot be read again, or it is read.
 function textLabel(text, seen) {
+  if (text.includes(OVERSIZED)) return OVERSIZED_LABEL;
   if (text.includes(INPUT_TEXT)) return INPUT_LABEL;
   if (text.includes(UNDECODED)) return UNDECODED_LABEL;
   return parsedDestructiveLabel(text, seen);
@@ -727,10 +839,12 @@ function shellCommand(tokens) {
   const command = commandStart(tokens);
   if (!command) return null;
   const texts = command.text === undefined ? [] : [command.text];
+  const budget = activeBudget ?? freshBudget();
   if (SHELL_NAMES.has(command.executable)) {
     const spec = SHELL_OPTIONS.get(command.executable) ?? POSIX_SHELL_OPTIONS;
-    const readings = spec.readings.map((nextValue) => readShellOptions(command, tokens, spec, nextValue));
-    for (const reading of readings) texts.push(...reading.texts);
+    const readings = spec.readings.map((nextValue) => readShellOptions(command, tokens, spec, nextValue, budget));
+    for (const reading of readings) appendAll(texts, reading.texts);
+    if (budget.remaining < 0) return OVERSIZED;
     // Under xargs a shell with no script in any reading runs the input: its script, or the files it names (xargs sh, xargs bash -x, xargs bash file).
     if (command.xargs && !readings.some((reading) => reading.scripted)) texts.push(INPUT_TEXT);
   }
@@ -740,20 +854,48 @@ function shellCommand(tokens) {
 // Reads the options of a shell command from the words after its name: the script (the value of -c or --command), the text fish runs first (the value
 // of -C or --init-command), and the values of the options that are skipped. nextValue: a value letter takes the next word even when more letters follow
 // in its word (-oc pipefail); otherwise it takes the rest of its word, or the next word when the rest is empty. Returns the texts it found and whether a script decided them.
-function readShellOptions(command, tokens, spec, nextValue) {
+function readShellOptions(command, tokens, spec, nextValue, budget = activeBudget ?? freshBudget()) {
   const texts = [];
   let scripted = false; // the script has decided the text, or an undecoded word may stand for it
-  const add = (text) => {
+  let afterScript = false; // the words are the options after a -c, so the first word that is no option is the script (bash -c -- 'git push')
+  const charge = (length) => {
+    if (budget.remaining < 0) return false;
+    if (length > budget.remaining || budget.texts <= 0) {
+      budget.remaining = -1;
+      return false;
+    }
+    budget.remaining -= length;
+    budget.texts -= 1;
+    return true;
+  };
+  const addScript = (raw, followed) => {
+    if (raw === undefined) {
+      const text = shellScript(command, undefined, followed);
+      if (text !== null && charge(0)) texts.push(text);
+      return;
+    }
+    // Charge the raw suffix before shellScript() scans it for positional parameters.
+    if (!charge(raw.length)) return;
+    const text = shellScript(command, raw, followed);
     if (text !== null) texts.push(text);
   };
   for (let index = command.index + 1; index < tokens.length; index += 1) {
+    if (budget.remaining < 0) break;
     const option = tokens[index];
     if (option.includes(UNDECODED)) {
       texts.push(UNDECODED); // this word may be -c, or the script: the text that runs is not known
       scripted = true;
       break;
     }
-    if (option === '--') continue;
+    if (option === '--' || option === '-') {
+      // -- (or a bare - in bash) ends the options: after a -c the next word is the script (bash -c -- --login), even when it starts with - or +, and
+      // a -c after it is its positional parameter. Before a -c the next word is the script file, which runs no text.
+      if (afterScript && index + 1 < tokens.length) {
+        addScript(tokens[index + 1], index + 2 < tokens.length);
+        scripted = true;
+      }
+      break;
+    }
     if (option.startsWith('--')) {
       // A long option takes its value after = or in the next word. The text of the script ends the options; the words after it are its positional
       // parameters. The text of an init option (fish --init-command) is read, and the options go on.
@@ -763,7 +905,7 @@ function readShellOptions(command, tokens, spec, nextValue) {
       if (isScript || longOption(spec.initLong, name) !== undefined) {
         const attached = eq === -1 ? undefined : option.slice(eq + 1);
         const valueIndex = attached === undefined ? index + 1 : index;
-        add(shellScript(command, attached ?? tokens[valueIndex], valueIndex + 1 < tokens.length));
+        addScript(attached ?? tokens[valueIndex], valueIndex + 1 < tokens.length);
         if (attached === undefined) index += 1;
         if (isScript) {
           scripted = true;
@@ -774,25 +916,36 @@ function readShellOptions(command, tokens, spec, nextValue) {
       }
       continue;
     }
-    if (option[0] !== '-' && option[0] !== '+') break; // a word that is no option: the script file, or an argument of it
+    if (option[0] !== '-' && option[0] !== '+') {
+      // A word that is no option: the script file, or an argument of it; after a -c it is the script.
+      if (afterScript) {
+        addScript(option, index + 1 < tokens.length);
+        scripted = true;
+      }
+      break;
+    }
     // A short option cluster. The script letter takes the rest of its word as text too where the shell does (fish), otherwise the next word is the
     // script (bash -lc TEXT); a value letter follows nextValue.
     let scriptNext = false; // the script is the next word after the values of this cluster
     let ended = false; // a letter took the rest of the cluster as its value
     const letters = option.slice(1);
     for (let k = 0; k < letters.length && !ended; k += 1) {
+      if (budget.remaining < 0) {
+        ended = true;
+        break;
+      }
       const letter = letters[k];
       const rest = letters.slice(k + 1);
       if (letter === spec.init || (spec.textRest && letter === spec.script)) {
         // fish -C TEXT runs TEXT before its script; fish -cTEXT is the script in the rest of its word.
         const valueIndex = rest === '' ? index + 1 : index;
-        add(shellScript(command, rest === '' ? tokens[valueIndex] : rest, valueIndex + 1 < tokens.length));
+        addScript(rest === '' ? tokens[valueIndex] : rest, valueIndex + 1 < tokens.length);
         if (rest === '') index += 1;
         if (letter === spec.script) scripted = true;
         ended = true;
       } else if (letter === spec.script) {
         // The rest of a -c word is read as text too (conservative: dash rejects -c'...'), and the script is the next word.
-        if (rest !== '') add(shellScript(command, rest, true));
+        if (rest !== '') addScript(rest, true);
         scriptNext = true;
       } else if (spec.value.includes(letter)) {
         if (nextValue) {
@@ -808,7 +961,14 @@ function readShellOptions(command, tokens, spec, nextValue) {
     if (scripted && !spec.optionsAfterScript) break;
     if (scriptNext) {
       const valueIndex = index + 1;
-      add(shellScript(command, tokens[valueIndex], valueIndex + 1 < tokens.length));
+      // A POSIX shell reads options after -c too, and `--` ends them: `bash -c -- 'git push -f'`, `bash -c -e 'git push -f'`. The script is the first
+      // word after them that is no option, so read the tail as options in this loop (an iterative scan: a long tail of -c words must not recurse).
+      if (!spec.optionsAfterScript && valueIndex < tokens.length && (tokens[valueIndex][0] === '-' || tokens[valueIndex][0] === '+')) {
+        afterScript = true;
+        index = valueIndex - 1;
+        continue;
+      }
+      addScript(tokens[valueIndex], valueIndex + 1 < tokens.length);
       index = valueIndex;
       scripted = true;
       break;
@@ -931,6 +1091,10 @@ function destructiveLabel(tokens) {
   return null;
 }
 
+function appendAll(target, source) {
+  for (const item of source) target.push(item);
+}
+
 // The splitter above stays the first detector. The shared parser (scripts/lib/shell-parse.mjs) is the second one and
 // feeds the same destructiveLabel check. A command the splitter misses (a redirection glued to a word, a redirection
 // before the command word, an ANSI-C word, a substitution after an apostrophe in an unquoted here-document body, a
@@ -942,26 +1106,38 @@ function destructiveLabel(tokens) {
 // targetUncertain is true when dir may not be the directory git acts on: a nested shell text, a label the guard cannot read, or a directory
 // that is an expansion or an empty word. The label is what the guard reports; the directory is what the snapshot of the worktree reads.
 function destructiveCommandLabel(command, cwd) {
-  const commands = shellCommands(command);
-  const topLevel = commands.length;
-  // A cd or pushd before the destructive command moves the directory of the commands after it. Parentheses and pipes run a command in a
-  // subshell, which this reading does not follow: a cd in such a text makes the directory uncertain.
-  const grouped = /[()|]/.test(command);
-  let location = { dir: cwd, uncertain: false };
-  for (let index = 0; index < commands.length; index += 1) {
-    const tokens = commands[index];
-    const nestedCommand = shellCommand(tokens);
-    if (nestedCommand !== null) commands.push(...shellCommands(nestedCommand));
-    const label = destructiveLabel(tokens);
-    if (label) {
-      return index < topLevel
-        ? destructiveTarget(label, tokens, location)
-        : { label, dir: location.dir, gitArgs: gitTarget(tokens)?.args ?? null, targetUncertain: true };
+  const previousBudget = activeBudget;
+  activeBudget = freshBudget();
+  try {
+    const commands = shellCommands(command);
+    const topLevel = commands.length;
+    // A cd or pushd before the destructive command moves the directory of the commands after it. Parentheses and pipes run a command in a
+    // subshell, which this reading does not follow: a cd in such a text makes the directory uncertain.
+    const grouped = /[()|]/.test(command);
+    let location = { dir: cwd, uncertain: false };
+    let oversized = false;
+    for (let index = 0; index < commands.length; index += 1) {
+      const tokens = commands[index];
+      const nestedCommand = shellCommand(tokens);
+      if (nestedCommand !== null) {
+        if (nestedCommand.includes(OVERSIZED)) oversized = true;
+        else appendAll(commands, shellCommands(nestedCommand));
+      }
+      const label = destructiveLabel(tokens);
+      if (label) {
+        return index < topLevel
+          ? destructiveTarget(label, tokens, location)
+          : { label, dir: location.dir, gitArgs: gitTarget(tokens)?.args ?? null, targetUncertain: true };
+      }
+      if (index < topLevel) location = moveLocation(location, tokens, grouped);
     }
-    if (index < topLevel) location = moveLocation(location, tokens, grouped);
+    if (oversized) return { label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true };
+    activeBudget = freshBudget();
+    const label = parsedDestructiveLabel(command);
+    return label ? { label, dir: cwd, gitArgs: null, targetUncertain: true } : null;
+  } finally {
+    activeBudget = previousBudget;
   }
-  const label = parsedDestructiveLabel(command);
-  return label ? { label, dir: cwd, gitArgs: null, targetUncertain: true } : null;
 }
 
 // A path that is read as written: no expansion, no home, no glob, not empty, and not an option of cd (cd -P, cd -).
@@ -973,6 +1149,9 @@ function gitTarget(tokens) {
 }
 
 function destructiveTarget(label, tokens, location) {
+  const command = commandStart(tokens);
+  // An omc command has no git -C: it runs in the directory of the shell, which the guard tracks. Only an xargs input can make that uncertain.
+  if (command?.executable === 'omc') return { label, dir: location.dir, gitArgs: null, targetUncertain: location.uncertain || command.xargs === true };
   const invocation = gitTarget(tokens);
   if (invocation === null) return { label, dir: location.dir, gitArgs: null, targetUncertain: true };
   let dir = location.dir;
@@ -1027,7 +1206,7 @@ function parsedSubcommands(source, tokens, heredocs = []) {
         // A backtick text is a command text of its own, with the here-documents read inside it.
         const backtick = part.kind === 'backtick';
         const text = backtick ? part.text.replace(/\\([`\\$])/g, '$1') : source;
-        pending.push(...parsedSubcommands(text, part.tokens, backtick ? part.heredocs : []));
+        appendAll(pending, parsedSubcommands(text, part.tokens, backtick ? part.heredocs : []));
       }
       if (part.parts) nested(part.parts);
     }
@@ -1049,19 +1228,19 @@ function parsedSubcommands(source, tokens, heredocs = []) {
       target = token.value !== '<<' && token.value !== '<<-';
     } else if (token.type === 'op') {
       if (current.length) subs.push(current);
-      subs.push(...pending);
+      appendAll(subs, pending);
       current = [];
       pending = [];
       target = false;
     }
   }
   if (current.length) subs.push(current);
-  subs.push(...pending);
+  appendAll(subs, pending);
   pending = [];
   for (const doc of heredocs) {
     if (!doc.quoted && doc.parts) nested(doc.parts);
   }
-  subs.push(...pending);
+  appendAll(subs, pending);
   return subs;
 }
 
