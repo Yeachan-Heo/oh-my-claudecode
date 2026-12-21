@@ -408,6 +408,11 @@ function stdinRedirection(tokens, src, ctx) {
       supplied = false;
       continue;
     }
+    if ((token.value === '>' || token.value === '>>' || token.value === '>|') && token.fd === '0') {
+      seen = true;
+      supplied = false;
+      continue;
+    }
     if (token.value !== '<' && token.value !== '<>') continue;
     seen = true;
     const target = token.target ?? (tokens[i + 1]?.type === 'word' ? tokens[i + 1] : null);
@@ -1186,7 +1191,10 @@ const VALUE_OPTIONS = {
   fdfind: FD_VALUES,
   ls: {
     short: 'IwT',
-    long: ['--block-size', '--format', '--hide', '--ignore', '--sort', '--tabsize', '--time-style', '--width'],
+    long: [
+      '--block-size', '--format', '--hide', '--ignore', '--indicator-style', '--quoting-style', '--sort', '--tabsize',
+      '--time', '--time-style', '--width',
+    ],
   },
   tree: { short: 'LPIHTo', long: ['--charset', '--filelimit', '--timefmt'] },
   du: { short: 'BtdX', long: ['--block-size', '--exclude', '--exclude-from', '--files0-from', '--max-depth', '--threshold', '--time-style'] },
@@ -1547,6 +1555,8 @@ function envContext(words, values, from, to, ctx) {
   return scope;
 }
 
+const INFO_SHORT_FLAGS = { rg: 'hV', fd: 'hV', fdfind: 'hV', ag: 'hV', grep: 'V' };
+
 // Informational modes of the search tools print help or a version and exit without traversing cwd.
 function isInfoMode(name, args, valued = { short: '', long: [] }) {
   const options = optionArgs(args, valued);
@@ -1579,8 +1589,17 @@ function isInfoMode(name, args, valued = { short: '', long: [] }) {
       continue;
     }
     if (isShortCluster(text)) {
-      const letter = valueLetter(text, valued);
-      if (letter !== undefined && text.indexOf(letter) === text.length - 1) i += 1;
+      const info = INFO_SHORT_FLAGS[name] ?? '';
+      let consumesNext = false;
+      for (let k = 1; k < text.length; k += 1) {
+        const letter = text[k];
+        if (info.includes(letter)) return true;
+        if (valued.short.includes(letter)) {
+          if (k === text.length - 1) consumesNext = true;
+          break;
+        }
+      }
+      if (consumesNext) i += 1;
     }
   }
   return false;
@@ -1709,26 +1728,28 @@ function isDirectoryPath(path) {
 // missing directory before a following "..".
 function traversableDirectory(path) {
   if (typeof path !== 'string' || !isAbsolute(path)) return false;
-  let current = parse(path).root;
-  const parts = path.slice(current.length).split(/[\\/]+/).filter((part) => part !== '' && part !== '.');
-  for (const part of parts) {
-    if (part === '..') {
-      current = dirname(current);
-      try {
-        if (!statSync(current).isDirectory()) return false;
-      } catch {
-        return false;
-      }
-      continue;
-    }
-    const real = realOf(joinPath(current, part));
+  const root = parse(path).root;
+  const stack = [];
+  const validDirectory = (logical) => {
+    const real = realOf(logical);
     if (real === null) return false;
     try {
-      if (!statSync(real).isDirectory()) return false;
+      return statSync(real).isDirectory();
     } catch {
       return false;
     }
-    current = real;
+  };
+  for (const part of path.slice(root.length).split(/[\\/]+/)) {
+    if (part === '' || part === '.') continue;
+    if (part === '..') {
+      if (stack.length > 0) stack.pop();
+      const logical = `${root}${stack.join(sep)}`;
+      if (!validDirectory(logical)) return false;
+      continue;
+    }
+    stack.push(part);
+    const logical = `${root}${stack.join(sep)}`;
+    if (!validDirectory(logical)) return false;
   }
   return true;
 }

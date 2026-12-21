@@ -23,7 +23,10 @@ let logDir = '';
 
 beforeAll(() => {
   tmp = mkdtempSync(join(tmpdir(), 'root-search-'));
-  for (const dir of [join(tmp, 'home', 'projekty'), join(tmp, 'project', 'src'), join(tmp, 'state'), join(tmp, 'logs')]) {
+  for (const dir of [
+    join(tmp, 'home', 'projekty'), join(tmp, 'project', 'src'), join(tmp, 'outside', 'a', 'b', 'c'),
+    join(tmp, 'state'), join(tmp, 'logs'),
+  ]) {
     mkdirSync(dir, { recursive: true });
   }
   // The guard compares real paths, so the expected roots are the resolved ones.
@@ -35,6 +38,7 @@ beforeAll(() => {
   writeFileSync(join(homeDir, 'empty.txt'), '', 'utf8');
   symlinkSync(join(homeDir, 'projekty'), join(projectDir, 'alias'), 'dir');
   symlinkSync(join(projectDir, 'src'), join(homeDir, 'alias'), 'dir');
+  symlinkSync(join(tmp, 'outside', 'a', 'b', 'c'), join(projectDir, 'deepalias'), 'dir');
 });
 
 afterAll(() => {
@@ -223,6 +227,9 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('ls --rec "$HOME"', { cwd: projectDir }))).toBe('deny');
     expect(verdictOf(bash('ls --rec src', { cwd: projectDir }))).toBe('allow');
     expect(verdictOf(bash('ls --rec --wid 20 "$HOME"', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash('ls -R --time mtime', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('ls -R --quoting-style literal', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('ls -R --time mtime src', { cwd: projectDir }))).toBe('allow');
   });
 
   it('normalizes valued GNU grep option prefixes before extracting roots', () => {
@@ -268,6 +275,10 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('rg needle < input.txt 0<&0', { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash('printf x | rg needle 0<&0', { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash('rg needle < input.txt 0>&-', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('printf needle | rg needle 0>/dev/null', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('printf needle | rg needle 0>>out.txt', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('printf needle | rg needle >/dev/null', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('rg needle 0>/dev/null < input.txt', { cwd: homeDir }))).toBe('allow');
   });
 
   it('resolves symlink components before applying .. in path operands', () => {
@@ -398,6 +409,7 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
   it('verifies the original cd pathname before normalizing components away', () => {
     expect(verdictOf(bash('cd "$HOME/projekty/missing/.."; find -name needle', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('cd "$HOME/projekty/../projekty"; find -name needle', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('cd deepalias/../../project/..; find . -name needle', { cwd: projectDir }))).toBe('deny');
   });
 
   it('keeps cwd when a redirection prevents cd from executing', () => {
@@ -652,6 +664,19 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('command -v rg', { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash('command -V rg', { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash('command -p rg needle /', { cwd: homeDir }))).toBe('deny');
+  });
+
+  it('recognizes short help and version flags as informational modes', () => {
+    expect(verdictOf(bash('rg -h', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('rg -V', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('fd -h', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('fdfind -V', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('grep -V', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('rg -e -h', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('rg --regexp -h', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('rg -- -h', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('fd -x echo -h', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('ls -Rh "$HOME"', { cwd: projectDir }))).toBe('deny');
   });
 
   it('allows informational help and version modes before falling back to cwd', () => {
