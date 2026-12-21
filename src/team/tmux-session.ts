@@ -3615,6 +3615,7 @@ export async function createTeamSession(
       return await killTeamSession(cleanupTarget, workerPaneIds, leaderPaneId, {
         sessionMode,
         ...(tmuxServerIdentity ? { tmuxServerIdentity } : {}),
+        windowCreatedByCaller: createdDedicatedWindow,
       });
     } catch {
       return false;
@@ -6126,6 +6127,8 @@ export async function killTeamSession(
   options: {
     sessionMode?: TeamSessionMode;
     tmuxServerIdentity?: TmuxServerIdentity;
+    /** True only when this run created the dedicated window itself. */
+    windowCreatedByCaller?: boolean;
   } = {},
 ): Promise<boolean> {
   const sessionMode =
@@ -6224,26 +6227,30 @@ export async function killTeamSession(
     }
 
     // Matching session and index is not ownership: the window must still hold
-    // one of this team's recorded panes before it is killed.
-    const recordedPaneIds = [leaderPaneId, ...(workerPaneIds ?? [])].filter(
-      (paneId): paneId is string => Boolean(paneId),
-    );
-    let ownedWindow = false;
-    for (const paneId of recordedPaneIds) {
-      const membership = await verifyTeamTargetOwnership({
-        provider: "tmux",
-        providerTarget: sessionName,
-        recipient: "worker",
-        recipientRole: "worker",
-        paneId,
-        tmuxServerIdentity: identity,
-      } as MailboxNotificationTarget);
-      if (membership.kind === "owned") {
-        ownedWindow = true;
-        break;
+    // one of this team's recorded panes before it is killed. A window that the
+    // caller created in this run is owned by its creation record, so the pane
+    // query is skipped for it.
+    if (!options.windowCreatedByCaller) {
+      const recordedPaneIds = [leaderPaneId, ...(workerPaneIds ?? [])].filter(
+        (paneId): paneId is string => Boolean(paneId),
+      );
+      let ownedWindow = false;
+      for (const paneId of recordedPaneIds) {
+        const membership = await verifyTeamTargetOwnership({
+          provider: "tmux",
+          providerTarget: sessionName,
+          recipient: "worker",
+          recipientRole: "worker",
+          paneId,
+          tmuxServerIdentity: identity,
+        } as MailboxNotificationTarget);
+        if (membership.kind === "owned") {
+          ownedWindow = true;
+          break;
+        }
       }
+      if (!ownedWindow) return false;
     }
-    if (!ownedWindow) return false;
 
     const result = await runGuardedNativeTmuxCommand(
       identity!,
