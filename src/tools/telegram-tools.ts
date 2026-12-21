@@ -28,12 +28,12 @@ const kindSchema = z.enum(['file', 'auto', 'image', 'video', 'voice']);
 type KindChoice = z.infer<typeof kindSchema>;
 
 const telegramSendFileSchema = {
-  path: z.string().min(1).describe('Project file: relative to the project root, or absolute inside it.'),
-  caption: z.string().max(1024).optional().describe('Caption, up to 1024 characters.'),
+  path: z.string().min(1).describe('Project file, relative or absolute.'),
+  caption: z.string().max(1024).optional().describe('Caption, max 1024 chars.'),
   kind: kindSchema
     .optional()
     .describe(
-      'file (default): document. auto: photo for a PNG or JPEG, else document. image: photo, PNG or JPEG only. video: MP4 only. voice: Ogg only.',
+      'file (default), auto (photo for PNG/JPEG, else document), image, video (MP4), voice (Ogg). Bytes must match.',
     ),
 };
 const argsSchema = z.object(telegramSendFileSchema);
@@ -103,7 +103,7 @@ export const telegramTools: ToolDef[] = [
   {
     name: TOOL_NAME,
     description:
-      'Send a project file to the Telegram chat: as a document by default, or as a photo, video or voice note with kind. Needs OMC_TELEGRAM_BOT_TOKEN and OMC_TELEGRAM_CHAT_ID. Secret files and files over 50 MiB are refused; with kind, bytes that do not match it are refused.',
+      'Send a project file to Telegram. Needs OMC_TELEGRAM_BOT_TOKEN and OMC_TELEGRAM_CHAT_ID. Refuses secret and over-50-MiB files.',
     annotations: { openWorldHint: true },
     schema: telegramSendFileSchema,
     handler,
