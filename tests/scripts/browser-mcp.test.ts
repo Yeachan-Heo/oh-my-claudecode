@@ -895,6 +895,47 @@ describe('npx invocation', () => {
 });
 
 describe('attach endpoints', () => {
+  it('carries query token authentication onto the discovered WebSocket endpoint', async () => {
+    const requests: string[] = [];
+    let port = 0;
+    const server = createHttpServer((req, res) => {
+      const url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
+      requests.push(`${url.pathname}${url.search}`);
+      if (url.pathname === '/json/version' && url.searchParams.get('token') === 'abc') {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/attach` }));
+      } else {
+        res.statusCode = 401;
+        res.end();
+      }
+    });
+    await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', () => resolveListen()));
+    port = (server.address() as AddressInfo).port;
+    const sb = makeSandbox({ chrome: false });
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    try {
+      const expected = `ws://127.0.0.1:${port}/devtools/browser/attach?token=abc`;
+      expect(await resolveAttachEndpoint(`http://127.0.0.1:${port}/?token=abc`)).toBe(expected);
+      expect(await resolveAttachEndpoint(`ws://127.0.0.1:${port}/?token=abc`)).toBe(expected);
+      const profile = {
+        name: 'token-auth',
+        mode: 'attach',
+        headless: true,
+        dialogPolicy: 'must_respond',
+        allowedOrigins: [],
+        cdpUrl: `http://127.0.0.1:${port}/?token=abc`,
+      };
+      const acquired = await acquireBrowser({ profile, ownerPid: process.pid, env: sandboxEnv(sb) });
+      expect(acquired.wsEndpoint).toBe(expected);
+      await releaseBrowser({ profile, ownerPid: process.pid });
+      expect(requests).toEqual(['/json/version?token=abc', '/json/version?token=abc', '/json/version?token=abc']);
+    } finally {
+      process.env.HOME = savedHome;
+      await closeServer(server);
+    }
+  });
+
   it('resolves a bare ws root through /json/version on the same host, and keeps the root when nothing answers', async () => {
     const { server, port } = await serveVersion();
     try {
@@ -1271,6 +1312,67 @@ setInterval(() => {}, 1000);
     await waitFor(() => existsSync(pidFile));
     const pid = Number(readFileSync(pidFile, 'utf8'));
     await waitFor(() => !isAlive(pid));
+  }, 60_000);
+
+  it('stops a newly started Chrome when saving its state fails', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const stateRoot = browserStateDir(sb);
+    mkdirSync(join(stateRoot, 'statefail.json'), { recursive: true });
+    writeFileSync(join(stateRoot, 'statefail.json', 'hold'), 'x');
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    try {
+      await expect(
+        acquireBrowser({ profile: managedProfile('statefail'), ownerPid: process.pid, env: sandboxEnv(sb), lockTimeoutMs: 3_000 }),
+      ).rejects.toThrow();
+    } finally {
+      process.env.HOME = savedHome;
+    }
+    const pid = Number(readFileSync(join(sb.root, 'chrome-pid.txt'), 'utf8'));
+    expect(isAlive(pid)).toBe(false);
+    expect(readdirSync(stateRoot).filter((name) => name.startsWith('statefail.json.') && name.endsWith('.tmp'))).toEqual([]);
+  }, 60_000);
+
+  it('stops a newly started Chrome and removes its state when saving the lease fails', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const stateRoot = browserStateDir(sb);
+    mkdirSync(stateRoot, { recursive: true });
+    writeFileSync(join(stateRoot, 'leasefail'), 'blocks the leases directory');
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    try {
+      await expect(
+        acquireBrowser({ profile: managedProfile('leasefail'), ownerPid: process.pid, env: sandboxEnv(sb), lockTimeoutMs: 3_000 }),
+      ).rejects.toThrow();
+    } finally {
+      process.env.HOME = savedHome;
+    }
+    const pid = Number(readFileSync(join(sb.root, 'chrome-pid.txt'), 'utf8'));
+    expect(isAlive(pid)).toBe(false);
+    expect(existsSync(join(stateRoot, 'leasefail.json'))).toBe(false);
+  }, 60_000);
+
+  it('does not stop a previously shared Chrome when saving a new lease fails', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const profile = managedProfile('shared');
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    let pid = 0;
+    try {
+      const first = await acquireBrowser({ profile, ownerPid: process.pid, env: sandboxEnv(sb), lockTimeoutMs: 3_000 });
+      pid = Number(first.chromePid);
+      const stateRoot = browserStateDir(sb);
+      rmSync(join(stateRoot, 'shared'), { recursive: true, force: true });
+      writeFileSync(join(stateRoot, 'shared'), 'blocks the leases directory');
+      await expect(
+        acquireBrowser({ profile, ownerPid: process.pid, env: sandboxEnv(sb), lockTimeoutMs: 3_000 }),
+      ).rejects.toThrow();
+      expect(isAlive(pid)).toBe(true);
+    } finally {
+      process.env.HOME = savedHome;
+      if (pid > 0) process.kill(pid, 'SIGTERM');
+    }
+    if (pid > 0) await waitFor(() => !isAlive(pid), 5_000);
   }, 60_000);
 
   it('does not stop a Chrome that other live sessions use when its endpoint does not answer', async () => {

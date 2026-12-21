@@ -5,14 +5,14 @@
  */
 
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
+import { closeSync, existsSync, fstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { join, relative, resolve as resolvePath } from 'path';
+import { openRegularFile, readRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { PatchError } from './parser.js';
 import type { PatchTargetResolver, PlannedChange } from './plan.js';
 import {
   PlannedFileChangedError,
   removePlannedFile,
-  snapshotProjectFile,
   writePlannedFile,
   type PlannedFile,
 } from './project-files.js';
@@ -37,6 +37,46 @@ export interface UndoManifest {
 
 function sha256(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
+}
+
+function readRecordFile(path: string, id: string): Buffer {
+  let fd: number;
+  try {
+    fd = openRegularFile(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOTREG') throw new PatchError(`Patch record ${id} is damaged`);
+    throw error;
+  }
+  try {
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function readUndoTarget(
+  path: string,
+  entryPath: string,
+  id: string,
+): { snapshot: PlannedFile; bytes: Buffer | null } {
+  let fd: number;
+  try {
+    fd = openRegularFile(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT') return { snapshot: null, bytes: null };
+    if (code === 'ENOTREG') throw new PatchError(`Refusing to undo patch ${id}: ${entryPath} is not a regular file`);
+    throw error;
+  }
+  try {
+    const stats = fstatSync(fd, { bigint: true });
+    return {
+      snapshot: { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs },
+      bytes: readFileSync(fd),
+    };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** Writes the record of `changes` under `<undoDir>/<id>/`. A failure leaves no record behind. */
@@ -95,7 +135,14 @@ export function undoPatch(undoDir: string, id: string, resolve: PatchTargetResol
   const dir = join(undoDir, id);
   const manifestPath = join(dir, MANIFEST);
   if (!RECORD_ID.test(id) || !existsSync(manifestPath)) throw new PatchError(`No patch record with id ${id}`);
-  const manifest = readManifest(readFileSync(manifestPath, 'utf8'), id);
+  let manifestText: string;
+  try {
+    manifestText = readRegularFile(manifestPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOTREG') throw new PatchError(`Patch record ${id} is damaged`);
+    throw error;
+  }
+  const manifest = readManifest(manifestText, id);
   const targets = manifest.files.map((entry) => resolve(entry.path, false));
   const linked = manifest.files.filter((_, index) => targets[index].symlink);
   if (linked.length > 0) {
@@ -111,10 +158,12 @@ export function undoPatch(undoDir: string, id: string, resolve: PatchTargetResol
         'a parent directory may have been replaced by a link',
     );
   }
-  const snapshots: PlannedFile[] = targets.map((target) => snapshotProjectFile(target.path));
+  const preflight = targets.map((target, index) => readUndoTarget(target.path, manifest.files[index].path, id));
+  const snapshots: PlannedFile[] = preflight.map((item) => item.snapshot);
   const accepted = manifest.files.map((entry, index) => {
-    const current = snapshots[index] === null ? null : sha256(readFileSync(targets[index].path));
-    const original = entry.copy === null ? null : sha256(readFileSync(join(dir, entry.copy)));
+    const bytes = preflight[index].bytes;
+    const current = bytes === null ? null : sha256(bytes);
+    const original = entry.copy === null ? null : sha256(readRecordFile(join(dir, entry.copy), id));
     return current === entry.after || current === original ? { current } : null;
   });
   const changedSince = manifest.files.filter((_, index) => accepted[index] === null);
@@ -137,7 +186,8 @@ export function undoPatch(undoDir: string, id: string, resolve: PatchTargetResol
           'a parent directory may have been replaced by a link',
       );
     }
-    const current = existsSync(target.path) ? sha256(readFileSync(target.path)) : null;
+    const currentBytes = readUndoTarget(target.path, entry.path, id).bytes;
+    const current = currentBytes === null ? null : sha256(currentBytes);
     if (current !== accepted[index]?.current) {
       throw new PatchError(
         `Refusing to undo patch ${id}: ${entry.path} changed while the undo was running; run undo again`,
@@ -145,7 +195,7 @@ export function undoPatch(undoDir: string, id: string, resolve: PatchTargetResol
     }
     try {
       if (entry.copy === null) removePlannedFile(target.path, snapshots[index]);
-      else writePlannedFile(target.path, readFileSync(join(dir, entry.copy)), entry.mode, snapshots[index]);
+      else writePlannedFile(target.path, readRecordFile(join(dir, entry.copy), id), entry.mode, snapshots[index]);
     } catch (error) {
       if (error instanceof PlannedFileChangedError) {
         throw new PatchError(`Refusing to undo patch ${id}: ${error.message}`);

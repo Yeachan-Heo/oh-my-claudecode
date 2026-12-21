@@ -77,6 +77,15 @@ export function ownsPid(pid, recorded) {
 
 const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 
+/** Carry the configured query parameters onto a discovered WebSocket endpoint that does not repeat them. */
+function preserveEndpointQuery(discoveredUrl, configuredUrl) {
+  const configured = new URL(configuredUrl);
+  if (configured.search === '') return discoveredUrl;
+  const target = new URL(discoveredUrl);
+  for (const [key, value] of configured.searchParams) target.searchParams.set(key, value);
+  return target.href;
+}
+
 /** GET <base>/json/version with the token query kept and the path replaced. Returns webSocketDebuggerUrl. */
 async function discoverWebSocket(base) {
   const versionUrl = new URL(base);
@@ -92,7 +101,7 @@ async function discoverWebSocket(base) {
   if (typeof body.webSocketDebuggerUrl !== 'string') {
     throw new Error(`${redactUrl(versionUrl.href)} has no webSocketDebuggerUrl`);
   }
-  return body.webSocketDebuggerUrl;
+  return preserveEndpointQuery(body.webSocketDebuggerUrl, base);
 }
 
 /**
@@ -129,8 +138,17 @@ function readState(stateRoot, profileName) {
 function writeState(stateRoot, profileName, state) {
   const path = statePath(stateRoot, profileName);
   const temp = `${path}.${process.pid}.tmp`;
-  writeFileSync(temp, JSON.stringify(state, null, 2), { mode: 0o600 });
-  renameSync(temp, path);
+  try {
+    writeFileSync(temp, JSON.stringify(state, null, 2), { mode: 0o600 });
+    renameSync(temp, path);
+  } catch (error) {
+    try {
+      rmSync(temp, { force: true });
+    } catch {
+      // Keep the write error; a stray temp file is not the failure to report.
+    }
+    throw error;
+  }
 }
 
 function leaseDir(stateRoot, profileName) {
@@ -395,6 +413,7 @@ export async function acquireBrowser({
       return { wsEndpoint, chromePid: null };
     }
     let state = readState(stateRoot, profile.name);
+    let startedChrome = false;
     if (!(await managedReusable(state, stateRoot, profile.name))) {
       // Port choice and the Chrome start share one lock, so two profiles starting at once never pick the same port. The
       // name starts with a dot, which no profile name can, so it never equals a profile's own lock.
@@ -403,9 +422,28 @@ export async function acquireBrowser({
         () => startChrome(profile, env, stateRoot, startTimeoutMs),
         lockTimeoutMs,
       );
-      writeState(stateRoot, profile.name, state);
+      startedChrome = true;
     }
-    writeLease(stateRoot, profile.name, ownerPid);
+    let stateWritten = false;
+    try {
+      if (startedChrome) {
+        writeState(stateRoot, profile.name, state);
+        stateWritten = true;
+      }
+      writeLease(stateRoot, profile.name, ownerPid);
+    } catch (error) {
+      if (startedChrome) {
+        try {
+          await stopAndWait(state.chromePid);
+        } catch (cleanupError) {
+          const original = error instanceof Error ? error.message : String(error);
+          const detail = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+          throw new Error(`${original}; failed to stop newly started Chrome ${state.chromePid}: ${detail}`, { cause: error });
+        }
+        if (stateWritten) rmSync(statePath(stateRoot, profile.name), { force: true });
+      }
+      throw error;
+    }
     return { wsEndpoint: state.webSocketDebuggerUrl, chromePid: state.chromePid };
   }, lockTimeoutMs);
 }

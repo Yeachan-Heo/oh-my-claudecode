@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { spawnSync } from 'child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   chmodSync,
@@ -165,6 +166,30 @@ describe('undoPatch', () => {
     expect(existsSync(join(root, 'old.txt'))).toBe(false);
     undoPatch(undoDir, id ?? '', resolver);
     expect(statSync(join(root, 'old.txt')).mode & 0o777).toBe(0o750);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a FIFO target without blocking', () => {
+    const { id } = applyPatch(patch(['*** Add File: a.txt', '+hello']), { root, undoDir, resolve: resolver });
+    rmSync(join(root, 'a.txt'));
+    expect(spawnSync('mkfifo', [join(root, 'a.txt')]).status).toBe(0);
+    expect(() => undoPatch(undoDir, id as string, resolver)).toThrow(/not a regular file/);
+    expect(existsSync(join(undoDir, id as string, 'manifest.json'))).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a regular target replaced by a FIFO before the later re-read', () => {
+    const { id } = applyPatch(patch(['*** Add File: a.txt', '+hello']), { root, undoDir, resolve: resolver });
+    let calls = 0;
+    const racing: PatchTargetResolver = (file, mustExist) => {
+      const target = resolver(file, mustExist);
+      calls += 1;
+      if (calls === 2) {
+        rmSync(join(root, 'a.txt'));
+        expect(spawnSync('mkfifo', [join(root, 'a.txt')]).status).toBe(0);
+      }
+      return target;
+    };
+    expect(() => undoPatch(undoDir, id as string, racing)).toThrow(/not a regular file/);
+    expect(existsSync(join(undoDir, id as string, 'manifest.json'))).toBe(true);
   });
 
   it('refuses an id that names no record', () => {
