@@ -17,9 +17,8 @@ import {
   readEffectRecord,
   sha256Hex,
   transitionEffect,
-  type EffectDecision,
-  type EffectRecord,
 } from './journal.js';
+import type { EffectDecision, EffectRecord } from './types.js';
 
 const EFFECT_ID_MAX_CHARS = 200;
 const ARGS_MAX_BYTES = 64 * 1024;
@@ -85,19 +84,21 @@ export async function effectCommit(input: EffectCommitInput, options: EffectComm
 
   let record = readEffectRecord(locator.stateDir, locator.scope, locator.key);
   if (!record) {
-    const guarantee = requiredGuarantee(options.rules, input.effect_kind);
-    if (guarantee) {
-      const refusal = await qualifyProvider(locator, guarantee);
-      if (refusal) return refusal;
-    }
+    const refusal = await guaranteeRefusal(locator, options.rules, input.effect_kind);
+    if (refusal) return refusal;
     const began = beginEffect({ stateDir: locator.stateDir, scope: locator.scope, key: locator.key, bindingSha256: locator.bindingSha256 });
-    if (began.status === 'created') return dispatchAccept(locator);
+    if (began.status === 'created') return dispatchAccept(locator, began.record);
     record = began.record;
   }
   if (record.binding_sha256 !== locator.bindingSha256) {
     return { ok: false, error: 'binding_conflict', message: `effect ${locator.key} was already recorded with other arguments` };
   }
-  if (record.state === 'intent' && claimIntent(locator)) return sendAccept(locator);
+  if (record.state === 'intent') {
+    const refusal = await guaranteeRefusal(locator, options.rules, input.effect_kind);
+    if (refusal) return refusal;
+    if (claimIntent(locator)) return sendAccept(locator);
+    return continueExisting(locator, record);
+  }
   if (isTerminalState(record.state)) return outcomeOf(record, true);
   return queryProvider(locator);
 }
@@ -183,6 +184,12 @@ async function qualifyProvider(locator: Locator, guarantee: string): Promise<Eff
   return { ok: false, error: 'provider_not_qualified', message: `the provider does not declare ${guarantee}; the effect was not sent` };
 }
 
+/** Apply the rule guarantee that is in force now, before a still-undispatched intent is claimed and sent. */
+async function guaranteeRefusal(locator: Locator, rules: EffectRule[], effectKind: string): Promise<EffectCommitOutcome | undefined> {
+  const guarantee = requiredGuarantee(rules, effectKind);
+  return guarantee ? qualifyProvider(locator, guarantee) : undefined;
+}
+
 function inputProblem(input: EffectCommitInput): string | undefined {
   if (typeof input.effect_kind !== 'string' || !EFFECT_KIND_PATTERN.test(input.effect_kind)) {
     return 'effect_kind must be lowercase letters, digits, _ or -, starting with a letter';
@@ -201,9 +208,22 @@ function inputProblem(input: EffectCommitInput): string | undefined {
   return undefined;
 }
 
-async function dispatchAccept(locator: Locator): Promise<EffectCommitOutcome> {
-  transitionEffect({ stateDir: locator.stateDir, scope: locator.scope, key: locator.key, bindingSha256: locator.bindingSha256, to: 'dispatched' });
-  return sendAccept(locator);
+async function dispatchAccept(locator: Locator, created: EffectRecord): Promise<EffectCommitOutcome> {
+  if (claimIntent(locator)) return sendAccept(locator);
+  return continueExisting(locator, created);
+}
+
+/**
+ * This caller lost the race to claim or read a record: inspect the record now on disk. A terminal record is returned as
+ * stored; anything else is only queried, never sent.
+ */
+async function continueExisting(locator: Locator, fallback: EffectRecord): Promise<EffectCommitOutcome> {
+  const current = readEffectRecord(locator.stateDir, locator.scope, locator.key) ?? fallback;
+  if (current.binding_sha256 !== locator.bindingSha256) {
+    return { ok: false, error: 'binding_conflict', message: `effect ${locator.key} was already recorded with other arguments` };
+  }
+  if (isTerminalState(current.state)) return outcomeOf(current, true);
+  return queryProvider(locator);
 }
 
 /** Send accept for a record this caller has already moved to dispatched. */

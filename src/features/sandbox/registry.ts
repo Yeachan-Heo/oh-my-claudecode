@@ -7,43 +7,18 @@
  * registry lock around each read-modify-write.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs';
-import { dirname } from 'path';
-import {
-  SandboxError,
-  type FidelityTier,
-  type SandboxListing,
-  type SandboxProviderId,
-  type SandboxSnapshotDescriptor,
-} from './spi.js';
+import { existsSync, readFileSync } from 'fs';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { SandboxError } from './spi.js';
+import type {
+  SandboxListing,
+  SandboxProviderId,
+  SandboxRegistry,
+  SnapshotRecord,
+} from './types.js';
 
-export const PARENT_HOLDER = 'parent';
-export const branchHolder = (branchIsolationId: string): string => `branch:${branchIsolationId}`;
-
-export interface SnapshotRecord {
-  readonly provider_id: SandboxProviderId;
-  /** The provider's own handle for the snapshot: the commit id of the shadow checkpoint. */
-  readonly native_ref: string;
-  readonly descriptor: SandboxSnapshotDescriptor;
-  holders: string[];
-}
-
-export interface BranchRecord {
-  readonly provider_id: SandboxProviderId;
-  readonly branch_isolation_id: string;
-  readonly snapshot_id: string;
-  readonly snapshot_ref: string;
-  readonly location: string;
-  readonly egress_policy_id: string | null;
-  readonly achieved_fidelity: FidelityTier;
-}
-
-export interface SandboxRegistry {
-  /** Keyed by the provider's native ref. */
-  snapshots: Record<string, SnapshotRecord>;
-  /** Keyed by branch_isolation_id. */
-  branches: Record<string, BranchRecord>;
-}
+export { PARENT_HOLDER, branchHolder } from './constants.js';
+export type { BranchRecord, SandboxRegistry, SnapshotRecord } from './types.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -86,19 +61,7 @@ export function readRegistry(path: string): SandboxRegistry {
 }
 
 export function writeRegistry(path: string, registry: SandboxRegistry): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const temporary = `${path}.${process.pid}.tmp`;
-  try {
-    writeFileSync(temporary, `${JSON.stringify(registry, null, 2)}\n`);
-    renameSync(temporary, path);
-  } catch (error) {
-    try {
-      unlinkSync(temporary);
-    } catch {
-      // Never written, or already gone: the error to report is the write's.
-    }
-    throw error;
-  }
+  atomicWriteFileSync(path, `${JSON.stringify(registry, null, 2)}\n`);
 }
 
 /**

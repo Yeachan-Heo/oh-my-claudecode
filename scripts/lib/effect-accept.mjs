@@ -3,7 +3,7 @@
 // owner_authorization_ref? }. Dependency-free, so the PreToolUse hook and the TypeScript effect_commit tool read the same
 // rules.
 
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 
 export const EFFECT_ACCEPT_RULES_FILE = 'effect-accept.json';
@@ -57,16 +57,17 @@ export function parseEffectAcceptRules(text) {
 }
 
 /**
- * Read the rules file. A missing file means no protected call; an unreadable or invalid file is reported in `error`.
+ * Read the rules file. Only a file that is absent (ENOENT) means no protected call: an unreadable or invalid file is
+ * reported in `error`, because a policy that cannot be read must not be mistaken for a policy that does not exist.
  * @param {string} filePath
  * @returns {{ rules: object[], error?: string }}
  */
 export function loadEffectAcceptRules(filePath) {
-  if (!existsSync(filePath)) return { rules: [] };
   let text;
   try {
     text = readFileSync(filePath, 'utf8');
-  } catch {
+  } catch (error) {
+    if (error !== null && typeof error === 'object' && error.code === 'ENOENT') return { rules: [] };
     return { rules: [], error: 'unreadable' };
   }
   return parseEffectAcceptRules(text);
@@ -94,7 +95,8 @@ export function findProtectedRule(rules, toolName, toolInput) {
 }
 
 /**
- * Whether a call writes the rules file: a file tool that names it, or a shell command that mentions it.
+ * Whether a call writes the rules file: a file tool that names it, or a shell command that mentions it. The name is
+ * compared without case, so a write that uses different casing is still caught on case-insensitive volumes.
  * @param {string} toolName
  * @param {unknown} toolInput
  * @returns {boolean}
@@ -103,11 +105,11 @@ export function isEffectRulesWrite(toolName, toolInput) {
   const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
   if (WRITE_TOOLS.has(toolName)) {
     return [input.file_path, input.notebook_path, input.path].some(
-      (target) => typeof target === 'string' && basename(target) === EFFECT_ACCEPT_RULES_FILE,
+      (target) => typeof target === 'string' && basename(target).toLowerCase() === EFFECT_ACCEPT_RULES_FILE,
     );
   }
   if (SHELL_TOOLS.has(toolName)) {
-    return typeof input.command === 'string' && input.command.includes(EFFECT_ACCEPT_RULES_FILE);
+    return typeof input.command === 'string' && input.command.toLowerCase().includes(EFFECT_ACCEPT_RULES_FILE);
   }
   return false;
 }

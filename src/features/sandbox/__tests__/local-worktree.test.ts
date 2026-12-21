@@ -2,9 +2,25 @@ import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider, registryPathFor } from '../local-worktree.js';
 import { SandboxError } from '../spi.js';
+
+const atomic = vi.hoisted(() => ({ failNextWrite: false }));
+
+vi.mock('../../../lib/atomic-write.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/atomic-write.js')>();
+  return {
+    ...actual,
+    atomicWriteFileSync: (...args: Parameters<typeof actual.atomicWriteFileSync>) => {
+      if (atomic.failNextWrite) {
+        atomic.failNextWrite = false;
+        throw new Error('simulated registry write failure');
+      }
+      return actual.atomicWriteFileSync(...args);
+    },
+  };
+});
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -188,13 +204,12 @@ describe('local_worktree sandbox provider', () => {
   it('removes the new worktree when the registry cannot be saved after fork', () => {
     const provider = createLocalWorktreeProvider(repo);
     const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
-    // A directory where the temporary registry file goes makes the save fail after git has added the worktree.
-    const blocker = `${registryPathFor(repo)}.${process.pid}.tmp`;
-    mkdirSync(blocker);
+    // Make the registry save fail after git has added the worktree.
+    atomic.failNextWrite = true;
     try {
-      expect(() => provider.fork(snapshot.snapshot_id)).toThrow();
+      expect(() => provider.fork(snapshot.snapshot_id)).toThrow('simulated registry write failure');
     } finally {
-      rmSync(blocker, { recursive: true, force: true });
+      atomic.failNextWrite = false;
     }
 
     expect(git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter((line) => line.startsWith('worktree '))).toHaveLength(1);

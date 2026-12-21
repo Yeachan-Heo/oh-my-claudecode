@@ -507,6 +507,30 @@ Read src/hooks/bridge.ts first.`,
       }
     });
 
+    it.each([
+      ['ralph-gate-plain-path', 'ralph fix src/auth.ts'],
+      ['ralph-gate-backtick-path', 'ralph fix `src/auth.ts`'],
+    ])('starts ralph for a short request with a path, with or without backticks (%s)', async (sessionId, prompt) => {
+      // Short prompts count as small tasks and lose ralph unless task-size suppression is off.
+      const configDir = join(process.cwd(), '.claude');
+      const configPath = join(configDir, 'omc.jsonc');
+      const tempDir = mkdtempSync(join(tmpdir(), 'bridge-routing-ralph-gate-'));
+      try {
+        execFileSync('git', ['init'], { cwd: tempDir, stdio: 'pipe' });
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(configPath, JSON.stringify({ taskSizeDetection: { suppressHeavyModesForSmallTasks: false } }));
+
+        const result = await processHook('keyword-detector', { sessionId, prompt, directory: tempDir });
+
+        expect(result.message).not.toContain('[RALPLAN GATE]');
+        expect(result.message).toContain('[RALPH MODE ACTIVATED]');
+        expect(existsSync(join(tempDir, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'))).toBe(true);
+      } finally {
+        rmSync(configPath, { force: true });
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
     it('does not activate ultrawork state for explanatory reference follow-up prose', async () => {
       const tempDir = mkdtempSync(join(tmpdir(), 'bridge-routing-keyword-reference-'));
       try {

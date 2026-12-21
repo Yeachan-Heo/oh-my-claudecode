@@ -7,10 +7,26 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EFFECT_ACCEPT_RULES_FILE, type EffectRule } from '../../../../scripts/lib/effect-accept.mjs';
 import { canonicalJson, effectCommit, resolveEffectByOwner, type EffectCommitOptions } from '../commit.js';
-import { beginEffect, readEffectRecord, sha256Hex } from '../journal.js';
+import { beginEffect, readEffectRecord, sha256Hex, transitionEffect } from '../journal.js';
+
+const race = vi.hoisted(() => ({
+  afterBegin: undefined as ((result: { record: { state: string } }) => void) | undefined,
+}));
+
+vi.mock('../journal.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../journal.js')>();
+  return {
+    ...actual,
+    beginEffect: (input: Parameters<typeof actual.beginEffect>[0]) => {
+      const result = actual.beginEffect(input);
+      race.afterBegin?.(result);
+      return result;
+    },
+  };
+});
 import { effectResolveCommand } from '../../../cli/commands/effect.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { buildOptInTools } from '../../../tools/opt-in-tools.js';
@@ -404,6 +420,66 @@ describe('effect_commit', () => {
     expect(await retry).toMatchObject({ ok: true, decision: 'rejected', replayed: true });
     expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 1 });
   });
+
+  it('does not send a second accept when a racing retry settles the intent before it is claimed', async () => {
+    const c = freshCase();
+    const input = { effect_kind: 'release', effect_id: 'e50', args: { tag: 'v1' } };
+    const bindingSha256 = sha256Hex(canonicalJson({ effect_kind: 'release', args: { tag: 'v1' }, session_id: 'session-1' }));
+    race.afterBegin = () => {
+      transitionEffect({ stateDir: c.stateDir, scope: 'release', key: 'e50', bindingSha256, to: 'dispatched' });
+      transitionEffect({
+        stateDir: c.stateDir,
+        scope: 'release',
+        key: 'e50',
+        bindingSha256,
+        to: 'accepted',
+        receipt: { decision: 'accepted', receipt_id: 'r-e50', projection: {}, source: 'provider' },
+      });
+    };
+    try {
+      const out = await effectCommit(input, c.options());
+      expect(out).toMatchObject({ ok: true, decision: 'accepted', receipt_id: 'r-e50', replayed: true });
+      expect(callCounts(c)).toEqual({ describe: 0, accept: 0, query: 0 });
+    } finally {
+      race.afterBegin = undefined;
+    }
+  });
+
+  it('only queries when a racing retry has already moved the intent to dispatched', async () => {
+    const c = freshCase();
+    const input = { effect_kind: 'release', effect_id: 'e51', args: { tag: 'v1' } };
+    const bindingSha256 = sha256Hex(canonicalJson({ effect_kind: 'release', args: { tag: 'v1' }, session_id: 'session-1' }));
+    race.afterBegin = () => {
+      transitionEffect({ stateDir: c.stateDir, scope: 'release', key: 'e51', bindingSha256, to: 'dispatched' });
+    };
+    try {
+      const out = await effectCommit(input, c.options());
+      expect(out).toMatchObject({ ok: false, error: 'outcome_unknown' });
+      expect(callCounts(c)).toEqual({ describe: 0, accept: 0, query: 1 });
+    } finally {
+      race.afterBegin = undefined;
+    }
+  });
+
+  it.each(['strict', 'explicit_no_blind_retry'] as const)(
+    're-checks a %s rule before claiming an intent left before dispatch',
+    async (require) => {
+      const c = freshCase();
+      setMode(c, 'unqualified');
+      const input = { effect_kind: 'release', effect_id: 'e52', args: { tag: 'v1' } };
+      const bindingSha256 = sha256Hex(canonicalJson({ effect_kind: 'release', args: { tag: 'v1' }, session_id: 'session-1' }));
+      expect(beginEffect({ stateDir: c.stateDir, scope: 'release', key: 'e52', bindingSha256 }).status).toBe('created');
+      const rules: EffectRule[] = [{ tool: 'Bash', match: 'gh release create', effect_kind: 'release', require }];
+
+      expect(await effectCommit(input, c.options({ rules }))).toMatchObject({ ok: false, error: 'provider_not_qualified' });
+      expect(callCounts(c)).toEqual({ describe: 1, accept: 0, query: 0 });
+      expect(readEffectRecord(c.stateDir, 'release', 'e52')?.state).toBe('intent');
+
+      setMode(c, 'accept');
+      expect(await effectCommit(input, c.options({ rules }))).toMatchObject({ ok: true, decision: 'accepted' });
+      expect(callCounts(c)).toEqual({ describe: 2, accept: 1, query: 0 });
+    },
+  );
 
   it('stores the provider receipt and never the argument payload', async () => {
     const c = freshCase();

@@ -313,8 +313,10 @@ const STANDALONE_HOOK_LIB_FILES = [
   'cache-occupancy.mjs',
   'config-dir.mjs',
   'model-routing-override-message.mjs',
+  'plan-turn-guard.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
+  'regular-file.mjs',
   'skill-entitlements.mjs',
   'state-root.mjs',
   'stdin.mjs',
@@ -325,7 +327,7 @@ const STANDALONE_HOOK_LIB_FILES = [
 ] as const;
 
 function listStandaloneHookLibPayloadFilenames(): Set<string> {
-  return new Set<string>([...STANDALONE_HOOK_LIB_FILES, 'config-dir.sh', 'state-lock.mjs']);
+  return new Set<string>([...STANDALONE_HOOK_LIB_FILES, 'config-dir.sh', 'escalation-start.mjs', 'state-lock.mjs']);
 }
 
 const OMC_HOOK_EXTRA_FILENAMES = new Set([
@@ -893,14 +895,13 @@ export const isEmergencyOwnerLive = canonical.isEmergencyOwnerLive;
 `;
 }
 
-export function provisionStandaloneStateLockBridge(packageDir: string, targetPath: string): void {
-  readStandalonePackageIdentity(packageDir);
+function writeStandaloneHookModule(targetPath: string, content: string): void {
   mkdirSync(dirname(targetPath), { recursive: true });
   const tempPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
   const fd = openSync(tempPath, 'wx', 0o755);
   let closed = false;
   try {
-    writeFileSync(fd, standaloneStateLockBridge(packageDir));
+    writeFileSync(fd, content);
     closeSync(fd);
     closed = true;
     renameSync(tempPath, targetPath);
@@ -909,6 +910,28 @@ export function provisionStandaloneStateLockBridge(packageDir: string, targetPat
     if (existsSync(tempPath)) unlinkSync(tempPath);
     throw error;
   }
+}
+
+export function provisionStandaloneStateLockBridge(packageDir: string, targetPath: string): void {
+  writeStandaloneHookModule(targetPath, standaloneStateLockBridge(packageDir));
+}
+
+// The escalation helper is pinned to the package root so its detached re-escalation child can resolve dist/notifications/index.js
+// without CLAUDE_PLUGIN_ROOT, which standalone hook installs do not set.
+function standaloneEscalationStartBridge(packageDir: string): string {
+  const identity = readStandalonePackageIdentity(packageDir);
+  const helperPath = join(identity.root, 'scripts', 'lib', 'escalation-start.mjs');
+  if (!lstatSync(helperPath).isFile()) {
+    throw new Error('Standalone escalation-start provisioning requires scripts/lib/escalation-start.mjs');
+  }
+  return `import { pathToFileURL } from 'node:url';
+const canonical = await import(pathToFileURL(${JSON.stringify(helperPath)}).href);
+export const escalationStartContext = canonical.escalationStartContext;
+`;
+}
+
+export function provisionStandaloneEscalationStartBridge(packageDir: string, targetPath: string): void {
+  writeStandaloneHookModule(targetPath, standaloneEscalationStartBridge(packageDir));
 }
 
 function ensureStandaloneHookScripts(log: (msg: string) => void): void {
@@ -925,6 +948,9 @@ function ensureStandaloneHookScripts(log: (msg: string) => void): void {
   const stateLockDest = join(hooksLibDir, 'state-lock.mjs');
   provisionStandaloneStateLockBridge(packageDir, stateLockDest);
   if (!isWindows()) chmodSync(stateLockDest, 0o755);
+  const escalationStartDest = join(hooksLibDir, 'escalation-start.mjs');
+  provisionStandaloneEscalationStartBridge(packageDir, escalationStartDest);
+  if (!isWindows()) chmodSync(escalationStartDest, 0o755);
 
   // Hook entrypoints import ./lib/*.mjs at module load time. Reconcile the
   // helper payload before replacing entrypoints so an interrupted update cannot
