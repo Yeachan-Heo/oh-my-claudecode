@@ -4,6 +4,7 @@
  * ctx_compress for the session and for each subagent; OMC_COMPRESS_STATS=off hides ctx_stats.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,7 +23,7 @@ vi.mock('../lib/worktree-paths.js', async () => {
 
 type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
-const SWITCHES = ['OMC_STATE_DIR', 'OMC_SESSION_ID', 'OMC_AGENT_ID', 'OMC_OUTPUT_INDEX', 'OMC_COMPRESS_STATS', 'OMC_ENABLE_TOOLS'] as const;
+const SWITCHES = ['OMC_STATE_DIR', 'OMC_SESSION_ID', 'OMC_AGENT_ID', 'OMC_OUTPUT_INDEX', 'OMC_COMPRESS_STATS', 'OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS'] as const;
 const SESSION = 'sess-compress';
 let base = '';
 let outside = '';
@@ -115,6 +116,16 @@ describe('ctx_compress: a project file', () => {
     expect(text).toContain(`retrieve: output_fetch {sha: ${hashOf(text)}, pattern}`);
   });
 
+  it('names output_fetch in the retrieve line only while the output category is on', async () => {
+    const name = writeProjectFile('logs/output-off.log', logWithErrors());
+    const off = replyText(await withEnv({ OMC_DISABLE_TOOLS: 'output' }, () => compress({ path: name })));
+    expect(hashOf(off)).toMatch(/^[0-9a-f]{12}$/);
+    expect(off).not.toContain('output_fetch');
+
+    const on = replyText(await compress({ path: name }));
+    expect(on).toContain('retrieve: output_fetch');
+  });
+
   it('gives the same hash for the same text as path or as content', async () => {
     const original = logWithErrors();
     const name = writeProjectFile('logs/same.log', original);
@@ -144,6 +155,22 @@ describe('ctx_compress: a project file', () => {
     const reply = await compress({ path: outsideFile });
     expect(reply.isError).toBe(true);
     expect(replyText(reply)).toContain('outside the project');
+  });
+
+  it('refuses a FIFO in the project and does not wait for a writer', async () => {
+    if (process.platform === 'win32') return;
+    mkdirSync(join(sandbox.root, 'logs'), { recursive: true });
+    const pipe = join(sandbox.root, 'logs', 'build.pipe');
+    execFileSync('mkfifo', [pipe]);
+    // The writer only ends a blocking read; the handler must refuse the FIFO without it.
+    const writer = spawn('sh', ['-c', 'printf x > "$1"', 'sh', pipe], { stdio: 'ignore' });
+    try {
+      const reply = await compress({ path: 'logs/build.pipe' });
+      expect(reply.isError).toBe(true);
+      expect(replyText(reply)).toContain('not a regular file');
+    } finally {
+      writer.kill();
+    }
   });
 });
 
@@ -243,6 +270,23 @@ describe('ctx_stats: sums of ctx_compress', () => {
 
     const own = replyText(await withEnv({ OMC_SESSION_ID: 'sess-sum' }, () => stats({})));
     expect(own).toContain('scope=session: compressions=3');
+  });
+
+  it('documents that the session is OMC_SESSION_ID, and that without it every call shares the session unknown', async () => {
+    expect(ctxStatsTool.description).toContain('OMC_SESSION_ID');
+    expect(ctxStatsTool.description).toContain("'unknown'");
+
+    const name = writeProjectFile('logs/no-session.log', logWithErrors(3005));
+    const saved = process.env.OMC_SESSION_ID;
+    delete process.env.OMC_SESSION_ID;
+    try {
+      await compress({ path: name });
+    } finally {
+      if (saved === undefined) delete process.env.OMC_SESSION_ID;
+      else process.env.OMC_SESSION_ID = saved;
+    }
+    const rows = readFileSync(savingsLogPath(getOmcRoot(sandbox.root)), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    expect(rows.at(-1)?.session).toBe('unknown');
   });
 
   it('is not registered with OMC_COMPRESS_STATS=off', () => {
