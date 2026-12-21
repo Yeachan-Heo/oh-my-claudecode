@@ -32,19 +32,20 @@ const DEADLINE_LINE = '[Media] deadline reached';
 
 // The transcriber and the frame functions come from the built rules injector, which is already committed on dev: the
 // shipping gate follows only a literal dist path to a committed file, and the new modules ship with the next release
-// build. The module is loaded on first use, so a prompt without media does not pay for it. A missing build, or one that
-// predates these exports, makes the step say so instead of stopping the prompt.
-let builtModule;
+// build. The functions are loaded on first use by the injector's loadMediaUnderstanding(), so a prompt without media does
+// not pay for them. A missing build, or one that predates the loader, makes the step say so instead of stopping the prompt.
+let builtMedia;
 async function loadBuilt() {
-  if (builtModule === undefined) {
+  if (builtMedia === undefined) {
     try {
       const runtimeBase = process.env.CLAUDE_PLUGIN_ROOT || join(__dirname, '..', '..');
-      builtModule = await import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'rules-injector', 'index.js')).href);
+      const built = await import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'rules-injector', 'index.js')).href);
+      builtMedia = typeof built.loadMediaUnderstanding === 'function' ? await built.loadMediaUnderstanding() : null;
     } catch {
-      builtModule = null;
+      builtMedia = null;
     }
   }
-  return builtModule;
+  return builtMedia;
 }
 
 function oneLine(error) {
