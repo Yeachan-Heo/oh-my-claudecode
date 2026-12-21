@@ -258,6 +258,39 @@ describe('session import: Codex rollout', () => {
     expect(document).not.toContain('\\u001b');
   });
 
+  it('preserves JSON field context when redacting decoded secrets', () => {
+    const quarantineSource = join(root, 'json-password-quarantine.jsonl');
+    writeFileSync(
+      quarantineSource,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'check the config'),
+        { type: 'unknown-kind', password: 'violet-canary-quarantine' },
+        mirror('agent_message', 'done'),
+      ]),
+    );
+    const quarantined = importSessionFile(quarantineSource, { importsDir });
+    expect(quarantined.redactions).toBeGreaterThanOrEqual(1);
+    expect(readFileSync(quarantined.quarantinePath!, 'utf8')).not.toContain('violet-canary-quarantine');
+
+    const toolSource = join(root, 'json-password-tool.jsonl');
+    writeFileSync(
+      toolSource,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'check the output'),
+        {
+          type: 'response_item',
+          payload: { type: 'function_call_output', output: { password: 'violet-canary-tool' } },
+        },
+        mirror('agent_message', 'done'),
+      ]),
+    );
+    const tool = importSessionFile(toolSource, { importsDir });
+    expect(tool.redactions).toBeGreaterThanOrEqual(1);
+    expect(readFileSync(tool.documentPath, 'utf8')).not.toContain('violet-canary-tool');
+  });
+
   it('strips ANSI escapes before masking a coloured Authorization credential', () => {
     const source = join(root, 'coloured-auth.jsonl');
     writeFileSync(

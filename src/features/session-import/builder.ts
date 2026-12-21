@@ -3,7 +3,7 @@
  * tool evidence to the turn before it, redacts every string and quarantines records it cannot map.
  */
 import { createHash } from 'crypto';
-import { redactImportedText, redactJsonValue } from './redact.js';
+import { redactImportedText, redactJsonEvidence } from './redact.js';
 import { MAX_QUARANTINE_RECORDS, type ImportedMessage, type QuarantineRecord } from './types.js';
 
 const MAX_EVIDENCE_LINE_CHARS = 400;
@@ -80,11 +80,12 @@ export class ConversationBuilder {
   quarantineRecord(record: number, line: string, reason: QuarantineRecord['reason']): void {
     this.quarantined++;
     if (this.quarantine.length < MAX_QUARANTINE_RECORDS) {
-      let serialized = this.redact(line);
+      let serialized: string;
       try {
-        serialized = JSON.stringify(redactJsonValue(JSON.parse(line), (text) => this.redact(text))) ?? 'null';
+        serialized = redactJsonEvidence(JSON.parse(line), (text) => this.redact(text));
       } catch {
         // Not JSON: the redacted raw line is the evidence.
+        serialized = this.redact(line);
       }
       this.quarantine.push({
         record,

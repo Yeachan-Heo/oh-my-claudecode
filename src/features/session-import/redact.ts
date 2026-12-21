@@ -44,3 +44,12 @@ export function redactJsonValue(value: unknown, redact: (text: string) => string
   }
   return value;
 }
+
+/**
+ * Redact a JSON value for evidence: redact decoded string values first, serialize, then redact the serialized text again
+ * so contextual rules keep field-name context such as `"password":"..."`.
+ */
+export function redactJsonEvidence(value: unknown, redact: (text: string) => string): string {
+  const serialized = JSON.stringify(redactJsonValue(value, redact)) ?? 'null';
+  return redact(serialized);
+}

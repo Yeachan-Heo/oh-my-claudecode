@@ -4,7 +4,7 @@
  * shape are quarantined with a digest and a redacted line, never dropped silently.
  */
 import { boundEvidence, ConversationBuilder, isRecord } from './builder.js';
-import { redactJsonValue } from './redact.js';
+import { redactJsonEvidence } from './redact.js';
 import type { ParsedImport } from './types.js';
 
 function textFromContent(content: unknown): string {
@@ -196,7 +196,7 @@ export function parseCodexRollout(text: string): ParsedImport {
           case 'function_call_output':
           case 'custom_tool_call_output': {
             const output = isRecord(payload.output)
-              ? JSON.stringify(redactJsonValue(payload.output, (text) => builder.redact(text))) ?? ''
+              ? redactJsonEvidence(payload.output, (text) => builder.redact(text))
               : typeof payload.output === 'string'
                 ? builder.redact(payload.output)
                 : '';
