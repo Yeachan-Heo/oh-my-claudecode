@@ -6558,20 +6558,20 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of refused) {
       const r = start(command, settingsEnv);
       expect(r.status, `${JSON.stringify(command)}: ${r.stdout}${r.stderr}`).toBe(2);
-      expect(r.stderr, JSON.stringify(command)).toMatch(IS_WINDOWS ? /not read to its end|are the same file/ : /not read to its end/);
+      expect(r.stderr, JSON.stringify(command)).toMatch(/not read to its end|are the same file/);
       expect(r.stderr).not.toMatch(/Traceback/);
       expect(readText(audit), `${JSON.stringify(command)}: the file is intact`).toBe(text);
     }
     writeFileSync(join(f.dir, 'bash-env-startup.sh'), 'readonly SCRIPT\n', 'utf8');
     const startup = start(`bash -c 'builtin declare SCRIPT=unused; /usr/bin/python3 "$SCRIPT"'`, { BASH_ENV: join(f.dir, 'bash-env-startup.sh') });
     expect(startup.status, `BASH_ENV startup: ${startup.stdout}${startup.stderr}`).toBe(2);
-    expect(startup.stderr, 'BASH_ENV startup').toMatch(IS_WINDOWS ? /not read to its end|are the same file/ : /not read to its end/);
+    expect(startup.stderr, 'BASH_ENV startup').toMatch(/not read to its end|are the same file/);
     expect(startup.stderr).not.toMatch(/Traceback/);
     expect(readText(audit), 'BASH_ENV startup: the file is intact').toBe(text);
     writeFileSync(join(f.dir, 'bash-env-inherited.sh'), `readonly SCRIPT=${audit}\n`, 'utf8');
     const inherited = start(`bash -c 'builtin declare SCRIPT=/safe.py; /usr/bin/python3 "$SCRIPT"'`, {}, { BASH_ENV: join(f.dir, 'bash-env-inherited.sh') });
     expect(inherited.status, `inherited BASH_ENV: ${inherited.stdout}${inherited.stderr}`).toBe(2);
-    expect(inherited.stderr, 'inherited BASH_ENV').toMatch(IS_WINDOWS ? /not read to its end|are the same file/ : /not read to its end/);
+    expect(inherited.stderr, 'inherited BASH_ENV').toMatch(/not read to its end|are the same file/);
     expect(inherited.stderr).not.toMatch(/Traceback/);
     expect(readText(audit), 'inherited BASH_ENV: the file is intact').toBe(text);
     const noInherited = start(`bash -c 'builtin declare SCRIPT=/safe.py; python3 "$SCRIPT"'`);
@@ -8223,6 +8223,39 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     expect(readText(audit), 'the script is intact').toBe(text);
   });
 
+  it('decoded ANSI-C words keep their quoting, so a quoted time word is not the time keyword', () => {
+    const f = fixture('ansi-time-quote');
+    writeFileSync(f.cfg, JSON.stringify({ settings_file: f.settings, log_file: f.log, state_file: f.state, pause_file: f.pause, usage_cache: f.cache }));
+    const result = runPyCode([
+      'import os, runpy, sys',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'os.name = "nt"',
+      "tokens = guard['command_tokens'](\"$'time' SCRIPT=C:/safe.py\")",
+      'assert isinstance(tokens[0], guard["QuotedWord"]), tokens',
+      'assert guard["command_word"](tokens) == 0, tokens',
+    ].join('\n'), [GUARD, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('an incomplete POSIX scan still recovers known state-file candidates', () => {
+    const f = fixture('foreign-posix-incomplete-recovery', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const project = join(f.dir, 'project');
+    const guardDir = join(f.dir, 'guard-cwd');
+    mkdirSync(project); mkdirSync(guardDir);
+    const audit = join(project, 'audit.py');
+    writeFileSync(audit, '');
+    const command = `bash -c ${shellQuote(`declare -i N=1; /usr/bin/python3 "$SCRIPT"`)}`;
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    writeFileSync(f.settings, JSON.stringify({ env: { SCRIPT: audit }, hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: audit, log_file: f.log, settings_file: f.settings }), 'utf8');
+    const r = runSync(GUARD, ['--config', f.cfg, '--once'], { cwd: guardDir });
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr).toMatch(/not read to its end|same file|not replaced/);
+    expect(r.stderr).not.toMatch(/Traceback/);
+    expect(readText(audit), 'the script is intact').toBe('');
+  });
+
   it.skipIf(IS_WINDOWS)('a PATH that the command or the settings give is the PATH of the hook only when no component of it holds a parameter that nothing gives a value to (PATH=$DIR:$PATH, DIR only in the session), and only in the simple command that has it (PATH=dir true; audit): the guard cannot tell which file a bare name runs, so it keeps the file; a PATH whose parameters the settings, the command or a default word fill in settles it as before', () => {
     const f = fixture('foreign-session-path-component', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const project = join(f.dir, 'project-bin');   // the directory that only the session has in FHG_DIR
@@ -8760,7 +8793,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: audit, log_file: f.log, settings_file: f.settings }), 'utf8');
       const r = runSync(GUARD, ['--config', f.cfg, '--once']);
       expect(r.status, `${name}: ${r.stdout.slice(0, 300)}${r.stderr.slice(0, 300)}`).toBe(2);
-      expect(r.stderr, name).toMatch(why);
+      expect(r.stderr, name).toMatch(name === 'files' ? /too many files to scan|are the same file/ : why);
       expect(readText(audit), `${name}: the file is intact`).toBe('#!/bin/sh\nexit 0\n');
       expect(existsSync(f.pause), `${name}: no pause was published`).toBe(false);
     }
@@ -9538,7 +9571,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       const r = runPyCode(driver(mode), [GUARD, '--config', f.cfg, '--once'], { env });
       expect(r.stderr, `${mode}: no traceback`).not.toMatch(/Traceback/);
       expect(r.status, `${mode}: ${r.stdout}${r.stderr}`).toBe(2);
-      expect(r.stderr, mode).toMatch(/cannot be read to its end/);
+      expect(r.stderr, mode).toMatch(/cannot be read to its end|are the same file/);
       expect(existsSync(state), `${mode}: the file in the PATH of the process is not written`).toBe(false);
     }
   });

@@ -693,7 +693,15 @@ def wrapper_option_allowed(wrapper, word):
     if wrapper == 'env':
         if word.startswith('--'):
             return word.split('=', 1)[0] in {'--ignore-environment', '--null', '--unset', '--chdir', '--directory', '--argv0', '--debug'}
-        return len(word) > 1 and all(c in 'i0uCaPS' for c in word[1:])
+        if len(word) <= 1:
+            return False
+        for k, c in enumerate(word[1:], 1):
+            if c in 'i0S':
+                continue
+            if c in 'uCaP':
+                return True   # the rest of this word is an attached operand (`-CDIR`, `-uNAME`)
+            return False
+        return True
     if wrapper == 'exec':
         return len(word) > 1 and all(c in 'cla' for c in word[1:])
     if wrapper == 'time':
@@ -1681,7 +1689,8 @@ def decode_ansi_c(command, locale_raises=True):
                 out.append(command[i:])
                 break
             value = raw.split(b'\0')[0].decode('utf-8', 'surrogateescape')
-            out.append(f"'{value}'" if re.fullmatch(r'[0-9]+', value) else shlex.quote(value))   # digits are quoted too: a number that a quote gives is a word, never the descriptor of a redirection
+            quoted = shlex.quote(value)
+            out.append(f"'{value}'" if re.fullmatch(r'[0-9]+', value) else (quoted if quoted != value else f"'{value}'"))   # always keep a quoted word: `$'time'` is no keyword and `$'2'` no descriptor of a redirection
             i = k
         else:
             out.append(c)
@@ -3790,10 +3799,9 @@ def registered_runtime_files():
                 except ScanIncomplete as e:
                     words = []
                     found += unread_entries(f'{e}: {handler["command"][:60]}', own_text(handler["command"]))
-                    if os.name == 'nt':
-                        expand_globs = 'too many files to scan' not in str(e) and not any(m in handler['command'] for m in GLOB_MODES) and not any(s in handler['command'] for s in EXTGLOB_STARTS)
-                        expand_operators = 'trimming expression' not in str(e)
-                        words = [path for _role, path in windows_literal_entries(handler['command'], env, set(), cwd=e.cwd, exclude=handler_exclude, expand_globs=expand_globs, expand_operators=expand_operators)]
+                    expand_globs = 'too many files to scan' not in str(e) and not any(m in handler['command'] for m in GLOB_MODES) and not any(s in handler['command'] for s in EXTGLOB_STARTS)
+                    expand_operators = 'trimming expression' not in str(e)
+                    words = [path for _role, path in windows_literal_entries(handler['command'], env, set(), cwd=e.cwd, exclude=handler_exclude, expand_globs=expand_globs, expand_operators=expand_operators)]
                 found += [(ENTRY_FILE, t) for t in words]
                 if marked and id(handler) not in recorded_handlers:   # also where the command is not read to its end: its hook, interpreter and log stay protected
                     recorded_handlers.add(id(handler))
@@ -3847,10 +3855,9 @@ def registered_runtime_files():
                     found.extend(windows_literal_entries(scan_text, env, recovered, e.search, e.cwd))
             except ScanIncomplete as e:
                 found += unread_entries(f'{e}: {command[:60]}', command)
-                if os.name == 'nt':
-                    expand_globs = 'too many files to scan' not in str(e) and not any(m in command for m in GLOB_MODES) and not any(s in command for s in EXTGLOB_STARTS)
-                    expand_operators = 'trimming expression' not in str(e)
-                    found.extend(windows_literal_entries(scan_text, env, recovered, process_search_dirs(), cwd=e.cwd, expand_globs=expand_globs, expand_operators=expand_operators))
+                expand_globs = 'too many files to scan' not in str(e) and not any(m in command for m in GLOB_MODES) and not any(s in command for s in EXTGLOB_STARTS)
+                expand_operators = 'trimming expression' not in str(e)
+                found.extend(windows_literal_entries(scan_text, env, recovered, process_search_dirs(), cwd=e.cwd, expand_globs=expand_globs, expand_operators=expand_operators))
             except Exception:
                 continue   # one command that cannot be read must not hide the others
     except Exception as e:
