@@ -6,7 +6,6 @@
  */
 
 import { readStdin } from './lib/stdin.mjs';
-import { mediaReadContext } from './lib/media-memory-hook.mjs';
 
 // Debug logging helper - gated behind OMC_DEBUG env var
 const debugLog = (...args) => {
@@ -44,6 +43,17 @@ async function loadRuntimeModules() {
   }
 }
 
+// Loaded on demand: a missing media module must not take the whole hook down.
+async function loadMediaContext(data) {
+  try {
+    const { mediaReadContext } = await import('./lib/media-memory-hook.mjs');
+    return await mediaReadContext(data);
+  } catch (err) {
+    console.error('media-memory:', err?.message);
+    return null;
+  }
+}
+
 /**
  * Main hook execution
  */
@@ -63,7 +73,7 @@ async function main() {
   try {
     const input = await readStdin();
     const data = JSON.parse(input);
-    mediaContext = await mediaReadContext(data);
+    mediaContext = await loadMediaContext(data);
     await loadRuntimeModules();
 
     // Early exit if imports failed
