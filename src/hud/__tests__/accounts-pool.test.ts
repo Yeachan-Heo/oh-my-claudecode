@@ -136,6 +136,12 @@ describe('accountPoolView and renderAccountPool', () => {
     expect(accountPoolView(accounts, null, T0, { OMC_ACCOUNT_POOL: 'anthropic' }).gatewayDown).toBe(true);
   });
 
+  it('reports a live pid whose command line is not the gateway as down (a recycled pid is no gateway)', () => {
+    writePid(`${process.pid}\n`);
+    writeJournal([]);
+    expect(accountPoolView(accounts, null, T0, {}).gatewayDown).toBe(true);
+  });
+
   it('reports a gateway pid that has exited as down', async () => {
     const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
     await new Promise((done) => child.once('exit', done));

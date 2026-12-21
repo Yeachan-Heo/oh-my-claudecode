@@ -20,7 +20,8 @@ const TOKEN = 'client-token-0123456789';
 const KEY = 'FAKE-KEY-GATEWAY-0001';
 // A pid no process has: the gateway is down.
 const DEAD_PID = 2147483646;
-const T0 = Date.parse('2026-12-16T10:00:00.000Z');
+// A day ago, so the rows of the fixtures stay inside the sweep window of the notice hook (a cursor older than CURSOR_MAX_AGE_MS is swept).
+const T0 = Date.now() - 86_400_000;
 const iso = (ms) => new Date(ms).toISOString();
 const json = JSON.stringify;
 
@@ -403,6 +404,81 @@ describe('StopFailure rows and the files they share: rotation of failures.jsonl 
     expect(existsSync(join(cursors, 'now-session'))).toBe(true);
     expect(existsSync(join(cursors, 'fresh-session'))).toBe(true);
     expect(existsSync(join(cursors, 'old-session'))).toBe(false);
+  });
+});
+
+describe('StopFailure rows and the files they share: rotation of failures.jsonl and the sweep of cursors/', () => {
+  let tmp;
+  let counter = 0;
+  beforeAll(() => {
+    tmp = makeTmp('accounts-notice-files-');
+  });
+  afterAll(() => tmp.cleanup());
+
+  function fixture() {
+    counter += 1;
+    const dir = join(tmp.dir, `c${counter}`);
+    const home = join(dir, 'home');
+    const accounts = join(dir, 'state', 'accounts');
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    mkdirSync(accounts, { recursive: true, mode: 0o700 });
+    const env = { PATH: process.env.PATH, HOME: home, OMC_ACCOUNTS_STATE_DIR: accounts };
+    const run = (payload) => {
+      const r = spawnSync(process.execPath, [HOOK], { input: json(payload), env, encoding: 'utf8', timeout: 45000 });
+      return { status: r.status, out: r.stdout, err: r.stderr };
+    };
+    return { accounts, run };
+  }
+
+  it('rotates failures.jsonl when a row would pass 1 MB: the newest half of the rows is kept, and the new row comes last', () => {
+    const f = fixture();
+    const rows = Array.from({ length: 1100 }, (_, i) => `${json({ t: iso(T0 + i), session_id: 's1', error: 'rate_limit', error_details: `row-${i}-${'x'.repeat(980)}` })}\n`);
+    writeFileSync(join(f.accounts, 'failures.jsonl'), rows.join(''), { mode: 0o600 });
+    expect(statSync(join(f.accounts, 'failures.jsonl')).size).toBeGreaterThan(1024 * 1024);
+    const r = f.run({ hook_event_name: 'StopFailure', session_id: 's1', error: 'rate_limit', error_details: 'new-row' });
+    expect(r.status).toBe(0);
+    const kept = readFileSync(join(f.accounts, 'failures.jsonl'), 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line));
+    expect(kept.length).toBe(551);
+    expect(kept[0].error_details.startsWith('row-550-')).toBe(true);
+    expect(kept.at(-1).error_details).toBe('new-row');
+    expect(kept.some((row) => row.error_details.startsWith('row-0-'))).toBe(false);
+  });
+
+  it('a cursor write sweeps the cursors of sessions untouched for 30 days and keeps the fresh ones', () => {
+    const f = fixture();
+    writeFileSync(join(f.accounts, 'journal.jsonl'), moveRow(T0, 'now-session', 'a', 'b', 'benched'));
+    const cursors = join(f.accounts, 'cursors');
+    mkdirSync(cursors, { recursive: true, mode: 0o700 });
+    writeFileSync(join(cursors, 'old-session'), `${json({ t: iso(T0 - 1), n: 1 })}\n`);
+    const old = new Date(Date.now() - 31 * 86_400_000);
+    utimesSync(join(cursors, 'old-session'), old, old);
+    writeFileSync(join(cursors, 'fresh-session'), `${json({ t: iso(T0 - 1), n: 1 })}\n`);
+    const r = f.run({ hook_event_name: 'Stop', session_id: 'now-session' });
+    expect(r.status).toBe(0);
+    expect(existsSync(join(cursors, 'now-session'))).toBe(true);
+    expect(existsSync(join(cursors, 'fresh-session'))).toBe(true);
+    expect(existsSync(join(cursors, 'old-session'))).toBe(false);
+  });
+
+  it('a swept cursor does not repeat the changes of its session: with no cursor, only the changes of the sweep window are shown', () => {
+    const f = fixture();
+    const now = Date.now();
+    const old = now - 40 * 86_400_000;
+    // Session sess-a had its last change shown 40 days ago. Session sess-b changes, and its cursor write sweeps sess-a's cursor. Then sess-a changes again.
+    writeFileSync(join(f.accounts, 'journal.jsonl'), [
+      moveRow(old, 'sess-a', 'x', 'a', 'benched'),
+      moveRow(now - 2 * 3_600_000, 'sess-b', 'c', 'd', 'benched'),
+      moveRow(now - 1_800_000, 'sess-a', 'a', 'b', 'benched'),
+    ].join(''));
+    const cursors = join(f.accounts, 'cursors');
+    mkdirSync(cursors, { recursive: true, mode: 0o700 });
+    writeFileSync(join(cursors, 'sess-a'), `${json({ t: iso(old), n: 1 })}\n`);
+    utimesSync(join(cursors, 'sess-a'), new Date(old), new Date(old));
+    expect(f.run({ hook_event_name: 'Stop', session_id: 'sess-b' }).status).toBe(0);
+    expect(existsSync(join(cursors, 'sess-a'))).toBe(false);
+    const r = f.run({ hook_event_name: 'Stop', session_id: 'sess-a' });
+    expect(r.status).toBe(0);
+    expect(message(r.out)).toBe('account changed from a to b');
   });
 });
 

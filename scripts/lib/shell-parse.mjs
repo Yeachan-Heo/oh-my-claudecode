@@ -32,8 +32,9 @@ const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together, the $[.
 //          { kind: 'group', text, start, end, closed, parts }      extglob @(...) and array assignment a=(...); parts: the quotes, expansions and
 //                                                                  process substitutions inside the group, read in its one scan whether it is closed or not;
 //                                                                  in an array assignment the text of a comment (a '#' that starts a word, at the group's own level) is not read
-//   heredoc: { delimiter, quoted, strip, start, end, body, terminated, nested, redirStart, parts? } (body = text between the
-//          operator line and the closing line, start/end index it in src; parts: expansions of an unquoted body, offsets in src)
+//   heredoc: { delimiter, quoted, strip, start, end, body, terminated, nested, unread?, redirStart, parts? } (body = text between the
+//          operator line and the closing line, start/end index it in src; parts: expansions of an unquoted body, offsets in src;
+//          unread: a here-document a substitution opened and closed before reading its body, so the body that follows is unread)
 //   errors: [{ kind: 'unterminated' | 'too-deep' | 'ambiguous', what?, start }]
 // The tokenizer never throws on bad input: unterminated constructs end at the end of the text with closed: false.
 // 'ambiguous' marks an arithmetic expression that bash may read two ways or cannot end: the end of $[...], $((...)) or (( )) differs
@@ -134,10 +135,21 @@ class BashLexer {
     this.level--;
   }
 
+  // A $( ), <( ) or array group reads its commands with a queue of its own: the body of a here-document that the line before it opened
+  // starts after the line that ends the command, not after a newline inside the substitution. A here-document that the substitution
+  // opens and never reads has no body in the text, so it is unterminated and its body is unread: the lines after the substitution are
+  // read as the outer command list, and the guards refuse the text rather than guess what bash does with them.
   nested() {
     if (!this.enter()) return { tokens: [], closed: false };
     this.depth++;
-    try { return this.list(true); } finally { this.depth--; this.leave(); }
+    const outer = this.pending;
+    this.pending = [];
+    try { return this.list(true); } finally {
+      for (const h of this.pending) this.heredocs.push({ ...h, start: this.n, end: this.n, body: '', terminated: false, nested: true, unread: true });
+      this.pending = outer;
+      this.depth--;
+      this.leave();
+    }
   }
 
   // A command list until the end of the text or, with untilParen, until the ')' that closes it (not consumed). Subshell
@@ -231,7 +243,7 @@ class BashLexer {
         // A delimiter whose $'...' escapes do not decode is refused: bash may read another word, so the body cannot be found. So is a
         // delimiter with a backslash-newline: bash joins it into the word, and whether the joined word counts as quoted (so whether the
         // body is expanded) is not decided here.
-        const delimiter = heredocDelimiter(word, this.s);
+        const delimiter = decodedWordValue(word, this.s);
         if (delimiter === null || /\\\n/.test(this.s.slice(word.start, word.end))) this.errors.push({ kind: 'ambiguous', what: '<<', start: word.start });
         this.pending.push({ delimiter: delimiter ?? wordValue(word, this.s), quoted: word.parts.some((p) => p.kind === 'single' || p.kind === 'ansi' || p.kind === 'double') || /\\/.test(this.s.slice(word.start, word.end)), strip: op === '<<-', redirStart: start });
       }
@@ -772,14 +784,55 @@ export function wordText(word) {
   return word.parts.map((p) => (p.kind === 'lit' ? p.text : '\u0000')).join('');
 }
 
-// Text of a word after quote removal. Expansions give '' unless src (the text the word was cut from) is passed, which keeps them
-// as written: a here-document delimiter is taken literally ($EOF is the delimiter "$EOF"). Command names need no src.
+function unescapeLiteralQuote(text) {
+  let value = '';
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === '\\' && index + 1 < text.length) {
+      const next = text[index + 1];
+      if (next === '\n') {
+        index += 1;
+        continue;
+      }
+      value += next;
+      index += 1;
+      continue;
+    }
+    value += char;
+  }
+  return value;
+}
+
+function unescapeDoubleQuote(text) {
+  let value = '';
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === '\\' && index + 1 < text.length) {
+      const next = text[index + 1];
+      if (next === '\n') {
+        index += 1;
+        continue;
+      }
+      if (next === '$' || next === '`' || next === '"' || next === '\\') {
+        value += next;
+        index += 1;
+        continue;
+      }
+    }
+    value += char;
+  }
+  return value;
+}
+
+// Text of a word after quote removal, with a backslash-newline continuation removed as Bash removes it. Expansions give '' unless
+// src (the text the word was cut from) is passed, which keeps them as written: a here-document delimiter is taken literally ($EOF
+// is the delimiter "$EOF"). Command names need no src.
 export function wordValue(word, src) {
   const written = (q) => (src === undefined ? '' : src.slice(q.start, q.end));
   return word.parts.map((p) => {
-    if (p.kind === 'lit') return p.text.replace(/\\(.)/gs, '$1');
+    if (p.kind === 'lit') return unescapeLiteralQuote(p.text);
     if (p.kind === 'single' || p.kind === 'ansi') return p.text;
-    if (p.kind === 'double') return p.parts.map((q) => (q.kind === 'lit' ? q.text.replace(/\\([$`"\\\n])/g, '$1') : written(q))).join('');
+    if (p.kind === 'double') return p.parts.map((q) => (q.kind === 'lit' ? unescapeDoubleQuote(q.text) : written(q))).join('');
     return written(p);
   }).join('');
 }
@@ -799,9 +852,10 @@ export function ansiValue(text) {
   return unknown || !/^[\x20-\x7e]*$/.test(value) ? null : value;
 }
 
-// The delimiter of a here-document as bash reads it: quote removal as wordValue does it, and the escapes of $'...' (ansiValue).
-// null when an ANSI-C part does not decode or does not close: the caller refuses the text.
-function heredocDelimiter(word, src) {
+// The value of a word as bash reads it: quote removal as wordValue does it, and the escapes of $'...' (ansiValue).
+// null when an ANSI-C part does not decode or does not close: the caller refuses the text. Used for here-document delimiters and
+// for the command words and redirection targets the role guards read.
+export function decodedWordValue(word, src) {
   let value = '';
   for (const p of word.parts) {
     if (p.kind !== 'ansi') {
