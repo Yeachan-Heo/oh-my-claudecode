@@ -250,6 +250,7 @@ export function drainTrackedChild(pidFile: string, expectedToken: string, scanTo
   let killedDirect = false;
   let identityMismatch = false;
   let identityUnverified = false;
+  let replacementStart: string | null = null;
   let confirmed = true;
   if (pid !== null && pid !== process.pid && isProcessLive(pid)) {
     let identityOk = false;
@@ -261,6 +262,7 @@ export function drainTrackedChild(pidFile: string, expectedToken: string, scanTo
         identityUnverified = true;
       } else if (current !== start) {
         identityMismatch = true;
+        replacementStart = current;
       } else {
         identityOk = true;
       }
@@ -300,15 +302,19 @@ export function drainTrackedChild(pidFile: string, expectedToken: string, scanTo
     if (tokenConfirmed === false) confirmed = false;
     else if (tokenConfirmed === true) independentlyConfirmed = true;
     const remainingTokenProcesses = findTokenProcesses(tokenToUse);
-    if (!killedDirect && !identityMismatch && !identityUnverified && process.platform === 'win32' && pid !== null && (remainingTokenProcesses === null || remainingTokenProcesses.length === 0)) {
+    if (!killedDirect && !identityUnverified && process.platform === 'win32' && pid !== null && (remainingTokenProcesses === null || remainingTokenProcesses.length === 0)) {
       const startTicks = ticksOf(start);
-      if (startTicks === null) {
+      const replacementTicks = identityMismatch ? ticksOf(replacementStart) : null;
+      if (startTicks === null || (identityMismatch && replacementTicks === null)) {
         confirmed = false;
       } else {
         const filters = [
           `$_.ProcessId -ne ${pid}`,
           `$_.CreationDate -ne $null -and ([DateTime]$_.CreationDate).ToUniversalTime().Ticks -ge ${startTicks}`,
         ];
+        if (replacementTicks) {
+          filters.push(`$_.CreationDate -ne $null -and ([DateTime]$_.CreationDate).ToUniversalTime().Ticks -lt ${replacementTicks}`);
+        }
         const cmd = `$ErrorActionPreference = 'Stop'; $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" -ErrorAction Stop | Where-Object { ${filters.join(' -and ')} }); foreach ($child in $children) { Stop-Process -Id $child.ProcessId -Force -ErrorAction SilentlyContinue }; foreach ($child in $children) { Wait-Process -Id $child.ProcessId -Timeout 5 -ErrorAction SilentlyContinue }`;
         try {
           const cleanup = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', cmd], {

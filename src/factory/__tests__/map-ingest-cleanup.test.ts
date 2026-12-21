@@ -19,7 +19,7 @@ import { getProcessStartIdentitySync, isProcessAlive } from '../../platform/inde
 import * as platform from '../../platform/index.js';
 
 describe('tracked gh cleanup', () => {
-  it.skipIf(process.platform !== 'linux')('drain skips Windows descendant cleanup when the tracked PID is reused', async () => {
+  it.skipIf(process.platform !== 'linux')('drain bounds Windows descendant cleanup when the tracked PID is reused', async () => {
     const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
     const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;
     const identitySpy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue('ticks:2');
@@ -28,10 +28,15 @@ describe('tracked gh cleanup', () => {
     const unrelated = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
     writeFileSync(pidFile, JSON.stringify({ pid: unrelated.pid, start: 'ticks:1', token: 'unused-token' }));
     Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
-    spawnSyncMock.mockClear();
+    spawnSyncMock.mockReturnValueOnce({ status: 0, stdout: 'no', stderr: '', output: [], pid: 1, signal: null });
     try {
       expect(drainTrackedChild(pidFile, 'unused-token', true)).toBe(true);
-      expect(spawnSyncMock.mock.calls.some((call) => call[0] === 'powershell')).toBe(false);
+      const call = spawnSyncMock.mock.calls.find((c) => c[0] === 'powershell');
+      expect(call).toBeDefined();
+      const command = (call?.[1] as string[])[3] ?? '';
+      expect(command).toContain('CreationDate');
+      expect(command).toContain('-ge 1');
+      expect(command).toContain('-lt 2');
       expect(isProcessAlive(unrelated.pid!)).toBe(true);
     } finally {
       unrelated.kill('SIGKILL');
