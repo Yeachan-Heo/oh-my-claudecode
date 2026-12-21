@@ -127,7 +127,7 @@ export class DebugSession {
     const parts: Buffer[] = [];
     if (this.outputStart < this.outputChunks.length) {
       parts.push(this.outputChunks[this.outputStart].subarray(this.outputHeadOffset));
-      parts.push(...this.outputChunks.slice(this.outputStart + 1));
+      for (let i = this.outputStart + 1; i < this.outputChunks.length; i++) parts.push(this.outputChunks[i]);
     }
     return Buffer.concat(parts).toString('utf8');
   }
@@ -155,8 +155,15 @@ export class DebugSession {
   private appendOutput(text: string): void {
     // An empty chunk would add an array entry that contributes no bytes, so the cap below would never prune it.
     if (text.length === 0) return;
-    this.outputChunks.push(Buffer.from(text, 'utf8'));
-    this.outputBytes += Buffer.byteLength(text);
+    let bytes = Buffer.from(text, 'utf8');
+    if (bytes.length > MAX_OUTPUT_BYTES) {
+      // Keep only the bounded tail of an oversized event, so the discarded prefix is not pinned by a subarray.
+      let cut = bytes.length - MAX_OUTPUT_BYTES;
+      while (cut < bytes.length && (bytes[cut] & 0xc0) === 0x80) cut++;
+      bytes = Buffer.from(bytes.subarray(cut));
+    }
+    this.outputChunks.push(bytes);
+    this.outputBytes += bytes.length;
     while (this.outputBytes > MAX_OUTPUT_BYTES) {
       const excess = this.outputBytes - MAX_OUTPUT_BYTES;
       const oldest = this.outputChunks[this.outputStart];

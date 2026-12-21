@@ -111,6 +111,42 @@ describe('debug session', () => {
     expect(session.outputText()).toBe(chunks.slice(12).join(''));
   });
 
+  it('reads the retained output when many one-byte chunks fill the cap', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    for (let i = 0; i < 128 * 1024; i++) {
+      session.handleEvent({ event: 'output', body: { category: 'stdout', output: 'a' } });
+    }
+
+    expect(Buffer.byteLength(session.outputText())).toBe(128 * 1024);
+  });
+
+  it('keeps the exact tail when the consumed chunks are compacted', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    const chunks = Array.from({ length: 2_000 }, (_, i) => String(i % 10).repeat(1024));
+    chunks.push('z'.repeat(500));
+    for (const output of chunks) session.handleEvent({ event: 'output', body: { category: 'stdout', output } });
+
+    // 1872 whole chunks are consumed and the surviving head is 500 bytes in, which reaches the compaction branch.
+    expect(session.outputText()).toBe(chunks.join('').slice(-128 * 1024));
+  });
+
+  it('does not pin the discarded prefix of an oversized output event', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    session.handleEvent({ event: 'output', body: { category: 'stdout', output: 'a'.repeat(16 * 1024 * 1024) + 'tail' } });
+
+    // White-box: the retained buffer is bounded, not a subarray of the 16 MiB event.
+    const chunks = (session as unknown as { outputChunks: Buffer[] }).outputChunks;
+    expect(chunks[0].length).toBeLessThanOrEqual(128 * 1024);
+    expect(Buffer.byteLength(session.outputText())).toBe(128 * 1024);
+    expect(session.outputText().endsWith('tail')).toBe(true);
+  });
+
   it('trims one output event larger than the cap to its newest bytes', async () => {
     const session = await DebugSession.open(spec);
     setActiveSession(session);
