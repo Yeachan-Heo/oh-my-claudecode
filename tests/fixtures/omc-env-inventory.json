@@ -154,6 +154,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_DESKTOP",
+      "class": "public"
+    },
+    {
       "name": "OMC_DISABLE_ALIAS_RESOLVER",
       "class": "internal"
     },
@@ -470,11 +474,19 @@
       "class": "public"
     },
     {
+      "name": "OMC_MCP_PAYLOAD_FILTER",
+      "class": "public"
+    },
+    {
       "name": "OMC_MCP_REGISTRY_PATH",
       "class": "internal"
     },
     {
       "name": "OMC_MIGRATE_LEGACY_STATE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MISSION_BOARD_SERVE",
       "class": "public"
     },
     {
@@ -738,6 +750,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_RTK_CHECK",
+      "class": "public"
+    },
+    {
       "name": "OMC_RUNTIME_CLI_PATH",
       "class": "internal"
     },
@@ -799,6 +815,10 @@
     },
     {
       "name": "OMC_STATE_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SUBAGENT_QUESTIONS",
       "class": "public"
     },
     {
@@ -1027,6 +1047,10 @@
     },
     {
       "name": "OMC_TEST_GENERATION_CLEAR_REPLACEMENT_PATH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_NODE_SQLITE_LOAD_FAILURE",
       "class": "internal"
     },
     {
