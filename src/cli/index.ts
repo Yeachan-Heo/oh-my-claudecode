@@ -73,6 +73,7 @@ import { sessionFrictionReportCommand } from './commands/session-friction-report
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { captureTerminalCommand } from './commands/capture-terminal.js';
 import { sessionImportCommand } from './commands/session-import.js';
+import { instructionsCommand } from './commands/instructions.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -107,6 +108,7 @@ import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
 import { factoryCommand } from './commands/factory.js';
 import { sshCommand } from './commands/ssh.js';
+import { egressTunnelCommand } from './commands/egress-tunnel.js';
 import { mcpCommand } from './commands/mcp-registry.js';
 import { guiCommand } from './commands/gui.js';
 import { registerTermCommand } from './commands/term.js';
@@ -2124,8 +2126,10 @@ program.addCommand(goalCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
 program.addCommand(factoryCommand());
 program.addCommand(sshCommand());
+program.addCommand(egressTunnelCommand());
 program.addCommand(mcpCommand());
 program.addCommand(guiCommand());
+program.addCommand(instructionsCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 

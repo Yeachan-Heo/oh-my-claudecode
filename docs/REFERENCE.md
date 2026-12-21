@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (128 Total)](#skills-128-total)
+- [Skills (129 Total)](#skills-129-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -872,6 +872,27 @@ omc mcp add @owner/server --scope project --yes             # Claude Code projec
 - Refused while `disableRemoteMcp` is on (`OMC_SECURITY=strict` or the config file)
 - Without `--yes`, a `y` answer is required; any other answer leaves everything unchanged and exits `1`
 
+### `omc mcp servers`, `omc mcp tools`, `omc mcp call`
+
+List MCP servers and call their tools from the shell. `tools` and `call` are off unless `OMC_MCP_CALL=1` is set.
+
+```bash
+omc mcp servers --json
+OMC_MCP_CALL=1 omc mcp tools github --json
+OMC_MCP_CALL=1 omc mcp call github search_repositories query=omc --json
+OMC_MCP_CALL=1 omc mcp call docs lookup --args '{"topic":"stdio"}'
+OMC_MCP_CALL=1 omc mcp call scratch echo text=hi --stdio 'node ./server.mjs'
+```
+
+- Servers come from the `mcpServers` of the Claude config (`CLAUDE_MCP_CONFIG_PATH` or `~/.claude.json`) and from the project `.mcp.json`; a project server overrides a user server of the same name
+- A project `.mcp.json` server runs only with `--allow-project-servers`; without it the command exits `2`
+- `--stdio '<command line>'` (split on spaces) or `--url <url>` runs an ad hoc server under the given name without saving it
+- Transports: `command` (stdio), `url` (streamable HTTP), `type: "sse"` (SSE); `type: "ws"` is refused
+- `${VAR}` in command, args, env, url and headers is read from the environment; an unset variable exits `2`
+- `call` takes `key=value` pairs; a value that parses as JSON keeps its type (`3`, `true`, `{...}`), any other value is text. `--args` takes a JSON object; a key given in both is an error
+- `servers` prints names, sources and transports only, never env or header values
+- Exit codes: `0` success, `1` the server failed, the tool is unknown, the tool reported an error, or the server answered `401` (the message names `claude mcp login <name>`; OMC keeps no OAuth tokens), `2` usage error or the switch is off
+
 ### `omc gui install`
 
 Add the `qwen-cua-driver` MCP server for desktop control. Off by default: it needs `OMC_COMPUTER=1` and exits `1` without it.
@@ -1190,7 +1211,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (128 Total)
+## Skills (129 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1262,6 +1283,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `intent`                  | Internal requirements intake for non-engineer contributors                      | `/oh-my-claudecode:intent`                  |
 | `interrogate`             | Adversarial three-reviewer panel over a diff or design; run-proven findings, severity-merged verdict | `/oh-my-claudecode:interrogate`             |
 | `in-your-own-words`       | Play back the goal, problem, and success check before work starts              | `/oh-my-claudecode:in-your-own-words`       |
+| `instructions-promote`    | Propose project-memory rules for AGENTS.md or CLAUDE.md as a reviewed PR (needs `OMC_INSTRUCTIONS=1`) | `/oh-my-claudecode:instructions-promote`    |
 | `ketchup`                 | Catch up on everything since your last message, with status lines              | `/oh-my-claudecode:ketchup`                 |
 | `ketchup-video`           | Catch up like `ketchup`, as a short subtitled video of slides                  | `/oh-my-claudecode:ketchup-video`           |
 | `km`                      | Knowledge Work context mode (dev, knowledge, auto) via `omc km`; the hook note also needs `OMC_KNOWLEDGE_MODE=1` ([FEATURES](FEATURES.md#knowledge-work-context)) | `/oh-my-claudecode:km`                      |

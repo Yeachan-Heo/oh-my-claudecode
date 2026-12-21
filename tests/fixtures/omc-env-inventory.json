@@ -202,6 +202,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_EGRESS_TUNNEL",
+      "class": "public"
+    },
+    {
       "name": "OMC_ENABLE_TOOLS",
       "class": "public"
     },
@@ -398,7 +402,15 @@
       "class": "public"
     },
     {
-      "name": "OMC_INTEGRATION_BRANCH",
+            "name": "OMC_INSTRUCTIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_INSTRUCTIONS_BOT",
+      "class": "public"
+    },
+    {
+"name": "OMC_INTEGRATION_BRANCH",
       "class": "public"
     },
     {
@@ -531,6 +543,10 @@
     },
     {
       "name": "OMC_MAX_SIBLING_SESSIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MCP_CALL",
       "class": "public"
     },
     {
@@ -859,9 +875,6 @@
     },
     {
       "name": "OMC_SKILL_MCP",
-      "class": "public"
-    },
-    {
       "name": "OMC_SKIP_HOOKS",
       "class": "public"
     },
