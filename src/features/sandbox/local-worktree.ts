@@ -6,7 +6,7 @@
 import { execFileSync } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
 import { existsSync, readdirSync, realpathSync, rmSync, type Dirent } from 'fs';
-import { tmpdir } from 'os';
+import { homedir, userInfo } from 'os';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
 import { acquireFileLockSync, releaseFileLockSync, withFileLockSync, type FileLockHandle } from '../../lib/file-lock.js';
@@ -55,14 +55,20 @@ export function registryPathFor(root: string): string {
   return resolveOmcPath(`state/sandbox/registry-${registryKeyFor(root)}.json`, root);
 }
 
-/** Registry locks live outside every checkout so deleting a worktree cannot unlink a held lock. */
+/** Registry locks live outside every checkout and independent of per-process temporary-directory settings. */
 export function sandboxLockPathFor(registryPath: string): string {
   const key = createHash('sha256').update(canonicalPath(registryPath)).digest('hex');
+  let home: string;
+  try {
+    home = userInfo().homedir;
+  } catch {
+    home = homedir();
+  }
   const scope =
     typeof process.getuid === 'function'
       ? `uid-${process.getuid()}`
       : createHash('sha256').update(process.env.USER ?? process.env.USERNAME ?? 'user').digest('hex').slice(0, 16);
-  return join(tmpdir(), `omc-sandbox-locks-${scope}`, `${key}.lock`);
+  return join(home, '.omc', 'sandbox-locks', scope, `${key}.lock`);
 }
 
 /** Whether `path` is strictly below `parent`. */
@@ -196,46 +202,65 @@ function nestedSandboxState(location: string): { registries: string[]; roots: st
  * handles are held through checkout removal so a nested snapshot cannot start in the middle of deletion.
  */
 function lockNestedSandboxes(location: string): FileLockHandle[] {
-  const initialState = nestedSandboxState(location);
-  const roots = new Set<string>([location, canonicalPath(location)]);
-  for (const rootPath of initialState.roots) {
-    roots.add(rootPath);
-    roots.add(canonicalPath(rootPath));
-  }
-  const candidateRegistries = new Set([...roots].map((rootPath) => registryPathFor(rootPath)));
-  const lockPaths = new Set<string>();
-  if (existsSync(location)) {
-    for (const registryPath of candidateRegistries) lockPaths.add(sandboxLockPathFor(registryPath));
-  }
-  for (const registryPath of initialState.registries) lockPaths.add(sandboxLockPathFor(registryPath));
-
   const handles: FileLockHandle[] = [];
+  const lockedRegistries = new Set<string>();
+  const candidateRegistries = new Set<string>();
+  const knownRoots = new Set<string>();
+  const ensureRegistryLocked = (registryPath: string): boolean => {
+    candidateRegistries.add(registryPath);
+    if (!existsSync(location) || lockedRegistries.has(registryPath)) return false;
+    lockedRegistries.add(registryPath);
+    const lockPath = sandboxLockPathFor(registryPath);
+    const handle = acquireFileLockSync(lockPath, { timeoutMs: 0 });
+    if (!handle) {
+      throw new SandboxError('nested_sandboxes', `branch at ${location} has an in-flight nested sandbox update at ${lockPath}`);
+    }
+    handles.push(handle);
+    return true;
+  };
+  const addRoot = (rootPath: string): boolean => {
+    let changed = false;
+    for (const root of [rootPath, canonicalPath(rootPath)]) {
+      if (knownRoots.has(root)) continue;
+      knownRoots.add(root);
+      if (ensureRegistryLocked(registryPathFor(root))) changed = true;
+    }
+    return changed;
+  };
+  const inspect = (registryPath: string): void => {
+    if (!existsSync(registryPath)) return;
+    const nested = readRegistry(registryPath);
+    if (Object.keys(nested.snapshots).length > 0 || Object.keys(nested.branches).length > 0) {
+      throw new SandboxError(
+        'nested_sandboxes',
+        `branch at ${location} contains sandbox state at ${registryPath}; release or destroy the nested sandboxes first`,
+      );
+    }
+  };
   try {
-    for (const lockPath of lockPaths) {
-      const handle = acquireFileLockSync(lockPath, { timeoutMs: 0 });
-      if (!handle) {
-        throw new SandboxError('nested_sandboxes', `branch at ${location} has an in-flight nested sandbox update at ${lockPath}`);
+    for (let pass = 0; pass < 8; pass += 1) {
+      const state = nestedSandboxState(location);
+      let changed = false;
+      for (const rootPath of state.roots) {
+        if (existsSync(location) || candidateRegistries.size > 0) {
+          if (addRoot(rootPath)) changed = true;
+        }
       }
-      handles.push(handle);
-    }
-    const checked = new Set<string>();
-    const inspectOnce = (registryPath: string): void => {
-      if (checked.has(registryPath)) return;
-      checked.add(registryPath);
-      if (!existsSync(registryPath)) return;
-      const nested = readRegistry(registryPath);
-      if (Object.keys(nested.snapshots).length > 0 || Object.keys(nested.branches).length > 0) {
-        throw new SandboxError(
-          'nested_sandboxes',
-          `branch at ${location} contains sandbox state at ${registryPath}; release or destroy the nested sandboxes first`,
-        );
+      for (const registryPath of state.registries) {
+        if (ensureRegistryLocked(registryPath)) changed = true;
       }
-    };
-    const finalState = nestedSandboxState(location);
-    for (const registryPath of [...candidateRegistries, ...initialState.registries, ...finalState.registries]) {
-      inspectOnce(registryPath);
+      if (!existsSync(location)) {
+        // Still inspect candidate registries even if the checkout already disappeared.
+        for (const rootPath of state.roots) {
+          candidateRegistries.add(registryPathFor(rootPath));
+          candidateRegistries.add(registryPathFor(canonicalPath(rootPath)));
+        }
+      }
+      const toInspect = new Set([...candidateRegistries, ...state.registries]);
+      for (const registryPath of toInspect) inspect(registryPath);
+      if (!changed) return handles;
     }
-    return handles;
+    throw new SandboxError('nested_sandboxes', `branch at ${location} nested repository set kept changing during cleanup`);
   } catch (error) {
     for (const handle of handles) releaseFileLockSync(handle);
     throw error;

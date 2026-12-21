@@ -633,10 +633,80 @@ describe('local_worktree sandbox provider', () => {
     }
   });
 
-  it('uses a user-scoped temporary lock directory', () => {
-    const parent = basename(dirname(sandboxLockPathFor('/tmp/example-registry.json')));
-    if (typeof process.getuid === 'function') expect(parent).toBe(`omc-sandbox-locks-uid-${process.getuid()}`);
-    else expect(parent).toMatch(/^omc-sandbox-locks-/);
+  it('uses a user-scoped shared lock directory independent of TMPDIR', () => {
+    const lockPath = sandboxLockPathFor('/tmp/example-registry.json');
+    const parent = basename(dirname(lockPath));
+    if (typeof process.getuid === 'function') expect(parent).toBe(`uid-${process.getuid()}`);
+    else expect(parent).toMatch(/^[0-9a-f]{16}$/);
+    expect(lockPath).toContain('sandbox-locks');
+    const previousTmpdir = process.env.TMPDIR;
+    try {
+      process.env.TMPDIR = '/tmp/omc-lock-one';
+      const first = sandboxLockPathFor('/tmp/example-registry.json');
+      process.env.TMPDIR = '/tmp/omc-lock-two';
+      const second = sandboxLockPathFor('/tmp/example-registry.json');
+      expect(second).toBe(first);
+    } finally {
+      if (previousTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = previousTmpdir;
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('blocks destruction when an aliased child repo holds its canonical lock', () => {
+    const stateParent = mkdtempSync(join(tmpdir(), 'omc-sandbox-child-alias-'));
+    const realState = join(stateParent, 'real');
+    mkdirSync(realState);
+    const linkState = join(stateParent, 'link');
+    symlinkSync(realState, linkState);
+    const previousStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = linkState;
+    let lockPath = '';
+    try {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const outer = provider.fork(snapshot.snapshot_id);
+      const child = join(outer.location, 'child');
+      mkdirSync(child, { recursive: true });
+      git(child, ['init', '-q']);
+      lockPath = sandboxLockPathFor(registryPathFor(realpathSync(child)));
+      mkdirSync(dirname(lockPath), { recursive: true });
+      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
+
+      expect(codeOf(() => provider.destroy(outer.branch_isolation_id))).toBe('nested_sandboxes');
+      rmSync(lockPath, { force: true });
+      lockPath = '';
+      expect(provider.destroy(outer.branch_isolation_id)).toBe(true);
+      expect(provider.release(snapshot.snapshot_id)).toBe(true);
+    } finally {
+      if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previousStateDir;
+      if (lockPath) rmSync(lockPath, { force: true });
+      rmSync(stateParent, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses destruction when a new child repo appears with an active lock during scanning', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const outer = provider.fork(snapshot.snapshot_id);
+    let lockPath = '';
+    lockHook.onAcquire = () => {
+      const child = join(outer.location, 'child');
+      mkdirSync(child, { recursive: true });
+      git(child, ['init', '-q']);
+      lockPath = sandboxLockPathFor(registryPathFor(child));
+      mkdirSync(dirname(lockPath), { recursive: true });
+      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
+    };
+    try {
+      expect(codeOf(() => provider.destroy(outer.branch_isolation_id))).toBe('nested_sandboxes');
+    } finally {
+      lockHook.onAcquire = null;
+      if (lockPath) rmSync(lockPath, { force: true });
+    }
+    expect(lockPath).not.toBe('');
+    expect(provider.destroy(outer.branch_isolation_id)).toBe(true);
+    expect(provider.release(snapshot.snapshot_id)).toBe(true);
   });
 
   it('locks nested child repository registries before their first snapshot', () => {
