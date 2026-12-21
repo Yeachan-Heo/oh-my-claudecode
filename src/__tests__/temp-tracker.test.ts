@@ -164,9 +164,9 @@ describe('classifyTempFile', () => {
 
     expect(classifyTempFile(makeFile('test_c.py', join(root, 'claude-1000')))).toBeNull();
 
-    const scratch = join(root, 'work', 'scratch-dir');
-    const inScratch = makeFile('test_s.py', scratch);
-    expect(classifyTempFile(inScratch, { scratchpadDir: scratch })).toBeNull();
+    // The session scratchpad lives under a claude-* tree of the temp root, so the segment rule is what excludes it.
+    const scratchpad = makeFile('test_s.py', join(root, 'claude-1000', 'session', 'scratchpad'));
+    expect(classifyTempFile(scratchpad, { tmpRoot: root })).toBeNull();
 
     // The alternative root exists, so the refusal comes from the containment check and not from a missing root.
     mkdirSync(join(root, 'elsewhere'), { recursive: true });
@@ -423,6 +423,19 @@ describe('session end', () => {
 
     expect(existsSync(file)).toBe(false);
     expect(outcome).toHaveProperty('tempCleanup');
+  });
+
+  it('keeps tracked files with the track switch, which records only, and adds no tempCleanup key', async () => {
+    const project = join(root, 'project-track');
+    initProject(project);
+    const file = makeFile('test_track.py');
+    trackTempFile({ stateDir: join(project, '.omc', 'state'), sessionId: 'sTrack', filePath: file });
+
+    process.env.OMC_TEMP_CLEANUP = 'track';
+    const outcome = await runForegroundSessionEndCleanup(project, 'sTrack', false);
+
+    expect(existsSync(file)).toBe(true);
+    expect(outcome).not.toHaveProperty('tempCleanup');
   });
 
   it('leaves tracked files alone with the switch off', async () => {

@@ -123,11 +123,13 @@ describe('alias-retirement registry', () => {
     // retirements.
     // Raised 116 -> 117 canonical when streamdeck-cmux shipped as a real skill
     // directory; an addition, not an alias retirement.
+    // Raised 117 -> 118 canonical when session-audit shipped as a real skill
+    // directory; an addition, not an alias retirement.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(119);
+    expect(all).toHaveLength(120);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(117);
+    expect(canonical).toHaveLength(118);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });
