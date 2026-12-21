@@ -872,3 +872,36 @@ node scripts/jev-repair-transcript.mjs ~/.claude/projects/<project>/<session>.js
 - **Degradation Contract**: [ADR 03665](https://github.com/Yeachan-Heo/oh-my-claudecode/blob/dev/docs/adr/03665-jev-degradation-contract.md) — how Jev fails gracefully
 - **Env Activation**: [ADR 03672](https://github.com/Yeachan-Heo/oh-my-claudecode/blob/dev/docs/adr/03672-env-activated-active-mode.md) — `:active` syntax and union semantics
 - **Script-Side Points**: [ADR 03671](https://github.com/Yeachan-Heo/oh-my-claudecode/blob/dev/docs/adr/03671-script-side-judgment-channel.md) — hook-script integration points
+
+## Local ONNX decision server
+
+`omc jev-onnx` runs a decision server on this machine. It answers the Jev API on a loopback address, so no request leaves the machine. Its classifiers are ONNX models that score the state text against the question's criteria on CPU.
+
+```bash
+OMC_JEV_ONNX=1 omc jev-onnx serve                       # 127.0.0.1:8768, default model
+export OMC_JEV_ENDPOINT="http://127.0.0.1:8768/v1/systemone"
+```
+
+Steps, in order. Nothing is fetched except by the explicit commands in steps 1 and 2: step 1 installs the runtime packages from the npm registry, step 2 downloads the model files from the model host. Steps 3 and 4 read local files only.
+
+1. `omc jev-onnx install-runtime` installs `onnxruntime-node` and `@huggingface/tokenizers` at pinned versions into `<omc root>/models/onnx/runtime/`. Node 20 or later is required.
+2. `omc jev-onnx download gliclass-edge-v3.0` fetches the default model from its pinned revision. Each file is checked against its size and SHA-256 while it is written. A local GLiClass Instruct export is made with `download <model> --source <official checkpoint>`.
+3. `omc jev-onnx verify <model>` checks the files again. `omc jev-onnx models` lists the catalog.
+4. `omc jev-onnx probe <model> --examples <file.jsonl>` measures accuracy on examples, one object per line: `{"text", "labels", "expected"}`. The probabilities are model estimates, not calibrated guarantees: check the rubric on examples before relying on it. The probe line counts the examples the classifier cut to its token limit (`; 7/20 examples were cut to the token limit`): their probabilities were measured on the head of the text only.
+
+The server is off unless `OMC_JEV_ONNX=1` is set. It refuses any host other than `127.0.0.1` or `::1`, and it answers only `POST /v1/systemone`. A request whose `Host` header is not `127.0.0.1` or `[::1]` (with an optional port) gets 403, so a page on another site cannot read the answers through a DNS name that points here; a body that is not `application/json` gets 415; eight requests in flight get 503. A request over 256 KB gets 413; a question it cannot score gets 422; a classifier failure gets 500, which makes the Jev client degrade to the heuristic twin like any other failed request. When the client closes the connection, the batch stops before its next question.
+
+A request holds 1 to 40 questions (the batch of the compaction hook); 41 gets 422. Each question is one classifier run on CPU, so a 40-question batch may take longer than the hook's 6-second request timeout. That timing is not measured: no batch has been timed on the default model, so compaction with the local endpoint is unverified until one has. A batch that times out gets no answers. A state cut to `OMC_JEV_ONNX_MAX_CHARS`, or by the classifier to its token limit, is read on its head only: such an answer carries `"truncated": true`. The readers of `scripts/lib/jev-answers.mjs` (the compaction hook, the judgment points and the TypeScript client) read a truncated answer as an unreadable one: a choice or a score as absent (the compaction hook counts the result as unrated), a noul as no, as any unreadable noul is. The state of a reserved GLiClass marker (`<<LABEL>>`, `<<SEP>>`, `<<EXAMPLE>>`) is read as text; the same marker in the criteria or the instructions gets 422. The classifier reads roughly 1.5 to 2 KB of state, less the instructions and criteria, so a longer state is cut for every point that sends long text: `learner-extraction` (an excerpt of up to 2000 characters) gets a truncated answer for a long message, and the hook keeps its heuristic. With the local endpoint, compaction rates nothing: a compaction state (the task and up to 40 results of up to 1500 characters each) is far longer than the token limit, so every answer is truncated, the hook scores each result as unrated, and the server still classifies every question (up to 40 classifier runs per request).
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `OMC_JEV_ONNX` | unset | `1` turns `serve` on. |
+| `OMC_JEV_ONNX_THREADS` | `2` | CPU threads per session, 1-8. |
+| `OMC_JEV_ONNX_MAX_LOADED` | `2` | Sessions kept in memory, 1-5; the least recently used is released. |
+| `OMC_JEV_ONNX_MAX_CHARS` | `8000` | Characters of the state read before the classifier cuts it to its model's token limit (512 tokens). The instructions and the criteria are never cut: a question whose instructions and criteria alone exceed the limit gets 422. |
+
+`serve --model <id>` may be repeated; the request's `model` field picks one of the served models, and any other value gets the first.
+
+The models and the runtime live under `<omc root>/models/onnx/` of the project the command runs in, so a server started from another repository finds none of them. `serve` and `models` print the root they read (`onnx root: ...`). Run the server from the repository that holds the models, or download them again there.
+
+The Jev points stay in shadow mode with a local server. Moving a point to active is a decision for the owner, after `probe` has been run on that point's examples.
