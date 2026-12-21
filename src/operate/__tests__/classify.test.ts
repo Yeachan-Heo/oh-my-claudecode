@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { analyzePaneContent } from '../../features/rate-limit-wait/tmux-detector.js';
 import { classifyPane, observePane } from '../../team/pane-readiness.js';
-import { PANE_CLASSES, QUIET_AFTER_MS, classify, type PaneObservation } from '../classify.js';
+import { API_ERROR_PATTERN, PANE_CLASSES, QUIET_AFTER_MS, classify, type PaneObservation } from '../classify.js';
 
 const CORPUS = join(fileURLToPath(new URL('.', import.meta.url)), 'fixtures', 'pane-frames');
 
@@ -97,5 +97,67 @@ describe('pane classifier rules', () => {
       lastEntry: 'none',
     });
     expect(classify(observation)).toBe('pane_dead');
+  });
+
+  const changing = { paneAlive: true, paneUnchangedMs: 0, transcriptUnchangedMs: 0, lastEntry: 'other' as const };
+  const quiet = { paneAlive: true, paneUnchangedMs: QUIET_AFTER_MS, transcriptUnchangedMs: QUIET_AFTER_MS, lastEntry: 'other' as const };
+  const filler = Array.from({ length: 20 }, (_, index) => `output line ${index}`);
+
+  it('does not read a provider error from earlier output: a quiet pane with it above the last lines is stalled', () => {
+    const content = ['API Error: 529 {"type":"error"}', ...filler, '❯ '].join('\n') + '\n';
+    expect(classify(observationFor(content, quiet))).toBe('stalled');
+  });
+
+  it('keeps a changing pane working when a provider error is in its last lines', () => {
+    const content = 'Claude Code\nAPI Error: 529 {"type":"error"}\n❯ \n';
+    expect(classify(observationFor(content, changing))).toBe('working');
+  });
+
+  it('classifies a provider error at the bottom of a quiet pane as api_error', () => {
+    const content = 'Claude Code\nAPI Error: 529 {"type":"error"}\n❯ \n';
+    expect(classify(observationFor(content, quiet))).toBe('api_error');
+  });
+
+  it('does not read a question from earlier output as a waiting prompt', () => {
+    const content = ['(y/n)', ...filler, '❯ '].join('\n') + '\n';
+    expect(classify(observationFor(content, quiet))).toBe('stalled');
+  });
+
+  it('does not match the bare api_error token that the classifier source itself contains', () => {
+    expect(API_ERROR_PATTERN.test('const pattern = API_ERROR_PATTERN;')).toBe(false);
+    expect(API_ERROR_PATTERN.test('API Error: 529 {"type":"error"}')).toBe(true);
+  });
+
+  it('calls a finished turn completed even when its summary names api_error', () => {
+    const content = 'Claude Code\nAdded api_error classification to the operate loop.\n❯ \n';
+    const finished = { ...quiet, lastEntry: 'assistant_text' as const };
+    expect(classify(observationFor(content, finished))).toBe('completed');
+  });
+
+  it('does not read context_full from the summary of a finished turn', () => {
+    const content = 'Claude Code\nThe fix covers the prompt is too long case.\n❯ \n';
+    const finished = { ...quiet, lastEntry: 'assistant_text' as const };
+    expect(classify(observationFor(content, finished))).toBe('completed');
+  });
+
+  it('keeps a quiet pane working while its transcript still changes, as in a long tool run', () => {
+    const observation = observationFor(idle, {
+      paneAlive: true,
+      paneUnchangedMs: QUIET_AFTER_MS,
+      transcriptUnchangedMs: 0,
+      lastEntry: 'other',
+    });
+    expect(classify(observation)).toBe('working');
+  });
+
+  it('waits on a quiet trust dialog', () => {
+    const content = 'Do you trust the files in this folder?\n❯ No, exit\n  Yes, proceed\n';
+    expect(classify(observationFor(content, quiet))).toBe('awaiting_input');
+  });
+
+  it('keeps a changing pane working when a question is in its last lines, and waits on a quiet one', () => {
+    const content = 'Claude Code\nDo you want to make this edit to parser.ts?\n❯ 1. Yes\n  2. No\n';
+    expect(classify(observationFor(content, changing))).toBe('working');
+    expect(classify(observationFor(content, quiet))).toBe('awaiting_input');
   });
 });

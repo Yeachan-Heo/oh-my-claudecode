@@ -17,10 +17,13 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { join, posix, resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { posix, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const ENABLE_ENV = 'OMC_PR_REVIEWERS';
 const DEEP_HISTORY_ENV = 'OMC_PR_REVIEWERS_DEEP_HISTORY';
@@ -29,6 +32,8 @@ const REQUEST_SCHEMA = 'omc.reviewer_request.v0';
 const PATTERN_SUPPORT = 'common_subset';
 const CODEOWNERS_FILES = ['.github/CODEOWNERS', 'CODEOWNERS', 'docs/CODEOWNERS'];
 const HISTORY_LIMIT = 500;
+/** Files ranked per run; a longer change keeps the first ones in path order and reports the cut. */
+const MAX_RANKED_FILES = 300;
 // Domain commits per author count up to this cap, so the domain evidence (12 each) stays below the declared
 // primary contact (800) and the CODEOWNERS match (1000), however many commits an author has. The default cap is 10
 // (at most 120); DEEP_HISTORY_ENV=1 raises it to 50 (at most 600).
@@ -38,6 +43,7 @@ const DEEP_DOMAIN_HISTORY_CAP = 50;
 const LINE_BLAME_FILE_LIMIT = 50;
 // One git call stops after this long, so a very large history cannot hang the plan.
 const GIT_TIMEOUT_MS = 120000;
+const GH_TIMEOUT_MS = 60 * 1000;
 const PR_URL_PATTERN = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d+$/;
 const LOGIN_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,38})$/;
 
@@ -108,9 +114,10 @@ function git(repoPath, args) {
 }
 
 function gh(args) {
-  const result = spawnSync('gh', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-  if (result.error) throw new ReviewerPlanError('gh is not available on PATH', 1);
-  return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
+  const result = spawnSync('gh', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: GH_TIMEOUT_MS });
+  if (result.error?.code === 'ENOENT') throw new ReviewerPlanError('gh is not available on PATH', 1);
+  // A call that timed out or could not run has no status, so no caller reads it as a success.
+  return { status: result.error ? null : result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
 }
 
 /**
@@ -128,12 +135,19 @@ export function compileCodeownersPattern(pattern) {
   return (file) => file.split('/').includes(body);
 }
 
-function readCodeowners(repoPath) {
-  const name = CODEOWNERS_FILES.find((candidate) => existsSync(join(repoPath, candidate)));
-  if (name === undefined) return { rules: [], diagnostics: [] };
+/**
+ * The CODEOWNERS of the base ref, which is the file GitHub applies, not the copy the change may edit. A change that edits a
+ * CODEOWNERS file gets a diagnostic, because the ranking does not use its new owners.
+ */
+function readCodeowners(repoPath, baseRef, changedFiles) {
+  const diagnostics = changedFiles
+    .filter((file) => CODEOWNERS_FILES.includes(file))
+    .map((path) => ({ code: 'codeowners_changed_by_change', path }));
+  const inBase = new Set(git(repoPath, ['ls-tree', '--name-only', baseRef, '--', ...CODEOWNERS_FILES]).split('\n').filter(Boolean));
+  const name = CODEOWNERS_FILES.find((candidate) => inBase.has(candidate));
+  if (name === undefined) return { rules: [], diagnostics };
   const rules = [];
-  const diagnostics = [];
-  readFileSync(join(repoPath, name), 'utf8')
+  git(repoPath, ['show', `${baseRef}:${name}`])
     .split(/\r?\n/)
     .forEach((text, index) => {
       const line = text.trim();
@@ -234,9 +248,10 @@ function loginForEmail(email, identities, self) {
   return identities.get(normalized);
 }
 
-function historyLogins(repoPath, pathspec, identities, self) {
+// History is read from the base, so the commits of the change itself are not evidence of familiarity.
+function historyLogins(repoPath, baseRef, pathspec, identities, self) {
   const logins = new Set();
-  const emails = git(repoPath, ['log', `--max-count=${HISTORY_LIMIT}`, '--format=%aE', '--', `:(literal)${pathspec}`]);
+  const emails = git(repoPath, ['log', `--max-count=${HISTORY_LIMIT}`, '--format=%aE', baseRef, '--', `:(literal)${pathspec}`]);
   for (const email of emails.split('\n')) {
     const login = loginForEmail(email, identities, self);
     if (login !== undefined) logins.add(login);
@@ -312,8 +327,10 @@ function recommend({ repoPath, baseRef, excluded, identities, routes, domainFile
   if (currentBranch(repoPath) === baseRef) {
     throw new ReviewerPlanError(`the checkout is on the base branch ${baseRef}; check out the pull request branch first`);
   }
-  const files = git(repoPath, ['diff', '--name-only', '-z', `${baseRef}...HEAD`, '--']).split('\0').filter((file) => file !== '');
-  const codeowners = readCodeowners(repoPath);
+  const changed = git(repoPath, ['diff', '--name-only', '-z', `${baseRef}...HEAD`, '--']).split('\0').filter((file) => file !== '');
+  const files = changed.slice(0, MAX_RANKED_FILES);
+  const truncation = changed.length > files.length ? [{ code: 'changed_files_truncated', ranked: files.length, changed: changed.length }] : [];
+  const codeowners = readCodeowners(repoPath, baseRef, changed);
   const self = currentUserEmail(repoPath);
   // login -> reason code -> evidence amount (files, commits or blamed lines, by reason)
   const evidence = new Map();
@@ -326,7 +343,7 @@ function recommend({ repoPath, baseRef, excluded, identities, routes, domainFile
   // The domain evidence is opt-in with --domain-files; without it the ranking is the path ranking.
   const mergeBase = domainFiles === undefined ? undefined : git(repoPath, ['merge-base', baseRef, 'HEAD']).trim();
   const blamed = new Set(mergeBase === undefined ? [] : files.slice(0, LINE_BLAME_FILE_LIMIT));
-  const diagnostics = [...codeowners.diagnostics];
+  const diagnostics = [...codeowners.diagnostics, ...truncation];
   if (mergeBase !== undefined) {
     for (const [login, commits] of domainCommitCounts(repoPath, mergeBase, domainFiles, identities, self)) {
       add(login, 'domain_history', Math.min(commits, domainHistoryCap));
@@ -351,11 +368,11 @@ function recommend({ repoPath, baseRef, excluded, identities, routes, domainFile
       route.fallback.forEach((login) => note(login, 'repository_declared_cross_module_fallback'));
     }
 
-    let history = historyLogins(repoPath, file, identities, self);
+    let history = historyLogins(repoPath, baseRef, file, identities, self);
     let historyCode = 'changed_path_git_history';
     const directory = posix.dirname(file);
     if (history.size === 0 && directory !== '.') {
-      history = historyLogins(repoPath, directory, identities, self);
+      history = historyLogins(repoPath, baseRef, directory, identities, self);
       historyCode = 'module_git_history';
     }
     history.forEach((login) => note(login, historyCode));
@@ -396,7 +413,7 @@ function parsePullRequestUrl(value) {
 }
 
 function pullRequest(url) {
-  const result = gh(['pr', 'view', url, '--json', 'author,reviewRequests,reviews,comments']);
+  const result = gh(['pr', 'view', url, '--json', 'author,reviewRequests,reviews,comments,headRefOid']);
   if (result.status !== 0) throw new ReviewerPlanError('gh pr view failed; check gh authentication and the PR URL', 1);
   try {
     return JSON.parse(result.stdout);
@@ -409,9 +426,9 @@ function loginOf(actor) {
   return typeof actor?.login === 'string' ? actor.login.toLowerCase() : null;
 }
 
+// Only the fallback comment this script posts counts as a request made; a human comment that names a reviewer does not.
 function mentionsReviewRequest(body, login) {
-  if (typeof body !== 'string') return false;
-  return new RegExp(`@${login}(?![a-z0-9-])`, 'i').test(body) && /review/i.test(body);
+  return typeof body === 'string' && body.trim() === fallbackCommentBody(login);
 }
 
 function fallbackCommentBody(login) {
@@ -430,6 +447,10 @@ function requestReviewer({ prUrl, execute, repoPath, baseRef, excluded, identiti
   const reviewed = (before.reviews ?? []).some((review) => isOtherPerson(loginOf(review.author)));
   if (requested || reviewed) return { data: { schema: REQUEST_SCHEMA, status: 'already_requested', pr: prUrl }, exitCode: 0 };
 
+  // The ranking reads the local checkout, so it must be the head of this pull request.
+  const head = git(repoPath, ['rev-parse', '--verify', 'HEAD^{commit}']).trim();
+  if (before.headRefOid !== head) return { data: { schema: REQUEST_SCHEMA, status: 'head_mismatch', pr: prUrl }, exitCode: 1 };
+
   const excludedAll = new Set(excluded);
   if (author !== null) excludedAll.add(author);
   const plan = recommend({ repoPath, baseRef, excluded: excludedAll, identities, routes, domainFiles, domainHistoryCap });
@@ -447,8 +468,8 @@ function requestReviewer({ prUrl, execute, repoPath, baseRef, excluded, identiti
   let channel = 'request';
   const edit = gh(['pr', 'edit', prUrl, '--add-reviewer', reviewer]);
   if (edit.status !== 0) {
-    // Only a confirmed permission or visibility refusal earns the comment; network and unknown errors stop here.
-    if (!/\bHTTP (?:403|404)\b/.test(edit.stderr)) {
+    // Only a confirmed permission or visibility refusal earns the comment; network, rate-limit and unknown errors stop here.
+    if (!/\bHTTP (?:403|404)\b/.test(edit.stderr) || /rate limit|abuse/i.test(edit.stderr)) {
       return { data: { schema: REQUEST_SCHEMA, status: 'request_failed', pr: prUrl, reviewer }, exitCode: 1 };
     }
     const comment = gh(['pr', 'comment', prUrl, '--body', fallbackCommentBody(reviewer)]);

@@ -7,6 +7,7 @@
 import { z } from 'zod';
 import type { ToolDef } from '../mcp/tool-registry.js';
 import {
+  HindsightHttpError,
   loadHindsightConfig,
   recallMemories,
   redactHindsightText,
@@ -42,14 +43,21 @@ const reflectInput = z.object(reflectShape);
 const ok = (text: string): ToolResult => ({ content: [{ type: 'text', text }] });
 
 /** An error result. The text is redacted: the server may echo a key back, and a setting may be a secret. */
-function failed(error: unknown): ToolResult {
+function failed(error: unknown, tool: string): ToolResult {
+  if (error instanceof HindsightHttpError) {
+    const excerpt = frameUntrusted(error.excerpt, { tool, source: 'hindsight' });
+    return {
+      content: [{ type: 'text', text: `Hindsight returned HTTP ${error.status}: ${excerpt}` }],
+      isError: true,
+    };
+  }
   const message = error instanceof Error ? error.message : String(error);
   return { content: [{ type: 'text', text: redactHindsightText(message) }], isError: true };
 }
 
-function invalidArguments(issues: z.ZodIssue[]): ToolResult {
+function invalidArguments(issues: z.ZodIssue[], tool: string): ToolResult {
   const details = issues.map((issue) => `${issue.path.join('.') || 'input'}: ${issue.message}`).join('; ');
-  return failed(new Error(`Invalid arguments: ${details}`));
+  return failed(new Error(`Invalid arguments: ${details}`), tool);
 }
 
 /** The server's text as one tool reply: cut to the cap, then framed as untrusted. */
@@ -70,13 +78,13 @@ const recallTool: ToolDef = {
   schema: recallShape,
   handler: async (args) => {
     const input = recallInput.safeParse(args);
-    if (!input.success) return invalidArguments(input.error.issues);
+    if (!input.success) return invalidArguments(input.error.issues, 'hindsight_recall');
     try {
       const config = loadHindsightConfig(validateWorkingDirectory());
       const texts = await recallMemories(config, input.data.query);
       return ok(untrusted(formatRecall(texts, new Date()), 'hindsight_recall'));
     } catch (error) {
-      return failed(error);
+      return failed(error, 'hindsight_recall');
     }
   },
 };
@@ -88,13 +96,13 @@ const retainTool: ToolDef = {
   schema: retainShape,
   handler: async (args) => {
     const input = retainInput.safeParse(args);
-    if (!input.success) return invalidArguments(input.error.issues);
+    if (!input.success) return invalidArguments(input.error.issues, 'hindsight_retain');
     try {
       const config = loadHindsightConfig(validateWorkingDirectory());
       await retainMemory(config, input.data.content, input.data.context);
       return ok(`Memory stored in Hindsight bank "${config.bank}".`);
     } catch (error) {
-      return failed(error);
+      return failed(error, 'hindsight_retain');
     }
   },
 };
@@ -106,13 +114,13 @@ const reflectTool: ToolDef = {
   schema: reflectShape,
   handler: async (args) => {
     const input = reflectInput.safeParse(args);
-    if (!input.success) return invalidArguments(input.error.issues);
+    if (!input.success) return invalidArguments(input.error.issues, 'hindsight_reflect');
     try {
       const config = loadHindsightConfig(validateWorkingDirectory());
       const answer = await reflect(config, input.data.query, input.data.context);
       return ok(untrusted(answer, 'hindsight_reflect'));
     } catch (error) {
-      return failed(error);
+      return failed(error, 'hindsight_reflect');
     }
   },
 };
