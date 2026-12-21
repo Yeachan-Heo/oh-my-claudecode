@@ -89,6 +89,31 @@ describe('mission board state tracking', () => {
     expect(refreshMissionBoardState(subdir, { enabled: true }, 'sess-subdir').missions.some((mission) => mission.agents.some((agent) => agent.ownership === 'agent-subdir'))).toBe(true);
   });
 
+  it('reads and refreshes a legacy subdirectory mission snapshot before normalizing', () => {
+    const root = makeTempDir();
+    execFileSync('git', ['init', '--quiet'], { cwd: root, stdio: 'pipe' });
+    const subdir = join(root, 'packages', 'app');
+    mkdirSync(subdir, { recursive: true });
+    const sessionId = 'sess-legacy-mission';
+    recordMissionAgentStart(root, {
+      sessionId,
+      agentId: 'agent-legacy-mission',
+      agentType: 'oh-my-claudecode:executor',
+      parentMode: 'ultrawork',
+      taskDescription: 'Keep the legacy mission visible',
+      at: '2026-03-09T07:00:00.000Z',
+    }, sessionId);
+    const normalized = join(root, '.omc', 'state', 'sessions', sessionId, 'mission-state.json');
+    const legacy = join(subdir, '.omc', 'state', 'sessions', sessionId, 'mission-state.json');
+    mkdirSync(join(subdir, '.omc', 'state', 'sessions', sessionId), { recursive: true });
+    writeFileSync(legacy, readFileSync(normalized));
+    rmSync(normalized);
+
+    expect(readMissionBoardState(subdir, sessionId)?.missions.some((mission) => mission.agents.some((agent) => agent.ownership === 'agent-legacy-mission'))).toBe(true);
+    expect(listMissionBoardSessionIds(subdir)).toContain(sessionId);
+    expect(refreshMissionBoardState(subdir, { enabled: true }, sessionId).missions.some((mission) => mission.agents.some((agent) => agent.ownership === 'agent-legacy-mission'))).toBe(true);
+  });
+
   it('discovers team missions from the launch directory state anchor', () => {
     const root = makeTempDir();
     execFileSync('git', ['init', '--quiet'], { cwd: root, stdio: 'pipe' });

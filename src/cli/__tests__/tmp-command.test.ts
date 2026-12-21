@@ -64,6 +64,20 @@ describe('omc tmp', () => {
     expect(existsSync(fresh)).toBe(true);
   });
 
+  it('uses the normalized repository state from a subdirectory', () => {
+    const repo = join(root, 'repo-subdir');
+    mkdirSync(repo, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    const subdir = join(repo, 'packages', 'app');
+    mkdirSync(subdir, { recursive: true });
+    const normalizedState = join(repo, '.omc', 'state');
+    const file = makeFile('test_subdir.py');
+    trackTempFile({ stateDir: normalizedState, sessionId: 'sB', filePath: file });
+
+    expect(runTmpCommand('status', { cwd: subdir })).toContain('test_subdir.py');
+    expect(runTmpCommand('forget', { cwd: subdir, filePath: file })).toContain('Forgot 1');
+  });
+
   it('forget removes the row and keeps the file', () => {
     const file = makeFile('test_f.py');
     trackTempFile({ stateDir, sessionId: 'sA', filePath: file });

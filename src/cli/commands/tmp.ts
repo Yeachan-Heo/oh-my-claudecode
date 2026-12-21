@@ -2,7 +2,7 @@
  * `omc tmp` — inspect and clean the temp files tracked under OMC_TEMP_CLEANUP (scripts/lib/temp-tracker.mjs).
  */
 import { join } from 'node:path';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getWorktreeRoot, isSensitiveStateLocation } from '../../lib/worktree-paths.js';
 import { forgetTempPath, listTempTracked, sweepTempCleanup } from '../../../scripts/lib/temp-tracker.mjs';
 
 export type TmpAction = 'status' | 'dry-run' | 'clean' | 'forget';
@@ -10,15 +10,24 @@ export type TmpAction = 'status' | 'dry-run' | 'clean' | 'forget';
 export interface TmpCommandOptions {
   cwd: string;
   filePath?: string;
+  env?: NodeJS.ProcessEnv;
 }
 
 function formatPaths(paths: string[]): string {
   return paths.map((path) => `  ${path}`).join('\n');
 }
 
+function resolveTmpAnchor(cwd: string, env: NodeJS.ProcessEnv): string {
+  const workspaceRoot = findWorkspaceRoot(cwd, env);
+  if (workspaceRoot && (env.OMC_STATE_DIR || !isSensitiveStateLocation(workspaceRoot))) return workspaceRoot;
+  const resolveRoot = env.OMC_STATE_DIR ? getGitTopLevel : getWorktreeRoot;
+  return resolveRoot(cwd) ?? cwd;
+}
+
 /** Runs one `omc tmp` action against the tracked state of the project at `cwd` and returns the text to print. */
 export function runTmpCommand(action: TmpAction, options: TmpCommandOptions): string {
-  const stateDir = join(getOmcRoot(options.cwd), 'state');
+  const env = options.env ?? process.env;
+  const stateDir = join(getOmcRoot(resolveTmpAnchor(options.cwd, env), env), 'state');
   switch (action) {
     case 'status': {
       const rows = listTempTracked(stateDir);
