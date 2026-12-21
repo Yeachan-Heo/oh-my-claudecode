@@ -12,9 +12,9 @@ import {
 } from './channel-lease.js';
 import { PendingChannelStore, channelAckTool } from './channel-pending.js';
 import { registerChannelTool, sendChannelEvent } from './channel-server.js';
-import { rememberEmittedChat } from '../notifications/channel-actions.js';
 import {
   type ChannelSourceContext,
+  channelSourceNames,
   getChannelSource,
   type RegisteredChannelSource,
 } from './channel-sources.js';
@@ -34,7 +34,8 @@ export interface ChannelSourcePlan {
 export interface ChannelRuntime {
   /** Events the sender gate dropped since start. */
   dropped(): number;
-  close(): void;
+  /** Stops the sources, waits for their factories to end, then releases the leases. */
+  close(): Promise<void>;
 }
 
 export function planChannelSources(
@@ -46,7 +47,7 @@ export function planChannelSources(
   const heldElsewhere: string[] = [];
   const leases: { name: string; path: string }[] = [];
   const unknown: string[] = [];
-  for (const name of names) {
+  for (const name of new Set(names)) {
     const source = getChannelSource(name);
     if (!source) {
       unknown.push(name);
@@ -63,6 +64,14 @@ export function planChannelSources(
     started.push(source);
   }
   return { omcRoot: options.omcRoot, owner, started, heldElsewhere, leases, unknown };
+}
+
+/** The plan for the names that OMC_CHANNEL_SOURCES lists in `env`: the inbox when it is unset. */
+export function planChannelSourcesFromEnv(
+  env: { readonly OMC_CHANNEL_SOURCES?: string },
+  options: { omcRoot: string; owner?: LeaseOwner },
+): ChannelSourcePlan {
+  return planChannelSources(channelSourceNames(env.OMC_CHANNEL_SOURCES), options);
 }
 
 /** Instruction lines for the server: sources another session holds, and how to acknowledge durable events. */
@@ -91,6 +100,7 @@ export function startChannelSources(
   const gate = new ChannelGate(options.allowedSenders);
   const controllers = new Map<string, AbortController>();
   const stores: PendingChannelStore[] = [];
+  const running: Promise<void>[] = [];
   for (const source of plan.started) {
     const controller = new AbortController();
     controllers.set(source.name, controller);
@@ -108,35 +118,41 @@ export function startChannelSources(
           return false;
         }
         const meta = event.meta ?? {};
-        // A reply through message_channel is allowed only to a chat that a source emitted in this session.
-        if (meta.chat_id !== undefined) rememberEmittedChat(source.name, String(meta.chat_id));
         if (!store) {
           await sendChannelEvent(server, { source: source.name, content: event.content, meta });
           return true;
         }
-        // The event is stored before it is sent, so a crash after the send does not lose it.
-        const eventId = event.eventId ?? randomUUID();
+        // The event is stored before it is sent, so a crash after the send does not lose it. The id starts with the source
+        // name, so two sources that use the same id do not share an entry.
+        const eventId = `${source.name}:${event.eventId ?? randomUUID()}`;
         store.append({ eventId, content: event.content, meta });
         await sendChannelEvent(server, { source: source.name, content: event.content, meta: { ...meta, event_id: eventId } });
         return true;
       },
       registerTool: (tool) => registerChannelTool(server, tool),
     };
-    Promise.resolve()
-      .then(async () => {
-        // Unacknowledged events from earlier runs go out before this run's events.
-        for (const row of store?.takeForRedelivery() ?? []) {
-          await sendChannelEvent(server, {
-            source: source.name,
-            content: row.content,
-            meta: { ...row.meta, event_id: row.eventId, redelivery: String(row.redeliveries) },
-          });
-        }
-        await source.factory(ctx);
-      })
-      .catch((error: unknown) => {
-        console.error(`[omc-channel] source ${source.name} failed: ${error instanceof Error ? error.message : String(error)}`);
-      });
+    running.push(
+      Promise.resolve()
+        .then(async () => {
+          // Unacknowledged events from earlier runs go out before this run's events.
+          for (const row of store?.takeForRedelivery() ?? []) {
+            try {
+              await sendChannelEvent(server, {
+                source: source.name,
+                content: row.content,
+                meta: { ...row.meta, event_id: row.eventId, redelivery: String(row.redeliveries) },
+              });
+            } catch (error) {
+              // The row stays pending, so the next start sends it again; the other rows and the source still run.
+              console.error(`[omc-channel] redelivery of ${row.eventId} failed: ${error instanceof Error ? error.message : String(error)}`);
+            }
+          }
+          await source.factory(ctx);
+        })
+        .catch((error: unknown) => {
+          console.error(`[omc-channel] source ${source.name} failed: ${error instanceof Error ? error.message : String(error)}`);
+        }),
+    );
   }
   if (stores.length > 0) registerChannelTool(server, channelAckTool(stores));
 
@@ -152,9 +168,10 @@ export function startChannelSources(
 
   return {
     dropped: () => gate.dropped,
-    close: () => {
+    close: async () => {
       for (const timer of refreshTimers) clearInterval(timer);
       for (const controller of controllers.values()) controller.abort();
+      await Promise.allSettled(running);
       for (const lease of plan.leases) releaseLease(lease.path, plan.owner);
     },
   };

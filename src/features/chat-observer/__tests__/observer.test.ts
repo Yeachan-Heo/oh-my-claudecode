@@ -116,6 +116,29 @@ describe('chat observer', () => {
   });
 });
 
+describe('replay keeps every window', () => {
+  it('hands over all windows of a replay that spans hours, with more than 20 of them waiting', async () => {
+    // Each chat speaks 15 minutes after the one before it, so every window closes at the next event: 30 windows over 7 hours.
+    const events = Array.from({ length: 30 }, (_, i) => event({ id: `m${i}`, ts: T0 + i * 15 * 60_000, chatId: `chat-${i}`, chatName: `Chat ${i}` }));
+    const logs: string[] = [];
+    const handled: ChatWindow[] = [];
+    const observer = new ChatObserver({
+      sourceId: 'replay',
+      windows: DEFAULT_WINDOW_OPTIONS,
+      includeDirect: false,
+      onlyChats: [],
+      handle: async window => {
+        handled.push(window);
+      },
+      log: message => logs.push(message),
+      replay: true,
+    });
+    await replayEvents(events, observer);
+    expect(handled).toHaveLength(30);
+    expect(logs).toEqual([]);
+  });
+});
+
 describe('model extraction', () => {
   it('sends the window with the secret masked and asks for a single answer', async () => {
     const prompts: string[] = [];

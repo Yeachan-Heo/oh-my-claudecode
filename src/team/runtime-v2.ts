@@ -3529,6 +3529,8 @@ async function buildRecoveryPaneContext(
       ? currentProviderPath.toLowerCase() === descriptor.binary.toLowerCase()
       : currentProviderPath === descriptor.binary;
   if (!sameProviderPath) throw new Error("provider path changed");
+  // A killed pane can leave its container running under the deterministic name; the relaunch would fail on that name.
+  removeWorkerContainer(descriptor, input.teamName, sagaInput.workerName);
   const agentType = descriptor.provider;
   const workerCwd = worker.working_dir ?? input.cwd;
   const promptMode = isPromptModeAgent(agentType);
@@ -6404,21 +6406,6 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         }
 
         try {
-          const currentProviderPath = currentLaunchBinaryPath(
-            launchDescriptor,
-            input.teamName,
-            sagaInput.workerName,
-          );
-          const sameProviderPath =
-            process.platform === "win32"
-              ? currentProviderPath.toLowerCase() ===
-                launchDescriptor.binary.toLowerCase()
-              : currentProviderPath === launchDescriptor.binary;
-          if (!sameProviderPath) throw new Error("provider path changed");
-        } catch {
-          return { ok: false, error: "launch_descriptor_unresolvable" };
-        }
-        try {
           assertAttested();
         } catch (error) {
           // A split an earlier attempt left behind is stopped through the pane its marker names before the refusal is final.
@@ -6458,9 +6445,11 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           };
         }
         try {
-          const currentProviderPath = resolvePreflightBinaryPath(
-            launchDescriptor.provider,
-          ).path;
+          const currentProviderPath = currentLaunchBinaryPath(
+            launchDescriptor,
+            input.teamName,
+            sagaInput.workerName,
+          );
           const sameProviderPath =
             process.platform === "win32"
               ? currentProviderPath.toLowerCase() ===
@@ -11470,6 +11459,8 @@ export async function shutdownTeamV2(
   }
 
   // Stopping a pane stops only the runtime client; a worker container is removed by name.
+  // Every container is tried before the shutdown is reported failed, so one failure does not leave the others running.
+  const containerFailures: string[] = [];
   for (const worker of config.workers) {
     if (
       !worker.launch_descriptor ||
@@ -11479,12 +11470,17 @@ export async function shutdownTeamV2(
     try {
       removeWorkerContainer(worker.launch_descriptor, sanitized, worker.name);
     } catch (err) {
-      return {
-        outcome: "failed",
-        reason: "worker_container_cleanup_failed",
-        detail: err instanceof Error ? err.message : String(err),
-      };
+      containerFailures.push(
+        `${worker.name}: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
+  }
+  if (containerFailures.length > 0) {
+    return {
+      outcome: "failed",
+      reason: "worker_container_cleanup_failed",
+      detail: containerFailures.join("; "),
+    };
   }
 
   // 5. Ralph completion logging

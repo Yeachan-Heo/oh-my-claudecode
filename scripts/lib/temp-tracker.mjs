@@ -4,7 +4,7 @@
  * Idea and category rules from hermes-agent's disk-cleanup plugin (MIT, plugins/disk-cleanup/disk_cleanup.py):
  * a file a Write call created (its response is of type create) and that matches a test or temp name is tracked; test files
  * go when their session ends, temp files after seven days. Scope is os.tmpdir() only, and never a project: the project
- * directory, a directory with a .git entry, the scratchpad and claude-* trees are excluded.
+ * directory, a directory with a .git entry and the claude-* trees (the session scratchpad is one) are excluded.
  *
  * State per session: <stateDir>/sessions/<sessionId>/temp-tracked.json (with a .bak copy of the previous state).
  * Decisions are appended to <stateDir>/temp-cleanup.log.
@@ -26,11 +26,16 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
+import { withStateFileLockSync } from './atomic-write.mjs';
 
 export const TEMP_CLEANUP_ENV = 'OMC_TEMP_CLEANUP';
 export const TEMP_TRACKED_FILE = 'temp-tracked.json';
 export const TEMP_CLEANUP_LOG = 'temp-cleanup.log';
 export const TEMP_CLEANUP_MAX_PER_RUN = 200;
+// The session lock is held for a read-modify-write of one small file. A holder that outlasts this bound makes the caller skip
+// the file: a tracked row is then kept for the next sweep, and a sweep skips the file for this run.
+const TEMP_LOCK_WAIT_MS = 2000;
+const lockSession = (file, callback) => withStateFileLockSync(file, callback, false, 50, 2000, 3000, TEMP_LOCK_WAIT_MS);
 export const TEMP_MAX_AGE_DAYS = 7;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -192,19 +197,25 @@ export function recordTempFile({ stateDir, sessionId, filePath, tmpRoot, scratch
   if (!check.ok) return check;
   const { hit } = check;
   const file = sessionFile(stateDir, sessionId);
-  const data = readTempTracked(file);
-  if (data.entries.some((entry) => entry.path === hit.path)) return { ok: true, added: false, path: hit.path };
-  data.entries.push({
-    path: hit.path,
-    inode: hit.inode,
-    size: hit.size,
-    category: hit.category,
-    trackedAt: now.toISOString(),
-    sessionId,
+  mkdirSync(dirname(file), { recursive: true });
+  // The read and the write happen under the session file's lock: the parallel hooks of one turn each add a row, and an
+  // unlocked read-modify-write would let the last writer drop the others.
+  const locked = lockSession(file, () => {
+    const data = readTempTracked(file);
+    if (data.entries.some((entry) => entry.path === hit.path)) return { ok: true, added: false, path: hit.path };
+    data.entries.push({
+      path: hit.path,
+      inode: hit.inode,
+      size: hit.size,
+      category: hit.category,
+      trackedAt: now.toISOString(),
+      sessionId,
+    });
+    // A session that tracks a file is live: an ended mark left by an earlier sweep no longer applies to it.
+    writeTempTracked(file, { endedAt: null, entries: data.entries });
+    return { ok: true, added: true, path: hit.path };
   });
-  // A session that tracks a file is live: an ended mark left by an earlier sweep no longer applies to it.
-  writeTempTracked(file, { endedAt: null, entries: data.entries });
-  return { ok: true, added: true, path: hit.path };
+  return locked.acquired ? locked.value : { ok: false, rule: 'locked' };
 }
 
 /**
@@ -285,52 +296,58 @@ function dropReason(entry) {
  */
 export function sweepTempCleanup({ stateDir, endingSessionId, now = new Date(), dryRun = false, max = TEMP_CLEANUP_MAX_PER_RUN }) {
   const result = { deleted: [], candidates: [] };
-  let budget = max;
+  const budget = { left: max };
   for (const file of listSessionFiles(stateDir, endingSessionId)) {
-    const data = readTempTracked(file);
-    const sessionId = basename(dirname(file));
-    const endingNow = sessionId === endingSessionId;
-    const keep = [];
-    let changed = false;
-    for (const entry of data.entries) {
-      if (!isDue(entry, { endingNow, endedAt: data.endedAt, now }) || budget <= 0) {
-        keep.push(entry);
-        continue;
-      }
-      budget -= 1;
-      const reason = dropReason(entry);
-      if (dryRun) {
-        if (reason === null) result.candidates.push(entry.path);
-        keep.push(entry);
-        continue;
-      }
-      if (reason === null) {
-        try {
-          unlinkSync(entry.path);
-          appendLog(stateDir, now, 'DELETED', entry.path, `category=${entry.category}`);
-          result.deleted.push(entry.path);
-          changed = true;
-          continue;
-        } catch (error) {
-          appendLog(stateDir, now, 'ERROR', entry.path, `unlink: ${error?.code ?? 'failed'}`);
-          keep.push(entry);
-          continue;
-        }
-      }
-      appendLog(stateDir, now, 'DROPPED', entry.path, reason);
-      changed = true;
-    }
-    if (dryRun) continue;
-    if (keep.length === 0) {
-      removeTempTrackedFiles(file);
-      continue;
-    }
-    const markEnded = endingNow && data.endedAt === null;
-    if (changed || markEnded) {
-      writeTempTracked(file, { endedAt: markEnded ? now.toISOString() : data.endedAt, entries: keep });
-    }
+    // Read and written under the session lock, so a row that a tool call adds meanwhile is not lost. A file that another
+    // process holds is left for the next sweep.
+    lockSession(file, () => sweepSessionFile(file, { stateDir, endingSessionId, now, dryRun, budget, result }));
   }
   return result;
+}
+
+function sweepSessionFile(file, { stateDir, endingSessionId, now, dryRun, budget, result }) {
+  const data = readTempTracked(file);
+  const sessionId = basename(dirname(file));
+  const endingNow = sessionId === endingSessionId;
+  const keep = [];
+  let changed = false;
+  for (const entry of data.entries) {
+    if (!isDue(entry, { endingNow, endedAt: data.endedAt, now }) || budget.left <= 0) {
+      keep.push(entry);
+      continue;
+    }
+    budget.left -= 1;
+    const reason = dropReason(entry);
+    if (dryRun) {
+      if (reason === null) result.candidates.push(entry.path);
+      keep.push(entry);
+      continue;
+    }
+    if (reason === null) {
+      try {
+        unlinkSync(entry.path);
+        appendLog(stateDir, now, 'DELETED', entry.path, `category=${entry.category}`);
+        result.deleted.push(entry.path);
+        changed = true;
+        continue;
+      } catch (error) {
+        appendLog(stateDir, now, 'ERROR', entry.path, `unlink: ${error?.code ?? 'failed'}`);
+        keep.push(entry);
+        continue;
+      }
+    }
+    appendLog(stateDir, now, 'DROPPED', entry.path, reason);
+    changed = true;
+  }
+  if (dryRun) return;
+  if (keep.length === 0) {
+    removeTempTrackedFiles(file);
+    return;
+  }
+  const markEnded = endingNow && data.endedAt === null;
+  if (changed || markEnded) {
+    writeTempTracked(file, { endedAt: markEnded ? now.toISOString() : data.endedAt, entries: keep });
+  }
 }
 
 /**
@@ -341,12 +358,16 @@ export function forgetTempPath({ stateDir, filePath }) {
   const path = realpathOr(filePath);
   let removed = 0;
   for (const file of listSessionFiles(stateDir)) {
-    const data = readTempTracked(file);
-    const entries = data.entries.filter((entry) => entry.path !== path);
-    if (entries.length === data.entries.length) continue;
-    removed += data.entries.length - entries.length;
-    if (entries.length === 0) removeTempTrackedFiles(file);
-    else writeTempTracked(file, { endedAt: data.endedAt, entries });
+    // Under the session lock, as the sweep. A file that another process holds keeps its row: forget again to remove it.
+    const locked = lockSession(file, () => {
+      const data = readTempTracked(file);
+      const entries = data.entries.filter((entry) => entry.path !== path);
+      if (entries.length === data.entries.length) return 0;
+      if (entries.length === 0) removeTempTrackedFiles(file);
+      else writeTempTracked(file, { endedAt: data.endedAt, entries });
+      return data.entries.length - entries.length;
+    });
+    if (locked.acquired) removed += locked.value;
   }
   return removed;
 }

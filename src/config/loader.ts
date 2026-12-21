@@ -594,6 +594,7 @@ export function validateTeamConfig(config: PluginConfig): void {
     | Record<string, unknown>
     | undefined;
   // Registers the custom providers before the role and ops checks, which accept their names.
+  // The registry is process-wide and the last validated config replaces it.
   registerCustomProviders(team?.customProviders);
   if (!team || typeof team !== "object") return;
   const accountIds = validateTeamAccounts(team.accounts);
@@ -932,6 +933,19 @@ function rejectProjectTeamAccounts(projectConfig: PluginConfig): void {
 }
 
 /**
+ * `team.customProviders` names an executable and its launch arguments, which a worker runs. The project file is part
+ * of the repository, so only the user config may define custom providers. Without the switch the section is ignored
+ * (see registerCustomProviders), so there is nothing to reject.
+ */
+function rejectProjectTeamCustomProviders(projectConfig: PluginConfig): void {
+  if (process.env.OMC_TEAM_CUSTOM_PROVIDERS !== "1") return;
+  const team = (projectConfig as Record<string, unknown>).team;
+  if (team && typeof team === "object" && (team as Record<string, unknown>).customProviders !== undefined) {
+    throw new Error("[OMC] project team.customProviders: not allowed in .claude/omc.jsonc; define custom providers in the user config");
+  }
+}
+
+/**
  * Layer the selected named model profile over the merged files config.
  * Runs before env overrides, so OMC_TEAM_ROLE_OVERRIDES still wins.
  */
@@ -972,6 +986,7 @@ export function loadConfig(workingDirectory?: string): PluginConfig {
   if (projectConfig) {
     validateAutopilotWorkflows(projectConfig, "project");
     rejectProjectTeamAccounts(projectConfig);
+    rejectProjectTeamCustomProviders(projectConfig);
     config = deepMerge(config, projectConfig);
   }
 

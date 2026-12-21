@@ -38,9 +38,9 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { detectWorkContext, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
-import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
 import { offRecordCommand, offRecordMarkedSync, offRecordSwitchOn, parseRecordSwitch, setOffRecord } from './lib/off-record-gate.mjs';
 import { consumeSpokenRequestNote } from './lib/voice-pending.mjs';
+import { formatTimeEnvelope, readPromptMs, timeEnvelopeFile, writePromptMs } from './lib/time-envelope.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
 
@@ -2168,15 +2168,15 @@ const SKILL_TRIGGER_QUESTIONS = JEV_POINTS['skill-trigger'].variants.script.ques
 
 const TASK_SIZE_QUESTIONS = JEV_POINTS['task-size'].variants.script.questionSets[0];
 
-const NO_RECALL_NOTE = 'OMC: no-recall: this prompt runs without memory recall.';
+const NO_RECALL_NOTE = 'OMC: no-recall: no learned skills for this prompt.';
 
 /** The reason of the `omc: help` block: the forms of the record commands and the session's state. */
 function recordHelpReason(offRecord) {
   return [
     'OMC record commands (OMC_OFF_RECORD=1). Write one on the first line of a prompt:',
-    '- omc: off-record: this session sends nothing out and writes no memory',
+    '- omc: off-record: this session sends nothing out and writes no <remember> entry or wiki capture',
     '- omc: on-record: this session sends again',
-    '- omc: no-recall <prompt>: this prompt runs without memory recall',
+    '- omc: no-recall <prompt>: no learned skills for this prompt',
     '- omc: help: this list',
     `off-record: ${offRecord ? 'yes' : 'no'}`,
     'This prompt was not sent to the model. It stays in the host transcript.',
@@ -2331,6 +2331,38 @@ function addTimeLine(output, line) {
  */
 let finishPlanAttestationNotice = null;
 
+/**
+ * `omc: off-record` that recorded nothing (OMC_OFF_RECORD unset, or no session id). The notice joins the single JSON this
+ * hook prints, as systemMessage (suppressOutput is dropped so it shows), and is printed on its own when the hook prints
+ * nothing else. It is shown once. Returns the function that prints it when nothing else was printed.
+ */
+const OFF_RECORD_NOT_STARTED = 'omc: off-record did not start: this session still sends as usual. Off-record needs OMC_OFF_RECORD=1 and a session id.';
+let finishOffRecordNotice = null;
+
+function attachOffRecordNotice() {
+  const print = console.log.bind(console);
+  let pending = OFF_RECORD_NOT_STARTED;
+  console.log = (...args) => {
+    if (pending && typeof args[0] === 'string') {
+      let output = null;
+      try { output = JSON.parse(args[0]); } catch { output = null; }
+      if (output && typeof output === 'object' && !Array.isArray(output)) {
+        output.systemMessage = [output.systemMessage, pending].filter(Boolean).join('\n');
+        delete output.suppressOutput;
+        pending = null;
+        args[0] = JSON.stringify(output);
+      }
+    }
+    print(...args);
+  };
+  return () => {
+    if (!pending) return;
+    const text = pending;
+    pending = null;
+    print(JSON.stringify({ continue: true, systemMessage: text }));
+  };
+}
+
 async function attachPlanAttestationNotice(data, omcRoot) {
   if (process.env.OMC_PLAN_ATTEST_GUARD !== '1') return null;
   try {
@@ -2430,11 +2462,14 @@ async function main() {
     // The off-record switch is written before the Jev calls below, so they see it. A failed write never breaks the hook.
     const recordCommand = offRecordCommand(prompt);
     if (recordCommand) {
+      let recorded = false;
       try {
-        setOffRecord({ sessionId, offRecord: recordCommand === 'off' });
+        recorded = setOffRecord({ sessionId, offRecord: recordCommand === 'off' });
       } catch {
         // The switch stays as it was.
       }
+      // An off-record command that recorded nothing is said out loud: the session would otherwise be taken for private.
+      if (recordCommand === 'off' && !recorded) finishOffRecordNotice = attachOffRecordNotice();
     }
 
     // Record commands act only with OMC_OFF_RECORD=1. `omc: help` blocks the prompt with the list of forms; the host
@@ -3067,4 +3102,7 @@ async function main() {
   }
 }
 
-main().then(() => finishPlanAttestationNotice?.());
+main().then(() => {
+  finishOffRecordNotice?.();
+  finishPlanAttestationNotice?.();
+});

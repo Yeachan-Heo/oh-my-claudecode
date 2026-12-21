@@ -14,9 +14,10 @@ import { homedir } from 'os';
 import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
-import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
+import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { walkKernelPath, WRITE_PATH_FIELDS as PLAN_WRITE_PATH_FIELDS, WRITE_TOOLS as PLAN_WRITE_TOOLS } from './lib/kernel-path.mjs';
-import { carefulLabel, freezeVerdict, guardStateRoot, readGuardState } from './lib/session-guard.mjs';
+import { carefulLabel, freezeVerdict, guardOmcRoot, readGuardState } from './lib/session-guard.mjs';
+import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import { planDirectories } from './lib/plan-reminder.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
@@ -53,9 +54,9 @@ import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteB
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
-import { isBroadDirectory } from './lib/broad-directory.mjs';
 import { writeDeckEntry } from './lib/deck-events.mjs';
 import { isGuardedSource, isTddSkill, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
+import { isBroadDirectory } from './lib/broad-directory.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -3665,7 +3666,7 @@ async function main() {
     // Opt-in session guard (OMC_SESSION_GUARD=1, lib/session-guard.mjs): a session with a state set by session-guard-cli.mjs.
     // A frozen directory refuses the write tools outside it here. The careful mode asks before a destructive Bash command, further
     // down, after the guards that may refuse the call, so their deny always wins over the ask. Without a state nothing here applies.
-    const sessionGuard = process.env.OMC_SESSION_GUARD === '1' && sessionId ? readGuardState(guardStateRoot(), sessionId) : null;
+    const sessionGuard = process.env.OMC_SESSION_GUARD === '1' && sessionId ? await readGuardState(guardOmcRoot(), sessionId) : null;
     if (sessionGuard) {
       const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
       const frozen = freezeVerdict(toolName, data.toolInput || data.tool_input, cwd, sessionGuard);
@@ -3762,6 +3763,15 @@ async function main() {
     // The remind text is attached to the output of this call, unless the output denies or blocks (withContentRuleContext).
     contentRuleContext = contentDecision?.remind ?? null;
 
+
+    // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
+    const tddDeny = await evaluateTddGuard(toolName, data, directory);
+    if (tddDeny) {
+      tddDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(tddDeny, data);
+      return;
+    }
+
     // Opt-in structured result (OMC_AGENT_YIELD=1): the agent_yield call is checked against its declaration and recorded.
     const yieldVerdict = await evaluateAgentYield(toolName, data, omcRoot);
     if (yieldVerdict) {
@@ -3797,14 +3807,6 @@ async function main() {
       } catch { /* fail-open */ }
     }
 
-
-    // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
-    const tddDeny = await evaluateTddGuard(toolName, data, directory);
-    if (tddDeny) {
-      tddDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
-      emitPreToolUseOutput(tddDeny, data);
-      return;
-    }
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
     // shows /dev. Fail-open: any error here leaves the hook behaving as without the checks.
     if (process.env.OMC_SHELL_CHECKS === '1' && (toolName === 'Bash' || toolName === 'PowerShell' || isDevFileCall(toolName))) {
@@ -4182,13 +4184,16 @@ async function main() {
     if (toolName === 'AskUserQuestion') {
       try {
         const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
-        if (pluginRoot) {
+        const notifySessionId = data.session_id || data.sessionId || '';
+        // An off-record session sends nothing out. The built notification module is the file this hook loads, so the
+        // check is made here, before the question text is handed to it.
+        if (pluginRoot && !offRecordMarkedSync(notifySessionId)) {
           const { notify } = await import(pathToFileURL(join(pluginRoot, 'dist', 'notifications', 'index.js')).href);
 
           const toolInput = data.toolInput || data.tool_input || {};
           const questions = toolInput.questions || [];
           const questionText = questions.map(q => q.question || '').filter(Boolean).join('; ') || 'User input requested';
-          const sessionId = data.session_id || data.sessionId || '';
+          const sessionId = notifySessionId;
 
           // Fire and forget - don't block tool execution
           notify('ask-user-question', {
@@ -4210,7 +4215,9 @@ async function main() {
           sessionId: data.session_id || data.sessionId || '',
           kind: 'question',
           toolName,
-          question: questions.map(q => q?.question || '').filter(Boolean).join('; '),
+          toolUseId: data.tool_use_id || data.toolUseId || null,
+          // One line per question: the operator's screen shows the first question first, and the reply matches its first line.
+          question: questions.map(q => q?.question || '').filter(Boolean).join('\n'),
           env: process.env,
         });
       } catch {

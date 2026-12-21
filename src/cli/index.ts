@@ -59,6 +59,7 @@ import { crashListCommand, crashReportCommand, crashShowCommand, printCrashRepor
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { doctorGrepContextCommand } from './commands/doctor-grep-context.js';
 import { jevStatusCommand } from './commands/jev-status.js';
+import { runTmpCommand, type TmpAction, type TmpResult } from './commands/tmp.js';
 import { kmCommand } from './commands/km.js';
 import { docsExportCommand } from './commands/docs-export.js';
 import { whatsNewList, whatsNewRecord } from './commands/whats-new.js';
@@ -70,7 +71,6 @@ import {
   jevOnnxServeCommand,
   jevOnnxVerifyCommand,
 } from './commands/jev-onnx.js';
-import { runTmpCommand, type TmpAction, type TmpResult } from './commands/tmp.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { verifyPrCommand } from './commands/verify-pr.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
@@ -134,11 +134,11 @@ import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
 import { fleetCommand } from './commands/fleet.js';
 import { factoryCommand } from './commands/factory.js';
+import { observeCommand } from './commands/observe.js';
 import { sshCommand } from './commands/ssh.js';
-import { registerTermCommand } from './commands/term.js';
 import { egressTunnelCommand } from './commands/egress-tunnel.js';
 import { mcpCommand } from './commands/mcp-registry.js';
-import { observeCommand } from './commands/observe.js';
+import { registerTermCommand } from './commands/term.js';
 import { webchatCommand } from './commands/webchat.js';
 import { watchCommand } from './commands/watch.js';
 import { channelCommand } from './commands/channel.js';
@@ -304,7 +304,6 @@ program
   .action(async (args: string[]) => {
     process.exitCode = await asideCommand(args || []);
   });
-
 // Document export: renders a Markdown file with a local pandoc (the doc-delivery skill runs it after the user confirms the text).
 const docsCmd = program
   .command('docs')
@@ -321,6 +320,7 @@ docsCmd
   .action((file: string, options: { to: string; out?: string; referenceDoc?: string; force?: boolean }) => {
     process.exit(docsExportCommand(file, options));
   });
+
 
 /**
  * Config command - Show or validate configuration
@@ -1623,20 +1623,6 @@ sessionCmd
   });
 
 /**
- * Skill curator command - status, curation, locks, archive and restore of learned skills
- */
-program
-  .command('skill-curator')
-  .description('Inspect and curate learned skills (see omc skill-curator help)')
-  .helpOption(false)
-  .allowUnknownOption(true)
-  .allowExcessArguments(true)
-  .argument('[args...]', 'skill-curator subcommand arguments')
-  .action((args: string[]) => {
-    process.exitCode = skillCuratorCommand(args ?? []);
-  });
-
-/**
  * Memory command - inspect and remove project memory directives
  */
 const memoryCmd = program
@@ -1789,6 +1775,20 @@ sessionCmd
   .action((options) => {
     const code = sessionPruneCommand({ keepDays: options.keepDays, maxEntries: options.maxEntries, dryRun: options.dryRun, yes: options.yes });
     if (code !== 0) process.exit(code);
+  });
+
+/**
+ * Skill curator command - status, curation, locks, archive and restore of learned skills
+ */
+program
+  .command('skill-curator')
+  .description('Inspect and curate learned skills (see omc skill-curator help)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'skill-curator subcommand arguments')
+  .action((args: string[]) => {
+    process.exitCode = skillCuratorCommand(args ?? []);
   });
 
 /**
@@ -2135,6 +2135,25 @@ planCmd
     planAttestCommand(file, options);
   });
 
+// Authority-surface precheck of a pull request, read through gh (exit 3: a maintainer decides before review).
+program
+  .command('pr-precheck <pr>')
+  .description('Assess a pull request for changes to the authority surface before it is reviewed (reads through gh)')
+  .option('--repo <owner/repo>', 'Repository of the pull request (default: the one in its URL)')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Exit codes: 0 allow_triage, 3 manual_required, 2 the precheck could not run.
+
+Examples:
+  $ omc pr-precheck 7 --repo owner/repo        Assess PR #7 of owner/repo
+  $ omc pr-precheck 7 --json                   Output the assessment as JSON`)
+  .action(async (pr: string, options: { repo?: string; json?: boolean }) => {
+    process.exit(await prPrecheckCommand({ pr, repo: options.repo, json: options.json }));
+  });
+
+// Deep PR verification in a container (switch: OMC_ENABLE_VERIFY_PR=1).
+verifyPrCommand(program);
+
 // Knowledge Work context mode: dev, knowledge or auto (the keyword hook's note needs OMC_KNOWLEDGE_MODE=1).
 const kmCmd = program
   .command('km')
@@ -2208,25 +2227,6 @@ whatsNewCmd
 
 // Named Claude Code sessions driven from the shell (omc term run, init, info).
 registerTermCommand(program);
-
-// Authority-surface precheck of a pull request, read through gh (exit 3: a maintainer decides before review).
-program
-  .command('pr-precheck <pr>')
-  .description('Assess a pull request for changes to the authority surface before it is reviewed (reads through gh)')
-  .option('--repo <owner/repo>', 'Repository of the pull request (default: the one in its URL)')
-  .option('--json', 'Output as JSON')
-  .addHelpText('after', `
-Exit codes: 0 allow_triage, 3 manual_required, 2 the precheck could not run.
-
-Examples:
-  $ omc pr-precheck 7 --repo owner/repo        Assess PR #7 of owner/repo
-  $ omc pr-precheck 7 --json                   Output the assessment as JSON`)
-  .action(async (pr: string, options: { repo?: string; json?: boolean }) => {
-    process.exit(await prPrecheckCommand({ pr, repo: options.repo, json: options.json }));
-  });
-
-// Deep PR verification in a container (switch: OMC_ENABLE_VERIFY_PR=1).
-verifyPrCommand(program);
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
 ralphCommand(program);
@@ -2666,17 +2666,17 @@ if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
 program.addCommand(fleetCommand());
 program.addCommand(factoryCommand());
 program.addCommand(sshCommand());
-program.addCommand(acpCommand());
-if (plansCommandEnabled()) program.addCommand(plansCommand());
 program.addCommand(egressTunnelCommand());
 program.addCommand(mcpCommand());
 program.addCommand(instructionsCommand());
-program.addCommand(serveCommand());
-program.addCommand(observeCommand());
+program.addCommand(acpCommand());
+if (plansCommandEnabled()) program.addCommand(plansCommand());
 program.addCommand(webchatCommand());
 program.addCommand(notifyCommand());
 program.addCommand(watchCommand());
 program.addCommand(channelCommand());
+program.addCommand(serveCommand());
+program.addCommand(observeCommand());
 
 /**
  * Returns the fully-configured commander program.

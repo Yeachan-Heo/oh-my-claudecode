@@ -18,7 +18,7 @@ async function main() {
   try {
     const data = JSON.parse(await readStdin());
     const event = deckEventForHook(data);
-    if (event) writeDeckEntry({ sessionId: data.session_id || data.sessionId || '', kind: event.kind, toolName: event.toolName, env: process.env });
+    if (event) writeDeckEntry({ sessionId: data.session_id || data.sessionId || '', kind: event.kind, toolName: event.toolName, toolUseId: event.toolUseId, env: process.env });
   } catch {
     // The entry is advisory: a failed write never changes what the hook prints.
   }

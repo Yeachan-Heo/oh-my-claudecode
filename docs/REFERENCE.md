@@ -534,7 +534,7 @@ Tag behavior:
 `omc channel launch` starts Claude Code with the `omc-channel` MCP server, which pushes events from channel sources into the session. It needs `OMC_CHANNEL=1` and an interactive session (Claude Code channels are a research preview; the organization must also allow them with `channelsEnabled`). The server is kept out of the shared MCP registry, so ordinary sessions do not run its sources.
 
 ```bash
-OMC_CHANNEL=1 omc channel launch --sources inbox,email -- --model sonnet
+OMC_CHANNEL=1 omc channel launch --sources inbox -- --model sonnet
 OMC_CHANNEL=1 omc channel print-config --sources inbox
 ```
 
@@ -543,10 +543,14 @@ Variables read by the server process:
 | Variable                      | Default | Description |
 | ----------------------------- | ------- | ----------- |
 | `OMC_CHANNEL_MEDIA`           | off     | `1` takes files (Telegram photos and documents, Slack files, Discord attachments) into `<project>/.omc/inbox/<message id>/` and injects them as `[attachment: <path>]`. At most 5 files per message; an image is at most 8 MiB, other files at most `notifications.reply.mediaMaxMb` (default 20 MB), and a larger one is skipped as `[attachment: skipped: too large (limit N)]`. Each file must match a known type (PNG, JPEG, GIF, WebP, MP4, Ogg, WAV, PDF) by its bytes, or it is dropped as `type not recognized`. Discord and Slack files come only from their own https hosts. A message with files and no text is injected as `[user sent N attachment(s)]`. Audio files are transcribed (`[voice] <text>`). Telegram locations and venues are injected in the untrusted-data envelope. The reply shows the turn's phase as a reaction (Telegram 👀 then 👌, Discord 👀 then ✅, Slack `eyes` then `white_check_mark`); the phases need `OMC_CHANNEL_STREAM=progress`, which writes the turn's progress rows. Long notifications are split: Telegram at 4096 characters, Discord at 2000, Slack at `notifications.slack-bot.textChunkLimit` (default 8000). |
-| `OMC_CHANNEL_SOURCES`         | empty   | Comma-separated source names to start. With the default no source runs. `omc channel launch` sets it from `--sources` (default `inbox`, the AI comments that `omc watch comments --sink channel` writes). |
+| `OMC_CHANNEL_SOURCES`         | `inbox` | Comma-separated source names to start. Unset starts the inbox, the AI comments that `omc watch comments --sink channel` writes; an empty value starts no source. `omc channel launch` sets it from `--sources` (default `inbox`). |
 | `OMC_CHANNEL_ALLOWED_SENDERS` | empty   | Comma-separated `<source>:<sender>` entries. An event with a sender reaches the session only when its entry is listed exactly; a bare sender name matches nothing. An event without a sender passes only from a trusted source. |
 
-A durable source keeps each event in `state/channel/<source>/pending.jsonl` until the model calls `channel_ack` with the event's `event_id`. Unacknowledged events are sent again on the next start with `redelivery` set to their count, up to three times, then they move to `dead.jsonl`. A singleton source runs in one session at a time; its lease is `state/channel/<source>.lease` and it is taken over when the holder's process is gone or the lease is not refreshed for 30 seconds. `state/` is the project's OMC state root. Channel content reaches the session framed as untrusted data.
+Only the inbox source ships in this release. The inbox is delivered directly from its queue and does not pass the sender gate, which applies to events a source sends through its context. The durable and singleton options are a framework for later sources: no source here uses them, so `channel_ack`, the lease and redelivery run only with sources registered in tests. A durable source must also be a singleton; registering one without it fails.
+
+The server does not read `OMC_CHANNEL`. The entry that `omc channel print-config` and `omc watch comments --print-mcp-config` write sets it, but the server starts only the sources that `OMC_CHANNEL_SOURCES` names. The `omc channel` and `omc watch` commands check `OMC_CHANNEL` before they run.
+
+A durable source keeps each event in `state/channel/<source>/pending.jsonl` until the model calls `channel_ack` with the event's `event_id`, which is the source name, a colon and the id the source gave the event. Unacknowledged events are sent again on the next start with `redelivery` set to their count, up to three times, then they move to `dead.jsonl`. A singleton source runs in one session at a time; its lease is `state/channel/<source>.lease` and it is taken over when the holder's process is gone or the lease is not refreshed for 30 seconds. `state/` is the project's OMC state root. Channel content reaches the session framed as untrusted data.
 
 ---
 
@@ -758,6 +762,47 @@ omc session friction report --project all --json
 - Highlights context-bloat and operator-friction indicators such as high estimated context usage, large JSONL entries, tool error rates, long idle gaps, failed agents, and hook noise
 - Supports `--limit`, `--session`, `--since`, `--project`, and `--json`
 
+### `omc memory directives`
+
+```bash
+omc memory directives list
+omc memory directives list --json
+omc memory directives remove dir-1a2b3c4d
+```
+
+- Works on the project memory of the current directory (same file as `project_memory_read`)
+- `list` prints each directive with its id and whether it is `active` or `expired`; `--json` prints the same entries as the MCP read
+- `remove <id>` deletes one directive by id and exits with 1 when the id is not found
+- Directives added with `ttl` (for example `2h`) or `expiresAt` stop applying when they expire; expired entries are removed when a new directive is added
+
+### `omc session timeline | turns | usage | compare | export`
+
+```bash
+omc session timeline <id>
+omc session turns <id> --json
+omc session usage --session <id> --since 7d
+omc session compare <idA> <idB>
+omc session export <id> --format md --out session.md
+```
+
+- Read one session transcript (and its `subagents/` transcripts) from the current project; `--project all` reads every local project
+- `timeline` lists prompts, tool calls, compactions, and subagent calls in time order
+- `turns` prints one line per user turn with tool calls and response characters
+- `usage` sums input, output, and cache tokens per model; a repeated message id counts once
+- `compare` prints the difference of turns, tool calls per tool, tokens, and duration (second minus first)
+- `export` writes markdown or JSON without thinking blocks; tool results are cut at 2000 characters unless `--full`; `--out` refuses to overwrite without `--force`
+- `timeline`, `turns`, `compare`, and `export` exit with code 1 and print `session not found: <id>` for an unknown id; `--no-subagents` leaves subagent transcripts out
+
+### `omc memory rebuild | view | clear | skills list | skills promote` (autonomous memory, opt-in)
+
+With `OMC_AUTO_MEMORY=1`, a rebuild reads the earlier sessions of this project that have been idle for 12 hours to 30 days. It asks a fresh `claude` (model `haiku`, one turn) for an extract of each session, then asks once for the summary of all extracts. One rebuild makes at most 8 extract calls and 1 summary call. SessionStart starts a rebuild in the background and injects the summary as the `[AUTO MEMORY]` block.
+
+- `rebuild [--limit N]` runs one rebuild of this project now. `--limit` is from 1 to 8 (default 8). Without `OMC_AUTO_MEMORY=1` it exits with code 2 before it starts anything.
+- `view` prints the summary; `clear` deletes the store of this project only.
+- `skills list` lists the skill drafts; `skills promote <name> [--force]` copies one draft into `.omc/skills`. A rebuild never writes drafts into the project.
+- The store is `<omc state root>/auto-memory/<name>-<hash>/`, one directory per project directory (the hash is of its real path). Each store keeps the extracts (`raw/`), the registry of the sessions read (`jobs.json`), the summary (`memory_summary.md`) and the index (`MEMORY.md`).
+- The summary and the drafts are heuristic. Check them against the repository before relying on them.
+
 ### `omc session import`
 
 ```bash
@@ -819,46 +864,6 @@ omc session search needle --include-archived
 - `prune` removes archives older than `--keep-days` and those beyond the newest `--max-entries`; it deletes only with `--yes` and previews with `--dry-run`
 - `search --include-archived` also searches the archive
 - Opt-in SessionStart hook: `OMC_SESSION_ARCHIVE=1` archives transcripts older than `cleanupPeriodDays` minus 7 days; it never changes or removes the originals
-### `omc memory directives`
-
-```bash
-omc memory directives list
-omc memory directives list --json
-omc memory directives remove dir-1a2b3c4d
-```
-
-- Works on the project memory of the current directory (same file as `project_memory_read`)
-- `list` prints each directive with its id and whether it is `active` or `expired`; `--json` prints the same entries as the MCP read
-- `remove <id>` deletes one directive by id and exits with 1 when the id is not found
-- Directives added with `ttl` (for example `2h`) or `expiresAt` stop applying when they expire; expired entries are removed when a new directive is added
-
-### `omc session timeline | turns | usage | compare | export`
-
-```bash
-omc session timeline <id>
-omc session turns <id> --json
-omc session usage --session <id> --since 7d
-omc session compare <idA> <idB>
-omc session export <id> --format md --out session.md
-```
-
-- Read one session transcript (and its `subagents/` transcripts) from the current project; `--project all` reads every local project
-- `timeline` lists prompts, tool calls, compactions, and subagent calls in time order
-- `turns` prints one line per user turn with tool calls and response characters
-- `usage` sums input, output, and cache tokens per model; a repeated message id counts once
-- `compare` prints the difference of turns, tool calls per tool, tokens, and duration (second minus first)
-- `export` writes markdown or JSON without thinking blocks; tool results are cut at 2000 characters unless `--full`; `--out` refuses to overwrite without `--force`
-- `timeline`, `turns`, `compare`, and `export` exit with code 1 and print `session not found: <id>` for an unknown id; `--no-subagents` leaves subagent transcripts out
-
-### `omc memory rebuild | view | clear | skills list | skills promote` (autonomous memory, opt-in)
-
-With `OMC_AUTO_MEMORY=1`, a rebuild reads the earlier sessions of this project that have been idle for 12 hours to 30 days. It asks a fresh `claude` (model `haiku`, one turn) for an extract of each session, then asks once for the summary of all extracts. One rebuild makes at most 8 extract calls and 1 summary call. SessionStart starts a rebuild in the background and injects the summary as the `[AUTO MEMORY]` block.
-
-- `rebuild [--limit N] [--project DIR] [--exclude-session ID]` runs one rebuild now. `--limit` is from 1 to 8 (default 8). Without `OMC_AUTO_MEMORY=1` it exits with code 2 before it starts anything.
-- `view` prints the summary; `clear` deletes the store of this project only.
-- `skills list` lists the skill drafts; `skills promote <name> [--force]` copies one draft into `.omc/skills`. A rebuild never writes drafts into the project.
-- The store is `<omc state root>/auto-memory/<name>-<hash>/`, one directory per project directory (the hash is of its real path). Each store keeps the extracts (`raw/`), the registry of the sessions read (`jobs.json`), the summary (`memory_summary.md`) and the index (`MEMORY.md`).
-- The summary and the drafts are heuristic. Check them against the repository before relying on them.
 
 ### `omc checkpoint`
 
@@ -888,6 +893,7 @@ With `OMC_AUTO_CHECKPOINT=1`, the UserPromptSubmit and PreToolUse hooks take one
 - `OMC_AUTO_CHECKPOINT_KEEP` (default `50`): newest automatic checkpoints kept; older ones are pruned after each snapshot. Other labels are never pruned automatically.
 - `OMC_AUTO_CHECKPOINT_DAYS` (default `7`): automatic checkpoints older than this many days are pruned.
 - Outside a git repository, automatic checkpoints go to a shadow git directory under the OMC state root (`<OMC_HOME>/state/checkpoints/<project>.git`); the directory itself gets no `.git`.
+- `omc checkpoint list`, `diff` and `rollback` in a terminal read the shadow directory only when `OMC_AUTO_CHECKPOINT=1` is set in that shell too (the hooks get it from the `env` block of the settings file, a plain terminal does not). Without it, a directory outside git reports no checkpoints.
 - The `.omc/` state directory is never part of a snapshot and never removed by a rollback.
 
 #### Turn commits and `omc undo` (`OMC_AUTO_COMMIT=1`, default off)
@@ -899,7 +905,7 @@ With `OMC_AUTO_COMMIT=1`, the first write of a turn saves the user's own dirty t
 
 ### `omc finalize`
 
-Completion gate with receipts. The commands work without any switch; the Stop-hook gate and the ultragoal final-checkpoint check run only with `OMC_FINALIZE=1` (default off). The project lists its checks in the `finalize` section of `.claude/omc.jsonc` (`commands` with `name`, `run`, optional `lane` and `timeoutSec`; `requirePr` and `requireReview`, both default false). Only the project file is read; a `finalize` section in the user config is ignored.
+Completion gate with receipts. The commands work without any switch; the Stop-hook gate and the ultragoal final-checkpoint check run only with `OMC_FINALIZE=1` (default off). The project lists its checks in the `finalize` section of `.claude/omc.jsonc` (`commands` with `name`, `run`, optional `lane` and `timeoutSec`; `requirePr` and `requireReview`, both default false). Only the project file is read, at the repository top-level (also when the command runs in a subdirectory), and the commands run there; a `finalize` section in the user config is ignored. A command `name` is the receipt file name, so it must be a plain identifier (letters, digits, `.`, `_`, `-`) and unique; `run` must be a non-empty string. A malformed config is reported as `cannot be read` by `check`, `run` and the ultragoal checkpoint (the Stop hook releases with that message).
 
 ```bash
 omc finalize init            # propose commands from package.json
@@ -914,7 +920,8 @@ omc finalize require --session <id>
 - A command without a `lane` is always required. A laned command is required when its lane is selected: by `--lanes`, or, in the ultragoal checkpoint, by the lanes of the changed paths (every command counts when no path changed or the base counts no commit).
 - `check` exits 0 only for `COMPLETE`. `NOT_CONFIGURED` (no section) and `OWNER_CONFIRMATION_REQUIRED` exit non-zero.
 - With `OMC_FINALIZE=1` the Stop hook blocks a completion claim while receipts for HEAD are missing, and only in a session armed with `omc finalize require --session <id>` (an ultragoal stop is always checked). It names the missing commands. It blocks at most 3 times per session and commit. A stop_hook_active re-entry never blocks: it releases the stop with a message. A message that ends with a question is not a claim.
-- `omc finalize init` rewrites `.claude/omc.jsonc` as plain JSON, so comments in that file are not kept.
+- `omc finalize init` rewrites `.claude/omc.jsonc` as plain JSON, so comments in that file are not kept. Its section is written to the repository top-level config.
+- A pull request receipt (`requirePr`) is kept only while `check` sees the PR open at HEAD; any other answer, including a failed `gh`, clears it.
 
 ### `omc fleet`
 
@@ -965,20 +972,6 @@ omc lookout scan --strict   # exit 1 when review is recommended (for scripts)
 - Every finding carries `id`, `severity`, `confidence`, `actionable`, `evidence`, and `advice` — the same vocabulary drydock's `--check` audit documents, so a structured contract can be shared by both surfaces
 - `--json` emits the full report; exit codes: `0` for every successful non-strict scan and for strict scans without a review-recommended verdict, `1` for `--strict` with a review-recommended verdict, `2` for a usage/scan error
 - High-risk verdicts pair with approval gates and checkpoints: `omc graph run --approval-mode remote --checkpoint`, `omc checkpoint create`
-
-### `omc docs export`
-
-Converts a Markdown file with a local `pandoc`. The `doc-delivery` skill runs it after the user confirms the text.
-
-```bash
-omc docs export notes.md --to pptx
-omc docs export notes.md --to docx --out out/notes.docx --reference-doc brand.docx
-omc docs export notes.md --to pdf --out out/notes.pdf --force
-```
-
-- Formats: `pptx`, `docx`, `pdf`, `md`. The output extension must match `--to`; the default output sits next to the input
-- PDF needs `typst` (preferred) or `xelatex` on `PATH`; a missing tool exits `2` and names what to install
-- An existing output is not replaced without `--force` (exit `1`); a path that resolves outside the working directory and the `--out` directory is refused
 
 ### `omc mcp search`
 
@@ -1035,6 +1028,20 @@ OMC_MCP_CALL=1 omc mcp call scratch echo text=hi --stdio 'node ./server.mjs'
 - `call` takes `key=value` pairs; a value that parses as JSON keeps its type (`3`, `true`, `{...}`), any other value is text. `--args` takes a JSON object; a key given in both is an error
 - `servers` prints names, sources and transports only, never env or header values
 - Exit codes: `0` success, `1` the server failed, the tool is unknown, the tool reported an error, or the server answered `401` (the message names `claude mcp login <name>`; OMC keeps no OAuth tokens), `2` usage error or the switch is off
+
+### `omc docs export`
+
+Converts a Markdown file with a local `pandoc`. The `doc-delivery` skill runs it after the user confirms the text.
+
+```bash
+omc docs export notes.md --to pptx
+omc docs export notes.md --to docx --out out/notes.docx --reference-doc brand.docx
+omc docs export notes.md --to pdf --out out/notes.pdf --force
+```
+
+- Formats: `pptx`, `docx`, `pdf`, `md`. The output extension must match `--to`; the default output sits next to the input
+- PDF needs `typst` (preferred) or `xelatex` on `PATH`; a missing tool exits `2` and names what to install
+- An existing output is not replaced without `--force` (exit `1`); a path that resolves outside the working directory and the `--out` directory is refused
 
 ### Graph approval gates (remote approvals)
 
@@ -1395,6 +1402,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `intent`                  | Internal requirements intake for non-engineer contributors                      | `/oh-my-claudecode:intent`                  |
 | `interrogate`             | Adversarial three-reviewer panel over a diff or design; run-proven findings, severity-merged verdict | `/oh-my-claudecode:interrogate`             |
 | `in-your-own-words`       | Play back the goal, problem, and success check before work starts              | `/oh-my-claudecode:in-your-own-words`       |
+| `instructions-promote`    | Propose project-memory rules for AGENTS.md or CLAUDE.md as a reviewed PR (needs `OMC_INSTRUCTIONS=1`) | `/oh-my-claudecode:instructions-promote`    |
 | `ketchup`                 | Catch up on everything since your last message, with status lines              | `/oh-my-claudecode:ketchup`                 |
 | `ketchup-video`           | Catch up like `ketchup`, as a short subtitled video of slides                  | `/oh-my-claudecode:ketchup-video`           |
 | `km`                      | Knowledge Work context mode (dev, knowledge, auto) via `omc km`; the hook note also needs `OMC_KNOWLEDGE_MODE=1` ([FEATURES](FEATURES.md#knowledge-work-context)) | `/oh-my-claudecode:km`                      |
@@ -1628,6 +1636,7 @@ Set `OMC_TEAM_CUSTOM_PROVIDERS=1` to enable `team.customProviders` (default off;
 - `outputFormat`: `text` (default) or `jsonl-last-message` (the last assistant message of JSON lines).
 - Names match `^[a-z][a-z0-9-]{0,30}$` and may not collide with a built-in provider.
 - A worker launch records the hash of its entry. Changing the entry makes a resume fail with `provider_config_changed`.
+- Only the user config may define `team.customProviders`. With the switch on, a project `.claude/omc.jsonc` that sets it makes `loadConfig` throw, as it does for `team.accounts`, because the project file comes from the repository and an entry names an executable that workers run. With the switch off the project section is ignored like the user one, with the same warning.
 
 ## Hooks System
 

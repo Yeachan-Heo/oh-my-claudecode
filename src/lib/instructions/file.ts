@@ -60,12 +60,13 @@ export function chooseInstructionTarget(root: string, requested: string | undefi
   return 'AGENTS.md';
 }
 
-interface BlockBounds {
+export interface BlockBounds {
   start: number;
   end: number;
 }
 
-function blockBounds(lines: string[]): BlockBounds | null {
+/** The indexes of the start and end marker lines in `lines`, or null when the file has no block. */
+export function blockBounds(lines: string[]): BlockBounds | null {
   const starts: number[] = [];
   const ends: number[] = [];
   lines.forEach((line, index) => {
@@ -87,12 +88,17 @@ export function readInstructionBlock(content: string): string[] | null {
   return lines.slice(bounds.start + 1, bounds.end);
 }
 
+/** The rule id a line is marked with, or null when it carries no marker. */
+export function ruleIdOfLine(line: string): string | null {
+  return RULE_MARKER.exec(line)?.[1] ?? null;
+}
+
 /** The rule ids marked in the block, in order. Empty when the file has no block. */
 export function instructionBlockIds(content: string): string[] {
   const ids: string[] = [];
   for (const line of readInstructionBlock(content) ?? []) {
-    const match = RULE_MARKER.exec(line);
-    if (match) ids.push(match[1]);
+    const id = ruleIdOfLine(line);
+    if (id !== null) ids.push(id);
   }
   return ids;
 }

@@ -19,15 +19,13 @@ export function messageChannelTool(deps: MessageChannelDeps): ChannelToolDefinit
   return {
     name: 'message_channel',
     description:
-      'Send, react to, or upload a file to a chat. channel is telegram, discord-bot, slack-bot, a chat adapter, or a source ' +
-      'that emitted the chat. For a configured chat pass target (the chat id from the notification config). For a reply ' +
-      'to a source chat pass chat_id (the id from the event meta). Tokens come from the notification config.',
+      'Send, react to, or upload a file to a chat. channel is telegram, discord-bot, slack-bot, or a chat adapter. ' +
+      'Pass target (the chat id from the notification config) for a configured chat. Tokens come from the notification config.',
     inputSchema: {
       type: 'object',
       properties: {
         action: { type: 'string', description: 'send, react, upload-file, or send-rich (Telegram only)' },
-        channel: { type: 'string', description: 'Platform or source name' },
-        chat_id: { type: 'string', description: 'Chat id that a source emitted in this session (replies only)' },
+        channel: { type: 'string', description: 'Platform or chat adapter name' },
         target: { type: 'string', description: 'Configured chat id: the Telegram chat id, or the Discord or Slack channel id' },
         message: { type: 'string', description: 'Text to send; caption for upload-file' },
         replyTo: { type: 'string', description: 'Message id to reply to' },
@@ -59,18 +57,29 @@ function parseRequest(args: Record<string, unknown>): ChannelActionRequest {
     replyTo: text(args, 'replyTo'),
     messageId: text(args, 'messageId'),
     emoji: text(args, 'emoji'),
-    remove: args.remove === true,
+    remove: flag(args, 'remove'),
     media: text(args, 'media'),
     filename: text(args, 'filename'),
     title: text(args, 'title'),
   };
 }
 
-/** An optional argument as a string. Numbers are accepted, since models send ids as numbers. */
+/**
+ * An optional argument as a string. Integers within the safe range are accepted, since models send ids as numbers;
+ * a larger number is already rounded by JSON, so it is refused rather than sent as a different id.
+ */
 function text(args: Record<string, unknown>, key: string): string | undefined {
   const value = args[key];
   if (value === undefined || value === null) return undefined;
   if (typeof value === 'string') return value;
-  if (typeof value === 'number') return String(value);
+  if (typeof value === 'number' && Number.isSafeInteger(value)) return String(value);
   throw new Error(`${key} must be a string`);
+}
+
+/** An optional flag. Only a real boolean counts: the string "true" is refused, not read as false. */
+function flag(args: Record<string, unknown>, key: string): boolean {
+  const value = args[key];
+  if (value === undefined || value === null) return false;
+  if (typeof value === 'boolean') return value;
+  throw new Error(`${key} must be a boolean`);
 }

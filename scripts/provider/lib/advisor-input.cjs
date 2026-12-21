@@ -22,7 +22,7 @@
 const { createHash } = require('node:crypto');
 const { lstatSync, readFileSync, realpathSync, statSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
-const { join, posix: posixPath, relative, win32: win32Path } = require('node:path');
+const { join, posix: posixPath, relative, sep, win32: win32Path } = require('node:path');
 const { guardConfig } = require('../provider-bash-guard.cjs');
 const { pathWithin } = require('./pathform.cjs');
 const { ADVISOR_STATUSES } = require('./vocab.cjs');
@@ -61,6 +61,20 @@ const KEY_NAME_PATTERN = /^\.env(\.|$)|\.pem$|^id_rsa(\.|$)/;
 // Windows drops trailing dots and spaces from a name (`.git.` and `.env ` are `.git` and `.env`), so they are dropped before
 // the comparison; the 8.3 short names (GIT~1) are expanded by the native realpath of win32, not here.
 const trimTrailing = (name) => name.replace(/[. ]+$/, '');
+// The names compare without case on every platform: Windows and macOS file systems open `.GIT` as `.git`, and realpath
+// keeps the requested casing. Windows also drops trailing dots and spaces (`.git.` is `.git`, `.env ` is `.env`) and
+// opens `.env::$DATA` and `.env:name` as `.env` while realpath keeps the stream suffix, so a Windows name cuts both.
+const nameFold = (platform) => (name) => {
+  const lower = name.toLowerCase();
+  return platform === 'win32' ? trimTrailing(lower).replace(/:.*/s, '') : lower;
+};
+const CREDENTIAL_REFUSAL = 'credential pattern (login of the host, copies of the session settings, provider key and profile files)';
+// The refusal of a relative path by its components and file name, each normalized by fold; null when allowed.
+function locationRefusal(components, fileName, fold) {
+  if (components.some((x) => FORBIDDEN_COMPONENTS.has(fold(x)))) return 'component .git, .claude or .omc (shared repository state and session configuration)';
+  if (KEY_NAME_PATTERN.test(fold(fileName))) return 'key file (.env*, *.pem, id_rsa*)';
+  return null;
+}
 // A reserve for the trimming marker, so a result with the marker added does not exceed the cap.
 const MARKER_RESERVE = 64;
 
@@ -74,7 +88,7 @@ function verifyPath(raw, base, { realpathFn, env = process.env, platform = proce
   const pathApi = platform === 'win32' ? win32Path : posixPath;
   const resolveReal = realpathFn || realpathFor(platform);
   const credentials = credentialPatterns(env);
-  if (credentials.some((re) => caseless(re).test(raw))) return { refusal: 'credential pattern (login of the host, copies of the session settings, provider key and profile files)' };
+  if (credentials.some((re) => caseless(re).test(raw))) return { refusal: CREDENTIAL_REFUSAL };
   const absolute = pathApi.isAbsolute(raw) ? raw : pathApi.join(base, raw);
   let real;
   try { real = resolveReal(absolute); } catch { return { refusal: 'inaccessible (missing file, permissions or a broken symlink)' }; }
@@ -84,25 +98,22 @@ function verifyPath(raw, base, { realpathFn, env = process.env, platform = proce
   // the actual on-disk casing, so compare it case-sensitively: case-sensitive NTFS directories can hold distinct siblings).
   if (!pathWithin(real, baseReal, platform, { caseInsensitive: false })) return { refusal: `outside the worktree (${base})` };
   // The resolved path can spell a credential name that the raw form hid (a Windows 8.3 alias, a symlink target).
-  if (credentials.some((re) => caseless(re).test(real))) return { refusal: 'credential pattern (login of the host, copies of the session settings, provider key and profile files)' };
+  if (credentials.some((re) => caseless(re).test(real))) return { refusal: CREDENTIAL_REFUSAL };
   const rel = pathApi.relative(baseReal, real);
-  // The names compare without case on every platform: Windows and macOS file systems open `.GIT` as `.git`, and realpath
-  // keeps the requested casing. Windows also drops trailing dots and spaces (`.git.` is `.git`, `.env ` is `.env`) and
-  // opens `.env::$DATA` and `.env:name` as `.env` while realpath keeps the stream suffix, so a Windows name cuts both.
-  const foldName = (name) => {
-    const lower = name.toLowerCase();
-    return platform === 'win32' ? trimTrailing(lower).replace(/:.*/s, '') : lower;
-  };
-  if (rel.split(platform === 'win32' ? /[\\/]/ : '/').some((x) => FORBIDDEN_COMPONENTS.has(foldName(x)))) return { refusal: 'component .git, .claude or .omc (shared repository state and session configuration)' };
-  if (KEY_NAME_PATTERN.test(foldName(pathApi.basename(rel)))) return { refusal: 'key file (.env*, *.pem, id_rsa*)' };
+  const location = locationRefusal(rel.split(platform === 'win32' ? /[\\/]/ : '/'), pathApi.basename(rel), nameFold(platform));
+  if (location) return { refusal: location };
   return { real };
 }
 
 // The refusal of a path that an answer may write: the name rules of verifyPath, for a path that may not exist yet (so there
 // is no realpath). rel is the slash-separated path relative to the worktree; the caller refuses symbolic links and paths
-// outside it. Returns the refusal reason, or null when the path may be written.
+// outside it. Trailing dots and spaces are dropped on every platform, so a write of `.git./x` is refused on Linux too.
+// Returns the refusal reason, or null when the path may be written.
 function writeRefusal(raw, rel, env = process.env) {
-  return credentialRefusal(raw, env) ?? locationRefusal(rel);
+  if (credentialPatterns(env).some((re) => caseless(re).test(raw))) return CREDENTIAL_REFUSAL;
+  const fold = nameFold(process.platform);
+  const components = rel.split('/');
+  return locationRefusal(components, components[components.length - 1], (name) => trimTrailing(fold(name)));
 }
 
 // Question fields: a line `NAME: text` starts a field only when NAME is one of the template fields (TEMPLATE); other
@@ -368,7 +379,7 @@ function buildInput({ env, question, planSection, context, token }) {
   let totalBytes = 0;
   let embeddedCount = 0;
   for (const { raw, real } of named) {
-    const rel = baseReal ? slashed(relative(baseReal, real), nodePath) : real;
+    const rel = baseReal ? relative(baseReal, real).split(sep).join('/') : real;
     let st = null;
     try { st = statSync(real); } catch { st = null; }
     if (!st || !st.isFile()) return { refused: true, status: ADVISOR_STATUSES.REFUSED_PATH, message: `path ${raw} refused (not a regular file)` };

@@ -17,9 +17,8 @@ import {
   readEffectRecord,
   sha256Hex,
   transitionEffect,
-  type EffectDecision,
-  type EffectRecord,
 } from './journal.js';
+import type { EffectDecision, EffectRecord } from './types.js';
 
 const EFFECT_ID_MAX_CHARS = 200;
 const ARGS_MAX_BYTES = 64 * 1024;

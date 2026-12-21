@@ -99,9 +99,6 @@ describe('alias-retirement registry', () => {
     // addition, not an alias retirement.
     // Raised 81 -> 83 canonical when statechart/ketchup-video shipped as
     // real skill directories; this is an addition, not an alias retirement.
-    // Raised 85 -> 86 canonical when accounts shipped as a real skill directory; this is an addition, not an alias retirement.
-    // Raised 86 -> 87 canonical when handoff shipped as a real skill
-    // directory; this is an addition, not an alias retirement.
     // Raised 87 -> 88 canonical when accounts (r2/kd-07) and task-list (#5629)
     // shipped as real skill directories; additions, not alias retirements.
     // Raised 88 -> 91 canonical when agent-topology, standup and video-pipeline
@@ -119,8 +116,18 @@ describe('alias-retirement registry', () => {
     // learn-codebase, beads, doc-sync, release-watch, plan-clusters,
     // design-audit, pathfinder and screenpipe shipped as real skill
     // directories; additions, not alias retirements.
-    // Raised 111 -> 123 canonical when annotate, aside, guard, import-session, instructions-promote,
-    // mcp-call, migrate-config, session-audit, streamdeck-cmux, ui-design-qa, verify-pr and webchat
+    // Raised 111 -> 112 canonical when guard shipped as a real skill directory;
+    // an addition, not an alias retirement.
+    // Raised 112 -> 116 canonical when aside, ui-design-qa, import-session and
+    // migrate-config shipped as real skill directories; additions, not alias
+    // retirements.
+    // Raised 116 -> 117 canonical when streamdeck-cmux shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 117 -> 118 canonical when session-audit shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 118 -> 119 canonical when annotate shipped as a real skill directory; an addition, not an alias retirement.
+    // Raised 119 -> 120 canonical when webchat shipped as a real skill directory; an addition, not an alias retirement.
+    // Raised 120 -> 123 canonical when the instructions-promote, manual mcp-call and manual verify-pr skills
     // shipped as real skill directories; additions, not alias retirements.
     const all = createBuiltinSkills();
     expect(all).toHaveLength(125);

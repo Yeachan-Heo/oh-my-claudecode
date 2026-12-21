@@ -78,6 +78,7 @@ shift
 case "$cmd" in
   has-session) [[ -f "$TMUX_STATE" ]] ;;
   new-session)
+    if [[ "${TMUX_FAIL:-0}" == "1" ]]; then exit 1; fi
     dir=""
     while [[ $# -gt 0 ]]; do
       if [[ "$1" == "-c" ]]; then dir="$2"; shift; fi
@@ -92,6 +93,8 @@ esac
 STUB
 
 # omc stands for the verify-pr modes exec and vm: OMC_HAS_EXEC=1 / OMC_HAS_VM=1 make `verify-pr <mode> --help` succeed.
+# This is a stand-in: the real command ships outside this skill (omc verify-pr, src/cli/commands/verify-pr.ts).
+# Once omc has it, add checks on the real `omc verify-pr exec --help` and `omc verify-pr vm --help`.
 cat > "${BIN}/omc" << 'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "$OMC_LOG"
@@ -103,7 +106,7 @@ if [[ "$1" == "verify-pr" && "$3" == "--help" ]]; then
   esac
   exit $?
 fi
-if [[ "$1" == "verify-pr" && "$2" == "vm" ]]; then exit 0; fi
+if [[ "$1" == "verify-pr" && "$2" == "vm" ]]; then [[ "${OMC_VM_FAIL:-0}" == "1" ]] && exit 1; exit 0; fi
 exit 2
 STUB
 
@@ -224,6 +227,18 @@ expect_eq "plain source does not escalate" "" "$(path_rule src/app.ts)"
 expect_eq "manual_required and path rules are listed once" "$(printf 'manual_required\npath:dependency_manifest')" \
     "$(escalations '{"files":[{"path":"package.json"},{"path":"package-lock.json"},{"path":"src/a.ts"}]}' 3)"
 expect_eq "clean PR has no escalation" "" "$(escalations '{"files":[{"path":"src/a.ts"}]}' 0)"
+expect_eq "MCP config escalates" ci_or_agent_config "$(path_rule .mcp.json)"
+expect_eq "project context file escalates" ci_or_agent_config "$(path_rule CLAUDE.md)"
+expect_eq "nested context file escalates" ci_or_agent_config "$(path_rule docs/AGENTS.md)"
+expect_eq "OMC state dir escalates" ci_or_agent_config "$(path_rule .omc/state.json)"
+expect_eq "hooks escalate" ci_or_agent_config "$(path_rule hooks/hooks.json)"
+expect_eq "skills escalate" ci_or_agent_config "$(path_rule skills/x/SKILL.md)"
+expect_eq "nested agent config escalates" ci_or_agent_config "$(path_rule pkg/.claude/commands/x.md)"
+expect_eq "nested CI workflow escalates" ci_or_agent_config "$(path_rule pkg/.github/workflows/ci.yml)"
+expect_eq "PR with more files than gh lists escalates" files_truncated \
+    "$(escalations '{"changedFiles":150,"files":[{"path":"src/a.ts"}]}' 0)"
+expect_eq "PR whose file list is complete does not escalate" "" \
+    "$(escalations '{"changedFiles":1,"files":[{"path":"src/a.ts"}]}' 0)"
 
 echo ""
 echo "=== policy decision ==="
@@ -255,8 +270,33 @@ expect_eq "auto external without verify-pr exec runs under the Claude Code sandb
 expect_eq "auto collaborator runs in the Claude Code sandbox" "ok|cc-sandbox|" "$(decide auto collaborator '' "$PROBE")"
 expect_eq "unknown mode is refused" "refuse||unknown OMC_PSM_REVIEW_SANDBOX value: bogus" "$(decide bogus collaborator '')"
 expect_eq "PSM_SKIP_PERMISSIONS is refused for an external PR" \
-    "refuse||PSM_SKIP_PERMISSIONS=1 is refused for a review that is not from a collaborator" \
+    "refuse||PSM_SKIP_PERMISSIONS=1 is refused for a review that is not from a collaborator or has escalations" \
     "$(decide required external '' "$PROBE" OMC_HAS_EXEC=1 PSM_SKIP_PERMISSIONS=1)"
+expect_eq "PSM_SKIP_PERMISSIONS is refused for an escalated collaborator" \
+    "refuse||PSM_SKIP_PERMISSIONS=1 is refused for a review that is not from a collaborator or has escalations" \
+    "$(decide required collaborator path:dependency_manifest "$PROBE" OMC_HAS_EXEC=1 PSM_SKIP_PERMISSIONS=1)"
+expect_eq "PSM_SKIP_PERMISSIONS stays allowed for a clean collaborator" "ok|cc-sandbox|" \
+    "$(decide required collaborator '' "$PROBE" PSM_SKIP_PERMISSIONS=1)"
+# omc absent from PATH (command not found, no exit code at all): the same refusals as a missing verify-pr.
+NO_OMC_BIN="${TMPDIR_TEST}/no-omc-bin"
+mkdir -p "$NO_OMC_BIN"
+ln -sf "$(command -v bash)" "${NO_OMC_BIN}/bash"
+expect_eq "omc absent from PATH: the test PATH has no omc" "" "$(env PATH="$NO_OMC_BIN" bash -c 'command -v omc' || true)"
+expect_eq "required external with omc absent from PATH is refused" \
+    "refuse||external PR needs omc verify-pr exec (Docker or Podman)" "$(decide required external '' "$PROBE" "PATH=${NO_OMC_BIN}")"
+expect_eq "tiered external with omc absent from PATH is refused" \
+    "refuse||hardware-isolated review needs omc verify-pr vm" "$(decide tiered external '' "$PROBE" "PATH=${NO_OMC_BIN}")"
+
+echo ""
+echo "=== registry metadata default ==="
+# The default for an absent metadata argument is an empty object (lib/session.sh, _psm_add_session_impl).
+registry_metadata_default() {
+    local file="${TMPDIR_TEST}/sessions-default.json"
+    echo '{"version":1,"sessions":{},"stats":{"total_created":0}}' > "$file"
+    ( PSM_SESSIONS="$file"; source "${SCRIPT_DIR}/../lib/session.sh" && _psm_add_session_impl "o:pr-1" review o o/r#1 feat main tmux-x /wt /src "" ) >/dev/null 2>&1 || true
+    jq -c '.sessions["o:pr-1"].metadata' "$file"
+}
+expect_eq "registry entry without metadata gets an empty object" "{}" "$(registry_metadata_default)"
 
 echo ""
 echo "=== psm review ==="
@@ -268,7 +308,7 @@ expect_eq "default off: psm review succeeds" 0 "$RC"
 WT=$(find_worktree)
 check "default off: worktree created" test -d "$WT"
 check_not "default off: claude starts without sandbox settings" grep -q -F -- '--settings' "$TMUX_LOG"
-check "default off: session records host" jq -e '.executionBoundary.backend == "host"' "$WT/.psm-session.json"
+check_not "default off: no session record is written into the worktree" test -e "$WT/.psm-session.json"
 
 # required, collaborator: sandboxed Claude on the host, node_modules link kept.
 new_case required-collaborator
@@ -285,6 +325,46 @@ check "required collaborator: sandbox settings enable the sandbox and forbid uns
     jq -e '.sandbox.enabled == true and .sandbox.failIfUnavailable == true and .sandbox.allowUnsandboxedCommands == false' "$(find_settings)"
 check "required collaborator: session records cc-sandbox" jq -e '.executionBoundary.backend == "cc-sandbox"' "$WT/.psm-session.json"
 check "required collaborator: node_modules is linked" test -L "$WT/node_modules"
+check "required collaborator: gh is asked for changedFiles to detect a truncated file list" grep -q -F -- 'changedFiles' "$GH_LOG"
+
+# required, escalated collaborator (package.json) with verify-pr exec: dontAsk, no bypass flag, no node_modules link.
+new_case required-collaborator-escalated
+write_pr false '[{"path":"package.json"}]'
+run_review OMC_PSM_REVIEW_SANDBOX=required OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=MEMBER OMC_HAS_EXEC=1
+expect_eq "required escalated collaborator: psm review succeeds" 0 "$RC"
+WT=$(find_worktree)
+check "required escalated collaborator: claude runs with dontAsk" grep -q -F -- 'dontAsk' "$TMUX_LOG"
+check_not "required escalated collaborator: no bypass flag" grep -q -F -- '--dangerously-skip-permissions' "$TMUX_LOG"
+check_not "required escalated collaborator: node_modules is not linked" test -e "$WT/node_modules"
+check "required escalated collaborator: session records container" jq -e '.executionBoundary.backend == "container"' "$WT/.psm-session.json"
+
+# required, escalated collaborator with PSM_SKIP_PERMISSIONS=1: refused, no worktree, no bypass flag anywhere.
+new_case skip-permissions-escalated
+write_pr false '[{"path":"package.json"}]'
+run_review OMC_PSM_REVIEW_SANDBOX=required OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=MEMBER OMC_HAS_EXEC=1 PSM_SKIP_PERMISSIONS=1
+expect_eq "skip permissions with an escalated collaborator: exit 4" 4 "$RC"
+check "skip permissions with an escalated collaborator: message names the switch" \
+    grep -q -F -- 'PSM_SKIP_PERMISSIONS=1 is refused' "$OUT"
+check "skip permissions with an escalated collaborator: no worktree" test -z "$(find_worktree)"
+
+# required, unknown trust (no author_association, same repository): treated as external, refused without verify-pr exec.
+new_case unknown-trust
+write_pr false '[{"path":"src/app.ts"}]'
+run_review OMC_PSM_REVIEW_SANDBOX=required OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC= OMC_HAS_EXEC=0
+expect_eq "unknown trust without verify-pr exec: exit 4" 4 "$RC"
+check "unknown trust without verify-pr exec: message names the missing verify-pr" \
+    grep -q -F -- 'external PR needs omc verify-pr' "$OUT"
+check "unknown trust without verify-pr exec: no worktree" test -z "$(find_worktree)"
+
+# required, collaborator, tmux cannot be created: no Claude session starts, so the record must not claim a sandbox.
+new_case required-no-tmux
+run_review OMC_PSM_REVIEW_SANDBOX=required OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=MEMBER TMUX_FAIL=1
+expect_eq "required collaborator without tmux: psm review succeeds with a warning" 0 "$RC"
+WT=$(find_worktree)
+check "required collaborator without tmux: worktree created" test -d "$WT"
+check_not "required collaborator without tmux: claude is not launched" grep -q -F -- '--settings' "$TMUX_LOG"
+check "required collaborator without tmux: session records none, not cc-sandbox" \
+    jq -e '.executionBoundary.backend == "none"' "$WT/.psm-session.json"
 
 # required, external with verify-pr exec: dontAsk, exec is the only PR execution, no node_modules link.
 new_case required-external
@@ -329,6 +409,18 @@ check "tiered external with verify-pr vm: worktree path is handed to verify-pr v
 check_not "tiered external with verify-pr vm: no node_modules link" test -e "$WT/node_modules"
 check_not "tiered external with verify-pr vm: claude is not started on the host" grep -q -F -- '--settings' "$TMUX_LOG"
 check "tiered external with verify-pr vm: session records vm" jq -e '.executionBoundary.backend == "vm"' "$WT/.psm-session.json"
+check_not "tiered external with verify-pr vm: no tmux attach command is printed for a session that does not exist" \
+    grep -q -F -- 'tmux attach' "$OUT"
+
+# tiered, external, verify-pr vm fails: exit 1, but the worktree stays registered so psm kill can find it.
+new_case tiered-vm-fails
+write_pr true '[{"path":"src/app.ts"}]'
+run_review OMC_PSM_REVIEW_SANDBOX=tiered OMC_PSM_REVIEW_SANDBOX_PROBE=1 GH_ASSOC=CONTRIBUTOR OMC_HAS_VM=1 OMC_VM_FAIL=1
+expect_eq "tiered external with failing verify-pr vm: exit 1" 1 "$RC"
+WT=$(find_worktree)
+check "tiered external with failing verify-pr vm: worktree is still there" test -d "$WT"
+check "tiered external with failing verify-pr vm: session is registered" \
+    jq -e '.sessions | has("o-r:pr-7")' "${HOME}/.psm/sessions.json"
 
 # auto without the probe: host with a disclosed note, no sandbox settings.
 new_case auto-no-probe

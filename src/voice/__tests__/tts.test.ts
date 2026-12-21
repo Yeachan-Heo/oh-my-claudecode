@@ -8,7 +8,7 @@ import { join } from "path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { getProcessStartIdentitySync } from "../../platform/process-utils.js";
-import { describeEngine, engineEnv, speak, splitArgv, stopSpeaking, synthesizeToFile } from "../tts.js";
+import { describeEngine, engineEnv, speak, splitArgv, stopSpeaking, synthesizeToFile } from "../index.js";
 
 vi.mock("child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("child_process")>();

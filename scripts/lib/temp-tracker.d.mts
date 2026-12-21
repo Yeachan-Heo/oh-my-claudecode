@@ -25,7 +25,7 @@ export declare function tempCleanupMode(env?: NodeJS.ProcessEnv): 'off' | 'track
 
 export declare function classifyTempFile(
   filePath: string,
-  options?: { tmpRoot?: string; scratchpadDir?: string; projectDir?: string },
+  options?: { tmpRoot?: string; projectDir?: string },
 ): { category: TempCategory; path: string; inode: number; size: number } | null;
 
 export declare function tempPathsOfToolCall(toolName: string, toolInput: unknown, toolResponse: unknown): string[];
@@ -50,7 +50,6 @@ export declare function trackTempFile(options: {
   sessionId: string;
   filePath: string;
   tmpRoot?: string;
-  scratchpadDir?: string;
   projectDir?: string;
   now?: Date;
 }): boolean;

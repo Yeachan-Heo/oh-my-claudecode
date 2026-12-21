@@ -1,6 +1,6 @@
 ---
 name: annotate
-description: Act on the user's numbered notes about a file or about the last reply. The notes are rendered as feedback first; nothing is edited unless the user asks.
+description: Act on the user's numbered notes about a file or about the last reply. The notes are rendered as feedback first; nothing is edited unless the user asks. Needs the `omc` CLI on PATH and OMC_ANNOTATE=1 in the session environment; the arguments are split on spaces, so paths must not contain spaces.
 argument-hint: "<file|--last-reply> <notes-file>"
 disable-model-invocation: true
 ---

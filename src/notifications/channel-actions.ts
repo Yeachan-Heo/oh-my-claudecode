@@ -1,8 +1,9 @@
 /**
  * Actions of the message_channel tool. A configured chat (Telegram, Discord bot, Slack bot, or a chat adapter)
- * takes send, react and upload-file, addressed by `target`, which must be the chat the config names. A chat of a
- * source takes a reply, addressed by `chat_id`, only when the session emitted that chat id. Every call goes through
- * an HttpClient, so tests answer it at the HTTP level. Tokens come from the notification config, never from the model.
+ * takes send, react and upload-file, addressed by `target`, which must be the chat the config names. A reply to a
+ * source chat (`chat_id`) has no reply path in this build and is refused. A chat adapter takes send only, when its
+ * OMC_<ID>=1 switch is set; the handoff gate does not apply to a send the model makes. Every call goes through an
+ * HttpClient, so tests answer it at the HTTP level. Tokens come from the notification config, never from the model.
  */
 
 import { randomBytes } from 'crypto';
@@ -14,7 +15,7 @@ import { resolveToolFile } from '../tools/tool-output.js';
 import type { HttpClient, HttpResponse } from './channel-transports.js';
 import { slackEscape } from './channel-transports.js';
 import { sendTelegramDocument } from './dispatcher.js';
-import { platformAdapter } from './platforms/registry.js';
+import { isAdapterActivated, platformAdapter } from './platforms/registry.js';
 import { redactTokens } from './redact.js';
 import type { NotificationConfig, NotificationPayload } from './types.js';
 
@@ -43,16 +44,6 @@ export interface ChannelActionDeps {
   http: HttpClient;
 }
 
-/** Sources whose chats take replies. Their send paths are added with the sources. */
-const SOURCE_CHANNELS: ReadonlySet<string> = new Set(['email', 'homeassistant', 'teams', 'lark']);
-
-const emittedChats = new Set<string>();
-
-/** Records a chat id that a source emitted in this session. A reply is allowed only to a recorded chat. */
-export function rememberEmittedChat(source: string, chatId: string): void {
-  emittedChats.add(JSON.stringify([source, chatId]));
-}
-
 /** Longest text per message. Discord's and Telegram's limits are the documented ones; Slack uses a conservative cut. */
 const TEXT_LIMIT = { telegram: 4096, 'discord-bot': 2000, 'slack-bot': 4000 } as const;
 
@@ -71,13 +62,14 @@ interface ConfiguredChat {
 export async function runChannelAction(request: ChannelActionRequest, deps: ChannelActionDeps): Promise<string> {
   if (request.chat_id !== undefined) {
     if (request.target !== undefined) throw new Error(EXACTLY_ONE);
-    return replyToSourceChat(request);
+    throw new Error('chat_id replies have no reply path in this build: name a configured chat with target');
   }
 
   // A chat adapter has one fixed destination, set in its own config, so it takes no target.
   const adapter = platformAdapter(request.channel);
   if (adapter) {
     if (request.action !== 'send') throw new Error(`chat adapter ${request.channel} supports only send`);
+    if (!isAdapterActivated(request.channel)) throw new Error(`${request.channel} is not enabled`);
     const payload: NotificationPayload = {
       event: 'script-message',
       sessionId: 'message-channel',
@@ -102,17 +94,6 @@ export async function runChannelAction(request: ChannelActionRequest, deps: Chan
     default:
       throw new Error(`unknown channel ${request.channel}`);
   }
-}
-
-function replyToSourceChat(request: ChannelActionRequest): never {
-  const chatId = request.chat_id as string;
-  if (!SOURCE_CHANNELS.has(request.channel)) {
-    throw new Error(`channel ${request.channel} takes no chat_id: name a configured chat with target`);
-  }
-  if (!emittedChats.has(JSON.stringify([request.channel, chatId]))) {
-    throw new Error(`chat_id ${chatId} was not emitted by channel ${request.channel} in this session`);
-  }
-  throw new Error(`channel ${request.channel} has no reply path in this build`);
 }
 
 /** The configured chat of a channel. The target must equal it, so a model cannot pick another chat. */
@@ -152,7 +133,7 @@ function unsupported(request: ChannelActionRequest): never {
  * A project file for an upload. It must lie inside the project, must not be a key or secret file, and must be a
  * regular file; with `limitBytes` it must not be larger. A refusal names the reason and reads nothing.
  */
-function projectFile(media: string | undefined, limitBytes?: number): { filePath: string; name: string; size: number } {
+export function projectFile(media: string | undefined, limitBytes?: number): { filePath: string; name: string; size: number } {
   if (media === undefined || media === '') throw new Error('upload-file needs media: a project file path');
   try {
     const root = validateWorkingDirectory();
@@ -262,6 +243,7 @@ async function discordAction(request: ChannelActionRequest, http: HttpClient, ch
     }
     case 'react': {
       const messageId = requireField(request.messageId, 'messageId');
+      if (!/^\d+$/.test(messageId)) throw new Error('messageId must be a Discord message id: digits only');
       const emoji = requireField(request.emoji, 'emoji');
       await call(request.remove ? 'DELETE' : 'PUT', `${base}/messages/${messageId}/reactions/${encodeURIComponent(emoji)}/@me`);
       return request.remove ? 'removed reaction' : 'reacted';

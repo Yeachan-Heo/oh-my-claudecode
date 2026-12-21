@@ -25,6 +25,7 @@ import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } f
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
+import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 import {
   markStarReminderShown,
   readStarReminderState,
@@ -33,7 +34,6 @@ import {
   STAR_REMINDER_MESSAGE,
 } from './lib/star-reminder.mjs';
 import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
-import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 import { beadsDetectMessage } from './lib/beads-detect.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
@@ -1812,6 +1812,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   ]);
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
+  if (autoMemory && envelopeText) indivisibleMessages.add(autoMemory);
   return { advisories: [wikiMessage, summary, autoMemory, escalation, ...(await runs), beads].filter(Boolean), tree };
 }
 
@@ -1857,18 +1858,17 @@ function settledStep(step) {
 
 // Summary of the autonomous memory (OMC_AUTO_MEMORY=1): the file that the background rebuild wrote for this project. It is a
 // heuristic, so the block says so and asks for a check against the repository. The summary is model text distilled from
-// transcripts, which carry tool output and web text, so it is framed as untrusted transcript text unless the project memory
-// frame is on: that frame, written before both memory blocks, already says the memory is reference material.
+// transcripts, which carry tool output and web text: with the untrusted-data envelope on it is framed as transcript text, always
+// (the project memory frame covers only the project memory block). Its closing tag is escaped whatever the text cleaning switch
+// says, so the summary cannot end the block early.
 async function autoMemoryMessage(directory) {
   if (process.env.OMC_AUTO_MEMORY !== '1') return null;
   try {
     const memoryRoot = projectMemoryRootOf(directory);
     const summary = readSummary(autoMemoryDir(await resolveOmcStateRoot(memoryRoot), memoryRoot));
     if (!summary) return null;
-    const cleaned = cleanBlock(summary);
-    const body = envelopeText && !projectMemoryFrameEnabled()
-      ? envelopeText.untrustedEnvelopeAround(cleaned, 'transcript-text')
-      : cleaned;
+    const escaped = summary.replace(/<(?=\/auto-memory-context\b)/gi, '<\\');
+    const body = envelopeText ? envelopeText.untrustedEnvelope(escaped, 'transcript-text') : cleanBlock(escaped);
     return `<auto-memory-context>
 
 [AUTO MEMORY]
@@ -2161,6 +2161,7 @@ async function main() {
         startCrashRelayInBackground();
       } catch { /* best-effort */ }
     }
+
     // Star request (opt-in, default off): one line per install, at the startup of a top-level session with a workspace.
     // The state is read here; a due check runs in a detached child, so this path never waits on GitHub.
     let starReminderLine = null;

@@ -1,3 +1,4 @@
+/* global process */
 import { existsSync, readdirSync, lstatSync, readFileSync, readlinkSync, unlinkSync, mkdirSync, writeFileSync, renameSync, openSync, closeSync, writeSync } from 'fs';
 import { type as osType } from 'os';
 import { dirname, isAbsolute, join, resolve, sep } from 'path';
@@ -405,7 +406,7 @@ export function readOccupiedPluginRoots(configDir, options = {}) {
     }
     const current = currentIdentities.get(activeRecord.pid);
     if ((windows && stale(activeRecord)) || (current && current !== activeRecord.processStartIdentity && !isForeignOwner(activeRecord))) {
-      try { unlinkSync(path); } catch {}
+      try { unlinkSync(path); } catch { /* best effort */ }
       continue;
     }
     if (isUnmappableForeignRoot(activeRecord, configDir)) unavailable = true;

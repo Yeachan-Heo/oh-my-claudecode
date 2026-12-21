@@ -243,9 +243,11 @@ export function telegramApiRequestOptions(
 function telegramRequestOptions(
   bodyLength: number,
   botToken: string,
+  method: "sendMessage" | "sendDocument" | "sendVoice" = "sendMessage",
+  contentType = "application/json",
   timeoutMs: number = SEND_TIMEOUT_MS,
 ): RequestOptions {
-  return telegramApiRequestOptions(`/bot${botToken}/sendMessage`, bodyLength, "application/json", timeoutMs);
+  return telegramApiRequestOptions(`/bot${botToken}/${method}`, bodyLength, contentType, timeoutMs);
 }
 
 /**
@@ -486,7 +488,7 @@ function postTelegram(botToken: string, message: Record<string, unknown>, timeou
   const body = JSON.stringify(message);
   return new Promise<TelegramPost>((resolve) => {
     const req = httpsRequest(
-      telegramRequestOptions(Buffer.byteLength(body), botToken, timeoutMs),
+      telegramRequestOptions(Buffer.byteLength(body), botToken, "sendMessage", "application/json", timeoutMs),
       (res) => {
         // Collect response chunks to parse message_id
         const chunks: Buffer[] = [];
@@ -726,9 +728,10 @@ async function uploadTelegramFile(
 
   return new Promise<NotificationResult>((resolve) => {
     const req = httpsRequest(
-      telegramApiRequestOptions(
-        `/bot${config.botToken}/${upload.method}`,
+      telegramRequestOptions(
         head.length + size + tail.length,
+        config.botToken,
+        upload.method,
         `multipart/form-data; boundary=${boundary}`,
       ),
       (res) => {
@@ -1221,9 +1224,10 @@ export async function dispatchNotifications(
   }
 
   // Chat adapters (platforms/): each one whose OMC_<ID>=1 switch is set sends the payload, unless its handoff gate
-  // holds it (the screen is unlocked, or locked for less than the idle time).
+  // holds it (the screen is unlocked, or locked for less than the idle time), or the event has notifications off.
+  const eventOff = config.events?.[event]?.enabled === false;
   for (const adapter of platformAdapters()) {
-    if (!allowed(adapter.id) || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
+    if (eventOff || !allowed(adapter.id) || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
     promises.push(adapter.send(payloadFor(adapter.id)));
   }
 

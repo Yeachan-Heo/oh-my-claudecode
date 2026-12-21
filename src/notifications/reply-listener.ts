@@ -228,10 +228,10 @@ export interface ReplyListenerState {
   generation?: string;
   /** Platform-provided start identity that prevents PID-reuse signalling. */
   processStartIdentity?: string;
-  /** The last Telegram voice message delivered to a session; enables voice replies to that session for 10 minutes. */
-  voiceOrigin?: VoiceOrigin;
   /** Platforms that refused their credentials at startup (OMC_CHANNELS_OPS=1). */
   startupFailures?: StartupFailure[];
+  /** The last Telegram voice message delivered to a session; enables voice replies to that session for 10 minutes. */
+  voiceOrigin?: VoiceOrigin;
 }
 
 /** When a Telegram voice message reached a session (ISO time), and which session it was. */
@@ -772,12 +772,14 @@ export async function deliverRoutedMessages(
   if (!routing) return;
   for (const batch of routing.batcher.flush()) {
     const { route, paneId } = batch.match;
+    // The limit is checked before consider(): consider() takes the batch out of the activation state, so a message dropped
+    // here could not be seen again.
+    if (!rateLimiter.canProceed()) {
+      log(`WARN: Rate limit exceeded, dropping routed message ${batch.messages[0].messageId}`);
+      state.errors++;
+      continue;
+    }
     for (const text of routing.activation.consider(batch.match, batch.messages)) {
-      if (!rateLimiter.canProceed()) {
-        log(`WARN: Rate limit exceeded, dropping routed message ${batch.messages[0].messageId}`);
-        state.errors++;
-        continue;
-      }
       const success = await injectReply(paneId, text, ROUTE_PLATFORM_LABEL[route.platform] ?? route.platform, {
         ...config,
         maxMessageLength: route.maxInjectChars,
@@ -1294,7 +1296,7 @@ function ingress(): IngressQueue {
   return ingressQueue;
 }
 
-/** Queues a reply after its platform offset is persisted, so the platform never returns it again. */
+/** Queues a reply; the caller saves the platform offset only after this returns. */
 function enqueueInjection(payload: IngressPayload): void {
   ingress().enqueue(payload.platform, payload);
   log(`Queued ${payload.platform} reply for pane ${payload.paneId}`);
@@ -1461,8 +1463,12 @@ function noteStartupFailure(
   );
 }
 
-/** The platforms the poll cycle and the Slack listener act on, under the same conditions. */
-function configuredPlatforms(
+/**
+ * The platforms the poll cycle and the Slack listener act on, under the same conditions. Feishu and X are
+ * included so that the daemon exits 1 only when every poller failed, not when the platforms above did.
+ * @internal Exported for testing only.
+ */
+export function configuredPlatforms(
   config: ReplyListenerDaemonConfig,
 ): StartupPlatform[] {
   const platforms: StartupPlatform[] = [];
@@ -1477,6 +1483,15 @@ function configuredPlatforms(
   if (config.slackAppToken && config.slackBotToken && config.slackChannelId) {
     platforms.push("slack");
   }
+  if (
+    config.feishuAppId &&
+    config.feishuAppSecret &&
+    config.feishuChatId &&
+    (config.authorizedFeishuOpenIds ?? []).length > 0
+  ) {
+    platforms.push("feishu");
+  }
+  if (config.x) platforms.push("x");
   return platforms;
 }
 
@@ -1671,24 +1686,32 @@ async function pollDiscord(
         continue;
       }
 
-      // AT-MOST-ONCE: persist offset BEFORE injection
-      state.discordLastMessageId = msg.id;
-      writeDaemonState(state);
+      // AT-MOST-ONCE: without the ingress queue the offset is persisted before the download and the injection
+      if (!channelOpsEnabled()) {
+        state.discordLastMessageId = msg.id;
+        writeDaemonState(state);
+      }
 
       const withFiles = channelMediaEnabled() && (msg.attachments?.length ?? 0) > 0;
       const text = withFiles ? await discordMessageText(config, mapping, msg) : msg.content;
-      if (withFiles && text === "") continue;
 
       if (channelOpsEnabled()) {
-        enqueueInjection({
-          paneId: mapping.tmuxPaneId,
-          text,
-          platform: "discord",
-          mapping,
-          messageRef: msg.id,
-        });
+        // Queued before the offset is saved: when the queue refuses the reply, the offset stays and the message is fetched again.
+        // Files that left no text queue nothing.
+        if (!withFiles || text !== "") {
+          enqueueInjection({
+            paneId: mapping.tmuxPaneId,
+            text,
+            platform: "discord",
+            mapping,
+            messageRef: msg.id,
+          });
+        }
+        state.discordLastMessageId = msg.id;
+        writeDaemonState(state);
         continue;
       }
+      if (withFiles && text === "") continue;
 
       // Inject reply
       const injectedAt = Date.now();
@@ -1937,11 +1960,8 @@ export async function pollTelegram(
         continue;
       }
 
-      // AT-MOST-ONCE: persist offset BEFORE injection
-      state.telegramLastUpdateId = update.update_id;
-      writeDaemonState(state);
-
       if (channelOpsEnabled()) {
+        // Queued before the offset is saved: when the queue refuses the reply, the offset stays and the update is fetched again
         enqueueInjection({
           paneId: mapping.tmuxPaneId,
           text,
@@ -1949,8 +1969,14 @@ export async function pollTelegram(
           mapping,
           messageRef: String(msg.message_id),
         });
+        state.telegramLastUpdateId = update.update_id;
+        writeDaemonState(state);
         continue;
       }
+
+      // AT-MOST-ONCE: persist offset BEFORE injection
+      state.telegramLastUpdateId = update.update_id;
+      writeDaemonState(state);
 
       // Inject reply
       const injectedAt = Date.now();
@@ -2148,7 +2174,8 @@ function telegramFiles(message: TelegramMessageParts, botToken: string): Inbound
 /**
  * Injects one Telegram message (or an album) with its caption, its files and its location. The files are saved in the
  * project inbox: "<caption> [attachment: <path>] ... [location] <lat>,<lon>". The offset is persisted before the first
- * download (AT-MOST-ONCE). Files without a project path are not saved, and that is logged.
+ * download (AT-MOST-ONCE); with the ingress queue on, after the text is queued. Files without a project path are not
+ * saved, and that is logged.
  */
 async function handleTelegramMedia(
   config: ReplyListenerDaemonConfig,
@@ -2167,9 +2194,12 @@ async function handleTelegramMedia(
     return;
   }
 
-  // AT-MOST-ONCE: persist offset BEFORE the download
-  state.telegramLastUpdateId = lastUpdateId;
-  writeDaemonState(state);
+  const saveOffset = (): void => {
+    state.telegramLastUpdateId = lastUpdateId;
+    writeDaemonState(state);
+  };
+  // AT-MOST-ONCE: without the ingress queue the offset is persisted before the download
+  if (!channelOpsEnabled()) saveOffset();
 
   const caption = updates.map((update) => update.message.caption ?? update.message.text ?? "").find((part) => part !== "") ?? "";
   const files = updates.flatMap((update) => telegramFiles(update.message, config.telegramBotToken ?? ""));
@@ -2188,10 +2218,15 @@ async function handleTelegramMedia(
   const location = updates.map((update) => locationFromTelegram(update.message)).find((found) => found !== null);
   if (location) parts.push(await locationPart(location));
   const text = messageText(caption, files.length, parts);
-  if (text === "") return;
+  if (text === "") {
+    saveOffset();
+    return;
+  }
 
   if (channelOpsEnabled()) {
+    // Queued before the offset is saved, as for a text reply
     enqueueInjection({ paneId: mapping.tmuxPaneId, text, platform: "telegram", mapping, messageRef: String(messageId) });
+    saveOffset();
     return;
   }
   const injectedAt = Date.now();
@@ -2512,6 +2547,28 @@ async function handleFeishuMessage(
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 
 /**
+ * The state a daemon starts from: the saved state, or a fresh one, with this process as the pid. Failures saved by
+ * an earlier run describe credentials that may since have been fixed, so they are cleared here.
+ * @internal Exported for testing only.
+ */
+export function resumeDaemonState(saved: ReplyListenerState | null): ReplyListenerState {
+  const state: ReplyListenerState = saved || {
+    isRunning: true,
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+    lastPollAt: null,
+    telegramLastUpdateId: null,
+    discordLastMessageId: null,
+    messagesInjected: 0,
+    errors: 0,
+  };
+  state.isRunning = true;
+  state.pid = process.pid;
+  state.startupFailures = [];
+  return state;
+}
+
+/**
  * Main daemon polling loop
  */
 async function pollLoop(): Promise<void> {
@@ -2525,19 +2582,7 @@ async function pollLoop(): Promise<void> {
 
   if (config.x) startXPolling(config.x);
 
-  const state = readDaemonState() || {
-    isRunning: true,
-    pid: process.pid,
-    startedAt: new Date().toISOString(),
-    lastPollAt: null,
-    telegramLastUpdateId: null,
-    discordLastMessageId: null,
-    messagesInjected: 0,
-    errors: 0,
-  };
-
-  state.isRunning = true;
-  state.pid = process.pid;
+  const state = resumeDaemonState(readDaemonState());
 
   const rateLimiter = new RateLimiter(config.rateLimitPerMinute);
   let lastPruneAt = Date.now();
@@ -2776,7 +2821,6 @@ async function pollLoop(): Promise<void> {
       await pollTelegram(config, state, rateLimiter);
       await pollFeishu(config, state, rateLimiter);
       await deliverRoutedMessages(config, state, rateLimiter);
-      if (channelOpsEnabled()) await drainIngressQueue(config, state);
 
       if (startingUp) {
         startingUp = false;
@@ -2784,12 +2828,29 @@ async function pollLoop(): Promise<void> {
           configuredPlatforms(config),
           state.startupFailures ?? [],
         );
-        if (channelOpsEnabled() && verdict === "all-failed") {
+        // A chat adapter that takes input has no startup failure to report, so it keeps the daemon up
+        const adapterListening = platformAdapters().some(
+          (adapter) => adapter.startInbound && isAdapterActivated(adapter.id),
+        );
+        if (channelOpsEnabled() && verdict === "all-failed" && !adapterListening) {
           log("ERROR: Every configured platform refused its credentials, exiting");
           state.isRunning = false;
           writeDaemonState(state);
           removePidFile();
           process.exit(1);
+        }
+      }
+
+      if (channelOpsEnabled()) {
+        // A failing queue must not stop the poll cycle, the verdict or the prune below
+        try {
+          await drainIngressQueue(config, state);
+        } catch (drainError) {
+          state.errors++;
+          state.lastError = redactTokens(
+            drainError instanceof Error ? drainError.message : String(drainError),
+          );
+          log(`Ingress drain error: ${state.lastError}`);
         }
       }
 

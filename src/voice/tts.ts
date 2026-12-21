@@ -71,15 +71,15 @@ child.on("error", () => { cleanup(); process.exit(1); });
 child.on("exit", (code) => { cleanup(); process.exit(code ?? 1); });
 `;
 
+/** A WAV render that runs longer than this is ended and rejected, so a hung engine cannot hold its caller. */
+const ENGINE_TIMEOUT_MS = 60_000;
+
 /**
  * A name with a credential word as an underscore-delimited segment: FOO_API_KEY, GITHUB_TOKEN, DB_PASSWORD,
  * AWS_SECRET_ACCESS_KEY and AWS_ACCESS_KEY_ID. Matching the whole name, not just its suffix, keeps compound
  * credential names such as the AWS key pair out of the engine environment.
  */
 const SECRET_NAME = /(^|_)(KEY|KEYS|TOKEN|TOKENS|SECRET|SECRETS|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|CREDENTIALS|CREDS)(_|$)/i;
-
-/** A WAV render that runs longer than this is ended and rejected, so a hung engine cannot hold its caller. */
-const ENGINE_TIMEOUT_MS = 60_000;
 
 /** Environment for the engine: no OMC_* variables and no credential-looking names. */
 export function engineEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {

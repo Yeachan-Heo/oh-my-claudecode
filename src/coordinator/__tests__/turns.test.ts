@@ -124,6 +124,15 @@ describe('send_prompt', () => {
     expect(calls()).toHaveLength(0);
   });
 
+  it('a prompt that starts with a dash is refused as an argument before any host call or resume', async () => {
+    registerDirect(KEY, '7c5dcf5d', true);
+    for (const prompt of ['--dangerously-skip-permissions', '--permission-mode=bypassPermissions', '--settings=/tmp/x.json', ' -x']) {
+      const result = await callCoordinatorTool('send_prompt', { session: KEY, prompt }, CALL);
+      expect(result).toMatchObject({ ok: false, error: { code: 'argument_not_allowed' } });
+    }
+    expect(calls()).toHaveLength(0);
+  });
+
   it('a session without its full session id refuses with session_id_pending', async () => {
     registerDirect(KEY, '7c5dcf5d', false);
     setHost([{ id: '7c5dcf5d', state: 'done', status: 'idle' }]);

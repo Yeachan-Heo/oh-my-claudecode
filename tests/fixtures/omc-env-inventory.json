@@ -2,22 +2,6 @@
   "about": "OMC_* environment variables read by production code under src/ (literal process.env reads including through local aliases, defaulted bindings, typed environment parameters, local readers, constants and iterated literal lists). class: public when README.md or docs/ mention the name, internal otherwise. Review the class per name; the test tests/lint/omc-env-inventory.test.ts fails on any read missing from this list and on any listed name that is no longer read.",
   "variables": [
     {
-      "name": "OMC_ACCOUNT_POOL",
-      "class": "public"
-    },
-    {
-      "name": "OMC_ACP",
-      "class": "public"
-    },
-    {
-      "name": "OMC_ACP_AGENT",
-      "class": "public"
-    },
-    {
-      "name": "OMC_ACP_MAX_MESSAGE_BYTES",
-      "class": "public"
-    },
-    {
       "name": "OMC_AFK_INCLUDE_USER_SETTINGS",
       "class": "public"
     },
@@ -130,10 +114,6 @@
       "class": "public"
     },
     {
-      "name": "OMC_CLAUDE_CONFIG_DIR",
-      "class": "public"
-    },
-    {
       "name": "OMC_CHANNEL",
       "class": "public"
     },
@@ -164,6 +144,10 @@
     {
       "name": "OMC_CHANNEL_TYPING_INTERVAL_S",
       "class": "internal"
+    },
+    {
+      "name": "OMC_CLAUDE_CONFIG_DIR",
+      "class": "public"
     },
     {
       "name": "OMC_CLI_SKIP_PARSE",
@@ -350,6 +334,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_FINALIZE",
+      "class": "public"
+    },
+    {
       "name": "OMC_FLEET",
       "class": "public"
     },
@@ -359,10 +347,6 @@
     },
     {
       "name": "OMC_FLEET_MAX_ROUNDS",
-      "class": "public"
-    },
-    {
-      "name": "OMC_FINALIZE",
       "class": "public"
     },
     {
@@ -630,11 +614,11 @@
       "class": "public"
     },
     {
-      "name": "OMC_MCP_PAYLOAD_FILTER",
+      "name": "OMC_MCP_CALL",
       "class": "public"
     },
     {
-      "name": "OMC_MCP_CALL",
+      "name": "OMC_MCP_PAYLOAD_FILTER",
       "class": "public"
     },
     {
@@ -703,6 +687,10 @@
     },
     {
       "name": "OMC_NOTIFY_SEND",
+      "class": "public"
+    },
+    {
+      "name": "OMC_NOTIFY_SEND_FILE_IN_PROJECT",
       "class": "public"
     },
     {
@@ -1434,6 +1422,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_VERIFY_ASSETS_BRANCH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_VERIFY_ASSETS_REPO",
+      "class": "internal"
+    },
+    {
       "name": "OMC_VOICE_TTS_CMD",
       "class": "public"
     },
@@ -1464,14 +1460,6 @@
     {
       "name": "OMC_WEBCHAT_PASTE_CMD",
       "class": "public"
-    },
-    {
-      "name": "OMC_VERIFY_ASSETS_BRANCH",
-      "class": "internal"
-    },
-    {
-      "name": "OMC_VERIFY_ASSETS_REPO",
-      "class": "internal"
     },
     {
       "name": "OMC_WEBHOOK",
@@ -1523,6 +1511,22 @@
     },
     {
       "name": "OMC_ACCOUNTS_STATE_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACCOUNT_POOL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACP_AGENT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACP_MAX_MESSAGE_BYTES",
       "class": "public"
     }
   ]

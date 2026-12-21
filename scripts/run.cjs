@@ -1009,6 +1009,14 @@ function grepContextPreCheck(targetPath, env = process.env) {
   return String(env.OMC_GREP_CONTEXT ?? '').trim() === '1' ? null : 0;
 }
 
+// channel-stream-hook.mjs does nothing unless OMC_CHANNEL_STREAM is set (the same test the script makes). Returns 0 to exit
+// without starting it, or null to run it. It is registered for Interrupt and StopFailure, so with the switch off only
+// run.cjs itself starts, not the script.
+function channelStreamPreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'channel-stream-hook.mjs') return null;
+  return env.OMC_CHANNEL_STREAM ? null : 0;
+}
+
 async function runWorker(targetPath, manifestHook, timeoutMs) {
   let worker;
   let terminal = false;
@@ -1145,7 +1153,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || grepContextPreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0) {
     process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
@@ -1213,8 +1221,9 @@ module.exports = {
   resolveGenericChildCommand,
   resolveGenericChildStdio,
   disableOmcPreCheck,
-  accountsNoticePreCheck,
   grepContextPreCheck,
+  channelStreamPreCheck,
+  accountsNoticePreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,

@@ -271,7 +271,6 @@ cmd_review() {
     if [[ "$review_dont_ask" == "1" && ( "$review_mode" == "required" || "$review_mode" == "tiered" ) ]]; then
         review_skip_deps=1
     fi
-    review_boundary=$(psm_review_boundary_json "$review_mode" "$review_trust" "$review_backend" "$review_note" "$review_escalations")
 
     # Determine alias if not set
     if [[ -z "$alias" ]]; then
@@ -317,8 +316,6 @@ cmd_review() {
 
     log_success "Worktree created at $worktree_path"
 
-    # Session record in the worktree: where the PR code runs and why (executionBoundary).
-    psm_write_session_metadata "$worktree_path" "$(jq -n --arg id "${alias}:pr-${pr_number}" --argjson boundary "$review_boundary" '{id: $id, type: "review", executionBoundary: $boundary}')"
     review_claude_args=$(psm_review_claude_args "$review_backend" "$review_dont_ask" "$alias" "$pr_number")
 
     # Render PR review context file into the worktree so Claude starts with full task context
@@ -342,17 +339,23 @@ cmd_review() {
     # Create tmux session
     local session_id="${alias}:pr-${pr_number}"
     local session_name=$(psm_tmux_name_from_id "$session_id")
+    local review_vm_failed=0 review_started=0
 
     if [[ "$review_backend" == "vm" ]]; then
         log_info "Running PR #${pr_number} in the hardware-isolated tier (omc verify-pr vm)..."
         omc verify-pr vm "$worktree_path" || {
             log_error "omc verify-pr vm failed for PR #${pr_number}"
-            return 1
+            review_vm_failed=1
+            review_note="${review_note:+${review_note}; }omc verify-pr vm failed"
         }
+        # The vm tier starts no Claude Code session, so there is no tmux session to attach to.
+        session_name=""
+        log_info "No Claude Code session is started for PR #${pr_number} in the vm tier."
     elif [[ "$no_tmux" != "true" ]]; then
         log_info "Creating tmux session..."
         local tmux_result
-        tmux_result=$(psm_create_tmux_session "$session_name" "$worktree_path")
+        # The function returns 1 on error or an existing session; the status is read from its output below, so set -e must not end the review here.
+        tmux_result=$(psm_create_tmux_session "$session_name" "$worktree_path") || true
 
         local tmux_status
         IFS='|' read -r tmux_status _ <<< "$tmux_result"
@@ -367,9 +370,23 @@ cmd_review() {
             # Launch Claude Code with review context so it starts on the PR task
             if [[ "$no_claude" != "true" ]]; then
                 log_info "Launching Claude Code..."
-                psm_launch_claude "$session_name" "$context_rel" "$review_claude_args"
+                if psm_launch_claude "$session_name" "$context_rel" "$review_claude_args"; then
+                    review_started=1
+                fi
             fi
         fi
+    fi
+
+    # The record names only the sandbox that runs: a sandboxed backend without a started Claude session is recorded as none.
+    if [[ "$review_backend" == "cc-sandbox" || "$review_backend" == "container" ]] && [[ "$review_started" -ne 1 ]]; then
+        review_backend=none
+        review_note="${review_note:+${review_note}; }no sandboxed Claude session was started"
+        log_warn "$review_note"
+    fi
+    # Session record in the worktree: where the PR code runs and why (executionBoundary). Not written with the switch off.
+    if [[ "$review_mode" != "off" ]]; then
+        review_boundary=$(psm_review_boundary_json "$review_mode" "$review_trust" "$review_backend" "$review_note" "$review_escalations")
+        psm_write_session_metadata "$worktree_path" "$(jq -n --arg id "${alias}:pr-${pr_number}" --argjson boundary "$review_boundary" '{id: $id, type: "review", executionBoundary: $boundary}')"
     fi
 
     # Create session metadata
@@ -384,6 +401,12 @@ cmd_review() {
     # Add to registry
     psm_add_session "$session_id" "review" "$alias" "pr-${pr_number}" "$head_branch" "$base_branch" "$session_name" "$worktree_path" "$local_path" "$metadata" "github" "${repo}#${pr_number}"
 
+    # A failed vm run stays registered, so psm kill can remove the worktree.
+    if [[ "$review_vm_failed" -eq 1 ]]; then
+        log_error "Worktree and registry entry ${session_id} are kept; psm kill ${session_id} removes them"
+        return 1
+    fi
+
     # Output summary
     echo ""
     log_success "Session ready!"
@@ -392,10 +415,12 @@ cmd_review() {
     echo "  Type:     review"
     echo "  PR:       #${pr_number} - ${pr_title}"
     echo "  Worktree: $worktree_path"
-    echo "  Tmux:     $session_name"
+    echo "  Tmux:     ${session_name:-none}"
     echo ""
     echo "Commands:"
-    echo "  Attach:   tmux attach -t $session_name"
+    if [[ -n "$session_name" ]]; then
+        echo "  Attach:   tmux attach -t $session_name"
+    fi
     echo "  Kill:     psm kill $session_id"
     echo "  Cleanup:  psm cleanup"
     echo ""
