@@ -289,14 +289,16 @@ function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
     // A rearm whose final registry write failed already changed the labels: finish the record it never stored.
     applyRearmLabels(ctx, input.repo, input.pr);
     storeRearmed(ctx, key, stored, ctx.now);
-  } else if (!stored) {
-    // A fresh state root must not enroll a PR that GitHub already marks for a person: that would start a new budget
-    // and silently continue work the stop forbids.
-    if (readPrLabels(ctx, input.repo, input.pr).has(FLEET_NEEDS_HUMAN_LABEL)) {
-      throw new FleetError(`${key} carries ${FLEET_NEEDS_HUMAN_LABEL} on GitHub but has no record here; run omc fleet rearm before recording`);
+  } else {
+    // GitHub carries the shared truth across state roots: a stop recorded elsewhere outranks this root's counters.
+    const labels = readPrLabels(ctx, input.repo, input.pr);
+    if (labels.has(FLEET_NEEDS_HUMAN_LABEL) && (!stored || stored.needsHumanAt === null)) {
+      return adoptRemoteEscalation(ctx, key, input.repo, input.pr, ctx.now);
     }
-    ensureFleetLabels(ctx, input.repo);
-    editLabel(ctx, input.repo, input.pr, '--add-label', FLEET_TAKEOVER_LABEL);
+    if (!stored) {
+      ensureFleetLabels(ctx, input.repo);
+      editLabel(ctx, input.repo, input.pr, '--add-label', FLEET_TAKEOVER_LABEL);
+    }
   }
   let escalatedNow = false;
   const entry = updateFleetState(ctx, (state) => {
@@ -572,6 +574,27 @@ function releaseStoppedPr(ctx: FleetContext, repo: string, pr: number, cutoff: n
   return { pr, action: 'released', reason: 'stopped longer than the limit' };
 }
 
+/** Imports a stop GitHub records (another state root escalated the PR) so this registry reports and clears it too. */
+function adoptRemoteEscalation(ctx: FleetContext, key: string, repo: string, pr: number, now: number): FleetEntry {
+  return updateFleetState(ctx, (state) => {
+    const base: FleetEntry = state.prs[key] ?? {
+      repo,
+      pr,
+      rounds: 0,
+      lastRound: 0,
+      lastVerdict: 'progress',
+      consecutiveFailures: 0,
+      takeover: true,
+      armedAt: iso(now),
+      needsHumanAt: null,
+      releasedAt: null,
+    };
+    // The other root already applied the stop: this one only has to record it, not escalate again.
+    state.prs[key] = { ...base, needsHumanAt: base.needsHumanAt ?? iso(now), escalationApplied: true };
+    return state.prs[key];
+  });
+}
+
 /** The GitHub side of a rearm: restore omc:takeover, then drop omc:needs-human. */
 function applyRearmLabels(ctx: FleetContext, repo: string, pr: number): void {
   // The takeover comes back first: if the removal fails, the PR keeps both labels and still reads as escalated,
@@ -613,8 +636,12 @@ export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): Fleet
   assertFleetEnabled(ctx);
   return withPrLock(ctx, repo, pr, () => {
     const key = prKey(repo, pr);
-    const entry = readFleetState(ctx.stateDir).prs[key];
-    if (!entry) throw new FleetError(`no fleet record for ${key}`);
+    let entry = readFleetState(ctx.stateDir).prs[key];
+    if (!entry) {
+      // A stop that only GitHub records is still a stop: rearm clears it here and adopts the PR.
+      if (!readPrLabels(ctx, repo, pr).has(FLEET_NEEDS_HUMAN_LABEL)) throw new FleetError(`no fleet record for ${key}`);
+      entry = adoptRemoteEscalation(ctx, key, repo, pr, ctx.now);
+    }
 
     // Persist the intent first: if the final write fails, the next record finishes the rearm it started.
     updateFleetState(ctx, (state) => {

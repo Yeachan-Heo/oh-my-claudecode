@@ -112,12 +112,26 @@ describe('PR fleet record', () => {
     expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 2, lastRound: 2, takeover: true, needsHumanAt: null });
   });
 
-  it('refuses to enroll a PR that GitHub already marks for a human', () => {
+  it('adopts a stop that GitHub records instead of starting a new round budget', () => {
     const fake = fakeGh();
     fake.labels.set(12, new Set([FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL]));
 
-    expect(() => record(fake.runner, 1, 'progress')).toThrow(/carries omc:needs-human on GitHub but has no record here/);
-    expect(readFleetState(stateDir).prs['o/r#12']).toBeUndefined();
+    const entry = record(fake.runner, 1, 'progress');
+
+    expect(entry.needsHumanAt).not.toBeNull();
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 0, takeover: true });
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+  });
+
+  it('adopts a stop another state root recorded even when this one already has an entry', () => {
+    const fake = fakeGh();
+    record(fake.runner, 1, 'progress');
+    fake.labels.get(12)?.add(FLEET_NEEDS_HUMAN_LABEL);
+
+    const entry = record(fake.runner, 2, 'progress');
+
+    expect(entry.needsHumanAt).not.toBeNull();
+    expect(readFleetState(stateDir).prs['o/r#12'].rounds).toBe(1);
   });
 
   it('enrolls a PR when gh reports that a fleet label already exists', () => {
@@ -405,6 +419,16 @@ describe('PR fleet rearm', () => {
 
     recordFleetRound(ctxWith(fake.runner), { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
     expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 1, needsHumanAt: null, rearmPending: false });
+  });
+
+  it('rearms a stop that only GitHub records', () => {
+    const fake = fakeGh();
+    fake.labels.set(12, new Set([FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL]));
+
+    rearmFleetPr(ctxWith(fake.runner), 'o/r', 12);
+
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 0, needsHumanAt: null, takeover: true });
   });
 
   it('refuses a PR with no fleet record', () => {
