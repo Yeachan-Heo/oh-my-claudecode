@@ -296,6 +296,31 @@ describe('debug session', () => {
     15_000,
   );
 
+  it('refuses to activate a session while shutdown is in progress', async () => {
+    const current = await DebugSession.open(spec);
+    setActiveSession(current);
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.spyOn(current.client, 'request').mockImplementation(async () => {
+      await gate;
+      return {};
+    });
+
+    const shutdown = shutdownDebugSessions();
+    await Promise.resolve();
+    const late = await DebugSession.open(spec);
+
+    expect(() => setActiveSession(late)).toThrow('shutting down');
+    await vi.waitFor(() => expect(late.client.isClosed).toBe(true));
+
+    release();
+    await shutdown;
+    expect(currentSession()).toBeNull();
+  });
+
   it('shutdown waits for a disposal that the idle check started', async () => {
     vi.useFakeTimers();
     const session = await DebugSession.open(spec);

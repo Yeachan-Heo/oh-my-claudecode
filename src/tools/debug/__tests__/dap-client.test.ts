@@ -115,6 +115,16 @@ process.stdin.once('data', () => {
 setInterval(() => {}, 1000);
 `;
 
+// A reverse request with a 10,000-deep seq, then a valid event: the malformed request is not answered.
+const DEEP_REVERSE_THEN_EVENT = String.raw`
+const seq = '['.repeat(10000) + 'null' + ']'.repeat(10000);
+const request = '{"seq":' + seq + ',"type":"request","command":"runInTerminal"}';
+process.stdout.write('Content-Length: ' + Buffer.byteLength(request) + '\r\n\r\n' + request);
+const text = JSON.stringify({ seq: 0, type: 'event', event: 'after-deep-reverse', body: { ok: true } });
+process.stdout.write('Content-Length: ' + Buffer.byteLength(text) + '\r\n\r\n' + text);
+setInterval(() => {}, 1000);
+`;
+
 let work: string;
 let fakePath: string;
 const clients: DapClient[] = [];
@@ -132,6 +142,7 @@ beforeAll(() => {
   writeFileSync(join(work, 'deep-then-event.mjs'), DEEP_EVENT_THEN_EVENT);
   writeFileSync(join(work, 'missing-length-then-event.mjs'), MISSING_LENGTH_THEN_EVENT);
   writeFileSync(join(work, 'object-error-message.mjs'), OBJECT_ERROR_MESSAGE);
+  writeFileSync(join(work, 'deep-reverse-then-event.mjs'), DEEP_REVERSE_THEN_EVENT);
   writeFileSync(join(work, 'many-big-events.mjs'), MANY_BIG_EVENTS);
 });
 
@@ -293,6 +304,24 @@ describe('DAP client over stdio', () => {
 
     await expect(client.request('x-bad', {}, 2_000)).rejects.toThrow('DAP request x-bad failed');
     const event = await client.waitForEvent(['after-bad-error'], 2_000);
+
+    expect(event.body).toEqual({ ok: true });
+    expect(client.isClosed).toBe(false);
+  });
+
+  it('rejects a request with non-serializable arguments and keeps the client usable', async () => {
+    const client = await startFake();
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+
+    await expect(client.request('x-circular', circular, 50)).rejects.toThrow(/circular/i);
+    await expect(client.request('initialize', {})).resolves.toMatchObject({ supportsConfigurationDoneRequest: true });
+  });
+
+  it('ignores a reverse request with a deeply nested seq and keeps reading the stream', async () => {
+    const client = await start(spec('deep-reverse', [join(work, 'deep-reverse-then-event.mjs')]));
+
+    const event = await client.waitForEvent(['after-deep-reverse'], 2_000);
 
     expect(event.body).toEqual({ ok: true });
     expect(client.isClosed).toBe(false);

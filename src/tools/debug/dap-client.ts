@@ -12,6 +12,7 @@ import { connect, createServer, type Socket } from 'net';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import type { Readable, Writable } from 'stream';
+import { z } from 'zod';
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 /** How long a socket-mode or tcp-mode adapter has to accept a connection. */
@@ -67,6 +68,9 @@ interface DapMessage {
   message?: string;
   body?: unknown;
 }
+
+/** A reverse request must carry a numeric seq; a malformed one is not answered. */
+const ReverseRequestSchema = z.object({ seq: z.number().int(), command: z.string().optional() });
 
 interface PendingRequest {
   command: string;
@@ -308,15 +312,21 @@ export class DapClient {
     }
     if (message.type === 'request') {
       // Reverse requests (runInTerminal, startDebugging) are not supported. Answer them so the adapter does not wait.
-      const command = typeof message.command === 'string' ? message.command : 'request';
-      this.write({
-        seq: this.nextSeq++,
-        type: 'response',
-        request_seq: message.seq,
-        command,
-        success: false,
-        message: `${command} is not supported`,
-      });
+      const reverse = ReverseRequestSchema.safeParse(message);
+      if (!reverse.success) return;
+      const command = reverse.data.command ?? 'request';
+      try {
+        this.write({
+          seq: this.nextSeq++,
+          type: 'response',
+          request_seq: reverse.data.seq,
+          command,
+          success: false,
+          message: `${command} is not supported`,
+        });
+      } catch {
+        this.close(`DAP adapter ${this.name} sent a reverse request that could not be answered`);
+      }
     }
   }
 

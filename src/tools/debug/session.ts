@@ -204,6 +204,7 @@ export class DebugSession {
 
 let active: DebugSession | null = null;
 let cleanupTimer: ReturnType<typeof setInterval> | null = null;
+let shuttingDown = false;
 /** Disposals that were started without an await, such as the idle check's, so shutdown can wait for them too. */
 const disposals = new Set<Promise<void>>();
 
@@ -247,6 +248,10 @@ export function assertNoLiveSession(): void {
  * @throws Error when another session is live. `session` is closed then, so a racing launch cannot leak its adapter.
  */
 export function setActiveSession(session: DebugSession): void {
+  if (shuttingDown) {
+    void disposeSession(session);
+    throw new Error('Debug sessions are shutting down. Launch is refused.');
+  }
   if (active && active !== session) {
     if (active.isLive) {
       void disposeSession(session);
@@ -280,6 +285,17 @@ export async function endSession(session: DebugSession): Promise<void> {
  * Nothing on this branch calls it yet: PR 12 wires it to the MCP server's stop.
  */
 export async function shutdownDebugSessions(): Promise<void> {
-  if (active) await endSession(active);
-  while (disposals.size > 0) await Promise.all(disposals);
+  shuttingDown = true;
+  try {
+    for (;;) {
+      if (active) await endSession(active);
+      if (disposals.size > 0) {
+        await Promise.all(disposals);
+        continue;
+      }
+      if (!active) return;
+    }
+  } finally {
+    shuttingDown = false;
+  }
 }
