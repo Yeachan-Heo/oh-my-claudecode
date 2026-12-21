@@ -493,6 +493,14 @@ const rebaseTargetBase = (branch, wtBase, branchTip, cwd, env, opts) => {
   if (entries.some(({ sha }, i) => sha === m[1] && isWorkerReflogEntry(entries, i, leader, branchTip, cwd, env, opts))) return null;
   return isAncestor(wtBase, m[1], cwd, env, opts) && isAncestor(m[1], branchTip, cwd, env, opts) ? m[1] : null;
 };
+// The leader state the branch contains without the leader's integration merge (the first parent of HEAD): a worker that
+// fast-forwarded to a newer leader tip and then committed its work is measured from there, not from the older worktree
+// base. null when HEAD has no parent, the merge base is not resolvable, or it is older than wtBase.
+const inheritedBaseline = (branch, wtBase, cwd, env, opts) => {
+  const r = git(['merge-base', 'HEAD^1', branch], cwd, env, opts);
+  if (r.code !== 0 || !SHA_RE.test(r.out)) return null;
+  return isAncestor(wtBase, r.out, cwd, env, opts) ? r.out : null;
+};
 const gitPart = (team, worker, cwd, status, env, opts, startSha) => {
   const out = { branch: null, base_sha: null, files_changed: null, added: null, removed: null, success_without_changes: false };
   if (opts?.git === false || !worker || !cwd) return out;
@@ -510,10 +518,10 @@ const gitPart = (team, worker, cwd, status, env, opts, startSha) => {
         const workerCommits = boundaryIncludesWorkerCommits(boundary, branch, wtBase, cwd, env, opts);
         baseSha = !workerCommits && branchTipInheritedFromLeader(branch, branchTip, cwd, env, opts)
           ? boundary
-          : (workerCommits && rebaseTargetBase(branch, wtBase, branchTip, cwd, env, opts)) || wtBase;
+          : (workerCommits && (rebaseTargetBase(branch, wtBase, branchTip, cwd, env, opts) || inheritedBaseline(branch, wtBase, cwd, env, opts))) || wtBase;
       } else if (isAncestor(wtBase, boundary, cwd, env, opts)) {
         baseSha = boundaryIncludesWorkerCommits(boundary, branch, wtBase, cwd, env, opts)
-          ? rebaseTargetBase(branch, wtBase, branchTip, cwd, env, opts) || wtBase
+          ? rebaseTargetBase(branch, wtBase, branchTip, cwd, env, opts) || inheritedBaseline(branch, wtBase, cwd, env, opts) || wtBase
           : boundary;
       } else if (isAncestor(boundary, wtBase, cwd, env, opts)) baseSha = wtBase;
       else baseSha = boundary;

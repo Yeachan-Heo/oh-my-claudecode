@@ -2419,9 +2419,9 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
     runCase('rebase-target-arm');
   });
 
-  it('(59) rebase-target ancestry probe failures fall back to the worktree base', () => {
+  it('(59) rebase-target ancestry probe failures fall back to the inherited baseline or the worktree base', () => {
     const { taskRow } = logModule();
-    const runCase = (label, wrapBody) => {
+    const runCase = (label, wrapBody, expected) => {
       const f = fixture();
       const repo = join(f.dir, 'repo');
       const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
@@ -2457,14 +2457,15 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
       const wrapper = join(f.dir, 'git-wrap.cjs');
       writeFileSync(wrapper, `#!${process.execPath}\nconst { spawnSync } = require('node:child_process');\nconst args = process.argv.slice(2);\n${wrapBody(baseSha, leaderSha, merged)}\nconst r = spawnSync('git', args, { stdio: 'inherit' });\nprocess.exit(r.status === null ? 1 : r.status);\n`, { mode: 0o755 });
       const w = taskRow(z.id, { env: { ...f.env, OMC_PROVIDER_TASK_GIT_BIN: wrapper } });
-      assert.equal(w.base_sha, baseSha.slice(0, 12), `${label}: falls back to the worktree base`);
-      assert.equal(w.files_changed, 2, `${label}: change count`);
-      assert.equal(w.added, 2, `${label}: added`);
-      assert.equal(w.removed, 0, `${label}: removed`);
+      assert.equal(w.base_sha, (expected.base === 'leader' ? leaderSha : baseSha).slice(0, 12), `${label}: selected base`);
+      assert.equal(w.files_changed, expected.files, `${label}: change count`);
+      assert.equal(w.added, expected.added, `${label}: added`);
+      assert.equal(w.removed, expected.removed, `${label}: removed`);
       assert.ok(!w.warnings.includes('success_without_changes'), `${label}: not downgraded`);
     };
-    runCase('worktree-base ancestry probe failure', (base, into) => `if (args[0] === 'merge-base' && args.includes('--is-ancestor') && args[2] === '${base}' && args[3] === '${into}') process.exit(1);`);
-    runCase('target ancestry probe failure', (base, into, tip) => `if (args[0] === 'merge-base' && args.includes('--is-ancestor') && args[2] === '${into}' && args[3] === '${tip}') process.exit(1);`);
+    // the same probe also guards the inherited baseline, so the worktree base stays the base here
+    runCase('worktree-base ancestry probe failure', (base, into) => `if (args[0] === 'merge-base' && args.includes('--is-ancestor') && args[2] === '${base}' && args[3] === '${into}') process.exit(1);`, { base: 'worktree', files: 2, added: 2, removed: 0 });
+    runCase('target ancestry probe failure', (base, into, tip) => `if (args[0] === 'merge-base' && args.includes('--is-ancestor') && args[2] === '${into}' && args[3] === '${tip}') process.exit(1);`, { base: 'leader', files: 1, added: 1, removed: 0 });
   });
 
   it('(60) a commit(merge) message and a worker-owned rebase target are not inherited', () => {
@@ -2704,10 +2705,60 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
     mkdirSync(metaDir, { recursive: true });
     writeFileSync(join(metaDir, 'worktrees.json'), JSON.stringify([{ workerName: 'executor', baseCommit: baseSha }]));
     const w = taskRow(z.id, { env: f.env });
-    assert.equal(w.base_sha, baseSha.slice(0, 12), 'the worktree base stays the base');
-    assert.equal(w.files_changed, 2, 'change count');
-    assert.equal(w.added, 2, 'added');
+    assert.equal(w.base_sha, leaderSha.slice(0, 12), 'the inherited leader baseline is the base');
+    assert.equal(w.files_changed, 1, 'change count');
+    assert.equal(w.added, 1, 'added');
     assert.equal(w.removed, 0, 'removed');
     assert.ok(!w.warnings.includes('success_without_changes'), 'not downgraded');
+  
+  });
+  it('(65) an integrated rollback is measured from the inherited leader baseline; a failed baseline probe falls back to the worktree base', () => {
+    const { taskRow } = logModule();
+    const runCase = (label, wrapBody, expected) => {
+      const f = fixture();
+      const repo = join(f.dir, 'repo');
+      const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+      assert.equal(spawnSync('git', ['init', '-q', repo], { encoding: 'utf8' }).status, 0, `${label}: git init`);
+      writeFileSync(join(repo, 'a.txt'), 'old\n');
+      assert.equal(git('add', 'a.txt').status, 0, `${label}: git add`);
+      assert.equal(git('commit', '-q', '-m', 'base').status, 0, `${label}: git commit base`);
+      const baseSha = git('rev-parse', 'HEAD').stdout.trim();
+      const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+      writeFileSync(join(repo, 'a.txt'), 'upstream\n');
+      assert.equal(git('commit', '-q', '-am', 'leader').status, 0, `${label}: leader commit`);
+      const leaderSha = git('rev-parse', 'HEAD').stdout.trim();
+      const z = buildTask(f, {});
+      const branch = `omc-team/${z.team}/executor`;
+      assert.equal(git('branch', branch, baseSha).status, 0, `${label}: branch`);
+      assert.equal(git('checkout', '-q', branch).status, 0, `${label}: checkout branch`);
+      assert.equal(git('merge', '-q', '--ff-only', main).status, 0, `${label}: advance to the leader tip`);
+      writeFileSync(join(repo, 'a.txt'), 'old\n');
+      assert.equal(git('commit', '-q', '-am', 'rollback').status, 0, `${label}: rollback commit`);
+      assert.equal(git('checkout', '-q', main).status, 0, `${label}: back main`);
+      assert.equal(git('merge', '-q', '--no-ff', '-m', 'merge rollback', branch).status, 0, `${label}: leader merge`);
+      assert.equal(git('checkout', '-q', branch).status, 0, `${label}: back branch`);
+      assert.equal(git('merge', '-q', '--ff-only', main).status, 0, `${label}: worker ff`);
+      assert.equal(git('checkout', '-q', main).status, 0, `${label}: back main 2`);
+      const taskPath = join(f.state, 'tasks', `${z.id}.json`);
+      writeFileSync(taskPath, JSON.stringify({ ...JSON.parse(readFileSync(taskPath, 'utf8')), cwd: repo }));
+      const metaDir = join(repo, '.omc', 'state', 'team', z.team);
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(join(metaDir, 'worktrees.json'), JSON.stringify([{ workerName: 'executor', baseCommit: baseSha }]));
+      let env = f.env;
+      if (wrapBody) {
+        const wrapper = join(f.dir, 'git-wrap.cjs');
+        writeFileSync(wrapper, `#!${process.execPath}\nconst { spawnSync } = require('node:child_process');\nconst args = process.argv.slice(2);\n${wrapBody}\nconst r = spawnSync('git', args, { stdio: 'inherit' });\nprocess.exit(r.status === null ? 1 : r.status);\n`, { mode: 0o755 });
+        env = { ...f.env, OMC_PROVIDER_TASK_GIT_BIN: wrapper };
+      }
+      const w = taskRow(z.id, { env });
+      assert.equal(w.base_sha, (expected.base === 'leader' ? leaderSha : baseSha).slice(0, 12), `${label}: selected base`);
+      assert.equal(w.files_changed, expected.files, `${label}: change count`);
+      assert.equal(w.added, expected.added, `${label}: added`);
+      assert.equal(w.removed, expected.removed, `${label}: removed`);
+      if (expected.files === 0) assert.ok(w.warnings.includes('success_without_changes'), `${label}: downgraded`);
+      else assert.ok(!w.warnings.includes('success_without_changes'), `${label}: not downgraded`);
+    };
+    runCase('integrated rollback', null, { base: 'leader', files: 1, added: 1, removed: 1 });
+    runCase('baseline probe failure', "if (args[0] === 'merge-base' && args[1] === 'HEAD^1') process.exit(1);", { base: 'worktree', files: 0, added: 0, removed: 0 });
   });
 });
