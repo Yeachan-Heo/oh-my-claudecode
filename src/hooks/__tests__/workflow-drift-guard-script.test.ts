@@ -1,12 +1,11 @@
 import { execFileSync } from 'child_process';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { describe, expect, it } from 'vitest';
 
 const ROOT = process.cwd();
 const SCRIPT = join(ROOT, 'scripts', 'workflow-drift-guard.mjs');
-const TEMPLATE = join(ROOT, 'templates', 'hooks', 'workflow-drift-guard.mjs');
 const QUESTION_REASON_MARKERS = ['AskUserQuestion', 'allowOther'];
 const AMBIENT_PARENT_LANE_SENTINEL = 'OMC_WORKFLOW_DRIFT_GUARD_AMBIENT_LANE';
 
@@ -62,7 +61,7 @@ function restoreEnvironment(name: 'DISABLE_OMC' | 'OMC_SKIP_HOOKS', value: strin
 }
 
 describe('workflow-drift-guard Stop hook', () => {
-  it('has one exact Stop registration and byte-identical source/template scripts', () => {
+  it('has one exact Stop registration, and no standalone template copy', () => {
     const manifest = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf8')) as {
       hooks: Record<string, Array<{ hooks?: Array<{ type?: string; command?: string; args?: string[]; timeout?: number }> }>>;
     };
@@ -81,13 +80,14 @@ describe('workflow-drift-guard Stop hook', () => {
       event: 'Stop',
       type: 'command',
       command: 'node',
-      timeout: 3,
+      // Windows runs under load reached 6.339s (#5358), beyond even a 5s budget.
+      timeout: 10,
       args: [
         '${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs',
         '${CLAUDE_PLUGIN_ROOT}/scripts/workflow-drift-guard.mjs',
       ],
     }]);
-    expect(readFileSync(SCRIPT).equals(readFileSync(TEMPLATE))).toBe(true);
+    expect(existsSync(join(ROOT, 'templates', 'hooks', 'workflow-drift-guard.mjs'))).toBe(false);
   });
 
   it('uses canonical current-message evidence and preserves aliases', () => {

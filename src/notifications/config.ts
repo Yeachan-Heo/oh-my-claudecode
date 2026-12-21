@@ -460,6 +460,8 @@ const SESSION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
   // Approval requests gate a blocked pipeline; like ask-user-question they
   // must never be silently dropped by a coarse verbosity setting.
   "approval-request",
+  // An escalation is raised on purpose (omc escalate) and must reach the user at any verbosity.
+  "escalation",
   // An open question waits for a person's answer; like approval requests it is never dropped by verbosity.
   "human-ask",
   // A scheduled script's output is the reason the job exists; never dropped by verbosity.
@@ -612,6 +614,14 @@ export function getNotificationConfig(profileName?: string): NotificationConfig 
   }
 
   return null;
+}
+
+/**
+ * The raw `escalation` section of .omc-config.json (same file as `notifications`), or undefined when absent.
+ * Validation and defaults live in escalation.ts (getEscalationSettings).
+ */
+export function getEscalationSection(): unknown {
+  return readRawConfig()?.escalation;
 }
 
 /**

@@ -145,7 +145,7 @@ function renderResult(result: SqliteOperationResult, input: SqliteReadInput): st
     }
     case 'query': {
       const parts = [renderTable(result.columns, result.rows)];
-      if (result.truncated) parts.push(`[results cut at ${RAW_MAX_ROWS} rows]`);
+      if (result.truncated) parts.push(`[results cut at ${result.rows.length} rows]`);
       return parts.join('\n');
     }
   }

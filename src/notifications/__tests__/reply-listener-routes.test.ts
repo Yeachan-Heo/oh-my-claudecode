@@ -192,6 +192,10 @@ describe("pane titles for routed sessions", () => {
 
     await pollTelegram(configWithTwoRoutes(), state, rateLimiter);
     await deliverRoutedMessages(configWithTwoRoutes(), state, rateLimiter);
+    // The title is read in a later macrotask: wait until the read happened, so the negative check below is not a race.
+    await vi.waitFor(() =>
+      expect(tmuxExec).toHaveBeenCalledWith(["display-message", "-p", "-t", expect.any(String), "#{pane_title}"], expect.anything()),
+    );
     await settle();
 
     expect(tmuxExec).not.toHaveBeenCalledWith(expect.arrayContaining(["select-pane"]), expect.anything());
