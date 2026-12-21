@@ -130,7 +130,7 @@ function hasExpandedArgument(token) {
   let pattern = '';
   for (const part of token.parts) {
     if (part.kind !== 'lit') {
-      pattern += '\u0000';
+      pattern += 'x'; // quoted and expanded parts contribute content, not expansion syntax
       continue;
     }
     for (let index = 0; index < part.text.length; index += 1) {
@@ -141,7 +141,6 @@ function hasExpandedArgument(token) {
         pattern += part.text[index];
       }
     }
-    pattern += '\u0000';
   }
   return EXPANDED_ARGUMENT.test(pattern);
 }
@@ -349,7 +348,12 @@ function unwrap(words) {
       const [first, ...rest] = scriptWords;
       return { script: first === undefined ? '' : [first, ...rest.map(shellWord)].join(' ') };
     }
-    index += wrapper.skip ?? 0;
+    const skip = wrapper.skip ?? 0;
+    for (let offset = 0; offset < skip; offset += 1) {
+      const skipped = words[index + offset];
+      if (skipped === undefined || skipped.value === null || skipped.unquotedDynamic || skipped.expanded) return { unreadable: true };
+    }
+    index += skip;
   }
   if (xargs && wrapped && index >= words.length) return { unreadable: true };
   return { words: words.slice(index), xargs, replace };
@@ -378,7 +382,13 @@ function gitLabel(words) {
     const value = readValue(words[index]);
     if (unknown(words[index])) return UNREADABLE_LABEL;
     if (!value.startsWith('-')) break;
-    index += GIT_VALUE_OPTIONS.has(value) ? 2 : 1;
+    if (GIT_VALUE_OPTIONS.has(value)) {
+      const operand = words[index + 1];
+      if (operand === undefined || readValue(operand) === null || operand.unquotedDynamic || operand.expanded) return UNREADABLE_LABEL;
+      index += 2;
+    } else {
+      index += 1;
+    }
   }
   const subcommandWord = words[index];
   if (subcommandWord && unknown(subcommandWord)) return UNREADABLE_LABEL;
@@ -503,6 +513,9 @@ function parenDepthAt(code, upTo) {
   return depth;
 }
 
+const isSqlIdentifierChar = (char) => char !== undefined && (/[A-Za-z0-9_$]/.test(char) || char.charCodeAt(0) > 0x7f);
+const isSqlIdentifierStart = (char) => char !== undefined && (/[A-Za-z_]/.test(char) || char.charCodeAt(0) > 0x7f);
+
 // Whether a DELETE has a WHERE in its own query block, not one inside a CTE, a subquery, or a RETURNING expression.
 function deleteOwnWhere(code, fromIndex, baseDepth) {
   let depth = baseDepth;
@@ -517,10 +530,10 @@ function deleteOwnWhere(code, fromIndex, baseDepth) {
       if (depth < baseDepth) return false;
       continue;
     }
-    if (depth !== baseDepth || !/[A-Za-z_]/.test(char)) continue;
-    if (index > 0 && /[A-Za-z0-9_$]/.test(code[index - 1])) continue;
+    if (depth !== baseDepth || !isSqlIdentifierStart(char)) continue;
+    if (index > 0 && isSqlIdentifierChar(code[index - 1])) continue;
     let end = index + 1;
-    while (end < code.length && /[A-Za-z0-9_$]/.test(code[end])) end += 1;
+    while (end < code.length && isSqlIdentifierChar(code[end])) end += 1;
     const word = code.slice(index, end).toUpperCase();
     if (word === 'WHERE') return true;
     if (word === 'RETURNING') return false;

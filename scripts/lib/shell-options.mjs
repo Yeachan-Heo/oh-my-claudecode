@@ -88,7 +88,7 @@ export function envSplitWords(text) {
       continue;
     }
     if (char === '$') return null;
-    if (char === ' ' || char === '\t' || char === '\n' || char === '\r') {
+    if (char === ' ' || char === '\t' || char === '\n' || char === '\r' || char === '\v' || char === '\f') {
       pushWord();
       continue;
     }
@@ -231,6 +231,12 @@ export function readShellOptions(command, tokens, spec, nextValue, budget = { re
           if (!spec.optionsAfterScript) break;
         }
       } else if (eq === -1 && longOption(spec.valueLong, name) !== undefined) {
+        const valueIndex = index + 1;
+        if (tokens[valueIndex]?.includes(UNDECODED)) {
+          texts.push(UNDECODED);
+          scripted = true;
+          break;
+        }
         index += 1; // the value is the next word: bash --rcfile FILE -c TEXT
       }
       continue;
@@ -273,9 +279,23 @@ export function readShellOptions(command, tokens, spec, nextValue, budget = { re
         scriptNext = true;
       } else if (spec.value.includes(letter)) {
         if (nextValue) {
+          if (tokens[index + 1]?.includes(UNDECODED)) {
+            texts.push(UNDECODED);
+            scripted = true;
+            ended = true;
+            break;
+          }
           index += 1; // -oc pipefail: pipefail is the value, and the letters after o are still read
         } else {
-          if (rest === '') index += 1;
+          if (rest === '') {
+            if (tokens[index + 1]?.includes(UNDECODED)) {
+              texts.push(UNDECODED);
+              scripted = true;
+              ended = true;
+              break;
+            }
+            index += 1;
+          }
           ended = true;
         }
       } else if (spec.valueRest.includes(letter)) {
