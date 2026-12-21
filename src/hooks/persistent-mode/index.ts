@@ -2266,13 +2266,15 @@ async function checkAutoresearch(
   const phase = typeof state.current_phase === 'string'
     ? state.current_phase.trim().toLowerCase()
     : '';
+  // complete and canceled are terminal only with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1. Unset, they keep
+  // blocking the stop as on dev, where only completed, cancelled, failed and stopped are terminal.
+  const inactiveFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH === '1';
   if (
-    phase === 'complete'
-    || phase === 'completed'
-    || phase === 'canceled'
+    phase === 'completed'
     || phase === 'cancelled'
     || phase === 'failed'
     || phase === 'stopped'
+    || (inactiveFallthrough && (phase === 'complete' || phase === 'canceled'))
   ) {
     const terminal: PersistentModeResult = {
       shouldBlock: false,
