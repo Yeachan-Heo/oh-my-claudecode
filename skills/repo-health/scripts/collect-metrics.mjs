@@ -22,6 +22,7 @@ const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 
 async function loadHelper(name) {
   for (const directory of [
+    join(SCRIPT_DIR, 'lib'),
     join(SCRIPT_DIR, '..', '..', '..', 'scripts', 'lib'),
     join(SCRIPT_DIR, '..', '..', '..', 'hooks', 'lib'),
   ]) {

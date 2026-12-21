@@ -31,6 +31,8 @@ class _Connection:
             fh.write(sql + "\\n")
         if os.environ.get("QUERY_FAIL") == "execute" and sql == "SELECT fail":
             raise RuntimeError("execute failed")
+        if "null_value" in sql:
+            return _Cursor([(None,), (2,)])
         return _Cursor([] if "WHERE false" in sql else [(1,), (2,)])
 
     def close(self):
@@ -119,6 +121,13 @@ describe('data-analysis quick_query.py', () => {
     expect(result.status).toBe(0);
     expect(result.stdout).not.toContain('output capped at --limit');
     expect(lastLine(result.stdout)).toMatch(/^rows=0 elapsed_ms=\d+$/);
+  });
+
+  itPython('renders NULL cells as blanks with the final rows summary', () => {
+    const result = runQuery([dataFile('d.csv'), 'SELECT null_value FROM t']);
+    expect(result.status).toBe(0);
+    expect(result.stdout.trimEnd().split('\n').slice(0, 4)).toEqual(['n', '-', ' ', '2']);
+    expect(lastLine(result.stdout)).toMatch(/^rows=2 elapsed_ms=\d+$/);
   });
 
   itPython('runs the default LIMIT 20 query when no SQL is given', () => {

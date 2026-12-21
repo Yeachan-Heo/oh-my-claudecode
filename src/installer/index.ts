@@ -326,6 +326,10 @@ const STANDALONE_HOOK_LIB_FILES = [
   'workflow-stage-prompts.mjs',
 ] as const;
 
+const BUNDLED_SKILL_LIB_FILES: Readonly<Record<string, readonly string[]>> = {
+  'repo-health': ['atomic-write.mjs', 'regular-file.mjs', 'state-lock.mjs', 'state-root.mjs', 'windows-search.mjs'],
+};
+
 function listStandaloneHookLibPayloadFilenames(): Set<string> {
   return new Set<string>([...STANDALONE_HOOK_LIB_FILES, 'config-dir.sh', 'escalation-start.mjs', 'state-lock.mjs']);
 }
@@ -2218,7 +2222,8 @@ function isOmcManagedSkillDir(skillDir: string): boolean {
 }
 
 function syncBundledSkillDefinitions(log: (msg: string) => void, options?: { safeStandaloneNames?: boolean }): string[] {
-  const skillsDir = join(getPackageDir(), 'skills');
+  const packageDir = getPackageDir();
+  const skillsDir = join(packageDir, 'skills');
   const installedSkills: string[] = [];
 
   if (!existsSync(skillsDir)) {
@@ -2270,6 +2275,14 @@ function syncBundledSkillDefinitions(log: (msg: string) => void, options?: { saf
     }
 
     cpSync(sourceDir, targetDir, { recursive: true, force: true });
+    const skillLibFiles = BUNDLED_SKILL_LIB_FILES[entry.name];
+    if (skillLibFiles) {
+      const targetLibDir = join(targetDir, 'scripts', 'lib');
+      mkdirSync(targetLibDir, { recursive: true });
+      for (const filename of skillLibFiles) {
+        copyFileSync(join(packageDir, 'scripts', 'lib', filename), join(targetLibDir, filename));
+      }
+    }
     markSkillAsOmcManaged(targetDir);
     installedSkills.push(relativePath.replace(/\\/g, '/'));
     log(`  Synced ${relativePath}`);

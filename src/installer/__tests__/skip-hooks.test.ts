@@ -7,6 +7,7 @@
  * writes no standalone hook scripts, while the rest of setup still runs.
  */
 
+import { spawnSync } from 'node:child_process';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -95,6 +96,28 @@ describe('install() — skipHooks', () => {
     // The rest of setup still runs.
     expect(existsSync(join(testDir, 'CLAUDE.md'))).toBe(true);
     expect(existsSync(join(testDir, 'hud', 'omc-hud.mjs'))).toBe(true);
+  });
+
+  it('skipHooks still installs helpers needed by bundled skill scripts', async () => {
+    const { install } = await freshInstaller();
+    const result = install({ verbose: false, skipClaudeCheck: true, skipHooks: true, noPlugin: true });
+
+    expect(result.success).toBe(true);
+    const installed = result.installedSkills.find((entry) => entry.includes('repo-health/'));
+    expect(installed).toBeDefined();
+    const skillDir = join(testDir, 'skills', installed!.split('/')[0]);
+    const probe = spawnSync(
+      process.execPath,
+      [join(skillDir, 'scripts', 'collect-metrics.mjs'), '--out', join(testRoot, 'probe.csv'), '--date', '2026-02-30'],
+      {
+        cwd: testDir,
+        encoding: 'utf8',
+        env: { ...process.env, GH_REPO: '', GH_HOST: '', GH_CONFIG_DIR: join(testRoot, 'empty-gh-config') },
+      },
+    );
+    expect(probe.status, probe.stderr).toBe(2);
+    expect(probe.stderr).toContain('invalid --date');
+    expect(probe.stderr).not.toContain('missing helper');
   });
 
   it('without skipHooks, OMC hooks are merged next to the user hook (control)', async () => {
