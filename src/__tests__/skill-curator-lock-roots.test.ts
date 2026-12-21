@@ -1,0 +1,71 @@
+/**
+ * Skill curator lock guard: the writer's global state root and the guard's root must agree outside OMC_HOME too.
+ */
+
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { dirname, join } from 'path';
+import { afterEach, describe, expect, it } from 'vitest';
+
+// @ts-expect-error Standalone runtime source is intentionally JavaScript-only.
+import { skillCuratorLockDeny } from '../../scripts/lib/skill-curator-lock.mjs';
+import { setSkillFlag, skillCuratorPaths } from '../hooks/learner/curator.js';
+
+function withPlatformAndEnv<T>(platform: NodeJS.Platform, env: Record<string, string | undefined>, run: () => T): T {
+  const savedPlatform = process.platform;
+  const saved = new Map<string, string | undefined>();
+  for (const key of Object.keys(env)) saved.set(key, process.env[key]);
+  Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  try {
+    return run();
+  } finally {
+    Object.defineProperty(process, 'platform', { value: savedPlatform, configurable: true });
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+describe('skill curator lock guard state-root parity', () => {
+  const tmpDirs: string[] = [];
+
+  afterEach(() => {
+    for (const dir of tmpDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['linux with XDG_STATE_HOME', 'linux' as const, true, (_tmp: string, _home: string, xdg: string) => join(xdg, 'omc')],
+    ['linux default XDG state', 'linux' as const, false, (_tmp: string, home: string, _xdg: string) => join(home, '.local', 'state', 'omc')],
+    ['macOS legacy state', 'darwin' as const, true, (_tmp: string, home: string, _xdg: string) => join(home, '.omc', 'state')],
+    ['Windows legacy state', 'win32' as const, true, (_tmp: string, home: string, _xdg: string) => join(home, '.omc', 'state')],
+  ])('denies a lock written by curator paths for %s', (_label, platform, xdgSet, rootOf) => {
+    const tmp = mkdtempSync(join(tmpdir(), 'skill-curator-lock-root-'));
+    tmpDirs.push(tmp);
+    const home = join(tmp, 'home');
+    const xdg = join(tmp, 'xdg-state');
+    const skill = join(home, 'skills', 'locked.md');
+    mkdirSync(dirname(skill), { recursive: true });
+    writeFileSync(skill, '---\nid: locked\nname: locked\ndescription: d\ntriggers: [x]\nsource: extracted\n---\n\n# locked\n');
+    const env = {
+      OMC_HOME: undefined,
+      OMC_SKILL_CURATOR: '1',
+      XDG_STATE_HOME: xdgSet ? xdg : undefined,
+      HOME: home,
+      USERPROFILE: home,
+    };
+
+    const reason = withPlatformAndEnv(platform, env, () => {
+      setSkillFlag(skill, 'locked', true, 1000);
+      const expected = join(rootOf(tmp, home, xdg), 'skill-curator', 'usage.json');
+      expect(skillCuratorPaths().usageFile).toBe(expected);
+      return skillCuratorLockDeny('Edit', { file_path: skill }, tmp, process.env);
+    });
+
+    expect(reason).toContain('is a locked learned skill');
+  });
+});

@@ -4,7 +4,7 @@
  */
 
 import { createHash } from 'crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join, dirname } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -397,6 +397,27 @@ describe('omc skill-curator (sub-step c)', () => {
     expect(lockLine).not.toContain('block edits');
   });
 
+  it.skipIf(process.platform === 'win32')('backup snapshots contents when a user skill root is a symlink', () => {
+    fixture();
+    const realDir = join(tmp, 'real-skills');
+    renameSync(userDir, realDir);
+    symlinkSync(realDir, userDir, 'dir');
+    const liveBytes = readFileSync(join(realDir, 'A.md'));
+
+    expect(run(['backup'])).toBe(0);
+    const backupRoot = skillCuratorPaths().backupsDir;
+    const [stamp] = readdirSync(backupRoot);
+    const copies = readdirSync(join(backupRoot, stamp), { recursive: true }) as string[];
+    const backupName = copies.find((name) => name.endsWith('A.md'));
+    expect(backupName).toBeDefined();
+    const backupA = join(backupRoot, stamp, backupName as string);
+    expect(lstatSync(backupA).isFile()).toBe(true);
+    expect(readFileSync(backupA).equals(liveBytes)).toBe(true);
+
+    expect(run(['archive', 'A'])).toBe(0);
+    expect(readFileSync(backupA).equals(liveBytes)).toBe(true);
+  });
+
   it('restores the latest available archive after the newest copy was purged', () => {
     const path = writeSkill('alpha', 'extracted', NOW - 90 * DAY);
     expect(run(['archive', 'alpha'])).toBe(0);
@@ -421,6 +442,17 @@ describe('omc skill-curator (sub-step c)', () => {
 
     expect(run(['restore', archiveName])).toBe(0);
     expect(existsSync(path)).toBe(true);
+  });
+
+  it('persists stale state after run for a never-injected skill', () => {
+    const path = writeSkill('never-injected', 'extracted', NOW - 20 * DAY);
+    writeSchedule({ lastRunAt: null, sessionStartAt: NOW - HOUR, trackingStartedAt: NOW - 120 * DAY });
+
+    expect(run(['run'])).toBe(0);
+    out = [];
+    expect(run(['status', '--json'])).toBe(0);
+    const rows = JSON.parse(out.join('\n')) as Array<{ path: string; state: string; decision: string; injections: number }>;
+    expect(rows.find((row) => row.path === path)).toMatchObject({ state: 'stale', decision: 'stale', injections: 0 });
   });
 
   it.skipIf(process.getuid?.() === 0)('status still lists the other skills when one learned file cannot be read', () => {

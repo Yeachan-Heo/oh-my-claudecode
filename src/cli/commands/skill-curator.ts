@@ -298,7 +298,7 @@ function dispatchSkillCurator(args: string[], io: SkillCuratorIo): number {
       mkdirSync(dir, { recursive: true });
       userSkillDirs().forEach((source, index) => {
         if (!existsSync(source)) return;
-        cpSync(source, join(dir, `${index}-${basename(source)}`), { recursive: true });
+        cpSync(source, join(dir, `${index}-${basename(source)}`), { recursive: true, dereference: true });
       });
       out(dir);
       return 0;

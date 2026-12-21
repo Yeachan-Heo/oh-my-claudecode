@@ -5,7 +5,7 @@
  * State lives under the global OMC state directory, outside every skill directory, so the skill finder never sees it.
  */
 
-import { appendFileSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync } from 'fs';
+import { appendFileSync, constants as fsConstants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from 'fs';
 import { createHash } from 'crypto';
 import { basename, dirname, join } from 'path';
 
@@ -245,13 +245,28 @@ export function sha256Hex(bytes: Buffer): string {
 /** Moves a file. Across devices, where rename refuses, the file is copied and the source removed. */
 export function moveFile(from: string, to: string): void {
   mkdirSync(dirname(to), { recursive: true });
+  // Hard-link then unlink gives an atomic no-clobber move on one filesystem; copy with COPYFILE_EXCL is the
+  // cross-device/unsupported-link fallback, also refusing an occupied destination.
+  let linked = false;
   try {
-    renameSync(from, to);
+    linkSync(from, to);
+    linked = true;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
-    copyFileSync(from, to);
-    unlinkSync(from);
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'EEXIST') throw new Error(`already exists: ${to}`);
+    if (code !== 'EXDEV' && code !== 'EPERM' && code !== 'ENOSYS' && code !== 'ENOTSUP') throw error;
   }
+  if (linked) {
+    unlinkSync(from);
+    return;
+  }
+  try {
+    copyFileSync(from, to, fsConstants.COPYFILE_EXCL);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error(`already exists: ${to}`);
+    throw error;
+  }
+  unlinkSync(from);
 }
 
 export function archiveStamp(now: number): string {
@@ -380,11 +395,15 @@ export function applyCuration(entries: CurationEntry[], now: number): CurationRe
     updateUsage((usage) => {
       for (const entry of entries) {
         const current = usage[entry.path];
-        if (!current) continue;
-        const record = current.state === 'archived' ? newUsageRecord(now) : current;
-        if (entry.decision === 'stale') record.state = 'stale';
-        else if (entry.decision === 'active') record.state = 'active';
-        usage[entry.path] = record;
+        if (entry.decision === 'stale') {
+          const record = current && current.state !== 'archived' ? current : newUsageRecord(now);
+          record.state = 'stale';
+          usage[entry.path] = record;
+        } else if (entry.decision === 'active' && current) {
+          const record = current.state === 'archived' ? newUsageRecord(now) : current;
+          record.state = 'active';
+          usage[entry.path] = record;
+        }
       }
     });
   }
