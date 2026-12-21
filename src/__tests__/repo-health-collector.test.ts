@@ -13,6 +13,7 @@ import {
   REPO_ROOT,
   SKILLS_DIR,
   THREE_OPEN_PRS,
+  idFromCanonical,
   readRows,
   repositoryId,
   rows,
@@ -288,6 +289,131 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(result.status, result.stderr).toBe(2);
     expect(readFileSync(out, 'utf8')).toBe(before);
     expect(readdirSync(dirname(out)).filter((name) => name.startsWith(`.${basename(out)}.tmp.`))).toEqual([]);
+  });
+
+  it('ranks github and custom-named remotes when selecting the default repository', () => {
+    const workspace = join(root, 'ranking-workspace');
+    const central = join(root, 'ranking-state');
+    const configDir = join(root, 'ranking-config');
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), JSON.stringify({ id: 'ws-ranking' }));
+    const workspaceId = `ws-ranking-${createHash('sha256').update('ws-ranking').digest('hex').slice(0, 16)}`;
+    const cases = [
+      {
+        name: 'github',
+        remotes: [
+          ['origin', 'https://github.com/example/alpha.git'],
+          ['github', 'https://github.com/example/beta.git'],
+        ],
+        expected: 'github.com/example/beta',
+      },
+      {
+        name: 'custom',
+        remotes: [
+          ['fork', 'https://github.com/example/custom.git'],
+          ['origin', 'https://gitlab.com/example/ignored.git'],
+        ],
+        expected: 'github.com/example/custom',
+      },
+    ];
+    for (const entry of cases) {
+      const repo = join(workspace, entry.name);
+      mkdirSync(repo, { recursive: true });
+      expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+      for (const [name, url] of entry.remotes) {
+        expect(spawnSync('git', ['-C', repo, 'remote', 'add', name, url]).status).toBe(0);
+      }
+      const argsLog = join(root, `ranking-${entry.name}.log`);
+      const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+        cwd: repo,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          OMC_STATE_DIR: central,
+          OMC_DISABLE_MULTIREPO: '',
+          GH_CONFIG_DIR: configDir,
+          GH_REPO: '',
+          GH_HOST: '',
+          GH_ARGS_LOG: argsLog,
+          PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+        },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      const lines = readFileSync(argsLog, 'utf8').trimEnd().split('\n');
+      expect(lines).toHaveLength(3);
+      expect(lines.every((line) => line.includes(`--repo ${entry.expected}`))).toBe(true);
+      const series = join(central, workspaceId, 'repo-health', idFromCanonical(entry.expected), 'metrics-timeseries.csv');
+      expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    }
+  });
+
+  it('honors SCP-style GH_REPO overrides', () => {
+    const workspace = join(root, 'gh-repo-scp-workspace');
+    const central = join(root, 'gh-repo-scp-state');
+    const repo = join(workspace, 'repo');
+    const configDir = join(root, 'gh-repo-scp-config');
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), JSON.stringify({ id: 'ws-gh-repo-scp' }));
+    expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+    expect(spawnSync('git', ['-C', repo, 'remote', 'add', 'origin', 'https://github.com/example/alpha.git']).status).toBe(0);
+    const argsLog = join(root, 'gh-repo-scp.log');
+    const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        OMC_STATE_DIR: central,
+        OMC_DISABLE_MULTIREPO: '',
+        GH_CONFIG_DIR: configDir,
+        GH_REPO: 'git@github.com:example/beta.git',
+        GH_HOST: '',
+        GH_ARGS_LOG: argsLog,
+        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const lines = readFileSync(argsLog, 'utf8').trimEnd().split('\n');
+    expect(lines).toHaveLength(3);
+    expect(lines.every((line) => line.includes('--repo github.com/example/beta'))).toBe(true);
+    const workspaceId = `ws-gh-repo-scp-${createHash('sha256').update('ws-gh-repo-scp').digest('hex').slice(0, 16)}`;
+    const series = join(central, workspaceId, 'repo-health', idFromCanonical('github.com/example/beta'), 'metrics-timeseries.csv');
+    expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('reads port-qualified hosts from gh configuration', () => {
+    const workspace = join(root, 'gh-config-port-workspace');
+    const central = join(root, 'gh-config-port-state');
+    const repo = join(workspace, 'repo');
+    const configDir = join(root, 'gh-config-port-config');
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(configDir, 'hosts.yml'), 'ghe.example.com:8443:\n    user: tester\n');
+    writeFileSync(join(workspace, '.omc-workspace'), JSON.stringify({ id: 'ws-gh-config-port' }));
+    expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+    const argsLog = join(root, 'gh-config-port.log');
+    const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        OMC_STATE_DIR: central,
+        OMC_DISABLE_MULTIREPO: '',
+        GH_CONFIG_DIR: configDir,
+        GH_REPO: 'example/beta',
+        GH_HOST: '',
+        GH_ARGS_LOG: argsLog,
+        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const lines = readFileSync(argsLog, 'utf8').trimEnd().split('\n');
+    expect(lines).toHaveLength(3);
+    expect(lines.every((line) => line.includes('--repo ghe.example.com:8443/example/beta'))).toBe(true);
+    const workspaceId = `ws-gh-config-port-${createHash('sha256').update('ws-gh-config-port').digest('hex').slice(0, 16)}`;
+    const series = join(central, workspaceId, 'repo-health', idFromCanonical('ghe.example.com:8443/example/beta'), 'metrics-timeseries.csv');
+    expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
   it('keeps sibling repositories separate in a shared workspace state root', () => {
