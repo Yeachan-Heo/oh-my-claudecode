@@ -1,0 +1,309 @@
+/**
+ * Buzz adapter: publishes notifications to a Buzz channel through the `buzz` CLI and polls channels and direct
+ * messages with `buzz messages get` for inbound messages. CLI arguments, the event fields and the NIP-10 thread
+ * rules follow hermes-agent plugins/platforms/buzz/adapter.py (MIT).
+ * Settings come from the environment: OMC_BUZZ_RELAY_URL, OMC_BUZZ_PRIVATE_KEY (hex), OMC_BUZZ_HOME_CHANNEL (the
+ * channel that notifications and pairing codes go to), OMC_BUZZ_CHANNELS (comma-separated extra channels to watch).
+ * The private key reaches the CLI only through the child process environment, never through argv or logs.
+ */
+
+import { spawn } from "node:child_process";
+import type { NotificationPayload, NotificationResult } from "../types.js";
+import type { InboundHandler, PlatformAdapter } from "./registry.js";
+
+/** Kind of a chat message; other kinds the CLI returns are never delivered. */
+const CHAT_KIND = 9;
+/** Pause between inbound sweeps, in milliseconds. */
+const POLL_INTERVAL_MS = 4000;
+/** Re-read the direct-message list every this many sweeps. */
+const DM_REFRESH_EVERY = 5;
+/** Events requested from one `messages get` call. */
+const FETCH_LIMIT = 50;
+/** A CLI call that takes longer is killed. */
+const CLI_TIMEOUT_MS = 30_000;
+const SEEN_LIMIT = 5000;
+const THREAD_ROOT_LIMIT = 512;
+const OWN_EVENT_LIMIT = 512;
+
+export interface BuzzSettings {
+  relayUrl: string;
+  privateKey: string;
+  homeChannel?: string;
+  /** Channels to watch besides the home channel. */
+  channels: string[];
+}
+
+export function buzzSettings(env: NodeJS.ProcessEnv = process.env): BuzzSettings | null {
+  const relayUrl = env.OMC_BUZZ_RELAY_URL?.trim();
+  const privateKey = env.OMC_BUZZ_PRIVATE_KEY?.trim();
+  if (!relayUrl || !privateKey) return null;
+  return {
+    relayUrl,
+    privateKey,
+    homeChannel: env.OMC_BUZZ_HOME_CHANNEL?.trim() || undefined,
+    channels: (env.OMC_BUZZ_CHANNELS ?? "")
+      .split(",")
+      .map((item) => item.trim())
+      .filter((item) => item !== ""),
+  };
+}
+
+/** One JSON object from a CLI call: a Nostr event, a user profile or a direct-message entry. */
+type CliObject = Record<string, unknown>;
+
+/** The `e` tags of an event as [target, marker] pairs. */
+function eTags(event: { tags?: unknown }): Array<[string, string]> {
+  if (!Array.isArray(event.tags)) return [];
+  const result: Array<[string, string]> = [];
+  for (const tag of event.tags) {
+    if (Array.isArray(tag) && tag.length >= 2 && tag[0] === "e" && typeof tag[1] === "string") {
+      result.push([tag[1], typeof tag[3] === "string" ? tag[3] : ""]);
+    }
+  }
+  return result;
+}
+
+/** The NIP-10 thread root: the "root" marker, or the lone "reply" of a thread starter. */
+export function nip10Root(event: { tags?: unknown }): string | undefined {
+  let root: string | undefined;
+  let reply: string | undefined;
+  for (const [target, marker] of eTags(event)) {
+    if (marker === "root") root = target;
+    else if (marker === "reply") reply = target;
+    else if (marker === "" && reply === undefined) reply = target;
+  }
+  return root ?? reply;
+}
+
+/** The direct parent: the "reply" marker, else the "root" marker, else the last e tag. */
+export function nip10Parent(event: { tags?: unknown }): string | undefined {
+  let reply: string | undefined;
+  let root: string | undefined;
+  let last: string | undefined;
+  for (const [target, marker] of eTags(event)) {
+    last = target;
+    if (marker === "reply") reply = target;
+    else if (marker === "root") root = target;
+  }
+  return reply ?? root ?? last;
+}
+
+function isTaggedTo(event: { tags?: unknown }, pubkey: string): boolean {
+  return Array.isArray(event.tags) && event.tags.some((tag) => Array.isArray(tag) && tag[0] === "p" && tag[1] === pubkey);
+}
+
+/** Thread root of each inbound event id, so a reply anchored on a thread message joins the root's thread. */
+const threadRoots = new Map<string, string | undefined>();
+/** Event ids this adapter published, so a reply to one of them is delivered. */
+const ownEventIds = new Set<string>();
+
+function remember<T>(map: Map<string, T>, key: string, value: T, limit: number): void {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > limit) map.delete(map.keys().next().value as string);
+}
+
+function rememberOwn(id: string): void {
+  ownEventIds.add(id);
+  while (ownEventIds.size > OWN_EVENT_LIMIT) ownEventIds.delete(ownEventIds.values().next().value as string);
+}
+
+interface CliResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+/** Run the `buzz` CLI with argv only (never a shell). The key travels in the child environment only. */
+function runBuzz(settings: BuzzSettings, args: string[], env: NodeJS.ProcessEnv, stdin?: string): Promise<CliResult> {
+  return new Promise((resolve) => {
+    const childEnv: NodeJS.ProcessEnv = { BUZZ_RELAY_URL: settings.relayUrl, BUZZ_PRIVATE_KEY: settings.privateKey };
+    if (env.PATH !== undefined) childEnv.PATH = env.PATH;
+    if (env.HOME !== undefined) childEnv.HOME = env.HOME;
+    const child = spawn("buzz", args, {
+      env: childEnv,
+      stdio: [stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => child.kill("SIGKILL"), CLI_TIMEOUT_MS);
+    child.stdout?.on("data", (chunk: Buffer) => (stdout += chunk.toString("utf-8")));
+    child.stderr?.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf-8")));
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      resolve({ code: null, stdout, stderr: String(error) });
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+    if (stdin !== undefined) {
+      // A CLI that exits before reading its input makes the write fail with EPIPE; the close handler reports the result.
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(stdin);
+    }
+  });
+}
+
+/** A short, key-free description of a failed CLI call. */
+function cliFailure(settings: BuzzSettings, result: CliResult): string {
+  const detail = result.stderr.split(settings.privateKey).join("[redacted]").trim().split("\n")[0] ?? "";
+  return `exit ${result.code ?? "none"}${detail ? `: ${detail.slice(0, 200)}` : ""}`;
+}
+
+function parseObjects(stdout: string): CliObject[] {
+  try {
+    const parsed: unknown = JSON.parse(stdout);
+    return Array.isArray(parsed) ? parsed.filter((item): item is CliObject => typeof item === "object" && item !== null) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Publish the payload to the home channel. A reply anchor is resolved to its thread root when it is known. */
+export async function sendBuzz(payload: NotificationPayload, env: NodeJS.ProcessEnv = process.env): Promise<NotificationResult> {
+  const settings = buzzSettings(env);
+  if (!settings) return { platform: "buzz", success: false, error: "OMC_BUZZ_RELAY_URL and OMC_BUZZ_PRIVATE_KEY must be set" };
+  if (!settings.homeChannel) return { platform: "buzz", success: false, error: "OMC_BUZZ_HOME_CHANNEL is not set" };
+  const args = ["messages", "send", "--channel", settings.homeChannel, "--content", "-"];
+  if (payload.replyThread) {
+    const anchor = payload.replyThread;
+    args.push("--reply-to", threadRoots.get(anchor) ?? anchor);
+  }
+  const result = await runBuzz(settings, args, env, payload.message);
+  if (result.code !== 0) return { platform: "buzz", success: false, error: `buzz messages send failed: ${cliFailure(settings, result)}` };
+  let eventId: unknown;
+  try {
+    const receipt: unknown = JSON.parse(result.stdout);
+    if (typeof receipt === "object" && receipt !== null && (receipt as { accepted?: unknown }).accepted === true) {
+      eventId = (receipt as { event_id?: unknown }).event_id;
+    }
+  } catch {
+    eventId = undefined;
+  }
+  if (typeof eventId !== "string" || eventId.trim() === "") {
+    return { platform: "buzz", success: false, error: "buzz messages send returned no accepted event" };
+  }
+  rememberOwn(eventId.trim());
+  return { platform: "buzz", success: true, messageId: eventId.trim() };
+}
+
+function delay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(resolve, ms);
+    signal.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      { once: true },
+    );
+  });
+}
+
+export interface BuzzInboundOptions {
+  settings: BuzzSettings;
+  onMessage: InboundHandler;
+  signal: AbortSignal;
+  log: (message: string) => void;
+  /** Environment of the CLI calls (PATH, HOME); defaults to the process environment. */
+  env?: NodeJS.ProcessEnv;
+  /** Waits between sweeps; injected by tests. */
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+}
+
+/**
+ * Poll the watched channels and the direct messages until the signal aborts. A channel message is delivered when it
+ * addresses this identity by p-tag or replies to a message this adapter published; a direct message always is.
+ * Each event is delivered once, by event id; the adapter's own messages are skipped.
+ */
+export async function runBuzzInbound(options: BuzzInboundOptions): Promise<void> {
+  const { settings, onMessage, signal, log } = options;
+  const env = options.env ?? process.env;
+  const sleep = options.sleep ?? delay;
+  const users = await runBuzz(settings, ["users", "get"], env);
+  const self = parseObjects(users.stdout)[0]?.pubkey;
+  if (users.code !== 0 || typeof self !== "string" || self === "") {
+    log(`ERROR: buzz identity lookup failed: ${users.code === 0 ? "no pubkey" : cliFailure(settings, users)}`);
+    return;
+  }
+  const selfPubkey = self.toLowerCase();
+  const seen = new Set<string>();
+  const cursors = new Map<string, number>();
+  const directMessages = new Set<string>();
+  const startedAt = Math.floor(Date.now() / 1000);
+  let sweep = 0;
+  while (!signal.aborted) {
+    if (sweep % DM_REFRESH_EVERY === 0) {
+      const dms = await runBuzz(settings, ["dms", "list"], env);
+      if (dms.code === 0) {
+        for (const dm of parseObjects(dms.stdout)) {
+          if (typeof dm.dm_id === "string" && dm.dm_id !== "") directMessages.add(dm.dm_id);
+        }
+      }
+    }
+    sweep += 1;
+    const channels = [...new Set([...(settings.homeChannel ? [settings.homeChannel] : []), ...settings.channels, ...directMessages])];
+    for (const channel of channels) {
+      if (signal.aborted) return;
+      const since = cursors.get(channel) ?? startedAt;
+      const result = await runBuzz(settings, ["messages", "get", "--channel", channel, "--limit", String(FETCH_LIMIT), "--since", String(since)], env);
+      if (result.code !== 0) {
+        log(`WARN: buzz messages get failed: ${cliFailure(settings, result)}`);
+        continue;
+      }
+      for (const event of parseObjects(result.stdout)) {
+        const created = typeof event.created_at === "number" ? event.created_at : 0;
+        cursors.set(channel, Math.max(cursors.get(channel) ?? startedAt, created));
+        deliver(event, channel, selfPubkey, directMessages.has(channel), seen, onMessage);
+      }
+    }
+    if (signal.aborted) return;
+    await sleep(POLL_INTERVAL_MS, signal);
+  }
+}
+
+function deliver(
+  event: CliObject,
+  channel: string,
+  selfPubkey: string,
+  direct: boolean,
+  seen: Set<string>,
+  onMessage: InboundHandler,
+): void {
+  const id = typeof event.id === "string" ? event.id : "";
+  if (id === "" || seen.has(id)) return;
+  seen.add(id);
+  if (seen.size > SEEN_LIMIT) seen.delete(seen.values().next().value as string);
+  if (Number(event.kind) !== CHAT_KIND) return;
+  const pubkey = typeof event.pubkey === "string" ? event.pubkey.toLowerCase() : "";
+  const content = typeof event.content === "string" ? event.content : "";
+  if (pubkey === "" || pubkey === selfPubkey || content.trim() === "") return;
+  const root = nip10Root(event);
+  const parent = nip10Parent(event);
+  remember(threadRoots, id, root, THREAD_ROOT_LIMIT);
+  const addressed = isTaggedTo(event, selfPubkey) || (parent !== undefined && ownEventIds.has(parent));
+  if (!direct && !addressed) return;
+  onMessage({
+    platform: "buzz",
+    chat: channel,
+    thread: root,
+    senderId: pubkey,
+    sender: pubkey,
+    replyTo: parent,
+    messageId: id,
+    text: content,
+  });
+}
+
+export const buzzAdapter: PlatformAdapter = {
+  id: "buzz",
+  send: (payload) => sendBuzz(payload),
+  async startInbound(onMessage, signal, log) {
+    const settings = buzzSettings();
+    if (!settings) return;
+    await runBuzzInbound({ settings, onMessage, signal, log });
+  },
+};

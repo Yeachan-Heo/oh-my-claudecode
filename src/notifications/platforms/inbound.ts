@@ -46,7 +46,7 @@ export function allowFilePath(platform: string): string {
   return getGlobalOmcStatePath("notify", `allow-${platform}.json`);
 }
 
-export function readAllowFile(path: string): string[] {
+function readAllowFile(path: string): string[] {
   if (!existsSync(path)) return [];
   try {
     const parsed: unknown = JSON.parse(readFileSync(path, "utf-8"));
@@ -57,6 +57,11 @@ export function readAllowFile(path: string): string[] {
   }
 }
 
+/** IRC nicks are case-insensitive, so the sender compare ignores case on that platform only. */
+function senderKey(platform: string, senderId: string): string {
+  return platform === "irc" ? senderId.toLowerCase() : senderId;
+}
+
 /** Default deny: a sender is allowed only when named in the environment list or in the pairing file. */
 export function senderAllowed(
   platform: string,
@@ -64,11 +69,21 @@ export function senderAllowed(
   env: NodeJS.ProcessEnv = process.env,
   pairingFile: string = allowFilePath(platform),
 ): boolean {
+  const key = senderKey(platform, senderId);
+  const same = (item: string): boolean => senderKey(platform, item) === key;
   const fromEnv = (env[`${platformSwitchName(platform)}_ALLOWED_USERS`] ?? "")
     .split(",")
     .map((item) => item.trim())
     .filter((item) => item !== "");
-  return fromEnv.includes(senderId) || readAllowFile(pairingFile).includes(senderId);
+  return fromEnv.some(same) || readAllowFile(pairingFile).some(same);
+}
+
+/**
+ * The message as the adapter that received it reports it. The platform becomes the adapter's id, so the sender gate and
+ * the reply lookup use that adapter's allow list and sessions, whatever platform the message names.
+ */
+export function bindMessageToAdapter(message: InboundMessage, adapterId: string): InboundMessage {
+  return { ...message, platform: adapterId };
 }
 
 export type AdapterDecision =

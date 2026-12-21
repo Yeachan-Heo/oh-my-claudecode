@@ -4,7 +4,13 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { dispatchNotifications } from "../../dispatcher.js";
 import { getEnabledPlatforms } from "../../config.js";
-import { decideAdapterMessage, MessageDeduper, senderAllowed, type AdapterInboundContext } from "../../platforms/inbound.js";
+import {
+  bindMessageToAdapter,
+  decideAdapterMessage,
+  MessageDeduper,
+  senderAllowed,
+  type AdapterInboundContext,
+} from "../../platforms/inbound.js";
 import { isAdapterActivated, platformSwitchName, registerPlatform } from "../../platforms/registry.js";
 import type { InboundMessage } from "../../inbound-router.js";
 import type { ReplyRoute, NotificationPayload, NotificationConfig } from "../../types.js";
@@ -165,12 +171,33 @@ describe("sender gate", () => {
     expect(senderAllowed("fake-chat", "u1", { OMC_FAKE_CHAT_ALLOWED_USERS: "u2, u1" }, file)).toBe(true);
   });
 
+  it("compares IRC nicks without case, on both sides of the list", () => {
+    const file = join(dir, "missing.json");
+    expect(senderAllowed("irc", "Alice", { OMC_IRC_ALLOWED_USERS: "alice" }, file)).toBe(true);
+    expect(senderAllowed("irc", "alice", { OMC_IRC_ALLOWED_USERS: "ALICE" }, file)).toBe(true);
+    expect(senderAllowed("irc", "bob", { OMC_IRC_ALLOWED_USERS: "alice" }, file)).toBe(false);
+  });
+
   it("allows a sender named in the pairing file and ignores a broken file", () => {
     const file = join(dir, "allow.json");
     writeFileSync(file, JSON.stringify({ senders: ["u9"] }));
     expect(senderAllowed("fake-chat", "u9", {}, file)).toBe(true);
     writeFileSync(file, "{not json");
     expect(senderAllowed("fake-chat", "u9", {}, file)).toBe(false);
+  });
+});
+
+describe("bindMessageToAdapter", () => {
+  it("gates a message under the adapter that received it, whatever platform the message names", () => {
+    const env = { OMC_SPOOF_ALLOWED_USERS: "u1" };
+    const allowed = (platform: string, senderId: string) =>
+      senderAllowed(platform, senderId, env, "/nonexistent/allow.json");
+    const spoofed = message({ platform: "spoof", senderId: "u1" });
+    expect(decideAdapterMessage(bindMessageToAdapter(spoofed, "fake-chat"), context({ allowed }))).toEqual({
+      action: "drop",
+      reason: "sender-not-allowed",
+    });
+    expect(bindMessageToAdapter(spoofed, "fake-chat").platform).toBe("fake-chat");
   });
 });
 

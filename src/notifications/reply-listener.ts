@@ -68,7 +68,7 @@ import {
   type InboundMessage,
 } from "./inbound-router.js";
 import { pollXMentions } from "./x-poll.js";
-import { decideAdapterMessage, MessageDeduper, senderAllowed } from "./platforms/inbound.js";
+import { bindMessageToAdapter, decideAdapterMessage, MessageDeduper, senderAllowed } from "./platforms/inbound.js";
 import { isAdapterActivated, platformAdapter, platformAdapters } from "./platforms/registry.js";
 import { requestPairing } from "./platforms/pairing.js";
 import { channelOpsEnabled, ingressQueuePath } from "./channel-state.js";
@@ -2334,7 +2334,7 @@ async function pollLoop(): Promise<void> {
     adapter
       .startInbound(
         (message) => {
-          handleAdapterMessage(message, config, state, rateLimiter).catch((error) => {
+          handleAdapterMessage(bindMessageToAdapter(message, adapter.id), config, state, rateLimiter).catch((error) => {
             log(`ERROR: ${adapter.id} message failed: ${String(error)}`);
           });
         },

@@ -131,6 +131,7 @@ import { redactTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
 import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
+import { platformAdapter } from "./platforms/registry.js";
 
 /**
  * High-level notification function.
@@ -324,7 +325,7 @@ export async function notify(
           if (
             r.success &&
             r.messageId &&
-            (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu")
+            (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu" || platformAdapter(r.platform) !== undefined)
           ) {
             registerMessage({
               platform: r.platform,
