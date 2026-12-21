@@ -195,21 +195,20 @@ function writePidRecord(pidPath: string, record: PidRecord): void {
 }
 
 /** Removes a dead daemon's retained staging socket only when it is still the recorded socket entry. */
-async function reclaimStaleStaging(stale: PidRecord | null): Promise<boolean> {
+async function reclaimStaleStaging(stale: PidRecord | null): Promise<void> {
   const staging = stale?.staging;
-  if (!staging) return true;
+  if (!staging) return;
   try {
     const stat = fs.lstatSync(staging.path);
-    if (!stat.isSocket()) return true;
+    if (!stat.isSocket()) return;
     if (typeof staging.dev === 'number' && typeof staging.ino === 'number') {
-      if (stat.dev !== staging.dev || stat.ino !== staging.ino) return true;
+      if (stat.dev !== staging.dev || stat.ino !== staging.ino) return;
     } else if (await socketAnswers(staging.path)) {
-      return true;
+      return;
     }
     fs.rmSync(staging.path, { force: true });
-    return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ENOENT';
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
 }
 
@@ -218,7 +217,8 @@ async function reclaimStaleStaging(stale: PidRecord | null): Promise<boolean> {
  * replaced once. A file that names a live daemon fails the start. A short-lived process-identity lock serializes stale takeover,
  * so two processes recovering the same stale pid file cannot remove each other's claim.
  */
-async function claimPidFile(pidPath: string, content: string): Promise<PidRecord | null> {
+async function claimPidFile(pidPath: string, record: PidRecord): Promise<PidRecord | null> {
+  const content = JSON.stringify(record);
   return withProcessIdentityFileLock(`${pidPath}.claim`, async () => {
     try {
       fs.writeFileSync(pidPath, content, { mode: 0o600, flag: 'wx' });
@@ -230,8 +230,7 @@ async function claimPidFile(pidPath: string, content: string): Promise<PidRecord
     if (stale && (await isProcessAlive(stale.pid, stale.startTime))) {
       throw new Error(`an LSP daemon is already running as pid ${stale.pid}`);
     }
-    fs.rmSync(pidPath, { force: true });
-    fs.writeFileSync(pidPath, content, { mode: 0o600, flag: 'wx' });
+    writePidRecord(pidPath, record);
     return stale;
   });
 }
@@ -369,7 +368,7 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
   // first one runs, and never touches its socket or pid file. Clients see the pid as alive and do not start another daemon.
   const startTime = await getCurrentProcessStartTime();
   const pidRecord: PidRecord = { pid: process.pid, startTime, protocol: LSP_DAEMON_PROTOCOL_VERSION };
-  const stalePid = await claimPidFile(options.pidPath, JSON.stringify(pidRecord));
+  const stalePid = await claimPidFile(options.pidPath, pidRecord);
 
   const server = net.createServer(serveConnection);
   const listen = (listenPath: string): Promise<void> =>
@@ -384,7 +383,8 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
   let listenerIdentity: SocketIdentity | undefined;
   let reclaimedStale = false;
   const startUnix = async (): Promise<void> => {
-    reclaimedStale = await reclaimStaleStaging(stalePid);
+    await reclaimStaleStaging(stalePid);
+    reclaimedStale = true;
     if (await socketAnswers(options.socketPath)) {
       throw new Error(`an LSP daemon already answers at ${options.socketPath}`);
     }
