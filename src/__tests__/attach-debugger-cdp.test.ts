@@ -46,6 +46,9 @@ const SECRET_FIXTURE = [
 
 const USER_FIXTURE = ['const user = { isAdmin: false };', 'console.log(user.isAdmin);', ''].join('\n');
 
+// A heap snapshot needs a running target: a process still paused by --inspect-brk never answers it.
+const LIVE_FIXTURE = 'setInterval(() => {}, 1000);\n';
+
 const children: ChildProcess[] = [];
 const dirs: string[] = [];
 
@@ -63,9 +66,13 @@ function fixtureDir(name = 'fix.mjs', content = FIXTURE): string {
   return dir;
 }
 
-/** Start `node --inspect-brk=0 <file>` and resolve with the ephemeral port from stderr. */
-function startInspectedTarget(dir: string, file = 'fix.mjs'): Promise<{ child: ChildProcess; port: number }> {
-  const child = spawn(process.execPath, ['--inspect-brk=0', file], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+/** Start `node <flag> <file>` (default `--inspect-brk=0`) and resolve with the ephemeral port from stderr. */
+function startInspectedTarget(
+  dir: string,
+  file = 'fix.mjs',
+  flag = '--inspect-brk=0',
+): Promise<{ child: ChildProcess; port: number }> {
+  const child = spawn(process.execPath, [flag, file], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
   children.push(child);
   return new Promise((resolve, reject) => {
     let stderr = '';
@@ -135,8 +142,8 @@ describe('attach-debugger cdp-break.mjs (real Node inspector, no fake)', () => {
   });
 
   it.skipIf(NODE_BELOW_22)('writes a heap snapshot that perf-profile heap can read', async () => {
-    const dir = fixtureDir();
-    const { port } = await startInspectedTarget(dir);
+    const dir = fixtureDir('live.mjs', LIVE_FIXTURE);
+    const { port } = await startInspectedTarget(dir, 'live.mjs', '--inspect=0');
 
     const run = spawnSync(process.execPath, [CDP_BREAK, '--port', String(port), '--heap-snapshot', 'h.heapsnapshot'], {
       cwd: dir,
