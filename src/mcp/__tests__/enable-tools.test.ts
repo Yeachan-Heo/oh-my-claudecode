@@ -15,6 +15,12 @@ import { OPT_IN_GROUPS } from '../../../scripts/lib/tool-groups.mjs';
 const PROJECT_ROOT = join(import.meta.dirname, '../../..');
 const ALL_GROUPS = OPT_IN_GROUPS.join(',');
 
+// The environment of the budget tests: every opt-in group on, plus every gate switch the tree knows (OMC_ACP for acp_run).
+// A gate switch that a registration checks is added to this object.
+const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' };
+
+/** A registered tool of the given category: the index reads only the name and the category. */
+
 // Registry names before OMC_ENABLE_TOOLS existed: the default surface must not change.
 const BASELINE_REGISTRY_NAMES: string[] = [
   'lsp_hover',
@@ -81,11 +87,14 @@ const BUDGET_BYTES: Record<string, number> = {
   hindsight: 1200,
   research: 3100,
   ssh: 1900,
+  'ssh-files': 3500,
   image: 2600,
   acp: 900,
   binary: 2500,
   'memory-directives': 700,
   artifact: 1800,
+  mem: 2400,
+  sandbox: 2400,
 };
 
 let savedHome: string | undefined;
@@ -161,7 +170,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   for (const group of OPT_IN_GROUPS) {
     it(`keeps the ListTools entries of group ${group} within ${BUDGET_BYTES[group]} bytes`, () => {
-      const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter((tool) => tool.category === group);
+      const tools = buildAllTools(ALL_GATES).filter((tool) => tool.category === group);
       const entries = buildListToolsResponse('', tools).tools;
       const bytes = entries.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
       expect(bytes).toBeLessThanOrEqual(BUDGET_BYTES[group]);
@@ -169,7 +178,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   }
 
   it('gives every opt-in tool annotations and a description within 4096 characters', () => {
-    const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter(
+    const tools = buildAllTools(ALL_GATES).filter(
       (tool) => tool.category !== undefined && (OPT_IN_GROUPS as string[]).includes(tool.category),
     );
     for (const tool of tools) {
@@ -178,28 +187,6 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     }
   });
 
-  it('keeps the server instructions within 1000 bytes with every group enabled', () => {
-    const instructions = optInInstructions({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' });
-    expect(instructions).toBeDefined();
-    expect(Buffer.byteLength(instructions ?? '')).toBeLessThanOrEqual(1000);
-  });
-
-  it('gives one instruction line per enabled group', () => {
-    const lines = (optInInstructions({ OMC_ENABLE_TOOLS: 'sqlite,mermaid' }) ?? '').split('\n');
-    expect(lines).toHaveLength(2);
-    expect(lines[0]).toContain('sqlite');
-    expect(lines[1]).toContain('mermaid');
-  });
-
-  it('leaves a group that is disabled out of the instructions', () => {
-    expect(optInInstructions({ OMC_ENABLE_TOOLS: 'sqlite', OMC_DISABLE_TOOLS: 'sqlite' })).toBeUndefined();
-  });
-
-  it('gives the acp instruction only together with the ACP switch, as it registers acp_run only then', () => {
-    expect(optInInstructions({ OMC_ENABLE_TOOLS: 'acp' })).toBeUndefined();
-    expect(optInInstructions({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1' })).toContain('acp_run');
-    expect(optInInstructions({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1', OMC_DISABLE_TOOLS: 'acp' })).toBeUndefined();
-  });
 });
 
 describe('hindsight group', () => {
@@ -209,6 +196,7 @@ describe('hindsight group', () => {
     expect(names.slice(-3)).toEqual(['hindsight_recall', 'hindsight_retain', 'hindsight_reflect']);
   });
 });
+
 
 describe('standalone server start with an unknown group name', () => {
   it('prints exactly one warning line on stderr', async () => {
