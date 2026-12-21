@@ -198,14 +198,15 @@ function dispatchSkillCurator(args: string[], io: SkillCuratorIo): number {
     }
 
     case 'run': {
-      const entries = planCuration(now, scanCuratorSkills(cwd, 'all'), readSkillUsage(), idleClockStart(now));
+      const clock = idleClockStart(now);
+      const entries = planCuration(now, scanCuratorSkills(cwd, 'all'), readSkillUsage(), clock);
       const note = idleClockNote(now);
       if (note) fail(note);
       if (flags.has('--dry-run')) {
         for (const entry of entries) out(describeEntry(entry));
         return 0;
       }
-      const result = applyCuration(entries, now);
+      const result = applyCuration(entries, now, clock);
       for (const entry of entries) out(describeEntry(entry));
       out(`archived=${result.archived.length} stale=${result.stale.length}`);
       if (result.failed.length > 0) {
@@ -283,7 +284,8 @@ function dispatchSkillCurator(args: string[], io: SkillCuratorIo): number {
       mkdirSync(dir, { recursive: true });
       userSkillDirs().forEach((source, index) => {
         if (!existsSync(source)) return;
-        cpSync(source, join(dir, `${index}-${basename(source)}`), { recursive: true });
+        // A skill root may be a symlink; the backup must be an independent copy of its contents.
+        cpSync(source, join(dir, `${index}-${basename(source)}`), { recursive: true, dereference: true });
       });
       out(dir);
       return 0;
