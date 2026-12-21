@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -151,6 +151,27 @@ describe('state-root resolver git probe', () => {
     rmSync(migrated);
     await resolveWithoutGit(resolveOmcStateRoot as (d: string) => Promise<string>, docs);
     expect(existsSync(migrated)).toBe(false);
+  });
+
+  it('does not retire state when legacy .omc is a symlink to the canonical root', async () => {
+    const { resolveOmcStateRoot } = await import('../../scripts/lib/state-root.mjs');
+    const repo = freshGitRepo();
+    const docs = join(repo, 'docs');
+    mkdirSync(docs, { recursive: true });
+    const canonicalRoot = join(repo, '.omc');
+    const sessionId = 'symlink-session';
+    const canonicalState = join(canonicalRoot, 'state', 'sessions', sessionId, 'ralph-state.json');
+    mkdirSync(dirname(canonicalState), { recursive: true });
+    writeFileSync(canonicalState, JSON.stringify({ active: true, session_id: sessionId, project_path: docs, iteration: 1 }));
+    try {
+      symlinkSync(canonicalRoot, join(docs, '.omc'), 'dir');
+    } catch {
+      return;
+    }
+
+    const resolved = await resolveWithoutGit(resolveOmcStateRoot as (d: string) => Promise<string>, docs);
+    expect(resolved).toBe(canonicalRoot);
+    expect(existsSync(canonicalState)).toBe(true);
   });
 
   it('does not migrate legacy state for non-git directories', async () => {

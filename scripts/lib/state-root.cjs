@@ -153,6 +153,10 @@ function isSafeWorkspaceRoot(workspaceRoot) {
  */
 const SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 
+function samePhysicalPath(a, b) {
+  try { return realpathSync(a) === realpathSync(b); } catch { return resolve(a) === resolve(b); }
+}
+
 function isOwnedLegacyStateFile(filePath, sessionId, rawDir, canonicalRoot) {
   try {
     const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
@@ -189,6 +193,7 @@ async function migrateLegacyCwdState(directory, canonicalRoot) {
     const canonical = resolve(canonicalRoot);
     const legacyRoot = join(rawDir, '.omc');
     if (resolve(legacyRoot) === canonical) return;
+    if (existsSync(legacyRoot) && existsSync(canonical) && samePhysicalPath(legacyRoot, canonical)) return;
     // Only Git-anchor normalization is migrated automatically; non-Git
     // directories keep their state behind the explicit migration flow.
     if (!hasGitRootAncestor(rawDir)) return;
@@ -210,6 +215,7 @@ async function migrateLegacyCwdState(directory, canonicalRoot) {
         return;
       }
       if (!target || resolve(target) === resolve(source)) return;
+      if (existsSync(target) && samePhysicalPath(source, target)) return;
       if (!existsSync(target)) {
         mkdirSync(dirname(target), { recursive: true });
         const tmp = `${target}.migrating-${process.pid}`;
@@ -221,6 +227,7 @@ async function migrateLegacyCwdState(directory, canonicalRoot) {
           return;
         }
       }
+      if (samePhysicalPath(source, target)) return;
       // Retire the source once the canonical target exists so a later
       // canonical deletion (for example cancel) cannot reimport old state.
       try { unlinkSync(source); } catch { /* next resolve retries retirement */ }

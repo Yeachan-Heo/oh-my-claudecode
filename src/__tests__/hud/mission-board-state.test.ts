@@ -449,7 +449,7 @@ describe('mission board state tracking', () => {
     execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'pipe' });
     const sessionId = 'subdir-mission-session';
 
-    const teamRoot = join(repo, '.omc', 'state', 'team', 'subdir-team');
+    const teamRoot = join(docs, '.omc', 'state', 'team', 'subdir-team');
     mkdirSync(teamRoot, { recursive: true });
     writeFileSync(join(teamRoot, 'config.json'), JSON.stringify({
       name: 'subdir-team',
@@ -468,7 +468,7 @@ describe('mission board state tracking', () => {
 
     expect(listMissionBoardSessionIds(docs)).toContain(sessionId);
     expect(existsSync(join(repo, '.omc', 'state', 'sessions', sessionId, 'mission-state.json'))).toBe(true);
-    expect(existsSync(join(docs, '.omc'))).toBe(false);
+    expect(existsSync(join(docs, '.omc', 'state', 'sessions', sessionId, 'mission-state.json'))).toBe(false);
     const state = refreshMissionBoardState(docs, {
       enabled: true,
       maxMissions: 5,

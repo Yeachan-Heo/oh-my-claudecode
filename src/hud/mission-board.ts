@@ -569,7 +569,7 @@ function mergeMissions(previous: MissionBoardState | null, teamMissions: Mission
 }
 
 function collectTeamMissions(directory: string, config: Required<MissionBoardConfig>): MissionBoardMission[] {
-  const teamsRoot = join(getOmcRoot(resolveSessionStateAnchor(directory)), 'state', 'team');
+  const teamsRoot = join(getOmcRoot(directory), 'state', 'team');
   return existsSync(teamsRoot)
     ? readdirSync(teamsRoot, { withFileTypes: true })
       .filter((entry) => entry.isDirectory())

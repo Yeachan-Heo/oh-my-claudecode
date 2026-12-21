@@ -178,6 +178,28 @@ describe('Notepad Module', () => {
       }
     });
 
+    it('reads and migrates an existing notepad from a legacy subdirectory location', () => {
+      const savedStateDir = process.env.OMC_STATE_DIR;
+      delete process.env.OMC_STATE_DIR;
+      try {
+        const repo = join(testDir, 'repo');
+        const docs = join(repo, 'docs');
+        mkdirSync(join(docs, '.omc'), { recursive: true });
+        execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'pipe' });
+        const legacyNotepad = join(docs, '.omc', 'notepad.md');
+        writeFileSync(legacyNotepad, `# Notepad\n\n${PRIORITY_HEADER}\nLegacy saved note\n\n${WORKING_MEMORY_HEADER}\n\n${MANUAL_HEADER}\n`);
+
+        expect(getPriorityContext(docs)).toContain('Legacy saved note');
+        expect(setPriorityContext(docs, 'updated note').success).toBe(true);
+        expect(existsSync(join(repo, '.omc', 'notepad.md'))).toBe(true);
+        expect(existsSync(legacyNotepad)).toBe(false);
+        expect(getPriorityContext(docs)).toContain('updated note');
+      } finally {
+        if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+        else process.env.OMC_STATE_DIR = savedStateDir;
+      }
+    });
+
     it('should set priority context', () => {
       const result = setPriorityContext(testDir, 'Important discovery');
 

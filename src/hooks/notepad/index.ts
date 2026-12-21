@@ -23,8 +23,8 @@
  * ```
  */
 
-import { existsSync, readFileSync, mkdirSync } from "fs";
-import { join } from "path";
+import { existsSync, readFileSync, mkdirSync, realpathSync, unlinkSync } from "fs";
+import { dirname, join, resolve } from "path";
 import { getOmcRoot, resolveSessionStateAnchor } from "../../lib/worktree-paths.js";
 import { atomicWriteFileSync } from "../../lib/atomic-write.js";
 import { lockPathFor, withFileLockSync } from "../../lib/file-lock.js";
@@ -125,6 +125,41 @@ export function getNotepadPath(directory: string): string {
   return join(getOmcRoot(resolveSessionStateAnchor(directory)), NOTEPAD_FILENAME);
 }
 
+function samePhysicalFile(a: string, b: string): boolean {
+  try { return realpathSync(a) === realpathSync(b); } catch { return resolve(a) === resolve(b); }
+}
+
+function getLegacyNotepadPath(directory: string): string | null {
+  const canonical = getNotepadPath(directory);
+  const legacy = join(getOmcRoot(directory), NOTEPAD_FILENAME);
+  if (resolve(legacy) === resolve(canonical)) return null;
+  if (existsSync(legacy) && existsSync(canonical) && samePhysicalFile(legacy, canonical)) return null;
+  return legacy;
+}
+
+function getReadableNotepadPath(directory: string): string {
+  const canonical = getNotepadPath(directory);
+  if (existsSync(canonical)) return canonical;
+  const legacy = getLegacyNotepadPath(directory);
+  return legacy && existsSync(legacy) ? legacy : canonical;
+}
+
+function migrateLegacyNotepad(directory: string, canonicalPath: string): void {
+  if (existsSync(canonicalPath)) return;
+  const legacy = getLegacyNotepadPath(directory);
+  if (!legacy || !existsSync(legacy)) return;
+  try {
+    const content = readFileSync(legacy, "utf-8");
+    mkdirSync(dirname(canonicalPath), { recursive: true });
+    atomicWriteFileSync(canonicalPath, content);
+    if (!samePhysicalFile(legacy, canonicalPath)) {
+      try { unlinkSync(legacy); } catch { /* best-effort retirement */ }
+    }
+  } catch {
+    // Keep the legacy notepad readable if migration cannot complete.
+  }
+}
+
 /**
  * Initialize notepad.md if it doesn't exist
  */
@@ -139,6 +174,9 @@ export function initNotepad(directory: string): boolean {
   }
 
   const notepadPath = getNotepadPath(directory);
+  if (!existsSync(notepadPath)) {
+    migrateLegacyNotepad(directory, notepadPath);
+  }
   if (existsSync(notepadPath)) {
     return true; // Already exists
   }
@@ -169,7 +207,7 @@ ${MANUAL_HEADER}
  * Read entire notepad content
  */
 export function readNotepad(directory: string): string | null {
-  const notepadPath = getNotepadPath(directory);
+  const notepadPath = getReadableNotepadPath(directory);
   if (!existsSync(notepadPath)) {
     return null;
   }
@@ -353,6 +391,9 @@ export function pruneOldEntries(
 ): PruneResult {
   const notepadPath = getNotepadPath(directory);
   if (!existsSync(notepadPath)) {
+    migrateLegacyNotepad(directory, notepadPath);
+  }
+  if (!existsSync(notepadPath)) {
     return { pruned: 0, remaining: 0 };
   }
 
@@ -413,7 +454,7 @@ export function pruneOldEntries(
  * Get notepad stats
  */
 export function getNotepadStats(directory: string): NotepadStats {
-  const notepadPath = getNotepadPath(directory);
+  const notepadPath = getReadableNotepadPath(directory);
 
   if (!existsSync(notepadPath)) {
     return {
@@ -465,7 +506,7 @@ export function getNotepadStats(directory: string): NotepadStats {
  * Format context for injection into session
  */
 export function formatNotepadContext(directory: string): string | null {
-  const notepadPath = getNotepadPath(directory);
+  const notepadPath = getReadableNotepadPath(directory);
   if (!existsSync(notepadPath)) {
     return null;
   }
