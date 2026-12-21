@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from 'fs';
-import { dirname, join } from 'path';
+import { basename, dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath } from 'url';
 import { spawn } from 'child_process';
@@ -153,11 +153,18 @@ describe('proposeTools', () => {
   it('proposes no tool that the skills, agents, commands or AGENTS.md name, because the guidance tells the model to call it', () => {
     const repo = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
     const sources = [join(repo, 'AGENTS.md'), ...filesUnder(join(repo, 'skills')), ...filesUnder(join(repo, 'agents')), ...filesUnder(join(repo, 'commands'))];
-    const guidance = sources.map((file) => readFileSync(file, 'utf8')).join('\n');
-    const named = TOOLPRUNE_CANDIDATES
-      .map((name) => name.replace(TOOLPRUNE_MCP_PREFIX, ''))
-      .filter((bare) => new RegExp(`(?<![A-Za-z0-9])${bare}(?![A-Za-z0-9_])`).test(guidance));
-    expect(named).toEqual([]);
+    const guidance = sources.map(guidanceOf).join('\n');
+    expect(candidatesNamedIn(guidance)).toEqual([]);
+  });
+
+  it('still names a candidate that a skill mentions in its body, while its disallowed-tools line and ban sentence do not count', () => {
+    withTempDir((dir) => {
+      const skill = join(dir, 'SKILL.md');
+      writeFileSync(skill, '---\nname: x\ndescription: Edits notebooks. Works on them.\ndisallowed-tools: Write NotebookEdit\n---\n\nCall NotebookEdit on the file.\n');
+      expect(candidatesNamedIn(guidanceOf(skill))).toEqual(['NotebookEdit']);
+      writeFileSync(skill, '---\nname: x\ndescription: Returns a verdict and does not edit files (Write, Edit, and NotebookEdit are disallowed).\ndisallowed-tools: Write Edit NotebookEdit\n---\n\nNo other mention.\n');
+      expect(candidatesNamedIn(guidanceOf(skill))).toEqual([]);
+    });
   });
 
   it('counts a call made under the mcp__t__ name as a use of the plugin name', () => {
@@ -181,6 +188,30 @@ function filesUnder(dir) {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
     entry.isDirectory() ? filesUnder(join(dir, entry.name)) : [join(dir, entry.name)],
   );
+}
+
+// The guidance a file gives the model. The frontmatter of a SKILL.md names the tools the skill refuses in its `disallowed-tools:`
+// line and in the description sentence that states the ban; those mentions are not guidance to call the tool, so they are dropped.
+function guidanceOf(file) {
+  const text = readFileSync(file, 'utf8');
+  const frontmatter = basename(file) === 'SKILL.md' ? /^---\n([\s\S]*?)\n---\n/.exec(text) : null;
+  if (!frontmatter) return text;
+  const kept = frontmatter[1]
+    .split('\n')
+    .filter((line) => !line.startsWith('disallowed-tools:'))
+    .map((line) =>
+      line.startsWith('description:')
+        ? line.split(/(?<=\.)\s+/).filter((sentence) => !/\bdisallowed\b/.test(sentence)).join(' ')
+        : line,
+    )
+    .join('\n');
+  return kept + text.slice(frontmatter[0].length);
+}
+
+function candidatesNamedIn(text) {
+  return TOOLPRUNE_CANDIDATES
+    .map((name) => name.replace(TOOLPRUNE_MCP_PREFIX, ''))
+    .filter((bare) => new RegExp(`(?<![A-Za-z0-9])${bare}(?![A-Za-z0-9_])`).test(text));
 }
 
 describe('quietCheck', () => {
