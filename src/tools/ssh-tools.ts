@@ -15,6 +15,7 @@ import {
   POWERSHELL_PROBE_COMMAND,
   readSshHostInfo,
   writeSshHostInfo,
+  type SshHostInfo,
 } from '../lib/ssh-host-info.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 import type { ToolDefinition } from './types.js';
@@ -106,9 +107,8 @@ function quotePowerShell(value: string): string {
  * The command with its working directory, quoted for the shell the host runs (known after the first probe). A Windows
  * host runs cmd unless its shell is PowerShell or a POSIX shell (Git Bash, MSYS, Cygwin).
  */
-function remoteCommand(entry: SshHostEntry, command: string, cwd: string | undefined): string {
+function remoteCommand(info: SshHostInfo | undefined, command: string, cwd: string | undefined): string {
   if (!cwd) return command;
-  const info = readSshHostInfo(entry);
   if (info?.os === 'windows') {
     if (info.shell === 'powershell') {
       return `Set-Location -Path ${quotePowerShell(cwd)} -ErrorAction Stop; if (-not $?) { exit 1 }; ${command}`;
@@ -242,24 +242,31 @@ async function sshExecHandler(args: unknown): Promise<ToolResult> {
     const names = hosts.map((candidate) => candidate.name);
     return toolError(`Unknown host "${name}". Registered hosts: ${names.length > 0 ? names.join(', ') : 'none'}.`);
   }
-  if (readSshHostInfo(host) === undefined) {
+  let info = readSshHostInfo(host);
+  if (info === undefined) {
     const probe = await runSsh([...sshTargetArgs(host), HOST_INFO_PROBE_COMMAND], PROBE_TIMEOUT_MS);
     if (probe.exitCode === SSH_CONNECT_FAILED && isSshConnectionFailure(probe.stderr)) {
       return toolError(connectFailureMessage(name, probe.stderr));
     }
-    let info = probe.exitCode === 0 ? classifyHostInfo(probe.stdout) : undefined;
+    info = probe.exitCode === 0 ? classifyHostInfo(probe.stdout) : undefined;
     if (info === undefined) {
       // No answer to the POSIX probe: a PowerShell host runs this one instead.
       const powerShell = await runSsh([...sshTargetArgs(host), POWERSHELL_PROBE_COMMAND], PROBE_TIMEOUT_MS);
       info = powerShell.exitCode === 0 ? classifyPowerShellProbe(powerShell.stdout) : undefined;
     }
     if (info !== undefined) {
-      writeSshHostInfo(host, info);
-      notifySshHostsChanged();
+      try {
+        writeSshHostInfo(host, info);
+        notifySshHostsChanged();
+      } catch (error) {
+        console.error(
+          `ssh host info for "${name}" was not stored: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
     }
   }
 
-  const run = await runSsh([...sshTargetArgs(host), remoteCommand(host, command, cwd)], timeout * 1000);
+  const run = await runSsh([...sshTargetArgs(host), remoteCommand(info, command, cwd)], timeout * 1000);
   if (run.failure !== undefined) return toolError(`ssh could not run for "${name}": ${run.failure}`);
   if (run.timedOut) {
     const message = `ssh_exec timed out after ${timeout} s; the ssh process was stopped.`;

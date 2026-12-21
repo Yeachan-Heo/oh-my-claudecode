@@ -419,6 +419,16 @@ describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
     expect(hostInfoFiles()).toHaveLength(1);
   });
 
+  it('runs the command with probed host info when the cache cannot be written', async () => {
+    writeFileSync(join(process.env.OMC_HOME as string, 'state'), 'not a directory');
+    installProbingSsh('OMC_HOSTINFO|Windows_NT|C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe|');
+    const result = await sshExec.handler({ host: 'prod', command: 'dir', cwd: 'C:\\work' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('hello');
+    expect(argv().at(-1)).toBe("Set-Location -Path 'C:\\work' -ErrorAction Stop; if (-not $?) { exit 1 }; dir");
+    expect(hostInfoFiles()).toHaveLength(0);
+  });
+
   it('sets the working directory with Set-Location once the PowerShell probe stored the host', async () => {
     installPowerShellSsh('exit 1');
     await sshExec.handler({ host: 'prod', command: 'dir' });

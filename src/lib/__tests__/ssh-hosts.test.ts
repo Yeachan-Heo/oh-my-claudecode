@@ -4,10 +4,16 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { loadSshHosts, sshTargetArgs, validateSshHostEntry } from '../ssh-hosts.js';
+import {
+  loadSshHosts,
+  onSshHostsChanged,
+  sshTargetArgs,
+  validateSshHostEntry,
+  watchSshHostFiles,
+} from '../ssh-hosts.js';
 
 const FIXED_OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes'];
 
@@ -191,6 +197,36 @@ describe('loadSshHosts', () => {
     expect(loadSshHosts()).toEqual([{ name: 'home', host: 'home.example.com', scope: 'user' }]);
     expect(warnings).toEqual(['ssh host registry (project) is ignored: the file is not a regular file']);
   });
+});
+
+describe('watchSshHostFiles', () => {
+  it('notifies when a registry file is replaced with the same size and mtime', async () => {
+    const userPath = join(process.env.OMC_HOME as string, 'ssh-hosts.json');
+    writeUserHosts([{ name: 'prod', host: 'old.example.com' }]);
+    const before = statSync(userPath);
+    const replacement = JSON.stringify([{ name: 'prod', host: 'new.example.com' }]);
+    expect(Buffer.byteLength(replacement)).toBe(before.size);
+    let notifications = 0;
+    const unsubscribe = onSshHostsChanged(() => {
+      notifications++;
+    });
+    const stop = watchSshHostFiles();
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 2300));
+      const temp = join(process.env.OMC_HOME as string, 'ssh-hosts.next');
+      writeFileSync(temp, replacement);
+      utimesSync(temp, before.atime, before.mtime);
+      renameSync(temp, userPath);
+      const deadline = Date.now() + 5000;
+      while (notifications === 0 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      expect(notifications).toBeGreaterThan(0);
+    } finally {
+      stop();
+      unsubscribe();
+    }
+  }, 12000);
 });
 
 describe('sshTargetArgs', () => {
