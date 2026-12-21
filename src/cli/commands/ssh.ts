@@ -51,6 +51,8 @@ interface ScopeOptions {
 /** Preferred host key types, in order. The first one the host offers is trusted. */
 const KEY_TYPE_PREFIXES = ['ssh-ed25519', 'ecdsa-sha2-', 'ssh-rsa'];
 const COMMAND_TIMEOUT_MS = 30_000;
+const COMMAND_KILL_GRACE_MS = 100;
+const COMMAND_KILL_FALLBACK_MS = 50;
 const REGISTRY_LOCK_TIMEOUT_MS = 5_000;
 
 function parseScope(value: string | undefined): SshHostScope | undefined {
@@ -87,10 +89,51 @@ function runCapture(
   timeoutMs = COMMAND_TIMEOUT_MS,
 ): Promise<{ ok: boolean; stdout: string; stderr: string }> {
   return new Promise((resolvePromise) => {
-    const child = spawn(command, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(command, args, {
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
     let stdout = '';
     let stderr = '';
-    const timer = setTimeout(() => child.kill(), timeoutMs);
+    let timedOut = false;
+    let settled = false;
+    let killTimer: NodeJS.Timeout | undefined;
+    let fallbackTimer: NodeJS.Timeout | undefined;
+    const timeoutMessage = (): string => `${stderr.trim()}${stderr.trim() ? '\n' : ''}timed out after ${timeoutMs}ms`;
+    const killChild = (signal: NodeJS.Signals): void => {
+      if (child.pid && process.platform !== 'win32') {
+        try {
+          process.kill(-child.pid, signal);
+          return;
+        } catch {
+          // The process group is already gone or was not created -- fall back to the child itself.
+        }
+      }
+      child.kill(signal);
+    };
+    const finish = (ok: boolean, detail = stderr): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+      resolvePromise({ ok, stdout, stderr: detail });
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killChild('SIGTERM');
+      killTimer = setTimeout(() => {
+        killChild('SIGKILL');
+        fallbackTimer = setTimeout(() => {
+          killChild('SIGKILL');
+          child.stdin.destroy();
+          child.stdout.destroy();
+          child.stderr.destroy();
+          finish(false, timeoutMessage());
+        }, COMMAND_KILL_FALLBACK_MS);
+      }, COMMAND_KILL_GRACE_MS);
+    }, timeoutMs);
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     // A command may exit without reading its input; its exit status decides the result, not the broken pipe.
@@ -102,12 +145,11 @@ function runCapture(
       stderr += chunk;
     });
     child.on('error', (error) => {
-      clearTimeout(timer);
-      resolvePromise({ ok: false, stdout, stderr: errorMessage(error) });
+      finish(false, timedOut ? timeoutMessage() : errorMessage(error));
     });
     child.on('close', (code) => {
-      clearTimeout(timer);
-      resolvePromise({ ok: code === 0, stdout, stderr });
+      if (timedOut) finish(false, timeoutMessage());
+      else finish(code === 0);
     });
     child.stdin.end(input);
   });

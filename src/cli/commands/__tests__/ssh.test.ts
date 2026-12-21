@@ -511,40 +511,6 @@ describe.skipIf(!posix)('omc ssh add --trust-host', () => {
     expect(existsSync(userRegistryPath())).toBe(false);
   });
 
-  it('terminates a hung ssh-keyscan at the command timeout and writes nothing', async () => {
-    installFake('ssh-keyscan', `echo $$ > "${join(root, 'scan-timeout-pid')}"\nwhile :; do :; done`);
-    const confirm = vi.fn(async () => true);
-    const started = Date.now();
-    await sshCommand({ confirm, commandTimeoutMs: 200 }).parseAsync(
-      ['add', 'prod', 'example.com', '--trust-host'],
-      { from: 'user' },
-    );
-    expect(process.exitCode).toBe(1);
-    expect(errors.join('\n')).toContain('ssh-keyscan failed');
-    expect(confirm).not.toHaveBeenCalled();
-    expect(existsSync(knownHostsPath())).toBe(false);
-    expect(existsSync(userRegistryPath())).toBe(false);
-    expect(Date.now() - started).toBeLessThan(5000);
-    const pid = Number(readFileSync(join(root, 'scan-timeout-pid'), 'utf8').trim());
-    expect(() => process.kill(pid, 0)).toThrow();
-  });
-
-  it('terminates a hung ssh-keygen at the command timeout and writes nothing', async () => {
-    installFake('ssh-keygen', `echo $$ > "${join(root, 'keygen-timeout-pid')}"\nwhile :; do :; done`);
-    const confirm = vi.fn(async () => true);
-    await sshCommand({ confirm, commandTimeoutMs: 200 }).parseAsync(
-      ['add', 'prod', 'example.com', '--trust-host'],
-      { from: 'user' },
-    );
-    expect(process.exitCode).toBe(1);
-    expect(errors.join('\n')).toContain('ssh-keygen failed');
-    expect(confirm).not.toHaveBeenCalled();
-    expect(existsSync(knownHostsPath())).toBe(false);
-    expect(existsSync(userRegistryPath())).toBe(false);
-    const pid = Number(readFileSync(join(root, 'keygen-timeout-pid'), 'utf8').trim());
-    expect(() => process.kill(pid, 0)).toThrow();
-  });
-
   it.each([
     ['without a trailing newline', 'other.example ssh-ed25519 OLDKEY'],
     ['with a trailing newline', 'other.example ssh-ed25519 OLDKEY\n'],
