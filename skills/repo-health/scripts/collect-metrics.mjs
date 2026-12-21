@@ -87,9 +87,10 @@ function buildRow(date) {
   const { start, end, startDay } = windowBounds(date);
   const issues = ghList(['issue', 'list', '--state', 'open', '--json', 'number,labels']);
   const openPulls = ghList(['pr', 'list', '--state', 'open', '--json', 'number']);
-  // merged:>= is a day filter; the exact window is applied below on mergedAt.
+  // merged:<range> is a day filter; the exact window is applied below on mergedAt. The upper date bounds the query, so
+  // merges after the requested window cannot exhaust the 1000-row limit.
   const mergedPulls = ghList([
-    'pr', 'list', '--state', 'merged', '--search', `merged:>=${startDay}`, '--json', 'number,createdAt,mergedAt',
+    'pr', 'list', '--state', 'merged', '--search', `merged:${startDay}..${date}`, '--json', 'number,createdAt,mergedAt',
   ]);
   const merged = mergedPulls.filter((pull) => {
     if (!pull.mergedAt) return false;

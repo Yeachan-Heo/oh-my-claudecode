@@ -85,6 +85,7 @@ function writeFakeGh(
   dir: string,
   pulls: { open: unknown[]; merged: unknown[] } | null,
   issues: unknown[] = ISSUES,
+  argsLog?: string,
 ): void {
   mkdirSync(dir, { recursive: true });
   const prBody = (rows: unknown[]) => `cat <<'EOF'\n${JSON.stringify(rows)}\nEOF`;
@@ -99,7 +100,7 @@ function writeFakeGh(
         ;;
     esac`;
   const script = `#!/bin/sh
-case "$1 $2" in
+${argsLog ? `echo "$@" >> ${JSON.stringify(argsLog)}\n` : ''}case "$1 $2" in
   "issue list")
     cat <<'EOF'
 ${JSON.stringify(issues)}
@@ -177,6 +178,19 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
       '2026-12-16,4,1,2,17,2',
       '2026-12-17,4,3,0,,2',
     ]);
+  });
+
+  it('bounds the merged pull request search by the requested date', () => {
+    const argsLog = join(root, 'gh-args.log');
+    const argsDir = join(root, 'gh-args');
+    writeFakeGh(argsDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, argsLog);
+    const out = join(root, 'bounded.csv');
+
+    const result = runCollector(argsDir, ['--out', out, '--date', '2026-12-16']);
+
+    expect(result.status, result.stderr).toBe(0);
+    const mergedLine = readFileSync(argsLog, 'utf8').split('\n').find((line) => line.includes('--state merged'));
+    expect(mergedLine).toContain('--search merged:2026-12-10..2026-12-16');
   });
 
   it('counts merged pull requests and the median merge time inside the 7-day window', () => {

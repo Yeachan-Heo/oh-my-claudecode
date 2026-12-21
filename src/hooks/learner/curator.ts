@@ -5,7 +5,19 @@
  * State lives under the global OMC state directory, outside every skill directory, so the skill finder never sees it.
  */
 
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync } from 'fs';
+import {
+  appendFileSync,
+  closeSync,
+  copyFileSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+} from 'fs';
 import { createHash } from 'crypto';
 import { basename, dirname, join } from 'path';
 
@@ -269,6 +281,29 @@ export function moveFile(from: string, to: string): void {
   }
 }
 
+/**
+ * Moves a file without ever replacing an existing destination. A hard link is atomic and refuses an existing file; across
+ * devices, where a link is impossible, the destination is created exclusively before the copy.
+ */
+function moveFileNoClobber(from: string, to: string): void {
+  mkdirSync(dirname(to), { recursive: true });
+  try {
+    linkSync(from, to);
+    unlinkSync(from);
+    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
+  }
+  closeSync(openSync(to, 'wx'));
+  try {
+    copyFileSync(from, to);
+  } catch (error) {
+    unlinkSync(to);
+    throw error;
+  }
+  unlinkSync(from);
+}
+
 export function archiveStamp(now: number): string {
   return new Date(now).toISOString().replace(/[:.]/g, '-');
 }
@@ -300,16 +335,26 @@ export function latestArchiveOf(path: string): { path: string; archive: string }
   return null;
 }
 
-/** Moves an archived skill back to the path it was archived from. Never overwrites. */
+/** Moves an archived skill back to the path it was archived from. Never overwrites, and the move is retryable. */
 export function restoreSkill(archive: string, path: string, now: number): void {
   if (existsSync(path)) throw new Error(`already exists: ${path}`);
-  moveFile(archive, path);
-  updateUsage((usage) => {
-    const record = usage[path] ?? newUsageRecord(now);
-    record.state = 'active';
-    record.restoredAt = now;
-    usage[path] = record;
-  });
+  moveFileNoClobber(archive, path);
+  try {
+    updateUsage((usage) => {
+      const record = usage[path] ?? newUsageRecord(now);
+      record.state = 'active';
+      record.restoredAt = now;
+      usage[path] = record;
+    });
+  } catch (error) {
+    // A restore the usage file does not record would be archived again on the next pass, so the file goes back.
+    try {
+      moveFileNoClobber(path, archive);
+    } catch {
+      // The file stays restored; the caller still sees why the state update failed.
+    }
+    throw error;
+  }
   const compatName = omcLearnedCompatName(path);
   if (compatName !== null) ensureClaudeCodeUserSkillCompat(compatName, path);
   appendLedger({ action: 'restore', path, archive, at: now });

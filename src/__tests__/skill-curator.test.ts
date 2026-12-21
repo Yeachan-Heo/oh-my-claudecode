@@ -319,6 +319,17 @@ describe('restore and archive (review fix)', () => {
     expect(entry.decision).not.toBe('archive');
   });
 
+  it('rolls the archived copy back when the usage update fails, so the restore is retryable', () => {
+    const path = writeUserSkill('rollback', 'extracted', NOW - 60 * DAY);
+    const archive = archiveSkill(path, NOW);
+    writeFileSync(skillCuratorPaths().usageFile, '{not json');
+
+    expect(() => restoreSkill(archive, path, NOW)).toThrow();
+
+    expect(existsSync(path)).toBe(false);
+    expect(existsSync(archive)).toBe(true);
+  });
+
   it('archive removes a copy-style Claude Code compat entry and restore recreates it', async () => {
     const claudeDir = join(tmp, 'claude');
     const savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
