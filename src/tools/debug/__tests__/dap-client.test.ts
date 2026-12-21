@@ -1,4 +1,6 @@
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import type { ChildProcess } from 'child_process';
+import type { Socket } from 'net';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -7,6 +9,7 @@ import {
   PORT_PLACEHOLDER,
   SOCKET_PLACEHOLDER,
   adapterInvocation,
+  connectWithRetry,
   spawnDapClient,
   type ConnectMode,
   type DapClient,
@@ -350,6 +353,39 @@ describe('DAP client over a socket', () => {
     ).rejects.toThrow('is not running');
 
     expect(socketDirs().filter((name) => !before.includes(name))).toEqual([]);
+  });
+
+  it('removes the temporary directory when spawn throws synchronously', async () => {
+    const before = socketDirs();
+
+    await expect(
+      spawnDapClient({
+        name: 'fake-socket-bad-arg',
+        command: process.execPath,
+        args: [fakePath, '--socket', SOCKET_PLACEHOLDER, 'bad\0arg'],
+        cwd: work,
+        connectMode: 'socket',
+      }),
+    ).rejects.toThrow();
+
+    expect(socketDirs().filter((name) => !before.includes(name))).toEqual([]);
+  });
+
+  it('bounds a stalled connection attempt by the startup deadline', async () => {
+    let destroyed = 0;
+    const stalled = {
+      once: () => undefined,
+      off: () => undefined,
+      destroy: () => {
+        destroyed++;
+      },
+    } as unknown as Socket;
+    const child = { pid: 123, exitCode: null, signalCode: null } as unknown as ChildProcess;
+
+    await expect(connectWithRetry(() => stalled, child, 'stalled', 50)).rejects.toThrow(
+      'did not accept a connection within 50ms',
+    );
+    expect(destroyed).toBeGreaterThan(0);
   });
 
   it('rejects an adapter that exits before listening and removes its temporary directory', async () => {

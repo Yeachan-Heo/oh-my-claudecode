@@ -134,7 +134,8 @@ const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
   },
   debugpy: {
     command: 'python3',
-    args: ['-m', 'debugpy.adapter'],
+    // -P keeps a debuggee project's debugpy package off sys.path; only the installed adapter may run.
+    args: ['-P', '-m', 'debugpy.adapter'],
     connectMode: 'stdio',
     fileTypes: ['.py'],
     rootMarkers: ['pyproject.toml', 'setup.py', 'requirements.txt', 'Pipfile'],

@@ -424,13 +424,14 @@ async function spawnSocket(spec: DapSpawnSpec, options: DapClientOptions): Promi
   const dir = mkdtempSync(join(tmpdir(), 'omc-dap-'));
   const socketPath = join(dir, 'dap.sock');
   const args = spec.args.map((arg) => arg.split(SOCKET_PLACEHOLDER).join(socketPath));
-  const child = startChild(spec.command, args, spec.cwd);
-  drainBeforeConnect(child);
+  let child: ChildProcess | undefined;
   try {
+    child = startChild(spec.command, args, spec.cwd);
+    drainBeforeConnect(child);
     const socket = await connectWithRetry(() => connect({ path: socketPath }), child, spec.name);
     return new DapClient(spec.name, socket, socket, child, dir, options);
   } catch (error) {
-    await stopChild(child);
+    if (child) await stopChild(child);
     rmSync(dir, { recursive: true, force: true });
     throw error;
   }
@@ -449,9 +450,14 @@ function reservePort(): Promise<number> {
   });
 }
 
-/** Retry the connection until the adapter accepts it, the adapter exits, or CONNECT_TIMEOUT_MS passes. */
-async function connectWithRetry(open: () => Socket, child: ChildProcess, name: string): Promise<Socket> {
-  const deadline = Date.now() + CONNECT_TIMEOUT_MS;
+/** Retry the connection until the adapter accepts it, the adapter exits, or `timeoutMs` passes. */
+export async function connectWithRetry(
+  open: () => Socket,
+  child: ChildProcess,
+  name: string,
+  timeoutMs: number = CONNECT_TIMEOUT_MS,
+): Promise<Socket> {
+  const deadline = Date.now() + timeoutMs;
   for (;;) {
     if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
       throw new Error(`DAP adapter ${name} is not running: it did not start, or it exited before it accepted a connection`);
@@ -476,7 +482,7 @@ async function connectWithRetry(open: () => Socket, child: ChildProcess, name: s
     } catch {
       socket.destroy();
       if (Date.now() >= deadline) {
-        throw new Error(`DAP adapter ${name} did not accept a connection within ${CONNECT_TIMEOUT_MS}ms`);
+        throw new Error(`DAP adapter ${name} did not accept a connection within ${timeoutMs}ms`);
       }
       await new Promise((resolve) => setTimeout(resolve, CONNECT_RETRY_MS));
     }

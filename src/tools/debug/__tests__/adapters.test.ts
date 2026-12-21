@@ -142,6 +142,11 @@ describe('dap.json of the project and of the user', () => {
   it('does not advertise rdbg until a standalone DAP launch is supported', () => {
     expect(loadAdapterConfig(join(work, 'no-project'), join(work, 'no-user-file')).adapters).not.toHaveProperty('rdbg');
   });
+
+  it('runs debugpy with -P so a project cannot shadow the installed adapter', () => {
+    const { debugpy } = loadAdapterConfig(join(work, 'no-project'), join(work, 'no-user-file')).adapters;
+    expect(debugpy.args).toEqual(['-P', '-m', 'debugpy.adapter']);
+  });
 });
 
 describe('rejecting an invalid user dap.json', () => {
