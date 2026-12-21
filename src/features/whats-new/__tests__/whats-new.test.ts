@@ -1,9 +1,11 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { whatsNewList, whatsNewRecord } from '../../../cli/commands/whats-new.js';
+import { lockPathFor, acquireFileLockSync, releaseFileLockSync } from '../../../lib/file-lock.js';
 import { getRuntimePackageVersion } from '../../../lib/version.js';
 import {
   WHATS_NEW_MANIFEST,
@@ -134,6 +136,27 @@ describe('whats-new consent', () => {
     expect(() => readLedger(ledgerPath())).toThrow();
   });
 
+  it('refuses a ledger whose shape does not match the schema', () => {
+    mkdirSync(dirname(ledgerPath()), { recursive: true });
+    writeFileSync(ledgerPath(), JSON.stringify({ seenVersion: CURRENT, answered: { OMC_JEV: 'maybe' } }));
+    expect(() => readLedger(ledgerPath())).toThrow('unexpected shape');
+  });
+
+  it('accepts event-level telegram credentials as meeting the reply requirement', async () => {
+    writeFileSync(
+      join(config, '.omc-config.json'),
+      JSON.stringify({
+        notifications: {
+          enabled: true,
+          events: { 'session-end': { telegram: { enabled: true, botToken: '123:abc', chatId: '42' } } },
+        },
+      }),
+    );
+    vi.resetModules();
+    const fresh = await import('../index.js');
+    expect(fresh.defaultRequirementMet('telegram-token')).toBe(true);
+  });
+
   it('offers the switches without a requirement and blocks the one whose requirement is missing', () => {
     const report = buildWhatsNewReport({
       manifest: TEST_MANIFEST,
@@ -145,6 +168,56 @@ describe('whats-new consent', () => {
     expect(report.offer.every((entry) => entry.new)).toBe(true);
     expect(report.blocked).toEqual([expect.objectContaining({ id: 'OMC_TEST_C', requires: 'telegram-token' })]);
   });
+
+  it('record waits for the ledger lock so a concurrent answer cannot be lost', async () => {
+    const script = join(home, 'record-child.mts');
+    const commandUrl = pathToFileURL(join(REPO_ROOT, 'src', 'cli', 'commands', 'whats-new.ts')).href;
+    writeFileSync(
+      script,
+      [
+        "import { writeFileSync } from 'node:fs';",
+        `const { whatsNewRecord } = await import(${JSON.stringify(commandUrl)});`,
+        'const [id, ready, done] = process.argv.slice(2);',
+        "writeFileSync(ready, 'ready');",
+        "const result = whatsNewRecord({ id, decision: 'off', manifest: [{ id, env: id, value: '1', since: '5.13.0', summary: 'Test', decision: 'required' }] });",
+        'writeFileSync(done, JSON.stringify(result));',
+      ].join('\n'),
+    );
+    const ready = join(home, 'ready');
+    const done = join(home, 'done');
+    const handle = acquireFileLockSync(lockPathFor(ledgerPath()));
+    expect(handle).not.toBeNull();
+    const child = spawn(process.execPath, ['--import', 'tsx', script, 'OMC_CHILD', ready, done], {
+      cwd: REPO_ROOT,
+      env: {
+        PATH: process.env.PATH ?? '',
+        HOME: home,
+        USERPROFILE: home,
+        CLAUDE_CONFIG_DIR: config,
+        OMC_HOME: process.env.OMC_HOME ?? '',
+      },
+      stdio: 'ignore',
+    });
+    try {
+      const deadline = Date.now() + 15_000;
+      while (!existsSync(ready) && Date.now() < deadline) await new Promise((resolveDelay) => setTimeout(resolveDelay, 25));
+      expect(existsSync(ready)).toBe(true);
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 300));
+      expect(existsSync(done)).toBe(false);
+    } finally {
+      releaseFileLockSync(handle!);
+    }
+    const deadline = Date.now() + 15_000;
+    while (!existsSync(done) && Date.now() < deadline) await new Promise((resolveDelay) => setTimeout(resolveDelay, 25));
+    expect(existsSync(done)).toBe(true);
+    const exitCode = await new Promise<number | null>((resolveExit) => {
+      if (child.exitCode !== null) resolveExit(child.exitCode);
+      else child.once('exit', resolveExit);
+    });
+    expect(exitCode).toBe(0);
+    expect(JSON.parse(readFileSync(done, 'utf8')).exitCode).toBe(0);
+    expect(readLedger(ledgerPath()).answered).toEqual({ OMC_CHILD: 'off' });
+  }, 30000);
 
   it('omc whats-new --json: offer has 2 entries and blocked has 1 without the token', () => {
     const result = whatsNewList({ json: true, manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });

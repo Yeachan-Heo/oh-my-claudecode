@@ -4,7 +4,7 @@
  * `later` keeps it on offer.
  */
 
-import { getNotificationConfig } from '../../notifications/config.js';
+import { getNotificationConfig, getReplyListenerPlatformConfig } from '../../notifications/config.js';
 import { compareVersions } from '../../utils/semver-compare.js';
 import type { WhatsNewBlocked, WhatsNewOffer, WhatsNewReport, WhatsNewReportInput, WhatsNewRequirement } from './types.js';
 
@@ -35,6 +35,6 @@ export function buildWhatsNewReport(input: WhatsNewReportInput): WhatsNewReport 
 export function defaultRequirementMet(requirement: WhatsNewRequirement): boolean {
   switch (requirement) {
     case 'telegram-token':
-      return Boolean(getNotificationConfig()?.telegram?.botToken);
+      return Boolean(getReplyListenerPlatformConfig(getNotificationConfig())?.telegramBotToken);
   }
 }

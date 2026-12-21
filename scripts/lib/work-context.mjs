@@ -14,7 +14,6 @@ import { atomicWriteFileSync } from './atomic-write.mjs';
 import { readRegularFile } from './regular-file.mjs';
 
 const MODES = new Set(['dev', 'knowledge', 'auto']);
-const SESSION_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const EXPLICIT_MODES = new Set(['dev', 'knowledge']);
 const SCAN_FILE_LIMIT = 500;
 const SCAN_DIRECTORY_LIMIT = 200;
@@ -128,10 +127,6 @@ export function scanProjectFiles(directory, limit = SCAN_FILE_LIMIT) {
   return files;
 }
 
-function seenPath(omcRoot, sessionId) {
-  return join(omcRoot, 'state', 'sessions', sessionId, 'work-context-seen.json');
-}
-
 function readSeen(path) {
   try {
     const context = JSON.parse(readRegularFile(path)).context;
@@ -147,20 +142,20 @@ function readSeen(path) {
  * context last changed. The session file records the last confident result: knowledge, or other for a dev reading with
  * high or medium confidence. A dev reading in between therefore gives the note again. A low-confidence reading leaves
  * the record as it is, so an unclear prompt between two knowledge prompts does not repeat the note.
- * Without a valid session id nothing is recorded, and the note is given on every due prompt.
+ * paths is the session state pair from resolveSessionStatePathsForHook ({ readPath, writePath }), or null when the
+ * session id is missing or invalid; without paths nothing is recorded, and the note is given on every due prompt.
  */
-export function workContextNoteFor(omcRoot, sessionId, result) {
+export function workContextNoteFor(paths, result) {
   const due = result.context === 'knowledge' && result.confidence !== 'low';
   const note = `${KNOWLEDGE_WORK_NOTE}\n\n`;
-  if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) return due ? note : '';
-  const path = seenPath(omcRoot, sessionId);
-  const previous = readSeen(path);
+  if (!paths) return due ? note : '';
+  const previous = readSeen(paths.readPath);
   let recorded = previous;
   if (due) recorded = 'knowledge';
   else if (result.context === 'dev' && result.confidence !== 'low') recorded = 'other';
   if (recorded !== previous) {
     try {
-      atomicWriteFileSync(path, `${JSON.stringify({ context: recorded })}\n`);
+      atomicWriteFileSync(paths.writePath, `${JSON.stringify({ context: recorded })}\n`);
     } catch {
       // The hook fails open: without a record the note can repeat, which is bounded by the block size.
     }

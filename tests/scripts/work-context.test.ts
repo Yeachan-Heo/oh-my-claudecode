@@ -171,31 +171,35 @@ describe('workContextNoteFor', () => {
   const devHigh = (): ReturnType<typeof detectWorkContext> =>
     detectWorkContext({ prompt: 'fix the failing test in the api endpoint', files: [], state: 'auto' });
   const lowConfidence = (): ReturnType<typeof detectWorkContext> => detectWorkContext({ files: [], state: 'auto' });
+  const seenPaths = (root: string, sessionId: string) => {
+    const path = join(root, 'state', 'sessions', sessionId, 'work-context-seen.json');
+    return { readPath: path, writePath: path };
+  };
 
   it('gives no note for a single word that matches overlapping stems', () => {
     const root = omcRoot();
     const single = detectWorkContext({ prompt: 'literature', files: [], state: 'auto' });
-    expect(workContextNoteFor(root, 'session-overlap', single)).toBe('');
+    expect(workContextNoteFor(seenPaths(root, 'session-overlap'), single)).toBe('');
   });
 
   it('does not repeat the note after a low-confidence prompt between two knowledge prompts', () => {
     const root = omcRoot();
-    expect(workContextNoteFor(root, 'session-a', knowledge())).toContain(NOTE_START);
-    expect(workContextNoteFor(root, 'session-a', lowConfidence())).toBe('');
-    expect(workContextNoteFor(root, 'session-a', knowledge())).toBe('');
+    expect(workContextNoteFor(seenPaths(root, 'session-a'), knowledge())).toContain(NOTE_START);
+    expect(workContextNoteFor(seenPaths(root, 'session-a'), lowConfidence())).toBe('');
+    expect(workContextNoteFor(seenPaths(root, 'session-a'), knowledge())).toBe('');
   });
 
   it('gives the note again after a confident dev reading in the same session', () => {
     const root = omcRoot();
-    expect(workContextNoteFor(root, 'session-b', knowledge())).toContain(NOTE_START);
-    expect(workContextNoteFor(root, 'session-b', devHigh())).toBe('');
-    expect(workContextNoteFor(root, 'session-b', knowledge())).toContain(NOTE_START);
+    expect(workContextNoteFor(seenPaths(root, 'session-b'), knowledge())).toContain(NOTE_START);
+    expect(workContextNoteFor(seenPaths(root, 'session-b'), devHigh())).toBe('');
+    expect(workContextNoteFor(seenPaths(root, 'session-b'), knowledge())).toContain(NOTE_START);
   });
 
-  it('gives the note on every due prompt without a valid session id, and records nothing', () => {
+  it('gives the note on every due prompt without session paths, and records nothing', () => {
     const root = omcRoot();
-    expect(workContextNoteFor(root, '', knowledge())).toContain(NOTE_START);
-    expect(workContextNoteFor(root, '../escape', knowledge())).toContain(NOTE_START);
+    expect(workContextNoteFor(null, knowledge())).toContain(NOTE_START);
+    expect(workContextNoteFor(null, knowledge())).toContain(NOTE_START);
     expect(existsSync(join(root, 'state'))).toBe(false);
   });
 });

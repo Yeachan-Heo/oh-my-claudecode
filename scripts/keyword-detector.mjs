@@ -2515,7 +2515,16 @@ async function main() {
         files: () => scanProjectFiles(directory),
         state: readWorkContextMode(omcRoot),
       });
-      const workContextNote = workContextNoteFor(omcRoot, sessionId, workContext);
+      const safeSessionId = sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId) ? sessionId : '';
+      let seenPaths = null;
+      if (safeSessionId) {
+        try {
+          seenPaths = await resolveSessionStatePathsForHook(directory, 'work-context', safeSessionId, { fileName: 'work-context-seen.json' });
+        } catch {
+          // The hook fails open: without paths the note may repeat, which is bounded by the block size.
+        }
+      }
+      const workContextNote = workContextNoteFor(seenPaths, workContext);
       if (workContextNote) taskSizeNotes.push(workContextNote);
     }
 

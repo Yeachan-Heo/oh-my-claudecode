@@ -19,6 +19,7 @@ import {
   type WhatsNewRequirement,
 } from '../../features/whats-new/index.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
+import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 
 export interface WhatsNewCommandOptions {
   manifest?: readonly WhatsNewEntry[];
@@ -93,14 +94,21 @@ export function whatsNewRecord(
 
   try {
     // The ledger is read first, so a corrupt ledger fails before settings.json changes. Then the settings write, and the
-    // ledger write last: a failed settings write leaves the ledger unanswered, so the switch is offered again.
+    // ledger write last: a failed settings write leaves the ledger unanswered, so the switch is offered again. The whole
+    // read-modify-write runs under the ledger lock so two sessions cannot replace each other's answers with stale copies.
     const path = ledgerPath();
-    const ledger = readLedger(path);
-    if (decision === 'on') writeSwitchToUserSettings(entry, { force: options.force === true });
-    ledger.answered[id] = decision as WhatsNewAnswer;
-    ledger.seenVersion = options.currentVersion ?? getRuntimePackageVersion();
-    writeLedger(path, ledger);
-    return { exitCode: 0, output: `${id}: ${decision}` };
+    return withFileLockSync(
+      lockPathFor(path),
+      () => {
+        const ledger = readLedger(path);
+        if (decision === 'on') writeSwitchToUserSettings(entry, { force: options.force === true });
+        ledger.answered[id] = decision as WhatsNewAnswer;
+        ledger.seenVersion = options.currentVersion ?? getRuntimePackageVersion();
+        writeLedger(path, ledger);
+        return { exitCode: 0, output: `${id}: ${decision}` };
+      },
+      { timeoutMs: 5000 },
+    );
   } catch (error) {
     if (error instanceof SwitchConflictError) return { exitCode: 2, output: error.message };
     return { exitCode: 1, output: errorMessage(error) };
