@@ -157,7 +157,7 @@ describe('plugin shipping surface transaction', () => {
     );
   });
 
-  it('lets an absent optional bridge payload stay absent when a reachable module names it', async () => {
+  it('fails closed when a reachable module names the repo map refresh bundle and it is absent', async () => {
     const fixture = createFixture();
     writeFileSync(
       join(fixture.root, 'bridge', 'mcp-server.cjs'),
@@ -165,8 +165,12 @@ describe('plugin shipping surface transaction', () => {
     );
     const module = await shippingSurface;
 
-    expect(run(fixture.root, 'verify').status).toBe(0);
-    expect(module.inspectPluginShippingSurface(fixture.root).requiredPaths).not.toContain('bridge/repo-map-refresh.cjs');
+    const result = run(fixture.root, 'verify');
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(
+      'required generated runtime file is missing: bridge/repo-map-refresh.cjs',
+    );
 
     writeFileSync(join(fixture.root, 'bridge', 'repo-map-refresh.cjs'), 'module.exports = true;\n');
     expect(module.inspectPluginShippingSurface(fixture.root).requiredPaths).toContain('bridge/repo-map-refresh.cjs');
