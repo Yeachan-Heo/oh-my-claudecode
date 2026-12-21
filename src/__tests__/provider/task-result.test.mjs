@@ -298,16 +298,8 @@ describe.skipIf(process.platform === 'win32')('provider task result validator', 
     }
   });
 
-  it('a finished success whose Summary states it is finished stays success with OMC_TASK_RESULT_SUMMARY_DONE_EXEMPT=1 (an earlier promise in such a Summary does not count)', () => {
-    withExemptEnv('1', () => {
-      const w = evaluateResult({ task: { status: 'completed', result: DONECLAIM.replace('Summary: Task done, branch and report ready.', 'Summary: I will do the port of the parser and the port is finished.') } });
-      assert.equal(w.status, 'success', js(w));
-      assert.deepEqual(w.errors, [], js(w.errors));
-    });
-  });
-
-  it('without OMC_TASK_RESULT_SUMMARY_DONE_EXEMPT=1 the whole result is judged, so an earlier promise in a finished Summary is not success', () => {
-    for (const value of [undefined, '0', 'true']) {
+  it('an earlier promise in a finished Summary is not success, with or without OMC_TASK_RESULT_SUMMARY_DONE_EXEMPT (no switch: the whole result is judged as on dev)', () => {
+    for (const value of [undefined, '0', '1']) {
       withExemptEnv(value, () => {
         const w = evaluateResult({ task: { status: 'completed', result: DONECLAIM.replace('Summary: Task done, branch and report ready.', 'Summary: I will do the port of the parser and the port is finished.') } });
         assert.equal(w.status, 'unknown', `${value}: ${js(w)}`);
