@@ -58,8 +58,7 @@ function messageTail(data) {
 }
 
 function gate({ directory, omcRoot, sessionId, data, reentry, ultragoalActive }) {
-  // A re-entrant Stop is not blocked, and a message that asks a question is not a completion claim (as for the finalize gate).
-  if (!reentry && sessionId && SESSION_ID_RE.test(sessionId) && disciplineOn() && !QUESTION_END_RE.test(messageTail(data))) {
+  if (sessionId && SESSION_ID_RE.test(sessionId) && disciplineOn()) {
     try {
       const block = disciplineStopBlock(join(sessionDir(omcRoot, sessionId), DISCIPLINE_STATE_FILE), messageTail(data));
       if (block) return block;

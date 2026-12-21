@@ -65,10 +65,10 @@ function capBytes(text, bytes) {
   return Buffer.from(text, 'utf8').subarray(0, bytes).toString('utf8').replace(/\uFFFD$/, '');
 }
 
-/** The text the scan reads: the command of Bash, or the string leaves of any other tool input, each up to INJECTION_TEXT_BYTES. */
+/** The text the scan reads: the whole command of Bash, or the string leaves of any other tool input up to INJECTION_TEXT_BYTES. */
 export function injectionScanText(toolName, toolInput) {
   const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
-  if (toolName === 'Bash') return capBytes(typeof input.command === 'string' ? input.command : '', INJECTION_TEXT_BYTES);
+  if (toolName === 'Bash') return typeof input.command === 'string' ? input.command : '';
   const parts = [];
   collectStrings(input, parts);
   return capBytes(parts.join('\n'), INJECTION_TEXT_BYTES);
@@ -79,7 +79,7 @@ export function injectionAskId(text) {
   return `inj-${createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 8)}`;
 }
 
-// A classifier gets the token and up to 8 KB of the tool text, so plain http is allowed only to a loopback host.
+// A classifier gets the token and the tool text, so plain http is allowed only to a loopback host.
 function classifierEndpointAllowed(endpoint) {
   let url;
   try {

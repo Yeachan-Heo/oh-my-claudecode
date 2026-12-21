@@ -254,13 +254,12 @@ export const POLICIES = [
     'block-curl-pipe-sh',
     'remote',
     BASH,
-    'Refuses a download piped into a shell or an interpreter, such as curl ... | sh, and a download run through $(...) or <(...) in a shell.',
+    'Refuses input piped into a shell or an interpreter, such as curl ... | sh, and a download run through $(...) or <(...) in a shell.',
     ({ bash }) => {
-      const reason = 'a download fed into a shell or an interpreter runs code nobody read; save it to a file and read it first';
+      const reason = 'input piped into a shell or an interpreter runs code nobody read; save it to a file and read it first';
       const isRunner = (command) => SHELLS.has(commandOf(command.words).name) || INTERPRETERS.has(commandOf(command.words).name);
       for (const pipeline of bash?.pipelines ?? []) {
-        const fetched = pipeline.slice(0, -1).some((command) => FETCHERS.has(commandOf(command.words).name));
-        if (fetched && pipeline.slice(1).some(isRunner)) return deny(reason);
+        if (pipeline.slice(1).some(isRunner)) return deny(reason);
       }
       // A shell or an interpreter that takes a substituted or unreadable word (bash -c "$(curl ...)", bash <(curl ...)) in a text that fetches.
       const fetches = [...eachCommand(bash)].some((command) => FETCHERS.has(command.name));
