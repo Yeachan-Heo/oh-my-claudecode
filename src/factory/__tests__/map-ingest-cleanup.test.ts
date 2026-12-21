@@ -14,7 +14,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import * as fsModule from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { defaultGhRunner, drainTrackedChild } from '../map-ingest.js';
+import { defaultGhRunner, drainTrackedChild, TRACKED_GH_SCRIPT } from '../map-ingest.js';
 import { getProcessStartIdentitySync, isProcessAlive } from '../../platform/index.js';
 import * as platform from '../../platform/index.js';
 
@@ -529,6 +529,36 @@ describe('tracked gh cleanup', () => {
       Object.defineProperty(process, 'platform', originalPlatform);
       if (oldPidFile === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
       else process.env.OMC_FLEET_GH_PID_FILE = oldPidFile;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('stale Windows wrapper completion leaves a replacement sidecar intact', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gh-win-stale-wrapper-'));
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const pidFile = join(root, 'gh.pid');
+    const replacement = { pid: 123456789, start: 'ticks:1', token: 'replacement-token' };
+    writeFileSync(join(bin, 'gh'), [
+      '#!/usr/bin/env node',
+      `require('fs').writeFileSync(${JSON.stringify(pidFile)}, ${JSON.stringify(JSON.stringify(replacement))});`,
+    ].join('\n'));
+    chmodSync(join(bin, 'gh'), 0o755);
+    const oldPath = process.env.PATH;
+    process.env.PATH = `${bin}:${oldPath ?? ''}`;
+    try {
+      const child = spawn(process.execPath, ['-e', TRACKED_GH_SCRIPT, pidFile, '2000', '--version'], {
+        env: { ...process.env, OMC_FLEET_GH_TOKEN: 'old-token' },
+        stdio: 'ignore',
+      });
+      await new Promise<void>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('close', () => resolve());
+      });
+      expect(JSON.parse(readFileSync(pidFile, 'utf8'))).toEqual(replacement);
+    } finally {
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
       rmSync(root, { recursive: true, force: true });
     }
   });
