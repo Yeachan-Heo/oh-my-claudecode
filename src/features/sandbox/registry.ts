@@ -56,6 +56,8 @@ export interface SandboxRegistry {
 
 const providerIdSchema = z.enum(['local_worktree']);
 const fidelityTierSchema = z.enum(FIDELITY_TIERS);
+/** A snapshot id as `fork` and `release` accept it: a hex prefix of the short id or of the native ref. */
+const snapshotLookupSchema = z.string().regex(/^[0-9a-f]{4,64}$/);
 
 /**
  * Every field of a descriptor is read later: `findSnapshot` matches on `snapshot_id`, and `list` hands the descriptor
@@ -151,7 +153,7 @@ export function findSnapshot(
   registry: SandboxRegistry,
   id: string,
 ): { readonly ref: string; readonly record: SnapshotRecord } | undefined {
-  if (!/^[0-9a-f]{4,64}$/.test(id)) return undefined;
+  if (!snapshotLookupSchema.safeParse(id).success) return undefined;
   const matches = Object.entries(registry.snapshots).filter(
     ([ref, record]) => ref.startsWith(id) || record.descriptor.snapshot_id.startsWith(id),
   );

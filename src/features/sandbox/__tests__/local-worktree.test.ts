@@ -537,6 +537,81 @@ describe('local_worktree sandbox provider', () => {
     expect(provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }).snapshot_id).toMatch(/^[0-9a-f]{12}$/);
   });
 
+  it('reads submodule declarations from the snapshot tree', () => {
+    withLocalSubmodule(repo, () => {
+      // A non-cone sparse checkout that keeps the module but leaves `.gitmodules` out of the working tree.
+      git(repo, ['sparse-checkout', 'init', '--no-cone']);
+      git(repo, ['sparse-checkout', 'set', '--no-cone', '/*', '!/.gitmodules']);
+      expect(existsSync(join(repo, '.gitmodules'))).toBe(false);
+
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+
+      expect(readFileSync(join(branch.location, 'modsub', 's.txt'), 'utf8')).toBe('submodule\n');
+    });
+  });
+
+  it('materializes a submodule whose update strategy is none', () => {
+    withLocalSubmodule(repo, () => {
+      git(repo, ['config', 'submodule.modsub.update', 'none']);
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+
+      expect(readFileSync(join(branch.location, 'modsub', 's.txt'), 'utf8')).toBe('submodule\n');
+    });
+  });
+
+  it('refuses to destroy another repository checkout named by a shared registry', () => {
+    // A shared state directory puts both repositories' sandboxes in one directory, as a workspace setup does.
+    const sharedState = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-state-')));
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = sharedState;
+    const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-ws-')));
+    try {
+      writeFileSync(join(workspace, '.omc-workspace'), '{}');
+      const repoA = join(workspace, 'a');
+      const repoB = join(workspace, 'b');
+      initRepo(repoA);
+      initRepo(repoB);
+      const providerB = createLocalWorktreeProvider(repoB);
+      const snapshotB = providerB.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branchB = providerB.fork(snapshotB.snapshot_id);
+      writeFileSync(join(branchB.location, 'uncommitted.txt'), 'keep me\n');
+
+      // A damaged registry of A names B's checkout as its own branch.
+      mkdirSync(dirname(registryPathFor(repoA)), { recursive: true });
+      writeFileSync(
+        registryPathFor(repoA),
+        JSON.stringify({
+          snapshots: {},
+          branches: {
+            [branchB.branch_isolation_id]: {
+              provider_id: 'local_worktree',
+              branch_isolation_id: branchB.branch_isolation_id,
+              snapshot_id: snapshotB.snapshot_id,
+              snapshot_ref: 'a'.repeat(40),
+              location: branchB.location,
+              egress_policy_id: null,
+              achieved_fidelity: 'filesystem_only',
+            },
+          },
+          pending_ref_removals: [],
+        }),
+      );
+
+      const providerA = createLocalWorktreeProvider(repoA);
+      expect(codeOf(() => providerA.destroy(branchB.branch_isolation_id))).toBe('unsafe_branch_location');
+      expect(readFileSync(join(branchB.location, 'uncommitted.txt'), 'utf8')).toBe('keep me\n');
+    } finally {
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+      rmSync(workspace, { recursive: true, force: true });
+      rmSync(sharedState, { recursive: true, force: true });
+    }
+  });
+
   it('forks the files a sparse checkout keeps out of the parent', () => {
     mkdirSync(join(repo, 'sub'), { recursive: true });
     mkdirSync(join(repo, 'other'), { recursive: true });

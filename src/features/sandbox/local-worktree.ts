@@ -6,7 +6,7 @@
 import { execFileSync } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
 import { existsSync, lstatSync, realpathSync, rmSync } from 'fs';
-import { dirname, basename, isAbsolute, join, relative, sep } from 'path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { resolveOmcPath } from '../../lib/worktree-paths.js';
@@ -118,21 +118,20 @@ function removeBranchWorktree(root: string, location: string): void {
   rmSync(location, { recursive: true, force: true });
 }
 
-/**
- * Nested git repositories in a snapshot tree that are no declared submodule. Git stores such a directory as a gitlink
+/** Nested git repositories in a snapshot tree that are no declared submodule. Git stores such a directory as a gitlink
  * only, and a fork cannot materialize it without a submodule declaration, so the branch would hold an empty directory.
  */
 function embeddedRepositories(root: string, tree: string): string[] {
+  // The declarations come from the tree, not the working tree: a sparse checkout can leave `.gitmodules` out while the
+  // snapshot still captures it.
   const declared = new Set<string>();
-  if (existsSync(join(root, '.gitmodules'))) {
-    try {
-      for (const line of git(root, ['config', '--file', join(root, '.gitmodules'), '--get-regexp', '^submodule\..*\.path$']).split('\n')) {
-        const path = line.slice(line.indexOf(' ') + 1);
-        if (path) declared.add(path);
-      }
-    } catch {
-      // No declared path: every gitlink is an embedded repository.
+  try {
+    for (const line of git(root, ['config', '--blob', `${tree}:.gitmodules`, '--get-regexp', '^submodule\..*\.path$']).split('\n')) {
+      const path = line.slice(line.indexOf(' ') + 1);
+      if (path) declared.add(path);
     }
+  } catch {
+    // No `.gitmodules` in the tree, or no declared path: every gitlink is an embedded repository.
   }
   return git(root, ['ls-tree', '-r', '-z', tree])
     .split('\0')
@@ -144,7 +143,8 @@ function embeddedRepositories(root: string, tree: string): string[] {
 /** A worktree add leaves submodule directories empty, so a fork materializes them before it reports success. */
 function materializeSubmodules(location: string): void {
   if (!existsSync(join(location, '.gitmodules'))) return;
-  git(location, ['submodule', 'update', '--init', '--recursive']);
+  // `--checkout` overrides a `submodule.<name>.update` strategy such as `none`, which would skip the module silently.
+  git(location, ['submodule', 'update', '--init', '--recursive', '--checkout']);
 }
 
 /**
@@ -191,12 +191,24 @@ function flushPendingRefRemovals(root: string, registry: SandboxRegistry, refPre
   return removed;
 }
 
+/** Whether the checkout at `location` belongs to this repository; a shared workspace `.omc/` holds several. */
+function isOwnWorktree(root: string, location: string): boolean {
+  try {
+    const common = realpathSync(resolve(root, git(root, ['rev-parse', '--git-common-dir'])));
+    const other = realpathSync(resolve(location, git(location, ['rev-parse', '--git-common-dir'])));
+    return common === other;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The registry file is a file on disk that anything may edit, so a location it names is checked before it is removed.
  * `git worktree remove --force` follows a link at the location and deletes its target, so a location that is a symlink,
  * or that resolves anywhere but its own entry under the sandboxes directory, is refused rather than passed to git.
  */
 function assertRemovableBranchLocation(
+  root: string,
   sandboxesRoot: string,
   branchIsolationId: string,
   location: string,
@@ -204,6 +216,8 @@ function assertRemovableBranchLocation(
   const unsafe = (detail: string): SandboxError =>
     new SandboxError('unsafe_branch_location', `branch ${branchIsolationId} is recorded at ${location}, ${detail}; not removing it`);
   if (!isInside(sandboxesRoot, location)) throw unsafe(`outside ${sandboxesRoot}`);
+  // The location must be this branch's own entry: an edited registry can name another sandbox in a shared workspace.
+  if (location !== join(sandboxesRoot, branchIsolationId)) throw unsafe(`which is not this branch's entry under ${sandboxesRoot}`);
   // A location deleted by hand has nothing to resolve; its registration is removed by path instead.
   const stats = lstatSync(location, { throwIfNoEntry: false });
   if (!stats) return;
@@ -218,9 +232,11 @@ function assertRemovableBranchLocation(
   }
   // A junction on Windows is no symlink to lstat, so the resolved path is what decides: the location must resolve to
   // its own entry under the resolved sandboxes directory and nowhere else.
-  if (realLocation !== join(realRoot, basename(location))) {
+  if (realLocation !== join(realRoot, branchIsolationId)) {
     throw unsafe(`which resolves to ${realLocation}, not to its own entry under ${realRoot}`);
   }
+  // A shared workspace `.omc/` holds the checkouts of several repositories: only this repository's may be removed.
+  if (!isOwnWorktree(root, realLocation)) throw unsafe('which belongs to another repository');
 }
 
 export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
@@ -364,7 +380,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         }
         // The location comes from the registry file: never remove a path outside the sandboxes directory, and never
         // follow a symlink out of it.
-        assertRemovableBranchLocation(sandboxesRoot, branchIsolationId, branch.location);
+        assertRemovableBranchLocation(root, sandboxesRoot, branchIsolationId, branch.location);
         removeBranchWorktree(root, branch.location);
         delete registry.branches[branchIsolationId];
         const gone = dropHolder(registry, branch.snapshot_ref, branchHolder(branchIsolationId));
