@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (103 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (121 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 105 entries: 103 canonical skills (88 + goal-draft, co-change, blue-green-deploy, pr-program, agent-quality, aside, ui-design-qa, import-session, migrate-config, guard, pr-reviewers, session-audit, issue-create, effort, contribute-fix) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(105);
+      // 123 entries: 121 canonical skills (88 + session-audit, agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery, whats-new, aside, ui-design-qa, import-session, migrate-config, pr-reviewers, issue-create, effort and contribute-fix) + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(123);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -125,8 +125,10 @@ describe('Builtin Skills', () => {
       // which were ungated in 5.0.0.
       const expectedSkills = [
         'accounts',
+        'actions-audit',
         'agent-doc-discipline',
         'agent-quality',
+        'agent-topology',
         'ai-slop-cleaner',
         'architect',
         'architecture-survey',
@@ -138,9 +140,11 @@ describe('Builtin Skills', () => {
         'autopilot',
         'autoresearch',
         'babysit',
+        'beads',
         'benchmark-checklist',
         'blast-radius',
         'blue-green-deploy',
+        'bot-webhook-ui',
         'bro',
         'cancel',
         'cancel-ralph',
@@ -150,10 +154,14 @@ describe('Builtin Skills', () => {
         'correct',
         'create-formal-verification-skill',
         'create-verification-skill',
+        'data-analysis',
         'debug',
         'deep-interview',
         'deepinit',
+        'design-audit',
         'diagram',
+        'doc-delivery',
+        'doc-sync',
         'drydock',
         'execute',
         'external-context',
@@ -175,7 +183,9 @@ describe('Builtin Skills', () => {
         'interrogate',
         'ketchup',
         'ketchup-video',
+        'km',
         'launch',
+        'learn-codebase',
         'loft',
         'maintain-formal-verification-skill',
         'maintain-verification-skill',
@@ -188,11 +198,13 @@ describe('Builtin Skills', () => {
         'omc-plan',
         'omc-review',
         'omc-setup',
+        'pathfinder',
         'pr',
         'pr-program',
         'pr-reviewers',
         'issue-create',
         'personal-mode',
+        'plan-clusters',
         'principles',
         'project-session-manager',
         'psm',
@@ -203,14 +215,18 @@ describe('Builtin Skills', () => {
         'reflect',
         'refit',
         'release',
+        'release-watch',
         'remember',
+        'repo-health',
         'research',
         'sdd',
+        'screenpipe',
         'self-improve',
         'session-audit',
         'session-flow',
         'sharpen',
         'stacked-delivery',
+        'standup',
         'statechart',
         'show-me-your-work',
         'skill',
@@ -225,8 +241,10 @@ describe('Builtin Skills', () => {
         'ui-design-qa',
         'ultragoal',
         'verify',
+        'video-pipeline',
         'visual-verdict',
         'what-did-i-get-done',
+        'whats-new',
         'why',
         'wiki',
     
@@ -261,6 +279,40 @@ describe('Builtin Skills', () => {
       expect(listBuiltinSkillNames({ includeAliases: true })).toContain('cancel-ralph');
     });
 
+  });
+
+  describe('agent-topology skill (coordination cost audit)', () => {
+    const readBody = () => readFileSync(join(import.meta.dirname, '../../skills/agent-topology/SKILL.md'), 'utf8');
+
+    it('is manual-only', () => {
+      expect(readBody()).toMatch(/^disable-model-invocation: true$/m);
+    });
+
+    it('keeps the output contract headings in order', () => {
+      const body = readBody();
+      const contract = body.slice(body.indexOf('## Output Contract'));
+      const phrases = [
+        'Verdict',
+        'Boundary table',
+        'What the single expert would have produced',
+        'For each boundary kept',
+        'Confidence and basis',
+      ];
+      let last = -1;
+      for (const phrase of phrases) {
+        const index = contract.indexOf(phrase);
+        expect(index, phrase).toBeGreaterThan(last);
+        last = index;
+      }
+    });
+
+    it('carries no octopus-specific names', () => {
+      const body = readBody();
+      expect(body).not.toContain('octo:');
+      expect(body).not.toContain('OCTOPUS_');
+      // claude-octopus workflow names; neither is a skill, command or agent in this tree.
+      expect(body).not.toMatch(/`(debate|council)`/);
+    });
   });
 
   describe('getBuiltinSkill()', () => {
@@ -577,9 +629,12 @@ describe('Builtin Skills', () => {
         'workflow-profile-runtime.mjs',
         'workflow-stage-prompts.mjs',
       ].map((name) => `templates/hooks/lib/${name}`);
+      // Retired templates keep their tagged history in the index after the file is removed from the tree.
+      const retiredHookPaths = ['templates/hooks/workflow-drift-guard.mjs'];
       const expectedNodeHookPaths = [
         ...collectNodeHookPaths(join(originalCwd, 'templates', 'hooks')),
         ...retiredHookLibPaths,
+        ...retiredHookPaths,
       ].sort();
       const indexedHashes = fingerprintIndex.payloads.flatMap(({ fingerprints, workingTree }) => [
         ...fingerprints.map(({ sha256 }) => sha256),
@@ -974,8 +1029,8 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      // 103 canonical skills: 88 + goal-draft + co-change + blue-green-deploy + pr-program + agent-quality (manual skill, disable-model-invocation) + aside, ui-design-qa, import-session, migrate-config, guard, pr-reviewers, session-audit, issue-create, effort, contribute-fix
-      expect(names).toHaveLength(103);
+      // 121 canonical skills: 88 + session-audit, agent-topology, agent-quality (manual skill, disable-model-invocation), standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit (manual skill), repo-health (manual skill), data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder, screenpipe, km, doc-delivery, whats-new, aside, ui-design-qa, import-session, migrate-config, pr-reviewers, issue-create, effort and contribute-fix
+      expect(names).toHaveLength(121);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -1018,8 +1073,8 @@ describe('Builtin Skills', () => {
     it('should include aliases when explicitly requested', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; goal-draft, co-change, blue-green-deploy, pr-program, agent-quality, aside, ui-design-qa, import-session, migrate-config, guard, pr-reviewers, session-audit, issue-create, effort, contribute-fix added as real skill directories (103 canonical + 2 aliases)
-      expect(names).toHaveLength(105); // 103 canonical + 2 aliases
+      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis, bot-webhook-ui, learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder and screenpipe added as real skill directories; km added with the work context mode; doc-delivery added with the docs export; whats-new added with the decision ledger; aside, ui-design-qa, import-session, migrate-config, pr-reviewers, session-audit, issue-create, effort and contribute-fix added as real skill directories (121 canonical + 2 aliases)
+      expect(names).toHaveLength(123); // 121 canonical + 2 aliases
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');

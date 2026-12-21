@@ -96,6 +96,48 @@ describe.each(SQLITE_ENGINES)('sqlite task edge cases on %s', (engine) => {
     });
   });
 
+  run('finds a text key in an INT primary key column of a non-STRICT table', () => {
+    const path = fixture(`int-pk-${engine}.db`, (db) => {
+      db.exec("CREATE TABLE t (id INT PRIMARY KEY, v TEXT); INSERT INTO t VALUES ('abc', 'text key'), (2, 'two');");
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 't', key: 'abc' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['id', 'v'],
+      row: ['abc', 'text key'],
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 't', key: '2' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['id', 'v'],
+      row: ['2', 'two'],
+    });
+  });
+
+  run('finds a digit-only text key outside the 64-bit range in a column with no declared type', () => {
+    const big = '123456789012345678901234567890';
+    const path = fixture(`bigkey-${engine}.db`, (db) => {
+      db.exec('CREATE TABLE t (id PRIMARY KEY, v TEXT);');
+      db.prepare('INSERT INTO t VALUES (?, ?)').run(big, 'big');
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 't', key: big }, engines)).toEqual({
+      kind: 'row',
+      columns: ['id', 'v'],
+      row: [big, 'big'],
+    });
+  });
+
+  run('reads a table without a primary key by its ROWID even when a column is named rowid', () => {
+    const path = fixture(`rowid-shadow-${engine}.db`, (db) => {
+      db.exec(
+        "CREATE TABLE t (rowid INTEGER, value TEXT); INSERT INTO t (rowid, value) VALUES (2, 'first'), (1, 'second');",
+      );
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 't', key: '2' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['rowid', 'value'],
+      row: ['1', 'second'],
+    });
+  });
+
   run('lists a table whose row count fails as a null count, and keeps the other tables', () => {
     // A virtual table whose module is missing stays in sqlite_master, and SELECT COUNT(*) on it fails.
     const path = fixture(`ghost-${engine}.db`, (db) => {
@@ -177,6 +219,97 @@ describe.each(SQLITE_ENGINES)('sqlite task edge cases on %s', (engine) => {
     });
   });
 
+  run('reads a row by the hidden rowid when declared columns shadow rowid names', () => {
+    const path = fixture(`shadowed-rowid-${engine}.db`, (db) => {
+      db.exec(
+        "CREATE TABLE shadowed (rowid TEXT, v TEXT); INSERT INTO shadowed VALUES ('one', 'x'), ('two', 'y'); " +
+          "CREATE TABLE shadowed2 (rowid TEXT, _rowid_ TEXT, v TEXT); INSERT INTO shadowed2 VALUES ('a', 'b', 'x'), ('c', 'd', 'y'); " +
+          "CREATE TABLE allshadowed (rowid TEXT, _rowid_ TEXT, oid TEXT, v TEXT); INSERT INTO allshadowed VALUES ('a', 'b', 'c', 'x');",
+      );
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 'shadowed', key: '2' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['rowid', 'v'],
+      row: ['two', 'y'],
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 'shadowed2', key: '2' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['rowid', '_rowid_', 'v'],
+      row: ['c', 'd', 'y'],
+    });
+    expect(() => runSqliteOperation({ op: 'row', path, table: 'allshadowed', key: '1' }, engines)).toThrow(
+      /columns named 'rowid', '_rowid_' and 'oid'/,
+    );
+  });
+
+  run('finds an integer key in a STRICT ANY primary key before the text fallback', () => {
+    const path = fixture(`strict-any-${engine}.db`, (db) => {
+      db.exec(
+        "CREATE TABLE anykey (id ANY PRIMARY KEY, v TEXT) STRICT; INSERT INTO anykey VALUES (2, 'int two'), ('2', 'text two'); " +
+          "CREATE TABLE anytext (id ANY PRIMARY KEY, v TEXT) STRICT; INSERT INTO anytext VALUES ('2', 'text two');",
+      );
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 'anykey', key: '2' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['id', 'v'],
+      row: ['2', 'int two'],
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 'anytext', key: '2' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['id', 'v'],
+      row: ['2', 'text two'],
+    });
+  });
+
+  run('falls back to the text key when the integer is outside SQLites 64-bit range', () => {
+    const path = fixture(`int64-key-${engine}.db`, (db) => {
+      db.exec(
+        "CREATE TABLE bigany (id ANY PRIMARY KEY, v TEXT) STRICT; INSERT INTO bigany VALUES ('9223372036854775808', 'beyond'); " +
+          "CREATE TABLE biguntyped (id PRIMARY KEY, v); INSERT INTO biguntyped VALUES ('9223372036854775808', 'beyond');",
+      );
+    });
+    for (const table of ['bigany', 'biguntyped']) {
+      expect(runSqliteOperation({ op: 'row', path, table, key: '9223372036854775808' }, engines)).toEqual({
+        kind: 'row',
+        columns: ['id', 'v'],
+        row: ['9223372036854775808', 'beyond'],
+      });
+    }
+  });
+
+  run('lets SQLite affinity convert a key instead of coercing it in JavaScript', () => {
+    const path = fixture(`affinity-${engine}.db`, (db) => {
+      db.exec(
+        'CREATE TABLE reals (k REAL PRIMARY KEY, v TEXT); ' +
+          "INSERT INTO reals VALUES (16, 'number sixteen'), ('0x10', 'text hex'); " +
+          'CREATE TABLE ints (k INT PRIMARY KEY, v TEXT); ' +
+          "INSERT INTO ints VALUES (2, 'number two'), ('abc', 'text abc');",
+      );
+    });
+    // Number('0x10') is 16, but SQLite keeps the text '0x10', so a numeric binding would return the wrong row.
+    expect(runSqliteOperation({ op: 'row', path, table: 'reals', key: '0x10' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['k', 'v'],
+      row: ['0x10', 'text hex'],
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 'reals', key: '16' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['k', 'v'],
+      row: ['16', 'number sixteen'],
+    });
+    // An INT column can hold a text key, and an integer-only conversion would refuse to look it up.
+    expect(runSqliteOperation({ op: 'row', path, table: 'ints', key: 'abc' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['k', 'v'],
+      row: ['abc', 'text abc'],
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 'ints', key: '2' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['k', 'v'],
+      row: ['2', 'number two'],
+    });
+  });
+
   run('reads a WITHOUT ROWID table by its text primary key, and returns null for a missing key', () => {
     const path = fixture(`wr-${engine}.db`, (db) => {
       db.exec("CREATE TABLE wr (code TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID; INSERT INTO wr VALUES ('A1', 'alpha');");
@@ -224,6 +357,34 @@ describe.each(SQLITE_ENGINES)('sqlite task on %s', (engine) => {
   run('runs a raw SELECT and reports that the rows were cut at the cap', () => {
     const result = runSqliteOperation({ op: 'query', path: usersDb, sql: 'SELECT id FROM users', maxRows: 2 }, engines);
     expect(result).toEqual({ kind: 'query', columns: ['id'], rows: [['1'], ['2']], truncated: true });
+  });
+
+  run('stops a raw SELECT at its result-byte budget instead of retaining every large value', () => {
+    const path = fixture(`bytes-${engine}.db`, (db) => {
+      db.exec('CREATE TABLE big (id INTEGER PRIMARY KEY, data BLOB);');
+      const insert = db.prepare('INSERT INTO big (data) VALUES (?)');
+      const blob = Buffer.alloc(512 * 1024, 7);
+      for (let index = 0; index < 6; index += 1) insert.run(blob);
+    });
+    const result = runSqliteOperation({ op: 'query', path, sql: 'SELECT data FROM big', maxRows: 100 }, engines);
+    expect(result).toMatchObject({ kind: 'query', columns: ['data'], truncated: true });
+    if (result.kind !== 'query') return;
+    expect(result.rows.length).toBeLessThan(6);
+    expect(result.rows[0]).toEqual(['<BLOB 524288 bytes>']);
+  });
+
+  run('stops a table read at its result-byte budget instead of retaining every large value', () => {
+    const path = fixture(`table-bytes-${engine}.db`, (db) => {
+      db.exec('CREATE TABLE big (id INTEGER PRIMARY KEY, data BLOB);');
+      const insert = db.prepare('INSERT INTO big (data) VALUES (?)');
+      const blob = Buffer.alloc(512 * 1024, 7);
+      for (let index = 0; index < 6; index += 1) insert.run(blob);
+    });
+    const result = runSqliteOperation({ op: 'table', path, table: 'big', limit: 100, offset: 0 }, engines);
+    expect(result).toMatchObject({ kind: 'table', columns: ['id', 'data'], totalCount: 6 });
+    if (result.kind !== 'table') return;
+    expect(result.rows.length).toBeLessThan(6);
+    expect(result.rows[0][1]).toBe('<BLOB 524288 bytes>');
   });
 
   run('reads integers above 2^53 exactly in table, row and query mode', () => {

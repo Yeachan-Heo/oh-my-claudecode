@@ -245,6 +245,12 @@ describe('auto memory pipeline: skill drafts and CLI commands', () => {
     expect(again.status).not.toBe(0);
   });
 
+  it('keeps the script off the multi-repo path gate whitelist: its skill promotion builds no raw .omc path', () => {
+    const gate = readFileSync(fileURLToPath(new URL('../../scripts/ci/check-multirepo-paths.mjs', import.meta.url)), 'utf8');
+    expect(gate).not.toContain("'scripts/auto-memory.mjs'");
+    expect(readFileSync(PIPELINE, 'utf8')).not.toContain("'.omc'");
+  });
+
   it('view prints the summary; clear removes only the store of the project it is run for', () => {
     const box = sandbox();
     const other = join(box.root, 'other');

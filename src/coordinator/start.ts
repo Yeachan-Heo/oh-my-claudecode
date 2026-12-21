@@ -49,6 +49,19 @@ export interface StartedSession {
 
 const starterOf = (env: NodeJS.ProcessEnv): string => env.OMC_JEV_SESSION_STARTER?.trim() || 'claude';
 
+// The variables that pick the global state root. The session's hooks compute that root from their own environment, so the
+// root this server reads must reach them.
+const STATE_ROOT_ENV = ['OMC_HOME', 'XDG_STATE_HOME'] as const;
+
+function stateRootEnv(env: NodeJS.ProcessEnv): Record<string, string> {
+  const carried: Record<string, string> = {};
+  for (const key of STATE_ROOT_ENV) {
+    const value = env[key];
+    if (value !== undefined && value !== '') carried[key] = value;
+  }
+  return carried;
+}
+
 /** The roots a directory may start in: OMC_COORDINATOR_MCP_ROOTS, separated like PATH. Empty means no directory is allowed. */
 export function allowedRoots(env: NodeJS.ProcessEnv): string[] {
   return String(env.OMC_COORDINATOR_MCP_ROOTS ?? '')
@@ -163,6 +176,7 @@ export async function startSession(args: StartArgs, env: NodeJS.ProcessEnv): Pro
       coordinator: String(process.pid),
       extraEnv: {
         OMC_COORDINATOR_SESSION_KEY: pending.key,
+        ...stateRootEnv(env),
         ...(profile ? { OMC_MODEL_PROFILE: profile } : {}),
       },
       hooks: coordinatedSessionHooks(),

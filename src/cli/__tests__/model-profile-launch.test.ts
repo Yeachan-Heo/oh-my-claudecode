@@ -163,6 +163,18 @@ describe('launchCommand --model-profile', () => {
     expect(capturedArgs).toEqual(['--model', 'opus']);
   });
 
+  it('launches with a defined --model-profile when the config names a profile that is not defined', async () => {
+    writeFileSync(
+      join(tempDir, 'config', 'claude-omc', 'config.jsonc'),
+      JSON.stringify({ activeModelProfile: 'gone', modelProfiles: { eco: { main: 'haiku' } } }),
+    );
+
+    await runLaunch(['--model-profile', 'eco', '--print']);
+
+    expect(capturedArgs).toEqual(expect.arrayContaining(['--model', 'haiku']));
+    expect(capturedEnv?.OMC_MODEL_PROFILE).toBe('eco');
+  });
+
   it('adds no --model when the profile has no main model', async () => {
     await runLaunch(['--model-profile', 'bare']);
 

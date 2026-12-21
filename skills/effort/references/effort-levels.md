@@ -12,7 +12,7 @@ The categories below name the parts of oh-my-claudecode as they are laid out in 
 
 ## MEDIUM (2 to 3 days)
 
-- A new MCP tool: its definition in `src/mcp/` with a test.
+- A new MCP tool: its definition in `src/tools/` and its registration in `src/mcp/`, with a test.
 - A change to one hook script in `scripts/` with its test.
 - A change that spans `src/` and `scripts/` together.
 
