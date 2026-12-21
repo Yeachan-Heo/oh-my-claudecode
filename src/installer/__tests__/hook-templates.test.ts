@@ -1138,6 +1138,7 @@ describe('pre-tool-use packaged artifacts', () => {
   it('resolves bundled skills and installed agents from the standalone config layout', () => {
     const sourceHookPath = join(packageRoot, 'templates', 'hooks', 'pre-tool-use.mjs');
     const sourceConfigHelperPath = join(packageRoot, 'scripts', 'lib', 'config-dir.mjs');
+    const sourceCacheOccupancyHelperPath = join(packageRoot, 'scripts', 'lib', 'cache-occupancy.mjs');
     const sourceStdinHelperPath = join(packageRoot, 'scripts', 'lib', 'stdin.mjs');
     const sourceStateRootHelperPath = join(packageRoot, 'scripts', 'lib', 'state-root.mjs');
     const sourceSkillEntitlementsPath = join(packageRoot, 'scripts', 'lib', 'skill-entitlements.mjs');
@@ -1155,6 +1156,7 @@ describe('pre-tool-use packaged artifacts', () => {
     copyFileSync(sourceHookPath, installedHookPath);
     mkdirSync(join(installedHookDir, 'lib'), { recursive: true });
     copyFileSync(sourceConfigHelperPath, join(installedHookDir, 'lib', 'config-dir.mjs'));
+    copyFileSync(sourceCacheOccupancyHelperPath, join(installedHookDir, 'lib', 'cache-occupancy.mjs'));
     copyFileSync(sourceStdinHelperPath, join(installedHookDir, 'lib', 'stdin.mjs'));
     copyFileSync(sourceStateRootHelperPath, join(installedHookDir, 'lib', 'state-root.mjs'));
     copyFileSync(sourceSkillEntitlementsPath, join(installedHookDir, 'lib', 'skill-entitlements.mjs'));
