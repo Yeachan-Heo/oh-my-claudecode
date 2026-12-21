@@ -22,14 +22,21 @@ import {
 export const PARENT_HOLDER = 'parent';
 export const branchHolder = (branchIsolationId: string): string => `branch:${branchIsolationId}`;
 
+/** A captured module commit a snapshot pinned in that module's own object store. */
+export interface ModulePin {
+  /** The module's git directory, relative to the repository's own git directory. */
+  readonly store: string;
+  readonly commit: string;
+}
+
 export interface SnapshotRecord {
   readonly provider_id: SandboxProviderId;
   /** The provider's own handle for the snapshot: the commit id of the shadow checkpoint. */
   readonly native_ref: string;
   readonly descriptor: SandboxSnapshotDescriptor;
-  /** Git directory that holds the shadow ref, so cleanup still works after the checkout is gone. */
-  git_common_dir?: string;
   holders: string[];
+  /** The module commits this snapshot keeps reachable; a fork materializes them from these stores. */
+  module_pins: ModulePin[];
 }
 
 export interface BranchRecord {
@@ -47,28 +54,53 @@ export interface SandboxRegistry {
   snapshots: Record<string, SnapshotRecord>;
   /** Keyed by branch_isolation_id. */
   branches: Record<string, BranchRecord>;
+  /**
+   * Native refs of snapshots whose last holder is gone and whose retention ref could not be deleted yet. Removing the
+   * record and queuing the deletion in one write keeps the removal retryable after a Git error (a stale ref lock, for
+   * instance). Only commit ids are stored; the provider rebuilds its own ref namespace, so a damaged file can never
+   * name another ref.
+   */
+  pending_ref_removals: string[];
+  /**
+   * Module pins whose last holder is gone and whose ref deletion has not succeeded yet. Removing them from the snapshot
+   * record and queuing them in one write keeps a failed deletion retryable (a stale ref lock, say). Each store is
+   * checked against the owning repository's module stores before any ref is deleted.
+   */
+  pending_module_pin_removals: ModulePin[];
 }
 
 const providerIdSchema = z.enum(['local_worktree']);
 const fidelityTierSchema = z.enum(FIDELITY_TIERS);
+/** A snapshot id as `fork` and `release` accept it: a hex prefix of the short id or of the native ref. */
+const snapshotLookupSchema = z.string().regex(/^[0-9a-f]{4,64}$/);
 
+/**
+ * Every field of a descriptor is read later: `findSnapshot` matches on `snapshot_id`, and `list` hands the descriptor
+ * out as is, so a partial descriptor fails here rather than in a lookup.
+ */
 const snapshotDescriptorSchema = z
   .object({
     snapshot_id: z.string(),
     parent_sandbox_id: z.string(),
     fidelity_tier: fidelityTierSchema,
     rootfs_digest: z.string(),
-    byte_size: z.number().refine((value) => Number.isFinite(value)),
+    byte_size: z.number().finite(),
   })
   .passthrough();
+
+const modulePinSchema = z.object({
+  // The provider resolves and checks this relative path against the owning repository's module stores before using it.
+  store: z.string().min(1),
+  commit: z.string().regex(/^[0-9a-f]{4,64}$/),
+});
 
 const snapshotRecordSchema = z
   .object({
     provider_id: providerIdSchema,
     native_ref: z.string(),
     descriptor: snapshotDescriptorSchema,
-    git_common_dir: z.string().optional(),
     holders: z.array(z.string()),
+    module_pins: z.array(modulePinSchema).default([]),
   })
   .passthrough();
 
@@ -84,16 +116,26 @@ const branchRecordSchema = z
   })
   .passthrough();
 
-/** Validates the fields the provider reads, so a damaged file fails with a clear error instead of a crash later. */
-const registrySchema = z
-  .object({
-    snapshots: z.record(z.string(), snapshotRecordSchema),
-    branches: z.record(z.string(), branchRecordSchema),
-  })
-  .passthrough();
+/** The registry as it is read, so a damaged file fails with `registry_invalid` instead of a crash in a later lookup. */
+const registrySchema: z.ZodType<SandboxRegistry, z.ZodTypeDef, unknown> = z.object({
+  // Snapshots are keyed by the native ref, and that key is the ref the provider deletes, so a record that names
+  // another ref would drop a snapshot from the file and leave its commit behind.
+  snapshots: z
+    .record(z.string(), snapshotRecordSchema)
+    .refine(
+      (snapshots) => Object.entries(snapshots).every(([ref, record]) => record.native_ref === ref),
+      'a snapshot record must be keyed by its native_ref',
+    ),
+  branches: z.record(z.string(), branchRecordSchema),
+  pending_ref_removals: z.array(z.string().regex(/^[0-9a-f]{40,64}$/)).default([]),
+  pending_module_pin_removals: z.array(modulePinSchema).default([]),
+});
 
+/** Checks the fields the provider reads, so a damaged file fails with a clear error instead of a crash later. */
 export function readRegistry(path: string): SandboxRegistry {
-  if (!existsSync(path)) return { snapshots: {}, branches: {} };
+  if (!existsSync(path)) {
+    return { snapshots: {}, branches: {}, pending_ref_removals: [], pending_module_pin_removals: [] };
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(path, 'utf8'));
@@ -102,7 +144,12 @@ export function readRegistry(path: string): SandboxRegistry {
   }
   const result = registrySchema.safeParse(parsed);
   if (!result.success) {
-    throw new SandboxError('registry_invalid', `sandbox registry ${path} has an unexpected shape; fix or remove it`);
+    const [issue] = result.error.issues;
+    const where = issue.path.length > 0 ? `${issue.path.join('.')}: ` : '';
+    throw new SandboxError(
+      'registry_invalid',
+      `sandbox registry ${path} has an unexpected shape (${where}${issue.message}); fix or remove it`,
+    );
   }
   return result.data;
 }
@@ -131,7 +178,7 @@ export function findSnapshot(
   registry: SandboxRegistry,
   id: string,
 ): { readonly ref: string; readonly record: SnapshotRecord } | undefined {
-  if (!/^[0-9a-f]{4,64}$/.test(id)) return undefined;
+  if (!snapshotLookupSchema.safeParse(id).success) return undefined;
   const matches = Object.entries(registry.snapshots).filter(
     ([ref, record]) => ref.startsWith(id) || record.descriptor.snapshot_id.startsWith(id),
   );

@@ -42,19 +42,6 @@ export const OmcPaths = {
 } as const;
 
 /**
- * `<home>/.omc/<segments>`: the per-user OMC directory shared by every checkout
- * of every repository.
- *
- * This is deliberately NOT workspace state — callers that coordinate across
- * checkouts (lock files, per-user caches) must anchor here instead of in
- * getOmcRoot(), and they may pass each home candidate they can observe
- * (account home, environment home) in turn.
- */
-export function getUserOmcPath(home: string, ...segments: string[]): string {
-  return join(home, OmcPaths.ROOT, ...segments);
-}
-
-/**
  * LRU cache for worktree root lookups to avoid repeated git subprocess calls.
  * Bounded to MAX_WORKTREE_CACHE_SIZE entries to prevent memory growth when
  * alternating between many different cwds (cache thrashing).

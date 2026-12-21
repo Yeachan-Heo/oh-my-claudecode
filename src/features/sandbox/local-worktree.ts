@@ -5,12 +5,12 @@
 
 import { execFileSync } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
-import { accessSync, constants as fsConstants, existsSync, mkdirSync, readdirSync, realpathSync, rmSync, type Dirent } from 'fs';
-import { homedir, userInfo } from 'os';
-import { basename, dirname, isAbsolute, join, relative, sep } from 'path';
+import { existsSync, lstatSync, mkdtempSync, realpathSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
-import { acquireFileLockSync, releaseFileLockSync, withFileLockSync, type FileLockHandle } from '../../lib/file-lock.js';
-import { resolveOmcPath, getUserOmcPath } from '../../lib/worktree-paths.js';
+import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
+import { resolveOmcPath } from '../../lib/worktree-paths.js';
 import {
   PARENT_HOLDER,
   branchHolder,
@@ -19,7 +19,9 @@ import {
   listProvider,
   readRegistry,
   writeRegistry,
+  type ModulePin,
   type SandboxRegistry,
+  type SnapshotRecord,
 } from './registry.js';
 import {
   SandboxError,
@@ -33,10 +35,8 @@ import {
 } from './spi.js';
 
 const GIT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
-const CHECKPOINT_REF_PREFIX = 'refs/omc/checkpoints/';
 /** How long a registry update waits for another sandbox command to finish its own. */
 const REGISTRY_LOCK_TIMEOUT_MS = 30_000;
-
 /** The repository's own worktree: the only parent a local_worktree snapshot is taken from. */
 export const LOCAL_WORKTREE_HANDLE: SandboxHandle = {
   sandbox_id: 'worktree',
@@ -44,50 +44,30 @@ export const LOCAL_WORKTREE_HANDLE: SandboxHandle = {
 };
 
 /**
- * The registry of one repository. Sub-repositories that share a workspace `.omc/` each keep their own, so one never
- * lists, resolves or removes another's snapshots and branches.
+ * The key of a sandbox registry: a digest of the worktree's toplevel. Sub-repositories that share a workspace `.omc/`
+ * each get their own, so one never lists, resolves or removes another's snapshots and branches.
  */
-function registryKeyFor(root: string): string {
+export function registryKeyFor(root: string): string {
   return createHash('sha256').update(root).digest('hex').slice(0, 16);
 }
 
+/** The registry of one repository. */
 export function registryPathFor(root: string): string {
   return resolveOmcPath(`state/sandbox/registry-${registryKeyFor(root)}.json`, root);
 }
 
-/** Registry locks live outside every checkout and independent of per-process temporary-directory settings. */
-export function sandboxLockPathFor(registryPath: string): string {
-  const key = createHash('sha256').update(canonicalPath(registryPath)).digest('hex');
-  const scope =
-    typeof process.getuid === 'function'
-      ? `uid-${process.getuid()}`
-      : createHash('sha256').update(process.env.USER ?? process.env.USERNAME ?? 'user').digest('hex').slice(0, 16);
-  const candidates: string[] = [];
-  try {
-    const accountHome = userInfo().homedir;
-    if (accountHome) candidates.push(getUserOmcPath(accountHome, 'sandbox-locks', scope));
-  } catch {
-    // Fall through to the environment home.
-  }
-  try {
-    const home = homedir();
-    if (home) candidates.push(getUserOmcPath(home, 'sandbox-locks', scope));
-  } catch {
-    // Fall through to the shared temporary root.
-  }
-  const usable = (dir: string): boolean => {
-    try {
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      accessSync(dir, fsConstants.W_OK);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-  const homeRoot = candidates.find(usable);
-  if (homeRoot) return join(homeRoot, `${key}.lock`);
-  const tmpBase = process.platform === 'win32' ? process.env.TEMP ?? process.env.TMP ?? homedir() : '/tmp';
-  return join(tmpBase, `omc-sandbox-locks-${scope}`, `${key}.lock`);
+/**
+ * The refs that keep one worktree's snapshots reachable. Every worktree names its own namespace: linked worktrees of
+ * one repository share an object database, so an unchanged tree snapshotted at the same timestamp is the same shadow
+ * commit in both, and a ref under a shared name would let one worktree's release delete the commit the other holds.
+ */
+function retentionRefPrefix(registryKey: string): string {
+  return `refs/omc/sandboxes/${registryKey}/`;
+}
+
+/** The refs that keep this registry's module snapshot commits reachable in a module's own object store. */
+function moduleRefPrefix(registryKey: string): string {
+  return `refs/omc/sandbox/${registryKey}/`;
 }
 
 /** Whether `path` is strictly below `parent`. */
@@ -96,49 +76,24 @@ function isInside(parent: string, path: string): boolean {
   return rel !== '' && !isAbsolute(rel) && rel.split(sep)[0] !== '..';
 }
 
-/** Resolves symlinks in the existing prefix of `path`, keeping the non-existing tail as it was given. */
-function canonicalPath(path: string): string {
-  let current = path;
-  const tail: string[] = [];
-  while (!existsSync(current)) {
-    const parent = dirname(current);
-    if (parent === current) break;
-    tail.unshift(basename(current));
-    current = parent;
-  }
-  const base = existsSync(current) ? realpathSync(current) : current;
-  return tail.length > 0 ? join(base, ...tail) : base;
-}
-
-function git(cwd: string, args: readonly string[]): string {
+function git(
+  cwd: string,
+  args: readonly string[],
+  options: { env?: NodeJS.ProcessEnv; input?: string } = {},
+): string {
   try {
-    return execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: GIT_MAX_BUFFER_BYTES, windowsHide: true }).trim();
-  } catch (error) {
-    const detail = String((error as { stderr?: unknown }).stderr ?? '').trim() || (error as Error).message;
-    throw new SandboxError('git_failed', `git ${args[0]} failed: ${detail}`);
-  }
-}
-
-/** Runs git against a git directory directly, for cleanup after the checkout itself was removed. */
-function gitInDir(gitDir: string, args: readonly string[]): string {
-  try {
-    return execFileSync('git', ['--git-dir', gitDir, ...args], {
-      cwd: gitDir,
+    return execFileSync('git', args, {
+      cwd,
       encoding: 'utf8',
       maxBuffer: GIT_MAX_BUFFER_BYTES,
+      ...(options.env ? { env: options.env } : {}),
+      ...(options.input !== undefined ? { input: options.input } : {}),
       windowsHide: true,
     }).trim();
   } catch (error) {
     const detail = String((error as { stderr?: unknown }).stderr ?? '').trim() || (error as Error).message;
     throw new SandboxError('git_failed', `git ${args[0]} failed: ${detail}`);
   }
-}
-
-/** Runs git from the checkout when it exists, or from its surviving git directory for cleanup. */
-function gitAt(root: string, gitDir: string | undefined, args: readonly string[]): string {
-  if (existsSync(root)) return git(root, args);
-  if (gitDir && existsSync(gitDir)) return gitInDir(gitDir, args);
-  return git(root, args);
 }
 
 function repoToplevel(cwd: string): string {
@@ -158,209 +113,400 @@ function treeByteSize(root: string, tree: string): number {
   return total;
 }
 
-/** Keeps the shadow commit reachable only through holders: deleting its ref is what lets it go. */
-function removeShadowRef(root: string, nativeRef: string, gitDir?: string): void {
-  const ref = `${CHECKPOINT_REF_PREFIX}${nativeRef}`;
-  if (existsSync(root)) {
-    git(root, ['update-ref', '-d', ref]);
-  } else if (gitDir && existsSync(gitDir)) {
-    gitInDir(gitDir, ['update-ref', '-d', ref]);
+/** The path itself, or its topmost symlinked entry: git refuses a pathspec below a symlink. */
+function exclusionPath(root: string, path: string): string {
+  const segments = path.split('/');
+  for (let index = 1; index <= segments.length; index += 1) {
+    const candidate = segments.slice(0, index).join('/');
+    if (lstatSync(join(root, candidate), { throwIfNoEntry: false })?.isSymbolicLink()) return candidate;
   }
-  // Both the checkout and its git directory are gone, so the ref went with them.
+  return path;
 }
 
-function restoreShadowRef(root: string, nativeRef: string, gitDir?: string): void {
-  const ref = `${CHECKPOINT_REF_PREFIX}${nativeRef}`;
-  if (existsSync(root)) {
-    git(root, ['update-ref', ref, nativeRef]);
-  } else if (gitDir && existsSync(gitDir)) {
-    gitInDir(gitDir, ['update-ref', ref, nativeRef]);
-  }
-}
-
-function registeredWorktrees(root: string, gitDir?: string): string[] {
-  return gitAt(root, gitDir, ['worktree', 'list', '--porcelain', '-z'])
-    .split('\0')
-    .filter((field) => field.startsWith('worktree '))
-    .map((field) => field.slice('worktree '.length));
-}
-
-function isRegisteredWorktree(root: string, location: string, gitDir?: string): boolean {
-  const target = canonicalPath(location);
-  return registeredWorktrees(root, gitDir).some((candidate) => candidate === location || canonicalPath(candidate) === target);
-}
-
-/** Removes only a branch's worktree registration and its directory, never pruning other worktrees. */
-function removeBranchWorktree(root: string, location: string, gitDir?: string): void {
-  // git worktree remove also unregisters a missing directory; only call it when this location is registered,
-  // so failures such as a locked worktree propagate instead of being mistaken for an absent registration.
-  if (isRegisteredWorktree(root, location, gitDir)) {
-    gitAt(root, gitDir, ['worktree', 'remove', '--force', location]);
-  }
-  rmSync(location, { recursive: true, force: true });
-}
-
-/** Refuses to remove a checkout that contains another registered worktree, such as a nested sandbox. */
-function assertNoNestedWorktrees(root: string, location: string, gitDir?: string): void {
-  const outer = canonicalPath(location);
-  for (const candidate of registeredWorktrees(root, gitDir)) {
-    const inner = canonicalPath(candidate);
-    if (inner !== outer && isInside(outer, inner)) {
-      throw new SandboxError(
-        'nested_worktrees',
-        `branch at ${location} contains the registered worktree ${candidate}; destroy the nested branch first`,
-      );
-    }
+/** The resolved form of a path, or its lexical form when it does not exist (yet). */
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
   }
 }
 
-/** Nested sandbox registries and nested Git repository roots below a checkout. */
-function nestedSandboxState(location: string): { registries: string[]; roots: string[] } {
-  const registries: string[] = [];
-  const roots = new Set<string>();
-  if (!existsSync(location)) return { registries, roots: [location] };
-  roots.add(location);
-  const pending = [location];
-  while (pending.length > 0) {
-    const dir = pending.pop() as string;
-    if (basename(dir) === 'sandbox' && basename(dirname(dir)) === 'state') {
-      for (const file of readdirSync(dir)) {
-        if (/^registry-[0-9a-f]{16}\.json$/.test(file)) registries.push(join(dir, file));
-      }
-      // Keep descending: an independent child repository can live under state/sandbox too.
-    }
-    let entries: Dirent[];
-    try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    let isGitRoot = false;
-    for (const entry of entries) {
-      if (entry.name === '.git') {
-        isGitRoot = true;
-        continue;
-      }
-      if (!entry.isDirectory()) continue;
-      pending.push(join(dir, entry.name));
-    }
-    if (isGitRoot) roots.add(dir);
-  }
-  return { registries, roots: [...roots] };
+/** The module store's git directory inside this repository's own stores, or undefined for any other location. */
+function resolveModuleStore(repoGitDir: string, store: string): string | undefined {
+  if (store.length === 0 || isAbsolute(store) || /^[a-zA-Z]:/.test(store)) return undefined;
+  const segments = store.split(/[\\/]/);
+  if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) return undefined;
+  const modulesRoot = resolve(repoGitDir, 'modules');
+  const candidate = resolve(repoGitDir, store);
+  if (!isInside(modulesRoot, candidate)) return undefined;
+  const canonicalModules = canonicalPath(modulesRoot);
+  const canonicalCandidate = canonicalPath(candidate);
+  if (!isInside(canonicalModules, canonicalCandidate)) return undefined;
+  return canonicalCandidate;
+}
+
+/** Whether git still has a worktree registered at `location`. */
+function isRegisteredWorktree(root: string, location: string): boolean {
+  // Git registers the resolved path, so a symlinked sandboxes directory would never match the recorded one lexically.
+  const wanted = canonicalPath(location);
+  return git(root, ['worktree', 'list', '--porcelain'])
+    .split('\n')
+    .filter((line) => line.startsWith('worktree '))
+    .some((line) => canonicalPath(line.slice('worktree '.length)) === wanted);
 }
 
 /**
- * Acquires nested registry locks and refuses removal while a nested snapshot or branch exists. The returned
- * handles are held through checkout removal so a nested snapshot cannot start in the middle of deletion.
+ * Removes a branch's worktree and its directory. A worktree whose directory is already gone is still removed by path,
+ * so only that one registration goes: `git worktree prune` would also drop an unrelated checkout whose directory is
+ * temporarily unavailable.
  */
-function lockNestedSandboxes(location: string): FileLockHandle[] {
-  const handles: FileLockHandle[] = [];
-  const lockedLockPaths = new Set<string>();
-  const candidateRegistries = new Set<string>();
-  const knownRoots = new Set<string>();
-  const ensureRegistryLocked = (registryPath: string): boolean => {
-    candidateRegistries.add(registryPath);
-    if (!existsSync(location)) return false;
-    const lockPath = sandboxLockPathFor(registryPath);
-    if (lockedLockPaths.has(lockPath)) return false;
-    lockedLockPaths.add(lockPath);
-    const handle = acquireFileLockSync(lockPath, { timeoutMs: 0 });
-    if (!handle) {
-      throw new SandboxError('nested_sandboxes', `branch at ${location} has an in-flight nested sandbox update at ${lockPath}`);
-    }
-    handles.push(handle);
-    return true;
-  };
-  const addRoot = (rootPath: string): boolean => {
-    let changed = false;
-    for (const root of [rootPath, canonicalPath(rootPath)]) {
-      if (knownRoots.has(root)) continue;
-      knownRoots.add(root);
-      if (ensureRegistryLocked(registryPathFor(root))) changed = true;
-    }
-    return changed;
-  };
-  const inspect = (registryPath: string): void => {
-    if (!existsSync(registryPath)) return;
-    const nested = readRegistry(registryPath);
-    if (Object.keys(nested.snapshots).length > 0 || Object.keys(nested.branches).length > 0) {
-      throw new SandboxError(
-        'nested_sandboxes',
-        `branch at ${location} contains sandbox state at ${registryPath}; release or destroy the nested sandboxes first`,
-      );
-    }
-  };
-  try {
-    for (let pass = 0; pass < 8; pass += 1) {
-      const state = nestedSandboxState(location);
-      let changed = false;
-      for (const rootPath of state.roots) {
-        if (existsSync(location) || candidateRegistries.size > 0) {
-          if (addRoot(rootPath)) changed = true;
-        }
-      }
-      for (const registryPath of state.registries) {
-        if (ensureRegistryLocked(registryPath)) changed = true;
-      }
-      if (!existsSync(location)) {
-        // Still inspect candidate registries even if the checkout already disappeared.
-        for (const rootPath of state.roots) {
-          candidateRegistries.add(registryPathFor(rootPath));
-          candidateRegistries.add(registryPathFor(canonicalPath(rootPath)));
-        }
-      }
-      const toInspect = new Set([...candidateRegistries, ...state.registries]);
-      for (const registryPath of toInspect) inspect(registryPath);
-      if (!changed) return handles;
-    }
-    throw new SandboxError('nested_sandboxes', `branch at ${location} nested repository set kept changing during cleanup`);
-  } catch (error) {
-    for (const handle of handles) releaseFileLockSync(handle);
-    throw error;
+function removeBranchWorktree(root: string, location: string): void {
+  if (isRegisteredWorktree(root, location)) git(root, ['worktree', 'remove', '--force', location]);
+  rmSync(location, { recursive: true, force: true });
+}
+
+/** Nested git repositories in a snapshot tree that are no declared submodule. Git stores such a directory as a gitlink
+ * only, and a fork cannot materialize it without a submodule declaration, so the branch would hold an empty directory.
+ */
+function embeddedRepositories(root: string, tree: string): string[] {
+  // The declarations come from the tree, not the working tree: a sparse checkout can leave `.gitmodules` out while the
+  // snapshot still captures it.
+  const declared = new Set(declaredSubmodules(root, tree).map(([, path]) => path));
+  return capturedGitlinks(root, tree)
+    .map(([path]) => path)
+    .filter((path) => !declared.has(path));
+}
+
+/**
+ * A worktree add leaves submodule directories empty, so a fork materializes them before it reports success. The parent's
+ * checkout is lent to the clone as a reference repository, because a submodule at a locally committed, unpushed
+ * revision has no other object store to come from.
+ */
+function materializeSubmodules(root: string, location: string, store: string): void {
+  const names = new Map(declaredSubmodules(location).map(([name, path]) => [path, name]));
+  for (const [path] of capturedGitlinks(location)) {
+    const source = moduleSource(root, store, names.get(path), path);
+    // `--checkout` overrides a `submodule.<name>.update` strategy such as `none`, which would skip the module silently.
+    const reference = source === undefined ? [] : ['--reference', source];
+    git(location, ['submodule', 'update', '--init', '--checkout', ...reference, '--', path]);
+    // The nested modules are materialized whether or not this module had a parent to borrow from: their own origin may
+    // still carry them.
+    if (source !== undefined) retainBorrowedObjects(join(location, path));
+    const module = join(location, path);
+    const parent = join(root, path);
+    const nested = existsSync(join(parent, '.git')) ? moduleStore(parent) : (source ?? moduleStore(module));
+    materializeSubmodules(parent, module, nested);
   }
 }
 
-function snapshotHasSubmodules(root: string, commitish: string): boolean {
-  return git(root, ['ls-tree', '-r', '-z', commitish])
-    .split('\0')
-    .some((entry) => entry.startsWith('160000 '));
+/** The parent's copy of a module: its checkout, or the store a `git submodule deinit` leaves behind. */
+function moduleSource(root: string, store: string, name: string | undefined, path: string): string | undefined {
+  if (existsSync(join(root, path, '.git'))) return join(root, path);
+  if (name === undefined) return undefined;
+  const retained = join(store, 'modules', name);
+  return existsSync(join(retained, 'objects')) ? retained : undefined;
 }
 
-function snapshotHasSymlinks(root: string, commitish: string): boolean {
-  return git(root, ['ls-tree', '-r', '-z', commitish])
-    .split('\0')
-    .some((entry) => entry.startsWith('120000 '));
+/** The directory that holds a checkout's submodule stores below `modules/`. */
+function moduleStore(location: string): string {
+  return resolve(location, git(location, ['rev-parse', '--git-path', '.']));
 }
 
-function checkoutCreatesSymlinks(root: string): boolean {
+/**
+ * A `--reference` clone borrows the parent's objects through an alternates file, which the parent may reset or prune
+ * while the branch lives. Repacking copies the borrowed objects into the module's own store, and the alternates file
+ * goes with the borrowing.
+ */
+function retainBorrowedObjects(module: string): void {
+  const alternates = resolve(module, git(module, ['rev-parse', '--git-path', 'objects/info/alternates']));
+  if (!existsSync(alternates)) return;
+  git(module, ['repack', '-a', '-d', '-q']);
+  rmSync(alternates, { force: true });
+}
+
+/**
+ * The names and paths a checkout's captured `.gitmodules` declares, read from the tree like the snapshot does. A
+ * deinitialized module has no working tree left, so its reads go through the module's retained git directory.
+ */
+function declaredSubmodules(
+  location: string,
+  commit = 'HEAD',
+  gitDir?: string,
+): Array<readonly [string, string]> {
   try {
-    return git(root, ['config', '--bool', '--get', 'core.symlinks']) !== 'false';
+    const args = ['config', '--blob', `${commit}:.gitmodules`, '--get-regexp', '^submodule\..*\.path$'];
+    const output = gitDir
+      ? git(gitDir, ['--git-dir', gitDir, '--work-tree', gitDir, ...args])
+      : git(location, args);
+    return output
+      .split('\n')
+      .map((line) => {
+        const space = line.indexOf(' ');
+        return [line.slice('submodule.'.length, space - '.path'.length), line.slice(space + 1)] as const;
+      })
+      .filter(([, path]) => path.length > 0);
   } catch {
-    return true;
+    return [];
   }
+}
+
+/** The gitlinks a checkout's capture commit carries, as `[path, commit]`. */
+function capturedGitlinks(
+  location: string,
+  commit = 'HEAD',
+  gitDir?: string,
+): Array<readonly [string, string]> {
+  const output = gitDir
+    ? git(gitDir, ['--git-dir', gitDir, '--work-tree', gitDir, 'ls-tree', '-r', '-z', commit])
+    : git(location, ['ls-tree', '-r', '-z', commit]);
+  return output
+    .split('\0')
+    .filter((entry) => entry.startsWith('160000 '))
+    .map((entry) => {
+      const tab = entry.indexOf('\t');
+      return [entry.slice(tab + 1), (entry.slice(0, tab).split(' ')[2] ?? '')] as const;
+    })
+    .filter(([, commit]) => commit.length > 0);
+}
+
+/**
+ * Pins the module commits a snapshot captured in the module's own object store: the superproject's shadow commit keeps
+ * only the gitlink, so a parent reset and prune could drop the module commit before the first fork. Returns the pins,
+ * which the snapshot record carries so the last holder can drop them, and walks nested modules the same way.
+ */
+function pinModuleCommits(
+  root: string,
+  tree: string,
+  repoGitDir: string,
+  store: string,
+  modulePrefix: string,
+  readGitDir?: string,
+): ModulePin[] {
+  const names = new Map(declaredSubmodules(root, tree, readGitDir).map(([name, path]) => [path, name]));
+  const pins: ModulePin[] = [];
+  for (const [path, commit] of capturedGitlinks(root, tree, readGitDir)) {
+    const source = moduleSource(root, store, names.get(path), path);
+    if (source === undefined) continue;
+    const module = canonicalPath(moduleGitDir(source));
+    const pinStore = relative(canonicalPath(repoGitDir), module);
+    if (resolveModuleStore(repoGitDir, pinStore) === undefined) continue;
+    git(repoGitDir, ['--git-dir', module, '--work-tree', module, 'update-ref', `${modulePrefix}${commit}`, commit]);
+    pins.push({ store: pinStore, commit });
+    // Nested declarations and gitlinks live in the module's own git directory, which survives a deinitialized checkout.
+    pins.push(...pinModuleCommits(join(root, path), `${commit}^{tree}`, repoGitDir, module, modulePrefix, module));
+  }
+  return pins;
+}
+
+/** Deletes one module pin through the repository's own module stores; returns whether the pin is gone from the queue. */
+function removeModulePin(repoGitDir: string, modulePrefix: string, pin: ModulePin): boolean {
+  const module = resolveModuleStore(repoGitDir, pin.store);
+  // A store outside this repository's modules is never touched; dropping it from the queue keeps it retryable no more.
+  if (module === undefined) return true;
+  try {
+    git(repoGitDir, ['--git-dir', module, '--work-tree', module, 'update-ref', '-d', `${modulePrefix}${pin.commit}`]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Drops the pins no remaining snapshot needs; a pin that cannot be dropped costs only retention. */
+function unpinModuleCommits(
+  repoGitDir: string,
+  modulePrefix: string,
+  pins: readonly ModulePin[],
+  keep: ReadonlySet<string>,
+): void {
+  for (const pin of pins) {
+    if (keep.has(pinKey(pin))) continue;
+    removeModulePin(repoGitDir, modulePrefix, pin);
+  }
+}
+
+/** Queues the pins a gone snapshot no longer keeps, without duplicating queued deletions. */
+function queueModulePinRemovals(registry: SandboxRegistry, pins: readonly ModulePin[]): void {
+  const keep = keptModulePins(Object.values(registry.snapshots));
+  for (const pin of pins) {
+    if (keep.has(pinKey(pin))) continue;
+    if (registry.pending_module_pin_removals.some((queued) => pinKey(queued) === pinKey(pin))) continue;
+    registry.pending_module_pin_removals.push(pin);
+  }
+}
+
+/**
+ * Deletes the queued module pins whose snapshots are gone. A failed deletion (a stale ref lock, say) stays queued for
+ * the next command; a pin a live snapshot needs again is left alone and dropped from the queue. Returns whether the
+ * queue changed.
+ */
+function flushPendingModulePinRemovals(repoGitDir: string, modulePrefix: string, registry: SandboxRegistry): boolean {
+  const keep = keptModulePins(Object.values(registry.snapshots));
+  let changed = false;
+  registry.pending_module_pin_removals = registry.pending_module_pin_removals.filter((pin) => {
+    if (keep.has(pinKey(pin))) {
+      changed = true;
+      return false;
+    }
+    if (removeModulePin(repoGitDir, modulePrefix, pin)) {
+      changed = true;
+      return false;
+    }
+    return true;
+  });
+  return changed;
+}
+
+/** How one pin is matched across the records that still hold a snapshot. */
+function pinKey(pin: ModulePin): string {
+  return `${pin.store}\0${pin.commit}`;
+}
+
+/** The pins a set of snapshot records still needs. */
+function keptModulePins(records: Iterable<SnapshotRecord>): Set<string> {
+  const keep = new Set<string>();
+  for (const record of records) for (const pin of record.module_pins) keep.add(pinKey(pin));
+  return keep;
+}
+
+/** The git directory a module store is written through, whether it is a checkout or a deinitialized store. */
+function moduleGitDir(source: string): string {
+  return existsSync(join(source, '.git')) ? moduleStore(source) : source;
+}
+
+/**
+ * Whether a module checkout differs from its captured commit. A temporary index seeded from the commit tree has no
+ * assume-unchanged or skip-worktree flags, so `git status` cannot let an edited file marked `--assume-unchanged` pass
+ * as clean; skip-worktree flags are copied from the real index so a sparse checkout's absent files are not deletions.
+ */
+function moduleHasChanges(checkout: string, tree: string): boolean {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'omc-sandbox-module-index-'));
+  try {
+    const env = { ...process.env, GIT_INDEX_FILE: join(tmpDir, 'index') };
+    git(checkout, ['read-tree', tree], { env });
+    const skipped: string[] = [];
+    for (const entry of git(checkout, ['ls-files', '-v', '-z']).split('\0')) {
+      if (entry.length >= 3 && entry[1] === ' ' && entry[0].toUpperCase() === 'S') skipped.push(entry.slice(2));
+    }
+    if (skipped.length > 0) {
+      git(checkout, ['update-index', '--skip-worktree', '-z', '--stdin'], { env, input: `${skipped.join('\0')}\0` });
+    }
+    return git(checkout, ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'], { env }).length > 0;
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * The gitlinks of a captured tree whose working tree differs from the captured commit. A filesystem-only snapshot keeps
+ * the gitlink, so a fork would restore the committed content and not these changes. The tree is what decides, not the
+ * real index: a module added but not staged is still captured by the checkpoint's own staging.
+ */
+function dirtySubmodules(root: string, tree: string, gitDir?: string, prefix = ''): string[] {
+  const dirty: string[] = [];
+  for (const [path, commit] of capturedGitlinks(root, tree, gitDir)) {
+    const checkout = join(root, path);
+    if (!existsSync(join(checkout, '.git'))) continue;
+    // A module's own ignore policy for a nested module must not hide changes the snapshot cannot capture.
+    if (moduleHasChanges(checkout, `${commit}^{tree}`)) dirty.push(`${prefix}${path}`);
+    // Git does not propagate the override into nested status subprocesses, so check every captured module itself.
+    dirty.push(...dirtySubmodules(checkout, `${commit}^{tree}`, moduleStore(checkout), `${prefix}${path}/`));
+  }
+  return dirty;
+}
+
+/**
+ * Deletes the queued retention refs of snapshots whose last holder is gone. A deletion that fails (a stale ref lock,
+ * say) stays queued, so the next sandbox command retries it; a ref a live record holds again is left alone. Returns
+ * whether anything was deleted.
+ */
+function flushPendingRefRemovals(root: string, registry: SandboxRegistry, refPrefix: string): boolean {
+  let removed = false;
+  registry.pending_ref_removals = registry.pending_ref_removals.filter((nativeRef) => {
+    // A snapshot taken again with the same tree holds this ref: its queued deletion is cancelled.
+    if (registry.snapshots[nativeRef]) return false;
+    try {
+      git(root, ['update-ref', '-d', `${refPrefix}${nativeRef}`]);
+      removed = true;
+      return false;
+    } catch {
+      return true;
+    }
+  });
+  return removed;
+}
+
+/** Whether the checkout at `location` belongs to this repository; a shared workspace `.omc/` holds several. */
+function isOwnWorktree(root: string, location: string): boolean {
+  try {
+    const common = realpathSync(resolve(root, git(root, ['rev-parse', '--git-common-dir'])));
+    const other = realpathSync(resolve(location, git(location, ['rev-parse', '--git-common-dir'])));
+    return common === other;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The registry file is a file on disk that anything may edit, so a location it names is checked before it is removed.
+ * `git worktree remove --force` follows a link at the location and deletes its target, so a location that is a symlink,
+ * or that resolves anywhere but its own entry under the sandboxes directory, is refused rather than passed to git.
+ */
+function assertRemovableBranchLocation(
+  root: string,
+  sandboxesRoot: string,
+  branchIsolationId: string,
+  location: string,
+): void {
+  const unsafe = (detail: string): SandboxError =>
+    new SandboxError('unsafe_branch_location', `branch ${branchIsolationId} is recorded at ${location}, ${detail}; not removing it`);
+  if (!isInside(sandboxesRoot, location)) throw unsafe(`outside ${sandboxesRoot}`);
+  // The location must be this branch's own entry: an edited registry can name another sandbox in a shared workspace.
+  if (location !== join(sandboxesRoot, branchIsolationId)) throw unsafe(`which is not this branch's entry under ${sandboxesRoot}`);
+  // A location deleted by hand has nothing to resolve; its registration is removed by path instead.
+  const stats = lstatSync(location, { throwIfNoEntry: false });
+  if (!stats) return;
+  if (stats.isSymbolicLink()) throw unsafe('which is a symlink');
+  let realLocation: string;
+  let realRoot: string;
+  try {
+    realLocation = realpathSync(location);
+    realRoot = realpathSync(sandboxesRoot);
+  } catch (error) {
+    throw unsafe(`which cannot be resolved (${(error as Error).message})`);
+  }
+  // A junction on Windows is no symlink to lstat, so the resolved path is what decides: the location must resolve to
+  // its own entry under the resolved sandboxes directory and nowhere else.
+  if (realLocation !== join(realRoot, branchIsolationId)) {
+    throw unsafe(`which resolves to ${realLocation}, not to its own entry under ${realRoot}`);
+  }
+  // A shared workspace `.omc/` holds the checkouts of several repositories: only this repository's may be removed.
+  if (!isOwnWorktree(root, realLocation)) throw unsafe('which belongs to another repository');
 }
 
 export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
   const root = repoToplevel(cwd);
+  const registryKey = registryKeyFor(root);
   const registryPath = registryPathFor(root);
-  // Namespace snapshot refs by the resolved registry path: different worktrees or OMC_STATE_DIR roots may share a
-  // Git root and still need distinct checkpoint refs for the same tree and commit second.
-  const refNamespace = createHash('sha256').update(registryPath).digest('hex').slice(0, 16);
+  const refPrefix = retentionRefPrefix(registryKey);
+  const modulePrefix = moduleRefPrefix(registryKey);
   const sandboxesRoot = resolveOmcPath('sandboxes', root);
-  const gitCommonDir = canonicalPath(git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']));
-  // The sandbox's own files must not enter a snapshot, or a fork would restore them into the branch. Resolve both
-  // the root and the state paths first, so a symlinked OMC_STATE_DIR inside the checkout is still excluded.
-  const canonicalRoot = canonicalPath(root);
-  const ownPaths = [sandboxesRoot, dirname(registryPath)]
-    .map((path) => canonicalPath(path))
-    .filter((path) => isInside(canonicalRoot, path))
-    .map((path) => relative(canonicalRoot, path).split(sep).join('/'));
+  const repoGitDir = moduleStore(root);
+  // The sandbox's own files must not enter a snapshot, or a fork would restore them into the branch. A path below a
+  // symlinked state directory is excluded at the symlink, which git accepts and a path below it would not.
+  const ownPaths = [
+    ...new Set(
+      [sandboxesRoot, dirname(registryPath)]
+        .filter((path) => isInside(root, path))
+        .map((path) => exclusionPath(root, relative(root, path).split(sep).join('/'))),
+    ),
+  ];
 
   const load = (): SandboxRegistry => readRegistry(registryPath);
   const save = (registry: SandboxRegistry): void => writeRegistry(registryPath, registry);
   /** Runs one read-modify-write of the registry under its lock, so concurrent sandbox commands do not lose updates. */
   const update = <T>(mutate: (registry: SandboxRegistry) => T): T =>
-    withFileLockSync(sandboxLockPathFor(registryPath), () => mutate(load()), { timeoutMs: REGISTRY_LOCK_TIMEOUT_MS });
+    withFileLockSync(lockPathFor(registryPath), () => mutate(load()), { timeoutMs: REGISTRY_LOCK_TIMEOUT_MS });
 
   return {
     id: 'local_worktree',
@@ -368,15 +514,34 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
 
     snapshot(handle: SandboxHandle, request: SnapshotRequest): SandboxSnapshotDescriptor {
       assertSnapshotRequest(handle, request.target_tier, 'filesystem_only');
+      // The checkpoint and the registry entry that holds it are made under the registry lock. An unchanged tree gives
+      // the same shadow commit, so a release that ran between the two could delete that very ref, and the update would
+      // then register a snapshot whose commit no longer exists.
       return update((registry) => {
-        // Include the registry namespace in the label: linked worktrees and separate state dirs share
-        // refs/omc/checkpoints/, and the label keeps their otherwise identical commits (same tree, parent, and second)
-        // on separate refs.
-        const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}:${refNamespace}`, { exclude: ownPaths });
+        const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`, { exclude: ownPaths, refPrefix });
         const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
+        // An unchanged tree gives the same shadow commit, so the record may already exist with its branch holders.
         const existing = registry.snapshots[nativeRef];
+        let modulePins: ModulePin[] = [];
         try {
           const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`]);
+          // A fork restores only the committed gitlink of a submodule, so a snapshot of a module with local changes
+          // would report a filesystem it never captured.
+          const dirty = dirtySubmodules(root, tree);
+          if (dirty.length > 0) {
+            throw new SandboxError(
+              'submodule_dirty',
+              `submodule ${dirty[0]} has uncommitted changes, which a filesystem-only snapshot cannot capture`,
+            );
+          }
+          const embedded = embeddedRepositories(root, tree);
+          if (embedded.length > 0) {
+            throw new SandboxError(
+              'embedded_repository',
+              `nested repository ${embedded[0]} is not a declared submodule, so a fork cannot restore it`,
+            );
+          }
+          modulePins = pinModuleCommits(root, tree, repoGitDir, repoGitDir, modulePrefix);
           const descriptor: SandboxSnapshotDescriptor = {
             snapshot_id: shortId,
             parent_sandbox_id: handle.sandbox_id,
@@ -384,29 +549,38 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
             rootfs_digest: tree,
             byte_size: treeByteSize(root, tree),
           };
-          // An unchanged tree gives the same shadow commit, so the record may already exist with its branch holders.
           if (existing) {
             if (!existing.holders.includes(PARENT_HOLDER)) existing.holders.push(PARENT_HOLDER);
-            if (!existing.git_common_dir) existing.git_common_dir = gitCommonDir;
           } else {
             registry.snapshots[nativeRef] = {
               provider_id: 'local_worktree',
               native_ref: nativeRef,
               descriptor,
-              git_common_dir: gitCommonDir,
               holders: [PARENT_HOLDER],
+              module_pins: modulePins,
             };
           }
+          // A snapshot taken again holds this ref, so a deletion queued earlier is cancelled.
+          registry.pending_ref_removals = registry.pending_ref_removals.filter((ref) => ref !== nativeRef);
+          const keep = keptModulePins(Object.values(registry.snapshots));
+          registry.pending_module_pin_removals = registry.pending_module_pin_removals.filter(
+            (pin) => !keep.has(pinKey(pin)),
+          );
           save(registry);
           return descriptor;
         } catch (error) {
-          // The record never reached the registry, so no holder could ever release the ref it created.
+          // This call published the ref: no record holds it when the registry write failed, and nothing else would ever
+          // delete it. A record that was already there keeps the holders it had, so its ref stays.
           if (!existing) {
+            // The attempted record is only in memory: leaving it in the cleanup view would let its own gitlinks keep
+            // the pins this call just took.
+            delete registry.snapshots[nativeRef];
             try {
-              removeShadowRef(root, nativeRef, gitCommonDir);
+              git(root, ['update-ref', '-d', `${refPrefix}${nativeRef}`]);
             } catch {
-              // The save error is the one to report.
+              // The failure to report is the registration's.
             }
+            unpinModuleCommits(repoGitDir, modulePrefix, modulePins, keptModulePins(Object.values(registry.snapshots)));
           }
           throw error;
         }
@@ -417,25 +591,19 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
       return update((registry) => {
         const found = findSnapshot(registry, snapshotId);
         if (!found) throw new SandboxError('snapshot_not_found', `unknown snapshot "${snapshotId}"`);
-        if (snapshotHasSubmodules(root, found.ref)) {
-          throw new SandboxError('submodules_unsupported', 'local_worktree cannot materialize submodules in a fork');
-        }
-        if (snapshotHasSymlinks(root, found.ref) && !checkoutCreatesSymlinks(root)) {
-          throw new SandboxError('symlinks_unsupported', 'local_worktree cannot materialize symlinks when core.symlinks is false');
-        }
 
         const branchIsolationId = randomBytes(6).toString('hex');
         const location = join(sandboxesRoot, branchIsolationId);
-        const locationExisted = existsSync(location);
-        const registeredBeforeAdd = isRegisteredWorktree(root, location);
-
         const achieved = 'filesystem_only' as const;
         const snapshot_id = found.record.descriptor.snapshot_id;
         try {
-          git(root, ['worktree', 'add', '--detach', location, found.ref]);
-          // A linked worktree inherits sparse-checkout settings; disable them only in this checkout so every
-          // captured file is present in the branch.
-          git(location, ['sparse-checkout', 'disable']);
+          // The add is inside the try too: a `post-checkout` hook that fails leaves the worktree registered and
+          // populated while `git worktree add` exits nonzero, and nothing else would ever remove that checkout.
+          // The branch must hold every file the snapshot captured, so the parent's sparse patterns are not applied to
+          // it: a file outside the parent's cone, materialized and edited, is in the snapshot tree but would be left
+          // out of a sparse checkout here.
+          git(root, ['-c', 'core.sparseCheckout=false', 'worktree', 'add', '--detach', location, found.ref]);
+          materializeSubmodules(root, location, moduleStore(root));
           found.record.holders.push(branchHolder(branchIsolationId));
           registry.branches[branchIsolationId] = {
             provider_id: 'local_worktree',
@@ -448,15 +616,11 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
           };
           save(registry);
         } catch (error) {
-          // The branch never reached the registry, so nothing else would ever remove its worktree, including one
-          // that git registered before a checkout hook failed. Never remove a pre-existing registration at this path.
-          const registeredByThisAttempt = !registeredBeforeAdd && isRegisteredWorktree(root, location);
-          if (!locationExisted || registeredByThisAttempt) {
-            try {
-              removeBranchWorktree(root, location);
-            } catch {
-              // The original error is the one to report.
-            }
+          // The branch never reached the registry, so nothing else would ever remove its worktree.
+          try {
+            removeBranchWorktree(root, location);
+          } catch {
+            // The add or the save error is the one to report.
           }
           throw error;
         }
@@ -475,61 +639,43 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
       return update((registry) => {
         // hasOwn: an id such as `__proto__` must not resolve to an inherited property.
         const branch = Object.hasOwn(registry.branches, branchIsolationId) ? registry.branches[branchIsolationId] : undefined;
-        if (!branch) return false;
-        // The location comes from the registry file: never remove a path outside the sandboxes directory, and
-        // check the canonical path too so a symlink inside it cannot reach an outside worktree.
-        if (
-          !isAbsolute(branch.location) ||
-          !isInside(sandboxesRoot, branch.location) ||
-          !isInside(canonicalPath(sandboxesRoot), canonicalPath(branch.location))
-        ) {
-          throw new SandboxError('unsafe_branch_location', `branch ${branchIsolationId} is recorded at ${branch.location}, outside ${sandboxesRoot}; not removing it`);
+        if (!branch) {
+          // A removal that failed earlier is retried here, also when there is no branch left to remove.
+          const pinsChanged = flushPendingModulePinRemovals(repoGitDir, modulePrefix, registry);
+          if (flushPendingRefRemovals(root, registry, refPrefix) || pinsChanged) save(registry);
+          return false;
         }
-        assertNoNestedWorktrees(root, branch.location, gitCommonDir);
-        const nestedLocks = lockNestedSandboxes(branch.location);
-        try {
-          removeBranchWorktree(root, branch.location, gitCommonDir);
-          delete registry.branches[branchIsolationId];
-          const gone = dropHolder(registry, branch.snapshot_ref, branchHolder(branchIsolationId));
-          if (gone) removeShadowRef(root, gone.native_ref, gone.git_common_dir ?? gitCommonDir);
-          try {
-            save(registry);
-          } catch (error) {
-            if (gone) {
-              try {
-                restoreShadowRef(root, gone.native_ref, gone.git_common_dir ?? gitCommonDir);
-              } catch {
-                // The save error is the one to report.
-              }
-            }
-            throw error;
-          }
-          return true;
-        } finally {
-          for (const handle of nestedLocks) releaseFileLockSync(handle);
+        // The location comes from the registry file: never remove a path outside the sandboxes directory, and never
+        // follow a symlink out of it.
+        assertRemovableBranchLocation(root, sandboxesRoot, branchIsolationId, branch.location);
+        removeBranchWorktree(root, branch.location);
+        delete registry.branches[branchIsolationId];
+        const gone = dropHolder(registry, branch.snapshot_ref, branchHolder(branchIsolationId));
+        if (gone) {
+          registry.pending_ref_removals.push(gone.native_ref);
+          queueModulePinRemovals(registry, gone.module_pins);
         }
+        // The record is gone before the ref is: a deletion git refuses stays queued for the next command.
+        save(registry);
+        const pinsChanged = flushPendingModulePinRemovals(repoGitDir, modulePrefix, registry);
+        if (flushPendingRefRemovals(root, registry, refPrefix) || pinsChanged) save(registry);
+        return true;
       });
     },
 
     release(snapshotId: string): boolean {
       return update((registry) => {
         const found = findSnapshot(registry, snapshotId);
-        if (!found?.record.holders.includes(PARENT_HOLDER)) return false;
-        const gone = dropHolder(registry, found.ref, PARENT_HOLDER);
-        if (gone) removeShadowRef(root, gone.native_ref, gone.git_common_dir ?? gitCommonDir);
-        try {
-          save(registry);
-        } catch (error) {
-          if (gone) {
-            try {
-              restoreShadowRef(root, gone.native_ref, gone.git_common_dir ?? gitCommonDir);
-            } catch {
-              // The save error is the one to report.
-            }
-          }
-          throw error;
+        const released = found?.record.holders.includes(PARENT_HOLDER) ?? false;
+        const gone = released && found ? dropHolder(registry, found.ref, PARENT_HOLDER) : undefined;
+        if (gone) {
+          registry.pending_ref_removals.push(gone.native_ref);
+          queueModulePinRemovals(registry, gone.module_pins);
         }
-        return true;
+        if (released) save(registry);
+        const pinsChanged = flushPendingModulePinRemovals(repoGitDir, modulePrefix, registry);
+        if (flushPendingRefRemovals(root, registry, refPrefix) || pinsChanged) save(registry);
+        return released;
       });
     },
 

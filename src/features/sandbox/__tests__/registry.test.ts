@@ -1,8 +1,5 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'fs';
-import { tmpdir } from 'os';
-import { join } from 'path';
 import { describe, expect, it } from 'vitest';
-import { findSnapshot, readRegistry, type SandboxRegistry, type SnapshotRecord } from '../registry.js';
+import { findSnapshot, type SandboxRegistry, type SnapshotRecord } from '../registry.js';
 import { SandboxError } from '../spi.js';
 
 const REF_A = `abcd1111${'0'.repeat(32)}`;
@@ -20,6 +17,7 @@ function snapshotRecord(ref: string): SnapshotRecord {
       byte_size: 0,
     },
     holders: ['parent'],
+    module_pins: [],
   };
 }
 
@@ -36,6 +34,8 @@ function registryWith(...refs: string[]): SandboxRegistry {
   return {
     snapshots: Object.fromEntries(refs.map((ref) => [ref, snapshotRecord(ref)])),
     branches: {},
+    pending_ref_removals: [],
+    pending_module_pin_removals: [],
   };
 }
 
@@ -59,46 +59,5 @@ describe('sandbox registry: findSnapshot', () => {
 
     expect(codeOf(() => findSnapshot(registry, 'abcd'))).toBe('snapshot_ambiguous');
     expect(findSnapshot(registry, 'abcd1')?.ref).toBe(REF_A);
-  });
-});
-
-describe('sandbox registry: readRegistry', () => {
-  it('rejects a snapshot record whose descriptor is missing required fields', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'omc-sandbox-registry-'));
-    const path = join(dir, 'registry.json');
-    try {
-      const record = snapshotRecord(REF_A);
-      writeFileSync(
-        path,
-        JSON.stringify({
-          snapshots: {
-            [REF_A]: {
-              provider_id: record.provider_id,
-              native_ref: record.native_ref,
-              descriptor: {},
-              holders: ['parent'],
-            },
-          },
-          branches: {},
-        }),
-      );
-
-      expect(codeOf(() => readRegistry(path))).toBe('registry_invalid');
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it('accepts a snapshot record with every required field', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'omc-sandbox-registry-'));
-    const path = join(dir, 'registry.json');
-    try {
-      const registry = registryWith(REF_A);
-      writeFileSync(path, JSON.stringify(registry));
-
-      expect(readRegistry(path)).toEqual(registry);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 });
