@@ -160,7 +160,7 @@ describe('PR fleet record', () => {
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
   });
 
-  it('does not repeat the comment when a marker comment was already written since the takeover', () => {
+  it('does not repeat the comment when a marker comment already exists for this takeover', () => {
     const fake = fakeGh();
     const start = Date.now();
     record(fake.runner, 1, 'progress', start);
@@ -168,7 +168,8 @@ describe('PR fleet record', () => {
     const state = registry();
     state.prs['o/r#12'] = { ...state.prs['o/r#12'], rounds: 7 };
     writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
-    fake.comments.set(12, [{ body: NEEDS_HUMAN_MARKER, createdAt: new Date(start + 1000).toISOString() }]);
+    const generation = state.prs['o/r#12'].generation ?? '';
+    fake.comments.set(12, [{ body: `${NEEDS_HUMAN_MARKER}\n<!-- omc-fleet escalation:${generation} -->`, createdAt: new Date(start + 1000).toISOString() }]);
 
     record(fake.runner, 8, 'progress', start + 2000);
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
@@ -194,8 +195,11 @@ describe('PR fleet record', () => {
     expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 8 });
     expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
 
-    // The escalation stands: a later progress round neither resets the streak nor hides the stop.
-    expect(record(fake.runner, 9, 'progress').needsHumanAt).not.toBeNull();
+    // The escalation stands: a later progress round neither resets the streak nor hides the stop, and it finishes the
+    // GitHub side that the failed call left undone.
+    const retried = record(fake.runner, 9, 'progress');
+    expect(retried.needsHumanAt).not.toBeNull();
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
   });
 
   it('keeps the escalation when its comment cannot be posted', () => {
@@ -295,6 +299,20 @@ describe('PR fleet rearm', () => {
     }
   });
 
+  it('comments again after a rearm even when the old comment carries a later timestamp', () => {
+    const fake = fakeGh();
+    const start = Date.now();
+    escalate(fake.runner, start);
+    // The old escalation's comment can be written after the rearm's clock was read; the generation, not the clock,
+    // decides whether it belongs to the current takeover.
+    fake.comments.set(12, (fake.comments.get(12) ?? []).map((c) => ({ ...c, createdAt: new Date(start + 60_000).toISOString() })));
+
+    rearmFleetPr(ctxWith(fake.runner, start + 1000), 'o/r', 12);
+    escalate(fake.runner, start + 2000);
+
+    expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(2);
+  });
+
   it('refuses a PR with no fleet record', () => {
     expect(() => rearmFleetPr(ctxWith(fakeGh().runner), 'o/r', 99)).toThrow(/no fleet record for o\/r#99/);
   });
@@ -342,10 +360,9 @@ describe('PR fleet list', () => {
   const pr = (number: number, extra: Record<string, unknown> = {}) => ({
     number,
     title: `PR ${number}`,
-    labels: { nodes: [{ name: FLEET_TAKEOVER_LABEL }] },
     mergeable: 'MERGEABLE',
     mergeStateStatus: 'CLEAN',
-    commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [{ conclusion: 'SUCCESS' }] } } } }] },
+    commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] },
     ...extra,
   });
 
@@ -370,12 +387,17 @@ describe('PR fleet list', () => {
   }
 
   it('gives one row per PR under takeover with its state', () => {
-    writeRegistry({ 'o/r#1': { lastVerdict: 'progress' }, 'o/r#2': { lastVerdict: 'progress' }, 'o/r#3': { lastVerdict: 'progress' }, 'o/r#4': { lastVerdict: 'progress' } });
+    writeRegistry({
+      'o/r#1': { lastVerdict: 'progress' },
+      'o/r#2': { lastVerdict: 'progress' },
+      'o/r#3': { lastVerdict: 'progress' },
+      'o/r#4': { lastVerdict: 'progress', needsHumanAt: new Date(0).toISOString() },
+    });
     const rows = listFleetPrs(ctxWith(listRunner([
       pr(1),
       pr(2, { mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' }),
-      pr(3, { commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [{ conclusion: 'FAILURE' }] } } } }] } }),
-      pr(4, { labels: { nodes: [{ name: FLEET_TAKEOVER_LABEL }, { name: FLEET_NEEDS_HUMAN_LABEL }] } }),
+      pr(3, { commits: { nodes: [{ commit: { statusCheckRollup: { state: 'FAILURE' } } }] } }),
+      pr(4),
     ])), 'o/r');
     expect(rows.map((r) => [r.pr, r.state])).toEqual([
       [1, 'working'],
@@ -471,8 +493,8 @@ describe('PR fleet sweep', () => {
   }
 
   /**
-   * `listed` is what the takeover query reports, split into pages of `pageSize`; `live` is what `gh pr view` and
-   * `gh pr edit` see. They differ only to test the re-check before a change.
+   * `listed` is what the takeover query reports (only numbers matter now), split into pages of `pageSize`; `live` is
+   * the complete label set behind the REST label read and `gh pr edit`. They differ only to test the re-check.
    */
   function sweepRunner(listed: Map<number, string[]>, live: Map<number, Set<string>>, log: string[][], pageSize = Infinity): GhRunner {
     const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
@@ -480,7 +502,7 @@ describe('PR fleet sweep', () => {
       log.push(args);
       const [cmd, sub] = args;
       if (cmd === 'api' && sub === 'graphql') {
-        const nodes = [...listed].map(([number, names], index) => ({ number, title: `PR ${number}`, labels: { nodes: names.map((name) => ({ name })) }, page: index }));
+        const nodes = [...listed.keys()].map((number, index) => ({ number, title: `PR ${number}`, page: index }));
         const pages: Array<typeof nodes> = [];
         for (const node of nodes) {
           const page = Math.floor(node.page / pageSize);
@@ -488,10 +510,11 @@ describe('PR fleet sweep', () => {
         }
         return ok(JSON.stringify(pages.map((pageNodes) => ({ data: { repository: { pullRequests: { nodes: pageNodes } } } }))));
       }
-      const pr = Number(args[2]);
-      if (cmd === 'pr' && sub === 'view') {
-        return ok(JSON.stringify({ labels: [...(live.get(pr) ?? new Set<string>())].map((name) => ({ name })) }));
+      if (cmd === 'api' && sub === '--paginate') {
+        const pr = Number(/issues\/(\d+)\//.exec(args[args.length - 1])?.[1]);
+        return ok(JSON.stringify([[...(live.get(pr) ?? new Set<string>())].map((name) => ({ name }))]));
       }
+      const pr = Number(args[2]);
       if (cmd === 'pr' && sub === 'edit') {
         const set = live.get(pr) ?? new Set<string>();
         if (args.includes('--remove-label')) set.delete(args[args.indexOf('--remove-label') + 1]);
@@ -547,15 +570,14 @@ describe('PR fleet sweep', () => {
   });
 
   it('releases a stopped PR that only the second page of the takeover query reports', () => {
-    writeStopped({ 41: 4, 42: 4 });
-    const listed = new Map<number, string[]>([[41, [FLEET_TAKEOVER_LABEL]], [42, BOTH]]);
-    const live = new Map([[41, new Set([FLEET_TAKEOVER_LABEL])], [42, new Set(BOTH)]]);
+    writeStopped({ 42: 4 });
+    const listed = new Map<number, string[]>([[41, []], [42, BOTH]]);
+    const live = new Map([[42, new Set(BOTH)]]);
 
     const { outcomes } = run(listed, live, 1);
 
     expect(outcomes).toEqual([expect.objectContaining({ pr: 42, action: 'released' })]);
     expect(live.get(42)?.has(FLEET_TAKEOVER_LABEL)).toBe(false);
-    expect(live.get(41)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
   });
 
   it('skips a PR whose labels changed between the list and the change', () => {
@@ -613,7 +635,7 @@ describe('PR fleet sweep', () => {
     const listed = new Map([[61, BOTH], [62, BOTH]]);
     const live = new Map([[61, new Set(BOTH)], [62, new Set(BOTH)]]);
     const base = sweepRunner(listed, live, []);
-    const runner: GhRunner = (args) => (args[0] === 'pr' && args[1] === 'view' && args[2] === '61'
+    const runner: GhRunner = (args) => (args[0] === 'api' && args[1] === '--paginate' && args[args.length - 1].includes('/issues/61/labels')
       ? { status: 1, stdout: '', stderr: 'Could not resolve to a PullRequest' }
       : base(args));
     const outcomes = sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW, enabled: true }, 'o/r');
@@ -693,9 +715,9 @@ describe('PR fleet registry under concurrent writers', () => {
     const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
     const runner: GhRunner = (args) => {
       if (args[0] === 'api' && args[1] === 'graphql') {
-        return ok(JSON.stringify([{ data: { repository: { pullRequests: { nodes: [{ number: 7, title: 'PR 7', labels: { nodes: labels } }] } } } }]));
+        return ok(JSON.stringify([{ data: { repository: { pullRequests: { nodes: [{ number: 7, title: 'PR 7' }] } } } }]));
       }
-      if (args[0] === 'pr' && args[1] === 'view') return ok(JSON.stringify({ labels }));
+      if (args[0] === 'api' && args[1] === '--paginate') return ok(JSON.stringify([labels]));
       if (args[0] === 'pr' && args[1] === 'edit') return ok();
       if (args[0] === 'pr' && args[1] === 'comment') {
         recordOtherPr();

@@ -15,6 +15,7 @@
 import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
+import { randomUUID } from 'crypto';
 import { lockPathFor, acquireFileLockSync, releaseFileLockSync, withFileLockSync } from '../../lib/file-lock.js';
 import { type GhRunner } from '../../factory/map-ingest.js';
 
@@ -92,6 +93,13 @@ export interface FleetEntry {
   armedAt: string;
   /** When the PR was escalated to a human; null while babysit still works on it. */
   needsHumanAt: string | null;
+  /** False while a persisted escalation's label and comment calls have not completed; the next record retries them. */
+  escalationApplied?: boolean;
+  /**
+   * Names this takeover generation. The needs-human comment carries it, so a comment written by an older generation
+   * never counts as the current one, however the clocks on either side moved.
+   */
+  generation?: string;
   releasedAt: string | null;
 }
 
@@ -200,21 +208,28 @@ function editLabel(ctx: FleetContext, repo: string, pr: number, flag: '--add-lab
   run(ctx, ['pr', 'edit', String(pr), '--repo', repo, flag, label]);
 }
 
-/** True when a comment carrying the marker was written since `since` (the marker is the once-per-escalation key). */
-function markerCommentSince(ctx: FleetContext, repo: string, pr: number, marker: string, since: string): boolean {
-  const view = parseJson<{ comments?: Array<{ body?: string; createdAt?: string }> }>(
+/** Comment marker naming one takeover generation: an older generation's comment never matches the current one. */
+function escalationMarker(generation: string): string {
+  return `<!-- omc-fleet escalation:${generation} -->`;
+}
+
+/** True when a comment carrying the marker exists (the marker is the once-per-escalation key). */
+function markerCommentSince(ctx: FleetContext, repo: string, pr: number, marker: string): boolean {
+  const view = parseJson<{ comments?: Array<{ body?: string }> }>(
     run(ctx, ['pr', 'view', String(pr), '--repo', repo, '--json', 'comments']),
     `pr view ${repo}#${pr}`,
   );
-  const sinceMs = Date.parse(since);
-  return (view.comments ?? []).some((c) => (c.body ?? '').includes(marker) && Date.parse(c.createdAt ?? '') >= sinceMs);
+  return (view.comments ?? []).some((c) => (c.body ?? '').includes(marker));
 }
 
 function escalate(ctx: FleetContext, entry: FleetEntry): void {
   editLabel(ctx, entry.repo, entry.pr, '--add-label', FLEET_NEEDS_HUMAN_LABEL);
-  if (!markerCommentSince(ctx, entry.repo, entry.pr, NEEDS_HUMAN_MARKER, entry.armedAt)) {
+  // Legacy entries predate the generation field; their armedAt still gives the marker a stable value.
+  const marker = escalationMarker(entry.generation ?? entry.armedAt);
+  if (!markerCommentSince(ctx, entry.repo, entry.pr, marker)) {
     const body = [
       NEEDS_HUMAN_MARKER,
+      marker,
       '',
       `Automated babysit stopped on this PR after ${entry.rounds} rounds, with ${entry.consecutiveFailures} failed rounds in a row. It is labelled \`${FLEET_NEEDS_HUMAN_LABEL}\` for a person to look at.`,
     ].join('\n');
@@ -258,6 +273,7 @@ function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
       takeover: true,
       armedAt: iso(ctx.now),
       needsHumanAt: null,
+      generation: randomUUID(),
       releasedAt: null,
     };
     const next: FleetEntry = {
@@ -272,7 +288,7 @@ function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
   });
 
   const stopped = entry.rounds >= ctx.settings.maxRounds || entry.consecutiveFailures >= CONSECUTIVE_FAILURE_LIMIT;
-  if (entry.needsHumanAt === null && stopped) {
+  if (stopped && entry.needsHumanAt === null) {
     // The escalation is persisted before its gh calls: if the label edit or the comment fails, the registry still
     // says a person is needed, so a later progress round cannot reset the streak and leave the PR escalated on GitHub
     // but unrecorded here.
@@ -280,12 +296,30 @@ function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
     entry = updateFleetState(ctx, (state) => {
       const current = state.prs[key];
       if (!current || current.needsHumanAt !== null) return current ?? recorded;
-      state.prs[key] = { ...current, needsHumanAt: iso(ctx.now) };
+      state.prs[key] = {
+        ...current,
+        needsHumanAt: iso(ctx.now),
+        escalationApplied: false,
+        generation: current.generation ?? randomUUID(),
+      };
       return state.prs[key];
     });
-    escalate(ctx, entry);
+    return applyEscalation(ctx, key, entry);
+  }
+  if (entry.needsHumanAt !== null && entry.escalationApplied === false) {
+    // An earlier escalation could not finish its GitHub calls; its timestamp is not proof that they ran.
+    return applyEscalation(ctx, key, entry);
   }
   return entry;
+}
+
+/** Runs the escalation's GitHub calls, then records that they completed; a throw leaves the flag for the retry. */
+function applyEscalation(ctx: FleetContext, key: string, entry: FleetEntry): FleetEntry {
+  escalate(ctx, entry);
+  return updateFleetState(ctx, (state) => {
+    state.prs[key] = { ...(state.prs[key] ?? entry), escalationApplied: true };
+    return state.prs[key];
+  });
 }
 
 export type FleetPrState = 'working' | 'conflicting' | 'ci-red' | 'idle' | 'needs-human';
@@ -297,29 +331,23 @@ export interface FleetListRow {
   state: FleetPrState;
 }
 
-interface GhCheckContext {
-  conclusion?: string;
-  state?: string;
-}
-
 interface GhFleetPr {
   number: number;
   title: string;
-  labels: Array<{ name: string }>;
   mergeable?: string;
   mergeStateStatus?: string;
-  statusCheckRollup?: GhCheckContext[];
+  /** The head commit's aggregate rollup state (SUCCESS, FAILURE, ERROR, PENDING, EXPECTED), null while none ran. */
+  statusCheckRollupState?: string | null;
 }
 
 /** The GraphQL shape of one page of `repository.pullRequests`, as `gh api graphql` returns it. */
 interface GhFleetPrNode {
   number: number;
   title: string;
-  labels?: { nodes?: Array<{ name: string }> };
   mergeable?: string;
   mergeStateStatus?: string;
   // The rollup hangs off the head commit, as in gh's own `pr list` field of the same name.
-  commits?: { nodes?: Array<{ commit?: { statusCheckRollup?: { contexts?: { nodes?: GhCheckContext[] } } } }> };
+  commits?: { nodes?: Array<{ commit?: { statusCheckRollup?: { state?: string | null } | null } }> };
 }
 
 interface GhFleetPrPage {
@@ -339,8 +367,7 @@ const FLEET_PR_QUERY = `query($owner: String!, $name: String!, $endCursor: Strin
         title
         mergeable
         mergeStateStatus
-        labels(first: 50) { nodes { name } }
-        commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun { conclusion } ... on StatusContext { state } } } } } } }
+        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
       }
     }
   }
@@ -354,8 +381,7 @@ function splitRepo(repo: string): { owner: string; name: string } {
   return { owner: parts[0], name: parts[1] };
 }
 
-const FAILED_CHECK_CONCLUSIONS: ReadonlySet<string> = new Set(['FAILURE', 'TIMED_OUT', 'CANCELLED', 'STARTUP_FAILURE', 'ACTION_REQUIRED']);
-const FAILED_CHECK_STATES: ReadonlySet<string> = new Set(['FAILURE', 'ERROR']);
+const FAILED_ROLLUP_STATES: ReadonlySet<string> = new Set(['FAILURE', 'ERROR']);
 
 /**
  * One state per PR, first match wins: needs-human (escalated), conflicting
@@ -364,12 +390,10 @@ const FAILED_CHECK_STATES: ReadonlySet<string> = new Set(['FAILURE', 'ERROR']);
  */
 function classifyFleetPr(pr: GhFleetPr, entry: FleetEntry | undefined): FleetPrState {
   // The registry is the record of the stop: an escalation whose label write failed still counts.
-  if (pr.labels.some((label) => label.name === FLEET_NEEDS_HUMAN_LABEL) || entry?.needsHumanAt) return 'needs-human';
+  if (entry?.needsHumanAt) return 'needs-human';
   if (pr.mergeable === 'CONFLICTING' || pr.mergeStateStatus === 'DIRTY') return 'conflicting';
-  const red = (pr.statusCheckRollup ?? []).some(
-    (check) => FAILED_CHECK_CONCLUSIONS.has(check.conclusion ?? '') || FAILED_CHECK_STATES.has(check.state ?? ''),
-  );
-  if (red) return 'ci-red';
+  // The aggregate rollup state covers every check on the head: the individual contexts are capped at one page.
+  if (FAILED_ROLLUP_STATES.has(pr.statusCheckRollupState ?? '')) return 'ci-red';
   if (!entry || entry.lastVerdict === 'waiting') return 'idle';
   return 'working';
 }
@@ -394,11 +418,20 @@ function listTakeoverPrs(ctx: FleetContext, repo: string): GhFleetPr[] {
   return nodes.map((node) => ({
     number: node.number,
     title: node.title,
-    labels: node.labels?.nodes ?? [],
     mergeable: node.mergeable,
     mergeStateStatus: node.mergeStateStatus,
-    statusCheckRollup: node.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? [],
+    statusCheckRollupState: node.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null,
   }));
+}
+
+/** Every label on the PR, from every page: the fleet's own label reads must not stop at one page. */
+function readPrLabels(ctx: FleetContext, repo: string, pr: number): Set<string> {
+  const { owner, name } = splitRepo(repo);
+  const pages = parseJson<Array<Array<{ name: string }>>>(
+    run(ctx, ['api', '--paginate', '--slurp', `repos/${owner}/${name}/issues/${pr}/labels?per_page=100`]),
+    `pr labels ${repo}#${pr}`,
+  );
+  return new Set(pages.flat().map((label) => label.name));
 }
 
 /** Every open PR that carries omc:takeover, with its state. */
@@ -419,17 +452,16 @@ export interface SweepOutcome {
   reason: string;
 }
 
-function hasFleetLabels(labels: Array<{ name: string }>): boolean {
-  const names = new Set(labels.map((label) => label.name));
-  return names.has(FLEET_TAKEOVER_LABEL) && names.has(FLEET_NEEDS_HUMAN_LABEL);
+function hasFleetLabels(labels: ReadonlySet<string>): boolean {
+  return labels.has(FLEET_TAKEOVER_LABEL) && labels.has(FLEET_NEEDS_HUMAN_LABEL);
 }
 
 /**
  * Releases the takeover of PRs that have stayed stopped longer than
  * autoReleaseDays: removes omc:takeover, leaves omc:needs-human, and comments
- * once. Candidates are the open PRs carrying both labels whose escalation is
- * older than the limit; the oldest go first, at most AUTO_RELEASE_LIMIT per
- * run. Each candidate's entry and labels are read again under its PR lock
+ * once. Candidates are the open takeover PRs whose escalation is older than the
+ * limit; the oldest go first, at most AUTO_RELEASE_LIMIT per run. Each
+ * candidate's entry and complete label set are read again under its PR lock
  * right before the change, so a rearm that landed since the list wins.
  */
 export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
@@ -440,7 +472,7 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
   const candidates: Array<{ pr: number; stoppedAt: number }> = [];
   for (const pr of listed) {
     const entry = state.prs[prKey(repo, pr.number)];
-    if (!hasFleetLabels(pr.labels) || !entry || entry.needsHumanAt === null) continue;
+    if (!entry || entry.needsHumanAt === null) continue;
     const stoppedAt = Date.parse(entry.needsHumanAt);
     if (stoppedAt < cutoff) candidates.push({ pr: pr.number, stoppedAt });
   }
@@ -475,11 +507,8 @@ function releaseStoppedPr(ctx: FleetContext, repo: string, pr: number, cutoff: n
   if (Date.parse(entry.needsHumanAt) >= cutoff) {
     return { pr, action: 'skipped', reason: 'no longer stopped longer than the limit; left alone' };
   }
-  const live = parseJson<{ labels?: Array<{ name: string }> }>(
-    run(ctx, ['pr', 'view', String(pr), '--repo', repo, '--json', 'labels']),
-    `pr view ${repo}#${pr}`,
-  );
-  if (!hasFleetLabels(live.labels ?? [])) {
+  const labels = readPrLabels(ctx, repo, pr);
+  if (!hasFleetLabels(labels)) {
     return { pr, action: 'skipped', reason: 'labels changed since the list; left alone' };
   }
   // The comment goes first and the label second: if either gh call fails, the PR still carries omc:takeover, so a
@@ -525,6 +554,9 @@ export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): Fleet
         takeover: true,
         armedAt: iso(ctx.now),
         needsHumanAt: null,
+        escalationApplied: false,
+        // A new generation: the next escalation comments even if the old comment's clock is later than this rearm's.
+        generation: randomUUID(),
         releasedAt: null,
       };
       state.prs[key] = rearmed;
