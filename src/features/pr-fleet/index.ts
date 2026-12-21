@@ -330,8 +330,15 @@ function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
       // Only a comment written for this stop is evidence of a rearm: an older generation's marker is not. An imported
       // stop dates its notification by GitHub's clock; a local one can only be compared with its own stop time.
       const stopMark = Date.parse(stored.notifiedAt ?? stored.needsHumanAt);
+      const since = stopMark - COMMENT_CLOCK_TOLERANCE_MS;
       // A label this root applied and that is now gone was removed by a rearm, notification or not.
-      if (stored.labelApplied === true || (evidence !== null && evidence >= stopMark - COMMENT_CLOCK_TOLERANCE_MS)) {
+      let rearmed = stored.labelApplied === true || (evidence !== null && evidence >= since);
+      if (!rearmed) {
+        // The registry write acknowledging the label add can fail after the label landed. GitHub's timeline then
+        // still records the add followed by the rearm's removal, which proves the stop was handled elsewhere.
+        rearmed = labelWasRemovedSince(ctx, input.repo, input.pr, since);
+      }
+      if (rearmed) {
         storeRearmed(ctx, key, stored, ctx.now);
       }
     }
@@ -568,7 +575,7 @@ function hasFleetLabels(labels: ReadonlySet<string>): boolean {
 export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
   assertFleetEnabled(ctx);
   // A release that was interrupted left its restoration intent on disk; finish those first, they are not listed.
-  const restored = finishInterruptedReleases(ctx);
+  const restored = finishInterruptedReleases(ctx, repo);
   const state = readFleetState(ctx.stateDir);
   const listed = listTakeoverPrs(ctx, repo);
   const cutoff = ctx.now - ctx.settings.autoReleaseDays * DAY_MS;
@@ -676,6 +683,24 @@ function latestStopLabeledAt(ctx: FleetContext, repo: string, pr: number): numbe
   return times.length > 0 ? Math.max(...times) : null;
 }
 
+/** True when GitHub's timeline shows needs-human added and then removed at or after `since`. */
+function labelWasRemovedSince(ctx: FleetContext, repo: string, pr: number, since: number): boolean {
+  const { owner, name } = splitRepo(repo);
+  const pages = parseJson<Array<Array<{ event?: string; label?: { name?: string }; created_at?: string }>>>(
+    run(ctx, ['api', '--paginate', '--slurp', `repos/${owner}/${name}/issues/${pr}/timeline?per_page=100`]),
+    `pr timeline ${repo}#${pr}`,
+  );
+  let applied = false;
+  for (const event of pages.flat()) {
+    if (event.label?.name !== FLEET_NEEDS_HUMAN_LABEL) continue;
+    const at = Date.parse(event.created_at ?? '');
+    if (!Number.isFinite(at) || at < since) continue;
+    if (event.event === 'labeled') applied = true;
+    else if (event.event === 'unlabeled' && applied) return true;
+  }
+  return false;
+}
+
 /** When the PR's newest needs-human marker comment was written, if any: the remote record of a notification. */
 function latestEscalationCommentAt(ctx: FleetContext, repo: string, pr: number): number | null {
   const view = parseJson<{ comments?: Array<{ body?: string; createdAt?: string }> }>(
@@ -709,13 +734,20 @@ function clearRestoreIntent(ctx: FleetContext, repo: string, pr: number): void {
  * Finishes releases that were interrupted after their label removal: the PR no longer carries omc:takeover, so the
  * sweep's own list cannot find it, and the registry is the only record that it still needs one.
  */
-function finishInterruptedReleases(ctx: FleetContext): Set<number> {
-  const pending = Object.values(readFleetState(ctx.stateDir).prs).filter((entry) => entry.restoreTakeover === true);
+function finishInterruptedReleases(ctx: FleetContext, repo: string): Set<number> {
+  const requested = repo.toLowerCase();
+  const pending = Object.values(readFleetState(ctx.stateDir).prs)
+    .filter((entry) => entry.restoreTakeover === true && entry.repo.toLowerCase() === requested);
   const restored = new Set<number>();
   for (const entry of pending) {
-    editLabel(ctx, entry.repo, entry.pr, '--add-label', FLEET_TAKEOVER_LABEL);
-    clearRestoreIntent(ctx, entry.repo, entry.pr);
-    restored.add(entry.pr);
+    withPrLock(ctx, entry.repo, entry.pr, () => {
+      // Re-read under the PR lock: a concurrent sweep may have finished the release or restored the label meanwhile.
+      const current = readFleetState(ctx.stateDir).prs[prKey(entry.repo, entry.pr)];
+      if (!current || current.restoreTakeover !== true) return;
+      editLabel(ctx, current.repo, current.pr, '--add-label', FLEET_TAKEOVER_LABEL);
+      clearRestoreIntent(ctx, current.repo, current.pr);
+      restored.add(current.pr);
+    });
   }
   return restored;
 }
@@ -766,6 +798,12 @@ function applyRearmLabels(ctx: FleetContext, repo: string, pr: number): void {
 
 /** Stores the armed entry a rearm leaves behind: counts reset, escalation cleared, a new generation. */
 function storeRearmed(ctx: FleetContext, key: string, base: FleetEntry, now: number): FleetEntry {
+  // An interrupted release's restore intent is the PR's only record that omc:takeover must come back: finish that
+  // restoration before this rearm clears the intent, or reconciliation would discard the only recovery path.
+  const pendingRestore = readFleetState(ctx.stateDir).prs[key];
+  if (pendingRestore?.restoreTakeover === true) {
+    editLabel(ctx, pendingRestore.repo, pendingRestore.pr, '--add-label', FLEET_TAKEOVER_LABEL);
+  }
   return updateFleetState(ctx, (state) => {
     const rearmed: FleetEntry = {
       ...(state.prs[key] ?? base),

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -27,14 +28,27 @@ interface FakeComment {
   createdAt: string;
 }
 
+interface FakeTimelineEvent {
+  event: 'labeled' | 'unlabeled';
+  label: { name: string };
+  created_at: string;
+}
+
 /**
  * Stateful stand-in for `gh`: it keeps labels and comments per PR and answers
  * only the calls the fleet makes. Every call is recorded for assertions.
  */
-function fakeGh(clock: () => number = Date.now): { runner: GhRunner; calls: string[][]; labels: Map<number, Set<string>>; comments: Map<number, FakeComment[]> } {
+function fakeGh(clock: () => number = Date.now): {
+  runner: GhRunner;
+  calls: string[][];
+  labels: Map<number, Set<string>>;
+  comments: Map<number, FakeComment[]>;
+  timeline: Map<number, FakeTimelineEvent[]>;
+} {
   const calls: string[][] = [];
   const labels = new Map<number, Set<string>>();
   const comments = new Map<number, FakeComment[]>();
+  const timeline = new Map<number, FakeTimelineEvent[]>();
   const repoLabels = new Set<string>();
   const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
   const flag = (args: string[], name: string): string => args[args.indexOf(name) + 1];
@@ -49,14 +63,29 @@ function fakeGh(clock: () => number = Date.now): { runner: GhRunner; calls: stri
       return ok();
     }
     if (cmd === 'api' && sub === '--paginate') {
-      const number = Number(/issues\/(\d+)\//.exec(args[args.length - 1])?.[1]);
+      const path = args[args.length - 1];
+      const number = Number(/issues\/(\d+)\//.exec(path)?.[1]);
+      if (path.includes('/timeline')) return ok(JSON.stringify([timeline.get(number) ?? []]));
       return ok(JSON.stringify([[...(labels.get(number) ?? new Set<string>())].map((name) => ({ name }))]));
     }
     if (cmd === 'pr' && sub === 'edit') {
       const set = labels.get(pr) ?? new Set<string>();
-      if (args.includes('--add-label')) set.add(flag(args, '--add-label'));
-      if (args.includes('--remove-label')) set.delete(flag(args, '--remove-label'));
+      const events = timeline.get(pr) ?? [];
+      if (args.includes('--add-label')) {
+        const name = flag(args, '--add-label');
+        if (!set.has(name)) {
+          set.add(name);
+          events.push({ event: 'labeled', label: { name }, created_at: new Date(clock()).toISOString() });
+        }
+      }
+      if (args.includes('--remove-label')) {
+        const name = flag(args, '--remove-label');
+        if (set.delete(name)) {
+          events.push({ event: 'unlabeled', label: { name }, created_at: new Date(clock()).toISOString() });
+        }
+      }
       labels.set(pr, set);
+      timeline.set(pr, events);
       return ok();
     }
     if (cmd === 'pr' && sub === 'comment') {
@@ -70,7 +99,7 @@ function fakeGh(clock: () => number = Date.now): { runner: GhRunner; calls: stri
     }
     return { status: 1, stdout: '', stderr: `unexpected gh call: ${args.join(' ')}` };
   };
-  return { runner, calls, labels, comments };
+  return { runner, calls, labels, comments, timeline };
 }
 
 const SETTINGS = { maxRounds: 8, autoReleaseDays: 3 };
@@ -198,6 +227,65 @@ describe('PR fleet record', () => {
     expect(readFleetState(stateDir).prs['o/r#12'].rounds).toBe(1);
   });
 
+  it('follows a rearm that happened after its label acknowledgement write failed', () => {
+    let at = Date.UTC(2026, 11, 18, 12, 0, 0);
+    const fake = fakeGh(() => at);
+    const ctx = (gh: GhRunner, extra: Partial<FleetContext> = {}): FleetContext => ({ ...ctxWith(gh, at), ...extra });
+    for (let round = 1; round <= 7; round++) {
+      recordFleetRound(ctx(fake.runner), { repo: 'o/r', pr: 12, round, verdict: 'progress' });
+    }
+    let held: ReturnType<typeof acquireFileLockSync> = null;
+    const runner: GhRunner = (args) => {
+      const result = fake.runner(args);
+      // The label add lands; only the registry write that acknowledges it fails.
+      if (!held && args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label') && args.includes(FLEET_NEEDS_HUMAN_LABEL)) {
+        held = acquireFileLockSync(lockPathFor(join(stateDir, 'pr-fleet.json')));
+      }
+      return result;
+    };
+    try {
+      expect(() => recordFleetRound(ctx(runner, { stateLockTimeoutMs: 20 }), { repo: 'o/r', pr: 12, round: 8, verdict: 'progress' })).toThrow('Failed to acquire file lock');
+    } finally {
+      if (held) releaseFileLockSync(held);
+    }
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ needsHumanAt: expect.any(String), escalationApplied: false });
+    expect(readFleetState(stateDir).prs['o/r#12'].labelApplied).not.toBe(true);
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect(fake.comments.get(12) ?? []).toHaveLength(0);
+
+    // A person rearms in another state root: the label is removed, and GitHub records that transition.
+    at += 60_000;
+    fake.runner(['pr', 'edit', '12', '--repo', 'o/r', '--add-label', FLEET_TAKEOVER_LABEL]);
+    fake.runner(['pr', 'edit', '12', '--repo', 'o/r', '--remove-label', FLEET_NEEDS_HUMAN_LABEL]);
+
+    const entry = recordFleetRound(ctx(fake.runner), { repo: 'o/r', pr: 12, round: 9, verdict: 'progress' });
+
+    expect(entry.needsHumanAt).toBeNull();
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(false);
+    expect(readFleetState(stateDir).prs['o/r#12'].rounds).toBe(1);
+  });
+
+  it('restores a pending takeover before a remote rearm clears its restore intent', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
+    // An interrupted release left its restore intent on disk and omc:takeover absent from GitHub.
+    const state = registry();
+    state.prs['o/r#12'] = {
+      ...state.prs['o/r#12'],
+      rounds: 8,
+      needsHumanAt: new Date(Date.now() - 4 * 24 * 3600_000).toISOString(),
+      labelApplied: true,
+      restoreTakeover: true,
+    };
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
+    fake.labels.set(12, new Set());
+
+    const entry = record(fake.runner, 9, 'progress');
+
+    expect(fake.labels.get(12)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+    expect(entry).toMatchObject({ needsHumanAt: null, restoreTakeover: false, rounds: 1 });
+  });
+
   it('follows a rearm after its own notification failed', () => {
     const fake = fakeGh();
     const failing: GhRunner = (args) =>
@@ -259,8 +347,10 @@ describe('PR fleet record', () => {
     const fake = fakeGh();
     for (let round = 1; round <= 8; round++) record(fake.runner, round, 'progress');
     rearmFleetPr(ctxWith(fake.runner), 'o/r', 12);
-    // The previous generation's comment is older than this stop, as a real one would be.
-    fake.comments.set(12, (fake.comments.get(12) ?? []).map((comment) => ({ ...comment, createdAt: new Date(Date.now() - 10_000).toISOString() })));
+    // The previous generation's comment and label events are older than this stop, as real ones would be.
+    const oldAt = new Date(Date.now() - 10_000).toISOString();
+    fake.comments.set(12, (fake.comments.get(12) ?? []).map((comment) => ({ ...comment, createdAt: oldAt })));
+    fake.timeline.set(12, (fake.timeline.get(12) ?? []).map((event) => ({ ...event, created_at: oldAt })));
     const failing: GhRunner = (args) =>
       args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label') && args.includes(FLEET_NEEDS_HUMAN_LABEL)
         ? { status: 1, stdout: '', stderr: 'forbidden' }
@@ -1046,6 +1136,116 @@ describe('PR fleet sweep', () => {
     expect(outcomes).toEqual([]);
     expect(live.get(81)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
     expect(readFleetState(stateDir).prs['o/r#81']).toMatchObject({ restoreTakeover: false, takeover: true });
+  });
+
+  it('serializes interrupted release restoration with the PR lock', () => {
+    writeStopped({ 81: 4 });
+    const state = readFleetState(stateDir);
+    state.prs['o/r#81'] = { ...state.prs['o/r#81'], labelApplied: true, restoreTakeover: true };
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
+    const live = new Map([[81, new Set([FLEET_NEEDS_HUMAN_LABEL])]]);
+    const log: string[][] = [];
+    const held = acquireFileLockSync(lockPathFor(join(stateDir, `pr-fleet-${encodeURIComponent('o/r#81')}.json`)));
+    expect(held).not.toBeNull();
+    try {
+      const ctx: FleetContext = { stateDir, gh: sweepRunner(new Map(), live, log), settings: SETTINGS, now: NOW, enabled: true, prLockTimeoutMs: 20 };
+      expect(() => sweepFleetPrs(ctx, 'o/r')).toThrow(/another omc fleet process is changing o\/r#81/);
+    } finally {
+      releaseFileLockSync(held!);
+    }
+    expect(live.get(81)?.has(FLEET_TAKEOVER_LABEL)).toBe(false);
+    expect(readFleetState(stateDir).prs['o/r#81'].restoreTakeover).toBe(true);
+    expect(log.some((args) => args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label'))).toBe(false);
+
+    const outcomes = sweepFleetPrs({ stateDir, gh: sweepRunner(new Map(), live, []), settings: SETTINGS, now: NOW, enabled: true }, 'o/r');
+    expect(outcomes).toEqual([]);
+    expect(live.get(81)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+    expect(readFleetState(stateDir).prs['o/r#81'].restoreTakeover).toBe(false);
+  });
+
+  it('re-reads the pending restoration under the PR lock before replaying it', async () => {
+    writeStopped({ 82: 4 });
+    const state = readFleetState(stateDir);
+    state.prs['o/r#82'] = { ...state.prs['o/r#82'], labelApplied: true, restoreTakeover: true };
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
+    const live = new Map([[82, new Set([FLEET_NEEDS_HUMAN_LABEL])]]);
+    const log: string[][] = [];
+    const lockPath = lockPathFor(join(stateDir, `pr-fleet-${encodeURIComponent('o/r#82')}.json`));
+    const held = acquireFileLockSync(lockPath);
+    expect(held).not.toBeNull();
+    // Another sweep finishes the release and clears the intent while this sweep waits for the PR lock.
+    const child = spawn(process.execPath, ['-e', `
+      const fs = require('fs');
+      setTimeout(() => {
+        const path = ${JSON.stringify(join(stateDir, 'pr-fleet.json'))};
+        const state = JSON.parse(fs.readFileSync(path, 'utf8'));
+        state.prs['o/r#82'].restoreTakeover = false;
+        fs.writeFileSync(path, JSON.stringify(state));
+        try { fs.unlinkSync(${JSON.stringify(lockPath)}); } catch {}
+      }, 100);
+    `], { stdio: 'ignore' });
+    try {
+      const outcomes = sweepFleetPrs({ stateDir, gh: sweepRunner(new Map(), live, log), settings: SETTINGS, now: NOW, enabled: true, prLockTimeoutMs: 5000 }, 'o/r');
+      expect(outcomes).toEqual([]);
+    } finally {
+      await new Promise<void>((resolve) => child.once('exit', () => resolve()));
+      releaseFileLockSync(held!);
+    }
+    expect(live.get(82)?.has(FLEET_TAKEOVER_LABEL)).toBe(false);
+    expect(log.some((args) => args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label'))).toBe(false);
+  });
+
+  it('scopes interrupted release restoration to the requested repository', () => {
+    mkdirSync(stateDir, { recursive: true });
+    const old = new Date(NOW - 4 * DAY).toISOString();
+    const entry = (repo: string, pr: number, extra: Record<string, unknown> = {}) => ({
+      repo, pr, rounds: 8, lastRound: 8, lastVerdict: 'progress', consecutiveFailures: 0,
+      takeover: true, armedAt: new Date(NOW - 30 * DAY).toISOString(), needsHumanAt: old, releasedAt: null, ...extra,
+    });
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: {
+      'o/a#81': entry('o/a', 81),
+      'o/b#81': entry('o/b', 81, { restoreTakeover: true, labelApplied: true }),
+    } }));
+    const live = new Map<string, Set<string>>([
+      ['o/a#81', new Set([FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL])],
+      ['o/b#81', new Set([FLEET_NEEDS_HUMAN_LABEL])],
+    ]);
+    const log: string[][] = [];
+    const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
+    const runner: GhRunner = (args) => {
+      log.push(args);
+      const repoArg = args.includes('--repo') ? args[args.indexOf('--repo') + 1] : '';
+      if (args[0] === 'api' && args[1] === 'graphql') {
+        return ok(JSON.stringify([{ data: { repository: { pullRequests: { nodes: [{ number: 81, title: 'PR 81' }] } } } }]));
+      }
+      if (args[0] === 'api' && args[1] === '--paginate') {
+        const path = args[args.length - 1];
+        if (path.includes('/timeline')) {
+          return ok(JSON.stringify([[{ event: 'labeled', label: { name: FLEET_NEEDS_HUMAN_LABEL }, created_at: old }]]));
+        }
+        const match = /repos\/([^/]+)\/([^/]+)\/issues\/(\d+)\/labels/.exec(path);
+        const key = `${match?.[1]}/${match?.[2]}#${match?.[3]}`;
+        return ok(JSON.stringify([[...(live.get(key) ?? [])].map((name) => ({ name }))]));
+      }
+      if (args[0] === 'pr' && args[1] === 'edit') {
+        const key = `${repoArg}#${args[2]}`;
+        const set = live.get(key) ?? new Set<string>();
+        if (args.includes('--add-label')) set.add(args[args.indexOf('--add-label') + 1]);
+        if (args.includes('--remove-label')) set.delete(args[args.indexOf('--remove-label') + 1]);
+        live.set(key, set);
+        return ok();
+      }
+      if (args[0] === 'pr' && args[1] === 'comment') return ok();
+      return { status: 1, stdout: '', stderr: `unexpected gh call: ${args.join(' ')}` };
+    };
+
+    const outcomes = sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW, enabled: true }, 'o/a');
+
+    expect(outcomes).toEqual([expect.objectContaining({ pr: 81, action: 'released' })]);
+    expect(log.some((args) => args.includes('o/b'))).toBe(false);
+    expect(live.get('o/b#81')?.has(FLEET_TAKEOVER_LABEL)).toBe(false);
+    expect(readFleetState(stateDir).prs['o/b#81'].restoreTakeover).toBe(true);
+    expect(live.get('o/a#81')?.has(FLEET_TAKEOVER_LABEL)).toBe(false);
   });
 
   it('keeps omc:takeover when the comment cannot be posted, so the next sweep retries', () => {
