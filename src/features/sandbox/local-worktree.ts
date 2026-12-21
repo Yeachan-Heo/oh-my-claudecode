@@ -248,7 +248,19 @@ export function createLocalWorktreeProvider(cwd: string, options: LocalWorktreeO
             holders: [PARENT_HOLDER],
           };
         }
-        save(registry);
+        try {
+          save(registry);
+        } catch (error) {
+          // A first snapshot whose record never reached the registry would leave its ref and captured data behind.
+          if (!existing) {
+            try {
+              removeShadowRef(root, nativeRef, gitTimeoutMs);
+            } catch {
+              // The save error is the one to report.
+            }
+          }
+          throw error;
+        }
         return descriptor;
       });
     },

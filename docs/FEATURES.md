@@ -597,3 +597,48 @@ if (state === 'intent' || state === 'dispatched' || state === 'outcome_unknown')
 }
 // accepted, rejected and no_change are terminal: read the stored receipt instead of moving the record again.
 ```
+
+## Sandbox Snapshots and Forks
+
+The `local_worktree` provider turns the working tree into a snapshot (an OMC checkpoint) and a snapshot into a
+detached worktree under `.omc/sandboxes/`. Filesystem only: no process state is captured.
+
+### API
+
+```ts
+import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider } from './features/sandbox/local-worktree.js';
+
+const provider = createLocalWorktreeProvider(process.cwd(), { gitTimeoutMs: 60_000 });
+provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }): SandboxSnapshotDescriptor;
+provider.fork(snapshot_id): SandboxBranchHandle;
+provider.destroy(branch_isolation_id): boolean;
+provider.release(snapshot_id): boolean;
+provider.list(): SandboxListing;
+```
+
+- `snapshot` adds the `parent` holder; `fork` adds a branch holder; `destroy` removes the branch worktree and drops
+  its holder; `release` drops the parent holder. The provider deletes `refs/omc/checkpoints/<commit>` only when the
+  last holder goes.
+- Every worktree keeps its registry at `.omc/state/sandbox/registry-<key>.json`. Linked worktrees share Git refs but
+  not the registry, so the shadow commit label carries the worktree key and their snapshots never share a ref.
+- A snapshot refuses a submodule worktree with modified or untracked files (`dirty_submodule`) and an initialized
+  submodule at a commit that no remote-tracking ref contains (`unpublished_submodule`): a fork could not reproduce
+  either state from the submodule's remote.
+- `destroy` refuses a registry location outside `.omc/sandboxes/`, including a symlink that resolves outside it
+  (`unsafe_branch_location`).
+- `gitTimeoutMs` bounds every git call (default 60 s); a blocking checkout hook fails the command with `git_failed`
+  instead of stalling the MCP server.
+
+### Usage example
+
+```ts
+const provider = createLocalWorktreeProvider(process.cwd());
+const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+const branch = provider.fork(snapshot.snapshot_id);
+try {
+  // Work in branch.location; the parent working tree is unchanged.
+} finally {
+  provider.destroy(branch.branch_isolation_id);
+  provider.release(snapshot.snapshot_id);
+}
+```

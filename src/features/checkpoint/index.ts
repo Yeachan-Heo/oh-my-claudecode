@@ -82,6 +82,15 @@ export interface CheckpointOptions {
   readonly exclude?: readonly string[];
 }
 
+/** True when the worktree is a sparse checkout: `git add` then needs `--sparse` to update paths outside the cone. */
+function isSparseCheckout(toplevel: string): boolean {
+  try {
+    return git(["config", "--get", "--bool", "core.sparseCheckout"], { cwd: toplevel }) === "true";
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Snapshot the whole working tree (including untracked non-ignored files)
  * as a shadow commit and store it under refs/omc/checkpoints/.
@@ -111,11 +120,13 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
       env: tmpIndexEnv,
       input: trackedEntries,
     });
-    git(["add", "-A", "--"], { cwd: toplevel, env: tmpIndexEnv });
+    git(["add", "-A", ...(isSparseCheckout(toplevel) ? ["--sparse"] : []), "--"], { cwd: toplevel, env: tmpIndexEnv });
     // Drop the excluded paths from the temporary index only. An exclude pathspec would refuse a path the ignore rules
-    // match, so removal from the index is the form that works whatever the ignore rules say.
+    // match, so removal from the index is the form that works whatever the ignore rules say. A sparse checkout keeps
+    // these paths outside its cone, so their removal needs --sparse as well.
     if (options.exclude && options.exclude.length > 0) {
-      git(["rm", "-r", "--cached", "--quiet", "--ignore-unmatch", "--", ...options.exclude], { cwd: toplevel, env: tmpIndexEnv });
+      const sparse = isSparseCheckout(toplevel) ? ["--sparse"] : [];
+      git(["rm", "-r", "--cached", ...sparse, "--quiet", "--ignore-unmatch", "--", ...options.exclude], { cwd: toplevel, env: tmpIndexEnv });
     }
     const tree = git(["write-tree"], { cwd: toplevel, env: tmpIndexEnv });
 

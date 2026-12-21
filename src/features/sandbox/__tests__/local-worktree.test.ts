@@ -149,6 +149,17 @@ describe('local_worktree sandbox provider', () => {
     }
   });
 
+  it('snapshots a sparse checkout with the sandbox files outside its cone', () => {
+    // The registry lock and the sandboxes directory sit under `.omc`, which is outside the cone and not ignored.
+    git(repo, ['sparse-checkout', 'set', '--no-cone', '/a.txt']);
+    const provider = createLocalWorktreeProvider(repo);
+
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+    const paths = git(repo, ['ls-tree', '-r', '--name-only', snapshot.rootfs_digest]).split('\n').sort();
+    expect(paths).toEqual(['a.txt', 'b.txt']);
+  });
+
   it('rejects a fork of an unknown snapshot', () => {
     const provider = createLocalWorktreeProvider(repo);
     expect(codeOf(() => provider.fork('ffffffffffff'))).toBe('snapshot_not_found');
@@ -382,6 +393,21 @@ describe('local_worktree sandbox provider', () => {
     const paths = git(repo, ['ls-tree', '-r', '--name-only', second.rootfs_digest]).split('\n');
     expect(paths.sort()).toEqual(['a.txt', 'b.txt']);
     expect(second.byte_size).toBe('original\n'.length + 'untracked\n'.length);
+  });
+
+  it('removes the new shadow ref when the snapshot registry cannot be saved', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    // A directory where the temporary registry file goes makes the save fail after the checkpoint ref exists.
+    const blocker = `${registryPathFor(repo)}.${process.pid}.tmp`;
+    mkdirSync(blocker, { recursive: true });
+    try {
+      expect(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' })).toThrow();
+    } finally {
+      rmSync(blocker, { recursive: true, force: true });
+    }
+
+    expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
+    expect(provider.list()).toEqual({ snapshots: [], branches: [] });
   });
 
   it('removes the new worktree when the registry cannot be saved after fork', () => {
