@@ -18,6 +18,7 @@ import type { NotificationResult, TelegramNotificationConfig } from "./types.js"
 import { sendTelegramVoice } from "./dispatcher.js";
 import { readVoiceConfig } from "../voice/config.js";
 import { speechText } from "../voice/speech-text.js";
+import { AttachmentTooLargeError } from "./inbound-media.js";
 import { engineEnv, synthesizeToFile } from "../voice/tts.js";
 import type { VoiceOrigin } from "./reply-listener.js";
 
@@ -76,11 +77,11 @@ export function runFfmpeg(args: string[], env: NodeJS.ProcessEnv = process.env):
   });
 }
 
-/** GET on api.telegram.org over IPv4, the response body capped at `maxBytes`. */
-function telegramGet(path: string, maxBytes: number): Promise<Buffer> {
+/** GET on api.telegram.org over IPv4, the response body capped at `maxBytes`. `timeoutMs` is the socket idle timeout. */
+function telegramGet(path: string, maxBytes: number, timeoutMs: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const req = httpsRequest(
-      { hostname: "api.telegram.org", path, method: "GET", family: 4, timeout: HTTP_TIMEOUT_MS },
+      { hostname: "api.telegram.org", path, method: "GET", family: 4, timeout: timeoutMs },
       (res) => {
         const chunks: Buffer[] = [];
         let size = 0;
@@ -88,7 +89,7 @@ function telegramGet(path: string, maxBytes: number): Promise<Buffer> {
           size += chunk.length;
           if (size > maxBytes) {
             req.destroy();
-            reject(new Error("file is larger than the limit"));
+            reject(new AttachmentTooLargeError());
             return;
           }
           chunks.push(chunk);
@@ -111,22 +112,24 @@ function telegramGet(path: string, maxBytes: number): Promise<Buffer> {
 /**
  * Downloads an incoming file to `destPath` with owner-only permissions. The Bot API path with the token is built
  * here and never appears in an error message. `maxBytes` is the largest file taken (the Bot API serves files up to 20 MB).
+ * `timeoutMs` is the socket idle timeout of each request.
  */
 export async function downloadTelegramFile(
   botToken: string,
   fileId: string,
   destPath: string,
   maxBytes: number = VOICE_MAX_BYTES,
+  timeoutMs: number = HTTP_TIMEOUT_MS,
 ): Promise<void> {
   const info = JSON.parse(
-    (await telegramGet(`/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`, 64 * 1024)).toString("utf8"),
+    (await telegramGet(`/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`, 64 * 1024, timeoutMs)).toString("utf8"),
   ) as { ok?: boolean; result?: { file_path?: unknown; file_size?: unknown } };
   const filePath = info.result?.file_path;
   if (!info.ok || typeof filePath !== "string") throw new Error("Telegram getFile returned no file path");
   if (typeof info.result?.file_size === "number" && info.result.file_size > maxBytes) {
-    throw new Error("file is larger than the limit");
+    throw new AttachmentTooLargeError();
   }
-  const body = await telegramGet(`/file/bot${botToken}/${filePath}`, maxBytes);
+  const body = await telegramGet(`/file/bot${botToken}/${filePath}`, maxBytes, timeoutMs);
   writeFileSync(destPath, body, { mode: 0o600 });
 }
 

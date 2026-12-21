@@ -642,10 +642,38 @@ export async function sendTelegramDocument(
   });
 }
 
+/** How a file is sent to Telegram: as a document, a photo, a video or a voice note. */
+export type TelegramUploadKind = "document" | "photo" | "video" | "voice";
+
+const TELEGRAM_UPLOAD_METHOD: Record<TelegramUploadKind, "sendDocument" | "sendPhoto" | "sendVideo" | "sendVoice"> = {
+  document: "sendDocument",
+  photo: "sendPhoto",
+  video: "sendVideo",
+  voice: "sendVoice",
+};
+
+export interface TelegramFileInput extends TelegramDocumentInput {
+  kind: TelegramUploadKind;
+}
+
+/**
+ * Send a file to a Telegram chat as the kind it names. The caller checks that the bytes fit the kind. Error texts
+ * never contain the bot token.
+ */
+export async function sendTelegramFile(config: TelegramNotificationConfig, input: TelegramFileInput): Promise<NotificationResult> {
+  return uploadTelegramFile(config, {
+    method: TELEGRAM_UPLOAD_METHOD[input.kind],
+    fileField: input.kind,
+    filePath: input.filePath,
+    fileName: input.fileName,
+    fields: input.caption ? [["caption", input.caption]] : [],
+  });
+}
+
 /** One file of a Telegram multipart upload. `fields` are sent after chat_id, in order. */
 interface TelegramFileUpload {
-  method: "sendDocument" | "sendVoice";
-  fileField: "document" | "voice";
+  method: "sendDocument" | "sendPhoto" | "sendVideo" | "sendVoice";
+  fileField: TelegramUploadKind;
   filePath: string;
   fileName: string;
   fields: Array<[name: string, value: string]>;

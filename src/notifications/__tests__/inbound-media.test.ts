@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   INBOUND_MAX_FILES,
+  attachmentPlaceholder,
   discordInboundFiles,
   mediaLimitBytes,
   renderInboundParts,
@@ -12,6 +13,9 @@ import {
 } from "../inbound-media.js";
 
 const MB = 1024 * 1024;
+const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const EXECUTABLE = Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00]);
 
 let dir: string;
 let inbox: string;
@@ -32,6 +36,13 @@ const options = (maxBytes: number = 20 * MB) => ({
   transcribe: async () => "",
 });
 
+/** A file whose download writes `bytes`. */
+const fileOf = (name: string, bytes: Buffer, extra: Partial<InboundFile> = {}): InboundFile => ({
+  name,
+  download: async (dest) => writeFileSync(dest, bytes),
+  ...extra,
+});
+
 describe("mediaLimitBytes", () => {
   it("defaults to 20 MB and takes mediaMaxMb in megabytes", () => {
     expect(mediaLimitBytes(undefined)).toBe(20 * MB);
@@ -39,64 +50,64 @@ describe("mediaLimitBytes", () => {
   });
 });
 
-describe("renderInboundParts", () => {
-  it("saves each file in the inbox with owner-only mode and returns one attachment part per file, in order", async () => {
-    const files: InboundFile[] = [
-      { name: "a.jpg", download: async (dest) => writeFileSync(dest, "AAA") },
-      { name: "b.jpg", download: async (dest) => writeFileSync(dest, "BBB") },
-    ];
-
-    const parts = await renderInboundParts(files, options());
-
-    expect(parts).toEqual([`[attachment: ${join(inbox, "a.jpg")}]`, `[attachment: ${join(inbox, "b.jpg")}]`]);
-    expect(readFileSync(join(inbox, "a.jpg"), "utf-8")).toBe("AAA");
-    expect(statSync(join(inbox, "b.jpg")).mode & 0o777).toBe(0o600);
+describe("attachmentPlaceholder", () => {
+  it("replaces an empty text of a message with files by the attachment count", () => {
+    expect(attachmentPlaceholder("", 2)).toBe("[user sent 2 attachment(s)]");
   });
 
-  it("skips a file larger than the limit with a too-large note and downloads nothing for it", async () => {
-    const download = vi.fn(async (dest: string) => writeFileSync(dest, "X"));
+  it("keeps a text, and keeps an empty text of a message without files", () => {
+    expect(attachmentPlaceholder("look", 2)).toBe("look");
+    expect(attachmentPlaceholder("", 0)).toBe("");
+  });
+});
 
-    const parts = await renderInboundParts([{ name: "big.bin", size: 21 * MB, download }], options());
+describe("renderInboundParts", () => {
+  it("saves each file with owner-only mode and returns one attachment part per file, in order", async () => {
+    const parts = await renderInboundParts([fileOf("a.jpg", JPEG), fileOf("b.png", PNG)], options());
 
-    expect(parts).toEqual(["[attachment: too-large]"]);
+    expect(parts).toEqual([`[attachment: ${join(inbox, "a.jpg")}]`, `[attachment: ${join(inbox, "b.png")}]`]);
+    expect(readFileSync(join(inbox, "a.jpg"))).toEqual(JPEG);
+    expect(statSync(join(inbox, "b.png")).mode & 0o777).toBe(0o600);
+  });
+
+  it("skips an image over 8 MiB with the image limit in the note and downloads nothing for it", async () => {
+    const download = vi.fn(async () => {});
+
+    const parts = await renderInboundParts([{ name: "big.jpg", mime: "image/jpeg", size: 9 * MB, download }], options());
+
+    expect(parts).toEqual(["[attachment: skipped: too large (limit 8388608)]"]);
     expect(download).not.toHaveBeenCalled();
   });
 
-  it("checks the size the platform reports and the size the download delivers", async () => {
-    const parts = await renderInboundParts(
-      [
-        {
-          name: "grows.bin",
-          download: async (dest, maxBytes) => {
-            writeFileSync(dest, "x");
-            if (maxBytes < 2) throw new Error("file is larger than the limit");
-          },
-        },
-      ],
-      options(1),
-    );
+  it("skips a non-image file over the configured limit and names that limit", async () => {
+    const download = vi.fn(async () => {});
 
-    expect(parts).toEqual(["[attachment: unavailable]"]);
-    expect(existsSync(join(inbox, "grows.bin"))).toBe(false);
+    const parts = await renderInboundParts([{ name: "big.zip", size: 21 * MB, download }], options());
+
+    expect(parts).toEqual(["[attachment: skipped: too large (limit 20971520)]"]);
+    expect(download).not.toHaveBeenCalled();
+  });
+
+  it("refuses bytes whose type is not recognized and leaves no file", async () => {
+    const parts = await renderInboundParts([fileOf("a.jpg", EXECUTABLE)], options());
+
+    expect(parts).toEqual(["[attachment: type not recognized]"]);
+    expect(existsSync(join(inbox, "a.jpg"))).toBe(false);
   });
 
   it("keeps only the base name of a platform file name inside the inbox", async () => {
-    const parts = await renderInboundParts(
-      [{ name: "../../outside/evil.sh", download: async (dest) => writeFileSync(dest, "x") }],
-      options(),
-    );
+    const parts = await renderInboundParts([fileOf("../../outside/evil.jpg", JPEG)], options());
 
-    expect(parts).toEqual([`[attachment: ${join(inbox, "evil.sh")}]`]);
-    expect(readdirSync(inbox)).toEqual(["evil.sh"]);
+    expect(parts).toEqual([`[attachment: ${join(inbox, "evil.jpg")}]`]);
+    expect(readdirSync(inbox)).toEqual(["evil.jpg"]);
   });
 
-  it("answers unavailable when the download fails and leaves no partial file", async () => {
+  it("answers unavailable when the download fails and leaves no file", async () => {
     const parts = await renderInboundParts(
       [
         {
           name: "broken.png",
-          download: async (dest) => {
-            writeFileSync(dest, "partial");
+          download: async () => {
             throw new Error("HTTP 404");
           },
         },
@@ -108,62 +119,111 @@ describe("renderInboundParts", () => {
     expect(existsSync(join(inbox, "broken.png"))).toBe(false);
   });
 
-  it("takes at most INBOUND_MAX_FILES files", async () => {
-    const files: InboundFile[] = Array.from({ length: INBOUND_MAX_FILES + 2 }, (_, index) => ({
-      name: `f${index}.txt`,
-      download: async (dest: string) => writeFileSync(dest, "x"),
-    }));
+  it("takes at most 5 files of a message", async () => {
+    const files = Array.from({ length: 6 }, (_, index) => fileOf(`f${index}.jpg`, JPEG));
 
     const parts = await renderInboundParts(files, options());
 
-    expect(parts).toHaveLength(INBOUND_MAX_FILES);
+    expect(INBOUND_MAX_FILES).toBe(5);
+    expect(parts).toHaveLength(5);
+    expect(readdirSync(inbox)).toHaveLength(5);
   });
 });
 
 describe("discordInboundFiles", () => {
   it("maps Discord attachments to files that download from their CDN url", async () => {
-    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(Buffer.from("PNG-BYTES")));
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(JPEG));
     vi.stubGlobal("fetch", fetchMock);
     const [file] = discordInboundFiles([
-      { id: "1", filename: "shot.png", size: 9, url: "https://cdn.discordapp.com/attachments/1/2/shot.png", content_type: "image/png" },
+      { id: "1", filename: "shot.jpg", size: 6, url: "https://cdn.discordapp.com/attachments/1/2/shot.jpg", content_type: "image/jpeg" },
     ]);
 
-    expect(file.name).toBe("shot.png");
-    expect(file.mime).toBe("image/png");
-    expect(file.size).toBe(9);
-    await file.download(join(inbox, "shot.png"), 20 * MB);
+    expect(file.name).toBe("shot.jpg");
+    expect(file.mime).toBe("image/jpeg");
+    expect(file.size).toBe(6);
+    const parts = await renderInboundParts([file], options());
 
-    expect(fetchMock.mock.calls[0][0]).toBe("https://cdn.discordapp.com/attachments/1/2/shot.png");
-    expect(readFileSync(join(inbox, "shot.png"), "utf-8")).toBe("PNG-BYTES");
+    expect(fetchMock.mock.calls[0][0]).toBe("https://cdn.discordapp.com/attachments/1/2/shot.jpg");
+    expect(parts).toEqual([`[attachment: ${join(inbox, "shot.jpg")}]`]);
+    expect(readFileSync(join(inbox, "shot.jpg"))).toEqual(JPEG);
   });
 
-  it("refuses a download whose body is larger than the limit", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(Buffer.alloc(64))));
-    const [file] = discordInboundFiles([{ id: "1", filename: "a.bin", size: 64, url: "https://cdn.discordapp.com/a.bin" }]);
+  it("refuses a URL outside the allowed hosts before any request", async () => {
+    const fetchMock = vi.fn(async () => new Response(JPEG));
+    vi.stubGlobal("fetch", fetchMock);
+    const files = discordInboundFiles([{ id: "1", filename: "a.jpg", url: "https://evil.example/a.jpg" }]);
 
-    await expect(file.download(join(inbox, "a.bin"), 16)).rejects.toThrow("larger than the limit");
-    expect(existsSync(join(inbox, "a.bin"))).toBe(false);
+    const parts = await renderInboundParts(files, options());
+
+    expect(parts).toEqual(["[attachment: unavailable]"]);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(existsSync(join(inbox, "a.jpg"))).toBe(false);
+  });
+
+  it("refuses a plain http URL even on an allowed host", async () => {
+    const fetchMock = vi.fn(async () => new Response(JPEG));
+    vi.stubGlobal("fetch", fetchMock);
+    const files = discordInboundFiles([{ id: "1", filename: "a.jpg", url: "http://cdn.discordapp.com/a.jpg" }]);
+
+    const parts = await renderInboundParts(files, options());
+
+    expect(parts).toEqual(["[attachment: unavailable]"]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("stops a stream that grows past the image limit, keeps no file and names the limit", async () => {
+    const chunk = new Uint8Array(MB);
+    chunk.set(JPEG.subarray(0, 3), 0);
+    let pulls = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        if (pulls > 12) controller.close();
+        else controller.enqueue(chunk);
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(body, { headers: { "content-length": String(1 * MB) } })),
+    );
+    const files = discordInboundFiles([{ id: "1", filename: "grows.jpg", size: 1 * MB, url: "https://cdn.discordapp.com/grows.jpg" }]);
+
+    const parts = await renderInboundParts(files, options());
+
+    expect(parts).toEqual(["[attachment: skipped: too large (limit 8388608)]"]);
+    expect(existsSync(join(inbox, "grows.jpg"))).toBe(false);
+    expect(pulls).toBeLessThan(12);
+  });
+
+  it("refuses a declared length over the limit without reading the body", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(Buffer.alloc(64), { headers: { "content-length": "64" } })));
+    const files = discordInboundFiles([{ id: "1", filename: "a.zip", url: "https://cdn.discordapp.com/a.zip" }]);
+
+    const parts = await renderInboundParts(files, options(16));
+
+    expect(parts).toEqual(["[attachment: skipped: too large (limit 16)]"]);
   });
 });
 
 describe("slackInboundFiles", () => {
-  it("downloads Slack files with the bot token and takes at most 8 of them", async () => {
-    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(Buffer.from("SLACK")));
+  it("downloads Slack files with the bot token and takes at most 5 of them", async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(JPEG));
     vi.stubGlobal("fetch", fetchMock);
     const files = Array.from({ length: 10 }, (_, index) => ({
       id: `F${index}`,
-      name: `n${index}.txt`,
-      mimetype: "text/plain",
-      size: 5,
-      url_private_download: `https://files.slack.com/files-pri/T1-F${index}/n${index}.txt`,
+      name: `n${index}.jpg`,
+      mimetype: "image/jpeg",
+      size: JPEG.length,
+      url_private_download: `https://files.slack.com/files-pri/T1-F${index}/n${index}.jpg`,
     }));
 
     const mapped = slackInboundFiles(files, "xoxb-test");
+    const parts = await renderInboundParts(mapped, options());
 
-    expect(mapped).toHaveLength(8);
-    await mapped[0].download(join(inbox, "n0.txt"), 20 * MB);
+    expect(mapped).toHaveLength(5);
+    expect(parts).toHaveLength(5);
     const init = fetchMock.mock.calls[0][1] as { headers: Record<string, string> };
     expect(init.headers.Authorization).toBe("Bearer xoxb-test");
-    expect(readFileSync(join(inbox, "n0.txt"), "utf-8")).toBe("SLACK");
+    expect(readFileSync(join(inbox, "n0.jpg"))).toEqual(JPEG);
   });
 });
