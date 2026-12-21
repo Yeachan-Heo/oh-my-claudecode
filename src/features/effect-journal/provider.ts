@@ -90,6 +90,7 @@ export function callProvider(command: string, request: unknown, timeoutMs: numbe
   return new Promise((resolve) => {
     let settled = false;
     let timedOut = false;
+    let outputOverflow = false;
     let stdout = '';
     const timer: { handle?: ReturnType<typeof setTimeout> } = {};
     const finish = (result: ProviderCall): void => {
@@ -118,7 +119,12 @@ export function callProvider(command: string, request: unknown, timeoutMs: numbe
 
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (chunk: string) => {
-      if (stdout.length < MAX_OUTPUT_CHARS) stdout += chunk;
+      if (outputOverflow) return;
+      stdout += chunk;
+      if (stdout.length > MAX_OUTPUT_CHARS) {
+        outputOverflow = true;
+        stdout = '';
+      }
     });
     child.on('error', () => {
       if (!timedOut) finish({ ok: false, failure: 'spawn_failed' });
@@ -127,6 +133,10 @@ export function callProvider(command: string, request: unknown, timeoutMs: numbe
       if (timedOut) return;
       if (code !== 0) {
         finish({ ok: false, failure: 'exit_code' });
+        return;
+      }
+      if (outputOverflow) {
+        finish({ ok: false, failure: 'invalid_output' });
         return;
       }
       try {
