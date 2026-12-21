@@ -943,7 +943,7 @@ Compress a file of the project, or a text, on the model's request, and read the 
 
 #### `ctx_compress`
 
-Compresses `path` (a file of the project, read by the server, so its text does not pass through the model) or `content` (a text); give exactly one. The reply holds the compressed text, `hash` (12 characters), the token estimates (4 bytes per token; no tokenizer runs), the savings in percent, and the call `output_fetch {sha: <hash>}` that reads the original. A file outside the project is refused. `output_fetch` belongs to the `output` category: with `OMC_DISABLE_TOOLS=output` it is not registered, so the reply omits the `retrieve` line and the group instruction does not promise it. The original is still kept in the index and the state root.
+Compresses `path` (a file of the project, read by the server, so its text does not pass through the model) or `content` (a text); give exactly one. The reply holds the compressed text, `hash` (12 characters), the token estimates (4 bytes per token; no tokenizer runs), the savings in percent, and the call `output_fetch {sha: <hash>}` that reads the original. A file outside the project is refused. A text larger than 2 MiB (after masking) is not compressed, and the reply says so. `output_fetch` belongs to the `output` category: with `OMC_DISABLE_TOOLS=output` it is not registered, so the reply omits the `retrieve` line and the group instruction does not promise it. The original is still kept in the index and the state root.
 
 ```
 ctx_compress(path="logs/app.log")

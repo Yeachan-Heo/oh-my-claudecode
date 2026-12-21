@@ -142,6 +142,14 @@ describe('ctx_compress: a project file', () => {
     expect(text).not.toContain('hash=');
   });
 
+  it('says that a text over the 2 MiB limit of the core is not compressed for that reason', async () => {
+    const reply = await compress({ content: 'ERROR one\n'.repeat(220_000) });
+    const text = replyText(reply);
+    expect(reply.isError).toBeUndefined();
+    expect(text).toContain('larger than 2 MiB');
+    expect(text).not.toContain('hash=');
+  });
+
   it('refuses a path and a content given together, and a call with neither', async () => {
     const both = await compress({ path: 'logs/app.log', content: 'x' });
     expect(both.isError).toBe(true);

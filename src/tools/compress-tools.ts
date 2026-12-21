@@ -11,7 +11,7 @@ import { z } from 'zod';
 import { appendSavingsRows, savingsLogPath } from '../../scripts/lib/compress-savings-log.mjs';
 import { ftsStoreUnavailableReason } from '../../scripts/lib/fts-store.mjs';
 import { openRegularFile, readRegularFile } from '../../scripts/lib/regular-file.mjs';
-import { compressToolOutput, indexOriginal, storeOriginal } from '../../scripts/lib/tool-output-compress.mjs';
+import { COMPRESS_MAX_INPUT_BYTES, compressToolOutput, indexOriginal, storeOriginal } from '../../scripts/lib/tool-output-compress.mjs';
 import { REDACT_BUDGET_MS, redactToolResponse } from '../../scripts/lib/tool-output-redact.mjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { parseDisabledGroups } from '../mcp/disable-tools.js';
@@ -83,6 +83,9 @@ function compressText(label: string, raw: string): Reply {
   const masked = redactToolResponse('ctx_compress', raw, { budgetMs: REDACT_BUDGET_MS });
   if (masked.unscanned > 0) return reply('ctx_compress: the text could not be masked in time; nothing was compressed', true);
   const original = masked.value as string;
+  if (Buffer.byteLength(original, 'utf8') > COMPRESS_MAX_INPUT_BYTES) {
+    return reply('ctx_compress: not compressed: the text is larger than 2 MiB, the most the compression core takes. No content returned.');
+  }
 
   const result = compressToolOutput({ toolName: 'ctx_compress', text: original });
   if (!result) {
