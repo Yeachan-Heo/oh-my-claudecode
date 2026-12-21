@@ -18,9 +18,14 @@ export type SqliteEngine = (typeof SQLITE_ENGINES)[number];
 const INSTALL_ADVICE = 'Run `npm rebuild better-sqlite3` or use Node 22.16 or later.';
 /** Longest text of one value in a result; the caller cuts the table cells further. */
 const VALUE_CHARS = 200;
-/** Raw result bytes a query holds before it stops reading rows; the caller cuts the framed text far below this. */
-const QUERY_RESULT_BYTES = 1024 * 1024;
+/** Raw result bytes one read holds before it stops reading rows; the caller cuts the framed text far below this. */
+const RAW_RESULT_BYTES = 1024 * 1024;
 const USER_TABLE_FILTER = "type = 'table' AND name NOT LIKE 'sqlite!_%' ESCAPE '!'";
+/** The names that SQLite resolves to the hidden row identifier when no column shadows them. */
+const ROWID_ALIASES = ['rowid', '_rowid_', 'oid'] as const;
+/** The range SQLite can bind as an integer. */
+const SQLITE_INT_MIN = -(2n ** 63n);
+const SQLITE_INT_MAX = 2n ** 63n - 1n;
 
 export type SqliteOperation =
   | { op: 'list'; path: string }
@@ -150,11 +155,52 @@ function rawValueBytes(value: unknown): number {
   return 0;
 }
 
+/**
+ * Reads rows into display text, one raw row at a time, and stops at the row cap or the raw-byte budget. The first row is
+ * shown even when it alone is over the budget: the caller still sees its BLOB size or cut text.
+ */
+function collectRows(
+  statement: SqliteStatement,
+  columns: readonly string[],
+  maxRows: number,
+): { rows: string[][]; truncated: boolean } {
+  const rows: string[][] = [];
+  let bytes = 0;
+  let truncated = false;
+  for (const row of statement.iterate()) {
+    if (rows.length >= maxRows) {
+      truncated = true;
+      break;
+    }
+    const rowBytes = columns.reduce((sum, column) => sum + rawValueBytes(row[column]), 0);
+    if (rows.length > 0 && bytes + rowBytes > RAW_RESULT_BYTES) {
+      truncated = true;
+      break;
+    }
+    bytes += rowBytes;
+    rows.push(columns.map((column) => displayValue(row[column])));
+  }
+  return { rows, truncated };
+}
+
+/** True when the key is an integer that SQLite can bind: a signed 64-bit value. */
+function isSqliteInteger(key: string): boolean {
+  const trimmed = key.trim();
+  if (!/^-?\d+$/.test(trimmed)) return false;
+  const value = BigInt(trimmed);
+  return value >= SQLITE_INT_MIN && value <= SQLITE_INT_MAX;
+}
+
 function coerceIntegerKey(key: string, label: string): number | bigint {
   const trimmed = key.trim();
   if (!/^-?\d+$/.test(trimmed)) throw new Error(`${label} must be an integer; got '${key}'`);
   const asNumber = Number.parseInt(trimmed, 10);
-  return Number.isSafeInteger(asNumber) ? asNumber : BigInt(trimmed);
+  if (Number.isSafeInteger(asNumber)) return asNumber;
+  const asBigInt = BigInt(trimmed);
+  if (asBigInt < SQLITE_INT_MIN || asBigInt > SQLITE_INT_MAX) {
+    throw new Error(`${label} must fit a signed 64-bit integer; got '${key}'`);
+  }
+  return asBigInt;
 }
 
 /** The key as the primary key column type expects it, so an integer key compares as an integer. */
@@ -163,7 +209,7 @@ function coerceLookupValue(key: string, type: string): Binding {
   // A non-STRICT table stores text in an INT column as text: only INTEGER PRIMARY KEY is a rowid alias. An integer key
   // compares as an integer, and any other key is the text to look up.
   if (normalized.includes('INT')) {
-    return /^-?\d+$/.test(key.trim()) ? coerceIntegerKey(key, `Primary key '${key}'`) : key;
+    return isSqliteInteger(key) ? coerceIntegerKey(key, `Primary key '${key}'`) : key;
   }
   if (normalized.includes('REAL') || normalized.includes('FLOA') || normalized.includes('DOUB')) {
     const parsed = Number(key);
@@ -179,7 +225,7 @@ function coerceLookupValue(key: string, type: string): Binding {
  */
 function lookupCandidates(key: string, type: string): Binding[] {
   const normalized = type.trim().toUpperCase();
-  if ((normalized === '' || normalized.includes('BLOB')) && /^-?\d+$/.test(key.trim())) {
+  if ((normalized === '' || normalized.includes('BLOB')) && isSqliteInteger(key)) {
     return [coerceIntegerKey(key, `Primary key '${key}'`), key];
   }
   return [coerceLookupValue(key, type)];
@@ -254,15 +300,18 @@ function readTable(db: SqliteConnection, operation: Extract<SqliteOperation, { o
   const orderSql = resolveOrderClause(operation.order, columns);
   const from = quoteSqliteIdentifier(operation.table);
   const count = db.prepare(`SELECT COUNT(*) AS count FROM ${from}${whereSql}`).get();
-  const rows = prepareExact(
+  const limit = assertCount(operation.limit, 'limit');
+  const offset = assertCount(operation.offset, 'offset');
+  const statement = prepareExact(
     db,
-    `SELECT * FROM ${from}${whereSql}${orderSql} LIMIT ${assertCount(operation.limit, 'limit')} OFFSET ${assertCount(operation.offset, 'offset')}`,
-  ).all();
+    `SELECT * FROM ${from}${whereSql}${orderSql} LIMIT ${limit} OFFSET ${offset}`,
+  );
+  const { rows } = collectRows(statement, columns, limit);
   return {
     kind: 'table',
     schema: master.sql,
     columns,
-    rows: rows.map((row) => columns.map((column) => displayValue(row[column]))),
+    rows,
     totalCount: assertCount(Number(count?.count ?? 0), 'row count'),
   };
 }
@@ -280,7 +329,11 @@ function readRow(db: SqliteConnection, table: string, key: string): SqliteOperat
     clause = `${quoteSqliteIdentifier(primary[0].name)} = ?`;
     bindings = lookupCandidates(key, primary[0].type);
   } else {
-    clause = 'rowid = ?';
+    const alias = ROWID_ALIASES.find((name) => !columns.some((column) => column.name.toLowerCase() === name));
+    if (alias === undefined) {
+      throw new Error(`SQLite table '${table}' defines a column for every ROWID alias; use 'where' instead`);
+    }
+    clause = `${alias} = ?`;
     bindings = [coerceIntegerKey(key, 'SQLite ROWID')];
   }
   const names = columns.map((column) => column.name);
@@ -314,25 +367,7 @@ function runQuery(db: SqliteConnection, sql: string, maxRows: number): SqliteOpe
   const statement = prepareExact(db, validateSqliteReadQuery(sql));
   const columns = statement.columns().map((column) => column.name);
   assertUniqueColumns(columns);
-  const rows: string[][] = [];
-  let truncated = false;
-  let bytes = 0;
-  // Streams the rows, turns each into display text at once so its raw values are not retained, and stops at the row cap
-  // or the byte budget, so a result with huge BLOBs is never built in full.
-  for (const row of statement.iterate()) {
-    if (rows.length >= maxRows) {
-      truncated = true;
-      break;
-    }
-    const rowBytes = columns.reduce((sum, column) => sum + rawValueBytes(row[column]), 0);
-    // The first row is shown even when it alone is over the budget: the caller still sees its BLOB size.
-    if (rows.length > 0 && bytes + rowBytes > QUERY_RESULT_BYTES) {
-      truncated = true;
-      break;
-    }
-    bytes += rowBytes;
-    rows.push(columns.map((column) => displayValue(row[column])));
-  }
+  const { rows, truncated } = collectRows(statement, columns, maxRows);
   return { kind: 'query', columns, rows, truncated };
 }
 
