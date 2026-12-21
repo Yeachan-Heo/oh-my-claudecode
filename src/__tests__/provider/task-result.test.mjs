@@ -1,8 +1,10 @@
 /* global process */
 // Result validator of provider tasks: pure evaluation, all data in memory.
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { spawn } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 
 const require = createRequire(import.meta.url);
 const { STATUSES, CAUSES, evaluateResult, evaluateMissingTask } = require('../../../scripts/provider/lib/task-result.cjs');
@@ -273,6 +275,44 @@ describe.skipIf(process.platform === 'win32')('provider task result validator', 
     // a valid result without questions and announcements passes as success
     const clean = evaluateResult({ task: { status: 'completed', result: DONECLAIM } });
     assert.equal(clean.status, 'success', js(clean));
+  });
+
+  it('a Summary that only announces work is not success (no completion statement in the Summary)', () => {
+    for (const summary of ['Summary: I will continue with the remaining files shortly.', 'Summary: I will do the rest in a follow-up.']) {
+      const w = evaluateResult({ task: { status: 'completed', result: DONECLAIM.replace('Summary: Task done, branch and report ready.', summary) } });
+      assert.equal(w.status, 'unknown', js(w));
+      assert.ok(w.errors.some((b) => b.includes('announcement')), js(w.errors));
+    }
+  });
+
+  it('a finished success whose Summary states it is finished stays success (an earlier promise in such a Summary does not count)', () => {
+    const w = evaluateResult({ task: { status: 'completed', result: DONECLAIM.replace('Summary: Task done, branch and report ready.', 'Summary: I will do the port of the parser and the port is finished.') } });
+    assert.equal(w.status, 'success', js(w));
+    assert.deepEqual(w.errors, [], js(w.errors));
+  });
+
+  it('a valid result whose last line is a promise is not success', () => {
+    const w = evaluateResult({ task: { status: 'completed', result: [
+      'Summary: Task done, branch and report ready.',
+      'Files: scripts/provider/lib/task-result.cjs',
+      'Verification: tests 7/7 OK',
+      'Status: success',
+      'Risks: I will do the rest in a follow-up.',
+    ].join('\n') } });
+    assert.equal(w.status, 'unknown', js(w));
+    assert.ok(w.errors.some((b) => b.includes('announcement')), js(w.errors));
+  });
+
+  it('a promise in Risks above the Status line of a canonically ordered valid result is not success', () => {
+    const w = evaluateResult({ task: { status: 'completed', result: DONECLAIM.replace('Risks: none', 'Risks: I still need to fix the tests and I will do it shortly') } });
+    assert.equal(w.status, 'unknown', js(w));
+    assert.ok(w.errors.some((b) => b.includes('announcement')), js(w.errors));
+  });
+
+  it('a permission question in the Summary of a valid result is not success', () => {
+    const w = evaluateResult({ task: { status: 'completed', result: DONECLAIM.replace('Summary: Task done, branch and report ready.', 'Summary: Task done, should I continue with the docs?') } });
+    assert.equal(w.status, 'unknown', js(w));
+    assert.ok(w.errors.some((b) => b.includes('permission question')), js(w.errors));
   });
 
   it('(20) handoff: failed and capped from the payload give a handoff, budget_stopped and blocked from the payload do not; abandon forces a handoff even with success', () => {
@@ -565,6 +605,46 @@ describe.skipIf(process.platform === 'win32')('provider task result validator', 
       const after = evaluateMissingTask(startFile({ start: new Date(NOW4 - 61_000).toISOString() }), { now: NOW4, isStartAlive: isStartAliveFake });
       assert.equal(after.state, 'start_failed', js(after));
       assert.deepEqual(after.verdict, { status: 'start_failed', cause: 'environment', handoff: true, errors: MISSING }, js(after));
+    });
+
+    it.skipIf(!existsSync('/proc/self/stat'))('(40) a zombie _start (exited, not reaped yet) is not alive: the default liveness check gives start_failed', async () => {
+      const child = spawn(process.execPath, ['-e', '0']);
+      const statOf = (pid) => readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const fields = (text) => text.slice(text.lastIndexOf(')') + 2).split(' ');
+      // The event loop reaps children only between turns, so inside this synchronous wait an exited child stays a zombie.
+      const deadline = Date.now() + 10_000;
+      while (fields(statOf(child.pid))[0] !== 'Z' && Date.now() < deadline) { /* wait for the exit */ }
+      assert.equal(fields(statOf(child.pid))[0], 'Z', 'the child exited and is a zombie');
+      const o = evaluateMissingTask(startFile({ start_pid: child.pid, start_pid_starttime: Number(fields(statOf(child.pid))[19]), start: new Date(NOW4 - 5_000).toISOString() }), { now: NOW4 });
+      assert.equal(o.state, 'start_failed', js(o));
+      await new Promise((resolve) => child.once('exit', resolve));
+    });
+
+    it('(41) a _start owned by another user (kill gives EPERM) is alive: the default liveness check gives queue, not start_failed', () => {
+      // kill is stubbed, so the result does not depend on the uid of the runner (a root runner gets success from kill(1, 0)).
+      const kill = vi.spyOn(process, 'kill').mockImplementation((pid, sig) => {
+        if (pid !== 4242 || sig !== 0) return true;
+        throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+      });
+      try {
+        const o = evaluateMissingTask(startFile({ start_pid: 4242, start_pid_starttime: null, start: new Date(NOW4 - 5_000).toISOString() }), { now: NOW4 });
+        assert.deepEqual(o, { state: 'queue', verdict: null }, js(o));
+      } finally {
+        kill.mockRestore();
+      }
+    });
+
+    it('(41b) a _start that does not exist (kill gives ESRCH) is dead: the default liveness check gives start_failed', () => {
+      const kill = vi.spyOn(process, 'kill').mockImplementation((pid, sig) => {
+        if (pid !== 4242 || sig !== 0) return true;
+        throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
+      });
+      try {
+        const o = evaluateMissingTask(startFile({ start_pid: 4242, start_pid_starttime: null, start: new Date(NOW4 - 5_000).toISOString() }), { now: NOW4 });
+        assert.equal(o.state, 'start_failed', js(o));
+      } finally {
+        kill.mockRestore();
+      }
     });
   });
 });

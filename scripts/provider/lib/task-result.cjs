@@ -80,11 +80,21 @@ const readStarttime = (pid) => {
   } catch { return null; }
 };
 
-// A live start: the pid exists and, when the recorded start time is not null, the start time from /proc
-// matches (protection against pid reuse); with a null start time a live pid is enough.
+// The state letter of a process from /proc/<pid>/stat ('Z' is a zombie), null when unreadable.
+const procState = (pid) => {
+  try {
+    const t = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return t.slice(t.lastIndexOf(')') + 2).charAt(0);
+  } catch { return null; }
+};
+
+// A live start: the pid exists (EPERM too: the process belongs to another user), it is not a zombie (an exited
+// _start that nobody reaped never launches the team), and when the recorded start time is not null, the start time
+// from /proc matches (protection against pid reuse); with a null start time a live pid is enough.
 const isStartAliveDefault = (pid, starttime) => {
   if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); } catch { return false; }
+  try { process.kill(pid, 0); } catch (e) { if (!(e && e.code === 'EPERM')) return false; }
+  if (procState(pid) === 'Z') return false;
   if (starttime == null) return true;
   return readStarttime(pid) === starttime;
 };
@@ -107,11 +117,14 @@ const ANNOUNCEMENT_PATTERNS = [
   /\bi(?:'ll|\s+will)\s+(?:do|proceed|fix|add)\b[^.\n]*\b(?:in\s+a\s+moment|right\s+away|shortly)\b/i,
   /\bi\s+(?:just\s+)?still\s+(?:need\s+to|have\s+to|must|will\s+(?:fix|do|add))\b/i,
 ];
+// A Summary that states its own completion: an announcement in it is an earlier promise, not an unfinished task.
+const SUMMARY_DONE_PATTERN = /\b(?:is|are|was|were|has\s+been|have\s+been)\s+(?:now\s+)?(?:finished|done|complete|completed)\b/i;
 
-// Heuristic for an announcement or a permission question; returns a description of the match or null.
-function matchedPattern(text) {
+// Heuristic for an announcement or a permission question; returns a description of the match or null. With
+// announcements false, only the permission questions are checked.
+function matchedPattern(text, announcements = true) {
   for (const p of QUESTION_PATTERNS) if (p.test(text)) return `permission question (${p})`;
-  for (const p of ANNOUNCEMENT_PATTERNS) if (p.test(text)) return `announcement instead of execution (${p})`;
+  if (announcements) for (const p of ANNOUNCEMENT_PATTERNS) if (p.test(text)) return `announcement instead of execution (${p})`;
   return null;
 }
 
@@ -225,8 +238,8 @@ function evaluateCompleted(evaluation, task, facts, warnings) {
   const { fields, errors } = parseDoneClaim(result);
   validateValues(fields, errors);
   evaluation.errors.push(...errors);
-  // The announcement heuristic runs on the whole result, also when the document is invalid (the status is
-  // unknown anyway; the entry refines the cause).
+  // The heuristic runs on the whole result, also when the document is invalid (the status is unknown anyway; the
+  // entry refines the cause).
   const pattern = matchedPattern(result);
   if (errors.length > 0) {
     evaluation.status = vocab.STATUSES.UNKNOWN; // an invalid document goes to review
@@ -260,10 +273,15 @@ function evaluateCompleted(evaluation, task, facts, warnings) {
     evaluation.status = vocab.STATUSES.UNKNOWN;
     evaluation.errors.push('success_without_changes: Status success with no changes and no execution (journal warning or files_changed 0)');
   }
-  // An announcement instead of execution or a permission question is an unfinished task, not success.
-  if (pattern && evaluation.status === vocab.STATUSES.SUCCESS) {
+  // An announcement instead of execution or a permission question is an unfinished task, not success. A question counts
+  // anywhere in a valid document; an announcement counts in every value, except a Summary that states it is finished
+  // (a finished summary may mention an earlier promise).
+  const summaryDone = SUMMARY_DONE_PATTERN.test(fields[K.SUMMARY] ?? '');
+  const judged = Object.entries(fields).filter(([key]) => !(key === K.SUMMARY && summaryDone)).map(([, value]) => value).join('\n');
+  const claimPattern = matchedPattern(result, false) ?? matchedPattern(judged);
+  if (claimPattern && evaluation.status === vocab.STATUSES.SUCCESS) {
     evaluation.status = vocab.STATUSES.UNKNOWN;
-    evaluation.errors.push(`the result ends with a promise or a question: ${pattern}`);
+    evaluation.errors.push(`the result has a promise or a question: ${claimPattern}`);
   }
 
   // Cause from the failure-class map (facts.class from the journal) when the payload gave none and the result is not success.
