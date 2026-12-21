@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawn } from 'node:child_process';
 import { createServer as createHttpServer } from 'node:http';
 import type { Server as HttpServer } from 'node:http';
@@ -48,7 +48,9 @@ describe('session-start.mjs update telemetry from the refresh child', () => {
     for (const socket of sockets) socket.destroy();
     sockets.clear();
     await Promise.all(servers.splice(0).map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
-    rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    // The hook leaves detached children that can still write under the temp dir. The maxRetries option of rmSync repeats only
+    // the failing rmdir without listing the directory again, so the whole removal is repeated until it succeeds.
+    await vi.waitFor(() => rmSync(tempDir, { recursive: true, force: true }), { timeout: 8000, interval: 200 });
   });
 
   function track(server: HttpServer | TcpServer): void {
