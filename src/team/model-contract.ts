@@ -83,6 +83,15 @@ function isUntrustedBinaryLocation(binaryPath: string): boolean {
   return [binaryPath, realPath].some(candidate => UNTRUSTED_PATH_PATTERNS.some(pattern => pattern.test(candidate)));
 }
 
+/**
+ * Opt-in (OMC_WORKER_DESCRIPTOR_TRUST_CHECK=1): refuse a persisted launch descriptor, and a resolved worker
+ * binary passed to buildWorkerArgv, whose binary sits in an untrusted location. Off by default, so such a
+ * descriptor resumes with the binary it names.
+ */
+function isWorkerDescriptorTrustCheckEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.OMC_WORKER_DESCRIPTOR_TRUST_CHECK === '1';
+}
+
 function getTrustedPrefixes(): string[] {
   const trusted = [
     '/usr/local/bin',
@@ -470,7 +479,7 @@ export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchCon
   const binary = config.resolvedBinaryPath
     ? (() => {
         validateBinaryRef(config.resolvedBinaryPath);
-        if (isUntrustedBinaryLocation(config.resolvedBinaryPath)) {
+        if (isWorkerDescriptorTrustCheckEnabled() && isUntrustedBinaryLocation(config.resolvedBinaryPath)) {
           throw new Error(`Resolved CLI binary '${contract.binary}' to untrusted location: ${config.resolvedBinaryPath}`);
         }
         return config.resolvedBinaryPath;
@@ -492,7 +501,7 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
     || (descriptor.binary_attestation !== undefined && !isWorkerBinaryAttestation(descriptor.binary_attestation))) {
     throw new Error('Invalid worker launch descriptor');
   }
-  if (isUntrustedBinaryLocation(descriptor.binary)) {
+  if (isWorkerDescriptorTrustCheckEnabled() && isUntrustedBinaryLocation(descriptor.binary)) {
     throw new Error(`Worker launch descriptor binary '${descriptor.binary}' is in an untrusted location`);
   }
   getContract(descriptor.provider as CliAgentType);
