@@ -83,8 +83,16 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
   const isLimit = (error: NodeJS.ErrnoException) => error.code === 'ENOSPC' || error.code === 'EMFILE';
   const skipped = (abs: string) => IGNORED_DIRS.has(basename(abs));
 
-  const watchDir = (dir: string, rel: string): void => {
-    if (stopped || watchers.has(dir)) return;
+  // A directory found after the start (`discovered`) was filled after the start too: its files are changed, and a watch that is still
+  // registered for it (its removal and creation came before the event was read) is replaced.
+  const watchDir = (dir: string, rel: string, discovered: boolean): void => {
+    if (stopped) return;
+    const previous = watchers.get(dir);
+    if (previous !== undefined) {
+      if (!discovered) return;
+      previous.close();
+      watchers.delete(dir);
+    }
     let watcher: FSWatcher;
     try {
       watcher = watch(dir, (_event, name) => {
@@ -105,7 +113,7 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
           return;
         }
         if (skipped(child) || !isDirectory(child)) return;
-        watchDir(child, childRel);
+        watchDir(child, childRel, true);
       });
     } catch (error) {
       // A directory that cannot be watched (no read permission, or removed after it was listed) is skipped; a limit stops the watch.
@@ -126,10 +134,19 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
     }
     for (const entry of entries) {
       const child = join(dir, entry.name);
-      if (entry.isDirectory() && !skipped(child)) watchDir(child, rel === '' ? entry.name : join(rel, entry.name));
+      const childRel = rel === '' ? entry.name : join(rel, entry.name);
+      if (entry.isDirectory()) {
+        if (!skipped(child)) watchDir(child, childRel, discovered);
+      } else if (discovered) {
+        changed.add(childRel);
+      }
+    }
+    if (discovered && changed.size > 0) {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(flush, debounceMs);
     }
   };
-  watchDir(root, '');
+  watchDir(root, '', false);
 
   return {
     close() {

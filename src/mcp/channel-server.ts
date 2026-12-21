@@ -46,11 +46,14 @@ export function createChannelServer(): Server {
  * Returns the number of notifications sent.
  */
 export async function deliverChannelInbox(server: Server, inboxDir: string): Promise<number> {
+  let listed: string[];
   try {
-    releaseStrandedClaims(inboxDir, readdirSync(inboxDir));
+    listed = readdirSync(inboxDir);
   } catch {
     return 0;
   }
+  // A claim that cannot be released is logged and left for a later poll; the entries of the inbox still go out.
+  releaseStrandedClaims(inboxDir, listed);
   let names: string[];
   try {
     names = readdirSync(inboxDir)
@@ -119,7 +122,7 @@ function releaseStrandedClaims(inboxDir: string, names: string[]): void {
     try {
       renameSync(join(inboxDir, name), join(inboxDir, claim[1]));
     } catch (error) {
-      if (!isNotFound(error)) throw error;
+      if (!isNotFound(error)) console.error(`[omc-channel] could not release ${name}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 }
