@@ -422,6 +422,23 @@ describe('errorSeriesKey', () => {
     expect(exit('echo banner; a[foo  bar')).toBe(exit('echo banner; a[foo bar'));
     const truncatedExtglobChild = 'echo banner; a=(@($(printf fooa';
     expect(exit(truncatedExtglobChild)).not.toBe(exit('echo banner; a=(@($(printf foob'));
+    const unfinishedStandaloneGlobs = [
+      ['echo @(foo', 'echo @(bar'],
+      ["echo @('a  b'", "echo @('a b'"],
+      ['echo @(a\\ b', 'echo @(a b'],
+    ];
+    for (const [first, second] of unfinishedStandaloneGlobs) {
+      expect(exit(first)).not.toBe(exit(second));
+    }
+    const continuationAfterSubscript = 'echo banner; declare -A a=([foo  bar]\\\n=x); declare -p a; false';
+    expect(exit(continuationAfterSubscript)).not.toBe(exit(continuationAfterSubscript.replace('foo  bar', 'foo bar')));
+    expect(exit(continuationAfterSubscript)).toBe(exit(continuationAfterSubscript.replace('; declare -p', ';   declare -p')));
+    const directContinuationAfterSubscript = 'echo banner; declare -A a; a[foo  bar]\\\n=x; declare -p a; false';
+    expect(exit(directContinuationAfterSubscript)).not.toBe(exit(directContinuationAfterSubscript.replace('foo  bar', 'foo bar')));
+    expect(exit(directContinuationAfterSubscript)).toBe(exit(directContinuationAfterSubscript.replace('; declare -p', ';   declare -p')));
+    const directContinuationAfterPlus = 'echo banner; declare -A a; a[foo  bar]+\\\n=x; declare -p a; false';
+    expect(exit(directContinuationAfterPlus)).not.toBe(exit(directContinuationAfterPlus.replace('foo  bar', 'foo bar')));
+    expect(exit(directContinuationAfterPlus)).toBe(exit(directContinuationAfterPlus.replace('; declare -p', ';   declare -p')));
     const quotedArrayElement = 'echo banner; declare -A a=(["v\\"q" [foo  bar]=x); declare -p a; false';
     expect(exit(quotedArrayElement)).not.toBe(exit(quotedArrayElement.replace('[foo  bar]', '[foo bar]')));
     expect(exit(quotedArrayElement)).toBe(exit(quotedArrayElement.replace('; declare -p', ';   declare -p')));
@@ -809,6 +826,13 @@ describe('errorSeriesKey', () => {
     expect(exit(arithSubstNewline)).toBe(exit('echo $((1 + 2))'));
     const arithChildNewline = 'echo banner; echo $(( $(printf 1 >&2\nprintf 2) + 1 )); false';
     expect(exit(arithChildNewline)).not.toBe(exit(arithChildNewline.replace('\n', ' ')));
+    const arithSubscript = "echo banner; declare -A a=(['foo  bar']=1 ['foo bar']=2); echo $((a[foo  bar])); false";
+    expect(exit(arithSubscript)).not.toBe(exit(arithSubscript.replace('a[foo  bar]', 'a[foo bar]')));
+    expect(exit(arithSubscript)).toBe(exit(arithSubscript.replace('; false', ';   false')));
+    const arithCommandSubscript = "echo banner; declare -A a=(['foo  bar']=1 ['foo bar']=2); ((a[foo  bar]++)); declare -p a; false";
+    expect(exit(arithCommandSubscript)).not.toBe(exit(arithCommandSubscript.replace('a[foo  bar]', 'a[foo bar]')));
+    expect(exit(arithCommandSubscript)).toBe(exit(arithCommandSubscript.replace('; declare -p', ';   declare -p')));
+    expect(exit('echo $((a[foo  bar')).toBe(exit('echo $((a[foo bar'));
   });
 
   it('opens regex frames only for conditional operators, after any command-start context', () => {
@@ -999,6 +1023,9 @@ describe('errorSeriesKey', () => {
     const lookupDoubleQuotedSubstitution = "echo banner; declare -A a=(['x]x$(printf foo  bar)']=x); echo \"${a[\"$(printf \"%s\" \"x]x\")\"'$(printf foo  bar)']:-missing}\"; false";
     expect(exit(lookupDoubleQuotedSubstitution)).not.toBe(exit(lookupDoubleQuotedSubstitution.replace("'$(printf foo  bar)'", "'$(printf foo bar)'")));
     expect(exit(lookupDoubleQuotedSubstitution)).toBe(exit(lookupDoubleQuotedSubstitution.replace('; false', ';   false')));
+    const commentInSubscriptChild = "echo banner; declare -A a=([$(printf x # ) ]\n)  key]=x); declare -p a; false";
+    expect(exit(commentInSubscriptChild)).not.toBe(exit(commentInSubscriptChild.replace(')  key]=', ') key]=')));
+    expect(exit(commentInSubscriptChild)).toBe(exit(commentInSubscriptChild.replace('; declare -p', ';   declare -p')));
     const truncatedLookupSubstitutions = [
       ['echo ${a[$(printf foo', 'echo ${a[$(printf baz'],
       ['echo ${a[${x:-foo', 'echo ${a[${x:-baz'],

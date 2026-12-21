@@ -71,18 +71,28 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     }
     const opener = command[start + 1];
     const closer = opener === '(' ? ')' : '}';
+    const executable = opener === '(';
     let j = start + 2;
     let depth = 1;
+    let wordStart = true;
     while (j < limit) {
       const c = command[j];
+      if (executable && c === '#' && wordStart) {
+        const newline = command.indexOf('\n', j);
+        j = newline === -1 || newline >= limit ? limit : newline + 1;
+        wordStart = true;
+        continue;
+      }
       if (c === '\\') {
         j += 2;
+        wordStart = false;
         continue;
       }
       if (c === "'") {
         j++;
         while (j < limit && command[j] !== "'") j++;
         j++;
+        wordStart = false;
         continue;
       }
       if (c === '"') {
@@ -98,6 +108,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           }
           j++;
         }
+        wordStart = false;
         continue;
       }
       if (c === '$' && command[j + 1] === "'") {
@@ -113,26 +124,36 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           }
           j++;
         }
+        wordStart = false;
         continue;
       }
       if (c === '`' || (c === '$' && (command[j + 1] === '(' || command[j + 1] === '{'))) {
         j = skipSubstitution(j, limit);
+        wordStart = false;
         continue;
       }
       if (c === opener) {
         depth++;
         j++;
+        wordStart = true;
         continue;
       }
       if (c === closer) {
         depth--;
         j++;
         if (depth === 0) return j;
+        wordStart = true;
         continue;
       }
+      if (executable) wordStart = /[\s;|&<>()]/.test(c);
       j++;
     }
     return limit;
+  };
+  const skipAssignmentContinuations = (pos) => {
+    let i = pos;
+    while (command[i] === '\\' && command[i + 1] === '\n') i += 2;
+    return i;
   };
   const findAssignmentSubscriptEnd = (open, limit) => {
     let depth = 1;
@@ -234,8 +255,8 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       if (c !== '[') continue;
       const j = findAssignmentSubscriptEnd(k, end);
       if (j < 0) continue;
-      let after = j + 1;
-      if (command[after] === '+') after++;
+      let after = skipAssignmentContinuations(j + 1);
+      if (command[after] === '+') after = skipAssignmentContinuations(after + 1);
       if (command[after] !== '=') {
         k = j;
         continue;
@@ -320,7 +341,8 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
                 if (command[headerEnd] === '[') {
                   const close = findAssignmentSubscriptEnd(headerEnd, command.length);
                   if (close >= 0) {
-                    const after = command[close + 1] === '+' ? close + 2 : close + 1;
+                    let after = skipAssignmentContinuations(close + 1);
+                    if (command[after] === '+') after = skipAssignmentContinuations(after + 1);
                     if (command[after] === '=') {
                       assignmentSubscripts.set(headerEnd, close);
                       assignmentPrefix = true;
@@ -328,7 +350,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
                   }
                 } else {
                   let after = headerEnd;
-                  if (command[after] === '+') after++;
+                  if (command[after] === '+') after = skipAssignmentContinuations(after + 1);
                   assignmentPrefix = command[after] === '=';
                 }
               }
@@ -511,6 +533,16 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       scanList(parsed.tokens, (pos) => pos);
     } catch {
       // Unreadable shell text is still normalized as plain words.
+    }
+  }
+  for (const [spanStart, spanEnd] of arithmeticSpans) {
+    for (let k = spanStart; k < spanEnd; k++) {
+      if (command[k] !== '[') continue;
+      const close = findAssignmentSubscriptEnd(k, spanEnd);
+      if (close >= 0) {
+        assignmentSubscripts.set(k, close);
+        k = close;
+      }
     }
   }
   const trimRegexPadding = (text) => {
