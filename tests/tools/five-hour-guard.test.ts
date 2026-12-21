@@ -7962,7 +7962,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
     // the long options are GNU env only (macOS env has no --chdir): the guard refuses them everywhere, the shell is asked for the other forms
     const gnuOnly = [`env --chdir=child ./audit ${unrelated}`, `env --chdir child ./audit ${unrelated}`];
     for (const command of relative) expect(shellRuns(command), `${command}: the shell runs the file under the directory of the session`).toBe(true);
-    for (const command of [...relative, ...gnuOnly, `cd child; python3 ./audit ${unrelated}`, `env --directory child ./audit ${unrelated}`, `pushd child; ./audit ${unrelated}`, `cd; ./audit ${unrelated}`, `cd -; ./audit ${unrelated}`]) {
+    for (const command of [...relative, ...gnuOnly, `cd child; python3 ./audit ${unrelated}`, `env --directory child ./audit ${unrelated}`, `pushd child; ./audit ${unrelated}`, `pushd -P child; ./audit ${unrelated}`, `pushd -L ${child}; ./audit ${unrelated}`, `bash -c 'pushd -P child; ./audit ${unrelated}'`, `cd; ./audit ${unrelated}`, `cd -; ./audit ${unrelated}`]) {
       for (const key of ['state_file', 'pause_file', 'log_file']) {
         const r = start(command, { [key]: audit });
         expectUnread(r, key, `${command} as ${key}`);
@@ -7971,7 +7971,7 @@ PATH=bin ls`, `f() { eval 'true; PATH=bin'; }; PATH=/usr/bin; f; ls`,
       }
     }
     // the target is an absolute path: the directory is a candidate for the relative path, so the file is found and is the same file
-    for (const command of [`cd ${child}; ./audit ${unrelated}`, `env -C ${child} ./audit ${unrelated}`, `cd -P ${child}; ./audit ${unrelated}`, `cd -- ${child}; ./audit ${unrelated}`, `env --directory=${child} ./audit ${unrelated}`]) {
+    for (const command of [`cd ${child}; ./audit ${unrelated}`, `env -C ${child} ./audit ${unrelated}`, `cd -P ${child}; ./audit ${unrelated}`, `cd -- ${child}; ./audit ${unrelated}`, `env --directory=${child} ./audit ${unrelated}`, `pushd ${child}; ./audit ${unrelated}`, `pushd -- ${child}; ./audit ${unrelated}`]) {
       const r = start(command, { state_file: audit });
       expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr, command).toContain('are the same file');

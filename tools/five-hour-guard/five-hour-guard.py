@@ -2339,11 +2339,16 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             before = run if run is not None else 0
             if run is not None and words[run] in ('cd', 'pushd'):
                 after = run + 1
-                while after < len(words) and (after in redirected or re.fullmatch(r'-[LP]+', words[after])):
-                    after += 1
-                if after < len(words) and after not in redirected and words[after] == '--':
-                    after += 1
-                bad = after < len(words) and after not in redirected and words[after].startswith('-') and len(words[after]) > 1
+                if words[run] == 'pushd':
+                    if after < len(words) and after not in redirected and words[after] == '--':
+                        after += 1
+                    bad = after < len(words) and after not in redirected and words[after].startswith('-') and len(words[after]) > 1
+                else:
+                    while after < len(words) and (after in redirected or re.fullmatch(r'-[LP]+', words[after])):
+                        after += 1
+                    if after < len(words) and after not in redirected and words[after] == '--':
+                        after += 1
+                    bad = after < len(words) and after not in redirected and words[after].startswith('-') and len(words[after]) > 1
                 operands = [] if bad else [i for i in range(after, len(words)) if i not in redirected and not is_operator(words[i])]
                 pushd_n = words[run] == 'pushd' and any(words[i].startswith('-') and not words[i].startswith('--') and 'n' in words[i] for i in range(run + 1, len(words)) if i not in redirected)
                 if len(operands) == 1 and not pushd_n:
@@ -2428,10 +2433,14 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             counted = plain and not any(w in ('env', 'nohup', 'exec') for w in words[:run]) and not ('command' in words[:run] and any(re.fullmatch(r'-[A-Za-z]*[vV][A-Za-z]*', w) for w in words[:run]))   # the cd counts where the shell surely runs it: at the start of the command or after `;`, a new line or a `&&` that follows a known cd, and only while every word before it is a plain simple command (`plain`, which also refuses a keyword, a branch, a group or a redirection in any of them); not in front of env, nohup or exec (they run cd as a program), not after command -v
             # bash and POSIX sh take the options -L and -P before the operand, and `--`; any other option fails the cd, and a word after the operand is an extra argument (`too many arguments`): either way the shell does not move, so such a cd is no known move
             after = run + 1
-            while after < len(words) and re.fullmatch(r'-[LP]+', words[after]):
-                after += 1
-            if after < len(words) and words[after] == '--':
-                after += 1
+            if words[run] == 'pushd':
+                if after < len(words) and words[after] == '--':
+                    after += 1
+            else:
+                while after < len(words) and re.fullmatch(r'-[LP]+', words[after]):
+                    after += 1
+                if after < len(words) and words[after] == '--':
+                    after += 1
             bad = after < len(words) and words[after].startswith('-') and len(words[after]) > 1
             operands = [after] if after < len(words) and not bad else []
             if after + 1 < len(words) and operands:
@@ -2444,10 +2453,16 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 cmd_moves.append(src_dir)
             redir = redirect_words(words)
             rec_after = run + 1
-            while rec_after < len(words) and (rec_after in redir or re.fullmatch(r'-[LP]+', words[rec_after])):
-                rec_after += 1
-            if rec_after < len(words) and rec_after not in redir and words[rec_after] == '--':
-                rec_after += 1
+            if words[run] == 'pushd':
+                while rec_after < len(words) and rec_after in redir:
+                    rec_after += 1
+                if rec_after < len(words) and rec_after not in redir and words[rec_after] == '--':
+                    rec_after += 1
+            else:
+                while rec_after < len(words) and (rec_after in redir or re.fullmatch(r'-[LP]+', words[rec_after])):
+                    rec_after += 1
+                if rec_after < len(words) and rec_after not in redir and words[rec_after] == '--':
+                    rec_after += 1
             rec_bad = rec_after < len(words) and rec_after not in redir and words[rec_after].startswith('-') and len(words[rec_after]) > 1
             rec_operands = [i for i in range(rec_after, len(words)) if i not in redir and not is_operator(words[i])]
             pushd_n = words[run] == 'pushd' and any(words[i].startswith('-') and not words[i].startswith('--') and 'n' in words[i] for i in range(run + 1, len(words)) if i not in redir)
