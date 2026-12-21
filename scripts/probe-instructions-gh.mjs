@@ -10,6 +10,9 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const BRANCH = 'omc/instructions';
 
@@ -23,8 +26,10 @@ function expectNumbers(list, label) {
   if (!Array.isArray(list)) throw new Error(`${label}: not a JSON array`);
   for (const item of list) {
     if (!Number.isInteger(item?.number)) throw new Error(`${label}: item without an integer number`);
+    if (typeof item.isCrossRepository !== 'boolean') throw new Error(`${label}: item without isCrossRepository`);
+    if (typeof item.headRefOid !== 'string') throw new Error(`${label}: item without headRefOid`);
   }
-  return list.map((item) => item.number);
+  return list.filter((item) => !item.isCrossRepository).map((item) => item.number);
 }
 
 function expectComments(view, number) {
@@ -39,8 +44,9 @@ function expectComments(view, number) {
 }
 
 try {
-  const open = expectNumbers(gh(['pr', 'list', '--head', BRANCH, '--state', 'open', '--json', 'number']), 'open PRs');
-  const closed = expectNumbers(gh(['pr', 'list', '--head', BRANCH, '--state', 'closed', '--json', 'number']), 'closed PRs');
+  const fields = 'number,isCrossRepository,headRefOid';
+  const open = expectNumbers(gh(['pr', 'list', '--head', BRANCH, '--state', 'open', '--json', fields]), 'open PRs');
+  const closed = expectNumbers(gh(['pr', 'list', '--head', BRANCH, '--state', 'closed', '--json', fields]), 'closed PRs');
   let comments = 0;
   for (const number of [...open, ...closed].slice(0, 10)) {
     comments += expectComments(gh(['pr', 'view', String(number), '--json', 'comments']), number);

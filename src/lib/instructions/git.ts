@@ -62,12 +62,44 @@ export function fetchInstructionBranch(root: string): boolean {
   return true;
 }
 
-/** The content of `path` at `rev`, or null when the path does not exist there. */
-export function showFile(root: string, rev: string, path: string): string | null {
-  const result = runGit(root, ['cat-file', '-p', `${rev}:${path}`], { allowFailure: true });
+/**
+ * The bytes of `path` at `rev`, or null when the path does not exist there. Bytes, not text: a file that is not
+ * UTF-8 must reach the caller as it is, so it can be refused instead of being rewritten with replacement characters.
+ */
+export function showFile(root: string, rev: string, path: string): Buffer | null {
+  const result = spawnSync('git', ['cat-file', '-p', `${rev}:${path}`], {
+    cwd: root,
+    env: process.env,
+    windowsHide: true,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (result.error) throw new InstructionsError(1, `git could not run: ${result.error.message}`);
   return result.status === 0 ? result.stdout : null;
 }
 
 export function isAncestor(root: string, ancestor: string, descendant: string): boolean {
   return runGit(root, ['merge-base', '--is-ancestor', ancestor, descendant], { allowFailure: true }).status === 0;
+}
+
+export interface BlameLine {
+  /** The author e-mail as git writes it, in angle brackets. */
+  authorMail: string;
+  /** The line's text, without the newline. */
+  text: string;
+}
+
+/**
+ * The lines of `path` at `rev` in file order, each with the author of the commit that last wrote it. Empty when the
+ * path does not exist at `rev`.
+ */
+export function blameLines(root: string, rev: string, path: string): BlameLine[] {
+  const result = runGit(root, ['blame', '--line-porcelain', rev, '--', path], { allowFailure: true });
+  if (result.status !== 0) return [];
+  const lines: BlameLine[] = [];
+  let authorMail = '';
+  for (const line of result.stdout.split('\n')) {
+    if (line.startsWith('author-mail ')) authorMail = line.slice('author-mail '.length);
+    else if (line.startsWith('\t')) lines.push({ authorMail, text: line.slice(1) });
+  }
+  return lines;
 }
