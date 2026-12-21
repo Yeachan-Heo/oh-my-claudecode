@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { runRecoverySaga, type RecoverySagaDependencies, type RecoverySagaInput } from '../recovery-saga.js';
-import { readRecoveryOutcome, reserveRecoveryRequest } from '../recovery-request-store.js';
+import { readRecoveryOutcome, reserveRecoveryRequest, writeRecoveryPhase } from '../recovery-request-store.js';
 import type { TeamTask } from '../types.js';
 
 let cwd: string;
@@ -173,6 +173,144 @@ describe('recovery saga ordering and rollback contract', () => {
 
     expect(result).toMatchObject({ outcome: 'failed', error: 'worker_liveness_unknown' });
     expect(order).toEqual(['liveness']);
+  });
+
+  it('keeps a partial reservation release transient and settles it on retry', async () => {
+    const task2 = { ...task, id: '2', subject: 'Continue second task' } as TeamTask;
+    const reservations = new Set<string>();
+    const released: string[] = [];
+    let failSecondRelease = true;
+    const deps = dependencies([], {
+      listOwnedInProgressTasks: async () => [task, task2],
+      validateCheckpoint: async (_teamName, candidate) => ({ ok: true, sequence: Number(candidate.id) + 3 }),
+      requeue: async (_sagaInput, taskId) => {
+        reservations.add(taskId);
+        return { ok: true, sequence: Number(taskId) + 3 };
+      },
+      spawnGatedPane: async () => ({ ok: false, error: 'worker_binary_attestation_failed' }),
+      releaseReservation: async (_sagaInput, taskId) => {
+        if (taskId === '2' && failSecondRelease) {
+          failSecondRelease = false;
+          return false;
+        }
+        reservations.delete(taskId);
+        released.push(taskId);
+        return true;
+      },
+    });
+
+    await expect(runRecoverySaga(input, deps)).resolves.toMatchObject({
+      outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete',
+    });
+    expect(reservations).toEqual(new Set(['2']));
+    expect(released).toEqual(['1']);
+    expect(readRecoveryOutcome(cwd, input.requestId)).toMatchObject({
+      kind: 'phase', phase: 'requeued', continuation: 'reserved',
+    });
+
+    await expect(runRecoverySaga(input, deps)).resolves.toMatchObject({
+      outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed',
+    });
+    expect(reservations).toEqual(new Set());
+    expect(readRecoveryOutcome(cwd, input.requestId)).toMatchObject({
+      kind: 'phase', phase: 'reserved', continuation: 'none',
+    });
+  });
+
+  it('routes a refusal discovered during inventory into cleanup-only settlement before checkpoint validation', async () => {
+    let refusalChecks = 0;
+    let cleanupOnly = false;
+    let released = 0;
+    let validated = 0;
+    const result = await runRecoverySaga(input, dependencies([], {
+      refuseBeforeReservation: async () => (++refusalChecks === 1 ? null : 'refused_resources_held'),
+      listOwnedInProgressTasks: async () => [task],
+      validateCheckpoint: async () => { validated += 1; return { ok: false, error: 'recovery_checkpoint_missing' }; },
+      spawnGatedPane: async (_input, options) => {
+        cleanupOnly = options?.cleanupOnly === true;
+        return { ok: false, error: 'worker_binary_attestation_failed' };
+      },
+      releaseReservation: async () => { released += 1; return true; },
+    }));
+    expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+    expect(refusalChecks).toBe(2);
+    expect(cleanupOnly).toBe(true);
+    expect(validated).toBe(0);
+    expect(released).toBeGreaterThan(0);
+  });
+
+  it('keeps recovery transient when claim signatures churn through every settlement pass, then settles on retry', async () => {
+    let claimed: TeamTask = { ...task, id: '1', version: 3, status: 'in_progress', owner: 'worker-1', claim: { owner: 'worker-1', token: 'token-0', leased_until: '2099-01-01T00:00:00.000Z' } } as TeamTask;
+    let churn = true;
+    let releases = 0;
+    const deps = dependencies([], {
+      listOwnedInProgressTasks: async () => claimed.status === 'in_progress' ? [claimed] : [],
+      validateCheckpoint: async () => ({ ok: true, sequence: 4 }),
+      requeue: async () => ({ ok: true, sequence: 4 }),
+      spawnGatedPane: async () => ({ ok: false, error: 'worker_binary_attestation_failed' }),
+      releaseReservation: async () => {
+        releases += 1;
+        if (churn) {
+          claimed = { ...claimed, version: (claimed.version ?? 1) + 1, claim: { ...claimed.claim!, token: `token-${releases}` } } as TeamTask;
+        } else {
+          claimed = { ...claimed, status: 'pending', owner: undefined, claim: undefined, version: (claimed.version ?? 1) + 1 } as TeamTask;
+        }
+        return true;
+      },
+    });
+    await expect(runRecoverySaga(input, deps)).resolves.toMatchObject({
+      outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete',
+    });
+    expect(releases).toBe(3);
+    expect(claimed.status).toBe('in_progress');
+    expect(readRecoveryOutcome(cwd, input.requestId)).toMatchObject({
+      kind: 'phase', phase: 'requeued', continuation: 'reserved',
+    });
+
+    churn = false;
+    await expect(runRecoverySaga(input, deps)).resolves.toMatchObject({
+      outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed',
+    });
+    expect(releases).toBe(4);
+    expect(claimed.status).toBe('pending');
+  });
+
+  it('re-releases a same-id claim reacquired after the first release before finalizing refusal', async () => {
+    let claimed: TeamTask = { ...task, id: '1', version: 3, status: 'in_progress', owner: 'worker-1', claim: { owner: 'worker-1', token: 'first-token', leased_until: '2099-01-01T00:00:00.000Z' } } as TeamTask;
+    let releases = 0;
+    const result = await runRecoverySaga(input, dependencies([], {
+      listOwnedInProgressTasks: async () => claimed.status === 'in_progress' ? [claimed] : [],
+      validateCheckpoint: async () => ({ ok: true, sequence: 4 }),
+      requeue: async () => ({ ok: true, sequence: 4 }),
+      spawnGatedPane: async () => ({ ok: false, error: 'worker_binary_attestation_failed' }),
+      releaseReservation: async () => {
+        releases += 1;
+        if (releases === 1) {
+          claimed = { ...claimed, version: 5, claim: { owner: 'worker-1', token: 'retry-token', leased_until: '2099-01-01T00:00:00.000Z' } } as TeamTask;
+        } else {
+          claimed = { ...claimed, status: 'pending', owner: undefined, claim: undefined, version: 6 } as TeamTask;
+        }
+        return true;
+      },
+    }));
+    expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+    expect(releases).toBe(2);
+  });
+
+  it('clears a stale reserved continuation before returning a pre-reservation refusal', async () => {
+    writeRecoveryPhase(cwd, {
+      schema_version: 1, kind: 'phase', request_id: input.requestId, recovery_id: input.recoveryId,
+      team_name: input.teamName, worker_name: input.workerName, phase: 'requeued', continuation: 'reserved',
+      adoption: 'not_started', services: 'not_started', manifest: 'not_started', updated_at: new Date().toISOString(),
+    });
+    const result = await runRecoverySaga(input, dependencies([], {
+      refuseBeforeReservation: async () => 'worker_binary_attestation_failed',
+      listOwnedInProgressTasks: async () => { throw new Error('must not list tasks after refusal'); },
+    }));
+    expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+    expect(readRecoveryOutcome(cwd, input.requestId)).toMatchObject({
+      kind: 'phase', phase: 'reserved', continuation: 'none', adoption: 'not_started',
+    });
   });
 
   it('replays the same recovery identity after a later task fails requeue', async () => {

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, it, expect } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync, chmodSync } from 'fs';
-import { tmpdir } from 'os';
+import { homedir, tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import {
   buildWorkerArgv,
@@ -50,7 +50,8 @@ describe('custom provider binary trust', () => {
   });
 
   it('launches a custom binary from a directory outside the untrusted list', () => {
-    const dir = mkdtempSync(join(process.cwd(), '.tmp-provider-'));
+    // Outside the checkout and outside the untrusted list, whatever directory the suite runs from.
+    const dir = mkdtempSync(join(homedir(), '.omc-provider-trust-'));
     fakeDirs.push(dir);
     fakeBinary(dir);
     process.env.PATH = `${dir}${delimiter}${savedPath ?? ''}`;

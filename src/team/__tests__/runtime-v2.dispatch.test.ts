@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { existsSync } from 'fs';
+import { existsSync, writeFileSync } from 'fs';
 import { chmod, lstat, mkdtemp, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'fs/promises';
 import { join, resolve } from 'path';
 
@@ -10,8 +10,13 @@ import { createHash } from 'node:crypto';
 const { atomicWriteControl, mockFsPromises } = vi.hoisted(() => {
   const atomicWriteControl = {
     failCanonicalPath: undefined as string | undefined,
+    afterWrite: undefined as ((path: string) => void) | undefined,
     triggerReadPath: undefined as string | undefined,
     corruptSiblingPath: undefined as string | undefined,
+    failOpenDirectory: undefined as string | undefined,
+    failOpenRemaining: 0,
+    failRemovePath: undefined as string | undefined,
+    failRemoveRemaining: 0,
     readTriggered: false,
     requestedPath(path: string | URL): string {
       if (typeof path === 'string') return path;
@@ -38,11 +43,28 @@ const { atomicWriteControl, mockFsPromises } = vi.hoisted(() => {
         data: string | Uint8Array,
         options?: Parameters<typeof actual.writeFile>[2],
       ) => {
+        const requested = atomicWriteControl.requestedPath(path);
         const target = atomicWriteControl.failCanonicalPath;
-        if (target && atomicWriteControl.requestedPath(path).startsWith(`${target}.`)) {
+        if (target && requested.startsWith(`${target}.`)) {
           throw new Error('injected_task_publication_interruption');
         }
-        return actual.writeFile(path, data, options);
+        const result = await actual.writeFile(path, data, options);
+        atomicWriteControl.afterWrite?.(requested);
+        return result;
+      },
+      open: async (
+        path: string | URL,
+        flags?: Parameters<typeof actual.open>[1],
+        mode?: Parameters<typeof actual.open>[2],
+      ) => {
+        const dir = atomicWriteControl.failOpenDirectory;
+        if (dir
+          && atomicWriteControl.failOpenRemaining > 0
+          && atomicWriteControl.requestedPath(path).startsWith(`${dir}/`)) {
+          atomicWriteControl.failOpenRemaining--;
+          throw Object.assign(new Error('injected_rollback_evidence_eio'), { code: 'EIO' });
+        }
+        return actual.open(path, flags, mode);
       },
       readFile: async (
         path: string | URL,
@@ -59,6 +81,21 @@ const { atomicWriteControl, mockFsPromises } = vi.hoisted(() => {
         }
         return actual.readFile(path, options);
       },
+      rm: async (
+        path: string | URL,
+        options?: Parameters<typeof actual.rm>[1],
+      ) => {
+        const requested = atomicWriteControl.requestedPath(path);
+        if (
+          atomicWriteControl.failRemovePath
+          && atomicWriteControl.failRemoveRemaining > 0
+          && atomicWriteControl.samePath(requested, atomicWriteControl.failRemovePath)
+        ) {
+          atomicWriteControl.failRemoveRemaining--;
+          throw Object.assign(new Error('injected_rm_failure'), { code: 'EIO' });
+        }
+        return actual.rm(path, options);
+      },
     };
   }
 
@@ -69,12 +106,20 @@ vi.mock('node:fs/promises', importOriginal => mockFsPromises(importOriginal));
 vi.mock('fs/promises', importOriginal => mockFsPromises(importOriginal));
 
 // Lets a test make the attestation check fail with an error that is not a refusal, to check that the pane is left alone.
-const attestationFault = vi.hoisted(() => ({ nonRefusal: false }));
+const attestationFault = vi.hoisted(() => ({
+  nonRefusal: false,
+  accept: false,
+  assertCount: 0,
+  onAssert: undefined as ((count: number) => void) | undefined,
+}));
 vi.mock('../binary-attestation.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../binary-attestation.js')>();
   return {
     ...actual,
     assertWorkerBinaryAttested: (agentType: string, attestation: Parameters<typeof actual.assertWorkerBinaryAttested>[1]) => {
+      attestationFault.assertCount += 1;
+      attestationFault.onAssert?.(attestationFault.assertCount);
+      if (attestationFault.accept) return;
       if (attestationFault.nonRefusal) throw new Error('descriptor_read_failed');
       return actual.assertWorkerBinaryAttested(agentType, attestation);
     },
@@ -85,6 +130,7 @@ import { enqueueDispatchRequest, listDispatchRequests, transitionDispatchRequest
 import { canonicalRecoveryPayloadHash, readRecoveryOutcome, reserveRecoveryRequest } from '../recovery-request-store.js';
 import { hashTaskRecoveryCheckpointPayload, taskRecoveryClaimTokenHash } from '../task-recovery-checkpoint.js';
 import { absPath, TeamPaths } from '../state-paths.js';
+import { withProcessIdentityFileLock } from '../process-identity-lock.js';
 import { createTeamInstanceBinding, reserveTeamInstance } from '../team-instance.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import type { TmuxServerIdentity } from '../types.js';
@@ -190,7 +236,7 @@ const mocks = vi.hoisted(() => {
     autoStartupEvidence: true,
     // How the fake recovery gate publishes its provider: launched (live), exited before its first
     // liveness check (terminal record only), or launched but already dead.
-    recoveryGateExit: 'none' as 'none' | 'before-launched' | 'after-launched' | 'identity-unknown' | 'never-launched',
+    recoveryGateExit: 'none' as 'none' | 'before-launched' | 'after-launched' | 'identity-unknown' | 'never-launched' | 'attestation-failed',
     nextStartupTaskId: 1,
     nextSplitPaneId: 2,
     cmuxSplitPaneId: null as string | null,
@@ -223,6 +269,7 @@ const launchMocks = vi.hoisted(() => ({
   ): Promise<WorkerLaunchProviderObservation> => 'dead'),
   isWorkerLaunchAttemptAccepted: vi.fn(async () => true),
   isWorkerLaunchAttemptCurrent: vi.fn(async () => true),
+  isWorkerLaunchRetirementPending: vi.fn(async () => false),
 }));
 
 const mergeMocks = vi.hoisted(() => ({
@@ -343,6 +390,7 @@ vi.mock('../model-contract.js', () => ({
   resolveDefaultWorkerModel: modelContractMocks.resolveDefaultWorkerModel,
   buildValidatedWorkerLaunchDescriptor: modelContractMocks.buildValidatedWorkerLaunchDescriptor,
   validateWorkerLaunchDescriptor: modelContractMocks.validateWorkerLaunchDescriptor,
+  removeWorkerContainer: () => {},
   assertHeadlessSupported: () => {},
   isHeadlessSupportedOnPlatform: () => true,
 }));
@@ -360,6 +408,7 @@ vi.mock('../worker-launch-ack.js', async (importOriginal) => {
     observeWorkerLaunchProvider: launchMocks.observeWorkerLaunchProvider,
     isWorkerLaunchAttemptAccepted: launchMocks.isWorkerLaunchAttemptAccepted,
     isWorkerLaunchAttemptCurrent: launchMocks.isWorkerLaunchAttemptCurrent,
+    isWorkerLaunchRetirementPending: launchMocks.isWorkerLaunchRetirementPending,
   };
 });
 
@@ -1047,6 +1096,8 @@ describe('runtime v2 startup inbox dispatch', () => {
     atomicWriteControl.failCanonicalPath = undefined;
     atomicWriteControl.triggerReadPath = undefined;
     atomicWriteControl.corruptSiblingPath = undefined;
+    atomicWriteControl.failOpenDirectory = undefined;
+    atomicWriteControl.failOpenRemaining = 0;
     atomicWriteControl.readTriggered = false;
     const processActual = await vi.importActual<typeof import('child_process')>('child_process');
     startupDeliveryGate = undefined;
@@ -1123,6 +1174,8 @@ describe('runtime v2 startup inbox dispatch', () => {
     launchMocks.isWorkerLaunchAttemptAccepted.mockResolvedValue(true);
     launchMocks.isWorkerLaunchAttemptCurrent.mockReset();
     launchMocks.isWorkerLaunchAttemptCurrent.mockResolvedValue(true);
+    launchMocks.isWorkerLaunchRetirementPending.mockReset();
+    launchMocks.isWorkerLaunchRetirementPending.mockResolvedValue(false);
 
     mocks.createTeamSession.mockResolvedValue({
       sessionName: 'dispatch-session',
@@ -1256,7 +1309,15 @@ describe('runtime v2 startup inbox dispatch', () => {
         await mkdir(join(gate.readyPath, '..'), { recursive: true });
         await writeFile(gate.readyPath, JSON.stringify(launchAttempt), 'utf8');
         await writeFile(`${gate.readyPath}.adoption-ready`, JSON.stringify(launchAttempt), 'utf8');
-        if (mocks.recoveryGateExit === 'before-launched') {
+        if (mocks.recoveryGateExit === 'attestation-failed') {
+          await writeFile(`${gate.runPath}.terminal`, JSON.stringify({
+            ...launchAttempt,
+            provider_pid: null,
+            outcome: 'binary_attestation_failed',
+            cleanup_verified: true,
+            error: `worker_binary_attestation_failed:${config.provider}:binary_replaced`,
+          }), 'utf8');
+        } else if (mocks.recoveryGateExit === 'before-launched') {
           await writeFile(`${gate.runPath}.terminal`, JSON.stringify({
             ...launchAttempt,
             outcome: 'exit',
@@ -6026,9 +6087,9 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(mocks.sendToWorker).not.toHaveBeenCalled();
   });
 
-  describe('worker binary attestation (OMC_WORKER_BINARY_ATTEST)', () => {
+  describe.skipIf(process.platform === 'win32')('worker binary attestation (OMC_WORKER_BINARY_ATTEST)', () => {
     async function startWithBinaryReplacedAfterPreflight(
-      swapAt: 'before_lifecycle_lock' | 'before_first_spawn' = 'before_first_spawn',
+      swapAt: 'before_lifecycle_lock' | 'before_first_spawn' | 'none' = 'before_first_spawn',
     ): Promise<Error | undefined> {
       cwd = await mkdtempFixture('omc-runtime-v2-binary-attest-');
       const binDir = join(cwd, 'bin');
@@ -6043,12 +6104,18 @@ describe('runtime v2 startup inbox dispatch', () => {
         await chmod(`${binaryPath}.new`, 0o755);
         await rename(`${binaryPath}.new`, binaryPath);
       };
-      if (swapAt === 'before_lifecycle_lock') {
+      if (swapAt === 'none') {
+        // No swap: the attested binary stays as it was, so an enabled launch must proceed.
+      } else if (swapAt === 'before_lifecycle_lock') {
         // Runs after preflight attestation, before the lock body reserves any state.
         mocks.beforeLifecycleLock = replaceBinary;
       } else {
-        // Runs after preflight and before the first worker spawn: a same-path swap.
-        mocks.applyMainVerticalLayout.mockImplementationOnce(replaceBinary);
+        // Runs after preflight and after the lifecycle lock, on the split-target check that precedes the recheck: a
+        // same-path swap.
+        mocks.workerPaneBelongsToOwnedProviderTarget.mockImplementationOnce(async () => {
+          await replaceBinary();
+          return true;
+        });
       }
       const { startTeamV2 } = await import('../runtime-v2.js');
       try {
@@ -6072,6 +6139,126 @@ describe('runtime v2 startup inbox dispatch', () => {
         expect(error?.message).toContain('worker_binary_attestation_failed:codex:binary_replaced');
         expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
         expect(existsSync(absPath(cwd, TeamPaths.config('dispatch-team')))).toBe(false);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('refuses before the split allocates a pane, so no pane is left behind', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const error = await startWithBinaryReplacedAfterPreflight();
+        expect(error?.message).toContain('worker_binary_attestation_failed:codex:binary_replaced');
+        expect(mocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+        expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+        expect(existsSync(absPath(cwd, TeamPaths.config('dispatch-team')))).toBe(false);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('settles a post-split refusal surface before startup rollback on cmux', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        cwd = await mkdtempFixture('omc-runtime-v2-binary-attest-split-');
+        const binDir = join(cwd, 'bin');
+        const binaryPath = join(binDir, 'codex');
+        await mkdir(binDir, { recursive: true });
+        await writeFile(binaryPath, '#!/bin/sh\nexit 0\n', 'utf-8');
+        await chmod(binaryPath, 0o755);
+        await chmod(binDir, 0o755);
+        modelContractMocks.resolveValidatedBinaryPath.mockReturnValue(binaryPath);
+        mocks.createTeamSession.mockResolvedValueOnce({
+          sessionName: 'cmux:workspace-1',
+          leaderPaneId: 'cmux-leader-1',
+          workerPaneIds: [],
+          sessionMode: 'split-pane',
+        });
+        mocks.cmuxSplitPaneId = 'cmux-worker-1';
+        const splitDefault = mocks.splitTeamWorkerPaneWithEvidence.getMockImplementation()!;
+        mocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (...args: unknown[]) => {
+          const split = await splitDefault(...args);
+          await writeFile(`${binaryPath}.new`, '#!/bin/sh\nexit 1\n', 'utf-8');
+          await chmod(`${binaryPath}.new`, 0o755);
+          await rename(`${binaryPath}.new`, binaryPath);
+          return split;
+        });
+        const { startTeamV2 } = await import('../runtime-v2.js');
+        await expect(startTeamV2({
+          teamName: 'dispatch-team',
+          workerCount: 1,
+          agentTypes: ['codex'],
+          tasks: [{ subject: 'Dispatch test', description: 'Attest the split pane.' }],
+          cwd,
+        })).rejects.toThrow('worker_binary_attestation_failed:codex:binary_replaced');
+        expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(
+          expect.objectContaining({ provider: 'cmux', paneId: 'cmux-worker-1' }),
+        );
+        expect(existsSync(absPath(cwd, TeamPaths.config('dispatch-team')))).toBe(false);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('retains a post-split refusal surface when its settlement cannot be verified', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        cwd = await mkdtempFixture('omc-runtime-v2-binary-attest-split-unsettled-');
+        const binDir = join(cwd, 'bin');
+        const binaryPath = join(binDir, 'codex');
+        await mkdir(binDir, { recursive: true });
+        await writeFile(binaryPath, '#!/bin/sh\nexit 0\n', 'utf-8');
+        await chmod(binaryPath, 0o755);
+        await chmod(binDir, 0o755);
+        modelContractMocks.resolveValidatedBinaryPath.mockReturnValue(binaryPath);
+        mocks.createTeamSession.mockResolvedValueOnce({
+          sessionName: 'cmux:workspace-1',
+          leaderPaneId: 'cmux-leader-1',
+          workerPaneIds: [],
+          sessionMode: 'split-pane',
+        });
+        mocks.cmuxSplitPaneId = 'cmux-worker-1';
+        const deadPanes = new Set<string>();
+        let settlementFails = true;
+        mocks.getWorkerLiveness.mockImplementation(async (paneId: string) => (
+          deadPanes.has(paneId) ? 'dead' : 'alive'
+        ));
+        mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
+          if (!settlementFails) deadPanes.add(ownership.paneId);
+        });
+        const splitDefault = mocks.splitTeamWorkerPaneWithEvidence.getMockImplementation()!;
+        mocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (...args: unknown[]) => {
+          const split = await splitDefault(...args);
+          await writeFile(`${binaryPath}.new`, '#!/bin/sh\nexit 1\n', 'utf-8');
+          await chmod(`${binaryPath}.new`, 0o755);
+          await rename(`${binaryPath}.new`, binaryPath);
+          return split;
+        });
+        const { startTeamV2 } = await import('../runtime-v2.js');
+        await expect(startTeamV2({
+          teamName: 'dispatch-team',
+          workerCount: 1,
+          agentTypes: ['codex'],
+          tasks: [{ subject: 'Dispatch test', description: 'Retain the unverified surface.' }],
+          cwd,
+        })).rejects.toThrow(/^worker_cleanup_incomplete$/);
+        const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config('dispatch-team')), 'utf8'));
+        expect(config.workers[0]).toMatchObject({
+          name: 'worker-1',
+          pane_id: 'cmux-worker-1',
+          proven_unspawned_pane: true,
+        });
+        expect(config.workers[0].launch_attempt_id).toBeUndefined();
+        const evidence = JSON.parse(await readFile(absPath(cwd, TeamPaths.root('dispatch-team') + '/startup-failure.json'), 'utf8'));
+        expect(evidence.rollback_error).toBe('worker_cleanup_incomplete:worker-1:provider_cleanup_unverified');
+        expect(evidence.launch_attempts).toContainEqual(
+          expect.objectContaining({ worker: 'worker-1', pane_id: 'cmux-worker-1', provider: 'codex', proven_unspawned: true }),
+        );
+        settlementFails = false;
+        const { shutdownTeamV2 } = await import('../runtime-v2.js');
+        await expect(shutdownTeamV2('dispatch-team', cwd, { force: true, timeoutMs: 0 })).resolves.toEqual({ outcome: 'cleaned' });
+        expect(deadPanes.has('cmux-worker-1')).toBe(true);
       } finally {
         vi.unstubAllEnvs();
       }
@@ -6214,6 +6401,408 @@ describe('runtime v2 startup inbox dispatch', () => {
       return { binaryPath, fixture, splitPath };
     }
 
+    it('releases a historical adopted claim owned by the retired worker during refusal settlement', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await commitRecoveryPaneThenRestart('historical-adoption-released');
+        const task1Path = absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1'));
+        const before = JSON.parse(await readFile(task1Path, 'utf8'));
+        expect(before).toMatchObject({ status: 'in_progress', owner: 'worker-1', recovery_adoption: { recovery_id: fixture.recoveryId } });
+        await writeFile(task1Path, JSON.stringify({
+          ...before,
+          recovery_adoption: {
+            ...before.recovery_adoption,
+            recovery_id: 'earlier-recovery',
+            request_id: 'earlier-request',
+            replacement_generation: 1,
+          },
+        }, null, 2));
+        await replaceCodexBinary(binaryPath);
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        const task = JSON.parse(await readFile(task1Path, 'utf8'));
+        expect(task).toMatchObject({ status: 'pending', version: before.version + 1 });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(task.recovery_reservation).toBeUndefined();
+        expect(task.recovery_adoption).toBeUndefined();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('releases an adopted task back to the queue when a retried recovery refuses the changed binary', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await commitRecoveryPaneThenRestart('adopted-task-released');
+        const before = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(before).toMatchObject({ status: 'in_progress', owner: 'worker-1', recovery_adoption: { recovery_id: fixture.recoveryId } });
+        expect(before.recovery_reservation).toBeUndefined();
+        await replaceCodexBinary(binaryPath);
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'pending', version: before.version + 1 });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(task.recovery_reservation).toBeUndefined();
+        expect(task.recovery_adoption).toBeUndefined();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('releases an ordinary task claim owned by a stopped replacement launch on refusal', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await commitRecoveryPaneThenRestart('ordinary-claim-released');
+        const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8'));
+        const worker = config.workers.find((candidate: { name?: string }) => candidate.name === 'worker-1');
+        const task2Path = absPath(cwd, TeamPaths.taskFile(fixture.teamName, '2'));
+        const launchAttemptId = worker.launch_attempt_id ?? 'committed-launch-attempt';
+        await replaceCodexBinary(binaryPath);
+        // Simulate the running replacement claiming another ordinary task after the saga's initial inventory snapshot
+        // but before retirement stops the provider.
+        launchMocks.retireAndCleanupCurrentWorkerLaunchAttempt.mockImplementationOnce(async (
+          _attempt: DurableWorkerLaunchAttempt,
+          _reason: string,
+          cleanup: () => Promise<boolean>,
+        ) => {
+          await writeFile(task2Path, JSON.stringify({
+            id: '2',
+            subject: 'Ordinary claimed task',
+            description: 'Claimed by the committed replacement before refusal.',
+            status: 'in_progress',
+            owner: 'worker-1',
+            version: 1,
+            claim: {
+              owner: 'worker-1',
+              token: 'ordinary-claim-token',
+              leased_until: '2099-01-01T00:00:00.000Z',
+              launch_attempt_id: launchAttemptId,
+            },
+            created_at: new Date().toISOString(),
+          }));
+          // The binary identity is restored during cleanup, while the saga remains in refusal cleanup mode.
+          attestationFault.accept = true;
+          return cleanup();
+        });
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        const task = JSON.parse(await readFile(task2Path, 'utf8'));
+        expect(task).toMatchObject({ status: 'pending', version: 2 });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(task.recovery_reservation).toBeUndefined();
+        expect(task.recovery_adoption).toBeUndefined();
+      } finally {
+        attestationFault.accept = false;
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('latches refusal claim harvesting when an adopted pane first fails attestation in the spawn path', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await commitRecoveryPaneThenRestart('spawn-refusal-latched-claims');
+        const task2Path = absPath(cwd, TeamPaths.taskFile(fixture.teamName, '2'));
+        await writeFile(task2Path, JSON.stringify({
+          id: '2',
+          subject: 'Ordinary claimed task',
+          description: 'Claimed by the replacement before the spawn-time refusal.',
+          status: 'in_progress',
+          owner: 'worker-1',
+          version: 1,
+          claim: {
+            owner: 'worker-1',
+            token: 'spawn-refusal-claim-token',
+            leased_until: '2099-01-01T00:00:00.000Z',
+          },
+          created_at: new Date().toISOString(),
+        }));
+        const adoptDefault = mocks.adoptWorkerPaneOwnership.getMockImplementation()!;
+        mocks.adoptWorkerPaneOwnership.mockImplementationOnce(async (input: AdoptWorkerPaneOwnershipInput) => {
+          // The descriptor passes the initial inventories, then the binary changes before the spawn-path check.
+          await replaceCodexBinary(binaryPath);
+          return adoptDefault(input);
+        });
+        launchMocks.retireAndCleanupCurrentWorkerLaunchAttempt.mockImplementationOnce(async (
+          _attempt: DurableWorkerLaunchAttempt,
+          _reason: string,
+          cleanup: () => Promise<boolean>,
+        ) => {
+          // Restoring the binary during cleanup must not hide the refusal from claim settlement.
+          attestationFault.accept = true;
+          return cleanup();
+        });
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+        const task = JSON.parse(await readFile(task2Path, 'utf8'));
+        expect(task).toMatchObject({ status: 'pending', version: 2 });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+      } finally {
+        attestationFault.accept = false;
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('keeps refusal claim settlement across owner retries when the binary is restored', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await commitRecoveryPaneThenRestart('refusal-settlement-retry');
+        const task2Path = absPath(cwd, TeamPaths.taskFile(fixture.teamName, '2'));
+        await writeFile(task2Path, JSON.stringify({
+          id: '2',
+          subject: 'Ordinary claimed task',
+          description: 'Claimed by the replacement before refusal.',
+          status: 'in_progress',
+          owner: 'worker-1',
+          version: 1,
+          claim: {
+            owner: 'worker-1',
+            token: 'retry-claim-token',
+            leased_until: '2099-01-01T00:00:00.000Z',
+          },
+          created_at: new Date().toISOString(),
+        }));
+        await replaceCodexBinary(binaryPath);
+        const task2Lock = join(absPath(cwd, TeamPaths.tasks(fixture.teamName)), '.lock-2');
+        let first: Awaited<ReturnType<typeof executeRecovery>>;
+        await withProcessIdentityFileLock(task2Lock, async () => {
+          first = await executeRecovery(fixture);
+        });
+        expect(first!).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).not.toMatchObject({ kind: 'final' });
+        const heldTask = JSON.parse(await readFile(task2Path, 'utf8'));
+        expect(heldTask).toMatchObject({ status: 'in_progress', owner: 'worker-1' });
+
+        // The next owner process sees the original binary identity restored, but claim settlement is still pending.
+        attestationFault.accept = true;
+        startNewOwnerProcess();
+        const second = await executeRecovery(fixture);
+        expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        const task = JSON.parse(await readFile(task2Path, 'utf8'));
+        expect(task).toMatchObject({ status: 'pending', version: 2 });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+        expect(existsSync(absPath(cwd, TeamPaths.recoveryRefusalSettlement(fixture.teamName, fixture.recoveryId)))).toBe(false);
+      } finally {
+        attestationFault.accept = false;
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('honors a same-attempt refusal latched during the initial task inventory after the binary is restored', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { fixture } = await commitRecoveryPaneThenRestart('same-attempt-latched-refusal');
+        const task2Path = absPath(cwd, TeamPaths.taskFile(fixture.teamName, '2'));
+        await writeFile(task2Path, JSON.stringify({
+          id: '2',
+          subject: 'Ordinary claimed task',
+          description: 'Claimed by the replacement before the inventory refusal.',
+          status: 'in_progress',
+          owner: 'worker-1',
+          version: 1,
+          claim: {
+            owner: 'worker-1',
+            token: 'same-attempt-claim-token',
+            leased_until: '2099-01-01T00:00:00.000Z',
+          },
+          created_at: new Date().toISOString(),
+        }));
+        let restored = false;
+        attestationFault.assertCount = 0;
+        attestationFault.onAssert = (count) => {
+          if (count !== 3) return;
+          // The refusal is detected in the initial inventory; restore the binary while its refusal marker is published.
+          queueMicrotask(() => {
+            restored = true;
+            attestationFault.accept = true;
+          });
+          throw new Error('worker_binary_attestation_failed:codex:binary_replaced');
+        };
+        const result = await executeRecovery(fixture);
+        expect(restored).toBe(true);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+        const task = JSON.parse(await readFile(task2Path, 'utf8'));
+        expect(task).toMatchObject({ status: 'pending', version: 2 });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+      } finally {
+        attestationFault.accept = false;
+        attestationFault.assertCount = 0;
+        attestationFault.onAssert = undefined;
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('settles a known refusal without validating an unreadable continuation checkpoint', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture, splitPath } = await commitRecoveryPaneThenRestart('adopted-checkpoint-unreadable');
+        const before = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(before).toMatchObject({ status: 'in_progress', recovery_adoption: { recovery_id: fixture.recoveryId } });
+        await writeFile(before.recovery_adoption.checkpoint_path, '{bad checkpoint', 'utf8');
+        await replaceCodexBinary(binaryPath);
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+        expect(existsSync(splitPath)).toBe(false);
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'pending' });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(task.recovery_reservation).toBeUndefined();
+        expect(task.recovery_adoption).toBeUndefined();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('handles a known attestation refusal before re-resolving a vanished binary', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture, deadPanes } = await setUpAttestedCodexRecovery('vanished-binary-marker');
+        const splitDir = absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId));
+        await mkdir(splitDir, { recursive: true });
+        await writeFile(join(splitDir, 'leftover.json'), JSON.stringify({ pane_id: '%2' }), 'utf8');
+        deadPanes.add('%2');
+        mocks.adoptWorkerPaneOwnership.mockResolvedValue({ ok: false, reason: 'pane_membership_unavailable' });
+        await rm(binaryPath);
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(await readdir(splitDir)).toEqual([]);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('refuses a provider whose binary fails attestation at the gate spawn and settles the adopted task', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { fixture } = await setUpAttestedCodexRecovery('gate-attestation-refused');
+        await seedOwnedRecoveryTask(fixture.teamName);
+        mocks.recoveryGateExit = 'attestation-failed';
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.spawnOwnedWorkerInPane).toHaveBeenCalled();
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalled();
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'pending' });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(task.recovery_reservation).toBeUndefined();
+        expect(task.recovery_adoption).toBeUndefined();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+        const launch = mocks.spawnOwnedWorkerInPane.mock.calls.at(-1)?.[2] as { envVars?: Record<string, string> };
+        expect(JSON.parse(launch.envVars?.OMC_RECOVERY_GATE_SPEC ?? '{}')).toMatchObject({
+          agentType: 'codex',
+          providerArgv: [expect.any(String)],
+          binaryAttestation: { status: 'attested' },
+        });
+      } finally {
+        mocks.recoveryGateExit = 'none';
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('settles late ordinary claims when the activation gate refuses attestation', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { fixture } = await setUpAttestedCodexRecovery('gate-attestation-late-claim');
+        await seedOwnedRecoveryTask(fixture.teamName);
+        const task2Path = absPath(cwd, TeamPaths.taskFile(fixture.teamName, '2'));
+        const spawnDefault = mocks.spawnOwnedWorkerInPane.getMockImplementation()!;
+        mocks.spawnOwnedWorkerInPane.mockImplementationOnce(async (...args: unknown[]) => {
+          const spawned = await spawnDefault(...args);
+          await writeFile(task2Path, JSON.stringify({
+            id: '2',
+            subject: 'Late ordinary claim',
+            description: 'Claimed while the activation gate was waiting.',
+            status: 'in_progress',
+            owner: 'worker-1',
+            version: 1,
+            claim: {
+              owner: 'worker-1',
+              token: 'late-gate-claim-token',
+              leased_until: '2099-01-01T00:00:00.000Z',
+            },
+            created_at: new Date().toISOString(),
+          }));
+          return spawned;
+        });
+        mocks.recoveryGateExit = 'attestation-failed';
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        const task = JSON.parse(await readFile(task2Path, 'utf8'));
+        expect(task).toMatchObject({ status: 'pending', version: 2 });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+      } finally {
+        mocks.recoveryGateExit = 'none';
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('settles older recorded split panes when the activation gate refuses attestation', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { fixture } = await setUpAttestedCodexRecovery('gate-attestation-refused-leftover');
+        await seedOwnedRecoveryTask(fixture.teamName);
+        const splitDir = absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId));
+        await mkdir(splitDir, { recursive: true });
+        const olderMarker = join(splitDir, 'older-split.json');
+        await writeFile(olderMarker, JSON.stringify({ pane_id: '%3' }), 'utf8');
+        mocks.recoveryGateExit = 'attestation-failed';
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%3' }));
+        expect(existsSync(olderMarker)).toBe(false);
+        expect(await splitMarkers(fixture.teamName, fixture.recoveryId)).toEqual([]);
+      } finally {
+        mocks.recoveryGateExit = 'none';
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('stops an adopted recovery pane whose binary was replaced, and clears its split marker once the pane is dead', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       try {
@@ -6230,6 +6819,25 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
+    it('refuses an adopted committed pane before rebuilding its context when the binary vanished', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture, splitPath } = await commitRecoveryPaneThenRestart('adopted-vanished');
+        await rm(binaryPath);
+        const spawnsBeforeRetry = mocks.spawnOwnedWorkerInPane.mock.calls.length;
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.spawnOwnedWorkerInPane).toHaveBeenCalledTimes(spawnsBeforeRetry);
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+        expect(existsSync(splitPath)).toBe(false);
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'pending' });
+        expect(task.recovery_adoption).toBeUndefined();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('keeps the split marker of an adopted pane that cannot be proven dead and reports a transient cleanup failure', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       try {
@@ -6241,6 +6849,148 @@ describe('runtime v2 startup inbox dispatch', () => {
         expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
         expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
         expect(existsSync(splitPath)).toBe(true);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('resumes a pending adopted-pane retirement before rejecting unknown liveness', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture, splitPath } = await commitRecoveryPaneThenRestart('adopted-retirement-retry');
+        await replaceCodexBinary(binaryPath);
+        let retirementPending = false;
+        launchMocks.isWorkerLaunchRetirementPending.mockImplementation(async () => retirementPending);
+        launchMocks.observeWorkerLaunchProvider.mockImplementation(async () => retirementPending ? 'unknown' : 'dead');
+        launchMocks.retireAndCleanupCurrentWorkerLaunchAttempt.mockImplementation(async (
+          _attempt: DurableWorkerLaunchAttempt,
+          _reason: string,
+          cleanup: () => Promise<boolean>,
+        ) => {
+          const cleaned = await cleanup();
+          retirementPending = !cleaned;
+          return cleaned;
+        });
+        mocks.killOwnedWorkerPane.mockRejectedValue(new Error('owned_pane_tmux_server_identity_unknown'));
+        const first = await executeRecovery(fixture);
+        expect(first).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+        expect(retirementPending).toBe(true);
+        expect(existsSync(splitPath)).toBe(true);
+
+        mocks.killOwnedWorkerPane.mockResolvedValue(undefined);
+        mocks.getWorkerLiveness.mockResolvedValue('dead');
+        const second = await executeRecovery(fixture);
+        expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+        expect(existsSync(splitPath)).toBe(false);
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'pending' });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(task.recovery_adoption).toBeUndefined();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('resumes adopted-pane retirement when the pane died before liveness recovered', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture, splitPath } = await commitRecoveryPaneThenRestart('adopted-pane-gone-retry');
+        await replaceCodexBinary(binaryPath);
+        let retirementPending = false;
+        let killed = false;
+        let transientLivenessUnknown = false;
+        launchMocks.isWorkerLaunchRetirementPending.mockImplementation(async () => retirementPending);
+        launchMocks.observeWorkerLaunchProvider.mockImplementation(async () => retirementPending ? 'unknown' : 'dead');
+        launchMocks.retireAndCleanupCurrentWorkerLaunchAttempt.mockImplementation(async (
+          _attempt: DurableWorkerLaunchAttempt,
+          _reason: string,
+          cleanup: () => Promise<boolean>,
+        ) => {
+          const cleaned = await cleanup();
+          retirementPending = !cleaned;
+          return cleaned;
+        });
+        mocks.getWorkerLiveness.mockImplementation(async (paneId: string) => {
+          if (paneId === '%2') {
+            if (!killed) return 'alive';
+            if (transientLivenessUnknown) {
+              transientLivenessUnknown = false;
+              return 'unknown';
+            }
+            return 'dead';
+          }
+          return paneId === '%91' ? 'dead' : 'alive';
+        });
+        mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
+          if (ownership.paneId === '%2') {
+            killed = true;
+            transientLivenessUnknown = true;
+          }
+        });
+        const first = await executeRecovery(fixture);
+        expect(first).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+        expect(retirementPending).toBe(true);
+        expect(existsSync(splitPath)).toBe(true);
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledTimes(1);
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+
+        const second = await executeRecovery(fixture);
+        expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(existsSync(splitPath)).toBe(false);
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledTimes(1);
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'pending' });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(task.recovery_adoption).toBeUndefined();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('terminates the captured pane tree before accepting an already-dead refused adopted pane', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await commitRecoveryPaneThenRestart('adopted-pane-dead-tree');
+        await replaceCodexBinary(binaryPath);
+        vi.stubEnv('OMC_TEAM_KILL_PANE_TREE', '1');
+        const detached = { panePid: 4001, pids: [4002], startIdentities: new Map([[4002, 'start-4002']]) };
+        const events: string[] = [];
+        let paneGone = false;
+        mocks.getWorkerLiveness.mockImplementation(async (paneId: string) => {
+          if (paneId === '%2') return paneGone ? 'dead' : 'alive';
+          return paneId === '%91' ? 'dead' : 'alive';
+        });
+        mocks.capturePaneProcessTree.mockImplementation(async () => {
+          events.push('capture');
+          return detached;
+        });
+        mocks.terminatePaneProcessTree.mockImplementation(async (captured: unknown) => {
+          events.push(captured === detached ? 'terminate' : 'terminate other');
+        });
+        launchMocks.retireAndCleanupCurrentWorkerLaunchAttempt.mockImplementation(async (
+          _attempt: DurableWorkerLaunchAttempt,
+          _reason: string,
+          cleanup: () => Promise<boolean>,
+          beforeProviderTermination?: () => Promise<unknown>,
+        ) => {
+          await beforeProviderTermination?.();
+          events.push('provider terminated');
+          paneGone = true;
+          return cleanup();
+        });
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+        expect(mocks.terminatePaneProcessTree).toHaveBeenCalledWith(detached);
+        expect(events).toEqual(['capture', 'provider terminated', 'terminate']);
       } finally {
         vi.unstubAllEnvs();
       }
@@ -6348,6 +7098,235 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
+    it('preserves the proven pane when split marker update and removal both fail', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('split-marker-clear-fails');
+        await seedOwnedRecoveryTask(fixture.teamName);
+        let markerPath = '';
+        const splitDefault = mocks.splitTeamWorkerPaneWithEvidence.getMockImplementation()!;
+        mocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (...args: unknown[]) => {
+          const [marker] = await splitMarkers(fixture.teamName, fixture.recoveryId);
+          markerPath = join(
+            absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId)),
+            marker,
+          );
+          atomicWriteControl.failCanonicalPath = markerPath;
+          atomicWriteControl.failRemovePath = markerPath;
+          atomicWriteControl.failRemoveRemaining = 1;
+          await replaceCodexBinary(binaryPath);
+          return splitDefault(...args);
+        });
+        const first = await executeRecovery(fixture);
+        expect(first).toMatchObject({ outcome: 'failed', committed: false, error: 'runtime_owner_unavailable' });
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+        expect(await splitMarkers(fixture.teamName, fixture.recoveryId)).toHaveLength(1);
+        const fallbackDir = absPath(cwd, TeamPaths.recoveryPaneRollbackFailures(fixture.teamName, fixture.recoveryId));
+        expect((await readdir(fallbackDir)).length).toBeGreaterThan(0);
+
+        atomicWriteControl.failCanonicalPath = undefined;
+        atomicWriteControl.failRemovePath = undefined;
+        startNewOwnerProcess();
+        const second = await executeRecovery(fixture);
+        expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(await splitMarkers(fixture.teamName, fixture.recoveryId)).toEqual([]);
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'pending' });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+      } finally {
+        atomicWriteControl.failCanonicalPath = undefined;
+        atomicWriteControl.failRemovePath = undefined;
+        atomicWriteControl.failRemoveRemaining = 0;
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('preserves the proven pane identity when marker publication and immediate cleanup both fail', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture, deadPanes } = await setUpAttestedCodexRecovery('split-marker-write-fails-cleanup-retry');
+        await seedOwnedRecoveryTask(fixture.teamName);
+        atomicWriteControl.failOpenDirectory = absPath(
+          cwd,
+          TeamPaths.recoveryPaneRollbackFailures(fixture.teamName, fixture.recoveryId),
+        );
+        atomicWriteControl.failOpenRemaining = 1;
+        const splitDefault = mocks.splitTeamWorkerPaneWithEvidence.getMockImplementation()!;
+        mocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (...args: unknown[]) => {
+          const [marker] = await splitMarkers(fixture.teamName, fixture.recoveryId);
+          atomicWriteControl.failCanonicalPath = join(
+            absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId)),
+            marker,
+          );
+          await replaceCodexBinary(binaryPath);
+          return splitDefault(...args);
+        });
+        mocks.killOwnedWorkerPane.mockRejectedValue(new Error('owned_pane_tmux_server_identity_unknown'));
+        const first = await executeRecovery(fixture);
+        expect(first).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+        expect(await splitMarkers(fixture.teamName, fixture.recoveryId)).toHaveLength(1);
+
+        atomicWriteControl.failCanonicalPath = undefined;
+        startNewOwnerProcess();
+        mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
+          deadPanes.add(ownership.paneId);
+        });
+        const second = await executeRecovery(fixture);
+        expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.killOwnedWorkerPane).toHaveBeenLastCalledWith(expect.objectContaining({ paneId: '%2' }));
+        expect(await splitMarkers(fixture.teamName, fixture.recoveryId)).toEqual([]);
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'pending' });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(task.recovery_reservation).toBeUndefined();
+        expect(task.recovery_adoption).toBeUndefined();
+      } finally {
+        atomicWriteControl.failCanonicalPath = undefined;
+        atomicWriteControl.failOpenDirectory = undefined;
+        atomicWriteControl.failOpenRemaining = 0;
+        vi.unstubAllEnvs();
+      }
+    });
+
+    const canMakeDirectoryUnreadable =
+      process.platform !== 'win32' && (process.getuid?.() ?? 0) !== 0;
+
+    it.skipIf(!canMakeDirectoryUnreadable)('keeps a refused recovery transient when the split marker directory cannot be read', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('split-dir-unreadable');
+        await replaceCodexBinary(binaryPath);
+        const splitsDir = absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId));
+        await mkdir(splitsDir, { recursive: true });
+        await chmod(splitsDir, 0o000);
+        try {
+          const result = await executeRecovery(fixture);
+          expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+          expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+          expect(mocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+          expect(readRecoveryOutcome(cwd, fixture.requestId)).not.toMatchObject({ kind: 'final' });
+        } finally {
+          await chmod(splitsDir, 0o755);
+        }
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('keeps a refused recovery transient when a split marker is incomplete', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('split-marker-incomplete');
+        await replaceCodexBinary(binaryPath);
+        const splitsDir = absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId));
+        await mkdir(splitsDir, { recursive: true });
+        await writeFile(join(splitsDir, 'attempt-a.json'), '{}', 'utf8');
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+        expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).not.toMatchObject({ kind: 'final' });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('keeps a refused recovery transient when the split marker names no pane and no fallback evidence exists', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('split-marker-null-pane');
+        await seedOwnedRecoveryTask(fixture.teamName);
+        await replaceCodexBinary(binaryPath);
+        const splitsDir = absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId));
+        await mkdir(splitsDir, { recursive: true });
+        const markerPath = join(splitsDir, 'attempt-a.json');
+        await writeFile(markerPath, JSON.stringify({ pane_id: null }), 'utf8');
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+        expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+        expect(existsSync(markerPath)).toBe(true);
+        const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8'));
+        expect(config.active_recovery?.recovery_id).toBe(fixture.recoveryId);
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'in_progress', owner: 'worker-1' });
+        expect(task.claim?.token).toBe('owned-claim-token');
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).not.toMatchObject({ kind: 'final' });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('ignores malformed fallback rollback evidence when the split marker names no pane', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('split-marker-null-malformed-fallback');
+        await seedOwnedRecoveryTask(fixture.teamName);
+        await replaceCodexBinary(binaryPath);
+        const splitsDir = absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId));
+        await mkdir(splitsDir, { recursive: true });
+        const markerPath = join(splitsDir, 'attempt-a.json');
+        await writeFile(markerPath, JSON.stringify({ pane_id: null }), 'utf8');
+        const fallbackDir = absPath(cwd, TeamPaths.recoveryPaneRollbackFailures(fixture.teamName, fixture.recoveryId));
+        await mkdir(fallbackDir, { recursive: true });
+        await writeFile(join(fallbackDir, 'bad-json.json'), '{bad', 'utf8');
+        await writeFile(join(fallbackDir, 'bad-fields.json'), JSON.stringify({
+          recovery_id: fixture.recoveryId,
+          pane_attempt_id: 'attempt-a',
+          pane_id: 42,
+        }), 'utf8');
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+        expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+        expect(existsSync(markerPath)).toBe(true);
+        const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8'));
+        expect(config.active_recovery?.recovery_id).toBe(fixture.recoveryId);
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'in_progress', owner: 'worker-1' });
+        expect(task.claim?.token).toBe('owned-claim-token');
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).not.toMatchObject({ kind: 'final' });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('ignores foreign fallback rollback evidence when the split marker names no pane', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('split-marker-null-foreign-fallback');
+        await seedOwnedRecoveryTask(fixture.teamName);
+        await replaceCodexBinary(binaryPath);
+        const splitsDir = absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId));
+        await mkdir(splitsDir, { recursive: true });
+        const markerPath = join(splitsDir, 'attempt-a.json');
+        await writeFile(markerPath, JSON.stringify({ pane_id: null }), 'utf8');
+        const fallbackDir = absPath(cwd, TeamPaths.recoveryPaneRollbackFailures(fixture.teamName, fixture.recoveryId));
+        await mkdir(fallbackDir, { recursive: true });
+        await writeFile(join(fallbackDir, 'foreign-recovery.json'), JSON.stringify({
+          recovery_id: 'other-recovery',
+          pane_attempt_id: 'attempt-a',
+          pane_id: '%2',
+        }), 'utf8');
+        await writeFile(join(fallbackDir, 'foreign-attempt.json'), JSON.stringify({
+          recovery_id: fixture.recoveryId,
+          pane_attempt_id: 'other-attempt',
+          pane_id: '%3',
+        }), 'utf8');
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+        expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+        expect(existsSync(markerPath)).toBe(true);
+        const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8'));
+        expect(config.active_recovery?.recovery_id).toBe(fixture.recoveryId);
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'in_progress', owner: 'worker-1' });
+        expect(task.claim?.token).toBe('owned-claim-token');
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).not.toMatchObject({ kind: 'final' });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('clears the marker of a leftover pane that is dead and can no longer be adopted, so the retry ends the refusal', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       try {
@@ -6408,6 +7387,333 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
+    it('settles a refused committed recovery whose pane vanished while its provider is alive', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture, splitPath } = await commitRecoveryPaneThenRestart('committed-pane-gone-provider-alive');
+        const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8'));
+        const worker = config.workers.find((candidate: { name?: string }) => candidate.name === 'worker-1');
+        await replaceCodexBinary(binaryPath);
+        const committedLaunch = {
+          attempt_id: worker.launch_attempt_id ?? 'committed-launch-attempt',
+          nonce: 'committed-launch-nonce',
+          pane_id: '%2',
+          context: {
+            kind: 'recovery',
+            recovery_id: fixture.recoveryId,
+            replacement_generation: 1,
+            pane_attempt_id: worker.pane_attempt_id,
+          },
+        } as never;
+        launchMocks.loadCurrentWorkerLaunchAttempt.mockResolvedValue(committedLaunch);
+        launchMocks.loadWorkerLaunchAttempt.mockResolvedValue(committedLaunch);
+        launchMocks.observeWorkerLaunchProvider.mockResolvedValue('alive');
+        // The tmux pane is gone while its provider launch is still alive.
+        mocks.getWorkerLiveness.mockImplementation(async (paneId: string) => paneId === '%91' ? 'dead' : 'dead');
+        mocks.adoptWorkerPaneOwnership.mockResolvedValue({ ok: false, reason: 'pane_membership_unavailable' });
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(existsSync(splitPath)).toBe(false);
+        expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'pending' });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(task.recovery_adoption).toBeUndefined();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('settles remaining recorded split panes when a committed adopted pane is refused', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await commitRecoveryPaneThenRestart('adopted-refusal-settles-splits');
+        await replaceCodexBinary(binaryPath);
+        const splitsDir = absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId));
+        const extraMarker = join(splitsDir, 'earlier-split.json');
+        await writeFile(extraMarker, JSON.stringify({ pane_id: '%3' }));
+        const dead = new Set(['%91']);
+        mocks.getWorkerLiveness.mockImplementation(async (paneId: string) => dead.has(paneId) ? 'dead' : 'alive');
+        mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
+          dead.add(ownership.paneId);
+        });
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%3' }));
+        expect(existsSync(extraMarker)).toBe(false);
+        expect(await splitMarkers(fixture.teamName, fixture.recoveryId)).toEqual([]);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('keeps committed-pane refusal transient when another recorded split pane cannot be stopped', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await commitRecoveryPaneThenRestart('adopted-refusal-split-unproven');
+        await replaceCodexBinary(binaryPath);
+        const splitsDir = absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId));
+        const extraMarker = join(splitsDir, 'earlier-split.json');
+        await writeFile(extraMarker, JSON.stringify({ pane_id: '%3' }));
+        const dead = new Set(['%91']);
+        mocks.getWorkerLiveness.mockImplementation(async (paneId: string) => dead.has(paneId) ? 'dead' : 'alive');
+        mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
+          if (ownership.paneId === '%3') throw new Error('owned_pane_tmux_server_identity_unknown');
+          dead.add(ownership.paneId);
+        });
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+        expect(existsSync(extraMarker)).toBe(true);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('does not retain a refusal settlement marker when liveness is unknown before cleanup', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('unknown-liveness-refusal');
+        await replaceCodexBinary(binaryPath);
+        launchMocks.loadWorkerLaunchAttempt.mockResolvedValue(null);
+        const first = await executeRecovery(fixture);
+        expect(first).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_liveness_unknown' });
+        expect(existsSync(absPath(cwd, TeamPaths.recoveryRefusalSettlement(fixture.teamName, fixture.recoveryId)))).toBe(false);
+
+        const workspaceHash = createHash('sha256').update(cwd).digest('hex');
+        const intentPath = absPath(cwd, TeamPaths.recoveryIntent(fixture.teamName, fixture.recoveryId));
+        await mkdir(join(intentPath, '..'), { recursive: true });
+        await writeFile(intentPath, JSON.stringify({
+          schema_version: 1,
+          kind: 'recover-worker',
+          request_id: fixture.requestId,
+          recovery_id: fixture.recoveryId,
+          operation: 'recover-worker',
+          workspace_hash: workspaceHash,
+          payload_hash: canonicalRecoveryPayloadHash({
+            operation: 'recover-worker',
+            workspaceHash,
+            teamName: fixture.teamName,
+            workerName: 'worker-1',
+            instanceId: fixture.instanceId,
+          }),
+          team_name: fixture.teamName,
+          worker_name: 'worker-1',
+          instance_id: fixture.instanceId,
+          created_at: new Date(Date.now() - 301_000).toISOString(),
+        }));
+        attestationFault.accept = true;
+        const second = await executeRecovery(fixture);
+        expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'recovery_request_timeout' });
+        const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8'));
+        expect(config.active_recovery).toBeUndefined();
+      } finally {
+        attestationFault.accept = false;
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('recovers a persisted gate refusal from its durable terminal before replaying owned tasks', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { fixture } = await setUpAttestedCodexRecovery('persisted-gate-refusal');
+        const task2Path = absPath(cwd, TeamPaths.taskFile(fixture.teamName, '2'));
+        await mkdir(join(task2Path, '..'), { recursive: true });
+        await writeFile(task2Path, JSON.stringify({
+          id: '2',
+          subject: 'Late ordinary claim',
+          description: 'Claimed before the owner crash.',
+          status: 'in_progress',
+          owner: 'worker-1',
+          version: 1,
+          claim: {
+            owner: 'worker-1',
+            token: 'persisted-gate-claim-token',
+            leased_until: '2099-01-01T00:00:00.000Z',
+          },
+          created_at: new Date().toISOString(),
+        }));
+        const terminalPath = absPath(
+          cwd,
+          `${TeamPaths.recoveryRun(fixture.teamName, fixture.recoveryId, 'durable-gate-attempt')}.terminal`,
+        );
+        await mkdir(join(terminalPath, '..'), { recursive: true });
+        await writeFile(terminalPath, JSON.stringify({
+          recovery_id: fixture.recoveryId,
+          worker_name: 'worker-1',
+          replacement_generation: 1,
+          pane_attempt_id: 'durable-gate-attempt',
+          launch_attempt_id: 'attempt-worker-1',
+          launch_nonce: 'nonce-worker-1',
+          outcome: 'binary_attestation_failed',
+          cleanup_verified: true,
+          provider_pid: null,
+          error: 'worker_binary_attestation_failed:codex:binary_replaced',
+          written_at: new Date().toISOString(),
+        }));
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        const task = JSON.parse(await readFile(task2Path, 'utf8'));
+        expect(task).toMatchObject({ status: 'pending', version: 2 });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+        const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8'));
+        expect(config.active_recovery).toBeUndefined();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it.each([
+      { label: 'recovery-id', overrides: { recovery_id: 'foreign-recovery-id' } },
+      { label: 'worker-name', overrides: { worker_name: 'worker-2' } },
+      { label: 'replacement-generation', overrides: { replacement_generation: 2 } },
+      { label: 'pane-attempt-directory', overrides: { pane_attempt_id: 'foreign-gate-attempt' } },
+    ])('does not settle from a foreign persisted gate refusal terminal ($label)', async ({ label, overrides }) => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { fixture } = await setUpAttestedCodexRecovery(`foreign-gate-${label}`);
+        const task2Path = absPath(cwd, TeamPaths.taskFile(fixture.teamName, '2'));
+        await mkdir(join(task2Path, '..'), { recursive: true });
+        await writeFile(task2Path, JSON.stringify({
+          id: '2',
+          subject: 'Late ordinary claim',
+          description: 'Claimed before the owner crash.',
+          status: 'in_progress',
+          owner: 'worker-1',
+          version: 1,
+          claim: {
+            owner: 'worker-1',
+            token: `foreign-gate-claim-${label}`,
+            leased_until: '2099-01-01T00:00:00.000Z',
+          },
+          created_at: new Date().toISOString(),
+        }));
+        const terminalPath = absPath(
+          cwd,
+          `${TeamPaths.recoveryRun(fixture.teamName, fixture.recoveryId, 'durable-gate-attempt')}.terminal`,
+        );
+        await mkdir(join(terminalPath, '..'), { recursive: true });
+        await writeFile(terminalPath, JSON.stringify({
+          recovery_id: fixture.recoveryId,
+          worker_name: 'worker-1',
+          replacement_generation: 1,
+          pane_attempt_id: 'durable-gate-attempt',
+          launch_attempt_id: 'attempt-worker-1',
+          launch_nonce: 'nonce-worker-1',
+          outcome: 'binary_attestation_failed',
+          cleanup_verified: true,
+          provider_pid: null,
+          error: 'worker_binary_attestation_failed:codex:binary_replaced',
+          written_at: new Date().toISOString(),
+          ...overrides,
+        }));
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'recovery_checkpoint_missing' });
+        expect(existsSync(absPath(cwd, TeamPaths.recoveryRefusalSettlement(fixture.teamName, fixture.recoveryId)))).toBe(false);
+        expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+        expect(mocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+        const task = JSON.parse(await readFile(task2Path, 'utf8'));
+        expect(task).toMatchObject({ status: 'in_progress', owner: 'worker-1' });
+        expect(task.claim).toBeDefined();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('keeps gate-side refusal settlement transient when claim signatures churn through every pass', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      let churning = false;
+      let churnVersion = 1;
+      try {
+        const { fixture } = await setUpAttestedCodexRecovery('gate-settlement-churn');
+        await seedOwnedRecoveryTask(fixture.teamName);
+        const task2Path = absPath(cwd, TeamPaths.taskFile(fixture.teamName, '2'));
+        const spawnDefault = mocks.spawnOwnedWorkerInPane.getMockImplementation()!;
+        mocks.spawnOwnedWorkerInPane.mockImplementationOnce(async (...args: unknown[]) => {
+          const spawned = await spawnDefault(...args);
+          await writeFile(task2Path, JSON.stringify({
+            id: '2',
+            subject: 'Late ordinary claim',
+            description: 'Claimed while the activation gate was waiting.',
+            status: 'in_progress',
+            owner: 'worker-1',
+            version: churnVersion,
+            claim: {
+              owner: 'worker-1',
+              token: `churn-${churnVersion}`,
+              leased_until: '2099-01-01T00:00:00.000Z',
+            },
+            created_at: new Date().toISOString(),
+          }));
+          churning = true;
+          return spawned;
+        });
+        atomicWriteControl.afterWrite = (writtenPath) => {
+          if (!churning) return;
+          if (writtenPath !== task2Path && !writtenPath.startsWith(`${task2Path}.`)) return;
+          churnVersion += 1;
+          writeFileSync(writtenPath, JSON.stringify({
+            id: '2',
+            subject: 'Late ordinary claim',
+            description: 'Claimed while the activation gate was waiting.',
+            status: 'in_progress',
+            owner: 'worker-1',
+            version: churnVersion,
+            claim: {
+              owner: 'worker-1',
+              token: `churn-${churnVersion}`,
+              leased_until: '2099-01-01T00:00:00.000Z',
+            },
+            created_at: new Date().toISOString(),
+          }));
+        };
+        mocks.recoveryGateExit = 'attestation-failed';
+        const first = await executeRecovery(fixture);
+        expect(first).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+        expect(churnVersion).toBe(4);
+        expect(JSON.parse(await readFile(task2Path, 'utf8'))).toMatchObject({
+          status: 'in_progress',
+          owner: 'worker-1',
+          version: 4,
+        });
+        expect(readRecoveryOutcome(cwd, fixture.requestId)?.kind).not.toBe('final');
+        expect(JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8')).active_recovery)
+          .toMatchObject({ recovery_id: fixture.recoveryId });
+
+        churning = false;
+        const second = await executeRecovery(fixture);
+        expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        const settled = JSON.parse(await readFile(task2Path, 'utf8'));
+        expect(settled).toMatchObject({ status: 'pending', version: 5 });
+        expect(settled.owner).toBeUndefined();
+        expect(settled.claim).toBeUndefined();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+        expect(JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8')).active_recovery)
+          .toBeUndefined();
+      } finally {
+        churning = false;
+        atomicWriteControl.afterWrite = undefined;
+        mocks.recoveryGateExit = 'none';
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('stops a current recovery launch whose binary was replaced while its pane is not dead', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       try {
@@ -6454,6 +7760,123 @@ describe('runtime v2 startup inbox dispatch', () => {
         expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
         expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
         expect(await splitMarkers(fixture.teamName, fixture.recoveryId)).toEqual([]);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('keeps refusal settlement active past the deadline when a late post-split claim is held', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('split-refusal-held-claim');
+        const task2Path = absPath(cwd, TeamPaths.taskFile(fixture.teamName, '2'));
+        const splitDefault = mocks.splitTeamWorkerPaneWithEvidence.getMockImplementation()!;
+        mocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (...args: unknown[]) => {
+          await replaceCodexBinary(binaryPath);
+          await writeFile(task2Path, JSON.stringify({
+            id: '2',
+            subject: 'Late post-split claim',
+            description: 'Claimed while the split was refused.',
+            status: 'in_progress',
+            owner: 'worker-1',
+            version: 1,
+            claim: {
+              owner: 'worker-1',
+              token: 'late-split-claim-token',
+              leased_until: '2099-01-01T00:00:00.000Z',
+            },
+            created_at: new Date().toISOString(),
+          }));
+          return splitDefault(...args);
+        });
+        const task2Lock = join(absPath(cwd, TeamPaths.tasks(fixture.teamName)), '.lock-2');
+        let first: Awaited<ReturnType<typeof executeRecovery>> | undefined;
+        await withProcessIdentityFileLock(task2Lock, async () => {
+          first = await executeRecovery(fixture);
+        });
+        expect(first).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+        expect(readRecoveryOutcome(cwd, fixture.requestId)?.kind).not.toBe('final');
+        expect(JSON.parse(await readFile(task2Path, 'utf8'))).toMatchObject({ status: 'in_progress', owner: 'worker-1' });
+
+        const workspaceHash = createHash('sha256').update(cwd).digest('hex');
+        const intentPath = absPath(cwd, TeamPaths.recoveryIntent(fixture.teamName, fixture.recoveryId));
+        await mkdir(join(intentPath, '..'), { recursive: true });
+        await writeFile(intentPath, JSON.stringify({
+          schema_version: 1,
+          kind: 'recover-worker',
+          request_id: fixture.requestId,
+          recovery_id: fixture.recoveryId,
+          operation: 'recover-worker',
+          workspace_hash: workspaceHash,
+          payload_hash: canonicalRecoveryPayloadHash({
+            operation: 'recover-worker',
+            workspaceHash,
+            teamName: fixture.teamName,
+            workerName: 'worker-1',
+            instanceId: fixture.instanceId,
+          }),
+          team_name: fixture.teamName,
+          worker_name: 'worker-1',
+          instance_id: fixture.instanceId,
+          created_at: new Date(Date.now() - 301_000).toISOString(),
+        }));
+        const second = await executeRecovery(fixture);
+        expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        const task = JSON.parse(await readFile(task2Path, 'utf8'));
+        expect(task).toMatchObject({ status: 'pending', version: 2 });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8'));
+        expect(config.active_recovery).toBeUndefined();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('settles older recorded split panes when a post-split attestation refusal stops a new pane', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture, deadPanes } = await setUpAttestedCodexRecovery('post-split-refusal-leftover');
+        await seedOwnedRecoveryTask(fixture.teamName);
+        const splitDir = absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId));
+        await mkdir(splitDir, { recursive: true });
+        const olderMarker = join(splitDir, 'older-split.json');
+        await writeFile(olderMarker, JSON.stringify({ pane_id: '%3' }), 'utf8');
+        const splitDefault = mocks.splitTeamWorkerPaneWithEvidence.getMockImplementation()!;
+        mocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (...args: unknown[]) => {
+          await replaceCodexBinary(binaryPath);
+          return splitDefault(...args);
+        });
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(deadPanes.has('%3')).toBe(true);
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%3' }));
+        expect(existsSync(olderMarker)).toBe(false);
+        expect(await splitMarkers(fixture.teamName, fixture.recoveryId)).toEqual([]);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('stops the split pane when the binary vanishes during the split, and ends the refusal cleanly', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('vanished-during-split');
+        await seedOwnedRecoveryTask(fixture.teamName);
+        const splitDefault = mocks.splitTeamWorkerPaneWithEvidence.getMockImplementation()!;
+        mocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (...args: unknown[]) => {
+          // The binary passes the pre-split check, then vanishes while the pane is split.
+          await rm(binaryPath);
+          return splitDefault(...args);
+        });
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+        expect(await splitMarkers(fixture.teamName, fixture.recoveryId)).toEqual([]);
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'pending' });
+        expect(task.recovery_reservation).toBeUndefined();
       } finally {
         vi.unstubAllEnvs();
       }
@@ -6539,6 +7962,33 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
+    it('ignores unpublished temporary split markers when refusing attestation', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('temp-split-marker');
+        await replaceCodexBinary(binaryPath);
+        const splitDir = absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId));
+        await mkdir(splitDir, { recursive: true });
+        const tempMarker = join(
+          splitDir,
+          'abandoned-gate-attempt.json.1234.00000000-0000-4000-8000-000000000000.tmp',
+        );
+        await writeFile(tempMarker, '{"schema_version":1,"pane_id":', 'utf8');
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+        expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+        expect(existsSync(tempMarker)).toBe(true);
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('recovers a replaced binary as before when the switch is off', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '');
       try {
@@ -6548,6 +7998,8 @@ describe('runtime v2 startup inbox dispatch', () => {
         expect(result).toMatchObject({ outcome: 'recovered', committed: true, newPaneId: '%2' });
         expect(mocks.spawnOwnedWorkerInPane).toHaveBeenCalled();
         expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+        const launch = mocks.spawnOwnedWorkerInPane.mock.calls.at(-1)?.[2] as { envVars?: Record<string, string> };
+        expect(JSON.parse(launch.envVars?.OMC_RECOVERY_GATE_SPEC ?? '{}')).not.toHaveProperty('binaryAttestation');
       } finally {
         vi.unstubAllEnvs();
       }
@@ -6565,6 +8017,17 @@ describe('runtime v2 startup inbox dispatch', () => {
         expect(existsSync(absPath(cwd, TeamPaths.config('dispatch-team')))).toBe(false);
       } finally {
         mocks.beforeLifecycleLock = undefined;
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('starts an unchanged attested binary when the switch is on', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const error = await startWithBinaryReplacedAfterPreflight('none');
+        expect(error).toBeUndefined();
+        expect(mocks.spawnOwnedWorkerInPane).toHaveBeenCalled();
+      } finally {
         vi.unstubAllEnvs();
       }
     });

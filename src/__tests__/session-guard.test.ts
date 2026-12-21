@@ -3,17 +3,19 @@
  * Every hook run gets its own temporary home, state and log directories; the state is written by the library the hook reads.
  */
 
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { createHash } from 'crypto';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 vi.unmock('child_process');
 vi.unmock('node:child_process');
 
 import { spawnSync } from 'child_process';
+import { copyHookLibDir } from './helpers/hook-lib.js';
 // @ts-expect-error the script module has no type declarations
-import { guardStatePath, readGuardState, writeGuardState } from '../../scripts/lib/session-guard.mjs';
+import { readGuardState } from '../../scripts/lib/session-guard.mjs';
 
 const HOOK_PATH = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
 const SESSION = 'ses-guard';
@@ -34,8 +36,8 @@ beforeAll(() => {
   for (const dir of [join(homeDir, '.claude'), join(projectDir, 'src'), join(projectDir, 'other'), stateDir, logDir]) {
     mkdirSync(dir, { recursive: true });
   }
-  // The guard states live under OMC_STATE_DIR/state, whatever the working directory (see guardStateRoot).
-  guardStateDir = join(stateDir, 'state');
+  // The guard state root is the cwd-independent OMC_STATE_DIR; the resolver puts each session under state/sessions/<id>/.
+  guardStateDir = stateDir;
 });
 
 afterAll(() => {
@@ -69,10 +71,11 @@ interface CallOptions {
   env?: Record<string, string | undefined>;
   cwd?: string;
   agentType?: string;
+  hookPath?: string;
 }
 
 function callTool(toolName: string, toolInput: Record<string, unknown>, options: CallOptions = {}) {
-  const { sessionId = SESSION, permissionMode, env = {}, cwd = projectDir, agentType } = options;
+  const { sessionId = SESSION, permissionMode, env = {}, cwd = projectDir, agentType, hookPath = HOOK_PATH } = options;
   const payload: Record<string, unknown> = {
     hook_event_name: 'PreToolUse',
     tool_name: toolName,
@@ -86,7 +89,7 @@ function callTool(toolName: string, toolInput: Record<string, unknown>, options:
     payload.agent_type = agentType;
   }
   if (permissionMode !== undefined) payload.permission_mode = permissionMode;
-  return spawnSync(process.execPath, [HOOK_PATH], {
+  return spawnSync(process.execPath, [hookPath], {
     input: JSON.stringify(payload),
     env: hookEnv(env),
     encoding: 'utf8',
@@ -115,12 +118,21 @@ function reasonOf(result: ReturnType<typeof callTool>): string {
   return outputOf(result)?.hookSpecificOutput?.permissionDecisionReason ?? '';
 }
 
+function stateFile(sessionId: string): string {
+  const safe = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId)
+    ? sessionId
+    : createHash('sha256').update(sessionId).digest('hex');
+  return join(guardStateDir, 'state', 'sessions', safe, 'guard-state.json');
+}
+
 function setState(sessionId: string, state: { careful: boolean; freeze: string | null }) {
-  writeGuardState(guardStateDir, sessionId, { ...state, since: '2026-12-18T00:00:00.000Z' });
+  const file = stateFile(sessionId);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, `${JSON.stringify({ ...state, since: '2026-12-18T00:00:00.000Z' })}\n`);
 }
 
 function clearState(sessionId: string) {
-  rmSync(guardStatePath(guardStateDir, sessionId), { force: true });
+  rmSync(stateFile(sessionId), { force: true });
 }
 
 describe('session guard: freeze for the write tools', () => {
@@ -162,8 +174,9 @@ describe('session guard: freeze for the write tools', () => {
   });
 
   it('gives no decision for a state file that does not read', () => {
-    mkdirSync(join(guardStateDir, 'guard'), { recursive: true });
-    writeFileSync(guardStatePath(guardStateDir, SESSION), '{broken');
+    const file = stateFile(SESSION);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, '{broken');
     expect(decisionOf(callTool('Write', { file_path: join(projectDir, 'README.md') }))).toBe('allow');
     expect(decisionOf(callTool('Bash', { command: 'rm -rf build' }))).toBe('allow');
   });
@@ -180,6 +193,18 @@ describe('session guard: careful mode for Bash', () => {
     'rm -rf build',
     'psql -c "DROP TABLE users"',
     'git push --force origin main',
+    '>/dev/null rm -rf build',
+    'sudo -iu root rm -rf build',
+    'sudo -s -u root rm -rf build',
+    "bash -c -e 'rm -rf build'",
+    "bash -c -- 'rm -rf build'",
+    "env -S 'rm\\_-rf\\_build'",
+    "env -S $'\\u0072m -rf build'",
+    'rm --rec build',
+    'cat <<EOF\n$(rm -rf build)\nEOF\n',
+    'sqlite3 db "DELETE FROM [where]"',
+    "sqlite3 db 'DELETE /* /* */ FROM users'",
+    'echo `sqlite3 db <<EOF\nDROP TABLE x;\nEOF\n`',
   ])('asks before %j', (command) => {
     setState(SESSION, { careful: true, freeze: null });
     const result = callTool('Bash', { command });
@@ -187,7 +212,7 @@ describe('session guard: careful mode for Bash', () => {
     expect(reasonOf(result)).toMatch(/^\[GUARD\] /);
   });
 
-  it.each(['ls -la', 'echo "rm -rf x"', 'grep "DROP TABLE" a.sql'])('gives no decision for %j', (command) => {
+  it.each(['ls -la', 'echo "rm -rf x"', 'grep "DROP TABLE" a.sql', '>/dev/null ls -la', "bash -c -e 'echo hi'", "env -S 'echo hi'", 'sqlite3 db "DELETE FROM [t] WHERE id = 1"', "cat <<'EOF'\n$(rm -rf build)\nEOF\n"])('gives no decision for %j', (command) => {
     setState(SESSION, { careful: true, freeze: null });
     expect(decisionOf(callTool('Bash', { command }))).toBe('allow');
   });
@@ -201,6 +226,105 @@ describe('session guard: careful mode for Bash', () => {
     setState(SESSION, { careful: true, freeze: null });
     expect(decisionOf(callTool('Bash', { command: 'for d in a b; do rm -rf "$d"; done' }))).toBe('ask');
     expect(decisionOf(callTool('Bash', { command: 'if [ -d x ]; then rm -rf x; fi' }))).toBe('ask');
+  });
+
+  // The shell decodes a $'...' text before it runs the command, so the guard judges the decoded text, not the escapes.
+  it.each([
+    "rm $'\\x2drf' dir",
+    "git $'\\x70ush' --force origin main",
+    "git push $'\\x2df' origin main",
+    "bash -c $'\\x72m -rf dir'",
+    "rm $'\\055rf' dir",
+    "git push $'\\055'f origin main",
+    "rm -$'r'f dir",
+    "rm $'-'rf dir",
+    'rm $"-rf" dir',
+  ])('asks before an ANSI-C argument that decodes to a destructive command: %j', (command) => {
+    setState(SESSION, { careful: true, freeze: null });
+    expect(decisionOf(callTool('Bash', { command }))).toBe('ask');
+  });
+
+  it.each([
+    "rm $'\\x2dv' dir",
+    "git $'\\x73tatus' --short",
+    "git commit -m $'first\\nsecond'",
+    "echo $'\\x2drf'",
+    "rm $'\\055v' dir",
+    'rm $"-v" dir',
+  ])('gives no decision for an ANSI-C argument that is harmless: %j', (command) => {
+    setState(SESSION, { careful: true, freeze: null });
+    expect(decisionOf(callTool('Bash', { command }))).toBe('allow');
+  });
+
+  it.each([
+    "rm $'\\u002drf' dir",
+    "git push $'\\u002df' origin main",
+  ])('asks before an ANSI-C argument it cannot decode where it could be a flag: %j', (command) => {
+    setState(SESSION, { careful: true, freeze: null });
+    expect(decisionOf(callTool('Bash', { command }))).toBe('ask');
+  });
+
+  // The SQL text of a client is read where its value is known: a $'...' text with an escape the guard does not decode (\n here) is asked.
+  it.each(["psql -c $'DROP\\nTABLE users'", "sqlite3 db $'DELETE\\nFROM t'"])(
+    'asks before an ANSI-C SQL text it cannot decode: %j',
+    (command) => {
+      setState(SESSION, { careful: true, freeze: null });
+      expect(decisionOf(callTool('Bash', { command }))).toBe('ask');
+    },
+  );
+
+  // sudo -s, -i, --login and --shell run the words after their options as a shell text, as git-guardrails.mjs reads them.
+  it.each(["sudo -s 'rm -rf build'", "sudo -i 'git push --force'", "sudo -u root --login 'rm -rf dir'"])(
+    'asks before the shell text that sudo -s, -i or --login runs: %j',
+    (command) => {
+      setState(SESSION, { careful: true, freeze: null });
+      expect(decisionOf(callTool('Bash', { command }))).toBe('ask');
+    },
+  );
+
+  it("gives no decision for a harmless sudo -s text", () => {
+    setState(SESSION, { careful: true, freeze: null });
+    expect(decisionOf(callTool('Bash', { command: "sudo -s 'echo hi'" }))).toBe('allow');
+  });
+
+  it.each([
+    'env -iu PATH rm -rf dir',
+    'sudo -nu root rm -rf dir',
+    'sudo --us root rm -rf dir',
+    'timeout --s TERM 1 rm -rf dir',
+    'nice --a 10 rm -rf dir',
+  ])('asks before the command a wrapper option cluster or long prefix hides: %j', (command) => {
+    setState(SESSION, { careful: true, freeze: null });
+    expect(decisionOf(callTool('Bash', { command }))).toBe('ask');
+  });
+
+  it.each(['env -iu PATH echo hi', 'timeout --s TERM 1 echo hi', 'nice --a 10 echo hi'])(
+    'gives no decision for a harmless command behind a wrapper option: %j',
+    (command) => {
+      setState(SESSION, { careful: true, freeze: null });
+      expect(decisionOf(callTool('Bash', { command }))).toBe('allow');
+    },
+  );
+
+  it.each([
+    "env -S 'rm -rf dir'",
+    "env --split-string 'rm -rf dir'",
+    "env --split-string='rm -rf dir'",
+    "env -S'rm -rf dir'",
+  ])('asks before the shell text that env -S runs: %j', (command) => {
+    setState(SESSION, { careful: true, freeze: null });
+    expect(decisionOf(callTool('Bash', { command }))).toBe('ask');
+  });
+
+  it('gives no decision for a harmless env -S text', () => {
+    setState(SESSION, { careful: true, freeze: null });
+    expect(decisionOf(callTool('Bash', { command: "env -S 'echo hi'" }))).toBe('allow');
+  });
+
+  it('skips the value of git --config-env, so push stays the subcommand', () => {
+    setState(SESSION, { careful: true, freeze: null });
+    expect(decisionOf(callTool('Bash', { command: 'git --config-env user.email=PATH push --force' }))).toBe('ask');
+    expect(decisionOf(callTool('Bash', { command: 'git --config-env user.email=PATH status' }))).toBe('allow');
   });
 
   it('lets a deny of another guard win over the careful ask', () => {
@@ -251,12 +375,12 @@ describe('session guard CLI', () => {
     });
   }
 
-  it('guard sets the careful mode and the freeze to the real directory and prints it', () => {
-    rmSync(join(guardStateDir, 'guard', `${CLI_SESSION}.json`), { force: true });
+  it('guard sets the careful mode and the freeze to the real directory and prints it', async () => {
+    clearState(CLI_SESSION);
     const result = runCli(['guard', 'src']);
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain(join(projectDir, 'src'));
-    expect(readGuardState(guardStateDir, CLI_SESSION)).toMatchObject({ careful: true, freeze: join(projectDir, 'src') });
+    expect(await readGuardState(guardStateDir, CLI_SESSION)).toMatchObject({ careful: true, freeze: join(projectDir, 'src') });
   });
 
   it('a guard set by the CLI is applied by the hook to the same session', () => {
@@ -265,12 +389,12 @@ describe('session guard CLI', () => {
     expect(decisionOf(callTool('Bash', { command: 'rm -rf build' }, { sessionId: CLI_SESSION }))).toBe('ask');
   });
 
-  it('takes a bare directory as the guard command', () => {
-    rmSync(join(guardStateDir, 'guard', `${CLI_SESSION}.json`), { force: true });
+  it('takes a bare directory as the guard command', async () => {
+    clearState(CLI_SESSION);
     const result = runCli(['src']);
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain(join(projectDir, 'src'));
-    expect(readGuardState(guardStateDir, CLI_SESSION)).toMatchObject({ careful: true, freeze: join(projectDir, 'src') });
+    expect(await readGuardState(guardStateDir, CLI_SESSION)).toMatchObject({ careful: true, freeze: join(projectDir, 'src') });
   });
 
   it('warns that the guard is inactive when OMC_SESSION_GUARD is not 1', () => {
@@ -278,34 +402,189 @@ describe('session guard CLI', () => {
     expect(runCli(['status']).stdout).not.toMatch(/WARNING/);
   });
 
-  it('unfreeze lifts the freeze and keeps the careful mode', () => {
+  it('unfreeze lifts the freeze and keeps the careful mode', async () => {
     expect(runCli(['guard', 'src']).status).toBe(0);
     const result = runCli(['unfreeze']);
     expect(result.status, result.stderr).toBe(0);
-    expect(readGuardState(guardStateDir, CLI_SESSION)).toMatchObject({ careful: true, freeze: null });
+    expect(await readGuardState(guardStateDir, CLI_SESSION)).toMatchObject({ careful: true, freeze: null });
     expect(decisionOf(callTool('Write', { file_path: join(projectDir, 'README.md') }, { sessionId: CLI_SESSION }))).toBe('allow');
     expect(decisionOf(callTool('Bash', { command: 'rm -rf build' }, { sessionId: CLI_SESSION }))).toBe('ask');
   });
 
-  it('off removes the state, and status reports what is set', () => {
+  it('off removes the state, and status reports what is set', async () => {
     expect(runCli(['careful']).status).toBe(0);
     expect(runCli(['status']).stdout).toContain('careful: on');
     expect(runCli(['off']).status).toBe(0);
-    expect(readGuardState(guardStateDir, CLI_SESSION)).toBeNull();
+    expect(await readGuardState(guardStateDir, CLI_SESSION)).toBeNull();
     expect(runCli(['status']).stdout).toContain('careful: off');
   });
 
-  it('exits 2 and leaves the state alone for a missing directory', () => {
+  it('exits 2 and leaves the state alone for a missing directory', async () => {
     expect(runCli(['careful']).status).toBe(0);
-    const before = readGuardState(guardStateDir, CLI_SESSION);
+    const before = await readGuardState(guardStateDir, CLI_SESSION);
     const result = runCli(['freeze', 'no-such-dir']);
     expect(result.status).toBe(2);
-    expect(readGuardState(guardStateDir, CLI_SESSION)).toEqual(before);
+    expect(await readGuardState(guardStateDir, CLI_SESSION)).toEqual(before);
   });
 
-  it('exits 2 and writes no state without CLAUDE_CODE_SESSION_ID', () => {
+  it('resolves .. after a symlink before freezing the directory', async () => {
+    mkdirSync(join(projectDir, 'outside', 'nested'), { recursive: true });
+    symlinkSync(join(projectDir, 'outside', 'nested'), join(projectDir, 'alias'));
+    clearState(CLI_SESSION);
+    const result = runCli(['freeze', 'alias/..']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain(join(projectDir, 'outside'));
+    expect(await readGuardState(guardStateDir, CLI_SESSION)).toMatchObject({ freeze: join(projectDir, 'outside') });
+  });
+
+  describe('a directory path with a space', () => {
+    beforeAll(() => {
+      mkdirSync(join(projectDir, 'My'), { recursive: true });
+      mkdirSync(join(projectDir, 'My Projects'), { recursive: true });
+    });
+
+    it.each([['guard'], ['freeze']])('%s exits 2 and writes no state when the path is split into two arguments', async (command) => {
+      clearState(CLI_SESSION);
+      const result = runCli([command, 'My', 'Projects']);
+      expect(result.status).toBe(2);
+      expect(await readGuardState(guardStateDir, CLI_SESSION)).toBeNull();
+    });
+
+    it('freezes the whole path when it is one argument, and the hook judges that directory', async () => {
+      clearState(CLI_SESSION);
+      const result = runCli(['guard', 'My Projects']);
+      expect(result.status, result.stderr).toBe(0);
+      expect(await readGuardState(guardStateDir, CLI_SESSION)).toMatchObject({ careful: true, freeze: join(projectDir, 'My Projects') });
+      expect(decisionOf(callTool('Write', { file_path: join(projectDir, 'My Projects', 'x') }, { sessionId: CLI_SESSION }))).toBe('allow');
+      expect(decisionOf(callTool('Write', { file_path: join(projectDir, 'My', 'x') }, { sessionId: CLI_SESSION }))).toBe('deny');
+    });
+
+    it('takes a bare path with a space as one argument and exits 2 for the split bare form', async () => {
+      clearState(CLI_SESSION);
+      expect(runCli(['My', 'Projects']).status).toBe(2);
+      expect(await readGuardState(guardStateDir, CLI_SESSION)).toBeNull();
+      expect(runCli(['My Projects']).status).toBe(0);
+      expect(await readGuardState(guardStateDir, CLI_SESSION)).toMatchObject({ freeze: join(projectDir, 'My Projects') });
+    });
+  });
+
+  it('exits 2 and writes no state without CLAUDE_CODE_SESSION_ID', async () => {
     const result = runCli(['guard', 'src'], null);
     expect(result.status).toBe(2);
-    expect(readGuardState(guardStateDir, '')).toBeNull();
+    expect(await readGuardState(guardStateDir, '')).toBeNull();
+  });
+});
+
+describe('session guard in the standalone pre-tool-use template', () => {
+  let standaloneRoot = '';
+  let standaloneHook = '';
+
+  beforeAll(() => {
+    standaloneRoot = realpathSync(mkdtempSync(join(tmpdir(), 'session-guard-standalone-')));
+    copyHookLibDir(join(standaloneRoot, 'lib'));
+    copyFileSync(join(process.cwd(), 'templates', 'hooks', 'pre-tool-use.mjs'), join(standaloneRoot, 'pre-tool-use.mjs'));
+    standaloneHook = join(standaloneRoot, 'pre-tool-use.mjs');
+  });
+
+  afterAll(() => {
+    rmSync(standaloneRoot, { recursive: true, force: true });
+  });
+
+  it('enforces the freeze and careful mode of the installed template hook', () => {
+    setState(SESSION, { careful: true, freeze: join(projectDir, 'src') });
+    expect(decisionOf(callTool('Write', { file_path: join(projectDir, 'README.md') }, { hookPath: standaloneHook }))).toBe('deny');
+    expect(decisionOf(callTool('Write', { file_path: join(projectDir, 'src', 'a.ts') }, { hookPath: standaloneHook }))).toBe('allow');
+    for (const command of ['>/dev/null rm -rf build', 'cat <<EOF\n$(rm -rf build)\nEOF\n']) {
+      const result = callTool('Bash', { command }, { hookPath: standaloneHook });
+      expect(decisionOf(result)).toBe('ask');
+      expect(reasonOf(result)).toMatch(/^\[GUARD\] /);
+    }
+  });
+
+  it('asks instead of failing open when the guard helper is missing from an older install', () => {
+    const legacyRoot = realpathSync(mkdtempSync(join(tmpdir(), 'session-guard-legacy-')));
+    try {
+      copyHookLibDir(join(legacyRoot, 'lib'));
+      rmSync(join(legacyRoot, 'lib', 'session-guard.mjs'));
+      copyFileSync(join(process.cwd(), 'templates', 'hooks', 'pre-tool-use.mjs'), join(legacyRoot, 'pre-tool-use.mjs'));
+      const legacyHook = join(legacyRoot, 'pre-tool-use.mjs');
+      setState(SESSION, { careful: true, freeze: join(projectDir, 'src') });
+      const bash = callTool('Bash', { command: 'rm -rf build' }, { hookPath: legacyHook });
+      expect(decisionOf(bash)).toBe('ask');
+      expect(reasonOf(bash)).toMatch(/session-guard\.mjs/);
+      const write = callTool('Write', { file_path: join(projectDir, 'README.md') }, { hookPath: legacyHook });
+      expect(decisionOf(write)).toBe('ask');
+      expect(reasonOf(write)).toMatch(/session-guard\.mjs/);
+    } finally {
+      rmSync(legacyRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('guard skill resolves the CLI', () => {
+  const SKILL_PATH = join(process.cwd(), 'skills', 'guard', 'SKILL.md');
+
+  // The first bash block of the skill resolves $cli; its node line runs the CLI and is left out here. The block sits in a list item, so its lines are indented.
+  function resolverScript(): string {
+    const block = /```bash\n([\s\S]*?)```/.exec(readFileSync(SKILL_PATH, 'utf8'))?.[1] ?? '';
+    return block
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => !line.startsWith('node '))
+      .join('\n');
+  }
+
+  // Runs the resolver with the given environment and returns the path it sets (empty when it sets none).
+  function resolveCli(env: Record<string, string>): string {
+    const result = spawnSync('bash', ['-c', `${resolverScript()}\nprintf '%s' "$cli"`], {
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', ...env },
+      encoding: 'utf8',
+    });
+    expect(result.status, result.stderr).toBe(0);
+    return result.stdout;
+  }
+
+  it('finds the CLI through the omc binary when neither plugin variable is set, following the link npm installs', () => {
+    // A global npm install: <prefix>/bin/omc is a symlink to the package's bin entry, and the CLI sits in the package's scripts.
+    const prefix = join(tmp, 'standalone', 'prefix');
+    const pkg = join(prefix, 'lib', 'node_modules', 'oh-my-claude-sisyphus');
+    mkdirSync(join(pkg, 'bin'), { recursive: true });
+    mkdirSync(join(pkg, 'scripts'), { recursive: true });
+    mkdirSync(join(prefix, 'bin'), { recursive: true });
+    writeFileSync(join(pkg, 'scripts', 'session-guard-cli.mjs'), '');
+    writeFileSync(join(pkg, 'bin', 'oh-my-claudecode.js'), '#!/usr/bin/env node\n');
+    chmodSync(join(pkg, 'bin', 'oh-my-claudecode.js'), 0o755);
+    symlinkSync('../lib/node_modules/oh-my-claude-sisyphus/bin/oh-my-claudecode.js', join(prefix, 'bin', 'omc'));
+
+    const resolved = resolveCli({ PATH: `${join(prefix, 'bin')}:${process.env.PATH ?? ''}`, CLAUDE_PLUGIN_ROOT: '', OMC_PLUGIN_ROOT: '' });
+
+    expect(resolved).not.toBe('');
+    expect(realpathSync(resolved)).toBe(realpathSync(join(pkg, 'scripts', 'session-guard-cli.mjs')));
+  });
+
+  it('falls back to the global npm root when no omc binary is on PATH', () => {
+    const root = join(tmp, 'npm-root', 'lib', 'node_modules');
+    mkdirSync(join(root, 'oh-my-claude-sisyphus', 'scripts'), { recursive: true });
+    writeFileSync(join(root, 'oh-my-claude-sisyphus', 'scripts', 'session-guard-cli.mjs'), '');
+    const stubBin = join(tmp, 'npm-stub');
+    mkdirSync(stubBin, { recursive: true });
+    writeFileSync(join(stubBin, 'npm'), `#!/bin/sh\n[ "$1" = root ] && [ "$2" = -g ] && echo '${root}'\n`);
+    chmodSync(join(stubBin, 'npm'), 0o755);
+
+    const resolved = resolveCli({ PATH: `${stubBin}:/usr/bin:/bin`, CLAUDE_PLUGIN_ROOT: '', OMC_PLUGIN_ROOT: '' });
+
+    expect(resolved).toBe(join(root, 'oh-my-claude-sisyphus', 'scripts', 'session-guard-cli.mjs'));
+  });
+
+  it('tells the model to pass the directory as one shell word', () => {
+    expect(readFileSync(SKILL_PATH, 'utf8')).toMatch(/Quote the directory as one shell word/);
+  });
+
+  it('uses CLAUDE_PLUGIN_ROOT when it is set', () => {
+    const plugin = join(tmp, 'plugin');
+    mkdirSync(join(plugin, 'scripts'), { recursive: true });
+    writeFileSync(join(plugin, 'scripts', 'session-guard-cli.mjs'), '');
+
+    expect(resolveCli({ CLAUDE_PLUGIN_ROOT: plugin, OMC_PLUGIN_ROOT: '' })).toBe(join(plugin, 'scripts', 'session-guard-cli.mjs'));
   });
 });

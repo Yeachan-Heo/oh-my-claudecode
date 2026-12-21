@@ -29,6 +29,7 @@ import {
 import {
   assertWorkerBinaryAttested,
   attestWorkerBinary,
+  isWorkerBinaryAttestEnabled,
   type WorkerBinaryAttestation,
 } from "./binary-attestation.js";
 import {
@@ -1385,6 +1386,15 @@ export async function scaleUpOwned(
               );
             }
           }
+          // Re-attest before the split allocates a pane, as startup does: a refusal then leaves no pane whose
+          // termination a failed scale-up would have to track without a launch receipt.
+          try {
+            assertWorkerBinaryAttested(workerAgentType, launchDescriptor.binary_attestation);
+          } catch (error) {
+            return await rollbackScaleUp(
+              `Failed worker binary re-attestation for ${workerName}: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
           const workerTaskRoles = tasks
             .filter((t) => t.owner === workerName)
             .map((t) => t.role)
@@ -1547,7 +1557,6 @@ export async function scaleUpOwned(
           paneOwnerships.set(paneId, ownershipResult.ownership);
           let startupContext: StartupPaneContext;
           try {
-            assertWorkerBinaryAttested(workerAgentType, launchDescriptor.binary_attestation);
             startupContext = await spawnOwnedWorkerInPane(
               config.tmux_session,
               ownershipResult.ownership,
@@ -1563,6 +1572,10 @@ export async function scaleUpOwned(
                 launchBootstrapPath: resolveRuntimeCliPath(),
                 launchStateCwd: leaderCwd,
                 launchContext: { kind: "initial" },
+                ...(launchDescriptor.binary_attestation &&
+                isWorkerBinaryAttestEnabled()
+                  ? { binaryAttestation: launchDescriptor.binary_attestation }
+                  : {}),
                 ...(ownershipResult.ownership.tmuxServerIdentity
                   ? {
                       tmuxServerIdentity:

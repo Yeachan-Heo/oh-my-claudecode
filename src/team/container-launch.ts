@@ -23,6 +23,22 @@ export function isContainerImageReference(image: string): boolean {
   return IMAGE_NAME.test(image);
 }
 
+/**
+ * Team identity variables the host pane gives a worker. The container does not inherit the client
+ * environment, so they are forwarded by name, like the variables of OMC_TEAM_CONTAINER_ENV.
+ * The path variables (OMC_TEAM_STATE_ROOT, OMC_TEAM_LEADER_CWD, OMC_TEAM_WORKTREE_PATH, OMC_TEAM_WORKER_CWD)
+ * are left out: their paths are not mounted in the container, and a worker that sees OMC_TEAM_STATE_ROOT
+ * no longer uses the state under its own cwd.
+ */
+const WORKER_ENV_NAMES = ['OMC_TEAM_WORKER', 'OMC_TEAM_NAME', 'OMC_TEAM_ROLE'] as const;
+
+/** A path is written into a `-v` or `--tmpfs` spec, where ':' and ',' separate fields. */
+function assertMountPath(path: string): void {
+  if (path.includes(':') || path.includes(',')) {
+    throw new Error(`team_container_unavailable: container path must not contain ':' or ',': ${path}`);
+  }
+}
+
 /** The backend an operator selects in the environment of the launch. Unset means host. */
 export function resolveExecutionBackend(env: NodeJS.ProcessEnv = process.env): ExecutionBackend {
   const raw = env.OMC_TEAM_EXECUTION_BACKEND?.trim();
@@ -37,6 +53,10 @@ export interface ContainerTeamConfig {
   envNames: string[];
   /** Host paths mounted read-only at the same path inside the container. */
   mounts: string[];
+  /**
+   * Default false: the shared git directory stays writable, so a worker can write hooks or config that
+   * the leader runs on the host. This isolation does not cover it; OMC_TEAM_CONTAINER_MASK_GIT=1 masks it.
+   */
   maskGit: boolean;
   network?: string;
 }
@@ -125,6 +145,8 @@ export interface ContainerRunOptions {
 export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
   const [provider] = options.providerArgv;
   if (!provider) throw new Error('Container provider argv is empty');
+  assertMountPath(options.workspace);
+  if (options.gitCommonDir) assertMountPath(options.gitCommonDir);
   const mountAt = options.workdir ?? options.workspace;
   const argv = [
     'run', '--rm', '--init',
@@ -142,7 +164,7 @@ export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
     else argv.push('-v', `${options.gitCommonDir}:${options.gitCommonDir}:rw`);
   }
   for (const mount of options.mounts) argv.push('-v', `${mount}:${mount}:ro`);
-  for (const name of options.envNames) argv.push('-e', name);
+  for (const name of new Set([...WORKER_ENV_NAMES, ...options.envNames])) argv.push('-e', name);
   if (options.network) argv.push('--network', options.network);
   argv.push(options.image, ...options.providerArgv);
   return argv;

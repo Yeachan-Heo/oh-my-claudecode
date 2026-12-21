@@ -44,7 +44,9 @@ case "$1 $2" in
     esac ;;
   "pr view")
     if [ -f "$FAKE_GH_DIR/view-$3.json" ]; then cat "$FAKE_GH_DIR/view-$3.json"; else echo '{"comments":[]}'; fi ;;
-  "pr create") echo "https://example.test/pull/1" ;;
+  "pr create")
+    if [ -f "$FAKE_GH_DIR/fail-create" ]; then rm -f "$FAKE_GH_DIR/fail-create"; echo "HTTP 503" >&2; exit 1; fi
+    echo "https://example.test/pull/1" ;;
   "pr comment"|"pr edit") ;;
   *) echo "fake gh: unexpected $*" >&2; exit 1 ;;
 esac
@@ -69,15 +71,18 @@ export interface Sandbox {
   ghDir: string;
   /** Writes a JSON answer file the fake gh reads (for example `open.json`). */
   setGh(file: string, json: string): void;
+  /** Makes the next `gh pr create` fail once, like a transient gh error. */
+  failNextPrCreate(): void;
   ghCalls(): string[];
   cleanup(): void;
 }
 
 /**
  * A repository with a local origin on `main`, a fake `gh` first on PATH, a temporary HOME and the
- * instruction switch on. Restores the process environment in cleanup().
+ * instruction switch on. Restores the process environment in cleanup(). The sandbox lies under `parentDir`: omc
+ * ignores a workspace marker inside the temporary directory, so a workspace test needs another parent.
  */
-export function createSandbox(): Sandbox {
+export function createSandbox(parentDir: string = tmpdir()): Sandbox {
   const saved = {
     HOME: process.env.HOME,
     USERPROFILE: process.env.USERPROFILE,
@@ -87,7 +92,7 @@ export function createSandbox(): Sandbox {
     OMC_STATE_DIR: process.env.OMC_STATE_DIR,
     FAKE_GH_DIR: process.env.FAKE_GH_DIR,
   };
-  const base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-instructions-')));
+  const base = realpathSync(mkdtempSync(join(parentDir, 'omc-instructions-')));
   const home = join(base, 'home');
   const bin = join(base, 'bin');
   const ghDir = join(base, 'gh');
@@ -125,6 +130,9 @@ export function createSandbox(): Sandbox {
     setGh(file, json) {
       writeFileSync(join(ghDir, file), json);
     },
+    failNextPrCreate() {
+      writeFileSync(join(ghDir, 'fail-create'), '');
+    },
     ghCalls() {
       const logPath = join(ghDir, 'calls.log');
       if (!existsSync(logPath)) return [];
@@ -141,8 +149,11 @@ export function createSandbox(): Sandbox {
   };
 }
 
-/** Commit an edit to the instruction file on the bot branch as a person (not the bot). */
-export function humanCommit(sandbox: Sandbox, transform: (text: string) => string, message = 'Edit rules'): void {
+/**
+ * Commit an edit to the instruction file as a person (not the bot) on top of origin's instruction branch, and push
+ * it to `refName` on origin. Returns the commit sha.
+ */
+export function humanEdit(sandbox: Sandbox, transform: (text: string) => string, refName: string, message: string): string {
   const clone = join(sandbox.base, 'human');
   if (!existsSync(clone)) git(sandbox.base, ['clone', '--quiet', sandbox.origin, clone]);
   git(clone, ['fetch', '--quiet', 'origin'], HUMAN_ENV);
@@ -150,7 +161,51 @@ export function humanCommit(sandbox: Sandbox, transform: (text: string) => strin
   const file = join(clone, 'AGENTS.md');
   writeFileSync(file, transform(readFileSync(file, 'utf8')));
   git(clone, ['commit', '--quiet', '-am', message], HUMAN_ENV);
-  git(clone, ['push', '--quiet', 'origin', INSTRUCTIONS_BRANCH], HUMAN_ENV);
+  git(clone, ['push', '--quiet', 'origin', `HEAD:refs/heads/${refName}`], HUMAN_ENV);
+  return git(clone, ['rev-parse', 'HEAD']);
+}
+
+/** Commit an edit to the instruction file on the bot branch as a person (not the bot). */
+export function humanCommit(sandbox: Sandbox, transform: (text: string) => string, message = 'Edit rules'): void {
+  humanEdit(sandbox, transform, INSTRUCTIONS_BRANCH, message);
+}
+
+/**
+ * Runs `run` while a pre-push hook is in effect: the first push of the instruction branch moves origin's branch to
+ * `sha` before it is sent, as a person pushing in between would. The hook directory is given through GIT_CONFIG_*
+ * so the machine's own core.hooksPath cannot hide it. Only `run` sees the hook.
+ */
+export async function personPushesFirst<T>(sandbox: Sandbox, sha: string, run: () => Promise<T>): Promise<T> {
+  const hooks = join(sandbox.base, 'hooks');
+  const marker = join(sandbox.base, 'raced');
+  mkdirSync(hooks, { recursive: true });
+  const hook = join(hooks, 'pre-push');
+  writeFileSync(
+    hook,
+    `#!/bin/sh
+while read local_ref local_sha remote_ref remote_sha; do
+  if [ "$remote_ref" = "refs/heads/${INSTRUCTIONS_BRANCH}" ] && [ ! -e "${marker}" ]; then
+    touch "${marker}"
+    git --git-dir="${sandbox.origin}" update-ref "refs/heads/${INSTRUCTIONS_BRANCH}" "${sha}"
+  fi
+done
+exit 0
+`,
+    { mode: 0o755 },
+  );
+  chmodSync(hook, 0o755);
+  const keys = ['GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0'];
+  const previous = keys.map((key) => process.env[key]);
+  Object.assign(process.env, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: hooks });
+  try {
+    return await run();
+  } finally {
+    keys.forEach((key, index) => {
+      const value = previous[index];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    });
+  }
 }
 
 export function directiveFixture(text: string, id: string): UserDirective {

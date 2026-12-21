@@ -30,14 +30,14 @@ export interface RecoverySagaDependencies {
    * Runs after the liveness decision and before any task is reserved. An error ends the recovery there with nothing
    * reserved; null lets the saga continue.
    */
-  refuseBeforeReservation?: (input: RecoverySagaInput) => Promise<RecoverDeadWorkerV2Error | null>;
+  refuseBeforeReservation?: (input: RecoverySagaInput) => Promise<RecoverDeadWorkerV2Error | 'refused_resources_held' | null>;
   listOwnedInProgressTasks: (teamName: string, workerName: string) => Promise<TeamTask[]>;
   /** Must validate every checkpoint before any transition is made. */
   validateCheckpoint: (teamName: string, task: TeamTask) => Promise<{ ok: true; sequence: number } | { ok: false; error: RecoverDeadWorkerV2Error }>;
   requeue: (input: RecoverySagaInput, taskId: string, adoptionTokenHash: string) => Promise<{ ok: true; sequence: number } | { ok: false; error: RecoverDeadWorkerV2Error }>;
   /** Returns a task this recovery reserved to the queue. False leaves the reservation held, so the recovery stays transient. */
   releaseReservation: (input: RecoverySagaInput, taskId: string) => Promise<boolean>;
-  spawnGatedPane: (input: RecoverySagaInput) => Promise<{ ok: true; paneId: string; paneAttemptId: string; committed: boolean; stateRevision?: number; manifestSync?: 'synced' | 'repair_required' } | { ok: false; error: RecoverDeadWorkerV2Error }>;
+  spawnGatedPane: (input: RecoverySagaInput, options?: { cleanupOnly?: boolean }) => Promise<{ ok: true; paneId: string; paneAttemptId: string; committed: boolean; stateRevision?: number; manifestSync?: 'synced' | 'repair_required' } | { ok: false; error: RecoverDeadWorkerV2Error }>;
   /** Writes activate only after the attempt-specific ready marker is observed. */
   activatePane: (input: RecoverySagaInput, paneAttemptId: string) => Promise<{ ok: true } | { ok: false; error: RecoverDeadWorkerV2Error }>;
   /** Runtime-owner operation: adopts all reservations in order, before run. */
@@ -62,6 +62,28 @@ export async function runRecoverySaga(input: RecoverySagaInput, deps: RecoverySa
     writeRecoveryPhase(deps.cwd, { schema_version: 1, kind: 'phase', request_id: input.requestId, recovery_id: input.recoveryId, team_name: input.teamName, worker_name: input.workerName, phase: value, continuation, adoption, services, manifest: 'not_started', updated_at: new Date().toISOString() });
   };
   const finalize = (result: RecoverDeadWorkerV2Result, _continuation: 'none' | 'selected' | 'reserved' | 'adopted', _adoption: 'not_started' | 'pending' | 'adopted', _services: 'synced' | 'repair_required' | 'terminal_degraded' = 'terminal_degraded'): RecoverDeadWorkerV2Result => result;
+  const releaseClaimTasks = async (initial: TeamTask[]): Promise<RecoverDeadWorkerV2Failure | null> => {
+    const signature = (task: TeamTask): string => `${task.version ?? 1}:${task.owner ?? ''}:${task.claim?.token ?? ''}`;
+    const released = new Map<string, string>();
+    let pending = new Map(initial.map((task) => [task.id, task]));
+    for (let pass = 0; pass < 3; pass += 1) {
+      for (const task of await deps.listOwnedInProgressTasks(input.teamName, input.workerName)) pending.set(task.id, task);
+      for (const task of pending.values()) {
+        const current = signature(task);
+        if (released.get(task.id) === current) continue;
+        if (!(await deps.releaseReservation(input, task.id))) return failure(input, 'worker_cleanup_incomplete');
+        released.set(task.id, current);
+      }
+      const changed = new Map<string, TeamTask>();
+      for (const task of await deps.listOwnedInProgressTasks(input.teamName, input.workerName)) {
+        if (released.get(task.id) !== signature(task)) changed.set(task.id, task);
+      }
+      if (changed.size === 0) return null;
+      pending = changed;
+      if (pass === 2) return failure(input, 'worker_cleanup_incomplete');
+    }
+    return failure(input, 'worker_cleanup_incomplete');
+  };
 
   const liveness = await deps.getLiveness(input.teamName, input.workerName);
   const committedReplacement = liveness === 'alive'
@@ -73,10 +95,52 @@ export async function runRecoverySaga(input: RecoverySagaInput, deps: RecoverySa
     return finalize({ outcome: 'already_running', committed: true, oldPaneId: null, newPaneId: input.originalPaneId, requeuedTaskIds: [], continuationSequenceByTask: {}, stateRevision: 0, activation: 'active', manifestSync: 'synced', servicesSync: 'synced', warnings: [], requestId: input.requestId, recoveryId: input.recoveryId, teamName: input.teamName, workerName: input.workerName, updatedAt: new Date().toISOString() }, 'none', 'not_started', 'synced');
   }
   if (!input.originalPaneId?.trim()) return finalize(failure(input, 'worker_liveness_unknown'), 'none', 'not_started');
-  const refusal = await deps.refuseBeforeReservation?.(input);
-  if (refusal) return finalize(failure(input, refusal), 'none', 'not_started');
+  let refusal = await deps.refuseBeforeReservation?.(input);
+  if (refusal && refusal !== 'refused_resources_held') {
+    if (refusal === 'worker_binary_attestation_failed') {
+      try {
+        // A retry after the last release may still carry the previous attempt's reserved continuation in the phase log.
+        persistPhase('reserved', 'none', 'not_started');
+      } catch (error) {
+        return finalize(failure(input, 'invalid_persisted_state', error instanceof Error ? error.message : String(error)), 'none', 'not_started');
+      }
+    }
+    return finalize(failure(input, refusal), 'none', 'not_started');
+  }
 
-  const tasks = await deps.listOwnedInProgressTasks(input.teamName, input.workerName);
+  let tasks = await deps.listOwnedInProgressTasks(input.teamName, input.workerName);
+  if (!refusal) {
+    const lateRefusal = await deps.refuseBeforeReservation?.(input);
+    if (lateRefusal === 'refused_resources_held') {
+      refusal = lateRefusal;
+      tasks = await deps.listOwnedInProgressTasks(input.teamName, input.workerName);
+    } else if (lateRefusal) {
+      if (lateRefusal === 'worker_binary_attestation_failed') {
+        try {
+          persistPhase('reserved', 'none', 'not_started');
+        } catch (error) {
+          return finalize(failure(input, 'invalid_persisted_state', error instanceof Error ? error.message : String(error)), 'none', 'not_started');
+        }
+      }
+      return finalize(failure(input, lateRefusal), 'none', 'not_started');
+    }
+  }
+  if (refusal === 'refused_resources_held') {
+    // Settle a known refusal without letting checkpoint validity defer or strand its pane and claims.
+    const pane = await deps.spawnGatedPane(input, { cleanupOnly: true });
+    if (!pane.ok && pane.error === 'worker_binary_attestation_failed') {
+      const released = await releaseClaimTasks(tasks);
+      if (released) return finalize(released, 'reserved', 'not_started');
+      try {
+        persistPhase('reserved', 'none', 'not_started');
+      } catch (error) {
+        return finalize(failure(input, 'invalid_persisted_state', error instanceof Error ? error.message : String(error)), 'none', 'not_started');
+      }
+      return finalize(failure(input, pane.error), 'none', 'not_started');
+    }
+    if (!pane.ok) return finalize(failure(input, pane.error), tasks.length ? 'reserved' : 'none', 'not_started');
+    return finalize(failure(input, 'worker_cleanup_incomplete'), tasks.length ? 'reserved' : 'none', 'not_started');
+  }
   // The idle branch is deliberately neutral: no checkpoint, reservation, or adoption.
   if (tasks.length === 0) persistPhase('reserved', 'none', 'not_started');
   const checks = await Promise.all(tasks.map(task => deps.validateCheckpoint(input.teamName, task)));
@@ -96,11 +160,10 @@ export async function runRecoverySaga(input: RecoverySagaInput, deps: RecoverySa
     }
   }
   const pane = await deps.spawnGatedPane(input);
-  if (!pane.ok && pane.error === 'worker_binary_attestation_failed' && tasks.length) {
+  if (!pane.ok && pane.error === 'worker_binary_attestation_failed') {
     // The refused binary never ran and its pane is settled. The reservations go back to the queue, where claims can take them again; the refusal is then final, since nothing is left to wait for.
-    for (const task of tasks) {
-      if (!(await deps.releaseReservation(input, task.id))) return finalize(failure(input, 'worker_cleanup_incomplete'), 'reserved', 'not_started');
-    }
+    const released = await releaseClaimTasks(tasks);
+    if (released) return finalize(released, 'reserved', 'not_started');
     try {
       persistPhase('reserved', 'none', 'not_started');
     } catch (error) {

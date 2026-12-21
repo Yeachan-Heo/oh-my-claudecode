@@ -67,7 +67,8 @@ async function activeRules(root: string, target: string): Promise<InstructionRul
 }
 
 /**
- * Print the change the rules would make to the instruction file. Writes nothing.
+ * Print the change the rules would make to the instruction file. Writes no instruction file; it refreshes the
+ * repository's decisions file in the omc state from the branch and the closed PRs when a decline changed.
  */
 export async function instructionsPlanCommand(options: InstructionsOptions, logger: LoggerLike = console): Promise<number> {
   if (!instructionsEnabled(logger)) return 2;
@@ -139,7 +140,7 @@ export function instructionsCommand(): Command {
 
   command
     .command('plan')
-    .description('Print the change the rules would make to the instruction file; writes nothing')
+    .description('Print the change the rules would make to the instruction file; writes no instruction file')
     .option('--target <file>', 'AGENTS.md or CLAUDE.md')
     .action(async (options: { target?: string }) => {
       const code = await instructionsPlanCommand({ cwd: process.cwd(), target: options.target });
