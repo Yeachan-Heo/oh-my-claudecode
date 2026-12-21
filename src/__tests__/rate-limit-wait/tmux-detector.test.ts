@@ -218,6 +218,24 @@ describe('tmux-detector', () => {
       expect(result.isBlocked).toBe(false);
     });
 
+    it('keeps a live blocked pane resumable when a "Copied from" file line sits above its limit screen', () => {
+      const content = `
+        Copied from src/a.ts
+        ● You've hit your session limit · resets 12pm (Asia/Tokyo)
+        ─────────────────────────────────────────────
+        ❯
+        ─────────────────────────────────────────────
+          [OMC#4.15.1L] | Model: Opus 4.8 | 5h:100% wk:14% | thinking | session:80m | ctx:14%
+          ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents
+      `;
+
+      const result = analyzePaneContent(content);
+
+      expect(result.hasClaudeCode).toBe(true);
+      expect(result.hasRateLimitMessage).toBe(true);
+      expect(result.isBlocked).toBe(true);
+    });
+
     it('should not treat copied HUD snippets plus rate-limit text as OMC pane evidence', () => {
       const content = `
         $ cat notes.txt
