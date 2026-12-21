@@ -889,6 +889,27 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash(`set -P; echo "$(cd alias/..; find . -name needle)"`, { cwd: homeDir }))).toBe('allow');
   });
 
+  it('changes cwd only for the exact cd builtin', () => {
+    expect(verdictOf(bash(`CD "$HOME/projekty"; find . -name needle`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`./cd "$HOME/projekty"; find . -name needle`, { cwd: homeDir }))).toBe('deny');
+  });
+
+  it('models conditional setters as two possible option states', () => {
+    expect(verdictOf(bash(`true && set -C; cd "$HOME/projekty" >existing.txt; find . -name needle`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`set -P; true && set +P; cd alias/..; find . -name needle`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`true && set -P; cd alias/..; find . -name needle`, { cwd: homeDir }))).toBe('deny');
+  });
+
+  it('stops set option parsing at the positional terminator', () => {
+    expect(verdictOf(bash(`set -C; set - +C; cd "$HOME/projekty" >existing.txt; find . -name needle`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`set -C; set positional +C; cd "$HOME/projekty" >existing.txt; find . -name needle`, { cwd: homeDir }))).toBe('deny');
+  });
+
+  it('resolves exact grep option names before abbreviations', () => {
+    expect(verdictOf(bash('grep --exclude --directories --recursive UNIQUE_DEEP_MARKER "$HOME"', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash('grep --exclude --directories --recursive UNIQUE_DEEP_MARKER src', { cwd: projectDir }))).toBe('allow');
+  });
+
   it('keeps shell options when a set redirection fails', () => {
     expect(verdictOf(bash(`set -C; set +C <missing; cd "$HOME/projekty" >existing.txt; find . -name needle`, { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash(`set -C; set +C < existing.txt; cd "$HOME/projekty" >existing.txt; find . -name needle`, { cwd: homeDir }))).toBe('allow');

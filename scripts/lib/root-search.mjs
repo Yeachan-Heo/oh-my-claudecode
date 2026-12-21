@@ -505,7 +505,10 @@ function redirectionFailure(tokens, src, ctx, noclobber = false) {
     }
     if (stat?.isDirectory()) return 'failed';
     // noclobber refuses to overwrite an existing regular file; a device such as /dev/null is not protected.
-    if (noclobber && stat !== null && stat.isFile() && (token.value === '>' || token.value === '&>')) return 'failed';
+    if (noclobber && stat !== null && stat.isFile() && (token.value === '>' || token.value === '&>')) {
+      // A conditional setter may or may not have turned noclobber on: both outcomes are possible.
+      return noclobber === 'maybe' ? 'unknown' : 'failed';
+    }
     try {
       if (!statSync(dirname(resolved)).isDirectory()) return 'failed';
     } catch {
@@ -522,11 +525,13 @@ function setNoclobberState(words, src) {
     if (ASSIGNMENT.test(text) || CONTROL_WORDS.has(text) || text === 'time') i += 1;
     else break;
   }
-  if (i >= words.length || commandName(wordValue(words[i], src)) !== 'set') return undefined;
+  // Only the set builtin changes options: SET or ./set are different (or missing) commands.
+  if (i >= words.length || wordValue(words[i], src) !== 'set') return undefined;
   let state;
   for (let j = i + 1; j < words.length; j += 1) {
     const arg = wordValue(words[j], src);
-    if (arg === '--') break;
+    if (arg === '--' || arg === '-') break;
+    if (!arg.startsWith('-') && !arg.startsWith('+')) break;
     if (arg === '-o' || arg === '+o') {
       if (words[j + 1] && wordValue(words[j + 1], src) === 'noclobber') {
         state = arg === '-o';
@@ -560,11 +565,13 @@ function setPhysicalState(words, src) {
     if (ASSIGNMENT.test(text) || CONTROL_WORDS.has(text) || text === 'time') i += 1;
     else break;
   }
-  if (i >= words.length || commandName(wordValue(words[i], src)) !== 'set') return undefined;
+  // Only the set builtin changes options: SET or ./set are different (or missing) commands.
+  if (i >= words.length || wordValue(words[i], src) !== 'set') return undefined;
   let state;
   for (let j = i + 1; j < words.length; j += 1) {
     const arg = wordValue(words[j], src);
-    if (arg === '--') break;
+    if (arg === '--' || arg === '-') break;
+    if (!arg.startsWith('-') && !arg.startsWith('+')) break;
     if (arg === '-o' || arg === '+o') {
       if (words[j + 1] && wordValue(words[j + 1], src) === 'physical') {
         state = arg === '-o';
@@ -629,7 +636,7 @@ function redirectionOnlyExec(words, src) {
     }
     break;
   }
-  if (i >= words.length || commandName(wordValue(words[i], src)) !== 'exec') return false;
+  if (i >= words.length || wordValue(words[i], src) !== 'exec') return false;
   i += 1;
   while (i < words.length) {
     const text = wordValue(words[i], src);
@@ -671,8 +678,8 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false, shell
   let blockDepth = 0;
   // Shell options start from the invoking shell: a command substitution shares them and an explicitly launched bash takes its
   // invocation flags (-C, -P, -o noclobber, -o physical).
-  let noclobber = shellOptions.noclobber === true;
-  let physical = shellOptions.physical === true;
+  let noclobber = shellOptions.noclobber ?? false;
+  let physical = shellOptions.physical ?? false;
   let commandTokens = [];
   let pendingFunctionBody = false;
   const scopeStack = [];
@@ -810,7 +817,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false, shell
       }
     }
     // A set builtin whose redirections fail never runs, so it leaves the shell options as they were.
-    let settersMayRun = !pipelineStage && !pipeNext && !backgroundCommand && !conditional;
+    let settersMayRun = !pipelineStage && !pipeNext && !backgroundCommand;
     // A pipeline runs each command in its own subshell: its cd does not change the directory of later commands.
     if (!pipelineStage && !pipeNext) {
       const nextScopes = [];
@@ -819,7 +826,11 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false, shell
         if (redirection !== null) settersMayRun = false;
         const next = redirection === 'failed' ? undefined : afterCd(words, src, scope, physical);
         if (next === undefined) addScope(nextScopes, scope);
-        else {
+        else if (Array.isArray(next)) {
+          // An option that may or may not be set gives more than one possible directory; every one stays possible.
+          if (conditional || redirection === 'unknown') addScope(nextScopes, scope);
+          for (const option of next) addScope(nextScopes, option);
+        } else {
           const nextScope = next.ambiguous ? next.scope : next;
           if (conditional || redirection === 'unknown' || next.ambiguous) addScope(nextScopes, scope);
           addScope(nextScopes, nextScope);
@@ -828,10 +839,11 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false, shell
       scopes = nextScopes;
     }
     for (const text of leading) if (BLOCK_ENDS.has(text)) blockDepth = Math.max(0, blockDepth - 1);
+    // A conditional setter (true && set -C) may or may not run: the old and the new option value both stay possible.
     const noclobberState = settersMayRun ? setNoclobberState(words, src) : undefined;
-    if (noclobberState !== undefined) noclobber = noclobberState;
+    if (noclobberState !== undefined) noclobber = conditional && noclobberState !== noclobber ? 'maybe' : noclobberState;
     const physicalState = settersMayRun ? setPhysicalState(words, src) : undefined;
-    if (physicalState !== undefined) physical = physicalState;
+    if (physicalState !== undefined) physical = conditional && physicalState !== physical ? 'maybe' : physicalState;
     return null;
   };
   const skipNewlines = (from) => {
@@ -1454,7 +1466,9 @@ const GREP_LONG_OPTIONS = [
 ];
 function grepLongOption(name) {
   if (name.length < 3 || !name.startsWith('--')) return null;
-  const matches = GREP_LONG_OPTIONS.filter((option) => option === name || option.startsWith(name));
+  // An exact option name wins: --exclude is its own option even though --exclude-dir and --exclude-from share the prefix.
+  if (GREP_LONG_OPTIONS.includes(name)) return name;
+  const matches = GREP_LONG_OPTIONS.filter((option) => option.startsWith(name));
   return matches.length === 1 ? matches[0] : null;
 }
 
@@ -2247,7 +2261,8 @@ function afterCd(words, src, ctx, shellPhysical = false) {
     }
     break;
   }
-  if (k >= words.length || commandName(wordValue(words[k], src)) !== 'cd') return undefined;
+  // Only the cd builtin changes the shell's directory: CD and ./cd are different (or missing) commands.
+  if (k >= words.length || wordValue(words[k], src) !== 'cd') return undefined;
   const rest = words.slice(k + 1);
   const args = [];
   let physical = shellPhysical;
@@ -2289,13 +2304,20 @@ function afterCd(words, src, ctx, shellPhysical = false) {
   if (typeof rawTarget !== 'string') return { ...ctx, oldpwd: ctx.cwd, cwd: null };
   // Bash's cd defaults to logical resolution (-L): .. is processed before resolving symlinks, but the original pathname must
   // still be traversable before the normalized target is accepted. -P resolves physically.
-  const target = physical ? realOf(rawTarget) : resolve(rawTarget);
+  // A physical option that a conditional setter may have changed leaves both resolutions possible; each valid target is a scope.
+  const kinds = physical === 'maybe' ? ['logical', 'physical'] : [physical ? 'physical' : 'logical'];
+  const targets = [];
+  for (const kind of kinds) {
+    const target = kind === 'physical' ? realOf(rawTarget) : resolve(rawTarget);
+    if (!isDirectoryPath(target)) continue;
+    if (kind === 'logical' && !traversableDirectory(rawTarget)) continue;
+    if (!targets.includes(target)) targets.push(target);
+  }
   // A failed cd leaves the shell in its incoming directory.
-  if (!isDirectoryPath(target)) return ctx;
-  if (!physical && !traversableDirectory(rawTarget)) return ctx;
-  const next = { ...ctx, oldpwd: ctx.cwd, cwd: target };
-  if (expandedTarget !== null && expandedTarget.glob) return { ambiguous: true, scope: next };
-  return next;
+  if (targets.length === 0) return ctx;
+  const nextScopes = targets.map((target) => ({ ...ctx, oldpwd: ctx.cwd, cwd: target }));
+  if (expandedTarget !== null && expandedTarget.glob) return { ambiguous: true, scope: nextScopes[0] };
+  return nextScopes.length === 1 ? nextScopes[0] : nextScopes;
 }
 
 function bashTarget(command, ctx, inheritedStdin = false, shellOptions = {}) {
