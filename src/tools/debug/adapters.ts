@@ -137,7 +137,7 @@ const BUILTIN_ADAPTERS: Record<string, AdapterSpec> = {
     // A -c bootstrap, not -m: it drops the cwd that Python prepends while keeping user-site packages, which -I/-s would drop.
     args: [
       '-c',
-      'import runpy, sys; sys.path[:] = [p for p in sys.path if p not in ("", ".")]; runpy.run_module("debugpy.adapter", run_name="__main__", alter_sys=True)',
+      'import sys; sys.path[:] = [p for p in sys.path if p not in ("", ".")]; import runpy; runpy.run_module("debugpy.adapter", run_name="__main__", alter_sys=True)',
     ],
     connectMode: 'stdio',
     fileTypes: ['.py'],

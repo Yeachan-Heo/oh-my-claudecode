@@ -188,6 +188,7 @@ describe('dap.json of the project and of the user', () => {
     expect(debugpy.args.slice(0, 1)).toEqual(['-c']);
     expect(debugpy.args[1]).toContain('p not in ("", ".")');
     expect(debugpy.args[1]).toContain('run_module("debugpy.adapter"');
+    expect(debugpy.args[1].indexOf('sys.path')).toBeLessThan(debugpy.args[1].indexOf('import runpy'));
   });
 });
 

@@ -162,6 +162,13 @@ describe('DAP client over stdio', () => {
     expect(client.isClosed).toBe(false);
   });
 
+  it('skips a malformed JSON frame and keeps the connection alive', async () => {
+    const client = await startFake();
+
+    await expect(client.request('x-invalid-json')).resolves.toEqual({});
+    expect(client.isClosed).toBe(false);
+  });
+
   it('rejects a pending request with the exit code and the stderr tail of the adapter', async () => {
     const client = await start(spec('exit-after-request', [join(work, 'exit-after-request.mjs')]));
 
