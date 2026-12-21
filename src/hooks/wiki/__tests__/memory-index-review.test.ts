@@ -8,7 +8,7 @@ import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
 import { writePage } from '../storage.js';
 import { collectMemoryDocs, findMemoryDoc, searchMemoryWiki } from '../memory-index.js';
-import { saveProjectMemory } from '../../project-memory/storage.js';
+import { loadProjectMemory, readableMemoryPath, saveProjectMemory } from '../../project-memory/storage.js';
 
 const ENV_KEYS = [
   'OMC_MEMORY_INDEX', 'OMC_STATE_DIR', 'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV',
@@ -155,17 +155,42 @@ describe('memory index: review findings on edge inputs', () => {
     }
   });
 
+  it('reads the legacy shared project memory file from the path the index cites', async () => {
+    const solo = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-r-solo-')));
+    try {
+      process.chdir(solo);
+      clearWorktreeCache();
+      const legacy = join(home, '.omc', 'project-memory.json');
+      mkdirSync(join(home, '.omc'), { recursive: true });
+      writeFileSync(legacy, JSON.stringify(memoryFile(solo, [{ timestamp: 1, content: 'Use bun.' }])));
+
+      const loaded = await loadProjectMemory(solo);
+      const indexed = await searchMemoryWiki(solo, 'bun', { limit: 5, kinds: ['note'] });
+
+      expect(readableMemoryPath(solo)).toBe(legacy);
+      expect(loaded?.customNotes.map(note => note.content)).toEqual(['Use bun.']);
+      expect(indexed?.matches.map(match => match.doc.content)).toEqual(['Use bun.']);
+      expect(indexed?.matches[0].citation.path).toBe(legacy);
+    } finally {
+      process.chdir(root);
+      rmSync(solo, { recursive: true, force: true });
+    }
+  });
+
   it('does not print the password of a credentialed OMC_EMBED_URL in a warning', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
     process.env.OMC_EMBED_URL = 'http://user:s3cret@127.0.0.1:9/v1';
     process.env.OMC_EMBED_MODEL = 'model-one';
     writeProjectPage('deploy-steps.md', 'Deploy steps', 'Local deploy steps for this repository.');
 
     const result = await searchMemoryWiki(root, 'deploy', { limit: 5 });
+    const printed = warn.mock.calls.map(call => String(call[0])).join('\n');
 
     expect(result?.matches).toHaveLength(1);
-    expect(warn.mock.calls.length).toBeGreaterThan(0);
-    expect(warn.mock.calls.map(call => String(call[0])).join('\n')).not.toContain('s3cret');
+    expect(printed).toContain('username or password');
+    expect(printed).not.toContain('s3cret');
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   describe('wiki_lookup keeps a trailing .md on titles and aliases', () => {

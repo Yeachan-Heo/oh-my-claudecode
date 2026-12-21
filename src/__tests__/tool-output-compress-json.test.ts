@@ -50,29 +50,51 @@ const mixedRows = (): Row[] =>
   }));
 
 describe('compressToolOutput: JSON tables', () => {
+  // The first line of a table result is the table; the second is its marker.
+  const table = (text: string) => text.split('\n')[0];
+
   it('turns 1 000 uniform objects into a column table at least 30% smaller, and restores them', () => {
     const rows = uniformRows();
     const text = JSON.stringify(rows);
-    const result = compressToolOutput({ toolName: 'Bash', text });
+    const result = compressToolOutput({ toolName: 'Bash', text, store: storeIn(makeTempDir()) });
 
     expect(result).not.toBeNull();
     expect(result!.kind).toBe('json');
     expect(result!.text.startsWith('{"$cols":["id","name","status","ms"],"$rows":[')).toBe(true);
     expect(bytes(result!.text)).toBeLessThanOrEqual(bytes(text) * 0.7);
     expect(result!.savedBytes).toBe(bytes(text) - bytes(result!.text));
-    expect(unpackJsonTable(JSON.parse(result!.text))).toEqual(rows);
+    expect(unpackJsonTable(JSON.parse(table(result!.text)))).toEqual(rows);
   });
 
   it('keeps rows with another key set as objects when 90% of the rows share one key set', () => {
     const rows = uniformRows().map((row, i) => (i % 20 === 0 ? { ...row, note: `row ${i}` } : row));
     const text = JSON.stringify(rows);
-    const result = compressToolOutput({ toolName: 'Bash', text });
+    const result = compressToolOutput({ toolName: 'Bash', text, store: storeIn(makeTempDir()) });
 
     expect(result).not.toBeNull();
     expect(result!.text.startsWith('{"$cols":')).toBe(true);
-    const packed = JSON.parse(result!.text) as { $rows: unknown[] };
+    const packed = JSON.parse(table(result!.text)) as { $rows: unknown[] };
     expect(packed.$rows.filter((row) => !Array.isArray(row)).length).toBe(50);
-    expect(unpackJsonTable(JSON.parse(result!.text))).toEqual(rows);
+    expect(unpackJsonTable(JSON.parse(table(result!.text)))).toEqual(rows);
+  });
+
+  it('writes the table with a marker that names the stored original and the layout', () => {
+    const root = makeTempDir();
+    const text = JSON.stringify(uniformRows());
+    const result = compressToolOutput({ toolName: 'Bash', text, store: storeIn(root) });
+
+    const marker = result!.text.split('\n')[1];
+    const match = /^\[omc-compressed: table, .+; original: (.+)\]$/.exec(marker);
+    expect(match).not.toBeNull();
+    expect(match![1].startsWith(join(root, 'state', 'compress', 's1') + '/')).toBe(true);
+    expect(readFileSync(match![1], 'utf8')).toBe(text);
+  });
+
+  it('builds no table when a number of the text does not read back as written', () => {
+    const text = JSON.stringify(uniformRows()).replace('"id":0,', '"id":1234567890123456789,');
+
+    expect(compressToolOutput({ toolName: 'Bash', text })).toBeNull();
+    expect(compressToolOutput({ toolName: 'Bash', text, store: storeIn(makeTempDir()) })!.text.startsWith('[')).toBe(true);
   });
 
   it('builds no table for 1 000 rows with seven key sets', () => {

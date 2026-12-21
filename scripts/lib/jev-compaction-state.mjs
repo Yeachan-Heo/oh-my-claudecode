@@ -25,8 +25,7 @@
  *    out. MISSING_TO_NOTIFY `module_missing` within a day give one systemMessage. With
  *    OMC_JEV_COMPACT_REGISTRY_BY_WINDOW=1 the limits of that text (characters, changed files, git
  *    lines, tasks) are multiplied by window / REFERENCE_WINDOW, `window` being that of the claimed
- *    record (see registryBudgets), a task list is written with up to TASKS_RECORD_CAP entries, and the
- *    text of every task is masked before it is written (see taskText).
+ *    record (see registryBudgets), a task list is written with up to TASKS_RECORD_CAP entries.
  *
  * 4. Pasted-text retention. With OMC_JEV_COMPACT_PASTES the module writes the pasted text it moves out of the conversation to
  *    <state dir>/compaction-pastes/<session>/<hash>.txt (see its header). SessionStart (any source but `compact`) first touches
@@ -46,10 +45,10 @@
  *
  * <state dir> is OMC_JEV_LOG_DIR when set, else ~/.omc/state/jev: the module knows only the home
  * directory, not the project's state root. Registry text is masked with scripts/lib/jev-mask.mjs, the
- * masking the module uses for what it sends; task texts only with OMC_JEV_COMPACT_REGISTRY_BY_WINDOW=1,
- * then also with scripts/lib/jev-series-mask.mjs.
+ * masking the module uses for what it sends; task texts with that masking and then with scripts/lib/jev-series-mask.mjs (see taskText).
  */
 
+import { createHash } from 'node:crypto';
 import { closeSync, existsSync, lstatSync, mkdirSync, readdirSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
@@ -129,9 +128,9 @@ export function registryBudgets(window) {
 // How many entries of a task list are written per event.
 const taskRecordCap = (env) => (registryByWindowOn(env) ? TASKS_RECORD_CAP : MAX_TASKS);
 
-// The text of a task as it is written. With the switch on more tasks are written and shown, so each goes through both masks first, the shared one under the mask of a
-// series (they read a bounded start of it).
-const taskText = (text, env) => oneLine(registryByWindowOn(env) ? cleanForJevLong(maskSecrets(String(text ?? '').slice(0, TASK_SCAN_CHARS))) : text, TASK_TEXT_CHARS);
+// The text of a task as it is written: each goes through both masks first, the shared one under the mask of a series (they read a bounded
+// start of it), whatever the switch OMC_JEV_COMPACT_REGISTRY_BY_WINDOW is.
+const taskText = (text) => oneLine(cleanForJevLong(maskSecrets(String(text ?? '').slice(0, TASK_SCAN_CHARS))), TASK_TEXT_CHARS);
 
 /** Directory of the registry and the module's spool. */
 export function stateDirOf(env = process.env) {
@@ -203,6 +202,11 @@ export function errorKey(tool, input) {
   return `${tool} ${responseText(i).slice(0, 100)}`;
 }
 
+/** The stored form of errorKey: a digest, because the key can hold a URL credential or a command's secret and it stays in a file of the state directory. */
+export function errorDigest(tool, input) {
+  return createHash('sha256').update(errorKey(tool, input)).digest('hex');
+}
+
 /**
  * Registry events of one PostToolUse ("post") or PostToolUseFailure ("failure") input. `listRecord` is the task list of the agent after a
  * list call (see recordListCall in jev-task-list.mjs), or null: the open tasks of that list are the tasks event of the call.
@@ -214,7 +218,7 @@ export function recordCompactionState(kind, data, env = process.env, listRecord 
     const tool = String(data.tool_name || data.toolName || '');
     const rawInput = data.tool_input ?? data.toolInput;
     const input = rawInput && typeof rawInput === 'object' ? rawInput : {};
-    const key = errorKey(tool, input);
+    const key = errorDigest(tool, input);
     const path = registryPath(sessionId, data.agent_id || data.agentId, env);
     const marker = path.replace(/\.jsonl$/, '.open-error.json');
     const open = existsSync(marker) ? readJson(marker, null) : null;
@@ -229,7 +233,7 @@ export function recordCompactionState(kind, data, env = process.env, listRecord 
 
 /**
  * The registry events of one PostToolUse ("post") or PostToolUseFailure ("failure") input, as a pure function: no file is read or
- * written. `openError` is the open error of this input's tool and key as `{tool, key}` or null: a post that resolves it gives an `ok`
+ * written. `openError` is the open error of this input's tool and key as `{tool, key}` (key: errorDigest) or null: a post that resolves it gives an `ok`
  * event. `listRecord` is the task list of the agent after a list call (see recordListCall in jev-task-list.mjs), or null: the open
  * tasks of that list are the tasks event of the call. The session journal (session-journal.mjs) uses the same events, so files,
  * git and tasks count the same in both.
@@ -239,7 +243,7 @@ export function deriveCompactionEvents(kind, data, env = process.env, listRecord
   const tool = String(data.tool_name || data.toolName || '');
   const rawInput = data.tool_input ?? data.toolInput;
   const input = rawInput && typeof rawInput === 'object' ? rawInput : {};
-  const key = errorKey(tool, input);
+  const key = errorDigest(tool, input);
   const events = [];
   if (kind === 'failure') {
     const what = input.command ?? input.file_path ?? input.url ?? input.pattern ?? responseText(input);
@@ -253,15 +257,15 @@ export function deriveCompactionEvents(kind, data, env = process.env, listRecord
   } else if (SHELL_TOOLS.has(tool) && typeof input.command === 'string' && GIT_CHANGE.test(input.command)) {
     events.push({ t: 'git', v: oneLine(maskSecrets(input.command, { keepGitHashes: true }), 200) });
   } else if (tool === 'TodoWrite' && Array.isArray(input.todos)) {
-    events.push({ t: 'tasks', v: input.todos.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content ?? x.activeForm, env), status: String(x.status ?? '') })) });
+    events.push({ t: 'tasks', v: input.todos.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content ?? x.activeForm), status: String(x.status ?? '') })) });
   } else if (/(^|__)update_plan$/.test(tool) && Array.isArray(input.items)) {
-    events.push({ t: 'tasks', v: input.items.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content, env), status: String(x.status ?? '') })) });
+    events.push({ t: 'tasks', v: input.items.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content), status: String(x.status ?? '') })) });
   } else if (/(^|__)task_list$/.test(tool) && Array.isArray(listRecord?.items)) {
-    events.push({ t: 'tasks', v: listRecord.items.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content, env), status: String(x.status ?? '') })) });
+    events.push({ t: 'tasks', v: listRecord.items.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content), status: String(x.status ?? '') })) });
   } else if (tool === 'TaskCreate' && (input.subject || input.description)) {
-    events.push({ t: 'task+', id: taskIdOf(data.tool_response) ?? null, text: taskText(input.subject || input.description, env) });
+    events.push({ t: 'task+', id: taskIdOf(data.tool_response) ?? null, text: taskText(input.subject || input.description) });
   } else if (tool === 'TaskUpdate' && input.taskId !== undefined) {
-    events.push({ t: 'task~', id: String(input.taskId), status: String(input.status ?? ''), ...(input.subject ? { text: taskText(input.subject, env) } : {}) });
+    events.push({ t: 'task~', id: String(input.taskId), status: String(input.status ?? ''), ...(input.subject ? { text: taskText(input.subject) } : {}) });
   }
   return events;
 }
@@ -581,8 +585,8 @@ function readSpool(spoolDir, sessionId) {
   });
 }
 
-// The compaction a SessionStart reports: the module record of the subagent its transcript names, else
-// the newest main-loop record, else the newest record within RECORD_MATCH_MS. The last step is for a
+// The compaction a SessionStart reports: the module record of the subagent its transcript names (no other record then), else,
+// only when the transcript names no agent, the newest main-loop record, else the newest record within RECORD_MATCH_MS. The last step is for a
 // subagent's compaction whose SessionStart names no agent (its agent_id was empty in our runs): without
 // it that compaction would count as module_missing.
 function claim(entries, data, now) {
@@ -590,10 +594,8 @@ function claim(entries, data, now) {
     .filter((x) => x.record?.event === 'compact' && now - Date.parse(x.record.ts) < RECORD_MATCH_MS)
     .sort((a, b) => Date.parse(b.record.ts) - Date.parse(a.record.ts));
   const agent = transcriptAgent(data.transcript_path);
-  if (agent) {
-    const exact = fresh.find((x) => x.record.agent_id === agent || x.record.agent_id === `agent-${agent}`);
-    if (exact) return exact;
-  }
+  // A named subagent with no record of its own gets none: the main loop's or another agent's record is not its compaction.
+  if (agent) return fresh.find((x) => x.record.agent_id === agent || x.record.agent_id === `agent-${agent}`);
   return fresh.find((x) => x.record.agent_id === null || x.record.agent_id === undefined) || fresh[0];
 }
 

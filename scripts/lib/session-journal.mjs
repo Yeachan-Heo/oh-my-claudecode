@@ -14,7 +14,7 @@ import { mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { appendRegularFile, readRegularFile } from './regular-file.mjs';
-import { deriveCompactionEvents, errorKey } from './jev-compaction-state.mjs';
+import { deriveCompactionEvents, errorDigest } from './jev-compaction-state.mjs';
 import { maskSecrets } from './jev-mask.mjs';
 
 export const JOURNAL_HEADER = '[OMC: work state from before the compaction, session journal]';
@@ -146,7 +146,7 @@ export function recordToolEvent(kind, data, stateRoot, { env = process.env, list
     const tool = String(data.tool_name || data.toolName || '');
     const rawInput = data.tool_input ?? data.toolInput;
     const input = rawInput && typeof rawInput === 'object' ? rawInput : {};
-    const key = errorKey(tool, input);
+    const key = errorDigest(tool, input);
     const open = readOpenMarker(path);
     const events = deriveCompactionEvents(kind, data, env, listRecord, open.has(keyOf(tool, key)) ? { tool, key } : null)
       .map((event) => (event.t === 'ok' ? { ...event, tool, key } : event));
