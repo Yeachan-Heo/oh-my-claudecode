@@ -103,7 +103,7 @@
     ],
     "PermissionRequest": [
       {
-        "matcher": "Bash|Read|Grep|Glob",
+        "matcher": "Bash",
         "hooks": [
           {
             "type": "command",

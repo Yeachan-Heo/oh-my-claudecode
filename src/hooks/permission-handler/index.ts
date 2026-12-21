@@ -560,8 +560,10 @@ function isContainedPattern(pattern: unknown): boolean {
   return !path.posix.isAbsolute(pattern) && !path.win32.isAbsolute(pattern) && !pattern.split(/[\\/]+/).includes('..');
 }
 
-// Read, Grep and Glob inside a repository reference clone (OMC_REFERENCES=1) are allowed. The host only sends this
-// request when it would ask, and its deny rules still win; writes are never granted here.
+// Read, Grep and Glob inside a repository reference clone (OMC_REFERENCES=1) would be allowed. The PermissionRequest hook
+// is registered for Bash only (hooks/hooks.json), so this branch runs only if the host sends such a request. The matcher
+// stays Bash by default: a wider matcher starts a hook process for every Read, Grep and Glob prompt. Deny rules still win;
+// writes are never granted here.
 function referenceReadDecision(toolName: string, input: PermissionRequestInput): HookOutput {
   const target = toolName === 'Read' ? input.tool_input.file_path : input.tool_input.path;
   const pattern = toolName === 'Glob' ? input.tool_input.pattern : input.tool_input.glob;
