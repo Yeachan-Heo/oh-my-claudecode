@@ -25,6 +25,7 @@
 
 import { posix } from 'node:path';
 import { tokenizeBash } from './shell-parse.mjs';
+import { envSplitText } from './shell-options.mjs';
 import { DEV_WRAPPERS, wrapperTakesValue } from './shell-wrappers.mjs';
 
 const MAX_WRITE_DEPTH = 6; // nested bash -c, eval, ssh, here-documents and find -exec
@@ -155,10 +156,6 @@ const WRITE_OPENERS = new Set(['{', 'if', 'while', 'until']); // the words that 
 const WRITE_LEADING = new Set(['then', 'do', 'else', 'elif', '{', '!', 'if', 'while', 'until']);
 const baseName = (value) => String(value).replace(/\/+$/, '').split('/').pop();
 const isAssignment = (value) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(value);
-
-// The text of env -S as the shell parser should read it: env turns a backslash and underscore into a separator of arguments (inside quotes
-// the blank stays in its argument, which the parser keeps in one word as well, so the quotes need no tracking).
-const envSplitText = (text) => text.replace(/\\(.)/gs, (pair, c) => (c === '_' ? ' ' : pair));
 
 // [name, ...args] without leading keywords, assignments and wrappers: { name, args, xargs, replace }, or null when nothing is left.
 // xargs: the command is fed by a pipe; replace: the replace string of xargs -I, -i or --replace. env -S TEXT is a command line of its own: it
@@ -824,13 +821,17 @@ function scanHeredocs(heredocs, depth) {
 }
 
 // The label of a text the tokenizer cannot read to its end, the labels of the git guard: a nest past MAX_NESTING, or an arithmetic end that bash
-// may read two ways or cannot end, or a here-document delimiter whose ANSI-C escapes do not decode (what: '<<'). Such a text is refused
-// whole: the part the tokenizer did not read may hold a write under /dev. A redirection operator that a backslash-newline splits is refused with the delimiter label.
+// may read two ways or cannot end, or a here-document delimiter whose ANSI-C escapes do not decode (what: '<<'), or a nested here-document
+// body the tokenizer did not read. Such a text is refused whole: the part the tokenizer did not read may hold a write under /dev. A redirection
+// operator that a backslash-newline splits is refused with the delimiter label.
 function unreadLabel(parsed) {
   const e = parsed.errors.find((x) => x.kind === 'too-deep' || x.kind === 'ambiguous');
-  if (!e) return null;
-  if (e.kind === 'too-deep') return 'nest too deep to inspect';
-  return e.what === '<<' ? 'ambiguous here-document delimiter to inspect' : 'ambiguous arithmetic end to inspect';
+  if (e) {
+    if (e.kind === 'too-deep') return 'nest too deep to inspect';
+    return e.what === '<<' ? 'ambiguous here-document delimiter to inspect' : 'ambiguous arithmetic end to inspect';
+  }
+  if (parsed.heredocs.some((h) => h.unread)) return 'unread nested here-document body to inspect';
+  return null;
 }
 
 // The paths of the archive members of one command, each joined with the extraction directories. The /dev judge keeps the members that
