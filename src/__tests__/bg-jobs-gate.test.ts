@@ -89,6 +89,7 @@ describe("SubagentStop: jobs the agent owns (OMC_BG_JOBS_GATE=1, OMC_SUBAGENT_ST
     flushPendingWrites();
     rmSync(testDir, { recursive: true, force: true });
     rmSync(join(REPO_OMC, "state", "sessions", SESSION), { recursive: true, force: true });
+    rmSync(join(REPO_OMC, "state", `agent-replay-${SESSION}.jsonl`), { force: true });
     if (previousGate === undefined) delete process.env.OMC_SUBAGENT_STOP_GATE;
     else process.env.OMC_SUBAGENT_STOP_GATE = previousGate;
     if (previousBgGate === undefined) delete process.env.OMC_BG_JOBS_GATE;
@@ -135,7 +136,7 @@ describe("SubagentStop: jobs the agent owns (OMC_BG_JOBS_GATE=1, OMC_SUBAGENT_ST
     expect(fourth.decision).toBeUndefined();
     expect(fourth.continue).toBe(true);
     expect(agentStatus("a1")).toBe("completed");
-    const interventions = readReplayEvents(testDir, SESSION).filter((e) => e.event === "intervention");
+    const interventions = readReplayEvents(process.cwd(), SESSION).filter((e) => e.event === "intervention");
     expect(interventions.some((e) => e.agent === "a1" && (e.reason ?? "").includes("t1"))).toBe(true);
   });
 
