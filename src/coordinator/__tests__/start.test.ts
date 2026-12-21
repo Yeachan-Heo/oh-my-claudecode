@@ -131,7 +131,9 @@ describe('start_session, stop_session', () => {
     const [argv] = startRuns();
     const settings = argv[argv.indexOf('--settings') + 1];
     const body = JSON.parse(readFileSync(settings, 'utf8')) as { env: Record<string, string> };
-    expect(Object.keys(body.env).sort()).toEqual(['OMC_COORDINATOR_SESSION_KEY', 'OMC_SESSION_COORDINATOR', 'OMC_SESSION_ROLE'].sort());
+    expect(Object.keys(body.env).sort()).toEqual(['OMC_COORDINATOR_SESSION_KEY', 'OMC_HOME', 'OMC_SESSION_COORDINATOR', 'OMC_SESSION_ROLE'].sort());
+    // The session's hooks must read the same state root as this server: OMC_HOME is carried to them.
+    expect(body.env.OMC_HOME).toBe(join(root, 'omc-home'));
     expect(body.env.OMC_SESSION_ROLE).toBe('worker');
     expect(body.env).not.toHaveProperty('OMC_COORDINATED');
     expect(readRegistry()[0]).toMatchObject({ settingsPath: settings, cwd: project, id: '7c5dcf5d' });
