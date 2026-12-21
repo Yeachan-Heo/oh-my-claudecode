@@ -722,6 +722,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_RALPH_VERIFY_REUSE",
       "class": "internal"
     },
