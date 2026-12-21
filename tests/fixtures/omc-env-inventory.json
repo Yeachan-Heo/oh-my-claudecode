@@ -1642,6 +1642,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_VOICE_WAKE_CMD",
+      "class": "public"
+    },
+    {
       "name": "OMC_WATCH",
       "class": "public"
     },
