@@ -176,6 +176,7 @@ describe('Builtin Skills', () => {
         'hillclimb',
         'how',
         'hud',
+        'import-session',
         'in-your-own-words',
         'instructions-promote',
         'intent',

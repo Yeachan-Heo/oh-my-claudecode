@@ -149,6 +149,8 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
     expect(runner.resolveHookTimeoutMs(notice, ['prompt'])).toEqual({ event: 'UserPromptSubmit', timeoutMs: 30000 });
     expect(runner.resolveHookTimeoutMs(notice, ['stop'])).toEqual({ event: 'Stop', timeoutMs: 5000 });
     expect(runner.resolveHookTimeoutMs(notice, ['failure'])).toEqual({ event: 'StopFailure', timeoutMs: 5000 });
+  });
+
   it('starts no grep context child unless OMC_GREP_CONTEXT=1', () => {
     const target = join(REPO_ROOT, 'scripts', 'post-tool-grep-context.mjs');
     expect(runner.grepContextPreCheck(target, {})).toBe(0);
