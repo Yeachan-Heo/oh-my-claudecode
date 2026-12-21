@@ -92,6 +92,7 @@ function writeFakeGh(
   const prBody = (rows: unknown[]) => `cat <<'EOF'\n${JSON.stringify(rows)}\nEOF`;
   const argsLog = join(dir, 'args.log');
   const repoViewFile = join(dir, 'repo-view.json');
+  const repoViewFailFile = join(dir, 'repo-view-fail');
   const prOutput = pulls === null
     ? 'exit 1'
     : `case "$*" in
@@ -106,7 +107,10 @@ function writeFakeGh(
 printf '%s\\n' "$*" >> '${argsLog}'
 case "$1 $2" in
   "repo view")
-    if [ -n "$GH_REPO" ]; then
+    if [ -f '${repoViewFailFile}' ]; then
+      echo 'repo view failed' >&2
+      exit 1
+    elif [ -n "$GH_REPO" ]; then
       printf '{"nameWithOwner":"%s","url":"https://github.com/%s"}\\n' "$GH_REPO" "$GH_REPO"
     elif [ -f '${repoViewFile}' ]; then
       cat '${repoViewFile}'
@@ -132,6 +136,10 @@ esac
 
 function setFakeGhRepo(dir: string, host: string, nameWithOwner: string): void {
   writeFileSync(join(dir, 'repo-view.json'), JSON.stringify({ nameWithOwner, url: `https://${host}/${nameWithOwner}` }));
+}
+
+function setFakeGhIncompleteRepo(dir: string): void {
+  writeFileSync(join(dir, 'repo-view.json'), JSON.stringify({ nameWithOwner: 'acme/incomplete' }));
 }
 
 function runCollector(fakeDir: string, args: string[], cwd?: string, env: NodeJS.ProcessEnv = {}) {
@@ -344,6 +352,22 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     rmSync(lock, { force: true });
   });
 
+  it('reclaims an abandoned reaper lock with a stale main lock', () => {
+    const out = join(root, 'stale-reaper.csv');
+    const lock = `${out}.lock`;
+    const reap = `${lock}.reap`;
+    writeFileSync(lock, '');
+    writeFileSync(reap, '');
+    const past = new Date(Date.now() - 31000);
+    utimesSync(lock, past, past);
+    utimesSync(reap, past, past);
+    const result = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(reap)).toBe(false);
+  });
+
   it('reclaims a stale lock and cleans up both lock files', () => {
     const out = join(root, 'stale.csv');
     const lock = `${out}.lock`;
@@ -372,6 +396,31 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(rows).toHaveLength(5);
     expect(existsSync(lock)).toBe(false);
     expect(existsSync(`${lock}.reap`)).toBe(false);
+  });
+
+  it('exits 2 without querying lists or touching output when repo resolution fails or is incomplete', () => {
+    const out = join(root, 'repo-view-failure.csv');
+    writeFileSync(out, 'OLD\n');
+    const failDir = join(root, 'gh-repo-view-fail');
+    writeFakeGh(failDir, { open: THREE_OPEN_PRS, merged: [] });
+    writeFileSync(join(failDir, 'repo-view-fail'), '1');
+    const failed = runCollector(failDir, ['--out', out, '--date', '2026-12-16']);
+    expect(failed.status).toBe(2);
+    expect(failed.stderr).toContain('repo view failed');
+    const failArgs = readFileSync(join(failDir, 'args.log'), 'utf8').trim().split('\n');
+    expect(failArgs).toHaveLength(1);
+    expect(failArgs[0]).toMatch(/^repo view /);
+
+    const incompleteDir = join(root, 'gh-repo-view-incomplete');
+    writeFakeGh(incompleteDir, { open: THREE_OPEN_PRS, merged: [] });
+    setFakeGhIncompleteRepo(incompleteDir);
+    const incomplete = runCollector(incompleteDir, ['--out', out, '--date', '2026-12-16']);
+    expect(incomplete.status).toBe(2);
+    expect(incomplete.stderr).toContain('gh repo view returned an incomplete repository');
+    const incompleteArgs = readFileSync(join(incompleteDir, 'args.log'), 'utf8').trim().split('\n');
+    expect(incompleteArgs).toHaveLength(1);
+    expect(incompleteArgs[0]).toMatch(/^repo view /);
+    expect(readFileSync(out, 'utf8')).toBe('OLD\n');
   });
 
   it('namespaces the default series by GH_REPO and passes it to every query', () => {

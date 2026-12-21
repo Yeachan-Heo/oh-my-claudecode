@@ -125,17 +125,33 @@ function isStaleLock(lockPath) {
   }
 }
 
-function reclaimStaleLock(lockPath) {
-  const reapPath = `${lockPath}.reap`;
+function createExclusivePath(path) {
   try {
-    const fd = openSync(reapPath, 'wx');
+    const fd = openSync(path, 'wx');
     closeSync(fd);
+    return true;
   } catch (error) {
-    if (error.code === 'EEXIST') return;
+    if (error.code === 'EEXIST') return false;
     throw error;
   }
+}
+
+function reclaimStaleLock(lockPath) {
+  const reapPath = `${lockPath}.reap`;
+  let reapCreated = createExclusivePath(reapPath);
+  if (!reapCreated && isStaleLock(reapPath)) {
+    try { unlinkSync(reapPath); } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    reapCreated = createExclusivePath(reapPath);
+  }
+  if (!reapCreated) return;
   try {
-    if (isStaleLock(lockPath)) unlinkSync(lockPath);
+    if (isStaleLock(lockPath)) {
+      try { unlinkSync(lockPath); } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+    }
   } finally {
     try { unlinkSync(reapPath); } catch {}
   }
