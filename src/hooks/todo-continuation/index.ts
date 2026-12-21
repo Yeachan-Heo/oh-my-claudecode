@@ -140,10 +140,31 @@ export interface StopContext {
   content?: unknown;
 }
 
-// The generic `reason` field is opt-out: substring checks on it match unrelated text (e.g. "4032" contains "403").
+/**
+ * OMC_TODO_STOP_REASON_FIELDS=1 turns on the stop-reason matching of this branch: the generic
+ * `reason` field is read by user-abort and explicit-cancel detection, numeric fields count as
+ * text, an empty field does not hide a populated one, and the rate-limit and auth checks use the
+ * normalised fields. Unset, every predicate matches as on dev.
+ */
+function stopReasonFieldsStrict(): boolean {
+  return process.env.OMC_TODO_STOP_REASON_FIELDS === '1';
+}
+
+/**
+ * dev matching of one stop-reason pair: the first field that is set (`??`), lowercased.
+ * A value that is not a string counts as unset (dev threw a TypeError on it).
+ */
+function legacyStopReason(...values: unknown[]): string {
+  const value = values.find((item) => item !== undefined && item !== null);
+  return typeof value === 'string' ? value.toLowerCase() : '';
+}
+
+// The rate-limit and auth checks never read the generic `reason` field: substring checks on it
+// match unrelated text (e.g. "4032" contains "403").
 function getStopReasonFields(context?: StopContext, includeGenericReason = true): string[] {
   if (!context) return [];
 
+  const strict = stopReasonFieldsStrict();
   return [
     context.stop_reason,
     context.stopReason,
@@ -151,7 +172,7 @@ function getStopReasonFields(context?: StopContext, includeGenericReason = true)
     context.endTurnReason,
     ...(includeGenericReason ? [context.reason] : []),
   ]
-    .map((value: unknown) => (typeof value === 'number' ? String(value) : value))
+    .map((value: unknown) => (strict && typeof value === 'number' ? String(value) : value))
     .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
     .map((value) => value.toLowerCase().replace(/[\s-]+/g, '_'));
 }
@@ -159,7 +180,7 @@ function getStopReasonFields(context?: StopContext, includeGenericReason = true)
 /**
  * First non-empty reason field, normalised like getStopReasonFields.
  * Keeps the snake_case-before-camelCase precedence without letting an empty
- * field hide a populated one.
+ * field hide a populated one. Used by the strict matching only.
  */
 function firstStopReasonValue(...values: unknown[]): string {
   const value = values.find(
@@ -321,8 +342,13 @@ export function isUserAbort(context?: StopContext): boolean {
   const substringPatterns = ['user_cancel', 'user_interrupt', 'ctrl_c', 'manual_stop'];
 
   // Support both snake_case and camelCase field names
-  const reason = firstStopReasonValue(context.stop_reason, context.stopReason, context.reason);
-  const endTurnReason = firstStopReasonValue(context.end_turn_reason, context.endTurnReason);
+  const strict = stopReasonFieldsStrict();
+  const reason = strict
+    ? firstStopReasonValue(context.stop_reason, context.stopReason, context.reason)
+    : legacyStopReason(context.stop_reason, context.stopReason);
+  const endTurnReason = strict
+    ? firstStopReasonValue(context.end_turn_reason, context.endTurnReason)
+    : legacyStopReason(context.end_turn_reason, context.endTurnReason);
 
   const matchesAbort = (value: string): boolean =>
     exactPatterns.some(p => value === p) ||
@@ -359,7 +385,13 @@ export function isExplicitCancelCommand(context?: StopContext): boolean {
     /^cancel_force$/,
     /^force_cancel$/,
   ];
-  if (getStopReasonFields(context).some((value) => explicitReasonPatterns.some((pattern) => pattern.test(value)))) {
+  const stopReasonValues = stopReasonFieldsStrict()
+    ? getStopReasonFields(context)
+    : [
+      legacyStopReason(context.stop_reason, context.stopReason),
+      legacyStopReason(context.end_turn_reason, context.endTurnReason),
+    ];
+  if (stopReasonValues.some((value) => explicitReasonPatterns.some((pattern) => pattern.test(value)))) {
     return true;
   }
 
@@ -416,7 +448,13 @@ export function isRateLimitStop(context?: StopContext): boolean {
     'overloaded', 'capacity',
   ];
 
-  return getStopReasonFields(context, false).some((value) => rateLimitPatterns.some(p => value.includes(p)));
+  const stopReasonValues = stopReasonFieldsStrict()
+    ? getStopReasonFields(context, false)
+    : [
+      legacyStopReason(context.stop_reason, context.stopReason),
+      legacyStopReason(context.end_turn_reason, context.endTurnReason),
+    ];
+  return stopReasonValues.some((value) => rateLimitPatterns.some(p => value.includes(p)));
 }
 
 /**
@@ -480,7 +518,13 @@ export const AUTHENTICATION_ERROR_PATTERNS = [
 export function isAuthenticationError(context?: StopContext): boolean {
   if (!context) return false;
 
-  return getStopReasonFields(context, false).some((value) => (
+  const stopReasonValues = stopReasonFieldsStrict()
+    ? getStopReasonFields(context, false)
+    : [
+      legacyStopReason(context.stop_reason, context.stopReason),
+      legacyStopReason(context.end_turn_reason, context.endTurnReason),
+    ];
+  return stopReasonValues.some((value) => (
     AUTHENTICATION_ERROR_PATTERNS.some((pattern) => value.includes(pattern))
   ));
 }

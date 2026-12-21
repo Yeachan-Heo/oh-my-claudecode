@@ -416,6 +416,16 @@ The state is `<state root>/state/sessions/<session>/plan-turn.json`, one entry f
 |----------|---------|-------------|
 | `OMC_PLAN_TURN_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. |
 
+#### Stop-gate matching switches
+
+Three switches change what the Stop gate of `persistent-mode` and the stop-reason checks of `todo-continuation` accept. With all of them unset, the hook matches as in the previous release.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_STOP_GATE_STRICT_CRITIC_MATCH` | (unset) | `1` counts a Codex critic run only when it is one simple `omc ask codex --agent-prompt critic` command (optionally behind env assignments, `timeout`, `npx`, redirections or a trailing comment). Compound commands (`&&`, `;`, `\|`, `&`, newlines) and here-documents do not count, so text that follows the critic run in the same tool result is not attributed to it. Any other value keeps the default matcher, which counts the text anywhere in the command. |
+| `OMC_STOP_GATE_INACTIVE_FALLTHROUGH` | (unset) | `1` lets the lower-priority modes (skill state) still block a Stop when team, ralplan or autoresearch is inactive or terminal. Any other value ends the check at the first inactive or terminal result. |
+| `OMC_TODO_STOP_REASON_FIELDS` | (unset) | `1` reads the generic `reason` field in the user-abort and explicit-cancel checks, normalises hyphens and spaces in the rate-limit, auth and cancel checks, lets an empty `stop_reason` fall through to `stopReason`, and counts a numeric stop reason as text. Any other value matches the stop-reason fields as in the previous release. |
+
 ### SessionEnd
 
 Fires when a session ends.

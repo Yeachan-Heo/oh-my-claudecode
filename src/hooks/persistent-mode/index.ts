@@ -128,8 +128,9 @@ const TERMINAL_WORKFLOW_PHASES = new Set([
 ]);
 /**
  * Non-blocking results that only report an inactive or terminal mode. Such a result
- * releases the stop for its own mode, but resolvePersistentModeBlock still asks the
- * lower-priority modes first and returns it only when none of them blocks.
+ * releases the stop for its own mode. With OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1,
+ * resolvePersistentModeBlock asks the lower-priority modes first and returns it only
+ * when none of them blocks.
  */
 const inactiveModeResults = new WeakSet<PersistentModeResult>();
 
@@ -2744,27 +2745,29 @@ async function resolvePersistentModeBlock(
     if (autopilotResult) return autopilotResult;
   }
 
-  // An inactive or terminal mode below is only a fallback: the lower-priority modes still get to block.
+  // OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1: an inactive or terminal mode below is only a fallback,
+  // and the lower-priority modes still get to block. Unset, such a result ends the check as on dev.
+  const inactiveFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH === '1';
   let inactiveFallback: PersistentModeResult | null = null;
 
   // Priority 1.6: Autoresearch (stateful single-mission runtime)
   const autoresearchResult = await checkAutoresearch(sessionId, workingDir, cancelInProgress);
   if (autoresearchResult) {
-    if (!inactiveModeResults.has(autoresearchResult)) return autoresearchResult;
+    if (!inactiveFallthrough || !inactiveModeResults.has(autoresearchResult)) return autoresearchResult;
     inactiveFallback ??= autoresearchResult;
   }
 
   // Priority 1.7: Ralplan (standalone consensus planning)
   // Ralplan consensus loops (Planner/Architect/Critic) need hard-blocking.
   // When ralplan runs under ralph, checkRalphLoop() handles it (Priority 1).
-  // Return ANY non-null result (including circuit breaker shouldBlock=false with message),
-  // except an inactive or terminal one, which is kept as the fallback.
+  // Return ANY non-null result (including circuit breaker shouldBlock=false with message).
+  // With OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1 an inactive or terminal one is kept as the fallback.
   // Suppressed when the ralplan slot is tombstoned so noisy re-handoff stops
   // on completion until the tombstone TTL expires or a fresh slot reopens.
   if (!tombstonedWorkflowModes.has('ralplan')) {
     const ralplanResult = await checkRalplan(sessionId, workingDir, cancelInProgress);
     if (ralplanResult) {
-      if (!inactiveModeResults.has(ralplanResult)) return ralplanResult;
+      if (!inactiveFallthrough || !inactiveModeResults.has(ralplanResult)) return ralplanResult;
       inactiveFallback ??= ralplanResult;
     }
   }
@@ -2772,12 +2775,12 @@ async function resolvePersistentModeBlock(
   // Priority 1.8: Team Pipeline (standalone team mode)
   // When team runs without ralph, this provides stop-hook blocking.
   // When team runs with ralph, checkRalphLoop() handles it (Priority 1).
-  // Return ANY non-null result (including circuit breaker shouldBlock=false with message),
-  // except an inactive or terminal one, which is kept as the fallback.
+  // Return ANY non-null result (including circuit breaker shouldBlock=false with message).
+  // With OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1 an inactive or terminal one is kept as the fallback.
   if (!tombstonedWorkflowModes.has('team')) {
     const teamResult = await checkTeamPipeline(sessionId, workingDir, cancelInProgress);
     if (teamResult) {
-      if (!inactiveModeResults.has(teamResult)) return teamResult;
+      if (!inactiveFallthrough || !inactiveModeResults.has(teamResult)) return teamResult;
       inactiveFallback ??= teamResult;
     }
   }
