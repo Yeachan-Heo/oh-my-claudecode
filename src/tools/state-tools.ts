@@ -61,13 +61,34 @@ import { withProcessIdentityFileLock, withProcessIdentityFileLockSync } from '..
 
 const MAX_MIGRATION_FILE_BYTES = 1_048_576;
 
+/** mkdir(recursive) would follow a symlinked ancestor of the root; refuse one under the home directory. */
+function refuseSymlinkedAncestorsUnderHome(rootResolved: string): void {
+  const home = resolve(homedir());
+  const fromHome = relative(home, rootResolved);
+  if (fromHome === '' || fromHome === '..' || fromHome.startsWith(`..${sep}`) || isAbsolute(fromHome)) return;
+  let cursor = home;
+  for (const segment of fromHome.split(/[\\/]+/).filter(Boolean)) {
+    cursor = join(cursor, segment);
+    let stat: ReturnType<typeof lstatSync>;
+    try {
+      stat = lstatSync(cursor);
+    } catch {
+      return; // first missing component: everything below it is created fresh
+    }
+    if (stat.isSymbolicLink()) {
+      throw new Error('state_migrate_non_git refuses symlinked migration roots');
+    }
+  }
+}
+
 function ensureMigrationDirectoryTree(root: string, target: string): void {
   const rootResolved = resolve(root);
   const targetResolved = resolve(target);
   const suffix = relative(rootResolved, targetResolved);
-  if (suffix.startsWith('..') || isAbsolute(suffix)) {
+  if (suffix === '..' || suffix.startsWith(`..${sep}`) || isAbsolute(suffix)) {
     throw new Error('state_migrate_non_git refuses a destination outside the canonical root');
   }
+  refuseSymlinkedAncestorsUnderHome(rootResolved);
   if (!existsSync(rootResolved)) mkdirSync(rootResolved, { recursive: true });
   const rootStat = lstatSync(rootResolved);
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
@@ -253,16 +274,6 @@ function hasValidatedNamedWorkflowTuple(record: Record<string, unknown>): boolea
   return typeof sessionId === 'string' && validateNamedWorkflowStateStructure(record as unknown as AutopilotState, sessionId) !== null;
 }
 
-/** The portable emergency path may only pause or clear an exact discovered run. */
-function isExactEmergencyNamedMutation(
-  record: Record<string, unknown>,
-  requestedRunId: string | undefined,
-): boolean {
-  return hasValidatedNamedWorkflowTuple(record) &&
-    typeof requestedRunId === 'string' &&
-    record.workflowRunId === requestedRunId;
-}
-
 /** A named pause request is an exact capability, not a state replay payload. */
 function isExactNamedPauseRequest(record: Record<string, unknown>): boolean {
   const allowed = new Set(['active', 'workflowRunId', 'target_state_sha256']);
@@ -348,9 +359,12 @@ function getConvergedStateCandidates(
   return [...paths];
 }
 
-function isConvergedCandidateActiveForSession(statePath: string, sessionId?: string): boolean {
+function isConvergedCandidateActiveForSession(mode: StateToolMode, root: string, statePath: string, sessionId?: string): boolean {
   const raw = readJsonRecord(statePath);
   if (!raw || raw.active !== true) {
+    return false;
+  }
+  if (!isStateCandidateForProject(mode, statePath, raw, root)) {
     return false;
   }
   if (!sessionId) {
@@ -521,7 +535,7 @@ function clearConvergedStateCandidates(
 
 function hasActiveConvergedState(mode: StateToolMode, root: string, sessionId?: string): boolean {
   return getConvergedStateCandidates(mode, root, sessionId)
-    .some((statePath) => isConvergedCandidateActiveForSession(statePath, sessionId));
+    .some((statePath) => isConvergedCandidateActiveForSession(mode, root, statePath, sessionId));
 }
 
 function recordTeamClearFailure(
@@ -627,19 +641,29 @@ function getLegacyStateFileCandidates(mode: StateToolMode, root: string): string
   return [...new Set(candidates)];
 }
 
+function isPathWithin(ancestor: string, descendant: string): boolean {
+  const fromAncestor = relative(ancestor, descendant);
+  return fromAncestor === '' || (!fromAncestor.startsWith(`..${sep}`) && fromAncestor !== '..' && !isAbsolute(fromAncestor));
+}
+
 function isSharedHomeAutopilotCandidate(path: string, root: string): boolean {
   const sharedHomeStateRoot = resolve(homedir(), '.omc', 'state');
   const candidatePath = resolve(path);
   const canonicalStateRoot = resolve(getOmcRoot(root), 'state');
-  const isDescendant = (ancestor: string, descendant: string): boolean => {
-    const fromAncestor = relative(ancestor, descendant);
-    return fromAncestor === '' || (!fromAncestor.startsWith(`..${sep}`) && fromAncestor !== '..' && !isAbsolute(fromAncestor));
-  };
-  return !isDescendant(canonicalStateRoot, candidatePath) && isDescendant(sharedHomeStateRoot, candidatePath);
+  return !isPathWithin(canonicalStateRoot, candidatePath) && isPathWithin(sharedHomeStateRoot, candidatePath);
+}
+
+/** Converged ralph and ultrawork files under ~/.omc are shared by every git repository. */
+function isSharedHomeConvergedCandidate(path: string, root: string): boolean {
+  const candidatePath = resolve(path);
+  return !isPathWithin(resolve(getOmcRoot(root)), candidatePath) && isPathWithin(resolve(homedir(), '.omc'), candidatePath);
 }
 
 function isStateCandidateForProject(mode: StateToolMode, path: string, state: Record<string, unknown>, root: string): boolean {
-  if (mode !== 'autopilot' || !isSharedHomeAutopilotCandidate(path, root)) return true;
+  const sharedHome = mode === 'autopilot'
+    ? isSharedHomeAutopilotCandidate(path, root)
+    : CONVERGED_STATE_PATH_MODES.has(mode) && isSharedHomeConvergedCandidate(path, root);
+  if (!sharedHome) return true;
   return typeof state.project_path === 'string' && resolve(state.project_path) === resolve(root);
 }
 
@@ -1381,14 +1405,15 @@ export const stateWriteTool: ToolDefinition<{
             const written = emergencyMutateStateFileIf(
               statePath,
               (current) => JSON.stringify(current) === snapshot &&
-                isExactEmergencyNamedMutation(current, requestedRunId) &&
-                (requestedStateDigest === undefined || createHash('sha256').update(JSON.stringify(current)).digest('hex') === requestedStateDigest),
+                matchesNamedPauseTarget(current, sessionId, requestedRunId, requestedStateDigest),
               (current) => ({ ...current, active: false }),
             );
             if (!written) throw new Error('autopilot run changed before deactivation');
             namedPauseCommitted = true;
           }
         } else {
+          // A named pause needs an existing named run; it must not seed plain state with runtime markers.
+          if (isExactNamedPause) throw new Error('named autopilot pause requires an existing named workflow run');
           const result = writeStateFileLockedCreateIf(
             statePath,
             (current) => (!sessionId || !current || canClearStateForSession(current, sessionId)) && !hasNamedWorkflowMarker(current),
@@ -1801,7 +1826,10 @@ export const stateClearTool: ToolDefinition<{
           ...getAllRootSessionStatePaths(mode, root),
         ])
         : [];
-      const broadLegacyCandidates = discoverStatePaths(getLegacyStateFileCandidates(mode, root), mode)
+      const broadLegacyCandidates = discoverStatePaths([
+        ...getLegacyStateFileCandidates(mode, root),
+        ...getWorkingDirectoryLocalStateClearCandidates(mode, root),
+      ], mode)
         .filter((candidate) => isStateCandidateForProject(mode, candidate.path, candidate.state, root));
       const broadSessionCandidates = [...new Map([
         ...findSessionOwnedStateCandidatesForSessions(mode, listSessionIds(root), root),
