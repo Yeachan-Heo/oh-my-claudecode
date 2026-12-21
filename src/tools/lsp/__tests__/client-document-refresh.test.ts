@@ -72,7 +72,14 @@ describe('LspClient disk-backed document refresh', () => {
       expect(state.diagnostics.has(uri)).toBe(false);
 
       await client.openDocument(file);
-      expect(writes).toHaveLength(2);
+      expect(writes).toHaveLength(3);
+      expect(writes[2]).toMatchObject({
+        method: 'textDocument/didChange',
+        params: {
+          textDocument: { uri, version: 3 },
+          contentChanges: [{ text: 'const value = 2;' }],
+        },
+      });
     } finally {
       vi.useRealTimers();
       rmSync(workspace, { recursive: true });
@@ -126,11 +133,18 @@ describe('LspClient disk-backed document refresh', () => {
         'textDocument/didOpen',
         'textDocument/didOpen',
         'textDocument/didChange',
+        'textDocument/didChange',
       ]);
       expect(writes[2]).toMatchObject({
         params: {
           textDocument: { uri: dependencyUri, version: 2 },
           contentChanges: [{ text: "export const value = 'fresh';\n" }],
+        },
+      });
+      expect(writes[3]).toMatchObject({
+        params: {
+          textDocument: { uri: pathToFileURL(importer).href, version: 2 },
+          contentChanges: [{ text: "import { value } from './b';\nconst probe: string = value;\n" }],
         },
       });
       expect(dependencyRefreshedBeforeRequest).toBe(true);

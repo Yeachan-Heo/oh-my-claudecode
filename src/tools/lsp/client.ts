@@ -284,11 +284,12 @@ export class LspClient {
   private pendingOpenTexts = new Map<string, { content: string }>();
   // LSP document version last sent with didOpen or didChange, by document key.
   private openVersions = new Map<string, number>();
-  private documentOpenPromises = new Map<string, Promise<void>>();
+  private documentOpenPromises = new Map<string, Promise<boolean>>();
   private documentOperationTails = new Map<string, Promise<void>>();
   private activeDocumentOperations = new Set<string>();
   private documentQueueCancellation = createCancellationSignal();
   private diagnostics = new Map<string, Diagnostic[]>();
+  private diagnosticPublications = new Map<string, number>();
   // Diagnostic keys whose cached entries were invalidated by another document's refresh and need a fresh didOpen publish.
   private invalidatedDiagnostics = new Set<string>();
   private diagnosticWaiters = new Map<string, Array<(error?: Error) => void>>();
@@ -331,6 +332,7 @@ export class LspClient {
     this.documentOpenPromises.clear();
     this.documentOperationTails.clear();
     this.diagnostics.clear();
+    this.diagnosticPublications.clear();
     this.buffer = Buffer.alloc(0);
     this.documentOperationTails.clear();
     this.diagnostics.clear();
@@ -459,6 +461,7 @@ export class LspClient {
     this.documentOpenPromises.clear();
     this.documentOperationTails.clear();
     this.diagnostics.clear();
+    this.diagnosticPublications.clear();
     this.buffer = Buffer.alloc(0);
   }
 
@@ -560,6 +563,7 @@ export class LspClient {
     this.documentOpenPromises.clear();
     this.documentOperationTails.clear();
     this.diagnostics.clear();
+    this.diagnosticPublications.clear();
     this.buffer = Buffer.alloc(0);
   }
 
@@ -708,6 +712,7 @@ export class LspClient {
         }
       }
       this.diagnostics.set(key, params.diagnostics);
+      this.diagnosticPublications.set(key, (this.diagnosticPublications.get(key) ?? 0) + 1);
       this.invalidatedDiagnostics.delete(key);
       // Wake any waiters registered via waitForDiagnostics()
       const waiters = this.diagnosticWaiters.get(key);
@@ -934,19 +939,27 @@ export class LspClient {
    */
   async openDocument(filePath: string): Promise<void> {
     const key = documentKey(filePath);
+    const diagnosticKey = uriKey(this.openedUri(filePath));
+    const publicationsBefore = this.diagnosticPublications.get(diagnosticKey) ?? 0;
+    let documentFresh = false;
     await this.queueDocumentOperation(key, async () => {
-      await this.ensureDocumentOpen(filePath);
+      documentFresh = await this.ensureDocumentOpen(filePath);
       this.persistentDocuments.add(key);
     });
-    await this.refreshOpenDocuments(filePath);
+    const dependenciesChanged = await this.refreshOpenDocuments(filePath);
+    if ((!documentFresh || dependenciesChanged) && this.documentOpenPromises.size === 0) {
+      const preserveDiagnostics = this.diagnostics.has(diagnosticKey)
+        && !this.invalidatedDiagnostics.has(diagnosticKey)
+        && (this.diagnosticPublications.get(diagnosticKey) ?? 0) > publicationsBefore;
+      await this.revalidateOpenDocument(filePath, preserveDiagnostics);
+    }
   }
 
-  private async ensureDocumentOpen(filePath: string): Promise<void> {
+  private async ensureDocumentOpen(filePath: string): Promise<boolean> {
     const key = documentKey(filePath);
 
     if (this.openDocuments.has(key)) {
-      await this.refreshOpenDocument(filePath, key);
-      return;
+      return this.refreshOpenDocument(filePath, key);
     }
 
     const pending = this.documentOpenPromises.get(key);
@@ -961,7 +974,7 @@ export class LspClient {
     return opening;
   }
 
-  private async performDocumentOpen(filePath: string, key: string): Promise<void> {
+  private async performDocumentOpen(filePath: string, key: string): Promise<boolean> {
     this.throwIfTerminal();
     const child = this.process;
     const connectionGeneration = this.connectionGeneration;
@@ -1001,6 +1014,7 @@ export class LspClient {
       await new Promise(resolve => setTimeout(resolve, LSP_DOCUMENT_OPEN_SETTLE_MS));
       this.assertCurrentConnection(child, connectionGeneration);
       this.throwIfTerminal();
+      return true;
     } finally {
       if (this.pendingOpenTexts.get(key) === pendingOpen) {
         this.pendingOpenTexts.delete(key);
@@ -1106,8 +1120,9 @@ export class LspClient {
    * Bring every retained document up to date with the file on disk. A shared daemon keeps documents opened by other
    * sessions open in the same language server, and an answer for one file can depend on those buffers.
    */
-  async refreshOpenDocuments(skipFilePath?: string): Promise<void> {
+  async refreshOpenDocuments(skipFilePath?: string): Promise<boolean> {
     const skipKey = skipFilePath === undefined ? undefined : documentKey(skipFilePath);
+    let changed = false;
     for (const key of [...this.openDocuments.keys()]) {
       if (key === skipKey) continue;
       await this.queueDocumentOperation(key, async () => {
@@ -1115,13 +1130,15 @@ export class LspClient {
         if (hostUri === undefined) return;
         const filePath = fileURLToPath(hostUri);
         if (!existsSync(filePath)) {
+          changed = true;
           this.invalidateOpenDocumentDiagnostics(hostUri);
           await this.closeTransientDocument(filePath);
           return;
         }
-        await this.refreshOpenDocument(filePath, key);
+        if (await this.refreshOpenDocument(filePath, key)) changed = true;
       });
     }
+    return changed;
   }
 
   /**
@@ -1351,11 +1368,11 @@ export class LspClient {
     }));
   }
 
-  private async refreshInvalidatedDiagnostics(key: string): Promise<void> {
+  private async revalidateOpenDocumentKey(key: string, preserveDiagnostics = false): Promise<void> {
     const hostUri = this.openDocuments.get(key);
-    if (hostUri === undefined || !this.invalidatedDiagnostics.has(uriKey(hostUri))) return;
     const content = this.openTexts.get(key);
-    if (content === undefined) return;
+    if (hostUri === undefined || content === undefined) return;
+    this.throwIfTerminal();
 
     const child = this.process;
     const connectionGeneration = this.connectionGeneration;
@@ -1364,11 +1381,12 @@ export class LspClient {
     const previousVersion = this.openVersions.get(key);
     const diagnosticKey = uriKey(hostUri);
     this.invalidatedDiagnostics.delete(diagnosticKey);
-    this.diagnostics.delete(diagnosticKey);
+    if (!preserveDiagnostics) this.diagnostics.delete(diagnosticKey);
     this.openVersions.set(key, version);
 
     try {
-      // A no-op didChange asks a push-diagnostics server to recompute this document without emitting a didClose clear.
+      // A no-op didChange asks the server to rebuild this document without emitting a didClose clear. It also picks up
+      // disk changes in dependencies that were never opened as documents, such as headers included by a C++ file.
       await this.notifyWithBackpressure('textDocument/didChange', {
         textDocument: { uri, version },
         contentChanges: [{ text: content }]
@@ -1382,6 +1400,19 @@ export class LspClient {
       }
       throw error;
     }
+  }
+
+  private async refreshInvalidatedDiagnostics(key: string): Promise<void> {
+    const hostUri = this.openDocuments.get(key);
+    if (hostUri === undefined || !this.invalidatedDiagnostics.has(uriKey(hostUri))) return;
+    await this.revalidateOpenDocumentKey(key);
+  }
+
+  private async revalidateOpenDocument(filePath: string, preserveDiagnostics = false): Promise<void> {
+    const key = documentKey(filePath);
+    await this.queueDocumentOperation(key, async () => {
+      await this.revalidateOpenDocumentKey(key, preserveDiagnostics);
+    });
   }
 
   /** Request a fresh publication for an open document whose cached push diagnostics were invalidated. */
