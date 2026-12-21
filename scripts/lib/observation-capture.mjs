@@ -3,6 +3,8 @@
  * stored unless OMC_OBSERVATIONS=1, and nothing for an off-record session. Every failure is swallowed by the caller, so the
  * hook always exits 0.
  */
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { offRecordMarkedSync } from './off-record-gate.mjs';
 import {
   appendEvent,
@@ -67,11 +69,27 @@ export async function captureObservation(payload, { env = process.env, directory
     if (!db) return false;
     try {
       appendEvent(db, event);
-      return true;
     } finally {
       closeEvents(db);
     }
+    await forwardObservation(event, env);
+    return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Queues the stored event for the relay when OMC_OBS_REMOTE=1. The queue lives in the built package (dist/), so a
+ * missing build only skips the forwarding. The local row is already stored.
+ */
+async function forwardObservation(event, env) {
+  if (String(env.OMC_OBS_REMOTE ?? '').trim() !== '1') return;
+  try {
+    const outboxPath = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist', 'notifications', 'outbox.js');
+    const outbox = await import(pathToFileURL(outboxPath).href);
+    outbox.queueObservation(event, env);
+  } catch {
+    // Forwarding is best-effort and never affects the hook.
   }
 }

@@ -134,6 +134,13 @@ export interface WebhookNotificationConfig {
   headers?: Record<string, string>;
   /** Optional HTTP method override (default: POST) */
   method?: "POST" | "PUT";
+  /**
+   * Name of the environment variable that holds the HMAC secret for the
+   * X-Hub-Signature-256 header (OMC_NOTIFY_OUTBOX=1 only). The secret itself is never stored in the config.
+   */
+  secretEnv?: string;
+  /** Queue failed deliveries for a later retry (OMC_NOTIFY_OUTBOX=1 only). Default true; false disables the queue for this webhook. */
+  retry?: boolean;
 }
 
 /** Platform config union */

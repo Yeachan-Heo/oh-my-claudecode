@@ -283,6 +283,15 @@ export async function appendRecord(record: LedgerRecord): Promise<AppendOutcome>
   );
 }
 
+/**
+ * Whether the record that appendEvent would write for this event and data is
+ * already in its day segment. Writes nothing.
+ */
+export function hasLedgerRecord(event: string, data: LedgerInput): boolean {
+  const record = buildRecord(event, data);
+  return readRecords(join(rawDir(), `events-${dayOf(record.ts)}.jsonl`)).some((existing) => existing.key === record.key);
+}
+
 /** Query raw segments, newest first. Returns at most 200 records. */
 export function queryLedger(query: LedgerQuery): LedgerRecord[] {
   const limit = Math.min(Math.max(1, query.limit ?? DEFAULT_QUERY_LIMIT), MAX_QUERY_RESULTS);

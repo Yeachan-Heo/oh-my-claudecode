@@ -135,6 +135,7 @@ import { mcpCommand } from './commands/mcp-registry.js';
 import { mobileCommand } from './commands/mobile.js';
 import { registerTermCommand } from './commands/term.js';
 import { doctorHeadroomCommand, headroomCommand } from './commands/headroom.js';
+import { relayCommand } from './commands/relay.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -2765,6 +2766,7 @@ if (plansCommandEnabled()) program.addCommand(plansCommand());
 if (process.env.OMC_MOBILE === '1') program.addCommand(mobileCommand());
 program.addCommand(buildPolicyCommand());
 program.addCommand(headroomCommand());
+program.addCommand(relayCommand());
 
 /**
  * Returns the fully-configured commander program.

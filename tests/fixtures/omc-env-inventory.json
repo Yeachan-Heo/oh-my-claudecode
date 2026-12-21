@@ -642,6 +642,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_NOTIFY_OUTBOX",
+      "class": "internal"
+    },
+    {
       "name": "OMC_NOTIFY_PROFILE",
       "class": "internal"
     },
@@ -660,6 +664,18 @@
     {
       "name": "OMC_OBSERVER_MAX_CALLS",
       "class": "public"
+    },
+    {
+      "name": "OMC_OBS_REMOTE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_OBS_REMOTE_SECRET_ENV",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_OBS_REMOTE_URL",
+      "class": "internal"
     },
     {
       "name": "OMC_OPENCLAW",
