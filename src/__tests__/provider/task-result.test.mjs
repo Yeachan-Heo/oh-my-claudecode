@@ -12,6 +12,19 @@ const vocab = require('../../../scripts/provider/lib/vocab.cjs');
 
 const js = (v) => JSON.stringify(v);
 
+// Runs fn with OMC_TASK_RESULT_SUMMARY_DONE_EXEMPT set to value (undefined removes it) and restores the previous value after.
+const withExemptEnv = (value, fn) => {
+  const previous = process.env.OMC_TASK_RESULT_SUMMARY_DONE_EXEMPT;
+  if (value === undefined) delete process.env.OMC_TASK_RESULT_SUMMARY_DONE_EXEMPT;
+  else process.env.OMC_TASK_RESULT_SUMMARY_DONE_EXEMPT = value;
+  try {
+    return fn();
+  } finally {
+    if (previous === undefined) delete process.env.OMC_TASK_RESULT_SUMMARY_DONE_EXEMPT;
+    else process.env.OMC_TASK_RESULT_SUMMARY_DONE_EXEMPT = previous;
+  }
+};
+
 // A valid DoneClaim payload; single cases build their own variants.
 const DONECLAIM = [
   'Summary: Task done, branch and report ready.',
@@ -285,10 +298,22 @@ describe.skipIf(process.platform === 'win32')('provider task result validator', 
     }
   });
 
-  it('a finished success whose Summary states it is finished stays success (an earlier promise in such a Summary does not count)', () => {
-    const w = evaluateResult({ task: { status: 'completed', result: DONECLAIM.replace('Summary: Task done, branch and report ready.', 'Summary: I will do the port of the parser and the port is finished.') } });
-    assert.equal(w.status, 'success', js(w));
-    assert.deepEqual(w.errors, [], js(w.errors));
+  it('a finished success whose Summary states it is finished stays success with OMC_TASK_RESULT_SUMMARY_DONE_EXEMPT=1 (an earlier promise in such a Summary does not count)', () => {
+    withExemptEnv('1', () => {
+      const w = evaluateResult({ task: { status: 'completed', result: DONECLAIM.replace('Summary: Task done, branch and report ready.', 'Summary: I will do the port of the parser and the port is finished.') } });
+      assert.equal(w.status, 'success', js(w));
+      assert.deepEqual(w.errors, [], js(w.errors));
+    });
+  });
+
+  it('without OMC_TASK_RESULT_SUMMARY_DONE_EXEMPT=1 the whole result is judged, so an earlier promise in a finished Summary is not success', () => {
+    for (const value of [undefined, '0', 'true']) {
+      withExemptEnv(value, () => {
+        const w = evaluateResult({ task: { status: 'completed', result: DONECLAIM.replace('Summary: Task done, branch and report ready.', 'Summary: I will do the port of the parser and the port is finished.') } });
+        assert.equal(w.status, 'unknown', `${value}: ${js(w)}`);
+        assert.ok(w.errors.some((b) => b.includes('announcement')), js(w.errors));
+      });
+    }
   });
 
   it('a valid result whose last line is a promise is not success', () => {
