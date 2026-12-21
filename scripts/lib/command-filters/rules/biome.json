@@ -1,7 +1,7 @@
 {
   "id": "biome",
   "source": "rtk/src/filters/biome.toml",
-  "match_command": "^biome\\b",
+  "match_command": "^(?:(?:npx|pnpm(?:\\s+exec)?)\\s+)?biome\\b",
   "chain": [
     "ansi",
     {

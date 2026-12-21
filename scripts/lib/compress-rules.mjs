@@ -61,6 +61,12 @@ const pathOfHit = (line) => {
   return hit ? hit[1] : null;
 };
 
+// A text that ends with a newline has an empty last element after the split. That element ends the text and is not a line, so
+// the stages that count lines leave it out of the count and put it back at the end of their result.
+function splitFinalNewline(lines) {
+  return lines[lines.length - 1] === '' ? [lines.slice(0, -1), ['']] : [lines, []];
+}
+
 /**
  * The methods of a chain. `run(lines, prepared)` takes the lines of a result and returns the new lines; `prepare(argument)`
  * checks the argument of a method that takes one and returns what `run` gets (it throws on a bad argument).
@@ -98,11 +104,13 @@ export const METHODS = [
     },
     // Keeps the first `head` and the last `tail` lines; the lines between them are replaced by one marker line.
     run: (lines, { head, tail }) => {
-      if (lines.length <= head + tail) return lines;
+      const [body, end] = splitFinalNewline(lines);
+      if (body.length <= head + tail) return lines;
       return [
-        ...lines.slice(0, head),
-        `[… ${lines.length - head - tail} lines elided …]`,
-        ...lines.slice(lines.length - tail),
+        ...body.slice(0, head),
+        `[… ${body.length - head - tail} lines elided …]`,
+        ...body.slice(body.length - tail),
+        ...end,
       ];
     },
   },
@@ -205,14 +213,23 @@ export const METHODS = [
     name: 'tail_lines',
     takesArgument: true,
     prepare: countOf('tail_lines', 1),
-    run: (lines, count) => lines.slice(Math.max(0, lines.length - count)),
+    // Keeps the last N lines and names the lines cut by one marker line, as cap does.
+    run: (lines, count) => {
+      const [body, end] = splitFinalNewline(lines);
+      if (body.length <= count) return lines;
+      return [`[… ${body.length - count} lines elided …]`, ...body.slice(body.length - count), ...end];
+    },
   },
   {
     name: 'max_lines',
     takesArgument: true,
     prepare: countOf('max_lines', 1),
-    // Keeps the first N lines. Unlike rtk, no omission marker is added.
-    run: (lines, count) => lines.slice(0, count),
+    // Keeps the first N lines and names the lines cut by one marker line, as rtk does.
+    run: (lines, count) => {
+      const [body, end] = splitFinalNewline(lines);
+      if (body.length <= count) return lines;
+      return [...body.slice(0, count), `[… ${body.length - count} lines elided …]`, ...end];
+    },
   },
   {
     name: 'on_empty',

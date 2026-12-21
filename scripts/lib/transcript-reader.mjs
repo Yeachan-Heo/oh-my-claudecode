@@ -73,10 +73,10 @@ export function entriesOf(record, agent = null) {
   return entries;
 }
 
-// Reads a transcript file. Throws the file system error when the file cannot be read (ENOENT for a missing file).
-export async function readTranscript(file, { agent = null } = {}) {
+// Calls `visit(entry)` for each entry of a transcript file, in order, without keeping the entries. Returns the number of skipped
+// lines. Throws the file system error when the file cannot be read (ENOENT for a missing file).
+export async function forEachTranscriptEntry(file, visit, { agent = null } = {}) {
   await stat(file);
-  const entries = [];
   let skipped = 0;
   const lines = createInterface({ input: createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
   for await (const raw of lines) {
@@ -84,7 +84,14 @@ export async function readTranscript(file, { agent = null } = {}) {
     let record;
     try { record = JSON.parse(raw); } catch { skipped += 1; continue; }
     if (!isObject(record)) { skipped += 1; continue; }
-    entries.push(...entriesOf(record, agent));
+    for (const entry of entriesOf(record, agent)) visit(entry);
   }
+  return skipped;
+}
+
+// Reads a transcript file into its entries and the count of skipped lines (see forEachTranscriptEntry).
+export async function readTranscript(file, { agent = null } = {}) {
+  const entries = [];
+  const skipped = await forEachTranscriptEntry(file, (entry) => entries.push(entry), { agent });
   return { entries, skipped };
 }

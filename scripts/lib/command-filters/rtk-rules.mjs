@@ -48,4 +48,10 @@ export function loadRtkRules(dir = RULES_DIR) {
     });
 }
 
-export const RTK_RULES = loadRtkRules();
+let loaded = null;
+
+/** The rtk rules, read and compiled on the first call. Throws when a rule file is invalid, and is tried again on the next call. */
+export function rtkRules() {
+  loaded ??= loadRtkRules();
+  return loaded;
+}

@@ -1553,7 +1553,7 @@ compressCmd
   .option('--since <window>', 'today, or a number of days from 1d to 30d (default 7d)')
   .option('--by <field>', 'group the totals by tool, kind, rule, agent, or by day, week or month')
   .option('--csv', 'Output the totals as CSV (the group field, before, after, saved, pct)')
-  .option('--discover', 'List the Bash commands of this project\'s session transcripts that no rule or filter cuts')
+  .option('--discover', 'List the Bash commands of this project\'s session transcripts that no rule or filter cuts (takes only --json)')
   .option('--json', 'Output as JSON')
   .addHelpText('after', `
 Examples:
@@ -1564,7 +1564,7 @@ Examples:
   $ omc compress stats --discover --json       Bash commands worth a rule, as JSON`)
   .action(async (options) => {
     process.exit(options.discover
-      ? await compressDiscoverCommand({ json: options.json })
+      ? await compressDiscoverCommand({ json: options.json, since: options.since, by: options.by, csv: options.csv })
       : compressStatsCommand(options));
   });
 

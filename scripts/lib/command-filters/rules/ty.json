@@ -1,7 +1,7 @@
 {
   "id": "ty",
   "source": "rtk/src/filters/ty.toml",
-  "match_command": "^ty\\b",
+  "match_command": "^(?:(?:uvx|uv\\s+run)\\s+)?ty\\b",
   "chain": [
     "ansi",
     {

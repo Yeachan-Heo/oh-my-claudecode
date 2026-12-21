@@ -33,7 +33,7 @@ import {
   COMPRESS_MIN_SAVED_RATIO,
   compressToolOutput,
 } from '../../../scripts/lib/tool-output-compress.mjs';
-import { RTK_RULES } from '../../../scripts/lib/command-filters/rtk-rules.mjs';
+import { rtkRules } from '../../../scripts/lib/command-filters/rtk-rules.mjs';
 import { filterFor } from '../../../scripts/lib/command-filters/index.mjs';
 import { claudeProjectDir, groupUncutCalls, listBashCalls } from '../../../scripts/lib/bash-history.mjs';
 
@@ -307,7 +307,7 @@ export interface CompressRulesTestOptions extends CompressCommandOptions {
  * named rule does not exist; 0 otherwise.
  */
 export function compressRulesTestCommand(options: CompressRulesTestOptions = {}): number {
-  const suites: Array<{ id: string; tests: RuleTest[]; run: (input: string) => string }> = RTK_RULES.map((rule) => ({
+  const suites: Array<{ id: string; tests: RuleTest[]; run: (input: string) => string }> = rtkRules().map((rule) => ({
     id: rule.id,
     tests: rule.tests,
     run: (input: string) => applyChain(rule.chain, input),
@@ -346,6 +346,10 @@ export function compressRulesTestCommand(options: CompressRulesTestOptions = {})
 
 export interface CompressDiscoverOptions {
   json?: boolean;
+  // The stats options that --discover does not take: any of them is refused.
+  since?: string;
+  by?: string;
+  csv?: boolean;
 }
 
 export interface CompressDiscoverPlace {
@@ -363,14 +367,19 @@ interface DiscoverGroup {
 
 /**
  * `omc compress stats --discover`: the Bash commands of this project's session transcripts that no rule or filter cuts and
- * whose result is 1 KiB or more, grouped by their first two words, largest first (20 groups). When a call has no result in its
- * transcript, the calls are counted from the savings log instead: the rows of the last 30 days with rule null, one group with
- * no command names. Returns 1 when the transcripts or the savings log cannot be read.
+ * whose result is 1 KiB or more, grouped by their first two words, largest first (20 groups). A call without a result in its
+ * transcript is left out and counted on stderr. When no call has a result, the calls are counted from the savings log instead:
+ * the rows of the last 30 days with rule null, one group with no command names. Returns 1 when the options name a stats flag
+ * (--since, --by or --csv), or when the transcripts or the savings log cannot be read.
  */
 export async function compressDiscoverCommand(
   options: CompressDiscoverOptions = {},
   place: CompressDiscoverPlace = {},
 ): Promise<number> {
+  if (options.since !== undefined || options.by !== undefined || options.csv) {
+    console.error('omc compress stats: --discover takes only --json; drop --since, --by and --csv');
+    return 1;
+  }
   const cwd = place.cwd ?? process.cwd();
   const home = place.home ?? homedir();
   const dir = claudeProjectDir(cwd, home);
@@ -381,10 +390,15 @@ export async function compressDiscoverCommand(
   let header: string;
   try {
     const calls = await listBashCalls(transcripts);
-    if (calls.every((call) => call.resultBytes !== null)) {
+    const paired = calls.filter((call) => call.resultBytes !== null);
+    if (calls.length === 0 || paired.length > 0) {
+      const unpaired = calls.length - paired.length;
+      if (unpaired > 0) {
+        console.error(`omc compress stats: ${unpaired} Bash call${unpaired === 1 ? '' : 's'} without a result in its transcript left out`);
+      }
       const { rules } = loadCompressRules(ruleFilePaths({ projectDir: cwd, home }));
       const isCut = (command: string) => filterFor(command) !== null || findCompressRule(rules, { tool: 'Bash', command }) !== null;
-      groups = groupUncutCalls(calls, isCut);
+      groups = groupUncutCalls(paired, isCut);
       header = 'Bash commands with no rule or filter, result 1 KiB or more, grouped by their first two words:';
     } else {
       const rows = readSavingsRows(savingsLogPath(getOmcRoot(cwd)), windowStart('30d', Date.now()));

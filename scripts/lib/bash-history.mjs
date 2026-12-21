@@ -13,31 +13,36 @@ import { homedir } from 'node:os';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 
-import { readTranscript } from './transcript-reader.mjs';
+import { forEachTranscriptEntry } from './transcript-reader.mjs';
 
 /** The directory where Claude Code keeps the transcripts of a project: the path with every non-alphanumeric character as `-`. */
 export function claudeProjectDir(cwd, home = homedir()) {
   return join(home, '.claude', 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'));
 }
 
-/** The Bash calls of the transcript files, in file order: `[{ts, session, command, resultBytes}]`. */
+/**
+ * The Bash calls of the transcript files, in file order: `[{ts, session, command, resultBytes}]`. A file is streamed entry by
+ * entry: only the calls and the byte counts of the results are kept, not the text of the results.
+ */
 export async function listBashCalls(transcriptPaths) {
   const calls = [];
   for (const file of transcriptPaths) {
-    const { entries } = await readTranscript(file);
-    const results = new Map();
-    for (const entry of entries) {
-      if (entry.kind === 'tool_result' && entry.toolUseId !== null) results.set(entry.toolUseId, entry.text);
-    }
+    const resultBytes = new Map();
+    const bashCalls = [];
+    await forEachTranscriptEntry(file, (entry) => {
+      if (entry.kind === 'tool_result' && entry.toolUseId !== null) {
+        resultBytes.set(entry.toolUseId, Buffer.byteLength(entry.text, 'utf8'));
+      } else if (entry.kind === 'tool_use' && entry.tool === 'Bash' && entry.command !== null) {
+        bashCalls.push({ ts: entry.ts, command: entry.command, toolUseId: entry.toolUseId });
+      }
+    });
     const session = basename(file, '.jsonl');
-    for (const entry of entries) {
-      if (entry.kind !== 'tool_use' || entry.tool !== 'Bash' || entry.command === null) continue;
-      const text = results.get(entry.toolUseId);
+    for (const call of bashCalls) {
       calls.push({
-        ts: entry.ts,
+        ts: call.ts,
         session,
-        command: entry.command,
-        resultBytes: text === undefined ? null : Buffer.byteLength(text, 'utf8'),
+        command: call.command,
+        resultBytes: resultBytes.get(call.toolUseId) ?? null,
       });
     }
   }

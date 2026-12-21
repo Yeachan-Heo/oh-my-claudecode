@@ -1,7 +1,7 @@
 {
   "id": "oxlint",
   "source": "rtk/src/filters/oxlint.toml",
-  "match_command": "^oxlint\\b",
+  "match_command": "^(?:(?:npx|pnpm(?:\\s+exec)?)\\s+)?oxlint\\b",
   "chain": [
     "ansi",
     {

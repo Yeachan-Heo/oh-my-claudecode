@@ -1,7 +1,7 @@
 {
   "id": "turbo",
   "source": "rtk/src/filters/turbo.toml",
-  "match_command": "^turbo\\b",
+  "match_command": "^(?:(?:npx|pnpm(?:\\s+exec)?)\\s+)?turbo\\b",
   "chain": [
     "ansi",
     {

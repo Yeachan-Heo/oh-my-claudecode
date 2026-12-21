@@ -10,4 +10,4 @@ export interface RtkRule {
 }
 
 export function loadRtkRules(dir?: string): RtkRule[];
-export declare const RTK_RULES: RtkRule[];
+export function rtkRules(): RtkRule[];

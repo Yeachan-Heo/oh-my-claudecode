@@ -15,7 +15,7 @@ import { GIT_FILTERS } from './git.mjs';
 import { GROUPED_FILTERS } from './grouped.mjs';
 import { JS_FILTERS } from './js-test.mjs';
 import { PYTHON_FILTERS } from './python.mjs';
-import { RTK_RULES } from './rtk-rules.mjs';
+import { rtkRules } from './rtk-rules.mjs';
 
 const COMPOUND = /[|&;<>`\n]|\$\(/;
 const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g; // eslint-disable-line no-control-regex
@@ -40,6 +40,7 @@ export function registerCommandFilter({ id, match, apply, fixtures }) {
 
 /** The filter for a command text: `{ id, apply }`, or null when no filter applies. */
 export function filterFor(command) {
+  registerRtkRules();
   if (typeof command !== 'string') return null;
   const text = command.trim();
   if (text === '' || COMPOUND.test(text) || text.startsWith('rtk ')) return null;
@@ -49,6 +50,7 @@ export function filterFor(command) {
 
 /** The registered filters, in the order they are tried. */
 export function commandFilters() {
+  registerRtkRules();
   return filters.slice();
 }
 
@@ -84,12 +86,26 @@ for (const filter of [
   registerCommandFilter(filter);
 }
 
-// The rules ported from rtk run after the built-in filters: a rule takes a command only when no built-in filter does.
-for (const rule of RTK_RULES) {
-  registerCommandFilter({
-    id: rule.id,
-    match: rule.match,
-    apply: (text) => applyChain(rule.chain, text),
-    fixtures: [{ file: rule.savings.file, command: rule.savings.command }],
-  });
+// The rules ported from rtk run after the built-in filters, and a rule takes a command only when no built-in filter does. They are
+// registered on the first lookup, not at import, so a hook process that cuts no result reads no rule file. A rule file that fails
+// to load leaves out these rules only; the built-in filters still work.
+let rtkRegistered = false;
+
+function registerRtkRules() {
+  if (rtkRegistered) return;
+  rtkRegistered = true;
+  let rules;
+  try {
+    rules = rtkRules();
+  } catch {
+    return;
+  }
+  for (const rule of rules) {
+    registerCommandFilter({
+      id: rule.id,
+      match: rule.match,
+      apply: (text) => applyChain(rule.chain, text),
+      fixtures: [{ file: rule.savings.file, command: rule.savings.command }],
+    });
+  }
 }

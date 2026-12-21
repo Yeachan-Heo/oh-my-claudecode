@@ -1,7 +1,7 @@
 {
   "id": "gcc",
   "source": "rtk/src/filters/gcc.toml",
-  "match_command": "^g(cc|\\+\\+)\\b",
+  "match_command": "^g(cc|\\+\\+)(?!\\w)",
   "chain": [
     "ansi",
     {

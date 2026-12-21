@@ -1538,7 +1538,7 @@ User rules come first, and the first matching rule applies to a result. A rule m
 
 Methods: `ansi` (strips colour codes), `dedup` (collapses repeated lines), `grep-group` (writes the path of a run of search hits once), `cap` (`{"head": n, "tail": n}`, keeps the first and last lines), `errors-only` (a regex; a result with no matching line stays as it is). A rule with `"passthrough": true` and no chain leaves the result unchanged.
 
-Stage methods ported from rtk (Apache-2.0): `replace` (`[{"pattern", "replacement"}]`), `match_output` (`[{"pattern", "message"}]`; the first match replaces the whole result), `strip_lines_matching` and `keep_lines_matching` (lists of regexes), `truncate_lines_at` (characters per line), `tail_lines`, `max_lines` (no omission marker), `on_empty` (a message for an empty result). A chain lists the rtk stages in the rtk order: `ansi`, `replace`, `match_output`, the line filter, `truncate_lines_at`, `tail_lines`, `max_lines`, `on_empty`. A rule may carry `tests` (`[{"name", "input", "expected"}]`) for `omc compress rules test`.
+Stage methods ported from rtk (Apache-2.0): `replace` (`[{"pattern", "replacement"}]`), `match_output` (`[{"pattern", "message"}]`; the first match replaces the whole result), `strip_lines_matching` and `keep_lines_matching` (lists of regexes), `truncate_lines_at` (characters per line), `tail_lines`, `max_lines` (each names the lines it cuts by one `[… N lines elided …]` line), `on_empty` (a message for an empty result). A chain lists the rtk stages in the rtk order: `ansi`, `replace`, `match_output`, the line filter, `truncate_lines_at`, `tail_lines`, `max_lines`, `on_empty`. A rule may carry `tests` (`[{"name", "input", "expected"}]`) for `omc compress rules test`.
 
 Seventeen command rules ported from rtk run as command filters: `gcc`, `shellcheck`, `pre-commit`, `uv-sync`, `poetry-install`, `turbo`, `nx`, `biome`, `oxlint`, `ty`, `basedpyright`, `yamllint`, `markdownlint`, `hadolint`, `df`, `du`, `ps` (`scripts/lib/command-filters/rules/`). Each file names its rtk source.
 
@@ -1549,7 +1549,7 @@ Commands:
 - `omc compress rules explain "<command>"` prints the rule that a Bash command matches.
 - `omc compress trust` trusts the project file as it is now.
 - `omc compress stats --by day|week|month --csv` groups the savings by local day, by the Monday of the week or by month, as CSV.
-- `omc compress stats --discover [--json]` lists the Bash commands of this project's transcripts that no rule or filter cuts and whose result is 1 KiB or more, largest first. Without the transcript results it counts the savings-log rows with rule null instead.
+- `omc compress stats --discover [--json]` lists the Bash commands of this project's transcripts that no rule or filter cuts and whose result is 1 KiB or more, largest first. It takes only `--json`: with `--since`, `--by` or `--csv` it exits 1. A call without a result in its transcript is left out and counted on stderr; only when no call has a result does it count the savings-log rows with rule null instead.
 
 A saving row in `savings.jsonl` names the rule in its `rule` field, for example `project#1`.
 
