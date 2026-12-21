@@ -1,20 +1,24 @@
-# oh-my-claudecode v5.24.0: add repo map,
+# oh-my-claudecode v5.29.0: time envelope, local Jev ONNX server, manual skills, codegraph and archive readers
 
 ## Release Notes
 
-Release with **1 new feature** across **1 merged PR**.
-
-### Highlights
-
-- **feat: add repo map, compaction start notice and agent-quality skill** (#5690)
+Release with **5 new features** and **1 bug fix** across **6 merged PRs**.
 
 ### New Features
 
-- **feat: add repo map, compaction start notice and agent-quality skill** (#5690)
+- **feat: add opt-in time envelope and local jev-onnx server** (#5688)
+- **feat(skills): add eight manual-only skills and the beads session hint** (#5773)
+- **feat(cli): add omc skill-curator command and learned-skill scan** (#5802)
+- **feat(tools): add the opt-in codegraph tool** (#5774)
+- **feat(tools): add the opt-in archive_read tool for zip archives** (#5819)
+
+### Bug Fixes
+
+- **fix(jev): mask and bound task, error and learner state; fix subagent claim and lock deadline** (#5718)
 
 ### Stats
 
-- **1 PR merged** | **1 new feature** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+- **6 PRs merged** | **5 new features** | **1 bug fix** | **0 security/hardening improvements** | **0 other changes**
 
 ### Install / Update
 
@@ -23,7 +27,7 @@ The npm CLI and the Claude Code marketplace/plugin are separate install tracks, 
 **CLI / runtime:**
 
 ```bash
-npm install -g oh-my-claude-sisyphus@5.24.0
+npm install -g oh-my-claude-sisyphus@5.29.0
 ```
 
 **Claude Code plugin:**
@@ -32,10 +36,10 @@ npm install -g oh-my-claude-sisyphus@5.24.0
 /plugin marketplace update omc
 ```
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.23.0...v5.24.0
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.28.0...v5.29.0
 
 ## Contributors
 
 Thank you to all contributors who made this release possible!
 
-@maciejdrazkowski @Yeachan-Heo
+@maciejdrazkowski

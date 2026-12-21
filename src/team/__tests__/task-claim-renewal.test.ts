@@ -400,6 +400,87 @@ describe('teamRenewTaskClaim', () => {
     const onDisk = JSON.parse(await readFile(taskPath(cwd, '1'), 'utf8')) as TeamTask;
     expect(onDisk.claim?.leased_until).toBe('2099-01-01T00:00:00.000Z');
   });
+
+  it('rejects claims once a worker launch attempt is no longer current', async () => {
+    await writeTeamConfig(cwd);
+    const teamConfigPath = join(teamRoot(cwd), 'config.json');
+    const cfg = JSON.parse(await readFile(teamConfigPath, 'utf8')) as Record<string, unknown> & { workers: Array<Record<string, unknown>> };
+    cfg.instance_id = '00000000-0000-4000-8000-000000000001';
+    cfg.workers[0] = {
+      ...cfg.workers[0],
+      pane_id: '%2',
+      worker_cli: 'claude',
+      launch_attempt_id: '00000000-0000-4000-8000-000000000002',
+    };
+    await writeFile(teamConfigPath, JSON.stringify(cfg, null, 2));
+    await writeTask(cwd, task('1', 'pending'));
+
+    const previousAttempt = process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID;
+    process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID = '00000000-0000-4000-8000-000000000002';
+    try {
+      await expect(teamClaimTask(teamName, 'task-1', 'worker-1', null, cwd)).resolves.toEqual({
+        ok: false,
+        error: 'claim_conflict',
+      });
+    } finally {
+      if (previousAttempt === undefined) delete process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID;
+      else process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID = previousAttempt;
+    }
+    const onDisk = JSON.parse(await readFile(taskPath(cwd, '1'), 'utf8')) as TeamTask;
+    expect(onDisk).toMatchObject({ status: 'pending', version: 1 });
+  });
+
+  it('rejects claims while the worker recovery refusal settlement is still present', async () => {
+    await writeTeamConfig(cwd);
+    const teamConfigPath = join(teamRoot(cwd), 'config.json');
+    const cfg = JSON.parse(await readFile(teamConfigPath, 'utf8')) as Record<string, unknown>;
+    const now = new Date().toISOString();
+    cfg.last_recovery = {
+      request_id: 'req-1',
+      recovery_id: 'rec-1',
+      worker_name: 'worker-1',
+      owner_epoch: 1,
+      owner_nonce: 'nonce-1',
+      phase: 'failed',
+      state_revision: 1,
+      created_at: now,
+      updated_at: now,
+    };
+    await writeFile(teamConfigPath, JSON.stringify(cfg, null, 2));
+    const settlementDir = join(teamRoot(cwd), 'recovery', 'refusal-settlement');
+    await mkdir(settlementDir, { recursive: true });
+    await writeFile(join(settlementDir, 'rec-1.json'), JSON.stringify({ worker_name: 'worker-1' }));
+    await writeTask(cwd, task('1', 'pending'));
+
+    await expect(teamClaimTask(teamName, 'task-1', 'worker-1', null, cwd)).resolves.toEqual({
+      ok: false,
+      error: 'claim_conflict',
+    });
+    const onDisk = JSON.parse(await readFile(taskPath(cwd, '1'), 'utf8')) as TeamTask;
+    expect(onDisk).toMatchObject({ status: 'pending', version: 1 });
+  });
+
+  it('claims a worker implied by worker_count while the roster is still empty', async () => {
+    // Startup window: the leader has written worker_count but not the workers array yet, so the
+    // claim fence must see the same implied roster the claim itself sees and not fence it.
+    await writeTeamConfig(cwd);
+    const teamConfigPath = join(teamRoot(cwd), 'config.json');
+    const cfg = JSON.parse(await readFile(teamConfigPath, 'utf8')) as Record<string, unknown>;
+    cfg.workers = [];
+    await writeFile(teamConfigPath, JSON.stringify(cfg, null, 2));
+    await writeTask(cwd, task('1', 'pending'));
+
+    const previousAttempt = process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID;
+    process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID = '00000000-0000-4000-8000-000000000003';
+    try {
+      await expect(teamClaimTask(teamName, 'task-1', 'worker-2', null, cwd)).resolves.toMatchObject({
+        ok: true,
+        task: { owner: 'worker-2', status: 'in_progress' },
+      });
+    } finally {
+      restoreEnv('OMC_WORKER_LAUNCH_ATTEMPT_ID', previousAttempt);
+    }
+  });
 });
 
 describe('renew-task-claim api dispatch', () => {
