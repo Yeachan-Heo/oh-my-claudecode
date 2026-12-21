@@ -134,6 +134,33 @@ describe('readReviewPlan', () => {
     expect(plan.wrapperSignal).toBe(true);
   });
 
+  it('counts an untracked file as added with its lines and leaves out an ignored one', () => {
+    repo = mkdtempSync(join(tmpdir(), 'omc-review-plan-'));
+    mkdirSync(join(repo, 'src'));
+    git(repo, 'init', '-q');
+    writeFileSync(join(repo, '.gitignore'), 'build/\n');
+    writeFileSync(join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
+    git(repo, 'add', '.');
+    git(repo, 'commit', '-q', '-m', 'base');
+
+    // Neither file is staged: the tracked edit and the new file both belong to the uncommitted change.
+    writeFileSync(join(repo, 'src', 'a.ts'), 'export const a = 1;\nexport const b = 2;\n');
+    writeFileSync(join(repo, 'src', 'fresh.ts'), 'const proxy = 1;\n');
+    mkdirSync(join(repo, 'build'));
+    writeFileSync(join(repo, 'build', 'out.ts'), 'export const out = 1;\n');
+
+    const plan = readReviewPlan({ cwd: repo, base: 'HEAD', maxUnits: 6 });
+
+    expect(plan.units.flatMap((unit) => unit.files).sort()).toEqual(['src/a.ts', 'src/fresh.ts']);
+    expect(plan.units.reduce((sum, unit) => sum + unit.changedLines, 0)).toBe(2);
+    expect(plan.wrapperSignal).toBe(true);
+    expect(plan.uncovered).toEqual([]);
+
+    // From a subdirectory the paths stay relative to the repository root, as they are for the tracked diff.
+    const fromSubdir = readReviewPlan({ cwd: join(repo, 'src'), base: 'HEAD', maxUnits: 6 });
+    expect(fromSubdir.units.flatMap((unit) => unit.files).sort()).toEqual(['src/a.ts', 'src/fresh.ts']);
+  });
+
   it('refuses a base that starts with a dash so that it cannot be read as a git option', () => {
     repo = mkdtempSync(join(tmpdir(), 'omc-review-plan-'));
     git(repo, 'init', '-q');
