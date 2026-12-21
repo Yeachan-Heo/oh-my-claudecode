@@ -109,6 +109,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'kd-plain', script: 'keyword-detector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'what does src/a.ts do?' } },
   { id: 'si-match', script: 'skill-injector.mjs', seed: ['learned'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'I have a flaky vitest test with fake timers, help' } },
   { id: 'ss-startup', script: 'session-start.mjs', seed: ['update-cache'], env: { OMC_HOOK_BACKGROUND_CHILD: '1', OMC_NOTIFY: '0' }, payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
+  { id: 'pcc-local', script: 'policy-config-change.mjs', payload: { hook_event_name: 'ConfigChange', source: 'local_settings' } },
   { id: 'pte-bash-ls', script: 'pre-tool-enforcer.mjs', payload: pre('Bash', { command: 'ls -la', description: 'list' }) },
   { id: 'pte-agent', script: 'pre-tool-enforcer.mjs', payload: pre('Agent', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix src/a.ts' }) },
   { id: 'pte-task', script: 'pre-tool-enforcer.mjs', payload: pre('Task', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix src/a.ts' }) },

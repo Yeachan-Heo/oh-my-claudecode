@@ -57,6 +57,9 @@ const EXPECTED_LINUX: Record<string, number> = {
   Stop: 10, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
   StopFailure: 1,
   SessionEnd: 1,
+  // ConfigChange runs policy-config-change.mjs on every settings change, also with OMC_POLICY_SESSION_CHECK off (the
+  // switch is read inside the script, after node and run.cjs start). The cost is counted here on purpose.
+  ConfigChange: 2,
 };
 
 const EXPECTED_WINDOWS: Record<string, number> = {
@@ -73,6 +76,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   Stop: 14, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
   StopFailure: 1,
   SessionEnd: 1,
+  ConfigChange: 3,
 };
 
 // Mirrors the branch order of run.cjs main (Worker, SessionEnd, spawned child). Keep in sync with run.cjs.
