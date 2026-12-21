@@ -19,6 +19,10 @@ export const DEFAULT_MAX_CALLS = 10;
 export const BATCH_EVENTS = 20;
 export const COMMAND_CHARS = 300;
 export const RESULT_TAIL_CHARS = 300;
+// The result text read before it is masked and cut to RESULT_TAIL_CHARS: a few kilobytes, so a large output is not processed whole.
+export const RESULT_READ_CHARS = 4096;
+// Processed events are kept this long, then removed by the observer.
+export const PROCESSED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 // The first line of every prompt of the observer. The transcript extraction of auto memory skips transcripts that start with it.
 export const OBSERVER_LINE = '[OMC OBSERVER]';
 
@@ -164,6 +168,26 @@ export function markEventsProcessed(db, ids) {
   db.transaction((list) => {
     for (const id of list) update.run(id);
   })(ids);
+}
+
+/** Removes the processed events older than PROCESSED_RETENTION_MS. */
+export function pruneProcessedEvents(db, now = Date.now()) {
+  db.prepare('DELETE FROM events WHERE processed = 1 AND ts < ?').run(now - PROCESSED_RETENTION_MS);
+}
+
+/** Removes the unprocessed events of a session: the call limit of the session is reached, so they are never processed. */
+export function dropPendingEvents(db, session) {
+  db.prepare('DELETE FROM events WHERE processed = 0 AND session = ?').run(session);
+}
+
+/** Removes every event of a session (an off-record session). */
+export function dropSessionEvents(db, session) {
+  db.prepare('DELETE FROM events WHERE session = ?').run(session);
+}
+
+/** The sessions with any event in the queue, for the off-record check. */
+export function eventSessions(db) {
+  return db.prepare('SELECT DISTINCT session FROM events').all().map((row) => row.session);
 }
 
 function metaValue(db, key) {

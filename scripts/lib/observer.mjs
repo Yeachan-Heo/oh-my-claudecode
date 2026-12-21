@@ -6,7 +6,7 @@
  */
 import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { acquireLease, newLeaseOwner, releaseLease } from './auto-memory-store.mjs';
+import { acquireLease, newLeaseOwner, releaseLease, renewLease } from './auto-memory-store.mjs';
 import { closeStore, openStore, upsert } from './fts-store.mjs';
 import { offRecordMarkedSync } from './off-record-gate.mjs';
 import { providerLib } from './provider-lib.mjs';
@@ -15,6 +15,9 @@ import {
   BATCH_EVENTS,
   callsUsed,
   closeEvents,
+  dropPendingEvents,
+  dropSessionEvents,
+  eventSessions,
   eventsDbPath,
   insertObservation,
   insertSummary,
@@ -29,6 +32,7 @@ import {
   OBSERVER_LINE,
   pendingEvents,
   pendingSessions,
+  pruneProcessedEvents,
   summaryRows,
 } from './observation-store.mjs';
 
@@ -177,13 +181,24 @@ export async function runObserver({
   const maxCalls = observerMaxCalls(env);
   const reference = eventsDbPath(omcRoot);
   try {
-    for (const session of pendingSessions(db, exclude)) {
+    pruneProcessedEvents(db, now);
+    for (const session of eventSessions(db)) {
+      if (await isOff(session)) dropSessionEvents(db, session);
+    }
+    sessions: for (const session of pendingSessions(db, exclude)) {
       if (await isOff(session)) continue;
       report.sessions += 1;
       for (;;) {
-        if (callsUsed(db, session) >= maxCalls) break;
+        if (callsUsed(db, session) >= maxCalls) {
+          dropPendingEvents(db, session);
+          break;
+        }
         const batch = pendingEvents(db, session, BATCH_EVENTS);
         if (batch.length === 0) break;
+        if (!renewLease(dir, owner)) {
+          logLine(dir, { event: 'lease_lost', session });
+          break sessions;
+        }
         addCall(db, session);
         report.calls += 1;
         const text = modelText(await runModel({ prompt: buildObserverPrompt(batch), env }));
@@ -192,12 +207,16 @@ export async function runObserver({
           break;
         }
         const parsed = parseObserverOutput(text);
-        for (const observation of parsed.observations) insertObservation(db, session, now, observation);
-        if (parsed.summary) insertSummary(db, session, now, parsed.summary);
+        // The observations carry the time of the events they come from, not the time the observer ran.
+        const at = batch[batch.length - 1].ts;
+        db.transaction(() => {
+          for (const observation of parsed.observations) insertObservation(db, session, at, observation);
+          if (parsed.summary) insertSummary(db, session, at, parsed.summary);
+          markEventsProcessed(db, batch.map((event) => event.id));
+        })();
         if (parsed.summaryStatus === 'missing_progress_content') {
           logLine(dir, { event: 'missing_progress_content', session, lastSummaryStored: false });
         }
-        markEventsProcessed(db, batch.map((event) => event.id));
         if (store) indexRows(store, db, reference);
         report.batches += 1;
         report.observations += parsed.observations.length;

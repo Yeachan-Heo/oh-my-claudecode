@@ -133,10 +133,13 @@ function withEvents(file: string, read: (db: EventsDb) => MemRow[]): MemRow[] {
   }
 }
 
+// The observer indexes the same rows with the same limit: a smaller limit here would drop the older rows from the index.
+const OBSERVATION_LIMIT = 100000;
+
 registerMemSource({
   kind: 'observation',
   list: observationRefs,
-  read: (ref) => withEvents(ref, (db) => observationRows(db).map((row) => ({
+  read: (ref) => withEvents(ref, (db) => observationRows(db, OBSERVATION_LIMIT).map((row) => ({
     pos: row.id,
     text: `${row.type}: ${row.title}\n${row.narrative}\nfiles: ${row.files}\nconcepts: ${row.concepts}`,
     created: row.ts,
@@ -147,7 +150,7 @@ registerMemSource({
 registerMemSource({
   kind: 'summary',
   list: observationRefs,
-  read: (ref) => withEvents(ref, (db) => summaryRows(db).map((row) => ({
+  read: (ref) => withEvents(ref, (db) => summaryRows(db, OBSERVATION_LIMIT).map((row) => ({
     pos: row.id,
     text: `investigated: ${row.investigated}\nlearned: ${row.learned}\ncompleted: ${row.completed}\nnotes: ${row.notes}`,
     created: row.ts,
@@ -160,9 +163,24 @@ export function openMemStore(projectRoot: string): FtsStore | null {
   return openStore('mem', { stateRoot: getOmcRoot(projectRoot), retentionDays: null });
 }
 
+function statOrNull(file: string): Stats | null {
+  try {
+    return statSync(file);
+  } catch {
+    return null;
+  }
+}
+
+// The state of a reference: the size and modification time of the file. The events database runs in WAL mode, where a write
+// lands in the -wal file until a checkpoint, so the -wal file is part of the state too.
+function stateOf(ref: string, stat: Stats): string {
+  const wal = statOrNull(`${ref}-wal`);
+  return JSON.stringify({ mtimeMs: stat.mtimeMs, size: stat.size, wal: wal ? { mtimeMs: wal.mtimeMs, size: wal.size } : null });
+}
+
 /**
- * Indexes the registered sources of a project. A reference whose size and modification time did not change since the last
- * pass is skipped. Returns the number of rows that were added or changed (0 when the index is off).
+ * Indexes the registered sources of a project. A reference whose state (size and modification time, and those of its -wal file)
+ * did not change since the last pass is skipped. Returns the number of rows that were added or changed (0 when the index is off).
  */
 export function indexMemSources(store: FtsStore | null, projectRoot: string): number {
   if (!store) return 0;
@@ -176,7 +194,7 @@ export function indexMemSources(store: FtsStore | null, projectRoot: string): nu
         continue;
       }
       const stateKey = `source:${source.kind}:${ref}`;
-      const state = JSON.stringify({ mtimeMs: stat.mtimeMs, size: stat.size });
+      const state = stateOf(ref, stat);
       if (getMeta(store, stateKey) === state) continue;
       let rows: MemRow[];
       try {
