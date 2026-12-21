@@ -152,6 +152,25 @@ describe('session audit bundle', () => {
     expect(JSON.parse(bundleText).trace.map((e) => [e.tool, e.resultWithheld === true])).toEqual([['Read', true]]);
   });
 
+  it('collects a session-written deliverable in a sibling directory of the audit cwd', () => {
+    const sid = 'sess-artifact-sibling';
+    const repo = join(root, 'repo-sibling');
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    mkdirSync(join(repo, 'reports'), { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    writeFileSync(join(repo, 'reports', 'result.md'), 'SIBLING_REPORT_BODY\n');
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Napisz raport.' } }),
+      line({ type: 'assistant', sessionId: sid, timestamp: ts(2), message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'w1', name: 'Write', input: { file_path: 'reports/result.md', content: 'SIBLING_REPORT_BODY\n' } }] } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(3), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'w1', content: 'File created successfully' }] } }),
+    ].join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', join(repo, 'src')], { env: { OMC_STATE_DIR: join(root, 'state-artifact-sibling') } });
+    expect(r.status, r.stderr).toBe(0);
+    const bundle = JSON.parse(readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8'));
+    expect(bundle.workspace.untracked.map((entry) => textOf(entry.path))).toContain('reports/result.md');
+    expect(bundle.workspace.untracked.map((entry) => textOf(entry.content))).toContain('SIBLING_REPORT_BODY\n');
+  });
+
   it('keeps every line of the bundle file under 2000 characters, even for an 8000-character request', () => {
     const sid = 'sess-long';
     const long = `${wordsOf(7980)} <tag> ${wordsOf(12)}`;

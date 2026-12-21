@@ -277,9 +277,11 @@ function untrackedOf(cwd, excludeDirs = [], anchorRoot = null) {
 
 // Session-written files that are tracked (and so no longer appear in `git diff HEAD` / untracked files after a commit).
 // The current contents are captured, capped and masked; untracked files are already captured by workspaceOf().
-function artifactCandidate(cwd, target) {
+// Paths are repository-root relative so a session cwd in a subdirectory still reaches a sibling deliverable.
+function artifactCandidate(cwd, target, anchorRoot) {
+  const root = resolve(anchorRoot ?? cwd);
   const full = isAbsolute(target) ? resolve(target) : resolve(cwd, target);
-  const rel = relative(resolve(cwd), full);
+  const rel = relative(root, full);
   const parts = rel.split(/[\\/]/);
   if (!rel || isAbsolute(rel) || parts[0] === '..') return null;
   return { full, rel: parts.join('/') };
@@ -303,11 +305,11 @@ function commitShaMentions(entries) {
   return { shas: [...shas], mentionsCommit };
 }
 
-function committedArtifactCandidates(cwd, entries) {
+function committedArtifactCandidates(cwd, entries, anchorRoot) {
   if (!entries || entries.length === 0) return [];
   const top = gitOut(cwd, ['rev-parse', '--show-toplevel']);
   if (!top || !top.trim()) return [];
-  const root = resolve(top.trim());
+  const root = resolve(anchorRoot ?? top.trim());
   const { shas, mentionsCommit } = commitShaMentions(entries);
   const commits = [];
   for (const sha of shas) {
@@ -325,7 +327,7 @@ function committedArtifactCandidates(cwd, entries) {
     for (const repoRel of listed.split('\0')) {
       if (!repoRel) continue;
       const full = isAbsolute(repoRel) ? resolve(repoRel) : resolve(root, repoRel);
-      const rel = relative(resolve(cwd), full);
+      const rel = relative(resolve(root), full);
       const parts = rel.split(/[\\/]/);
       if (!rel || isAbsolute(rel) || parts[0] === '..' || seen.has(rel)) continue;
       seen.add(rel);
@@ -341,13 +343,13 @@ function artifactSnapshotsOf(cwd, entries, workspace, excludeDirs = []) {
   const candidates = [];
   for (const entry of entries) {
     if (entry.kind !== 'tool_use' || !WRITE_TOOLS.has(entry.tool) || !entry.target) continue;
-    const candidate = artifactCandidate(cwd, entry.target);
+    const candidate = artifactCandidate(cwd, entry.target, anchorRoot);
     if (!candidate || seen.has(candidate.rel)) continue;
     seen.add(candidate.rel);
     candidates.push(candidate);
     if (candidates.length >= LIMITS.artifactSnapshots) break;
   }
-  for (const candidate of committedArtifactCandidates(cwd, entries)) {
+  for (const candidate of committedArtifactCandidates(cwd, entries, anchorRoot)) {
     if (seen.has(candidate.rel)) continue;
     seen.add(candidate.rel);
     candidates.push(candidate);
@@ -364,7 +366,7 @@ function artifactSnapshotsOf(cwd, entries, workspace, excludeDirs = []) {
   for (const candidate of candidates) {
     if (snapshots.length >= LIMITS.artifactSnapshots || used >= LIMITS.artifactSnapshotChars) break;
     if (captured.has(candidate.rel)) continue;
-    if (auditPathRefusal(candidate.rel, cwd, { allowPlans: true, excludeDirs, anchorRoot })) continue;
+    if (auditPathRefusal(candidate.rel, anchorRoot, { allowPlans: true, excludeDirs, anchorRoot })) continue;
     let info;
     try { info = lstatSync(candidate.full); } catch { continue; }
     if (!info.isFile()) continue;
@@ -391,7 +393,7 @@ export function workspaceOf(cwd, { excludeDirs = [] } = {}) {
   const anchorRoot = repositoryRootOf(cwd);
   const status = capped(gitOut(cwd, ['status', '--porcelain']) ?? '', LIMITS.statusChars);
   const diff = capped(diffOf(cwd, excludeDirs), LIMITS.diffChars);
-  const untracked = untrackedOf(cwd, excludeDirs, anchorRoot);
+  const untracked = untrackedOf(anchorRoot, excludeDirs, anchorRoot);
   return {
     kind: 'git',
     status: chunks(status.text),

@@ -705,6 +705,32 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'the remaining target failure records red').toBe(false);
   });
 
+  it('counts a Cargo library declared at a custom manifest path', () => {
+    editTest();
+    mkdirSync(join(ws, 'tests'), { recursive: true });
+    writeFileSync(join(ws, 'Cargo.toml'), '[package]\nname = "sample"\nversion = "0.1.0"\n\n[lib]\npath = "lib.rs"\n');
+    writeFileSync(join(ws, 'lib.rs'), 'pub fn add(a: i32, b: i32) -> i32 { a + b }\n');
+    writeFileSync(join(ws, 'tests', 'slow.rs'), '#[test] fn slow() {}\n');
+    FAIL_BASH('cargo test --offline', STRICT);
+    expect(preEditSource().denied, 'the earlier red allows the source edit').toBe(false);
+    START_BACKGROUND_BASH('cargo test --offline', 'bg-cargo-lib-path', STRICT);
+    READ_FILE('/tmp/bg-cargo-lib-path.output', 'running 1 test\ntest result: ok. 1 passed; 0 failed; finished in 0.00s\n', STRICT);
+    expect(preEditSource().denied, 'the library summary alone does not record green').toBe(false);
+    READ_FILE('/tmp/bg-cargo-lib-path.output', 'test result: failed. 1 passed; 1 failed; finished in 0.00s\n', STRICT);
+    expect(preEditSource().denied, 'the integration failure records red').toBe(false);
+  });
+
+  it('does not record a go test listing as a test run', () => {
+    editTest();
+    FAIL_BASH('go test ./...', STRICT);
+    expect(preEditSource().denied, 'the red run allows the source edit').toBe(false);
+    const listing = POST_BASH('go test -list .', 'TestA\nok  \texample.com/a\t0.001s\n', STRICT);
+    expect(listing.detail, `the PostToolUse hook ends: ${listing.detail}`).toBe('');
+    expect(preEditSource().denied, 'the -list invocation runs no test and records no green').toBe(false);
+    POST_BASH('go test -list=TestA ./...', 'TestA\nok  \texample.com/a\t0.001s\n', STRICT);
+    expect(preEditSource().denied, 'the -list=value form records no green either').toBe(false);
+  });
+
   it('counts all workspace members for Cargo background completion', () => {
     editTest();
     writeFileSync(join(ws, 'Cargo.toml'), '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n');

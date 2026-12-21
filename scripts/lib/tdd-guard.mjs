@@ -160,7 +160,12 @@ const TEST_SUBCOMMANDS = new Map([
 
 function isCompileOnlyTestInvocation(words) {
   if (words.some((word) => word === '--no-run' || word.startsWith('--no-run='))) return true;
-  if (words[0] === 'go' && words[1] === 'test' && words.slice(2).includes('-c')) return true;
+  if (words[0] === 'go' && words[1] === 'test') {
+    const args = words.slice(2);
+    if (args.includes('-c')) return true;
+    // `go test -list <regexp>` and `-list=<regexp>` run nothing; `go help testflag` says no test is run.
+    if (args.some((word) => word === '-list' || word.startsWith('-list='))) return true;
+  }
   if (words.includes('pytest') && words.some((word) => word === '--collect-only' || word === '--co')) return true;
   if (words.some((word) => word === '--listTests' || word === '--list-tests' || word === '--listTests=true' || word === '--list-tests=true')) return true;
   return false;
@@ -573,17 +578,6 @@ function cargoTestRoot(command, cwd) {
   return effectiveTestCwd(source, cwd);
 }
 
-function countCargoTargetsInDirectory(directory, acceptFile) {
-  let count = 0;
-  let entries;
-  try { entries = readdirSync(directory, { withFileTypes: true }); } catch { return 0; }
-  for (const entry of entries) {
-    if (entry.isFile() && acceptFile(entry.name)) count += 1;
-    else if (entry.isDirectory() && existsSync(join(directory, entry.name, 'main.rs'))) count += 1;
-  }
-  return count;
-}
-
 function cargoTargetSelection(command) {
   const source = command.trim();
   const { tokens, errors } = tokenizeBash(source);
@@ -616,14 +610,57 @@ function cargoTargetSelection(command) {
   return selection;
 }
 
+// Targets declared in Cargo.toml: one entry per `[lib]`, `[[bin]]`, `[[test]]`, `[[example]]` and `[[bench]]` section,
+// with the optional `path` or `name` key.
+function cargoManifestTargets(root) {
+  const targets = { lib: [], bin: [], test: [], example: [], bench: [] };
+  let text;
+  try { text = readFileSync(join(root, 'Cargo.toml'), 'utf8'); } catch { return targets; }
+  let current = null;
+  for (const line of text.split(/\r?\n/)) {
+    const header = /^\s*\[\[?\s*(lib|bin|test|example|bench)\s*\]\]?\s*$/.exec(line);
+    if (header) { current = { path: null, name: null }; targets[header[1]].push(current); continue; }
+    if (/^\s*\[/.test(line)) { current = null; continue; }
+    if (!current) continue;
+    const path = /^\s*path\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(line);
+    if (path) { current.path = path[1] ?? path[2]; continue; }
+    const name = /^\s*name\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(line);
+    if (name) current.name = name[1] ?? name[2];
+  }
+  return targets;
+}
+
+// Cargo targets of one kind: the auto-discovered locations plus the sections declared in Cargo.toml. A declared path that
+// repeats an auto-discovered file counts once.
+function cargoTargetKeys(root, manifest, kind, autoDir, acceptFile) {
+  const keys = new Set();
+  if (autoDir) {
+    let entries = [];
+    try { entries = readdirSync(join(root, autoDir), { withFileTypes: true }); } catch { /* no auto-discovered targets */ }
+    for (const entry of entries) {
+      if (entry.isFile() && acceptFile(entry.name)) keys.add(`path:${resolve(root, autoDir, entry.name)}`);
+      else if (entry.isDirectory() && existsSync(join(root, autoDir, entry.name, 'main.rs'))) {
+        keys.add(`path:${resolve(root, autoDir, entry.name, 'main.rs')}`);
+      }
+    }
+  }
+  for (const target of manifest[kind]) {
+    if (target.path) keys.add(`path:${resolve(root, target.path)}`);
+    else if (target.name) keys.add(`name:${target.name}`);
+    else keys.add(`section:${keys.size}`);
+  }
+  return keys;
+}
+
 function expectedCargoPackageSummaryCount(root, selection) {
-  const hasLib = existsSync(join(root, 'src', 'lib.rs'));
-  const binDirCount = countCargoTargetsInDirectory(join(root, 'src', 'bin'), (name) => name.endsWith('.rs'));
-  const mainBin = existsSync(join(root, 'src', 'main.rs')) ? 1 : 0;
-  const totalBins = mainBin + binDirCount;
-  const testCount = countCargoTargetsInDirectory(join(root, 'tests'), (name) => name.endsWith('.rs'));
-  const exampleCount = countCargoTargetsInDirectory(join(root, 'examples'), (name) => name.endsWith('.rs'));
-  const benchCount = countCargoTargetsInDirectory(join(root, 'benches'), (name) => name.endsWith('.rs'));
+  const manifest = cargoManifestTargets(root);
+  const hasLib = manifest.lib.length > 0 || existsSync(join(root, 'src', 'lib.rs'));
+  const binKeys = cargoTargetKeys(root, manifest, 'bin', 'src/bin', (name) => name.endsWith('.rs'));
+  if (existsSync(join(root, 'src', 'main.rs'))) binKeys.add(`path:${resolve(root, 'src', 'main.rs')}`);
+  const totalBins = binKeys.size;
+  const testCount = cargoTargetKeys(root, manifest, 'test', 'tests', (name) => name.endsWith('.rs')).size;
+  const exampleCount = cargoTargetKeys(root, manifest, 'example', 'examples', (name) => name.endsWith('.rs')).size;
+  const benchCount = cargoTargetKeys(root, manifest, 'bench', 'benches', (name) => name.endsWith('.rs')).size;
   if (!selection.any) {
     let all = hasLib ? 2 : 0; // library unit tests + doctest summary
     all += totalBins + testCount;
