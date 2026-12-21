@@ -12,7 +12,7 @@ import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { ttsTool } from '../tts/tool.js';
 import { generateMusicTool } from '../media/music.js';
 import { lettaVideoAdapter } from '../../../scripts/lib/media-letta.mjs';
-import { providerChain, readMediaConfig } from '../../../scripts/lib/media-providers.mjs';
+import { providerChain, readMediaConfig, saveDownload } from '../../../scripts/lib/media-providers.mjs';
 
 let projectRoot = '';
 /** A config directory without .omc-config.json: the media settings are the defaults. Read at collection time, so made here. */
@@ -381,6 +381,18 @@ describe('letta video provider of video_generate', () => {
     stop.abort();
 
     expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true);
+  });
+
+  it('sends the key only to the letta origin, also after a redirect of the content', async () => {
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: 'https://cdn.example.com/v.mp4' } }));
+    fetchMock.mockResolvedValueOnce(new Response('video', { headers: { 'content-type': 'video/mp4' } }));
+    const download = await lettaVideoAdapter.download({ base: BASE, id: 'vid1' }, { env: env(), kind: 'video', config });
+
+    await saveDownload(download, join(projectRoot, 'out'), 1024);
+
+    expect(fetchMock.mock.calls[0][1].headers.authorization).toBe(`Bearer ${KEY}`);
+    expect(urls()[1]).toBe('https://cdn.example.com/v.mp4');
+    expect(fetchMock.mock.calls[1][1].headers).toBeUndefined();
   });
 
   it('reports an expired job with its error text', async () => {
