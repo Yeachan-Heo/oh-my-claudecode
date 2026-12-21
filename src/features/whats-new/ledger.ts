@@ -9,17 +9,17 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { z } from 'zod';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getGlobalOmcStateRoot } from '../../utils/paths.js';
+import type { WhatsNewLedger } from './types.js';
 
-export type WhatsNewAnswer = 'on' | 'off' | 'later';
+const WhatsNewAnswerSchema = z.enum(['on', 'off', 'later']);
 
-export interface WhatsNewLedger {
-  seenVersion: string;
-  answered: Record<string, WhatsNewAnswer>;
-}
-
-const ANSWERS: readonly string[] = ['on', 'off', 'later'];
+const WhatsNewLedgerSchema = z.object({
+  seenVersion: z.string(),
+  answered: z.record(z.string(), WhatsNewAnswerSchema),
+});
 
 export function ledgerPath(): string {
   return join(getGlobalOmcStateRoot(), 'features-ledger.json');
@@ -33,18 +33,11 @@ export function readLedger(path: string): WhatsNewLedger {
   } catch {
     throw new Error(`whats-new ledger is not valid JSON: ${path}`);
   }
-  if (!isLedger(parsed)) throw new Error(`whats-new ledger has an unexpected shape: ${path}`);
-  return parsed;
+  const result = WhatsNewLedgerSchema.safeParse(parsed);
+  if (!result.success) throw new Error(`whats-new ledger has an unexpected shape: ${path}`);
+  return result.data;
 }
 
 export function writeLedger(path: string, ledger: WhatsNewLedger): void {
   atomicWriteFileSync(path, `${JSON.stringify(ledger, null, 2)}\n`);
-}
-
-function isLedger(value: unknown): value is WhatsNewLedger {
-  if (typeof value !== 'object' || value === null) return false;
-  const { seenVersion, answered } = value as Record<string, unknown>;
-  if (typeof seenVersion !== 'string') return false;
-  if (typeof answered !== 'object' || answered === null || Array.isArray(answered)) return false;
-  return Object.values(answered).every((answer) => typeof answer === 'string' && ANSWERS.includes(answer));
 }

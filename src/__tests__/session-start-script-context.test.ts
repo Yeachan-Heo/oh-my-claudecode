@@ -968,6 +968,7 @@ describe('session-start.mjs regression #1386', () => {
         USERPROFILE: fakeHome,
         CLAUDE_PLUGIN_ROOT: '',
         OMC_STATE_DIR: '',
+        OMC_HOOK_BACKGROUND_CHILD: '1',
       },
       timeout: 15000,
     }));
@@ -999,6 +1000,7 @@ describe('session-start.mjs regression #1386', () => {
         USERPROFILE: fakeHome,
         CLAUDE_PLUGIN_ROOT: '',
         OMC_STATE_DIR: customRoot,
+        OMC_HOOK_BACKGROUND_CHILD: '1',
       },
       timeout: 15000,
     }));
@@ -1026,6 +1028,7 @@ describe('session-start.mjs regression #1386', () => {
         CLAUDE_PLUGIN_ROOT: pluginRoot,
         OMC_SESSION_OWNER_PID: String(process.pid),
         OMC_STATE_DIR: '',
+        OMC_HOOK_BACKGROUND_CHILD: '1',
         OMC_TEST_TOOL_FAILURE_STABILIZATION_MS: '0',
         NODE_ENV: 'test',
       },

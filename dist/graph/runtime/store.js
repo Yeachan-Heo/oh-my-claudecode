@@ -54,6 +54,10 @@ export function parseStoredEnvelope(raw) {
         candidate.saved_at_seq < -1) {
         throw new ProjectionStoreError("corrupt", "projection saved_at_seq is missing or invalid");
     }
+    if (candidate.suspended_before_first_commit !== undefined &&
+        (candidate.suspended_before_first_commit !== true || candidate.saved_at_seq !== -1)) {
+        throw new ProjectionStoreError("corrupt", "projection suspension mark is only valid on the initial snapshot");
+    }
     if (typeof candidate.projection !== "object" ||
         candidate.projection === null ||
         Array.isArray(candidate.projection)) {
