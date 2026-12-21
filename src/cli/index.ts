@@ -66,9 +66,26 @@ import {
   jevOnnxVerifyCommand,
 } from './commands/jev-onnx.js';
 import { runTmpCommand, type TmpAction } from './commands/tmp.js';
+import {
+  compressRulesExplainCommand,
+  compressRulesValidateCommand,
+  compressSimulateCommand,
+  compressStatsCommand,
+  compressTrustCommand,
+} from './commands/compress.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
+import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
+import {
+  memoryDiagnoseCommand,
+  memoryForgetCommand,
+  memoryIndexCommand,
+  memoryResetCommand,
+  memorySearchCommand,
+  memoryStatusCommand,
+} from './commands/memory.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1294,6 +1311,96 @@ program
     process.exitCode = skillCuratorCommand(args ?? []);
   });
 
+ * Memory command - inspect and remove project memory directives
+ */
+const memoryCmd = program
+  .command('memory')
+  .description('Inspect and edit project memory');
+
+const memoryDirectivesCmd = memoryCmd
+  .command('directives')
+  .description('List and remove project memory directives');
+
+memoryDirectivesCmd
+  .command('list')
+  .description('List directives with their ids and whether they are active')
+  .option('--json', 'Output as JSON')
+  .action(async (options) => {
+    await memoryDirectivesListCommand({ json: options.json, workingDirectory: process.cwd() });
+  });
+
+/**
+ * Memory index commands. The index is read only when OMC_MEMORY_INDEX=1;
+ * the commands themselves work without it.
+ */
+memoryCmd
+  .command('status')
+  .description('Show the memory index switch, the index file and the vector state')
+  .action(async () => {
+    await memoryStatusCommand(resolveProjectMemoryRoot(process.cwd()));
+  });
+
+memoryCmd
+  .command('index')
+  .description('Build or refresh the memory index')
+  .option('--force', 'Rebuild from nothing, which also re-embeds after a model change')
+  .action(async (options) => {
+    const exitCode = await memoryIndexCommand(resolveProjectMemoryRoot(process.cwd()), { force: options.force });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('reset')
+  .description('Delete the memory index; wiki pages and notes are kept')
+  .action(async () => {
+    await memoryResetCommand(resolveProjectMemoryRoot(process.cwd()));
+  });
+
+memoryCmd
+  .command('search <query>')
+  .description('Search wiki pages, notes, directives and the notepad')
+  .option('--kind <kinds>', 'Comma-separated kinds: wiki, note, directive, notepad')
+  .option('--limit <n>', 'Maximum number of hits', integerOption(1), 10)
+  .option('--json', 'Output as JSON')
+  .action(async (query: string, options) => {
+    const kinds = typeof options.kind === 'string' ? options.kind.split(',') : undefined;
+    const exitCode = await memorySearchCommand(
+      resolveProjectMemoryRoot(process.cwd()),
+      query,
+      { kinds, limit: options.limit, json: options.json },
+    );
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('forget')
+  .description('Delete the wiki pages whose sources are only this session')
+  .requiredOption('--session <id>', 'Session id to forget')
+  .option('--dry-run', 'List the pages without deleting them')
+  .action(async (options) => {
+    const exitCode = await memoryForgetCommand(
+      resolveProjectMemoryRoot(process.cwd()),
+      { session: options.session, dryRun: options.dryRun },
+    );
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('diagnose')
+  .description('Check whether the memory index can run (better-sqlite3, FTS5, vectors)')
+  .action(async () => {
+    const exitCode = await memoryDiagnoseCommand(resolveProjectMemoryRoot(process.cwd()));
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryDirectivesCmd
+  .command('remove <id>')
+  .description('Remove a directive by the id shown in `omc memory directives list`')
+  .action(async (id: string) => {
+    const exitCode = await memoryDirectivesRemoveCommand(id, { workingDirectory: process.cwd() });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
 /**
  * Quality gates command - show normalized gate configuration and skill resolution.
  */
@@ -1629,6 +1736,73 @@ whatsNewCmd
 
 // Named Claude Code sessions driven from the shell (omc term run, init, info).
 registerTermCommand(program);
+
+// Tool-result compression: the savings log of OMC_COMPRESS_OUTPUT, a dry run of the cut on a file, and the rules file with its trust gate.
+const compressCmd = program
+  .command('compress')
+  .description('Tool-result compression: savings log, dry run of the cut and the rules file');
+
+compressCmd
+  .command('stats')
+  .description('Show the bytes saved by the tool-result compression (reads the savings log only)')
+  .option('--since <window>', 'today, or a number of days from 1d to 30d (default 7d)')
+  .option('--by <field>', 'group the totals by tool, kind, rule or agent')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc compress stats                          Savings of the last 7 days
+  $ omc compress stats --since today --by tool  Today's savings per tool
+  $ omc compress stats --since 30d --json       Savings of the last 30 days as JSON`)
+  .action((options) => {
+    process.exit(compressStatsCommand(options));
+  });
+
+compressCmd
+  .command('simulate <file>')
+  .description('Show what the cut would save on a file (writes nothing)')
+  .option('--tool <name>', 'tool whose result the file is (default Bash)')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc compress simulate build.log             Kind and sizes of the cut of a Bash result
+  $ omc compress simulate page.html --tool WebFetch --json`)
+  .action((file, options) => {
+    process.exit(compressSimulateCommand(file, options));
+  });
+
+const compressRulesCmd = compressCmd
+  .command('rules')
+  .description('Check the compression rules files or explain the rule of a command');
+
+compressRulesCmd
+  .command('validate')
+  .description('Check the user and project rules files (exit 1 when one does not check)')
+  .addHelpText('after', `
+Examples:
+  $ omc compress rules validate                 Check the rules files of this project and of the user`)
+  .action(() => {
+    process.exit(compressRulesValidateCommand());
+  });
+
+compressRulesCmd
+  .command('explain <command>')
+  .description('Show the rule that a Bash command matches, as the hook applies it')
+  .addHelpText('after', `
+Examples:
+  $ omc compress rules explain "make test"       Show the rule for make test`)
+  .action((command: string) => {
+    process.exit(compressRulesExplainCommand(command));
+  });
+
+compressCmd
+  .command('trust')
+  .description('Trust the project compression rules file as it is now (by its sha256)')
+  .addHelpText('after', `
+Examples:
+  $ omc compress trust                          Trust the rules file of this project`)
+  .action(() => {
+    process.exit(compressTrustCommand());
+  });
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
 ralphCommand(program);
