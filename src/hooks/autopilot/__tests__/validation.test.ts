@@ -24,6 +24,7 @@ describe('AutopilotValidation', () => {
     previousUserProfile = process.env.USERPROFILE;
     process.env.HOME = testDir;
     process.env.USERPROFILE = testDir;
+    delete process.env.OMC_AUTOPILOT_NEEDS_FIX_FAILS;
   });
 
   afterEach(() => {
@@ -32,6 +33,7 @@ describe('AutopilotValidation', () => {
     else process.env.HOME = previousHome;
     if (previousUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = previousUserProfile;
+    delete process.env.OMC_AUTOPILOT_NEEDS_FIX_FAILS;
   });
 
   describe('recordValidationVerdict', () => {
@@ -348,7 +350,7 @@ describe('AutopilotValidation', () => {
       expect(result).toBe(true);
     });
 
-    it('should return true for NEEDS_FIX verdict when rounds remain', () => {
+    it('should return false for NEEDS_FIX verdict when the switch is off', () => {
       initAutopilot(testDir, 'test idea');
       transitionPhase(testDir, 'validation');
       startValidationRound(testDir);
@@ -358,7 +360,7 @@ describe('AutopilotValidation', () => {
       recordValidationVerdict(testDir, 'quality', 'APPROVED');
 
       const result = shouldRetryValidation(testDir, 3);
-      expect(result).toBe(true);
+      expect(result).toBe(false);
     });
 
     it('should handle multiple rejections', () => {
@@ -374,7 +376,7 @@ describe('AutopilotValidation', () => {
       expect(result).toBe(true);
     });
 
-    it('should retry and report issues when a security verdict is NEEDS_FIX', () => {
+    it('should not retry or report issues for a security NEEDS_FIX verdict when the switch is off', () => {
       initAutopilot(testDir, 'test idea');
       transitionPhase(testDir, 'validation');
       startValidationRound(testDir);
@@ -383,8 +385,8 @@ describe('AutopilotValidation', () => {
       recordValidationVerdict(testDir, 'security', 'NEEDS_FIX', ['missing CSRF check']);
       recordValidationVerdict(testDir, 'quality', 'APPROVED');
 
-      expect(shouldRetryValidation(testDir, 3)).toBe(true);
-      expect(getIssuesToFix(testDir)).toEqual(['[SECURITY] missing CSRF check']);
+      expect(shouldRetryValidation(testDir, 3)).toBe(false);
+      expect(getIssuesToFix(testDir)).toEqual([]);
     });
   });
 
@@ -454,7 +456,7 @@ describe('AutopilotValidation', () => {
       expect(issues).toEqual([]);
     });
 
-    it('should include issues from NEEDS_FIX verdicts', () => {
+    it('should not include NEEDS_FIX verdicts when the switch is off', () => {
       initAutopilot(testDir, 'test idea');
       transitionPhase(testDir, 'validation');
 
@@ -462,7 +464,7 @@ describe('AutopilotValidation', () => {
       recordValidationVerdict(testDir, 'security', 'APPROVED');
 
       const issues = getIssuesToFix(testDir);
-      expect(issues).toEqual(['[FUNCTIONAL] Minor fix']);
+      expect(issues).toEqual([]);
     });
   });
 
@@ -497,6 +499,35 @@ describe('AutopilotValidation', () => {
       const prompt = getValidationSpawnPrompt('/spec.md');
 
       expect(prompt).toContain('APPROVED or REJECTED');
+    });
+  });
+
+  describe('with OMC_AUTOPILOT_NEEDS_FIX_FAILS=1', () => {
+    beforeEach(() => {
+      process.env.OMC_AUTOPILOT_NEEDS_FIX_FAILS = '1';
+    });
+
+    it('retries while rounds remain when a security verdict is NEEDS_FIX', () => {
+      initAutopilot(testDir, 'test idea');
+      transitionPhase(testDir, 'validation');
+      startValidationRound(testDir);
+
+      recordValidationVerdict(testDir, 'functional', 'APPROVED');
+      recordValidationVerdict(testDir, 'security', 'NEEDS_FIX', ['missing CSRF check']);
+      recordValidationVerdict(testDir, 'quality', 'APPROVED');
+
+      expect(shouldRetryValidation(testDir, 3)).toBe(true);
+      expect(getIssuesToFix(testDir)).toEqual(['[SECURITY] missing CSRF check']);
+    });
+
+    it('stops retrying a NEEDS_FIX verdict once maxRounds is reached', () => {
+      initAutopilot(testDir, 'test idea');
+      transitionPhase(testDir, 'validation');
+      startValidationRound(testDir);
+
+      recordValidationVerdict(testDir, 'functional', 'NEEDS_FIX', ['Minor fix']);
+
+      expect(shouldRetryValidation(testDir, 1)).toBe(false);
     });
   });
 

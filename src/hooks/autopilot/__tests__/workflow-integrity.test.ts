@@ -549,7 +549,7 @@ describe("workflow descriptor integrity enforcement (#3487)", () => {
     expect(readAutopilotState(testDir, sessionId)).toEqual(unadvanced);
   });
 
-  it("advances a named workflow past a pre-activation transcript record over the JSONL cap", () => {
+  it("refuses a named workflow whose pre-activation transcript has a record over the JSONL cap", () => {
     const sessionId = "named-oversized-prefix-session";
     const base = initAutopilot(testDir, "ship the release", sessionId)!;
     const descriptor = createWorkflowDescriptor("release-flow", {
@@ -618,7 +618,8 @@ describe("workflow descriptor integrity enforcement (#3487)", () => {
     const unadvanced = readAutopilotState(testDir, sessionId)!;
 
     const prepared = prepareNamedWorkflowAdvance(unadvanced, sessionId);
-    expect(prepared).not.toBeNull();
+    expect(prepared).toBeNull();
+    expect(takeNamedWorkflowTranscriptFailure(sessionId)).toBe(WORKFLOW_TRANSCRIPT_RECORD_TOO_LARGE);
   });
 
   // A named workflow whose activation boundary is the end of `prefix`; `after` is appended to the transcript.
@@ -685,7 +686,7 @@ describe("workflow descriptor integrity enforcement (#3487)", () => {
     expect(takeNamedWorkflowTranscriptFailure(sessionId)).toBe(WORKFLOW_TRANSCRIPT_RECORD_TOO_LARGE);
   });
 
-  it("hash-pins a prefix before the activation boundary that is not valid UTF-8, and still advances", () => {
+  it("refuses a named workflow whose pre-activation transcript is not valid UTF-8", () => {
     const sessionId = "named-invalid-prefix-session";
     const prefix = Buffer.concat([
       Buffer.from(`{"sessionId":"${sessionId}","type":"user","message":{"role":"user","content":"`),
@@ -699,6 +700,6 @@ describe("workflow descriptor integrity enforcement (#3487)", () => {
     })}\n`);
     const unadvanced = namedWorkflowOverPrefix(sessionId, prefix, signal);
 
-    expect(prepareNamedWorkflowAdvance(unadvanced, sessionId)).not.toBeNull();
+    expect(prepareNamedWorkflowAdvance(unadvanced, sessionId)).toBeNull();
   });
 });
