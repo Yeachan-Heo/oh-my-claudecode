@@ -31,7 +31,8 @@ import {
   type WorkerBinaryAttestation,
 } from "./binary-attestation.js";
 import { CANONICAL_TEAM_ROLES } from "../shared/types.js";
-import type { CanonicalTeamRole } from "../shared/types.js";
+import type { CanonicalTeamRole, CliHome } from "../shared/types.js";
+import { cliHomeEnv } from "./stage-router.js";
 import { normalizeDelegationRole } from "../features/delegation-routing/types.js";
 import { routeTaskToRole } from "./role-router.js";
 import {
@@ -1245,6 +1246,7 @@ export async function scaleUpOwned(
               ? resolvedRoute
               : undefined;
           let workerReasoningEffort: string | undefined;
+          let workerCliHome: CliHome | undefined;
           if (routedPair) {
             const { primary } = routedPair;
             const primaryProvider = primary.provider as CliAgentType;
@@ -1252,6 +1254,7 @@ export async function scaleUpOwned(
               workerAgentType = primaryProvider;
               workerModel = primary.model;
               workerReasoningEffort = primary.reasoningEffort;
+              workerCliHome = primary.cliHome;
             }
             if (!workerModel) {
               const modelEnv =
@@ -1380,6 +1383,7 @@ export async function scaleUpOwned(
             assigned_tasks: [],
             worker_cli: launchDescriptor.provider,
             launch_descriptor: launchDescriptor,
+            ...(workerCliHome ? { cli_home: workerCliHome } : {}),
             operational_state: "starting",
             working_dir: workerCwd,
             team_state_root: teamStateRoot,
@@ -1421,6 +1425,7 @@ export async function scaleUpOwned(
               env,
               canonical && hasExplicitOwnedRole ? canonical : undefined,
             ),
+            ...cliHomeEnv(workerCliHome),
             OMC_TEAM_STATE_ROOT: teamStateRoot,
             OMC_TEAM_LEADER_CWD: leaderCwd,
             ...(worktree
@@ -1570,6 +1575,7 @@ export async function scaleUpOwned(
             assigned_tasks: [],
             worker_cli: launchDescriptor.provider,
             launch_descriptor: launchDescriptor,
+            ...(workerCliHome ? { cli_home: workerCliHome } : {}),
             operational_state: "active",
             pane_id: paneId,
             launch_attempt_id: startupContext.attempt.attempt_id,
