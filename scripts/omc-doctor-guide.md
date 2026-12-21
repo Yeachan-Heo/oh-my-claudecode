@@ -361,8 +361,10 @@ const stripCode = (text) => {
       if (line.startsWith('<!--', at)) {
         const end = line.indexOf('-->', at + 4);
         if (end >= 0) { at = end + 3; continue; }
-        if (fenceSource(line.slice(0, at)).trim() === '') comment = true;
-        return out;
+        if (fenceSource(line.slice(0, at)).trim() === '') { comment = true; return out; }
+        out += line.slice(at, at + 4);
+        at += 4;
+        continue;
       }
       if (line[at] === '`') {
         let end = at;
@@ -629,8 +631,16 @@ while (queue.length) {
       if (!generatedHeaders.has(header.text) || separator.text != '') continue;
       if (analysis.markers.managedRanges.some((range) => range.end === separator.start)) drop.push([separator.start, header.eolEnd]);
     }
-    const importBlocks = [...text.matchAll(/<!-- OMC:IMPORT:START -->\r?\n@CLAUDE-omc\.md\r?\n<!-- OMC:IMPORT:END -->[^\n]*\n?/g)].map((match) => [match.index, match.index + match[0].length]);
-    for (const match of importBlocks) drop.push([match[0], match[1]]);
+    const markerLines = analysis.markers.lines;
+    const importBlocks = [];
+    for (let index = 0; index + 2 < markerLines.length; index += 1) {
+      if (markerLines[index].text === '<!-- OMC:IMPORT:START -->' && markerLines[index + 1].text === '@CLAUDE-omc.md' && markerLines[index + 2].text === '<!-- OMC:IMPORT:END -->') {
+        importBlocks.push([markerLines[index].start, markerLines[index + 2].eolEnd]);
+        index += 2;
+      }
+    }
+    const outsideImportBlocks = importBlocks.filter(([start, end]) => analysis.markers.outsideRanges.some((outside) => start >= outside.start && end <= outside.end));
+    for (const match of outsideImportBlocks) drop.push(match);
     drop.sort((left, right) => left[0] - right[0]);
     // Every cleaned range is a generated import block, so the coordinator keeps the original bytes.
     const alreadyOwned = importBlocks.length > 0 && drop.length === importBlocks.length;
