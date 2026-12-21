@@ -533,6 +533,7 @@ function resolveGitCommonDir(cwd: string): string | undefined {
     encoding: 'utf8',
     timeout: 5000,
     stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
   });
   if (result.status !== 0) return undefined;
   const commonDir = result.stdout.trim();
