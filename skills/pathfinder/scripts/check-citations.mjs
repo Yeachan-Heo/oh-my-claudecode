@@ -25,7 +25,7 @@ const HEADING = /^#{1,3}\s/;
 const MERMAID_KEYWORD = /^(flowchart|graph|subgraph|end|classDef|class|style|linkStyle|click|direction)(?![\w-])/;
 // `ID["label"]`, `ID[label]`, `ID("label")`, `ID(label)`, `ID{label}` and quoted variants. Property-style
 // `@{...}` blocks end at the matching brace outside quoted strings, so braces in labels do not truncate them.
-const NODE_DEF = /([A-Za-z0-9_][\w-]*)\s*(\["[^"]*"\]|\[[^\]]*\]|\("[^"]*"\)|\([^)]*\)|\{"[^"]*"\}|\{[^}]*\}|@\{(?:[^}"']|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')*\})/g;
+const NODE_DEF = /([A-Za-z0-9_][\w-]*)\s*(\["[^"]*"\]|\[[^\]]*\]|\("[^"]*"\)|\([^)]*\)|\{"[^"]*"\}|\{[^}]*\}|@\{(?:[^}"]|"(?:[^"\\]|\\.)*")*\})/g;
 const ASYMMETRIC_NODE_DEF = /([A-Za-z0-9_](?:[\w-]*[\w])?)\s*(>[^\]]*\])/g;
 const NODE_ID = /^[A-Za-z0-9_][\w-]*$/;
 const EDGE_ID = /(?<![\w@-])([A-Za-z0-9_][\w-]*)@(?=\s*(?:<|--|==|-[\.]|~~|[ox]))/g;
@@ -158,7 +158,7 @@ function splitMermaidStatements(text, startLine = 1) {
     }
     if (current === '') currentLine = line;
     current += char;
-    if (char === '"' || char === "'") {
+    if (char === '"') {
       quote = char;
     } else if (char === '[' || char === '(' || char === '{') {
       depth += 1;
@@ -184,7 +184,7 @@ function stripEdgeLabels(text) {
       else if (char === quote) quote = null;
       continue;
     }
-    if (char === '"' || char === "'") {
+    if (char === '"') {
       quote = char;
       out += char;
       continue;
@@ -219,7 +219,7 @@ function maskMermaidStructures(text) {
   let out = '';
   for (let i = 0; i < text.length; i += 1) {
     const char = text[i];
-    if (char === '"' || char === "'") {
+    if (char === '"') {
       const quote = char;
       out += ' ';
       i += 1;
@@ -237,7 +237,7 @@ function maskMermaidStructures(text) {
       i += 1;
       while (i < text.length && depth > 0) {
         const inner = text[i];
-        if (inner === '"' || inner === "'") {
+        if (inner === '"') {
           const quote = inner;
           i += 1;
           while (i < text.length) {

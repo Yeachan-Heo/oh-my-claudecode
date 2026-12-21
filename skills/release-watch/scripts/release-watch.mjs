@@ -531,6 +531,7 @@ async function probeCommand(argv, name) {
     await execFileAsync(argv[0], argv.slice(1), {
       cwd: dir,
       timeout: PROBE_TIMEOUT_MS,
+      killSignal: 'SIGKILL',
       maxBuffer: MAX_BUFFER,
       windowsHide: true,
     });

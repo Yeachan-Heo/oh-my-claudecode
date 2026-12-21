@@ -225,6 +225,42 @@ describe('pathfinder check-citations.mjs', () => {
     expect(report).toEqual({ ok: true, problems: [] });
   });
 
+  it("keeps an apostrophe in an unquoted subgraph label from swallowing following nodes", () => {
+    writeArtifacts({
+      flowchart: [
+        '```mermaid',
+        'flowchart TD',
+        "  subgraph SG[User's area]",
+        '    A["Uncited"]',
+        '  end',
+        '  B["Cited<br/>src/a.ts:1"]',
+        '```',
+        '',
+      ].join('\n'),
+    });
+    const bad = run();
+    expect(bad.status).toBe(1);
+    expect(bad.report.problems).toContainEqual(
+      expect.objectContaining({ file: join('01-flowcharts', 'main.md'), kind: 'node-no-citation' }),
+    );
+
+    writeArtifacts({
+      flowchart: [
+        '```mermaid',
+        'flowchart TD',
+        "  subgraph SG[User's area]",
+        '    A["Cited<br/>src/a.ts:1"]',
+        '  end',
+        '  B["Cited<br/>src/a.ts:3"]',
+        '```',
+        '',
+      ].join('\n'),
+    });
+    const good = run();
+    expect(good.status).toBe(0);
+    expect(good.report).toEqual({ ok: true, problems: [] });
+  });
+
   it('accepts extensionless repository paths as citations and validates their line ranges', () => {
     mkdirSync(join(repo, 'bin'), { recursive: true });
     writeFileSync(join(repo, 'bin', 'omc'), '#!/usr/bin/env node\nconsole.log(1);\n');

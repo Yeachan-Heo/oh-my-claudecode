@@ -299,6 +299,15 @@ describe('learn-codebase list-sources.mjs in a git repository', () => {
     expect(r.stderr).toContain('gone.md');
   });
 
+  it('reports a git listing failure instead of walking untracked files when the index is corrupt', () => {
+    const dir = makeGitRepo();
+    writeFileSync(join(dir, '.git', 'index'), 'corrupt index');
+    const r = run(dir, ['--manifest']);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('git ls-files failed');
+    expect(r.stdout).toBe('');
+  });
+
   it('anchors source paths and progress to the repository root when resumed from a subdirectory', () => {
     const dir = mkdtempSync(join(tmpdir(), 'learn-codebase-git-subdir-'));
     dirs.push(dir);

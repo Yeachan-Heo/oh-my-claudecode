@@ -61,13 +61,34 @@ function normalizePath(value) {
   return posix.normalize(String(value).replaceAll('\\', '/')).replace(/^\.\//, '');
 }
 
+function isGitCheckout() {
+  const r = spawnSync('git', ['rev-parse', '--is-inside-work-tree'], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  if (r.error) throw new Error(`git rev-parse failed: ${r.error.message}`);
+  if (r.status === 0) {
+    const inside = r.stdout.trim();
+    if (inside === 'true') return true;
+    if (inside === 'false') return false;
+  }
+  const detail = String(r.stderr || r.stdout || '').trim().split(/\r?\n/).find(Boolean) || '';
+  if (/not a git repository/i.test(detail)) return false;
+  throw new Error(`git rev-parse failed${detail ? `: ${detail}` : ` with exit code ${r.status}`}`);
+}
+
 function gitFiles() {
   const r = spawnSync('git', ['ls-files', '-z', '--full-name'], {
     cwd: REPO_ROOT,
     encoding: 'utf8',
     maxBuffer: 256 * 1024 * 1024,
   });
-  if (r.error || r.status !== 0) return null;
+  if (r.error) throw new Error(`git ls-files failed: ${r.error.message}`);
+  if (r.status !== 0) {
+    const detail = String(r.stderr || r.stdout || '').trim().split(/\r?\n/).find(Boolean);
+    throw new Error(`git ls-files failed${detail ? `: ${detail}` : ` with exit code ${r.status}`}`);
+  }
   return r.stdout.split('\0').filter(Boolean).map(normalizePath);
 }
 
@@ -84,7 +105,7 @@ function walkFiles(dir = '', out = []) {
 }
 
 function listFiles() {
-  return (gitFiles() ?? walkFiles()).sort();
+  return (isGitCheckout() ? gitFiles() : walkFiles()).sort();
 }
 
 function countLines(buf) {

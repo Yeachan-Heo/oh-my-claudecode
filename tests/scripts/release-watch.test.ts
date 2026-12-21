@@ -178,6 +178,30 @@ function runScript(args: string[], env: Record<string, string> = {}) {
   });
 }
 
+function writeTimeoutClampPreload(): string {
+  const preload = join(work, 'clamp-probe-timeout.cjs');
+  writeFileSync(
+    preload,
+    [
+      "const cp = require('node:child_process');",
+      "const util = require('node:util');",
+      'const original = cp.execFile;',
+      'const originalAsync = util.promisify(original);',
+      'function clampProbeTimeout(args) {',
+      "  const options = args.find((arg) => arg && typeof arg === 'object' && !Array.isArray(arg));",
+      "  if (options && typeof options.cwd === 'string' && options.cwd.includes('release-watch-probe-')) {",
+      '    args[args.indexOf(options)] = { ...options, timeout: 100 };',
+      '  }',
+      '}',
+      'const wrapped = function (...args) { clampProbeTimeout(args); return original.apply(this, args); };',
+      'wrapped[util.promisify.custom] = (...args) => { clampProbeTimeout(args); return originalAsync(...args); };',
+      'cp.execFile = wrapped;',
+      '',
+    ].join('\n'),
+  );
+  return preload;
+}
+
 function surfaceOf(out: SweepOutput, name: string): Surface {
   const found = out.surfaces.find((item) => item.name === name);
   if (!found) throw new Error(`no surface named ${name}`);
@@ -502,30 +526,30 @@ describe.skipIf(!POSIX)('sweep', () => {
 
   it('a timed-out custom probe is unavailable and reports a coverage gap', () => {
     fakeGh({ runs: GREEN_RUNS });
-    const preload = join(work, 'clamp-probe-timeout.cjs');
-    writeFileSync(
-      preload,
-      [
-        "const cp = require('node:child_process');",
-        "const util = require('node:util');",
-        'const original = cp.execFile;',
-        'const originalAsync = util.promisify(original);',
-        'function clampProbeTimeout(args) {',
-        "  const options = args.find((arg) => arg && typeof arg === 'object' && !Array.isArray(arg));",
-        "  if (options && typeof options.cwd === 'string' && options.cwd.includes('release-watch-probe-')) {",
-        '    args[args.indexOf(options)] = { ...options, timeout: 100 };',
-        '  }',
-        '}',
-        'const wrapped = function (...args) { clampProbeTimeout(args); return original.apply(this, args); };',
-        'wrapped[util.promisify.custom] = (...args) => { clampProbeTimeout(args); return originalAsync(...args); };',
-        'cp.execFile = wrapped;',
-        '',
-      ].join('\n'),
-    );
+    const preload = writeTimeoutClampPreload();
     writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200, probes: [[process.execPath, '-e', 'setTimeout(() => {}, 5000)']] });
 
     const r = runScript(['sweep', TAG], { NODE_OPTIONS: `--require=${preload}` });
     expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    expect(surfaceOf(out, 'probe-1')).toMatchObject({ status: 'unavailable', evidence: 'timed out or output limit reached' });
+    expect(out.coverage_gaps).toEqual(['probe-1']);
+    expect(out.done).toBe(false);
+  });
+
+  it('a timed-out custom probe that ignores SIGTERM is still killed at the deadline', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    const preload = writeTimeoutClampPreload();
+    writeState({
+      started_at: hoursAgo(25),
+      last_delay_seconds: 7200,
+      probes: [[process.execPath, '-e', "process.on('SIGTERM', () => {}); setTimeout(() => {}, 5000)"]],
+    });
+
+    const startedAt = Date.now();
+    const r = runScript(['sweep', TAG], { NODE_OPTIONS: `--require=${preload}` });
+    expect(r.status, r.stderr).toBe(0);
+    expect(Date.now() - startedAt).toBeLessThan(3000);
     const out = JSON.parse(r.stdout) as SweepOutput;
     expect(surfaceOf(out, 'probe-1')).toMatchObject({ status: 'unavailable', evidence: 'timed out or output limit reached' });
     expect(out.coverage_gaps).toEqual(['probe-1']);
