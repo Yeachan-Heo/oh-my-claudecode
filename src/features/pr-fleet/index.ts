@@ -309,7 +309,10 @@ function removeStaleNeedsHumanLabel(ctx: FleetContext, repo: string, pr: number,
   const latest = readFleetState(ctx.stateDir).prs[key];
   if (!hasActiveEscalation(latest)) {
     // A rearm superseded that fresh escalation while the restoration was in flight.
+    let cleanupArm: string | undefined;
+    if (latest && !latest.rearmPending) cleanupArm = markRearmPending(ctx, key);
     removeLabelToleratingMissing(ctx, repo, pr, FLEET_NEEDS_HUMAN_LABEL);
+    if (cleanupArm !== undefined) clearRearmPending(ctx, key, cleanupArm);
   }
   if (restoreArm !== undefined) clearRearmPending(ctx, key, restoreArm);
 }
@@ -816,10 +819,19 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
       });
       if (!committed.released) {
         if (committed.entry && !sameEscalation(committed.entry, candidate.expected)) {
-          // A rearm landed after this stale sweep passed its checks: persist the recovery before restoring the label.
-          const repairArm = markRearmPending(ctx, key);
-          editLabel(ctx, repo, candidate.pr, '--add-label', FLEET_TAKEOVER_LABEL);
-          if (repairArm !== undefined) clearRearmPending(ctx, key, repairArm);
+          // A rearm or newer release landed after this stale sweep passed its checks: honor the latest takeover state.
+          const latest = readFleetState(ctx.stateDir).prs[key];
+          if (latest?.takeover === true) {
+            const repairArm = latest.rearmPending ? undefined : markRearmPending(ctx, key);
+            editLabel(ctx, repo, candidate.pr, '--add-label', FLEET_TAKEOVER_LABEL);
+            const afterAdd = readFleetState(ctx.stateDir).prs[key];
+            if (afterAdd?.takeover === false) {
+              const cleanupArm = afterAdd.rearmPending ? undefined : markRearmPending(ctx, key);
+              removeLabelToleratingMissing(ctx, repo, candidate.pr, FLEET_TAKEOVER_LABEL);
+              if (cleanupArm !== undefined) clearRearmPending(ctx, key, cleanupArm);
+            }
+            if (repairArm !== undefined) clearRearmPending(ctx, key, repairArm);
+          }
           outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'escalation changed while releasing; left armed' });
         } else {
           outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'takeover already released' });
@@ -868,6 +880,8 @@ function reconcilePendingRearm(ctx: FleetContext, repo: string, pr: number, key:
   if (!hasActiveEscalation(before)) {
     removeLabelToleratingMissing(ctx, repo, pr, FLEET_NEEDS_HUMAN_LABEL);
   }
+  // Re-assert repair ownership after the initial removal in case a concurrent reconciliation cleared the old arm.
+  claimRepair();
   editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
   const after = readFleetState(ctx.stateDir).prs[key];
   if (hasActiveEscalation(after)) {
