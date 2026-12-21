@@ -1076,10 +1076,9 @@ export function processSubagentStop(
   ensureParentDir(writePath);
   const lockPath = lockPathFor(writePath);
 
-  // One abnormal classification for the whole stop. The output falls back to the first line of the final message,
-  // so a normal report that quotes a failure phrase mid-text is not counted as a failure.
-  const finalMessageHead = input.last_assistant_message?.trim().split("\n")[0];
-  const abnormalStop = isAbnormalTermination({ success: input.success, output: input.output ?? finalMessageHead });
+  // One abnormal classification for the whole stop, read from the output or, without one, from the whole final message.
+  // The failure envelopes match on any line, so a failure envelope after the first line is still seen.
+  const abnormalStop = isAbnormalTermination({ success: input.success, output: input.output ?? input.last_assistant_message });
   // Issue #3663: collect dirty-worktree evidence OUTSIDE the session-state
   // lock. The collector is bounded by EVIDENCE_DEADLINE_MS (4s) — comfortably
   // below the 5s SubagentStop hook budget with the 500ms run.cjs cushion — so

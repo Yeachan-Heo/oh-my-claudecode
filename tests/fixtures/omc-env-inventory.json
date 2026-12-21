@@ -850,6 +850,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_SUBAGENT_REPORT_STRICT",
+      "class": "public"
+    },
+    {
       "name": "OMC_SUBAGENT_STOP_GATE",
       "class": "public"
     },

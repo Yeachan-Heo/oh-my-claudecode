@@ -50,6 +50,15 @@ function firstCapture(report: string, pattern: RegExp): string | null {
 }
 
 /**
+ * OMC_SUBAGENT_REPORT_STRICT=1 reads a critic verdict from the first line that starts with a verdict, and exempts
+ * a report only when it starts with the whole word SUCCESS. Off by default: the last verdict match anywhere in the
+ * report, and SUCCESS as a prefix, as before.
+ */
+function strictReportReading(): boolean {
+  return process.env.OMC_SUBAGENT_REPORT_STRICT === "1";
+}
+
+/**
  * The Recommendation value of a code-reviewer report: the first non-empty line after its last
  * `### Recommendation` heading, when it is one of the three values of the contract.
  */
@@ -84,7 +93,10 @@ export const FINAL_REPORT_CONTRACTS: Readonly<Record<string, FinalReportContract
   },
   critic: {
     marker: "**VERDICT:",
-    verdict: (report) => firstCapture(report, /^\s*(?:(?:[-*>]|#{1,6})\s+)?\*{0,2}VERDICT:\s*(APPROVE|ITERATE|REJECT)\b/),
+    verdict: (report) =>
+      strictReportReading()
+        ? firstCapture(report, /^\s*(?:(?:[-*>]|#{1,6})\s+)?\*{0,2}VERDICT:\s*(APPROVE|ITERATE|REJECT)\b/)
+        : lastCapture(report, /VERDICT:\s*(APPROVE|ITERATE|REJECT)/),
   },
   debugger: { marker: "## Bug Report" },
   "security-reviewer": { marker: "# Security Review Report" },
@@ -186,7 +198,8 @@ export function evaluateStopGate(input: {
   }
 
   const marker = FINAL_REPORT_CONTRACTS[role]?.marker;
-  if (marker !== undefined && !/^(SUCCESS\b|FAILED:)/.test(text) && !input.report.includes(marker)) {
+  const exempt = strictReportReading() ? /^(SUCCESS\b|FAILED:)/ : /^(SUCCESS|FAILED:)/;
+  if (marker !== undefined && !exempt.test(text) && !input.report.includes(marker)) {
     return remind(`Your final report lacks the required "${marker}" section. ${EXIT_OPTIONS}`);
   }
 
