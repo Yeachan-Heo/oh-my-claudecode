@@ -326,6 +326,31 @@ describe('keyword detector work context note (OMC_KNOWLEDGE_MODE=1)', () => {
     expect(runKeywordHook(cwd, 'hello there', 'session-docs-off')).not.toContain(NOTE_START);
   });
 
+  it('gives the stored knowledge note in a plugin session launched from a subdirectory', () => {
+    const cwd = fixtureProject();
+    const subdir = join(cwd, 'docs');
+    mkdirSync(subdir);
+    writeWorkContextMode(join(cwd, '.omc'), 'knowledge');
+    const pluginRoot = mkdtempSync(join(tmpdir(), 'work-context-plugin-'));
+    try {
+      mkdirSync(join(pluginRoot, 'dist', 'lib'), { recursive: true });
+      writeFileSync(
+        join(pluginRoot, 'dist', 'lib', 'worktree-paths.js'),
+        `import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
+export function getGitTopLevel(cwd) { return execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8' }).trim() || null; }
+export function getWorktreeRoot(cwd) { return getGitTopLevel(cwd); }
+export function getOmcRoot(root) { return join(root, '.omc'); }
+`,
+      );
+      expect(
+        runDetectorHook(KEYWORD_DETECTOR, subdir, 'hello there', 'session-plugin-subdir', { ...ON, CLAUDE_PLUGIN_ROOT: pluginRoot }),
+      ).toContain(NOTE_START);
+    } finally {
+      rmSync(pluginRoot, { recursive: true, force: true });
+    }
+  });
+
   it('gives the stored knowledge note in the standalone keyword-detector template', () => {
     const cwd = fixtureProject();
     writeWorkContextMode(join(cwd, '.omc'), 'knowledge');
