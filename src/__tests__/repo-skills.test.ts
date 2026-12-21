@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'child_process';
 import { createHash } from 'crypto';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, delimiter, dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
@@ -97,6 +97,8 @@ const MERGED_AND_OPEN_PRS = [
   { number: 22, state: 'MERGED', createdAt: '2026-11-30T00:00:00Z', mergedAt: '2026-12-01T00:00:00Z' },
   // merged exactly at the exclusive window end: not counted
   { number: 24, state: 'MERGED', createdAt: '2026-12-16T12:00:00Z', mergedAt: '2026-12-17T00:00:00Z' },
+  // a merged list row without a timestamp is not a completed merge: not counted
+  { number: 25, state: 'MERGED', createdAt: '2026-12-14T00:00:00Z', mergedAt: null },
   { number: 23, state: 'OPEN', createdAt: '2026-12-15T00:00:00Z', mergedAt: null },
 ];
 
@@ -107,6 +109,7 @@ function writeFakeGh(
   pulls: { open: unknown[]; merged: unknown[] } | null,
   issues: unknown[] = ISSUES,
   logArgs = true,
+  defaultRepo: string | null = null,
 ): void {
   mkdirSync(dir, { recursive: true });
   const prBody = (rows: unknown[]) => `cat <<'EOF'\n${JSON.stringify(rows)}\nEOF`;
@@ -129,6 +132,9 @@ EOF
     ;;
   "pr list")
     ${prOutput}
+    ;;
+  "repo set-default")
+    ${defaultRepo ? `printf '%s\\n' ${JSON.stringify(defaultRepo)}` : 'exit 1'}
     ;;
   *) exit 1 ;;
 esac
@@ -194,15 +200,17 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
   let oddDir: string;
   let evenDir: string;
   let noLogDir: string;
+  let defaultDir: string;
   let failDir: string;
 
   beforeAll(() => {
-    root = mkdtempSync(join(tmpdir(), 'omc-repo-health-'));
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'omc-repo-health-')));
     okDir = join(root, 'gh-open');
     mergedDir = join(root, 'gh-merged');
     oddDir = join(root, 'gh-odd');
     evenDir = join(root, 'gh-even');
     noLogDir = join(root, 'gh-no-log');
+    defaultDir = join(root, 'gh-default');
     failDir = join(root, 'gh-fail');
     writeFakeGh(okDir, { open: THREE_OPEN_PRS, merged: [] });
     writeFakeGh(mergedDir, {
@@ -219,6 +227,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     });
     writeFakeGh(failDir, null);
     writeFakeGh(noLogDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, false);
+    writeFakeGh(defaultDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, true, 'alpha/one');
   });
 
   afterAll(() => {
@@ -340,6 +349,20 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(series).toContain(stateDir);
     expect(series).toContain(`repo-health/${seriesDirectory(resolve(plain), basename(plain))}/metrics-timeseries.csv`);
     expect(readRows(series)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('keys the default output by the gh repo set-default target', () => {
+    const plain = join(root, 'plain-default');
+    const stateDir = join(root, 'default-state');
+    mkdirSync(plain, { recursive: true });
+    const result = spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      cwd: plain,
+      encoding: 'utf8',
+      env: { ...process.env, GH_HOST: '', GH_REPO: '', OMC_STATE_DIR: stateDir, PATH: `${defaultDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain('alpha_one-');
+    expect(readRows(result.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
   it('keeps one series per repository in a shared workspace state root', () => {
