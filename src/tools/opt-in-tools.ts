@@ -14,7 +14,6 @@ import { binaryTools } from './binary/tools.js';
 import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
 import { sqliteTools } from './sqlite-tools.js';
 import { createRenderMermaidTool } from './mermaid-tools.js';
-import { archiveTools } from './archive-tools.js';
 import { githubTools } from './github-tools.js';
 import { telegramTools } from './telegram-tools.js';
 import { codegraphTool } from './codegraph-tools.js';

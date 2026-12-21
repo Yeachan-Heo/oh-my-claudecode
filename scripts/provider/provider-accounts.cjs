@@ -184,17 +184,6 @@ function readCopy(file) {
 
 // Adds the account keys to the env block of the copy, under the accounts state lock. The gateway must be running: its address,
 // port and client token come from its state directory. The token is written to the copy and never printed.
-function addAccountKeys(profile, env, file) {
-  const client = readClient(proxyDir(profile, env));
-  if (!client) throw new Error('the account gateway is not running; start it first');
-  const accountsDir = statePath(profile, env, 'accounts');
-  return withAccountsLock(accountsDir, () => {
-    const full = settingsLib.addAccountsSession(readCopy(file), { profile, baseUrl: client.baseUrl, port: client.port, token: client.token, accountsDir, proxyDir: proxyDir(profile, env), guardPath: GUARD_PATH });
-    settingsLib.writeSettingsCopy(file, full);
-    return true;
-  });
-}
-
 // Removes the account keys and the guard hook from the copy, under the accounts state lock. Other keys and hooks stay.
 function removeAccountKeys(profile, env, file) {
   return withAccountsLock(statePath(profile, env, 'accounts'), () => {
