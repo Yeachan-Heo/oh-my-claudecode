@@ -120,7 +120,7 @@ const SECRET_PAIR_VALUE_TEXT = String.raw`"([A-Za-z_]{0,40}(?:value|val))"(\s*:\
 const SECRET_PAIR_TEXT = new RegExp(SECRET_PAIR_NAME_TEXT + SECRET_PAIR_GAP + SECRET_PAIR_VALUE_TEXT, 'gi')
 const SECRET_PAIR_TEXT_BACK = new RegExp(SECRET_PAIR_VALUE_TEXT + SECRET_PAIR_GAP_BACK + SECRET_PAIR_NAME_TEXT, 'gi')
 const secretPairGap = (gap) => [...gap.matchAll(new RegExp(SECRET_PAIR_NAME_TEXT, 'gi'))].some((m) => secretPairName(m[3]))
-const SECRET_PEM = /(-{4,5} ?BEGIN (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g
+const SECRET_PEM = /(-{4,5} ?BEGIN (?:[A-Z0-9 ]|-(?!-)){0,64}PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END (?:[A-Z0-9 ]|-(?!-)){0,64}PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g
 const SECRET_TEXT_RULES = [
   [SECRET_PEM, '$1***$2'],
   [/(^|[^A-Za-z0-9+/=])(?=[A-Za-z0-9+/]{0,200}[A-Z])(?=[A-Za-z0-9+/]{0,200}[a-z])(?=[A-Za-z0-9+/]{0,200}\d)(?=[A-Za-z0-9+/]{0,200}[+/])[A-Za-z0-9+/]{40,}={0,2}/g, '$1***'],
@@ -255,8 +255,7 @@ function maskSplitValues(text, name = SPLIT_NAME) {
 
 // The password of a URL with credentials, as in the userinfo rule of jev-mask.mjs, read in one scan (a regular expression over a password
 // with many slashes overflows the regex stack). The reading: no length limit, the password runs to the last @ before a whitespace or a
-// `//`. After a slash of the password a quote or a backtick ends it, as in the dev rule: a password with a slash does not read on into
-// the next field. This file imports nothing (hooks/jev-compaction.mjs imports it), so the scan is its own copy.
+// `//`, quotes and backticks included. This file imports nothing (hooks/jev-compaction.mjs imports it), so the scan is its own copy.
 const URL_USER_STOP = /[/\s:@]/;
 const URL_SPACE = /\s/;
 function maskUrlPasswords(text) {
@@ -270,13 +269,7 @@ function maskUrlPasswords(text) {
     if (text[j] === ':') {
       const from = j + 1;
       let end = from;
-      let slashed = false;
-      for (; end < text.length; end++) {
-        const ch = text[end];
-        if (URL_SPACE.test(ch) || (ch === '/' && text[end + 1] === '/')) break;
-        if (ch === '/') slashed = true;
-        else if (slashed && (ch === '"' || ch === '`')) break;
-      }
+      while (end < text.length && !URL_SPACE.test(text[end]) && !(text[end] === '/' && text[end + 1] === '/')) end++;
       let last = end - 1;
       while (last >= from && text[last] !== '@') last--;
       if (last > from) {
@@ -291,7 +284,7 @@ function maskUrlPasswords(text) {
 }
 function maskSecrets(text) {
   const plain = maskSplitValues(String(text ?? ''))
-    .replace(/(-{4,5} ?BEGIN (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g, '$1***$2');
+    .replace(/(-{4,5} ?BEGIN (?:[A-Z0-9 ]|-(?!-)){0,64}PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END (?:[A-Z0-9 ]|-(?!-)){0,64}PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g, '$1***$2');
   return maskUrlPasswords(plain)
     .replace(/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*)(?:(?:bearer|basic|token)\s*)?)[^\s"']+/gi, '$1***')
     .replace(/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|\s*:\s*))[^\r\n"']+/gi, '$1***')

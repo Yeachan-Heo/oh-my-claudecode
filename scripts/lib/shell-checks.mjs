@@ -421,7 +421,7 @@ export function maskSecrets(text) {
   // one needs, whatever their order (src/__tests__/jev-mask.test.mjs pins it with keys that start with each kind of token). What each
   // rule masks is joined with the rest, and a part masked twice is masked once. Then the long-string rule reads the result, and the
   // whole is read once more, which only adds masking.
-  return maskRules(maskSplitValues(String(text ?? '')).replace(/(-{4,5} ?BEGIN +(?:[A-Z0-9]+(?: +|-))*[A-Z0-9]*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END +(?:[A-Z0-9]+(?: +|-))*[A-Z0-9]*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g, '$1***'), [
+  return maskRules(maskSplitValues(String(text ?? '')).replace(/(-{4,5} ?BEGIN (?:[A-Z0-9 ]|-(?!-)){0,64}PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END (?:[A-Z0-9 ]|-(?!-)){0,64}PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g, '$1***'), [
     // [pattern, what of a match stays (a length, or a function of the match; by default its first group), what replaces the rest].
     // URL credentials (a function rule: urlPasswordParts reads the password in one scan), headers, flags and the word rules that need a marker:
     [urlPasswordParts],

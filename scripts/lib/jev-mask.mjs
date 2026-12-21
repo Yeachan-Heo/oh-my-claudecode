@@ -60,12 +60,13 @@ export function maskSecrets(text, { keepGitHashes = false } = {}) {
 
 /**
  * Private key blocks only: a PEM, PGP (`PRIVATE KEY BLOCK`) or SSH2 (`---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----`) one, with
- * 4 or 5 hyphens, the type being words of letters and digits (a run of them stops at a double hyphen, so the rule stays linear),
+ with 4 or 5 hyphens, the type being at most 64 capitals, digits, spaces and single hyphens (a hyphen never comes twice, so the type cannot
+  * run into the closing hyphens; the bound keeps the match within the regex stack, so a longer type is not matched),
  * to their END line or the end of the text, keeping both header lines so a second pass
  * changes nothing: the first step of maskSecrets, also for a caller that drops lines before masking.
  */
 export function maskPrivateKeys(text) {
-  return String(text ?? '').replace(/(-{4,5} ?BEGIN +(?:[A-Z0-9]+(?: +|-))*[A-Z0-9]*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END +(?:[A-Z0-9]+(?: +|-))*[A-Z0-9]*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g, '$1***$2');
+  return String(text ?? '').replace(/(-{4,5} ?BEGIN (?:[A-Z0-9 ]|-(?!-)){0,64}PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END (?:[A-Z0-9 ]|-(?!-)){0,64}PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g, '$1***$2');
 }
 
 // Field names in other languages. This list is the one source of every rule that reads a name: the word that is a key of its own
