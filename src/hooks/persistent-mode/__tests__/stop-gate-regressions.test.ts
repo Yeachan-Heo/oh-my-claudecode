@@ -835,19 +835,29 @@ describe('Stop gate regressions', () => {
       expect(result.mode).toBe('team');
     });
 
-    it.each(['complete', 'canceled'])('releases the stop when autoresearch phase is %s', async (phase) => {
-      const sessionId = `autoresearch-${phase}`;
-      writeState(sessionId, 'autoresearch-state.json', {
-        active: true,
-        current_phase: phase,
-        session_id: sessionId,
-        started_at: nowIso(),
-        updated_at: nowIso(),
-      });
+    it.each(['complete', 'canceled'])('releases the stop when autoresearch phase is %s with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1', async (phase) => {
+      const previousFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH;
+      process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH = '1';
+      try {
+        const sessionId = `autoresearch-${phase}`;
+        writeState(sessionId, 'autoresearch-state.json', {
+          active: true,
+          current_phase: phase,
+          session_id: sessionId,
+          started_at: nowIso(),
+          updated_at: nowIso(),
+        });
 
-      const result = await checkPersistentModes(sessionId, testDir);
+        const result = await checkPersistentModes(sessionId, testDir);
 
-      expect(result.shouldBlock).toBe(false);
+        expect(result.shouldBlock).toBe(false);
+      } finally {
+        if (previousFallthrough === undefined) {
+          delete process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH;
+        } else {
+          process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH = previousFallthrough;
+        }
+      }
     });
   });
 });
