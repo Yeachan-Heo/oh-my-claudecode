@@ -140,7 +140,6 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     'sqlite',
     'archive',
     'conflict',
-    'github',
     'telegram',
     'codegraph',
     'hindsight',
