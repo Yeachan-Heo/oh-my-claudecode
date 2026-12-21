@@ -2507,6 +2507,10 @@ async function main() {
     const taskSizeDetectionConfig = loadTaskSizeDetectionConfig(directory);
     const taskSizeNotice = isTaskSizeNoticeEnabled();
     const taskSizeNotes = [];
+    const taskSizeNoteCommits = [];
+    const commitTaskSizeNotes = () => {
+      for (const commit of taskSizeNoteCommits) commit();
+    };
 
     // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
     if (process.env.OMC_KNOWLEDGE_MODE === '1') {
@@ -2524,8 +2528,11 @@ async function main() {
           // The hook fails open: without paths the note may repeat, which is bounded by the block size.
         }
       }
-      const workContextNote = workContextNoteFor(seenPaths, workContext);
-      if (workContextNote) taskSizeNotes.push(workContextNote);
+      const workContextNotes = workContextNoteFor(seenPaths, workContext);
+      if (workContextNotes.text) {
+        taskSizeNotes.push(workContextNotes.text);
+        taskSizeNoteCommits.push(workContextNotes.commit);
+      }
     }
 
     // RALPLAN gate (issue #997), applied before task-size suppression as in the TypeScript
@@ -2791,6 +2798,7 @@ async function main() {
       console.log(JSON.stringify(notes.length > 0
         ? createHookOutput(notes.join(''))
         : { continue: true, suppressOutput: true }));
+      commitTaskSizeNotes();
       return;
     }
 
@@ -2833,6 +2841,7 @@ async function main() {
         console.log(JSON.stringify(createHookOutput(
           taskSizeNotes.join('') + `[OMC STATE ERROR] ${activationError} No ${mode.name} state was activated.`,
         )));
+        commitTaskSizeNotes();
         return;
       }
     }
@@ -2856,6 +2865,7 @@ async function main() {
     if (resolved.length === 0 && additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      commitTaskSizeNotes();
       return;
     }
 
@@ -2866,6 +2876,7 @@ async function main() {
     if (additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
+      commitTaskSizeNotes();
       return;
     }
   } catch (error) {

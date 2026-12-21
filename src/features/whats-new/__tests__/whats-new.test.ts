@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -253,6 +253,34 @@ describe('whats-new consent', () => {
     expect(result.output).toContain('telegram-token');
     expect(readFileSync(settings, 'utf8')).toBe('{}\n');
     expect(existsSync(`${settings}.bak`)).toBe(false);
+  });
+
+  it('record on refuses settings.json with a non-object root before writing', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, '[]\n');
+
+    const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain('unexpected shape');
+    expect(readFileSync(settings, 'utf8')).toBe('[]\n');
+    expect(existsSync(`${settings}.bak`)).toBe(false);
+    expect(readLedger(ledgerPath()).answered).toEqual({});
+  });
+
+  it('record on writes through a symlinked settings.json and keeps the link', { skip: process.platform === 'win32' }, () => {
+    const dotfiles = join(home, 'dotfiles');
+    mkdirSync(dotfiles, { recursive: true });
+    const target = join(dotfiles, 'settings.json');
+    const before = '{\n  "theme": "dark"\n}\n';
+    writeFileSync(target, before);
+    const settings = join(config, 'settings.json');
+    symlinkSync(target, settings);
+
+    const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
+    expect(result.exitCode).toBe(0);
+    expect(lstatSync(settings).isSymbolicLink()).toBe(true);
+    expect(JSON.parse(readFileSync(target, 'utf8')).env).toEqual({ OMC_JEV: 'compaction' });
+    expect(readFileSync(`${settings}.bak`, 'utf8')).toBe(before);
   });
 
   it('record on reads the ledger before it changes settings.json, so a corrupt ledger leaves the settings alone', () => {

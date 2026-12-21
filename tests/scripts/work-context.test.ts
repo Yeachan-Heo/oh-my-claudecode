@@ -175,31 +175,48 @@ describe('workContextNoteFor', () => {
     const path = join(root, 'state', 'sessions', sessionId, 'work-context-seen.json');
     return { readPath: path, writePath: path };
   };
+  const emittedNoteFor = (paths: ReturnType<typeof seenPaths> | null, result: ReturnType<typeof detectWorkContext>): string => {
+    const notes = workContextNoteFor(paths, result);
+    notes.commit();
+    return notes.text;
+  };
+
+  it('does not persist the knowledge sentinel until the note is committed', () => {
+    const root = omcRoot();
+    const paths = seenPaths(root, 'session-pending');
+    const pending = workContextNoteFor(paths, knowledge());
+    expect(pending.text).toContain(NOTE_START);
+    expect(existsSync(paths.writePath)).toBe(false);
+    expect(workContextNoteFor(paths, knowledge()).text).toContain(NOTE_START);
+    pending.commit();
+    expect(existsSync(paths.writePath)).toBe(true);
+    expect(workContextNoteFor(paths, knowledge()).text).toBe('');
+  });
 
   it('gives no note for a single word that matches overlapping stems', () => {
     const root = omcRoot();
     const single = detectWorkContext({ prompt: 'literature', files: [], state: 'auto' });
-    expect(workContextNoteFor(seenPaths(root, 'session-overlap'), single)).toBe('');
+    expect(emittedNoteFor(seenPaths(root, 'session-overlap'), single)).toBe('');
   });
 
   it('does not repeat the note after a low-confidence prompt between two knowledge prompts', () => {
     const root = omcRoot();
-    expect(workContextNoteFor(seenPaths(root, 'session-a'), knowledge())).toContain(NOTE_START);
-    expect(workContextNoteFor(seenPaths(root, 'session-a'), lowConfidence())).toBe('');
-    expect(workContextNoteFor(seenPaths(root, 'session-a'), knowledge())).toBe('');
+    expect(emittedNoteFor(seenPaths(root, 'session-a'), knowledge())).toContain(NOTE_START);
+    expect(emittedNoteFor(seenPaths(root, 'session-a'), lowConfidence())).toBe('');
+    expect(emittedNoteFor(seenPaths(root, 'session-a'), knowledge())).toBe('');
   });
 
   it('gives the note again after a confident dev reading in the same session', () => {
     const root = omcRoot();
-    expect(workContextNoteFor(seenPaths(root, 'session-b'), knowledge())).toContain(NOTE_START);
-    expect(workContextNoteFor(seenPaths(root, 'session-b'), devHigh())).toBe('');
-    expect(workContextNoteFor(seenPaths(root, 'session-b'), knowledge())).toContain(NOTE_START);
+    expect(emittedNoteFor(seenPaths(root, 'session-b'), knowledge())).toContain(NOTE_START);
+    expect(emittedNoteFor(seenPaths(root, 'session-b'), devHigh())).toBe('');
+    expect(emittedNoteFor(seenPaths(root, 'session-b'), knowledge())).toContain(NOTE_START);
   });
 
   it('gives the note on every due prompt without session paths, and records nothing', () => {
     const root = omcRoot();
-    expect(workContextNoteFor(null, knowledge())).toContain(NOTE_START);
-    expect(workContextNoteFor(null, knowledge())).toContain(NOTE_START);
+    expect(emittedNoteFor(null, knowledge())).toContain(NOTE_START);
+    expect(emittedNoteFor(null, knowledge())).toContain(NOTE_START);
     expect(existsSync(join(root, 'state'))).toBe(false);
   });
 });
@@ -268,6 +285,13 @@ describe('keyword detector work context note (OMC_KNOWLEDGE_MODE=1)', () => {
   it('gives no note without the switch', () => {
     const cwd = fixtureProject();
     expect(runKeywordHook(cwd, 'summarize the interviews', 'session-off')).not.toContain(NOTE_START);
+  });
+
+  it('keeps the note for a later prompt when a cancel prompt drops it', () => {
+    const cwd = fixtureProject();
+    writeWorkContextMode(join(cwd, '.omc'), 'knowledge');
+    expect(runKeywordHook(cwd, 'cancelomc', 'session-cancel', ON)).not.toContain(NOTE_START);
+    expect(runKeywordHook(cwd, 'hello there', 'session-cancel', ON)).toContain(NOTE_START);
   });
 
   it('gives the note again after a dev reading in the same session', () => {

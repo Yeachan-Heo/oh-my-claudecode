@@ -6,9 +6,10 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { z } from 'zod';
 import { getRuntimePackageRoot } from '../../installer/index.js';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
@@ -17,15 +18,36 @@ import type { WhatsNewEntry } from './types.js';
 /** The switch is already set to another value in settings.json; nothing was written. */
 export class SwitchConflictError extends Error {}
 
+const SettingsObjectSchema = z
+  .object({ env: z.record(z.string(), z.unknown()).optional() })
+  .passthrough();
+
+/** Follow a settings.json symlink to its target so writes keep the link intact; a missing file stays at its path. */
+function settingsWriteTarget(settingsPath: string): string {
+  try {
+    if (!lstatSync(settingsPath).isSymbolicLink()) return settingsPath;
+  } catch {
+    return settingsPath;
+  }
+  try {
+    return realpathSync(settingsPath);
+  } catch {
+    return resolve(dirname(settingsPath), readlinkSync(settingsPath));
+  }
+}
+
 function currentEnvValue(settingsPath: string, name: string): unknown {
-  const settings = JSON.parse(readFileSync(settingsPath, 'utf8').replace(/^\uFEFF/, '')) as { env?: Record<string, unknown> } | null;
-  return settings?.env?.[name];
+  const settings: unknown = JSON.parse(readFileSync(settingsPath, 'utf8').replace(/^\uFEFF/, ''));
+  const parsed = SettingsObjectSchema.safeParse(settings);
+  if (!parsed.success) throw new Error(`settings.json has an unexpected shape: ${settingsPath}`);
+  return parsed.data.env?.[name];
 }
 
 export function writeSwitchToUserSettings(entry: WhatsNewEntry, options: { force?: boolean } = {}): void {
   const settingsPath = join(getClaudeConfigDir(), 'settings.json');
   const backupPath = `${settingsPath}.bak`;
-  const current = existsSync(settingsPath) ? currentEnvValue(settingsPath, entry.env) : undefined;
+  const targetPath = settingsWriteTarget(settingsPath);
+  const current = existsSync(targetPath) ? currentEnvValue(targetPath, entry.env) : undefined;
   if (current !== undefined && current !== entry.value && options.force !== true) {
     // --force replaces the whole value. A comma-separated value holds other points, which the user must keep by hand.
     const listNote =
@@ -38,9 +60,9 @@ export function writeSwitchToUserSettings(entry: WhatsNewEntry, options: { force
     );
   }
 
-  if (!existsSync(settingsPath)) atomicWriteFileSync(settingsPath, '{}\n');
+  if (!existsSync(targetPath)) atomicWriteFileSync(targetPath, '{}\n');
   // The first copy is kept, so a later switch does not replace the user's own settings in the backup.
-  if (!existsSync(backupPath)) copyFileSync(settingsPath, backupPath);
+  if (!existsSync(backupPath)) copyFileSync(targetPath, backupPath);
 
   const dir = mkdtempSync(join(tmpdir(), 'omc-whats-new-'));
   try {
@@ -50,8 +72,8 @@ export function writeSwitchToUserSettings(entry: WhatsNewEntry, options: { force
       process.execPath,
       [
         join(getRuntimePackageRoot(), 'scripts', 'settings-merge.mjs'),
-        '--settings', settingsPath,
-        '--output', settingsPath,
+        '--settings', targetPath,
+        '--output', targetPath,
         '--patch', patchPath,
       ],
       { stdio: ['ignore', 'ignore', 'pipe'] },

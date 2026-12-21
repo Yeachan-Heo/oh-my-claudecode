@@ -144,23 +144,29 @@ function readSeen(path) {
  * the record as it is, so an unclear prompt between two knowledge prompts does not repeat the note.
  * paths is the session state pair from resolveSessionStatePathsForHook ({ readPath, writePath }), or null when the
  * session id is missing or invalid; without paths nothing is recorded, and the note is given on every due prompt.
+ * The knowledge sentinel is written only by commit(), which the hook calls after it emits the note; a hook path that
+ * drops the note leaves the sentinel unwritten so the next knowledge prompt gets it.
  */
 export function workContextNoteFor(paths, result) {
   const due = result.context === 'knowledge' && result.confidence !== 'low';
   const note = `${KNOWLEDGE_WORK_NOTE}\n\n`;
-  if (!paths) return due ? note : '';
-  const previous = readSeen(paths.readPath);
-  let recorded = previous;
-  if (due) recorded = 'knowledge';
-  else if (result.context === 'dev' && result.confidence !== 'low') recorded = 'other';
-  if (recorded !== previous) {
+  if (!paths) return { text: due ? note : '', commit() {} };
+  const record = (context) => {
     try {
-      atomicWriteFileSync(paths.writePath, `${JSON.stringify({ context: recorded })}\n`);
+      atomicWriteFileSync(paths.writePath, `${JSON.stringify({ context })}\n`);
     } catch {
       // The hook fails open: without a record the note can repeat, which is bounded by the block size.
     }
-  }
-  return due && previous !== 'knowledge' ? note : '';
+  };
+  const previous = readSeen(paths.readPath);
+  if (!due && result.context === 'dev' && result.confidence !== 'low' && previous !== 'other') record('other');
+  const text = due && previous !== 'knowledge' ? note : '';
+  return {
+    text,
+    commit() {
+      if (text) record('knowledge');
+    },
+  };
 }
 
 function confidenceFor(lead) {
