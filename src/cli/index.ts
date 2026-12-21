@@ -65,6 +65,7 @@ import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
+import { skillCuratorCommand } from './commands/skill-curator.js';
 import { moaCommand, MOA_HELP } from './commands/moa.js';
 import { toolpruneCommand, TOOLPRUNE_HELP } from './commands/toolprune.js';
 import {
@@ -1249,6 +1250,20 @@ sessionCmd
       json: options.json,
       workingDirectory: process.cwd(),
     });
+  });
+
+/**
+ * Skill curator command - status, curation, locks, archive and restore of learned skills
+ */
+program
+  .command('skill-curator')
+  .description('Inspect and curate learned skills (see omc skill-curator help)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'skill-curator subcommand arguments')
+  .action((args: string[]) => {
+    process.exitCode = skillCuratorCommand(args ?? []);
   });
 
 /**
