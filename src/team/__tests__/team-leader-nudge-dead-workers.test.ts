@@ -10,6 +10,7 @@ import { tmpdir } from 'os';
 import { checkLeaderStaleness } from '../../hooks/team-leader-nudge-hook.js';
 
 const TEAM = 'demo-team';
+const DEAD_WORKERS_ENV = 'OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS';
 
 interface WorkerFixture {
   name: string;
@@ -50,13 +51,18 @@ function seedTeam(cwd: string, workers: WorkerFixture[], taskStatuses: string[],
 
 describe('team leader staleness with dead workers', () => {
   let cwd: string;
+  let savedDeadWorkersEnv: string | undefined;
 
   beforeEach(() => {
     cwd = mkdtempSync(join(tmpdir(), 'omc-leader-dead-workers-'));
+    savedDeadWorkersEnv = process.env[DEAD_WORKERS_ENV];
+    process.env[DEAD_WORKERS_ENV] = '1';
   });
 
   afterEach(() => {
     rmSync(cwd, { recursive: true, force: true });
+    if (savedDeadWorkersEnv === undefined) delete process.env[DEAD_WORKERS_ENV];
+    else process.env[DEAD_WORKERS_ENV] = savedDeadWorkersEnv;
   });
 
   it('reports stale when every worker is dead and a task is in progress', async () => {
@@ -168,5 +174,68 @@ describe('team leader staleness with dead workers', () => {
     expect(staleness.nonReportingWorkerCount).toBe(1);
     expect(staleness.stale).toBe(true);
     expect(staleness.reason).toMatch(/^all_workers_idle_with_active_tasks/);
+  });
+
+  describe('without OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS=1', () => {
+    beforeEach(() => {
+      delete process.env[DEAD_WORKERS_ENV];
+    });
+
+    it('does not report stale when the alive workers are idle and a dead worker still holds work', async () => {
+      const nowMs = Date.now();
+      const stateDir = seedTeam(
+        cwd,
+        [
+          { name: 'worker-1', alive: true, state: 'idle' },
+          { name: 'worker-2', alive: false, state: 'failed' },
+        ],
+        ['pending'],
+        nowMs,
+      );
+
+      const staleness = await checkLeaderStaleness({ stateDir, teamName: TEAM, nowMs });
+
+      expect(staleness.aliveWorkerCount).toBe(1);
+      expect(staleness.stale).toBe(false);
+      expect(staleness.reason).toBe('ok');
+    });
+
+    it('does not report stale when every worker is dead and a task is in progress', async () => {
+      const nowMs = Date.now();
+      const stateDir = seedTeam(
+        cwd,
+        [
+          { name: 'worker-1', alive: false, state: 'working' },
+          { name: 'worker-2', alive: false, state: 'failed' },
+        ],
+        ['in_progress'],
+        nowMs,
+      );
+
+      const staleness = await checkLeaderStaleness({ stateDir, teamName: TEAM, nowMs });
+
+      expect(staleness.aliveWorkerCount).toBe(0);
+      expect(staleness.stale).toBe(false);
+      expect(staleness.reason).toBe('ok');
+    });
+
+    it('does not report stale when the alive workers are idle, a dead worker is still working, and all tasks are terminal', async () => {
+      const nowMs = Date.now();
+      const stateDir = seedTeam(
+        cwd,
+        [
+          { name: 'worker-1', alive: true, state: 'idle' },
+          { name: 'worker-2', alive: false, state: 'working' },
+        ],
+        ['completed', 'failed'],
+        nowMs,
+      );
+
+      const staleness = await checkLeaderStaleness({ stateDir, teamName: TEAM, nowMs });
+
+      expect(staleness.aliveWorkerCount).toBe(1);
+      expect(staleness.stale).toBe(false);
+      expect(staleness.reason).toBe('ok');
+    });
   });
 });
