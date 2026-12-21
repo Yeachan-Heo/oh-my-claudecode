@@ -44,6 +44,9 @@ describe("ast tool runtime language validation", () => {
     parseMock.mockReset();
     parseMock.mockImplementation(() => ({
       root: () => ({
+        children: () => [
+          { kind: () => "expression_statement", text: () => "node" },
+        ],
         findAll: () => [],
       }),
     }));
@@ -190,7 +193,8 @@ describe("ast tool runtime language validation", () => {
 
     expect(result.content[0]?.text).toContain("No matches found");
     expect(result.content[0]?.text).not.toContain("Unsupported language");
-    expect(parseMock).toHaveBeenCalledOnce();
+    // One parse validates the pattern and one parses the searched file.
+    expect(parseMock).toHaveBeenCalledTimes(2);
   });
 
   it("preserves genuine replace no-match behavior for a supported language", async () => {
@@ -206,6 +210,7 @@ describe("ast tool runtime language validation", () => {
 
     expect(result.content[0]?.text).toContain("No matches found");
     expect(result.content[0]?.text).not.toContain("Unsupported language");
-    expect(parseMock).toHaveBeenCalledOnce();
+    // One parse validates the pattern and one parses the searched file.
+    expect(parseMock).toHaveBeenCalledTimes(2);
   });
 });

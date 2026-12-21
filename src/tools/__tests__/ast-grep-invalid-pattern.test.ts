@@ -1,0 +1,108 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { astGrepReplaceTool, astGrepSearchTool } from '../ast-tools.js';
+
+describe('ast tool pattern validation', () => {
+  const directories: string[] = [];
+
+  afterEach(() => {
+    for (const directory of directories.splice(0)) {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  function createProject(files: Record<string, string>): string {
+    const directory = mkdtempSync(join(tmpdir(), 'omc-ast-pattern-'));
+    directories.push(directory);
+    for (const [name, content] of Object.entries(files)) {
+      writeFileSync(join(directory, name), content, 'utf-8');
+    }
+    return directory;
+  }
+
+  it('rejects a multi-node pattern and still serves a valid pattern in the same process', async () => {
+    const directory = createProject({
+      'sample.ts': 'try { run() } catch (e) { }\n',
+    });
+
+    const invalid = await astGrepSearchTool.handler({
+      pattern: 'catch ($E) { }',
+      language: 'typescript',
+      path: directory,
+    });
+    const invalidText = invalid.content[0]?.text ?? '';
+    expect(invalidText).toContain('Patterns must be valid AST nodes for the language');
+    expect(invalidText).not.toContain('No matches found');
+
+    // Reaching this call proves the invalid pattern did not abort the process.
+    const valid = await astGrepSearchTool.handler({
+      pattern: 'try { $$$A } catch ($E) { }',
+      language: 'typescript',
+      path: directory,
+    });
+    const validText = valid.content[0]?.text ?? '';
+    expect(validText).toContain('Found 1 match');
+    expect(validText).toContain('sample.ts');
+  });
+
+  it('rejects an empty pattern', async () => {
+    const directory = createProject({ 'sample.ts': 'run();\n' });
+
+    const result = await astGrepSearchTool.handler({
+      pattern: '',
+      language: 'typescript',
+      path: directory,
+    });
+
+    const text = result.content[0]?.text ?? '';
+    expect(text).toContain('Patterns must be valid AST nodes for the language');
+    expect(text).not.toContain('No matches found');
+  });
+
+  it('rejects multiple top-level nodes', async () => {
+    const directory = createProject({ 'sample.ts': 'run();\n' });
+
+    const result = await astGrepSearchTool.handler({
+      pattern: 'run(); run();',
+      language: 'typescript',
+      path: directory,
+    });
+
+    const text = result.content[0]?.text ?? '';
+    expect(text).toContain('Patterns must be valid AST nodes for the language');
+    expect(text).not.toContain('No matches found');
+  });
+
+  it('accepts meta-variables in languages where $ is not an identifier character', async () => {
+    const directory = createProject({ 'sample.py': 'x = 1\n' });
+
+    const result = await astGrepSearchTool.handler({
+      pattern: '$X = $Y',
+      language: 'python',
+      path: directory,
+    });
+
+    const text = result.content[0]?.text ?? '';
+    expect(text).toContain('Found 1 match');
+    expect(text).toContain('sample.py');
+  });
+
+  it('rejects an invalid replace pattern without modifying the file', async () => {
+    const directory = createProject({ 'sample.ts': 'run();\n' });
+    const file = join(directory, 'sample.ts');
+
+    const result = await astGrepReplaceTool.handler({
+      pattern: 'catch ($E) { }',
+      replacement: 'handled()',
+      language: 'typescript',
+      path: directory,
+      dryRun: false,
+    });
+
+    const text = result.content[0]?.text ?? '';
+    expect(text).toContain('Patterns must be valid AST nodes for the language');
+    expect(readFileSync(file, 'utf-8')).toBe('run();\n');
+  });
+});

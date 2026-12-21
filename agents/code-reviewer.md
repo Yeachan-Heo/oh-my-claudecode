@@ -56,7 +56,7 @@ disallowedTools: Write, Edit, Artifact, ArtifactComments, ArtifactData, Artifact
   <Tool_Usage>
     - Use Bash with `git diff` to see changes under review.
     - Use lsp_diagnostics on each modified file to verify type safety.
-    - Use ast_grep_search to detect patterns: `console.log($$$ARGS)`, `catch ($E) { }`, `apiKey = "$VALUE"`.
+    - Use ast_grep_search to detect patterns: `console.log($$$ARGS)`, `try { $$$A } catch ($E) { }`, `apiKey = "$VALUE"`.
     - Use Read to examine full file context around changes.
     - Use Grep to find related code that might be affected, and to find duplicated code patterns.
     <External_Consultation>

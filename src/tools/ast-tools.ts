@@ -162,6 +162,70 @@ export function toLangEnum(
   return lang;
 }
 
+// @ast-grep/napi 0.31.x aborts the whole process when Pattern::try_new finds no
+// node or more than one node, because it unwraps the error inside a
+// non-unwinding Rust frame. The language's expando character must be applied
+// before parsing so meta-variables in languages where `$` is not an identifier
+// character (for example Python `$X = $Y`) still parse to the same nodes.
+const PATTERN_EXPANDO_CHAR: Record<string, string> = {
+  c: "_",
+  cpp: "_",
+  css: "_",
+  csharp: "µ",
+  go: "µ",
+  html: "z",
+  kotlin: "µ",
+  python: "µ",
+  ruby: "µ",
+  rust: "µ",
+  swift: "µ",
+};
+
+export function preProcessAstPattern(language: string, pattern: string): string {
+  const expando = PATTERN_EXPANDO_CHAR[language];
+  if (!expando) return pattern;
+
+  let processed = "";
+  let dollarCount = 0;
+  for (const char of pattern) {
+    if (char === "$") {
+      dollarCount++;
+      continue;
+    }
+    const codePoint = char.codePointAt(0) ?? 0;
+    const needsExpando =
+      (codePoint >= 65 && codePoint <= 90) || char === "_" || dollarCount === 3;
+    processed += (needsExpando ? expando : "$").repeat(dollarCount);
+    dollarCount = 0;
+    processed += char;
+  }
+  const trailing = dollarCount === 3 ? expando : "$";
+  return processed + trailing.repeat(dollarCount);
+}
+
+/**
+ * Reject patterns that @ast-grep/napi would abort on before calling findAll().
+ */
+export function assertValidAstPattern(
+  sg: typeof import("@ast-grep/napi"),
+  lang: import("@ast-grep/napi").Lang,
+  language: string,
+  pattern: string,
+): void {
+  const root = sg.parse(lang, preProcessAstPattern(language, pattern)).root();
+  const children = root.children();
+  const second = children[1];
+  const isSingleNode =
+    children.length === 1 ||
+    (children.length === 2 &&
+      second !== undefined &&
+      (second.kind() === "" || second.text() === ""));
+
+  if (!isSingleNode) {
+    throw new Error("Patterns must be valid AST nodes for the language");
+  }
+}
+
 export interface AstToolDefinition<T extends z.ZodRawShape> {
   name: string;
   description: string;
@@ -409,32 +473,37 @@ Note: Patterns must be valid AST nodes for the language.`,
         };
       }
       const lang = toLangEnum(sg, language);
+      assertValidAstPattern(sg, lang, language, pattern);
 
       const hits: { file: string; startLine: number; body: string }[] = [];
 
       for (const filePath of files) {
         if (hits.length >= maxResults) break;
 
+        let content: string;
+        let root: import("@ast-grep/napi").SgNode;
         try {
-          const content = readFileSync(filePath, "utf-8");
-          const root = sg.parse(lang, content).root();
-          const matches = root.findAll(pattern);
-
-          for (const match of matches) {
-            if (hits.length >= maxResults) break;
-
-            const range = match.range();
-            const startLine = range.start.line + 1;
-            const endLine = range.end.line + 1;
-
-            hits.push({
-              file: filePath,
-              startLine,
-              body: formatMatchLines(startLine, endLine, context, content),
-            });
-          }
+          content = readFileSync(filePath, "utf-8");
+          root = sg.parse(lang, content).root();
         } catch {
           // Skip files that fail to parse
+          continue;
+        }
+        // Pattern errors are reported by the handler catch, not swallowed per file.
+        const matches = root.findAll(pattern);
+
+        for (const match of matches) {
+          if (hits.length >= maxResults) break;
+
+          const range = match.range();
+          const startLine = range.start.line + 1;
+          const endLine = range.end.line + 1;
+
+          hits.push({
+            file: filePath,
+            startLine,
+            body: formatMatchLines(startLine, endLine, context, content),
+          });
         }
       }
 
@@ -544,6 +613,7 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
         };
       }
       const lang = toLangEnum(sg, language);
+      assertValidAstPattern(sg, lang, language, pattern);
       // getMultipleMatches() also returns no nodes for a name that the pattern
       // does not capture with $$$; such a $$$NAME keeps the getMatch() lookup.
       // A meta-variable is a whole node, so the $$$USD in price$$$USD is not one.
