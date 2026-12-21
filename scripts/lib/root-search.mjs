@@ -354,25 +354,26 @@ function bashOperands(word, ctx, cwd = processCwd(ctx)) {
   });
 }
 
-// The root a substitution in parts runs, in the scope of the command that holds it: a cd in the enclosing command list is inherited.
-function partsTarget(parts, src, ctx, heredocs) {
+// The root a substitution in parts runs, in the scope of the command that holds it: a cd in the enclosing command list is inherited
+// and command substitutions inherit the shell's stdin.
+function partsTarget(parts, src, ctx, heredocs, inheritedStdin = false) {
   for (const part of parts ?? []) {
     if (part.tokens) {
       const source = part.kind === 'backtick' ? part.text : src;
       const childHeredocs = part.kind === 'backtick' ? (part.heredocs ?? []) : heredocs;
-      const hit = bashList(part.tokens, source, ctx, childHeredocs);
+      const hit = bashList(part.tokens, source, ctx, childHeredocs, inheritedStdin);
       if (hit) return hit;
     } else if (part.heredocs) {
       const source = part.kind === 'backtick' ? part.text : src;
       for (const doc of part.heredocs) {
         if (doc.parts) {
-          const hit = partsTarget(doc.parts, source, ctx, heredocs);
+          const hit = partsTarget(doc.parts, source, ctx, heredocs, inheritedStdin);
           if (hit) return hit;
         }
       }
     }
     if (part.parts) {
-      const hit = partsTarget(part.parts, src, ctx, heredocs);
+      const hit = partsTarget(part.parts, src, ctx, heredocs, inheritedStdin);
       if (hit) return hit;
     }
   }
@@ -530,30 +531,31 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
       }
     }
     for (const text of leading) if (BLOCK_STARTS.has(text)) blockDepth += 1;
-    const conditional = conditionalNext || blockDepth > 0;
+    const conditional = conditionalNext || blockDepth > 0 || braceStack.some((frame) => frame.conditional);
     const redirOnlyExec = redirectionOnlyExec(words, src);
     const execBaseStdin = currentShellStdin();
+    const shellStdin = piped ? true : currentShellStdin();
     let execStdinResult = null;
     for (const scope of scopes) {
       for (const token of tokensInCommand) {
         if (token.type === 'word') {
-          const hit = partsTarget(token.parts, src, scope, heredocs);
+          const hit = partsTarget(token.parts, src, scope, heredocs, shellStdin);
           if (hit) return hit;
         } else if (token.type === 'redir') {
           if (token.target) {
-            const hit = partsTarget(token.target.parts, src, scope, heredocs);
+            const hit = partsTarget(token.target.parts, src, scope, heredocs, shellStdin);
             if (hit) return hit;
           }
           for (const doc of heredocs) {
             if (doc.redirStart === token.start && doc.parts) {
-              const hit = partsTarget(doc.parts, src, scope, heredocs);
+              const hit = partsTarget(doc.parts, src, scope, heredocs, shellStdin);
               if (hit) return hit;
             }
           }
         }
       }
       const redirected = stdinRedirection(tokensInCommand, src, scope);
-      const stdinInput = redirected === null ? (piped ? true : currentShellStdin()) : redirected;
+      const stdinInput = redirected === null ? shellStdin : redirected;
       const hit = commandTarget(words, src, scope, stdinInput);
       if (hit) return hit;
       if (redirOnlyExec && redirected !== null) {
@@ -765,7 +767,11 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         const closeIndex = findGroupClose(ti, 'brace');
         const redir = groupRedirValue(trailingGroupRedir(closeIndex));
         openGroup(redir);
-        braceStack.push({ scopes, listScopes, blockDepth, stage, execStdin });
+        braceStack.push({
+          scopes, listScopes, blockDepth, stage, execStdin,
+          conditional: conditionalNext || blockDepth > 0 || braceStack.some((frame) => frame.conditional),
+          restoresStdin: redir !== null,
+        });
         if (stage) {
           pipelineStage = false;
           piped = false;
@@ -783,6 +789,8 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
           execStdin = frame.execStdin;
           piped = false;
           pipelineStage = false;
+        } else if (frame.restoresStdin) {
+          execStdin = frame.execStdin;
         } else if (groupEntry !== undefined && groupEntry.exec !== null) {
           const parent = groupPipes.length > 0 ? groupPipes[groupPipes.length - 1] : null;
           if (parent !== null) {
@@ -987,6 +995,23 @@ function grepLongOption(name) {
   return matches.length === 1 ? matches[0] : null;
 }
 
+function normalizeGrepArgs(args) {
+  let ended = false;
+  return args.map((arg) => {
+    if (!ended && arg.text === '--') {
+      ended = true;
+      return arg;
+    }
+    if (ended || !arg.text.startsWith('--')) return arg;
+    const eq = arg.text.indexOf('=');
+    const name = eq === -1 ? arg.text : arg.text.slice(0, eq);
+    const normalized = grepLongOption(name);
+    if (normalized === null) return arg;
+    const text = eq === -1 ? normalized : normalized + arg.text.slice(eq);
+    return text === arg.text ? arg : { ...arg, text };
+  });
+}
+
 // True when grep is recursive: -r/-R, or the directory action --directories=recurse / -d recurse. Values of options are skipped.
 function recursiveGrep(args, valued) {
   const options = optionArgs(args, valued);
@@ -1116,6 +1141,14 @@ function isShallow(name, args) {
       i = j;
       continue;
     }
+    if (name === 'find' && text === '-fprintf') {
+      i += 2;
+      continue;
+    }
+    if (name === 'find' && findValuePredicate(text)) {
+      i += 1;
+      continue;
+    }
     if ((name === 'fd' || name === 'fdfind') && fdExecOption(text, valued)) {
       let j = i + 1;
       while (j < options.length && options[j].text !== ';') j += 1;
@@ -1162,6 +1195,14 @@ function isShallow(name, args) {
 function findExecOption(text) {
   return text === '-exec' || text === '-execdir' || text === '-ok' || text === '-okdir';
 }
+
+const FIND_VALUE_PREDICATES = new Set([
+  '-amin', '-anewer', '-atime', '-cmin', '-cnewer', '-ctime', '-fls', '-fprint', '-fprint0', '-fstype', '-gid', '-group',
+  '-ilname', '-iname', '-inum', '-ipath', '-iregex', '-iwholename', '-links', '-lname', '-mmin', '-mtime', '-name', '-newer',
+  '-nogroup', '-nouser', '-path', '-perm', '-printf', '-regex', '-regextype', '-samefile', '-size', '-type', '-uid', '-used',
+  '-user', '-wholename', '-xtype',
+]);
+const findValuePredicate = (text) => FIND_VALUE_PREDICATES.has(text) || (text.startsWith('-newer') && text.length > '-newer'.length);
 
 // True when an option starts fd's -x/--exec or -X/--exec-batch argument span.
 function fdExecOption(text, valued) {
@@ -1290,7 +1331,6 @@ function fdTarget(args, valued, ctx) {
     return rootAt(processCwd(ctx), ctx);
   }
   const basePath = optionPath(base, ctx, processCwd(ctx));
-  if (basePath === null) return null;
   const roots = words.slice(1);
   if (roots.length > 0) {
     for (const entry of roots) {
@@ -1300,6 +1340,7 @@ function fdTarget(args, valued, ctx) {
     return null;
   }
   if (searchPaths.length > 0) return searchPaths.map((entry) => rootAt(optionPath(entry, ctx, basePath), ctx)).find(Boolean) ?? null;
+  if (basePath === null) return null;
   return rootAt(basePath, ctx);
 }
 
@@ -1494,10 +1535,11 @@ function commandTarget(words, src, ctx, stdinInput) {
     }
     if (Object.hasOwn(SEARCHERS, name)) {
       const args = words.slice(i + 1).map((word, k) => ({ word, text: values[i + 1 + k] }));
-      if (allowed || isInfoMode(name, args, VALUE_OPTIONS[name]) || isShallow(name, args)) return null;
-      const operands = SEARCHERS[name](args, VALUE_OPTIONS[name]);
+      const searchArgs = name === 'grep' ? normalizeGrepArgs(args) : args;
+      if (allowed || isInfoMode(name, searchArgs, VALUE_OPTIONS[name]) || isShallow(name, searchArgs)) return null;
+      const operands = SEARCHERS[name](searchArgs, VALUE_OPTIONS[name]);
       if (operands === null) return null;
-      if (operands.length === 0) return stdinInput && stdinSearchesInput(name, args, VALUE_OPTIONS[name]) ? null : rootAt(processCwd(ctx), ctx);
+      if (operands.length === 0) return stdinInput && stdinSearchesInput(name, searchArgs, VALUE_OPTIONS[name]) ? null : rootAt(processCwd(ctx), ctx);
       for (const arg of operands) {
         const hit = operandRoot(arg.word, ctx);
         if (hit) return hit;
