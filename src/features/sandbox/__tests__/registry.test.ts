@@ -35,6 +35,7 @@ function registryWith(...refs: string[]): SandboxRegistry {
     snapshots: Object.fromEntries(refs.map((ref) => [ref, snapshotRecord(ref)])),
     branches: {},
     pending_ref_removals: [],
+    pending_module_pin_removals: [],
   };
 }
 

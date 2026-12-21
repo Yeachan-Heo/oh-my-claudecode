@@ -61,6 +61,12 @@ export interface SandboxRegistry {
    * name another ref.
    */
   pending_ref_removals: string[];
+  /**
+   * Module pins whose last holder is gone and whose ref deletion has not succeeded yet. Removing them from the snapshot
+   * record and queuing them in one write keeps a failed deletion retryable (a stale ref lock, say). Each store is
+   * checked against the owning repository's module stores before any ref is deleted.
+   */
+  pending_module_pin_removals: ModulePin[];
 }
 
 const providerIdSchema = z.enum(['local_worktree']);
@@ -83,7 +89,7 @@ const snapshotDescriptorSchema = z
   .passthrough();
 
 const modulePinSchema = z.object({
-  // A pin is written through the git directory it names, so the path stays inside the repository's own store.
+  // The provider resolves and checks this relative path against the owning repository's module stores before using it.
   store: z.string().min(1),
   commit: z.string().regex(/^[0-9a-f]{4,64}$/),
 });
@@ -122,11 +128,14 @@ const registrySchema: z.ZodType<SandboxRegistry, z.ZodTypeDef, unknown> = z.obje
     ),
   branches: z.record(z.string(), branchRecordSchema),
   pending_ref_removals: z.array(z.string().regex(/^[0-9a-f]{40,64}$/)).default([]),
+  pending_module_pin_removals: z.array(modulePinSchema).default([]),
 });
 
 /** Checks the fields the provider reads, so a damaged file fails with a clear error instead of a crash later. */
 export function readRegistry(path: string): SandboxRegistry {
-  if (!existsSync(path)) return { snapshots: {}, branches: {}, pending_ref_removals: [] };
+  if (!existsSync(path)) {
+    return { snapshots: {}, branches: {}, pending_ref_removals: [], pending_module_pin_removals: [] };
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(path, 'utf8'));
