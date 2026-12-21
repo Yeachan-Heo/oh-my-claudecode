@@ -153,6 +153,20 @@ describe('effect_commit', () => {
     expect(callCounts(c)).toEqual({ describe: 0, accept: 1, query: 0 });
   });
 
+  it('replays a terminal receipt after a same-binding qualification race', async () => {
+    const c = freshCase();
+    setMode(c, 'gated_describe');
+    const rules: EffectRule[] = [{ tool: 'Bash', match: 'gh release create', effect_kind: 'release', require: 'strict' }];
+    const input = { effect_kind: 'release', effect_id: 'e44', args: { tag: 'v1' } };
+    const delayed = effectCommit(input, c.options({ rules }));
+    const first = await effectCommit(input, c.options());
+    expect(first).toMatchObject({ ok: true, decision: 'accepted', replayed: false });
+
+    writeFileSync(join(c.providerDir, 'describe-gate'), '');
+    expect(await delayed).toMatchObject({ ok: true, decision: 'accepted', receipt_id: 'r-e44', replayed: true });
+    expect(callCounts(c)).toEqual({ describe: 1, accept: 1, query: 0 });
+  });
+
   it('reports binding_conflict when another caller settles the key during qualification', async () => {
     const c = freshCase();
     setMode(c, 'gated_describe');
