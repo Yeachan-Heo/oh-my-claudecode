@@ -134,6 +134,29 @@ describe('PR fleet record', () => {
     expect(readFleetState(stateDir).prs['o/r#12'].rounds).toBe(1);
   });
 
+  it('finishes a remote escalation that has the label but lost its comment', () => {
+    const fake = fakeGh();
+    fake.labels.set(12, new Set([FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL]));
+
+    const entry = record(fake.runner, 1, 'progress');
+
+    expect(entry.needsHumanAt).not.toBeNull();
+    expect(entry.escalationApplied).toBe(true);
+    expect((fake.comments.get(12) ?? []).some((comment) => comment.body.includes(NEEDS_HUMAN_MARKER))).toBe(true);
+  });
+
+  it('follows a rearm another state root performed', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 8; round++) record(fake.runner, round, 'progress');
+    // The person rearmed the PR from another state root: the label is gone, this registry still holds the stop.
+    fake.labels.get(12)?.delete(FLEET_NEEDS_HUMAN_LABEL);
+
+    const entry = record(fake.runner, 9, 'progress');
+
+    expect(entry.needsHumanAt).toBeNull();
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 1, needsHumanAt: null });
+  });
+
   it('enrolls a PR when gh reports that a fleet label already exists', () => {
     const fake = fakeGh();
     // The label list is capped at 200 and can miss a label that exists, so the create call is what reports it.

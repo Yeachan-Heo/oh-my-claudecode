@@ -290,10 +290,17 @@ function recordLockedRound(ctx: FleetContext, input: RoundInput): FleetEntry {
     applyRearmLabels(ctx, input.repo, input.pr);
     storeRearmed(ctx, key, stored, ctx.now);
   } else {
-    // GitHub carries the shared truth across state roots: a stop recorded elsewhere outranks this root's counters.
+    // GitHub carries the shared truth across state roots: the remote label and comment outrank this root's counters.
     const labels = readPrLabels(ctx, input.repo, input.pr);
     if (labels.has(FLEET_NEEDS_HUMAN_LABEL) && (!stored || stored.needsHumanAt === null)) {
-      return adoptRemoteEscalation(ctx, key, input.repo, input.pr, ctx.now);
+      const adopted = adoptRemoteEscalation(ctx, key, input.repo, input.pr, ctx.now);
+      // The other root may have added the label but lost its comment: finish that escalation here.
+      return adopted.escalationApplied ? adopted : applyEscalation(ctx, key, adopted);
+    }
+    if (stored && stored.needsHumanAt !== null && stored.escalationApplied !== false && !labels.has(FLEET_NEEDS_HUMAN_LABEL)) {
+      // A completed escalation whose label is gone was rearmed somewhere: this registry follows. A half-applied one
+      // (escalationApplied false) keeps its stop, so the failed label or comment still gets its retry.
+      storeRearmed(ctx, key, stored, ctx.now);
     }
     if (!stored) {
       ensureFleetLabels(ctx, input.repo);
@@ -609,8 +616,12 @@ function adoptRemoteEscalation(ctx: FleetContext, key: string, repo: string, pr:
       needsHumanAt: null,
       releasedAt: null,
     };
-    // The other root already applied the stop: this one only has to record it, not escalate again.
-    state.prs[key] = { ...base, needsHumanAt: base.needsHumanAt ?? iso(now), escalationApplied: true };
+    // The other root already applied the label; only a marker comment makes the transition complete.
+    state.prs[key] = {
+      ...base,
+      needsHumanAt: base.needsHumanAt ?? iso(now),
+      escalationApplied: latestEscalationCommentAt(ctx, repo, pr) !== null,
+    };
     return state.prs[key];
   });
 }
