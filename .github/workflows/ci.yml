@@ -200,6 +200,29 @@ jobs:
       - name: Run the statechart native suite
         run: npx vitest run tests/statechart/
 
+  test-attach-debugger-probe-node24:
+    name: attach-debugger probe (Node 24)
+    if: github.event_name != 'push' || github.ref_type != 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The probe driver needs the global WebSocket of Node 22+; the `test` job runs Node 20 and skips these tests.
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run the attach-debugger probe tests
+        run: npx vitest run src/__tests__/attach-debugger-cdp.test.ts
+
   test-precompact-restore:
     name: PreCompact restore (${{ matrix.os }})
     if: github.event_name != 'push' || github.ref_type != 'tag'

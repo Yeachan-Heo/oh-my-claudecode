@@ -266,8 +266,7 @@ describe('attach-debugger cdp-break.mjs (real Node inspector, no fake)', () => {
     }
   }, 30_000);
 
-  it('refuses a non-loopback host with exit code 2', () => {
-    if (NODE_BELOW_22) return;
+  it.skipIf(NODE_BELOW_22)('refuses a non-loopback host with exit code 2', () => {
     const run = spawnSync(process.execPath, [CDP_BREAK, '--port', '9229', '--host', '10.0.0.5', '--break', 'fix.mjs:2'], {
       encoding: 'utf8',
       timeout: 20_000,
