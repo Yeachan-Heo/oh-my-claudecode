@@ -258,6 +258,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_GITHUB_CACHE_HARD_TTL_SEC",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GITHUB_CACHE_SOFT_TTL_SEC",
+      "class": "public"
+    },
+    {
       "name": "OMC_GRAPH_GC",
       "class": "public"
     },
@@ -1043,6 +1051,10 @@
     },
     {
       "name": "OMC_UPDATE_RECONCILE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_VOICE_TTS_CMD",
       "class": "internal"
     },
     {
