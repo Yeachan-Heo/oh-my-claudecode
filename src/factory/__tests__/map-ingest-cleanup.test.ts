@@ -98,6 +98,37 @@ describe('tracked gh cleanup', () => {
     }
   });
 
+  it.skipIf(process.platform !== 'linux')('confirms Windows direct cleanup when procfs is unavailable', async () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const root = mkdtempSync(join(tmpdir(), 'gh-drain-win-direct-'));
+    const pidFile = join(root, 'gh.pid');
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const start = getProcessStartIdentitySync(child.pid!);
+    writeFileSync(pidFile, JSON.stringify({ pid: child.pid, start, token: 'unused-token' }));
+    const identitySpy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue(start);
+    const readdirMock = fsModule.readdirSync as unknown as ReturnType<typeof vi.fn>;
+    const actualReaddir = readdirMock.getMockImplementation() as (...args: unknown[]) => unknown;
+    readdirMock.mockImplementation((...args: unknown[]) => {
+      if (args[0] === '/proc') throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      return actualReaddir(...args);
+    });
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+    try {
+      expect(drainTrackedChild(pidFile, 'unused-token', true)).toBe(true);
+    } finally {
+      try { child.kill('SIGKILL'); } catch { /* gone */ }
+      await new Promise<void>((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) resolve();
+        else child.once('exit', () => resolve());
+      });
+      readdirMock.mockImplementation(actualReaddir);
+      identitySpy.mockRestore();
+      Object.defineProperty(process, 'platform', originalPlatform);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(process.platform !== 'linux')('drain reports unconfirmed when the tracked child kill is rejected', async () => {
     const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
     const root = mkdtempSync(join(tmpdir(), 'gh-drain-killfail-'));

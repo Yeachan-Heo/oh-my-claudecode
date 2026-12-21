@@ -198,10 +198,10 @@ function findTokenProcesses(token: string): number[] | null {
   return pids;
 }
 
-function killTokenProcesses(token: string): boolean {
+function killTokenProcesses(token: string): boolean | null {
   const deadline = Date.now() + 5000;
   let processes = findTokenProcesses(token);
-  if (processes === null) return false;
+  if (processes === null) return null;
   for (const pid of processes) {
     try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
   }
@@ -294,9 +294,11 @@ export function drainTrackedChild(pidFile: string, expectedToken: string, scanTo
 
   const confirmedByDirect = confirmed;
   const tokenToUse = token ?? expectedToken;
+  let independentlyConfirmed = false;
   if (scanToken && tokenToUse) {
     const tokenConfirmed = killTokenProcesses(tokenToUse);
-    if (!tokenConfirmed) confirmed = false;
+    if (tokenConfirmed === false) confirmed = false;
+    else if (tokenConfirmed === true) independentlyConfirmed = true;
     const remainingTokenProcesses = findTokenProcesses(tokenToUse);
     if (!killedDirect && !identityMismatch && !identityUnverified && process.platform === 'win32' && pid !== null && (remainingTokenProcesses === null || remainingTokenProcesses.length === 0)) {
       const startTicks = ticksOf(start);
@@ -314,7 +316,10 @@ export function drainTrackedChild(pidFile: string, expectedToken: string, scanTo
           });
           if (cleanup.status !== 0 || cleanup.error || cleanup.signal || (cleanup.stderr ?? '').trim().length > 0) confirmed = false;
           // Without procfs the token scan cannot prove absence; the successful descendant cleanup does.
-          else if (remainingTokenProcesses === null && confirmedByDirect) confirmed = true;
+          else if (remainingTokenProcesses === null && confirmedByDirect) {
+            confirmed = true;
+            independentlyConfirmed = true;
+          }
         } catch {
           confirmed = false;
         }
@@ -323,8 +328,7 @@ export function drainTrackedChild(pidFile: string, expectedToken: string, scanTo
   }
   if (inspectionFailed) {
     // Unknown sidecar state is only cleared when termination was independently established.
-    const tokenIndependentlyConfirmed = scanToken && Boolean(tokenToUse) && confirmed && confirmedByDirect;
-    if (!tokenIndependentlyConfirmed) confirmed = false;
+    if (!independentlyConfirmed) confirmed = false;
   }
   return confirmed;
 }
