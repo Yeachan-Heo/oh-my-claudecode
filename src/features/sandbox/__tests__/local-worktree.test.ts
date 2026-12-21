@@ -86,6 +86,58 @@ function withLocalSubmodule(repo: string, run: () => void): void {
   });
 }
 
+/** Adds a module and a nested module inside it, both at commits their origins never received. */
+function withNestedUnpushedSubmodule(repo: string, run: () => void): void {
+  withFileProtocol(() => {
+    const upstream = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-upstream-')));
+    const work = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-subwork-')));
+    const nestedUpstream = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-nestedup-')));
+    const nestedWork = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-nestedwork-')));
+    try {
+      for (const [base, clone] of [
+        [upstream, join(work, 'repo')],
+        [nestedUpstream, join(nestedWork, 'repo')],
+      ]) {
+        git(base, ['init', '-q', '--bare', join(base, 'origin.git')]);
+        git(base, ['clone', '-q', join(base, 'origin.git'), clone]);
+      }
+      const source = join(work, 'repo');
+      git(source, ['config', 'user.email', 'owner@example.invalid']);
+      git(source, ['config', 'user.name', 'owner']);
+      writeFileSync(join(source, 's.txt'), 'pushed\n');
+      git(source, ['add', 's.txt']);
+      git(source, ['commit', '-q', '-m', 'init']);
+      git(source, ['push', '-q', 'origin', 'HEAD']);
+      const nested = join(nestedWork, 'repo');
+      git(nested, ['config', 'user.email', 'owner@example.invalid']);
+      git(nested, ['config', 'user.name', 'owner']);
+      writeFileSync(join(nested, 'n.txt'), 'pushed\n');
+      git(nested, ['add', 'n.txt']);
+      git(nested, ['commit', '-q', '-m', 'init']);
+      git(nested, ['push', '-q', 'origin', 'HEAD']);
+
+      git(repo, ['submodule', 'add', '-q', join(upstream, 'origin.git'), 'modsub']);
+      const module = join(repo, 'modsub');
+      git(module, ['config', 'user.email', 'owner@example.invalid']);
+      git(module, ['config', 'user.name', 'owner']);
+      git(module, ['submodule', 'add', '-q', join(nestedUpstream, 'origin.git'), 'nested']);
+      const inner = join(module, 'nested');
+      git(inner, ['config', 'user.email', 'owner@example.invalid']);
+      git(inner, ['config', 'user.name', 'owner']);
+      writeFileSync(join(inner, 'local.txt'), 'nested unpushed\n');
+      git(inner, ['add', 'local.txt']);
+      git(inner, ['commit', '-q', '-m', 'local']);
+      git(module, ['add', 'nested']);
+      git(module, ['commit', '-q', '-m', 'advance nested']);
+      git(repo, ['add', 'modsub']);
+      git(repo, ['commit', '-q', '-m', 'advance submodule']);
+      run();
+    } finally {
+      for (const dir of [upstream, work, nestedUpstream, nestedWork]) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 /** Adds a submodule whose current commit exists only in the parent's checkout: it is never pushed to its origin. */
 function withUnpushedSubmodule(repo: string, run: () => void): void {
   withFileProtocol(() => {
@@ -811,6 +863,60 @@ describe('local_worktree sandbox provider', () => {
       } finally {
         rmSync(nested, { recursive: true, force: true });
       }
+    });
+  });
+
+  it('forks without a submodule whose checkout was deleted', () => {
+    withLocalSubmodule(repo, () => {
+      // `.gitmodules` still declares the module, but the tree no longer carries its gitlink.
+      rmSync(join(repo, 'modsub'), { recursive: true, force: true });
+
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+
+      expect(existsSync(join(branch.location, 'modsub'))).toBe(false);
+    });
+  });
+
+  it('forks a module after the parent deinitialized it', () => {
+    withUnpushedSubmodule(repo, () => {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      // `deinit` removes the checkout but keeps the module's object store, which the snapshot pinned the commit in.
+      git(repo, ['submodule', 'deinit', '-f', 'modsub']);
+
+      const branch = provider.fork(snapshot.snapshot_id);
+
+      expect(readFileSync(join(branch.location, 'modsub', 'local.txt'), 'utf8')).toBe('unpushed\n');
+    });
+  });
+
+  it('materializes a nested submodule at an unpushed local commit', () => {
+    withNestedUnpushedSubmodule(repo, () => {
+      const provider = createLocalWorktreeProvider(repo);
+      const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const branch = provider.fork(snapshot.snapshot_id);
+
+      expect(readFileSync(join(branch.location, 'modsub', 'nested', 'local.txt'), 'utf8')).toBe('nested unpushed\n');
+    });
+  });
+
+  const writableOnFailure = process.getuid?.() === 0 ? it.skip : it;
+
+  writableOnFailure('drops the module pins of a snapshot whose registry write fails', () => {
+    withUnpushedSubmodule(repo, () => {
+      const provider = createLocalWorktreeProvider(repo);
+      const registryDir = join(repo, '.omc', 'state', 'sandbox');
+      mkdirSync(registryDir, { recursive: true });
+      chmodSync(registryDir, 0o500);
+      try {
+        expect(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' })).toThrow();
+      } finally {
+        chmodSync(registryDir, 0o700);
+      }
+
+      expect(git(join(repo, 'modsub'), ['for-each-ref', 'refs/omc/sandbox/'])).toBe('');
     });
   });
 });

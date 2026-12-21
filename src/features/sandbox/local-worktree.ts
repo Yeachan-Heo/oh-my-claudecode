@@ -142,19 +142,9 @@ function removeBranchWorktree(root: string, location: string): void {
 function embeddedRepositories(root: string, tree: string): string[] {
   // The declarations come from the tree, not the working tree: a sparse checkout can leave `.gitmodules` out while the
   // snapshot still captures it.
-  const declared = new Set<string>();
-  try {
-    for (const line of git(root, ['config', '--blob', `${tree}:.gitmodules`, '--get-regexp', '^submodule\..*\.path$']).split('\n')) {
-      const path = line.slice(line.indexOf(' ') + 1);
-      if (path) declared.add(path);
-    }
-  } catch {
-    // No `.gitmodules` in the tree, or no declared path: every gitlink is an embedded repository.
-  }
-  return git(root, ['ls-tree', '-r', '-z', tree])
-    .split('\0')
-    .filter((entry) => entry.startsWith('160000 '))
-    .map((entry) => entry.slice(entry.indexOf('\t') + 1))
+  const declared = new Set(declaredSubmodules(root, tree).map(([, path]) => path));
+  return capturedGitlinks(root, tree)
+    .map(([path]) => path)
     .filter((path) => !declared.has(path));
 }
 
@@ -163,18 +153,33 @@ function embeddedRepositories(root: string, tree: string): string[] {
  * checkout is lent to the clone as a reference repository, because a submodule at a locally committed, unpushed
  * revision has no other object store to come from.
  */
-function materializeSubmodules(root: string, location: string): void {
-  if (!existsSync(join(location, '.gitmodules'))) return;
-  for (const path of declaredSubmodulePaths(location)) {
-    const source = join(root, path);
-    const borrowed = existsSync(join(source, '.git'));
+function materializeSubmodules(root: string, location: string, store: string): void {
+  const names = new Map(declaredSubmodules(location).map(([name, path]) => [path, name]));
+  for (const [path] of capturedGitlinks(location)) {
+    const source = moduleSource(root, store, names.get(path), path);
     // `--checkout` overrides a `submodule.<name>.update` strategy such as `none`, which would skip the module silently.
-    const reference = borrowed ? ['--reference', source] : [];
+    const reference = source === undefined ? [] : ['--reference', source];
     git(location, ['submodule', 'update', '--init', '--checkout', ...reference, '--', path]);
-    if (borrowed) retainBorrowedObjects(join(location, path));
+    if (source === undefined) continue;
+    retainBorrowedObjects(join(location, path));
+    // A nested module keeps its own store below the module, whether or not the parent module has a checkout.
+    const module = join(location, path);
+    const nested = existsSync(join(root, path, '.git')) ? moduleStore(join(root, path)) : source;
+    materializeSubmodules(join(root, path), module, nested);
   }
-  // Nested modules have no checkout here to borrow from; their own remotes carry their commits.
-  git(location, ['submodule', 'update', '--init', '--recursive', '--checkout']);
+}
+
+/** The parent's copy of a module: its checkout, or the store a `git submodule deinit` leaves behind. */
+function moduleSource(root: string, store: string, name: string | undefined, path: string): string | undefined {
+  if (existsSync(join(root, path, '.git'))) return join(root, path);
+  if (name === undefined) return undefined;
+  const retained = join(store, 'modules', name);
+  return existsSync(join(retained, 'objects')) ? retained : undefined;
+}
+
+/** The directory that holds a checkout's submodule stores below `modules/`. */
+function moduleStore(location: string): string {
+  return resolve(location, git(location, ['rev-parse', '--git-path', '.']));
 }
 
 /**
@@ -189,29 +194,36 @@ function retainBorrowedObjects(module: string): void {
   rmSync(alternates, { force: true });
 }
 
-/** The submodule paths a checkout's `.gitmodules` declares. */
-function declaredSubmodulePaths(location: string): string[] {
+/** The names and paths a checkout's captured `.gitmodules` declares, read from the tree like the snapshot does. */
+function declaredSubmodules(location: string, commit = 'HEAD'): Array<readonly [string, string]> {
   try {
-    return git(location, ['config', '--file', join(location, '.gitmodules'), '--get-regexp', '^submodule\\..*\\.path$'])
+    return git(location, ['config', '--blob', `${commit}:.gitmodules`, '--get-regexp', '^submodule\..*\.path$'])
       .split('\n')
-      .map((line) => line.slice(line.indexOf(' ') + 1))
-      .filter((path) => path.length > 0);
+      .map((line) => {
+        const space = line.indexOf(' ');
+        return [line.slice('submodule.'.length, space - '.path'.length), line.slice(space + 1)] as const;
+      })
+      .filter(([, path]) => path.length > 0);
   } catch {
     return [];
   }
 }
 
-/** The captured gitlinks whose module checkout exists in this worktree, as `[path, commit]`. */
-function moduleGitlinks(root: string, tree: string): Array<readonly [string, string]> {
-  return git(root, ['ls-tree', '-r', '-z', tree])
+/** The gitlinks a checkout's capture commit carries, as `[path, commit]`. */
+function capturedGitlinks(location: string, commit = 'HEAD'): Array<readonly [string, string]> {
+  return git(location, ['ls-tree', '-r', '-z', commit])
     .split('\0')
     .filter((entry) => entry.startsWith('160000 '))
     .map((entry) => {
       const tab = entry.indexOf('\t');
-      const commit = entry.slice(0, tab).split(' ')[2] ?? '';
-      return [entry.slice(tab + 1), commit] as const;
+      return [entry.slice(tab + 1), (entry.slice(0, tab).split(' ')[2] ?? '')] as const;
     })
-    .filter(([path, commit]) => commit.length > 0 && existsSync(join(root, path, '.git')));
+    .filter(([, commit]) => commit.length > 0);
+}
+
+/** The captured gitlinks whose module checkout exists in this worktree, as `[path, commit]`. */
+function moduleGitlinks(root: string, tree: string): Array<readonly [string, string]> {
+  return capturedGitlinks(root, tree).filter(([path]) => existsSync(join(root, path, '.git')));
 }
 
 /**
@@ -408,6 +420,9 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
           // This call published the ref: no record holds it when the registry write failed, and nothing else would ever
           // delete it. A record that was already there keeps the holders it had, so its ref stays.
           if (!existing) {
+            // The attempted record is only in memory: leaving it in the cleanup view would let its own gitlinks keep
+            // the pins this call just took.
+            delete registry.snapshots[nativeRef];
             try {
               git(root, ['update-ref', '-d', `${refPrefix}${nativeRef}`]);
             } catch {
@@ -436,7 +451,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
           // it: a file outside the parent's cone, materialized and edited, is in the snapshot tree but would be left
           // out of a sparse checkout here.
           git(root, ['-c', 'core.sparseCheckout=false', 'worktree', 'add', '--detach', location, found.ref]);
-          materializeSubmodules(root, location);
+          materializeSubmodules(root, location, moduleStore(root));
           found.record.holders.push(branchHolder(branchIsolationId));
           registry.branches[branchIsolationId] = {
             provider_id: 'local_worktree',
