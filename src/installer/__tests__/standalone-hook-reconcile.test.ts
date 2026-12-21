@@ -724,7 +724,6 @@ describe('install() plugin-provided hook deduplication (#2252)', () => {
       'persistent-mode.mjs',
       'code-simplifier.mjs',
       'stop-continuation.mjs',
-      'workflow-drift-guard.mjs',
       'find-node.sh',
     ];
     for (const filename of legacyFiles) {
