@@ -567,10 +567,16 @@ describe('whats-new consent', () => {
       expect(additionalContextOf(profiled.stdout)).toContain('1 new switch waits for a decision');
       writeFileSync(
         join(config, '.omc-config.json'),
-        JSON.stringify({ stopHookCallbacks: { telegram: { enabled: true, botToken: '123:abc', chatId: '42' } } }),
+        JSON.stringify({ notifications: null, stopHookCallbacks: { telegram: { enabled: true, botToken: '123:abc', chatId: '42' } } }),
       );
       const legacy = run({});
       expect(additionalContextOf(legacy.stdout)).toContain('1 new switch waits for a decision');
+      writeFileSync(
+        join(config, '.omc-config.json'),
+        JSON.stringify({ notifications: { enabled: true, telegram: { enabled: false, botToken: '123:abc' }, events: {} } }),
+      );
+      const disabledTop = run({});
+      expect(additionalContextOf(disabledTop.stdout)).not.toContain('wait for a decision');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

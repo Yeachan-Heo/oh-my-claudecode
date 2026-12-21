@@ -61,18 +61,16 @@ function readConfig(configDir, env) {
       return { notifications: null, blocked: false, legacyTelegramToken: undefined };
     }
     const effectiveProfile = env.OMC_NOTIFY_PROFILE;
-    let hasSelection = false;
     if (effectiveProfile && raw.notificationProfiles && typeof raw.notificationProfiles === 'object') {
       const profile = raw.notificationProfiles[effectiveProfile];
-      if (profile !== undefined) {
-        hasSelection = true;
-        if (!profile || typeof profile !== 'object' || Array.isArray(profile) || typeof profile.enabled !== 'boolean') {
+      if (profile) {
+        if (typeof profile !== 'object' || Array.isArray(profile) || typeof profile.enabled !== 'boolean') {
           return { notifications: null, blocked: true, legacyTelegramToken: undefined };
         }
         return { notifications: profile, blocked: false, legacyTelegramToken: undefined };
       }
     }
-    if (!hasSelection && raw.notifications !== undefined) {
+    if (raw.notifications) {
       const notifications = raw.notifications;
       if (!notifications || typeof notifications !== 'object' || Array.isArray(notifications) || typeof notifications.enabled !== 'boolean') {
         return { notifications: null, blocked: true, legacyTelegramToken: undefined };
@@ -99,8 +97,7 @@ function telegramRequirementMet(configDir, env) {
   if (!notifications) return hasEnvPlatform(env) ? Boolean(envToken) : Boolean(legacyTelegramToken);
   const top = notifications.telegram && typeof notifications.telegram === 'object' ? notifications.telegram : undefined;
   if (!top && envToken) return true;
-  if (top && typeof top.botToken === 'string' && top.botToken.length > 0) return true;
-  if (top && top.enabled) return false;
+  if (top && top.enabled) return typeof top.botToken === 'string' && top.botToken.length > 0;
   const events = notifications.events && typeof notifications.events === 'object' ? notifications.events : undefined;
   for (const event of REPLY_PLATFORM_EVENTS) {
     const telegram = events?.[event]?.telegram;
