@@ -47,6 +47,24 @@ vi.mock('readline/promises', () => ({
   },
 }));
 
+const atomicWriteMock = vi.hoisted(() => ({
+  failOnPath: null as string | null,
+}));
+
+vi.mock('../../../lib/atomic-write.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/atomic-write.js')>();
+  return {
+    ...actual,
+    atomicWriteJsonSync: ((...args: unknown[]) => {
+      if (atomicWriteMock.failOnPath !== null && args[0] === atomicWriteMock.failOnPath) {
+        atomicWriteMock.failOnPath = null;
+        throw new Error('simulated atomic write failure');
+      }
+      return (actual.atomicWriteJsonSync as (...writeArgs: unknown[]) => unknown)(...args);
+    }) as typeof actual.atomicWriteJsonSync,
+  };
+});
+
 const fsMock = vi.hoisted(() => ({
   onKnownHostsOpen: null as (() => void) | null,
 }));
@@ -133,6 +151,7 @@ beforeEach(() => {
   readlineMock.questions.length = 0;
   readlineMock.closeCount = 0;
   readlineMock.closeOnQuestion = false;
+  atomicWriteMock.failOnPath = null;
   fsMock.onKnownHostsOpen = null;
   vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
     logs.push(args.map(String).join(' '));
@@ -552,6 +571,19 @@ describe.skipIf(!posix)('omc ssh add --trust-host', () => {
     expect(process.exitCode).toBeUndefined();
     expect(readRegistry(userRegistryPath())).toEqual([{ name: 'prod', host: 'example.com' }]);
     expect(readFileSync(knownHostsPath(), 'utf8')).toBe('example.com ssh-ed25519 AAAAFAKE\n');
+  });
+
+  it('preserves the registry and known_hosts when the registry write fails after approval', async () => {
+    await run(['add', 'existing', 'existing.example.com']);
+    expect(process.exitCode).toBeUndefined();
+    const confirm = vi.fn(async () => true);
+    atomicWriteMock.failOnPath = userRegistryPath();
+    await run(['add', 'prod', 'example.com', '--trust-host'], confirm);
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('simulated atomic write failure');
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(readRegistry(userRegistryPath())).toEqual([{ name: 'existing', host: 'existing.example.com' }]);
+    expect(existsSync(knownHostsPath())).toBe(false);
   });
 
   it('refuses without a prompt when stdin is not a terminal and no confirm is given', async () => {
