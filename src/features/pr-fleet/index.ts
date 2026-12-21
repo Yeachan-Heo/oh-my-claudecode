@@ -387,6 +387,7 @@ function runEscalation(ctx: FleetContext, repo: string, pr: number, key: string,
     return completed.entry ?? entry;
   } catch (error) {
     let cleanupLabel = false;
+    let cleanupArm: string | undefined;
     withFleetStateLock(ctx, () => {
       const state = readFleetState(ctx.stateDir);
       const current = state.prs[key];
@@ -401,14 +402,20 @@ function runEscalation(ctx: FleetContext, repo: string, pr: number, key: string,
           delete current.escalationOwnerToken;
           delete current.escalationOwnerStart;
           delete current.escalationPendingAt;
-          cleanupLabel = true;
+          current.rearmPending = true;
+          cleanupArm = current.armedAt;
         }
         writeFleetState(ctx.stateDir, state);
       } else if (!preserveOnError && current && !hasActiveEscalation(current)) {
         cleanupLabel = true;
       }
     });
-    if (cleanupLabel) removeStaleNeedsHumanLabel(ctx, repo, pr, key);
+    if (cleanupArm !== undefined) {
+      removeStaleNeedsHumanLabel(ctx, repo, pr, key);
+      clearRearmPending(ctx, key, cleanupArm);
+    } else if (cleanupLabel) {
+      removeStaleNeedsHumanLabel(ctx, repo, pr, key);
+    }
     throw error;
   }
 }
@@ -850,6 +857,10 @@ function reconcilePendingRearm(ctx: FleetContext, repo: string, pr: number, key:
     } else if (restoreArm !== undefined) {
       clearRearmPending(ctx, key, restoreArm);
     }
+  }
+  const latest = readFleetState(ctx.stateDir).prs[key];
+  if (latest?.takeover === false) {
+    removeLabelToleratingMissing(ctx, repo, pr, FLEET_TAKEOVER_LABEL);
   }
   if (rearmArm !== undefined) clearRearmPending(ctx, key, rearmArm);
   else clearRearmPending(ctx, key);
