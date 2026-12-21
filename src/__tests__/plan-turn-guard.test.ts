@@ -221,4 +221,18 @@ describe('plan-mode turn guard (OMC_PLAN_TURN_GUARD=1)', () => {
     }
     expect(readState()).toMatchObject({ blocks: 0 });
   });
+
+  it('with the switch turned off after a state was written, the tool and Stop hooks leave that state alone and do not block', () => {
+    resetState();
+    promptHook('turn-11', 'add caching to the API');
+    const before = readFileSync(planTurnFiles(stateDir)[0], 'utf8');
+
+    toolHook('turn-11', 'Read', {}, false);
+    expect(readFileSync(planTurnFiles(stateDir)[0], 'utf8')).toBe(before);
+    expect(stopHook('turn-11', {}, 'plan', false)).toEqual({ suppressOutput: true });
+    expect(readFileSync(planTurnFiles(stateDir)[0], 'utf8')).toBe(before);
+
+    // Control: the same state with the switch on blocks the Stop.
+    expect(isBlock(stopHook('turn-11'))).toBe(true);
+  });
 });
