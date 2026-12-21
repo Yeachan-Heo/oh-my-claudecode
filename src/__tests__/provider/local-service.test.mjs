@@ -302,6 +302,31 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     expect(processAlive(serverPid(f))).toBe(true);
   }, 30000);
 
+  // A healthy server whose supervisor was killed is not accepted as supervised: the next start recovers under the lock,
+  // replacing the service with a new supervisor so idle shutdown and health monitoring work again.
+  it('(9b) a healthy server with a dead supervisor is recovered before the next start', async () => {
+    const f = await fixture({ idleStopMs: 3000, readyTimeoutMs: 5000 });
+    expect((await launch(f)).status).toBe(0);
+    await waitReady(f);
+    const pidFile = findFile(f.dir, 'service.pid');
+    expect(pidFile).not.toBeNull();
+    const firstRecord = JSON.parse(readFileSync(pidFile, 'utf8'));
+    const firstPid = serverPid(f);
+    process.kill(firstRecord.runner.pid, 'SIGKILL');
+    expect(await waitProcessGone(firstRecord.runner.pid, 3000)).toBe(true);
+    expect(processAlive(firstPid)).toBe(true);
+
+    const r = await launch(f);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+    const startsNow = starts(f);
+    expect(startsNow).toHaveLength(2);
+    const secondRecord = JSON.parse(readFileSync(pidFile, 'utf8'));
+    expect(processAlive(secondRecord.runner.pid)).toBe(true);
+    const secondPid = Number(startsNow[1].replace('start ', ''));
+    expect(await waitProcessGone(secondPid, 8000)).toBe(true);
+  }, 30000);
+
   // A supervisor that has decided to stop marks its record `stopping` before it signals the server. The server still answers while it drains,
   // so a launcher that starts now must not take that answer as ready: its claude is not started on a server that is going away.
   it('(12) a launcher that finds the service record marked stopping does not start its child on the draining server', async () => {

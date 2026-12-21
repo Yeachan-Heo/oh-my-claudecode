@@ -446,7 +446,9 @@ export function workerWorktreeChanged(
   try {
     const baseCommit = readMetadata(repoRoot, teamName).find((entry) => entry.workerName === workerName)?.baseCommit;
     if (!baseCommit || !existsSync(wtPath)) return undefined;
-    const excluded = ['--', '.', ':(exclude)AGENTS.md'];
+    // The root AGENTS.md is the leader-installed overlay and .omc/state/sessions is hook bookkeeping (read dedup and other session
+    // state), neither of which is a worker change that needs a pull request.
+    const excluded = ['--', '.', ':(exclude)AGENTS.md', ':(exclude).omc/state/sessions'];
     const uncommitted = git(repoRoot, ['status', '--porcelain', ...excluded], wtPath);
     const sinceBase = git(repoRoot, ['diff', '--name-only', baseCommit, ...excluded], wtPath);
     return uncommitted !== '' || sinceBase !== '';

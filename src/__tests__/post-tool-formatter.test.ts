@@ -424,6 +424,35 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
     expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const  x=1');
   }, 30_000);
 
+  // A probe that ignores SIGTERM must still end at the budget: the probe runs with the same hard, tree-wide deadline as a formatter.
+  it('gives formatter detection probes a hard deadline when a probe ignores SIGTERM', async () => {
+    write(join(proj, 'a.py'), 'x = 1\n');
+    write(join(proj, 'pyproject.toml'), '[tool.ruff]\n');
+    writeExecutable(join(binDir, 'uv'), `#!${process.execPath}\nprocess.on('SIGTERM', () => {});\nsetTimeout(() => {}, 4200);\n`);
+    const savedPath = process.env.PATH;
+    process.env.PATH = binDir;
+    try {
+      const start = Date.now();
+      const result = await formatter.formatAfterEdit({ filePath: 'a.py', cwd: proj, config: true, budgetMs: 300 });
+      expect(Date.now() - start).toBeLessThan(1500);
+      expect(result).toMatchObject({ changed: false, formatter: null });
+    } finally {
+      process.env.PATH = savedPath;
+    }
+  }, 30_000);
+
+  // A nested Composer project's Pint belongs to its own manifest: a root-level vendor/bin/pint must not be selected instead.
+  it('runs pint from the nested Composer project that declares laravel/pint', async () => {
+    writeExecutable(join(proj, 'vendor', 'bin', 'pint'), `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.argv.at(-1), 'root\\n');\n`);
+    write(join(proj, 'packages', 'app', 'composer.json'), JSON.stringify({ require: { 'laravel/pint': '^1.0' } }));
+    writeExecutable(join(proj, 'packages', 'app', 'vendor', 'bin', 'pint'), `#!${process.execPath}\nrequire('node:fs').writeFileSync(process.argv.at(-1), 'formatted\\n');\n`);
+    write(join(proj, 'packages', 'app', 'a.php'), '<?php  echo 1;\n');
+
+    const result = await formatter.formatAfterEdit({ filePath: 'packages/app/a.php', cwd: proj, config: true });
+    expect(result).toMatchObject({ changed: true, formatter: 'pint' });
+    expect(readFileSync(join(proj, 'packages', 'app', 'a.php'), 'utf8')).toBe('formatted\n');
+  });
+
   // The rules injector is the one PostToolUse handler for Read, Write, Edit and MultiEdit: its timeout is the 3 s every hook has, for every user.
   it('keeps the 3 s timeout of the rules injector hook entry', () => {
     const hooks = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'utf8')) as {

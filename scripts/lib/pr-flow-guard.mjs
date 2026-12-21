@@ -38,10 +38,18 @@ const REMOTE_CONFIG_KEY = /^(?:(?:remote|url|alias)\.|core\.(?:sshcommand|hooksp
 const DIRECTORY_WRAPPER_OPTION = /^(?:-[CD]|--chdir(?:=|$))/;
 // gh alias set and gh alias import make a second name for a command, like a git alias.
 const GH_ALIAS = 'a change of a gh alias (gh alias set or import)';
-// Push options that take a value in the next word.
-const PUSH_VALUE_OPTIONS = new Set(['--push-option', '-o', '--receive-pack', '--exec']);
-// Push options that can rewrite or delete a remote branch, send more than the worker branch, or name another remote.
-const PUSH_REFUSED_OPTIONS = new Set(['--force', '--mirror', '--delete', '--all', '--tags', '--follow-tags', '--prune', '--repo']);
+// The long push options the worker exemption accepts: output and transport options that send no extra refs, plus the explicit
+// neutralizers of configured tag following and submodule recursion. Everything else (including a git long-option abbreviation
+// such as --force-with-l) is refused before the exemption is granted.
+const PUSH_ALLOWED_LONG_OPTIONS = new Set([
+  '--verbose', '--no-verbose', '--quiet', '--no-quiet', '--dry-run', '--no-dry-run',
+  '--porcelain', '--no-porcelain', '--thin', '--no-thin', '--atomic', '--no-atomic',
+  '--set-upstream', '--no-set-upstream', '--progress', '--no-progress', '--no-verify', '--verify',
+  '--signed', '--no-signed', '--ipv4', '--ipv6', '--no-follow-tags', '--no-recurse-submodules',
+]);
+const PUSH_ALLOWED_SIGNED = /^--signed=(?:yes|no|if-asked)$/;
+// The short push options the exemption accepts (v, q, n, u, 4, 6), alone or clustered; f, d, o and others are refused.
+const PUSH_ALLOWED_SHORT_OPTIONS = /^-[vqnu46]+$/;
 // The config keys whose enabled state makes a plain push send tags or recurse into submodules: a push under them needs
 // --no-follow-tags or --no-recurse-submodules (or the config write is refused).
 const PUSH_TAGS_CONFIG_KEY = /^push\.followtags$/i;
@@ -50,7 +58,6 @@ const PUSH_SUBMODULE_CONFIG_KEY = /^(?:push\.recursesubmodules|submodule\.recurs
 const PUSH_SUBMODULE_CONFIG = 'a change of push.recurseSubmodules or submodule.recurse (git config)';
 // gh options that take their value in the next word: they may stand before the command or the subcommand of gh pr.
 const GH_VALUE_OPTIONS = new Set(['-R', '--repo', '--hostname']);
-const PUSH_REFUSED_PREFIXES = ['--force-with-lease', '--force-if-includes', '--repo='];
 const SHELLS = new Set(['sh', 'bash', 'dash', 'ash', 'ksh', 'zsh', 'mksh', 'rbash', 'yash', 'fish', 'csh', 'tcsh']);
 // Words that may stand before the command without being it.
 const PREFIX_WRAPPERS = new Set(['env', 'command', 'exec', 'nohup', 'time', 'nice', 'timeout', 'sudo', 'xargs']);
@@ -155,13 +162,14 @@ export function pushAllowed(args, ctx) {
     // positive --follow... and --recurse... forms would publish more than the worker branch.
     if (arg === '--no-follow-tags') noFollowTags = true;
     if (arg === '--no-recurse-submodules') noRecurseSubmodules = true;
-    if (PUSH_REFUSED_OPTIONS.has(arg) || PUSH_REFUSED_PREFIXES.some((p) => arg.startsWith(p)) || /^--follow/.test(arg) || /^--recurse/.test(arg)) return false;
-    if (/^-[^-]+$/.test(arg) && /[fd]/.test(arg.slice(1))) return false;
-    if (PUSH_VALUE_OPTIONS.has(arg)) {
-      i += 1;
+    if (arg.startsWith('--')) {
+      if (!PUSH_ALLOWED_LONG_OPTIONS.has(arg) && !PUSH_ALLOWED_SIGNED.test(arg)) return false;
       continue;
     }
-    if (arg.startsWith('-')) continue;
+    if (arg.startsWith('-') && arg !== '-') {
+      if (!PUSH_ALLOWED_SHORT_OPTIONS.test(arg)) return false;
+      continue;
+    }
     positional.push(arg);
   }
   if (ctx.followsTags && !noFollowTags) return false;

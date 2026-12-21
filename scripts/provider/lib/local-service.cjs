@@ -251,12 +251,18 @@ async function acquire(profile, env) {
     writeLease(dir);
     const deadline = Date.now() + service.readyTimeoutMs + READY_SLACK_MS;
     for (;;) {
+      const healthy = await probe(service.healthUrl);
+      const record = readJson(pidFileOf(dir));
       // A record marked stopping belongs to a server that is going away: its answer is not ready. The next round starts a new service once
-      // the supervisor has removed the record.
-      if (await probe(service.healthUrl) && readJson(pidFileOf(dir))?.stopping !== true) return { ok: true };
-      const failed = freshFailure(readJson(pidFileOf(dir)));
-      if (failed) {
-        return { ok: false, reason: `the model service exited before it was ready (${failed.code})`, tail: tailOf(dir) };
+      // the supervisor has removed the record. A healthy server whose recorded supervisor is dead is not supervised either: recover it
+      // under the slot lock before accepting its answer, so idle shutdown and health monitoring come back.
+      if (healthy && record?.stopping !== true) {
+        if (!record || lives(record.runner)) return { ok: true };
+      } else {
+        const failed = freshFailure(record);
+        if (failed) {
+          return { ok: false, reason: `the model service exited before it was ready (${failed.code})`, tail: tailOf(dir) };
+        }
       }
       if (Date.now() >= deadline) {
         return { ok: false, reason: `the model service does not answer at ${service.healthUrl} within ${service.readyTimeoutMs} ms`, tail: tailOf(dir) };

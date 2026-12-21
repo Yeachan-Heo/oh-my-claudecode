@@ -310,6 +310,18 @@ describe('git guardrails under the PR flow', () => {
     }
   });
 
+  // Long push options are allowlisted: an unambiguous abbreviation such as --force-with-l would otherwise force an update.
+  it('refuses abbreviated and unlisted push options before granting the exemption', () => {
+    setBranch(WORKER_BRANCH);
+    const guard = { ...PR_FLOW_WORKER, OMC_GIT_GUARDRAILS: '1' };
+    expect(runGuard('git push --force-with-l origin HEAD', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('git push --force-with-l origin HEAD', guard)).toBe(2);
+    expect(runGuard('git push --for origin HEAD', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('git push --no-follow-t origin HEAD', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('git push -o ci.skip origin HEAD', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('git push --dry-run -u origin HEAD', PR_FLOW_WORKER)).toBe(0);
+  });
+
   it('normalizes executable names and Windows suffixes for the PR flow', () => {
     setBranch(WORKER_BRANCH);
     expect(runGuard('git.exe push origin main', PR_FLOW_WORKER)).toBe(2);

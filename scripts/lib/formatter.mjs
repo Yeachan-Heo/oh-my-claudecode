@@ -209,17 +209,16 @@ function timeoutWithin(capMs, deadline) {
   return Math.max(1, Math.min(capMs, leftMs(deadline)));
 }
 
-// Runs `program probe...` in the project and checks exit status 0 and the first output line.
-function probeHolds(predicate, context) {
+// Runs `program probe...` in the project and checks exit status 0 and the first output line. A probe gets the same hard,
+// tree-wide deadline as a formatter run: a probe that ignores SIGTERM is killed with its process group at the timeout.
+async function probeHolds(predicate, context) {
   if (!context.program || leftMs(context.deadline) === 0) return false;
-  const result = spawnSync(context.program, predicate.probe, {
+  const result = await runProcess(context.program, predicate.probe, {
     cwd: context.root,
-    encoding: 'utf8',
-    timeout: timeoutWithin(PROBE_TIMEOUT_MS, context.deadline),
-    stdio: ['ignore', 'pipe', 'ignore'],
-    windowsHide: true,
+    env: process.env,
+    timeoutMs: timeoutWithin(PROBE_TIMEOUT_MS, context.deadline),
   });
-  if (result.status !== 0) return false;
+  if (result.error || result.status !== 0) return false;
   const firstLine = String(result.stdout ?? '').split('\n')[0];
   return (predicate.firstLineIncludes ?? []).every((text) => firstLine.includes(text));
 }
@@ -232,8 +231,9 @@ function readTextOrEmpty(path) {
   }
 }
 
-// A requirement sets `context.program` when it resolves the executable to run.
-function holds(predicate, context) {
+// A requirement sets `context.program` when it resolves the executable to run, and `context.manifestDir` when a project
+// manifest (composer.json, pyproject.toml, ...) is the one that made the entry match.
+async function holds(predicate, context) {
   if (typeof predicate.executable === 'string') {
     const found = findExecutable(predicate.executable);
     if (found === null) return false;
@@ -249,21 +249,43 @@ function holds(predicate, context) {
   if (Array.isArray(predicate.file)) return nearestFile(predicate.file, context) !== null;
   if (isPlainObject(predicate.fileText)) {
     const found = nearestFile(predicate.fileText.files, context);
-    return found !== null && readTextOrEmpty(found).includes(predicate.fileText.text);
+    if (found === null || !readTextOrEmpty(found).includes(predicate.fileText.text)) return false;
+    context.manifestDir = dirname(found);
+    return true;
   }
-  if (Array.isArray(predicate.anyOf)) return predicate.anyOf.some((all) => all.every((item) => holds(item, context)));
+  if (Array.isArray(predicate.anyOf)) {
+    for (const all of predicate.anyOf) {
+      let matched = true;
+      for (const item of all) {
+        if (!(await holds(item, context))) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) return true;
+    }
+    return false;
+  }
   if (Array.isArray(predicate.probe)) return probeHolds(predicate, context);
   return false;
 }
 
 // The argv to run for an entry on this file, or null when a requirement is not met.
-function planFor(entry, file, root, deadline) {
-  const context = { file, root, program: null, deadline };
-  if (!(entry.requires ?? []).every((predicate) => holds(predicate, context))) return null;
+async function planFor(entry, file, root, deadline) {
+  const context = { file, root, program: null, manifestDir: null, deadline };
+  for (const predicate of entry.requires ?? []) {
+    if (!(await holds(predicate, context))) return null;
+  }
   const [command, ...args] = entry.command;
+  // A relative command such as ./vendor/bin/pint belongs to the project whose manifest matched: resolve and run it from that
+  // manifest's directory, so a nested Composer project uses its own vendor/bin/pint rather than the repository root's.
+  const base = context.manifestDir ?? root;
+  const relative = context.program === null && (command.startsWith('./') || command.startsWith('../'));
+  const program = relative ? resolve(base, command) : context.program ?? command;
   return {
-    argv: [context.program ?? command, ...args].map((arg) => arg.replaceAll('$FILE', file)),
+    argv: [program, ...args].map((arg) => arg.replaceAll('$FILE', file)),
     environment: entry.environment ?? {},
+    cwd: relative ? base : root,
   };
 }
 
@@ -293,34 +315,27 @@ function killProcessTree(child, signal) {
   }
 }
 
-// Runs one formatter asynchronously and kills its whole process tree on budget expiry before resolving.
-function runFormatter(plan, root, deadline) {
-  const [program, ...args] = plan.argv;
-  const timeoutMs = timeoutWithin(FORMAT_TIMEOUT_MS, deadline);
+// Runs one process asynchronously, capturing its output and killing its whole process tree at the timeout before resolving.
+function runProcess(program, args, { cwd, env, timeoutMs }) {
   return new Promise((done) => {
     let child;
     try {
       child = spawn(program, args, {
-        cwd: root,
-        env: { ...process.env, ...plan.environment },
-        stdio: ['ignore', 'ignore', 'pipe'],
+        cwd,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
         detached: process.platform !== 'win32',
         windowsHide: true,
       });
     } catch (error) {
-      done({ ok: false, error: error.code ?? 'spawn failed' });
+      done({ status: null, signal: null, stdout: '', stderr: '', error: error.code ?? 'spawn failed' });
       return;
     }
+    let stdout = '';
     let stderr = '';
     let settled = false;
     let timer = null;
     let fallback = null;
-    const outcome = (code, signal) => {
-      if (code === 0) return { ok: true };
-      const reason = code === null ? (signal ?? 'killed') : `exit ${code}`;
-      const detail = clipText(stderr);
-      return { ok: false, error: detail ? `${reason}: ${detail}` : reason };
-    };
     const finish = (result) => {
       if (settled) return;
       settled = true;
@@ -328,22 +343,41 @@ function runFormatter(plan, root, deadline) {
       if (fallback) clearTimeout(fallback);
       done(result);
     };
+    child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      if (stdout.length < 64 * 1024) stdout += chunk;
+    });
     child.stderr.on('data', (chunk) => {
       if (stderr.length < 64 * 1024) stderr += chunk;
     });
-    child.on('error', (error) => finish({ ok: false, error: error.code ?? 'spawn failed' }));
+    child.on('error', (error) => finish({ status: null, signal: null, stdout, stderr, error: error.code ?? 'spawn failed' }));
     child.on('close', (code, signal) => {
       // A wrapper can exit before a descendant that redirected stderr ends: clean the remaining group before returning.
       killProcessTree(child, 'SIGKILL');
-      finish(outcome(code, signal));
+      finish({ status: code, signal, stdout, stderr });
     });
     timer = setTimeout(() => {
       killProcessTree(child, 'SIGKILL');
       // A descendant that keeps the stream open can delay close: report the kill after a short bound.
-      fallback = setTimeout(() => finish(outcome(null, 'SIGKILL')), 500);
+      fallback = setTimeout(() => finish({ status: null, signal: 'SIGKILL', stdout, stderr }), 500);
     }, timeoutMs);
   });
+}
+
+// Runs one formatter and turns its result into the outcome of the formatter loop.
+async function runFormatter(plan, root, deadline) {
+  const [program, ...args] = plan.argv;
+  const result = await runProcess(program, args, {
+    cwd: plan.cwd ?? root,
+    env: { ...process.env, ...plan.environment },
+    timeoutMs: timeoutWithin(FORMAT_TIMEOUT_MS, deadline),
+  });
+  if (result.error) return { ok: false, error: result.error };
+  if (result.status === 0) return { ok: true };
+  const reason = result.status === null ? (result.signal ?? 'killed') : `exit ${result.status}`;
+  const detail = clipText(result.stderr);
+  return { ok: false, error: detail ? `${reason}: ${detail}` : reason };
 }
 
 function realpathOrNull(path) {
@@ -385,7 +419,7 @@ export async function formatAfterEdit({ filePath, cwd, config, budgetMs = FORMAT
       outcome.errors.push(`${entry.name}: time budget used up`);
       break;
     }
-    const plan = planFor(entry, file, root, deadline);
+    const plan = await planFor(entry, file, root, deadline);
     if (plan === null) continue;
     if (leftMs(deadline) === 0) {
       outcome.errors.push(`${entry.name}: time budget used up`);
