@@ -3,7 +3,7 @@
 // integration cases run the hook in a child process with HOME and the config directory in a temporary directory. Their
 // repository is a git repository, so the hook takes its workspace path (a .git marker), as it does in a real repository.
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,6 +30,42 @@ function repoWithBeads(prefix: string): string {
   const dir = tempDir(prefix);
   mkdirSync(join(dir, '.beads'));
   execFileSync('git', ['init', '-q'], { cwd: dir });
+  return dir;
+}
+
+function repoWithAdvisories(prefix: string): string {
+  const dir = repoWithBeads(prefix);
+  const omc = join(dir, '.omc');
+  const wiki = join(omc, 'wiki');
+  mkdirSync(wiki, { recursive: true });
+  writeFileSync(join(wiki, 'setup-notes.md'), '---\ntitle: Setup notes\ncategory: setup\n---\n\nBuild with pnpm.\n');
+  writeFileSync(join(wiki, 'index.md'), '# Wiki Index\n\n## setup\n\n- [Setup notes](setup-notes.md) - Build with pnpm.\n');
+  const now = Date.now();
+  writeFileSync(join(omc, 'project-memory.json'), JSON.stringify({
+    version: '1.0.0',
+    projectRoot: dir,
+    lastScanned: now,
+    createdAt: now,
+    updatedAt: now,
+    techStack: {
+      languages: [{ name: 'TypeScript', version: '5', confidence: 'high', markers: ['package.json'] }],
+      frameworks: [],
+      packageManager: 'npm',
+      runtime: 'node',
+    },
+    build: { buildCommand: 'npm run build', testCommand: 'npm test', lintCommand: null, devCommand: null },
+    structure: { isMonorepo: false, workspaces: [] },
+    conventions: {},
+    customNotes: [],
+    userDirectives: [],
+    hotPaths: [],
+    learned: [],
+  }, null, 2));
+  const statePath = join(omc, 'state', 'ralph-state.json');
+  mkdirSync(join(omc, 'state'), { recursive: true });
+  writeFileSync(statePath, JSON.stringify({ active: true, iteration: 3 }));
+  const old = new Date(now - 9 * 3600_000);
+  utimesSync(statePath, old, old);
   return dir;
 }
 
@@ -79,6 +115,9 @@ describe('beadsDetectMessage', () => {
     expect(message).toContain('bd ready');
     expect(message).toContain('--claim');
     expect(message).toContain('DOLT_CONFLICTS_RESOLVE');
+    expect(message).toContain("DOLT_CONFLICTS_RESOLVE('--ours', '<table>')");
+    expect(message).toContain("'--theirs' instead of '--ours'");
+    expect(message).not.toContain("'--ours' or '--theirs'");
     expect(message).not.toContain('resources/dolt-conflicts.md');
     expect(Buffer.byteLength(message as string, 'utf8')).toBeLessThan(BEADS_HINT_LIMIT_BYTES);
   });
@@ -114,6 +153,35 @@ describe('beads-prime hook with the beads hint', () => {
     const out = JSON.parse(runBeadsPrime(dir, 'compact', { OMC_BEADS_DETECT: '1' }));
     expect(out.hookSpecificOutput.additionalContext).toContain('bd prime');
   }, 120_000);
+
+  it('keeps earlier workspace advisories intact and ordered when the beads hint fits or is cut by the budget', async () => {
+    const dir = repoWithAdvisories('advisories');
+    const baseEnv = { OMC_BEADS_DETECT: '1', CLAUDE_PLUGIN_ROOT: REPO_ROOT };
+    const hint = await beadsDetectMessage({ cwd: dir, env: { OMC_BEADS_DETECT: '1' } });
+    expect(hint).not.toBeNull();
+
+    const full = additionalContextOf(runSessionStart(dir, 'startup', {
+      ...baseEnv,
+      OMC_SESSION_START_CONTEXT_BUDGET: '20000',
+    }));
+    const earlierMarkers = ['<project-memory-context>', '[PROJECT MEMORY]', '[LLM Wiki:', '[STALE RUN]'];
+    const positions = earlierMarkers.map((marker) => full.indexOf(marker));
+    expect(positions.every((position) => position >= 0), full).toBe(true);
+    const beadsAt = full.indexOf(hint as string);
+    expect(beadsAt).toBeGreaterThan(0);
+    expect(positions.every((position) => position < beadsAt), full).toBe(true);
+    expect(full.endsWith(hint as string)).toBe(true);
+
+    const cutBudget = full.length - 200;
+    const cut = additionalContextOf(runSessionStart(dir, 'startup', {
+      ...baseEnv,
+      OMC_SESSION_START_CONTEXT_BUDGET: String(cutBudget),
+    }));
+    expect(cut.length).toBeLessThanOrEqual(cutBudget);
+    for (const marker of earlierMarkers) expect(cut, cut).toContain(marker);
+    expect(cut, cut).toContain('[truncated to preserve SessionStart context budget]');
+    expect(cut.endsWith(hint as string)).toBe(false);
+  }, 180_000);
 
   it('adds no hint when the switch is unset', () => {
     const dir = repoWithBeads('start-off');

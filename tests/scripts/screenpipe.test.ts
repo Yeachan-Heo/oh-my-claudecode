@@ -176,6 +176,20 @@ describe('screenpipe.mjs search: refusals', () => {
     expect(seen).toHaveLength(0);
   });
 
+  it('bounds a stalled service request and prints no success envelope or credentials', async () => {
+    handler = () => {
+      // Accept the request and never respond.
+    };
+    const started = Date.now();
+    const r = await runSearch([...WINDOW], { SCREENPIPE_URL: origin, SCREENPIPE_API_KEY: 'key-7f3a' });
+    const elapsed = Date.now() - started;
+    expect(r.code).toBe(1);
+    expect(elapsed).toBeLessThan(15_000);
+    expect(r.stderr).toContain('Screenpipe request failed');
+    expect(r.stderr).not.toContain('key-7f3a');
+    expect(r.stdout).toBe('');
+  }, 20_000);
+
   it('does not follow a redirect', async () => {
     handler = (_req, res) => {
       res.writeHead(302, { Location: '/elsewhere' });

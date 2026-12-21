@@ -19,6 +19,10 @@ const fixture = JSON.parse(readFileSync(process.env.FAKE_GH_FIXTURE, 'utf8'));
 appendFileSync(process.env.FAKE_GH_LOG, JSON.stringify(args) + '\\n');
 const [cmd, sub] = args;
 if (cmd === 'api') {
+  if (fixture.search_raw !== undefined) {
+    process.stdout.write(fixture.search_raw);
+    process.exit(0);
+  }
   const url = new URL(args[1], 'https://api.github.test/');
   const q = url.searchParams.get('q') ?? '';
   const page = Number(url.searchParams.get('page') ?? '1');
@@ -29,17 +33,29 @@ if (cmd === 'api') {
     if (q.includes('-label:plan') && item.labels.some((label) => label.name === 'plan')) return false;
     return true;
   });
-  const total = fixture.total_count ?? matches.length;
+  const total = fixture.page_totals ? (fixture.page_totals[page - 1] ?? fixture.total_count ?? matches.length) : (fixture.total_count ?? matches.length);
   const items = matches.slice((page - 1) * 2, page * 2);
   process.stdout.write(JSON.stringify({ total_count: total, incomplete_results: fixture.incomplete_results === true, items }));
   process.exit(0);
 }
 if ((cmd === 'issue' || cmd === 'pr') && sub === 'view') {
+  if (fixture.comment_errors?.[args[2]]) {
+    process.stderr.write(fixture.comment_errors[args[2]]);
+    process.exit(1);
+  }
+  if (fixture.comment_raw && Object.prototype.hasOwnProperty.call(fixture.comment_raw, args[2])) {
+    process.stdout.write(fixture.comment_raw[args[2]]);
+    process.exit(0);
+  }
   process.stdout.write(JSON.stringify({ comments: fixture.comments[args[2]] ?? [] }));
   process.exit(0);
 }
 if (cmd === 'repo' && sub === 'view') {
-  process.stdout.write(JSON.stringify({ nameWithOwner: 'octo/demo' }));
+  if (fixture.repo_error) {
+    process.stderr.write(fixture.repo_error + '\\n');
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify(fixture.repo_payload ?? { nameWithOwner: fixture.repo ?? 'octo/demo' }));
   process.exit(0);
 }
 process.stderr.write('fake gh: unexpected call ' + JSON.stringify(args) + '\\n');
@@ -69,8 +85,15 @@ function comment(body: string) {
 interface Fixture {
   items: (ReturnType<typeof issue> & { pull_request?: object })[];
   total_count?: number;
+  page_totals?: number[];
   incomplete_results?: boolean;
   comments: Record<string, ReturnType<typeof comment>[]>;
+  repo?: string;
+  repo_error?: string;
+  repo_payload?: Record<string, unknown>;
+  comment_errors?: Record<string, string>;
+  search_raw?: string;
+  comment_raw?: Record<string, string>;
 }
 
 const dirs: string[] = [];
@@ -79,7 +102,7 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function run(args: string[], fixture: Fixture) {
+function run(args: string[], fixture: Fixture, options: { stateDir?: string; path?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'plan-clusters-'));
   dirs.push(dir);
   const bin = join(dir, 'bin');
@@ -93,15 +116,16 @@ function run(args: string[], fixture: Fixture) {
   writeFileSync(fixturePath, JSON.stringify(fixture));
   const logPath = join(dir, 'gh.log');
   writeFileSync(logPath, '');
+  const stateDir = options.stateDir ?? join(dir, 'omc-state');
   const r = spawnSync(process.execPath, [SCRIPT, ...args], {
     cwd,
     encoding: 'utf8',
     env: {
       ...process.env,
-      PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
+      PATH: options.path ?? `${bin}${delimiter}${process.env.PATH ?? ''}`,
       FAKE_GH_FIXTURE: fixturePath,
       FAKE_GH_LOG: logPath,
-      OMC_STATE_DIR: join(dir, 'omc-state'),
+      OMC_STATE_DIR: stateDir,
       CLAUDE_PLUGIN_ROOT: '',
     },
   });
@@ -110,7 +134,7 @@ function run(args: string[], fixture: Fixture) {
     .filter(Boolean)
     .map((line) => JSON.parse(line));
   // The directory is not a git repository, so the OMC state root is OMC_STATE_DIR/non-git.
-  return { status: r.status, stdout: r.stdout, stderr: r.stderr, cwd, stateRoot: join(dir, 'omc-state', 'non-git'), calls };
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr, cwd, stateRoot: join(stateDir, 'non-git'), calls };
 }
 
 function searchQueries(calls: string[][]): string[] {
@@ -136,9 +160,9 @@ describe('plan-clusters issues-snapshot: complete snapshot', () => {
     const pageCalls = r.calls.filter((c) => c[0] === 'api').map((c) => new URL(c[1], 'https://api.github.test/').searchParams.get('page'));
     expect(pageCalls).toEqual(expect.arrayContaining(['1', '2']));
 
-    const dateDirs = readdirSync(join(r.stateRoot, 'plan-clusters'));
+    const dateDirs = readdirSync(join(r.stateRoot, 'plan-clusters', 'octo', 'demo'));
     expect(dateDirs).toHaveLength(1);
-    const data = JSON.parse(readFileSync(join(r.stateRoot, 'plan-clusters', dateDirs[0], 'issues.json'), 'utf8'));
+    const data = JSON.parse(readFileSync(join(r.stateRoot, 'plan-clusters', 'octo', 'demo', dateDirs[0], 'issues.json'), 'utf8'));
     expect(data.items.map((item: { number: number }) => item.number)).toEqual([1, 2, 3]);
     for (const item of data.items) {
       expect(Array.isArray(item.comments)).toBe(true);
@@ -155,6 +179,72 @@ describe('plan-clusters issues-snapshot: complete snapshot', () => {
   });
 });
 
+describe('plan-clusters issues-snapshot: repository discovery', () => {
+  it('discovers the current repository with gh repo view when --repo is omitted', () => {
+    const fixture: Fixture = {
+      repo: 'octo/discovered',
+      items: [issue(1)],
+      comments: { '1': [] },
+    };
+    const r = run([], fixture);
+
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.calls[0]).toEqual(['repo', 'view', '--json', 'nameWithOwner']);
+    expect(searchQueries(r.calls).every((q) => q.startsWith('repo:octo/discovered '))).toBe(true);
+    const dateDirs = readdirSync(join(r.stateRoot, 'plan-clusters', 'octo', 'discovered'));
+    expect(dateDirs).toHaveLength(1);
+    const data = JSON.parse(readFileSync(join(r.stateRoot, 'plan-clusters', 'octo', 'discovered', dateDirs[0], 'issues.json'), 'utf8'));
+    expect(data).toMatchObject({ repo: 'octo/discovered' });
+    expect(data.items.map((item: { number: number }) => item.number)).toEqual([1]);
+  });
+
+  it('exits 1 and writes no snapshot when repository discovery fails', () => {
+    const fixture: Fixture = {
+      repo_error: 'not a git repository',
+      items: [],
+      comments: {},
+    };
+    const r = run([], fixture);
+
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('gh repo view failed');
+    expect(r.calls).toEqual([['repo', 'view', '--json', 'nameWithOwner']]);
+    expect(existsSync(join(r.stateRoot, 'plan-clusters'))).toBe(false);
+  });
+});
+
+describe('plan-clusters issues-snapshot: malformed repository discovery metadata', () => {
+  it.each([
+    { name: 'empty discovery metadata', payload: {}, diagnostic: 'repository name is not OWNER/NAME: undefined' },
+    { name: 'a dot-dot discovery segment', payload: { nameWithOwner: 'owner/..' }, diagnostic: 'repository name is not OWNER/NAME: owner/..' },
+  ])('rejects $name without downstream calls or writing state', ({ payload, diagnostic }) => {
+    const failing: Fixture = { items: [issue(1)], comments: {}, repo_payload: payload };
+    const shared = mkdtempSync(join(tmpdir(), 'plan-clusters-state-'));
+    dirs.push(shared);
+    const successful = run(['--repo', 'octo/demo'], { items: [issue(2)], comments: { '2': [] } }, { stateDir: shared });
+    expect(successful.status, successful.stderr).toBe(0);
+    const root = join(shared, 'non-git', 'plan-clusters', 'octo', 'demo');
+    const beforeFiles = readdirSync(root);
+    const snapshotPath = join(root, beforeFiles[0], 'issues.json');
+    const before = readFileSync(snapshotPath, 'utf8');
+
+    const failed = run([], failing, { stateDir: shared });
+    expect(failed.status).toBe(1);
+    expect(failed.stderr).toContain(diagnostic);
+    expect(failed.stdout).toBe('');
+    expect(failed.calls).toEqual([['repo', 'view', '--json', 'nameWithOwner']]);
+    expect(readdirSync(root)).toEqual(beforeFiles);
+    expect(readFileSync(snapshotPath, 'utf8')).toBe(before);
+
+    const fresh = run([], failing);
+    expect(fresh.status).toBe(1);
+    expect(fresh.stderr).toContain(diagnostic);
+    expect(fresh.stdout).toBe('');
+    expect(fresh.calls).toEqual([['repo', 'view', '--json', 'nameWithOwner']]);
+    expect(existsSync(join(fresh.stateRoot, 'plan-clusters'))).toBe(false);
+  });
+});
+
 describe('plan-clusters issues-snapshot: incomplete snapshot', () => {
   it('exits 1 with incomplete: X of Y and writes no file when fewer items arrive than total_count', () => {
     const fixture: Fixture = {
@@ -166,6 +256,22 @@ describe('plan-clusters issues-snapshot: incomplete snapshot', () => {
 
     expect(r.status).toBe(1);
     expect(r.stderr).toContain('incomplete: 2 of 3');
+    expect(existsSync(join(r.stateRoot, 'plan-clusters'))).toBe(false);
+  });
+});
+
+describe('plan-clusters issues-snapshot: changing totals', () => {
+  it('exits 1 without writing when total_count shrinks between pages and leaves excess collected items', () => {
+    const fixture: Fixture = {
+      items: [issue(1), issue(2)],
+      total_count: 3,
+      page_totals: [3, 1],
+      comments: {},
+    };
+    const r = run(['--repo', 'octo/demo'], fixture);
+
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('incomplete: total_count changed during pagination');
     expect(existsSync(join(r.stateRoot, 'plan-clusters'))).toBe(false);
   });
 });
@@ -202,6 +308,19 @@ describe('plan-clusters issues-snapshot: search cap', () => {
 });
 
 describe('plan-clusters issues-snapshot: --check-end-state', () => {
+  it.each([
+    { name: 'empty backlog', items: [] },
+    { name: 'only plan masters', items: [issue(1, ['plan']), issue(2, ['plan'])] },
+  ])('exits 0 with the clean message for an $name and writes no snapshot', ({ items }) => {
+    const fixture: Fixture = { items, comments: {} };
+    const r = run(['--repo', 'octo/demo', '--check-end-state'], fixture);
+
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toBe('no open issues without the plan label\n');
+    expect(r.calls.some((c) => (c[0] === 'issue' || c[0] === 'pr') && c[1] === 'view')).toBe(false);
+    expect(existsSync(join(r.stateRoot, 'plan-clusters'))).toBe(false);
+  });
+
   it('exits 1 and lists the open issues without the plan label', () => {
     const fixture: Fixture = {
       items: [issue(1, ['plan']), issue(2, ['plan']), issue(5)],
@@ -268,9 +387,109 @@ describe('plan-clusters issues-snapshot: --prs', () => {
     expect(r.status, r.stderr).toBe(0);
     expect(searchQueries(r.calls).every((q) => q.includes('is:pr'))).toBe(true);
     expect(r.calls.some((c) => c[0] === 'pr' && c[1] === 'view' && c[2] === '7')).toBe(true);
-    const dateDirs = readdirSync(join(r.stateRoot, 'plan-clusters'));
-    const data = JSON.parse(readFileSync(join(r.stateRoot, 'plan-clusters', dateDirs[0], 'prs.json'), 'utf8'));
+    const dateDirs = readdirSync(join(r.stateRoot, 'plan-clusters', 'octo', 'demo'));
+    const data = JSON.parse(readFileSync(join(r.stateRoot, 'plan-clusters', 'octo', 'demo', dateDirs[0], 'prs.json'), 'utf8'));
     expect(data.items.map((item: { number: number }) => item.number)).toEqual([7]);
+  });
+});
+
+describe('plan-clusters issues-snapshot: malformed gh JSON', () => {
+  it.each([
+    {
+      name: 'search',
+      failing: { items: [issue(1)], comments: {}, search_raw: '{broken' } as Fixture,
+    },
+    {
+      name: 'comment',
+      failing: { items: [issue(1)], comments: { '1': [] }, comment_raw: { '1': '{broken' } } as Fixture,
+    },
+  ])('exits 1 with the non-JSON diagnostic and writes no snapshot for malformed $name output', ({ failing }) => {
+    const r = run(['--repo', 'octo/demo'], failing);
+
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('returned non-JSON output');
+    expect(r.stdout).toBe('');
+    expect(existsSync(join(r.stateRoot, 'plan-clusters'))).toBe(false);
+  });
+
+  it.each([
+    {
+      name: 'search',
+      failing: { items: [issue(1)], comments: {}, search_raw: '{broken' } as Fixture,
+    },
+    {
+      name: 'comment',
+      failing: { items: [issue(1)], comments: { '1': [] }, comment_raw: { '1': '{broken' } } as Fixture,
+    },
+  ])('does not overwrite an existing snapshot when $name output is malformed', ({ failing }) => {
+    const shared = mkdtempSync(join(tmpdir(), 'plan-clusters-state-'));
+    dirs.push(shared);
+    const successful = run(['--repo', 'octo/demo'], { items: [issue(2)], comments: { '2': [] } }, { stateDir: shared });
+    expect(successful.status, successful.stderr).toBe(0);
+    const root = join(shared, 'non-git', 'plan-clusters', 'octo', 'demo');
+    const beforeFiles = readdirSync(root);
+    const snapshotPath = join(root, beforeFiles[0], 'issues.json');
+    const before = readFileSync(snapshotPath, 'utf8');
+
+    const failed = run(['--repo', 'octo/demo'], failing, { stateDir: shared });
+    expect(failed.status).toBe(1);
+    expect(failed.stderr).toContain('returned non-JSON output');
+    expect(failed.stdout).toBe('');
+    expect(readdirSync(root)).toEqual(beforeFiles);
+    expect(readFileSync(snapshotPath, 'utf8')).toBe(before);
+  });
+});
+
+describe('plan-clusters issues-snapshot: comment fetch failures', () => {
+  it('exits 1 and neither writes nor overwrites a snapshot when a later comment lookup fails', () => {
+    const shared = mkdtempSync(join(tmpdir(), 'plan-clusters-state-'));
+    dirs.push(shared);
+    const failing: Fixture = {
+      items: [issue(1), issue(2)],
+      comments: { '1': [], '2': [] },
+      comment_errors: { '2': 'gh: HTTP 500' },
+    };
+
+    const first = run(['--repo', 'octo/demo'], failing, { stateDir: shared });
+    expect(first.status).toBe(1);
+    expect(first.stderr).toContain('gh issue view failed');
+    expect(first.stderr).toContain('HTTP 500');
+    expect(existsSync(join(shared, 'non-git', 'plan-clusters'))).toBe(false);
+
+    const successful = run(['--repo', 'octo/demo'], { items: [issue(1)], comments: { '1': [] } }, { stateDir: shared });
+    expect(successful.status, successful.stderr).toBe(0);
+    const root = join(shared, 'non-git', 'plan-clusters', 'octo', 'demo');
+    const dateDirs = readdirSync(root);
+    const snapshotPath = join(root, dateDirs[0], 'issues.json');
+    const before = readFileSync(snapshotPath, 'utf8');
+
+    const failedLater = run(['--repo', 'octo/demo'], failing, { stateDir: shared });
+    expect(failedLater.status).toBe(1);
+    expect(failedLater.stderr).toContain('HTTP 500');
+    expect(readFileSync(snapshotPath, 'utf8')).toBe(before);
+  });
+});
+
+describe('plan-clusters issues-snapshot: repository namespacing', () => {
+  it('writes two repositories sharing a state root on the same date into separate snapshot paths', () => {
+    const shared = mkdtempSync(join(tmpdir(), 'plan-clusters-state-'));
+    dirs.push(shared);
+    const first = run(['--repo', 'octo/demo'], { items: [issue(1)], comments: { '1': [] } }, { stateDir: shared });
+    expect(first.status, first.stderr).toBe(0);
+    const second = run(['--repo', 'octo/other'], { items: [issue(2)], comments: { '2': [] } }, { stateDir: shared });
+    expect(second.status, second.stderr).toBe(0);
+
+    const root = join(shared, 'non-git', 'plan-clusters');
+    const files = (readdirSync(root, { recursive: true }) as string[]).filter((p) => p.endsWith('issues.json'));
+    expect(files).toHaveLength(2);
+    const demoDates = readdirSync(join(root, 'octo', 'demo'));
+    const demo = JSON.parse(readFileSync(join(root, 'octo', 'demo', demoDates[0], 'issues.json'), 'utf8'));
+    expect(demo).toMatchObject({ repo: 'octo/demo' });
+    expect(demo.items.map((item: { number: number }) => item.number)).toEqual([1]);
+    const otherDates = readdirSync(join(root, 'octo', 'other'));
+    const other = JSON.parse(readFileSync(join(root, 'octo', 'other', otherDates[0], 'issues.json'), 'utf8'));
+    expect(other).toMatchObject({ repo: 'octo/other' });
+    expect(other.items.map((item: { number: number }) => item.number)).toEqual([2]);
   });
 });
 
@@ -284,11 +503,48 @@ describe('plan-clusters issues-snapshot: multirepo-paths gate', () => {
 });
 
 describe('plan-clusters issues-snapshot: command line', () => {
+  it('fails closed when gh is not on PATH without writing or overwriting a snapshot', () => {
+    const shared = mkdtempSync(join(tmpdir(), 'plan-clusters-state-'));
+    dirs.push(shared);
+    const emptyBin = mkdtempSync(join(tmpdir(), 'plan-clusters-nogh-'));
+    dirs.push(emptyBin);
+    const successful = run(['--repo', 'octo/demo'], { items: [issue(2)], comments: { '2': [] } }, { stateDir: shared });
+    expect(successful.status, successful.stderr).toBe(0);
+    const root = join(shared, 'non-git', 'plan-clusters', 'octo', 'demo');
+    const beforeFiles = readdirSync(root);
+    const snapshotPath = join(root, beforeFiles[0], 'issues.json');
+    const before = readFileSync(snapshotPath, 'utf8');
+
+    const failed = run(['--repo', 'octo/demo'], { items: [issue(1)], comments: { '1': [] } }, { stateDir: shared, path: emptyBin });
+    expect(failed.status).toBe(1);
+    expect(failed.stderr).toContain('gh is not on PATH');
+    expect(failed.stderr).toContain('install the GitHub CLI');
+    expect(failed.stdout).toBe('');
+    expect(readdirSync(root)).toEqual(beforeFiles);
+    expect(readFileSync(snapshotPath, 'utf8')).toBe(before);
+
+    const fresh = run(['--repo', 'octo/demo'], { items: [issue(1)], comments: { '1': [] } }, { path: emptyBin });
+    expect(fresh.status).toBe(1);
+    expect(fresh.stderr).toContain('install the GitHub CLI');
+    expect(fresh.stdout).toBe('');
+    expect(existsSync(join(fresh.stateRoot, 'plan-clusters'))).toBe(false);
+  });
+
   it('refuses an unknown option before calling gh', () => {
     const r = run(['--bogus'], { items: [], comments: {} });
 
     expect(r.status).toBe(1);
     expect(r.stderr).toContain('unknown option --bogus');
     expect(r.calls).toEqual([]);
+  });
+
+  it.each(['not-a-repo', 'owner/repo/extra', './repo', '../repo', 'owner/.', 'owner/..'])('refuses invalid --repo %s before calling gh or writing state', (repo) => {
+    const r = run(['--repo', repo], { items: [], comments: {} });
+
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('--repo must be OWNER/NAME');
+    expect(r.stdout).toBe('');
+    expect(r.calls).toEqual([]);
+    expect(existsSync(join(r.stateRoot, 'plan-clusters'))).toBe(false);
   });
 });

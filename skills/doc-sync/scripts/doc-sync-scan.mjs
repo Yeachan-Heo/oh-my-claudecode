@@ -4,7 +4,8 @@
 // rules from claude-octopus .claude/skills/skill-doc-sync/SKILL.md (MIT): the comparison-base order, the risky heading
 // list, and the path and version staleness checks. Node built-ins only.
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { posix } from 'node:path';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -62,7 +63,13 @@ function findMarkdownDocs() {
   return tracked
     .filter((path) => path.split('/').length <= DOC_DEPTH)
     .filter((path) => !path.split('/').slice(0, -1).some((dir) => SKIP_DIRS.has(dir)))
-    .filter((path) => existsSync(path))
+    .filter((path) => {
+      try {
+        return existsSync(path) && !lstatSync(path).isSymbolicLink();
+      } catch {
+        return false;
+      }
+    })
     .sort((a, b) => a.split('/').length - b.split('/').length || (a < b ? -1 : a > b ? 1 : 0));
 }
 
@@ -122,6 +129,27 @@ function diffFacts(base) {
   return { paths, versions };
 }
 
+function readTomlVersion(text, tables) {
+  const versions = new Map();
+  let currentTable = null;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === '' || line.startsWith('#')) continue;
+    const header = line.match(/^\[([^\]]+)\]\s*(?:#.*)?$/);
+    if (header) {
+      currentTable = header[1].trim();
+      continue;
+    }
+    if (currentTable === null || !tables.includes(currentTable) || versions.has(currentTable)) continue;
+    const match = line.match(/^version\s*=\s*(?:"([^"]+)"|'([^']+)')/);
+    if (match) versions.set(currentTable, match[1] ?? match[2]);
+  }
+  for (const table of tables) {
+    if (versions.has(table)) return versions.get(table);
+  }
+  return null;
+}
+
 function readVersion(file, text) {
   if (file === 'package.json') {
     try {
@@ -132,8 +160,9 @@ function readVersion(file, text) {
     }
   }
   if (file === 'VERSION') return text.trim() || null;
-  const match = text.match(/^version\s*=\s*"([^"]+)"/m);
-  return match ? match[1] : null;
+  if (file === 'Cargo.toml') return readTomlVersion(text, ['package', 'workspace.package']);
+  if (file === 'pyproject.toml') return readTomlVersion(text, ['project', 'tool.poetry']);
+  return null;
 }
 
 function dirtyDocs() {
@@ -149,31 +178,255 @@ function dirtyDocs() {
   return dirty;
 }
 
+function parseBlockquoteLine(line) {
+  let rest = line;
+  let depth = 0;
+  for (;;) {
+    const match = rest.match(/^ {0,3}>[ \t]?(.*)$/);
+    if (match === null) return { raw: line, content: rest, depth };
+    depth += 1;
+    rest = match[1];
+  }
+}
+
+function stripBlockquotePrefixes(line, count) {
+  let rest = line;
+  for (let i = 0; i < count; i += 1) {
+    const match = rest.match(/^ {0,3}>[ \t]?(.*)$/);
+    if (match === null) return rest;
+    rest = match[1];
+  }
+  return rest;
+}
+
+function stripListItemPrefixWithWidth(line) {
+  let rest = line;
+  let width = 0;
+  for (;;) {
+    const match = rest.match(/^( {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+)(.*)$/);
+    if (match === null) return { content: rest, width };
+    width += match[1].length;
+    rest = match[2];
+  }
+}
+
+function stripListItemPrefix(line) {
+  return stripListItemPrefixWithWidth(line).content;
+}
+
+function normalizeListContinuation(line, listIndent) {
+  if (listIndent > 0) {
+    const leading = line.match(/^ */)[0].length;
+    if (line.trim() !== '' && leading >= listIndent) return line.slice(listIndent);
+  }
+  return stripListItemPrefix(line);
+}
+
 function riskyHeadings(text) {
   const risky = [];
-  let inFence = false;
-  for (const line of text.split('\n')) {
-    if (/^\s*(```|~~~)/.test(line)) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence) continue;
-    const heading = line.match(/^#{1,6}\s+(.*?)\s*#*\s*$/);
-    if (!heading) continue;
-    const title = heading[1];
+  const nodes = text.split(/\r?\n/).map(parseBlockquoteLine);
+  const lines = nodes.map((node) => node.content);
+  const setextUnderline = /^ {0,3}(?:=+|-+)[ \t]*$/;
+  const riskyTitle = (title) => {
     if (RISKY_HEADINGS.some((word) => new RegExp(`\\b${escapeRegExp(word)}\\b`, 'i').test(title))) {
       risky.push(title);
+    }
+  };
+  let fenceChar = null;
+  let fenceLength = 0;
+  let fenceDepth = 0;
+  let fenceListIndent = 0;
+  let listIndent = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const listItem = stripListItemPrefixWithWidth(line);
+    const leadingSpaces = line.match(/^ */)[0].length;
+    if (listItem.width > 0) listIndent = listItem.width;
+    else if (line.trim() !== '' && leadingSpaces < listIndent) listIndent = 0;
+    const containerPrefixWidth =
+      listItem.width > 0 ? listItem.width : listIndent > 0 && leadingSpaces >= listIndent ? listIndent : 0;
+    const containerLine = containerPrefixWidth > 0 ? line.slice(containerPrefixWidth) : line;
+    if (fenceChar !== null && fenceDepth > 0 && nodes[i].depth < fenceDepth) {
+      fenceChar = null;
+      fenceLength = 0;
+      fenceDepth = 0;
+      fenceListIndent = 0;
+    }
+    if (fenceChar !== null) {
+      const rawCandidate = fenceDepth > 0 ? stripBlockquotePrefixes(nodes[i].raw, fenceDepth) : nodes[i].raw;
+      if (fenceListIndent > 0 && rawCandidate.trim() !== '' && !rawCandidate.startsWith(' '.repeat(fenceListIndent))) {
+        fenceChar = null;
+        fenceLength = 0;
+        fenceDepth = 0;
+        fenceListIndent = 0;
+      } else {
+        const candidate = fenceListIndent > 0 ? rawCandidate.slice(fenceListIndent) : rawCandidate;
+        const fence = candidate.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+        if (fence && fence[1][0] === fenceChar && fence[1].length >= fenceLength && fence[2].trim() === '') {
+          fenceChar = null;
+          fenceLength = 0;
+          fenceDepth = 0;
+          fenceListIndent = 0;
+        }
+        continue;
+      }
+    }
+    if (fenceChar === null) {
+      const fence = containerLine.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+      if (fence && !(fence[1][0] === '`' && fence[2].includes('`'))) {
+        fenceChar = fence[1][0];
+        fenceLength = fence[1].length;
+        fenceDepth = nodes[i].depth;
+        fenceListIndent = containerPrefixWidth;
+        continue;
+      }
+    }
+    const heading = containerLine.match(/^ {0,3}#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*$/);
+    if (heading) {
+      riskyTitle(heading[1]);
+      continue;
+    }
+    if (line.trim() === '' || setextUnderline.test(containerLine)) continue;
+    const paragraph = [line.trim()];
+    let j = i + 1;
+    let setext = false;
+    while (j < lines.length) {
+      if (setextUnderline.test(normalizeListContinuation(lines[j], listIndent))) {
+        setext = true;
+        break;
+      }
+      const next = lines[j];
+      const nextContainer = normalizeListContinuation(next, listIndent);
+      if (
+        next.trim() === '' ||
+        /^ {0,3}#{1,6}[ \t]+/.test(nextContainer) ||
+        /^ {0,3}(`{3,}|~{3,})/.test(nextContainer)
+      ) break;
+      paragraph.push(next.trim());
+      j++;
+    }
+    if (setext) {
+      riskyTitle(paragraph.join(' '));
+      i = j;
+    } else {
+      i = j - 1;
     }
   }
   return risky;
 }
 
-function staleFindings(text, facts) {
+function markdownLinkTargets(text) {
+  const targets = [];
+  for (let i = 0; i < text.length - 1; i++) {
+    if (text[i] !== ']' || text[i + 1] !== '(') continue;
+    let j = i + 2;
+    while (j < text.length && /\s/.test(text[j])) j++;
+    const innerStart = j;
+    let depth = 1;
+    let titleQuote = null;
+    while (j < text.length) {
+      const char = text[j];
+      if (char === '\\' && j + 1 < text.length) {
+        j += 2;
+        continue;
+      }
+      if (titleQuote !== null) {
+        if (char === titleQuote) titleQuote = null;
+        j++;
+        continue;
+      }
+      if ((char === '"' || char === "'") && (j === innerStart || /\s/.test(text[j - 1]))) {
+        titleQuote = char;
+        j++;
+        continue;
+      }
+      if (char === '(') depth += 1;
+      else if (char === ')') {
+        depth -= 1;
+        if (depth === 0) break;
+      }
+      j++;
+    }
+    if (depth !== 0) continue;
+    const inner = text.slice(innerStart, j).trim();
+    let target = '';
+    if (inner.startsWith('<')) {
+      const end = inner.indexOf('>');
+      if (end !== -1) target = inner.slice(1, end);
+    } else {
+      let nested = 0;
+      let end = inner.length;
+      for (let k = 0; k < inner.length; k++) {
+        const char = inner[k];
+        if (char === '\\' && k + 1 < inner.length) {
+          k++;
+          continue;
+        }
+        if (char === '(') nested += 1;
+        else if (char === ')') nested = Math.max(0, nested - 1);
+        else if (/\s/.test(char) && nested === 0) {
+          end = k;
+          break;
+        }
+      }
+      target = inner.slice(0, end).trim();
+    }
+    if (target !== '') targets.push(target);
+  }
+  const referenceText = text
+    .split(/\r?\n/)
+    .map((line) => stripListItemPrefix(parseBlockquoteLine(line).content))
+    .join('\n');
+  for (const match of referenceText.matchAll(/^ {0,3}\[[^\]]+\]:[ \t]*(?:\r?\n[ \t]*)?(?:<([^>]+)>|(\S+))(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$/gm)) {
+    targets.push(match[1] ?? match[2]);
+  }
+  return targets;
+}
+
+const MARKDOWN_ESCAPABLE = '!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~';
+
+function unescapeMarkdownDestination(value) {
+  let out = '';
+  for (let i = 0; i < value.length; i += 1) {
+    if (value[i] === '\\' && i + 1 < value.length && MARKDOWN_ESCAPABLE.includes(value[i + 1])) {
+      out += value[i + 1];
+      i += 1;
+    } else {
+      out += value[i];
+    }
+  }
+  return out;
+}
+
+function normalizeLocalLink(docPath, rawTarget) {
+  let target = unescapeMarkdownDestination(rawTarget.trim());
+  if (target === '' || target.startsWith('#') || target.startsWith('//')) return null;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(target)) return null;
+  const suffix = target.search(/[?#]/);
+  if (suffix !== -1) target = target.slice(0, suffix);
+  if (target === '') return null;
+  try {
+    target = decodeURIComponent(target);
+  } catch {
+    return null;
+  }
+  const resolved = target.startsWith('/')
+    ? posix.normalize(target.slice(1))
+    : posix.normalize(posix.join(posix.dirname(docPath), target));
+  return resolved === '' ? null : resolved;
+}
+
+function staleFindings(text, facts, docPath) {
   const stale = [];
+  const linkedPaths = new Set(
+    markdownLinkTargets(text)
+      .map((target) => normalizeLocalLink(docPath, target))
+      .filter((target) => target !== null),
+  );
   for (const { old, new: replacement } of facts.paths) {
     // Only a backticked, quoted, or link-target mention counts; a bare word in prose is not a reference.
-    const mention = new RegExp(`(?<=[\`'"(<])${escapeRegExp(old)}(?=[\`'")>#])`);
-    if (mention.test(text)) stale.push({ kind: 'path', old, new: replacement });
+    const mention = new RegExp(`(?<=[\`'"(<])${escapeRegExp(old)}(?=:\\d+(?:-\\d+)?[\`'")>#]|[\`'")>#])`);
+    if (mention.test(text) || linkedPaths.has(old)) stale.push({ kind: 'path', old, new: replacement });
   }
   for (const { old, new: replacement } of facts.versions) {
     const mention = new RegExp(`(?<![\\d.])${escapeRegExp(old)}(?![\\d]|\\.\\d)`);
@@ -205,7 +458,7 @@ function scan(args) {
       path,
       dirty: dirty.has(path),
       risky_sections: riskyHeadings(text),
-      stale: staleFindings(text, facts),
+      stale: staleFindings(text, facts, path),
     };
   });
   const diffStat = git(['diff', '--stat', '-M', base, 'HEAD']);

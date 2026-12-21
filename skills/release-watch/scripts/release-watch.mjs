@@ -9,8 +9,8 @@
  * hours 6 to 24.
  *
  *   release-watch.mjs start --repo OWNER/REPO --tag TAG [--package NAME] [--probe-json ARGV]... [--window-hours 24]
- *   release-watch.mjs sweep TAG [--acknowledge-gaps]
- *   release-watch.mjs triage TAG ISSUE...
+ *   release-watch.mjs sweep [--repo OWNER/REPO] TAG [--acknowledge-gaps]
+ *   release-watch.mjs triage [--repo OWNER/REPO] TAG ISSUE...
  *
  * Exit codes: 0 when the sweep printed and no surface failed, 1 when a surface failed or the state cannot be used,
  * 2 for a usage error. gh and custom probes run without a shell. npm runs through a shell only on Windows, and
@@ -18,13 +18,15 @@
  */
 
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
+import { withStateFileLockSync } from '../../../scripts/lib/state-lock.mjs';
 
 hardenWindowsExeSearch();
 
@@ -50,7 +52,7 @@ const PACKAGE_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 const ISSUE_PATTERN = /^[1-9]\d*$/;
 const USAGE =
   'usage: release-watch.mjs start --repo OWNER/REPO --tag TAG [--package NAME] [--probe-json ARGV]... [--window-hours 1-24]' +
-  ' | sweep TAG [--acknowledge-gaps] | triage TAG ISSUE...';
+  ' | sweep [--repo OWNER/REPO] TAG [--acknowledge-gaps] | triage [--repo OWNER/REPO] TAG ISSUE...';
 
 /**
  * Seconds until the next check. A surface that is pending, failing or new keeps the 45 s cadence at any age; a steady
@@ -111,12 +113,18 @@ function parseProbe(text) {
   return argv;
 }
 
+function parseRepo(value) {
+  if (value === undefined || !REPO_PATTERN.test(value)) throw usage('--repo must be OWNER/REPO');
+  const [owner, name] = value.split('/');
+  if (owner === '.' || owner === '..' || name === '.' || name === '..') throw usage('--repo must be OWNER/REPO');
+  return value.toLowerCase();
+}
+
 function parseStart(args) {
   const { values, probes, positional } = parseOptions(args);
   if (positional.length > 0) throw usage(`unexpected argument ${positional[0]}`);
-  const repo = values.get('--repo');
+  const repo = parseRepo(values.get('--repo'));
   const tag = values.get('--tag');
-  if (repo === undefined || !REPO_PATTERN.test(repo)) throw usage('--repo must be OWNER/REPO');
   if (tag === undefined || !TAG_PATTERN.test(tag)) throw usage('--tag must be a release tag such as v1.2.3');
   const packageName = values.get('--package') ?? null;
   const version = SEMVER_PATTERN.test(tag.replace(/^v/, '')) ? tag.replace(/^v/, '') : null;
@@ -132,56 +140,144 @@ function parseStart(args) {
   return { repo, tag, version, packageName, windowHours, probes: probes.map(parseProbe) };
 }
 
-async function statePath(tag) {
-  return join(await resolveOmcStateRoot(process.cwd()), 'release-watch', `${tag}.json`);
+async function statePath(repo, tag) {
+  const [owner, name] = repo.split('/');
+  return join(await resolveOmcStateRoot(process.cwd()), 'release-watch', owner, name, `${tag}.json`);
 }
 
-async function writeState(tag, state) {
-  const path = await statePath(tag);
+async function findStatePaths(tag) {
+  const base = join(await resolveOmcStateRoot(process.cwd()), 'release-watch');
+  if (!existsSync(base)) return [];
+  const found = [];
+  for (const owner of readdirSync(base, { withFileTypes: true })) {
+    if (!owner.isDirectory()) continue;
+    for (const name of readdirSync(join(base, owner.name), { withFileTypes: true })) {
+      if (!name.isDirectory()) continue;
+      const candidate = join(base, owner.name, name.name, `${tag}.json`);
+      if (existsSync(candidate)) found.push(candidate);
+    }
+  }
+  return found.sort();
+}
+
+async function resolveStatePath(repo, tag) {
+  if (repo !== null) return statePath(repo, tag);
+  const matches = await findStatePaths(tag);
+  if (matches.length === 0) throw new Error(`no release watch for ${tag} here; run start first`);
+  if (matches.length > 1) {
+    throw new Error(`multiple release watches exist for ${tag}; pass --repo OWNER/REPO to select one`);
+  }
+  return matches[0];
+}
+
+const LOCK_RETRY_MS = 25;
+const LOCK_ORPHAN_MS = 30_000;
+const LOCK_WAIT_MAX_MS = 30 * 60_000;
+
+function pidIsAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code !== 'ESRCH';
+  }
+}
+
+function readLockOwner(lockDir) {
+  try {
+    const owner = JSON.parse(readFileSync(join(lockDir, 'owner.json'), 'utf8'));
+    return owner !== null && typeof owner === 'object' ? owner : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLockOwner(lockDir, token) {
+  writeFileSync(join(lockDir, 'owner.json'), JSON.stringify({ token, pid: process.pid, createdAt: new Date().toISOString() }));
+}
+
+function removeOwnedLockDir(lockDir, token) {
+  const owner = readLockOwner(lockDir);
+  if (owner?.token !== token) return false;
+  try {
+    rmSync(lockDir, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isStaleLockDir(lockDir) {
+  const owner = readLockOwner(lockDir);
+  if (owner === null) {
+    try {
+      return Date.now() - statSync(lockDir).mtimeMs > LOCK_ORPHAN_MS;
+    } catch {
+      return false;
+    }
+  }
+  return Number.isSafeInteger(owner.pid) && owner.pid > 0 && !pidIsAlive(owner.pid);
+}
+
+/** Serializes stale-lock reclamation using OMC's cross-process state lock so competing reclaimers cannot race. */
+function reclaimStaleWatchLock(lockDir) {
+  const result = withStateFileLockSync(`${lockDir}.reclaim`, () => {
+    // Clean any legacy reclaim directory left by older runs; no active reclaimer can exist outside this lock.
+    try {
+      rmSync(`${lockDir}.reclaim`, { recursive: true, force: true });
+    } catch {}
+    if (!isStaleLockDir(lockDir)) return;
+    const owner = readLockOwner(lockDir);
+    if (owner?.token) removeOwnedLockDir(lockDir, owner.token);
+    else {
+      try {
+        rmSync(lockDir, { recursive: true, force: true });
+      } catch {}
+    }
+  });
+  if (!result.acquired) {
+    throw new Error(`timed out waiting for release-watch reclaim lock: ${lockDir}`);
+  }
+}
+
+/** Serializes read-modify-write state changes for one watch across concurrent sweep and triage processes. */
+async function withWatchLock(filePath, callback) {
+  const lockDir = `${filePath}.lock`;
+  mkdirSync(dirname(lockDir), { recursive: true });
+  const waitStarted = Date.now();
+  while (true) {
+    try {
+      mkdirSync(lockDir);
+      break;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      if (isStaleLockDir(lockDir)) {
+        reclaimStaleWatchLock(lockDir);
+        continue;
+      }
+      if (Date.now() - waitStarted > LOCK_WAIT_MAX_MS) {
+        throw new Error(`timed out waiting for release-watch lock: ${lockDir}`);
+      }
+      await new Promise((resolveWait) => setTimeout(resolveWait, LOCK_RETRY_MS));
+    }
+  }
+  const token = randomUUID();
+  try {
+    writeLockOwner(lockDir, token);
+    return await callback();
+  } finally {
+    removeOwnedLockDir(lockDir, token);
+  }
+}
+
+async function writeStateAt(path, state) {
   mkdirSync(dirname(path), { recursive: true });
   const temporary = `${path}.${process.pid}.tmp`;
   writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`);
   renameSync(temporary, path);
 }
 
-async function start(options) {
-  if (existsSync(await statePath(options.tag))) {
-    throw new Error(`release watch for ${options.tag} already exists; sweep it instead of starting again`);
-  }
-  const commit = await resolveTagCommit(options.repo, options.tag);
-  const now = Date.now();
-  const nextCheckAt = iso(now + UNSETTLED_DELAY_S * 1000);
-  const state = {
-    schema_version: SCHEMA_VERSION,
-    repo: options.repo,
-    tag: options.tag,
-    version: options.version,
-    commit,
-    package: options.packageName,
-    window_hours: options.windowHours,
-    probes: options.probes,
-    started_at: iso(now),
-    next_check_at: nextCheckAt,
-    last_delay_seconds: UNSETTLED_DELAY_S,
-    missed_checks: 0,
-    unsettled: false,
-    done: false,
-    history: [],
-    triaged_issues: [],
-  };
-  await writeState(options.tag, state);
-  return {
-    tag: options.tag,
-    repo: options.repo,
-    commit,
-    started_at: state.started_at,
-    window_open_until: iso(now + options.windowHours * HOUR_S * 1000),
-    next_check_at: nextCheckAt,
-  };
-}
-
-async function readState(tag) {
-  const path = await statePath(tag);
+async function readStateAt(path, tag) {
   if (!existsSync(path)) throw new Error(`no release watch for ${tag} here; run start first`);
   let state;
   try {
@@ -195,25 +291,72 @@ async function readState(tag) {
   return state;
 }
 
+async function start(options) {
+  const path = await statePath(options.repo, options.tag);
+  return withWatchLock(path, async () => {
+    if (existsSync(path)) {
+      throw new Error(`release watch for ${options.tag} on ${options.repo} already exists; sweep it instead of starting again`);
+    }
+    const commit = await resolveTagCommit(options.repo, options.tag);
+    const now = Date.now();
+    const nextCheckAt = iso(now + UNSETTLED_DELAY_S * 1000);
+    const state = {
+      schema_version: SCHEMA_VERSION,
+      repo: options.repo,
+      tag: options.tag,
+      version: options.version,
+      commit,
+      package: options.packageName,
+      window_hours: options.windowHours,
+      probes: options.probes,
+      started_at: iso(now),
+      next_check_at: nextCheckAt,
+      last_delay_seconds: UNSETTLED_DELAY_S,
+      missed_checks: 0,
+      unsettled: false,
+      done: false,
+      history: [],
+      triaged_issues: [],
+    };
+    await writeStateAt(path, state);
+    return {
+      tag: options.tag,
+      repo: options.repo,
+      commit,
+      started_at: state.started_at,
+      window_open_until: iso(now + options.windowHours * HOUR_S * 1000),
+      next_check_at: nextCheckAt,
+    };
+  });
+}
+
 function parseSweep(args) {
   const acknowledgeGaps = args.includes('--acknowledge-gaps');
   const { values, probes, positional } = parseOptions(args.filter((arg) => arg !== '--acknowledge-gaps'));
-  if (positional.length !== 1 || values.size > 0 || probes.length > 0) {
-    throw usage('sweep takes exactly one TAG and optionally --acknowledge-gaps');
+  for (const option of values.keys()) {
+    if (option !== '--repo') throw usage(`unknown option ${option}`);
+  }
+  if (positional.length !== 1 || probes.length > 0) {
+    throw usage('sweep takes exactly one TAG and optionally --repo OWNER/REPO and --acknowledge-gaps');
   }
   if (!TAG_PATTERN.test(positional[0])) throw usage('TAG must be a release tag such as v1.2.3');
-  return { tag: positional[0], acknowledgeGaps };
+  const repo = values.has('--repo') ? parseRepo(values.get('--repo')) : null;
+  return { repo, tag: positional[0], acknowledgeGaps };
 }
 
 function parseTriage(args) {
   const { values, probes, positional } = parseOptions(args);
-  if (positional.length < 2 || values.size > 0 || probes.length > 0) {
-    throw usage('triage takes a TAG and one or more ISSUE numbers');
+  for (const option of values.keys()) {
+    if (option !== '--repo') throw usage(`unknown option ${option}`);
+  }
+  if (positional.length < 2 || probes.length > 0) {
+    throw usage('triage takes [--repo OWNER/REPO] TAG and one or more ISSUE numbers');
   }
   const [tag, ...numbers] = positional;
   if (!TAG_PATTERN.test(tag)) throw usage('TAG must be a release tag such as v1.2.3');
   if (!numbers.every((item) => ISSUE_PATTERN.test(item))) throw usage('ISSUE must be a positive issue number');
-  return { tag, issues: [...new Set(numbers.map(Number))] };
+  const repo = values.has('--repo') ? parseRepo(values.get('--repo')) : null;
+  return { repo, tag, issues: [...new Set(numbers.map(Number))] };
 }
 
 const surface = (name, status, evidence) => ({ name, status, evidence });
@@ -243,13 +386,20 @@ async function run(file, args, options = {}) {
  * moved on the remote is seen from any checkout. An annotated tag is peeled to its commit. start pins the result, so a
  * tag that does not resolve is refused rather than pinned to nothing.
  */
+const MAX_TAG_CHAIN_DEPTH = 10;
+
 async function resolveTagCommit(repo, tag) {
   try {
     const ref = JSON.parse(await run('gh', ['api', `repos/${repo}/git/ref/tags/${tag}`]));
-    let { type, sha } = ref.object;
-    if (type === 'tag') ({ type, sha } = JSON.parse(await run('gh', ['api', `repos/${repo}/git/tags/${sha}`])).object);
-    if (type === 'commit' && /^[0-9a-f]{40}$/.test(sha)) return sha;
-    throw new Error(`it points to a ${type}, not a commit`);
+    let object = ref.object;
+    for (let depth = 0; object?.type === 'tag'; depth += 1) {
+      if (depth >= MAX_TAG_CHAIN_DEPTH) {
+        throw new Error(`it exceeds ${MAX_TAG_CHAIN_DEPTH} annotated tag layers`);
+      }
+      object = JSON.parse(await run('gh', ['api', `repos/${repo}/git/tags/${object.sha}`])).object;
+    }
+    if (object?.type === 'commit' && /^[0-9a-f]{40}$/.test(object.sha)) return object.sha;
+    throw new Error(`it points to a ${object?.type}, not a commit`);
   } catch (error) {
     throw new Error(`tag ${tag} does not resolve to a commit on ${repo}: ${reason(error)}`);
   }
@@ -269,15 +419,25 @@ async function probeSourceAndCi(state) {
   }
   if (sha !== state.commit) return surface(name, 'fail', `tag ${state.tag} moved from ${state.commit} to ${sha}`);
   const short = sha.slice(0, 12);
-  let runs;
+  let pages;
   try {
-    runs = JSON.parse(
-      await run('gh', ['run', 'list', '--repo', state.repo, '--commit', sha, '--json', 'name,status,conclusion', '--limit', '100']),
+    // The REST runs endpoint covers every workflow (including disabled ones); --paginate --slurp follows every page,
+    // so a failure past the first 100 runs is still discovered.
+    pages = JSON.parse(
+      await run('gh', [
+        'api',
+        '--paginate',
+        '--slurp',
+        `repos/${state.repo}/actions/runs?head_sha=${sha}&per_page=100`,
+      ]),
     );
   } catch (error) {
-    return surface(name, 'unavailable', `gh run list failed: ${reason(error)}`);
+    return surface(name, 'unavailable', `gh api actions/runs failed: ${reason(error)}`);
   }
-  if (!Array.isArray(runs)) return surface(name, 'unavailable', 'gh run list returned no run list');
+  if (!Array.isArray(pages) || pages.some((page) => page === null || typeof page !== 'object' || !Array.isArray(page.workflow_runs))) {
+    return surface(name, 'unavailable', 'gh api actions/runs returned no run pages');
+  }
+  const runs = pages.flatMap((page) => page.workflow_runs);
   const failed = runs.filter((item) => item.status === 'completed' && !OK_CONCLUSIONS.has(item.conclusion));
   if (failed.length > 0) {
     const names = failed.map((item) => `${item.name} (${item.conclusion})`).join(', ');
@@ -297,13 +457,13 @@ function npmFailure(name, what, error) {
 }
 
 /** npm: the exact version must be visible and the latest dist-tag must point to it. */
-async function probeNpm(state) {
+export async function probeNpm(state, { platform = process.platform, execute = run } = {}) {
   const name = 'npm';
   const spec = `${state.package}@${state.version}`;
-  const shell = process.platform === 'win32';
+  const shell = platform === 'win32';
   let view;
   try {
-    view = JSON.parse(await run('npm', ['view', spec, 'version', 'dist.integrity', '--json'], { shell }));
+    view = JSON.parse(await execute('npm', ['view', spec, 'version', 'dist.integrity', '--json'], { shell }));
   } catch (error) {
     return npmFailure(name, `${spec} is not visible`, error);
   }
@@ -315,7 +475,7 @@ async function probeNpm(state) {
   }
   let tags;
   try {
-    tags = JSON.parse(await run('npm', ['view', state.package, 'dist-tags', '--json'], { shell }));
+    tags = JSON.parse(await execute('npm', ['view', state.package, 'dist-tags', '--json'], { shell }));
   } catch (error) {
     return npmFailure(name, `dist-tags of ${state.package} are not visible`, error);
   }
@@ -334,29 +494,28 @@ async function probeNpm(state) {
  */
 async function probeNewIssues(state) {
   const name = 'new-issues';
-  const since = state.started_at.replace(/\.\d{3}Z$/, 'Z');
-  let issues;
+  const since = state.started_at;
+  const sinceMs = Date.parse(since);
+  const params = new URLSearchParams({ state: 'all', since, per_page: '100' });
+  let pages;
   try {
-    issues = JSON.parse(
+    pages = JSON.parse(
       await run('gh', [
-        'issue',
-        'list',
-        '--repo',
-        state.repo,
-        '--state',
-        'all',
-        '--search',
-        `created:>=${since}`,
-        '--json',
-        'number,url',
-        '--limit',
-        '100',
+        'api',
+        '--paginate',
+        '--slurp',
+        `repos/${state.repo}/issues?${params.toString()}`,
       ]),
     );
   } catch (error) {
-    return surface(name, 'unavailable', `gh issue list failed: ${reason(error)}`);
+    return surface(name, 'unavailable', `gh api issues failed: ${reason(error)}`);
   }
-  if (!Array.isArray(issues)) return surface(name, 'unavailable', 'gh issue list returned no issue list');
+  if (!Array.isArray(pages) || pages.some((page) => !Array.isArray(page))) {
+    return surface(name, 'unavailable', 'gh api issues returned no issue pages');
+  }
+  const issues = pages
+    .flatMap((page) => page)
+    .filter((item) => item && !item.pull_request && typeof item.created_at === 'string' && Date.parse(item.created_at) >= sinceMs);
   if (issues.length === 0) return surface(name, 'ok', `no issue opened since ${since}`);
   const numbers = issues.map((item) => `#${item.number}`).join(', ');
   const untriaged = issues.filter((item) => !state.triaged_issues.includes(item.number));
@@ -372,6 +531,7 @@ async function probeCommand(argv, name) {
     await execFileAsync(argv[0], argv.slice(1), {
       cwd: dir,
       timeout: PROBE_TIMEOUT_MS,
+      killSignal: 'SIGKILL',
       maxBuffer: MAX_BUFFER,
       windowsHide: true,
     });
@@ -410,56 +570,60 @@ function countMissed(state, nowMs) {
  * --acknowledge-gaps is the explicit way out of a window that missed checks: the gaps are recorded in the history and
  * the count is cleared, so a finished window can be done. Without it the count is kept and the window stays open.
  */
-async function sweep({ tag, acknowledgeGaps }) {
-  const state = await readState(tag);
-  const nowMs = Date.now();
-  const startedMs = Date.parse(state.started_at);
-  const windowEndMs = startedMs + state.window_hours * HOUR_S * 1000;
-  const gaps = state.missed_checks + countMissed(state, nowMs);
-  const acknowledged = acknowledgeGaps ? gaps : 0;
-  const missedChecks = acknowledgeGaps ? 0 : gaps;
-  const surfaces = await probeSurfaces(state);
-  const unsettled = surfaces.some((item) => item.status === 'fail' || item.status === 'pending');
-  const clean = surfaces.every((item) => item.status === 'ok');
-  const done = nowMs >= windowEndMs && clean && missedChecks === 0;
-  const delaySeconds = done ? 0 : nextDelay((nowMs - startedMs) / 1000, { unsettled });
-  const nextCheckAt = done ? null : iso(nowMs + delaySeconds * 1000);
-  const statuses = Object.fromEntries(surfaces.map((item) => [item.name, item.status]));
-  // Triage may have recorded issues while the probes ran: the list is read again, not taken from the start of this sweep.
-  const triagedNow = (await readState(tag)).triaged_issues;
-  await writeState(tag, {
-    ...state,
-    triaged_issues: triagedNow,
-    next_check_at: nextCheckAt,
-    last_delay_seconds: done ? state.last_delay_seconds : delaySeconds,
-    missed_checks: missedChecks,
-    unsettled,
-    done,
-    history: [
-      ...state.history,
-      { at: iso(nowMs), statuses, ...(acknowledged > 0 ? { acknowledged_gaps: acknowledged } : {}) },
-    ].slice(-HISTORY_LIMIT),
+async function sweep({ repo, tag, acknowledgeGaps }) {
+  const path = await resolveStatePath(repo, tag);
+  return withWatchLock(path, async () => {
+    const state = await readStateAt(path, tag);
+    const startedMs = Date.parse(state.started_at);
+    const windowEndMs = startedMs + state.window_hours * HOUR_S * 1000;
+    const sweepStartedMs = Date.now();
+    const gaps = state.missed_checks + countMissed(state, sweepStartedMs);
+    const acknowledged = acknowledgeGaps ? gaps : 0;
+    const missedChecks = acknowledgeGaps ? 0 : gaps;
+    const surfaces = await probeSurfaces(state);
+    const completedMs = Date.now();
+    const unsettled = surfaces.some((item) => item.status === 'fail' || item.status === 'pending');
+    const clean = surfaces.every((item) => item.status === 'ok');
+    const done = completedMs >= windowEndMs && clean && missedChecks === 0;
+    const delaySeconds = done ? 0 : nextDelay((completedMs - startedMs) / 1000, { unsettled });
+    const nextCheckAt = done ? null : iso(completedMs + delaySeconds * 1000);
+    const statuses = Object.fromEntries(surfaces.map((item) => [item.name, item.status]));
+    await writeStateAt(path, {
+      ...state,
+      next_check_at: nextCheckAt,
+      last_delay_seconds: done ? state.last_delay_seconds : delaySeconds,
+      missed_checks: missedChecks,
+      unsettled,
+      done,
+      history: [
+        ...state.history,
+        { at: iso(completedMs), statuses, ...(acknowledged > 0 ? { acknowledged_gaps: acknowledged } : {}) },
+      ].slice(-HISTORY_LIMIT),
+    });
+    return {
+      tag,
+      repo: state.repo,
+      swept_at: iso(completedMs),
+      surfaces,
+      coverage_gaps: surfaces.filter((item) => item.status === 'unavailable').map((item) => item.name),
+      next_delay_seconds: delaySeconds,
+      next_check_at: nextCheckAt,
+      window_open_until: iso(windowEndMs),
+      done,
+      missed_checks: missedChecks,
+    };
   });
-  return {
-    tag,
-    repo: state.repo,
-    swept_at: iso(nowMs),
-    surfaces,
-    coverage_gaps: surfaces.filter((item) => item.status === 'unavailable').map((item) => item.name),
-    next_delay_seconds: delaySeconds,
-    next_check_at: nextCheckAt,
-    window_open_until: iso(windowEndMs),
-    done,
-    missed_checks: missedChecks,
-  };
 }
 
 /** Records issues as triaged, so they no longer hold the new-issues surface pending. */
-async function triage({ tag, issues }) {
-  const state = await readState(tag);
-  const triaged = [...new Set([...state.triaged_issues, ...issues])].sort((a, b) => a - b);
-  await writeState(tag, { ...state, triaged_issues: triaged });
-  return { tag, triaged_issues: triaged };
+async function triage({ repo, tag, issues }) {
+  const path = await resolveStatePath(repo, tag);
+  return withWatchLock(path, async () => {
+    const state = await readStateAt(path, tag);
+    const triaged = [...new Set([...state.triaged_issues, ...issues])].sort((a, b) => a - b);
+    await writeStateAt(path, { ...state, triaged_issues: triaged });
+    return { tag, triaged_issues: triaged };
+  });
 }
 
 function writeJson(value) {

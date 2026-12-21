@@ -37,5 +37,5 @@ for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/learn-codebase" "${
 
 4. After a context compaction, or when unsure what is left, run `--next` as in step 2. Its `remaining` field is the count still to read, and its list resumes from the first unread file.
 5. Skip only binary and empty files, as the manifest reports them. Apply no other filter of your own. Outside a git repository the walk also takes in dependency and build folders such as `node_modules`, `.venv` or `dist`; when the token estimate is very large because of them, ask the user which folders to leave out before reading, and do not leave them out on your own.
-6. The progress file is `learn-codebase/progress.json` under the OMC state root (`.omc/` at the top of the repository or of the workspace, or `OMC_STATE_DIR`). It persists across sessions; to read everything again, delete it.
+6. The progress file is `learn-codebase/<repository-id>/progress.json` under the OMC state root (`.omc/` at the top of the repository or of the workspace, or `OMC_STATE_DIR`). Each repository has its own progress file, so sibling repositories sharing a workspace state root do not share `done` entries. It persists across sessions; to read everything again, delete it.
 7. Report: "read N of M text files; skipped K binary files" followed by the list of binary paths.

@@ -3,7 +3,7 @@
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
@@ -101,6 +101,594 @@ describe('pathfinder check-citations.mjs', () => {
     expect(report).toEqual({ ok: true, problems: [] });
   });
 
+  it('accepts an EOF-terminated final flowchart block when every node is cited', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] --> B["Next<br/>src/a.ts:10-10"]\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('accepts semicolon-separated Mermaid statements when every node is cited', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD; A["Start<br/>src/a.ts:3"] --> B["Next<br/>src/a.ts:10-10"]\n```\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('ignores semicolons inside Mermaid comment lines', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  %% Main entry; TODO\n  A["Start<br/>src/a.ts:3"] --> B["Next<br/>src/a.ts:10-10"]\n```\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('ignores code-like text inside Mermaid edge labels', () => {
+    writeArtifacts({
+      flowchart: [
+        '```mermaid',
+        'flowchart TD',
+        '  A["Start<br/>src/a.ts:3"] -->|"parse(input)"| B["Next<br/>src/a.ts:10-10"]',
+        '  B -- transform(input) --> C["Done<br/>src/a.ts:10-10"]',
+        '```',
+        '',
+      ].join('\n'),
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('accepts numeric Mermaid node identifiers when every node is cited', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  1["Start<br/>src/a.ts:3"] --> 2["Next<br/>src/a.ts:10-10"]\n```\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('accepts whitespace-free edges after ids ending in x or o and cited asymmetric nodes', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  box["Start<br/>src/a.ts:3"]-->B>Next<br/>src/a.ts:10-10]\n```\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('accepts a cited Mermaid node whose quoted label spans physical lines', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A["Line one<br/>src/a.ts:1\nline two"] --> B["Next<br/>src/a.ts:2"]\n```\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('accepts a cited property-style Mermaid node declaration', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] --> B@{ shape: rect, label: "Next<br/>src/a.ts:10-10" }\n```\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('accepts cited Mermaid flowcharts with edge IDs and edge animation metadata', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] e1@--> B["Next<br/>src/a.ts:10-10"]\n  e1@{ animate: true }\n```\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('does not treat quoted node labels containing comparison text as asymmetric nodes', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A["x>items[i]<br/>src/a.ts:1"]\n```\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('accepts cited Mermaid flowcharts with subgraph declarations and group edges', () => {
+    writeArtifacts({
+      flowchart: [
+        '```mermaid',
+        'flowchart TD',
+        '  subgraph SG["Group<br/>src/a.ts:1"]',
+        '    A["Start<br/>src/a.ts:3"]',
+        '  end',
+        '  SG --> B["Next<br/>src/a.ts:10-10"]',
+        '```',
+        '',
+      ].join('\n'),
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('accepts a cited property-style Mermaid node whose quoted label contains braces', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A@{ shape: rect, label: "parse {}<br/>src/a.ts:1" }\n```\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it.each(['-- on-error -->', '== on-error ==>', '-. on-error .->'])(
+    'strips hyphenated inline Mermaid edge labels (%s) before collecting node references',
+    (label) => {
+      writeArtifacts({
+        flowchart: `\`\`\`mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] ${label} B["Next<br/>src/a.ts:10-10"]\n\`\`\`\n`,
+      });
+      const { status, report } = run();
+      expect(status).toBe(0);
+      expect(report).toEqual({ ok: true, problems: [] });
+    },
+  );
+
+  it.each(['-- calls ---', '== calls ===', '-. calls .-'])(
+    'strips inline labels on open Mermaid links (%s) before collecting node references',
+    (label) => {
+      writeArtifacts({
+        flowchart: `\`\`\`mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] ${label} B["Next<br/>src/a.ts:10-10"]\n\`\`\`\n`,
+      });
+      const { status, report } = run();
+      expect(status).toBe(0);
+      expect(report).toEqual({ ok: true, problems: [] });
+    },
+  );
+
+  it.each([
+    ['-- calls --->', '-->'],
+    ['== calls ===>', '==>'],
+    ['-- calls ---', '-->'],
+    ['== calls ===', '==>'],
+    ['-- calls --x', '-->'],
+    ['-- calls --o', '-->'],
+  ])('does not let inline-label stripping cross a lengthened arrow %s', (firstEdge, secondEdge) => {
+    writeArtifacts({
+      flowchart: [
+        '```mermaid',
+        'flowchart TD',
+        '  A["Start<br/>src/a.ts:1"]',
+        '  C["Done<br/>src/a.ts:3"]',
+        `  A ${firstEdge} B ${secondEdge} C`,
+        '```',
+        '',
+      ].join('\n'),
+    });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report.problems).toContainEqual(
+      expect.objectContaining({ file: join('01-flowcharts', 'main.md'), kind: 'node-no-citation' }),
+    );
+  });
+
+  it.each([
+    ['~~~', '~~~'],
+    ['````', '````'],
+  ])('recognizes %s Mermaid fences and validates or accepts their flowcharts', (open, close) => {
+    writeArtifacts({
+      flowchart: [
+        '```mermaid',
+        'flowchart TD',
+        '  A["Start<br/>src/a.ts:1"]',
+        '```',
+        '',
+        `${open}mermaid`,
+        'flowchart TD',
+        '  Uncited --> B["Done<br/>src/a.ts:3"]',
+        close,
+        '',
+      ].join('\n'),
+    });
+    const uncited = run();
+    expect(uncited.status).toBe(1);
+    expect(uncited.report.problems).toContainEqual(
+      expect.objectContaining({ file: join('01-flowcharts', 'main.md'), kind: 'node-no-citation' }),
+    );
+
+    writeArtifacts({
+      flowchart: [
+        `${open}mermaid`,
+        'flowchart TD',
+        '  A["Start<br/>src/a.ts:1"]',
+        close,
+        '',
+      ].join('\n'),
+    });
+    const accepted = run();
+    expect(accepted.status).toBe(0);
+    expect(accepted.report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('accepts Mermaid YAML frontmatter before the flowchart', () => {
+    writeArtifacts({
+      flowchart: [
+        '```mermaid',
+        '---',
+        'title: Overview',
+        '---',
+        'flowchart TD',
+        '  A["Start<br/>src/a.ts:3"] --> B["Next<br/>src/a.ts:10-10"]',
+        '```',
+        '',
+      ].join('\n'),
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it.each(['A --- B --> C', 'A === B ==> C', 'A -.- B -.-> C'])(
+    'does not strip chained open edges as inline labels: %s',
+    (chain) => {
+      writeArtifacts({
+        flowchart: [
+          '```mermaid',
+          'flowchart TD',
+          '  A["Start<br/>src/a.ts:1"]',
+          '  C["Done<br/>src/a.ts:3"]',
+          `  ${chain}`,
+          '```',
+          '',
+        ].join('\n'),
+      });
+      const { status, report } = run();
+      expect(status).toBe(1);
+      expect(report.problems).toContainEqual(
+        expect.objectContaining({ file: join('01-flowcharts', 'main.md'), line: 5, kind: 'node-no-citation' }),
+      );
+    },
+  );
+
+  it('does not strip inline-edge-like text inside quoted node labels', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A["Run -- flag"] --> B["Done<br/>src/a.ts:1"]\n```\n',
+    });
+    const uncited = run();
+    expect(uncited.status).toBe(1);
+    expect(uncited.report.problems).toContainEqual(
+      expect.objectContaining({ file: join('01-flowcharts', 'main.md'), kind: 'node-no-citation' }),
+    );
+
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A["Run -- flag<br/>src/a.ts:1"] --> B["Done<br/>src/a.ts:3"]\n```\n',
+    });
+    const cited = run();
+    expect(cited.status).toBe(0);
+    expect(cited.report).toEqual({ ok: true, problems: [] });
+  });
+
+  it.each(['-..->', '-...->'])(
+    'reports an uncited node reachable only across the variable-length dotted arrow %s',
+    (arrow) => {
+      writeArtifacts({
+        flowchart: `\`\`\`mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:1"]${arrow}B\n\`\`\`\n`,
+      });
+      const uncited = run();
+      expect(uncited.status).toBe(1);
+      expect(uncited.report.problems).toContainEqual(
+        expect.objectContaining({ file: join('01-flowcharts', 'main.md'), kind: 'node-no-citation' }),
+      );
+
+      writeArtifacts({
+        flowchart: `\`\`\`mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:1"]${arrow}B["Next<br/>src/a.ts:3"]\n\`\`\`\n`,
+      });
+      const cited = run();
+      expect(cited.status).toBe(0);
+      expect(cited.report).toEqual({ ok: true, problems: [] });
+    },
+  );
+
+  it('preserves a cited node across a label-free property update', () => {
+    writeArtifacts({
+      flowchart: [
+        '```mermaid',
+        'flowchart TD',
+        '  A["Start<br/>src/a.ts:1"]',
+        '  A@{ shape: rect }',
+        '```',
+        '',
+      ].join('\n'),
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A@{ shape: rect }\n```\n',
+    });
+    const missing = run();
+    expect(missing.status).toBe(1);
+    expect(missing.report.problems).toContainEqual(
+      expect.objectContaining({ file: join('01-flowcharts', 'main.md'), kind: 'node-no-citation' }),
+    );
+  });
+
+  it.each([
+    ['subroutine', 'A[["Evaluate items[i]<br/>src/a.ts:1"]]'],
+    ['double-circle', 'A(("call(items[i])<br/>src/a.ts:1"))'],
+  ])('accepts a cited %s Mermaid node whose quoted label contains delimiters', (_name, node) => {
+    writeArtifacts({ flowchart: `\`\`\`mermaid\nflowchart TD\n  ${node}\n\`\`\`\n` });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it("keeps an apostrophe in an unquoted subgraph label from swallowing following nodes", () => {
+    writeArtifacts({
+      flowchart: [
+        '```mermaid',
+        'flowchart TD',
+        "  subgraph SG[User's area]",
+        '    A["Uncited"]',
+        '  end',
+        '  B["Cited<br/>src/a.ts:1"]',
+        '```',
+        '',
+      ].join('\n'),
+    });
+    const bad = run();
+    expect(bad.status).toBe(1);
+    expect(bad.report.problems).toContainEqual(
+      expect.objectContaining({ file: join('01-flowcharts', 'main.md'), kind: 'node-no-citation' }),
+    );
+
+    writeArtifacts({
+      flowchart: [
+        '```mermaid',
+        'flowchart TD',
+        "  subgraph SG[User's area]",
+        '    A["Cited<br/>src/a.ts:1"]',
+        '  end',
+        '  B["Cited<br/>src/a.ts:3"]',
+        '```',
+        '',
+      ].join('\n'),
+    });
+    const good = run();
+    expect(good.status).toBe(0);
+    expect(good.report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('accepts extensionless repository paths as citations and validates their line ranges', () => {
+    mkdirSync(join(repo, 'bin'), { recursive: true });
+    writeFileSync(join(repo, 'bin', 'omc'), '#!/usr/bin/env node\nconsole.log(1);\n');
+    writeArtifacts({
+      features: '# Features\n\n- CLI: `bin/omc:2`\n',
+      flowchart: '```mermaid\nflowchart TD\n  A["CLI<br/>bin/omc:2"]\n```\n',
+    });
+    const accepted = run();
+    expect(accepted.status).toBe(0);
+    expect(accepted.report).toEqual({ ok: true, problems: [] });
+
+    writeArtifacts({ features: '# Features\n\n- CLI: `bin/omc:5`\n' });
+    const outOfRange = run();
+    expect(outOfRange.status).toBe(1);
+    expect(outOfRange.report.problems).toContainEqual(expect.objectContaining({ kind: 'line-out-of-range' }));
+  });
+
+  it('reports an uncited node referenced with a dotted Mermaid identifier', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:1"] --> auth.check\n```\n',
+    });
+    const uncited = run();
+    expect(uncited.status).toBe(1);
+    expect(uncited.report.problems).toContainEqual(
+      expect.objectContaining({ file: join('01-flowcharts', 'main.md'), kind: 'node-no-citation' }),
+    );
+
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:1"] --> auth.check["Check<br/>src/a.ts:3"]\n```\n',
+    });
+    const cited = run();
+    expect(cited.status).toBe(0);
+    expect(cited.report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('reports the uncited source node in a compact open edge', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A---B["End<br/>src/a.ts:1"]\n```\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report.problems).toContainEqual(
+      expect.objectContaining({ file: join('01-flowcharts', 'main.md'), kind: 'node-no-citation' }),
+    );
+  });
+
+  it('validates Mermaid diagrams opened on list-item lines', () => {
+    writeArtifacts({
+      flowchart: [
+        '```mermaid',
+        'flowchart TD',
+        '  A["Start<br/>src/a.ts:1"]',
+        '```',
+        '',
+        '- ```mermaid',
+        '  flowchart TD',
+        '    Uncited --> B["Done<br/>src/a.ts:3"]',
+        '  ```',
+        '',
+      ].join('\n'),
+    });
+    const uncited = run();
+    expect(uncited.status).toBe(1);
+    expect(uncited.report.problems).toContainEqual(
+      expect.objectContaining({ file: join('01-flowcharts', 'main.md'), kind: 'node-no-citation' }),
+    );
+
+    writeArtifacts({
+      flowchart: [
+        '- ```mermaid',
+        '  flowchart TD',
+        '    A["Start<br/>src/a.ts:1"]',
+        '  ```',
+        '',
+      ].join('\n'),
+    });
+    const accepted = run();
+    expect(accepted.status).toBe(0);
+    expect(accepted.report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('validates Mermaid diagrams inside Markdown blockquotes', () => {
+    writeArtifacts({
+      flowchart: [
+        '```mermaid',
+        'flowchart TD',
+        '  A["Start<br/>src/a.ts:1"]',
+        '```',
+        '',
+        '> ```mermaid',
+        '> flowchart TD',
+        '>   Uncited --> B["Done<br/>src/a.ts:3"]',
+        '> ```',
+        '',
+      ].join('\n'),
+    });
+    const uncited = run();
+    expect(uncited.status).toBe(1);
+    expect(uncited.report.problems).toContainEqual(
+      expect.objectContaining({ file: join('01-flowcharts', 'main.md'), kind: 'node-no-citation' }),
+    );
+
+    writeArtifacts({
+      flowchart: [
+        '> ```mermaid',
+        '> flowchart TD',
+        '>   A["Start<br/>src/a.ts:1"]',
+        '> ```',
+        '',
+      ].join('\n'),
+    });
+    const accepted = run();
+    expect(accepted.status).toBe(0);
+    expect(accepted.report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('tracks non-Mermaid fences so Mermaid code samples are not parsed as diagrams', () => {
+    writeArtifacts({
+      flowchart: [
+        '````markdown',
+        '```mermaid',
+        'flowchart TD',
+        '  A["Code sample"]',
+        '```',
+        '````',
+        '',
+        '```mermaid',
+        'flowchart TD',
+        '  A["Start<br/>src/a.ts:1"]',
+        '```',
+        '',
+      ].join('\n'),
+    });
+    const accepted = run();
+    expect(accepted.status).toBe(0);
+    expect(accepted.report).toEqual({ ok: true, problems: [] });
+
+    writeArtifacts({
+      flowchart: [
+        '````markdown',
+        '```mermaid',
+        'flowchart TD',
+        '  A["Code sample<br/>src/a.ts:1"]',
+        '```',
+        '````',
+        '',
+      ].join('\n'),
+    });
+    const noChart = run();
+    expect(noChart.status).toBe(1);
+    expect(noChart.report.problems).toContainEqual(
+      expect.objectContaining({ file: join('01-flowcharts', 'main.md'), kind: 'no-flowchart' }),
+    );
+    expect(noChart.report.problems).not.toContainEqual(expect.objectContaining({ kind: 'node-no-citation' }));
+  });
+
+  it('normalizes line numbers before deduplicating duplication citations', () => {
+    writeArtifacts({
+      duplication: '# Duplication\n\n### Same source line\n\n- `src/a.ts:1` reads the config\n- `src/a.ts:01` reads it again\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report.problems).toContainEqual(
+      expect.objectContaining({ file: '02-duplication-report.md', kind: 'duplication-needs-two' }),
+    );
+  });
+
+  it('validates a duplication section whose heading is indented by up to three spaces', () => {
+    writeArtifacts({
+      duplication: '# Duplication\n\n   ### Duplicate concern\n\n- `src/a.ts:1` reads the config\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report.problems).toContainEqual(
+      expect.objectContaining({ file: '02-duplication-report.md', kind: 'duplication-needs-two' }),
+    );
+  });
+
+  it('tracks the opening fence delimiter and length in duplication reports', () => {
+    writeArtifacts({
+      duplication: [
+        '# Duplication',
+        '',
+        '````markdown',
+        '```ts',
+        'example()',
+        '```',
+        '````',
+        '',
+        '### Duplicate concern',
+        '',
+        '- `src/a.ts:1` reads the config',
+        '',
+      ].join('\n'),
+    });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report.problems).toContainEqual(
+      expect.objectContaining({ file: '02-duplication-report.md', kind: 'duplication-needs-two' }),
+    );
+  });
+
+  it('counts differently spelled paths to the same line as one duplication location', () => {
+    writeArtifacts({
+      duplication: '# Duplication\n\n### Config readers\n\n- `src/a.ts:1` reads the config\n- `./src/a.ts:1` reads the config again\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report.problems).toContainEqual(
+      expect.objectContaining({ file: '02-duplication-report.md', kind: 'duplication-needs-two' }),
+    );
+  });
+
+  it.each(['src/app/[slug]/page.tsx', 'src/app/@modal/page.tsx', 'src/routes/+page.svelte', 'src/app/(auth)/page.tsx', '.github/workflows/ci.yml', './src/a.ts', 'src/routes/$postId.tsx', '$postId.tsx'])(
+    'accepts a citation containing route or leading-dot path segments: %s',
+    (routePath) => {
+      const fullPath = join(repo, routePath);
+      mkdirSync(dirname(fullPath), { recursive: true });
+      writeFileSync(fullPath, Array.from({ length: 10 }, (_, i) => `export const line${i + 1} = ${i + 1};`).join('\n') + '\n');
+      writeArtifacts({ features: `# Features\n\n- Route: \`${routePath}:1\`\n` });
+      const { status, report } = run();
+      expect(status).toBe(0);
+      expect(report).toEqual({ ok: true, problems: [] });
+    },
+  );
+
   it.each([
     {
       name: 'a line past the end of the file',
@@ -132,6 +720,102 @@ describe('pathfinder check-citations.mjs', () => {
       name: 'a flowchart edge to a node that is never labelled',
       overrides: {
         flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] --> C\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'an EOF-terminated final flowchart node without a citation',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] --> B["Bez cytatu"]\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'a Mermaid header sharing a line with an uncited node definition',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD; A["Start<br/>src/a.ts:3"] --> B["Uncited"]\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'numeric Mermaid node identifiers with an uncited node',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  1["Start<br/>src/a.ts:3"] --> 2["Uncited"]\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'a cross-ended Mermaid edge to an uncited node',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] --o B\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'a bidirectional Mermaid edge to an uncited node',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] <--> B\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'a labeled dotted Mermaid edge to an uncited node',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] -. parse(input) .-> B\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'an asymmetric Mermaid node without a citation',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] --> B>Uncited]\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'a whitespace-free edge whose target definition hides an uncited source node',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  A-->B["Target<br/>src/a.ts:1"]\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'an uncited Mermaid node whose quoted label spans physical lines',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  A["Uncited\nlabel"] --> B["Cited<br/>src/a.ts:1"]\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'an uncited property-style Mermaid node declaration',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  A["Cited<br/>src/a.ts:1"] --> B@{ shape: rect, label: "Uncited" }\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'a hyphenated Mermaid node id sharing a directive prefix',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  graph-worker["Uncited"] --> B["Cited<br/>src/a.ts:1"]\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'an uncited Mermaid node inside a cited subgraph',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  subgraph SG["Group<br/>src/a.ts:1"]\n    A["Uncited"]\n  end\n  SG --> B["Cited<br/>src/a.ts:10-10"]\n```\n',
       },
       file: join('01-flowcharts', 'main.md'),
       kind: 'node-no-citation',

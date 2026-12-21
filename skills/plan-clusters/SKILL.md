@@ -36,7 +36,7 @@ Every mode starts with a complete snapshot of the open backlog. The script reads
 
 ```bash
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/plan-clusters" "${OMC_PLUGIN_ROOT:-}/skills/plan-clusters"; do [ -f "$H/scripts/issues-snapshot.mjs" ] && break; H=; done; [ -n "$H" ] || exit 1
-node "$H/scripts/issues-snapshot.mjs"                 # writes .omc/plan-clusters/<date>/issues.json
+node "$H/scripts/issues-snapshot.mjs"                 # writes .omc/plan-clusters/<owner>/<repo>/<date>/issues.json
 node "$H/scripts/issues-snapshot.mjs" --prs           # the same for open PRs, into prs.json
 node "$H/scripts/issues-snapshot.mjs" --check-end-state  # lists open issues without the plan label
 ```
@@ -44,6 +44,7 @@ node "$H/scripts/issues-snapshot.mjs" --check-end-state  # lists open issues wit
 - Exit 1 with `incomplete: X of Y` means the list is short. Nothing is written. Rerun; do not cluster a partial backlog.
 - The search API returns at most 1000 results. A larger backlog fails the same way; split the work by label before clustering.
 - The snapshot excludes existing masters (label `plan`). Mode 1 must not read them before clustering.
+- Snapshots are namespaced by the resolved repository (`<owner>/<repo>`), so two repositories sharing the same OMC state root on the same date do not overwrite each other's backlog.
 
 ## Mode 1: cluster pass (initial reduction)
 
@@ -52,7 +53,7 @@ Use when the backlog has never been consolidated or a fresh re-cluster is wanted
 1. **Start blind.** Read the snapshot in full: body and comments. Do not read prior plan notes, `plan`-labeled masters, or closed-issue redirect trails. Prior clusterings anchor the new one to old surfaces. Compare against existing masters only after the new clusters are named.
 2. **Cluster by root cause.** The test: would one architectural change retire all of these? Not: do they share a word? "Windows" is a surface. "Spawn contract violated by host shells" is a root cause.
 3. **Name each cluster as a defect.** Title: `[plan-XX] <architectural defect>, <scope>`. The title must imply a fix. Example: `[plan-XX] Child process ownership, every process the worker spawns dies with the worker`.
-4. **Draft one master per cluster** in `.omc/plan-clusters/<date>/proposal.md`: defect, children by number, fix sequence, and a test matrix that stops regression. Use the template in `references/gh-primitives.md`.
+4. **Draft one master per cluster** in `.omc/plan-clusters/<owner>/<repo>/<date>/proposal.md`: defect, children by number, fix sequence, and a test matrix that stops regression. Use the template in `references/gh-primitives.md`.
 5. **Check the health of the result** (see Health checks).
 6. **Stop** after the proposal is written. Posting it is Boundary.
 
@@ -102,7 +103,7 @@ A PR cluster with no master is a new plan. Open the master in the proposal befor
 
 ## Boundary: what this skill may write
 
-- **Default output is local.** The draft is `.omc/plan-clusters/<date>/proposal.md`: each proposed master, its children, verdicts, and evidence from the snapshot. Nothing is sent to the tracker.
+- **Default output is local.** The draft is `.omc/plan-clusters/<owner>/<repo>/<date>/proposal.md`: each proposed master, its children, verdicts, and evidence from the snapshot. Nothing is sent to the tracker.
 - **Remote writes need two things:** the user approves each cluster in this session, and the user confirms this session is the only writer to the repository. Only then run `gh issue create`, `gh issue comment` or `gh issue close`, one cluster at a time.
 - Creating masters, redirect comments and `not planned` closures are new decisions reserved for the captain, as in the `harbor` skill. The tracker is the only record: no local store of decisions.
 - Post comments serially with a pause of about 3 seconds. Parallel `gh` writes hit the abuse limit. Log OK or FAIL per number and retry failures serially.
