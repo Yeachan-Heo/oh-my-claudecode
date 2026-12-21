@@ -19,8 +19,10 @@ export interface LinkRecord {
 }
 
 export interface LinkFile {
-  /** When the last pull ran; the next incremental pull reads the work items changed from that UTC day on. */
+  /** When the last pull ran; the next incremental pull reads the work items changed from the UTC day before it on. */
   last_sync?: string;
+  /** The filters of the pull that set last_sync: a pull with other filters reads the whole query. */
+  last_sync_filters?: string;
   /** Syncs since the last reconciliation scan. */
   syncs_since_reconcile: number;
   /** The links by contentKey of the task text. */
@@ -48,6 +50,7 @@ export function readLinks(path: string): Resolved<LinkFile> {
       ok: true,
       value: {
         ...(typeof parsed.last_sync === 'string' ? { last_sync: parsed.last_sync } : {}),
+        ...(typeof parsed.last_sync_filters === 'string' ? { last_sync_filters: parsed.last_sync_filters } : {}),
         syncs_since_reconcile: Number.isInteger(parsed.syncs_since_reconcile) ? (parsed.syncs_since_reconcile as number) : 0,
         links: parsed.links,
       },

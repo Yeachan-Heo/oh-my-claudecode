@@ -4,7 +4,7 @@
  *
  * Retries follow beads/docs/integrations/azure-devops.md:355-361: at most three retries, and only for requests that read (GET and the
  * WIQL query), on network errors, 429 and 5xx. The backoff starts at one second with jitter; a numeric Retry-After replaces it. A write
- * is sent once, so a create is never doubled by a retry.
+ * is sent once, so a create is never doubled by a retry. A Retry-After above 60 s is not waited for: the request fails with the value named.
  */
 import type { AdoConnection } from './config.js';
 
@@ -12,6 +12,7 @@ export const API_VERSION = '7.1';
 const TIMEOUT_MS = 30_000;
 const MAX_RETRIES = 3;
 const BACKOFF_MS = 1000;
+const MAX_RETRY_AFTER_MS = 60_000;
 const JSON_PATCH = 'application/json-patch+json';
 
 export class AdoError extends Error {
@@ -107,6 +108,7 @@ export class AdoClient {
         return await this.once(request);
       } catch (error) {
         if (!(error instanceof AdoError) || attempt + 1 >= attempts || !transient(error)) throw error;
+        if (error.retryAfterMs !== null && error.retryAfterMs > MAX_RETRY_AFTER_MS) throw error;
         await sleep(backoffMs(error, attempt));
       }
     }
@@ -135,7 +137,9 @@ export class AdoClient {
     }
     const text = await response.text();
     if (!response.ok) {
-      throw new AdoError(`ADO ${response.status} for ${where}`, response.status, retryAfterOf(response.headers.get('retry-after')));
+      const retryAfter = retryAfterOf(response.headers.get('retry-after'));
+      const hint = retryAfter === null ? '' : `, Retry-After ${retryAfter / 1000} s`;
+      throw new AdoError(`ADO ${response.status} for ${where}${hint}`, response.status, retryAfter);
     }
     try {
       return JSON.parse(text) as unknown;

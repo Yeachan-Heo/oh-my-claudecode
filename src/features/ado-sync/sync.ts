@@ -23,6 +23,10 @@ export interface SyncResult {
 const LIST_TOOL = 'mcp__plugin_oh-my-claudecode_t__task_list';
 const PATH_VALUE = /^[A-Za-z0-9 ._\\/-]+$/;
 const STATE_VALUE = /^[A-Za-z0-9 _]+$/;
+const ONE_DAY_MS = 86_400_000;
+
+/** A list with a task that has an id (a host task) cannot be replaced by a pull or a reconciliation: the save rewrites the ids away. */
+const hasHostTasks = (items: TaskListItem[]): boolean => items.some((item) => item.id !== undefined);
 
 export interface PushOptions {
   dryRun: boolean;
@@ -140,6 +144,10 @@ export async function pushList(
 const escapeWiql = (value: string): string => value.replace(/'/g, "''");
 const quoteList = (values: string[]): string => values.map((value) => `'${escapeWiql(value)}'`).join(', ');
 
+/** The filters of a pull as one key: an incremental pull is only made with the filters of the sync that set last_sync. */
+const filtersKey = (filters: PullFilters): string =>
+  JSON.stringify([filters.areaPath ?? null, filters.iterationPath ?? null, filters.types, filters.states]);
+
 /** The WIQL query of a pull: the projects, the filters, and from `since` (a UTC day) on when it is given. */
 export function buildWiql(projects: string[], since: string | null, filters: PullFilters): string {
   const clauses = [
@@ -188,22 +196,30 @@ export async function pullList(
   env: NodeJS.ProcessEnv,
   options: PullOptions,
 ): Promise<SyncResult> {
-  const record = readList(sessionId, MAIN, env);
-  const items: TaskListItem[] = record?.items ?? [];
-  if (items.some((item) => item.id !== undefined)) {
+  if (hasHostTasks(readList(sessionId, MAIN, env)?.items ?? [])) {
     return { code: 1, stdout: 'Not applied: the main list holds host tasks (with an id), and a pull would replace the list' };
   }
   const path = linksPath(sessionId, env);
   const read = readLinks(path);
   if (!read.ok) return { code: 1, stdout: read.reason };
   const file: LinkFile = read.value;
-  const lastDay = file.last_sync === undefined ? NaN : Date.parse(file.last_sync);
-  const since = Number.isNaN(lastDay) ? null : new Date(lastDay).toISOString().slice(0, 10);
+  const filterKey = filtersKey(options.filters);
+  // A pull with other filters than the last sync reads the whole query. With the same filters it reads from the UTC day of the last
+  // sync less one day: the margin covers a time zone the service may compare dates in, and a repeated item sends nothing.
+  const lastDay = file.last_sync === undefined || file.last_sync_filters !== filterKey ? NaN : Date.parse(file.last_sync);
+  const since = Number.isNaN(lastDay) ? null : new Date(lastDay - ONE_DAY_MS).toISOString().slice(0, 10);
 
   const client = new AdoClient(connection);
   const project = projects[0];
   const ids = await client.wiql(project, buildWiql(projects, since, options.filters));
   const works = await client.workItems(project, ids);
+
+  // The list is read once the service has answered, so an edit made while the pull waited is the list the pull works on.
+  const record = readList(sessionId, MAIN, env);
+  const items: TaskListItem[] = record?.items ?? [];
+  if (hasHostTasks(items)) {
+    return { code: 1, stdout: 'Not applied: the main list holds host tasks (with an id), and a pull would replace the list' };
+  }
 
   const next: TaskListItem[] = items.map((item) => ({ ...item }));
   const indexByKey = new Map<string, number>();
@@ -278,15 +294,25 @@ export async function pullList(
   }
 
   if (JSON.stringify(next) !== JSON.stringify(items)) {
-    if (next.length > ITEMS_MAX) return { code: 1, stdout: `Not applied: the list would have ${next.length} tasks (at most ${ITEMS_MAX})` };
+    if (next.length > ITEMS_MAX) {
+      return {
+        code: 1,
+        stdout: `Not applied: the list would have ${next.length} tasks (at most ${ITEMS_MAX}); narrow the pull with --states, --types, --area-path or --iteration-path`,
+      };
+    }
     const reason = updateRejection(items, { items: next });
     if (reason !== null) return { code: 1, stdout: `Not applied: ${reason}` };
+    // An edit that landed after the read above is not overwritten: the list is read again just before it is saved.
+    if (readList(sessionId, MAIN, env)?.updated !== record?.updated) {
+      return { code: 1, stdout: 'Not applied: the list changed while the pull ran; run the pull again' };
+    }
     if (!options.dryRun && !recordListCall({ session_id: sessionId, tool_name: LIST_TOOL, tool_input: { items: next }, edited_by: 'user' }, env)) {
       return { code: 1, stdout: 'Not applied: the list could not be saved' };
     }
   }
   if (!options.dryRun) {
     file.last_sync = new Date().toISOString();
+    file.last_sync_filters = filterKey;
     writeLinks(path, file);
   }
   const summary = `${options.dryRun ? 'Dry run: ' : ''}Pulled: ${works.length} work items, ${added} added, ${updated} updated, ${conflicts} conflicts`;
@@ -345,6 +371,10 @@ export async function reconcileLinks(
 
   if (gone.size > 0) {
     const items: TaskListItem[] = readList(sessionId, MAIN, env)?.items ?? [];
+    // Saving the list rewrites every item without its id: a host task would lose its id, so the scan stops here and the links stay.
+    if (hasHostTasks(items)) {
+      return { code: 1, stdout: 'Not applied: the main list holds host tasks (with an id), and a reconciliation would replace the list' };
+    }
     const next: TaskListItem[] = items.map((item) => (gone.has(contentKey(item.content)) ? { ...item, status: 'abandoned' as const } : { ...item }));
     const reason = updateRejection(items, { items: next });
     if (reason !== null) return { code: 1, stdout: `Not applied: ${reason}` };
