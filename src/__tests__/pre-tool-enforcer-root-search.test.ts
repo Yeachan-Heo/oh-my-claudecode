@@ -250,6 +250,9 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
   it('does not read the working directory for a piped rg, ag or ack', () => {
     expect(verdictOf(bash('git log | rg foo', { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash('rg foo', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('printf needle | rg -e --files', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('printf needle | rg --replace --files needle', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('printf needle | rg --files', { cwd: homeDir }))).toBe('deny');
   });
 
   it('checks cwd when the pipe supplies patterns or --files lists files', () => {
@@ -386,6 +389,11 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
       expect(verdictOf(bash(`${name} -x echo --max-depth=1`, { cwd: homeDir })), name).toBe('deny');
       expect(verdictOf(bash(`${name} needle src -x echo`, { cwd: homeDir })), name).toBe('allow');
     }
+  });
+
+  it('preserves fd execution spans when locating the option terminator', () => {
+    expect(verdictOf(bash(`fdfind -d 1 -x echo -- ';' -d 9 needle "$HOME"`, { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash(`fdfind -d 1 -x echo -- ';' -d 9 needle src`, { cwd: projectDir }))).toBe('allow');
   });
 
   it('consumes fd batch-size values before deriving search roots', () => {
@@ -548,6 +556,18 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash("printf needle | bash -c 'exec < missing; rg needle'", { cwd: homeDir }))).toBe('allow');
   });
 
+  it('includes read/write opens in redirection failure checks', () => {
+    expect(verdictOf(bash('exec <> missing/input; rg needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('exec <> out.txt; rg needle', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('cd "$HOME/projekty" <> missing/input; find -name needle', { cwd: homeDir }))).toBe('deny');
+  });
+
+  it('recognizes command-prefixed redirection-only exec calls', () => {
+    expect(verdictOf(bash("printf needle | bash -c 'command exec < /dev/null; rg needle'", { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash("printf needle | bash -c 'command -p exec < /dev/null; rg needle'", { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash("printf needle | bash -c 'command -v exec; rg needle'", { cwd: homeDir }))).toBe('allow');
+  });
+
   it('parses exec options before deciding that it has a command', () => {
     expect(verdictOf(bash("printf needle | bash -c 'exec -c < /dev/null; rg needle'", { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash("printf needle | bash -c 'exec -l < /dev/null; rg needle'", { cwd: homeDir }))).toBe('deny');
@@ -565,6 +585,8 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('exec < input.txt; rg needle | cat & wait', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('exec < input.txt; rg needle && : & wait', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('exec < input.txt; rg needle || : & wait', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('exec < input.txt; rg needle && printf { & wait', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('exec < input.txt; rg needle && { :; } & wait', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('exec < input.txt; (rg needle) & wait', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('exec < input.txt; { rg needle; } & wait', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('printf needle | rg needle & wait', { cwd: homeDir }))).toBe('allow');

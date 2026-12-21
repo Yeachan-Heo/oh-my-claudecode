@@ -460,7 +460,7 @@ function redirectionFailure(tokens, src, ctx) {
     const token = tokens[i];
     if (token.type !== 'redir') continue;
     if (
-      token.value !== '<' && token.value !== '>' && token.value !== '>>' && token.value !== '>|' &&
+      token.value !== '<' && token.value !== '<>' && token.value !== '>' && token.value !== '>>' && token.value !== '>|' &&
       token.value !== '&>' && token.value !== '&>>'
     ) continue;
     const target = token.target ?? (tokens[i + 1]?.type === 'word' ? tokens[i + 1] : null);
@@ -500,8 +500,40 @@ function redirectionOnlyExec(words, src) {
   let i = 0;
   while (i < words.length) {
     const text = wordValue(words[i], src);
-    if (ASSIGNMENT.test(text) || CONTROL_WORDS.has(text) || text === 'time') i += 1;
-    else break;
+    if (ASSIGNMENT.test(text) || CONTROL_WORDS.has(text) || text === 'time') {
+      i += 1;
+      continue;
+    }
+    if (text === 'command' || text === 'builtin') {
+      let j = i + 1;
+      let query = false;
+      let invalid = false;
+      while (j < words.length) {
+        const option = wordValue(words[j], src);
+        if (option === '--') {
+          j += 1;
+          break;
+        }
+        if (!isOption(option)) break;
+        if (text === 'builtin' || option.startsWith('--')) {
+          invalid = true;
+          break;
+        }
+        for (const letter of option.slice(1)) {
+          if (letter === 'v' || letter === 'V') query = true;
+          else if (letter !== 'p') {
+            invalid = true;
+            break;
+          }
+        }
+        if (invalid) break;
+        j += 1;
+      }
+      if (query || invalid) return false;
+      i = j;
+      continue;
+    }
+    break;
   }
   if (i >= words.length || commandName(wordValue(words[i], src)) !== 'exec') return false;
   i += 1;
@@ -748,9 +780,13 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
   const listIsBackground = (fromIndex) => {
     let parens = 0;
     let braces = 0;
+    let commandStart = true;
+    let skipTarget = false;
     for (let j = fromIndex; j < tokens.length; j += 1) {
       const part = tokens[j];
       if (part.type === 'op') {
+        commandStart = true;
+        skipTarget = false;
         if (part.value === '(') {
           parens += 1;
         } else if (part.value === ')') {
@@ -761,12 +797,30 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         } else if (parens === 0 && braces === 0) {
           return part.value === '&';
         }
+      } else if (part.type === 'redir') {
+        skipTarget = part.target === undefined;
       } else if (part.type === 'word') {
+        if (skipTarget) {
+          skipTarget = false;
+          continue;
+        }
         const raw = src.slice(part.start, part.end);
-        if (raw === '{') braces += 1;
-        else if (raw === '}') {
+        const text = wordValue(part, src);
+        if (raw === '{' && commandStart) {
+          braces += 1;
+          continue;
+        }
+        if (raw === '}' && commandStart) {
           if (braces === 0) return false;
           braces -= 1;
+          continue;
+        }
+        if (commandStart) {
+          if (
+            CONTROL_WORDS.has(text) || text === '!' || text === 'then' || text === 'else' || text === 'elif' ||
+            text === 'do' || text === 'in' || text === 'time'
+          ) continue;
+          commandStart = false;
         }
       }
     }
@@ -1098,9 +1152,9 @@ function patternOperands(args, valued) {
 function stdinSearchesInput(name, args, valued) {
   if (!STDIN_SEARCHERS.has(name)) return false;
   const options = optionArgs(args, valued);
-  if (options.some((arg) => arg.text === '--files')) return false;
   for (let i = 0; i < options.length; i += 1) {
     const text = options[i].text;
+    if (text === '--files') return false;
     if (text === '-f' || text === '--file') {
       if (options[i + 1]?.text === '-') return false;
       i += 1;
@@ -1338,7 +1392,7 @@ const DEPTH_FLAGS = {
 function isShallow(name, args) {
   const flags = Object.hasOwn(DEPTH_FLAGS, name) ? DEPTH_FLAGS[name] : [];
   const valued = Object.hasOwn(VALUE_OPTIONS, name) ? VALUE_OPTIONS[name] : { short: '', long: [] };
-  const options = name === 'find' ? args : optionArgs(args, valued);
+  const options = name === 'find' || name === 'fd' || name === 'fdfind' ? args : optionArgs(args, valued);
   let depth = null;
   for (let i = 0; i < options.length; i += 1) {
     const text = options[i].text;
@@ -1364,6 +1418,7 @@ function isShallow(name, args) {
       i += 1;
       continue;
     }
+    if ((name === 'fd' || name === 'fdfind') && text === '--') break;
     if ((name === 'fd' || name === 'fdfind') && fdExecOption(text, valued)) {
       let j = i + 1;
       while (j < options.length && options[j].text !== ';') j += 1;
