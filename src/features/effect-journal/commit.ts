@@ -72,6 +72,7 @@ export async function effectCommit(input: EffectCommitInput, options: EffectComm
     timeoutMs: options.timeoutMs ?? PROVIDER_TIMEOUT_MS,
   };
 
+  let providerQualified = false;
   let record = readEffectRecord(locator.stateDir, locator.scope, locator.key);
   if (!record) {
     if (!locator.providerCommand) return providerNotConfigured();
@@ -79,9 +80,11 @@ export async function effectCommit(input: EffectCommitInput, options: EffectComm
     if (guarantee) {
       const refusal = await qualifyProvider(locator, guarantee);
       if (refusal) return refusal;
+      providerQualified = true;
     }
     const began = beginEffect({ stateDir: locator.stateDir, scope: locator.scope, key: locator.key, bindingSha256: locator.bindingSha256 });
-    if (began.status === 'created') return dispatchAccept(locator);
+    // A new record is claimed through the same checked transition as a recovered one: another process may have claimed
+    // or settled it before this caller runs.
     record = began.record;
   }
   if (record.binding_sha256 !== locator.bindingSha256) {
@@ -94,12 +97,16 @@ export async function effectCommit(input: EffectCommitInput, options: EffectComm
   if (record.state === 'intent') {
     // An intent was never sent, so the current rules must qualify the provider before this caller claims it and sends
     // the one accept. A crash may have happened before the first send, long before the current policy existed.
-    const guarantee = requiredGuarantee(options.rules, input.effect_kind);
-    if (guarantee) {
-      const refusal = await qualifyProvider(locator, guarantee);
-      if (refusal) return refusal;
+    if (!providerQualified) {
+      const guarantee = requiredGuarantee(options.rules, input.effect_kind);
+      if (guarantee) {
+        const refusal = await qualifyProvider(locator, guarantee);
+        if (refusal) return refusal;
+      }
     }
     if (claimIntent(locator)) return sendAccept(locator);
+    record = readEffectRecord(locator.stateDir, locator.scope, locator.key);
+    if (record && isTerminalState(record.state)) return outcomeOf(record, true);
   }
   return queryProvider(locator);
 }
@@ -176,11 +183,6 @@ function inputProblem(input: EffectCommitInput): string | undefined {
   }
   if (Buffer.byteLength(text ?? '') > ARGS_MAX_BYTES) return `args must be at most ${ARGS_MAX_BYTES} bytes as JSON`;
   return undefined;
-}
-
-async function dispatchAccept(locator: Locator): Promise<EffectCommitOutcome> {
-  transitionEffect({ stateDir: locator.stateDir, scope: locator.scope, key: locator.key, bindingSha256: locator.bindingSha256, to: 'dispatched' });
-  return sendAccept(locator);
 }
 
 /** Send accept for a record this caller has already moved to dispatched. */

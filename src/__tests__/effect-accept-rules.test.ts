@@ -160,6 +160,7 @@ describe('effect acceptance rules file writes', () => {
     expect(isEffectRulesWrite('Bash', { command: 'npm test' })).toBe(false);
     expect(isEffectRulesWrite('Bash', { command: 'ls .omc' })).toBe(false);
     expect(isEffectRulesWrite('Bash', { command: 'cat .omc/state/effects/x.json' })).toBe(false);
+    expect(isEffectRulesWrite('Bash', { command: 'rm -f .omc/state/ralph-state.json' })).toBe(false);
     expect(isEffectRulesWrite('Write', null)).toBe(false);
     expect(isEffectRulesWrite('Bash', null)).toBe(false);
   });

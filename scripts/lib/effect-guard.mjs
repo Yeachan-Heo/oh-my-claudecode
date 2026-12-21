@@ -1,28 +1,123 @@
 // PreToolUse guard of the effect acceptance rules: a call that a rule of .omc/effect-accept.json covers is denied, so the
 // effect is performed by effect_commit through the provider (or by the owner), never by the model's own tool call. The
-// rules file itself is owner-managed: a model call that writes it is denied too, so a model cannot remove its own guard.
+// rules file itself is owner-managed: a model call that writes it or the file it links to is denied, and so is a call
+// that would remove or forge the journal records it relies on.
 
-import { join } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { EFFECT_ACCEPT_RULES_FILE, findProtectedRule, isEffectRulesWrite, isGuardedToolName, loadEffectAcceptRules } from './effect-accept.mjs';
+
+const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+/** A shell command that can replace, remove or redirect content. Used only together with a protected path. */
+const WRITE_OR_REMOVE =
+  /(\b(?:rm|rmdir|unlink|mv|move|ren|rename|del|erase|rd|truncate|set-content|out-file|new-item|clean|remove-item|tee|cp|touch|sed|perl|python|node|open|write)\b|>>?)/i;
+
+/** The real path when it exists, following links; undefined for a missing path or a broken link. */
+function canonicalPath(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return undefined;
+  }
+}
+
+function isWithin(parent, path) {
+  const rel = relative(parent, path);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function resolvedTarget(path, baseDir) {
+  return isAbsolute(path) ? path : resolve(baseDir, path);
+}
+
+/**
+ * The denial for a write to the effect journal, where a forged terminal record would be replayed without the provider.
+ * @param {string} toolName
+ * @param {unknown} toolInput
+ * @param {string} effectsDir
+ * @param {string} baseDir
+ * @returns {string | undefined}
+ */
+function journalWriteReason(toolName, toolInput, effectsDir, baseDir) {
+  const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
+  if (WRITE_TOOLS.has(toolName)) {
+    const effectsReal = canonicalPath(effectsDir) ?? effectsDir;
+    for (const field of ['file_path', 'notebook_path', 'path']) {
+      const value = input[field];
+      if (typeof value !== 'string') continue;
+      const target = canonicalPath(resolvedTarget(value, baseDir)) ?? resolvedTarget(value, baseDir);
+      if (isWithin(effectsReal, target)) {
+        return `[EFFECT GUARD] ${toolName} writes an effect journal record under ${effectsDir}. The journal is written only by effect_commit; a model-written receipt would be replayed without the provider.`;
+      }
+    }
+    return undefined;
+  }
+  if (SHELL_TOOLS.has(toolName) && typeof input.command === 'string') {
+    const mentionsJournal = /state[\\/]effects|effects[\\/][0-9a-f]{8,}/i.test(input.command);
+    if (mentionsJournal && WRITE_OR_REMOVE.test(input.command)) {
+      return `[EFFECT GUARD] this ${toolName} call can replace or remove an effect journal record under ${effectsDir}. Only effect_commit writes the journal.`;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The denial for a write to the real target of a symlinked rules file. The basename check covers the link; this covers
+ * the file it points at, which would otherwise let a model empty the policy through the target's own name.
+ * @param {string} toolName
+ * @param {unknown} toolInput
+ * @param {string} rulesPath
+ * @param {string} baseDir
+ * @returns {string | undefined}
+ */
+function policyTargetReason(toolName, toolInput, rulesPath, baseDir) {
+  const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
+  const rulesReal = canonicalPath(rulesPath) ?? resolve(rulesPath);
+  const targetName = basename(rulesReal).toLowerCase();
+  if (WRITE_TOOLS.has(toolName)) {
+    for (const field of ['file_path', 'notebook_path', 'path']) {
+      const value = input[field];
+      if (typeof value !== 'string') continue;
+      const target = canonicalPath(resolvedTarget(value, baseDir)) ?? resolvedTarget(value, baseDir);
+      if (target === rulesReal) {
+        return `[EFFECT GUARD] ${toolName} writes the target of ${EFFECT_ACCEPT_RULES_FILE}. The effect rules file is owner-managed: only the owner edits it.`;
+      }
+    }
+    return undefined;
+  }
+  if (SHELL_TOOLS.has(toolName) && typeof input.command === 'string' && targetName !== EFFECT_ACCEPT_RULES_FILE) {
+    if (input.command.toLowerCase().includes(targetName) && WRITE_OR_REMOVE.test(input.command)) {
+      return `[EFFECT GUARD] this ${toolName} call can replace or remove the target of ${EFFECT_ACCEPT_RULES_FILE}. The effect rules file is owner-managed.`;
+    }
+  }
+  return undefined;
+}
 
 /**
  * The denial for a call the rules file covers, or undefined when the call may run. A guarded call while the rules file
  * cannot be read is denied: a policy that cannot be read must not be mistaken for a policy that does not exist.
  * @param {string} toolName
  * @param {unknown} toolInput
- * @param {string} omcRoot the .omc root, where the rules file lives
+ * @param {string} omcRoot the .omc root, where the rules file and state live
+ * @param {string} baseDir the project directory that relative write paths resolve against
  * @returns {{ reason: string } | undefined}
  */
-export function evaluateEffectGuard(toolName, toolInput, omcRoot) {
+export function evaluateEffectGuard(toolName, toolInput, omcRoot, baseDir) {
+  const rulesPath = join(omcRoot, EFFECT_ACCEPT_RULES_FILE);
+  const targetWrite = policyTargetReason(toolName, toolInput, rulesPath, baseDir);
+  if (targetWrite) return { reason: targetWrite };
   if (isEffectRulesWrite(toolName, toolInput)) {
     return {
       reason:
-        `[EFFECT GUARD] ${toolName} writes ${EFFECT_ACCEPT_RULES_FILE}. The effect rules file is owner-managed: ` +
+        `[EFFECT GUARD] ${toolName} writes ${EFFECT_ACCEPT_RULES_FILE} or its directory. The effect rules file is owner-managed: ` +
         'only the owner edits it, so the model cannot remove the guard it applies.',
     };
   }
+  const journalWrite = journalWriteReason(toolName, toolInput, join(omcRoot, 'state', 'effects'), baseDir);
+  if (journalWrite) return { reason: journalWrite };
   if (!isGuardedToolName(toolName)) return undefined;
-  const loaded = loadEffectAcceptRules(join(omcRoot, EFFECT_ACCEPT_RULES_FILE));
+  const loaded = loadEffectAcceptRules(rulesPath);
   if (loaded.error) {
     return {
       reason:

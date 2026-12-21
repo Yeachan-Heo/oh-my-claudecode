@@ -122,7 +122,7 @@ export function isEffectRulesWrite(toolName, toolInput) {
 
 const DESTRUCTIVE_COMMAND = /\b(?:rm|rmdir|unlink|mv|move|ren|rename|del|erase|rd|truncate|set-content|out-file|new-item|clean|remove-item|rmtree|shutil\.rmtree|os\.remove|os\.unlink|os\.rename)\b/i;
 /** `.omc` as a whole path token, optionally with a trailing slash: `mv .omc`, `rm -rf repo/.omc`, `rmtree('.omc')`. */
-const POLICY_DIRECTORY = /(^|[\s'"`;&|()<>/])\.omc\/?(?=$|[\s'"`;&|()<>/])/i;
+const POLICY_DIRECTORY = /(^|[\s'"`;&|()<>/])\.omc\/?(?=$|[\s'"`;&|()<>])/i;
 
 /** Tools whose effect cannot be checked from the call itself: shell commands and MCP calls. */
 export function isGuardedToolName(toolName) {

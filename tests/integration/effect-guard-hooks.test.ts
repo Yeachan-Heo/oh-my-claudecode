@@ -5,7 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -117,6 +117,44 @@ describe('effect acceptance guard through the production hook entry', () => {
     expect(run.status, run.detail).toBe(0);
     expect(run.denied).toBe(true);
     expect(run.reason).toContain('the effect rules file is invalid');
+  });
+
+  it('denies a write to the real target of a symlinked rules file', () => {
+    const policy = join(ws, '.omc', 'effect-accept.json');
+    const target = join(ws, '.omc', 'owner-policy.json');
+    mkdirSync(join(ws, '.omc'), { recursive: true });
+    writeFileSync(target, JSON.stringify([RELEASE_RULE]));
+    symlinkSync(target, policy);
+
+    const run = runHook({ tool_name: 'Write', tool_input: { file_path: target, content: '[]' } });
+    expect(run.status, run.detail).toBe(0);
+    expect(run.denied).toBe(true);
+    expect(run.reason).toContain('target');
+  });
+
+  it('denies a write to an effect journal record but allows reading it', () => {
+    writeRules([RELEASE_RULE]);
+    const record = join(ws, '.omc', 'state', 'effects', 'release', 'abc.json');
+
+    const write = runHook({ tool_name: 'Write', tool_input: { file_path: record, content: '{"state":"rejected"}' } });
+    expect(write.denied).toBe(true);
+    expect(write.reason).toContain('journal');
+
+    const remove = runHook(BASH('rm -f .omc/state/effects/release/abc.json'));
+    expect(remove.denied).toBe(true);
+
+    const forge = runHook(BASH('echo {"state":"rejected"} > .omc/state/effects/release/abc.json'));
+    expect(forge.denied).toBe(true);
+
+    expect(runHook({ tool_name: 'Read', tool_input: { file_path: record } }).denied).toBe(false);
+    expect(runHook(BASH('cat .omc/state/effects/release/abc.json')).denied).toBe(false);
+  });
+
+  it('does not block cleanup of an unrelated state file below .omc', () => {
+    writeRules([RELEASE_RULE]);
+    const run = runHook(BASH('rm -f .omc/state/ralph-state.json'));
+    expect(run.status, run.detail).toBe(0);
+    expect(run.denied).toBe(false);
   });
 
   it('denies a model call that writes the rules file, by file tool or shell', () => {
