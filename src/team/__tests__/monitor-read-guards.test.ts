@@ -11,6 +11,7 @@ let cwd: string;
 let previousHome: string | undefined;
 let previousUserProfile: string | undefined;
 let previousStateDir: string | undefined;
+let previousStrictManifestRead: string | undefined;
 const teamName = 'read-guard-team';
 const configPath = () => absPath(cwd, TeamPaths.config(teamName));
 const manifestPath = () => absPath(cwd, TeamPaths.manifest(teamName));
@@ -65,9 +66,11 @@ beforeEach(() => {
   previousHome = process.env.HOME;
   previousUserProfile = process.env.USERPROFILE;
   previousStateDir = process.env.OMC_STATE_DIR;
+  previousStrictManifestRead = process.env.OMC_TEAM_STRICT_MANIFEST_READ;
   process.env.HOME = cwd;
   process.env.USERPROFILE = cwd;
   delete process.env.OMC_STATE_DIR;
+  delete process.env.OMC_TEAM_STRICT_MANIFEST_READ;
 });
 afterEach(() => {
   if (previousHome === undefined) delete process.env.HOME;
@@ -76,15 +79,46 @@ afterEach(() => {
   else process.env.USERPROFILE = previousUserProfile;
   if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
   else process.env.OMC_STATE_DIR = previousStateDir;
+  if (previousStrictManifestRead === undefined) delete process.env.OMC_TEAM_STRICT_MANIFEST_READ;
+  else process.env.OMC_TEAM_STRICT_MANIFEST_READ = previousStrictManifestRead;
   rmSync(cwd, { recursive: true, force: true });
 });
 
 describe('team config reads with corrupt or foreign manifest state', () => {
-  it('rejects a revisioned config when manifest.json is corrupt', async () => {
-    writeAt(configPath(), JSON.stringify(revisionedConfig(1)));
-    writeAt(manifestPath(), '{broken');
+  describe('a revisioned config beside a corrupt manifest', () => {
+    it('returns the revisioned config by default and ignores manifest.json', async () => {
+      writeAt(configPath(), JSON.stringify(revisionedConfig(1)));
+      writeAt(manifestPath(), '{broken');
 
-    await expect(readTeamConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
+      await expect(readTeamConfig(teamName, cwd)).resolves.toMatchObject({ state_revision: 1, name: teamName });
+    });
+
+    it('returns the revisioned config by default when manifest.json is unreadable', async () => {
+      writeAt(configPath(), JSON.stringify(revisionedConfig(1)));
+      mkdirSync(manifestPath(), { recursive: true });
+
+      await expect(readTeamConfig(teamName, cwd)).resolves.toMatchObject({ state_revision: 1, name: teamName });
+    });
+
+    describe('with OMC_TEAM_STRICT_MANIFEST_READ=1', () => {
+      beforeEach(() => {
+        process.env.OMC_TEAM_STRICT_MANIFEST_READ = '1';
+      });
+
+      it('rejects a revisioned config when manifest.json is corrupt', async () => {
+        writeAt(configPath(), JSON.stringify(revisionedConfig(1)));
+        writeAt(manifestPath(), '{broken');
+
+        await expect(readTeamConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
+      });
+
+      it('rejects a revisioned config when manifest.json is unreadable', async () => {
+        writeAt(configPath(), JSON.stringify(revisionedConfig(1)));
+        mkdirSync(manifestPath(), { recursive: true });
+
+        await expect(readTeamConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
+      });
+    });
   });
 
   it('rejects a manifest.json holding null instead of crashing on it', async () => {
@@ -98,13 +132,6 @@ describe('team config reads with corrupt or foreign manifest state', () => {
     writeAt(manifestPath(), 'null');
 
     await expect(readRevisionedTeamConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
-  });
-
-  it('rejects a revisioned config when manifest.json is unreadable', async () => {
-    writeAt(configPath(), JSON.stringify(revisionedConfig(1)));
-    mkdirSync(manifestPath(), { recursive: true });
-
-    await expect(readTeamConfig(teamName, cwd)).rejects.toThrow('invalid_persisted_state');
   });
 
   it('returns a valid manifest-only team without a config.json', async () => {
