@@ -386,6 +386,63 @@ describe('Stop gate regressions', () => {
     });
   });
 
+  describe('inactive or terminal modes end the check without OMC_STOP_GATE_INACTIVE_FALLTHROUGH', () => {
+    const originalFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH;
+
+    beforeEach(() => {
+      delete process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH;
+    });
+
+    afterEach(() => {
+      if (originalFallthrough === undefined) {
+        delete process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH;
+      } else {
+        process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH = originalFallthrough;
+      }
+    });
+
+    function writeActiveSkill(sessionId: string): void {
+      writeState(sessionId, 'skill-active-state.json', {
+        active: true,
+        skill_name: 'tdd',
+        session_id: sessionId,
+        started_at: nowIso(),
+        last_checked_at: nowIso(),
+        reinforcement_count: 0,
+        max_reinforcements: 5,
+        stale_ttl_ms: 15 * 60 * 1000,
+      });
+    }
+
+    it('does not reach an active skill when team state is inactive', async () => {
+      const sessionId = 'team-inactive-skill-dev';
+      writeState(sessionId, 'team-state.json', { active: false, phase: 'complete', session_id: sessionId });
+      writeActiveSkill(sessionId);
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(false);
+      expect(result.mode).toBe('team');
+    });
+
+    it('does not reach an active skill when autoresearch is terminal', async () => {
+      const sessionId = 'autoresearch-terminal-skill-dev';
+      writeState(sessionId, 'autoresearch-state.json', {
+        active: true,
+        current_phase: 'completed',
+        session_id: sessionId,
+        started_at: nowIso(),
+        updated_at: nowIso(),
+      });
+      writeActiveSkill(sessionId);
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(false);
+      expect(result.mode).toBe('autoresearch');
+    });
+  });
+
   describe('deactivated scheduled wakeup', () => {
     function writeWakeup(sessionId: string, active: boolean, pending: boolean): void {
       writeState(sessionId, 'scheduled-wakeup-state.json', {
@@ -430,6 +487,20 @@ describe('Stop gate regressions', () => {
   });
 
   describe('inactive or terminal modes do not hide lower-priority modes', () => {
+    const originalFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH;
+
+    beforeEach(() => {
+      process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH = '1';
+    });
+
+    afterEach(() => {
+      if (originalFallthrough === undefined) {
+        delete process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH;
+      } else {
+        process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH = originalFallthrough;
+      }
+    });
+
     const skillActive = {
       active: true,
       skill_name: 'tdd',
