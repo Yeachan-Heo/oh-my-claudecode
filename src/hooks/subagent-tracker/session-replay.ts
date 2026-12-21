@@ -398,16 +398,20 @@ export function readReplayEvents(directory: string, sessionId: string): ReplayEv
 /**
  * Detect repeating cycles in an agent type sequence.
  * E.g., [planner, critic, planner, critic] → 2 cycles of "planner/critic"
- * Tries pattern lengths from 2 up to half the sequence length, over the last 200 entries only:
- * every start offset costs O(n^3) in total, so a long session would otherwise stall the hook.
+ * Tries pattern lengths from 2 up to half the sequence length.
+ * Opt-in OMC_REPLAY_CYCLE_RECENT_200=1: search only the last 200 entries and try every start
+ * offset. Every offset costs O(n^3) in total, so the window keeps a long session from stalling the hook.
+ * Default: only patterns that start at the first entry, over the whole sequence (as on dev).
  */
 export function detectCycles(fullSequence: string[]): { cycles: number; pattern: string } {
-  const sequence = fullSequence.slice(-200);
+  const recent = process.env.OMC_REPLAY_CYCLE_RECENT_200 === '1';
+  const sequence = recent ? fullSequence.slice(-200) : fullSequence;
   if (sequence.length < 2) return { cycles: 0, pattern: '' };
 
-  // Try pattern lengths from 2 to half the sequence, starting at every offset
+  // Try pattern lengths from 2 to half the sequence
   for (let patLen = 2; patLen <= Math.floor(sequence.length / 2); patLen++) {
-    for (let start = 0; start + 2 * patLen <= sequence.length; start++) {
+    const lastStart = recent ? sequence.length - 2 * patLen : 0;
+    for (let start = 0; start <= lastStart; start++) {
       const candidate = sequence.slice(start, start + patLen);
       let fullCycles = 0;
 

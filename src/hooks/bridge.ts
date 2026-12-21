@@ -1480,6 +1480,15 @@ function resolveWorkflowSlotModeStatePath(
 }
 
 /**
+ * Opt-in switch (OMC_SLASH_SEED_AFTER_FILTERS=1): an explicit non-ralplan workflow
+ * slash seeds its slot and startup state only after the task-size filter and the
+ * ralplan gate kept that mode. Default off, as on dev: the slash seeds before them.
+ */
+function explicitSlashSeedsAfterFilters(): boolean {
+  return process.env.OMC_SLASH_SEED_AFTER_FILTERS === "1";
+}
+
+/**
  * Seed (or refresh) a canonical workflow-slot entry in the dual-copy ledger
  * via the only sanctioned helper, `writeSkillActiveStateCopies()`. Returns
  * `true` when at least one copy was written, `false` on best-effort failure.
@@ -1717,8 +1726,22 @@ async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
         },
       } as HookOutput & { hookSpecificOutput: Record<string, unknown> };
     }
-    // Other workflow slash invocations are seeded after the task-size filter and
-    // the ralplan gate, so a prompt they drop does not leave a mode armed.
+    // Other workflow slash invocations seed here, before the task-size filter and
+    // the ralplan gate, unless OMC_SLASH_SEED_AFTER_FILTERS=1 moves the seed after them.
+    if (!explicitSlashSeedsAfterFilters()) {
+      seedWorkflowSlotForSkill(
+        directory,
+        explicitSlash.skill,
+        sessionId,
+        "prompt-submit:explicit-slash",
+      );
+      await seedModeStateForExplicitWorkflowSlash(
+        explicitSlash.skill,
+        directory,
+        promptText,
+        sessionId,
+      );
+    }
   }
 
   // Record prompt submission time in HUD state
@@ -1796,12 +1819,12 @@ async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
     }
   }
 
-  // Explicit workflow slash: arm the slot and seed startup state only when the
-  // task-size filter and the ralplan gate did not drop that mode for this prompt.
+  // Opt-in (OMC_SLASH_SEED_AFTER_FILTERS=1): arm the slot and seed startup state only when
+  // the task-size filter and the ralplan gate did not drop that mode for this prompt.
   // A dropped slash still runs its Skill: the PreToolUse Skill handler re-arms the
   // workflow slot when that Skill fires, but startup state (autopilot, ralph loop)
-  // is not seeded here. This is the chosen behaviour; bridge-review-guards tests pin it.
-  if (explicitSlash && explicitSlash.skill !== "ralplan") {
+  // is not seeded here. Default off: the early seed above applies.
+  if (explicitSlash && explicitSlash.skill !== "ralplan" && explicitSlashSeedsAfterFilters()) {
     const droppedModes: string[] = [
       ...sizeCheckResult.suppressedKeywords,
       ...(gateResult.gateApplied ? gateResult.gatedKeywords : []),
