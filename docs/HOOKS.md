@@ -141,10 +141,11 @@ Fires when a new session begins.
 | Script | Matcher | Role | Timeout |
 |--------|---------|------|---------|
 | `session-start.mjs` | `*` | Session initialization, state restoration, project memory rescan and summary, wiki index, run advisories | 5s |
+| `session-archive.mjs` | `*` | Copies transcripts that the host is about to clean up into the OMC archive (opt-in `OMC_SESSION_ARCHIVE=1`, async). With the switch off, `DISABLE_OMC=1` or `OMC_SKIP_HOOKS=session-archive` it exits before loading anything | 30s |
 | `setup-init.mjs` | `init` | Initial setup wizard | 30s |
 | `setup-maintenance.mjs` | `maintenance` | Maintenance tasks | 60s |
 
-The `init` and `maintenance` matchers only run in special cases. For normal session starts, only `session-start.mjs` (matcher `*`) executes.
+The `init` and `maintenance` matchers only run in special cases. For normal session starts, `session-start.mjs` (matcher `*`) executes, and `session-archive.mjs` too, as a process that does nothing unless its switch is on.
 
 ### PreToolUse
 
@@ -271,6 +272,14 @@ Setting `OMC_SKIP_HOOKS=task-list` (or `DISABLE_OMC=1`) turns the list saving of
 With `OMC_TASK_LIST=1` the answer of the task list tool is the list as it stands after the call (`hookSpecificOutput.updatedToolOutput`): the open tasks by their number, in progress ones first, and the count of done tasks, at most 1200 characters; tasks beyond ten are counted as `+N more`. A call the list does not take (a number of `done` or `start` beyond the list, or a change before any list is sent) is not applied as a whole: the answer starts with `Not applied: <reason>`. The host's own list tools (`TaskCreate`, `TaskUpdate`, `TodoWrite`, `update_plan`) keep their output.
 
 With `OMC_TASK_LIST=1` the user can edit the main list of a session from the shell: `omc tasks done|drop|start|rm <n|text>` and `omc tasks append <text>`, and move the list to and from a file: `omc tasks export [file]` writes `TODO.md` in the project directory (a `## phase` heading before each run of tasks of one phase, then `- [ ]` pending, `- [x]` completed, `- [~]` in progress and `- [-]` dropped lines), and `omc tasks import [file]` replaces the list with the tasks of the file (at most 50 tasks of 2000 characters). The session is `--session <id>`, else `CLAUDE_CODE_SESSION_ID`, which the host sets in Bash commands; without either the command exits 1 and says so. `--agent` is refused. A refused edit prints `Not applied: <reason>` and exits 1, and an accepted one prints the list. The next prompt of the main thread then carries the edited list once, as `The user edited the task list (omc tasks). Current list:` followed by the list, at most 1300 bytes, with or without a mode keyword; a later edit prints it again. Agents cannot send `append`: the list tool refuses it, and the saved list ignores it.
+
+#### Task list journal (`OMC_TASK_JOURNAL=1`)
+
+With `OMC_TASK_LIST=1` and `OMC_TASK_JOURNAL=1` each published fold of a list is one numbered record in the `journal/` folder of the task-list log directory (`OMC_TASK_LIST_LOG_DIR`, default `<state root>/state/task-list`). A record holds the list after the fold and the operation (`op`) of the last call the fold took in; a fold can take several pending calls of one list at once. `op` is one of `replace`, `start`, `done`, `drop`, `advance`, `create`, `update` and `complete`. A failed append (the lock not taken, or a write that fails) leaves no record and no number: a change that failed to append is not in the journal, and readers see no gap for it, so a lost append is not visible to them.
+
+Retention keeps a record while one of two floors protects it: the newest `OMC_TASK_JOURNAL_RETAIN_ROWS` records (default 100000) and the records younger than `OMC_TASK_JOURNAL_RETAIN_DAYS` days (default 7). A floor of 0 is off, and with both at 0 nothing is removed. Pruning runs every 1000 records and on `omc tasks events prune`. The retention values, like the switches, are read from the process environment or, when unset there, from the `env` block of settings.json.
+
+`omc tasks events tail [--since N] [--limit N] [--follow] [--exit-on-stdin-eof]` prints the records after a checkpoint, `export [file]` writes all of them, and `serve [--port N]` serves them on 127.0.0.1 (port 0 picks a free one). A checkpoint below the oldest retained record is refused with `events_journal_truncated` on stderr and exit code 2, which names the window; a pruned journal is never handed over as if it were whole. With the switch off the `events` subcommands exit 1 with `events_journal_disabled`.
 
 
 #### Model Overlay (`scripts/model-overlay.mjs`)
@@ -414,6 +423,7 @@ Fires when Claude finishes a response.
 | `context-guard-stop.mjs` | Blocks Stop to suggest `/compact` at `OMC_CONTEXT_GUARD_THRESHOLD` (default 75%) | 5s |
 | `workflow-drift-guard.mjs` | Blocks narrow structured-question and fake-completion drift, and with `OMC_PLAN_TURN_GUARD=1` a plan-mode turn that ends with neither AskUserQuestion nor ExitPlanMode | 10s |
 | `persistent-mode.mjs` | Maintains active mode state (ralph, team, etc.) | 20s |
+| `auto-commit.mjs` | Commits the files the turn changed (opt-in, `OMC_AUTO_COMMIT=1`; see `docs/REFERENCE.md`) | 10s |
 | `code-simplifier.mjs` | Auto-simplifies modified files (opt-in) | 10s |
 
 The Stop guard is independent of `omcHud.thresholds` and `omcHud.contextLimitWarning` in `settings.json`. Set `OMC_CONTEXT_GUARD_THRESHOLD` to an integer from 1 to 94. Invalid values, including 95 and above, fall back to 75. The guard blocks at most twice per session and allows Stop at 95% usage or higher to avoid a compaction deadlock.

@@ -238,6 +238,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'ketchup', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in session catch-up summary (idea credit: pstack).' }),
   entry({ name: 'ketchup-video', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in session catch-up as a short subtitled slide video on ketchup content (idea credit: pstack); read-only outside its scratch render.' }),
   entry({ name: 'km', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual Knowledge Work context mode (dev, knowledge, auto) that runs omc km; writes only the mode file.' }),
+  entry({ name: 'webchat', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in clipboard bridge to web chats (OMC_WEBCHAT=1); writes files only after an explicit paste and an Enter.' }),
   entry({ name: 'what-did-i-get-done', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in authored-commit summary grouped by theme (idea credit: pstack).' }),
   entry({ name: 'whats-new', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in consent for switches that wait for a decision; writes only the switch the user accepts.' }),
   entry({ name: 'fix-ci', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in CI failure triage: real/flaky/environmental before any fix (idea credit: pstack).' }),

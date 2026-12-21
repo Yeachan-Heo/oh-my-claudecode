@@ -6,6 +6,8 @@ export interface SessionHistorySearchOptions {
   project?: string;
   /** Confine discovery to the active Git worktree, without parent or legacy fallback. */
   workspaceOnly?: boolean;
+  /** Also search transcripts in the session archive (omc session archive). */
+  includeArchived?: boolean;
   caseSensitive?: boolean;
   contextChars?: number;
   workingDirectory?: string;
@@ -17,7 +19,7 @@ export interface SessionHistoryMatch {
   timestamp?: string;
   projectPath?: string;
   sourcePath: string;
-  sourceType: 'project-transcript' | 'legacy-transcript' | 'omc-session-summary' | 'omc-session-replay';
+  sourceType: 'project-transcript' | 'legacy-transcript' | 'session-archive' | 'omc-session-summary' | 'omc-session-replay';
   line: number;
   role?: string;
   entryType?: string;

@@ -1,0 +1,309 @@
+import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { Command } from 'commander';
+import { getGitTopLevel, getOmcRoot } from '../../lib/worktree-paths.js';
+import { CHANNEL_SERVER_NAME, type ChannelServerEntry, channelServerEntry } from '../../mcp/channel-config.js';
+import { parseChannelSourceList } from '../../mcp/channel-sources.js';
+import { channelOpsEnabled, ingressQueuePath } from '../../notifications/channel-state.js';
+import { probePlatforms, probesFailed, type PlatformProbes } from '../../notifications/channel-probe.js';
+import { openIngressQueue, type IngressState } from '../../notifications/ingress-queue.js';
+import { buildDaemonConfig, getReplyListenerStatus, logReplyListener } from '../../notifications/reply-listener.js';
+import type { StartupFailure } from '../../notifications/startup-failures.js';
+import { probeLiveness, type LivenessDeps, type LivenessResult } from '../../notifications/daemon-liveness.js';
+import { sampleProcess } from '../../features/proc-sample.js';
+import { directoryEntries, type ContactKind } from '../../notifications/observed-contacts.js';
+
+const DEFAULT_SOURCES = 'inbox';
+const DEFAULT_FRESH_SECONDS = 7 * 24 * 60 * 60;
+
+interface ChannelOptions {
+  sources: string;
+}
+
+interface McpConfig {
+  mcpServers: Record<string, ChannelServerEntry>;
+}
+
+/**
+ * `omc channel` command group. `launch` starts Claude Code with the omc-channel server that carries the
+ * sources named by --sources. Off unless OMC_CHANNEL=1. The server is not written to the shared MCP registry,
+ * so ordinary sessions do not start its sources.
+ */
+export function channelCommand(): Command {
+  const channel = new Command('channel');
+  channel.description('Run Claude Code with the omc-channel server (requires OMC_CHANNEL=1)');
+
+  channel
+    .command('launch')
+    .description('Start claude with the omc-channel server; arguments after -- go to claude')
+    .option('--sources <list>', 'comma-separated channel sources', DEFAULT_SOURCES)
+    .allowExcessArguments(true)
+    .action((options: ChannelOptions, command: Command) => runLaunch(options, command.args));
+
+  channel
+    .command('print-config')
+    .description('Print the MCP config that launch writes')
+    .option('--sources <list>', 'comma-separated channel sources', DEFAULT_SOURCES)
+    .action((options: ChannelOptions) => runPrintConfig(options));
+
+  channel
+    .command('status')
+    .description('Show the reply listener, its queue and the platforms (requires OMC_CHANNELS_OPS=1)')
+    .option('--probe', 'check each configured platform token against its API; exit 1 when one is refused')
+    .option('--json', 'print JSON')
+    .action((options: StatusOptions) => runStatus(options));
+
+  const deadLetters = channel
+    .command('dead-letters')
+    .description('Replies that failed injection five times (requires OMC_CHANNELS_OPS=1)');
+
+  deadLetters
+    .command('list')
+    .description('List dead replies without their text')
+    .option('--json', 'print JSON')
+    .action((options: { json?: boolean }) => runDeadLetterList(options));
+
+  deadLetters
+    .command('resubmit <id>')
+    .description('Put a dead reply back in the queue for one more injection')
+    .action((id: string) => runDeadLetterResubmit(id));
+
+  const directory = channel
+    .command('directory')
+    .description('Chats and people the reply listener has seen (requires OMC_CHANNELS_OPS=1)');
+
+  for (const [name, kind] of [['peers', 'peer'], ['groups', 'group']] as const) {
+    directory
+      .command(name)
+      .description(`List the ${name} seen within --fresh seconds, most recent first`)
+      .option('--fresh <seconds>', 'only contacts seen within this many seconds', String(DEFAULT_FRESH_SECONDS))
+      .option('--json', 'print JSON')
+      .action((options: DirectoryOptions) => runDirectory(name, kind, options));
+  }
+
+  return channel;
+}
+
+function runLaunch(options: ChannelOptions, claudeArgs: string[]): void {
+  if (!requireChannelSwitch('omc channel launch')) return;
+  const config = mcpConfig(options.sources);
+  if (config === null) return;
+  const configPath = writeMcpConfig(config);
+  const result = spawnSync(
+    'claude',
+    [
+      '--mcp-config',
+      configPath,
+      '--dangerously-load-development-channels',
+      `server:${CHANNEL_SERVER_NAME}`,
+      ...claudeArgs,
+    ],
+    { stdio: 'inherit' },
+  );
+  if (result.error) {
+    console.error(`Cannot start claude: ${result.error.message}`);
+    process.exitCode = 1;
+    return;
+  }
+  process.exitCode = result.status ?? 1;
+}
+
+function runPrintConfig(options: ChannelOptions): void {
+  if (!requireChannelSwitch('omc channel print-config')) return;
+  const config = mcpConfig(options.sources);
+  if (config === null) return;
+  console.log(JSON.stringify(config, null, 2));
+}
+
+interface StatusOptions {
+  probe?: boolean;
+  json?: boolean;
+}
+
+interface ChannelStatusReport {
+  daemon: {
+    running: boolean;
+    pid: number | null;
+    lastPollAt: string | null;
+    messagesInjected: number;
+    errors: number;
+    lastError: string | null;
+  };
+  queue: Record<IngressState, number>;
+  startupFailures: StartupFailure[];
+  partial: boolean;
+  platforms: PlatformProbes;
+  liveness: LivenessResult | null;
+}
+
+const DEFAULT_POLL_INTERVAL_MS = 3000;
+
+function requireOpsSwitch(command: string): boolean {
+  if (channelOpsEnabled()) return true;
+  console.error(`${command} is off. Set OMC_CHANNELS_OPS=1 to enable it.`);
+  process.exitCode = 1;
+  return false;
+}
+
+function openQueue() {
+  return openIngressQueue(ingressQueuePath());
+}
+
+async function runStatus(options: StatusOptions): Promise<void> {
+  if (!requireOpsSwitch('omc channel status')) return;
+  const daemon = getReplyListenerStatus().state;
+  const queue = openQueue();
+  const queueCounts = queue.countByState();
+  queue.close();
+  const config = options.probe ? await buildDaemonConfig() : null;
+  const startupFailures = daemon?.startupFailures ?? [];
+  const liveness =
+    options.probe && daemon?.isRunning === true
+      ? await probeLiveness(livenessDeps(), config?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS)
+      : null;
+  const report: ChannelStatusReport = {
+    daemon: {
+      running: daemon?.isRunning === true,
+      pid: daemon?.pid ?? null,
+      lastPollAt: daemon?.lastPollAt ?? null,
+      messagesInjected: daemon?.messagesInjected ?? 0,
+      errors: daemon?.errors ?? 0,
+      lastError: daemon?.lastError ?? null,
+    },
+    queue: queueCounts,
+    startupFailures,
+    partial: startupFailures.length > 0,
+    platforms: config ? await probePlatforms(config) : {},
+    liveness,
+  };
+  if (probesFailed(report.platforms) || liveness?.verdict === 'stalled') process.exitCode = 1;
+
+  if (options.json) {
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
+  console.log(`daemon: ${report.daemon.running ? 'running' : 'stopped'}, injected ${report.daemon.messagesInjected}, errors ${report.daemon.errors}`);
+  console.log(`queue: pending ${report.queue.pending}, done ${report.queue.done}, dead ${report.queue.dead}`);
+  if (report.partial) {
+    console.log(`partial: ${report.startupFailures.map((failure) => failure.platform).join(', ')} refused at startup`);
+  }
+  for (const [name, probe] of Object.entries(report.platforms)) {
+    console.log(`${name}: ${probe?.ok ? 'ok' : `failed (${probe?.ok === false ? probe.reason : 'unknown'})`}`);
+  }
+  if (report.liveness) console.log(`daemon liveness: ${describeLiveness(report.liveness)}`);
+}
+
+/** The daemon's process state as the probe saw it; `ps` on macOS, /proc elsewhere. */
+function livenessDeps(): LivenessDeps {
+  return {
+    readDaemon: () => {
+      const state = getReplyListenerStatus().state;
+      return { pid: state?.isRunning === true ? state.pid : null, lastPollAt: state?.lastPollAt ?? null };
+    },
+    sample: (pid) => sampleProcess(pid, process.platform === 'linux' ? '/proc' : null),
+    // Without ps (Windows) no sample is possible; the probe reports that rather than calling the daemon stopped
+    available: () => process.platform === 'linux' || sampleProcess(process.pid, null) !== null,
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    now: () => Date.now(),
+    log: logReplyListener,
+  };
+}
+
+function describeLiveness(liveness: LivenessResult): string {
+  if (liveness.verdict === 'ok' || liveness.verdict === 'stopped') return liveness.verdict;
+  if (liveness.verdict === 'unavailable') return 'not available on this platform';
+  const { evidence } = liveness;
+  return `${liveness.verdict} (pid ${evidence.pid}, state ${evidence.state ?? '?'}, wchan ${evidence.wchan ?? '-'}, CPU delta ${evidence.cpuDelta}, RSS ${evidence.rssKb ?? '?'} kB, last poll ${evidence.lastPollAgeMs} ms ago)`;
+}
+
+function runDeadLetterList(options: { json?: boolean }): void {
+  if (!requireOpsSwitch('omc channel dead-letters list')) return;
+  const queue = openQueue();
+  try {
+    const rows = queue.listDead().map(({ id, platform, ts, attempts, lastError }) => ({
+      id,
+      platform,
+      ts,
+      attempts,
+      lastError,
+    }));
+    if (options.json) {
+      console.log(JSON.stringify(rows, null, 2));
+      return;
+    }
+    for (const row of rows) {
+      console.log(`${row.id}\t${row.platform}\t${row.ts}\t${row.attempts}\t${row.lastError ?? ''}`);
+    }
+  } finally {
+    queue.close();
+  }
+}
+
+interface DirectoryOptions {
+  fresh: string;
+  json?: boolean;
+}
+
+function runDirectory(name: 'peers' | 'groups', kind: ContactKind, options: DirectoryOptions): void {
+  if (!requireOpsSwitch(`omc channel directory ${name}`)) return;
+  const freshSeconds = Number(options.fresh);
+  if (!Number.isFinite(freshSeconds) || freshSeconds <= 0) {
+    console.error('--fresh must be a positive number of seconds');
+    process.exitCode = 1;
+    return;
+  }
+  const entries = directoryEntries(kind, freshSeconds);
+  if (options.json) {
+    console.log(JSON.stringify(entries, null, 2));
+    return;
+  }
+  for (const entry of entries) {
+    console.log(`${entry.platform}\t${entry.chatId}\t${entry.userId ?? '-'}\t${entry.label}\t${entry.lastSeen}`);
+  }
+}
+
+function runDeadLetterResubmit(id: string): void {
+  if (!requireOpsSwitch('omc channel dead-letters resubmit')) return;
+  const rowId = Number(id);
+  const queue = openQueue();
+  try {
+    if (Number.isInteger(rowId) && queue.resubmit(rowId, Date.now())) {
+      console.log(`Resubmitted ${rowId}`);
+      return;
+    }
+    console.error(`No dead reply with id ${id}`);
+    process.exitCode = 1;
+  } finally {
+    queue.close();
+  }
+}
+
+function requireChannelSwitch(command: string): boolean {
+  if (process.env.OMC_CHANNEL === '1') return true;
+  console.error(`${command} is off. Set OMC_CHANNEL=1 to enable it.`);
+  process.exitCode = 1;
+  return false;
+}
+
+/** The MCP config for the sources, or null (with the error printed) when the omc-channel bundle is missing. */
+function mcpConfig(sources: string): McpConfig | null {
+  const entry = channelServerEntry(parseChannelSourceList(sources));
+  if (entry === null) {
+    console.error('The omc-channel bundle (bridge/channel-mcp.cjs) is missing from this installation.');
+    process.exitCode = 1;
+    return null;
+  }
+  return { mcpServers: { [CHANNEL_SERVER_NAME]: entry } };
+}
+
+/** Writes the config to the channel state directory, mode 0600, and returns its path. */
+function writeMcpConfig(config: McpConfig): string {
+  const dir = join(getOmcRoot(getGitTopLevel() ?? process.cwd()), 'state', 'channel');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const path = join(dir, 'mcp-config.json');
+  writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+  // writeFileSync keeps the mode of an existing file, so set it explicitly.
+  chmodSync(path, 0o600);
+  return path;
+}

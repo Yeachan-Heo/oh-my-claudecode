@@ -1073,6 +1073,22 @@ This tool does not stop the model from running `ssh` through the Bash tool. The 
 
 ---
 
+### Tool
+
+#### `ssh_exec`
+
+Runs one command on a registered host. The host is the registry name, never an address. ssh starts without a local shell, and host keys are checked strictly: an unknown or changed key is an error with advice.
+
+```
+ssh_exec(host="prod", command="uptime", cwd="/srv/app", timeout=60)
+```
+
+The first call to a host runs a short probe that records its system and shell. The description lists the recorded result, and a `cwd` is quoted for that shell. The remote command gets end of file on stdin. The output is capped at 32 KB and returned as untrusted data; output above 8 MB stops the command, and the part read so far is returned with a note. A non-zero exit code is a normal result that ends with `exit code: N`. `isError` is set for an unknown host, a timeout, or a failed connection; a timeout returns the output printed before it. The ssh process is stopped at the timeout.
+
+This tool does not stop the model from running `ssh` through the Bash tool. The registry gives the list of hosts and the usage notes, not isolation.
+
+---
+
 ## Research Ledger
 
 Claim ledger for a research run. Each claim gets evidence entries and a verdict: `accepted`, `rejected`, or `uncertain`. Registered only when the `research` group is enabled with `OMC_ENABLE_TOOLS=research`.

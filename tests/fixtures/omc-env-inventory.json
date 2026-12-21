@@ -106,6 +106,18 @@
       "class": "public"
     },
     {
+      "name": "OMC_AUTO_CHECKPOINT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_AUTO_CHECKPOINT_DAYS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_AUTO_CHECKPOINT_KEEP",
+      "class": "public"
+    },
+    {
       "name": "OMC_AUTO_MEMORY",
       "class": "public"
     },
@@ -115,6 +127,22 @@
     },
     {
       "name": "OMC_BRIDGE_SCRIPT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CHANNEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CHANNELS_OPS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CHANNEL_ALLOWED_SENDERS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CHANNEL_SOURCES",
       "class": "public"
     },
     {
@@ -292,6 +320,10 @@
     {
       "name": "OMC_FEISHU_DOMAIN",
       "class": "internal"
+    },
+    {
+      "name": "OMC_FINALIZE",
+      "class": "public"
     },
     {
       "name": "OMC_FREE_MEMORY_THRESHOLD",
@@ -802,6 +834,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_REPLY_DEBOUNCE_MS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_REPLY_DISCORD_USER_IDS",
       "class": "internal"
     },
@@ -822,8 +858,16 @@
       "class": "internal"
     },
     {
+      "name": "OMC_REPLY_ROUTES",
+      "class": "internal"
+    },
+    {
       "name": "OMC_REPLY_SLACK_USER_IDS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_REPLY_STOP",
+      "class": "public"
     },
     {
       "name": "OMC_REPORT_METRIC",
@@ -846,11 +890,11 @@
       "class": "public"
     },
     {
-      "name": "OMC_RULES_NATIVE_DEDUPE",
+      "name": "OMC_RTK_CHECK",
       "class": "public"
     },
     {
-      "name": "OMC_RTK_CHECK",
+      "name": "OMC_RULES_NATIVE_DEDUPE",
       "class": "public"
     },
     {
@@ -870,12 +914,20 @@
       "class": "public"
     },
     {
+      "name": "OMC_SECRETS_PROBE",
+      "class": "public"
+    },
+    {
       "name": "OMC_SECURITY",
       "class": "internal"
     },
     {
       "name": "OMC_SESSIONEND_CLEANUP_BUDGET_MS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_SESSION_ARCHIVE",
+      "class": "public"
     },
     {
       "name": "OMC_SESSION_END_TEST_PRODUCER_GRACE_MS",
@@ -926,6 +978,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SMITHERY_API_KEY",
+      "class": "public"
+    },
+    {
       "name": "OMC_STANDING_CONSENTS",
       "class": "public"
     },
@@ -943,6 +999,14 @@
     },
     {
       "name": "OMC_SUBAGENT_TOKEN_LIMIT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TASK_EVENTS_HEARTBEAT_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TASK_JOURNAL",
       "class": "public"
     },
     {
@@ -1086,16 +1150,16 @@
       "class": "internal"
     },
     {
-      "name": "OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE",
-      "class": "internal"
-    },
-    {
       "name": "OMC_TERM_CONTEXT_WINDOW",
       "class": "public"
     },
     {
       "name": "OMC_TERM_SESSION",
       "class": "public"
+    },
+    {
+      "name": "OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE",
+      "class": "internal"
     },
     {
       "name": "OMC_TEST_BOOT_ID",
@@ -1194,6 +1258,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TRUST_PROJECT_SKILLS",
+      "class": "public"
+    },
+    {
       "name": "OMC_ULTRAGOAL_BOUNDARY_REVIEW",
       "class": "internal"
     },
@@ -1232,6 +1300,26 @@
     {
       "name": "OMC_VOICE_TTS_CMD",
       "class": "internal"
+    },
+    {
+      "name": "OMC_WATCH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEBCHAT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEBCHAT_COPY_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEBCHAT_MAP_BYTES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEBCHAT_PASTE_CMD",
+      "class": "public"
     },
     {
       "name": "OMC_WEBHOOK",

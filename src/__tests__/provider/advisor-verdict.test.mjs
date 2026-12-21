@@ -7,10 +7,11 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ADVISOR, ROLE_TEMPLATE, fakeAdvisorClaude, readRows, runAdvisor } from './_advisor-helpers.mjs';
 import { makeTmp } from './_helpers.mjs';
+import { repoState } from '../../../scripts/lib/finalize-receipts.mjs';
 
 // Each case starts several node processes; on a loaded machine that takes longer than the default limit.
 vi.setConfig({ testTimeout: 180000 });
@@ -275,6 +276,22 @@ describe.skipIf(process.platform === 'win32')('advisor verdict', () => {
     check(r.status === 0 && r.stdout.includes('VERDICT: GO') && !r.stdout.includes('citation validation'), js({ s: r.status, o: r.stdout.slice(0, 80) }));
     check(r.stdin.includes('INPUT TOKEN') === false, 'a token appended without a protocol');
     check(!('verdict' in row) && !('token' in row) && !('token_ok' in row), js(Object.keys(row)));
+  });
+  it('(W18) a final GO records the approval under the reviewed worktree, not the advisor process directory; with OMC_FINALIZE off it records nothing', () => {
+    const wt = worktree();
+    const elsewhere = join(TMP, `process-dir-${++wtCount}`);
+    mkdirSync(elsewhere, { recursive: true });
+    const go = template('template-go18.txt', GO_FULL('@TOKEN@'));
+    const on = runAdvisor({ env: { ...base(), ...mode(wt, 'final', { FAKE_TEMPLATE: go, OMC_FINALIZE: '1' }) }, argv: [TEMPLATE_QUESTION], fakeOut: join(TMP, `w${++n}`), cwd: elsewhere });
+    check(on.status === 0, js({ s: on.status, e: on.stderr, o: on.stdout?.slice(0, 200) }));
+    const receipt = join(repoState(wt, join(wt, '.omc')).dir, 'review.json');
+    check(existsSync(receipt), 'no approval receipt under the reviewed worktree');
+    check(JSON.parse(readFileSync(receipt, 'utf8')).verdict === 'APPROVE', js(readFileSync(receipt, 'utf8')));
+    check(!existsSync(join(elsewhere, '.omc')), 'the approval went to the advisor process directory');
+    const wtOff = worktree();
+    const off = runAdvisor({ env: { ...base(), ...mode(wtOff, 'final', { FAKE_TEMPLATE: go }) }, argv: [TEMPLATE_QUESTION], fakeOut: join(TMP, `w${++n}`), cwd: elsewhere });
+    check(off.status === 0, js({ s: off.status, e: off.stderr }));
+    check(!existsSync(join(repoState(wtOff, join(wtOff, '.omc')).dir, 'review.json')), 'a receipt was written with OMC_FINALIZE off');
   });
   it('(W17) static limits of the verdict module: no URL, no provider key, no model hard-coded, no spawns', () => {
     const code = readFileSync(require.resolve('../../../scripts/provider/lib/advisor-verdict.cjs'), 'utf8').split('\n').filter((l) => !l.startsWith('//')).join('\n');

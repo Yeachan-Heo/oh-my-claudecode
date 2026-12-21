@@ -440,6 +440,9 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
         /^hud-call-counts\.json$/,
         /^\.hud-call-counts\.json\.tmp\./,
         /^hud-call-counts\.json\.rollback\./,
+        // Finalize gate markers: the armed session marker and its per-HEAD block counter.
+        /^finalize-required\.json$/,
+        /^finalize-gate\.json$/,
       ];
       // Directories of the ending session only: the pending subagent questions (scripts/lib/subagent-need.mjs), one file per
       // agent. These are removed with their contents; the file patterns above remove files only.
