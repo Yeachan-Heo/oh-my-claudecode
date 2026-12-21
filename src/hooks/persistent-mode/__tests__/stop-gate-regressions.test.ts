@@ -113,6 +113,20 @@ describe('Stop gate regressions', () => {
 
   describe('reviewer attribution of codex critic runs', () => {
     const codexApproval = '<ralph-approved critic="codex" request-id="req-codex-1">VERIFIED_COMPLETE</ralph-approved>';
+    let originalStrictCriticMatch: string | undefined;
+
+    beforeEach(() => {
+      originalStrictCriticMatch = process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH;
+      process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH = '1';
+    });
+
+    afterEach(() => {
+      if (originalStrictCriticMatch === undefined) {
+        delete process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH;
+      } else {
+        process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH = originalStrictCriticMatch;
+      }
+    });
 
     it('does not attribute an approval echoed in a Bash command that only mentions the codex critic', async () => {
       const sessionId = 'codex-echo';
@@ -224,6 +238,46 @@ describe('Stop gate regressions', () => {
 
       expect(result.shouldBlock).toBe(true);
       expect(result.mode).toBe('ralph');
+    });
+  });
+
+  describe('codex critic matching without the strict switch', () => {
+    const codexApproval = '<ralph-approved critic="codex" request-id="req-codex-1">VERIFIED_COMPLETE</ralph-approved>';
+    let originalStrictCriticMatch: string | undefined;
+
+    beforeEach(() => {
+      originalStrictCriticMatch = process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH;
+    });
+
+    afterEach(() => {
+      if (originalStrictCriticMatch === undefined) {
+        delete process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH;
+      } else {
+        process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH = originalStrictCriticMatch;
+      }
+    });
+
+    it.each([
+      ['unset', undefined],
+      ['set to 0', '0'],
+    ])('attributes a codex critic run that follows a cd in a compound command when the switch is %s', async (_state, value) => {
+      if (value === undefined) {
+        delete process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH;
+      } else {
+        process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH = value;
+      }
+      const sessionId = 'codex-loose-compound';
+      writeActiveRalph(sessionId);
+      writePendingVerification(sessionId, 'codex', 'req-codex-1');
+      const transcriptPath = writeTranscript(sessionId, reviewerTurn(
+        'Bash',
+        { command: 'cd repo && omc ask codex --agent-prompt critic "verify the task"' },
+        codexApproval,
+      ));
+
+      const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+      expect(result.shouldBlock).toBe(false);
     });
   });
 
