@@ -50,6 +50,23 @@ describe('detectAiComments', () => {
     ]);
   });
 
+  it('ignores a comment marker inside a JavaScript template literal that spans lines', () => {
+    const content = 'const text = `\n// AI! remove the cache\n`;\nconsole.log(text);\n';
+    expect(detectAiComments('a.js', content)).toEqual([]);
+  });
+
+  it('ignores a comment marker inside a Python triple-quoted string that spans lines', () => {
+    expect(detectAiComments('a.py', 'text = """\n# AI! remove the cache\n"""\n')).toEqual([]);
+    expect(detectAiComments('a.py', "text = '''\n# AI! remove the cache\n'''\n")).toEqual([]);
+  });
+
+  it('still finds a real comment after a multiline string closes', () => {
+    const content = 'text = """\n# AI! not a comment\n"""\n# AI! real request\n';
+    expect(detectAiComments('a.py', content)).toEqual([
+      { file: 'a.py', line: 4, text: 'AI! real request', kind: 'action' },
+    ]);
+  });
+
   it('finds the comment after a lifetime that opens a quote that never closes on the line', () => {
     expect(detectAiComments('a.rs', "fn f<'a>(x: &'a str) -> &'a str { // AI! x")).toEqual([
       { file: 'a.rs', line: 1, text: 'AI! x', kind: 'action' },

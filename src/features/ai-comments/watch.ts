@@ -257,8 +257,9 @@ function processFile(context: FileContext, rel: string): void {
 
   const content = readWatchedFile(root, rel, context.rootReal);
   if (content === null) {
-    // Deleted, binary or too large: it holds no comment to send, so its record is dropped.
-    if (delivered.delete(rel)) saveDelivered(statePath, delivered);
+    // Deleted, binary or too large: it holds no comment to send, so its record is dropped; a directory that is gone
+    // also drops the records of its descendants, so a file recreated there is delivered again.
+    if (clearDelivered(delivered, rel)) saveDelivered(statePath, delivered);
     return;
   }
 
@@ -278,6 +279,14 @@ function processFile(context: FileContext, rel: string): void {
   // git runs only for a file that holds a comment not yet sent: most files hold none.
   if (fresh.length > 0 && !isGitIgnored(root, rel)) {
     const uncommitted = uncommittedLines(root, rel);
+    if (uncommitted === null) {
+      // The changed lines are unknown (a git or buffer failure): fail closed instead of treating every line as uncommitted.
+      console.error(`omc watch comments: the diff of ${rel} from HEAD failed; its comments are not sent`);
+      if (known.size > 0) delivered.set(rel, known);
+      else delivered.delete(rel);
+      if (recordChanged) saveDelivered(statePath, delivered);
+      return;
+    }
     const originOf = (line: number): AiCommentOrigin => (uncommitted === 'all' || uncommitted.has(line) ? 'uncommitted' : 'committed');
     const sendable = fresh.filter(({ comment }) => context.includeCommitted || originOf(comment.line) === 'uncommitted');
     if (sendable.length > 0) {
@@ -406,10 +415,23 @@ function ignoredDirectories(root: string): Set<string> {
  * The lines of a file that differ from HEAD, or `all` when HEAD does not hold the file (untracked, or no commit yet):
  * every line of such a file is uncommitted.
  */
-function uncommittedLines(root: string, rel: string): Set<number> | 'all' {
-  if (spawnSync('git', ['ls-files', '--error-unmatch', '--', rel], { cwd: root, stdio: 'ignore', windowsHide: true }).status !== 0) return 'all';
-  const diff = spawnSync('git', ['diff', '--unified=0', '--no-color', 'HEAD', '--', rel], { cwd: root, encoding: 'utf8', windowsHide: true });
-  if (diff.status !== 0) return 'all';
+function uncommittedLines(root: string, rel: string): Set<number> | 'all' | null {
+  const tracked = spawnSync('git', ['ls-files', '--error-unmatch', '--', rel], { cwd: root, stdio: 'ignore', windowsHide: true });
+  if (tracked.error || tracked.status === null) return null;
+  if (tracked.status === 1) return 'all'; // confirmed not in the index: untracked
+  if (tracked.status !== 0) return null;
+  const diff = spawnSync('git', ['diff', '--unified=0', '--no-color', 'HEAD', '--', rel], {
+    cwd: root,
+    encoding: 'utf8',
+    windowsHide: true,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (diff.error || diff.status === null) return null;
+  if (diff.status !== 0) {
+    // An unborn branch has no HEAD: the lines of a tracked file are still uncommitted. Any other failure is unknown.
+    const head = spawnSync('git', ['rev-parse', '--verify', '--quiet', 'HEAD'], { cwd: root, stdio: 'ignore', windowsHide: true });
+    return !head.error && head.status === 1 ? 'all' : null;
+  }
   const lines = new Set<number>();
   for (const match of String(diff.stdout).matchAll(/^@@ -\S+ \+(\d+)(?:,(\d+))? @@/gm)) {
     const start = Number(match[1]);
@@ -431,6 +453,19 @@ function keyComments(file: string, comments: readonly AiComment[]): Array<{ key:
     const key = createHash('sha256').update(`${file}\n${comment.text}\n${occurrence}`).digest('hex').slice(0, 16);
     return { key, comment };
   });
+}
+
+/** Removes the delivered record of rel and of every path below it; true when anything was removed. */
+function clearDelivered(delivered: Delivered, rel: string): boolean {
+  let changed = false;
+  const prefixes = [`${rel}${sep}`, `${rel}/`];
+  for (const key of [...delivered.keys()]) {
+    if (key === rel || prefixes.some((prefix) => key.startsWith(prefix))) {
+      delivered.delete(key);
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 function loadDelivered(statePath: string): Delivered {

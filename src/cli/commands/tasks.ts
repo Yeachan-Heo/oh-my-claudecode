@@ -35,8 +35,8 @@ export interface TasksOptions {
   exitOnStdinEof?: boolean;
   /** The stream exitOnStdinEof watches (default: process.stdin). */
   stdin?: NodeJS.ReadableStream;
-  /** Where events tail writes its records (default: process.stdout). */
-  write?: (text: string) => void;
+  /** Where events tail and export write their records (default: process.stdout, awaiting drain on backpressure). */
+  write?: (text: string) => unknown;
 }
 
 export interface TasksResult {
@@ -73,6 +73,36 @@ function compareKeys(a: string, b: string): number {
   if (a === MAIN) return -1;
   if (b === MAIN) return 1;
   return a < b ? -1 : 1;
+}
+
+/** Writes to stdout and resolves once the stream has room for the next batch; a pipe can apply backpressure. */
+function writeStdout(text: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const stdout = process.stdout;
+    const cleanup = () => {
+      stdout.off('drain', onDrain);
+      stdout.off('error', onError);
+    };
+    const onDrain = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = (error: Error) => {
+      cleanup();
+      reject(error);
+    };
+    stdout.once('drain', onDrain);
+    stdout.once('error', onError);
+    try {
+      if (stdout.write(text)) {
+        cleanup();
+        resolve();
+      }
+    } catch (error) {
+      cleanup();
+      reject(error);
+    }
+  });
 }
 
 function renderList(record: TaskListRecord): string {
@@ -284,7 +314,7 @@ async function eventsCommand(words: string[], cwd: string, env: NodeJS.ProcessEn
   if (env.OMC_TASK_JOURNAL !== '1') return { code: 1, stdout: '', stderr: JSON.stringify({ code: 'events_journal_disabled' }) };
   if (sub === 'serve') return serveJournal(options, env);
   if (sub === 'prune') return { code: 0, stdout: `Pruned ${pruneJournal(env)} records` };
-  if (sub === 'export') return exportJournal(rest.join(' ').trim(), cwd, env, options.write ?? ((text: string) => { process.stdout.write(text); }));
+  if (sub === 'export') return exportJournal(rest.join(' ').trim(), cwd, env, options.write ?? writeStdout);
   return tailJournal(options, env);
 }
 
@@ -313,7 +343,7 @@ async function tailJournal(options: TasksOptions, env: NodeJS.ProcessEnv): Promi
   const since = numberOption(options.since, 0, 0, Number.MAX_SAFE_INTEGER);
   const limit = numberOption(options.limit, LIMIT_DEFAULT, 1, LIMIT_MAX);
   if (since === null || limit === null) return { code: 1, stdout: EVENTS_USAGE };
-  const write = options.write ?? ((text: string) => { process.stdout.write(text); });
+  const write = options.write ?? writeStdout;
   // Stdin is watched only by a follow run that asked to stop at its end. Every exit below releases it (listener removed,
   // stream paused), so a returned command never keeps the process alive on an open pipe or terminal.
   const stdin = options.follow && options.exitOnStdinEof ? (options.stdin ?? process.stdin) : null;
@@ -328,7 +358,7 @@ async function tailJournal(options: TasksOptions, env: NodeJS.ProcessEnv): Promi
     for (;;) {
       const batch = readJournal(cursor, limit, env);
       if (batch.truncated) return windowRefused(batch);
-      for (const record of batch.records) write(`${JSON.stringify(record)}\n`);
+      for (const record of batch.records) await write(`${JSON.stringify(record)}\n`);
       if (batch.records.length > 0) cursor = batch.records[batch.records.length - 1].seq;
       if (!options.follow || stdinEnded) return { code: 0, stdout: '' };
       // A batch that filled the limit may have more behind it: the next read is at once. Only a short batch waits for the next change.
@@ -350,7 +380,7 @@ const EXPORT_BATCH = 1000;
  * name and renamed once the whole journal is read. A journal whose start is pruned, or that holds a record that cannot be read, is refused as
  * tail refuses it: nothing is handed over as whole that is not.
  */
-async function exportJournal(value: string, cwd: string, env: NodeJS.ProcessEnv, write: (text: string) => void): Promise<TasksResult> {
+async function exportJournal(value: string, cwd: string, env: NodeJS.ProcessEnv, write: (text: string) => unknown): Promise<TasksResult> {
   const path = value === '' ? null : resolve(cwd, value);
   const temporary = path === null ? null : `${path}.${randomBytes(6).toString('hex')}.tmp`;
   const refuse = (result: TasksResult): TasksResult => {
@@ -368,7 +398,7 @@ async function exportJournal(value: string, cwd: string, env: NodeJS.ProcessEnv,
       if (batch.records.length === 0) break;
       const text = batch.records.map((record) => `${JSON.stringify(record)}\n`).join('');
       if (temporary !== null) appendFileSync(temporary, text);
-      else write(text);
+      else await write(text);
       count += batch.records.length;
       cursor = batch.records[batch.records.length - 1].seq;
     }

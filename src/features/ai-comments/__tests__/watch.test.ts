@@ -1,5 +1,5 @@
 import { execFileSync, type SpawnSyncOptions } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -248,6 +248,60 @@ describe('startAiCommentWatch with a tmux sink', () => {
       await waitFor(() => deliveries.length === 2);
       expect(deliveries[1]).toContain('█# second AI!');
       expect(deliveries[1]).not.toContain('█# first AI!');
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('drops the delivered records of a directory that disappears, so a recreated file is sent again', async () => {
+    const deliveries: string[] = [];
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      deliver: ({ prompt }) => {
+        deliveries.push(prompt);
+        return true;
+      },
+    });
+    try {
+      mkdirSync(join(repo, 'sub'));
+      writeFileSync(join(repo, 'sub', 'a.py'), '# AI! again\n');
+      await waitFor(() => deliveries.length === 1);
+      renameSync(join(repo, 'sub'), join(dir, 'moved-sub'));
+      await sleep(400);
+      mkdirSync(join(repo, 'sub'));
+      writeFileSync(join(repo, 'sub', 'a.py'), '# AI! again\n');
+      await waitFor(() => deliveries.length === 2);
+      expect(deliveries[1]).toContain('█# AI! again');
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('does not treat a committed line as uncommitted when the diff is over the git output buffer', async () => {
+    const huge = `huge = "${'a'.repeat(600_000)}"\n`;
+    writeFileSync(join(repo, 'huge.py'), `# AI! pulled\n${huge}`);
+    commit('huge');
+    const deliveries: string[] = [];
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      deliver: ({ prompt }) => {
+        deliveries.push(prompt);
+        return true;
+      },
+    });
+    try {
+      const changed = huge.replace('"a', '"b');
+      writeFileSync(join(repo, 'huge.py'), `# AI! pulled\n${changed}`);
+      await sleep(500);
+      expect(deliveries).toEqual([]);
+      writeFileSync(join(repo, 'huge.py'), `# AI! pulled\n${changed}# AI! fresh\n`);
+      await waitFor(() => deliveries.length === 1);
+      expect(deliveries[0]).toContain('█# AI! fresh');
+      expect(deliveries[0]).not.toContain('█# AI! pulled');
     } finally {
       watch.close();
     }

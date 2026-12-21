@@ -3,7 +3,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as L from '../../../scripts/lib/jev-task-list.mjs';
 import { tasksCommand, type TasksOptions } from '../commands/tasks.js';
 
@@ -78,6 +78,40 @@ describe('omc tasks events', () => {
 
     expect(result.code).toBe(2);
     expect(JSON.parse(result.stderr ?? '').code).toBe('events_journal_truncated');
+  });
+
+  it('export waits for stdout to drain when the stream applies backpressure between batches', async () => {
+    const logs = join(TMP, 'backpressure-logs');
+    for (let n = 1; n <= 2; n += 1) {
+      L.recordListCall(
+        { session_id: 'backpressure-session', tool_name: LIST_TOOL, tool_input: { items: Array.from({ length: n }, (_, i) => ({ content: `task ${i + 1}`, status: 'pending' })) }, tool_use_id: `backpressure-${n}` },
+        env({ OMC_TASK_LIST_LOG_DIR: logs, OMC_TASK_JOURNAL_RETAIN_ROWS: '0', OMC_TASK_JOURNAL_RETAIN_DAYS: '0' }),
+      );
+    }
+    const writes: string[] = [];
+    const writeSpy = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      writes.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+      return false;
+    }) as unknown as typeof process.stdout.write);
+    try {
+      let settled = false;
+      const running = tasksCommand(['events', 'export'], {
+        cwd: CWD,
+        processEnv: env({ OMC_TASK_LIST_LOG_DIR: logs, OMC_TASK_JOURNAL_RETAIN_ROWS: '0', OMC_TASK_JOURNAL_RETAIN_DAYS: '0' }),
+      }).then((result) => {
+        settled = true;
+        return result;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(writes).toHaveLength(1);
+      expect(settled).toBe(false);
+      process.stdout.emit('drain');
+      const result = await running;
+      expect(result.code).toBe(0);
+      expect(writes.join('').trim().split('\n')).toHaveLength(2);
+    } finally {
+      writeSpy.mockRestore();
+    }
   });
 
   it('follows new records until stdin closes, then exits 0', async () => {
