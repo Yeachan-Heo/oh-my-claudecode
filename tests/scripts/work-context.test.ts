@@ -341,11 +341,22 @@ import { join } from 'node:path';
 export function getGitTopLevel(cwd) { return execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8' }).trim() || null; }
 export function getWorktreeRoot(cwd) { return getGitTopLevel(cwd); }
 export function getOmcRoot(root) { return join(root, '.omc'); }
+export function resolveSessionStatePaths(stateName, sessionId, root, options) {
+  const base = join(root, '.omc', 'state');
+  const normalized = stateName.endsWith('-state') ? stateName : \`\${stateName}-state\`;
+  const file = options?.fileName ?? \`\${normalized}.json\`;
+  const legacy = join(base, file);
+  if (!sessionId) return { sessionScoped: '', legacy, effectiveRead: legacy, effectiveWrite: legacy };
+  const scoped = join(base, 'sessions', sessionId, file);
+  return { sessionScoped: scoped, legacy, effectiveRead: scoped, effectiveWrite: scoped };
+}
 `,
       );
       expect(
         runDetectorHook(KEYWORD_DETECTOR, subdir, 'hello there', 'session-plugin-subdir', { ...ON, CLAUDE_PLUGIN_ROOT: pluginRoot }),
       ).toContain(NOTE_START);
+      expect(existsSync(join(cwd, '.omc', 'state', 'sessions', 'session-plugin-subdir', 'work-context-seen.json'))).toBe(true);
+      expect(existsSync(join(subdir, '.omc'))).toBe(false);
     } finally {
       rmSync(pluginRoot, { recursive: true, force: true });
     }
