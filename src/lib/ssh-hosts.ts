@@ -88,7 +88,9 @@ export function sshTargetArgs(entry: SshHostEntry): string[] {
   const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes'];
   if (entry.port !== undefined) args.push('-p', String(entry.port));
   if (entry.key !== undefined) args.push('-i', entry.key);
-  args.push('--', entry.user !== undefined ? `${entry.user}@${entry.host}` : entry.host);
+  // ssh takes an IPv6 destination without the brackets that mark it in host configuration syntax.
+  const host = entry.host.startsWith('[') && entry.host.endsWith(']') ? entry.host.slice(1, -1) : entry.host;
+  args.push('--', entry.user !== undefined ? `${entry.user}@${host}` : host);
   return args;
 }
 

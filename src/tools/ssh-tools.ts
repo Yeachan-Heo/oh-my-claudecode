@@ -91,7 +91,7 @@ function remoteCommand(entry: SshHostEntry, command: string, cwd: string | undef
       return `cd /d ${quoteCmd(cwd)} && ${command}`;
     }
   }
-  return `cd -- ${quotePosix(cwd)} && ${command}`;
+  return `cd -- ${quotePosix(cwd)} && {\n${command}\n}`;
 }
 
 interface SshRun {

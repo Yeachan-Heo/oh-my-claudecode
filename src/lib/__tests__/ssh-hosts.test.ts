@@ -237,8 +237,18 @@ describe('sshTargetArgs', () => {
       const check = validateSshHostEntry(raw);
       expect(check.ok).toBe(true);
       if (!check.ok) continue;
-      const target = check.entry.user !== undefined ? `${check.entry.user}@${check.entry.host}` : check.entry.host;
+      const host = check.entry.host.startsWith('[') && check.entry.host.endsWith(']') ? check.entry.host.slice(1, -1) : check.entry.host;
+      const target = check.entry.user !== undefined ? `${check.entry.user}@${host}` : host;
       expect(sshTargetArgs(check.entry).slice(-2)).toEqual(['--', target]);
     }
+  });
+
+  it('removes the IPv6 brackets from the ssh destination, with and without a user', () => {
+    expect(sshTargetArgs({ name: 'c', host: '[::1]' })).toEqual([...FIXED_OPTIONS, '--', '::1']);
+    expect(sshTargetArgs({ name: 'd', host: '[2001:db8::1]', user: 'deploy' })).toEqual([
+      ...FIXED_OPTIONS,
+      '--',
+      'deploy@2001:db8::1',
+    ]);
   });
 });
