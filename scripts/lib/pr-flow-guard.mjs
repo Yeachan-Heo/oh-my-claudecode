@@ -5,7 +5,6 @@
 // in the same command as one that moves HEAD or a branch. Limit: the branch is read once, from the cwd of the hook call.
 
 import { execFileSync } from 'node:child_process';
-import { basename } from 'node:path';
 import { ansiValue, RESERVED_BEFORE_COMMAND, tokenizeBash, walkBashParts, walkParts, wordValue } from './shell-parse.mjs';
 
 const UNREADABLE = 'command that cannot be read';
@@ -43,9 +42,12 @@ const GH_ALIAS = 'a change of a gh alias (gh alias set or import)';
 const PUSH_VALUE_OPTIONS = new Set(['--push-option', '-o', '--receive-pack', '--exec']);
 // Push options that can rewrite or delete a remote branch, send more than the worker branch, or name another remote.
 const PUSH_REFUSED_OPTIONS = new Set(['--force', '--mirror', '--delete', '--all', '--tags', '--follow-tags', '--prune', '--repo']);
-// The config key whose enabled state makes a plain push send tags too: a push under it needs --no-follow-tags (or the config write is refused).
+// The config keys whose enabled state makes a plain push send tags or recurse into submodules: a push under them needs
+// --no-follow-tags or --no-recurse-submodules (or the config write is refused).
 const PUSH_TAGS_CONFIG_KEY = /^push\.followtags$/i;
 const PUSH_TAGS_CONFIG = 'a change of push.followTags (git config push.followTags)';
+const PUSH_SUBMODULE_CONFIG_KEY = /^(?:push\.recursesubmodules|submodule\.recurse)$/i;
+const PUSH_SUBMODULE_CONFIG = 'a change of push.recurseSubmodules or submodule.recurse (git config)';
 // gh options that take their value in the next word: they may stand before the command or the subcommand of gh pr.
 const GH_VALUE_OPTIONS = new Set(['-R', '--repo', '--hostname']);
 const PUSH_REFUSED_PREFIXES = ['--force-with-lease', '--force-if-includes', '--repo='];
@@ -81,18 +83,35 @@ function currentBranch(cwd) {
   }
 }
 
-// True when the repository configuration of cwd follows tags on every push (push.followTags).
-function pushFollowsTags(cwd) {
+function gitConfigOutput(cwd, args) {
   try {
-    return execFileSync('git', ['-C', cwd, 'config', '--bool', '--get', 'push.followTags'], {
+    return execFileSync('git', ['-C', cwd, 'config', ...args], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
       timeout: 5000,
-    }).trim() === 'true';
+    }).trim();
   } catch {
-    return false;
+    return '';
   }
+}
+
+// True when the repository configuration of cwd follows tags on every push (push.followTags).
+function pushFollowsTags(cwd) {
+  return gitConfigOutput(cwd, ['--bool', '--get', 'push.followTags']) === 'true';
+}
+
+// True when the repository configuration of cwd recurses into submodules on push (push.recurseSubmodules or submodule.recurse).
+function pushRecursesSubmodules(cwd) {
+  const value = gitConfigOutput(cwd, ['--get', 'push.recurseSubmodules']).toLowerCase();
+  if (value && !['no', 'false', 'off', '0'].includes(value)) return true;
+  return gitConfigOutput(cwd, ['--bool', '--get', 'submodule.recurse']) === 'true';
+}
+
+// The executable name normalized for comparison: the last path part in lower case, without a Windows executable suffix.
+function executableName(word) {
+  const leaf = String(word).split(/[\\/]/).pop().toLowerCase();
+  return leaf.replace(/\.(?:exe|com|bat|cmd)$/, '');
 }
 
 // The PR flow context of one hook call, or null when the flow is off (or the process is not a team worker).
@@ -100,7 +119,12 @@ export function prFlowContext(env, cwd) {
   if (env.OMC_TEAM_PR_FLOW !== '1') return null;
   const worker = env.OMC_TEAM_WORKER;
   if (typeof worker !== 'string' || !worker.includes('/')) return null;
-  return { ownBranch: `omc-team/${worker}`, current: currentBranch(cwd), followsTags: pushFollowsTags(cwd) };
+  return {
+    ownBranch: `omc-team/${worker}`,
+    current: currentBranch(cwd),
+    followsTags: pushFollowsTags(cwd),
+    recurseSubmodules: pushRecursesSubmodules(cwd),
+  };
 }
 
 // A refspec may name only the worker branch: HEAD or the branch itself as the source, and the worker branch as the destination.
@@ -120,15 +144,18 @@ export function pushAllowed(args, ctx) {
   if (!ctx || !ctx.ownBranch || ctx.current !== ctx.ownBranch) return false;
   const positional = [];
   let noFollowTags = false;
+  let noRecurseSubmodules = false;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === '--') {
       positional.push(...args.slice(i + 1));
       break;
     }
-    // --no-follow-tags neutralizes a configured push.followTags; any --follow... form would publish tags besides the branch.
+    // --no-follow-tags and --no-recurse-submodules neutralize configured tag following and recursive pushes; the
+    // positive --follow... and --recurse... forms would publish more than the worker branch.
     if (arg === '--no-follow-tags') noFollowTags = true;
-    if (PUSH_REFUSED_OPTIONS.has(arg) || PUSH_REFUSED_PREFIXES.some((p) => arg.startsWith(p)) || /^--follow/.test(arg)) return false;
+    if (arg === '--no-recurse-submodules') noRecurseSubmodules = true;
+    if (PUSH_REFUSED_OPTIONS.has(arg) || PUSH_REFUSED_PREFIXES.some((p) => arg.startsWith(p)) || /^--follow/.test(arg) || /^--recurse/.test(arg)) return false;
     if (/^-[^-]+$/.test(arg) && /[fd]/.test(arg.slice(1))) return false;
     if (PUSH_VALUE_OPTIONS.has(arg)) {
       i += 1;
@@ -138,6 +165,7 @@ export function pushAllowed(args, ctx) {
     positional.push(arg);
   }
   if (ctx.followsTags && !noFollowTags) return false;
+  if (ctx.recurseSubmodules && !noRecurseSubmodules) return false;
   return positional.length === 2 && positional[0] === PUSH_REMOTE && refspecTargetsOwn(positional[1], ctx.ownBranch);
 }
 
@@ -201,6 +229,7 @@ function checkGit(words, ctx, out, wrapped = false) {
     const positional = args.filter((a) => !a.startsWith('-'));
     const writes = positional.length >= 2 || args.some((a) => CONFIG_WRITE_OPTIONS.has(a));
     if (writes && positional.some((a) => PUSH_TAGS_CONFIG_KEY.test(a))) out.push(PUSH_TAGS_CONFIG);
+    else if (writes && positional.some((a) => PUSH_SUBMODULE_CONFIG_KEY.test(a))) out.push(PUSH_SUBMODULE_CONFIG);
     else if (writes && positional.some((a) => REMOTE_CONFIG_KEY.test(a))) out.push(REMOTE);
   }
 }
@@ -268,8 +297,8 @@ function commandStart(words) {
       i += 2;
       continue;
     }
-    if (PREFIX_WRAPPERS.has(basename(text))) {
-      wrapper = basename(text);
+    if (PREFIX_WRAPPERS.has(executableName(text))) {
+      wrapper = executableName(text);
       i += 1;
     } else if (ASSIGNMENT.test(text) || text.startsWith('-') || NUMBER.test(text) || RESERVED_BEFORE_COMMAND.has(text)) {
       i += 1;
@@ -296,13 +325,13 @@ function checkWords(tokens, src, ctx, out, depth) {
     if (rest.some((w) => w.unknown || w.text === 'push' || w.text === 'merge')) out.push(UNREADABLE);
     return;
   }
-  const name = basename(command.text);
+  const name = executableName(command.text);
   if (DIRECTORY_COMMANDS.has(name) || words.slice(0, i).some((w) => REDIRECT_VARIABLE.test(w.text))
     || (EXPORTERS.has(name) && rest.some((w) => REDIRECT_VARIABLE.test(w.text)))) {
     ctx.scan.redirected = true;
   }
   // git or gh under xargs: the input appends words to the command, so the command is not known.
-  if ((name === 'git' || name === 'gh') && words.slice(0, i).some((w) => basename(w.text) === 'xargs')) {
+  if ((name === 'git' || name === 'gh') && words.slice(0, i).some((w) => executableName(w.text) === 'xargs')) {
     out.push(UNREADABLE);
     return;
   }
@@ -327,7 +356,7 @@ function scanArgs(rest, ctx, out) {
   }
   for (let k = 0; k < rest.length; k += 1) {
     if (rest[k].unknown) continue;
-    const name = basename(rest[k].text);
+    const name = executableName(rest[k].text);
     if (name === 'git') checkGit(rest.slice(k + 1), ctx, out, true);
     else if (name === 'gh') checkGh(rest.slice(k + 1), ctx, out);
   }

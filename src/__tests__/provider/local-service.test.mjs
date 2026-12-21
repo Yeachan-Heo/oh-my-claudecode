@@ -44,9 +44,10 @@ function freePort() {
 // While a file named fail-next (or fail-forever) sits next to the spawn log, /models answers 500: fail-next is removed by the
 // first answer that fails, fail-forever stays.
 // A start script that runs the stub as its child and does not exec it, so the shell stays the parent of the server.
-function startScript(dir, stub, port, spawnLog, mode) {
+function startScript(dir, stub, port, spawnLog, mode, silent = false) {
   const file = join(dir, 'start-llm.sh');
-  writeFileSync(file, `#!/bin/sh\n'${process.execPath}' '${stub}' '${port}' '${spawnLog}' '${mode}'\n`, { mode: 0o755 });
+  const redirect = silent ? ' 2>/dev/null' : '';
+  writeFileSync(file, `#!/bin/sh\n'${process.execPath}' '${stub}' '${port}' '${spawnLog}' '${mode}'${redirect}\n`, { mode: 0o755 });
   return file;
 }
 
@@ -65,6 +66,7 @@ function stubServer(dir) {
     "  process.stderr.write('stub: refusing to start, api_key=sk-test123456\\n');",
     '  setInterval(() => {}, 1000);',
     '} else {',
+    "  if (mode === 'stubborn') process.on('SIGTERM', () => {});",
     '  const failNext = join(dirname(spawnLog), \'fail-next\');',
     '  const failForever = join(dirname(spawnLog), \'fail-forever\');',
     "  createServer((req, res) => {",
@@ -97,7 +99,7 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
 
   // A fresh fixture: profile with a localService, home, an original --settings file, the fake claude.
   // wrapper: the service command is a shell script that runs the stub without exec (see startScript).
-  const fixture = async ({ mode = 'ok', idleStopMs = 1000, readyTimeoutMs = 5000, localService = {}, wrapper = false } = {}) => {
+  const fixture = async ({ mode = 'ok', idleStopMs = 1000, readyTimeoutMs = 5000, localService = {}, wrapper = false, wrapperSilent = false } = {}) => {
     const dir = join(tmp.dir, `f${++counter}`);
     mkdirSync(join(dir, 'home'), { recursive: true });
     const port = await freePort();
@@ -105,7 +107,7 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     const spawnLog = join(dir, 'spawn.log');
     const baseUrl = `http://127.0.0.1:${port}`;
     const command = wrapper
-      ? { command: '/bin/sh', args: [startScript(dir, stub, port, spawnLog, mode)] }
+      ? { command: '/bin/sh', args: [startScript(dir, stub, port, spawnLog, mode, wrapperSilent)] }
       : { command: process.execPath, args: [stub, String(port), spawnLog, mode] };
     const p = writeProfile(dir, {
       baseUrl,
@@ -357,5 +359,21 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     expect(processAlive(serverPid(f))).toBe(true);
     expect(cli(f, 'logs').stdout).not.toContain('not ready at');
     expect(processAlive(serverPid(f))).toBe(true);
+  }, 30000);
+
+  // A wrapper shell can close while its model child (stderr redirected, SIGTERM ignored) still runs: the supervisor must keep the record
+  // and the SIGKILL escalation alive until the whole process group has ended instead of leaving the model unmanaged.
+  it('(15) a wrapper that exits before its stubborn child still has its whole group killed and recorded', async () => {
+    const f = await fixture({ mode: 'stubborn', wrapper: true, wrapperSilent: true, idleStopMs: 100, readyTimeoutMs: 5000 });
+    const r = await launch(f);
+    expect(r.status, r.stderr).toBe(0);
+    const pid = serverPid(f);
+    try {
+      expect(await waitProcessGone(pid, 12000)).toBe(true);
+    } finally {
+      if (processAlive(pid)) {
+        try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+      }
+    }
   }, 30000);
 });

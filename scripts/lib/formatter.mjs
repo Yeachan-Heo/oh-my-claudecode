@@ -8,7 +8,7 @@
 // plugins), rubocop and standardrb load the `require:` entries of .rubocop.yml, prettier runs prettier.config.js or .prettierrc.js.
 // Those run with the user's environment once OMC_FORMATTER=1 is set. Only the user config adds commands (see loadFormatterSetting).
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { accessSync, constants as fsConstants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -278,21 +278,72 @@ function clipText(text) {
   return Array.from(singleLine(text)).slice(0, ERROR_TEXT_CHARS).join('');
 }
 
+// Kills the formatter and its descendants: on POSIX the formatter leads its own process group, so the group kill reaches a
+// wrapper and every child it started; on Windows taskkill /T ends the tree.
+function killProcessTree(child, signal) {
+  if (!child.pid) return;
+  if (process.platform === 'win32') {
+    spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    return;
+  }
+  try {
+    process.kill(-child.pid, signal);
+  } catch {
+    try { child.kill(signal); } catch { /* already gone */ }
+  }
+}
+
+// Runs one formatter asynchronously and kills its whole process tree on budget expiry before resolving.
 function runFormatter(plan, root, deadline) {
   const [program, ...args] = plan.argv;
-  const result = spawnSync(program, args, {
-    cwd: root,
-    env: { ...process.env, ...plan.environment },
-    encoding: 'utf8',
-    timeout: timeoutWithin(FORMAT_TIMEOUT_MS, deadline),
-    stdio: ['ignore', 'ignore', 'pipe'],
-    windowsHide: true,
+  const timeoutMs = timeoutWithin(FORMAT_TIMEOUT_MS, deadline);
+  return new Promise((done) => {
+    let child;
+    try {
+      child = spawn(program, args, {
+        cwd: root,
+        env: { ...process.env, ...plan.environment },
+        stdio: ['ignore', 'ignore', 'pipe'],
+        detached: process.platform !== 'win32',
+        windowsHide: true,
+      });
+    } catch (error) {
+      done({ ok: false, error: error.code ?? 'spawn failed' });
+      return;
+    }
+    let stderr = '';
+    let settled = false;
+    let timer = null;
+    let fallback = null;
+    const outcome = (code, signal) => {
+      if (code === 0) return { ok: true };
+      const reason = code === null ? (signal ?? 'killed') : `exit ${code}`;
+      const detail = clipText(stderr);
+      return { ok: false, error: detail ? `${reason}: ${detail}` : reason };
+    };
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (fallback) clearTimeout(fallback);
+      done(result);
+    };
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => {
+      if (stderr.length < 64 * 1024) stderr += chunk;
+    });
+    child.on('error', (error) => finish({ ok: false, error: error.code ?? 'spawn failed' }));
+    child.on('close', (code, signal) => {
+      // A wrapper can exit before a descendant that redirected stderr ends: clean the remaining group before returning.
+      killProcessTree(child, 'SIGKILL');
+      finish(outcome(code, signal));
+    });
+    timer = setTimeout(() => {
+      killProcessTree(child, 'SIGKILL');
+      // A descendant that keeps the stream open can delay close: report the kill after a short bound.
+      fallback = setTimeout(() => finish(outcome(null, 'SIGKILL')), 500);
+    }, timeoutMs);
   });
-  if (result.error) return { ok: false, error: result.error.code ?? 'spawn failed' };
-  if (result.status === 0) return { ok: true };
-  const reason = result.status === null ? (result.signal ?? 'killed') : `exit ${result.status}`;
-  const detail = clipText(result.stderr);
-  return { ok: false, error: detail ? `${reason}: ${detail}` : reason };
 }
 
 function realpathOrNull(path) {
@@ -309,7 +360,7 @@ function realpathOrNull(path) {
  * lists one `name: reason` line per formatter that failed. `budgetMs` bounds the probes and the runs of the whole call. A file outside the project, under node_modules, not a regular
  * file, or with no matching formatter is left alone.
  */
-export function formatAfterEdit({ filePath, cwd, config, budgetMs = FORMAT_BUDGET_MS }) {
+export async function formatAfterEdit({ filePath, cwd, config, budgetMs = FORMAT_BUDGET_MS }) {
   const outcome = { changed: false, formatter: null, errors: [] };
   const entries = formatterEntries(config);
   if (entries.length === 0) return outcome;
@@ -340,7 +391,7 @@ export function formatAfterEdit({ filePath, cwd, config, budgetMs = FORMAT_BUDGE
       outcome.errors.push(`${entry.name}: time budget used up`);
       break;
     }
-    const run = runFormatter(plan, root, deadline);
+    const run = await runFormatter(plan, root, deadline);
     if (!run.ok) outcome.errors.push(`${entry.name}: ${run.error}`);
     // An autocorrect tool can rewrite the file and still exit non-zero for an offense it cannot fix: the digest is read after every run.
     try {

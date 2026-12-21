@@ -183,6 +183,7 @@ describe('git guardrails under the PR flow', () => {
     setBranch(WORKER_BRANCH);
     expect(runGuard('gh pr -R owner/repo merge 5', PR_FLOW_WORKER)).toBe(2);
     expect(runGuard('gh pr --repo owner/repo merge 5', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('gh.exe pr merge 5', PR_FLOW_WORKER)).toBe(2);
     expect(runGuard('gh api -X PUT repos/owner/repo/pulls/5/merge', PR_FLOW_WORKER)).toBe(2);
     expect(runGuard('gh api graphql -f query=mergePullRequest', PR_FLOW_WORKER)).toBe(2);
     expect(runGuard('gh pr view 5', PR_FLOW_WORKER)).toBe(0);
@@ -282,6 +283,41 @@ describe('git guardrails under the PR flow', () => {
     } finally {
       spawnSync('git', ['-C', repo, 'config', '--unset', 'push.followTags'], { stdio: 'pipe' });
     }
+  });
+
+  // Recursive submodule pushes publish to another repository: the option is refused and configured recursion needs --no-recurse-submodules.
+  it('refuses recursive submodule pushes and requires --no-recurse-submodules when configured', () => {
+    setBranch(WORKER_BRANCH);
+    const guard = { ...PR_FLOW_WORKER, OMC_GIT_GUARDRAILS: '1' };
+    expect(runGuard('git push --recurse-submodules=on-demand origin HEAD', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('git push --recurse-submodules=check origin HEAD', guard)).toBe(2);
+    spawnSync('git', ['-C', repo, 'config', 'push.recurseSubmodules', 'on-demand'], { stdio: 'pipe' });
+    try {
+      expect(runGuard('git push -u origin HEAD', PR_FLOW_WORKER)).toBe(2);
+      expect(runGuard('git push -u origin HEAD', guard)).toBe(2);
+      expect(runGuard('git push --no-recurse-submodules -u origin HEAD', PR_FLOW_WORKER)).toBe(0);
+      expect(runGuard('git push --no-recurse-submodules -u origin HEAD', guard)).toBe(0);
+      expect(runGuard('git config push.recurseSubmodules no && git push -u origin HEAD', PR_FLOW_WORKER)).toBe(2);
+    } finally {
+      spawnSync('git', ['-C', repo, 'config', '--unset', 'push.recurseSubmodules'], { stdio: 'pipe' });
+    }
+    spawnSync('git', ['-C', repo, 'config', 'submodule.recurse', 'true'], { stdio: 'pipe' });
+    try {
+      expect(runGuard('git push -u origin HEAD', PR_FLOW_WORKER)).toBe(2);
+      expect(runGuard('git push --no-recurse-submodules -u origin HEAD', PR_FLOW_WORKER)).toBe(0);
+    } finally {
+      spawnSync('git', ['-C', repo, 'config', '--unset', 'submodule.recurse'], { stdio: 'pipe' });
+    }
+  });
+
+  it('normalizes executable names and Windows suffixes for the PR flow', () => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard('git.exe push origin main', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('GIT.EXE push origin HEAD:refs/heads/main', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('/tmp/git.exe push origin main', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('gh.exe pr merge 5', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('setsid git.exe push origin HEAD', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('git.exe push origin HEAD', PR_FLOW_WORKER)).toBe(0);
   });
 
   it('refuses a push that depends on the directory or the repository environment', () => {

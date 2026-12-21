@@ -369,6 +369,8 @@ function supervise(profile, env) {
   });
   let timer = null;
   let killTimer = null;
+  let groupTimer = null;
+  let serverClosed = null;
   const control = supervisorControl({
     dir,
     pidFile: pidFileOf(dir),
@@ -390,11 +392,26 @@ function supervise(profile, env) {
   const finish = (note, failedCode) => {
     clearInterval(timer);
     clearTimeout(killTimer);
+    if (groupTimer) clearInterval(groupTimer);
     control.finish(note, failedCode);
+  };
+  // The wrapper command can exit while a member of its server process group still runs (a child that redirected stderr or delayed
+  // SIGTERM). Keep the record, the escalation timer and the supervisor alive until the whole group has ended, not merely the wrapper.
+  const maybeFinish = () => {
+    if (serverClosed === null) return;
+    if (server.pid && groupAlive(server.pid)) return;
+    const { code, signal } = serverClosed;
+    finish(`server ended (${code ?? signal})`, code ?? signal);
   };
   server.on('error', (e) => finish(`cannot start ${service.command}: ${e.code || e.message}`, e.code || e.message));
   // close, not exit: the stderr lines that the server wrote last are in the log before the supervisor ends.
-  server.on('close', (code, signal) => finish(`server ended (${code ?? signal})`, code ?? signal));
+  server.on('close', (code, signal) => {
+    serverClosed = { code, signal };
+    maybeFinish();
+    if (serverClosed !== null && server.pid && groupAlive(server.pid) && groupTimer === null) {
+      groupTimer = setInterval(maybeFinish, 100);
+    }
+  });
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => control.stopServer(`signal ${signal}`));
 
   // The health URL is probed every tick, one probe at a time; each tick runs after its probe answers, so a healthy service with a

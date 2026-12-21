@@ -61,7 +61,7 @@ describe('PR flow: task instruction', () => {
 
   it('adds the publication step and the PR line to the completion command with the flow on', () => {
     const text = build('main');
-    expect(text).toContain('git push --no-follow-tags -u origin HEAD');
+    expect(text).toContain('git push --no-follow-tags --no-recurse-submodules -u origin HEAD');
     expect(text).toContain('gh pr create --fill --base main');
     expect(text).toContain('Never run `gh pr merge`');
     expect(text).toContain('\\nPR: <url>');
@@ -114,7 +114,7 @@ describe('PR flow: task instruction', () => {
 describe('PR flow: worker overlay', () => {
   it('adds the publication step with gh pr create and the merge prohibition', () => {
     const overlay = generateWorkerOverlay({ ...baseParams, prFlowBaseBranch: 'main' });
-    expect(overlay).toContain('git push --no-follow-tags -u origin HEAD');
+    expect(overlay).toContain('git push --no-follow-tags --no-recurse-submodules -u origin HEAD');
     expect(overlay).toContain('gh pr view "$(git branch --show-current)"');
     expect(overlay).toContain('gh pr create --fill --base main');
     expect(overlay).toContain('Never run `gh pr merge`');

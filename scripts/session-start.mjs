@@ -1802,7 +1802,7 @@ async function main() {
       // which is not the workspace root of the branch below. Clear that root, for the same sources as the workspace path.
       const noWorkspaceSessionId = data.session_id || data.sessionId || '';
       if (readDedupEnabled() && noWorkspaceSessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
-        clearReadDedupSession(join(await resolveOmcStateRoot(rawDirectory), 'state'), noWorkspaceSessionId);
+        await clearReadDedupSession(rawDirectory, noWorkspaceSessionId);
       }
       // Jev compaction needs no workspace: a session outside a repository compacts too.
       const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'), unscopedOmcRoot);
@@ -1833,7 +1833,7 @@ async function main() {
     // Unchanged-file read placeholder (OMC_READ_DEDUP=1): after these sources the host may have dropped the earlier tool
     // results, so no file counts as still in the conversation.
     if (readDedupEnabled() && sessionId && ['compact', 'clear', 'resume', 'fork'].includes(data.source)) {
-      clearReadDedupSession(join(omcRoot, 'state'), sessionId);
+      await clearReadDedupSession(directory, sessionId);
     }
     let messages = [];
     const userMessages = [];

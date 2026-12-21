@@ -291,7 +291,7 @@ The PostToolUse rules handler runs the formatter in-process under its 3 s timeou
 
 ### Read dedup (`scripts/lib/read-dedup.mjs`, `OMC_READ_DEDUP=1`)
 
-Opt-in with `OMC_READ_DEDUP=1` (off by default). PostToolUse records each Read of an agent: one record per file, keyed by realpath, with the file's mtime, size and inode, in `<omc root>/state/read-dedup/<session>--<agent>.json` (at most 500 records per file). PreToolUse refuses a Read of a file whose content the agent still holds, which is a file unchanged since its record. The refusal says the way out: the identical call, repeated right after the refusal, goes through and drops the record, so a model that really lost the content gets it back.
+Opt-in with `OMC_READ_DEDUP=1` (off by default). PostToolUse records each Read of an agent: one record per file, keyed by realpath, with the file's mtime, size and inode, in `<omc root>/state/sessions/<session>/read-dedup-<agent>.json` (at most 500 records per file), resolved through the canonical session path helper. PreToolUse refuses a Read of a file whose content the agent still holds, which is a file unchanged since its record. The refusal says the way out: the identical call, repeated right after the refusal, goes through and drops the record, so a model that really lost the content gets it back.
 
 - A full read holds the whole file: every targeted read (offset or limit) of it is refused once, and only the identical repeat goes through.
 - A write or an edit forgets its file. SessionStart sources compact, clear, resume and fork forget every file of the session.
