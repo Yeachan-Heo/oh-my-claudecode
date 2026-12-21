@@ -277,6 +277,27 @@ describe('pathfinder check-citations.mjs', () => {
     expect(cited.report).toEqual({ ok: true, problems: [] });
   });
 
+  it.each(['-..->', '-...->'])(
+    'reports an uncited node reachable only across the variable-length dotted arrow %s',
+    (arrow) => {
+      writeArtifacts({
+        flowchart: `\`\`\`mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:1"]${arrow}B\n\`\`\`\n`,
+      });
+      const uncited = run();
+      expect(uncited.status).toBe(1);
+      expect(uncited.report.problems).toContainEqual(
+        expect.objectContaining({ file: join('01-flowcharts', 'main.md'), kind: 'node-no-citation' }),
+      );
+
+      writeArtifacts({
+        flowchart: `\`\`\`mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:1"]${arrow}B["Next<br/>src/a.ts:3"]\n\`\`\`\n`,
+      });
+      const cited = run();
+      expect(cited.status).toBe(0);
+      expect(cited.report).toEqual({ ok: true, problems: [] });
+    },
+  );
+
   it('preserves a cited node across a label-free property update', () => {
     writeArtifacts({
       flowchart: [

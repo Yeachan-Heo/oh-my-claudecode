@@ -292,8 +292,23 @@ function markdownLinkTargets(text) {
   return targets;
 }
 
+const MARKDOWN_ESCAPABLE = '!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~';
+
+function unescapeMarkdownDestination(value) {
+  let out = '';
+  for (let i = 0; i < value.length; i += 1) {
+    if (value[i] === '\\' && i + 1 < value.length && MARKDOWN_ESCAPABLE.includes(value[i + 1])) {
+      out += value[i + 1];
+      i += 1;
+    } else {
+      out += value[i];
+    }
+  }
+  return out;
+}
+
 function normalizeLocalLink(docPath, rawTarget) {
-  let target = rawTarget.trim();
+  let target = unescapeMarkdownDestination(rawTarget.trim());
   if (target === '' || target.startsWith('#') || target.startsWith('//')) return null;
   if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(target)) return null;
   const suffix = target.search(/[?#]/);

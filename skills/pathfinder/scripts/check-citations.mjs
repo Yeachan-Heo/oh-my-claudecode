@@ -25,7 +25,7 @@ const HEADING = /^#{1,3}\s/;
 const MERMAID_KEYWORD = /^(flowchart|graph|subgraph|end|classDef|class|style|linkStyle|click|direction)(?![\w-])/;
 const NODE_ID = /^[A-Za-z0-9_][\w-]*$/;
 const EDGE_ID = /(?<![\w@-])([A-Za-z0-9_][\w-]*)@(?=\s*(?:<|--|==|-[\.]|~~|[ox]))/g;
-const ARROW = /(?:<|(?<![\w-])[ox])?(?:--+|==+|-[.]-?)(?:>|o|x)?|~{3,}|&/g;
+const ARROW = /(?:<|(?<![\w-])[ox])?(?:--+|==+|-[\.]+-?)(?:>|o|x)?|~{3,}|&/g;
 const SUBGRAPH_DEF = /^subgraph(?![\w-])\s+([A-Za-z0-9_][\w-]*)/;
 
 function usage() {

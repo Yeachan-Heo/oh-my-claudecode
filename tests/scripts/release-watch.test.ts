@@ -1,7 +1,7 @@
 // Tests of skills/release-watch/scripts/release-watch.mjs. The script runs in a child process whose PATH holds only fake
 // git, gh and npm scripts, so no network and no account is used. nextDelay is a pure function and is imported directly.
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -632,6 +632,43 @@ describe.skipIf(!POSIX)('sweep', () => {
     expect(surfaceOf(out, 'probe-1')).toMatchObject({ status: 'unavailable', evidence: 'timed out or output limit reached' });
     expect(out.coverage_gaps).toEqual(['probe-1']);
     expect(out.done).toBe(false);
+  });
+
+  it.skipIf(!POSIX)('recovers an aged ownerless watch lock, persists triage, and cleans up', () => {
+    writeState({});
+    const lockDir = `${statePathOf(TAG)}.lock`;
+    mkdirSync(lockDir);
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lockDir, old, old);
+
+    const r = runScript(['triage', TAG, '7']);
+    expect(r.status, r.stderr).toBe(0);
+    expect(existsSync(lockDir)).toBe(false);
+    expect(JSON.parse(readFileSync(statePathOf(TAG), 'utf8')).triaged_issues).toEqual([7]);
+  });
+
+  it.skipIf(!POSIX)('waits for a fresh ownerless watch lock and recovers it once aged', async () => {
+    writeState({});
+    const lockDir = `${statePathOf(TAG)}.lock`;
+    mkdirSync(lockDir);
+    const child = spawn(process.execPath, [SCRIPT, 'triage', TAG, '7'], {
+      cwd: work,
+      env: { PATH: bin, OMC_STATE_DIR: join(work, 'omc-state') },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    const exitPromise = new Promise<number | null>((resolveExit) => child.once('close', resolveExit));
+    await new Promise((resolveWait) => setTimeout(resolveWait, 150));
+    expect(child.exitCode, stderr).toBeNull();
+    expect(existsSync(lockDir)).toBe(true);
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lockDir, old, old);
+
+    const code = await exitPromise;
+    expect(code, stderr).toBe(0);
+    expect(existsSync(lockDir)).toBe(false);
+    expect(JSON.parse(readFileSync(statePathOf(TAG), 'utf8')).triaged_issues).toEqual([7]);
   });
 
   it('recovers stale watch and reclaim locks left by a dead process and removes them', () => {
