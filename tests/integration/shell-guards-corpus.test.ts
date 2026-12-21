@@ -113,6 +113,7 @@ function guardrailSplit(source: string, command: string): string[][] {
   const code = [
     blockOf(source, 'function', 'backtickEnd'),
     blockOf(source, 'function', 'commandSubstitutionEnd'),
+    blockOf(source, 'function', 'appendAll'),
     blockOf(source, 'function', 'shellCommands'),
     'result = { shellCommands };',
   ].join('\n');
