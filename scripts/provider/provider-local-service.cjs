@@ -7,6 +7,9 @@
 // Exit codes: 0 done, 2 bad configuration or usage.
 const { ProfileError, loadProfile } = require('./lib/profile.cjs');
 const service = require('./lib/local-service.cjs');
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 
 const fail = (code, text) => { console.error(`provider-local-service: ${text}`); process.exit(code); };
 const command = process.argv[2];
