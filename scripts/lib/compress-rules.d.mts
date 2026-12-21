@@ -48,4 +48,5 @@ export function applyCompressRules(
   input: { tool: string; command: string | null; text: string },
 ): AppliedRule | null;
 export function claimCompressNotice(stateRoot: string, session: string): boolean;
+export function compileChain(chain: unknown[]): CompressChainItem[];
 export function applyChain(chain: CompressChainItem[], text: string): string;
