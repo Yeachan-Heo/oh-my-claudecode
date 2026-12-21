@@ -286,6 +286,11 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('find / -maxdepth 9 -maxdepth 1 -name x'))).toBe('allow');
   });
 
+  it('clears a prior shallow depth bound when a later depth is unresolved', () => {
+    expect(verdictOf(bash('LIMIT=9; rg --max-depth 1 --max-depth "$LIMIT" needle "$HOME"', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash('LIMIT=9; rg -d 1 -d "$LIMIT" needle "$HOME"', { cwd: projectDir }))).toBe('deny');
+  });
+
   it('does not read option values as depth limits', () => {
     expect(verdictOf(bash("rg -e '--max-depth=1' /"))).toBe('deny');
     expect(verdictOf(bash("rg --regexp '--max-depth=1' /"))).toBe('deny');
@@ -495,6 +500,17 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('f() { exec < input.txt; }; rg needle', { cwd: homeDir }))).toBe('deny');
   });
 
+  it('preserves stdin when a redirection-only exec fails', () => {
+    expect(verdictOf(bash('exec < missing; rg needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash("printf needle | bash -c 'exec < missing; rg needle'", { cwd: homeDir }))).toBe('allow');
+  });
+
+  it('restores stdin changes made in background command lists', () => {
+    expect(verdictOf(bash('exec < input.txt & wait; rg needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('{ exec < input.txt & wait; rg needle; }', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('exec < input.txt; exec < /dev/null & wait; rg needle', { cwd: homeDir }))).toBe('allow');
+  });
+
   it('preserves inherited stdin across grouped command separators', () => {
     expect(verdictOf(bash('printf needle | (true; rg needle)', { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash('printf needle | { true; rg needle; }', { cwd: homeDir }))).toBe('allow');
@@ -519,6 +535,11 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('{ exec < input.txt; } < /dev/null; rg needle', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('{ exec < input.txt; } < input.txt; rg needle', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('{ exec < input.txt; }; rg needle', { cwd: homeDir }))).toBe('allow');
+  });
+
+  it('respects failed redirections on an entire brace group', () => {
+    expect(verdictOf(bash('{ cd "$HOME/projekty"; } < missing; find . -name needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('{ cd "$HOME/projekty"; } < input.txt; find . -name needle', { cwd: homeDir }))).toBe('allow');
   });
 
   it('keeps conditionally entered brace groups conditional throughout', () => {
@@ -549,6 +570,12 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('env -Csrc -C.. find . -name needle', { cwd: join(homeDir, 'projekty') }))).toBe('deny');
     expect(verdictOf(bash('env -Csrc -C.. find . -name needle', { cwd: projectDir }))).toBe('deny');
     expect(verdictOf(bash('env -C.. -Cproject find . -name needle', { cwd: projectDir }))).toBe('allow');
+  });
+
+  it('parses env value-taking options inside short clusters', () => {
+    expect(verdictOf(bash('env -iC "$HOME" find . -name needle', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash(`env -iC${projectDir} find . -name needle`, { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('env -iu FOO --ch "$HOME" find . -name needle', { cwd: projectDir }))).toBe('deny');
   });
 
   it('normalizes abbreviated env directory options and ignores unrelated options safely', () => {

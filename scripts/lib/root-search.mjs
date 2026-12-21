@@ -503,6 +503,18 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
     if (groupPipes.length > 0) return groupPipes[groupPipes.length - 1].stdin;
     return execStdin !== null ? execStdin : inheritedStdin;
   };
+  const captureStdinState = () => {
+    const entry = groupPipes.length > 0 ? groupPipes[groupPipes.length - 1] : null;
+    return { execStdin, entry, stdin: entry?.stdin, exec: entry?.exec };
+  };
+  const restoreStdinState = (state) => {
+    execStdin = state.execStdin;
+    if (state.entry !== null) {
+      state.entry.stdin = state.stdin;
+      state.entry.exec = state.exec;
+    }
+  };
+  let listStdin = captureStdinState();
   const sameScope = (a, b) => a.cwd === b.cwd && a.oldpwd === b.oldpwd;
   const addScope = (list, scope) => {
     if (!list.some((existing) => sameScope(existing, scope))) list.push(scope);
@@ -536,6 +548,9 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
     const execBaseStdin = currentShellStdin();
     const shellStdin = piped ? true : currentShellStdin();
     let execStdinResult = null;
+    let execStdinChanged = false;
+    let execStdinUncertain = conditional;
+    let execStdinFailed = false;
     for (const scope of scopes) {
       for (const token of tokensInCommand) {
         if (token.type === 'word') {
@@ -558,12 +573,20 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
       const stdinInput = redirected === null ? shellStdin : redirected;
       const hit = commandTarget(words, src, scope, stdinInput);
       if (hit) return hit;
-      if (redirOnlyExec && redirected !== null) {
-        execStdinResult = execStdinResult === null ? redirected : execStdinResult && redirected;
+      if (redirOnlyExec) {
+        const redirection = redirectionFailure(tokensInCommand, src, scope);
+        if (redirection === 'failed') {
+          execStdinFailed = true;
+        } else if (redirected !== null) {
+          execStdinChanged = true;
+          execStdinResult = execStdinResult === null ? redirected : execStdinResult && redirected;
+          if (redirection === 'unknown') execStdinUncertain = true;
+        }
       }
     }
-    if (redirOnlyExec && !pipelineStage && !pipeNext && execStdinResult !== null) {
-      const nextStdin = conditional ? execStdinResult && execBaseStdin : execStdinResult;
+    if (redirOnlyExec && !pipelineStage && !pipeNext && execStdinChanged) {
+      const uncertain = execStdinUncertain || execStdinFailed;
+      const nextStdin = uncertain ? execStdinResult && execBaseStdin : execStdinResult;
       if (groupPipes.length > 0) {
         const entry = groupPipes[groupPipes.length - 1];
         entry.stdin = nextStdin;
@@ -681,6 +704,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         const closeIndex = findGroupClose(ti, 'paren');
         const redir = groupRedirValue(trailingGroupRedir(closeIndex));
         openGroup(redir);
+        listStdin = captureStdinState();
         scopeStack.push({ scopes, blockDepth, listScopes, execStdin });
         listScopes = scopes;
         // Inside a subshell, commands run sequentially; a pipeline stage's subshell tracks its own cd.
@@ -708,11 +732,14 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         pipelineStage = pipe;
         conditionalNext = token.value === '&&' || token.value === '||';
         if (token.value === '&') {
-          // An asynchronous AND-OR list runs in a subshell: its cd does not change the parent's directory.
+          // An asynchronous AND-OR list runs in a subshell: its cd and stdin changes do not affect the parent.
           scopes = listScopes;
           listScopes = scopes;
+          restoreStdinState(listStdin);
+          listStdin = captureStdinState();
         } else if (token.value === ';' || token.value === '\n') {
           listScopes = scopes;
+          listStdin = captureStdinState();
         }
       }
     } else if (token.type === 'word') {
@@ -765,12 +792,17 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
       } else if (raw === '{' && atStart) {
         const stage = pipelineStage || piped;
         const closeIndex = findGroupClose(ti, 'brace');
-        const redir = groupRedirValue(trailingGroupRedir(closeIndex));
+        const redirTokens = trailingGroupRedir(closeIndex);
+        const redir = groupRedirValue(redirTokens);
+        const redirStatuses = redirTokens.length > 0 ? scopes.map((scope) => redirectionFailure(redirTokens, src, scope)) : [];
         openGroup(redir);
+        listStdin = captureStdinState();
         braceStack.push({
           scopes, listScopes, blockDepth, stage, execStdin,
           conditional: conditionalNext || blockDepth > 0 || braceStack.some((frame) => frame.conditional),
           restoresStdin: redir !== null,
+          redirFailed: redirStatuses.includes('failed'),
+          redirUnknown: redirStatuses.includes('unknown'),
         });
         if (stage) {
           pipelineStage = false;
@@ -789,7 +821,11 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
           execStdin = frame.execStdin;
           piped = false;
           pipelineStage = false;
-        } else if (frame.restoresStdin) {
+        } else if (frame.redirFailed) {
+          scopes = frame.scopes;
+          blockDepth = frame.blockDepth;
+          execStdin = frame.execStdin;
+        } else if (frame.restoresStdin || frame.redirUnknown) {
           execStdin = frame.execStdin;
         } else if (groupEntry !== undefined && groupEntry.exec !== null) {
           const parent = groupPipes.length > 0 ? groupPipes[groupPipes.length - 1] : null;
@@ -799,6 +835,12 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
           } else {
             execStdin = groupEntry.exec;
           }
+        }
+        if (frame.redirUnknown && !frame.stage && !trailingPipe && !frame.redirFailed) {
+          const nextScopes = [];
+          for (const scope of scopes) addScope(nextScopes, scope);
+          for (const scope of frame.scopes) addScope(nextScopes, scope);
+          scopes = nextScopes;
         }
         commandTokens.push(token);
       } else {
@@ -1163,7 +1205,7 @@ function isShallow(name, args) {
       else if (!flag.startsWith('--') && text.startsWith(flag) && text.length > flag.length) value = text.slice(flag.length);
       if (value === undefined) continue;
       isDepth = true;
-      if (/^\d+$/.test(value)) depth = Number(value);
+      depth = /^\d+$/.test(value) ? Number(value) : null;
       if (text === flag) i += 1;
     }
     if (isDepth) continue;
@@ -1177,7 +1219,7 @@ function isShallow(name, args) {
         const shortFlag = flags.find((flag) => !flag.startsWith('--') && flag.length === 2 && flag[1] === letter);
         if (shortFlag !== undefined) {
           const value = k === text.length - 1 ? options[i + 1]?.text : text.slice(k + 1);
-          if (/^\d+$/.test(value ?? '')) depth = Number(value);
+          depth = /^\d+$/.test(value ?? '') ? Number(value) : null;
           if (k === text.length - 1) i += 1;
           break;
         }
@@ -1346,6 +1388,15 @@ function fdTarget(args, valued, ctx) {
 
 // The index of the word after the wrapper at values[at]: its options, the value of each option that takes one, and the operands
 // that the wrapper skips (timeout's duration).
+function wrapperConsumesNext(val, text) {
+  if (wrapperTakesValue(val, text)) return true;
+  if (!isShortCluster(text)) return false;
+  for (let k = 1; k < text.length; k += 1) {
+    if (val.includes(`-${text[k]}`)) return k === text.length - 1;
+  }
+  return false;
+}
+
 function wrapperEnd(values, at, spec) {
   let i = at + 1;
   while (i < values.length) {
@@ -1355,7 +1406,7 @@ function wrapperEnd(values, at, spec) {
       break;
     }
     if (!isOption(text)) break;
-    i += wrapperTakesValue(spec.val, text) ? 2 : 1;
+    i += wrapperConsumesNext(spec.val, text) ? 2 : 1;
   }
   return i + (spec.skip ?? 0);
 }
@@ -1384,6 +1435,40 @@ function envContext(words, values, from, to, ctx) {
         target = isAbsolute(value) ? value : base() === null ? null : joinPath(base(), value);
       }
       j += 1;
+    } else if (isShortCluster(text)) {
+      let letter = null;
+      let inline = false;
+      let valueStart = -1;
+      for (let k = 1; k < text.length; k += 1) {
+        if ('uCSa'.includes(text[k])) {
+          letter = text[k];
+          inline = k < text.length - 1;
+          valueStart = k + 1;
+          break;
+        }
+      }
+      if (letter === 'C') {
+        if (inline) {
+          const expanded = bashWordText(words[j], scope);
+          if (expanded === null) target = null;
+          else {
+            const value = expanded.text.slice(valueStart);
+            target = isAbsolute(value) ? value : base() === null ? null : joinPath(base(), value);
+          }
+          j += 1;
+        } else {
+          if (j + 1 >= to) break;
+          j += 1;
+          target = bashOperand(words[j], scope, base());
+          j += 1;
+        }
+      } else if (letter !== null) {
+        j += inline ? 1 : 2;
+        continue;
+      } else {
+        j += 1;
+        continue;
+      }
     } else if (text.startsWith('--')) {
       const eq = text.indexOf('=');
       const name = eq === -1 ? text : text.slice(0, eq);
@@ -1403,11 +1488,11 @@ function envContext(words, values, from, to, ctx) {
           j += 1;
         }
       } else {
-        j += !text.includes('=') && wrapperTakesValue(envValues, text) ? 2 : 1;
+        j += !text.includes('=') && wrapperConsumesNext(envValues, text) ? 2 : 1;
         continue;
       }
     } else {
-      j += wrapperTakesValue(envValues, text) ? 2 : 1;
+      j += wrapperConsumesNext(envValues, text) ? 2 : 1;
       continue;
     }
     scope = { ...scope, childCwd: typeof target === 'string' ? target : null };
