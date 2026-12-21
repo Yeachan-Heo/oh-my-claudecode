@@ -200,6 +200,46 @@ describe('post-tool-use-failure.mjs failure series (opt-in)', () => {
     expect(state.retry_count).toBe(2); // the new-signature series counts 2, not 4
   }, 40000);
 
+  it('does not form a series from different Bash commands that all fail with a bare Exit code 1', () => {
+    const cwd = makeTempDir();
+    const sid = 'exit-code-commands';
+    const bash = (command, error, messageCount) => runHook(
+      failingInput(cwd, sid, { tool_input: { command }, error, transcript_path: writeTranscript(cwd, 'exit.jsonl', messageCount) }),
+      { OMC_JEV_FAILURE_SERIES: '1' },
+    );
+    // Three responses, three unrelated commands: grep with no match, a test run, a diff check.
+    const outputs = [
+      bash('grep foo x', 'Exit code 1', 1),
+      bash('npm test', 'Exit code 1\nnpm ERR! test failed', 2),
+      bash('git diff --exit-code', 'Exit code 1', 3),
+    ];
+    for (const out of outputs) expect(String(out.hookSpecificOutput?.additionalContext ?? '')).not.toContain('OMC FAILURE SERIES');
+    expect(readState(cwd, sid).retry_count).toBe(1); // the last command starts its own series
+  });
+
+  it('does not form a series from different commands behind a shared cd prefix (bare Exit code 1)', () => {
+    const cwd = makeTempDir();
+    const sid = 'exit-code-cd-prefix';
+    const bash = (command, messageCount) => runHook(
+      failingInput(cwd, sid, { tool_input: { command: `cd /repo && ${command}` }, error: 'Exit code 1', transcript_path: writeTranscript(cwd, 'cd.jsonl', messageCount) }),
+      { OMC_JEV_FAILURE_SERIES: '1' },
+    );
+    const outputs = [bash('grep -q foo x', 1), bash('test -f y', 2), bash('git diff --exit-code', 3)];
+    for (const out of outputs) expect(String(out.hookSpecificOutput?.additionalContext ?? '')).not.toContain('OMC FAILURE SERIES');
+    expect(readState(cwd, sid).retry_count).toBe(1); // the last command starts its own series
+  });
+
+  it('still fires the nudge for one Bash command that keeps failing with a bare Exit code 1', () => {
+    const cwd = makeTempDir();
+    const sid = 'exit-code-loop';
+    const outputs = [1, 2, 3].map((messageCount) => runHook(
+      failingInput(cwd, sid, { tool_input: { command: 'npm test' }, error: 'Exit code 1', transcript_path: writeTranscript(cwd, 'loop.jsonl', messageCount) }),
+      { OMC_JEV_FAILURE_SERIES: '1' },
+    ));
+    expect(String(outputs[2].hookSpecificOutput?.additionalContext ?? '')).toContain('[OMC FAILURE SERIES]');
+    expect(readState(cwd, sid).retry_count).toBe(3);
+  });
+
   it('catches mutating commands on the same file as one series across different commands and messages', async () => {
     const cwd = makeTempDir();
     const sid = 'mutating';
