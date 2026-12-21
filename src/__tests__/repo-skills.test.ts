@@ -116,10 +116,10 @@ esac
   chmodSync(path, 0o755);
 }
 
-function runCollector(fakeDir: string, args: string[]) {
+function runCollector(fakeDir: string, args: string[], env: NodeJS.ProcessEnv = {}) {
   return spawnSync(process.execPath, [COLLECTOR, ...args], {
     encoding: 'utf8',
-    env: { ...process.env, PATH: `${fakeDir}${delimiter}${process.env.PATH ?? ''}` },
+    env: { ...process.env, PATH: `${fakeDir}${delimiter}${process.env.PATH ?? ''}`, ...env },
   });
 }
 
@@ -162,6 +162,34 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     const result = runCollector(okDir, ['--out', out, '--date', '2026-12-17']);
     expect(result.status, result.stderr).toBe(0);
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2', '2026-12-17,4,3,0,,2']);
+  });
+
+  it('replaces the row for a date on a repeat run instead of duplicating it', () => {
+    const out = join(root, 'repeat.csv');
+    expect(runCollector(okDir, ['--out', out, '--date', '2026-12-16']).status).toBe(0);
+    const updatedDir = join(root, 'gh-updated');
+    writeFakeGh(updatedDir, { open: THREE_OPEN_PRS.slice(0, 1), merged: [] });
+    const second = runCollector(updatedDir, ['--out', out, '--date', '2026-12-16']);
+    expect(second.status, second.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,0,,2']);
+  });
+
+  it('defaults --date to the UTC date under a non-UTC timezone', () => {
+    const now = new Date();
+    const utcDate = now.toISOString().slice(0, 10);
+    const localDateIn = (timeZone: string) => {
+      const parts = new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(now);
+      const part = (type: string) => parts.find((item) => item.type === type)?.value;
+      return `${part('year')}-${part('month')}-${part('day')}`;
+    };
+    const zone = ['Pacific/Kiritimati', 'Pacific/Niue'].find((candidate) => localDateIn(candidate) !== utcDate);
+    if (!zone) throw new Error('expected a timezone whose local date differs from the UTC date');
+    const out = join(root, 'utc-default.csv');
+    const result = runCollector(okDir, ['--out', out], { TZ: zone });
+    expect(result.status, result.stderr).toBe(0);
+    expect(localDateIn(zone)).not.toBe(utcDate);
+    const afterUtcDate = new Date().toISOString().slice(0, 10);
+    expect([utcDate, afterUtcDate]).toContain(readRows(out)[1]?.split(',')[0]);
   });
 
   it('counts merged pull requests and the median merge time inside the 7-day window', () => {

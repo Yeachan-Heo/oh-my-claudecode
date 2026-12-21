@@ -5,12 +5,13 @@
 // Usage: node collect-metrics.mjs [--out FILE] [--date YYYY-MM-DD]
 // Default FILE: repo-health/metrics-timeseries.csv under the OMC state root, which is
 // resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or the git root).
-// Merge windows are UTC days: the 7 days that end on --date.
+// Default --date: the current UTC date. Merge windows are UTC days: the 7 days that end on --date.
+// A repeat run for a date replaces that date's row instead of appending a duplicate.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
-// Exit codes: 0 row appended; 2 bad arguments, bad date, gh failure, truncated list, or write failure.
+// Exit codes: 0 row written; 2 bad arguments, bad date, gh failure, truncated list, or write failure.
 
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
@@ -23,14 +24,12 @@ const HOUR_MS = 3_600_000;
 const WINDOW_DAYS = 7;
 const GH_LIMIT = '1000';
 
-function localToday() {
-  const now = new Date();
-  const pad = (value) => String(value).padStart(2, '0');
-  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+function utcToday() {
+  return new Date().toISOString().slice(0, 10);
 }
 
 function parseArgs(argv) {
-  const options = { out: null, date: localToday() };
+  const options = { out: null, date: utcToday() };
   for (let index = 0; index < argv.length; index += 2) {
     const flag = argv[index];
     const value = argv[index + 1];
@@ -102,8 +101,26 @@ function buildRow(date) {
 
 function appendRow(out, row) {
   mkdirSync(dirname(out), { recursive: true });
-  const needsHeader = !existsSync(out) || statSync(out).size === 0;
-  appendFileSync(out, `${needsHeader ? `${HEADER}\n` : ''}${row}\n`);
+  const existing = existsSync(out) ? readFileSync(out, 'utf8') : '';
+  const lines = existing.trimEnd() === '' ? [] : existing.trimEnd().split('\n');
+  const hasHeader = lines[0] === HEADER;
+  const data = hasHeader ? lines.slice(1) : lines;
+  const date = row.split(',', 1)[0];
+  let replaced = false;
+  const rows = [];
+  for (const line of data) {
+    if (line.split(',', 1)[0] === date) {
+      if (!replaced) {
+        rows.push(row);
+        replaced = true;
+      }
+    } else {
+      rows.push(line);
+    }
+  }
+  if (!replaced) rows.push(row);
+  const header = hasHeader || lines.length === 0 ? `${HEADER}\n` : '';
+  writeFileSync(out, `${header}${rows.map((line) => `${line}\n`).join('')}`);
 }
 
 async function main(argv) {

@@ -197,6 +197,26 @@ describe('data-analysis quick_query.py with the real duckdb', () => {
     expect(result.stdout).toMatch(/^3\s*$/m);
     expect(lastLine(result.stdout)).toMatch(/^rows=1 elapsed_ms=\d+$/);
   });
+
+  itDuckdb('converts a CSV to Parquet in a scratch path without writing into the working directory', () => {
+    const work = join(root, 'workflow');
+    const scratch = join(root, 'workflow-scratch');
+    mkdirSync(work, { recursive: true });
+    mkdirSync(scratch, { recursive: true });
+    writeFileSync(join(work, 'data.csv'), 'region,amount\neast,10\nwest,5\n');
+    const parquet = join(scratch, 'data.parquet');
+    const convert = spawnSync(
+      'python3',
+      ['-c', `import duckdb; duckdb.sql("COPY (SELECT * FROM read_csv_auto('data.csv')) TO '${parquet}' (FORMAT parquet)")`],
+      { cwd: work, encoding: 'utf8' },
+    );
+    expect(convert.status, convert.stderr).toBe(0);
+    expect(existsSync(parquet)).toBe(true);
+    expect(existsSync(join(work, 'data.parquet'))).toBe(false);
+    const result = spawnSync('python3', [SCRIPT, parquet, 'SELECT sum(amount) AS total FROM t'], { cwd: work, encoding: 'utf8' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toMatch(/^15\s*$/m);
+  });
 });
 
 describe('data-analysis skill text', () => {
@@ -211,6 +231,13 @@ describe('data-analysis skill text', () => {
     const skill = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
     expect(skill).toContain('python3 "${CLAUDE_SKILL_DIR}/scripts/quick_query.py"');
     expect(skill).not.toContain('{skill_dir}');
+  });
+
+  it('sends converted Parquet files to a scratch path, not the checkout', () => {
+    const skill = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
+    expect(skill).toContain('mktemp -d');
+    expect(skill).toContain('${scratch}/data.parquet');
+    expect(skill).not.toMatch(/TO ['"]data\.parquet['"]/);
   });
 
   it('keeps the Polars reference on the 1.x group_by API', () => {
