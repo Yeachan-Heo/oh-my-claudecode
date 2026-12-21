@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -381,12 +381,15 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(existsSync(`${lock}.reap`)).toBe(false);
   });
 
-  it('recovers one stale lock across concurrent runs without losing rows', async () => {
+  it('recovers stale main and reaper locks across concurrent runs without losing rows', async () => {
     const out = join(root, 'stale-concurrent.csv');
     const lock = `${out}.lock`;
+    const reap = `${lock}.reap`;
     writeFileSync(lock, '');
+    writeFileSync(reap, '');
     const past = new Date(Date.now() - 31000);
     utimesSync(lock, past, past);
+    utimesSync(reap, past, past);
     const results = await Promise.all(
       Array.from({ length: 4 }, () => runCollectorAsync(okDir, ['--out', out, '--date', '2026-12-16'])),
     );
@@ -395,8 +398,34 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(rows.filter((row) => row === CSV_HEADER)).toHaveLength(1);
     expect(rows).toHaveLength(5);
     expect(existsSync(lock)).toBe(false);
-    expect(existsSync(`${lock}.reap`)).toBe(false);
+    expect(existsSync(reap)).toBe(false);
   });
+
+  it.skipIf(process.platform === 'win32' || spawnSync('python3', ['--version']).status !== 0)(
+    'rolls back a partial append before releasing the lock',
+    () => {
+      const out = join(root, 'partial.csv');
+      const initial = `${CSV_HEADER}\n${'2026-12-15,4,3,0,,2\n'.repeat(30)}`;
+      writeFileSync(out, initial);
+      const partialGh = join(root, 'gh-partial');
+      writeFakeGh(partialGh, { open: THREE_OPEN_PRS, merged: [] });
+      const limit = statSync(out).size + 5;
+      const code = [
+        'import os, resource',
+        `resource.setrlimit(resource.RLIMIT_FSIZE, (${limit}, ${limit}))`,
+        `os.execvp('node', ['node', ${JSON.stringify(COLLECTOR)}, '--out', ${JSON.stringify(out)}, '--date', '2026-12-16'])`,
+      ].join('\n');
+      const result = spawnSync('python3', ['-c', code], {
+        encoding: 'utf8',
+        env: { ...process.env, OMC_STATE_DIR: '', GH_REPO: '', PATH: `${partialGh}${delimiter}${process.env.PATH ?? ''}` },
+      });
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain('EFBIG');
+      expect(readFileSync(out, 'utf8')).toBe(initial);
+      expect(existsSync(`${out}.lock`)).toBe(false);
+      expect(existsSync(`${out}.lock.reap`)).toBe(false);
+    },
+  );
 
   it('exits 2 without querying lists or touching output when repo resolution fails or is incomplete', () => {
     const out = join(root, 'repo-view-failure.csv');

@@ -12,7 +12,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, statSync, unlinkSync } from 'node:fs';
+import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, statSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -116,44 +116,80 @@ function buildRow(date, repoSpec) {
   return [date, issues.length, openPulls.length, merged.length, median(hours), untriaged].join(',');
 }
 
-function isStaleLock(lockPath) {
+function randomToken() {
+  return `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function createLockFile(path) {
+  const token = randomToken();
+  const temp = `${path}.${token}.tmp`;
+  writeFileSync(temp, token);
   try {
-    return Date.now() - statSync(lockPath).mtimeMs > 30000;
+    try {
+      linkSync(temp, path);
+    } catch (error) {
+      if (error.code === 'EEXIST') return null;
+      throw error;
+    }
+    return token;
+  } finally {
+    try { unlinkSync(temp); } catch {}
+  }
+}
+
+function isOwnedLock(path, token) {
+  try {
+    return readFileSync(path, 'utf8') === token;
+  } catch {
+    return false;
+  }
+}
+
+function releaseLockFile(path, token) {
+  if (!isOwnedLock(path, token)) return;
+  try { unlinkSync(path); } catch {}
+}
+
+function isStaleLock(path) {
+  try {
+    return Date.now() - statSync(path).mtimeMs > 30000;
   } catch (error) {
     if (error.code === 'ENOENT') return false;
     throw error;
   }
 }
 
-function createExclusivePath(path) {
+// Renames a lock out of the way atomically, discards it only if it is stale, and restores it if a concurrent reclaimer moved a fresh replacement.
+function takeOverStaleLock(path) {
+  const tomb = `${path}.tomb-${randomToken()}`;
   try {
-    const fd = openSync(path, 'wx');
-    closeSync(fd);
-    return true;
+    renameSync(path, tomb);
   } catch (error) {
-    if (error.code === 'EEXIST') return false;
+    if (error.code === 'ENOENT') return;
     throw error;
+  }
+  try {
+    if (isStaleLock(tomb)) return;
+    try {
+      linkSync(tomb, path);
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+  } finally {
+    try { unlinkSync(tomb); } catch {}
   }
 }
 
 function reclaimStaleLock(lockPath) {
   const reapPath = `${lockPath}.reap`;
-  let reapCreated = createExclusivePath(reapPath);
-  if (!reapCreated && isStaleLock(reapPath)) {
-    try { unlinkSync(reapPath); } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
-    reapCreated = createExclusivePath(reapPath);
-  }
-  if (!reapCreated) return;
+  if (isStaleLock(reapPath)) takeOverStaleLock(reapPath);
+  const reapToken = createLockFile(reapPath);
+  if (!reapToken) return;
   try {
-    if (isStaleLock(lockPath)) {
-      try { unlinkSync(lockPath); } catch (error) {
-        if (error.code !== 'ENOENT') throw error;
-      }
-    }
+    if (!isOwnedLock(reapPath, reapToken)) return;
+    if (isStaleLock(lockPath)) takeOverStaleLock(lockPath);
   } finally {
-    try { unlinkSync(reapPath); } catch {}
+    releaseLockFile(reapPath, reapToken);
   }
 }
 
@@ -161,29 +197,39 @@ function acquireFileLock(lockPath) {
   const deadline = Date.now() + 5000;
   const waitState = new Int32Array(new SharedArrayBuffer(4));
   while (true) {
-    try {
-      const fd = openSync(lockPath, 'wx');
-      closeSync(fd);
-      return;
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-      if (isStaleLock(lockPath)) reclaimStaleLock(lockPath);
-      if (Date.now() >= deadline) throw new Error(`timed out waiting for lock: ${lockPath}`);
-      Atomics.wait(waitState, 0, 0, 10);
-    }
+    const token = createLockFile(lockPath);
+    if (token) return token;
+    if (isStaleLock(lockPath)) reclaimStaleLock(lockPath);
+    if (Date.now() >= deadline) throw new Error(`timed out waiting for lock: ${lockPath}`);
+    Atomics.wait(waitState, 0, 0, 10);
   }
 }
 
 function appendRow(out, row) {
   mkdirSync(dirname(out), { recursive: true });
   const lockPath = `${out}.lock`;
-  acquireFileLock(lockPath);
-  try {
-    const needsHeader = !existsSync(out) || statSync(out).size === 0;
-    appendFileSync(out, `${needsHeader ? `${HEADER}\n` : ''}${row}\n`);
-  } finally {
-    try { unlinkSync(lockPath); } catch {}
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const token = acquireFileLock(lockPath);
+    try {
+      if (!isOwnedLock(lockPath, token)) continue;
+      const existed = existsSync(out);
+      const before = existed ? statSync(out).size : 0;
+      const needsHeader = !existed || before === 0;
+      try {
+        appendFileSync(out, `${needsHeader ? `${HEADER}\n` : ''}${row}\n`);
+      } catch (error) {
+        try {
+          if (existed) truncateSync(out, before);
+          else unlinkSync(out);
+        } catch {}
+        throw error;
+      }
+      return;
+    } finally {
+      releaseLockFile(lockPath, token);
+    }
   }
+  throw new Error(`could not hold file lock: ${lockPath}`);
 }
 
 async function main(argv) {
