@@ -1,6 +1,6 @@
 {
   "name": "oh-my-claudecode",
-  "version": "5.29.0",
+  "version": "5.29.1",
   "description": "Multi-agent orchestration system for Claude Code",
   "author": {
     "name": "oh-my-claudecode contributors"
@@ -46,6 +46,7 @@
     "./skills/debug/",
     "./skills/deep-interview/",
     "./skills/deepinit/",
+    "./skills/design-lineage/",
     "./skills/design-audit/",
     "./skills/diagram/",
     "./skills/doc-delivery/",
@@ -59,6 +60,7 @@
     "./skills/get-pr-comments/",
     "./skills/goal-draft/",
     "./skills/graph/",
+    "./skills/guard/",
     "./skills/handoff/",
     "./skills/harbor/",
     "./skills/hillclimb/",
@@ -67,6 +69,7 @@
     "./skills/in-your-own-words/",
     "./skills/intent/",
     "./skills/interrogate/",
+    "./skills/issues/",
     "./skills/ketchup/",
     "./skills/ketchup-video/",
     "./skills/km/",

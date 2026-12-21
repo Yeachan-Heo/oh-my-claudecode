@@ -559,7 +559,10 @@ function fuzzyMatchTrigger(prompt: string, trigger: string): number {
   // Exact word match
   for (const word of words) {
     if (word === trigger) return 100;
-    if (word.includes(trigger) || trigger.includes(word)) {
+    // A short prompt word ("a", "be") sits inside many triggers, so containment
+    // counts only for a word of 4+ characters that covers at least half the trigger.
+    const coversTrigger = word.length >= 4 && word.length * 2 >= trigger.length;
+    if (word.includes(trigger) || (coversTrigger && trigger.includes(word))) {
       return 80;
     }
   }
