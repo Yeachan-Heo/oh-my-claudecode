@@ -40,6 +40,7 @@ import { clearPendingImport, importPointer, readPendingImport } from './lib/sess
 import { startObserverInBackground } from './lib/observer-launch.mjs';
 import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
 import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents } from './lib/observation-store.mjs';
+import { explicitMode, resolveMode } from './lib/memory-modes.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -1813,7 +1814,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
     autoMemoryMessage(directory),
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
     repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
-    observationIndexMessage(omcRoot),
+    observationIndexMessage(omcRoot, directory),
     settledStep(beadsDetectMessage({ cwd: directory, env: process.env })),
   ]);
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
@@ -1851,14 +1852,15 @@ async function workspaceTreeBlock(directory, projectMemoryModules) {
 }
 
 // The observation index (OMC_OBSERVATIONS=1): the newest observations of the project. Null without the switch, the store or rows.
-async function observationIndexMessage(omcRoot) {
+async function observationIndexMessage(omcRoot, directory) {
   if (!observationsOn(process.env)) return null;
   const db = openEvents(omcRoot, { create: false });
   if (!db) return null;
   try {
     const rows = observationRows(db, INDEX_ROWS);
     if (rows.length === 0) return null;
-    return observationIndexLines(rows, { maxBytes: 2000, reference: eventsDbPath(omcRoot) });
+    const mode = explicitMode(await resolveMode({ cwd: directory, env: process.env }));
+    return observationIndexLines(rows, { maxBytes: 2000, reference: eventsDbPath(omcRoot), mode: mode?.id ?? null });
   } catch {
     return null;
   } finally {
