@@ -602,6 +602,25 @@ describe('LSP daemon ensure', () => {
     expect(Buffer.byteLength(paths.socketPath, 'utf8')).toBeLessThanOrEqual(100);
     expect(paths.dir.startsWith(path.join('/tmp', `omc-${process.getuid?.() ?? ''}`))).toBe(true);
   });
+
+  it.runIf(process.platform !== 'win32')('long runtime roots get distinct fallback daemon endpoints', () => {
+    const makeRuntime = (suffix: string): string => {
+      const dir = path.join(scratchDir(), `runtime-${suffix}-` + 'x'.repeat(80));
+      fs.mkdirSync(dir, { mode: 0o700 });
+      fs.chmodSync(dir, 0o700);
+      return dir;
+    };
+
+    process.env.XDG_RUNTIME_DIR = makeRuntime('a');
+    const first = resolveLspDaemonPaths();
+    process.env.XDG_RUNTIME_DIR = makeRuntime('b');
+    const second = resolveLspDaemonPaths();
+
+    expect(Buffer.byteLength(first.socketPath, 'utf8')).toBeLessThanOrEqual(100);
+    expect(Buffer.byteLength(second.socketPath, 'utf8')).toBeLessThanOrEqual(100);
+    expect(first.socketPath).not.toBe(second.socketPath);
+    expect(first.pidPath).not.toBe(second.pidPath);
+  });
 });
 
 describe('LSP daemon entry lookup', () => {

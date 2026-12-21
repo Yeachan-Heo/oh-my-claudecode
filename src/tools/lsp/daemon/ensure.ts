@@ -83,8 +83,10 @@ export function resolveLspDaemonPaths(): LspDaemonPaths {
     .map((key) => `${key}=${process.env[key] ?? ''}`);
   const owner = ownerOf();
   const safeOwner = owner.replace(/[^A-Za-z0-9_.-]/g, '_');
-  const hash = createHash('sha256').update(JSON.stringify([owner, settings])).digest('hex').slice(0, 8);
-  let dir = path.join(getRuntimeDir(), `lsp-daemon-${safeOwner}`, `v${LSP_DAEMON_PROTOCOL_VERSION}`);
+  const runtimeDir = getRuntimeDir();
+  // Include the runtime root so long-XDG fallback paths stay distinct for clients whose locks live under different roots.
+  const hash = createHash('sha256').update(JSON.stringify([owner, runtimeDir, settings])).digest('hex').slice(0, 8);
+  let dir = path.join(runtimeDir, `lsp-daemon-${safeOwner}`, `v${LSP_DAEMON_PROTOCOL_VERSION}`);
   const socketPath = () => path.join(dir, `${hash}.sock`);
   if (process.platform !== 'win32' && Buffer.byteLength(socketPath(), 'utf8') > MAX_UNIX_SOCKET_PATH_BYTES) {
     // A valid XDG_RUNTIME_DIR can be long enough to push the socket path past sockaddr_un. Use a short per-user location.
