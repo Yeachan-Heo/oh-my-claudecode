@@ -180,6 +180,18 @@ describe("sendTelegramDocument", () => {
     expect(bodyText()).toContain("hello file");
   });
 
+  it("reports success without a message id when a 2xx response is not valid JSON", async () => {
+    const filePath = join(dir, "notes.txt");
+    writeFileSync(filePath, "hello file");
+    telegram.responseBody = "not json";
+
+    const result = await sendTelegramDocument(config, { filePath, fileName: "notes.txt" });
+
+    expect(result.success).toBe(true);
+    expect(result.messageId).toBeUndefined();
+    expect(result).toEqual({ platform: "telegram", success: true, messageId: undefined });
+  });
+
   it("declares the exact Content-Length of the body it writes", async () => {
     const filePath = join(dir, "data.bin");
     writeFileSync(filePath, Buffer.from([0, 1, 2, 255]));
