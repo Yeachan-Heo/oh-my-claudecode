@@ -152,6 +152,7 @@ export async function checkLeaderStaleness(params: {
   const staleThresholdMs = resolveLeaderStaleMs();
   let idleWorkerCount = 0;
   let aliveWorkerCount = 0;
+  let idleAliveWorkerCount = 0;
   let nonReportingWorkerCount = 0;
 
   // Outstanding directed-work metadata (issue #3662): a worker with
@@ -179,6 +180,9 @@ export async function checkLeaderStaleness(params: {
       const outstanding = outstandingByWorker[worker.name]?.undeliveredInbound ?? 0;
       if (outstanding === 0) {
         idleWorkerCount++;
+        if (heartbeat.alive !== false) {
+          idleAliveWorkerCount++;
+        }
       }
     }
   }
@@ -216,7 +220,9 @@ export async function checkLeaderStaleness(params: {
   const activeTaskCount = pendingTaskCount + blockedTaskCount + inProgressTaskCount;
 
   // Leader should step in if the team has reached a terminal task state and all workers are idle.
-  if (idleWorkerCount === totalWorkerCount && activeTaskCount === 0 && (completedTaskCount + failedTaskCount) > 0) {
+  // Dead workers do not count against it: all alive workers idle is enough (see the rules below).
+  const allAliveWorkersIdle = aliveWorkerCount > 0 && idleAliveWorkerCount === aliveWorkerCount;
+  if ((idleWorkerCount === totalWorkerCount || allAliveWorkersIdle) && activeTaskCount === 0 && (completedTaskCount + failedTaskCount) > 0) {
     return {
       stale: true,
       reason: `all_workers_idle_with_terminal_tasks:idle=${idleWorkerCount},completed=${completedTaskCount},failed=${failedTaskCount}`,
@@ -254,6 +260,40 @@ export async function checkLeaderStaleness(params: {
     return {
       stale: true,
       reason: `no_fresh_workers_with_active_tasks:alive=${aliveWorkerCount},active=${activeTaskCount}`,
+      pendingTaskCount,
+      blockedTaskCount,
+      inProgressTaskCount,
+      completedTaskCount,
+      failedTaskCount,
+      idleWorkerCount,
+      aliveWorkerCount,
+      nonReportingWorkerCount,
+      totalWorkerCount,
+    };
+  }
+
+  // Dead workers (heartbeat.alive === false) never report or pick up work, so they must not
+  // hide a team whose alive workers are all idle, or a team with no alive worker left.
+  if (aliveWorkerCount > 0 && idleAliveWorkerCount === aliveWorkerCount && activeTaskCount > 0) {
+    return {
+      stale: true,
+      reason: `all_alive_workers_idle_with_active_tasks:alive=${aliveWorkerCount},active=${activeTaskCount}`,
+      pendingTaskCount,
+      blockedTaskCount,
+      inProgressTaskCount,
+      completedTaskCount,
+      failedTaskCount,
+      idleWorkerCount,
+      aliveWorkerCount,
+      nonReportingWorkerCount,
+      totalWorkerCount,
+    };
+  }
+
+  if (aliveWorkerCount === 0 && activeTaskCount > 0) {
+    return {
+      stale: true,
+      reason: `no_alive_workers_with_active_tasks:total=${totalWorkerCount},active=${activeTaskCount}`,
       pendingTaskCount,
       blockedTaskCount,
       inProgressTaskCount,
