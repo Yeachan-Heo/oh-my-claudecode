@@ -31,7 +31,6 @@ import {
   writeFile,
 } from "fs/promises";
 import { performance } from "perf_hooks";
-import { z } from "zod";
 import {
   TeamPaths,
   absPath,
@@ -3095,28 +3094,94 @@ async function paneProvenDead(ownership: WorkerPaneOwnership | null): Promise<bo
  * The split markers of a recovery: each pane attempt id, and the pane id its split proved, or null when the marker
  * names none. Null when the markers cannot be read, which keeps the caller's failure transient.
  */
-const recoveryPaneSplitSchema = z.object({
-  pane_id: z.string().min(1).nullable(),
-});
-const recoveryPaneRollbackEvidenceSchema = z.object({
-  recovery_id: z.string().min(1),
-  pane_attempt_id: z.string().min(1),
-  pane_id: z.string().min(1).nullable(),
-});
 const unpersistedRecoveryPaneIds = new Map<string, string>();
-const recoveryGateRefusalTerminalSchema = z.object({
-  recovery_id: z.string().min(1),
-  worker_name: z.string().min(1),
-  replacement_generation: z.number().int(),
-  pane_attempt_id: z.string().min(1),
-  launch_attempt_id: z.string().min(1),
-  launch_nonce: z.string().min(1),
-  outcome: z.literal("binary_attestation_failed"),
-  cleanup_verified: z.literal(true),
-  provider_pid: z.null(),
-  error: z.string().regex(/^worker_binary_attestation_failed:[^:]+:[a-z_]+$/),
-  written_at: z.string().refine((value) => Number.isFinite(Date.parse(value))),
-});
+type RecoveryPaneSplit = { pane_id: string | null };
+type RecoveryPaneRollbackEvidence = {
+  recovery_id: string;
+  pane_attempt_id: string;
+  pane_id: string | null;
+};
+type RecoveryGateRefusalTerminal = {
+  recovery_id: string;
+  worker_name: string;
+  replacement_generation: number;
+  pane_attempt_id: string;
+  launch_attempt_id: string;
+  launch_nonce: string;
+  outcome: "binary_attestation_failed";
+  cleanup_verified: true;
+  provider_pid: null;
+  error: string;
+  written_at: string;
+};
+
+function isNonEmptyText(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseRecoveryPaneSplit(value: unknown): RecoveryPaneSplit | null {
+  if (!isRecord(value)) return null;
+  const paneId = value.pane_id;
+  if (paneId === null || isNonEmptyText(paneId)) return { pane_id: paneId };
+  return null;
+}
+
+function parseRecoveryPaneRollbackEvidence(
+  value: unknown,
+): RecoveryPaneRollbackEvidence | null {
+  if (!isRecord(value)) return null;
+  if (
+    !isNonEmptyText(value.recovery_id) ||
+    !isNonEmptyText(value.pane_attempt_id) ||
+    !(value.pane_id === null || isNonEmptyText(value.pane_id))
+  )
+    return null;
+  return {
+    recovery_id: value.recovery_id,
+    pane_attempt_id: value.pane_attempt_id,
+    pane_id: value.pane_id,
+  };
+}
+
+function parseRecoveryGateRefusalTerminal(
+  value: unknown,
+): RecoveryGateRefusalTerminal | null {
+  if (!isRecord(value)) return null;
+  if (
+    !isNonEmptyText(value.recovery_id) ||
+    !isNonEmptyText(value.worker_name) ||
+    typeof value.replacement_generation !== "number" ||
+    !Number.isInteger(value.replacement_generation) ||
+    !isNonEmptyText(value.pane_attempt_id) ||
+    !isNonEmptyText(value.launch_attempt_id) ||
+    !isNonEmptyText(value.launch_nonce) ||
+    value.outcome !== "binary_attestation_failed" ||
+    value.cleanup_verified !== true ||
+    value.provider_pid !== null ||
+    typeof value.error !== "string" ||
+    !/^worker_binary_attestation_failed:[^:]+:[a-z_]+$/.test(value.error) ||
+    !isNonEmptyText(value.written_at) ||
+    !Number.isFinite(Date.parse(value.written_at))
+  )
+    return null;
+  return {
+    recovery_id: value.recovery_id,
+    worker_name: value.worker_name,
+    replacement_generation: value.replacement_generation,
+    pane_attempt_id: value.pane_attempt_id,
+    launch_attempt_id: value.launch_attempt_id,
+    launch_nonce: value.launch_nonce,
+    outcome: value.outcome,
+    cleanup_verified: value.cleanup_verified,
+    provider_pid: value.provider_pid,
+    error: value.error,
+    written_at: value.written_at,
+  };
+}
 
 async function readRecoveryPaneSplits(
   input: RecoverDeadWorkerOwnerInput,
@@ -3142,12 +3207,12 @@ async function readRecoveryPaneSplits(
     } catch {
       return null;
     }
-    const parsed = recoveryPaneSplitSchema.safeParse(record);
-    if (!parsed.success) return null;
+    const splitRecord = parseRecoveryPaneSplit(record);
+    if (!splitRecord) return null;
     const markerPath = join(dir, name);
     const paneAttemptId = name.replace(/\.json$/, "");
     const paneId =
-      parsed.data.pane_id ??
+      splitRecord.pane_id ??
       unpersistedRecoveryPaneIds.get(markerPath) ??
       (await readRecoveryPaneRollbackPaneId(
         input,
@@ -3185,14 +3250,14 @@ async function readRecoveryPaneRollbackPaneId(
     } catch {
       continue;
     }
-    const parsed = recoveryPaneRollbackEvidenceSchema.safeParse(record);
+    const evidence = parseRecoveryPaneRollbackEvidence(record);
     if (
-      parsed.success &&
-      parsed.data.recovery_id === recoveryId &&
-      parsed.data.pane_attempt_id === paneAttemptId &&
-      parsed.data.pane_id
+      evidence &&
+      evidence.recovery_id === recoveryId &&
+      evidence.pane_attempt_id === paneAttemptId &&
+      evidence.pane_id
     )
-      return parsed.data.pane_id;
+      return evidence.pane_id;
   }
   return null;
 }
@@ -4013,9 +4078,7 @@ async function finalizeRecoveryPastDeadline(
         tasks.some(
           (task) =>
             task.recovery_reservation?.recovery_id === recoveryId ||
-            task.recovery_adoption?.recovery_id === recoveryId ||
-            (task.status === "in_progress" &&
-              task.owner === input.workerName),
+            task.recovery_adoption?.recovery_id === recoveryId,
         )
       )
         return null;
@@ -7013,13 +7076,12 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               `${pending.gate.runPath}.terminal`,
               "utf8",
             ).catch(() => null);
-            let terminal: z.infer<typeof recoveryGateRefusalTerminalSchema> | null = null;
+            let terminal: RecoveryGateRefusalTerminal | null = null;
             if (rawTerminal !== null) {
               try {
-                const parsed = recoveryGateRefusalTerminalSchema.safeParse(
+                terminal = parseRecoveryGateRefusalTerminal(
                   JSON.parse(rawTerminal),
                 );
-                if (parsed.success) terminal = parsed.data;
               } catch {
                 terminal = null;
               }
