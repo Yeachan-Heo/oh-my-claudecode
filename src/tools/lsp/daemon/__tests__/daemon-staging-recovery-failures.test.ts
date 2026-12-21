@@ -12,7 +12,10 @@ const fsControl = vi.hoisted(() => ({
   failTempRename: undefined as
     | { from: string; to: string; occurrence: number; seen: number }
     | undefined,
+  recordPidPath: undefined as string | undefined,
+  pidWrites: [] as unknown[],
 }));
+const lockControl = vi.hoisted(() => ({ failShutdown: 0 }));
 
 vi.mock('crypto', async (importOriginal) => {
   const actual = await importOriginal<typeof import('crypto')>();
@@ -47,6 +50,10 @@ vi.mock('fs', async (importOriginal) => {
           throw Object.assign(new Error('pid record update failed'), { code: 'EIO' });
         }
       }
+      const recordPath = fsControl.recordPidPath;
+      if (recordPath && entryPath === `${recordPath}.${process.pid}.tmp`) {
+        fsControl.pidWrites.push(JSON.parse(String(args[1])));
+      }
       return actual.writeFileSync(...args);
     }) as typeof actual.writeFileSync,
     renameSync: ((...args: Parameters<typeof actual.renameSync>) => {
@@ -61,6 +68,22 @@ vi.mock('fs', async (importOriginal) => {
       }
       return actual.renameSync(...args);
     }) as typeof actual.renameSync,
+  };
+});
+
+vi.mock('../../../../team/process-identity-lock.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../../team/process-identity-lock.js')>();
+  return {
+    ...actual,
+    withProcessIdentityFileLock: (async (
+      ...args: Parameters<typeof actual.withProcessIdentityFileLock>
+    ) => {
+      if (lockControl.failShutdown > 0) {
+        lockControl.failShutdown -= 1;
+        throw new Error('process_identity_lock_timeout');
+      }
+      return actual.withProcessIdentityFileLock(...args);
+    }) as typeof actual.withProcessIdentityFileLock,
   };
 });
 
@@ -92,6 +115,9 @@ beforeEach(() => {
   fsControl.failRm.clear();
   fsControl.failTempWrite = undefined;
   fsControl.failTempRename = undefined;
+  fsControl.recordPidPath = undefined;
+  fsControl.pidWrites = [];
+  lockControl.failShutdown = 0;
   harness.setup();
 });
 
@@ -100,10 +126,13 @@ afterEach(async () => {
   fsControl.failRm.clear();
   fsControl.failTempWrite = undefined;
   fsControl.failTempRename = undefined;
+  fsControl.recordPidPath = undefined;
+  fsControl.pidWrites = [];
+  lockControl.failShutdown = 0;
   await harness.cleanup();
 });
 
-describe('LSP daemon stale staging recovery failures', () => {
+describe.skipIf(process.platform === 'win32')('LSP daemon stale staging recovery failures', () => {
   async function staleState(name: string) {
     const paths = pathsIn(name);
     const socketPath = path.join(paths.dir, 'ss');
@@ -181,4 +210,68 @@ describe('LSP daemon stale staging recovery failures', () => {
       });
     },
   );
+
+  it('persists the inherited staging record so an interrupted takeover stays reclaimable', async () => {
+    const { paths, socketPath, stalePath, staleRecord, identity } = await staleState('interrupted-takeover');
+    fsControl.recordPidPath = paths.pidPath;
+    fsControl.failRm.set(
+      stalePath,
+      Object.assign(new Error('staging removal failed'), { code: 'EIO' }),
+    );
+    cryptoControl.bytes = [0];
+
+    await expect(
+      startLspDaemonServer({ socketPath, pidPath: paths.pidPath, tools: [hoverTool()] }),
+    ).rejects.toThrow('staging removal failed');
+
+    // The claim is the first pid write, and it already carries the staging socket this takeover has yet to reclaim.
+    const claimWrite = fsControl.pidWrites[0] as { pid?: unknown; staging?: unknown };
+    expect(claimWrite.pid).toBe(process.pid);
+    expect(claimWrite.staging).toEqual(staleRecord.staging);
+
+    // A process killed right after that claim leaves its dead pid beside the inherited staging record.
+    fs.writeFileSync(
+      paths.pidPath,
+      JSON.stringify({ ...claimWrite, pid: 2_000_000_001 }),
+      { mode: 0o600 },
+    );
+    fsControl.failRm.clear();
+    fsControl.recordPidPath = undefined;
+    cryptoControl.bytes = [0];
+
+    await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()]);
+
+    // Reclaiming the stale socket frees its name for this daemon's own staging socket; a leaked entry would force another name.
+    expect(fs.lstatSync(stalePath).ino).not.toBe(identity.ino);
+    expect(fs.readdirSync(paths.dir).sort()).toEqual(
+      ['.0', path.basename(paths.pidPath), 'ss'].sort(),
+    );
+    const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+  });
+
+  it('keeps shutdown retryable after a directory-lock failure', async () => {
+    const paths = pathsIn('shutdown-lock-failure');
+    const onExit = vi.fn();
+    const server = await serve(paths, [hoverTool()], onExit);
+
+    lockControl.failShutdown = 1;
+    await expect(server.close()).rejects.toThrow('process_identity_lock_timeout');
+
+    expect(onExit).not.toHaveBeenCalled();
+    expect(fs.existsSync(paths.pidPath)).toBe(true);
+    expect(fs.existsSync(paths.socketPath)).toBe(true);
+
+    await server.close();
+
+    expect(onExit).toHaveBeenCalledTimes(1);
+    expect(fs.existsSync(paths.pidPath)).toBe(false);
+    expect(fs.existsSync(paths.socketPath)).toBe(false);
+    expect(lockArtifacts(paths.socketPath)).toEqual([]);
+
+    await server.close();
+    expect(onExit).toHaveBeenCalledTimes(1);
+  });
 });

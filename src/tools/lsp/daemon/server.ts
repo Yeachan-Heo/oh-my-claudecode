@@ -38,7 +38,8 @@ export interface LspDaemonServerOptions {
 export interface LspDaemonServer {
   /** Number of attached connections that keep the daemon alive. */
   leaseCount(): number;
-  /** Stops listening, drops every connection, removes the socket and pid files, then runs onExit once. */
+  /** Stops listening, drops every connection, removes the socket and pid files, then runs onExit once. A stop that could not
+   * clean up, such as a directory-lock timeout, leaves close() retryable instead of caching the failure. */
   close(): Promise<void>;
 }
 
@@ -230,7 +231,9 @@ async function claimPidFile(pidPath: string, record: PidRecord): Promise<PidReco
     if (stale && (await isProcessAlive(stale.pid, stale.startTime))) {
       throw new Error(`an LSP daemon is already running as pid ${stale.pid}`);
     }
-    writePidRecord(pidPath, record);
+    // Carry the dead daemon's staging socket into this claim. If this process dies before the stale socket is reclaimed, the
+    // record still names it, so the next recovery can remove it instead of leaking a staging entry forever.
+    writePidRecord(pidPath, stale?.staging ? { ...record, staging: stale.staging } : record);
     return stale;
   });
 }
@@ -272,6 +275,7 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
   let closePromise: Promise<void> | undefined;
+  let exitNotified = false;
 
   const clearIdle = (): void => {
     if (idleTimer !== undefined) {
@@ -428,29 +432,38 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
     throw error;
   }
 
+  const teardown = async (): Promise<void> => {
+    clearIdle();
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    const removeOwnedFiles = (): void => {
+      // Only the files that this daemon wrote are removed: a daemon that replaced this one's pid file is left alone.
+      if (ownsPidFile(options.pidPath)) {
+        if (process.platform !== 'win32') removeOwnedEntry(options.socketPath, listenerIdentity);
+        fs.rmSync(options.pidPath, { force: true });
+      }
+    };
+    if (process.platform === 'win32') {
+      removeOwnedFiles();
+    } else {
+      const lockPath = startupLockPath(options.socketPath);
+      if (lockPath) await withProcessIdentityFileLock(lockPath, removeOwnedFiles);
+      else removeOwnedFiles();
+    }
+    if (!exitNotified) {
+      exitNotified = true;
+      await options.onExit?.();
+    }
+  };
+
   const close = (): Promise<void> => {
     if (!closePromise) {
       stopped = true;
-      closePromise = (async () => {
-        clearIdle();
-        for (const socket of sockets) socket.destroy();
-        await new Promise<void>((resolve) => server.close(() => resolve()));
-        const removeOwnedFiles = (): void => {
-          // Only the files that this daemon wrote are removed: a daemon that replaced this one's pid file is left alone.
-          if (ownsPidFile(options.pidPath)) {
-            if (process.platform !== 'win32') removeOwnedEntry(options.socketPath, listenerIdentity);
-            fs.rmSync(options.pidPath, { force: true });
-          }
-        };
-        if (process.platform === 'win32') {
-          removeOwnedFiles();
-        } else {
-          const lockPath = startupLockPath(options.socketPath);
-          if (lockPath) await withProcessIdentityFileLock(lockPath, removeOwnedFiles);
-          else removeOwnedFiles();
-        }
-        await options.onExit?.();
-      })();
+      closePromise = teardown().catch((error: unknown) => {
+        // A stop that could not clean up, such as a directory-lock timeout, stays retryable instead of failing forever.
+        closePromise = undefined;
+        throw error;
+      });
     }
     return closePromise;
   };
