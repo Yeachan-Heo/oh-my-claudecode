@@ -489,6 +489,8 @@ function sizeMismatch(name: string): Error {
 
 function crcMismatch(name: string): Error {
   return new Error(`Archive entry does not match its CRC in the archive directory: ${name.slice(0, 120)}`);
+}
+
 // ---------------------------------------------------------------------------
 // tar and tar.gz
 // ---------------------------------------------------------------------------
