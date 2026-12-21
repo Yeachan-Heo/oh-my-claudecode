@@ -41,6 +41,29 @@ function getLanguageFromPath(filePath: string): string | undefined {
 }
 
 /**
+ * String and template literal alternatives, chosen per language. Comment
+ * delimiters inside them (URLs, hex colors, SQL strings) are not comments.
+ * Backticks span lines only where they open template or raw strings. In Rust,
+ * Kotlin and Swift an apostrophe is a lifetime or a char literal, so only a
+ * one-character char literal is taken there.
+ */
+const DOUBLE_QUOTED_SOURCE = /"(?:\\[\s\S]|[^"\\\n])*"/.source;
+const SINGLE_QUOTED_SOURCE = /'(?:\\[\s\S]|[^'\\\n])*'/.source;
+const CHAR_LITERAL_SOURCE = /'(?:\\.|[^'\\\n])'/.source;
+const BACKTICK_QUOTED_SOURCE = /`(?:\\[\s\S]|[^`\\])*`/.source;
+
+const CHAR_LITERAL_LANGUAGES = new Set(['rust', 'kotlin', 'swift']);
+const BACKTICK_LANGUAGES = new Set(['js', 'ts', 'jsx', 'tsx', 'go', 'vue', 'svelte']);
+
+function stringLiteralSource(language: string): string {
+  const apostrophe = CHAR_LITERAL_LANGUAGES.has(language)
+    ? CHAR_LITERAL_SOURCE
+    : SINGLE_QUOTED_SOURCE;
+  const backtick = BACKTICK_LANGUAGES.has(language) ? `|${BACKTICK_QUOTED_SOURCE}` : '';
+  return `${DOUBLE_QUOTED_SOURCE}|${apostrophe}${backtick}`;
+}
+
+/**
  * Detect comments in content using regex patterns
  */
 function detectComments(content: string, filePath: string): CommentInfo[] {
@@ -58,11 +81,18 @@ function detectComments(content: string, filePath: string): CommentInfo[] {
 
   const comments: CommentInfo[] = [];
 
-  // Reset regex state
-  pattern.lastIndex = 0;
+  // Comment alternatives come first and the scan is left to right, so a literal
+  // is consumed whole and its delimiters are skipped; group 1 marks comments.
+  const scanner = new RegExp(
+    `(${pattern.source})|(?:${stringLiteralSource(language)})`,
+    pattern.flags
+  );
 
   let match;
-  while ((match = pattern.exec(content)) !== null) {
+  while ((match = scanner.exec(content)) !== null) {
+    if (match[1] === undefined) {
+      continue; // string literal
+    }
     const matchStart = match.index;
     const matchText = match[0];
 
