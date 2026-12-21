@@ -291,28 +291,43 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         let timePrefix = false;
         let coprocPrefix = false;
         let atCommandStart = true;
+        let afterRedirection = false;
         let prevEnd = -1;
         for (let ti = 0; ti < list.length; ti++) {
           const token = list[ti];
           const startAbs = toCommand(token.start);
           const endAbs = toCommand(token.end);
+          const redirectionTarget = afterRedirection;
+          afterRedirection = token.type === 'redir';
           if (prevEnd >= 0 && startAbs > prevEnd && hasUnescapedNewline(prevEnd, startAbs)) atCommandStart = true;
           prevEnd = endAbs;
           const open = cases[cases.length - 1];
           if (token.type === 'word') {
-            if (atCommandStart) {
+            let assignmentPrefix = false;
+            if (atCommandStart && !redirectionTarget) {
               let nameEnd = startAbs;
               while (nameEnd < command.length && /[A-Za-z0-9_]/.test(command[nameEnd])) nameEnd++;
-              if (nameEnd > startAbs && command[nameEnd] === '[') {
-                const close = findAssignmentSubscriptEnd(nameEnd, command.length);
-                if (close >= 0) {
-                  const after = command[close + 1] === '+' ? close + 2 : close + 1;
-                  if (command[after] === '=') assignmentSubscripts.set(nameEnd, close);
+              if (nameEnd > startAbs) {
+                if (command[nameEnd] === '[') {
+                  const close = findAssignmentSubscriptEnd(nameEnd, command.length);
+                  if (close >= 0) {
+                    const after = command[close + 1] === '+' ? close + 2 : close + 1;
+                    if (command[after] === '=') {
+                      assignmentSubscripts.set(nameEnd, close);
+                      assignmentPrefix = true;
+                    }
+                  }
+                } else {
+                  let after = nameEnd;
+                  if (command[after] === '+') after++;
+                  assignmentPrefix = command[after] === '=';
                 }
               }
             }
             const lit = joinedLiteral(token);
-            if (lit === ']]' && conditionalDepth > 0 && conditionalRegexDepth === 0) {
+            if (redirectionTarget) {
+              // Redirection targets do not end an assignment/command prefix.
+            } else if (lit === ']]' && conditionalDepth > 0 && conditionalRegexDepth === 0) {
               conditionalClosePositions.add(startAbs);
               conditionalCloseEnds.set(startAbs, endAbs);
               conditionalDepth--;
@@ -395,6 +410,8 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
                 || nextLit === '{' || nextLit === '[[' || nextLit === 'time' || nextLit === 'coproc'
                 || nextLit === 'if' || nextLit === 'while' || nextLit === 'until'
                 || nextLit === 'for' || nextLit === 'select' || nextLit === 'case' || nextLit === '!';
+            } else if (assignmentPrefix) {
+              atCommandStart = true;
             } else {
               timePrefix = false;
               coprocPrefix = false;

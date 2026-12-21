@@ -406,6 +406,18 @@ describe('errorSeriesKey', () => {
     const directArrayAppend = 'echo banner; declare -A a; a[foo  bar]+=x; declare -p a; false';
     expect(exit(directArrayAppend)).not.toBe(exit(directArrayAppend.replace('foo  bar', 'foo bar')));
     expect(exit(directArrayAppend)).toBe(exit(directArrayAppend.replace('; declare -p', ';   declare -p')));
+    const prefixedDirectArrayAssignments = [
+      'echo banner; declare -A a; v=1 a[foo  bar]=x; declare -p a; false',
+      'echo banner; declare -A a; v=1 >/dev/null a[foo  bar]=x; declare -p a; false',
+      'echo banner; declare -A a; >/dev/null a[foo  bar]=x; declare -p a; false',
+      'echo banner; declare -A a; v=1 a[foo  bar]+=x; declare -p a; false',
+    ];
+    for (const command of prefixedDirectArrayAssignments) {
+      expect(exit(command)).not.toBe(exit(command.replace('foo  bar', 'foo bar')));
+      expect(exit(command)).toBe(exit(command.replace('; declare -p', ';   declare -p')));
+    }
+    const nonAssignmentSubscriptArgument = 'echo banner; >/dev/null echo a[foo  bar]=x';
+    expect(exit(nonAssignmentSubscriptArgument)).toBe(exit(nonAssignmentSubscriptArgument.replace('foo  bar', 'foo bar')));
     expect(exit('echo banner; a[foo  bar')).toBe(exit('echo banner; a[foo bar'));
     const quotedArrayElement = 'echo banner; declare -A a=(["v\\"q" [foo  bar]=x); declare -p a; false';
     expect(exit(quotedArrayElement)).not.toBe(exit(quotedArrayElement.replace('[foo  bar]', '[foo bar]')));
@@ -734,6 +746,15 @@ describe('errorSeriesKey', () => {
     const coprocNamedUntil = String.raw`echo banner; coproc NAME until [[ "a  b" =~ (a  b) ]]; do echo yes >&2; break; done; wait; false`;
     expect(exit(coprocNamedUntil)).not.toBe(exit(coprocNamedUntil.replace('(a  b)', '(a b)')));
     expect(exit(coprocNamedUntil)).toBe(exit(coprocNamedUntil.replace('; wait', ';   wait')));
+    const coprocNamedFor = String.raw`echo banner; coproc NAME for x in a; do [[ "a  b" =~ (a  b) ]]; done; wait; false`;
+    expect(exit(coprocNamedFor)).not.toBe(exit(coprocNamedFor.replace('(a  b)', '(a b)')));
+    expect(exit(coprocNamedFor)).toBe(exit(coprocNamedFor.replace('; wait', ';   wait')));
+    const coprocNamedSelect = String.raw`echo banner; coproc NAME select x in a; do [[ "a  b" =~ (a  b) ]]; break; done; wait; false`;
+    expect(exit(coprocNamedSelect)).not.toBe(exit(coprocNamedSelect.replace('(a  b)', '(a b)')));
+    expect(exit(coprocNamedSelect)).toBe(exit(coprocNamedSelect.replace('; wait', ';   wait')));
+    const coprocNamedCase = String.raw`echo banner; coproc NAME case x in x) [[ "a  b" =~ (a  b) ]] ;; esac; wait; false`;
+    expect(exit(coprocNamedCase)).not.toBe(exit(coprocNamedCase.replace('(a  b)', '(a b)')));
+    expect(exit(coprocNamedCase)).toBe(exit(coprocNamedCase.replace('; wait', ';   wait')));
     const crHash = "echo banner; [[ $'a\r#one' =~ \"$(printf %s a\r#one)\" ]] && echo matched; false";
     expect(exit(crHash)).not.toBe(exit(crHash.replace('printf %s a\r#one', 'printf %s a\r#two')));
     const regexBacktickLeadingComment = "echo banner; [[ abc =~ `# don't\nprintf abc` ]]; test -f /__omc_review_missing__";
@@ -962,6 +983,12 @@ describe('errorSeriesKey', () => {
     expect(exit(lookupSubstSubscript)).toBe(exit(lookupSubstSubscript.replace('; false', ';   false')));
     const lookupSubscriptAnsi = "declare -A a=([$'$(printf foo  bar)']=x); echo banner; echo \"${a[$'$(printf foo  bar)']:-missing}\"; false";
     expect(exit(lookupSubscriptAnsi)).not.toBe(exit(lookupSubscriptAnsi.replace("$'$(printf foo  bar)'", "$'$(printf foo bar)'")));
+    const lookupSubscriptAnsiEscaped = "declare -A a=([$'can\\'t']=x); echo banner; echo ${a[$'can\\'t']:-missing}; false";
+    expect(exit(lookupSubscriptAnsiEscaped)).not.toBe(exit(lookupSubscriptAnsiEscaped.replace("$'can\\'t']:-missing", "$'can\\'x']:-missing")));
+    expect(exit(lookupSubscriptAnsiEscaped)).toBe(exit(lookupSubscriptAnsiEscaped.replace('; false', ';   false')));
+    const lookupSubscriptAnsiBackslash = "declare -A a=([$'back\\\\slash']=x); echo banner; echo ${a[$'back\\\\slash']:-missing}; false";
+    expect(exit(lookupSubscriptAnsiBackslash)).not.toBe(exit(lookupSubscriptAnsiBackslash.replace("$'back\\\\slash']:-missing", "$'back\\\\other']:-missing")));
+    expect(exit(lookupSubscriptAnsiBackslash)).toBe(exit(lookupSubscriptAnsiBackslash.replace('; false', ';   false')));
     const truncatedLookupSubstitutions = [
       ['echo ${a[$(printf foo', 'echo ${a[$(printf baz'],
       ['echo ${a[${x:-foo', 'echo ${a[${x:-baz'],
