@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import process from 'node:process';
 
 import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
-import { NO_REPLACE, WITHHELD_MARKER, appendRedactRows, redactToolResponse } from '../../scripts/lib/tool-output-redact.mjs';
+import { NO_REPLACE, WITHHELD_MARKER, appendRedactRows, redactToolResponse, withheldToolResponse } from '../../scripts/lib/tool-output-redact.mjs';
 
 // Masking throws on a text that holds the marker: the failure path of composeToolOutput (a masking that runs out of stack).
 vi.mock('../../scripts/lib/jev-mask.mjs', async (importOriginal) => {
@@ -152,6 +152,44 @@ describe('composeToolOutput: the message, the notices and the log rows', () => {
     const out = withSwitch('1', () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult(stdout) }, '', { budgetMs: 0 }));
     expect(out.updatedToolOutput.stdout).toBe(WITHHELD_MARKER);
     expect(out.rows).toEqual([{ tool_name: 'Bash', size: stdout.length, reason: 'budget' }]);
+  });
+});
+
+const NOTICE = '[REDACT] masking failed';
+
+describe('withheldToolResponse: the replacement keeps the keys and only the short identifiers of the result shape', () => {
+  it('keeps a Grep mode and an Agent status, and replaces the text under the other keys', () => {
+    expect(withheldToolResponse('Grep', { mode: 'content', content: 'AWS_SECRET_ACCESS_KEY=abc' }, NOTICE)).toEqual({ mode: 'content', content: NOTICE });
+    expect(withheldToolResponse('Agent', { status: 'completed', result: 'token ghp_x' }, NOTICE)).toEqual({ status: 'completed', result: NOTICE });
+  });
+
+  it('keeps a block type that is a short identifier, and replaces its text', () => {
+    expect(withheldToolResponse('Bash', { type: 'text', text: 'secret' }, NOTICE)).toEqual({ type: 'text', text: NOTICE });
+  });
+
+  it('replaces a type, a mode or a status that is not a short identifier', () => {
+    expect(withheldToolResponse('Bash', { type: 'postgres://u:pw@h' }, NOTICE)).toEqual({ type: NOTICE });
+    expect(withheldToolResponse('Grep', { mode: 'content with spaces' }, NOTICE)).toEqual({ mode: NOTICE });
+    expect(withheldToolResponse('Agent', { status: 'x'.repeat(41) }, NOTICE)).toEqual({ status: NOTICE });
+  });
+
+  it('keeps a short identifier of 40 characters at most, and an empty text', () => {
+    expect(withheldToolResponse('Agent', { status: 'x'.repeat(40), stdout: '' }, NOTICE)).toEqual({ status: 'x'.repeat(40), stdout: '' });
+  });
+
+  it('replaces the text of a type inside an array and inside an object of an array', () => {
+    expect(withheldToolResponse('Bash', { rows: [{ type: ['AWS_SECRET_ACCESS_KEY=abc'] }] }, NOTICE)).toEqual({ rows: [{ type: [NOTICE] }] });
+  });
+});
+
+describe('composeToolOutput: a masking failure of a Grep or an Agent result keeps its mode or status', () => {
+  it.each([
+    ['Grep', { mode: 'content', content: `MASK-FAILS AWS_SECRET_ACCESS_KEY=${AWS_SECRET}` }, { mode: 'content', content: NOTICE }],
+    ['Agent', { status: 'completed', result: `MASK-FAILS AWS_SECRET_ACCESS_KEY=${AWS_SECRET}` }, { status: 'completed', result: NOTICE }],
+  ])('replaces the result of a %s tool and keeps its shape value', (tool, response, expected) => {
+    const out = withSwitch('1', () => composeToolOutput({ tool_name: tool, tool_response: response }, ''));
+    expect(out.updatedToolOutput).toEqual(expected);
+    expect(JSON.stringify(out.updatedToolOutput)).not.toContain(AWS_SECRET);
   });
 });
 

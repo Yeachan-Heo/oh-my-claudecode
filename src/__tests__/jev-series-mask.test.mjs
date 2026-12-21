@@ -243,11 +243,24 @@ describe('series mask: a URL password longer than 1024 characters, or with a quo
   });
 });
 
-describe('series mask: a quote after a slash in a URL password ends the password, as in the dev rule', () => {
-  it('does not read on from a password with a slash into the next field of a JSON text', () => {
-    const masked = cleanForJevLong('{"u":"http://localhost:3000/a","e":"bob@x.com"}');
-    expect(masked).toContain('"e":"bob@x.com"');
-    expect(masked).toContain('http://localhost:3000/a"');
+describe('series mask: a quote or a backtick after a slash in a URL password is part of the password', () => {
+  it.each([
+    ['a quote', 'https://ada:Ab3/x"Secret9@db.local/app', 'https://ada:***@db.local/app'],
+    ['a backtick', 'https://ada:Ab3/x`Secret9@db.local/app', 'https://ada:***@db.local/app'],
+  ])('masks the password up to its @ with %s after the slash', (_, text, asked) => {
+    expect(cleanForJevLong(text)).toBe(asked);
+  });
+});
+
+describe('series mask: a BEGIN line with many words, and a key block on one line', () => {
+  it('does not overflow the stack on a BEGIN line with 5 million words', () => {
+    const text = '-----BEGIN ' + 'A '.repeat(5_000_000);
+    expect(() => cleanForJevLong(text)).not.toThrow();
+    expect(() => fileText(text)).not.toThrow();
+  }, 300_000);
+
+  it('masks the body of a key block whose header and END line are on one line, with 4 hyphens', () => {
+    expect(cleanForJevLong('----BEGIN RSA PRIVATE KEY---- HUNTER2 ----END RSA PRIVATE KEY----')).not.toContain('HUNTER2');
   });
 });
 

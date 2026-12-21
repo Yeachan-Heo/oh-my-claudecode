@@ -314,6 +314,17 @@ describe.each([
     for (const [text, masked] of cases) expect({ text, masked: mask(text) }).toEqual({ text, masked });
   });
 
+  it('masks the body of a key block whose header and END line are on one line, with 4 or 5 hyphens', () => {
+    for (const hyphens of ['----', '-----']) {
+      const text = `${hyphens}BEGIN RSA PRIVATE KEY${hyphens} HUNTER2 ${hyphens}END RSA PRIVATE KEY${hyphens}`;
+      expect({ text, left: mask(text).includes('HUNTER2') }).toEqual({ text, left: false });
+    }
+  });
+
+  it('does not overflow the stack on a BEGIN line with 5 million words', () => {
+    expect(() => mask('-----BEGIN ' + 'A '.repeat(5_000_000))).not.toThrow();
+  }, 300_000);
+
   it('masks PEM, PGP and SSH2 private key blocks, with 4 or 5 hyphens, and leaves other BEGIN lines', () => {
     const body = 'bGluZTEyMzQ1Njc4OTBhYmNkZWZnaGlqa2xtbm9w\nbGluZTEyMzQ1Njc4OTBhYmNkZWZnaGlqa2xtbm9w';
     const keys = [
