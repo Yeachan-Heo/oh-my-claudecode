@@ -13,9 +13,11 @@ import { join, dirname, basename, resolve, relative, isAbsolute } from 'path';
 import { homedir } from 'os';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
+import { getClaudeConfigDir, getOmcConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
+// onboarding: checklist for the first startup (opt-in OMC_ONBOARDING=1)
+import { loadOnboardingBlock } from './lib/onboarding.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
 import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
 import { escalationStartContext } from './lib/escalation-start.mjs';
@@ -2328,6 +2330,17 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         }
       } catch (err) {
         // Silently ignore notepad read errors
+      }
+    }
+
+    // Onboarding checklist (opt-in OMC_ONBOARDING=1), startup only. It takes no priorityOrder pattern, so it is the last block of
+    // the context and the first one the budget drops. A failure to write its files leaves session start unchanged.
+    if (data.source === 'startup') {
+      try {
+        const onboarding = loadOnboardingBlock(getOmcConfigDir());
+        if (onboarding) messages.push(onboarding);
+      } catch {
+        // Silently ignore onboarding file errors
       }
     }
 
