@@ -2666,6 +2666,63 @@ function recoveryPaneSplitPath(
   );
 }
 
+function recoveryRefusalSettlementPath(
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+): string {
+  if (!isSafeRecoveryRequestId(recoveryId))
+    throw new Error("invalid_recovery_refusal_settlement_id");
+  return absPath(
+    input.cwd,
+    TeamPaths.recoveryRefusalSettlement(input.teamName, recoveryId),
+  );
+}
+
+async function hasRecoveryRefusalSettlement(
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+): Promise<boolean> {
+  const path = recoveryRefusalSettlementPath(input, recoveryId);
+  try {
+    await readFile(path, "utf8");
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+async function recordRecoveryRefusalSettlement(
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+): Promise<void> {
+  const path = recoveryRefusalSettlementPath(input, recoveryId);
+  await mkdir(join(path, ".."), { recursive: true });
+  await writeAtomic(
+    path,
+    JSON.stringify(
+      {
+        schema_version: 1,
+        request_id: input.requestId,
+        recovery_id: recoveryId,
+        worker_name: input.workerName,
+        recorded_at: new Date().toISOString(),
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+async function clearRecoveryRefusalSettlement(
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+): Promise<void> {
+  await rm(recoveryRefusalSettlementPath(input, recoveryId), {
+    force: true,
+  }).catch(() => undefined);
+}
+
 async function recordRecoveryPaneSplitPaneIdFailure(
   input: RecoverDeadWorkerOwnerInput,
   recoveryId: string,
@@ -4979,7 +5036,20 @@ export async function executeRecoverDeadWorkerV2Owner(
     });
   recoveryOwnerAttempts.set(key, attempt);
   try {
-    return await attempt;
+    const result = await attempt;
+    if (
+      result.outcome === "recovered" ||
+      result.outcome === "already_running" ||
+      (result.outcome === "failed" &&
+        result.error === "worker_binary_attestation_failed")
+    ) {
+      const recoveryId =
+        readRecoveryRequestReservation(input.cwd, input.requestId)?.recovery_id;
+      if (recoveryId && isSafeRecoveryRequestId(recoveryId)) {
+        await clearRecoveryRefusalSettlement(input, recoveryId);
+      }
+    }
+    return result;
   } finally {
     if (recoveryOwnerAttempts.get(key) === attempt)
       recoveryOwnerAttempts.delete(key);
@@ -5164,7 +5234,6 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         recoveryError(input, recoveryId, "launch_descriptor_unresolvable"),
       );
     }
-    let refusalClaimSettlement = workerBinaryAttestationRefused(launchDescriptor);
     if (!owner.config.tmux_session)
       return finalizeBoundRecoveryOwnerTerminal(
         input,
@@ -5223,6 +5292,15 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       }
     }
 
+    const refusalSettlementPending = await hasRecoveryRefusalSettlement(
+      input,
+      recoveryId,
+    );
+    let refusalClaimSettlement =
+      refusalSettlementPending || workerBinaryAttestationRefused(launchDescriptor);
+    if (!refusalSettlementPending && refusalClaimSettlement)
+      await recordRecoveryRefusalSettlement(input, recoveryId);
+
     const replacementGeneration =
       existingAttempt &&
       worker.recovery_id === recoveryId &&
@@ -5278,7 +5356,10 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           (candidate) => candidate.name === sagaInput.workerName,
         );
         if (!currentWorker) return null;
+        if (refusalSettlementPending) return "refused_resources_held";
         if (!workerBinaryAttestationRefused(launchDescriptor)) return null;
+        refusalClaimSettlement = true;
+        await recordRecoveryRefusalSettlement(input, recoveryId);
         const holds = await recoveryHoldsPaneOrTasks(
           input,
           sagaInput.recoveryId,
@@ -5568,7 +5649,10 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       },
       listOwnedInProgressTasks: async () => {
         const tasks = await teamListTasks(input.teamName, input.cwd);
-        if (workerBinaryAttestationRefused(launchDescriptor)) refusalClaimSettlement = true;
+        if (workerBinaryAttestationRefused(launchDescriptor)) {
+          refusalClaimSettlement = true;
+          await recordRecoveryRefusalSettlement(input, recoveryId);
+        }
         if (refusalClaimSettlement) {
           return tasks.filter(
             (task) =>
@@ -5673,7 +5757,10 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       },
       spawnGatedPane: async (sagaInput, options) => {
         const cleanupOnly = options?.cleanupOnly === true;
-        if (cleanupOnly) refusalClaimSettlement = true;
+        if (cleanupOnly) {
+          refusalClaimSettlement = true;
+          await recordRecoveryRefusalSettlement(input, recoveryId);
+        }
         const assertAttested = (): void => {
           if (cleanupOnly) {
             throw new Error(
@@ -5729,15 +5816,17 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             (paneId) =>
               configuredPaneOwnership(owner.config, { pane_id: paneId }),
           );
-        const latchRefusal = (error: unknown): void => {
-          if (isWorkerBinaryAttestationRefusal(error)) refusalClaimSettlement = true;
+        const latchRefusal = async (error: unknown): Promise<void> => {
+          if (!isWorkerBinaryAttestationRefusal(error)) return;
+          refusalClaimSettlement = true;
+          await recordRecoveryRefusalSettlement(input, recoveryId);
         };
         const refuseAdoptedAndSettlePanes = async (
           ownership: WorkerPaneOwnership,
           paneAttemptId: string,
           error: unknown,
         ): Promise<RecoverDeadWorkerV2Error> => {
-          latchRefusal(error);
+          await latchRefusal(error);
           const refused = await refuseAdoptedRecoveryPane(
             instance,
             input,
@@ -5755,7 +5844,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           paneAttemptId: string,
           error: unknown,
         ): Promise<RecoverDeadWorkerV2Error> => {
-          latchRefusal(error);
+          await latchRefusal(error);
           const refused = await refuseUnspawnedRecoveryPane(
             instance,
             input,
@@ -6120,7 +6209,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           // A split an earlier attempt left behind is stopped through the pane its marker names before the refusal is final.
           if (!isWorkerBinaryAttestationRefusal(error))
             return { ok: false, error: recoveryDescriptorError(error) };
-          latchRefusal(error);
+          await latchRefusal(error);
           return {
             ok: false,
             error: await refuseRecordedRecoveryPanes(
@@ -6874,6 +6963,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             }
             if (terminal) {
               refusalClaimSettlement = true;
+              await recordRecoveryRefusalSettlement(input, recoveryId);
               const stopped = await withTeamInstanceLifecycleLock(
                 instance.cwd,
                 instance.team_name,
