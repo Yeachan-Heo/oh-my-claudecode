@@ -36,8 +36,8 @@ process.once('message', async ({ step, options, deadline, budgetMs }) => {
         const { runsReconciliationContext } = await import('../runs-reconciler.mjs');
         result = await runsReconciliationContext(options);
       } else if (step === 'media') {
-        const { undeliveredSummary } = await import('./media-jobs.mjs');
-        result = undeliveredSummary(options.stateRoot);
+        const { reportUndelivered } = await import('./media-jobs.mjs');
+        result = reportUndelivered(options.stateRoot);
       }
     }
   } catch {

@@ -10,6 +10,9 @@
 import { Buffer } from 'node:buffer';
 import { pathToFileURL } from 'node:url';
 import { readStdin } from './lib/stdin.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;

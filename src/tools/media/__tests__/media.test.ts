@@ -113,13 +113,21 @@ describe('media jobs: the job store (08.1)', () => {
     expect(findReusableJob(omcRoot, 'video', 'x', finishedAt)).toBeUndefined();
   });
 
+  it('does not reuse a job for another provider chain, or a queued job that no worker has updated within its budget', () => {
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'r', candidates: ['fal'] }, 1_000);
+
+    expect(findReusableJob(omcRoot, 'video', 'r', 2_000, { candidates: ['fal'], liveMs: 5_000 })?.id).toBe(job.id);
+    expect(findReusableJob(omcRoot, 'video', 'r', 2_000, { candidates: ['command'] })).toBeUndefined();
+    expect(findReusableJob(omcRoot, 'video', 'r', 7_000, { candidates: ['fal'], liveMs: 5_000 })).toBeUndefined();
+  });
+
   it('a keyed request reuses its finished job at any age, and an unkeyed video request does not', () => {
     const job = createJob(omcRoot, { kind: 'video', prompt: 'k', candidates: [], idempotencyKey: 'key-1' }, 1_000);
     updateJob(omcRoot, job.id, { status: 'succeeded', finishedAt: 1_000 });
     const now = 1_000 + 10 * MUSIC_REUSE_WINDOW_MS;
 
-    expect(findReusableJob(omcRoot, 'video', 'k', now, 'key-1')?.id).toBe(job.id);
-    expect(findReusableJob(omcRoot, 'video', 'k', now, 'key-2')).toBeUndefined();
+    expect(findReusableJob(omcRoot, 'video', 'k', now, { idempotencyKey: 'key-1' })?.id).toBe(job.id);
+    expect(findReusableJob(omcRoot, 'video', 'k', now, { idempotencyKey: 'key-2' })).toBeUndefined();
     expect(findReusableJob(omcRoot, 'video', 'k', now)).toBeUndefined();
   });
 
@@ -127,7 +135,7 @@ describe('media jobs: the job store (08.1)', () => {
     const job = createJob(omcRoot, { kind: 'video', prompt: 'k', candidates: [], idempotencyKey: 'key-3' }, 1_000);
     updateJob(omcRoot, job.id, { status: 'failed', finishedAt: 1_000, error: 'cancelled' });
 
-    expect(findReusableJob(omcRoot, 'video', 'k', 1_000, 'key-3')).toBeUndefined();
+    expect(findReusableJob(omcRoot, 'video', 'k', 1_000, { idempotencyKey: 'key-3' })).toBeUndefined();
   });
 
   it('does not read a job whose id is not a UUID, so an id cannot point outside the jobs directory', () => {
@@ -323,6 +331,27 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
       code: 'too_large',
     });
     expect(readdirSync(mediaDir).filter((name) => name.startsWith('job2'))).toEqual([]);
+  });
+
+  it('every provider request and download carries an abort signal, so a stalled connection cannot hang the worker', async () => {
+    const base = await localServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'video/mp4' });
+      res.end('abc');
+    });
+    const falBase = await localServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ status_url: `${base}/status`, response_url: `${base}/response` }));
+    });
+    const spy = vi.spyOn(globalThis, 'fetch');
+    try {
+      const config = readMediaConfig(configDirWith({ media: { falBaseUrl: falBase, models: { video: { fal: 'm' } } } }));
+      await ADAPTERS.fal.start({ kind: 'video', prompt: 'x', config, env: { FAL_KEY: 'k' } });
+      expect(spy.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+      await saveDownload({ url: `${base}/clip.mp4`, trustedBase: base }, join(root, 'clip'), 1024);
+      expect(spy.mock.calls[1]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('a download on another origin is fetched only when validateUrlForSSRF accepts it', async () => {
@@ -722,12 +751,13 @@ function textOf(result: { content: Array<{ type: 'text'; text: string }> }): str
   return result.content.map((part) => part.text).join('\n');
 }
 
-/** The config dir and FAL_KEY of the tool calls; the worker inherits them, so the environment is restored after each test. */
-const SAVED_ENV = ['CLAUDE_CONFIG_DIR', 'FAL_KEY'] as const;
+/** The config dir, FAL_KEY and OMC_STATE_DIR of the tool calls; the worker inherits them, so the environment is restored after each test. */
+const SAVED_ENV = ['CLAUDE_CONFIG_DIR', 'FAL_KEY', 'OMC_STATE_DIR'] as const;
 let savedEnv: Record<string, string | undefined> = {};
 
 beforeEach(() => {
   savedEnv = Object.fromEntries(SAVED_ENV.map((key) => [key, process.env[key]]));
+  delete process.env.OMC_STATE_DIR;
   projectRoot = root;
   vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
 });
@@ -912,6 +942,19 @@ describe('media delivery at session start (08.6)', () => {
     expect(reply).toBe(expected);
     expect(String(reply)).toContain(ids[0]);
   });
+
+  it('the advisory child step marks the jobs it reports as delivered, so the next session start does not repeat them', async () => {
+    const ids = finishedJobs(2, () => false);
+    const child = fork(SESSION_ADVISORY, [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+    const reply = await new Promise((resolve) => {
+      child.once('message', resolve);
+      child.send({ step: 'media', options: { stateRoot: omcRoot }, deadline: Date.now() + 10_000 });
+    });
+    child.kill();
+
+    expect(String(reply)).toContain(ids[0]);
+    expect(undeliveredSummary(omcRoot)).toBeNull();
+  });
 });
 
 describe('media tools: actions (08.4)', { timeout: 20_000 }, () => {
@@ -940,6 +983,15 @@ describe('media tools: actions (08.4)', { timeout: 20_000 }, () => {
     expect(status).toMatchObject({ job_id, status: 'succeeded', delivered: true });
     expect(existsSync(status.outputPath)).toBe(true);
     expect(readJob(getOmcRoot(projectRoot), job_id)?.delivered).toBe(true);
+  });
+
+  it('status marks a queued job that no worker has updated within its budget as failed with worker_lost', async () => {
+    useConfig({});
+    const job = createJob(getOmcRoot(projectRoot), { kind: 'video', prompt: 'stale', candidates: ['fal'] }, 1_000);
+
+    const result = await videoGenerateTool.handler({ action: 'status', job_id: job.id });
+
+    expect(JSON.parse(textOf(result))).toMatchObject({ job_id: job.id, status: 'failed', error: 'worker_lost' });
   });
 
   it('list returns the jobs of this kind only', async () => {

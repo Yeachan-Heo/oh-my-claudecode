@@ -17,11 +17,12 @@ import {
   findReusableJob,
   listJobs,
   readJob,
+  STALE_JOB_MARGIN_MS,
   updateJob,
   type MediaJob,
   type MediaKind,
 } from '../../../scripts/lib/media-jobs.mjs';
-import { providerChain, readMediaConfig } from '../../../scripts/lib/media-providers.mjs';
+import { providerChain, readMediaConfig, timeoutFor } from '../../../scripts/lib/media-providers.mjs';
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
@@ -80,6 +81,15 @@ function startWorker(omcRoot: string, jobId: string): void {
   child.unref();
 }
 
+/** The attempt budget of the kind plus the margin; undefined when the media settings cannot be read. */
+function liveMsOf(kind: MediaKind): number | undefined {
+  try {
+    return timeoutFor(kind, readMediaConfig()) + STALE_JOB_MARGIN_MS;
+  } catch {
+    return undefined;
+  }
+}
+
 async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
   const input = mediaInput.safeParse(args);
   if (!input.success) {
@@ -96,6 +106,11 @@ async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
   if (action === 'status') {
     const job = readJob(omcRoot, jobId);
     if (!job || job.kind !== kind) return fail(`No ${kind} job has this job_id.`);
+    // A queued or running job not updated within its attempt budget plus the margin has no live worker.
+    const liveMs = liveMsOf(kind);
+    if (liveMs !== undefined && !TERMINAL_STATES.includes(job.status) && Date.now() - job.updatedAt > liveMs) {
+      return ok(view(updateJob(omcRoot, job.id, { status: 'failed', error: 'worker_lost', finishedAt: Date.now() }) ?? job));
+    }
     // A finished job is delivered once its result has been read here or by the wake hook.
     const current = TERMINAL_STATES.includes(job.status) && !job.delivered ? updateJob(omcRoot, job.id, { delivered: true }) : job;
     return ok(view(current ?? job));
@@ -119,7 +134,13 @@ async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
     );
   }
 
-  const existing = findReusableJob(omcRoot, kind, prompt, Date.now(), idempotencyKey);
+  // The same request (and idempotency key) for the same provider chain; a queued or running job must have been updated within the
+  // attempt budget plus the margin.
+  const existing = findReusableJob(omcRoot, kind, prompt, Date.now(), {
+    candidates,
+    liveMs: timeoutFor(kind, config) + STALE_JOB_MARGIN_MS,
+    idempotencyKey,
+  });
   if (existing) return ok({ job_id: existing.id, status: existing.status });
 
   const job = createJob(omcRoot, { kind, prompt, candidates, idempotencyKey });

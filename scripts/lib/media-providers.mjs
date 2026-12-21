@@ -19,6 +19,8 @@ const SSRF_GUARD_URL = new URL('../../dist/utils/ssrf-guard.js', import.meta.url
 
 export const DEFAULT_MAX_BYTES = 16 * MIB;
 export const DEFAULT_TIMEOUT_MS = 300_000;
+// One HTTP request (a start, a poll or a download) may take this long, so a stalled connection cannot hang the worker.
+const HTTP_REQUEST_TIMEOUT_MS = DEFAULT_TIMEOUT_MS;
 export const MUSIC_MIN_TIMEOUT_MS = 120_000;
 export const DEFAULT_FAL_BASE_URL = 'https://queue.fal.run';
 export const PROVIDER_NAMES = ['fal', 'command', 'gateway'];
@@ -41,6 +43,12 @@ const EXTENSIONS = {
   'audio/mp4': 'm4a',
   'audio/ogg': 'ogg',
 };
+
+// The abort signal of one HTTP request: the request timeout, and the caller's signal when there is one.
+function requestSignal(signal) {
+  const timeout = AbortSignal.timeout(HTTP_REQUEST_TIMEOUT_MS);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
 
 function isLoopbackHost(hostname) {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
@@ -179,7 +187,7 @@ async function falRequest(url, key, body, signal) {
     method: body === undefined ? 'GET' : 'POST',
     headers: { authorization: `Key ${key}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
     body,
-    signal,
+    signal: requestSignal(signal),
   });
   if (!response.ok) throw httpError(`fal request failed (${response.status})`, response, response.status === 429);
   try {
@@ -233,7 +241,7 @@ async function gatewayRequest(base, method, path, body, signal) {
     method,
     headers: body === undefined ? {} : { 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal,
+    signal: requestSignal(signal),
   });
   const retryable = response.status === 429 || response.status >= 500;
   if (!response.ok) throw httpError(`gateway request failed (${response.status})`, response, retryable);
@@ -407,7 +415,7 @@ export async function saveDownload(download, destBase, maxBytes, signal) {
       if (!(await isDownloadAllowed(url, download.trustedBase))) {
         throw new Error('The output URL is not allowed.');
       }
-      response = await fetch(url, { redirect: 'manual', signal });
+      response = await fetch(url, { redirect: 'manual', signal: requestSignal(signal) });
       const location = response.headers.get('location');
       if (response.status < 300 || response.status > 399 || location === null) break;
       await response.body?.cancel().catch(() => undefined);
