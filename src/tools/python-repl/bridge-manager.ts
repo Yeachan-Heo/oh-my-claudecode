@@ -121,6 +121,15 @@ function getBridgeScriptPath(): string {
   // From src/tools/python-repl/ -> ../../.. -> package root -> bridge/
   // Or from bridge/ (CJS bundle) -> bridge/
   const packageRoot = path.resolve(moduleDir, '..', '..', '..');
+  // In a repo/plugin checkout, run the hand-written source directly. Packaged
+  // installs do not ship src/ and fall back to the generated bridge copy.
+  for (const root of [packageRoot, path.resolve(moduleDir, '..')]) {
+    const sourcePath = path.join(root, 'src', 'tools', 'python-repl', 'gyoshu_bridge.py');
+    if (fs.existsSync(sourcePath)) {
+      return sourcePath;
+    }
+  }
+
   const bridgePath = path.join(packageRoot, 'bridge', 'gyoshu_bridge.py');
 
   // If that doesn't exist, try relative to moduleDir (for bundled CJS)

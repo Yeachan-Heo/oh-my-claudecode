@@ -60,7 +60,7 @@ describe('Windows python_repl bridge parity (#5715)', () => {
 });
 
 function runBridgePythonRegressionScript(): Record<string, unknown> {
-  const bridgePath = fileURLToPath(new URL('../../../../bridge/gyoshu_bridge.py', import.meta.url));
+  const bridgePath = fileURLToPath(new URL('../gyoshu_bridge.py', import.meta.url));
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'omc-bridge-5715-'));
   const scriptPath = path.join(tmpDir, 'check.py');
   const script = [

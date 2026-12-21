@@ -29,7 +29,6 @@ import signal
 import contextlib
 import traceback
 import threading
-import _thread
 import gc
 import argparse
 import ast
@@ -46,7 +45,6 @@ JSON_RPC_VERSION = "2.0"
 PARENT_WATCH_INTERVAL_S = max(
     float(os.environ.get("OMC_PARENT_POLL_INTERVAL_MS", "1000")) / 1000.0, 0.25
 )
-_HAS_SIGALRM = hasattr(signal, "SIGALRM")
 
 # JSON-RPC 2.0 Error Codes
 ERROR_PARSE = -32700  # Invalid JSON
@@ -641,72 +639,27 @@ def execute_code(
         "traceback": None,
     }
 
-    # Set up timeout. Unix uses SIGALRM; platforms without SIGALRM (Windows)
-    # use a timer thread that interrupts the main thread through SIGINT.
-    old_alarm_handler = None
-    alarm_armed = False
-    old_sigint_handler = None
-    timeout_timer: Optional[threading.Timer] = None
-    timer_fired = threading.Event()
-
-    def _timer_timeout() -> None:
-        timer_fired.set()
-        _thread.interrupt_main()
+    # Set up timeout (Unix only - uses SIGALRM)
+    old_handler = None
+    if timeout and hasattr(signal, "SIGALRM"):
+        old_handler = signal.signal(signal.SIGALRM, _timeout_handler)
+        signal.alarm(int(timeout))
 
     try:
-        if timeout:
-            if _HAS_SIGALRM:
-                old_alarm_handler = signal.signal(signal.SIGALRM, _timeout_handler)
-                signal.alarm(int(timeout))
-                alarm_armed = True
-            else:
-                old_sigint_handler = signal.signal(signal.SIGINT, _timeout_handler)
-                timeout_timer = threading.Timer(timeout, _timer_timeout)
-                timeout_timer.daemon = True
-                timeout_timer.start()
+        # Redirect stdout/stderr for user code
+        with contextlib.redirect_stdout(stdout_capture), contextlib.redirect_stderr(
+            stderr_capture
+        ):
+            # Parse and validate before compiling so blocked operations fail
+            # without running any user code.
+            tree = ast.parse(code, "<gyoshu>", "exec")
+            validate_user_code_ast(tree)
 
-        try:
-            # Redirect stdout/stderr for user code
-            with contextlib.redirect_stdout(
-                stdout_capture
-            ), contextlib.redirect_stderr(stderr_capture):
-                # Parse and validate before compiling so blocked operations fail
-                # without running any user code.
-                tree = ast.parse(code, "<gyoshu>", "exec")
-                validate_user_code_ast(tree)
+            # Compile code for better error messages
+            compiled = compile(tree, "<gyoshu>", "exec")
 
-                # Compile code for better error messages
-                compiled = compile(tree, "<gyoshu>", "exec")
-
-                # Execute in provided namespace
-                exec(compiled, namespace)
-        finally:
-            # Cancel and join the timer before restoring the old handler. Keep
-            # this inside the outer try so a timer firing just as user code
-            # finishes is reported as a timeout instead of escaping.
-            if timeout_timer is not None:
-                try:
-                    timeout_timer.cancel()
-                    timeout_timer.join()
-                    if timer_fired.is_set():
-                        # Deliver any interrupt queued by the timer while the
-                        # temporary SIGINT handler is still installed.
-                        for _ in range(16):
-                            pass
-                finally:
-                    timeout_timer = None
-                    if old_sigint_handler is not None:
-                        handler = old_sigint_handler
-                        signal.signal(signal.SIGINT, handler)
-                        old_sigint_handler = None
-
-            if alarm_armed:
-                signal.alarm(0)
-                alarm_armed = False
-                if old_alarm_handler is not None:
-                    handler = old_alarm_handler
-                    signal.signal(signal.SIGALRM, handler)
-                    old_alarm_handler = None
+            # Execute in provided namespace
+            exec(compiled, namespace)
 
         result["success"] = True
 
@@ -735,15 +688,10 @@ def execute_code(
         )
 
     finally:
-        # Safety net if timeout setup failed before entering the inner finally.
-        if timeout_timer is not None:
-            timeout_timer.cancel()
-        if old_sigint_handler is not None:
-            signal.signal(signal.SIGINT, old_sigint_handler)
-        if alarm_armed:
+        if timeout and hasattr(signal, "SIGALRM"):
             signal.alarm(0)
-        if old_alarm_handler is not None:
-            signal.signal(signal.SIGALRM, old_alarm_handler)
+            if old_handler is not None:
+                signal.signal(signal.SIGALRM, old_handler)
 
         result["stdout"] = stdout_capture.getvalue()
         result["stderr"] = stderr_capture.getvalue()
@@ -1030,67 +978,6 @@ def _get_expected_parent_pid() -> Optional[int]:
     return parent_pid if parent_pid > 1 else None
 
 
-_WIN_SYNCHRONIZE = 0x00100000
-_WIN_WAIT_TIMEOUT = 0x00000102
-
-
-def _load_windows_kernel32() -> Any:
-    """Load kernel32 with the process-synchronization signatures we need."""
-    import ctypes
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
-    kernel32.OpenProcess.restype = ctypes.c_void_p
-    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-    kernel32.WaitForSingleObject.restype = ctypes.c_uint32
-    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-    kernel32.CloseHandle.restype = ctypes.c_int
-    return kernel32
-
-
-def _watch_parent_windows(
-    expected_parent_pid: int,
-    stop_event: threading.Event,
-    kernel32: Optional[Any] = None,
-) -> bool:
-    """Wait for a Windows parent process to exit.
-
-    Returns True when the expected parent has exited (or cannot be opened or
-    queried), and False when stop_event stopped the watcher. Windows does not
-    update getppid() when a parent dies, and a venv launcher makes getppid()
-    differ from OMC_PARENT_PID, so liveness is checked through a process handle.
-    """
-    if kernel32 is None:
-        kernel32 = _load_windows_kernel32()
-
-    handle = kernel32.OpenProcess(_WIN_SYNCHRONIZE, 0, int(expected_parent_pid))
-    if not handle:
-        return True
-
-    try:
-        while not stop_event.wait(PARENT_WATCH_INTERVAL_S):
-            wait_result = kernel32.WaitForSingleObject(handle, 0)
-            if wait_result == _WIN_WAIT_TIMEOUT:
-                continue
-            # WAIT_OBJECT_0 means the process exited; anything else means
-            # liveness could not be confirmed, so fail closed and shut down.
-            return True
-        return False
-    finally:
-        kernel32.CloseHandle(handle)
-
-
-def _watch_parent_posix(
-    expected_parent_pid: int, stop_event: threading.Event
-) -> bool:
-    """Poll getppid() until the original parent is gone or stop_event is set."""
-    while not stop_event.wait(PARENT_WATCH_INTERVAL_S):
-        current_parent_pid = os.getppid()
-        if current_parent_pid <= 1 or current_parent_pid != expected_parent_pid:
-            return True
-    return False
-
-
 def _bind_unix(server: socket_module.socket, socket_path: str) -> None:
     """Bind a Unix socket with umask and post-bind security checks."""
     safe_unlink_socket(socket_path)
@@ -1178,14 +1065,13 @@ def run_socket_server(socket_path: str) -> None:
     if expected_parent_pid is not None:
 
         def watch_parent() -> None:
-            if os.name == "nt":
-                parent_exited = _watch_parent_windows(expected_parent_pid, stop_event)
-            else:
-                parent_exited = _watch_parent_posix(expected_parent_pid, stop_event)
-            if parent_exited:
-                request_shutdown(
-                    "[gyoshu_bridge] Parent process exited; shutting down bridge"
-                )
+            while not stop_event.wait(PARENT_WATCH_INTERVAL_S):
+                current_parent_pid = os.getppid()
+                if current_parent_pid <= 1 or current_parent_pid != expected_parent_pid:
+                    request_shutdown(
+                        "[gyoshu_bridge] Parent process exited; shutting down bridge"
+                    )
+                    return
 
         parent_watch = threading.Thread(target=watch_parent, daemon=True)
         parent_watch.start()

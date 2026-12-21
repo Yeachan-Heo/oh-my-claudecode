@@ -31,7 +31,7 @@ describe('python-repl sandbox env propagation', () => {
 });
 
 function executeBridgeCode(code: string, sandboxEnv = false): { success: boolean; stdout: string; error?: { type: string; message: string } } {
-  const bridgePath = new URL('../../../../bridge/gyoshu_bridge.py', import.meta.url).pathname;
+  const bridgePath = new URL('../gyoshu_bridge.py', import.meta.url).pathname;
   const tmpScript = join(tmpdir(), `omc-bridge-exec-test-${process.pid}-${Date.now()}.py`);
   const script = [
     'import importlib.util, json, os',
@@ -188,7 +188,7 @@ interface BridgeLifecycleResult {
 // and runs identically on macOS, Linux, and Windows; the Windows-specific TCP
 // socket fallback is covered separately by tcp-fallback.test.ts.
 function runBridgeLifecycle(seedCode: string): BridgeLifecycleResult {
-  const bridgePath = new URL('../../../../bridge/gyoshu_bridge.py', import.meta.url).pathname;
+  const bridgePath = new URL('../gyoshu_bridge.py', import.meta.url).pathname;
   const tmpScript = join(tmpdir(), `omc-bridge-lifecycle-${process.pid}-${Date.now()}.py`);
   const script = [
     'import importlib.util, json',
