@@ -1,7 +1,7 @@
 import { spawn } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { join, relative } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   adaptersForProgram,
@@ -503,6 +503,21 @@ describe('finding an adapter command', () => {
       const found = findExecutable('sh', cwd);
       expect(found).not.toBeNull();
       expect(found).not.toBe(localSh);
+    } finally {
+      setEnv('PATH', savedPath);
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('normalizes a relative cwd for an empty PATH entry', () => {
+    const cwd = join(work, 'relative-empty-cwd');
+    mkdirSync(cwd, { recursive: true });
+    const exe = join(cwd, 'fakegdb');
+    writeFileSync(exe, '');
+    chmodSync(exe, 0o755);
+    const savedPath = process.env.PATH;
+    setEnv('PATH', '');
+    try {
+      expect(findExecutable('fakegdb', relative(process.cwd(), cwd))).toBe(exe);
     } finally {
       setEnv('PATH', savedPath);
     }

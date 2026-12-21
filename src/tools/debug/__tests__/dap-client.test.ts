@@ -169,6 +169,13 @@ describe('DAP client over stdio', () => {
     expect(client.isClosed).toBe(false);
   });
 
+  it('skips a header without Content-Length and keeps the connection alive', async () => {
+    const client = await startFake();
+
+    await expect(client.request('x-invalid-header')).resolves.toEqual({});
+    expect(client.isClosed).toBe(false);
+  });
+
   it('rejects a pending request with the exit code and the stderr tail of the adapter', async () => {
     const client = await start(spec('exit-after-request', [join(work, 'exit-after-request.mjs')]));
 
@@ -353,7 +360,7 @@ describe('DAP client over tcp', () => {
   });
 });
 
-describe('DAP client over a socket', () => {
+describe.skipIf(process.platform === 'win32')('DAP client over a socket', () => {
   it('sends requests to an adapter on the socket path it was given', async () => {
     const client = await start(spec('fake-socket', [fakePath, '--socket', SOCKET_PLACEHOLDER], 'socket'));
 

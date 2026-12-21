@@ -231,7 +231,7 @@ export function findExecutable(command: string, cwd: string): string | null {
   for (const dir of path.split(delimiter)) {
     // A relative PATH entry belongs to the adapter's cwd, not to the host process's working directory. On POSIX an
     // empty entry means the cwd too ('::/usr/bin'); on Windows an empty entry is not a search directory.
-    const searchDir = dir === '' ? (process.platform === 'win32' ? null : cwd) : isAbsolute(dir) ? dir : resolve(cwd, dir);
+    const searchDir = dir === '' ? (process.platform === 'win32' ? null : resolve(cwd)) : isAbsolute(dir) ? dir : resolve(cwd, dir);
     if (!searchDir) continue;
     const found = firstExecutable(executableNames(join(searchDir, command)));
     if (found) return found;

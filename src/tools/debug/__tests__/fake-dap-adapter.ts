@@ -59,6 +59,10 @@ function serve(input, output) {
         output.write('Content-Length: 4\r\n\r\n{bad');
         respond(request, {});
         return;
+      case 'x-invalid-header':
+        output.write('X-Unknown: 1\r\n\r\n');
+        respond(request, {});
+        return;
       case 'x-reverse':
         respond(request, {});
         reverseSeq = send({ type: 'request', command: 'runInTerminal', arguments: {} });
