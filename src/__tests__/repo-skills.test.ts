@@ -387,6 +387,21 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     }
   });
 
+  it('ignores GH_HOST for a host-qualified GH_REPO', () => {
+    const stateDir = join(root, 'gh-host-qualified-state');
+    const run = (host: string) => spawnSync(process.execPath, [COLLECTOR, '--date', '2026-12-16'], {
+      encoding: 'utf8',
+      env: { ...process.env, GH_REPO: 'ghe.example/owner/repo', GH_HOST: host, OMC_STATE_DIR: stateDir, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    const one = run('one');
+    const two = run('two');
+    expect(one.status, one.stderr).toBe(0);
+    expect(two.status, two.stderr).toBe(0);
+    expect(one.stdout.trim()).toBe(two.stdout.trim());
+    expect(one.stdout).toContain('ghe_example_owner_repo-');
+    expect(readRows(one.stdout.trim())).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
   it('resolves shared helpers from hooks/lib in a standalone install', () => {
     const config = join(root, 'standalone');
     const skillRoot = join(config, 'skills', 'repo-health');
