@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'fs/promises';
-import { existsSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'fs/promises';
+import { chmodSync, existsSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'path';
 import { tmpdir } from 'os';
 import type { CliAgentType } from '../model-contract.js';
@@ -455,6 +455,27 @@ describe('scaleUp launch config', () => {
     expect(activeWorker?.cli_home).toEqual({ account: 'codex-2', variable: 'CODEX_HOME', dir: '/home/tester/.codex-2' });
   });
 
+  it('rejects scale-up with an invalid permission switch before any worker is launched', async () => {
+    const previous = process.env.OMC_TEAM_WORKER_PERMISSIONS;
+    process.env.OMC_TEAM_WORKER_PERMISSIONS = 'yolo';
+    try {
+      const result = await scaleUp(
+        'demo-team',
+        1,
+        'claude',
+        [{ subject: 'demo', description: 'demo task' }],
+        cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
+      );
+
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining('OMC_TEAM_WORKER_PERMISSIONS') });
+      expect(tmuxSessionMocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+    } finally {
+      if (previous === undefined) delete process.env.OMC_TEAM_WORKER_PERMISSIONS;
+      else process.env.OMC_TEAM_WORKER_PERMISSIONS = previous;
+    }
+  });
+
   it('passes the immutable team defaults to scale-up resolution', async () => {
     modelContractMocks.resolveDefaultWorkerModel.mockReturnValue('composer-2.5');
     modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/cursor', '--model', 'composer-2.5']);
@@ -661,6 +682,60 @@ describe('scaleUp launch config', () => {
     expect(gitWorktreeMocks.ensureWorkerWorktree).not.toHaveBeenCalled();
     expect(teamOpsMocks.teamWriteWorkerIdentity).not.toHaveBeenCalled();
     expect(existsSync(join(resolve(cwd), '.omc', 'state', 'team', 'demo-team', 'workers', 'worker-1'))).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a scale-up whose worker binary was replaced between preflight and spawn', async () => {
+    vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+    try {
+      const binDir = join(cwd, 'bin');
+      await mkdir(binDir, { recursive: true });
+      const binaryPath = join(binDir, 'codex');
+      await writeFile(binaryPath, '#!/bin/sh\nexit 0\n');
+      await chmod(binaryPath, 0o755);
+      await chmod(binDir, 0o755);
+      modelContractMocks.resolveValidatedBinaryPath.mockReturnValueOnce(binaryPath);
+      // The binary is swapped after preflight and before the recheck that precedes the pane split.
+      modelContractMocks.buildWorkerArgv.mockImplementationOnce(() => {
+        writeFileSync(`${binaryPath}.new`, '#!/bin/sh\nexit 1\n');
+        chmodSync(`${binaryPath}.new`, 0o755);
+        renameSync(`${binaryPath}.new`, binaryPath);
+        return [binaryPath];
+      });
+
+      const result = await scaleUp('demo-team', 1, 'codex', [{ subject: 'demo', description: 'demo task' }], cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
+
+      expect(result).toEqual(expect.objectContaining({
+        ok: false,
+        error: expect.stringContaining('worker_binary_attestation_failed:codex:binary_replaced'),
+      }));
+      expect(tmuxSessionMocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+      expect(tmuxSessionMocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('starts a scale-up whose attested binary is unchanged', async () => {
+    vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+    try {
+      const binDir = join(cwd, 'bin');
+      await mkdir(binDir, { recursive: true });
+      const binaryPath = join(binDir, 'codex');
+      await writeFile(binaryPath, '#!/bin/sh\nexit 0\n');
+      await chmod(binaryPath, 0o755);
+      await chmod(binDir, 0o755);
+      modelContractMocks.resolveValidatedBinaryPath.mockReturnValueOnce(binaryPath);
+      modelContractMocks.buildWorkerArgv.mockReturnValue([binaryPath]);
+
+      const result = await scaleUp('demo-team', 1, 'codex', [{ subject: 'demo', description: 'demo task' }], cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
+
+      expect(result).toMatchObject({ ok: true });
+      expect(tmuxSessionMocks.spawnOwnedWorkerInPane).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('rejects scale-up before external effects when recovery is already reserved', async () => {

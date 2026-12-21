@@ -6,7 +6,7 @@
  */
 
 import { join } from 'path';
-import { valueAt, settingValues, type JsonObject, type PolicyEvidence } from './evidence.js';
+import { effectiveSetting, valueAt, settingValues, type JsonObject, type PolicyEvidence } from './evidence.js';
 import type { PolicyDocument } from './schema.js';
 import type { PolicyFinding } from './types.js';
 
@@ -23,6 +23,20 @@ export interface FixPlan {
 }
 
 const PROJECT_SERVER_PREFIX = 'mcp-json:mcpServers.';
+const MANAGED_SOURCE_PREFIX = 'settings.managed:';
+
+/** Permission modes from the narrowest to the widest. A repair moves to a narrower approved mode only. */
+const MODES_NARROWEST_FIRST = ['plan', 'default', 'acceptEdits', 'bypassPermissions'];
+
+/** The narrowest approved mode that is narrower than the effective one, or null when none is (or the mode is unknown). */
+function narrowingMode(policy: PolicyDocument, evidence: PolicyEvidence): string | null {
+  const allowed = policy.permissions?.allowModes ?? [];
+  const current = effectiveSetting(evidence, ['permissions', 'defaultMode'])?.value ?? 'default';
+  const currentRank = typeof current === 'string' ? MODES_NARROWEST_FIRST.indexOf(current) : -1;
+  const target = MODES_NARROWEST_FIRST.find((mode) => allowed.includes(mode));
+  if (target === undefined || currentRank === -1) return null;
+  return MODES_NARROWEST_FIRST.indexOf(target) < currentRank ? target : null;
+}
 
 /** The changes that repair the findings, and the findings a repair cannot reach. */
 export function planFixes(policy: PolicyDocument, findings: PolicyFinding[], evidence: PolicyEvidence): FixPlan {
@@ -31,9 +45,11 @@ export function planFixes(policy: PolicyDocument, findings: PolicyFinding[], evi
   const servers: string[] = [];
 
   for (const finding of findings) {
-    if (finding.checkId === 'policy/permissions-mode-unapproved' && policy.permissions?.allowModes) {
-      const allowed = policy.permissions.allowModes;
-      changes.push({ op: 'set', path: ['permissions', 'defaultMode'], value: allowed.includes('default') ? 'default' : allowed[0] });
+    if (finding.checkId === 'policy/permissions-mode-unapproved') {
+      // Managed settings win over the local file, so a mode set there is left to the user.
+      const target = finding.ocPath.startsWith(MANAGED_SOURCE_PREFIX) ? null : narrowingMode(policy, evidence);
+      if (target === null) manual.push(finding);
+      else changes.push({ op: 'set', path: ['permissions', 'defaultMode'], value: target });
     } else if (finding.checkId === 'policy/mcp-denied-server' && finding.ocPath.startsWith(PROJECT_SERVER_PREFIX)) {
       servers.push(finding.ocPath.slice(PROJECT_SERVER_PREFIX.length));
     } else if (finding.checkId !== 'policy/permissions-deny-missing') {

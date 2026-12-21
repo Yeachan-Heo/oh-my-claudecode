@@ -136,8 +136,14 @@ export function collectEvidence(options: EvidenceOptions = {}): PolicyEvidence {
 
   const claudeJson = readJsonObject(claudeJsonPath);
   const projects = claudeJson?.projects;
+  // Claude Code writes the project key as the path it launched in; the key may spell the same path with other separators.
+  const projectKey = (path: string) => {
+    const normal = path.replace(/\\/g, '/').replace(/\/+$/, '');
+    return process.platform === 'win32' ? normal.toLowerCase() : normal;
+  };
+  const wanted = projectKey(cwd);
   const projectEntry = projects !== null && typeof projects === 'object' && !Array.isArray(projects)
-    ? (projects as JsonObject)[cwd]
+    ? Object.entries(projects as JsonObject).find(([key]) => projectKey(key) === wanted)?.[1]
     : undefined;
   if (projectEntry !== null && typeof projectEntry === 'object') {
     addServers('claude-json.local', claudeJsonPath, serversOf(projectEntry as JsonObject));

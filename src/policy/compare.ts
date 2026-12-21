@@ -11,6 +11,10 @@ import { RULE_PATHS, readPath } from './vocabulary.js';
 export const CONFORMANCE_WEAKER = 'policy/policy-conformance-weaker';
 export const CONFORMANCE_MISSING = 'policy/policy-conformance-missing';
 
+// Allow-lists where an empty list means no restriction (check.ts), so an empty base sets no requirement and an empty file
+// list loosens a non-empty base. The other allow-lists are not here: an empty list approves nothing.
+const EMPTY_ALLOWS_ALL = ['mcp.servers.allow', 'plugins.allow'];
+
 function strings(value: unknown): string[] | undefined {
   return Array.isArray(value) && value.every((item) => typeof item === 'string') ? (value as string[]) : undefined;
 }
@@ -31,9 +35,15 @@ export function comparePolicies(base: PolicyDocument, file: PolicyDocument): Pol
   for (const path of RULE_PATHS.allowLists) {
     const baseList = strings(readPath(base, path));
     if (baseList === undefined) continue;
+    const emptyAllowsAll = EMPTY_ALLOWS_ALL.includes(path);
+    if (emptyAllowsAll && baseList.length === 0) continue;
     const fileList = strings(readPath(file, path));
     if (fileList === undefined) {
       findings.push(finding(CONFORMANCE_WEAKER, path, `${path} is not set, but the base policy restricts it`));
+      continue;
+    }
+    if (emptyAllowsAll && fileList.length === 0) {
+      findings.push(finding(CONFORMANCE_WEAKER, path, `${path} is empty, which allows every entry, but the base policy restricts it`));
       continue;
     }
     const extra = fileList.filter((entry) => !baseList.includes(entry));

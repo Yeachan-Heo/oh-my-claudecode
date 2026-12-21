@@ -259,6 +259,41 @@ describe("writeApprovalDecision fail-closed", () => {
   });
 });
 
+describe("approval decisions: the first decision stands, and approved and denied are logged alike", () => {
+  const approvalLog = (runsRoot: string): Array<Record<string, unknown>> => {
+    const path = join(runsRoot, "run-1", "approvals", "answers.log");
+    return existsSync(path)
+      ? readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>)
+      : [];
+  };
+
+  it("refuses a second decision, keeps the first, and logs both", () => {
+    const runsRoot = makeRunsRoot();
+    mkdirSync(join(runsRoot, "run-1"), { recursive: true });
+    writeApprovalDecision(runsRoot, "run-1", "act-1", "approved", "alice");
+    expect(() => writeApprovalDecision(runsRoot, "run-1", "act-1", "denied", "bob")).toThrow(/already decided/);
+    const kept = JSON.parse(readFileSync(join(runsRoot, "run-1", "approvals", "decisions", "act-1.json"), "utf8")) as { decision: string };
+    expect(kept.decision).toBe("approved");
+    expect(approvalLog(runsRoot)).toEqual([
+      expect.objectContaining({ event: "recorded", activation_id: "act-1", decision: "approved" }),
+      expect.objectContaining({ event: "refused", activation_id: "act-1", decision: "denied", reason: "already decided" }),
+    ]);
+  });
+
+  it("logs a denied decision that the gate returns, as it logs an approved one", async () => {
+    const runsRoot = makeRunsRoot();
+    const gate = createRemoteApprovalGate({
+      runsRoot,
+      runId: "run-1",
+      sleep: decisionAfter(runsRoot, { decision: "denied", decided_at: "2026-01-01T00:00:00Z" }, 1),
+    });
+    expect(await gate.prompt(REQUEST)).toBe("denied");
+    expect(approvalLog(runsRoot)).toEqual([
+      expect.objectContaining({ event: "accepted", activation_id: "act-1", decision: "denied" }),
+    ]);
+  });
+});
+
 describe("createRemoteApprovalGate abort", () => {
   it("resolves denied when the signal is already aborted", async () => {
     const runsRoot = makeRunsRoot();
@@ -461,6 +496,52 @@ describe("human-ask file protocol (E12-05 sub-steps 4-5)", () => {
       writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { env: "prod" }, projectRoot }),
     ).toThrow(/already answered/);
     expect(prompter.poll(ASK())).toEqual({ env: "staging" });
+  });
+
+  /** The answer log of a run: one JSON line per recorded, refused, accepted or rejected answer. */
+  const answerLog = (runDir: string): Array<Record<string, unknown>> => {
+    const path = join(runDir, "approvals", "answers.log");
+    return existsSync(path)
+      ? readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>)
+      : [];
+  };
+
+  it("logs a refused second answer, and the first answer stands", () => {
+    const { projectRoot, runsRoot, runDir } = setupProject();
+    createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot }).open(ASK(), Date.now());
+    writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { env: "staging" }, projectRoot });
+    expect(() =>
+      writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { env: "prod" }, projectRoot }),
+    ).toThrow(/already answered/);
+    expect(answerLog(runDir)).toEqual([
+      expect.objectContaining({ event: "recorded", activation_id: "ask-act0" }),
+      expect.objectContaining({ event: "refused", activation_id: "ask-act0", reason: "already answered" }),
+    ]);
+  });
+
+  it("logs a decision that poll rejects, and poll returns null for it", () => {
+    const { projectRoot, runsRoot, runDir } = setupProject();
+    const prompter = createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot });
+    prompter.open(ASK(), Date.now());
+    mkdirSync(join(runDir, "approvals", "decisions"), { recursive: true });
+    writeFileSync(
+      join(runDir, "approvals", "decisions", "ask-act0.json"),
+      JSON.stringify({ kind: "answer", answer: { env: "qa" }, decided_at: "2026-01-01T00:00:00.000Z" }),
+    );
+    expect(prompter.poll(ASK())).toBeNull();
+    expect(answerLog(runDir)).toEqual([
+      expect.objectContaining({ event: "rejected", activation_id: "ask-act0", reason: expect.stringContaining("must be one of") }),
+    ]);
+  });
+
+  it("logs an accepted answer once, the first time poll returns it", () => {
+    const { projectRoot, runsRoot, runDir } = setupProject();
+    const prompter = createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot });
+    prompter.open(ASK(), Date.now());
+    writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { env: "staging" }, projectRoot });
+    expect(prompter.poll(ASK())).toEqual({ env: "staging" });
+    expect(prompter.poll(ASK())).toEqual({ env: "staging" });
+    expect(answerLog(runDir).filter((line) => line.event === "accepted")).toHaveLength(1);
   });
 
   it("refuses a plain decision for a human-ask question and writes nothing", () => {
