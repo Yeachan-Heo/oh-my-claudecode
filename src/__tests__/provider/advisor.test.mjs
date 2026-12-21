@@ -388,7 +388,8 @@ d.on('exit', (code) => { console.log(JSON.stringify({ advisorPgid: d.pid, code }
     // realpath on Windows returns backslash paths; the injected realpath returns the path it is given
     const verify = (raw) => inputLib.verifyPath(raw, base, { realpathFn: (p) => p, env: {}, platform: 'win32' });
     check(verify('src\\a.ts').real === 'C:\\repo\\src\\a.ts', js(verify('src\\a.ts')));
-    check(verify('c:\\repo\\src\\a.ts').real !== undefined, js(verify('c:\\repo\\src\\a.ts')));
+    // Containment is case-sensitive (see the P6 case): a drive letter spelled in another case names another path.
+    check(/outside the worktree/.test(verify('c:\\repo\\src\\a.ts').refusal ?? ''), js(verify('c:\\repo\\src\\a.ts')));
     check(/component \.git/.test(verify('.git\\config').refusal ?? ''), js(verify('.git\\config')));
     check(/component/.test(verify('C:\\repo\\.GIT\\config').refusal ?? ''), js(verify('C:\\repo\\.GIT\\config')));
     check(/component/.test(verify('.claude\\settings.json').refusal ?? ''), js(verify('.claude\\settings.json')));
