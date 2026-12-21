@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -99,6 +99,18 @@ describe('omc fleet', () => {
     expect(calls).toEqual(['label create', 'label create', 'pr edit']);
     const registry = JSON.parse(readFileSync(join(getOmcRoot(repo), 'state', 'pr-fleet.json'), 'utf8'));
     expect(registry.prs['o/r#5']).toMatchObject({ repo: 'o/r', pr: 5, rounds: 1, lastVerdict: 'progress', takeover: true });
+  });
+
+  it('anchors the registry at the worktree root when run from a subdirectory', async () => {
+    process.env.OMC_FLEET = '1';
+    vi.mocked(defaultGhRunner).mockImplementation(() => ({ status: 0, stdout: '', stderr: '' }));
+    mkdirSync(join(repo, 'src'));
+    process.chdir(join(repo, 'src'));
+
+    await run('record', '--repo', 'o/r', '--pr', '5', '--round', '1', '--verdict', 'progress');
+
+    expect(process.exitCode).toBeUndefined();
+    expect(existsSync(join(getOmcRoot(repo), 'state', 'pr-fleet.json'))).toBe(true);
   });
 
   it('escalates a PR at OMC_FLEET_MAX_ROUNDS and tells babysit to stop the loop', async () => {

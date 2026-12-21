@@ -48,7 +48,8 @@ function runFleet(action: (ctx: FleetContext) => string): void {
   }
   try {
     const ctx: FleetContext = {
-      stateDir: join(getOmcRoot(process.cwd()), 'state'),
+      // No explicit root: getOmcRoot() anchors at the worktree, so running from a subdirectory shares one registry.
+      stateDir: join(getOmcRoot(), 'state'),
       gh: defaultGhRunner,
       settings: readFleetSettings(),
       now: Date.now(),
