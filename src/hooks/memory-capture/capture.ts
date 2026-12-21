@@ -16,6 +16,7 @@ import { getOmcRoot, resolveOmcPath } from '../../lib/worktree-paths.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { resolveProjectMemoryRoot } from '../project-memory/root.js';
 import { appendInboxRows, candidateIdOf, normalizedText, readInbox, withInboxLock, type InboxRow } from './inbox.js';
+import { redactSecrets } from '../memory-recall/gate.js';
 import { captureTriggerPatterns } from './triggers.js';
 import { readTranscriptLines, triggerLines, userWords } from './transcript.js';
 
@@ -119,32 +120,39 @@ export async function captureMemoryCandidates(input: CaptureInput): Promise<Capt
 
     const chunk = readTranscriptLines(transcript, state.offset);
     const triggers = captureTriggerPatterns(configuredTriggers(root));
-    const found = chunk.lines.flatMap(line => {
-      const words = userWords(line);
-      return words === null ? [] : triggerLines(words, triggers);
-    });
-
     const known = new Set(readInbox(root).map(row => normalizedText(row.text)));
     const now = new Date().toISOString();
+    const cap = CANDIDATES_PER_TURN * everyTurns;
     const rows: InboxRow[] = [];
-    for (const item of found) {
-      const key = normalizedText(item.text);
-      if (known.has(key)) continue;
-      known.add(key);
-      rows.push({
-        id: candidateIdOf(item.text),
-        time: now,
-        session: input.sessionId,
-        text: item.text,
-        trigger: item.trigger,
-        status: 'candidate',
-      });
-      if (rows.length === CANDIDATES_PER_TURN * everyTurns) break;
+    let offset = chunk.offset;
+    for (let index = 0; index < chunk.lines.length && rows.length < cap; index += 1) {
+      const words = userWords(chunk.lines[index]);
+      if (words === null) continue;
+      for (const item of triggerLines(words, triggers)) {
+        const key = normalizedText(item.text);
+        // A line that holds a secret is not kept: the inbox is a plain file in the project.
+        if (known.has(key) || redactSecrets(item.text) !== item.text) continue;
+        known.add(key);
+        rows.push({
+          id: candidateIdOf(item.text),
+          time: now,
+          session: input.sessionId,
+          text: item.text,
+          trigger: item.trigger,
+          status: 'candidate',
+        });
+        if (rows.length === cap) {
+          // At the cap the offset stays at the start of this line: the next run reads the rest of the transcript,
+          // and the candidates of this line that are already in the inbox are skipped there.
+          offset = chunk.starts[index];
+          break;
+        }
+      }
     }
 
     // The rows go in before the offset moves on: a run that stops between the two adds nothing twice.
     appendInboxRows(root, rows);
-    writeState(statePath, { offset: chunk.offset, turns });
+    writeState(statePath, { offset, turns });
     return { added: rows.length };
   });
 }

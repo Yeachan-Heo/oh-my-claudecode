@@ -84,7 +84,7 @@ export function queryWiki(
 ): WikiQueryMatch[] {
   const { tags: filterTags, category, limit = 20, knownAsOf, asOf, includeInactive = false } = options;
   const selected = knownAsOf !== undefined || asOf !== undefined
-    ? pagesAt(root, { knownAsOf, asOf })
+    ? pagesAt(root, { knownAsOf, asOf }, includeInactive)
     : readAllPages(root);
   const pages = includeInactive ? selected : selected.filter(isActivePage);
   const queryLower = queryText.toLowerCase();

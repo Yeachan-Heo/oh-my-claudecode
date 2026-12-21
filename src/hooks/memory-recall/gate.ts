@@ -50,25 +50,30 @@ export function isUserPrompt(prompt: string): boolean {
 }
 
 const QUERY_CHARS = 512;
+/** Only the start of a prompt is scanned, so the regexes below stay fast on very long input. */
+const SCAN_CHARS = 4096;
 const FENCED_CODE = /```[\s\S]*?```/g;
-// `name=value` and `name: value` where the name says it holds a secret.
-const SECRET_ASSIGNMENT = /[A-Za-z0-9_.-]*(?:key|token|secret|passw(?:or)?d|pwd)\s*[=:]\s*\S+/gi;
+// `name=value` and `name: value` where the name says it holds a secret. The name part is short and bounded.
+const SECRET_ASSIGNMENT = /[A-Za-z0-9_.-]{0,64}(?:key|token|secret|passw(?:or)?d|pwd)\s*[=:]\s*\S+/gi;
 const BEARER = /Bearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const JWT = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
 const LONG_TOKEN = /[A-Za-z0-9_-]{32,}/g;
+
+/** The text with every secret replaced by `[redacted]`. Used for queries and for captured candidates. */
+export function redactSecrets(text: string): string {
+  return text
+    .replace(SECRET_ASSIGNMENT, '[redacted]')
+    .replace(BEARER, '[redacted]')
+    .replace(JWT, '[redacted]')
+    .replace(LONG_TOKEN, '[redacted]');
+}
 
 /**
  * The query sent to search and to the judge: no code blocks, no secrets, at most 512 code points.
  * Secrets are replaced by `[redacted]` before anything else sees the text.
  */
 export function sanitizeQuery(prompt: string): string {
-  const text = prompt
-    .replace(FENCED_CODE, ' ')
-    .replace(SECRET_ASSIGNMENT, '[redacted]')
-    .replace(BEARER, '[redacted]')
-    .replace(JWT, '[redacted]')
-    .replace(LONG_TOKEN, '[redacted]')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const head = Array.from(prompt).slice(0, SCAN_CHARS).join('');
+  const text = redactSecrets(head.replace(FENCED_CODE, ' ')).replace(/\s+/g, ' ').trim();
   return Array.from(text).slice(0, QUERY_CHARS).join('');
 }

@@ -1,8 +1,13 @@
 /**
- * What the recall hook may inject without a judge: only items the owner approved. An approved item is a wiki
- * page with `recall: true` and a `recall_summary`, a claim with a `recall_summary`, a project directive or a
- * project note. Conflicted items, withdrawn or superseded pages and expired directives are left out.
- * A keyword hit on the raw wiki text is never an approval; it is only a pointer (see recall.ts).
+ * What the recall hook may inject without a judge. An approved item is a wiki page with `recall: true` and a
+ * `recall_summary`, a claim with a `recall_summary`, a project directive or a project note. Conflicted items,
+ * withdrawn or superseded pages and expired directives are left out. A keyword hit on the raw wiki text is never
+ * an approval; it is only a pointer (see recall.ts).
+ *
+ * Trust: a project directive or note is taken as stored in the project memory. The directive detector writes each
+ * explicit pattern hit of a user message as a directive, so a one-off instruction can be recalled later. A page or
+ * claim counts as approved by its `recall` flag and `recall_summary` alone; whoever can write those fields decides
+ * what is recalled. Changing this needs an owner decision, it is not a default change.
  */
 
 import { createHash } from 'crypto';
@@ -26,7 +31,12 @@ export function sha256Of(text: string): string {
 /** Every approved item of the project as it is now. A missing project memory file yields no directives or notes. */
 export async function loadApprovedCandidates(root: string, now: number): Promise<Candidate[]> {
   const out: Candidate[] = [];
-  const add = (id: string, title: string, text: string): void => {
+  const usedIds = new Set<string>();
+  // Two items can share a base id (directives detected in one message get the same timestamp): the later one gets #2, #3...
+  const add = (base: string, title: string, text: string): void => {
+    let id = base;
+    for (let n = 2; usedIds.has(id); n += 1) id = `${base}#${n}`;
+    usedIds.add(id);
     out.push({ id, title, text, sha256: sha256Of(text) });
   };
 

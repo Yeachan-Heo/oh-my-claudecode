@@ -27,6 +27,16 @@
           {
             "type": "command",
             "command": "node",
+            "timeout": 30,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs",
+              "prompt"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
             "timeout": 8,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
@@ -377,6 +387,33 @@
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/memory-capture.mjs"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 5,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs",
+              "stop"
+            ]
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 5,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/accounts-notice.mjs",
+              "failure"
             ]
           }
         ]

@@ -26,6 +26,7 @@ export const HOOK_EVENTS = [
   'PreCompact',
   'PostCompact',
   'Stop',
+  'StopFailure',
   'SessionEnd',
   'InstructionsLoaded',
 ] as const;

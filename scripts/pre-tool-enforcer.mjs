@@ -14,6 +14,10 @@ import { homedir } from 'os';
 import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
+import { walkKernelPath, WRITE_PATH_FIELDS as PLAN_WRITE_PATH_FIELDS, WRITE_TOOLS as PLAN_WRITE_TOOLS } from './lib/kernel-path.mjs';
+import { carefulLabel, freezeVerdict, guardOmcRoot, readGuardState } from './lib/session-guard.mjs';
+import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import { planDirectories } from './lib/plan-reminder.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
@@ -43,6 +47,7 @@ import { openContentRules, preToolContentDecision } from './lib/content-rules.mj
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 import { isGuardedSource, isTddSkill, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
+import { isBroadDirectory } from './lib/broad-directory.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -144,7 +149,7 @@ function isAccountPoolGateway(baseUrl) {
   if (!(port >= 1 && port <= 65535)) return false;
   try {
     const url = new URL(String(baseUrl).trim());
-    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port === String(port);
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && (url.port || '80') === String(port);
   } catch {
     return false;
   }
@@ -1210,7 +1215,7 @@ function pointerCwdRoot(directory, env = process.env) {
     } catch {
       // A home directory that cannot be resolved is compared as written.
     }
-    return real === parse(real).root || isPathInDirectory(home, real) ? { broad: real } : { root: real };
+    return isBroadDirectory(real, home) ? { broad: real } : { root: real };
   } catch {
     return {};
   }
@@ -3193,55 +3198,14 @@ const wholeTexts = [];
 // (fail-open). With the guard on, each call of a guarded tool adds one row to
 // plan-write-guard.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev, with decision allow or deny; a call without agent_type or
 // with another agent_type adds one row with decision allow and a reason.
-const PLAN_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 const PLAN_WRITE_DIR = join('.omc', 'plans');
 const PLAN_WRITE_EXT = '.md';
-const PLAN_WRITE_PATH_FIELDS = ['file_path', 'filePath', 'notebook_path', 'path', 'file'];
 const PLAN_WRITE_MAX_LINKS = 40;
 const PLAN_WRITE_DEFAULT_TYPES = ['oh-my-claudecode:planner'];
 
 function planWriteGuardTypes(env = process.env) {
   const list = String(env.OMC_PLANNER_WRITE_GUARD_TYPES ?? '').split(',').map((name) => name.trim()).filter(Boolean);
   return list.length > 0 ? list : PLAN_WRITE_DEFAULT_TYPES;
-}
-
-// The path the kernel reaches for `filePath`, walked from `cwd` one component at a time on the raw text: a link is followed
-// where it stands, so ".." after a link goes to the parent of the link target, not to the parent of the link. A component that
-// does not exist has no link below it; the rest is walked as text and a ".." after it only removes it again. With `followLast`
-// false the last component is not followed: the result is the real path of its directory joined with its name, which may be a
-// link. Returns null when a component cannot be resolved (a link that dangles or loops, a file used as a directory).
-function walkKernelPath(filePath, cwd, followLast = true) {
-  try {
-    const root = isAbsolute(filePath) ? parse(filePath).root : '';
-    let current = realpathSync.native(root || cwd);
-    let missing = 0;
-    const parts = filePath.slice(root.length).split(process.platform === 'win32' ? /[\\/]+/ : /\/+/).filter((part) => part !== '' && part !== '.');
-    for (const [index, part] of parts.entries()) {
-      if (part === '..') {
-        current = dirname(current);
-        if (missing > 0) missing -= 1;
-        continue;
-      }
-      const next = join(current, part);
-      if (missing === 0) {
-        try {
-          lstatSync(next);
-        } catch (error) {
-          if (error?.code !== 'ENOENT') return null;
-          missing = 1;
-          current = next;
-          continue;
-        }
-        current = followLast || index < parts.length - 1 ? realpathSync.native(next) : next;
-      } else {
-        missing += 1;
-        current = next;
-      }
-    }
-    return current;
-  } catch {
-    return null;
-  }
 }
 
 // A real directory and a name: the entry the tool opens is that name, followed through every link the way the kernel does,
@@ -3623,6 +3587,11 @@ async function main() {
     return;
   }
 
+  // Renew this session's cache-occupancy record while its owner runs, so a foreign reader does not expire an occupied root after 30 days.
+  try {
+    if (process.env.CLAUDE_PLUGIN_ROOT) renewCacheOccupancy(process.env.CLAUDE_PLUGIN_ROOT, getClaudeConfigDir());
+  } catch { /* occupancy renewal is best-effort */ }
+
   let data = {};
   let input = '';
   try {
@@ -3662,6 +3631,27 @@ async function main() {
         : typeof data.sessionId === 'string'
           ? data.sessionId
           : '';
+
+    // Opt-in session guard (OMC_SESSION_GUARD=1, lib/session-guard.mjs): a session with a state set by session-guard-cli.mjs.
+    // A frozen directory refuses the write tools outside it here. The careful mode asks before a destructive Bash command, further
+    // down, after the guards that may refuse the call, so their deny always wins over the ask. Without a state nothing here applies.
+    const sessionGuard = process.env.OMC_SESSION_GUARD === '1' && sessionId ? await readGuardState(guardOmcRoot(), sessionId) : null;
+    if (sessionGuard) {
+      const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+      const frozen = freezeVerdict(toolName, data.toolInput || data.tool_input, cwd, sessionGuard);
+      if (frozen) {
+        const reason = `[GUARD] Writes are frozen to "${frozen.frozen}", so "${frozen.path.slice(0, 300)}" is refused. Run the guard skill with unfreeze to lift the freeze.`;
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: denialReasonWithCounter('session-guard', reason, data, stateDir),
+          },
+        }, data);
+        return;
+      }
+    }
 
     // Opt-in plan write guard (OMC_PLANNER_WRITE_GUARD=1): the planner may write only plan files.
     if (PLAN_WRITE_TOOLS.has(toolName)) {
@@ -3746,6 +3736,27 @@ async function main() {
       emitPreToolUseOutput(acpRunDeny, data);
       return;
     }
+    // Opt-in root search guard (OMC_ROOT_SEARCH_GUARD=1): refuses recursive searches of the filesystem root and of the home directory
+    // in Grep, Glob and Bash calls. Fail-open: any error here leaves the hook behaving as without the guard.
+    if (process.env.OMC_ROOT_SEARCH_GUARD === '1' && (toolName === 'Grep' || toolName === 'Glob' || toolName === 'Bash')) {
+      try {
+        const { rootSearchTarget } = await import('./lib/root-search.mjs');
+        const rootHit = rootSearchTarget(toolName, data.tool_input ?? data.toolInput, {
+          cwd: typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory,
+        });
+        if (rootHit) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: denialReasonWithCounter('root-search', rootHit.reason, data, stateDir),
+            },
+          }, data);
+          return;
+        }
+      } catch { /* fail-open */ }
+    }
 
     // Opt-in TDD guard (OMC_TDD_GUARD=1|strict|always|always-strict): a source write before its test step is refused.
     const tddDeny = await evaluateTddGuard(toolName, data, directory);
@@ -3754,6 +3765,41 @@ async function main() {
       emitPreToolUseOutput(tddDeny, data);
       return;
     }
+    // Opt-in structured result (OMC_AGENT_YIELD=1): the agent_yield call is checked against its declaration and recorded.
+    const yieldVerdict = await evaluateAgentYield(toolName, data, omcRoot);
+    if (yieldVerdict) {
+      emitPreToolUseOutput(yieldVerdict, data);
+      return;
+    }
+
+    // acp_run: refused in plan mode and for agent types that may not write (see evaluateAcpRunGuard).
+    const acpRunDeny = evaluateAcpRunGuard(toolName, data, stateDir);
+    if (acpRunDeny) {
+      emitPreToolUseOutput(acpRunDeny, data);
+      return;
+    }
+    // Opt-in root search guard (OMC_ROOT_SEARCH_GUARD=1): refuses recursive searches of the filesystem root and of the home directory
+    // in Grep, Glob and Bash calls. Fail-open: any error here leaves the hook behaving as without the guard.
+    if (process.env.OMC_ROOT_SEARCH_GUARD === '1' && (toolName === 'Grep' || toolName === 'Glob' || toolName === 'Bash')) {
+      try {
+        const { rootSearchTarget } = await import('./lib/root-search.mjs');
+        const rootHit = rootSearchTarget(toolName, data.tool_input ?? data.toolInput, {
+          cwd: typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory,
+        });
+        if (rootHit) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: denialReasonWithCounter('root-search', rootHit.reason, data, stateDir),
+            },
+          }, data);
+          return;
+        }
+      } catch { /* fail-open */ }
+    }
+
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
     // shows /dev. Fail-open: any error here leaves the hook behaving as without the checks.
     if (process.env.OMC_SHELL_CHECKS === '1' && (toolName === 'Bash' || toolName === 'PowerShell' || isDevFileCall(toolName))) {
@@ -4089,13 +4135,16 @@ async function main() {
     if (toolName === 'AskUserQuestion') {
       try {
         const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
-        if (pluginRoot) {
+        const notifySessionId = data.session_id || data.sessionId || '';
+        // An off-record session sends nothing out. The built notification module is the file this hook loads, so the
+        // check is made here, before the question text is handed to it.
+        if (pluginRoot && !offRecordMarkedSync(notifySessionId)) {
           const { notify } = await import(pathToFileURL(join(pluginRoot, 'dist', 'notifications', 'index.js')).href);
 
           const toolInput = data.toolInput || data.tool_input || {};
           const questions = toolInput.questions || [];
           const questionText = questions.map(q => q.question || '').filter(Boolean).join('; ') || 'User input requested';
-          const sessionId = data.session_id || data.sessionId || '';
+          const sessionId = notifySessionId;
 
           // Fire and forget - don't block tool execution
           notify('ask-user-question', {
@@ -4200,6 +4249,23 @@ async function main() {
       message = generateMessage(toolName, todoStatus, modeActive);
     }
     message = combineHookMessages(delegationHint, slopWarning, message);
+
+    // Opt-in session guard, careful mode: asks before a destructive Bash command. It comes after every guard above that can refuse the
+    // call, so their deny wins, and before the Bash rewrites, which see the command as the user wrote it.
+    if (sessionGuard?.careful && toolName === 'Bash') {
+      const label = carefulLabel(bashCommand);
+      if (label) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'ask',
+            permissionDecisionReason: `[GUARD] ${label}: confirm to run it, or lift the careful mode with the guard skill.`,
+          },
+        }, data);
+        return;
+      }
+    }
 
     // Opt-in Bash rewrites (OMC_BASH_INTERCEPT): the command text changes through updatedInput and rewriteNote says why. Decided here, last,
     // so a refusal above leaves no note behind. Not in auto mode, where an input changed without a decision may be rejected.

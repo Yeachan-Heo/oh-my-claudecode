@@ -956,6 +956,13 @@ function gitGuardrailsPreCheck() {
 // while OMC_JEV_POOL=1 (their own skip guards then skip everything but the release).
 // Returns 0 to exit without starting the hook, or null to run it.
 const JEV_POOL_RELEASE_HOOKS = new Set(['subagent-tracker.mjs', 'post-tool-use-failure.mjs']);
+// The account notice prints only inside an account session. Outside one (OMC_ACCOUNTS_STATE_DIR unset or blank) it exits here, so the notice's own node process does not start.
+// The runner's node process has already started for these hooks in every session: that process is the cost the registration in hooks/hooks.json adds for every user.
+function accountsNoticePreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'accounts-notice.mjs') return null;
+  return String(env.OMC_ACCOUNTS_STATE_DIR ?? '').trim() === '' ? 0 : null;
+}
+
 function disableOmcPreCheck(targetPath, env = process.env) {
   if (env.DISABLE_OMC !== '1' && env.DISABLE_OMC !== 'true') return null;
   const name = basename(targetPath);
@@ -969,6 +976,18 @@ function disableOmcPreCheck(targetPath, env = process.env) {
 function grepContextPreCheck(targetPath, env = process.env) {
   if (basename(targetPath) !== 'post-tool-grep-context.mjs') return null;
   return String(env.OMC_GREP_CONTEXT ?? '').trim() === '1' ? null : 0;
+}
+
+// The memory hooks are registered on every prompt, compaction and stop. With their switch off they exit here, before
+// node starts the script: memory-recall.mjs runs for OMC_MEMORY_RECALL=on or shadow, memory-capture.mjs for OMC_MEMORY_CAPTURE=1.
+function memoryHookPreCheck(targetPath, env = process.env) {
+  const name = basename(targetPath);
+  if (name === 'memory-recall.mjs') {
+    const value = String(env.OMC_MEMORY_RECALL ?? '').trim().toLowerCase();
+    return value === 'on' || value === 'shadow' ? null : 0;
+  }
+  if (name === 'memory-capture.mjs') return env.OMC_MEMORY_CAPTURE === '1' ? null : 0;
+  return null;
 }
 
 async function runWorker(targetPath, manifestHook, timeoutMs) {
@@ -1106,7 +1125,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || memoryHookPreCheck(target) === 0) {
     process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
@@ -1174,6 +1193,8 @@ module.exports = {
   resolveGenericChildStdio,
   disableOmcPreCheck,
   grepContextPreCheck,
+  accountsNoticePreCheck,
+  memoryHookPreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,

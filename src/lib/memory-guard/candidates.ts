@@ -46,7 +46,7 @@ async function indexedWikiCandidates(root: string, input: WriteInput): Promise<W
   }));
 }
 
-/** The candidates for a write. `memory` is the project memory to compare with; undefined loads it from disk. `exclude` drops the item being written. */
+/** The candidates for a write. `memory` is the project memory to compare with; undefined loads it from disk. `exclude` drops the item being written (a wiki id or a note or directive id). */
 export async function gatherCandidates(
   root: string,
   input: WriteInput,
@@ -54,7 +54,7 @@ export async function gatherCandidates(
   exclude?: string,
 ): Promise<WriteCandidate[]> {
   const indexed = memoryIndexEnabled() ? await indexedWikiCandidates(root, input) : null;
-  const wiki = indexed ?? wikiCandidates(root);
+  const wiki = (indexed ?? wikiCandidates(root)).filter(({ id }) => id !== exclude);
   const project = memory === undefined ? await loadProjectMemory(root) : memory;
   const items = project
     ? memoryItemsOf(project)

@@ -1,8 +1,10 @@
 'use strict';
 
-const { writeFileSync } = require('node:fs');
+const { renameSync, writeFileSync } = require('node:fs');
 
 const pidfile = process.env.OMC_TEST_PIDFILE || process.argv[2];
 if (!pidfile) throw new Error('OMC_TEST_PIDFILE or argv[2] is required');
-writeFileSync(pidfile, String(process.pid));
+const tempPath = `${pidfile}.tmp-${process.pid}`;
+writeFileSync(tempPath, String(process.pid));
+renameSync(tempPath, pidfile);
 setInterval(() => {}, 1e9);

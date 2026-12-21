@@ -42,7 +42,7 @@ export function withInboxLock<T>(root: string, fn: () => T | Promise<T>): Promis
   return withFileLock(`${path}.lock`, fn, { timeoutMs: 5000 });
 }
 
-/** The rows of the inbox. A line that does not parse is skipped. */
+/** The rows of the inbox. A line that does not parse, or a row without a string id and text, is skipped. */
 export function readInbox(root: string): InboxRow[] {
   const path = inboxPathOf(root);
   if (!existsSync(path)) return [];
@@ -51,7 +51,7 @@ export function readInbox(root: string): InboxRow[] {
     if (line.trim() === '') continue;
     try {
       const row = JSON.parse(line) as InboxRow;
-      if (typeof row?.id === 'string') rows.push(row);
+      if (typeof row?.id === 'string' && typeof row?.text === 'string') rows.push(row);
     } catch {
       // A torn line is dropped the next time the inbox is rewritten.
     }
@@ -69,7 +69,10 @@ export function appendInboxRows(root: string, rows: InboxRow[]): void {
   if (rows.length === 0) return;
   const path = inboxPathOf(root);
   mkdirSync(dirname(path), { recursive: true });
-  appendFileSync(path, rows.map(row => `${JSON.stringify(row)}\n`).join(''), { mode: 0o600 });
+  // A torn last line (a run that died mid-append) would take the first new row with it, so it is closed off first.
+  const existing = existsSync(path) ? readFileSync(path, 'utf-8') : '';
+  const lead = existing !== '' && !existing.endsWith('\n') ? '\n' : '';
+  appendFileSync(path, lead + rows.map(row => `${JSON.stringify(row)}\n`).join(''), { mode: 0o600 });
 }
 
 /** The form in which two candidate texts are compared: Unicode form, case and spacing do not make a new candidate. */

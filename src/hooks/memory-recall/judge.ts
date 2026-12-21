@@ -59,6 +59,10 @@ function trimmed(value: string | undefined): string {
   return String(value ?? '').trim();
 }
 
+// The key of the judge is read only from an OMC_ variable: the name in OMC_MEMORY_JUDGE_KEY_ENV is not free, so a
+// project's settings cannot point it at another tool's token (GITHUB_TOKEN, ANTHROPIC_API_KEY) and send that to a URL.
+const JUDGE_KEY_NAME = /^OMC_[A-Z0-9_]+$/;
+
 /** The judge configuration from the environment, or null when there is no usable judge endpoint. */
 export function judgeConfigFrom(env: NodeJS.ProcessEnv = process.env): JudgeConfig | null {
   const url = trimmed(env.OMC_MEMORY_JUDGE_URL);
@@ -67,7 +71,7 @@ export function judgeConfigFrom(env: NodeJS.ProcessEnv = process.env): JudgeConf
   return {
     url,
     model: trimmed(env.OMC_MEMORY_JUDGE_MODEL),
-    key: keyName === '' ? null : trimmed(env[keyName]) || null,
+    key: keyName === '' || !JUDGE_KEY_NAME.test(keyName) ? null : trimmed(env[keyName]) || null,
     api: trimmed(env.OMC_MEMORY_JUDGE_API) === 'anthropic' ? 'anthropic' : 'openai',
     mode: trimmed(env.OMC_MEMORY_JUDGE_MODE) === 'summarize' ? 'summarize' : 'select',
   };

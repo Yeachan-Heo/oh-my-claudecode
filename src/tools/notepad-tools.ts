@@ -133,7 +133,7 @@ export const notepadWritePriorityTool: ToolDefinition<{
       // Ensure .omc directory exists
       ensureOmcDir('', root);
 
-      const decision = await judgeMemoryWrite(root, { kind: 'notepad', title: 'Priority Context', text: content, tags: [] });
+      const decision = await judgeMemoryWrite(root, { kind: 'notepad', title: '', text: content, tags: [] });
       const result = setPriorityContext(root, content);
 
       if (!result.success) {
@@ -191,7 +191,7 @@ export const notepadWriteWorkingTool: ToolDefinition<{
       // Ensure .omc directory exists
       ensureOmcDir('', root);
 
-      const decision = await judgeMemoryWrite(root, { kind: 'notepad', title: 'Working Memory', text: content, tags: [] });
+      const decision = await judgeMemoryWrite(root, { kind: 'notepad', title: '', text: content, tags: [] });
       const success = addWorkingMemoryEntry(root, content);
 
       if (!success) {
@@ -244,7 +244,7 @@ export const notepadWriteManualTool: ToolDefinition<{
       // Ensure .omc directory exists
       ensureOmcDir('', root);
 
-      const decision = await judgeMemoryWrite(root, { kind: 'notepad', title: 'MANUAL', text: content, tags: [] });
+      const decision = await judgeMemoryWrite(root, { kind: 'notepad', title: '', text: content, tags: [] });
       const success = addManualEntry(root, content);
 
       if (!success) {
