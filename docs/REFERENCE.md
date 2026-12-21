@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (97 Total)](#skills-97-total)
+- [Skills (100 Total)](#skills-100-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -1031,7 +1031,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (97 Total)
+## Skills (100 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1057,6 +1057,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `benchmark-checklist`     | Vet a measured speedup or regression before reporting or acting on it          | `/oh-my-claudecode:benchmark-checklist`     |
 | `blast-radius`            | Map what a change could break beyond the diff; prove safety by running code     | `/oh-my-claudecode:blast-radius`            |
 | `blue-green-deploy`       | Two-colour deploy procedure: read-only preflight, operator-run swap and rollback | `/oh-my-claudecode:blue-green-deploy`       |
+| `bot-webhook-ui`          | Local page with one confirmed action to a bot webhook; manual only              | `/oh-my-claudecode:bot-webhook-ui`          |
 | `bro`                     | Restate the last message in plain language, keeping every fact                  | `/oh-my-claudecode:bro`                     |
 | `cancel`                  | Unified cancellation for active modes                                          | `/oh-my-claudecode:cancel`                  |
 | `cancel-ralph`            | Deprecated compatibility alias for `cancel`                                   | `/oh-my-claudecode:cancel-ralph`            |
@@ -1067,6 +1068,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `create-verification-skill` | Generate the project's own verify skill: commands discovered by execution, with a feature map | `/oh-my-claudecode:create-verification-skill` |
 | `maintain-formal-verification-skill` | Re-sync an existing formal verification skill after the covered code changed | `/oh-my-claudecode:maintain-formal-verification-skill` |
 | `maintain-verification-skill` | Re-sync the project verify skill when its commands drift | `/oh-my-claudecode:maintain-verification-skill` |
+| `data-analysis`           | Analyze CSV, Parquet, or JSON with DuckDB SQL and Polars through Bash; compute before loading, report query, rows, and time | `/oh-my-claudecode:data-analysis`           |
 | `debug`                   | Diagnose the current OMC session or repository state                           | `/oh-my-claudecode:debug`                   |
 | `deep-interview`          | Socratic deep interview with ambiguity gating                                  | `/oh-my-claudecode:deep-interview`                |
 | `deepinit`                | Generate hierarchical AGENTS.md documentation                                  | `/oh-my-claudecode:deepinit`                |
@@ -1114,6 +1116,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `release`                 | Automated release workflow                                                      | `/oh-my-claudecode:release`                 |
 | `refit`                   | Cross-session retrospective; instrument evidence to user-approved environment fixes | `/oh-my-claudecode:refit` |
 | `remember`                | Save and retrieve durable session memory                                        | `/oh-my-claudecode:remember`                |
+| `repo-health`             | Manual report-only review of a repository metrics series: trend, competing hypotheses with gh evidence, maintainer workload, blocking actor | `/oh-my-claudecode:repo-health`             |
 | `research`                | Investigate an open question and return grounded findings                       | `/oh-my-claudecode:research`               |
 | `self-improve`            | Autonomous evolutionary code improvement engine                                | `/oh-my-claudecode:self-improve`           |
 | `session-flow`            | Reorient in the current session with an evidence-backed map of its flow        | `/oh-my-claudecode:session-flow`           |
@@ -1516,7 +1519,7 @@ stopomc
 | `sandbox_release`  | ✅ Implemented (off by default) | Drop the parent's hold on a snapshot. |
 | `sandbox_list`     | ✅ Implemented (off by default) | List this repository's snapshots and branches. |
 
-> **Note**: The sandbox tools are registered only when the opt-in `sandbox` group is enabled with `OMC_ENABLE_TOOLS=sandbox` (default off). A snapshot captures tracked, modified and untracked files as an OMC checkpoint; a submodule worktree with changes is refused as `dirty_submodule`, an initialized submodule at a commit its `origin` remote-tracking refs do not contain is refused as `unpublished_submodule`, an untracked embedded Git repository is refused as `embedded_repository`, a branch path that resolves outside `.omc/sandboxes/` is refused as `unsafe_branch_location`, and a branch containing another live worktree is refused as `branch_has_descendants`, and a branch whose own state still holds snapshots is refused as `branch_has_snapshots`. See [MCP Tools — Sandbox](./TOOLS.md#sandbox) for arguments and limits.
+> **Note**: The sandbox tools are registered only when the opt-in `sandbox` group is enabled with `OMC_ENABLE_TOOLS=sandbox` (default off). A snapshot captures tracked, modified and untracked files as an OMC checkpoint; a submodule worktree with uncommitted changes is refused as `submodule_dirty`, a nested Git repository that is not a declared submodule is refused as `embedded_repository`, a branch path that resolves outside `.omc/sandboxes/`, is a symlink, or belongs to another repository is refused as `unsafe_branch_location`, a branch containing another live worktree is refused as `branch_has_descendants`, and a branch whose own state still holds snapshots is refused as `branch_has_snapshots`. See [MCP Tools — Sandbox](./TOOLS.md#sandbox) for arguments and limits.
 
 ---
 

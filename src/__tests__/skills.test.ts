@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (97 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (100 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 99 entries: 97 canonical skills (88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program and actions-audit) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(99);
+      // 102 entries: 100 canonical skills (88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis and bot-webhook-ui) + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(102);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -141,6 +141,7 @@ describe('Builtin Skills', () => {
         'benchmark-checklist',
         'blast-radius',
         'blue-green-deploy',
+        'bot-webhook-ui',
         'bro',
         'cancel',
         'cancel-ralph',
@@ -149,6 +150,7 @@ describe('Builtin Skills', () => {
         'correct',
         'create-formal-verification-skill',
         'create-verification-skill',
+        'data-analysis',
         'debug',
         'deep-interview',
         'deepinit',
@@ -198,6 +200,7 @@ describe('Builtin Skills', () => {
         'refit',
         'release',
         'remember',
+        'repo-health',
         'research',
         'sdd',
         'self-improve',
@@ -1002,8 +1005,8 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      // 97 canonical skills: 88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program and actions-audit
-      expect(names).toHaveLength(97);
+      // 100 canonical skills: 88 + agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis and bot-webhook-ui
+      expect(names).toHaveLength(100);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -1044,8 +1047,8 @@ describe('Builtin Skills', () => {
     it('should include aliases when explicitly requested', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program and actions-audit added as real skill directories (97 canonical + 2 aliases)
-      expect(names).toHaveLength(99);
+      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; agent-topology, agent-quality, standup, video-pipeline, goal-draft, co-change, blue-green-deploy, pr-program, actions-audit, repo-health, data-analysis and bot-webhook-ui added as real skill directories (100 canonical + 2 aliases)
+      expect(names).toHaveLength(102);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');
