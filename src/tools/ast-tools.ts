@@ -20,6 +20,8 @@ import {
 import { isToolPathRestricted } from "../lib/security-config.js";
 import { safeRealpath } from "../lib/safe-realpath.js";
 import { atomicReplaceUserFileSync, type UserFileSnapshot } from "../lib/atomic-write.js";
+export { enclosingSymbols } from "../features/enclosing-symbol/index.js";
+export { codegraphExecutable, runCodegraphCli } from "./codegraph-tools.js";
 
 // Dynamic import for @ast-grep/napi
 // Graceful degradation: if the module is not available (e.g., in bundled/plugin context),
@@ -33,11 +35,11 @@ let sgModule: typeof import("@ast-grep/napi") | null = null;
 let sgLoadFailed = false;
 let sgLoadError = "";
 const AST_GREP_INSTALL_COMMAND = "npm install -g @ast-grep/napi@0.31";
-const AST_GREP_RECOVERY_GUIDANCE =
+export const AST_GREP_RECOVERY_GUIDANCE =
   `Install the supported runtime with: ${AST_GREP_INSTALL_COMMAND}\n` +
   "Then restart Claude Code (or the MCP server) so @ast-grep/napi is reloaded.";
 
-async function getSgModule(): Promise<typeof import("@ast-grep/napi") | null> {
+export async function getSgModule(): Promise<typeof import("@ast-grep/napi") | null> {
   if (sgLoadFailed) {
     return null;
   }
@@ -129,7 +131,7 @@ export function validateToolPath(inputPath: string): string {
  * Convert lowercase language string to ast-grep Lang enum value
  * This provides type-safe language conversion without using 'as any'
  */
-function toLangEnum(
+export function toLangEnum(
   sg: typeof import("@ast-grep/napi"),
   language: string,
 ): import("@ast-grep/napi").Lang {
@@ -200,7 +202,7 @@ export type SupportedLanguage = (typeof SUPPORTED_LANGUAGES)[number];
 /**
  * Map file extensions to ast-grep language identifiers
  */
-const EXT_TO_LANG: Record<string, string> = {
+export const EXT_TO_LANG: Record<string, string> = {
   ".js": "javascript",
   ".mjs": "javascript",
   ".cjs": "javascript",
@@ -235,7 +237,7 @@ const EXT_TO_LANG: Record<string, string> = {
 /**
  * Get files matching the language in a directory
  */
-function getFilesForLanguage(
+export function getFilesForLanguage(
   dirPath: string,
   language: string,
   maxFiles = 1000,
