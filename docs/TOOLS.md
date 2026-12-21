@@ -1018,9 +1018,11 @@ archive_read(path="dist/build.zip", entry="docs/readme.txt", offset=200, limit=5
 
 ## SSH
 
-The ssh host registry names the hosts that the ssh tools may connect to. This section covers only the `omc ssh` commands that manage it. The tool that runs commands on these hosts is added by a later change.
+The ssh host registry names the hosts that the ssh tools may connect to. The `ssh_exec` tool runs commands on these hosts. Registered only when `OMC_ENABLE_TOOLS` names `ssh` (see [Enabling Tool Groups](#enabling-tool-groups)).
 
-Hosts come from two files: `ssh-hosts.json` in the OMC config root (user) and `ssh-hosts.json` in the project's OMC state root (`.omc/` in a git repository). Each entry is checked on every read. When both files name a host, the user entry wins and the project entry is skipped with a warning.
+Hosts come from two files: `ssh-hosts.json` in the OMC config root (user) and `ssh-hosts.json` in the project's OMC state root (`.omc/` in a git repository). Each file is a JSON array of entries; each entry is checked on every read. An entry has `name` (required; 1 to 64 letters, digits, `_` or `-`), `host` (required; a host name or address, not starting with `-`), `user` (optional, same form as host), `port` (optional, 1 to 65535) and `key` (optional, an absolute path to an existing file). When both files name a host, the user entry wins and the project entry is skipped with a warning. A registry file larger than 64 KiB, or one that is not a regular file, is ignored.
+
+While the group is enabled, the server tells the client when a registry file changes, so the next tool list shows the new hosts without a restart.
 
 ### Registry commands
 
@@ -1035,6 +1037,20 @@ omc ssh remove prod
 ```
 
 `add` refuses a name that is already in the same registry. `--trust-host` adds the key to `~/.ssh/known_hosts` only after a yes; a no leaves the registry and known_hosts unchanged. `--scope` is `user` by default; `list` shows both registries.
+
+### Tool
+
+#### `ssh_exec`
+
+Runs one command on a registered host. The host is the registry name, never an address. ssh starts without a local shell, and host keys are checked strictly: an unknown or changed key is an error with advice.
+
+```
+ssh_exec(host="prod", command="uptime", cwd="/srv/app", timeout=60)
+```
+
+The first call to a host runs a short probe that records its system and shell. The description lists the recorded result, and a `cwd` is quoted for that shell. The remote command gets end of file on stdin. The output is capped at 32 KB and returned as untrusted data; output above 8 MB stops the command, and the part read so far is returned with a note. A non-zero exit code is a normal result that ends with `exit code: N`, including 255 from the remote command. `isError` is set for an unknown host, a timeout, or a failed connection (ssh exit 255 with an ssh diagnostic on stderr); a timeout returns the output printed before it. The ssh process is stopped at the timeout.
+
+This tool does not stop the model from running `ssh` through the Bash tool. The registry gives the list of hosts and the usage notes, not isolation.
 
 ---
 
