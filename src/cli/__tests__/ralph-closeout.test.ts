@@ -98,19 +98,42 @@ describe('omc ralph verify closeout gate', () => {
     expect(output).toContain('closeout recorded');
   });
 
-  it('marks the sibling ralph state inactive when the closeout is recorded', () => {
+  it('keeps the sibling ralph state active until post-deslop verification succeeds', () => {
     const directory = workspace();
     writePrd(directory, [{ passes: true, architectVerified: true }]);
     const statePath = join(directory, '.omc', 'state', 'sessions', SESSION, 'ralph-state.json');
     writeFileSync(statePath, JSON.stringify({ active: true, session_id: SESSION, iteration: 3 }, null, 2));
+    const verifiedAt = new Date('2026-01-02T03:04:05.000Z');
 
-    const recorded = capture(() => ralphCloseout({ session: SESSION, deslop: 'completed' }, directory, new Date('2026-01-02T03:04:05.000Z')));
+    const recorded = capture(() => ralphCloseout({ session: SESSION, deslop: 'completed' }, directory, verifiedAt));
     expect(recorded.code).toBe(0);
+    expect(JSON.parse(readFileSync(statePath, 'utf8')).active).toBe(true);
+
+    const verified = capture(() => ralphVerify({ session: SESSION }, directory, verifiedAt));
+    expect(verified.code).toBe(0);
 
     const state = JSON.parse(readFileSync(statePath, 'utf8'));
     expect(state.active).toBe(false);
     expect(state.completed_at).toBe('2026-01-02T03:04:05.000Z');
     expect(state.iteration).toBe(3);
+  });
+
+  it('keeps the sibling ralph state active when post-deslop verification fails', () => {
+    const directory = workspace();
+    writePrd(directory, [{ passes: true, architectVerified: true }]);
+    const statePath = join(directory, '.omc', 'state', 'sessions', SESSION, 'ralph-state.json');
+    writeFileSync(statePath, JSON.stringify({ active: true, session_id: SESSION, iteration: 3 }, null, 2));
+    capture(() => ralphVerify({ session: SESSION, writeBaseline: true }, directory, new Date()));
+    capture(() => ralphCloseout({ session: SESSION, deslop: 'completed' }, directory, new Date()));
+
+    const prdPath = join(directory, '.omc', 'state', 'sessions', SESSION, 'prd.json');
+    const prd = JSON.parse(readFileSync(prdPath, 'utf8'));
+    prd.feedbackCommands = ['node -e "process.exit(1)"'];
+    writeFileSync(prdPath, JSON.stringify(prd, null, 2));
+
+    const verified = capture(() => ralphVerify({ session: SESSION }, directory, new Date()));
+    expect(verified.code).toBe(1);
+    expect(JSON.parse(readFileSync(statePath, 'utf8')).active).toBe(true);
   });
 
   it('accepts an explicitly skipped deslop pass', () => {
