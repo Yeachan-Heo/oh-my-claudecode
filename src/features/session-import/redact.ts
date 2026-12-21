@@ -29,3 +29,18 @@ export function redactImportedText(text: string): { value: string; redactions: n
   const masked = maskSecrets(redactTokens(visible, { prose: true }), { keepGitHashes: true });
   return { value: masked, redactions: Math.max(0, markerCount(masked) - markerCount(visible)) };
 }
+
+/**
+ * Redact every string leaf of a JSON value before serialization: JSON encodes control characters such as ESC, so
+ * redacting only the serialized line would leave a coloured credential split across escape text.
+ */
+export function redactJsonValue(value: unknown, redact: (text: string) => string): unknown {
+  if (typeof value === 'string') return redact(value);
+  if (Array.isArray(value)) return value.map((item) => redactJsonValue(item, redact));
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, redactJsonValue(item, redact)]),
+    );
+  }
+  return value;
+}

@@ -1936,7 +1936,7 @@ async function main() {
           pendingImport = { ...queued, pointer };
           messages.push(pointer);
         } else if (queued) {
-          clearPendingImport(queued.pendingPath);
+          clearPendingImport(queued.pendingPath, queued.markerSha256);
         }
       } catch {
         // The pointer is advisory: session start goes on without it.
@@ -2472,7 +2472,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       if (starReminderLine && output.systemMessage?.includes(starReminderLine)) {
         try { markStarReminderShown(Date.now()); } catch { /* the request repeats next session */ }
       }
-      if (pendingImport && additionalContext.includes(pendingImport.pointer)) clearPendingImport(pendingImport.pendingPath);
+      if (pendingImport && additionalContext.includes(pendingImport.pointer)) clearPendingImport(pendingImport.pendingPath, pendingImport.markerSha256);
       if (hudReminder && additionalContext.includes(hudReminder)) {
         try {
           mkdirSync(dirname(hudReminderMarker), { recursive: true });
