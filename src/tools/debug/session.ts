@@ -99,11 +99,17 @@ export class DebugSession {
         this.stopReason = typeof body.reason === 'string' ? body.reason : 'unknown';
         this.frames = [];
         return;
-      case 'continued':
-        this.state = 'running';
-        this.stoppedThreadId = undefined;
-        this.stopReason = undefined;
+      case 'continued': {
+        const allThreads = body.allThreadsContinued === true;
+        const threadId = typeof body.threadId === 'number' ? body.threadId : undefined;
+        // A continued event for one thread leaves a stop on another thread in place.
+        if (allThreads || threadId === undefined || this.stoppedThreadId === undefined || threadId === this.stoppedThreadId) {
+          this.state = 'running';
+          this.stoppedThreadId = undefined;
+          this.stopReason = undefined;
+        }
         return;
+      }
       case 'terminated':
         this.state = 'terminated';
         // The adapter can stay up until it is disconnected; dispose is idempotent and keeps the captured output.

@@ -71,6 +71,33 @@ describe('debug session', () => {
     expect(session.stoppedThreadId).toBeUndefined();
   });
 
+  it('keeps a stopped thread when a different thread continues', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    session.handleEvent({ event: 'stopped', body: { reason: 'breakpoint', threadId: 7 } });
+    session.handleEvent({ event: 'continued', body: { threadId: 8, allThreadsContinued: false } });
+
+    expect(session.state).toBe('stopped');
+    expect(session.stoppedThreadId).toBe(7);
+    expect(session.stopReason).toBe('breakpoint');
+
+    session.handleEvent({ event: 'continued', body: { threadId: 7 } });
+    expect(session.state).toBe('running');
+    expect(session.stoppedThreadId).toBeUndefined();
+  });
+
+  it('clears the stop when all threads continued', async () => {
+    const session = await DebugSession.open(spec);
+    setActiveSession(session);
+
+    session.handleEvent({ event: 'stopped', body: { reason: 'step', threadId: 9 } });
+    session.handleEvent({ event: 'continued', body: { threadId: 8, allThreadsContinued: true } });
+
+    expect(session.state).toBe('running');
+    expect(session.stoppedThreadId).toBeUndefined();
+  });
+
   it('keeps the program output, and drops the oldest bytes past the cap', async () => {
     const session = await DebugSession.open(spec);
     setActiveSession(session);

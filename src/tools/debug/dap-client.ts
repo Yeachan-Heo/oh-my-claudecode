@@ -95,6 +95,8 @@ export class DapClient {
   private readonly socketDir: string | null;
   private readonly onEvent: ((event: DapEvent) => void) | undefined;
   private buffer: Buffer = Buffer.alloc(0);
+  private bufferStart = 0;
+  private bufferEnd = 0;
   private nextSeq = 1;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly queue: QueuedEvent[] = [];
@@ -236,24 +238,25 @@ export class DapClient {
   }
 
   private handleData(chunk: Buffer): void {
-    this.buffer = Buffer.concat([this.buffer, chunk]);
-    if (this.buffer.length > MAX_BUFFER_BYTES) {
+    this.appendToBuffer(chunk);
+    if (this.bufferEnd - this.bufferStart > MAX_BUFFER_BYTES) {
       void this.dispose();
       return;
     }
     for (;;) {
-      const headerEnd = this.buffer.indexOf('\r\n\r\n');
+      const available = this.buffer.subarray(this.bufferStart, this.bufferEnd);
+      const headerEnd = available.indexOf('\r\n\r\n');
       if (headerEnd < 0) return;
-      const match = /Content-Length: (\d+)/i.exec(this.buffer.subarray(0, headerEnd).toString('utf8'));
+      const match = /Content-Length: (\d+)/i.exec(available.subarray(0, headerEnd).toString('utf8'));
       if (!match) {
-        this.buffer = this.buffer.subarray(headerEnd + 4);
+        this.bufferStart += headerEnd + 4;
         continue;
       }
       const start = headerEnd + 4;
       const end = start + Number(match[1]);
-      if (this.buffer.length < end) return;
-      const json = this.buffer.subarray(start, end).toString('utf8');
-      this.buffer = this.buffer.subarray(end);
+      if (available.length < end) return;
+      const json = available.subarray(start, end).toString('utf8');
+      this.bufferStart += end;
       let parsed: unknown;
       try {
         parsed = JSON.parse(json);
@@ -264,6 +267,25 @@ export class DapClient {
       if (typeof parsed !== 'object' || parsed === null) continue;
       this.handleMessage(parsed as DapMessage, Buffer.byteLength(json, 'utf8'));
     }
+  }
+
+  /** Append a fragment with amortized growth, so a large frame arriving in small chunks is not recopied each time. */
+  private appendToBuffer(chunk: Buffer): void {
+    if (this.bufferEnd + chunk.length > this.buffer.length) {
+      const pending = this.buffer.subarray(this.bufferStart, this.bufferEnd);
+      const needed = pending.length + chunk.length;
+      if (needed <= this.buffer.length) {
+        pending.copy(this.buffer, 0);
+      } else {
+        const next = Buffer.allocUnsafe(Math.max(this.buffer.length * 2, needed, 64 * 1024));
+        pending.copy(next, 0);
+        this.buffer = next;
+      }
+      this.bufferStart = 0;
+      this.bufferEnd = pending.length;
+    }
+    chunk.copy(this.buffer, this.bufferEnd);
+    this.bufferEnd += chunk.length;
   }
 
   private handleMessage(message: DapMessage, frameBytes: number): void {
