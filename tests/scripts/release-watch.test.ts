@@ -476,6 +476,57 @@ describe.skipIf(!POSIX)('sweep', () => {
     expect(out.done).toBe(false);
   });
 
+  it.each([
+    {
+      lookup: 'version',
+      payload: 'null',
+      version: 'null',
+      tags: JSON.stringify({ latest: '1.2.3' }),
+      evidence: 'npm view example-pkg@1.2.3 returned no version object',
+    },
+    {
+      lookup: 'version',
+      payload: '42',
+      version: '42',
+      tags: JSON.stringify({ latest: '1.2.3' }),
+      evidence: 'npm view example-pkg@1.2.3 returned no version object',
+    },
+    {
+      lookup: 'dist-tags',
+      payload: 'null',
+      version: JSON.stringify({ version: '1.2.3', 'dist.integrity': 'sha512-example' }),
+      tags: 'null',
+      evidence: 'npm view dist-tags returned no object',
+    },
+    {
+      lookup: 'dist-tags',
+      payload: '42',
+      version: JSON.stringify({ version: '1.2.3', 'dist.integrity': 'sha512-example' }),
+      tags: '42',
+      evidence: 'npm view dist-tags returned no object',
+    },
+  ])('reports npm unavailable for a non-object $lookup payload ($payload) and still runs custom probes', ({
+    version,
+    tags,
+    evidence,
+  }) => {
+    fakeGh({ runs: GREEN_RUNS });
+    fakeNpm({ version, tags });
+    const marker = join(work, 'npm-payload-probe.txt');
+    const probe = [process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1')`];
+    writeState({ package: 'example-pkg', started_at: hoursAgo(25), last_delay_seconds: 7200, probes: [probe] });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    expect(surfaceOf(out, 'npm')).toMatchObject({ status: 'unavailable' });
+    expect(surfaceOf(out, 'npm').evidence).toContain(evidence);
+    expect(surfaceOf(out, 'probe-1')).toMatchObject({ status: 'ok', evidence: 'exit:0' });
+    expect(existsSync(marker)).toBe(true);
+    expect(out.coverage_gaps).toEqual(['npm']);
+    expect(out.done).toBe(false);
+  });
+
   it('an npm network error is unavailable and keeps the window open even past 24 hours', () => {
     fakeGh({ runs: GREEN_RUNS });
     fakeNpm({ error: 'npm ERR! code ENOTFOUND' });

@@ -259,6 +259,24 @@ describe('pathfinder check-citations.mjs', () => {
     },
   );
 
+  it('does not strip inline-edge-like text inside quoted node labels', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A["Run -- flag"] --> B["Done<br/>src/a.ts:1"]\n```\n',
+    });
+    const uncited = run();
+    expect(uncited.status).toBe(1);
+    expect(uncited.report.problems).toContainEqual(
+      expect.objectContaining({ file: join('01-flowcharts', 'main.md'), kind: 'node-no-citation' }),
+    );
+
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A["Run -- flag<br/>src/a.ts:1"] --> B["Done<br/>src/a.ts:3"]\n```\n',
+    });
+    const cited = run();
+    expect(cited.status).toBe(0);
+    expect(cited.report).toEqual({ ok: true, problems: [] });
+  });
+
   it('preserves a cited node across a label-free property update', () => {
     writeArtifacts({
       flowchart: [

@@ -205,10 +205,80 @@ function stripEdgeLabels(text) {
     }
     out += char;
   }
-  return out
-    .replace(/(?<!-)--\s+[\s\S]+?\s+-->/g, ' --> ')
-    .replace(/(?<!=)==\s+[\s\S]+?\s+==>/g, ' ==> ')
-    .replace(/(?<![-.])-[.]\s+[\s\S]+?\s+[.]->/g, ' -.-> ');
+  const masked = maskInlineContexts(out);
+  const spans = [];
+  for (const { pattern, replacement } of [
+    { pattern: /(?<!-)--\s+[\s\S]+?\s+-->/g, replacement: ' --> ' },
+    { pattern: /(?<!=)==\s+[\s\S]+?\s+==>/g, replacement: ' ==> ' },
+    { pattern: /(?<![-.])-[.]\s+[\s\S]+?\s+[.]->/g, replacement: ' -.-> ' },
+  ]) {
+    for (const match of masked.matchAll(pattern)) {
+      spans.push({ start: match.index, end: match.index + match[0].length, replacement });
+    }
+  }
+  spans.sort((left, right) => right.start - left.start);
+  let stripped = out;
+  for (const span of spans) {
+    stripped = stripped.slice(0, span.start) + span.replacement + stripped.slice(span.end);
+  }
+  return stripped;
+}
+
+function consumeQuoted(text, start) {
+  let index = start + 1;
+  while (index < text.length) {
+    if (text[index] === '\\' && index + 1 < text.length) index += 2;
+    else if (text[index] === '"') return index + 1;
+    else index += 1;
+  }
+  return text.length;
+}
+
+function consumeDelimited(text, start) {
+  const stack = [matchingDelimiter(text[start])];
+  let index = start + 1;
+  while (index < text.length && stack.length > 0) {
+    const char = text[index];
+    if (char === '"') {
+      index = consumeQuoted(text, index);
+      continue;
+    }
+    if (char === '[' || char === '(' || char === '{') {
+      stack.push(matchingDelimiter(char));
+      index += 1;
+      continue;
+    }
+    if (char === ']' || char === ')' || char === '}') {
+      if (stack[stack.length - 1] !== char) return index;
+      stack.pop();
+      index += 1;
+      continue;
+    }
+    index += 1;
+  }
+  return index;
+}
+
+function maskInlineContexts(text) {
+  let masked = '';
+  for (let index = 0; index < text.length; ) {
+    const char = text[index];
+    if (char === '"') {
+      const end = consumeQuoted(text, index);
+      masked += ' '.repeat(end - index);
+      index = end;
+      continue;
+    }
+    if (char === '[' || char === '(' || char === '{') {
+      const end = consumeDelimited(text, index);
+      masked += ' '.repeat(end - index);
+      index = end;
+      continue;
+    }
+    masked += char;
+    index += 1;
+  }
+  return masked;
 }
 
 function maskMermaidStructures(text) {
