@@ -18,7 +18,7 @@ import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
-import { recordTddFields, tddFieldsOfBash, tddFieldsOfWrite, tddStateOn, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS } from './lib/tdd-guard.mjs';
+import { readTddRules, recordTddFields, tddFieldsOfBash, tddFieldsOfWrite, tddStateOn, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
@@ -28,6 +28,7 @@ import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
 import { compressToolOutput, compressedMarker, indexOriginal, isCompressedOutput, storeOriginal } from './lib/tool-output-compress.mjs';
@@ -1548,6 +1549,13 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
+    // Opt-in report chart (OMC_REPORT_METRIC=1): saves the chart of a report_metric call for the HUD. Never affects the hook.
+    if (process.env.OMC_REPORT_METRIC === '1') {
+      try {
+        await (await import(pathToFileURL(join(__dirname, 'lib', 'report-metric.mjs')).href)).recordReportMetric(data);
+      } catch { /* never breaks the hook */ }
+    }
+
     // Work-state registry of the opt-in Jev compaction point (changed files, git, open tasks, last error). A write that reported a failure
     // changed no file and resolves no error, so it is not recorded.
     if ((process.env.OMC_JEV || '').includes('compaction') && !structuredWriteFailure) {
@@ -1610,7 +1618,8 @@ async function main() {
       toolName === 'TaskCreate' ||
       toolName === 'TaskUpdate'
     ) {
-      processRememberTags(clippedToolOutput, directory);
+      // An off-record session (OMC_OFF_RECORD=1) writes no memory.
+      if (!offRecordMarkedSync(sessionId)) processRememberTags(clippedToolOutput, directory);
     }
 
     if (toolName === 'Skill' || toolName === 'skill') {
@@ -1654,13 +1663,14 @@ async function main() {
         if (contentSession) contentRules = postToolContentDecision(contentSession, { toolName, toolInput, toolResponseTexts: toolResponseTexts(rawResponse) });
       } catch { /* the content rules are skipped for this call */ }
     }
+
     // Opt-in TDD guard (OMC_TDD_GUARD): a successful write of a test file, and a test run (red or green), are recorded for the
     // PreToolUse guard. A failure marker in the output of a test run makes it red; without one it is green.
     if (tddStateOn()) {
       try {
         const fields = toolName === 'Bash'
           ? tddFieldsOfBash(toolInput.command, { failed: isNonZeroExitWithOutput(clippedToolOutput) || CLAUDE_FAILED_EXIT_LINE.test(clippedToolOutput) })
-          : TDD_WRITE_TOOLS.has(toolName) && !hasStructuredWriteFailure(rawResponse) ? tddFieldsOfWrite(data, directory) : [];
+          : TDD_WRITE_TOOLS.has(toolName) && !hasStructuredWriteFailure(rawResponse) ? tddFieldsOfWrite(data, directory, readTddRules(directory).rules) : [];
         if (fields.length > 0) {
           const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
           recordTddFields(writePath, fields);

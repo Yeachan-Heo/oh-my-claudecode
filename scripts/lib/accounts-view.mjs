@@ -16,6 +16,7 @@ const CAUSE_WORDS = {
   body_pattern: 'limit',
   unified_rejected: 'limit',
   throttle_limit: 'limit',
+  rate_limit: 'limit',
   billing: 'billing',
   forbidden: 'forbidden',
   auth_rejected: 'auth rejected',

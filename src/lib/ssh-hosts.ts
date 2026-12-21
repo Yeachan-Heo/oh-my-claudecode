@@ -7,7 +7,7 @@
  * wins and the project entry is skipped.
  */
 
-import { closeSync, fstatSync, readSync, realpathSync, statSync } from 'fs';
+import { closeSync, fstatSync, readSync, realpathSync, statSync, watchFile } from 'fs';
 import { isIPv6 } from 'net';
 import { basename, dirname, isAbsolute, join, resolve } from 'path';
 import { z } from 'zod';
@@ -30,12 +30,14 @@ const ADDRESS_MESSAGE =
 const USER_MESSAGE = 'user has the same form as host';
 const PORT_MESSAGE = 'port must be an integer from 1 to 65535';
 const KEY_MESSAGE = 'key must be an absolute path to an existing file';
+const ROOT_MESSAGE = 'root must be an absolute path of at most 4096 characters, without a NUL character';
 
 export const sshHostScopeSchema = z.enum(['user', 'project']);
 export type SshHostScope = z.infer<typeof sshHostScopeSchema>;
 
 const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const ADDRESS_PATTERN = /^[A-Za-z0-9._:\[\]-]{1,253}$/;
+const WATCH_INTERVAL_MS = 2000;
 
 function addressSchema(message: string) {
   return z
@@ -61,6 +63,10 @@ const sshHostEntrySchema = z.object(
       .string({ required_error: KEY_MESSAGE, invalid_type_error: KEY_MESSAGE })
       .refine((value) => isAbsolute(value) && isKeyFile(value), KEY_MESSAGE)
       .refine((value) => !/[$%]/.test(value), 'key path must not contain "$" or "%"')
+      .optional(),
+    root: z
+      .string({ required_error: ROOT_MESSAGE, invalid_type_error: ROOT_MESSAGE })
+      .refine((value) => value.startsWith('/') && value.length <= 4096 && !value.includes('\0'), ROOT_MESSAGE)
       .optional(),
   },
   { required_error: 'the entry is not an object', invalid_type_error: 'the entry is not an object' },
@@ -255,4 +261,37 @@ export function loadSshHosts(): SshHost[] {
   const projectPath = projectSshHostsPathOrWarn();
   if (projectPath !== undefined) addFileHosts(hosts, 'project', projectPath);
   return [...hosts.values()];
+}
+
+const changeListeners = new Set<() => void>();
+
+/** Calls `listener` after a registry file or a host-info file changed. Returns the function that removes it. */
+export function onSshHostsChanged(listener: () => void): () => void {
+  changeListeners.add(listener);
+  return () => {
+    changeListeners.delete(listener);
+  };
+}
+
+/** Calls every listener. A listener that throws is reported and does not stop the others or the caller. */
+export function notifySshHostsChanged(): void {
+  for (const listener of changeListeners) {
+    try {
+      listener();
+    } catch (error) {
+      console.error(`ssh host registry listener failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+}
+
+/** Polls both registry files and notifies the listeners when one of them changes. The watcher does not keep the process alive. */
+export function watchSshHostFiles(): void {
+  const paths = [userSshHostsPath()];
+  const projectPath = projectSshHostsPathOrWarn();
+  if (projectPath !== undefined) paths.push(projectPath);
+  for (const path of paths) {
+    watchFile(path, { interval: WATCH_INTERVAL_MS, persistent: false }, (curr, prev) => {
+      if (curr.mtimeMs !== prev.mtimeMs || curr.size !== prev.size) notifySshHostsChanged();
+    });
+  }
 }

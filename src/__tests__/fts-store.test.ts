@@ -12,7 +12,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { add, fetch, openStore, pruneFtsStores, search } from '../../scripts/lib/fts-store.mjs';
+import {
+  add,
+  closeStore,
+  fetch,
+  getMeta,
+  getRow,
+  neighbors,
+  openStore,
+  pruneFtsStores,
+  search,
+  setMeta,
+  upsert,
+} from '../../scripts/lib/fts-store.mjs';
 
 const MODULE_URL = pathToFileURL(fileURLToPath(new URL('../../scripts/lib/fts-store.mjs', import.meta.url))).href;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -225,5 +237,81 @@ describe('fts-store: retention', () => {
     expect(removed).toBe(1);
     expect(search(output, 'retained')).toEqual([]);
     expect(search(mem, 'retained')).toHaveLength(1);
+  });
+});
+
+describe('fts-store: row index (upsert)', () => {
+  const rowsOf = (texts: string[]) =>
+    texts.map((text, index) => ({ key: `row${index + 1}`, pos: index + 1, text, created: 1_000 + index }));
+
+  it('stores rows by kind, ref and key, and reports them with their position and time', () => {
+    const store = openStore('mem', { stateRoot: makeStateRoot(), retentionDays: null })!;
+    expect(upsert(store, 'transcript', 'ref-a', rowsOf(['first row', 'second row']))).toEqual({ added: 2, removed: 0 });
+    expect(getRow(store, 'row2')).toMatchObject({
+      key: 'row2', kind: 'transcript', ref: 'ref-a', pos: 2, text: 'second row', created: 1_001, session: null,
+    });
+    expect(getRow(store, 'missing')).toBeNull();
+    closeStore(store);
+  });
+
+  it('reports nothing added for identical rows, one added for a changed row, and one removed for a dropped row', () => {
+    const store = openStore('mem', { stateRoot: makeStateRoot(), retentionDays: null })!;
+    upsert(store, 'transcript', 'ref-a', rowsOf(['alpha entry', 'beta entry']));
+    expect(upsert(store, 'transcript', 'ref-a', rowsOf(['alpha entry', 'beta entry']))).toEqual({ added: 0, removed: 0 });
+    expect(upsert(store, 'transcript', 'ref-a', rowsOf(['alpha entry', 'gamma entry']))).toEqual({ added: 1, removed: 0 });
+    expect(search(store, 'gamma')).toHaveLength(1);
+    expect(search(store, 'beta')).toEqual([]);
+    expect(upsert(store, 'transcript', 'ref-a', rowsOf(['alpha entry']))).toEqual({ added: 0, removed: 1 });
+    expect(getRow(store, 'row2')).toBeNull();
+    closeStore(store);
+  });
+
+  it('filters search by exact kind and by creation time', () => {
+    const store = openStore('mem', { stateRoot: makeStateRoot(), retentionDays: null })!;
+    upsert(store, 'transcript', 'ref-a', [{ key: 't1', pos: 1, text: 'shared token here', created: 1_000 }]);
+    upsert(store, 'observation', 'obs-1', [{ key: 'o1', pos: 1, text: 'shared token observed', created: 2_000_000_000_000 }]);
+    expect(search(store, 'shared').map((hit) => hit.kind).sort()).toEqual(['observation', 'transcript']);
+    expect(search(store, 'shared', { kind: 'observation' }).map((hit) => hit.key)).toEqual(['o1']);
+    expect(search(store, 'shared', { kind: 'transcript' }).map((hit) => hit.key)).toEqual(['t1']);
+    expect(search(store, 'shared', { since: 1_500_000_000_000 }).map((hit) => hit.key)).toEqual(['o1']);
+    closeStore(store);
+  });
+
+  it('returns the entries around a row of the same source, in position order', () => {
+    const store = openStore('mem', { stateRoot: makeStateRoot(), retentionDays: null })!;
+    upsert(store, 'transcript', 'ref-a', rowsOf(['one', 'two', 'three', 'four', 'five']));
+    upsert(store, 'transcript', 'ref-b', [{ key: 'other', pos: 3, text: 'other source', created: 5 }]);
+    expect(neighbors(store, 'row3', { before: 1, after: 1 })?.map((row) => row.text)).toEqual(['two', 'three', 'four']);
+    expect(neighbors(store, 'row1', { before: 2, after: 0 })?.map((row) => row.text)).toEqual(['one']);
+    expect(neighbors(store, 'missing', { before: 1, after: 1 })).toBeNull();
+    closeStore(store);
+  });
+
+  it('keeps rows of an index without retention when the purge runs', () => {
+    const stateRoot = makeStateRoot();
+    const store = openStore('mem', { stateRoot, retentionDays: null })!;
+    upsert(store, 'transcript', 'ref-old', [{ key: 'old1', pos: 1, text: 'old entry', created: Date.now() - 30 * DAY_MS }]);
+    closeStore(store);
+    expect(pruneFtsStores(stateRoot)).toBe(0);
+    const again = openStore('mem', { stateRoot, retentionDays: null })!;
+    expect(getRow(again, 'old1')?.text).toBe('old entry');
+    closeStore(again);
+  });
+
+  it('rejects a bad kind, a duplicate row key and a negative position', () => {
+    const store = openStore('mem', { stateRoot: makeStateRoot(), retentionDays: null })!;
+    expect(() => upsert(store, 'Bad Kind', 'ref', [])).toThrow(TypeError);
+    expect(() => upsert(store, 'transcript', 'ref', rowsOf(['a', 'b']).map((row) => ({ ...row, key: 'same' })))).toThrow(TypeError);
+    expect(() => upsert(store, 'transcript', 'ref', [{ key: 'k', pos: -1, text: 'x', created: 1 }])).toThrow(TypeError);
+    closeStore(store);
+  });
+
+  it('stores metadata values by key and overwrites them', () => {
+    const store = openStore('mem', { stateRoot: makeStateRoot(), retentionDays: null })!;
+    expect(getMeta(store, 'source:x')).toBeNull();
+    setMeta(store, 'source:x', '1');
+    setMeta(store, 'source:x', '2');
+    expect(getMeta(store, 'source:x')).toBe('2');
+    closeStore(store);
   });
 });

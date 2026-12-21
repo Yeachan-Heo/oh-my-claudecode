@@ -1,0 +1,238 @@
+/**
+ * The ssh file tools (ssh_read, ssh_write, ssh_edit, ssh_search) with a fake ssh (fixtures/fake-ssh.sh) that runs the
+ * remote python3 program locally under a temporary root. Covers the opt-in group, the line endings and the BOM of an
+ * edit, the stale check, the root boundary, the size limits, the connection failure, and the .gitignore rule of search.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'crypto';
+import { execFileSync } from 'child_process';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { buildAllTools, buildListToolsResponse } from '../../mcp/tool-registry.js';
+import { buildOptInTools } from '../opt-in-tools.js';
+import { sshFileTools } from '../ssh-file-tools.js';
+
+type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+type FileTool = {
+  name: string;
+  annotations?: Record<string, boolean>;
+  handler: (args: unknown) => Promise<ToolResult>;
+};
+
+const FIXTURE = join(import.meta.dirname, 'fixtures', 'fake-ssh.sh');
+const FILE_TOOL_NAMES = ['ssh_read', 'ssh_write', 'ssh_edit', 'ssh_search'];
+const posix = process.platform !== 'win32';
+const MIB = 1024 * 1024;
+
+let base: string;
+let rootDir: string;
+let bin: string;
+let callsLog: string;
+let savedEnv: Record<string, string | undefined>;
+let savedCwd: string;
+
+function tool(name: string): FileTool {
+  const found = sshFileTools.find((candidate) => candidate.name === name);
+  if (!found) throw new Error(`no ssh file tool named ${name}`);
+  return found as unknown as FileTool;
+}
+
+function sha256(bytes: Buffer | string): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+function registerHosts(entries: unknown[]): void {
+  mkdirSync(process.env.OMC_HOME as string, { recursive: true });
+  writeFileSync(join(process.env.OMC_HOME as string, 'ssh-hosts.json'), JSON.stringify(entries));
+}
+
+function callCount(): number {
+  return existsSync(callsLog) ? readFileSync(callsLog, 'utf8').split('\n').filter((line) => line.length > 0).length : 0;
+}
+
+beforeEach(() => {
+  base = mkdtempSync(join(tmpdir(), 'omc-ssh-files-'));
+  rootDir = join(base, 'srv-app');
+  bin = join(base, 'bin');
+  mkdirSync(rootDir);
+  mkdirSync(bin);
+  copyFileSync(FIXTURE, join(bin, 'ssh'));
+  chmodSync(join(bin, 'ssh'), 0o755);
+  callsLog = join(base, 'calls.log');
+  savedCwd = process.cwd();
+  savedEnv = {
+    OMC_HOME: process.env.OMC_HOME,
+    OMC_SSH_BIN: process.env.OMC_SSH_BIN,
+    FAKE_SSH_CALLS: process.env.FAKE_SSH_CALLS,
+    FAKE_SSH_MODE: process.env.FAKE_SSH_MODE,
+  };
+  process.env.OMC_HOME = join(base, 'omc-home');
+  process.env.OMC_SSH_BIN = join(bin, 'ssh');
+  process.env.FAKE_SSH_CALLS = callsLog;
+  delete process.env.FAKE_SSH_MODE;
+  registerHosts([{ name: 'prod', host: 'example.com', root: rootDir }]);
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+});
+
+afterEach(() => {
+  process.chdir(savedCwd);
+  for (const [key, value] of Object.entries(savedEnv)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  vi.restoreAllMocks();
+  rmSync(base, { recursive: true, force: true });
+});
+
+describe('ssh file tools registration', () => {
+  it('is registered only when the ssh-files group is enabled, and the group holds exactly the four tools', () => {
+    const listed = (env: Record<string, string>) =>
+      buildListToolsResponse('', buildAllTools(env)).tools.map((entry) => entry.name);
+    expect(listed({})).not.toContain('ssh_read');
+    expect(listed({ OMC_ENABLE_TOOLS: 'ssh-files' }).filter((name) => name.startsWith('ssh_'))).toEqual(
+      expect.arrayContaining(FILE_TOOL_NAMES),
+    );
+    expect(
+      listed({ OMC_ENABLE_TOOLS: 'ssh-files' })
+        .filter((name) => FILE_TOOL_NAMES.includes(name))
+        .sort(),
+    ).toEqual([...FILE_TOOL_NAMES].sort());
+    expect(buildOptInTools({ OMC_ENABLE_TOOLS: 'ssh-files', OMC_DISABLE_TOOLS: 'ssh-files' }).map((t) => t.name)).not.toContain(
+      'ssh_read',
+    );
+  });
+
+  it('marks the reads as read-only and the writes as destructive, all open-world', () => {
+    expect(tool('ssh_read').annotations).toEqual({ readOnlyHint: true, openWorldHint: true });
+    expect(tool('ssh_search').annotations).toEqual({ readOnlyHint: true, openWorldHint: true });
+    expect(tool('ssh_write').annotations).toEqual({ destructiveHint: true, openWorldHint: true });
+    expect(tool('ssh_edit').annotations).toEqual({ destructiveHint: true, openWorldHint: true });
+  });
+});
+
+describe.skipIf(!posix)('ssh file tools against a fake ssh', () => {
+  it('writes a file in a new directory, then edits it and keeps its CRLF line endings', async () => {
+    const written = await tool('ssh_write').handler({ host: 'prod', path: 'a/b.txt', content: 'x\r\ny\r\n' });
+    expect(written.isError).toBeFalsy();
+    expect(readFileSync(join(rootDir, 'a', 'b.txt'))).toEqual(Buffer.from('x\r\ny\r\n'));
+    const edited = await tool('ssh_edit').handler({ host: 'prod', path: 'a/b.txt', old_text: 'x', new_text: 'z' });
+    expect(edited.isError).toBeFalsy();
+    expect(readFileSync(join(rootDir, 'a', 'b.txt'))).toEqual(Buffer.from('z\r\ny\r\n'));
+  });
+
+  it('keeps a UTF-8 byte order mark when an edit changes the file', async () => {
+    writeFileSync(join(rootDir, 'bom.txt'), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('x\n')]));
+    const edited = await tool('ssh_edit').handler({ host: 'prod', path: 'bom.txt', old_text: 'x', new_text: 'y' });
+    expect(edited.isError).toBeFalsy();
+    expect(readFileSync(join(rootDir, 'bom.txt'))).toEqual(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('y\n')]));
+  });
+
+  it('refuses an edit whose expected_sha256 is from before an outside change, and leaves the file as it is', async () => {
+    await tool('ssh_write').handler({ host: 'prod', path: 'app.txt', content: 'x\n' });
+    const before = sha256('x\n');
+    writeFileSync(join(rootDir, 'app.txt'), 'changed outside\n');
+    const result = await tool('ssh_edit').handler({
+      host: 'prod',
+      path: 'app.txt',
+      old_text: 'x',
+      new_text: 'z',
+      expected_sha256: before,
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('stale');
+    expect(readFileSync(join(rootDir, 'app.txt'), 'utf8')).toBe('changed outside\n');
+  });
+
+  it('refuses an edit whose old text occurs twice unless replace_all is set', async () => {
+    writeFileSync(join(rootDir, 'twice.txt'), 'ab ab\n');
+    const refused = await tool('ssh_edit').handler({ host: 'prod', path: 'twice.txt', old_text: 'ab', new_text: 'cd' });
+    expect(refused.isError).toBe(true);
+    expect(readFileSync(join(rootDir, 'twice.txt'), 'utf8')).toBe('ab ab\n');
+    const replaced = await tool('ssh_edit').handler({
+      host: 'prod',
+      path: 'twice.txt',
+      old_text: 'ab',
+      new_text: 'cd',
+      replace_all: true,
+    });
+    expect(replaced.isError).toBeFalsy();
+    expect(readFileSync(join(rootDir, 'twice.txt'), 'utf8')).toBe('cd cd\n');
+  });
+
+  it('refuses a path that leaves the root, and a symlink in the root that points outside it', async () => {
+    const parent = await tool('ssh_read').handler({ host: 'prod', path: '../etc/passwd' });
+    expect(parent.isError).toBe(true);
+    expect(parent.content[0].text).toContain('outside_root');
+    symlinkSync('/etc', join(rootDir, 'etc-link'));
+    const link = await tool('ssh_read').handler({ host: 'prod', path: 'etc-link/passwd' });
+    expect(link.isError).toBe(true);
+    expect(link.content[0].text).toContain('outside_root');
+  });
+
+  it('returns a window of ten lines of a large text file, with the next start line', async () => {
+    writeFileSync(join(rootDir, 'long.txt'), Array.from({ length: 1000 }, (_, index) => `line ${index + 1}`).join('\n') + '\n');
+    const result = await tool('ssh_read').handler({ host: 'prod', path: 'long.txt', start: 1, lines: 10 });
+    expect(result.isError).toBeFalsy();
+    const contentLines = result.content[0].text.split('\n').filter((line) => /^\d+: /.test(line));
+    expect(contentLines).toHaveLength(10);
+    expect(contentLines[0]).toBe('1: line 1');
+    expect(result.content[0].text).toContain('more: use start=11');
+  });
+
+  it('caps one read at 50 KB and continues the window from the next line', async () => {
+    const line = 'a'.repeat(1000);
+    writeFileSync(join(rootDir, 'wide.txt'), Array.from({ length: 200 }, () => line).join('\n') + '\n');
+    const result = await tool('ssh_read').handler({ host: 'prod', path: 'wide.txt' });
+    expect(Buffer.byteLength(result.content[0].text)).toBeLessThanOrEqual(50 * 1024);
+    expect(result.content[0].text).toMatch(/more: use start=\d+/);
+  });
+
+  it('refuses a file over 16 MiB with too_large', async () => {
+    writeFileSync(join(rootDir, 'big.bin'), Buffer.alloc(17 * MIB, 0x61));
+    const result = await tool('ssh_read').handler({ host: 'prod', path: 'big.bin' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('too_large');
+  });
+
+  it('reports connection_failed when ssh exits 255 without a result, and a write is sent only once', async () => {
+    process.env.FAKE_SSH_MODE = 'unreachable';
+    const result = await tool('ssh_write').handler({ host: 'prod', path: 'never.txt', content: 'x\n' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('connection_failed');
+    expect(callCount()).toBe(1);
+    expect(existsSync(join(rootDir, 'never.txt'))).toBe(false);
+  });
+
+  it('searches with a regex and skips the files that .gitignore lists in a git repository', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: rootDir });
+    writeFileSync(join(rootDir, '.gitignore'), 'build/\n');
+    mkdirSync(join(rootDir, 'build'));
+    writeFileSync(join(rootDir, 'build', 'out.txt'), 'needle in build\n');
+    mkdirSync(join(rootDir, 'src'));
+    writeFileSync(join(rootDir, 'src', 'app.txt'), 'needle here\n');
+    const result = await tool('ssh_search').handler({ host: 'prod', pattern: 'need[l]e' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('src/app.txt:1: needle here');
+    expect(result.content[0].text).not.toContain('build/out.txt');
+    expect(result.content[0].text).toContain('incomplete: false');
+  });
+
+  it('refuses a host without a root, with the advice to add one', async () => {
+    registerHosts([{ name: 'bare', host: 'example.com' }]);
+    const result = await tool('ssh_read').handler({ host: 'bare', path: 'app.txt' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('omc ssh add --root');
+    expect(callCount()).toBe(0);
+  });
+});

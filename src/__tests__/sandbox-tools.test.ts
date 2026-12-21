@@ -1,0 +1,223 @@
+/**
+ * The sandbox tools (sandbox_run, sandbox_batch, store_add): their registration behind OMC_ENABLE_TOOLS=sandbox and
+ * OMC_DISABLE_TOOLS, the run of python, node and bash in a child process with a 30 s limit, and the reply of a large
+ * output: its best chunks for `intent` and its sha, which output_fetch reads back from the output index.
+ */
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { buildAllTools, getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
+
+const SWITCHES = ['OMC_STATE_DIR', 'OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS', 'OMC_OUTPUT_INDEX'] as const;
+const SANDBOX = { OMC_ENABLE_TOOLS: 'sandbox', OMC_OUTPUT_INDEX: '1' };
+const REPLY_MAX_BYTES = 3000;
+const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
+
+type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+
+let stateDir = '';
+let saved: Record<string, string | undefined> = {};
+
+beforeAll(() => {
+  stateDir = mkdtempSync(join(tmpdir(), 'omc-sandbox-tools-'));
+  saved = Object.fromEntries(SWITCHES.map((name) => [name, process.env[name]]));
+  for (const name of SWITCHES) delete process.env[name];
+  process.env.OMC_STATE_DIR = stateDir;
+});
+
+afterAll(() => {
+  for (const [name, value] of Object.entries(saved)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  rmSync(stateDir, { recursive: true, force: true });
+});
+
+function toolNamed(name: string, env: Record<string, string> = SANDBOX): ToolDef {
+  const tool = buildAllTools(env).find((t) => t.name === name);
+  if (!tool) throw new Error(`${name} is not registered with ${JSON.stringify(env)}`);
+  return tool;
+}
+
+const call = (name: string, args: Record<string, unknown>): Promise<Reply> =>
+  toolNamed(name).handler(args) as Promise<Reply>;
+
+const replyText = (reply: Reply) => reply.content.map((part) => part.text).join('\n');
+
+const SHA_IN_TEXT = /sha=([0-9a-f]{12})/;
+
+describe('sandbox tools: registration', () => {
+  it('are not registered without OMC_ENABLE_TOOLS=sandbox', () => {
+    for (const env of [{}, { OMC_ENABLE_TOOLS: 'sqlite' }]) {
+      const names = buildAllTools(env).map((tool) => tool.name);
+      expect(names, JSON.stringify(env)).not.toContain('sandbox_run');
+    }
+  });
+
+  it('are registered with OMC_ENABLE_TOOLS=sandbox in the sandbox category, with destructiveHint', () => {
+    const tool = toolNamed('sandbox_run');
+    expect(tool.category).toBe('sandbox');
+    expect(tool.annotations?.destructiveHint).toBe(true);
+  });
+
+  it('are hidden by OMC_DISABLE_TOOLS=sandbox and only by it', () => {
+    const tools = buildAllTools(SANDBOX);
+    const disabled = getEnabledTools('sandbox', tools).map((tool) => tool.name);
+    expect(disabled).not.toContain('sandbox_run');
+    const other = getEnabledTools('lsp', tools).map((tool) => tool.name);
+    expect(other).toContain('sandbox_run');
+  });
+});
+
+describe('sandbox_run: a child process with a 30 s limit', () => {
+  it('returns the stdout of a short python program whole', async () => {
+    const reply = await call('sandbox_run', { language: 'python', code: 'print(1)' });
+    expect(reply.isError).toBeUndefined();
+    expect(replyText(reply)).toBe('1');
+  });
+
+  it('runs node and bash the same way', async () => {
+    expect(replyText(await call('sandbox_run', { language: 'node', code: 'console.log(1 + 1)' }))).toBe('2');
+    expect(replyText(await call('sandbox_run', { language: 'bash', code: 'echo hi' }))).toBe('hi');
+  });
+
+  it('answers the exit code of a failing program and its stderr', async () => {
+    const reply = await call('sandbox_run', { language: 'bash', code: 'echo out; echo err >&2; exit 3' });
+    expect(replyText(reply)).toContain('out');
+    expect(replyText(reply)).toContain('err');
+    expect(replyText(reply)).toContain('exit 3');
+  });
+
+  it('keeps the best chunks for intent of a large output, with its sha, within 3 000 bytes', async () => {
+    const reply = await call('sandbox_run', {
+      language: 'python',
+      code: "print('x'*100000+'NEEDLE')",
+      intent: 'NEEDLE',
+    });
+    const text = replyText(reply);
+    expect(reply.isError).toBeUndefined();
+    expect(text).toContain('NEEDLE');
+    expect(text).toMatch(SHA_IN_TEXT);
+    expect(bytes(text)).toBeLessThanOrEqual(REPLY_MAX_BYTES);
+  });
+
+  it('gives the original of a large output back with output_fetch {sha}', async () => {
+    const code = 'for i in range(3000):\n    print("row " + str(i))\nprint("TAILMARK")';
+    const reply = await call('sandbox_run', { language: 'python', code });
+    const sha = SHA_IN_TEXT.exec(replyText(reply))?.[1];
+    expect(sha).toBeDefined();
+    const fetched = await call('output_fetch', { sha, pattern: 'TAILMARK' });
+    expect(replyText(fetched)).toContain('TAILMARK');
+  });
+
+  it('keeps the head and the tail of a large output without intent, with its sha', async () => {
+    const reply = await call('sandbox_run', { language: 'python', code: "print('HEADMARK' + 'z'*30000 + 'ENDMARK')" });
+    const text = replyText(reply);
+    expect(text).toContain('HEADMARK');
+    expect(text).toContain('ENDMARK');
+    expect(text).toMatch(SHA_IN_TEXT);
+    expect(bytes(text)).toBeLessThanOrEqual(REPLY_MAX_BYTES);
+  });
+
+  it('stops a program that runs longer than 30 s, below 32 s', async () => {
+    const started = Date.now();
+    const reply = await call('sandbox_run', { language: 'bash', code: 'sleep 60' });
+    const elapsed = Date.now() - started;
+    expect(reply.isError).toBe(true);
+    expect(replyText(reply)).toContain('timed out after 30 s');
+    expect(elapsed).toBeLessThan(32_000);
+  }, 60_000);
+
+  it('refuses a language it does not run', () => {
+    const tool = toolNamed('sandbox_run');
+    const parsed = (tool.schema as Record<string, { safeParse: (v: unknown) => { success: boolean } }>).language;
+    expect(parsed.safeParse('ruby').success).toBe(false);
+  });
+});
+
+describe('sandbox_batch: commands in order, their outputs in the index, hits for queries', () => {
+  it('is registered in the sandbox category with destructiveHint', () => {
+    const tool = toolNamed('sandbox_batch');
+    expect(tool.category).toBe('sandbox');
+    expect(tool.annotations?.destructiveHint).toBe(true);
+  });
+
+  it('answers each command with its exit code and sha, and the hits of a query among the batch outputs', async () => {
+    const reply = await call('sandbox_batch', { commands: ['echo alpha', 'echo beta; echo gamma >&2; exit 2'], queries: ['gamma'] });
+    const text = replyText(reply);
+    expect(reply.isError).toBeUndefined();
+    expect(text).toMatch(/\[1\] exit 0 sha=[0-9a-f]{12}/);
+    expect(text).toMatch(/\[2\] exit 2 sha=[0-9a-f]{12}/);
+    expect(text).toMatch(/query "gamma": \d hit\(s\)/);
+    expect(text).toMatch(/sha=[0-9a-f]{12} [\s\S]*gamma/);
+  });
+
+  it('says no hit for a query that no output of the batch contains', async () => {
+    const reply = await call('sandbox_batch', { commands: ['echo alpha'], queries: ['zzqnomatchword'] });
+    expect(replyText(reply)).toContain('query "zzqnomatchword": no hit');
+  });
+
+  it('refuses more than 10 commands and more than 5 queries', async () => {
+    expect((await call('sandbox_batch', { commands: Array.from({ length: 11 }, () => 'echo x') })).isError).toBe(true);
+    expect((await call('sandbox_batch', { commands: ['echo x'], queries: ['a', 'b', 'c', 'd', 'e', 'f'] })).isError).toBe(true);
+  });
+});
+
+describe('store_add: files, directories and URLs as doc: sources', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('is registered in the sandbox category with destructiveHint', () => {
+    const tool = toolNamed('store_add');
+    expect(tool.category).toBe('sandbox');
+    expect(tool.annotations?.destructiveHint).toBe(true);
+  });
+
+  it('indexes a project file and finds its words with output_search source doc:', async () => {
+    const reply = await call('store_add', { path: 'package.json', label: 'pkgjson' });
+    expect(reply.isError).toBeUndefined();
+    expect(replyText(reply)).toContain('1 document(s) under doc:pkgjson');
+    expect(replyText(reply)).toMatch(/sha=[0-9a-f]{12} package\.json/);
+    const hits = replyText(await call('output_search', { query: 'claudecode', source: 'doc:' }));
+    expect(hits).toContain('doc:pkgjson');
+  });
+
+  it('indexes the text files of a project directory', async () => {
+    const reply = await call('store_add', { path: 'src/tools/sandbox', label: 'sandboxsrc' });
+    expect(reply.isError).toBeUndefined();
+    expect(replyText(reply)).toMatch(/\d+ document\(s\) under doc:sandboxsrc/);
+    expect(replyText(reply)).toContain('store-add.ts');
+  });
+
+  it('refuses a URL in the metadata range before it requests it', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const reply = await call('store_add', { url: 'http://169.254.169.254/', label: 'meta' });
+    expect(reply.isError).toBe(true);
+    expect(replyText(reply)).toContain('blocked');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('indexes a text URL reply, and refuses a reply that is not text', async () => {
+    vi.stubGlobal('fetch', async () => new Response('hello from the stub page', { headers: { 'content-type': 'text/plain' } }));
+    const reply = await call('store_add', { url: 'https://example.com/page', label: 'web' });
+    expect(reply.isError).toBeUndefined();
+    expect(replyText(reply)).toContain('1 document(s) under doc:web');
+    expect(replyText(await call('output_search', { query: 'stub', source: 'doc:' }))).toContain('doc:web');
+
+    vi.stubGlobal('fetch', async () => new Response('\x89PNG', { headers: { 'content-type': 'image/png' } }));
+    const image = await call('store_add', { url: 'https://example.com/image.png', label: 'web' });
+    expect(image.isError).toBe(true);
+    expect(replyText(image)).toContain('is not text');
+  });
+
+  it('refuses both path and url, a label with a space, and a path outside the project', async () => {
+    expect((await call('store_add', { path: 'README.md', url: 'https://example.com/', label: 'x' })).isError).toBe(true);
+    expect((await call('store_add', { label: 'x' })).isError).toBe(true);
+    expect((await call('store_add', { path: 'README.md', label: 'bad label' })).isError).toBe(true);
+    expect((await call('store_add', { path: '/etc/hosts', label: 'hosts' })).isError).toBe(true);
+  });
+});

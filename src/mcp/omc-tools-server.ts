@@ -23,6 +23,7 @@ export interface OmcToolContext {
 interface ToolDef {
   name: string;
   description: string;
+  describe?: () => string;
   category?: ToolCategory;
   schema: Record<string, unknown>;
   handler: (args: unknown, context?: OmcToolContext) => Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }>;
@@ -54,7 +55,7 @@ const buildSdkTools = (context?: OmcToolContext) =>
         : t;
     return tool(
       def.name,
-      def.description,
+      def.describe?.() ?? def.description,
       def.schema as Parameters<typeof tool>[2],
       async (args: unknown) => await def.handler(args, context)
     );
@@ -137,6 +138,7 @@ interface ToolNameFilterOptions {
   includeDesktop?: boolean;
   includeOutput?: boolean;
   includeRecall?: boolean;
+  includeReportMetric?: boolean;
 }
 
 function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategory> {
@@ -158,6 +160,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
     includeDesktop = true,
     includeOutput = true,
     includeRecall = true,
+    includeReportMetric = true,
   } = options || {};
 
   const excludedCategories = new Set<ToolCategory>();
@@ -178,6 +181,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
   if (!includeDesktop) excludedCategories.add(TOOL_CATEGORIES.DESKTOP);
   if (!includeOutput) excludedCategories.add(TOOL_CATEGORIES.OUTPUT);
   if (!includeRecall) excludedCategories.add(TOOL_CATEGORIES.RECALL);
+  if (!includeReportMetric) excludedCategories.add(TOOL_CATEGORIES.REPORT_METRIC);
   return excludedCategories;
 }
 

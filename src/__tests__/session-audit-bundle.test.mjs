@@ -115,6 +115,19 @@ describe('session audit bundle', () => {
     expect(text).toContain('[REDACTED]');
   });
 
+  it('drops private tags and their text from the bundle only with OMC_PRIVATE_TAGS=1', () => {
+    const sid = 'sess-private';
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Deploy <private>secret plan</private> now.' } }),
+    ].join('\n') + '\n');
+    const on = run(['--session', sid, '--cwd', work], { env: { OMC_STATE_DIR: join(root, 'state-private-on'), OMC_PRIVATE_TAGS: '1' } });
+    expect(on.status, on.stderr).toBe(0);
+    expect(readFileSync(JSON.parse(on.stdout).bundlePath, 'utf8')).not.toContain('secret plan');
+    const off = run(['--session', sid, '--cwd', work], { env: { OMC_STATE_DIR: join(root, 'state-private-off') } });
+    expect(off.status, off.stderr).toBe(0);
+    expect(readFileSync(JSON.parse(off.stdout).bundlePath, 'utf8')).toContain('secret plan');
+  });
+
   it('keeps every line of the bundle file under 2000 characters, even for an 8000-character request', () => {
     const sid = 'sess-long';
     const long = `${wordsOf(7980)} <tag> ${wordsOf(12)}`;

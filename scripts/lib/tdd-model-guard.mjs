@@ -5,6 +5,7 @@
 // DENY, or a missing binary lets the write through. Time limit 20 s. The binary is OMC_TDD_GUARD_CLAUDE_BIN when set (tests use a
 // stub), otherwise claude from PATH. The idea of a model check comes from tdd-guard (MIT); the text here is written for this guard.
 import { createRequire } from 'node:module';
+import { DEFAULT_TDD_INSTRUCTIONS, readTddInstructions } from './tdd-guard.mjs';
 
 const require = createRequire(import.meta.url);
 const { runClaudeChild } = require('../provider/lib/claude-child.cjs');
@@ -13,15 +14,13 @@ export const MODEL_TIMEOUT_MS = 20000;
 const MAX_CHANGE_CHARS = 6000;
 const MAX_REASON_CHARS = 300;
 
-const SYSTEM_PROMPT = [
-  'You guard a test-first workflow for one edit of a source file.',
-  'Answer DENY when the edit breaks one of these rules:',
-  '1. It implements behaviour that no failing test asks for yet.',
-  '2. It implements more than the failing test requires.',
-  '3. It adds more than one new test at once.',
-  'Otherwise answer ALLOW.',
-  'Answer with one line: ALLOW, or DENY: <one short sentence with the reason>.',
-].join('\n');
+const SYSTEM_HEAD = ['You guard a test-first workflow for one edit of a source file.', 'Answer DENY when the edit breaks one of these rules:'];
+const SYSTEM_TAIL = ['Otherwise answer ALLOW.', 'Answer with one line: ALLOW, or DENY: <one short sentence with the reason>.'];
+
+/** The system prompt: the three rules of instructions.md (<project>/.omc/tdd-guard) when the file exists, else the default rules. */
+export function systemPromptOf(instructions) {
+  return [...SYSTEM_HEAD, instructions ?? DEFAULT_TDD_INSTRUCTIONS.trim(), ...SYSTEM_TAIL].join('\n');
+}
 
 const isStamp = (value) => typeof value === 'number' && Number.isFinite(value);
 
@@ -44,7 +43,7 @@ export function parseModelAnswer(stdout) {
  * The refusal of the model for one write, or null when the write may go on. `rel` is the path relative to the project,
  * `data` the PreToolUse payload, `state` the parsed tdd-guard.json. The model sees the change and the test state.
  */
-export async function modelTddRefusal({ rel, data, state, env = process.env }) {
+export async function modelTddRefusal({ rel, data, state, env = process.env, projectDir }) {
   if (!isStamp(state.skillAt)) return null;
   try {
     const redAfterEdit = isStamp(state.lastRedAt) && (!isStamp(state.lastTestEditAt) || state.lastRedAt > state.lastTestEditAt);
@@ -58,7 +57,7 @@ export async function modelTddRefusal({ rel, data, state, env = process.env }) {
     ].join('\n');
     const run = await runClaudeChild({
       binary: env.OMC_TDD_GUARD_CLAUDE_BIN || 'claude',
-      role: SYSTEM_PROMPT,
+      role: systemPromptOf(readTddInstructions(projectDir)),
       prompt,
       timeoutMs: MODEL_TIMEOUT_MS,
       env,
