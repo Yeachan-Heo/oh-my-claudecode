@@ -1,37 +1,52 @@
-# oh-my-claudecode v5.21.0: notice to send, add co-change, blue-green-deploy, add a local
+# oh-my-claudecode v5.26.0: Bug Fixes and New Features
 
 ## Release Notes
 
-Release with **7 new features**, **4 bug fixes** across **12 merged PRs**.
+Release with **5 new features** and **13 bug fixes** across **20 merged PRs**.
 
 ### Highlights
 
-- **feat(task-list): notice to send the plan to task_list on the first multi-step prompt, behind OMC_TASK_LIST_EAGER** (#5653)
-- **feat(skills): add co-change, blue-green-deploy and pr-program manual skills and a Feishu reply channel** (#5693)
-- **feat(jev): add a local Jev server on loopback for an OpenAI-compatible engine** (#5684)
-- **feat(tools): add opt-in artifact publishing tool group** (#5681)
-- **feat(provider): account pins, role-based subagent accounts and a fallback profile** (#5696)
+- **advisor-limit: a missing /proc is 'not recognised' (alive), not 'absent'** (#5754)
+- **feat(skills): add manual actions-audit skill** (#5756)
+- **feat(sandbox): add the sandbox provider SPI types and request checks** (#5759)
+- **feat(effect-accept): add the effect acceptance rules parser** (#5762)
+- **feat(effect-journal): add the locked effect journal** (#5761)
 
 ### New Features
 
-- **feat(task-list): notice to send the plan to task_list on the first multi-step prompt, behind OMC_TASK_LIST_EAGER** (#5653)
-- **feat(skills): add co-change, blue-green-deploy and pr-program manual skills and a Feishu reply channel** (#5693)
-- **feat(jev): add a local Jev server on loopback for an OpenAI-compatible engine** (#5684)
-- **feat(tools): add opt-in artifact publishing tool group** (#5681)
-- **feat(provider): account pins, role-based subagent accounts and a fallback profile** (#5696)
-- **feat(plan): attest approved plan versions and warn when they change** (#5680)
-- **feat(hooks): Bash intercept rules behind OMC_BASH_INTERCEPT** (#5620)
+- **advisor-limit: a missing /proc is 'not recognised' (alive), not 'absent'** (#5754)
+- **feat(skills): add manual actions-audit skill** (#5756)
+- **feat(sandbox): add the sandbox provider SPI types and request checks** (#5759)
+- **feat(effect-accept): add the effect acceptance rules parser** (#5762)
+- **feat(effect-journal): add the locked effect journal** (#5761)
 
 ### Bug Fixes
 
-- **fix(jev): quoted header names in series mask, bounded sent input** (#5703)
-- **fix(provider): keep the rescue error line out of the consultation command** (#5699)
-- **fix(uninstall): keep helpers and hook files that surviving registrations use** (#5676)
-- **fix(run): keep synchronous-git Stop hooks on the killable child path** (#5677)
+- **fix(omc-doctor): set NoDefaultCurrentDirectoryInExePath at the top of scripts/omc-doctor.mjs (inline, no import) and make the guard test notice it** (#5745)
+- **fix(omc-doctor): substitute ${CLAUDE_SKILL_DIR} in text printed by `guide`** (#5744)
+- **fix(shell-parse): give nested() its own here-document queue** (#5741)
+- **provider guard: decode short \u and \U ANSI-C escapes** (#5747)
+- **provider instructions: bound a symlinked chain file above the task directory to its own directory** (#5748)
+- **fix(provider-task): do not lose result_raw to the opportunistic sweep (DRAFT, ask the maintainer about the cleanup default)** (#5732)
+- **provider guard: bound the literal pid of the allowed kill form** (#5749)
+- **fix(skills): reopen the ralplan and plan review loops after an Architect BLOCK** (#5519)
+- **fix(settings-merge): keep secret-named OMC_* keys out of the --template-out file** (#5753)
+- **fix(provider-task): harden the Windows executable search before the sweep spawns git** (#5752)
+- **fix(hooks): remove the dead context-percent gate at agent spawn** (#5531)
+- **git guardrails: read the script after options that follow -c** (#5735)
+- **fix(provider): run untracked files through verifyPath in advisor input** (#5746)
+
+### Tests
+
+- **test(hooks): pin the host contract of the jev-compaction hooks module** (#5766)
+
+### Documentation
+
+- **docs(ci): add native fixtures, quality audit and CI wiring** (#5498)
 
 ### Stats
 
-- **12 PRs merged** | **7 new features** | **4 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+**20 PRs merged** | **5 new features** | **13 bug fixes**
 
 ### Install / Update
 
@@ -40,7 +55,7 @@ The npm CLI and the Claude Code marketplace/plugin are separate install tracks, 
 **CLI / runtime:**
 
 ```bash
-npm install -g oh-my-claude-sisyphus@5.21.0
+npm install -g oh-my-claude-sisyphus@5.26.0
 ```
 
 **Claude Code plugin:**
@@ -49,10 +64,10 @@ npm install -g oh-my-claude-sisyphus@5.21.0
 /plugin marketplace update omc
 ```
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.20.0...v5.21.0
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.25.0...v5.26.0
 
 ## Contributors
 
 Thank you to all contributors who made this release possible!
 
-@maciejdrazkowski @Yeachan-Heo
+@maciejdrazkowski @pangpang778 @Yeachan-Heo

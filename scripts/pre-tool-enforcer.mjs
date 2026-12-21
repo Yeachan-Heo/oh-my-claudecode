@@ -18,7 +18,6 @@ import { planDirectories } from './lib/plan-reminder.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
-import { evaluateAgentHeavyPreflight } from './lib/pre-tool-enforcer-preflight.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
 import { evaluateReadBudget } from './lib/read-budget-preflight.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
@@ -37,6 +36,7 @@ import { isJevLogContextEnabled, isJevRowTelemetryEnabled, JEV_ROW_NO_ANSWER, je
 import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } from './lib/jev-denial-counter.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { recordTurnTool } from './lib/plan-turn-guard.mjs';
 import { evaluateRoleToolCall, roleBashAllowedSummary, roleBashGuardMode, roleBashGuardRoles, roleGuardsTool } from './lib/role-bash-guard.mjs';
 import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteBashCommand } from './lib/bash-intercept.mjs';
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
@@ -130,8 +130,23 @@ function isNonClaudeProviderEnv(forNamedGate = false) {
     if (modelId && !modelId.toLowerCase().includes('claude')) return true;
   }
   const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
-  if (baseUrl && !isAnthropicBaseUrl(baseUrl)) return true;
+  if (baseUrl && !isAnthropicBaseUrl(baseUrl) && !isAccountPoolGateway(baseUrl)) return true;
   return isConfigForceInheritProxyEnv();
+}
+// The loopback gateway of the account pool counts as Anthropic: OMC_ACCOUNT_POOL=anthropic, the port of OMC_ALLOW_LOOPBACK_PROXY_PORT and
+// http://127.0.0.1:<that port> (the same rule as isAccountPoolGateway in scripts/provider/lib/env.cjs).
+function isAccountPoolGateway(baseUrl) {
+  if (process.env.OMC_ACCOUNT_POOL !== 'anthropic') return false;
+  const raw = process.env.OMC_ALLOW_LOOPBACK_PROXY_PORT || '';
+  if (!/^\d+$/.test(raw)) return false;
+  const port = Number(raw);
+  if (!(port >= 1 && port <= 65535)) return false;
+  try {
+    const url = new URL(String(baseUrl).trim());
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && (url.port || '80') === String(port);
+  } catch {
+    return false;
+  }
 }
 // A model name is not Claude's when it is a provider-specific ID (Bedrock, Vertex) or does not
 // contain "claude" and is not a native alias. The value is trimmed, a context suffix ([1m],
@@ -2844,7 +2859,7 @@ let contentRuleContext = null;
 function withContentRuleContext(output) {
   if (!contentRuleContext || !output || typeof output !== 'object') return output;
   const hookOutput = output.hookSpecificOutput && typeof output.hookSpecificOutput === 'object' ? output.hookSpecificOutput : {};
-  // A refusal in any form (a deny, the `decision: block` of the agent-heavy preflight, a stop) keeps the rules for the next call.
+  // A refusal in any form (a deny, a stop) keeps the rules for the next call.
   if (hookOutput.permissionDecision === 'deny' || output.decision === 'block' || output.continue === false) return output;
   const { text, commit } = contentRuleContext;
   contentRuleContext = null;
@@ -3015,6 +3030,86 @@ function denialReasonWithCounter(guard, reason, data, stateDir) {
   } catch {
     return reason; // the counter never changes a denial
   }
+}
+
+// Opt-in (OMC_BG_JOBS_GATE=1): a background Bash or Agent call of a subagent is recorded for its SubagentStop gate, which holds the stop
+// while the host lists the job as running (scripts/lib/owned-jobs.mjs). The main thread's calls are not recorded. Fail-open.
+async function recordOwnedBackgroundJob(data, toolName, omcRoot, sessionId) {
+  if (process.env.OMC_BG_JOBS_GATE !== '1') return;
+  const agentId = typeof data.agent_id === 'string' ? data.agent_id : '';
+  const toolInput = data.tool_input || data.toolInput || {};
+  if (!agentId || !sessionId || toolInput.run_in_background !== true) return;
+  const toolUseId = typeof data.tool_use_id === 'string' && data.tool_use_id.trim() !== '' ? data.tool_use_id : undefined;
+  let job;
+  if (toolName === 'Bash' && typeof toolInput.command === 'string') {
+    job = { id: toolUseId, type: 'shell', description: toolInput.command };
+  } else if ((toolName === 'Task' || toolName === 'Agent') && typeof toolInput.description === 'string') {
+    job = { id: toolUseId, type: 'task', description: toolInput.description };
+  } else {
+    return;
+  }
+  try {
+    const { recordOwnedJob } = await import('./lib/owned-jobs.mjs');
+    recordOwnedJob(omcRoot, sessionId, agentId, job);
+  } catch { /* fail-open: the stop then sees no owned job */ }
+}
+
+// Opt-in structured result (OMC_AGENT_YIELD=1): an agent_yield call is checked against the declaration of its agent and recorded (see
+// scripts/lib/agent-yield.mjs). The library is imported only for such a call. A call with no agent id or session id is not recorded and
+// passes, as the tool has no agent to answer for. An unsafe id or a busy record refuses the call, so the result is never lost silently.
+async function evaluateAgentYield(toolName, data, omcRoot) {
+  if (process.env.OMC_AGENT_YIELD !== '1') return undefined;
+  // Only the omc server's tool (the omc-tools server is named t): a same-named tool of another MCP server is not ours to record or allow.
+  if (toolName !== 'mcp__t__agent_yield') return undefined;
+  const agentId = typeof data.agent_id === 'string' ? data.agent_id : '';
+  const { hookSessionId } = await import('./lib/agent-result-store.mjs');
+  const sessionId = hookSessionId(data);
+  if (!agentId || !sessionId) return undefined;
+  const { recordYield } = await import('./lib/agent-yield.mjs');
+  const toolInput = data.tool_input || data.toolInput || {};
+  let outcome;
+  try {
+    outcome = recordYield(omcRoot, sessionId, agentId, toolInput);
+  } catch {
+    outcome = undefined;
+  }
+  if (outcome === undefined) {
+    return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'agent_yield was not recorded: the record of this agent is busy or its id is not a safe file name. Call agent_yield again.' } };
+  }
+  if (outcome.refusal) {
+    return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: outcome.refusal } };
+  }
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'allow',
+      permissionDecisionReason: 'agent_yield recorded',
+      ...(outcome.note ? { additionalContext: outcome.note } : {}),
+    },
+  };
+}
+
+// Opt-in declaration (OMC_AGENT_YIELD=1): the omc-yield, omc-steps and omc-workpool blocks of an Agent prompt are kept pending until the
+// subagent starts (see scripts/lib/agent-yield.mjs), and the prompt the subagent gets is its first step with the items and the schema.
+// Undefined when the prompt has no block (the call passes unchanged).
+async function declareAgentYield(data, omcRoot) {
+  if (process.env.OMC_AGENT_YIELD !== '1') return undefined;
+  const toolInput = data.tool_input || data.toolInput || {};
+  if (typeof toolInput.prompt !== 'string') return undefined;
+  const { parseAgentDeclaration, declarePending, renderPrompt } = await import('./lib/agent-yield.mjs');
+  const parsed = parseAgentDeclaration(toolInput.prompt);
+  if (parsed === undefined) return undefined;
+  if (parsed.refusal) return { refusal: parsed.refusal };
+  const { hookSessionId } = await import('./lib/agent-result-store.mjs');
+  const sessionId = hookSessionId(data);
+  if (!sessionId) return { refusal: 'The declaration blocks need the session id of the call, which this call does not carry.' };
+  try {
+    declarePending(omcRoot, sessionId, toolInput.subagent_type, parsed.declaration);
+  } catch {
+    return { refusal: 'The declaration blocks could not be recorded for the subagent. Retry the Agent call.' };
+  }
+  return { prompt: renderPrompt(parsed.prompt, parsed.declaration) };
 }
 
 function emitPreToolUseOutput(output, input, space = 0) {
@@ -3393,6 +3488,25 @@ function claudeMemoryDirectories() {
   }
 }
 
+// acp_run (the MCP tool of the acp group) runs an external agent with that agent's own permissions. It is refused in plan
+// mode, and for an agent type whose definition disallows both Write and Edit, so such an agent cannot write through ACP.
+const ACP_RUN_TOOL_RE = /(?:^|__)acp_run$/;
+
+function agentDisallowedTools(subagentType) {
+  const agentType = String(subagentType ?? '').trim().replace(/^oh-my-claudecode:/, '');
+  if (!/^[a-zA-Z0-9_-]+$/.test(agentType)) return [];
+  const agentFile = getPluginAgentDirs().map((dir) => join(dir, `${agentType}.md`)).find((file) => existsSync(file));
+  if (!agentFile) return [];
+  try {
+    const content = readFileSync(agentFile, 'utf-8').replace(/^\uFEFF/, '');
+    const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content)?.[1] ?? '';
+    const line = /^disallowedTools:[ \t]*(.*)$/m.exec(frontmatter)?.[1] ?? '';
+    return line.split(',').map((name) => name.trim()).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
 function planPhaseWriteRoots(stateDir, cwd) {
   return [dirname(stateDir), ...planDirectories(cwd).map((entry) => entry.path), ...claudeMemoryDirectories()]
     .map((root) => walkKernelPath(root, cwd))
@@ -3442,6 +3556,30 @@ function evaluatePlanPhaseWriteGuard(toolName, data, directory, stateDir, sessio
   } catch { return null; }
 }
 
+function evaluateAcpRunGuard(toolName, data, stateDir) {
+  // Off unless OMC_ACP=1: without the switch no omc acp_run tool exists, and a foreign tool of the same name is not ours to refuse.
+  if (process.env.OMC_ACP !== '1') return null;
+  if (!ACP_RUN_TOOL_RE.test(toolName ?? '')) return null;
+  let reason = null;
+  if (data?.permission_mode === 'plan') {
+    reason = 'plan mode';
+  } else {
+    const disallowed = agentDisallowedTools(data?.agent_type ?? data?.agentType);
+    if (disallowed.includes('Write') && disallowed.includes('Edit')) {
+      reason = `agent type "${data.agent_type ?? data.agentType}" disallows Write and Edit`;
+    }
+  }
+  if (!reason) return null;
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: denialReasonWithCounter('acp-run', `[ACP RUN] acp_run is not allowed here (${reason}); an ACP run works with the agent's own permissions.`, data, stateDir),
+    },
+  };
+}
+
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
   const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -3468,6 +3606,8 @@ async function main() {
     // Record Skill invocations to flow trace
     data = {};
     try { data = JSON.parse(input); } catch {}
+    // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): the last main-thread tool of a plan-mode turn.
+    await recordTurnTool(data);
     await setJevHookContext(data);
     await resolveJevSessionFiles(data, directory);
 
@@ -3558,6 +3698,19 @@ async function main() {
     // The remind text is attached to the output of this call, unless the output denies or blocks (withContentRuleContext).
     contentRuleContext = contentDecision?.remind ?? null;
 
+    // Opt-in structured result (OMC_AGENT_YIELD=1): the agent_yield call is checked against its declaration and recorded.
+    const yieldVerdict = await evaluateAgentYield(toolName, data, omcRoot);
+    if (yieldVerdict) {
+      emitPreToolUseOutput(yieldVerdict, data);
+      return;
+    }
+
+    // acp_run: refused in plan mode and for agent types that may not write (see evaluateAcpRunGuard).
+    const acpRunDeny = evaluateAcpRunGuard(toolName, data, stateDir);
+    if (acpRunDeny) {
+      emitPreToolUseOutput(acpRunDeny, data);
+      return;
+    }
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
     // shows /dev. Fail-open: any error here leaves the hook behaving as without the checks.
     if (process.env.OMC_SHELL_CHECKS === '1' && (toolName === 'Bash' || toolName === 'PowerShell' || isDevFileCall(toolName))) {
@@ -3599,6 +3752,7 @@ async function main() {
     }
 
     setJevSessionId(sessionId, data.agent_id || data.agentId);
+    await recordOwnedBackgroundJob(data, toolName, omcRoot, sessionId);
 
     // Opt-in session handoff at a large transcript (OMC_JEV_HANDOFF=1, lib/jev-handoff.mjs). A main session: after the takeover
     // line in the handoff file every tool is refused (through the denial counter under the guard name `handoff`); from the
@@ -3914,10 +4068,8 @@ async function main() {
 
     const todoStatus = await getTodoStatus(directory, data);
 
-    // Force-agent-delegation: symmetric to evaluateAgentHeavyPreflight. Where
-    // preflight blocks Task/Agent spawning when context is exhausted, this
-    // evaluator blocks raw Read/Edit/Write/Grep/Glob when configured rules
-    // indicate the work should be delegated to a specialised agent. Default OFF
+    // Force-agent-delegation: blocks raw Read/Edit/Write/Grep/Glob when configured
+    // rules indicate the work should be delegated to a specialised agent. Default OFF
     // — only fires when `.omc/config.json` has `routing.forceDelegation.enforce`.
     const delegationBlock = evaluateForceAgentDelegation({
       toolName,
@@ -3925,8 +4077,7 @@ async function main() {
       loadOmcConfig,
     });
     if (delegationBlock) {
-      // Force-delegation preflight returns `{ decision: 'block', reason }` to
-      // match the agent-heavy preflight contract. Translate to the
+      // Force-delegation returns `{ decision: 'block', reason }`. Translate to the
       // Claude Code hookSpecificOutput shape (`permissionDecision: 'deny'`).
       emitPreToolUseOutput({
         continue: true,
@@ -3972,20 +4123,6 @@ async function main() {
       return;
     }
 
-    if (toolName === 'Task' || toolName === 'Agent') {
-      const rawTranscriptPath = data.transcript_path || data.transcriptPath || '';
-      const transcriptPath = resolveTranscriptPath(rawTranscriptPath, directory);
-      const preflightBlock = evaluateAgentHeavyPreflight({
-        toolName,
-        transcriptPath,
-      });
-      if (preflightBlock) {
-        preflightBlock.reason = denialReasonWithCounter('agent-heavy-preflight', preflightBlock.reason, data, stateDir);
-        emitPreToolUseOutput(preflightBlock, data);
-        return;
-      }
-    }
-
     const { warning: slopWarning, appliedAction } = generateSlopWarning(data, toolName);
     // A suppressed warning is applied as soon as it is decided; an added one only once it reaches the output.
     if (appliedAction && appliedAction.action.to === 'none') recordJevApplied('slop-warning', appliedAction);
@@ -3994,6 +4131,21 @@ async function main() {
     if (BUILT_IN_TASK_LIST_TOOL_NAMES.has(toolName)) {
       emitPreToolUseOutput({ continue: true, suppressOutput: true }, data);
       return;
+    }
+
+    // Opt-in declaration (OMC_AGENT_YIELD=1): the blocks of an Agent prompt are checked and the subagent gets the step that is due.
+    if (toolName === 'Task' || toolName === 'Agent') {
+      const declared = await declareAgentYield(data, omcRoot);
+      if (declared?.refusal) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: declared.refusal },
+        }, data);
+        return;
+      }
+      if (declared?.prompt !== undefined) {
+        updatedToolInput = { ...(updatedToolInput || data.toolInput || data.tool_input || {}), prompt: declared.prompt };
+      }
     }
 
     if (toolName === 'Task' || toolName === 'Agent') {
