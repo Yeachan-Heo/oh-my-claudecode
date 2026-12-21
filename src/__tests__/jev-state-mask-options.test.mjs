@@ -1281,6 +1281,16 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asText(`command $(coproc $'${slash}116AME' case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`)).not.toContain(SECRET);
   });
 
+  it('truncates ANSI-C coprocess names at a decoded NUL', () => {
+    const slash = String.fromCharCode(92);
+    for (const name of [`NAME${slash}0-`, `NAME${slash}x00-`, `NAME${slash}u0000-`, `NAME${slash}U00000000-`, `NAME${slash}c@-`]) {
+      for (const input of [
+        `command $(coproc $'${name}' case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+        `bash -c "command $(coproc $'${name}' case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}"`,
+      ]) expect(asText(input)).not.toContain(SECRET);
+    }
+  });
+
   it('keeps quoted heredoc data out of substitution scope recording', () => {
     const newline = String.fromCharCode(10);
     const input = `curl $(cat >/dev/null <<'EOF'${newline}$(case x in)${newline}EOF${newline}printf https://example.com/${newline}) -U user:${SECRET}`;

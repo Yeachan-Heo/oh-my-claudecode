@@ -1077,6 +1077,17 @@ function lexShell(text) {
     let q = p;
     let name = '';
     let quote = 0;
+    let truncated = false;
+    // Bash cuts an ANSI-C word at its first NUL, so the bytes after it never reach the name
+    const appendSegment = (value) => {
+      if (truncated) return;
+      const end = value.indexOf('\0');
+      if (end < 0) name += value;
+      else {
+        name += value.slice(0, end);
+        truncated = true;
+      }
+    };
     const decodeAnsiC = (start) => {
       let r = start + 1;
       if (r >= limit) return { value: '', end: limit };
@@ -1087,7 +1098,7 @@ function lexShell(text) {
         let m = r;
         while (m < limit && m < r + 3 && text[m] >= '0' && text[m] <= '7') m++;
         const code = parseInt(text.slice(r, m), 8) & 0xff;
-        return { value: code === 0 ? '' : String.fromCharCode(code), end: m };
+        return { value: String.fromCharCode(code), end: m };
       }
       if (esc === 'x') {
         let m = r + 1;
@@ -1101,7 +1112,7 @@ function lexShell(text) {
         while (m < limit && m < r + 1 + max && /[0-9A-Fa-f]/.test(text[m])) m++;
         if (m > r + 1) {
           const cp = parseInt(text.slice(r + 1, m), 16);
-          if (cp > 0 && cp <= 0x10ffff) return { value: String.fromCodePoint(cp), end: m };
+          if (cp <= 0x10ffff) return { value: String.fromCodePoint(cp), end: m };
         }
         return { value: esc, end: r + 1 };
       }
@@ -1128,10 +1139,10 @@ function lexShell(text) {
             q += text[q + 1] === '\r' && text[q + 2] === '\n' ? 3 : 2;
           } else {
             const decoded = decodeAnsiC(q);
-            name += decoded.value;
+            appendSegment(decoded.value);
             q = decoded.end;
           }
-        } else { name += ch; q++; }
+        } else { appendSegment(ch); q++; }
         continue;
       }
       if (ch === '\\') {
