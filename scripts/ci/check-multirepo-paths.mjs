@@ -41,9 +41,6 @@ const WHITELIST_FILES = new Set([
   'templates/hooks/code-simplifier.mjs',
   // Multi-repo smoke test (constructs fake .omc trees)
   'scripts/smoke-multirepo.mjs',
-  // Auto-memory skill promotion writes the project's own committable .omc/skills (the project-scoped
-  // exception in the .omc rules). resolveOmcStateRoot would send a project without git to HOME/.omc.
-  'scripts/auto-memory.mjs',
 ].map(p => resolve(REPO_ROOT, p)));
 
 // Entire directories whitelisted (raw paths are legitimate in these contexts).
